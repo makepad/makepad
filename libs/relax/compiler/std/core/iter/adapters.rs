@@ -22,6 +22,7 @@ impl<I, F> Map<I, F> {
 
 impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F> {
     type Item = B;
+    #[inline]
     fn next(&mut self) -> Option<B> {
         match self.iter.next() {
             Some(x) => Some((self.f)(x)),
@@ -169,6 +170,7 @@ impl<I> Enumerate<I> {
 impl<I: Iterator> Iterator for Enumerate<I> {
     type Item = (usize, I::Item);
     #[rustc_inherit_overflow_checks]
+    #[inline]
     fn next(&mut self) -> Option<(usize, I::Item)> {
         let a = self.iter.next()?;
         let i = self.count;
@@ -304,6 +306,7 @@ pub(crate) unsafe fn try_get_unchecked<I: Iterator>(it: &mut I, idx: usize) -> I
 }
 
 impl<A: Iterator, B: Iterator> Zip<A, B> {
+    #[inline]
     pub(crate) fn new(a: A, b: B) -> Zip<A, B> {
         if zip_tra::<A, B>() {
             // TrustedRandomAccessNoCoerce::size, which is the lower size hint
@@ -571,6 +574,7 @@ impl<I> Rev<I> {
 
 impl<I: DoubleEndedIterator> Iterator for Rev<I> {
     type Item = I::Item;
+    #[inline]
     fn next(&mut self) -> Option<I::Item> {
         self.iter.next_back()
     }
@@ -920,6 +924,7 @@ impl<A, B> Chain<A, B> {
 
 impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
     type Item = A::Item;
+    #[inline]
     fn next(&mut self) -> Option<A::Item> {
         if let Some(a) = &mut self.a {
             match a.next() {

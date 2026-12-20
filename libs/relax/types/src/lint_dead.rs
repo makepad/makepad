@@ -46,7 +46,7 @@ pub(crate) struct BodyInfo {
     refs: Vec<Ref>,
     /// (position, message, attributes in scope): `useless assignment ... to itself`
     notes: Vec<(u32, String, Vec<Attr>)>,
-    /// A stored verdict's notes (`stored`): position less the owner's item start, message.
+    /// A stored verdict's notes (`stored`): token offset within the owner's item, message.
     rel_notes: Vec<(u32, String)>,
 }
 
@@ -55,17 +55,15 @@ impl BodyInfo {
     /// Whether it holds a note, placed or stored.
     pub(crate) fn has_notes(&self) -> bool { !self.notes.is_empty() || !self.rel_notes.is_empty() }
 
-    /// Drops refs the crate's dead-code pass cannot use; keeps its notes relative to the owner's
-    /// item, `at` its span in the holder's file (body_facts.rs `owner_place`). None: a note
-    /// outside it or under attributes of its own.
-    pub(crate) fn stored(&self, prog: &Program, krate: u32, at: Option<(u32, u32)>) -> Option<BodyInfo> {
+    /// Drops unused foreign refs and anchors each note to a token in the owner's item.
+    pub(crate) fn stored(&self, prog: &Program, krate: u32, at: impl Fn(u32) -> Option<u32>) -> Option<BodyInfo> {
         let refs = self.refs.iter().copied().filter(|r| {
             let d = match *r { Ref::Use(d) | Ref::Field((d, _, _)) => d };
             prog.def(d).krate == krate
         }).collect();
         let rel_notes = self.notes.iter().map(|(pos, msg, attrs)| {
-            let (lo, hi) = at?;
-            (attrs.is_empty() && *pos >= lo && *pos <= hi).then(|| (pos - lo, msg.clone()))
+            if !attrs.is_empty() { return None; }
+            Some((at(*pos)?, msg.clone()))
         }).collect::<Option<Vec<_>>>()?;
         Some(BodyInfo { refs, notes: Vec::new(), rel_notes })
     }

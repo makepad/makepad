@@ -2,7 +2,61 @@
 
 use super::*;
 
-/// Non-recursive O3 code is recorded up to this frame (one frame per call on any stack).
+/// Explicit backend selection for embedded readers. Legacy callers keep their own
+/// manifest and prelink path. A v2 miss is returned before entering the domain.
+pub fn pool_startup<R: relax_pool_wire::PoolReader + Sync>(
+    backend: crate::cache::PoolBackendMode, reader: &R, request: &pool_link::PoolLinkRequest<'_>,
+) -> Result<Option<pool_link::PoolLinkOutcome>, pool_link::PoolLinkError>
+where R::Lease: Send + Sync + 'static {
+    match backend {
+        crate::cache::PoolBackendMode::LegacyV1 => Ok(None),
+        crate::cache::PoolBackendMode::PoolV2 => pool_link::link(reader, request).map(Some),
+    }
+}
+
+/// What `pool_launch` gives cold demand: the fact provider (answering from resident launch inputs
+/// and taking part in the source fence), this CPU's features, the receiver's closed reach and the
+/// launch's cancellation.
+pub struct PoolDemandRequest {
+    pub facts: std::sync::Arc<dyn crate::cache::pool_cert::FactEnv + Send + Sync>,
+    pub abi_flags: u32,
+    pub reach: pool_demand::ClosedReach,
+    pub cancel: std::sync::Arc<AtomicBool>,
+}
+
+/// The whole PoolV2 launch on one generation hold, on a loader thread: link the private Unit
+/// (`pool_link::link_pending`), enable cold demand on the same hold, check every compulsory root
+/// runs installed code, and only then commit the launch's thread-local places and hand the Unit
+/// out. Any failure gives every place back and drops the Unit with its code. The frontend later
+/// attaches on the same `lease` (`LivePoolSession::attach_leased`).
+pub fn pool_launch<R>(lease: &crate::cache::pool_runtime::PoolGenerationLease<R>, request: &pool_link::PoolLinkRequest<'_>,
+    demand: PoolDemandRequest) -> Result<pool_link::PoolLinkOutcome, pool_link::PoolLinkError>
+where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
+    let pending = stage_pool_launch(lease, request, demand)?;
+    pending.validate()?;
+    Ok(pending.commit())
+}
+
+pub(super) fn stage_pool_launch<'r, R>(lease: &crate::cache::pool_runtime::PoolGenerationLease<R>, request: &pool_link::PoolLinkRequest<'r>,
+    demand: PoolDemandRequest) -> Result<pool_link::PendingLaunch<'r>, pool_link::PoolLinkError>
+where R: relax_pool_wire::PoolReader + Send + Sync + 'static, R::Lease: Send + Sync + 'static {
+    let mut pending = pool_link::link_pending(lease, request)?;
+    pool_demand::enable(&mut pending.outcome.unit, std::sync::Arc::new(lease.clone()), demand.facts, demand.abi_flags,
+        demand.reach, demand.cancel)?;
+    Ok(pending)
+}
+
+/// `checkout`: the physical checkout the program is built from, whose partition of the cache's
+/// folder holds its code (DesktopPool::for_cache).
+pub fn pool_startup_for_cache(view: crate::cache::CacheView<'_>, checkout: &std::path::Path, request: &pool_link::PoolLinkRequest<'_>)
+    -> Result<Option<pool_link::PoolLinkOutcome>, pool_link::PoolLinkError> {
+    let Some(reader) = crate::cache::pool_desktop::DesktopPool::for_cache(view, checkout)
+        .map_err(pool_link::PoolLinkError::Backend)? else { return Ok(None) };
+    pool_startup(view.pool_backend(), &reader, request)
+}
+
+/// Non-recursive O3 code that inlined other bodies is recorded up to this frame (one frame per
+/// call on any stack).
 pub(super) const TIER1_CACHE_FRAME_MAX_FLAT: u32 = 256 * 1024;
 
 /// Slot `id` joins the session's install order (Unit::start_order); while the startup image's
@@ -55,12 +109,30 @@ pub(super) unsafe fn not_called_since_armed(u: &Unit, id: u32) -> bool {
     (*rec.add(3)).load(Ordering::Acquire) == T_COUNTING && (*rec.add(9)).load(Ordering::Acquire) == 0 && (*rec).load(Ordering::Relaxed) == tier_refill(threshold, 0)
 }
 
-/// The slots the startup image or the seed walk installed ahead that no call has reached (yet):
-/// add_called follows call edges to called slots only.
+/// Slot `id` has been called since its counter was armed. (false: not so, or it counts none)
+unsafe fn called_since_armed(u: &Unit, id: u32) -> bool {
+    u.tier1.is_some() && (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) == T_COUNTING && !not_called_since_armed(u, id)
+}
+
+/// The slots the startup image or the seed walk installed ahead that no call has reached (yet), and
+/// those a walk of the whole program did: add_called follows call edges to called slots only.
 pub(crate) fn prelinked_not_called(u: &Unit) -> crate::fxhash::HashSet<u32> {
     let ids = PRELINKED_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
     let seeded = SEEDED.lock().unwrap_or_else(|e| e.into_inner());
-    ids.iter().chain(seeded.iter()).copied().filter(|&id| unsafe { not_called_since_armed(u, id) }).collect()
+    let walked = WALKED.lock().unwrap_or_else(|e| e.into_inner());
+    // (final code counts no calls, so one that came later is not seen)
+    let installed = |&id: &u32| {
+        let f = &u.fns[id as usize];
+        f.is_compiled() && !f.is_first_by_call(Ordering::Acquire) && !unsafe { called_since_armed(u, id) }
+    };
+    ids.iter().chain(seeded.iter()).copied().filter(|&id| unsafe { not_called_since_armed(u, id) })
+        .chain(walked.iter().copied().filter(installed)).collect()
+}
+
+/// A walk of the whole program is about to install the code of those of the slots `ids` without any.
+pub(crate) fn note_walked(u: &Unit, ids: &[u32]) {
+    let mut walked = WALKED.lock().unwrap_or_else(|e| e.into_inner());
+    crate::zone_alloc::kept_with(|| walked.extend(ids.iter().filter(|&&id| !u.fns[id as usize].is_compiled())));
 }
 
 #[cfg(test)]
@@ -177,7 +249,7 @@ pub(super) fn startup_set_called(u: &Unit, order: Vec<u32>, present: usize) -> (
             if !unsafe { not_called_since_armed(u, id) } {
                 later.push(id);
             }
-        } else if unseen(i, id) || i >= at_present && !seeded.contains(&id) && !u.fns[id as usize].first_by_call.load(Ordering::Acquire) {
+        } else if unseen(i, id) || i >= at_present && !seeded.contains(&id) && !u.fns[id as usize].is_first_by_call(Ordering::Acquire) {
             later.push(id);
         } else {
             out.push(id);
@@ -335,13 +407,13 @@ pub(super) unsafe fn seed_walk(up: *mut Unit, list: &crate::cache::ManifestList,
                 };
                 let u = &*up;
                 let f = &u.fns[id as usize];
-                let dead_twin = twinlink && matches!(f.key, FnKey::Plain(b) if (b as usize) < u.fns.len() && {
+                let dead_twin = twinlink && matches!(*f.key(), FnKey::Plain(b) if (b as usize) < u.fns.len() && {
                     let base = &u.fns[b as usize];
-                    base.compiled && !base.borrowed && base.build_err.is_none() && !matches!(u.verdict_state(b), Verdict::Failed(_))
+                    base.is_compiled() && !base.is_borrowed() && base.meta().build_err.is_none() && !matches!(u.verdict_state(b), Verdict::Failed(_))
                 });
-                if f.compiled || dead_twin {
+                if f.is_compiled() || dead_twin {
                     INSTALL_AHEAD_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                } else if f.building || f.inflight.load(Ordering::Acquire) || skip_initializer_seed(u, id) {
+                } else if f.is_building() || f.is_inflight(Ordering::Acquire) || skip_initializer_seed(u, id) {
                     // A build already owns this slot, or it is an initializer: retain
                     // the seed path's demand boundary instead of racing that build.
                     INSTALL_AHEAD_LAZY.fetch_add(1, Ordering::Relaxed);
@@ -396,7 +468,7 @@ unsafe fn publish_prelinked_slot(
     let u = &mut *up;
     // the startup set of the next manifest (install_compiled's rule: before the first present;
     // startup_set_called keeps it there only if a call reaches it while the image's window is open)
-    if u.fns[s.id as usize].patch_gen == 0 && order_open {
+    if u.fns[s.id as usize].patch_gen() == 0 && order_open {
         order_install_fast(u, s.id, pending_order);
     }
     {
@@ -502,14 +574,14 @@ unsafe fn scatter_prelinked(u: &Unit, batch: &crate::cache::PrelinkBatch, copies
                 let id = s.id;
                 if s.o2 { out.o2_ids.push(id); }
                 if let Some(level) = s.provisional { out.provisional_ids.push((id, level)); }
-                let plain = matches!(u.fns[id as usize].key, FnKey::Plain(_));
+                let plain = matches!(*u.fns[id as usize].key(), FnKey::Plain(_));
                 if s.o3 && plain { out.hot_twins.push(id); }
                 if plain { out.plain_ids.push(id); }
                 if gandalf && s.kind == Some(crate::cache::KeyKind::Inst) { out.notes.push(id); }
                 if s.counted() { out.counted.push(id); }
                 if s.o3 { out.o3.push(k * per + j); }
                 if s.base { out.base_ids.push(id); }
-                if u.fns[id as usize].patch_gen == 0 && order_open { out.order_ids.push(id); }
+                if u.fns[id as usize].patch_gen() == 0 && order_open { out.order_ids.push(id); }
                 for &c in &batch.inlined_pool[s.inlined.0 as usize..s.inlined.1 as usize] {
                     if c != id && (c as usize) < u.fns.len() {
                         let copy = guard_live && u.patchable_with_files(c, own_files);
@@ -589,7 +661,7 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
             let id = s.id;
             if s.o2 { o2_ids.push(id); }
             if let Some(level) = s.provisional { provisional_ids.push((id, level)); }
-            let plain = matches!((&*up).fns[id as usize].key, FnKey::Plain(_));
+            let plain = matches!(*(&*up).fns[id as usize].key(), FnKey::Plain(_));
             if s.o3 && plain { hot_twins.push(id); }
             if plain { plain_ids.push(id); }
             if gandalf && s.kind == Some(crate::cache::KeyKind::Inst) { notes.push(id); }
@@ -611,7 +683,7 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
                 note_base(up, id);
             }
             let u = &mut *up;
-            if u.fns[id as usize].patch_gen == 0 && order_open {
+            if u.fns[id as usize].patch_gen() == 0 && order_open {
                 order_install_fast(u, id, &mut pending_order);
             }
             if !s.guards.is_empty() {
@@ -671,10 +743,10 @@ pub(super) unsafe fn publish_prelinked_fused(up: *mut Unit, batch: &mut crate::c
                     let f = &mut *u.fns.element_ptr(id as usize);
                     f.code = s.at;
                     f.code_len = s.len;
-                    f.pc_map = std::mem::take(&mut s.pc).into_slots();
-                    f.compiled = true;
+                    f.meta_mut().pc_map = std::mem::take(&mut s.pc).into_slots();
+                    f.set_compiled(true);
                     f.version += 1;
-                    if std::mem::take(&mut f.borrowed) { borrows += 1; }
+                    if f.take_borrowed() { borrows += 1; }
                 }
                 u.note_first_code_prelink(id, now_unix_ns);
                 bytes += u64::from(s.len);
@@ -739,7 +811,7 @@ unsafe fn publish_prelinked_serial(up: *mut Unit, batch: crate::cache::PrelinkBa
     for s in batch.slots {
         if s.o2 { o2_ids.push(s.id); }
         if let Some(level) = s.provisional { provisional_ids.push((s.id, level)); }
-        if s.o3 && matches!(u.fns[s.id as usize].key, FnKey::Plain(_)) { hot_twins.push(s.id); }
+        if s.o3 && matches!(*u.fns[s.id as usize].key(), FnKey::Plain(_)) { hot_twins.push(s.id); }
         if gandalf && s.kind == Some(crate::cache::KeyKind::Inst) { notes.push(s.id); }
         if s.counted() {
             arm_verdicts.push((s.id, s.at, s.verdict, s.base, s.o3));
@@ -777,8 +849,8 @@ pub(crate) unsafe fn twin_stored_at_startup(up: *mut Unit, t: u32) {
         let mut g = BASE.lock().unwrap_or_else(|e| e.into_inner());
         if !g.released {
             let u = &*up;
-            if let FnKey::Plain(b) = u.fns[t as usize].key {
-                if (b as usize) < u.fns.len() && !u.fns[b as usize].compiled {
+            if let FnKey::Plain(b) = *u.fns[t as usize].key() {
+                if (b as usize) < u.fns.len() && !u.fns[b as usize].is_compiled() {
                     crate::zone_alloc::kept_with(|| g.twins.push((up as usize, t, true)));
                 }
             }
@@ -838,7 +910,7 @@ pub struct PrelinkStats {
 /// `up` is a live unit; called off the owner thread.
 pub unsafe fn prelink_startup_unit(up: *mut Unit) -> PrelinkStats {
     let report = prelink_startup_report(up);
-    let missed = owner::call(owner::Class::Program, || (&*up).cache.as_ref().map_or(0, |c| c.manifest_missing));
+    let missed = owner::load(|| (&*up).cache.as_ref().map_or(0, |c| c.manifest_missing));
     PrelinkStats { prelinked_slots: report.prelinked, missed_slots: missed, image_hit: report.has_startup_image && report.prelinked > 0 }
 }
 
@@ -863,10 +935,7 @@ pub unsafe fn attach_disk_cache(up: *mut Unit, root: std::path::PathBuf, manifes
         let u = &mut *up;
         let mut c = crate::cache::Cache::open_in_collected_with_manifest(u, crate::cache::Mode::On, root, None, manifest_root)?;
         c.load_manifest(manifest_root);
-        let stats = CacheAttachStats { code_stores: c.stats.code_stores, index_entries: c.stats.index_entries, manifest_valid: c.startup_manifest_valid() };
-        CODE_CACHE_EMPTY.store(c.stats.code_stores == 0, Ordering::Relaxed);
-        u.set_cache(c);
-        Ok(stats)
+        Ok(u.attach_startup_cache(c))
     })
 }
 
@@ -879,8 +948,432 @@ pub struct CacheFlushStats {
     pub flushed: usize,
 }
 
-/// Records unit `up`'s startup manifest for crate `root` (the slots installed so far, in install
-/// order: what the next start prelinks) and writes every pending cache entry to the stores.
+// The embedded writers take records on the owner and finish I/O on their caller. A writer
+// holds EMBEDDED_WRITES from its records to the end of its I/O: a later manifest never
+// observes a drained batch before its stores reopen. MANIFEST_STATE covers the cache's
+// manifest state: each record step of a writer, and the whole temporary manifest of a
+// secondary prelink. A domain's start takes only MANIFEST_STATE, so it never waits for a
+// writer's I/O, and a writer's record step gives way while it waits (writer_gives_way).
+// Only workers take these locks, EMBEDDED_WRITES first.
+static EMBEDDED_WRITES: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
+static MANIFEST_STATE: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
+static STATE_WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn embedded_writer() -> relax_session::sync::MutexGuard<'static, ()> {
+    let _idle = JobIdle::enter();
+    EMBEDDED_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The cache's manifest state for a domain's start (its prelink, its crates' registration).
+pub(crate) fn manifest_state() -> relax_session::sync::MutexGuard<'static, ()> {
+    let _idle = JobIdle::enter();
+    STATE_WANTED.fetch_add(1, Ordering::AcqRel);
+    let state = MANIFEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    STATE_WANTED.fetch_sub(1, Ordering::AcqRel);
+    state
+}
+
+/// A writer's record step stops for a domain's start that waits for the manifest state, and
+/// after the first present for any waiting owner request; it goes on in its next step.
+fn writer_gives_way() -> bool {
+    STATE_WANTED.load(Ordering::Acquire) != 0 || FIRST_PRESENT.load(Ordering::Acquire) && owner::request_waiting()
+}
+
+/// How long a record step of an embedded writer runs at least before it gives way. A step that
+/// gave way starts again with what it could not keep, so the next one runs twice as long: the
+/// record ends however often the owner is asked for something else.
+const RECORD_STEP: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Runs an embedded writer's `record` in steps on the owner. A step returns None when it gave way,
+/// which it does once the check it is handed holds.
+unsafe fn record_in_steps<R>(up: *mut Unit, mut record: impl FnMut(&mut Unit, &dyn Fn() -> bool) -> Result<Option<R>, String>) -> Result<R, String> {
+    let begun = std::time::Instant::now();
+    let (mut least, mut steps, mut longest) = (RECORD_STEP, 0, std::time::Duration::ZERO);
+    loop {
+        let done = with_manifest_records(up, |u| {
+            let since = std::time::Instant::now();
+            let done = record(u, &|| since.elapsed() >= least && writer_gives_way());
+            longest = longest.max(since.elapsed());
+            done
+        })?;
+        steps += 1;
+        if let Some(done) = done {
+            if begun.elapsed().as_secs() != 0 {
+                eprintln!("relax: recorded the startup in {steps} steps, {} ms, the longest step {} ms", begun.elapsed().as_millis(), longest.as_millis());
+            }
+            return Ok(done);
+        }
+        least *= 2;
+        resume_manifest(up);
+    }
+}
+
+/// A writer's step on the cache's manifest state: the record backlog drains first, without
+/// the state, so a waiting domain start waits for one step at most.
+unsafe fn with_manifest_records<R>(up: *mut Unit, finish: impl FnOnce(&mut Unit) -> R) -> R {
+    with_cache_records(up, |_| ());
+    let _state = {
+        let _idle = JobIdle::enter();
+        MANIFEST_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    with_cache_records(up, finish)
+}
+
+pub(crate) struct BootSlots<T = u32> {
+    pub main: T,
+    pub lang: Option<T>,
+    pub ctors: Vec<T>,
+}
+
+impl BootSlots {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ctors.iter().copied().chain(self.lang).chain([self.main])
+    }
+
+    pub(crate) fn resolve(u: &mut Unit, root: u32) -> Result<Self, String> {
+        let def = crate::run::find_main(&u.prog, root).ok_or("root has no main function")?;
+        let main = u.fn_id(FnKey::Inst(def, vec![]));
+        let lang = crate::run::lang_start_slot(u, def).map_err(|e| format!("unresolved lang start: {e}"))?;
+        if u.cache_target_only && u.session.options.check_target != crate::options::CheckTarget::Host {
+            return Ok(Self { main, lang, ctors: Self::linux_ctors(u, root)? });
+        }
+        let tables = crate::sections::constructors(u, root).map_err(|e| format!("unresolved constructors: {e}"))?;
+        let ctors = tables.into_iter().map(|(def, a)| u.thunk_slot(a).ok_or_else(|| format!("constructor {def:?} is not a slot")))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { main, lang, ctors })
+    }
+
+    // The host's constructor walker selects Mach-O, COFF or ELF at build
+    // time. A target session always reads ELF initializer relocations. Any
+    // sections from the provided libraries already belong to the resident.
+    fn linux_ctors(u: &mut Unit, root: u32) -> Result<Vec<u32>, String> {
+        use crate::syms::SymKind;
+        let mut linked = vec![false; u.prog.crates.len()];
+        let mut todo = vec![root];
+        while let Some(k) = todo.pop() {
+            let c = &u.prog.crates[k as usize];
+            if c.proc_macro || std::mem::replace(&mut linked[k as usize], true) { continue; }
+            todo.extend(c.deps.iter().map(|d| d.1));
+        }
+        for &(k, _) in &u.provided { linked[k as usize] = false; }
+        let mut tables = Vec::new();
+        for &d in &crate::sections::section_statics(&u.prog).1 {
+            if !linked[u.prog.def(d).krate as usize] { continue; }
+            let Some((name, None)) = u.section_place(d) else { continue };
+            let order = match name.as_str() {
+                ".preinit_array" => (0, 0),
+                ".init_array" => (2, 0),
+                _ if name.starts_with(".fini_array") || name.starts_with(".ctors") || name.starts_with(".dtors") =>
+                    return Err(format!("unsupported target startup section {name}")),
+                _ => match name.strip_prefix(".init_array.").and_then(|n| n.parse::<u32>().ok()) {
+                    Some(n) => (1, n),
+                    None => continue,
+                },
+            };
+            tables.push((order, d));
+        }
+        tables.sort_unstable();
+        let mut slots = Vec::new();
+        for (_, d) in tables {
+            let invalid = || format!("invalid target constructor table {d:?}");
+            let ty = u.tcx.const_ty(&u.prog, d).ok_or_else(invalid)?;
+            let element = match u.tcx.tys.kind(ty) { TyKind::Array(t, _) => *t, _ => ty };
+            if !matches!(u.tcx.tys.kind(element), TyKind::FnPtr(ps, ..) if u.tcx.tys.list(*ps).is_empty()) {
+                return Err(invalid());
+            }
+            if u.static_addr(d) == 0 {
+                return Err(format!("could not evaluate {}: {:?}", u.prog.def_path(d), u.errors.last()));
+            }
+            let initial = u.snapshot_static_initial(d).and_then(|a| u.syms.data_at(a)).ok_or_else(invalid)?;
+            let Some(SymKind::Data(i)) = u.syms.kind(initial.id) else { return Err(invalid()) };
+            let words = crate::syms::obj_pointer_words(u, i).ok_or_else(invalid)?;
+            if words.len() * 8 != u.layout_of(ty).size as usize { return Err(invalid()); }
+            for (_, sym) in words {
+                let Some(SymKind::Thunk(id)) = u.syms.kind(sym.id) else { return Err(invalid()) };
+                slots.push(id);
+            }
+        }
+        Ok(slots)
+    }
+
+    fn include_in_startup(&self, order: &mut Vec<u32>, present: &mut usize) -> bool {
+        let mut missing: crate::fxhash::HashSet<_> = self.ctors.iter().copied().chain([self.main]).chain(self.lang).collect();
+        for id in &order[..*present] {
+            if missing.remove(id) && missing.is_empty() { return false; }
+        }
+        // Move late installs into the startup prefix. A slot absent from the install
+        // trace (e.g. precompiled code) also belongs there when boot calls it directly.
+        order.retain(|id| !missing.contains(id));
+        let at = *present;
+        *present += missing.len();
+        let extra = self.ctors.iter().copied().chain([self.main]).chain(self.lang).filter(|id| missing.remove(id));
+        order.splice(at..at, extra);
+        true
+    }
+}
+
+impl Unit {
+    /// Previously observed calls, before any unobserved reachable bodies.
+    pub fn observed_startup(&self) -> &[u32] {
+        &self.start_order[..self.observed_startup_len.min(self.start_order.len())]
+    }
+
+    pub(crate) fn attach_startup_cache(&mut self, c: crate::cache::Cache) -> CacheAttachStats {
+        let stats = CacheAttachStats { code_stores: c.stats.code_stores, index_entries: c.stats.index_entries, manifest_valid: c.startup_manifest_valid() };
+        CODE_CACHE_EMPTY.store(c.stats.code_stores == 0, Ordering::Relaxed);
+        self.set_cache(c);
+        stats
+    }
+
+    /// An embedded app can have callbacks reached through host code alone. Preserve
+    /// their observed order, then add the primary walk without absorbing child apps.
+    pub(crate) fn primary_image_order(&self, present: usize) -> (Vec<u32>, usize) {
+        let present = present.min(self.start_order.len());
+        // A base borrowing a twin's body has no separate install event. Keep
+        // its identity for verified callers and host callbacks using its thunk.
+        let roots = self.start_order[..present].iter().chain(&self.primary_reached).copied();
+        let mut borrowed = roots.clone().filter_map(|id| match *self.fns[id as usize].key() {
+            FnKey::Plain(b) if self.fns[b as usize].is_borrowed() => Some(b),
+            _ => None,
+        }).peekable();
+        if self.primary_reached.is_empty() && borrowed.peek().is_none() {
+            return (self.start_order.clone(), present);
+        }
+        let mut order = Vec::with_capacity(self.start_order.len().max(self.primary_reached.len()));
+        let mut seen = vec![false; self.fns.len()];
+        let mut first = |&id: &u32| !std::mem::replace(&mut seen[id as usize], true);
+        order.extend(roots.chain(borrowed).filter(&mut first));
+        let count = order.len();
+        order.extend(self.start_order[present..].iter().copied().filter(first));
+        (order, count)
+    }
+
+    fn materialize_startup(&mut self, order: &[u32], cursor: &mut usize, primary: bool) -> Result<bool, String> {
+        while *cursor < order.len() {
+            let id = order[*cursor];
+            let f = &self.fns[id as usize];
+            let recover = f.is_borrowed() || f.alias_of().is_some() && matches!(*f.key(), FnKey::Glue(GLUE_DROP, _));
+            if recover {
+                crate::cache::Cache::materialize_startup_slot(self, id, primary)?;
+            }
+            *cursor += 1;
+            if (recover || *cursor % 256 == 0) && writer_gives_way() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // The cache opener identifies the selected binary even when a host only
+    // knows its package directory, which can contain several binary targets.
+    pub(crate) fn primary_startup_root(&self, fallback: u32) -> Result<u32, String> {
+        let c = self.cache.as_ref().ok_or("no disk cache attached")?;
+        if fallback as usize >= self.prog.crates.len() { return Err(format!("invalid root crate {fallback}")); }
+        let root = c.boot_root.unwrap_or(fallback);
+        if root as usize >= self.prog.crates.len() { return Err(format!("invalid root crate {root}")); }
+        Ok(root)
+    }
+}
+
+/// Whether the code window has room to build apps nobody has opened: what is left is half as much
+/// again as `Unit::code_lean` keeps. Their code is never freed, and the apps that are opened, the
+/// rebuilds of hot code and live edits take theirs from the same window.
+///
+/// # Safety
+/// `up` is a live unit.
+pub unsafe fn prewarm_code_room(up: *mut Unit) -> bool {
+    let u = &*up;
+    let first = u.first_room();
+    !u.lean_now() && u.code_end.saturating_sub(u.code_next.load(Ordering::Relaxed)) >= first + first / 2
+}
+
+/// Include the native startup calls and observed callbacks as roots of the
+/// primary reachability walk. Resolving their identities requires the front
+/// only while preparing the cache.
+///
+/// # Safety
+/// The embedded unit must be live and hydrated. Call off the owner.
+pub unsafe fn primary_prewarm_roots(up: *mut Unit, main: u32) -> Result<Vec<u32>, String> {
+    owner::call(owner::Class::Program, || {
+        let u = &mut *up;
+        if main as usize >= u.fns.len() { return Err("unknown primary entry".into()); }
+        let FnKey::Inst(def, _) = *u.fns[main as usize].key() else { return Err("invalid primary entry".into()) };
+        let root = u.primary_startup_root(u.prog.def(def).krate)?;
+        let boot = BootSlots::resolve(u, root)?;
+        let mut roots = vec![main];
+        if main != boot.main { roots.push(boot.main); }
+        roots.extend(boot.lang);
+        roots.extend(boot.ctors);
+        roots.extend_from_slice(u.observed_startup());
+        Ok(roots)
+    })
+}
+
+/// Keep the completed graph for the first seal and subsequent tier refreshes.
+/// A stopped or failed walk must never replace it. Returns the graph it
+/// replaces, which the caller restores when the walk's seal is refused.
+///
+/// # Safety
+/// The unit must be live and the slots from a successful walk of this unit.
+pub unsafe fn retain_primary_prewarm(up: *mut Unit, reached: Vec<u32>) -> Vec<u32> {
+    owner::call(owner::Class::Program, || std::mem::replace(&mut (*up).primary_reached, reached))
+}
+
+/// Embedded hosts don't have the command-line run monitor. Drain their backlog in
+/// bounded owner turns, taking the write plan in the last turn so an install can't
+/// slip between the drain and the manifest. The caller keeps the unit alive.
+pub(crate) unsafe fn with_cache_records<R>(up: *mut Unit, finish: impl FnOnce(&mut Unit) -> R) -> R {
+    cache_record_batches(up, CacheDrain::Load, finish)
+}
+
+/// Drain a resident's deferred builds in background turns. The final turn
+/// takes the snapshot before another caller can install a new body.
+///
+/// # Safety
+/// Call off the owner with a live, pinned unit until the last turn returns.
+pub(crate) unsafe fn with_background_cache_records<R>(up: *mut Unit, finish: impl FnOnce(&mut Unit) -> R) -> R {
+    debug_assert!(!owner::is_owner());
+    cache_record_batches(up, CacheDrain::Background, finish)
+}
+
+/// Drain the records already queued for a delta. Concurrent tier and
+/// speculative installs belong to a future burst.
+///
+/// # Safety
+/// Keep the unit pinned and call off-owner until the last turn returns.
+pub(crate) unsafe fn drain_pool_records(up: *mut Unit) {
+    debug_assert!(!owner::is_owner());
+    cache_record_batches(up, CacheDrain::Queued(None), |_| ())
+}
+
+enum CacheDrain { Load, Background, Queued(Option<u64>) }
+
+unsafe fn cache_record_batches<R>(up: *mut Unit, mut drain: CacheDrain, finish: impl FnOnce(&mut Unit) -> R) -> R {
+    let background = !matches!(drain, CacheDrain::Load);
+    let mut finish = Some(finish);
+    // A background caller can run the encoders itself even with just
+    // one core. The owner must never wait for the encoding workers.
+    let width = (!owner::is_owner()).then(crate::unit_cache::worker_cores).filter(|&n| background || n > 1);
+    loop {
+        let _job = width.map(|_| compile_job());
+        let mut batch = width.map(crate::cache::pool_record::Batch::new);
+        let step = || {
+            // SAFETY: the caller pins this unit across all owner turns.
+            let u = &mut *up;
+            let end = match &mut drain {
+                CacheDrain::Queued(tail) => u.queued_record_end(tail),
+                _ => usize::MAX,
+            };
+            // Only a complete drain may finish the deferred constants.
+            let more = if end < u.pending_cache_records.len() {
+                u.record_cache_through(end, RECORD_BATCH_NS, true, batch.as_mut())
+            } else {
+                u.flush_cache_batch(RECORD_BATCH_NS, batch.as_mut())
+            };
+            if more { return None; }
+            Some(finish.take().unwrap()(u))
+        };
+        let done = if background { owner::call(owner::Class::Background, step) } else { owner::load(step) };
+        if let Some(result) = done { return result; }
+        if let Some(batch) = batch { batch.run(); }
+    }
+}
+
+/// Embedded hosts have no run monitor to reclaim the walk's scratch state. Hand
+/// each batch back off the owner so a UI request waits for at most one step.
+///
+/// # Safety
+/// `up` is the live, hydrated runtime unit. Call off the owner thread.
+pub unsafe fn reclaim_for_prewarm(up: *mut Unit) {
+    reclaim_compiler(up, false);
+}
+
+/// Only an offline producer with every worker joined can keep the
+/// collection pinned and reuse its generic checks across waves.
+pub(super) unsafe fn reclaim_compiler(up: *mut Unit, keep_front: bool) {
+    debug_assert!(!owner::is_owner());
+    // Leave room for the immutable image. Keep the inputs of real jobs
+    // and of live counters, without retaining speculative inline trees.
+    let parked = if TIER_UNIT.load(Ordering::Acquire) == up {
+        COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter_map(|e| (e.parked && !e.credited).then_some(e.id)).collect()
+    } else { Default::default() };
+    let Some(mut sweep) = owner::call(owner::Class::Background, || {
+        let u = &*up;
+        // The tier queue and in-flight pins belong to the primary unit.
+        if u.aux || u.keep_compile_state || !u.prog.session.runtime.settle_drop { return None; }
+        if u.cache_target_only {
+            // The unlinked backends own their RIR and have joined. Visit the
+            // checked bodies from this wave without rescanning every prior
+            // slot for installed code and active tier queues.
+            return Some(SettleSweep { drops: take_completed_drops(), bodies: u.bodies.keys().copied().collect(),
+                phase: SWEEP_BODIES, ..Default::default() });
+        }
+        Some(SettleSweep { parked, counting_rir_cap: Some(0), ..Default::default() })
+    }) else { return };
+    let _active = SettleSweepGuard::enter();
+    loop {
+        let done = owner::call(owner::Class::Background, || sweep.step(up, SETTLE_STEP));
+        sweep.drops.release();
+        if done { break; }
+    }
+    // Drain only the initial backlog. New installs need the type side until
+    // encoding, so defer memo retirement if they or foreground callers arrived.
+    let mut retired = Vec::new();
+    cache_record_batches(up, CacheDrain::Queued(None), |u| {
+        if u.cache_target_only {
+            if let Some(cache) = &mut u.cache { cache.retire_target_keys(); }
+        }
+        if u.pending_cache_records.is_empty() && !owner::main_waiting() && !owner::program_waiting()
+            && !crate::run::capture_running() && !QUIT_SEEN.load(Ordering::Relaxed) {
+            let Some(_front) = front_try_write() else { return };
+            // An unlinked walk joins every worker before retiring a wave.
+            // Release speculative checks so their query values are unpinned.
+            if u.cache_target_only {
+                u.front.retire_memos();
+                u.lay.retire_precompile_closure_history(&u.prog);
+            }
+            if keep_front {
+                debug_assert!(u.cache_target_only);
+                u.tcx.precompile_wave_checkpoint(crate::check::check_solver_cap_bytes());
+                // Keep checked generic bodies across waves. The next
+                // frontier starts with an empty goal cache.
+                retired.push(u.tcx.retire_solver_cache());
+            }
+            // SAFETY: on the owner under an exclusive front. Free the
+            // detached name-resolution tables back on the writer thread.
+            unsafe { u.prog.detach_caches(&mut retired); }
+            if !keep_front {
+                u.tcx.retire_settled();
+                u.tcx.retire_extra_memos();
+            }
+        }
+    });
+    drop(retired);
+    if !keep_front { crate::memstat::release_unused_heap_pages(); }
+}
+
+// A manifest can yield to a foreground request or to an unindexed spill.
+// The embedded writer has no run monitor to reopen the latter for its retry.
+unsafe fn resume_manifest(up: *mut Unit) {
+    let dir = owner::call(owner::Class::Program, || {
+        (&*up).cache.as_ref().map(|cache| cache.dir().to_owned())
+    });
+    if let Some(dir) = dir { crate::cache::open_written(&dir); }
+    std::thread::sleep(std::time::Duration::from_millis(2));
+}
+
+/// Writes a flush off the owner, which then reads what was written in place of what it held.
+unsafe fn write_flush(up: *mut Unit, write: impl FnOnce() -> Result<usize, String>) -> Result<usize, String> {
+    let written = write();
+    owner::call(owner::Class::Program, || {
+        if let Some(cache) = (*up).cache.as_mut() { cache.adopt_flush(); }
+    });
+    written
+}
+
+/// Records unit `up`'s primary startup manifest (`root` if no boot root was specified) in install
+/// order and writes every pending cache entry to the stores.
 ///
 /// # Safety
 /// `up` is a live unit with a disk cache attached; called off the owner thread.
@@ -898,74 +1391,137 @@ pub unsafe fn record_startup_and_flush_forced(up: *mut Unit, root: u32, force_im
 /// pre-present rewrite threshold while keeping the observed `present` window.
 /// Safety requirements are the same as for `record_startup_and_flush`.
 pub unsafe fn record_startup_and_flush_with_mode(up: *mut Unit, root: u32, force_image: bool, force_rewrite: bool) -> Result<CacheFlushStats, String> {
-    let mut order_and_present: Option<(Vec<u32>, usize)> = None;
-    let (manifest_slots, plan) = loop {
-        let step = owner::call(owner::Class::Program, || {
-            let u = &mut *up;
-            u.flush_cache_records();
-            let Some(mut c) = u.cache.take() else { return Err("no disk cache is attached".to_string()) };
-            let (order, present) = order_and_present.get_or_insert_with(|| {
-                if force_image || force_rewrite { c.force_image_rebuild(); }
-                let order = u.start_order.clone();
-                let present = if force_image { ORDER_AT_PRESENT.load(Ordering::Relaxed).min(order.len()) } else { order.len() };
-                (order, present)
-            });
-            let yield_to_waiters = || FIRST_PRESENT.load(Ordering::Acquire) && owner::request_waiting();
-            let recorded = c.record_manifest(u, root, order, *present, &yield_to_waiters);
-            if !recorded {
-                u.cache = Some(c);
-                return Ok(None);
+    let _writer = embedded_writer();
+    let mut startup = None;
+    let mut cursor = 0;
+    let (manifest_slots, plan) = record_in_steps(up, |u, gives_way| {
+        u.fold_linked_copies();
+        let root = u.primary_startup_root(root)?;
+        let (order, present) = startup.get_or_insert_with(|| {
+            // Keep the observed window even after a late upgrade. Only a
+            // completed primary walk extends it beyond that window.
+            let observed = if force_image {
+                ORDER_AT_PRESENT.load(Ordering::Relaxed).max(u.observed_startup_len)
+            } else { u.start_order.len() };
+            u.observed_startup_len = observed.min(u.start_order.len());
+            let (mut order, mut present) = u.primary_image_order(u.observed_startup_len);
+            // A library or an unsupported entry can still persist its ordinary
+            // code cache. The snapshot writer reports why it cannot seal one.
+            let added = BootSlots::resolve(u, root).is_ok_and(|slots| slots.include_in_startup(&mut order, &mut present));
+            if added || force_image || force_rewrite {
+                if let Some(c) = u.cache.as_mut() { c.force_image_rebuild(); }
             }
-            let plan = c.take_flush_plan();
+            (order, present)
+        });
+        if !u.materialize_startup(&order[..*present], &mut cursor, true)? { return Ok(None); }
+        let Some(mut c) = u.cache.take() else { return Err("no disk cache is attached".to_string()) };
+        let recorded = c.record_manifest(u, root, order, *present, gives_way);
+        if !recorded {
             u.cache = Some(c);
-            Ok(Some((order.len(), plan?)))
-        })?;
-        match step {
-            Some(done) => break done,
-            None => std::thread::sleep(std::time::Duration::from_millis(2)),
+            return Ok(None);
         }
-    };
-    let flushed = match plan {
-        Some(plan) => plan.write()?,
-        None => 0,
-    };
-    Ok(CacheFlushStats { manifest_slots, flushed })
+        let plan = c.take_manifest_flush();
+        u.cache = Some(c);
+        Ok(Some((order.len(), plan)))
+    })?;
+    Ok(CacheFlushStats { manifest_slots, flushed: write_flush(up, plan)? })
 }
 
-/// Writes a code-only snapshot of the freshly flushed startup manifest.
+/// Records a startup manifest for crate `root` covering the explicit slot list `slots` (for
+/// example, a pre-warmed app's reached O3 slots) and flushes every pending cache entry to the
+/// stores without disturbing the primary booted app's startup manifest state when `root` differs.
 ///
 /// # Safety
-/// The caller keeps the unit alive and calls from outside the owner thread.
-pub unsafe fn record_code_snapshot(up: *mut Unit, root_crate: u32, seal_hash: &[u8; 32], path: &std::path::Path)
-    -> Result<CodeSnapWriteOutcome, String>
-{
-    use crate::cache::code_snap::{prepare_code_snapshot, SnapPrepareOutcome};
-    let stop = || FIRST_PRESENT.load(Ordering::Acquire) && owner::request_waiting();
-    match prepare_code_snapshot(up, root_crate, &stop)? {
-        SnapPrepareOutcome::Skipped(why) => Ok(CodeSnapWriteOutcome::Skipped(why)),
-        SnapPrepareOutcome::Prepared(prepared) => {
-            prepared.write_sealed(seal_hash, path)?;
-            Ok(CodeSnapWriteOutcome::Recorded)
+/// `up` is a live unit with a disk cache attached; called off the owner thread.
+pub unsafe fn record_slots_manifest_and_flush(up: *mut Unit, root: u32, slots: &[u32]) -> Result<CacheFlushStats, String> {
+    let _writer = embedded_writer();
+    let mut order: Vec<u32> = Vec::with_capacity(slots.len());
+    let mut seen = crate::fxhash::HashSet::default();
+    seen.reserve(slots.len());
+    for &id in slots {
+        if seen.insert(id) {
+            order.push(id);
         }
     }
+    let mut cursor = 0;
+    let (manifest_slots, plan) = record_in_steps(up, |u, gives_way| {
+        u.fold_linked_copies();
+        if !u.materialize_startup(&order, &mut cursor, false)? { return Ok(None); }
+        let Some(mut c) = u.cache.take() else { return Err("no disk cache is attached".to_string()) };
+        if !c.covers_crate(root) {
+            u.cache = Some(c);
+            return Err(format!("crate {root} is not registered in the disk cache"));
+        }
+        let secondary = c.manifest_root().is_some_and(|r| r != root);
+        let saved = secondary.then(|| c.take_manifest_state());
+        c.force_image_rebuild();
+        let recorded = c.record_manifest(u, root, &order, order.len(), gives_way);
+        if let Some(saved) = saved {
+            c.restore_manifest_state(saved);
+        }
+        if !recorded {
+            u.cache = Some(c);
+            return Ok(None);
+        }
+        let plan = c.take_manifest_flush();
+        u.cache = Some(c);
+        Ok(Some((order.len(), plan)))
+    })?;
+    Ok(CacheFlushStats { manifest_slots, flushed: write_flush(up, plan)? })
+}
+
+/// Loads crate `root`'s recorded startup manifest (if present in the attached disk cache) and
+/// prelinks any uncompiled slots into unit `up` without disturbing already-compiled slots or
+/// the primary booted app's manifest state.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread.
+pub unsafe fn prelink_crate_startup(up: *mut Unit, root: u32) -> PrelinkStats {
+    if up.is_null() {
+        return PrelinkStats::default();
+    }
+    let _state = manifest_state();
+    let snapshot = owner::load(|| {
+        let c = (*up).cache.as_mut()?;
+        if !c.covers_crate(root) { return None; }
+        Some((c.get(), front_epoch(), patch_epoch(), c.manifest_read(root)?))
+    });
+    let Some((cache, front, patch, read)) = snapshot else { return PrelinkStats::default() };
+    let Some(install) = read.load() else { return PrelinkStats::default() };
+    let prepared = owner::load(|| {
+        let c = (*up).cache.as_mut()?;
+        if c.get() != cache || front_epoch() != front || patch_epoch() != patch { return None; }
+        let secondary = c.manifest_root().is_some_and(|r| r != root);
+        let saved = secondary.then(|| c.take_manifest_state());
+        install(c);
+        if !c.startup_manifest_valid() {
+            if let Some(saved) = saved { c.restore_manifest_state(saved); }
+            return None;
+        }
+        Some(saved)
+    });
+    let Some(saved) = prepared else { return PrelinkStats::default() };
+    let stats = prelink_startup_unit(up);
+    if let Some(saved) = saved {
+        owner::load(|| {
+            if let Some(c) = (&mut *up).cache.as_mut() {
+                c.restore_manifest_state(saved);
+            }
+        });
+    }
+    stats
 }
 
 pub(crate) fn snapshot_foreign_addr(name: &str) -> Option<u64> {
     if name.as_bytes().contains(&0) { return None; }
     lookup_interposer(name).or_else(|| loader_symbol(name.as_bytes()).map(|p| p as u64))
-        .or_else(|| crate::run::native_definition(name)).or_else(|| {
-            let name = std::ffi::CString::new(name).ok()?;
-            let p = unsafe { os::proc::find(name.as_ptr().cast()) };
-            (!p.is_null()).then_some(p as u64)
-        })
+        .or_else(|| crate::run::native_definition(name)).or_else(|| process_symbol(name))
 }
 
 /// Number of pre-present image slots with a tier replacement, including records
 /// already queued by the tier workers when the owner handles this call. The unit must be live.
 pub unsafe fn startup_tier_upgrades(up: *mut Unit) -> usize {
-    owner::call(owner::Class::Program, || {
-        let u = &mut *up;
-        u.flush_cache_records();
+    with_cache_records(up, |u| {
         u.cache.as_ref().map_or(0, |c| c.startup_tier_upgrades())
     })
 }
@@ -975,39 +1531,53 @@ pub fn tier_queue_busy() -> bool {
     s.o2_queued != 0 || s.o2_active != 0 || s.o3_queued != 0 || s.o3_active != 0
 }
 
+/// What unit `up`'s next flush writes of its app's store in the code pool. None: its flushes write
+/// only the cache's own stores.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread.
+pub unsafe fn pool_write(up: *mut Unit) -> Option<crate::cache::pool_live::StoreWrite> {
+    owner::call(owner::Class::Program, || (&*up).cache.as_ref()?.store_write())
+}
+
 /// Writes every pending cache entry of unit `up` to the stores (no manifest).
 ///
 /// # Safety
 /// `up` is a live unit; called off the owner thread.
 pub unsafe fn flush_disk_cache(up: *mut Unit) -> Result<usize, String> {
-    owner::call(owner::Class::Program, || {
-        let u = &mut *up;
-        u.flush_cache_records();
-        let Some(mut c) = u.cache.take() else { return Ok(0) };
-        let flushed = c.flush();
-        u.cache = Some(c);
-        flushed
-    })
+    let _writer = embedded_writer();
+    let flush = with_manifest_records(up, |u| u.cache.as_mut().map(|c| c.take_live_flush()));
+    flush.map_or(Ok(0), |write| write_flush(up, write))
 }
 
 pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
     // (--check-first: every slot passes the borrow checker before its first code, cached or not)
     let enabled = !CHECK_FIRST.load(Ordering::Relaxed)
         && !std::env::var_os("RELAX_PRELINK").is_some_and(|v| v == "0");
-    let (report, notes) = owner::call(owner::Class::Program, || {
+    let source = if enabled {
+        owner::load(|| {
+            let c = (&*up).cache.as_ref()?;
+            if c.mode == crate::cache::Mode::Verify || !c.startup_manifest_valid() { return None; }
+            c.prelink_source()
+        })
+    } else { None };
+    let mut boot = Vec::new();
+    let prelink = source.map(|source| source.decode(&mut boot));
+    let (report, notes) = owner::load(|| {
         let mut n = 0;
         let mut notes = Vec::new();
-        if enabled && (&*up).cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify && c.startup_manifest_valid()) {
+        let valid = enabled && (&*up).cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify && c.startup_manifest_valid());
+        if valid { PRELINKED_ORDER[0].store((&*up).start_order.len(), Ordering::Relaxed); }
+        if let Some(prelink) = prelink.filter(|_| valid) {
             let options = (&*up).prog.session.clone().options.clone();
             let gandalf = crate::borrowck::lazy::gandalf_enabled(&options);
-            PRELINKED_ORDER[0].store((&*up).start_order.len(), Ordering::Relaxed);
             let guard_live = options.live && !relax_backend::stats::opt_off(&options, "-guard");
             // the program's own files, scanned once for every block (a static's initializer
             // between the blocks may open more: their flags are added before the next block)
             let mut own_files = PrelinkCopyBatch::compute_own_files(&*up, guard_live);
-            n = crate::cache::prelink_unit(up, &mut |u, mut batch| {
+            n = prelink(&mut *up, &mut |u, mut batch| {
                 let orig_len = batch.slots.len();
-                batch.slots.retain(|s| !u.fns[s.id as usize].compiled);
+                batch.slots.retain(|s| !u.fns[s.id as usize].is_compiled());
                 if batch.slots.is_empty() { return; }
                 let t_start = wall_ns();
                 // Reachability may read the tables. Finish it before taking the write lock.
@@ -1055,8 +1625,8 @@ pub unsafe fn prelink_startup_report(up: *mut Unit) -> PrelinkReport {
                         st.provisional_n, ns(st.provisional), st.twins_n, ns(st.twins), st.armed, ns(st.arm));
                 }
             });
-            PRELINKED_ORDER[1].store((&*up).start_order.len(), Ordering::Relaxed);
         }
+        if valid { PRELINKED_ORDER[1].store((&*up).start_order.len(), Ordering::Relaxed); }
         let (has_startup_image, image_rewrite, stats) = (&*up).cache.as_ref()
             .map_or((false, false, None), |c| (c.has_startup_image(), c.image_rewrite(), Some(c.stats.clone())));
         (PrelinkReport { prelinked: n, has_startup_image, image_rewrite, stats }, notes)
@@ -1302,6 +1872,76 @@ pub(super) fn startup_phase() -> bool {
     STARTUP_PHASE.load(Ordering::Acquire) == 1
 }
 
+/// Only the live primary front shares the program's empty store and owner const drain.
+pub(super) fn cold_start_front(f: &FrontShared) -> bool {
+    if !startup_phase() || past_startup() || !CODE_CACHE_EMPTY.load(Ordering::Relaxed)
+        || !pipelined() || f.linked_start.load(Ordering::Relaxed) { return false; }
+    let up = f.unit.load(Ordering::Acquire);
+    !up.is_null() && up == SPEC_UNIT.load(Ordering::Acquire)
+}
+
+/// One hop on the ordinary return path. Take the normal edge of an invoke, never
+/// its cleanup. A loop and repeated calls each queue a given slot at most once.
+pub(super) fn startup_calls(u: &mut Unit, id: u32, func: &relax_backend::rir::Func, skip: &[u32]) {
+    use relax_backend::rir::{Callee, Inst, Term};
+    if !cold_start_front(&u.front) || CHECK_FIRST.load(Ordering::Relaxed)
+        || !u.front.ahead_enabled || !ahead_policy().spec_calls
+        || spec_depth_max(&u.session.options) == 0 || !queue::takes_jobs() || manifest_install_stopped()
+        || u.aux || u.staging || u.web_target || u.aot_target || u.session.options.no_codegen
+        || matches!(u.fns[id as usize].key(), FnKey::Ctfe(_)) { return; }
+    let mut cold = cold_blocks(u, func);
+    let mut alternates = Vec::new();
+    let mut block = 0usize;
+    let mut jobs = Vec::new();
+    while block < cold.len() {
+        if cold[block] {
+            let Some(other) = alternates.pop() else { break };
+            block = other;
+            continue;
+        }
+        cold[block] = true;
+        let b = &func.blocks[block];
+        for inst in &b.insts {
+            let Inst::Call(Callee::Fn(c), _, _) = inst else { continue };
+            if *c == id || skip.contains(c) { continue; }
+            let f = &u.fns[*c as usize];
+            if f.is_compiled() || f.is_inflight(Ordering::Acquire) || f.is_building()
+                || f.meta().spec_depth <= 1 || f.meta().spec.is_some() || f.meta().build_err.is_some() { continue; }
+            match f.key() {
+                FnKey::Inst(d, _) if matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) => {}
+                FnKey::Closure(file, ce, parent) if u.has_body(*parent, *file) && !u.tcx.coroutines.contains(&(*file, *ce)) => {}
+                _ => continue,
+            }
+            if reserve_startup_spec(*c) { jobs.push(AheadWork::StartupSpec(*c)); }
+        }
+        block = match b.term {
+            Term::Jump(t) | Term::Invoke(t, _) => t as usize,
+            Term::Branch(_, t, f) | Term::BranchCmp(_, t, f) => {
+                if cold[t as usize] { f as usize } else {
+                    if !cold[f as usize] { alternates.push(f as usize); }
+                    t as usize
+                }
+            }
+            _ => if let Some(other) = alternates.pop() { other } else { break },
+        };
+    }
+    if !jobs.is_empty() {
+        STARTUP_SPEC_QUEUED.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        queue::ahead_found(&u.front, jobs);
+    }
+}
+
+/// A staged caller becomes a root only once demand installed it.
+pub(super) fn startup_taken(u: &mut Unit, id: u32) {
+    let f = &u.fns[id as usize];
+    if cold_start_front(&u.front) && f.meta().spec_state == 2 && f.is_compiled()
+        && f.meta().build_err.is_none() && startup_spec_used(id) {
+        if let Some(rir) = f.meta().rir.clone() {
+            startup_calls(u, id, &rir, &[]);
+        }
+    }
+}
+
 /// A build for a program thread (not a speculative or tier-up worker's) past startup (the first
 /// present, or a headless program's main).
 /// Its lazy compiles are built as the startup's are (baseline code, no inline candidates but Relax
@@ -1380,6 +2020,7 @@ pub extern "C" fn relax_first_present() {
             if crate::run::VERBOSE.load(Ordering::Relaxed) {
                 eprintln!("{}", crate::postframe::before_present_line(wall_ns().saturating_sub(crate::run::main_start_wall())));
             }
+            startup_spec_report();
             crate::solver_work::report();
             relax_types::next_solver::search_graph::goal_hist_report();
             relax_codegen::exec_census::first_present();
@@ -1427,7 +2068,7 @@ pub(super) const RECORD_DUE: usize = 8;
 /// for the record that is encoding; the owner serves it between two batches. (A count of 8 records
 /// assumed ~10 us each: a cold launch's records average ~25 us and one body's took 59-100 ms,
 /// 11-19.)
-pub(super) const RECORD_BATCH_NS: u64 = 500_000;
+pub(crate) const RECORD_BATCH_NS: u64 = 500_000;
 
 /// Releases speculation, O1 inline candidates and O3 at the first present, never on wall
 /// time (a large app needs 40-58 s from main to present; a clock released speculation in the middle
@@ -1474,11 +2115,13 @@ pub fn startup_main(presents: bool) {
         let gate = owner::publish(|| unsafe {
             startup_unit().as_ref().filter(|u| !u.hydrate.is_ready()).map(|u| u.hydrate.clone())
         });
+        // The start settled whether or not a deferred front ever attaches: the run's monitor
+        // arms its restored bodies now. Only the release below needs the front.
+        LIVE_STARTUP_DONE.store(true, Ordering::Release);
         if gate.is_some_and(|gate| gate.wait(crate::run_threads::ending).is_err()) || crate::run_threads::ending() {
             STARTUP_PHASE.store(0, Ordering::Release);
             return;
         }
-        LIVE_STARTUP_DONE.store(true, Ordering::Release);
         headless_started();
         if !startup_phase() { return; }
         relax_codegen::fncost::mark(if FIRST_PRESENT.load(Ordering::Acquire) {
@@ -1579,6 +2222,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_spec_stages_until_the_first_call() {
+        isolated_test!(startup_spec_stages_until_the_first_call);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("startup_stage", r#"#![no_std]
+            pub fn parent(x: u32) -> u32 { child(x) }
+            #[inline(never)] pub fn child(x: u32) -> u32 { x ^ 3 }
+        "#, &["parent", "child"], false);
+        let (parent, child) = (ids[0], ids[1]);
+        let up = &mut *u as *mut Unit;
+        // SAFETY: this isolated test owns the only unit and all queued work.
+        unsafe { UNIT = up; }
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        STARTUP_PHASE.store(1, Ordering::Release);
+        CODE_CACHE_EMPTY.store(true, Ordering::Release);
+        PIPELINE.store(true, Ordering::Release);
+        SPEC_UNIT.store(up, Ordering::Release);
+        set_ahead_level(crate::options::AheadLevel::Balanced);
+        assert!(reserve_startup_spec(parent));
+        run_ahead(u.front.clone(), AheadWork::StartupSpec(parent));
+        set_worker(false);
+        assert!(startup_demand(parent));
+        owner::call(owner::Class::Program, || {
+            let f = &u.fns[parent as usize];
+            assert!(!f.is_compiled() && !f.is_inflight(Ordering::Acquire));
+            assert!(f.meta().spec.is_some());
+            assert_eq!(f.meta().spec_state, 1);
+            assert_eq!(u.fns[child as usize].meta().spec_depth, u8::MAX, "no speculative grandchildren");
+            assert!(!STARTUP_ROOTS.lock().unwrap().iter().any(|&(_, slot, _)| slot == parent),
+                "unused speculative code must not seed post-present builds");
+            // SAFETY: the owner performs the ordinary first-use install on the live unit.
+            let code = unsafe { ready_code_locked(up, parent) }.unwrap();
+            assert_ne!(code, 0);
+            assert!(u.fns[parent as usize].is_compiled());
+            assert!(u.fns[parent as usize].meta().spec.is_none());
+            assert_eq!(u.fns[parent as usize].meta().spec_state, 2);
+            startup_taken(&mut u, parent);
+            assert_eq!(STARTUP_SLOTS.lock().unwrap()[child as usize], StartupSlot::Queued, "demand makes the parent a root");
+            assert_eq!(u.fns[child as usize].meta().spec_depth, u8::MAX);
+        });
+        queue::retain(|_| false);
+        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+        // SAFETY: the isolated test has released its queue and completed the install.
+        unsafe { UNIT = std::ptr::null_mut(); }
+    }
+
+    #[test]
+    fn startup_spec_follows_one_warm_direct_edge_per_slot() {
+        isolated_test!(startup_spec_follows_one_warm_direct_edge_per_slot);
+        use relax_backend::rir::{Callee, Func, Inst, Term};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("startup_calls", r#"#![no_std]
+            pub fn root() {} pub fn first() {} pub fn normal() {} pub fn cleanup() {}
+            #[cold] pub fn rare() {} pub fn inline() {} pub fn indirect() {}
+        "#, &["root", "first", "normal", "cleanup", "rare", "inline", "indirect"], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        STARTUP_PHASE.store(1, Ordering::Release);
+        CODE_CACHE_EMPTY.store(true, Ordering::Release);
+        PIPELINE.store(true, Ordering::Release);
+        SPEC_UNIT.store(&mut *u, Ordering::Release);
+        set_ahead_level(crate::options::AheadLevel::Balanced);
+        let mut func = Func::new("root".into(), 0);
+        let entry = func.block();
+        let normal = func.block();
+        let cleanup = func.block();
+        let rare = func.block();
+        let call = |id| Inst::Call(Callee::Fn(id), Vec::new(), Vec::new());
+        let addr = func.vreg(relax_backend::rir::Cls::I);
+        func.blocks[entry as usize].insts = vec![call(ids[1]), call(ids[1]), call(ids[5]), Inst::FnAddr(addr, ids[6])];
+        func.blocks[entry as usize].term = Term::Invoke(normal, cleanup);
+        func.blocks[normal as usize].insts = vec![call(ids[2])];
+        func.blocks[normal as usize].term = Term::Branch(addr, rare, entry);
+        func.blocks[cleanup as usize].insts = vec![call(ids[3])];
+        func.blocks[cleanup as usize].term = Term::Jump(entry);
+        func.blocks[rare as usize].insts = vec![call(ids[4])];
+        func.blocks[rare as usize].term = Term::Jump(entry);
+        owner::call(owner::Class::Program, || {
+            u.front.linked_start.store(true, Ordering::Release);
+            startup_calls(&mut u, ids[0], &func, &[]);
+            assert_eq!(STARTUP_SPEC_QUEUED.load(Ordering::Relaxed), 0);
+            u.front.linked_start.store(false, Ordering::Release);
+            CHECK_FIRST.store(true, Ordering::Relaxed);
+            startup_calls(&mut u, ids[0], &func, &[]);
+            assert_eq!(STARTUP_SPEC_QUEUED.load(Ordering::Relaxed), 0);
+            CHECK_FIRST.store(false, Ordering::Relaxed);
+            for _ in 0..2 { startup_calls(&mut u, ids[0], &func, &[ids[5]]); }
+            assert_eq!(STARTUP_SPEC_QUEUED.load(Ordering::Relaxed), 2);
+            let slots = STARTUP_SLOTS.lock().unwrap();
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(slots.get(id as usize) == Some(&StartupSlot::Queued), i == 1 || i == 2);
+                assert_eq!(u.fns[id as usize].meta().spec_depth, u8::MAX, "normal speculation stays eligible");
+            }
+        });
+        queue::retain(|_| false);
+        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[test]
+    fn boot_slots_move_into_the_present_prefix_once() {
+        let slots = BootSlots { main: 400, lang: Some(901), ctors: vec![30, 30, 60] };
+        let mut order = vec![2, 30, 4, 9, 901, 7];
+        let mut present = 3;
+        assert!(slots.include_in_startup(&mut order, &mut present));
+        assert_eq!(&order[..present], &[2, 30, 4, 60, 400, 901]);
+        assert_eq!(&order[present..], &[9, 7]);
+        assert!(!slots.include_in_startup(&mut order, &mut present));
+    }
+
+    #[test]
     fn startup_awaits_present_suppresses_quiet_o2_release_until_first_present() {
         isolated_test!(startup_awaits_present_suppresses_quiet_o2_release_until_first_present);
         use std::time::{Duration, Instant};
@@ -1639,7 +2390,7 @@ mod tests {
             queue::stop_workers(std::time::Duration::from_secs(1));
             owner::call(owner::Class::Program, || unsafe {
                 let closures: Vec<u32> = parents.iter().map(|&p| {
-                    let FnKey::Inst(d, _) = u.fns[p as usize].key.clone() else { unreachable!("p{p} is an Inst") };
+                    let FnKey::Inst(d, _) = u.fns[p as usize].key().clone() else { unreachable!("p{p} is an Inst") };
                     let e = crate::program::closure_exprs(&u.prog, d)[0];
                     u.fn_id(FnKey::Closure(u.prog.def(d).file, e, p))
                 }).collect();
@@ -1703,10 +2454,10 @@ mod tests {
                 seen.ahead.sort_unstable();
                 for &(id, ..) in &order {
                     let (f, stub0) = (&u.fns[id as usize], u.slots.stub(id));
-                    let hosts = f.history().inlined_into.iter().map(|h| pos[h]).collect();
-                    seen.copy_hosts.push(f.history().copy_hosts.iter().map(|h| pos[h]).collect());
+                    let hosts = u.copies_of(id).iter().map(|h| pos[h]).collect();
+                    seen.copy_hosts.push(u.copy_hosts_of(id).iter().map(|h| pos[h]).collect());
                     seen.kept_users.push(u.kept_users.get(&id).into_iter().flatten().map(|h| pos[h]).collect());
-                    seen.entries.push((f.code.wrapping_sub(stub0), f.code_len, f.compiled, f.version, f.borrowed, hosts));
+                    seen.entries.push((f.code.wrapping_sub(stub0), f.code_len, f.is_compiled(), f.version, f.is_borrowed(), hosts));
                     let rec = tier_rec(&u.slots, id);
                     seen.copy_versions.push((*rec.add((TIER_COPY / 8) as usize)).load(Ordering::Acquire));
                     let (code, stub, state, bits) = ((*rec.add(1)).load(Ordering::Acquire), (*rec.add(2)).load(Ordering::Acquire),
@@ -1757,8 +2508,8 @@ mod tests {
         let (manifest, image_ids) = owner::call(owner::Class::Program, || unsafe {
             let mut c = open_test_cache(&u, &root);
             for &id in &ids {
-                let (code, pc, relocs) = compile_fn(up, id).unwrap();
-                c.record(&u, id, &code, &relocs, &pc);
+                let (code, pc, relocs, used_features) = compile_fn_with_features(up, id).unwrap();
+                c.record(&u, id, &code, &relocs, &pc, used_features);
             }
             assert!(c.record_manifest(&u, 0, &ids, ids.len(), &|| false));
             c.flush().unwrap();
@@ -1769,7 +2520,7 @@ mod tests {
             crate::cache::prelink_unit(up, &mut |u, batch| {
                 for s in batch.slots {
                     if s.id == ids[0] {
-                        u.fns[s.id as usize].compiled = true;
+                        u.fns[s.id as usize].set_compiled(true);
                         SlotWord::of(&u.slots, s.id).store(s.at, Ordering::Release);
                     }
                 }
@@ -1781,7 +2532,7 @@ mod tests {
         unsafe { seed_walk(up, &manifest, Some(&image_ids), &mut at, 1, true); }
         assert_eq!((at, INSTALL_AHEAD_SKIPPED.load(Ordering::Relaxed), INSTALL_AHEAD_BATCHES.load(Ordering::Relaxed)), (1, skipped + 1, batches));
         unsafe { seed_walk(up, &manifest, Some(&image_ids), &mut at, 2, true); }
-        assert!(u.fns[ids[1] as usize].compiled, "the lazy slot was installed");
+        assert!(u.fns[ids[1] as usize].is_compiled(), "the lazy slot was installed");
         drop(u);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1799,8 +2550,8 @@ mod tests {
         let (twin, list) = owner::call(owner::Class::Program, || unsafe {
             let twin = u.plain_twin(base);
             let mut c = open_test_cache(&u, &root);
-            let (code, pc, relocs) = compile_fn(up, twin).unwrap();
-            c.record(&u, twin, &code, &relocs, &pc);
+            let (code, pc, relocs, used_features) = compile_fn_with_features(up, twin).unwrap();
+            c.record(&u, twin, &code, &relocs, &pc, used_features);
             assert!(c.record_manifest(&u, 0, &[twin], 1, &|| false));
             c.flush().unwrap();
             let mut c = open_test_cache(&u, &root);
@@ -1811,7 +2562,7 @@ mod tests {
             assert!(u.has_stored_entry(twin));
             let (code, pc, relocs) = compile_fn(up, base).unwrap();
             u.install(base, &code, &relocs, pc, 0).unwrap();
-            assert!(u.fns[base as usize].compiled && !u.fns[base as usize].borrowed);
+            assert!(u.fns[base as usize].is_compiled() && !u.fns[base as usize].is_borrowed());
             assert!(manifest_install_allowed(up));
             (twin, list)
         });
@@ -1820,7 +2571,7 @@ mod tests {
         unsafe { seed_walk(up, &list, None, &mut at, list.len(), false); }
         assert_eq!(at, 1);
         assert_eq!(INSTALL_AHEAD_SKIPPED.load(Ordering::Relaxed), skipped + 1);
-        assert!(!u.fns[twin as usize].compiled);
+        assert!(!u.fns[twin as usize].is_compiled());
         drop(u);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1874,7 +2625,7 @@ mod tests {
 
             build_rir_mode(up, caller, RirMode::Normal).unwrap();
             spec_enqueue(up, caller, 0);
-            assert_eq!(u.fns[callee as usize].spec_depth, 1, "the caller's callee must be queued for speculation");
+            assert_eq!(u.fns[callee as usize].meta().spec_depth, 1, "the caller's callee must be queued for speculation");
             assert!(queue::counts()[3] > 0);
 
             for (harness, id) in [(true, ids[2]), (false, ids[3])] {

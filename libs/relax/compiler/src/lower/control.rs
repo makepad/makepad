@@ -618,24 +618,30 @@ impl<'a> Lcx<'a> {
         // (a `!c` condition branches on `c` with the targets swapped: lower_cond)
         let swapped = (t, e) == (eb, tb) && tb != eb;
         if (t, e) != (tb, eb) && !swapped { return None; }
-        // A register is a constant only if the whole function writes it exactly once (RIR
-        // registers are not SSA: a loop or a join may assign the same one again); the walk goes
-        // only through such registers.
-        fn value(f: &Func, insts: &[&Inst], writes: &dyn Fn(VReg) -> u32, used: &mut Vec<VReg>, v: VReg, depth: u32) -> Option<i128> {
-            if depth > 8 || writes(v) != 1 { return None; }
-            used.push(v);
-            let def = insts.iter().rev().copied().find(|i| matches!(i, Inst::Iconst(d, _) | Inst::Mov(d, _) | Inst::ICmpI(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) if *d == v))?;
-            match def {
+        // A desktop build only follows reaching definitions within this
+        // block, stopping at the first write even when it cannot fold it.
+        // The check walk can additionally use single-write entry values.
+        fn value(insts: &[Inst], entry: &[Inst], writes: Option<&dyn Fn(VReg) -> u32>, used: &mut Vec<VReg>, v: VReg, depth: u32) -> Option<i128> {
+            if depth > 8 { return None; }
+            if let Some(writes) = writes {
+                if writes(v) != 1 { return None; }
+                used.push(v);
+            }
+            let at = insts.iter().rposition(|i| {
+                let mut found = false;
+                i.defs(|d| found |= d == v);
+                found
+            });
+            let Some(at) = at else {
+                if entry.is_empty() { return None; }
+                return value(entry, &[], writes, used, v, depth);
+            };
+            let mut operand = |r| value(&insts[..at], entry, writes, used, r, depth + 1);
+            match &insts[at] {
                 Inst::Iconst(_, k) => Some(*k as i128),
-                Inst::Mov(_, a) => value(f, insts, writes, used, *a, depth + 1),
-                Inst::ICmpI(cond, signed, _, a, k) => {
-                    let (x, k) = (value(f, insts, writes, used, *a, depth + 1)?, *k as i128);
-                    Some(cmp(*cond, *signed, x, k) as i128)
-                }
-                Inst::ICmp(cond, signed, _, a, b) => {
-                    let (x, y) = (value(f, insts, writes, used, *a, depth + 1)?, value(f, insts, writes, used, *b, depth + 1)?);
-                    Some(cmp(*cond, *signed, x, y) as i128)
-                }
+                Inst::Mov(_, a) => operand(*a),
+                Inst::ICmpI(cond, signed, _, a, k) => Some(cmp(*cond, *signed, operand(*a)?, *k as i128) as i128),
+                Inst::ICmp(cond, signed, _, a, b) => Some(cmp(*cond, *signed, operand(*a)?, operand(*b)?) as i128),
                 _ => None,
             }
         }
@@ -643,14 +649,14 @@ impl<'a> Lcx<'a> {
             let (x, y) = if signed { (x as i64 as i128, y as i64 as i128) } else { (x as u64 as i128, y as u64 as i128) };
             match c { Cond::Eq => x == y, Cond::Ne => x != y, Cond::Lt => x < y, Cond::Le => x <= y, Cond::Gt => x > y, Cond::Ge => x >= y }
         }
-        // Only under a check (the post-monomorphization walk): RIR registers are not SSA, so a
-        // definition found by search is a proof only within the branch's own block; the code a
-        // run executes is lowered as written.
-        if !self.fold { return None; }
-        let local: Vec<&Inst> = self.entry_inits.iter().chain(blk.insts.iter()).collect();
-        let writes = |v: VReg| -> u32 { rir_writes(&self.f, &self.entry_inits, v) };
         let mut used = Vec::new();
-        let known = value(&self.f, &local, &writes, &mut used, c, 0).map(|k| (k != 0) != swapped);
+        let k = if self.fold {
+            let writes = |v| rir_writes(&self.f, &self.entry_inits, v);
+            value(&blk.insts, &self.entry_inits, Some(&writes), &mut used, c, 0)
+        } else if self.u.cache_target_only && self.u.session.options.check_target == relax_session::options::CheckTarget::Host {
+            value(&blk.insts, &[], None, &mut used, c, 0)
+        } else { return None };
+        let known = k.map(|k| (k != 0) != swapped);
         if let Some(taken) = known {
             // lower_cond can emit several branches for `&&` / `||`. Knowing the
             // last operand does not rule out an earlier short-circuit edge to
@@ -660,7 +666,7 @@ impl<'a> Lcx<'a> {
                 return None;
             }
         }
-        if known.is_some() { self.fold_regs.borrow_mut().extend(used); }
+        if self.fold && known.is_some() { self.fold_regs.borrow_mut().extend(used); }
         known
     }
 
@@ -692,6 +698,7 @@ impl<'a> Lcx<'a> {
         // lowered -- what it names (a constant that cannot be evaluated, a closure) is never
         // instantiated, as rustc's monomorphization collector never sees it
         let known = if let_scope { None } else { self.known_branch(self.cur, tb, eb) };
+        if let Some(taken) = known { self.goto(if taken { tb } else { eb }); }
         self.switch(tb);
         // the body of an `if` and its `else` block are temporary scopes (Reference
         // destructors.scope.temporary: "The body of an if ... expression", "The else block")
@@ -701,7 +708,8 @@ impl<'a> Lcx<'a> {
             self.dead();
         } else {
             let v = self.lower_block(then);
-            if !self.is_never(t) {
+            // (a branch that diverged leaves no value: none is padded into the join's place)
+            if !self.is_never(t) && self.dead_blk != Some(self.cur) {
                 self.write_place(&res, t, v);
             }
         }
@@ -724,7 +732,7 @@ impl<'a> Lcx<'a> {
         } else if let Some(x) = els {
             let mark = self.stmt_temps.len();
             let v = self.lower_expr_coerced(x, t);
-            if !self.is_never(t) {
+            if !self.is_never(t) && self.dead_blk != Some(self.cur) {
                 self.write_place(&res, t, v);
             }
             self.drop_stmt_temps_from(mark);
@@ -1065,7 +1073,8 @@ impl<'a> Lcx<'a> {
             self.enter_arm(x, arm.pat, arm.guard.get(), combos[k].clone(), !tree_mode, &place, pt, root, &temp, next, gmark);
             let mark = self.stmt_temps.len();
             let v = self.lower_expr_coerced(arm.body, t);
-            if !self.is_never(t) {
+            // (an arm that diverged, `return` or a `!` call, leaves no value to store)
+            if !self.is_never(t) && self.dead_blk != Some(self.cur) {
                 self.write_place(&res, t, v);
             }
             // an arm body is a terminating scope: its temporaries exist on this path only;

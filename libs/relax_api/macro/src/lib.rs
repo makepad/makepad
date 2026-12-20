@@ -80,3 +80,81 @@ pub fn escape_free(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn hot_loop(attr: TokenStream, item: TokenStream) -> TokenStream {
     relax_hint_impl("hot_loop", attr, item)
 }
+
+/// Forbid heap allocation and release, including implicit drops.
+#[proc_macro_attribute]
+pub fn no_alloc(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("no_alloc", attr, item)
+}
+
+/// Forbid allocation while permitting deallocation.
+#[proc_macro_attribute]
+pub fn no_alloc_only(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("no_alloc_only", attr, item)
+}
+
+/// Forbid locks and blocking waits.
+#[proc_macro_attribute]
+pub fn no_lock(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("no_lock", attr, item)
+}
+
+/// Declare the acquired lock's rank in the range 0..=255.
+#[proc_macro_attribute]
+pub fn lock_rank(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("lock_rank", attr, item)
+}
+
+/// Forbid file, network and process I/O.
+#[proc_macro_attribute]
+pub fn no_io(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("no_io", attr, item)
+}
+
+/// Forbid network I/O.
+#[proc_macro_attribute]
+pub fn no_net(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("no_net", attr, item)
+}
+
+/// Forbid panic paths.
+#[proc_macro_attribute]
+pub fn no_panic(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("no_panic", attr, item)
+}
+
+/// Require a finite bound on every loop.
+#[proc_macro_attribute]
+pub fn bounded_loop(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("bounded_loop", attr, item)
+}
+
+/// Check purity and mark the item for the optimizer.
+#[proc_macro_attribute]
+pub fn effect_pure(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("pure", attr, item)
+}
+
+/// Check and precompile a realtime audio entry point.
+#[proc_macro_attribute]
+pub fn rt_audio(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("rt_audio", attr, item)
+}
+
+/// Check and precompile an interrupt handler.
+#[proc_macro_attribute]
+pub fn irq_context(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("irq_context", attr, item)
+}
+
+/// Forbid blocking waits and I/O on the UI thread.
+#[proc_macro_attribute]
+pub fn ui_thread(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("ui_thread", attr, item)
+}
+
+/// Audit an exception on this item with a non-empty reason.
+#[proc_macro_attribute]
+pub fn allow_effect(attr: TokenStream, item: TokenStream) -> TokenStream {
+    effect_impl("allow_effect", attr, item)
+}

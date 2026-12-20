@@ -750,7 +750,12 @@ pub(super) unsafe fn build_watch_files(
     finish_watch_files(loaded, inputs, std_dir)
 }
 
-pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
+pub(super) unsafe fn watch(up: *mut Unit, inputs: Inputs) {
+    watch_inner(up, inputs, None, None)
+}
+
+pub(super) unsafe fn watch_inner(up: *mut Unit, mut inputs: Inputs,
+    pool: Option<&[crate::cache::pool_runtime::desktop::Witness]>, synced_dock: Option<DockGate>) {
     if live_trace() {
         eprintln!("relax live: watcher up at t={:.0} ms (recovering {}, replacement {})", crate::clock::ms_since_start(), crate::hot_failure::recovering(), crate::hot_failure::replacement_running());
     }
@@ -851,7 +856,8 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
     let mut landing: Vec<(Instant, u32, String, Vec<String>)> = Vec::new();
     let mut last_scan = Instant::now();
     // a WM dock app: only a devhub sync of landed work may change its code (`DockGate`)
-    let mut dock = DockGate::from_env();
+    let mut first_sync = synced_dock.is_some();
+    let mut dock = synced_dock.or_else(DockGate::from_env);
     // the edits ledger as the last round that looked at the virtual files saw it (`Ledger`), and
     // which files are a mounted store's (asked once per watch set: the lookup normalizes the path
     // and walks the mounts)
@@ -1044,7 +1050,7 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         // A save ends the wait: the person waits for that edit, not for the first frames (a large app's
         // first edit right after its window showed waited 7.6 s here, 11-04). The scan's round
         // looks at every file, those the taken notifications named among them.
-        if startup_scan && !first_snapshot && crate::postframe::in_first_frames() {
+        if startup_scan && pool.is_none() && !first_snapshot && crate::postframe::in_first_frames() {
             let named = events.as_mut().map(|w| w.changed());
             // (events lost: the watch starts over)
             if matches!(named, Some(None)) { events = LiveWatch::new(files.iter().map(|f| f.0.as_str())); }
@@ -1118,7 +1124,7 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         if lost { events = LiveWatch::new(files.iter().map(|f| f.0.as_str())); }
         let rewatch_ms = t_rewatch.elapsed().as_secs_f64() * 1e3;
         // a sync moved the dock app's checkout: every file is compared with what runs
-        let synced = dock.as_mut().is_some_and(DockGate::synced);
+        let synced = dock.as_mut().is_some_and(DockGate::synced) | std::mem::take(&mut first_sync);
         let caught_up = CATCH_UP.swap(false, std::sync::atomic::Ordering::AcqRel);
         let retry_due = std::mem::take(&mut again) | RETRY_NOW.swap(false, std::sync::atomic::Ordering::AcqRel);
         // (the saves a recovery held: their notifications were taken meanwhile)
@@ -1227,6 +1233,31 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         });
         if changed.is_empty() && !quiet_retry {
             continue;
+        }
+        if let Some(pool) = pool {
+            // An atomic save can touch a directory stamp without changing
+            // the directory probe. Only the original witnessed content counts.
+            let mut build_change = None;
+            changed.retain(|&k| {
+                let path = &files[k].0;
+                if dock.as_ref().is_some_and(|gate| gate.revision == std::path::Path::new(path)) {
+                    files[k].2 = settled_stamps[k];
+                    return false;
+                }
+                let Ok(i) = pool.binary_search_by(|f| f.path.cmp(path)) else { return true };
+                if pool[i].source { return true; }
+                if !pool[i].current() { build_change = Some(path.clone()); }
+                files[k].2 = settled_stamps[k];
+                false
+            });
+            if let Some(path) = build_change {
+                advance_pool_source(&(*up).hydrate);
+                restart_message = format!("build input changed: {path}");
+                offer_restart(&restart_message);
+                restart_required = true;
+                continue;
+            }
+            if changed.is_empty() && !quiet_retry { continue; }
         }
         // A moved lockfile or manifest (any landing moves the checkout's) is this app's only when
         // its own resolved graph moved; else there is nothing to rebuild or restart.
@@ -1368,6 +1399,30 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
             }
         }
         let _reloading = jit::Reloading::begin();
+        if let Some(pool) = pool {
+            // A previous miss may have attached a completely different crate.
+            // Recover this file's running revision before pairing the new text.
+            // A file no crate compiles stays an unloaded source of the batch.
+            let missing: Vec<_> = changed.iter().copied().filter(|&k| {
+                let f = &files[k];
+                f.1 == u32::MAX && pool.binary_search_by(|w| w.path.cmp(&f.0)).is_ok_and(|i| pool[i].source)
+            }).collect();
+            if !missing.is_empty() {
+                let ready = missing.into_iter().try_for_each(|k| {
+                    let f = &mut files[k];
+                    // SAFETY: the watcher pins the live unit through the owner commit.
+                    if let Some(id) = jit::Unit::materialize_pool_file(up, &f.0)? { f.1 = id; }
+                    Ok::<_, String>(())
+                });
+                if let Err(why) = ready {
+                    offer_restart(&why);
+                    restart_required = true;
+                    restart_message = why;
+                    continue;
+                }
+                set_watch_loaded(&files);
+            }
+        }
         let macro_changes: Vec<_> = changed.iter().map(|&k| (files[k].0.as_str(), None)).collect();
         if let Err(error) = crate::native_macros::reload(&macro_changes, (&(*up).prog.session).runtime.profile) {
             eprintln!("relax live: {error}");
@@ -1523,6 +1578,10 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         drop(wait);
         trace_input(watch_ms, (read_started - seen).as_secs_f64() * 1000., ms(read_started), scanned);
         let mut o = apply_update(up, edits);
+        #[cfg(test)]
+        if let Some(sent) = watch_events::SAVED.get() {
+            let _ = sent.send((o.rung, o.lines.clone()));
+        }
         let only_previous_errors = !o.lines.is_empty() && o.lines.iter().all(|l| crate::check::is_typeck_summary(l));
         let mut failure = o.failure.or_else(|| (o.rung == Rung::Refuse && internal_failure(&o.lines)).then_some(makepad_remote::hot::Outcome::Refused));
         let what = names.join(", ");

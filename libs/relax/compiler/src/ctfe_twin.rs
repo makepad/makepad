@@ -33,10 +33,10 @@ pub(crate) unsafe fn reset_statics() {
 /// (twins with code, their code bytes, ms building them: RIR and machine code) for a summary line.
 pub(crate) fn census(u: &Unit) -> (usize, u64, f64) {
     let (mut n, mut bytes, mut cg) = (0, 0u64, 0u64);
-    for f in u.fns.iter().filter(|f| f.compiled && matches!(f.key, FnKey::Ctfe(_))) {
+    for f in u.fns.iter().filter(|f| f.is_compiled() && matches!(*f.key(), FnKey::Ctfe(_))) {
         n += 1;
         bytes += f.code_len as u64;
-        cg += f.cg_ns;
+        cg += f.meta().cg_ns;
     }
     (n, bytes, (BUILD_NS.load(std::sync::atomic::Ordering::Relaxed) + cg) as f64 / 1e6)
 }
@@ -57,7 +57,7 @@ pub(crate) fn twin(u: &Unit, id: u32) -> u32 {
     if id as usize >= u.fns.len() {
         return id;
     }
-    let base = match &u.fns[id as usize].key {
+    let base = match u.fns[id as usize].key() {
         FnKey::Inst(d, _) if u.prog.def(*d).kind != DefKind::ForeignFn => id,
         FnKey::Closure(..) => id,
         // an unverified-mode twin is its base's body: the same constant-evaluation twin
@@ -104,7 +104,7 @@ pub(crate) fn steps(u: &Unit, f: &mut Func) {
         while k < b.insts.len() {
             let counted = match &mut b.insts[k] {
                 Inst::Call(Callee::Fn(id), ..) => {
-                    let glue = (*id as usize) < u.fns.len() && matches!(u.fns[*id as usize].key, FnKey::Glue(..));
+                    let glue = (*id as usize) < u.fns.len() && matches!(*u.fns[*id as usize].key(), FnKey::Glue(..));
                     if !glue {
                         *id = twin(u, *id);
                     }

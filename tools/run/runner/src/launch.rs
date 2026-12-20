@@ -24,7 +24,8 @@
 //!
 //! `makepad` with no arguments: the app RELAX_APP names, otherwise the launch record
 //! `runner` in the loader folder, then the host's default (the `makepad` binary: the
-//! runner of the checkout it was built from).
+//! runner of the checkout it was built from). The Runner's own run is O3-only with run-ahead O3,
+//! as the records it writes for its apps are (`runner_boot`).
 //!
 //! A record grants nothing: an `arg` before `--` that is a grant (`--allow-*`: options.rs GRANTS)
 //! is an error naming it, as a record is a file RELAX_HOME names, and a grant is the person's
@@ -219,18 +220,32 @@ fn record_for_app(home: &Path, id: Option<&str>, default: Option<fn() -> Option<
     match id {
         None | Some("runner") => {
             let runner = start.unwrap_or_else(|| RunnerStart::current(home));
-            if id.is_none() && !runner.dir.as_ref().is_some_and(|dir| dir.join("runner.launch").is_file()) {
+            let record = if id.is_none() && !runner.dir.as_ref().is_some_and(|dir| dir.join("runner.launch").is_file()) {
                 default.and_then(|f| f()).map(Ok)
             } else {
                 Some(runner.read())
-            }
+            };
+            record.map(|r| r.map(runner_boot))
         }
         Some(id) => Some(read(home, id)),
     }
 }
 
+/// The Runner's own run (its loader folder's record, or the host's default) boots as the apps it
+/// starts do: O3-only with run-ahead O3 (`--o3-only --ahead`). Its first code is O3 code, which
+/// the apps it starts then find in the shared code cache. A record that sets either keeps its own.
+fn runner_boot(mut l: Launch) -> Launch {
+    if l.args.first().is_some_and(|a| a == "run") {
+        for name in ["RELAX_O3_ONLY", "RELAX_AHEAD_O3"] {
+            if !l.env.iter().any(|(k, _)| k == name) { l.env.push((name.to_string(), "1".to_string())); }
+        }
+    }
+    l
+}
+
 pub(super) fn resolve_for_start(raw: &[Vec<u8>], default: Option<fn() -> Option<Launch>>, start: Option<RunnerStart>) -> Option<Result<Vec<Vec<u8>>, String>> {
     let exe = raw.first().cloned().unwrap_or_default();
+    let precompile = raw.get(1).is_some_and(|s| s == b"precompile") && raw.get(2).is_some_and(|s| s == b"--app");
     let (id, extra) = match raw.get(1).map(Vec::as_slice) {
         None => {
             // a macOS bundle's: Launch Services sets it (with RELAX_HOME) from the bundle's
@@ -250,13 +265,22 @@ pub(super) fn resolve_for_start(raw: &[Vec<u8>], default: Option<fn() -> Option<
             }
             (Some(id), at)
         }
+        Some(b"precompile") if precompile => {
+            if raw.len() != 4 { return Some(Err("usage: makepad precompile --app <id>".into())); }
+            (Some(String::from_utf8_lossy(&raw[3]).into_owned()), raw.len())
+        }
         Some(_) => return None,
     };
     let launch = match record_for_app(&crate::fetch::home(), id.as_deref(), default, start)? {
         Ok(l) => l,
         Err(e) => return Some(Err(e)),
     };
+    if precompile && launch.args.first().map(String::as_str) != Some("run") {
+        return Some(Err("precompile requires a run launch record".into()));
+    }
     Some(apply(&launch).map(|mut words| {
+        // Apply exactly the run's workspace, environment and report destination.
+        if precompile { words[0] = b"precompile".to_vec(); }
         let mut out = vec![exe];
         out.append(&mut words);
         // `makepad app <id> -- <program args>`: after the record's own words
@@ -288,7 +312,7 @@ fn apply(l: &Launch) -> Result<Vec<Vec<u8>>, String> {
     let mut words: Vec<Vec<u8>> = l.args.iter().map(|a| a.as_bytes().to_vec()).collect();
     // a launcher following the start (RELAX_REPORT_TO): the run reports to that file
     if let Some(report) = std::env::var_os("RELAX_REPORT_TO") {
-        if words.first().map(Vec::as_slice) == Some(b"run") && !words.iter().any(|w| w == b"--report-to") {
+        if words.first().map(Vec::as_slice) == Some(b"run") && !words.iter().take_while(|w| w.as_slice() != b"--").any(|w| w == b"--report-to") {
             let report = report.to_string_lossy().into_owned();
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&report) {
@@ -381,6 +405,25 @@ mod tests {
         assert_eq!(record(start()).args, ["confirmed"], "an ordinary start recovers after the watcher exits");
         assert!(!root.join("pending").exists() && root.join("rolled-back").is_file(), "the ordinary loader settled the switch");
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn the_runner_boots_o3_only_and_ahead() {
+        fn checkout() -> Option<Launch> {
+            Some(Launch { id: "runner".into(), args: vec!["run".into(), "--quiet".into(), "makepad-runner".into()], ..Launch::default() })
+        }
+        let var = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let home = std::env::temp_dir().join(format!("runner-boot-{}", std::process::id()));
+        let runner = record_for_app(&home, None, Some(checkout), Some(RunnerStart { dir: None, trial: false })).unwrap().unwrap();
+        assert_eq!(runner.env, [var("RELAX_O3_ONLY", "1"), var("RELAX_AHEAD_O3", "1")]);
+        assert_eq!(runner.args, ["run", "--quiet", "makepad-runner"], "its words are its record's");
+        let own = runner_boot(Launch { env: vec![var("RELAX_O3_ONLY", "0")], ..checkout().unwrap() });
+        assert_eq!(own.env, [var("RELAX_O3_ONLY", "0"), var("RELAX_AHEAD_O3", "1")], "a record's own setting stays");
+        // an app runs as the record the Runner wrote for it says
+        std::fs::create_dir_all(dir(&home)).unwrap();
+        std::fs::write(dir(&home).join("calc.launch"), "arg\trun\narg\tcalc\n").unwrap();
+        assert!(record_for_app(&home, Some("calc"), None, None).unwrap().unwrap().env.is_empty());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use makepad_font_core::{
     font::{Font, FontId},
     font_face::{FontData, FontFace},
-    rustybuzz,
+    harfrust,
 };
 #[cfg(feature = "desktop")]
 use makepad_script::{id, LiveId};
@@ -188,12 +188,9 @@ impl Text {
         let ascender = self.font.ascender_in_ems() * size;
         let mut baseline = [ascender; 2];
         for paragraph in text.split('\n') {
-            let shaped = self.font.with_rustybuzz_face(|face| {
-                let mut input = rustybuzz::UnicodeBuffer::new();
-                input.push_str(paragraph);
-                input.guess_segment_properties();
-                rustybuzz::shape(face, &[], input)
-            });
+            let mut input = harfrust::UnicodeBuffer::new();
+            input.push_str(paragraph);
+            let shaped = self.font.shape(&[], input);
             let infos = shaped.glyph_infos();
             let positions = shaped.glyph_positions();
             // Keep shaping clusters intact. Prefer whitespace breaks; a single

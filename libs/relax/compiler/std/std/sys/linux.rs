@@ -219,6 +219,7 @@ extern "C" {
     fn pthread_self() -> usize;
     fn syscall(num: c_long, ...) -> c_long;
     // the loader's: a signal ended a futex wait's system call (a test's watch may end the wait)
+    #[cfg(not(relax_standalone))]
     fn __relax_wait_interrupted();
     fn gettid() -> i32;
     fn getrandom(buf: *mut c_void, len: usize, flags: u32) -> isize;
@@ -470,6 +471,7 @@ pub fn futex_wait(futex: &AtomicU32, expected: u32, timeout: Option<Duration>) -
                 return false;
             }
             if e == EINTR {
+                #[cfg(not(relax_standalone))]
                 unsafe { __relax_wait_interrupted() };
                 continue;
             }

@@ -51,7 +51,7 @@
 # A failed unit names its output files in the run's kept logs (GATEOUT <unit> :: <file>..): the bucket keeps them
 # under the lease's id, where `devhub job result L<id>` reads them.
 mode=${1:-full}
-export JIT_SUITES=${JIT_SUITES:-makepad-csg-brep}
+export JIT_SUITES=${JIT_SUITES:-makepad-csg-brep-kernel-core makepad-csg-brep-sweep makepad-csg-brep-blend makepad-csg-brep-offset}
 proven() { case ";${GATE_PROVEN:-};" in *";$1;"*) return 0;; *) return 1;; esac; }
 unit_line() { echo "GATEUNIT $1 $2"; }
 # a failed step no unit stands for: its fail word (its key, or a word with its details) and a line of its own,

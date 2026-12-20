@@ -154,10 +154,12 @@ impl<K, V> BTreeMap<K, V> {
         }
     }
 
+    #[inline]
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter { map: self, front: self.first_node(), back: self.last_node(), remaining: self.len }
     }
 
+    #[inline]
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
         let front = self.first_node();
         let back = self.last_node();
@@ -165,14 +167,17 @@ impl<K, V> BTreeMap<K, V> {
         IterMut { map: self as *mut BTreeMap<K, V>, front, back, remaining, _m: PhantomData }
     }
 
+    #[inline]
     pub fn keys(&self) -> Keys<'_, K, V> {
         Keys { inner: self.iter() }
     }
 
+    #[inline]
     pub fn values(&self) -> Values<'_, K, V> {
         Values { inner: self.iter() }
     }
 
+    #[inline]
     pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
         ValuesMut { inner: self.iter_mut() }
     }
@@ -299,6 +304,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
         }
     }
 
+    #[inline]
     pub fn get<Q: ?Sized + Ord>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -732,6 +738,7 @@ impl<'a, K, V> Clone for Iter<'a, K, V> {
 
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
+    #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
         if self.remaining == 0 {
             return None;
@@ -762,6 +769,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
         if self.remaining == 0 {
             return None;
@@ -807,6 +815,7 @@ impl<'a, K, V> IterMut<'a, K, V> {
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
+    #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.remaining == 0 {
             return None;
@@ -827,6 +836,7 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.remaining == 0 {
             return None;
@@ -858,6 +868,7 @@ pub struct IntoIter<K, V> {
 
 impl<K, V> Iterator for IntoIter<K, V> {
     type Item = (K, V);
+    #[inline]
     fn next(&mut self) -> Option<(K, V)> {
         self.map.pop_first()
     }
@@ -867,6 +878,7 @@ impl<K, V> Iterator for IntoIter<K, V> {
 }
 
 impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<(K, V)> {
         self.map.pop_last()
     }
@@ -897,6 +909,7 @@ impl<'a, K, V> Clone for Range<'a, K, V> {
 
 impl<'a, K, V> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
+    #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a V)> {
         if self.done {
             return None;
@@ -917,6 +930,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for Range<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
         if self.done {
             return None;
@@ -945,6 +959,7 @@ pub struct RangeMut<'a, K: 'a, V: 'a> {
 
 impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
+    #[inline]
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.done {
             return None;
@@ -963,6 +978,7 @@ impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.done {
             return None;
@@ -1051,6 +1067,7 @@ impl<'a, K, V> Clone for Keys<'a, K, V> {
 
 impl<'a, K, V> Iterator for Keys<'a, K, V> {
     type Item = &'a K;
+    #[inline]
     fn next(&mut self) -> Option<&'a K> {
         match self.inner.next() {
             Some((k, _)) => Some(k),
@@ -1067,6 +1084,7 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for Keys<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<&'a K> {
         match self.inner.next_back() {
             Some((k, _)) => Some(k),
@@ -1091,6 +1109,7 @@ impl<'a, K, V> Clone for Values<'a, K, V> {
 
 impl<'a, K, V> Iterator for Values<'a, K, V> {
     type Item = &'a V;
+    #[inline]
     fn next(&mut self) -> Option<&'a V> {
         match self.inner.next() {
             Some((_, v)) => Some(v),
@@ -1103,6 +1122,7 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<&'a V> {
         match self.inner.next_back() {
             Some((_, v)) => Some(v),
@@ -1120,6 +1140,7 @@ pub struct ValuesMut<'a, K: 'a, V: 'a> {
 
 impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     type Item = &'a mut V;
+    #[inline]
     fn next(&mut self) -> Option<&'a mut V> {
         match self.inner.next() {
             Some((_, v)) => Some(v),
@@ -1132,6 +1153,7 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 }
 
 impl<'a, K, V> DoubleEndedIterator for ValuesMut<'a, K, V> {
+    #[inline]
     fn next_back(&mut self) -> Option<&'a mut V> {
         match self.inner.next_back() {
             Some((_, v)) => Some(v),

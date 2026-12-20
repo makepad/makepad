@@ -9,14 +9,21 @@
 //!    seeded fuzz) in the hardware sandbox (`exec.rs`): poisoned callee-saved registers, buffers
 //!    against guard pages on both sides, faults caught. Results and written buffers must match
 //!    bit for bit (or within `max_ulp` under `FloatPolicy::FastMath`).
+//! 2.5. Symbolic ([`relax_backend::bv::verify_native_against_rir`]), with the baseline's RIR and
+//!    exact-IEEE floats: the candidate's machine code proved equal to the RIR for every input
+//!    (`VerifyLevel::FullSymbolic`) or every slice up to a length (`BoundedSymbolic`); a
+//!    counterexample refuses it, a proof that gives up leaves it fuzzed only (`FuzzOnly`), or
+//!    refuses it under `VerifyConfig::require_symbolic`.
 //! 3. Speed: interleaved A/B timing on the largest case; the candidate must be `min_speedup`
 //!    times faster.
 //!
 //! Gate 4 (the swap) is the JIT hook's (`super::jit_link`); the repair loop is `driver.rs`'s.
 
 use super::exec;
+use super::hard_cache::VerifyLevel;
 use super::key::{AbiClass, AbiContract, Elem, FloatPolicy, StableSymRef};
 use relax_backend::asm::{self, FixKind};
+use relax_backend::rir::Func;
 
 /// A symbol field of assembled code: at `at`, of `kind`, the address of table symbol `sym` + `addend`.
 #[derive(Clone, PartialEq, Debug)]
@@ -51,12 +58,18 @@ pub enum VerifyFailure {
     AssembleError(String),
     StaticPolicyViolation(String),
     /// the candidate faulted (`pc_offset`: into its code; None: outside it)
+    Timeout { case_idx: usize },
     HardwareFault { case_idx: usize, signal: i32, pc_offset: Option<u64>, fault_addr: u64 },
     CalleeSavedClobbered { reg: String, expected: u64, actual: u64 },
     OutputMismatch { case_idx: usize, input_desc: String, expected_hex: String, actual_hex: String },
     SpeedupTooLow { baseline_ns: f64, opt_ns: f64, speedup_x: f64, required_x: f64 },
     /// the baseline itself faulted or broke the contract on a case (the case is not valid input)
     BaselineFault { case_idx: usize, detail: String },
+    /// Gate 2.5 found inputs on which the candidate differs from the baseline's RIR (`input_desc`
+    /// names the slice length `n` and the elements), or an access outside a buffer (`oob_detail`)
+    SymbolicCounterexample { input_desc: String, expected_hex: String, actual_hex: String, oob_detail: Option<String> },
+    /// Gate 2.5 could not decide, and a proof is required
+    SymbolicUnknown(&'static str),
     /// the oracle gave no answer
     Oracle(String),
     /// this host cannot run the gates (not a fault of the candidate)
@@ -78,6 +91,7 @@ impl std::fmt::Display for VerifyFailure {
         match self {
             VerifyFailure::AssembleError(m) => write!(f, "the assembler refused the code: {}", m),
             VerifyFailure::StaticPolicyViolation(m) => write!(f, "static policy: {}", m),
+            VerifyFailure::Timeout { case_idx } => write!(f, "timeout on case {} (check loop bounds and progress)", case_idx),
             VerifyFailure::HardwareFault { case_idx, signal, pc_offset, fault_addr } => write!(
                 f,
                 "hardware fault on case {}: {} ({}) at {}, data address {:#x} (reads and writes past either end of a buffer hit a guard page)",
@@ -95,6 +109,14 @@ impl std::fmt::Display for VerifyFailure {
                 write!(f, "too slow: {:.1} ns per call against the baseline's {:.1} ns ({:.3}x, {:.2}x required)", opt_ns, baseline_ns, speedup_x, required_x)
             }
             VerifyFailure::BaselineFault { case_idx, detail } => write!(f, "the baseline itself failed on case {}: {}", case_idx, detail),
+            VerifyFailure::SymbolicCounterexample { input_desc, expected_hex, actual_hex, oob_detail } => {
+                write!(f, "proved wrong against the baseline's RIR on {}: expected {}, got {}", input_desc, expected_hex, actual_hex)?;
+                match oob_detail {
+                    Some(o) => write!(f, "; out of bounds: {}", o),
+                    None => Ok(()),
+                }
+            }
+            VerifyFailure::SymbolicUnknown(why) => write!(f, "no proof against the baseline's RIR ({}), and one is required", why),
             VerifyFailure::Oracle(m) => write!(f, "oracle: {}", m),
             VerifyFailure::Unsupported(m) => write!(f, "unsupported: {}", m),
         }
@@ -181,7 +203,7 @@ pub fn assemble_source(src: &str, syms: &[StableSymRef]) -> Result<Assembled, Ve
             continue;
         }
         if !s.exec {
-            return Err(VerifyFailure::StaticPolicyViolation(format!("data section `{}` (constants go in the code section, after the last instruction)", s.name)));
+            return Err(VerifyFailure::StaticPolicyViolation(format!("data section `{}`", s.name)));
         }
         if text_sec.is_some() {
             return Err(VerifyFailure::StaticPolicyViolation("more than one code section".to_string()));
@@ -207,19 +229,9 @@ pub fn assemble_source(src: &str, syms: &[StableSymRef]) -> Result<Assembled, Ve
             other => return Err(VerifyFailure::StaticPolicyViolation(format!("unsupported relocation target {:?}", other))),
         }
     }
-    for insn in asm::dis::decode(asm::Arch::host(), &code, 0) {
-        if FORBIDDEN.contains(&insn.mnem.as_str()) || insn.class == asm::dis::Class::Trap {
-            return Err(VerifyFailure::StaticPolicyViolation(format!("forbidden instruction `{}` at offset {:#x}", insn.text(), insn.off)));
-        }
-        if insn.class == asm::dis::Class::IndirectCall {
-            return Err(VerifyFailure::StaticPolicyViolation(format!("indirect call `{}` at offset {:#x} (calls go to @SYM_n only)", insn.text(), insn.off)));
-        }
-        // (Apple's platform register)
-        if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) && insn.ops.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "x18" || w == "w18") {
-            return Err(VerifyFailure::StaticPolicyViolation(format!("`{}` at offset {:#x} uses x18, the platform register", insn.text(), insn.off)));
-        }
-    }
-    Ok(Assembled { code, fixups })
+    let assembled = Assembled { code, fixups };
+    super::decode::check(&assembled, syms).map_err(VerifyFailure::StaticPolicyViolation)?;
+    Ok(assembled)
 }
 
 // ---------------------------------------------------------------- test cases
@@ -231,6 +243,8 @@ pub enum VerifyArg {
     F32(f32),
     F64(f64),
     Buf(Vec<u8>),
+    /// Reuse an earlier shared buffer, including its address.
+    Alias(usize),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -258,7 +272,25 @@ impl Prng {
 }
 
 /// Buffer lengths every candidate meets (elements): empty, odd, around every vector width.
-pub const EDGE_LENS: [usize; 13] = [0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65];
+pub const EDGE_LENS: [usize; 74] = {
+    let mut lens = [0; 74];
+    let mut i = 0;
+    while i <= 64 { lens[i] = i; i += 1; }
+    let more = [65, 127, 128, 129, 255, 256, 257, 1024, 4096];
+    while i < lens.len() { lens[i] = more[i - 65]; i += 1; }
+    lens
+};
+
+/// Fill exactly n bytes without ever splitting a codepoint. Vary both the prefix
+/// and the width of the final codepoint near SIMD and page boundaries.
+fn utf8_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(n);
+    let corpus = ["a", "é", "界", "🦀", "aé界🦀", "\0"];
+    let unit = corpus[seed as usize % corpus.len()].as_bytes();
+    b.resize(n % unit.len(), b'x');
+    while b.len() < n { b.extend_from_slice(unit); }
+    b
+}
 
 fn int_of(v: i128, bits: u8, signed: bool) -> u64 {
     let b = bits.clamp(1, 64) as u32;
@@ -344,6 +376,11 @@ fn make_case(abi: &AbiContract, rng: &mut Prng, edge: Option<usize>, max_len: us
     for (i, p) in abi.params.iter().enumerate() {
         let k = edge.map(|k| k + i);
         args.push(match &p.class {
+            AbiClass::Int { .. } if p.rust_ty == "bool" => VerifyArg::Int(k.map_or_else(|| rng.below(2), |k| (k % 2) as u64)),
+            AbiClass::Int { .. } if p.rust_ty == "char" => {
+                let v = k.map_or_else(|| rng.below(0x110000) as u32, |k| [0, 1, 127, 0xd7ff, 0xe000, 0x10ffff][k % 6]);
+                VerifyArg::Int(char::from_u32(v).unwrap_or('�') as u64)
+            }
             AbiClass::Int { bits, signed } => {
                 let ed = int_edges(*bits, *signed, p.range);
                 let v = match (k, p.range) {
@@ -362,6 +399,7 @@ fn make_case(abi: &AbiContract, rng: &mut Prng, edge: Option<usize>, max_len: us
                 Some(k) => f64_edges()[k % 12],
                 None => ((rng.below(2_000_000_001) as f64) - 1e9) / 9967.0,
             }),
+            AbiClass::Buf { .. } if p.is_str => VerifyArg::Buf(utf8_bytes(lens[i], k.map_or_else(|| rng.next(), |k| k as u64))),
             AbiClass::Buf { elem, .. } => {
                 let mut b = Vec::with_capacity(lens[i] * elem.size());
                 for _ in 0..lens[i] {
@@ -380,35 +418,73 @@ fn make_case(abi: &AbiContract, rng: &mut Prng, edge: Option<usize>, max_len: us
     TestCase { args }
 }
 
+/// Gives every buffer of `c` `len` random elements.
+fn set_lens(abi: &AbiContract, c: &mut TestCase, rng: &mut Prng, len: usize) {
+    let lens = buf_lens(abi, &mut |_| len);
+    for (i, p) in abi.params.iter().enumerate() {
+        match p.class {
+            AbiClass::Buf { .. } if p.is_str => c.args[i] = VerifyArg::Buf(utf8_bytes(lens[i], rng.next())),
+            AbiClass::Buf { elem, .. } => {
+                let mut b = Vec::with_capacity(lens[i] * elem.size());
+                for _ in 0..lens[i] {
+                    b.extend(elem_bytes(elem, &mut || (false, rng.next())));
+                }
+                c.args[i] = VerifyArg::Buf(b);
+            }
+            AbiClass::LenOf(b) => c.args[i] = VerifyArg::Int(lens[b as usize] as u64),
+            _ => {}
+        }
+    }
+}
+
 /// The cases a candidate runs: `captured` (real calls), then one boundary case per edge buffer
-/// length (each scalar at a boundary value), then `fuzz` seeded random ones (buffers up to 257
+/// length (each scalar at a boundary value; with several counted buffers, also one with all of
+/// them that long), then `fuzz` seeded random ones (buffers up to 257
 /// elements), and one large case for the timing.
 pub fn generate_cases(abi: &AbiContract, captured: &[TestCase], fuzz: u32, seed: u64) -> Vec<TestCase> {
     let mut rng = Prng::new(seed);
     let mut out: Vec<TestCase> = captured.to_vec();
-    let n_edge = EDGE_LENS.len().max(abi.params.iter().map(|p| if let AbiClass::Int { bits, signed } = p.class { int_edges(bits, signed, p.range).len() } else { 12 }).max().unwrap_or(1));
+    let lengths = if abi.params.iter().any(|p| matches!(p.class, AbiClass::LenOf(_))) { EDGE_LENS.len() } else { 1 };
+    let n_edge = lengths.max(abi.params.iter().map(|p| if let AbiClass::Int { bits, signed } = p.class { int_edges(bits, signed, p.range).len() } else { 12 }).max().unwrap_or(1));
     for k in 0..n_edge {
         out.push(make_case(abi, &mut rng, Some(k), 0));
+    }
+    // (the lengths above differ between buffers, and random ones rarely meet: two slices of one
+    // length are what a zip or a dot product is mostly called with)
+    if abi.params.iter().filter(|p| matches!(p.class, AbiClass::LenOf(_))).count() > 1 {
+        for (k, &len) in EDGE_LENS.iter().enumerate() {
+            let mut c = make_case(abi, &mut rng, Some(k), 0);
+            set_lens(abi, &mut c, &mut rng, len);
+            out.push(c);
+        }
+    }
+    // Equal byte spans can be shared even for slices of different element widths.
+    for (i, p) in abi.params.iter().enumerate() {
+        let AbiClass::Buf { mutable: false, .. } = p.class else { continue };
+        for (j, q) in abi.params[..i].iter().enumerate() {
+            let AbiClass::Buf { mutable: false, .. } = q.class else { continue };
+            let mut c = make_case(abi, &mut rng, Some(1), 0);
+            c.args[j] = VerifyArg::Buf(utf8_bytes(64, 4));
+            c.args[i] = VerifyArg::Alias(j);
+            for (par, arg) in abi.params.iter().zip(&mut c.args) {
+                if let AbiClass::LenOf(b) = par.class {
+                    let b = b as usize;
+                    if b == i || b == j {
+                        if let AbiClass::Buf { elem, .. } = abi.params[b].class {
+                            *arg = VerifyArg::Int((64 / elem.size()) as u64);
+                        }
+                    }
+                }
+            }
+            out.push(c);
+        }
     }
     for _ in 0..fuzz {
         out.push(make_case(abi, &mut rng, None, 257));
     }
     if abi.params.iter().any(|p| matches!(p.class, AbiClass::Buf { .. })) {
-        let lens_large = buf_lens(abi, &mut |_| 4096);
         let mut c = make_case(abi, &mut rng, None, 0);
-        for (i, p) in abi.params.iter().enumerate() {
-            match p.class {
-                AbiClass::Buf { elem, .. } => {
-                    let mut b = Vec::with_capacity(lens_large[i] * elem.size());
-                    for _ in 0..lens_large[i] {
-                        b.extend(elem_bytes(elem, &mut || (false, rng.next())));
-                    }
-                    c.args[i] = VerifyArg::Buf(b);
-                }
-                AbiClass::LenOf(b) => c.args[i] = VerifyArg::Int(lens_large[b as usize] as u64),
-                _ => {}
-            }
-        }
+        set_lens(abi, &mut c, &mut rng, 4096);
         out.push(c);
     }
     out
@@ -425,6 +501,7 @@ pub fn describe_case(abi: &AbiContract, c: &TestCase) -> String {
             },
             VerifyArg::F32(v) => format!("{:?}", v),
             VerifyArg::F64(v) => format!("{:?}", v),
+            VerifyArg::Alias(index) => format!("alias of argument {}", index),
             VerifyArg::Buf(b) => {
                 let es = if let AbiClass::Buf { elem, .. } = p.class { elem.size() } else { 1 };
                 let n = b.len() / es.max(1);
@@ -459,7 +536,18 @@ struct Placed {
 
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 impl Placed {
-    fn new(abi: &AbiContract, c: &TestCase, right: bool) -> Result<Placed, VerifyFailure> {
+    fn new(abi: &AbiContract, c: &TestCase, right: bool, offset: usize) -> Result<Placed, VerifyFailure> {
+        if abi.params.len() != c.args.len() {
+            return Err(VerifyFailure::Unsupported("case argument count does not match ABI".into()));
+        }
+        let bytes = |i: usize| match c.args.get(i) {
+            Some(VerifyArg::Buf(b)) => Some(b),
+            Some(VerifyArg::Alias(j)) if *j < i => match &c.args[*j] {
+                VerifyArg::Buf(b) if matches!(abi.params[*j].class, AbiClass::Buf { mutable: false, .. }) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        };
         let mut p = Placed { iargs: [0; 8], fargs: [0; 8], bufs: Vec::new() };
         let (mut ni, mut nf) = (0usize, 0usize);
         for (i, (par, a)) in abi.params.iter().zip(&c.args).enumerate() {
@@ -474,13 +562,40 @@ impl Placed {
                     nf += 1;
                     continue;
                 }
-                (AbiClass::Buf { mutable, .. }, VerifyArg::Buf(b)) => {
-                    let g = exec::GuardedBuf::new(b, right, *mutable).map_err(VerifyFailure::Unsupported)?;
+                (AbiClass::Buf { elem, mutable }, _) => {
+                    let b = bytes(i).ok_or_else(|| VerifyFailure::Unsupported("invalid buffer argument".into()))?;
+                    if b.len() % elem.size() != 0 || (par.is_str && std::str::from_utf8(b).is_err()) {
+                        return Err(VerifyFailure::Unsupported("invalid slice contents".into()));
+                    }
+                    if let VerifyArg::Alias(j) = a {
+                        let ptr = p.bufs.iter().find(|(k, _)| k == j).unwrap().1.ptr();
+                        if *mutable || ptr % elem.size() as u64 != 0 {
+                            return Err(VerifyFailure::Unsupported("mutable or misaligned alias".into()));
+                        }
+                        p.iargs[ni] = ptr;
+                        ni += 1;
+                        continue;
+                    }
+                    let mut align = elem.size();
+                    for (q, arg) in abi.params.iter().zip(&c.args) {
+                        if *arg == VerifyArg::Alias(i) {
+                            if let AbiClass::Buf { elem, .. } = q.class { align = align.max(elem.size()); }
+                        }
+                    }
+                    let g = exec::GuardedBuf::new(b, right, *mutable, offset * align).map_err(VerifyFailure::Unsupported)?;
                     let ptr = g.ptr();
                     p.bufs.push((i, g));
                     ptr
                 }
-                (_, VerifyArg::Int(v)) => *v,
+                (AbiClass::LenOf(j), VerifyArg::Int(v)) => {
+                    let j = *j as usize;
+                    let AbiClass::Buf { elem, .. } = abi.params[j].class else { unreachable!() };
+                    if bytes(j).map(|b| (b.len() / elem.size()) as u64) != Some(*v) {
+                        return Err(VerifyFailure::Unsupported("length does not match buffer".into()));
+                    }
+                    *v
+                }
+                (AbiClass::Int { .. }, VerifyArg::Int(v)) => *v,
                 _ => return Err(VerifyFailure::Unsupported(format!("case argument {} does not fit parameter `{}`", i, par.name))),
             };
             if ni >= 8 {
@@ -505,8 +620,8 @@ impl Placed {
 }
 
 fn ulps_f64(a: f64, b: f64) -> u64 {
-    if a.is_nan() && b.is_nan() {
-        return 0;
+    if !a.is_finite() || !b.is_finite() {
+        return if a == b || (a.is_nan() && b.is_nan()) { 0 } else { u64::MAX };
     }
     let o = |x: f64| {
         let i = x.to_bits() as i64;
@@ -516,8 +631,8 @@ fn ulps_f64(a: f64, b: f64) -> u64 {
 }
 
 fn ulps_f32(a: f32, b: f32) -> u64 {
-    if a.is_nan() && b.is_nan() {
-        return 0;
+    if !a.is_finite() || !b.is_finite() {
+        return if a == b || (a.is_nan() && b.is_nan()) { 0 } else { u64::MAX };
     }
     let o = |x: f32| {
         let i = x.to_bits() as i32;
@@ -576,11 +691,15 @@ pub struct VerifyConfig {
     pub bench_rounds: u32,
     /// wall ns one timing sample aims at
     pub bench_target_ns: u64,
+    /// Gate 2.5 must prove the candidate (fully or bounded): `RELAX_SUPEROPT_REQUIRE_PROOF=1`
+    pub require_symbolic: bool,
+    /// Gate 2.5's whole check (50 ms, 20,000 conflicts per proof)
+    pub symbolic_budget: relax_backend::bv::ProofBudget,
 }
 
 impl Default for VerifyConfig {
     fn default() -> Self {
-        VerifyConfig { fuzz_cases: 512, seed: 0x5EED_5EED_0000_0001, min_speedup: 1.05, float_policy: FloatPolicy::ExactIeee, bench_rounds: 9, bench_target_ns: 1_000_000 }
+        VerifyConfig { fuzz_cases: 512, seed: 0x5EED_5EED_0000_0001, min_speedup: 1.05, float_policy: FloatPolicy::ExactIeee, bench_rounds: 9, bench_target_ns: 1_000_000, require_symbolic: false, symbolic_budget: relax_backend::bv::ProofBudget::default() }
     }
 }
 
@@ -593,6 +712,8 @@ pub struct VerifiedCandidate {
     pub speedup_x: f64,
     pub cases_run: u32,
     pub seed: u64,
+    /// What Gate 2.5 proved
+    pub verify_level: VerifyLevel,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -600,9 +721,61 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+fn timing_case(cases: &[TestCase]) -> usize {
+    (0..cases.len()).max_by_key(|&i| cases[i].args.iter().map(|a| if let VerifyArg::Buf(b) = a { b.len() } else { 0 }).sum::<usize>()).unwrap_or(0)
+}
+
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn calibrate(target_ns: u64, time: impl Fn(u64) -> Result<u64, VerifyFailure>) -> Result<u64, VerifyFailure> {
+    let mut iters = 1u64;
+    loop {
+        let ns = time(iters)?;
+        if ns >= target_ns || iters >= 1 << 26 {
+            return Ok(iters);
+        }
+        iters = if ns == 0 { iters * 16 } else { (iters * 2).max(iters.saturating_mul(target_ns) / ns.max(1)).min(iters * 16) };
+    }
+}
+
+/// Profile the same workload used by the interleaved speed gate. This is a hint,
+/// never a substitute for remeasuring O3 beside each new candidate.
+pub(super) fn profile(d: &mut super::OptDossier, baseline: u64, cases: &[TestCase], cfg: &VerifyConfig) -> Result<(), VerifyFailure> {
+    #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    { let _ = (d, baseline, cases, cfg); Err(VerifyFailure::Unsupported(exec::unsupported())) }
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        if cases.is_empty() { return Ok(()); }
+        let bi = timing_case(cases);
+        let c = &cases[bi];
+        let p = Placed::new(&d.abi, c, true, 0)?;
+        let session = exec::Session::begin().map_err(VerifyFailure::Unsupported)?;
+        let time = |n| session.bench(baseline, &p.iargs, &p.fargs, n).map_err(|f| VerifyFailure::BaselineFault {
+            case_idx: bi, detail: if f.sig == exec::TIMEOUT { "timeout".into() } else { format!("signal {}", f.sig) },
+        });
+        let n = calibrate(cfg.bench_target_ns, time)?;
+        let ns = median((0..3).map(|_| time(n).map(|v| v as f64 / n as f64)).collect::<Result<_, _>>()?);
+        let mut elements = 0;
+        let mut bytes = 0;
+        for (par, arg) in d.abi.params.iter().zip(&c.args) {
+            if let (AbiClass::Buf { elem, .. }, VerifyArg::Buf(b)) = (&par.class, arg) {
+                elements = elements.max(b.len() / elem.size());
+                bytes += b.len();
+            }
+        }
+        d.profile(ns, elements as f64, bytes as f64);
+        Ok(())
+    }
+}
+
 /// Gates 1 to 3 for `asm_source` against `baseline` (the address of the code it would replace,
-/// callable by `abi`) on `cases`; `sym_addrs` are the addresses of `abi.allowed_syms`.
+/// callable by `abi`) on `cases`; `sym_addrs` are the addresses of `abi.allowed_syms`. Without
+/// the baseline's RIR, Gate 2.5 does not run (see [`verify_and_bench_with_rir`]).
 pub fn verify_and_bench_candidate(asm_source: &str, abi: &AbiContract, baseline: u64, cases: &[TestCase], sym_addrs: &[u64], cfg: &VerifyConfig) -> Result<VerifiedCandidate, VerifyFailure> {
+    verify_and_bench_with_rir(asm_source, abi, baseline, None, cases, sym_addrs, cfg)
+}
+
+/// Gates 1 to 3 with Gate 2.5 against `baseline_rir`, the RIR `baseline` was compiled from.
+pub fn verify_and_bench_with_rir(asm_source: &str, abi: &AbiContract, baseline: u64, baseline_rir: Option<&Func>, cases: &[TestCase], sym_addrs: &[u64], cfg: &VerifyConfig) -> Result<VerifiedCandidate, VerifyFailure> {
     let a = assemble_source(asm_source, &abi.allowed_syms)?;
     if !abi.verifiable() {
         return Err(VerifyFailure::Unsupported("the contract has a parameter or result the verifier cannot make inputs for".to_string()));
@@ -610,25 +783,118 @@ pub fn verify_and_bench_candidate(asm_source: &str, abi: &AbiContract, baseline:
     if sym_addrs.len() != abi.allowed_syms.len() {
         return Err(VerifyFailure::Unsupported("an address for every allowed symbol is needed".to_string()));
     }
-    run_gates(a, abi, baseline, cases, sym_addrs, cfg)
+    if cases.is_empty() { return Err(VerifyFailure::Unsupported("no verification cases".into())); }
+    run_gates(a, abi, baseline, baseline_rir, cases, sym_addrs, cfg)
 }
 
 #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
-fn run_gates(_a: Assembled, _abi: &AbiContract, _baseline: u64, _cases: &[TestCase], _sym_addrs: &[u64], _cfg: &VerifyConfig) -> Result<VerifiedCandidate, VerifyFailure> {
+fn run_gates(_a: Assembled, _abi: &AbiContract, _baseline: u64, _baseline_rir: Option<&Func>, _cases: &[TestCase], _sym_addrs: &[u64], _cfg: &VerifyConfig) -> Result<VerifiedCandidate, VerifyFailure> {
     Err(VerifyFailure::Unsupported(exec::unsupported()))
 }
 
+/// The contract as the symbolic check takes it: None for what it does not model (a result in
+/// memory, an opaque pointer, registers other than the convention's in order)
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn run_gates(a: Assembled, abi: &AbiContract, baseline: u64, cases: &[TestCase], sym_addrs: &[u64], cfg: &VerifyConfig) -> Result<VerifiedCandidate, VerifyFailure> {
+fn native_abi(abi: &AbiContract) -> Option<relax_backend::bv::NativeAbi> {
+    use relax_backend::bv::{NativeAbi, NativeClass, NativeParam};
+    if abi.sret {
+        return None;
+    }
+    let (iregs, fregs, iret, fret) = super::key::arg_regs();
+    let (mut ni, mut nf) = (0usize, 0usize);
+    let mut params = Vec::new();
+    for p in &abi.params {
+        let class = match p.class {
+            AbiClass::Int { bits, signed } => NativeClass::Int { bits, signed },
+            AbiClass::F32 => NativeClass::F32,
+            AbiClass::F64 => NativeClass::F64,
+            AbiClass::Buf { elem, mutable } => NativeClass::Buf { elem_size: elem.size() as u8, mutable },
+            AbiClass::LenOf(b) => NativeClass::Len { buf: b },
+            AbiClass::Opaque => return None,
+        };
+        let reg = if matches!(class, NativeClass::F32 | NativeClass::F64) {
+            nf += 1;
+            fregs.get(nf - 1)?
+        } else {
+            ni += 1;
+            iregs.get(ni - 1)?
+        };
+        if p.reg != *reg {
+            return None;
+        }
+        // (a contract's ranges are the values Gate 2 tries, no caller's promise: a proof
+        // assumes none, so it holds wherever the entry is linked)
+        params.push(NativeParam { name: p.name.clone(), class, range: None });
+    }
+    let ret = match &abi.ret {
+        None => None,
+        Some(r) => {
+            let (class, reg) = match r.class {
+                AbiClass::Int { bits, signed } => (NativeClass::Int { bits, signed }, iret),
+                AbiClass::F32 => (NativeClass::F32, fret),
+                AbiClass::F64 => (NativeClass::F64, fret),
+                _ => return None,
+            };
+            if r.reg != reg {
+                return None;
+            }
+            Some(class)
+        }
+    };
+    Some(NativeAbi { params, ret })
+}
+
+/// Gate 2.5: the candidate's code proved against `baseline_rir` within `cfg.symbolic_budget`
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn gate_symbolic(a: &Assembled, abi: &AbiContract, baseline_rir: Option<&Func>, cfg: &VerifyConfig) -> Result<VerifyLevel, VerifyFailure> {
+    use relax_backend::bv::{verify_native_against_rir, NativeArch, NativeVerifyResult};
+    let undecided = |why: &'static str| {
+        if super::trace() {
+            eprintln!("[superopt] gate 2.5: no proof ({})", why);
+        }
+        if cfg.require_symbolic {
+            Err(VerifyFailure::SymbolicUnknown(why))
+        } else {
+            Ok(VerifyLevel::FuzzOnly)
+        }
+    };
+    let Some(rir) = baseline_rir else { return undecided("no baseline RIR") };
+    if cfg.float_policy != FloatPolicy::ExactIeee {
+        return undecided("a fast-math float policy");
+    }
+    if !a.fixups.is_empty() {
+        return undecided("the candidate names symbols");
+    }
+    let Some(nabi) = native_abi(abi) else { return undecided("a contract the symbolic check does not model") };
+    match verify_native_against_rir(NativeArch::host(), rir, &a.code, &nabi, cfg.symbolic_budget) {
+        NativeVerifyResult::ProvedFull => Ok(VerifyLevel::FullSymbolic),
+        NativeVerifyResult::ProvedBounded { max_len } => Ok(VerifyLevel::BoundedSymbolic { max_len }),
+        NativeVerifyResult::Counterexample(ce) => {
+            if super::trace() {
+                eprintln!("[superopt] gate 2.5: counterexample on {}: expected {}, got {}{}", ce.input_desc, ce.expected_hex, ce.actual_hex, ce.oob_detail.as_deref().map_or(String::new(), |o| format!(" ({})", o)));
+            }
+            Err(VerifyFailure::SymbolicCounterexample { input_desc: ce.input_desc, expected_hex: ce.expected_hex, actual_hex: ce.actual_hex, oob_detail: ce.oob_detail })
+        }
+        NativeVerifyResult::Unknown(why) => undecided(why),
+    }
+}
+
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn run_gates(a: Assembled, abi: &AbiContract, baseline: u64, baseline_rir: Option<&Func>, cases: &[TestCase], sym_addrs: &[u64], cfg: &VerifyConfig) -> Result<VerifiedCandidate, VerifyFailure> {
     let mem = exec::ExecMem::new(&a.code, |b, base| a.patch(b, base, sym_addrs)).map_err(VerifyFailure::Unsupported)?;
     let cand = mem.addr();
     let session = exec::Session::begin().map_err(VerifyFailure::Unsupported)?;
-    let fault_of = |ci: usize, f: exec::Fault| VerifyFailure::HardwareFault { case_idx: ci, signal: f.sig, pc_offset: mem.contains(f.pc).then(|| f.pc - cand), fault_addr: f.addr };
+    let fault_of = |ci: usize, f: exec::Fault| if f.sig == exec::TIMEOUT {
+        VerifyFailure::Timeout { case_idx: ci }
+    } else {
+        VerifyFailure::HardwareFault { case_idx: ci, signal: f.sig, pc_offset: mem.contains(f.pc).then(|| f.pc - cand), fault_addr: f.addr }
+    };
     // Gate 2: every case, the baseline once, the candidate with its buffers against each guard
     for (ci, c) in cases.iter().enumerate() {
-        let pb = Placed::new(abi, c, true)?;
+        let pb = Placed::new(abi, c, true, 0)?;
         let ob = session.run(baseline, &pb.iargs, &pb.fargs);
         if let Some(f) = ob.fault {
+            if f.sig == exec::TIMEOUT { return Err(VerifyFailure::BaselineFault { case_idx: ci, detail: "timeout".into() }); }
             return Err(VerifyFailure::BaselineFault { case_idx: ci, detail: format!("signal {} at {:#x}, data address {:#x}", f.sig, f.pc, f.addr) });
         }
         if let Some((r, _, _)) = &ob.clobber {
@@ -636,8 +902,10 @@ fn run_gates(a: Assembled, abi: &AbiContract, baseline: u64, cases: &[TestCase],
         }
         let want = pb.outputs(abi, &ob);
         drop(pb);
-        for right in [true, false] {
-            let pc = Placed::new(abi, c, right)?;
+        // Both page boundaries plus a rotating, naturally aligned sub-offset.
+        for (right, offset) in [(true, 0), (false, 0), (false, ci % 63 + 1)] {
+            if offset != 0 && !c.args.iter().any(|a| matches!(a, VerifyArg::Buf(_))) { continue; }
+            let pc = Placed::new(abi, c, right, offset)?;
             let oc = session.run(cand, &pc.iargs, &pc.fargs);
             if let Some(f) = oc.fault {
                 return Err(fault_of(ci, f));
@@ -651,14 +919,13 @@ fn run_gates(a: Assembled, abi: &AbiContract, baseline: u64, cases: &[TestCase],
             }
         }
     }
+    let verify_level = gate_symbolic(&a, abi, baseline_rir, cfg)?;
     // Gate 3: interleaved timing on the largest case
-    let bi = (0..cases.len())
-        .max_by_key(|&i| cases[i].args.iter().map(|a| if let VerifyArg::Buf(b) = a { b.len() } else { 0 }).sum::<usize>())
-        .unwrap_or(0);
+    let bi = timing_case(cases);
     let (baseline_ns, opt_ns) = if cases.is_empty() {
         (0.0, 0.0)
     } else {
-        let pb = Placed::new(abi, &cases[bi], true)?;
+        let pb = Placed::new(abi, &cases[bi], true, 0)?;
         let time = |is_cand: bool, f: u64, iters: u64| -> Result<u64, VerifyFailure> {
             session.bench(f, &pb.iargs, &pb.fargs, iters).map_err(|e| if is_cand {
                 fault_of(bi, e)
@@ -666,14 +933,7 @@ fn run_gates(a: Assembled, abi: &AbiContract, baseline: u64, cases: &[TestCase],
                 VerifyFailure::BaselineFault { case_idx: bi, detail: format!("signal {} while timed", e.sig) }
             })
         };
-        let mut iters = 1u64;
-        loop {
-            let ns = time(false, baseline, iters)?;
-            if ns >= cfg.bench_target_ns || iters >= 1 << 26 {
-                break;
-            }
-            iters = if ns == 0 { iters * 16 } else { (iters * 2).max(iters * cfg.bench_target_ns / ns.max(1)).min(iters * 16) };
-        }
+        let iters = calibrate(cfg.bench_target_ns, |n| time(false, baseline, n))?;
         time(true, cand, iters)?;
         time(false, baseline, iters)?;
         let (mut tb, mut tc) = (Vec::new(), Vec::new());
@@ -695,5 +955,35 @@ fn run_gates(a: Assembled, abi: &AbiContract, baseline: u64, cases: &[TestCase],
         return Err(VerifyFailure::SpeedupTooLow { baseline_ns, opt_ns, speedup_x, required_x: cfg.min_speedup });
     }
     drop(mem);
-    Ok(VerifiedCandidate { assembled: a, baseline_ns, opt_ns, speedup_x, cases_run: cases.len() as u32, seed: cfg.seed })
+    Ok(VerifiedCandidate { assembled: a, baseline_ns, opt_ns, speedup_x, cases_run: cases.len() as u32, seed: cfg.seed, verify_level })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_math_only_relaxes_float_comparisons_within_the_requested_distance() {
+        let policy = FloatPolicy::FastMath { max_ulp: 2 };
+        let x = 1.0f32.to_bits() as u64;
+        assert!(!same_value(&AbiClass::F32, FloatPolicy::ExactIeee, x, x + 1));
+        assert!(same_value(&AbiClass::F32, policy, x, x + 2));
+        assert!(!same_value(&AbiClass::F32, policy, x, x + 3));
+        assert!(!same_value(&AbiClass::F64, policy, f64::MAX.to_bits(), f64::INFINITY.to_bits()));
+        assert!(!same_value(&AbiClass::F64, policy, f64::INFINITY.to_bits(), f64::INFINITY.to_bits() + 1));
+        assert!(!same_value(&AbiClass::Int { bits: 64, signed: false }, policy, x, x + 1));
+    }
+
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn aliased_buffers_share_a_naturally_aligned_subslice() {
+        let abi = AbiContract::host(&[
+            ("a", "&[u32]", AbiClass::Buf { elem: Elem::U32, mutable: false }), ("n", "usize", AbiClass::LenOf(0)),
+            ("b", "&[u32]", AbiClass::Buf { elem: Elem::U32, mutable: false }), ("m", "usize", AbiClass::LenOf(2)),
+        ], None, vec![]).unwrap();
+        let c = generate_cases(&abi, &[], 0, 0).into_iter().find(|c| c.args[2] == VerifyArg::Alias(0)).unwrap();
+        let p = Placed::new(&abi, &c, false, 1).unwrap();
+        assert_eq!(p.iargs[0], p.iargs[2]);
+        assert_eq!(p.iargs[0] % 64, 4);
+    }
 }

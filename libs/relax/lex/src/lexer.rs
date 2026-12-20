@@ -725,6 +725,66 @@ pub fn lex_into<S: TokenSink>(src: &[u8], edition: u16, out: &mut S) -> Result<(
     scan::<false, S>(src, edition, out, true, true)
 }
 
+/// Visit a source fragment's tokens in spelling order, including documentation
+/// and opaque macro bodies. Ordinary comments and whitespace have no positions
+/// in this stream. No file prologue is stripped from the middle of a file.
+pub fn semantic_tokens(src: &[u8], edition: u16, visit: impl FnMut(Tok)) -> Result<(), LexError> {
+    struct Sink<'a, F>(F, &'a [u8]);
+    impl<F: FnMut(Tok)> TokenSink for Sink<'_, F> {
+        #[inline]
+        fn push(&mut self, kind: T, lo: u32, hi: u32) {
+            // The trivia lexer also tags /**/ as documentation, but it has
+            // no doc attribute in the parser's gap model.
+            if matches!(kind, T::Comment | T::Eof) { return; }
+            if kind == T::DocComment && &self.1[lo as usize..hi as usize] == b"/**/" { return; }
+            (self.0)(Tok { kind, lo, hi });
+        }
+    }
+    scan::<true, _>(src, edition, &mut Sink(visit, src), false, false)
+}
+
+/// Coordinates for locations within an unchanged token stream. Each run starts
+/// after a gap, with the physical byte and the byte counting only token text.
+/// A split operator or a position inside a literal retains its exact offset.
+pub struct TokenOffsets {
+    runs: Vec<(u32, u32)>,
+}
+
+impl TokenOffsets {
+    pub fn new(src: &[u8], edition: u16) -> Option<Self> {
+        let len = u32::try_from(src.len()).ok()?;
+        let mut runs = Vec::new();
+        let (mut end, mut offset) = (0, 0);
+        semantic_tokens(src, edition, |t| {
+            if t.lo == t.hi { return; }
+            if runs.is_empty() || t.lo != end { runs.push((t.lo, offset)); }
+            offset += t.hi - t.lo;
+            end = t.hi;
+        }).ok()?;
+        runs.push((len, offset));
+        Some(Self { runs })
+    }
+
+    /// Whitespace and comments have no stable address.
+    pub fn encode(&self, byte: u32) -> Option<u32> {
+        let i = self.runs.partition_point(|r| r.0 <= byte);
+        let &(start, base) = self.runs.get(i.checked_sub(1)?)?;
+        let offset = base + (byte - start);
+        match self.runs.get(i) {
+            Some(&(_, next)) if offset < next => Some(offset),
+            None if byte == start => Some(base),
+            _ => None,
+        }
+    }
+
+    pub fn decode(&self, offset: u32) -> Option<u32> {
+        if offset > self.runs.last()?.1 { return None; }
+        let i = self.runs.partition_point(|r| r.1 <= offset);
+        let &(start, base) = self.runs.get(i.checked_sub(1)?)?;
+        Some(start + (offset - base))
+    }
+}
+
 pub fn lex_soa(src: &[u8], edition: u16, out: &mut LexToks) -> Result<(), LexError> {
     lex_into(src, edition, out)
 }

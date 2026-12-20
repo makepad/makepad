@@ -9,7 +9,7 @@
 //! Branches to symbols out of reach go through veneers placed after the block's text.
 //!
 //! A crate whose blocks Relax cannot place (an instruction its assembler does not encode, such
-//! as EVEX's zmm registers; a symbol nothing defines) is left out on its own, with one line that
+//! as AVX-512 VPOPCNTDQ's `vpopcntd`; a symbol nothing defines) is left out on its own, with one line that
 //! names the crate, the block and why: the other crates' blocks are placed as before, and so is
 //! a crate that uses none of its labels. A call to a symbol a left-out crate defines panics with
 //! that reason (jit.rs missing_foreign_stub), as a call to a fn that does not compile does.

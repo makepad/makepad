@@ -41,11 +41,11 @@ struct Place {
 fn program_frame(u: &Unit, frames: &[u64]) -> Option<(usize, u32, DefId)> {
     for (k, &pc) in frames.iter().enumerate() {
         let Some(id) = u.find_fn(pc) else { continue };
-        let mut key = &u.fns[id as usize].key;
+        let mut key = u.fns[id as usize].key();
         // a closure is in its parent's scope
         for _ in 0..8 {
             match key {
-                FnKey::Closure(_, _, p) | FnKey::Plain(p) | FnKey::Sandbox(p) | FnKey::Ctfe(p) if (*p as usize) < u.fns.len() => key = &u.fns[*p as usize].key,
+                FnKey::Closure(_, _, p) | FnKey::Plain(p) | FnKey::Sandbox(p) | FnKey::Ctfe(p) if (*p as usize) < u.fns.len() => key = u.fns[*p as usize].key(),
                 _ => break,
             }
         }
@@ -284,7 +284,7 @@ fn describe_addr(u: &Unit, a: u64) -> (String, Option<(u64, u64)>) {
         return (format!("writable block (symbol {}) +{}", s.id, s.off), None);
     }
     if let Some(id) = u.find_fn(a) {
-        return (format!("code of {}", u.fns[id as usize].name), None);
+        return (format!("code of {}", u.fns[id as usize].name()), None);
     }
     #[cfg(target_vendor = "apple")]
     {

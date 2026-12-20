@@ -609,14 +609,17 @@ static WORKER_TARGET: AtomicUsize = AtomicUsize::new(0);
 /// Workers beyond the first start once more checks than this are queued.
 const SPAWN_DEPTH: usize = 16;
 
-/// RELAX_GANDALF_WORKERS (1-8): how many workers check in parallel; by default half the cores, 2 to 8.
+/// RELAX_GANDALF_WORKERS can reduce parallelism within the body check budget.
 fn worker_target() -> usize {
     let n = WORKER_TARGET.load(Ordering::Relaxed);
     if n != 0 { return n; }
-    let n = std::env::var("RELAX_GANDALF_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.clamp(1, 8))
-        .unwrap_or_else(|| (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(2, 8));
-    WORKER_TARGET.store(n, Ordering::Relaxed);
-    n
+    let limit = crate::unit_cache::check_workers();
+    let n = std::env::var("RELAX_GANDALF_WORKERS").ok().and_then(|v| v.parse::<usize>().ok())
+        .map_or(limit, |n| n.clamp(1, limit));
+    match WORKER_TARGET.compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => n,
+        Err(limit) => limit,
+    }
 }
 /// Wakes the workers for queued work: every one once there are several (a single wake may reach a
 /// worker pacing for another reason, which goes back to its wait).
@@ -670,9 +673,16 @@ pub fn disable_gandalf() {
 
 
 pub fn note_compiled(options: &crate::options::Options, src: &Arc<dyn FrontSource>, n: NoteFn) {
-    enqueue(options, src, n.def, Some(n.args), n.cache_key, n.epoch, n.rank, n.cached);
+    enqueue(options, src, None, [n]);
 }
-fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: DefId, args: Option<Vec<TyId>>, cache_key: Option<u128>, epoch: u64, rank: Option<u32>, cached: Option<StoredVerdict>) {
+
+/// One link turn, with the cache lookups complete before taking QUEUE.
+pub fn note_compiled_batch(options: &crate::options::Options, src: &Arc<dyn FrontSource>, discover: bool, notes: Vec<NoteFn>) {
+    let Some(first) = notes.first() else { return };
+    enqueue(options, src, discover.then_some(first.epoch), notes);
+}
+
+fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, discovery: Option<u64>, notes: impl IntoIterator<Item = NoteFn>) {
     if !gandalf_enabled(options) { return; }
     // (every way out below wakes the worker: the epoch move may have queued wanted checks again,
     // and a worker waiting on an empty queue waits until it is woken; only a check queued here
@@ -680,9 +690,21 @@ fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: D
     let queued = {
         let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = guard.get_or_insert_with(Queue::default);
-        let epoch = q.canon(src.identity(), epoch);
-        if !q.advance(src.identity(), epoch) { return; }
-        enqueue_locked(q, src, def, args, cache_key, epoch, rank, cached)
+        let id = src.identity();
+        let mut queued = false;
+        if let Some(epoch) = discovery {
+            let epoch = q.canon(id, epoch);
+            if q.advance(id, epoch) {
+                queued = enqueue_locked(q, src, crate::program::NO_DEF, None, None, epoch, None, None);
+            }
+        }
+        for n in notes {
+            let epoch = q.canon(id, n.epoch);
+            if q.advance(id, epoch) {
+                queued |= enqueue_locked(q, src, n.def, Some(n.args), n.cache_key, epoch, n.rank, n.cached);
+            }
+        }
+        queued
     };
     if queued { start_worker(src, options.verbose); } else { wake(); }
 }
@@ -742,19 +764,33 @@ fn spawn_worker(src: &Arc<dyn FrontSource>, verbose: bool, id: usize) {
     let _k = crate::zone_alloc::kept();
     // (the first keeps the name the tools know the checker by)
     let name = if id == 0 { "gandalf".to_string() } else { format!("gandalf-{id}") };
-    if crate::run_threads::spawn(&name, move || { let _z = crate::zone_alloc::compiler_thread(); worker(s, verbose, id) }).is_err() {
+    if let Err(e) = crate::run_threads::spawn(&name, move || { let _z = crate::zone_alloc::compiler_thread(); worker(s, verbose, id) }) {
+        // Stop growth before releasing the count so a concurrent spawn cannot reuse a live ID.
+        if id > 0 { WORKER_TARGET.fetch_min(id, Ordering::Relaxed); }
         WORKERS_SPAWNED.fetch_sub(1, Ordering::SeqCst);
+        if id == 0 {
+            // A settle may have registered between marking the first worker and spawning it.
+            let _q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            STARTED.store(false, Ordering::SeqCst);
+            settle_finished_check();
+        }
+        eprintln!("gandalf: could not start {name} ({e})");
     }
 }
 /// More workers once `depth` checks are queued beyond what one keeps up with, up to `worker_target`;
 /// never while the UI waits (a cold start's first frame keeps the cores).
 fn maybe_spawn_workers(src: &Arc<dyn FrontSource>, verbose: bool, depth: usize) {
     if depth <= SPAWN_DEPTH || crate::preempt::ui_waits() || stopping() { return; }
-    let target = worker_target();
     loop {
         let n = WORKERS_SPAWNED.load(Ordering::SeqCst);
-        if n == 0 || n >= target { return; }
+        if n == 0 || n > depth || n >= worker_target() { return; }
         if WORKERS_SPAWNED.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            // A failed lower-numbered spawn can have returned this count while a
+            // higher-numbered worker still owns the ID we read before reserving.
+            if n >= WORKER_TARGET.load(Ordering::Relaxed) {
+                WORKERS_SPAWNED.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
             spawn_worker(src, verbose, n);
         }
     }
@@ -847,7 +883,7 @@ pub fn checked() -> u64 {
 }
 
 pub fn note_program(options: &crate::options::Options, src: &Arc<dyn FrontSource>, epoch: u64) {
-    enqueue(options, src, crate::program::NO_DEF, None, None, epoch, None, None);
+    enqueue(options, src, Some(epoch), []);
 }
 
 /// The run summary line (and the checker's internal failures, if any).
@@ -1045,6 +1081,7 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool, id: usize) {
             continue;
         }
         let (rank, item, depth) = {
+            let mut trimmed = false;
             let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if stopping() { settle_finished_check(); return; }
@@ -1064,6 +1101,16 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool, id: usize) {
                     // urgent while a live edit's check is still queued
                     crate::preempt::set_urgent(guard.as_ref().and_then(|q| q.order.first()).is_some_and(|a| a.0 == RANK_EDIT));
                     break (rank, item, guard.as_ref().map_or(0, |q| q.order.len()));
+                }
+                if !trimmed {
+                    // A long wait must leave no idle worker owning remote frees. Recheck
+                    // the queue after trimming off-lock in case a request came in.
+                    drop(guard);
+                    crate::tcx::trim_thread_scratch();
+                    crate::zone_alloc::compiler_hand_back_idle();
+                    trimmed = true;
+                    guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
                 }
                 if verbose && std::env::var_os("RELAX_GANDALF_STATS").is_some() && CHECKED.load(Ordering::Relaxed) > 0 && !IDLE_REPORTED.swap(true, Ordering::Relaxed) {
                     eprintln!("gandalf: idle at t={:.0} ms: {} fns checked, {} violations, cpu {:.1} ms ({:.1} us/fn), {} clean from the cache",
@@ -1311,6 +1358,30 @@ fn specv_trace() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("RELAX_SPECV_TRACE").is_some())
 }
 
+/// A speculative install may give up its turn (e.g. a publication needed a front).
+/// Only a completed check supersedes the queued check of the same owner.
+struct RunCheck {
+    key: ItemKey,
+    queued: Option<(u32, Item)>,
+    first: bool,
+}
+impl Drop for RunCheck {
+    fn drop(&mut self) {
+        if !std::thread::panicking() { return; }
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(q) = guard.as_mut() else { return };
+        if q.epoch.get(&self.key.0) != Some(&self.key.2) || q.rank_of.contains_key(&self.key) { return; }
+        if let Some((rank, mut item)) = self.queued.take() {
+            if still_wanted(&mut item) {
+                crate::zone_alloc::kept_with(|| q.insert(item, rank));
+                wake();
+            }
+        } else if self.first {
+            q.seen.remove(&self.key);
+        }
+    }
+}
+
 /// `makepad run` never executes a body its checker rejects (check-before-run): the verdict of
 /// `def`'s owner before its first code is installed -- from this run's verdicts, the disk cache
 /// (`cached`: the instance's stored verdict), the driver's stored owner verdict, or a synchronous
@@ -1320,7 +1391,7 @@ fn specv_trace() -> bool {
 /// The caller holds the program (`prog`, `tcx` are the running unit's), so no front lock is taken.
 pub fn check_before_run(prog: &Program, tcx: &Tcx, src: &Arc<dyn FrontSource>, def: DefId, epoch: u64, cache_key: Option<u128>, cached: Option<StoredVerdict>) -> Vec<GandalfEvent> {
     let identity = src.identity();
-    let key = {
+    let check = {
         let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = guard.get_or_insert_with(Queue::default);
         let epoch = q.canon(identity, epoch);
@@ -1333,11 +1404,15 @@ pub fn check_before_run(prog: &Program, tcx: &Tcx, src: &Arc<dyn FrontSource>, d
             Some(FnVerdict::Pending) | None => {}
         }
         // queued for the background (Pending): checked here instead
-        if let Some(at) = q.rank_of.remove(&key) { q.order.remove(&at); q.items.remove(&at); }
-        q.seen.insert(key, ());
+        let queued = q.rank_of.remove(&key).map(|at| {
+            q.order.remove(&at);
+            (at.0, q.items.remove(&at).unwrap())
+        });
+        let first = q.seen.insert(key, ()).is_none();
         if let Some(v) = cached { v.reuse(key); return Vec::new(); }
-        key
+        RunCheck { key, queued, first }
     };
+    let key = check.key;
     let (owner_key, stored) = src.owner_verdict(prog, def, key.2);
     if let Some(v) = stored { v.reuse(key); return Vec::new(); }
     let Some(owner) = super::body::CheckedBody::item(prog, def) else { record(key, FnVerdict::Unchecked("no body".into())); return Vec::new(); };
@@ -1349,7 +1424,10 @@ pub fn check_before_run(prog: &Program, tcx: &Tcx, src: &Arc<dyn FrontSource>, d
         let body = tcx.typeck(prog, def);
         if !body.errors.is_empty() { return None; }
         Some(super::check_body(&cx, prog, tcx, &body))
-    })).map_err(|e| report_panic(prog.def_path(def), &e));
+    })).map_err(|e| {
+        if crate::preempt::is_cancelled(&*e) { std::panic::resume_unwind(e); }
+        report_panic(prog.def_path(def), &e)
+    });
     CHECK_NS.fetch_add(relax_session::clock::cpu_ns() - t0, Ordering::Relaxed);
     CHECKED.fetch_add(1, Ordering::Relaxed);
     if let Some(v) = storable(&result) {

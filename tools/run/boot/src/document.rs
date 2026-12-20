@@ -424,6 +424,7 @@ mod tests {
             let program = super::Program::compile(&crate::Document::bundled(), dialect, 0, 1)
                 .unwrap_or_else(|e| panic!("{:?}", e.iter().map(|d| d.message.clone()).collect::<Vec<_>>()));
             assert!(program.layer.is_some() && program.icon);
+            assert_eq!(program.label(crate::layout::phase_key(relax_base::run_state::Phase::FirstFrame)), "Starting");
         }
     }
 }

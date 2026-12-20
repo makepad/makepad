@@ -249,7 +249,7 @@ impl<'a> Lcx<'a> {
         let (line, _) = prog.files[file].line_col(self.pos);
         let fname = adt.variants[0].fields.get(fi as usize).map_or(String::new(), |f| prog.syms.str(f.name).to_string());
         let site = crate::jit::FieldSite {
-            func: if (self.cur_fn as usize) < self.u.fns.len() { self.u.fns[self.cur_fn as usize].name.to_string() } else { String::from("?") },
+            func: if (self.cur_fn as usize) < self.u.fns.len() { self.u.fns[self.cur_fn as usize].name().to_string() } else { String::from("?") },
             file: self.b.file,
             line_lo: lo as u32,
             line_hi: hi as u32,
@@ -650,8 +650,11 @@ impl<'a> Lcx<'a> {
         }
         elaborate_drop_flags(&mut self.f, &flags);
         if let Some(c) = self.coro.take() {
-            // (only a live session resumes states in new code)
-            let tys = if self.u.prog.session.options.live { self.coro_local_tys(&c) } else { Default::default() };
+            // A live edit compares local types in the running session. An
+            // offline frame digest must never contain session-local TyIds.
+            let tys = if self.u.prog.session.options.live && !self.u.cache_target_only {
+                self.coro_local_tys(&c)
+            } else { Default::default() };
             // the transform moves the body's slots around the suspension points
             for s in self.f.slots.iter_mut() {
                 s.born = false;
@@ -855,7 +858,7 @@ impl<'a> Lcx<'a> {
                     let p = self.static_ptr(d);
                     (Place::Mem(p, 0), t)
                 }
-                Some(Res::Def(d)) if self.u.prog.def(d).kind == DefKind::ForeignStatic => match self.u.foreign_sym(d) {
+                Some(Res::Def(d)) if self.u.prog.def(d).kind == DefKind::ForeignStatic => match self.u.foreign_code_sym(d) {
                     Some(addr) => {
                         let p = self.f.vreg(Cls::I);
                         self.emit(Inst::Addr(p, addr));

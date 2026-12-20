@@ -166,6 +166,22 @@ fn static_toy_queries() {
 }
 
 #[test]
+fn growing_query_indices_preserve_identities_and_fingerprints() {
+    let mut engine = QueryEngine::new();
+    for key in 0..1024u32 {
+        engine.register_input(1, key, fp(&key)).unwrap();
+        engine.set_input(1, key, fp(&(key % 37))).unwrap();
+    }
+    for key in (0..1024u32).rev() {
+        let query = QueryId { kind: 1, key };
+        assert_eq!(engine.dep_node(query).unwrap().key_fingerprint, fp(&key));
+        assert_eq!(engine.input(1, key), Ok(fp(&(key % 37))));
+    }
+    let duplicate = QueryId { kind: 1, key: 1024 };
+    assert_eq!(engine.register_input(1, duplicate.key, fp(&1)), Err(QueryError::IdentityConflict(duplicate)));
+}
+
+#[test]
 fn memoization_and_stable_identity() {
     let cx = Cx::new();
     for _ in 0..20 {
@@ -376,6 +392,61 @@ fn cached_reads_and_anonymous_tasks_record_ordered_edges() {
 }
 
 #[test]
+fn non_incremental_queries_memoize_within_a_revision_only() {
+    let mut cx = Cx::new();
+    assert_eq!(cx.sum(0), Ok(2));
+    cx.engine.disable_incremental();
+    for _ in 0..2 {
+        assert_eq!(cx.sum(2), Ok(5));
+    }
+    assert_eq!(cx.sum_runs[1].load(Ordering::Relaxed), 1);
+    assert!(cx.engine.dependencies(cx.sum.query_id(&1).unwrap()).is_empty());
+    cx.edit(0, 20);
+    assert_eq!(cx.sum(2), Ok(9));
+    assert_eq!(cx.sum_runs[1].load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn offline_compaction_rebuilds_key_indices_and_preserves_prior_graph_ids() {
+    let mut engine = QueryEngine::new();
+    let mut table = QueryTable::new(1, fp, value_fp);
+    let read = |key| Ok(u64::from(key));
+    assert_eq!(table.get(&engine, 0, &mut |k| read(k), &no_force), Ok(0));
+    let prior = table.query_id(&0).unwrap();
+    engine.disable_incremental();
+    for key in 1..2048 {
+        assert_eq!(table.get(&engine, key, &mut |k| read(k), &no_force), read(key));
+    }
+    let before = table.mem_stats(&|_, _| 0);
+    assert_eq!(table.compact_between_waves(&mut engine, &|k, _| k % 8 == 1), 1792);
+    assert!(table.mem_stats(&|_, _| 0).1 < before.1);
+    assert_eq!(table.query_id(&0), Some(prior));
+    assert_eq!(engine.color(prior), DepNodeColor::Unknown);
+    for key in 0..2048 {
+        assert_eq!(table.peek(&engine, &key), (key % 8 == 1).then_some(u64::from(key)));
+        assert_eq!(table.get(&engine, key, &mut |k| read(k), &no_force), read(key));
+        assert_eq!(table.key(table.query_id(&key).unwrap().key), Some(key));
+    }
+}
+
+#[test]
+fn offline_retirement_recomputes_inside_one_query_job() {
+    let mut cx = Cx::new();
+    cx.engine.disable_incremental();
+    assert_eq!(cx.sum(1), Ok(3));
+    assert_eq!(cx.sum.retire_between_waves(&mut cx.engine, &|_, _| false), 1);
+    let id = cx.sum.query_id(&1).unwrap();
+    assert_eq!(cx.engine.color(id), DepNodeColor::Unknown);
+    assert_eq!(cx.sum.peek(&cx.engine, &1), None);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(cx.sum(1), Ok(3)));
+        }
+    });
+    assert_eq!(cx.count(2, 1), 2);
+}
+
+#[test]
 fn edits_reexecute_dependents_and_same_input_is_noop() {
     let mut cx = Cx::new();
     assert_eq!(cx.sum(0), Ok(2));
@@ -536,6 +607,24 @@ fn assert_cycle(result: Result<u64, QueryError>, length: usize) {
 }
 
 #[test]
+fn offline_jobs_keep_cycles_and_retry_after_unwind_without_fingerprints() {
+    let mut engine = QueryEngine::new();
+    engine.disable_incremental();
+    let table = QueryTable::new(1, |_| panic!("offline key"), |_| panic!("offline value"));
+    let cx = RecursiveCx { engine, table, rendezvous: None, nested: false };
+    assert_cycle(cx.query(0), 3);
+    assert_cycle(cx.query(1), 3);
+    assert_eq!(cx.engine.color(cx.table.query_id(&0).unwrap()), DepNodeColor::Red);
+    let cancel = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cx.table.get(&cx.engine, 2, &mut |_| panic!("cancel"), &no_force)
+    }));
+    assert!(cancel.is_err());
+    assert_eq!(cx.table.get(&cx.engine, 2, &mut |_| Ok(7), &no_force), Ok(7));
+    assert_eq!(cx.engine.dep_node(cx.table.query_id(&2).unwrap()), None);
+    assert!(cx.engine.state.lock().unwrap().jobs.is_empty());
+}
+
+#[test]
 fn cycle_within_one_thread() {
     let cx = RecursiveCx { engine: QueryEngine::new(), table: QueryTable::new(1, fp, value_fp), rendezvous: None, nested: false };
     assert_cycle(cx.query(0), 3);
@@ -602,8 +691,9 @@ fn a_panic_wakes_blocked_waiters_one_runs_the_query_and_the_task_stack_is_restor
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        let id = table.query_id(&0).unwrap();
         let state = engine.state.lock().unwrap();
-        let waiting = match &state.jobs[&DepNodeIndex(0)].latch {
+        let waiting = match &state.jobs[&id].latch {
             Some(latch) => Arc::strong_count(latch) == 8,
             None => false,
         };
@@ -869,9 +959,9 @@ fn round42_nested_cancellation_discards_reads_and_retries_after_edit() {
         let state = engine.state.lock().unwrap();
         let index = state.graph.find(query).unwrap().0 as usize;
         assert!(state.graph.fingerprint(DepNodeIndex(index as u32)).is_none());
-        assert!(!state.graph.errors.contains_key(&DepNodeIndex(index as u32)));
-        assert!(!state.jobs.contains_key(&DepNodeIndex(index as u32)));
-        assert!(state.jobs.get(&DepNodeIndex(index as u32)).and_then(|job| job.waiting_on).is_none());
+        assert!(!state.graph.errors.contains_key(&query));
+        assert!(!state.jobs.contains_key(&query));
+        assert!(state.jobs.get(&query).and_then(|job| job.waiting_on).is_none());
     }
     let mut published = 0;
     parent.for_each(&mut |_, _, _| published += 1);
@@ -910,8 +1000,8 @@ fn a_panic_records_nothing_and_the_next_caller_runs_the_query() {
         let state = engine.state.lock().unwrap();
         let index = state.graph.find(query).unwrap();
         assert!(state.graph.fingerprint(index).is_none());
-        assert!(!state.graph.errors.contains_key(&index));
-        assert!(!state.jobs.contains_key(&index));
+        assert!(!state.graph.errors.contains_key(&query));
+        assert!(!state.jobs.contains_key(&query));
     }
     assert_eq!(panics_with("the compile's own panic"), "the compile's own panic");
     assert_eq!(parent.get(&engine, 0, &mut |_| child.get(&engine, 0, &mut |_| Ok(7), &no_force), &no_force), Ok(7));
@@ -940,8 +1030,8 @@ fn needs_load_cancels_nested_queries_without_caching() {
         let state = engine.state.lock().unwrap();
         let index = state.graph.find(query).unwrap().0 as usize;
         assert!(state.graph.fingerprint(DepNodeIndex(index as u32)).is_none());
-        assert!(!state.graph.errors.contains_key(&DepNodeIndex(index as u32)));
-        assert!(!state.jobs.contains_key(&DepNodeIndex(index as u32)));
+        assert!(!state.graph.errors.contains_key(&query));
+        assert!(!state.jobs.contains_key(&query));
     }
     let mut published = 0;
     parent.for_each(&mut |_, _, _| published += 1);
@@ -988,8 +1078,9 @@ fn round42_cancelled_owner_wakes_foreground_and_preempts_background_waiters() {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        let id = table.query_id(&0).unwrap();
         let state = engine.state.lock().unwrap();
-        let waiting = state.jobs[&DepNodeIndex(0)].latch.as_ref().is_some_and(|l| Arc::strong_count(l) == 5);
+        let waiting = state.jobs[&id].latch.as_ref().is_some_and(|l| Arc::strong_count(l) == 5);
         drop(state);
         if waiting { break; }
         assert!(Instant::now() < deadline);

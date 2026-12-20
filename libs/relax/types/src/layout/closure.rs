@@ -3,8 +3,36 @@ use crate::tcx::Tcx;
 use crate::typeck::Body;
 use crate::types::{TyId, TyKind};
 
+impl super::Layouts {
+    /// An offline collection never replaces a file. The current storage
+    /// remains available to later lowerings and layout probes.
+    pub fn retire_precompile_closure_history(&mut self, prog: &crate::program::Program) {
+        if !prog.has_edit_versions() && self.environments.is_none() {
+            self.version_storage = Default::default();
+            self.environments = Some(Default::default());
+        }
+    }
+}
+
+#[test]
+fn precompile_keeps_the_current_closure_environment() {
+    let prog = crate::program::Program::new(&std::sync::Arc::new(crate::Session::default()));
+    let mut layouts = super::Layouts::new();
+    let ty = TyId(1);
+    let storage = ClosureStorage { roots: vec![7], ..Default::default() };
+    layouts.closure_storage.insert(ty, storage.clone().into());
+    layouts.version_storage.insert(ty, storage.clone().into());
+    layouts.retire_precompile_closure_history(&prog);
+    assert!(layouts.version_storage.get(&ty).is_none());
+    assert!(layouts.closure_storage.get(&ty).as_deref() == Some(&storage));
+    let shared = layouts.environment(&storage);
+    assert!(std::sync::Arc::ptr_eq(&shared, &layouts.environment(&storage)));
+    let owned = ClosureStorage { drop_flags: true, ..storage };
+    assert!(!std::sync::Arc::ptr_eq(&shared, &layouts.environment(&owned)));
+}
+
 // EXCEPTION(N4): root-slot closure storage until per-place capture codegen
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct ClosureStorage {
     pub fields: Vec<TyId>,
     pub roots: Vec<u32>,

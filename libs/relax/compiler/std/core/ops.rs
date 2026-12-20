@@ -459,6 +459,7 @@ impl<Idx: PartialOrd<Idx>> Range<Idx> {
     {
         self.start <= *item && *item < self.end
     }
+    #[inline]
     pub const fn is_empty(&self) -> bool {
         !(self.start < self.end)
     }
@@ -498,6 +499,7 @@ impl<Idx: PartialOrd<Idx>> RangeInclusive<Idx> {
     {
         self.start <= *item && *item <= self.end
     }
+    #[inline]
     pub const fn is_empty(&self) -> bool {
         self.exhausted || !(self.start <= self.end)
     }
@@ -759,9 +761,11 @@ impl<B, C> Residual<C> for ControlFlow<B, crate::convert::Infallible> {
 impl<T> Try for crate::option::Option<T> {
     type Output = T;
     type Residual = crate::option::Option<crate::convert::Infallible>;
+    #[inline(always)]
     fn from_output(output: T) -> Self {
         crate::option::Option::Some(output)
     }
+    #[inline(always)]
     fn branch(self) -> ControlFlow<crate::option::Option<crate::convert::Infallible>, T> {
         match self {
             crate::option::Option::Some(v) => ControlFlow::Continue(v),
@@ -771,6 +775,7 @@ impl<T> Try for crate::option::Option<T> {
 }
 
 impl<T> FromResidual<crate::option::Option<crate::convert::Infallible>> for crate::option::Option<T> {
+    #[inline(always)]
     fn from_residual(_residual: crate::option::Option<crate::convert::Infallible>) -> Self {
         crate::option::Option::None
     }
@@ -779,9 +784,11 @@ impl<T> FromResidual<crate::option::Option<crate::convert::Infallible>> for crat
 impl<T, E> Try for crate::result::Result<T, E> {
     type Output = T;
     type Residual = crate::result::Result<crate::convert::Infallible, E>;
+    #[inline(always)]
     fn from_output(output: T) -> Self {
         crate::result::Result::Ok(output)
     }
+    #[inline(always)]
     fn branch(self) -> ControlFlow<crate::result::Result<crate::convert::Infallible, E>, T> {
         match self {
             crate::result::Result::Ok(v) => ControlFlow::Continue(v),
@@ -791,6 +798,7 @@ impl<T, E> Try for crate::result::Result<T, E> {
 }
 
 impl<T, E, F: crate::convert::From<E>> FromResidual<crate::result::Result<crate::convert::Infallible, E>> for crate::result::Result<T, F> {
+    #[inline(always)]
     fn from_residual(residual: crate::result::Result<crate::convert::Infallible, E>) -> Self {
         match residual {
             crate::result::Result::Err(e) => crate::result::Result::Err(F::from(e)),
@@ -802,9 +810,11 @@ impl<T, E, F: crate::convert::From<E>> FromResidual<crate::result::Result<crate:
 impl<B, C> Try for ControlFlow<B, C> {
     type Output = C;
     type Residual = ControlFlow<B, crate::convert::Infallible>;
+    #[inline(always)]
     fn from_output(output: C) -> Self {
         ControlFlow::Continue(output)
     }
+    #[inline(always)]
     fn branch(self) -> ControlFlow<ControlFlow<B, crate::convert::Infallible>, C> {
         match self {
             ControlFlow::Continue(c) => ControlFlow::Continue(c),
@@ -814,6 +824,7 @@ impl<B, C> Try for ControlFlow<B, C> {
 }
 
 impl<B, C> FromResidual<ControlFlow<B, crate::convert::Infallible>> for ControlFlow<B, C> {
+    #[inline(always)]
     fn from_residual(residual: ControlFlow<B, crate::convert::Infallible>) -> Self {
         match residual {
             ControlFlow::Break(b) => ControlFlow::Break(b),
@@ -861,18 +872,18 @@ impl<T> Try for NeverShortCircuit<T> {
     type Output = T;
     type Residual = NeverShortCircuitResidual;
 
-    #[inline]
+    #[inline(always)]
     fn branch(self) -> ControlFlow<NeverShortCircuitResidual, T> {
         ControlFlow::Continue(self.0)
     }
 
-    #[inline]
+    #[inline(always)]
     fn from_output(x: T) -> Self {
         NeverShortCircuit(x)
     }
 }
 impl<T> FromResidual<NeverShortCircuitResidual> for NeverShortCircuit<T> {
-    #[inline]
+    #[inline(always)]
     fn from_residual(never: NeverShortCircuitResidual) -> Self {
         match never {}
     }

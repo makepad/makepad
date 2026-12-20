@@ -13,6 +13,14 @@ include = ["../print_direct.rs", "../stamp_build.rs", "../self_stamp.rs", "../ba
 [features]
 cross-backends = []
 
+[[test]]
+name = "wasm_backend"
+required-features = ["cross-backends"]
+
+[[test]]
+name = "wasm_size_execution"
+required-features = ["cross-backends"]
+
 [dependencies]
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
 # RelaxHints (a `Func`'s hints)

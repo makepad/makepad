@@ -776,7 +776,20 @@ impl Drop for PhaseBack {
 /// arguments (types printed without hashes), closures named by the fn they are in (on the owner).
 pub fn display_name(u: &crate::jit::Unit, id: u32, depth: u32) -> String {
     let f = &u.fns[id as usize];
-    match &f.key {
+    match f.key() {
+        crate::jit::FnKey::Inst(..) => display_key(u, f.key()),
+        crate::jit::FnKey::Closure(_, _, p) if depth < 8 && (*p as usize) < u.fns.len() => format!("{{closure}} in {}", display_name(u, *p, depth + 1)),
+        // a SPEC-V twin: its base slot's name now (the twin's own copy was taken when it was made, before
+        // the base had one: `[unverified]` alone)
+        crate::jit::FnKey::Plain(b) if depth < 8 && (*b as usize) < u.fns.len() => format!("{} [unverified]", display_name(u, *b, depth + 1)),
+        crate::jit::FnKey::Ctfe(b) if depth < 8 && (*b as usize) < u.fns.len() => format!("ctfe:{}", display_name(u, *b, depth + 1)),
+        _ => u.display_name(id).into_owned(),
+    }
+}
+
+/// An independent key can have a display name before it has a slot.
+pub(crate) fn display_key(u: &crate::jit::Unit, key: &crate::jit::FnKey) -> String {
+    match key {
         crate::jit::FnKey::Inst(d, args) => {
             let mut s = crate::lower::display_path(&u.prog, *d);
             if !args.is_empty() {
@@ -787,12 +800,7 @@ pub fn display_name(u: &crate::jit::Unit, id: u32, depth: u32) -> String {
             }
             s
         }
-        crate::jit::FnKey::Closure(_, _, p) if depth < 8 && (*p as usize) < u.fns.len() => format!("{{closure}} in {}", display_name(u, *p, depth + 1)),
-        // a SPEC-V twin: its base slot's name now (the twin's own copy was taken when it was made, before
-        // the base had one: `[unverified]` alone)
-        crate::jit::FnKey::Plain(b) if depth < 8 && (*b as usize) < u.fns.len() => format!("{} [unverified]", display_name(u, *b, depth + 1)),
-        crate::jit::FnKey::Ctfe(b) if depth < 8 && (*b as usize) < u.fns.len() => format!("ctfe:{}", display_name(u, *b, depth + 1)),
-        _ => f.name.to_string(),
+        _ => crate::lower::fn_name(u, key),
     }
 }
 

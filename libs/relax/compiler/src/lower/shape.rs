@@ -1395,8 +1395,8 @@ pub(crate) fn callee_equiv(u: &Unit, me: u32, s: u32) -> CalleeEquiv {
     if (s as usize) >= u.fns.len() {
         return CalleeEquiv::ExactSlot(s);
     }
-    let exact = || CalleeEquiv::Key(u.fns[u.resolve_alias(s) as usize].key.clone());
-    match &u.fns[s as usize].key {
+    let exact = || CalleeEquiv::Key(u.fns[u.resolve_alias(s) as usize].key().clone());
+    match u.fns[s as usize].key() {
         FnKey::Glue(g, _) if is_drop_plan_glue(*g) => plan_equiv(u, drop_plan_id(*g), 0),
         FnKey::Glue(GLUE_DROP, ty) => match super::drop_plan::live_glue_key(u, *ty) {
             // (a watched type's glue runs its plan's code, aliased or not yet)
@@ -1429,7 +1429,7 @@ pub(crate) fn verify_shape_rir_eq(u: &Unit, phys: u32, raw_p: &Func, logical: u3
         return Ok(());
     }
     MISMATCHES.fetch_add(1, Ordering::Relaxed);
-    Err(format!("{} vs {}: {}", u.fns[phys as usize].name, u.fns[logical as usize].name, first_difference(u, phys, raw_p, logical, raw_l)))
+    Err(format!("{} vs {}: {}", u.fns[phys as usize].name(), u.fns[logical as usize].name(), first_difference(u, phys, raw_p, logical, raw_l)))
 }
 
 /// Two address symbols name equal constants: immutable data objects of one size and alignment
@@ -1804,11 +1804,11 @@ pub fn go(out: &mut [usize; 8]) {
         let (pa, pb) = (push_slot(&x, x.ty("PodA")), push_slot(&x, x.ty("PodB")));
         let u = &x.u;
         let (a, b) = (&u.fns[pa as usize], &u.fns[pb as usize]);
-        assert!(a.compiled && b.compiled, "both pushes ran");
-        assert!(a.alias_of == Some(pb) || b.alias_of == Some(pa), "Vec<PodA>::push and Vec<PodB>::push share one exemplar's code: {:?} {:?}", a.alias_of, b.alias_of);
+        assert!(a.is_compiled() && b.is_compiled(), "both pushes ran");
+        assert!(a.alias_of() == Some(pb) || b.alias_of() == Some(pa), "Vec<PodA>::push and Vec<PodB>::push share one exemplar's code: {:?} {:?}", a.alias_of(), b.alias_of());
         let phys = u.resolve_alias(pa);
         assert_eq!(phys, u.resolve_alias(pb), "one exemplar");
-        assert!(u.fns[phys as usize].alias_of.is_none(), "an exemplar is no alias (one hop)");
+        assert!(u.fns[phys as usize].alias_of().is_none(), "an exemplar is no alias (one hop)");
         let logical = if phys == pa { pb } else { pa };
         assert!(u.aliased_by.get(&phys).is_some_and(|v| v.contains(&logical)), "the reverse index names the alias");
         assert_eq!(u.fns[logical as usize].code_len, 0, "an alias owns no code");
@@ -1850,7 +1850,7 @@ pub fn go(out: &mut [usize; 8]) {
         let (pa, pb) = (push_slot(&x, x.ty("PodA")), push_slot(&x, x.ty("PodB")));
         let phys = x.u.resolve_alias(pa);
         let logical = if phys == pa { pb } else { pa };
-        assert_eq!(x.u.fns[logical as usize].alias_of, Some(phys), "one push runs the other's code");
+        assert_eq!(x.u.fns[logical as usize].alias_of(), Some(phys), "one push runs the other's code");
         crate::owner::call(crate::owner::Class::Program, || unsafe {
             assert!(crate::jit::test_write_cache(up) > 0, "the cold run must write code");
             let mut verify = crate::cache::Cache::open(&x.u, crate::cache::Mode::Verify).unwrap();
@@ -1877,7 +1877,7 @@ pub fn go(out: &mut [usize; 8]) {
         crate::owner::call(crate::owner::Class::Program, || {
             let u = &mut *x.u;
             assert_eq!(u.detach_alias(logical), Some(phys), "detached from its exemplar");
-            assert!(u.fns[logical as usize].alias_of.is_none() && !u.aliased_by.get(&phys).is_some_and(|v| v.contains(&logical)), "both indexes forget it");
+            assert!(u.fns[logical as usize].alias_of().is_none() && !u.aliased_by.get(&phys).is_some_and(|v| v.contains(&logical)), "both indexes forget it");
             assert_eq!(word(u, logical), u.slots.stub(logical), "a detached slot compiles again at its next call");
         });
         let out = run_go(&mut x);

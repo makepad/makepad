@@ -20,6 +20,7 @@ pub trait SliceIndex<T: ?Sized> {
 impl<T, I: SliceIndex<[T]>> Index<I> for [T] {
     type Output = I::Output;
     #[track_caller]
+    #[inline]
     fn index(&self, index: I) -> &I::Output {
         index.index(self)
     }
@@ -27,6 +28,7 @@ impl<T, I: SliceIndex<[T]>> Index<I> for [T] {
 
 impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] {
     #[track_caller]
+    #[inline]
     fn index_mut(&mut self, index: I) -> &mut I::Output {
         index.index_mut(self)
     }
@@ -35,6 +37,7 @@ impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] {
 impl<T, I: SliceIndex<[T]>, const N: usize> Index<I> for [T; N] {
     type Output = I::Output;
     #[track_caller]
+    #[inline]
     fn index(&self, index: I) -> &I::Output {
         index.index(&self[..])
     }
@@ -42,11 +45,13 @@ impl<T, I: SliceIndex<[T]>, const N: usize> Index<I> for [T; N] {
 
 impl<T, I: SliceIndex<[T]>, const N: usize> IndexMut<I> for [T; N] {
     #[track_caller]
+    #[inline]
     fn index_mut(&mut self, index: I) -> &mut I::Output {
         index.index_mut(&mut self[..])
     }
 }
 
+#[inline]
 fn base<T>(s: *const [T]) -> *const T {
     s as *const T
 }
@@ -55,6 +60,7 @@ fn base_mut<T>(s: *mut [T]) -> *mut T {
     s as *mut T
 }
 
+#[inline]
 unsafe fn sub<'a, T>(s: *const [T], start: usize, len: usize) -> *const [T] {
     im::slice_from_raw(im::ptr_add(base(s), start), len) as *const [T]
 }
@@ -65,6 +71,7 @@ unsafe fn sub_mut<'a, T>(s: *mut [T], start: usize, len: usize) -> *mut [T] {
 
 impl<T> SliceIndex<[T]> for usize {
     type Output = T;
+    #[inline]
     fn get(self, slice: &[T]) -> Option<&T> {
         if self < slice.len() {
             Some(unsafe { &*im::ptr_add(base(slice), self) })
@@ -72,6 +79,7 @@ impl<T> SliceIndex<[T]> for usize {
             None
         }
     }
+    #[inline]
     fn get_mut(self, slice: &mut [T]) -> Option<&mut T> {
         if self < slice.len() {
             Some(unsafe { &mut *im::ptr_add_mut(base_mut(slice), self) })
@@ -86,6 +94,7 @@ impl<T> SliceIndex<[T]> for usize {
         im::ptr_add_mut(base_mut(slice), self)
     }
     #[track_caller]
+    #[inline]
     fn index(self, slice: &[T]) -> &T {
         let len = slice.len();
         if self >= len {
@@ -94,6 +103,7 @@ impl<T> SliceIndex<[T]> for usize {
         unsafe { &*im::ptr_add(base(slice), self) }
     }
     #[track_caller]
+    #[inline]
     fn index_mut(self, slice: &mut [T]) -> &mut T {
         let len = slice.len();
         if self >= len {
@@ -105,6 +115,7 @@ impl<T> SliceIndex<[T]> for usize {
 
 impl<T> SliceIndex<[T]> for Range<usize> {
     type Output = [T];
+    #[inline]
     fn get(self, slice: &[T]) -> Option<&[T]> {
         if self.start > self.end || self.end > slice.len() {
             None
@@ -112,6 +123,7 @@ impl<T> SliceIndex<[T]> for Range<usize> {
             Some(unsafe { &*sub(slice, self.start, self.end - self.start) })
         }
     }
+    #[inline]
     fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
         if self.start > self.end || self.end > slice.len() {
             None
@@ -126,6 +138,7 @@ impl<T> SliceIndex<[T]> for Range<usize> {
         sub_mut(slice, self.start, self.end - self.start)
     }
     #[track_caller]
+    #[inline]
     fn index(self, slice: &[T]) -> &[T] {
         if self.start > self.end {
             slice_index_order_fail(self.start, self.end);
@@ -135,6 +148,7 @@ impl<T> SliceIndex<[T]> for Range<usize> {
         unsafe { &*sub(slice, self.start, self.end - self.start) }
     }
     #[track_caller]
+    #[inline]
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
         if self.start > self.end {
             slice_index_order_fail(self.start, self.end);

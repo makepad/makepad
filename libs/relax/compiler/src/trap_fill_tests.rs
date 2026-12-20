@@ -220,7 +220,7 @@ fn a_trap_filled_range_traps_at_any_offset_while_its_page_neighbour_runs_on() {
     let dead_at = u.emit_grouped(Some(dead_g), &ret_code(5), &[]).unwrap();
     invalid::note_install(&u, dead_g, dead, dead_at, 6, 1);
     invalid::invalidate(&mut u, |x| x == dead_g, 2, "invalidated code", None, "a test's layout patch");
-    let name = u.fns[dead as usize].name.to_string();
+    let name = u.fns[dead as usize].name().to_string();
     match case.as_str() {
         "call" | "odd" => {
             // x86-64: one byte in; arm64: the range's second word
@@ -238,7 +238,7 @@ fn a_trap_filled_range_traps_at_any_offset_while_its_page_neighbour_runs_on() {
             // the neighbour dies too: nothing lives in the chunk, it is inaccessible
             invalid::invalidate(&mut u, |x| x == live_g, 3, "invalidated code", None, "a test's rollback");
             assert!(invalid::PROT_BYTES.load(Ordering::Relaxed) >= page, "the chunk is inaccessible: {}", invalid::stats_line());
-            eprintln!("trap fill expects: read/wrote {:#x} = invalidated code `{}` v1 + 0x0", live_at, u.fns[live as usize].name);
+            eprintln!("trap fill expects: read/wrote {:#x} = invalidated code `{}` v1 + 0x0", live_at, u.fns[live as usize].name());
             std::fs::remove_file(&path).unwrap();
             load(live_at);
         }
@@ -282,7 +282,7 @@ fn a_layout_patch_trap_fills_the_old_version_beside_live_code() {
     assert_eq!(u.fns[g as usize].code, g1, "g was not rebuilt");
     for (gen, at) in [(0, f0), (1, f1)] {
         let r = crate::stale::lookup(at).unwrap_or_else(|| panic!("f's generation-{gen} code is a stale range: {}", invalid::stats_line()));
-        assert!(r.name.contains(&*u.fns[f as usize].name) && r.reason.contains("layout-changing patch gen 2"), "{} / {}", r.name, r.reason);
+        assert!(r.name.contains(u.fns[f as usize].name()) && r.reason.contains("layout-changing patch gen 2"), "{} / {}", r.name, r.reason);
         let bytes = unsafe { std::slice::from_raw_parts(r.lo as *const u8, (r.hi - r.lo) as usize) };
         assert!(bytes.chunks(4).all(|w| w == &invalid::TRAP[..w.len()]), "f's generation-{gen} code holds the trap throughout");
     }

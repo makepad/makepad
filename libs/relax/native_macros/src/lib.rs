@@ -63,8 +63,8 @@ pub struct Set {
 }
 
 mod bindings;
-// This crate's source stamp (gen.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 // The base set's packages, as the build read them (gen.rs).
 include!(concat!(env!("OUT_DIR"), "/sources.rs"));
 

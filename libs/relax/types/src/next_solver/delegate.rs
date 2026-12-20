@@ -77,13 +77,36 @@ impl Tcx {
     /// DEBLOAT(round9): collection rejects specialization, so every impl is a
     /// leaf and an omitted item uses the trait's definition in every typing mode.
     pub fn fetch_eligible_assoc_item(&self, prog: &Program, trait_assoc_def_id: DefId, impl_def_id: DefId) -> DefId {
+        self.try_fetch_eligible_assoc_item(prog, trait_assoc_def_id, impl_def_id).expect("associated item metadata")
+    }
+
+    pub fn try_fetch_eligible_assoc_item(&self, prog: &Program, trait_assoc_def_id: DefId, impl_def_id: DefId)
+        -> Result<DefId, crate::codedb_types::ReadError> {
+        use crate::codedb_types::ReadError;
         let trait_item = prog.def(trait_assoc_def_id);
-        debug_assert_eq!(self.impl_trait(prog, impl_def_id), Some(trait_item.parent));
-        let imp = &prog.impls[prog.def(impl_def_id).sub as usize];
-        for &item in &imp.items {
-            if prog.trait_item_def_id.get(&item) == Some(&trait_assoc_def_id) { return item; }
+        if let Some(db) = &self.codedb {
+            if db.facts(impl_def_id).is_none() {
+                let query = crate::codedb_types::CandidateQuery {
+                    index: crate::codedb_types::ImplIndex::Trait(trait_item.parent), view: None,
+                };
+                db.candidates(self, prog, query)?;
+            }
+            if self.impl_trait(prog, impl_def_id) != Some(trait_item.parent) { return Err(ReadError::Stale); }
         }
-        trait_assoc_def_id
+        debug_assert_eq!(self.impl_trait(prog, impl_def_id), Some(trait_item.parent));
+        let items = match self.codedb.as_ref().and_then(|db| db.facts(impl_def_id)) {
+            Some(facts) => &*facts.header.items,
+            None => &prog.impls[prog.def(impl_def_id).sub as usize].items[..],
+        };
+        for &item in items {
+            if prog.trait_item_def_id.get(&item) == Some(&trait_assoc_def_id) { return Ok(item); }
+            if !prog.has_def(item) {
+                let d = self.codedb.as_ref().ok_or(ReadError::Unavailable)?.definition(item)?;
+                if d.parent != Some(impl_def_id) { return Err(ReadError::Corrupt); }
+                if d.kind == trait_item.kind && d.name == trait_item.name { return Ok(item); }
+            }
+        }
+        Ok(trait_assoc_def_id)
     }
 }
 

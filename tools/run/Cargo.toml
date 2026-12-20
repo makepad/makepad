@@ -70,6 +70,13 @@ harness = false
 name = "makepad-launcher"
 path = "launcher/main.rs"
 
+[features]
+default = ["test-host"]
+# the provided-crate fixture, built in beside the crates apps use: its tests (fixture/provided_static.sh,
+# the modules harness) need a host that provides it. A distributed build leaves it out
+# (--no-default-features, host/dist_macos.sh)
+test-host = ["dep:relax-provided-fixture"]
+
 [dependencies]
 makepad-git = { path = "../../libs/git" }
 makepad-loader-switch = { path = "../../libs/loader_switch" }
@@ -80,7 +87,7 @@ makepad-run-native-macros = { path = "native_macros" }
 relax-session = { workspace = true }
 makepad-remote = { workspace = true }
 # provided crates (Relax binds their C-shaped fns to this binary's code; loader-core.md section 8)
-relax-provided-fixture = { workspace = true, features = ["host-shims", "wide"] }
+relax-provided-fixture = { workspace = true, features = ["host-shims", "wide"], optional = true }
 
 makepad-live-id = { path = "../../libs/live_id", features = ["host-shims"] }
 makepad-script = { path = "../../platform/script", features = ["host-shims"] }

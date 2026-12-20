@@ -15,24 +15,25 @@ impl CfgSet {
     /// The target the program is read for: the machine Relax runs on (JIT target), or
     /// RELAX_CHECK_TARGET's.
     pub fn host(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
-        // RELAX_CHECK_TARGET=x86_64-pc-windows-gnu: type-check (`makepad check` / `makepad run
-        // --check`, with cargo's `--target` of the same triple) another platform's code from here
-        // and RELAX_CHECK_TARGET=aarch64-apple-darwin / x86_64-unknown-linux-gnu (`makepad host-gen`
-        // reads the provided crates as each target sees them)
-        let mut cs = match sess.options.check_target {
-            crate::options::CheckTarget::WindowsX64 => CfgSet::windows_x64(sess, features),
-            crate::options::CheckTarget::MacosArm64 => CfgSet::macos_arm64(sess, features),
-            crate::options::CheckTarget::LinuxX64 => CfgSet::linux_x64(sess, features),
-            crate::options::CheckTarget::AndroidArm64 => CfgSet::android_arm64(sess, features),
-            crate::options::CheckTarget::IosArm64 => CfgSet::ios_arm64(sess, features),
-            crate::options::CheckTarget::Web(w) => CfgSet::web(sess, w, features),
-            // machine() adds the extra cfgs itself
-            crate::options::CheckTarget::Host => return CfgSet::machine(sess, features),
-        };
-        // cargo with `--target` applies RUSTFLAGS to the target's artifacts only, not to the
-        // proc-macro world (machine()), which Relax builds for here
+        let mut cs = CfgSet::for_target(sess, sess.options.check_target, features);
         cs.set.extend(sess.options.cfgs.iter().cloned());
         cs
+    }
+
+    /// Base target cfgs shared by resolution, target queries and program loading.
+    /// The caller adds any build-specific flags, such as makepad_os.
+    pub fn for_target(sess: &std::sync::Arc<crate::Session>, target: crate::options::CheckTarget, features: &[String]) -> CfgSet {
+        use crate::options::CheckTarget as C;
+        match target {
+            C::Host => Self::machine_base(sess, features),
+            C::WindowsX64 => Self::windows_x64(sess, features),
+            C::MacosArm64 => Self::macos_arm64(sess, features),
+            C::LinuxX64 => Self::linux_x64(sess, features),
+            C::LinuxArm64 => Self::linux_arm64(sess, features),
+            C::AndroidArm64 => Self::android_arm64(sess, features),
+            C::IosArm64 => Self::ios_arm64(sess, features),
+            C::Web(w) => Self::web(sess, w, features),
+        }
     }
 
     /// The machine Relax runs on, whatever RELAX_CHECK_TARGET checks: code Relax itself runs
@@ -626,6 +627,22 @@ pub fn cfg_attr_pred_end(p: Src, a: &Attr) -> usize {
 #[cfg(test)]
 mod tests {
     use super::CfgSet;
+
+    #[test]
+    fn cross_target_cfg_keeps_proc_macros_on_the_build_machine() {
+        use crate::options::CheckTarget;
+        let mut session = crate::Session::default();
+        let target = CheckTarget::from_triple("aarch64-unknown-linux-gnu").unwrap();
+        session.options.check_target = target;
+        session.options.cfgs.push("makepad_os".to_string());
+        let sess = std::sync::Arc::new(session);
+        let app = CfgSet::host(&sess, &[]);
+        let macros = CfgSet::machine(&sess, &[]);
+        assert_eq!(app.triple(), target.triple());
+        assert_eq!(macros.triple(), CheckTarget::Host.triple());
+        assert!(app.has("makepad_os") && app.has("target_arch=aarch64") && app.has("target_os=linux"));
+        assert!(!macros.has("makepad_os"));
+    }
 
     #[test]
     fn linux_arm64_cfg_matches_target_model() {

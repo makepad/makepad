@@ -341,11 +341,11 @@ pub(super) enum ChildDir {
     Real,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 /// `__relax_tool_spawn`'s answer for a refused spawn (Relax tool.rs TOOL_REFUSED)
 pub(super) const TOOL_REFUSED: u64 = u64::MAX;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 /// One entry of the host's wire form (relax-base progenv.rs `encode`): its byte length, `:`,
 /// `NAME=value`, or `NAME` alone for a removal.
 pub(super) fn wire_push(out: &mut Vec<u8>, k: &[u8], v: Option<&[u8]>) {
@@ -370,14 +370,14 @@ pub(super) fn wire_push(out: &mut Vec<u8>, k: &[u8], v: Option<&[u8]>) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 extern "C" {
     fn __relax_spawn_env(edits: *const u8, edits_len: usize, host: *const u8, host_len: usize, flags: u32, out: *mut *const u8, out_len: *mut usize);
     /// relax-base progenv.rs prepared_bin: 1 for a package binary this run prepared
     fn __relax_prepared_bin(path: *const u8, len: usize) -> i32;
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 pub(super) fn encode_spawn_env_edits(env: &[(OsString, Option<OsString>)]) -> Vec<u8> {
     let mut edits: Vec<u8> = Vec::new();
     for (k, v) in env {
@@ -386,7 +386,7 @@ pub(super) fn encode_spawn_env_edits(env: &[(OsString, Option<OsString>)]) -> Ve
     edits
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 impl Command {
     /// Build the child environment using the host policy, then decode its native representation.
     fn envp(&self, self_exec: bool, dir: &ChildDir, host: &[(OsString, OsString)]) -> io::Result<imp::Envp> {

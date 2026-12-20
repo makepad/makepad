@@ -57,7 +57,11 @@ impl IdIndex {
 const INTERN_SHARDS: usize = 64;
 const LOCAL_BITS: u32 = 26;
 const SHARD_CAP: usize = 1 << 20;
-const GLOBAL_SHARDS: usize = 64;
+const GLOBAL_SHARDS: usize = INTERN_SHARDS;
+const SHARD_MIX: u32 = 0x9e37_79b9;
+const _: () = assert!(INTERN_SHARDS == 1 << (u32::BITS - LOCAL_BITS) && SHARD_MIX % 2 == 1);
+
+fn local_index(id: u32) -> usize { (id & ((1 << LOCAL_BITS) - 1)) as usize }
 
 struct InternShard<T> {
     items: crate::conc::AppendVec<T>,
@@ -95,7 +99,7 @@ impl<T: Eq + std::hash::Hash> InternTable<T> {
     }
 
     fn get(&self, id: u32) -> &T {
-        &self.0[(id >> LOCAL_BITS) as usize].items[(id & ((1 << LOCAL_BITS) - 1)) as usize]
+        &self.0[(id >> LOCAL_BITS) as usize].items[local_index(id)]
     }
     fn len(&self) -> usize { self.0.iter().map(|s| s.items.len()).sum() }
     fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flat_map(|s| s.items.iter()) }
@@ -117,7 +121,7 @@ impl Default for SolverCache {
 
 #[derive(Clone)]
 pub(super) struct ProofTreeCacheEntry {
-    pub result: u32, pub final_revision: super::inspect::Probe,
+    pub result: u32, pub final_revision: std::sync::Arc<super::inspect::Probe>,
     pub required_depth: graph::RequiredDepth, pub dep_node: crate::query::DepNodeIndex,
     pub misses: std::sync::Arc<Vec<(u32, String)>>,
 }
@@ -139,7 +143,7 @@ impl SolverCache {
         out.push((format!("solver results AppendVec ({}; entry {} B; chunks {} B + vecs)", n, size_of::<(QueryResult, AccessedOpaques)>(), chunks), (chunks + deep) as u64));
         let (m, b) = self.results.index_stats();
         out.push((format!("solver result_ids map ({})", m), b as u64));
-        let (m, b) = self.proof_trees.mem_stats(|_, e| inspect::probe_bytes(&e.final_revision));
+        let (m, b) = self.proof_trees.mem_stats(|_, e| 2 * size_of::<usize>() + size_of::<inspect::Probe>() + inspect::probe_bytes(&e.final_revision));
         out.push((format!("solver proof_trees ({}; ProofTreeCacheEntry {} B + Probe tree; Probe {} B, ProbeStep {} B, CanonicalState {} B, canonical Response {} B)", m, size_of::<ProofTreeCacheEntry>(), size_of::<inspect::Probe>(), size_of::<inspect::ProbeStep>(), size_of::<inspect::CanonicalState>(), size_of::<canonical::Canonical<Response>>()), b as u64));
         let (m, b) = self.adt_trait_summaries.mem_stats(|_, (rule, misses, _)| {
             let deps = match rule { super::adt_summary::ParamRule::Deps { deps, .. } => std::mem::size_of_val(&**deps), _ => 0 };
@@ -153,7 +157,7 @@ impl SolverCache {
     }
     pub(crate) fn len(&self) -> usize { self.inputs.len() + self.proof_trees.len() + self.adt_trait_summaries.len() }
     /// Drops the proof trees (each is read while one diagnostic or opaque type is worked out; a
-    /// reader has its own copy). Returns how many went.
+    /// reader holds the shared root until it finishes). Returns how many went.
     pub(crate) fn clear_proof_trees(&self) -> usize {
         let n = self.proof_trees.len();
         if n != 0 { self.proof_trees.clear(); }
@@ -167,7 +171,7 @@ impl SolverCache {
         let inputs = self.inputs.len() * (size_of::<CanonicalQueryInput>() + 48);
         let results = self.results.len() * (size_of::<(QueryResult, AccessedOpaques)>() + 64);
         let index = self.inputs.index_stats().1 + self.results.index_stats().1;
-        let trees = self.proof_trees.len() * (size_of::<ProofTreeCacheEntry>() + 4 * size_of::<inspect::Probe>());
+        let trees = self.proof_trees.len() * (size_of::<ProofTreeCacheEntry>() + 5 * size_of::<inspect::Probe>());
         let global: usize = self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() * 96;
         inputs + results + index + trees + global + self.adt_trait_summaries.len() * size_of::<super::adt_summary::CachedSummary>()
     }
@@ -175,9 +179,11 @@ impl SolverCache {
     pub(crate) fn global_shard_alignment(&self) -> usize {
         std::mem::align_of_val(&self.global_cache[0])
     }
-    /// Mix the high interner tag and the sequential local index into the high shard bits.
+    /// For a fixed local index, adding a tag adds tag * SHARD_MIX to
+    /// the high bits modulo GLOBAL_SHARDS. The odd multiplier permutes
+    /// the tags, so the local index alone is unique within each shard.
     fn global_shard(input: u32) -> usize {
-        (input.wrapping_mul(0x9e37_79b9) >> (u32::BITS - GLOBAL_SHARDS.ilog2())) as usize
+        (input.wrapping_mul(SHARD_MIX) >> (u32::BITS - GLOBAL_SHARDS.ilog2())) as usize
     }
     fn global(&self, input: u32) -> relax_session::sync::MutexGuard<'_, graph::GlobalCache> {
         crate::solver_work::count(crate::solver_work::SOLVER_GLOBAL_LOCKS);
@@ -202,9 +208,20 @@ fn result_has_scratch(result: &QueryResult) -> bool {
         || c.opaque_types.iter().any(|(k, t)| k.args.is_scratch() || t.is_scratch())
         || c.normalization_nested_goals.iter().any(|(_, g)| g.has_scratch())
 }
-pub struct SolverDelegate<'a> { pub limit: crate::tcx::RecursionLimit, pub tcx: &'a Tcx, pub prog: &'a Program, pub cause: super::fulfill::ObligationCause }
+pub struct SolverDelegate<'a> {
+    pub limit: crate::tcx::RecursionLimit,
+    pub tcx: &'a Tcx,
+    pub prog: &'a Program,
+    pub cause: super::fulfill::ObligationCause,
+    // A failed nested probe cannot prove absence, even if another probe succeeds.
+    pub(super) read_error: Option<crate::codedb_types::ReadError>,
+}
 impl<'a> SolverDelegate<'a> {
-    pub fn new(tcx: &'a Tcx, prog: &'a Program) -> Self { Self { tcx, prog, limit: Default::default(), cause: Default::default() } }
+    pub fn new(tcx: &'a Tcx, prog: &'a Program) -> Self { Self { tcx, prog, limit: Default::default(), cause: Default::default(), read_error: None } }
+    pub(super) fn read_failed(&mut self, error: crate::codedb_types::ReadError) -> NoSolution {
+        self.read_error.get_or_insert(error);
+        NoSolution
+    }
     pub fn input(&mut self, input: CanonicalQueryInput) -> u32 {
         debug_assert!(!input.has_scratch(), "relax: scratch id in a cached solver input: {input:?}");
         self.tcx.queries.solver.inputs.intern(input, true)
@@ -280,7 +297,7 @@ impl SolverDelegate<'_> {
             let (id, required_depth) = SearchGraph::evaluate_root_goal_for_proof_tree(self, root_depth, input, &mut inspect);
             let (_, accessed_opaques) = self.result(id); assert!(!accessed_opaques.might_rerun());
             let mut tree = inspect.unwrap(); tree.prune_unreachable();
-            (id, tree, required_depth)
+            (id, std::sync::Arc::new(tree), required_depth)
         }));
         let entry = ProofTreeCacheEntry { result, final_revision, required_depth, dep_node, misses };
         self.tcx.queries.solver.proof_trees.insert((input, root_depth), entry.clone()); entry
@@ -345,6 +362,17 @@ mod intern_tests {
     use crate::mir::build::pattern::tests::{named, program};
     use crate::tcx::TypingMode;
     use crate::types::{RegionArgsId, TyKind};
+
+    #[test]
+    fn instance_solver_cache_local_index_is_unique_per_shard() {
+        for local in [0, 1, 255, 256, 4095, 4096, (1 << LOCAL_BITS) - 1] {
+            let mut seen = [false; GLOBAL_SHARDS];
+            for tag in 0..INTERN_SHARDS as u32 {
+                let shard = SolverCache::global_shard((tag << LOCAL_BITS) | local);
+                assert!(!std::mem::replace(&mut seen[shard], true));
+            }
+        }
+    }
 
     #[test]
     fn solver_cache_64_shards_concurrent_intern_roundtrip() {

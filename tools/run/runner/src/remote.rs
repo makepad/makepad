@@ -133,11 +133,19 @@ fn remote_usage() -> i32 {
     eprintln!("usage: {tool} remote add <name> --ssh <user@host> [--tool <path on that host>] [--env NAME=value ...]", tool = relax_compiler::tool_name());
     eprintln!("       {tool} remote pair <name> [--hub <host:port>] [--print | --adb | --ssh <user@host>]", tool = relax_compiler::tool_name());
     eprintln!("       {tool} remote list", tool = relax_compiler::tool_name());
+    eprintln!("       {tool} remote app <pid|socket|endpoint-file> <command> [k=v ...]   (a running app's commands; `help` lists them)", tool = relax_compiler::tool_name());
+    eprintln!("       {tool} remote mcp <pid|app-name|host:pid|endpoint-file> [--no-builtins] [--webmcp] [--caller-env NAME] [--launch <program> [args...]]   (stdio MCP server)", tool = relax_compiler::tool_name());
     2
 }
 
 /// `makepad remote add|pair|list`: the hosts registry (`~/.config/makepad/remote/hosts.toml`).
+/// `makepad remote app|mcp`: makepad-remote's app client and MCP server, built into this binary.
 pub fn remote(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("app") if args.len() >= 2 => return makepad_remote::app::run_command_line(&args[1], &args[2..]),
+        Some("mcp") if args.len() >= 2 => return makepad_remote::mcp::run_command_line(&args[1..]),
+        _ => {}
+    }
     let run = || -> Result<(), String> {
         match args.first().map(String::as_str) {
             Some("add") => {

@@ -99,7 +99,7 @@ fn patched_callee_while_callers_run() {
     call(start, &mut x as *mut u64 as u64);
     // the callers run; leaf has code, and its thunk jumps straight to it
     let old = u.fns[leaf as usize].code;
-    assert!(u.fns[leaf as usize].compiled);
+    assert!(u.fns[leaf as usize].is_compiled());
     assert_eq!(head(&u, leaf), head_for(&u, leaf, old), "the thunk head jumps to leaf's code");
     // a live patch replaces leaf while four threads keep calling it
     let old_file = u.prog.def(d_leaf).file;

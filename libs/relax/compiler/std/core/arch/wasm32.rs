@@ -24,6 +24,7 @@ pub fn memory_grow<const MEM: u32>(delta: usize) -> usize {
 
 extern "C" {
     fn relax_web_atomic_wait32(addr: *mut i32, expected: i32, timeout_ns: i64) -> i32;
+    fn relax_web_atomic_wait64(addr: *mut i64, expected: i64, timeout_ns: i64) -> i32;
     fn relax_web_atomic_notify(addr: *mut i32, count: u32) -> u32;
 }
 
@@ -32,6 +33,12 @@ extern "C" {
 #[inline]
 pub unsafe fn memory_atomic_wait32(ptr: *mut i32, expression: i32, timeout_ns: i64) -> i32 {
     relax_web_atomic_wait32(ptr, expression, timeout_ns)
+}
+
+/// `memory.atomic.wait64`: `memory_atomic_wait32` of a 64-bit value.
+#[inline]
+pub unsafe fn memory_atomic_wait64(ptr: *mut i64, expression: i64, timeout_ns: i64) -> i32 {
+    relax_web_atomic_wait64(ptr, expression, timeout_ns)
 }
 
 /// `memory.atomic.notify`: wakes up to `waiters` threads blocked on `ptr`; how many woke.

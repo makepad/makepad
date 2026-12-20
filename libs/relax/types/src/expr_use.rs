@@ -461,6 +461,18 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
                 let named: Vec<_> = self.body.fmt_named.iter().filter_map(|((ce, _), r)| if *ce == e.0 { if let Res::Local(l) = r { Some(*l) } else { None } } else { None }).collect();
                 for l in named { self.delegate.borrow(self.local(l, e), BorrowKind::Imm); }
             }
+            // rustc ExprKind::InlineAsm: an input is consumed, an output written, a label block
+            // walked. `inout(reg) x` (one expression for both) only writes: its place must be
+            // initialized, but nothing moves out of it. `const` and `sym` read no place.
+            "asm" | "naked_asm" => {
+                let Some(asm) = ma.asm.get() else { return };
+                for op in self.ast().list(asm.ops).to_vec() {
+                    if matches!(op.dir, AsmDir::Const | AsmDir::Sym) { continue; }
+                    let (input, output) = (op.input.get(), op.output.get());
+                    if let Some(x) = input.filter(|_| input != output) { self.consume_expr(x); }
+                    if let Some(x) = output { self.use_expr(x, Access::Mutate); }
+                }
+            }
             "cfg" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne" => (),
             _ => self.errors.push((e.0, "unexpanded macro use semantics")),
         }
@@ -522,5 +534,31 @@ mod tests {
         assert!(v.errors.is_empty()); assert_eq!(v.delegate.0.len(), 1);
         assert_eq!(v.delegate.0[0].1, "copy");
         assert_eq!(v.delegate.0[0].0.projections, vec![(Projection::Field(0, 0), tcx.tys.bool_)]);
+    }
+    #[test]
+    fn asm_operands_are_consumed_and_written() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(sess); let tcx = crate::tcx::Tcx::new();
+        let src = b"fn f() { asm!(\"\", in(reg) a, inout(reg) b, inout(reg) c => d, out(reg) _, lateout(reg) e, const 1); }";
+        let pf = crate::parser::parse_owned(sess, src.to_vec(), 2021).unwrap();
+        let mac = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::Mac(_))).unwrap() as u32);
+        let mut locals: Vec<_> = pf.ast.exprs.iter().enumerate().filter(|(_, e)| matches!(e.kind(), ExprKind::Path(_)))
+            .map(|(i, e)| (pf.src[e.lo as usize] as char, i as u32)).filter(|(c, _)| ('a'..='e').contains(c)).collect();
+        locals.sort_unstable(); locals.dedup_by_key(|l| l.0);
+        assert_eq!(locals.len(), 5);
+        let n = pf.ast.exprs.len(); prog.files.push(std::sync::Arc::new(pf));
+        let mut b = Body::empty(crate::program::NO_DEF, vec![], 0, tcx.tys.unit);
+        b.expr_ty = vec![tcx.tys.bool_; n].into();
+        for (l, &(_, e)) in locals.iter().enumerate() {
+            b.locals.push(crate::typeck::Local { name: 0, ty: tcx.tys.bool_, mutable: true, pat: 0 });
+            b.res.insert(e, Res::Local(l as u32));
+        }
+        let state = crate::tcx::EvalState::new();
+        let cx = crate::tcx::EvalCx::new(&prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &state);
+        let mut v = ExprUseVisitor { tcx: &tcx, cx: &cx, body: &b, delegate: Events::default(), errors: Vec::new() };
+        v.consume_expr(mac);
+        assert!(v.errors.is_empty(), "{:?}", v.errors);
+        let seen: Vec<_> = v.delegate.0.iter().map(|(p, how)| (p.root, *how)).collect();
+        assert_eq!(seen, [(0, "copy"), (1, "mutate"), (2, "copy"), (3, "mutate"), (4, "mutate")]);
     }
 }

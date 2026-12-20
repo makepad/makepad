@@ -34,7 +34,7 @@ fn module_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("RELAX_MODULE_TRACE").is_some())
 }
 
-fn note_module_crate(krate: u32) {
+pub(crate) fn note_module_crate(krate: u32) {
     let mut v = MODULE_CRATES.lock().unwrap_or_else(|e| e.into_inner());
     if !v.contains(&krate) {
         crate::zone_alloc::kept_with(|| v.push(krate));
@@ -381,6 +381,14 @@ pub(crate) struct Added {
 /// refuse the load or not. `tolerant` (an app's crates: a boot goes on after unresolved imports):
 /// the declarations are collected whatever the diagnostics.
 pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool, domain: Option<crate::domain::DomainId>) -> Result<Added, Vec<String>> {
+    let _fw = jit::front_write();
+    crate::run::preserve_collected_boot(&mut *up);
+    add_crates_held(up, new, tolerant, domain)
+}
+
+/// The caller holds the front write through collection and publication of the
+/// crate indices. No reader may see the new imports without their declarations.
+pub(crate) unsafe fn add_crates_held(up: *mut Unit, new: &[NewCrate], tolerant: bool, domain: Option<crate::domain::DomainId>) -> Result<Added, Vec<String>> {
     let u = &mut *up;
     let tr = module_trace();
     let mut marks: Vec<(&str, std::time::Instant)> = vec![("", std::time::Instant::now())];
@@ -390,12 +398,10 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
     let f0 = u.prog.files.len();
     let mut crates: Vec<u32> = Vec::new();
     {
-        let _fw = jit::front_write();
-        crate::run::preserve_collected_boot(u);
         u.tcx.collect_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         u.publish_owner_verdicts();
         // parsed on this thread (no parse workers for one small crate)
-        let single_before = crate::preload::SINGLE.with(|s| s.replace(true));
+        let _single = crate::pmhost::SingleLoad::when(true);
         let mut failed = None;
         for (done, nc) in new.iter().enumerate() {
             if domain.is_some() { crate::run_state::progress(domain, crate::run_state::Phase::Parse,
@@ -420,8 +426,6 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
                 }
             }
         }
-        // as it was: a world build's single-thread load may hold it (pmhost SingleLoad)
-        crate::preload::SINGLE.with(|s| s.set(single_before));
         marks.push(("parse", std::time::Instant::now()));
         if let Some(e) = failed {
             u.prog.reclaim_caches();
@@ -439,12 +443,8 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
     // host) are not the module's errors. Only diagnostics in the module's files refuse it.
     let mine: Vec<String> = (f0..u.prog.files.len()).map(|f| u.prog.file_paths[f].clone()).collect();
     let mut errs: Vec<String> = u.prog.errors[e0..].iter().filter(|e| mine.iter().any(|p| e.starts_with(p.as_str()))).cloned().collect();
-    {
-        // (Program.errors is read off the owner under a front read: a mid-run encode)
-        let _fw = jit::front_write();
-        u.prog.errors.truncate(e0);
-        u.prog.errors.extend(errs.iter().cloned());
-    }
+    u.prog.errors.truncate(e0);
+    u.prog.errors.extend(errs.iter().cloned());
     // imports of the module that did not resolve (a macro import stays open by design: macros
     // resolve by name at the call)
     for i in u.prog.open_reportable_imports(i0) {
@@ -454,14 +454,7 @@ pub(crate) unsafe fn add_crates(up: *mut Unit, new: &[NewCrate], tolerant: bool,
             errs.push(format!("{}:{}:{}: unresolved import -- name a crate the module depends on", u.prog.file_paths[im.file as usize], l, c));
         }
     }
-    if let Some(id) = domain {
-        // Observe cancellation between loading and collection, but finish collecting what is
-        // already in the shared program. Leaving half-published crates would corrupt later
-        // starts and concurrent lazy compilation. The caller records them, then stops.
-        let _ = crate::domain::compile_phase(id, "collect");
-    }
     if errs.is_empty() || tolerant {
-        let _fw = jit::front_write();
         // collect_added also drains diagnostics queued by background checks of the host.
         // As for resolve_imports above, only errors in this module's files refuse its load.
         errs.extend(u.tcx.collect_added(&u.prog, &defs, true).into_iter().filter(|e| mine.iter().any(|p| e.starts_with(p.as_str()))));
@@ -599,7 +592,7 @@ unsafe fn compile_all(up: *mut Unit, roots: Vec<u32>, mine: &dyn Fn(&Unit, u32) 
     for (id, r) in built {
         match r {
             Ok(c) => {
-                jit::install_first(up, id, &c.0, c.1, &c.2);
+                jit::install_first(up, id, &c.0, c.1, &c.2, c.3);
             }
             Err(e) => {
                 jit::install_failed(up, id, &e);
@@ -619,7 +612,7 @@ unsafe fn load(up: *mut Unit, name: &str, path: &str, deps: &[String], sandbox: 
     note_module_crate(krate);
     let u = &mut *up;
     let roots: Vec<u32> = root_fns(u, &defs).into_iter().map(|d| u.fn_id(FnKey::Inst(d, Vec::new()))).collect();
-    let mine = |u: &Unit, id: u32| match &u.fns[id as usize].key {
+    let mine = |u: &Unit, id: u32| match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => u.prog.def(*d).krate == krate,
         FnKey::Closure(file, _, _) => u.prog.file_crate.get(*file as usize) == Some(&krate),
         _ => false,
@@ -904,7 +897,7 @@ pub(crate) unsafe fn load_in_module(up: *mut Unit, parent: u32, name: &str, v: c
         return fail(up, None, errs);
     }
     let roots: Vec<u32> = root_fns(u, &defs).into_iter().map(|d| u.fn_id(FnKey::Inst(d, Vec::new()))).collect();
-    let mine = |u: &Unit, id: u32| match &u.fns[id as usize].key {
+    let mine = |u: &Unit, id: u32| match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => mine_file(&u.prog.file_paths[u.prog.def(*d).file as usize]),
         FnKey::Closure(file, _, _) => u.prog.file_paths.get(*file as usize).is_some_and(|p| mine_file(p)),
         _ => false,

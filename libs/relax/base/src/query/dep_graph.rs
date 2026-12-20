@@ -88,7 +88,7 @@ impl<T> IndexMut<usize> for Chunks<T> {
     fn index_mut(&mut self, index: usize) -> &mut T { &mut self.chunks[index / CHUNK][index % CHUNK] }
 }
 
-fn hash(value: &impl Hash) -> u64 {
+pub(super) fn hash(value: &impl Hash) -> u64 {
     let mut h = FxHasher::default();
     value.hash(&mut h);
     h.finish()
@@ -293,30 +293,34 @@ impl AnonIndex {
 // Buckets contain only indices. The authoritative key is in the indexed store,
 // so growing a table never copies identities or fingerprints.
 #[derive(Default)]
-struct IndexTable {
+pub(super) struct IndexTable {
     buckets: Vec<u32>,
     len: usize,
 }
 const NONE: u32 = u32::MAX;
 
 impl IndexTable {
-    fn get(&self, hash: u64, equal: impl Fn(u32) -> bool) -> Option<u32> {
-        if self.buckets.is_empty() { return None; }
+    /// Return the stored index or the vacant bucket to fill on a miss.
+    pub(super) fn probe(&self, hash: u64, equal: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        if self.buckets.is_empty() { return Err(0); }
         let mut slot = hash as usize & (self.buckets.len() - 1);
         loop {
             let index = self.buckets[slot];
-            if index == NONE { return None; }
-            if equal(index) { return Some(index); }
+            if index == NONE { return Err(slot); }
+            if equal(index) { return Ok(index); }
             slot = (slot + 1) & (self.buckets.len() - 1);
         }
     }
-    fn insert(&mut self, index: u32, hash: u64, rehash: impl Fn(u32) -> u64) {
+    pub(super) fn insert(&mut self, slot: usize, index: u32, hash: u64, rehash: impl Fn(u32) -> u64) {
         if (self.len + 1) * 4 > self.buckets.len() * 3 {
             let size = (self.buckets.len() * 2).max(16);
             let old = std::mem::replace(&mut self.buckets, vec![NONE; size]);
             for index in old.into_iter().filter(|&i| i != NONE) { self.place(index, rehash(index)); }
+            self.place(index, hash);
+        } else {
+            debug_assert_eq!(self.buckets[slot], NONE);
+            self.buckets[slot] = index;
         }
-        self.place(index, hash);
         self.len += 1;
     }
     fn place(&mut self, index: u32, hash: u64) {
@@ -324,7 +328,7 @@ impl IndexTable {
         while self.buckets[slot] != NONE { slot = (slot + 1) & (self.buckets.len() - 1); }
         self.buckets[slot] = index;
     }
-    fn bytes(&self) -> usize { self.buckets.capacity() * 4 }
+    pub(super) fn bytes(&self) -> usize { self.buckets.capacity() * 4 }
 }
 
 #[derive(Default)]
@@ -335,11 +339,14 @@ struct Fingerprints {
 impl Fingerprints {
     fn intern(&mut self, value: Fingerprint) -> u32 {
         let h = hash(&value);
-        if let Some(index) = self.index.get(h, |i| self.values[i as usize] == value) { return index; }
+        let slot = match self.index.probe(h, |i| self.values[i as usize] == value) {
+            Ok(index) => return index,
+            Err(slot) => slot,
+        };
         let index = u32::try_from(self.values.len()).expect("query fingerprint index overflow");
         assert_ne!(index, NONE, "query fingerprint index overflow");
         self.values.push(value);
-        self.index.insert(index, h, |i| hash(&self.values[i as usize]));
+        self.index.insert(slot, index, h, |i| hash(&self.values[i as usize]));
         index
     }
 }
@@ -433,7 +440,7 @@ pub(super) struct DepGraph {
     fingerprints: Fingerprints,
     live_edges: usize,
     last_edges: Range<usize>,
-    pub errors: HashMap<DepNodeIndex, (u64, QueryError)>,
+    pub errors: HashMap<QueryId, (u64, QueryError)>,
     wide_revisions: HashMap<DepNodeIndex, [u64; 2]>,
     wide_edges: HashMap<DepNodeIndex, Range<usize>>,
 }
@@ -533,13 +540,13 @@ impl DepGraph {
             return Ok(index);
         }
         let h = hash(&identity);
-        if self.identities.get(h, |i| self.identity(DepNodeIndex(i)) == identity).is_some() {
+        let Err(slot) = self.identities.probe(h, |i| self.identity(DepNodeIndex(i)) == identity) else {
             return Err(QueryError::IdentityConflict(query));
-        }
+        };
         let index = self.push(Some(query), key, eval_always);
         let nodes = &self.nodes;
         let fingerprints = &self.fingerprints;
-        self.identities.insert(index.0, h, |i| {
+        self.identities.insert(slot, index.0, h, |i| {
             let n = &nodes[i as usize];
             hash(&DepNode { kind: DepKind(nodes.query(DepNodeIndex(i)).unwrap().kind), key_fingerprint: fingerprints.values[n.key_fingerprint as usize] })
         });
@@ -647,7 +654,7 @@ pub(super) fn map_bytes<K, V>(map: &HashMap<K, V>) -> u64 {
 #[derive(Default)]
 pub(super) struct TaskDeps {
     engine: u64,
-    job: Option<DepNodeIndex>,
+    job: Option<QueryId>,
     recording: bool,
     inline: [u32; 16],
     len: usize,
@@ -662,7 +669,7 @@ pub(super) struct TaskReads {
 }
 
 impl TaskDeps {
-    pub fn new(engine: u64, job: Option<DepNodeIndex>, recording: bool) -> RefCell<Self> {
+    pub fn new(engine: u64, job: Option<QueryId>, recording: bool) -> RefCell<Self> {
         RefCell::new(Self { engine, job, recording, ..Self::default() })
     }
 
@@ -720,7 +727,7 @@ pub(super) fn in_context(engine: u64) -> bool {
     with_context(|frame| frame.is_some_and(|frame| frame.borrow().engine == engine))
 }
 
-pub(super) fn current_job(engine: u64) -> Option<DepNodeIndex> {
+pub(super) fn current_job(engine: u64) -> Option<QueryId> {
     with_context(|frame| {
         let task = frame?.borrow();
         assert_eq!(task.engine, engine, "queries cannot read another engine");

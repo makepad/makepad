@@ -15,6 +15,7 @@
 #                     with makepad-launcher installed in the same directory
 #      HOST_CPU       -Ctarget-cpu (default native; a distributable host build would name a cpu)
 #      HOST_JOBS      cargo -j (default 4)
+#      HOST_SYMBOL_ORDER  set to 0 to skip the optional ordered link on macOS and Linux
 #      HOST_TARGET_DIR  cargo target dir (default <root>/target/hostbuild-<mode>: each flavour keeps its own,
 #                     RUSTFLAGS differ between them)
 #      HOST_PGO_DIR   pgo work dir (raw profiles, merged profile; default <root>/local/hostopt/<triple>)
@@ -48,6 +49,50 @@ profdata_tool() {
     echo "$t"
 }
 
+# Only the final makepad link takes an order file. Probe rustc's actual driver
+# first: e.g. having ld.lld installed says nothing about which linker cc uses.
+order_text() {
+    local td=$1
+    shift
+    [ "${HOST_SYMBOL_ORDER:-1}" != 0 ] || return 0
+    local file="$td/symbol_order.txt" flags=()
+    case $triple in
+        *-linux-*) flags=("-Clink-arg=-Wl,--symbol-ordering-file=$file" -Clink-arg=-Wl,--no-warn-symbol-ordering) ;;
+        *-apple-darwin) flags=("-Clink-arg=-Wl,-order_file,$file") ;;
+        *) return 0 ;;
+    esac
+    command -v nm >/dev/null || return 0
+    # Cargo can override the default linker independently of rustc.
+    local linker
+    linker=$(echo "CARGO_TARGET_${triple}_LINKER" | tr '[:lower:]-' '[:upper:]_')
+    [ -z "${!linker:-}" ] || return 0
+    : > "$file" || return 0
+    if ! echo 'fn main() {}' | rustc --target "$triple" --crate-name order_check - -o "$td/order_check" "${flags[@]}" 2>"$td/order_check.log" ||
+        [ -s "$td/order_check.log" ]; then
+        echo "build.sh: linker does not support quiet text ordering"
+        return 0
+    fi
+    # Preserve address order within groups. Rust hashes vary by build, so
+    # use the names from this very link, once each, including local text.
+    if ! LC_ALL=C nm -n "$td/$triple/host/makepad" | LC_ALL=C awk '
+        NR == FNR {
+            if ($1 == "hot") hot[++n] = $2
+            if ($1 == "cold") cold = $2
+            next
+        }
+        NF == 3 && $2 ~ /^[tT]$/ && !seen[$3]++ {
+            for (i = 1; i <= n && $3 !~ hot[i]; i++) {}
+            if ($3 ~ cold) i = n + 2
+            group[i, ++count[i]] = $3
+        }
+        END { for (i = 1; i <= n + 2; i++) for (j = 1; j <= count[i]; j++) print group[i, j] }
+    ' "$here/symbol_order.txt" - > "$file" || [ ! -s "$file" ]; then
+        return 0
+    fi
+    echo "build.sh: ordering $(wc -l < "$file") text symbols for $triple"
+    nice -n 15 cargo rustc "$@" --bin makepad -- "${flags[@]}"
+}
+
 # build <flavour> <extra rustflags> <out>
 build() {
     local flavour=$1 extra=$2 out=$3
@@ -56,8 +101,13 @@ build() {
     mkdir -p "$(dirname "$out")" "$td"
     echo "build.sh: $flavour -> $out (target dir $td, log $log)"
     local t0=$SECONDS
-    if ! ( cd "$root" && RUSTFLAGS="-Ctarget-cpu=$cpu -Z allow-features= $extra" nice -n 15 cargo build --profile host \
-        --target "$triple" -p makepad-run --bin makepad --bin makepad-launcher -j "$jobs" --target-dir "$td" ) > "$log" 2>&1; then
+    local args=(--profile host --target "$triple" -p makepad-run -j "$jobs" --target-dir "$td")
+    if ! (
+        cd "$root" || exit 1
+        export RUSTFLAGS="-Ctarget-cpu=$cpu -Z allow-features= $extra"
+        nice -n 15 cargo build "${args[@]}" --bin makepad --bin makepad-launcher || exit 1
+        if [ "$flavour" != gen ]; then order_text "$(cd "$td" && pwd)" "${args[@]}"; fi
+    ) > "$log" 2>&1; then
         grep -E '^(warning|error)' "$log" | head -20; echo "build.sh: $flavour build FAILED (log $log)" >&2; exit 3
     fi
     echo "build.sh: $flavour built in $((SECONDS - t0)) s"
@@ -66,6 +116,9 @@ build() {
     mv "$launcher.new" "$launcher"
     cp "$td/$triple/host/makepad" "$out.new"
     mv "$out.new" "$out"
+    if [ "$out" = "$root/target/host/makepad" ] && [ -f "$root/target/release/makepad" ] && [ "$root/target/release/makepad" -ot "$out" ]; then
+        rm -f "$root/target/release/makepad" "$root/target/release/makepad.d"
+    fi
 }
 
 case $mode in

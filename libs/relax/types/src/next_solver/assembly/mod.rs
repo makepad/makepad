@@ -182,10 +182,10 @@ impl EvalCtxt<'_, '_> {
         // under the self type's head (`?int` / `?float`: the integer / float heads), then the
         // blanket impls, of the goal's polarity, visible here and with a matching 2nd type argument.
         let wanted_negative = matches!(goal, GoalKind::Trait(TraitClause { polarity: ClausePolarity::Negative, .. }));
-        tcx.trait_dispatch.for_each_relevant_impl(tcx, prog, &tr, wanted_negative, self.delegate.impl_view, |imp| {
+        tcx.trait_dispatch.try_for_each(tcx, prog, &tr, wanted_negative, self.delegate.impl_view, |imp| {
             if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes))? { candidates.push(candidate); }
             Ok(())
-        })
+        }).map_err(|e| self.solver.read_failed(e))?
     }
     pub(super) fn consider_impl_candidate(&mut self, env: &ParamEnvId, goal: &GoalKind, entry: super::dispatch::ImplEntry,
         then: impl FnOnce(&mut EvalCtxt<'_, '_>) -> QueryResultOrRerunNonErased) -> Result<Option<Candidate>, NoSolutionOrRerunNonErased> {

@@ -524,7 +524,7 @@ pub fn is_sandboxed_slot(u: &Unit, id: u32) -> bool {
     let ahead = crate::jit::lower_ahead_fn_key(id);
     let key = match &ahead {
         Some(k) => k,
-        None if (id as usize) < u.fns.len() => &u.fns[id as usize].key,
+        None if (id as usize) < u.fns.len() => u.fns[id as usize].key(),
         None => return false,
     };
     let k = match key {
@@ -571,11 +571,14 @@ pub fn is_wrapper_crate(u: &Unit, krate: u32) -> bool {
 
 /// The twin of slot `base` (created on first use; its sandbox thunk when it is taken as a value).
 pub unsafe fn twin(up: *mut Unit, base: u32) -> u32 {
-    if let Some(t) = with_sb(&*up, |s| s.twins.get(&base).copied()) {
+    twin_with(&*up, base, Unit::fn_id)
+}
+
+pub(crate) fn twin_with(u: &Unit, base: u32, slot: fn(&Unit, FnKey) -> u32) -> u32 {
+    if let Some(t) = with_sb(u, |s| s.twins.get(&base).copied()) {
         return t;
     }
-    let u = &mut *up;
-    let t = u.fn_id(FnKey::Sandbox(base));
+    let t = slot(u, FnKey::Sandbox(base));
     with_sb(u, |s| s.twins.insert(base, t));
     t
 }
@@ -675,6 +678,20 @@ pub fn ready(u: &Unit) -> bool {
 /// Unit `u`'s confinement domain (its sandbox must be set up).
 pub(crate) fn domain(u: &Unit) -> &'static str {
     with_sb(u, |s| s.domain)
+}
+
+/// What unit `u`'s sandbox makes of its twins' code beyond what the code's own key says: part of
+/// the key a twin is stored under (cache/pool_live.rs).
+pub(crate) fn hash_policy(u: &Unit, h: &mut crate::sip::Sip128) {
+    let options = &u.prog.session.options;
+    let (domain, fuel, clean_up) = with_sb(u, |s| (s.domain, s.fuel, s.clean_up));
+    h.str(domain);
+    for part in [fuel, cleans(options, clean_up), options.sandbox_fuel, options.sandbox_nocheck] { h.u8(part.into()); }
+}
+
+/// Whether twins get the O1 clean-up of their masks (`transform` says why not always).
+fn cleans(options: &relax_session::options::Options, clean_up: bool) -> bool {
+    options.sandbox_opt.unwrap_or_else(|| clean_up || !jit::TIER1_ENABLED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The symbol of twin `t`'s sandbox thunk (given out on first use).
@@ -2299,7 +2316,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
         match i {
             Inst::Call(Callee::Host(_) | Callee::CHost(..), ..) => 32,
             Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), ..)
-                if matches!(&u.fns[*id as usize].key, FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn || !sandboxed.contains(&u.prog.def(*d).krate)) => 32,
+                if matches!(u.fns[*id as usize].key(), FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn || !sandboxed.contains(&u.prog.def(*d).krate)) => 32,
             _ => 1,
         }
     }).sum::<i64>()).collect();
@@ -2471,6 +2488,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                     }
                 }
                 Inst::VGather(..) | Inst::VTbl(..) => return Err(format!("{}: vector gathers are not available to sandboxed code", f.name)),
+                Inst::VMaskLoad(..) | Inst::VMaskStore(..) => return Err(format!("{}: masked vector accesses are not available to sandboxed code", f.name)),
                 Inst::Load(mm, d, base, off) => {
                     let (b2, o2) = mask(f, &mut insts, &mut pos, &mut cache, base, off);
                     emit(Inst::Load(mm, d, b2, o2), &mut insts, &mut pos);
@@ -2487,7 +2505,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
                     let (b2, o2) = mask(f, &mut insts, &mut pos, &mut cache, base, off);
                     emit(Inst::VStore(b2, o2, src), &mut insts, &mut pos);
                 }
-                Inst::LoadX(..) | Inst::StoreX(..) => return Err(format!("{}: indexed address forms before the sandbox transform", f.name)),
+                Inst::LoadX(..) | Inst::StoreX(..) | Inst::VLoadX(..) | Inst::VStoreX(..) => return Err(format!("{}: indexed address forms before the sandbox transform", f.name)),
                 Inst::AtomicLoad(mm, o, d, a) => {
                     let (b2, _) = mask(f, &mut insts, &mut pos, &mut cache, a, 0);
                     emit(Inst::AtomicLoad(mm, o, d, b2), &mut insts, &mut pos);
@@ -2628,8 +2646,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(),
     // kernel: +25% with the clean-up, +0.5% without); hot twins retain this confined RIR for
     // O3, whose full pipeline and register allocation perform the clean-up there.
     // RELAX_SANDBOX_OPT=0/1 forces it either way.
-    let opt = options.sandbox_opt.unwrap_or_else(|| with_sb(&*up, |s| s.clean_up) || !jit::TIER1_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
-    if opt {
+    if cleans(options, with_sb(&*up, |s| s.clean_up)) {
         relax_backend::passes::simplify(options, f, None, true, true);
         relax_backend::passes::licm(options, f);
         relax_backend::passes::simplify(options, f, None, true, true);
@@ -2698,7 +2715,7 @@ fn mask_fn(u: &Unit, f: &mut Func, insts: &mut Vec<Inst>, pos: &mut Vec<u64>, p:
 /// crate (non-generic only), else the callee's twin.
 unsafe fn call_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>, allow: Allow) -> Result<u32, String> {
     let u = &*up;
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, args) => {
             let def = u.prog.def(*d);
             if def.kind == DefKind::ForeignFn {
@@ -2786,7 +2803,7 @@ fn carries_code(u: &Unit, t: crate::types::TyId, seen: &mut HashSet<crate::types
 /// A fn value in a twin: the twin's sandbox thunk (host API fns cannot be taken as values).
 unsafe fn fn_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>) -> Result<u32, String> {
     let u = &*up;
-    if let FnKey::Inst(d, _) = &u.fns[id as usize].key {
+    if let FnKey::Inst(d, _) = u.fns[id as usize].key() {
         let def = u.prog.def(*d);
         if def.kind == DefKind::ForeignFn || !sandboxed.contains(&def.krate) {
             return Err(format!("takes `{}` as a fn value: host and C functions cannot be fn values in a sandboxed module", u.prog.def_path(*d)));
@@ -2834,7 +2851,7 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
     }
     {
         let u = &*up;
-        if let FnKey::Inst(d, _) = &u.fns[base as usize].key {
+        if let FnKey::Inst(d, _) = u.fns[base as usize].key() {
             if u.prog.def(*d).kind == DefKind::ForeignFn {
                 return Err(format!("a sandboxed module reached the C function `{}`", u.prog.def_path(*d)));
             }

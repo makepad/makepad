@@ -43,6 +43,7 @@ fn a_reinstall_loop_stops_at_the_lean_point_and_first_code_still_installs() {
         // `one` built again and again, into a window with room for a few of its versions past
         // what the slots' first code took
         let (code, map, relocs) = unsafe { compile_fn(up, one) }.unwrap();
+        assert!(unsafe { prewarm_code_room(up) }, "an empty window has room for a background walk");
         u.shrink_code_window(u.first_room() + 8 * code.len() as u64);
         let mut installs = 0;
         while !u.lean_now() && installs < 1000 {
@@ -50,6 +51,7 @@ fn a_reinstall_loop_stops_at_the_lean_point_and_first_code_still_installs() {
             installs += 1;
         }
         assert!(u.lean_now(), "{} installs and the window is not lean: {}", installs, u.window_line());
+        assert!(!unsafe { prewarm_code_room(up) }, "a walk would take what the opened apps still need");
         let left = u.code_end - u.code_next.load(Ordering::Relaxed);
         assert!(left > 0 && left < u.first_room(), "the lean point is where less is left than first code took: {} B left, {}", left, u.window_line());
         // from here on `one` keeps its code: no window byte, no version
@@ -60,12 +62,12 @@ fn a_reinstall_loop_stops_at_the_lean_point_and_first_code_still_installs() {
         assert_eq!((u.fns[one as usize].version, u.code_next.load(Ordering::Relaxed)), (version, used), "re-installs past the lean point take nothing");
         assert!(u.window_line().contains("LEAN"), "{}", u.window_line());
         let report = u.lean_report().expect("the lean point is reported");
-        assert!(report.contains(&format!("{} x{}", u.fns[one as usize].name, version)), "the report names the slot built again and again: {}", report);
+        assert!(report.contains(&format!("{} x{}", u.fns[one as usize].name(), version)), "the report names the slot built again and again: {}", report);
     });
     // a slot without code gets its first code (its lazy compile), and the program runs on
     assert_eq!(run(two_entry), 2);
     crate::owner::call(crate::owner::Class::Program, || {
-        assert!(u.fns[two as usize].compiled && u.fns[two as usize].version == 1, "first code installs past the lean point");
+        assert!(u.fns[two as usize].is_compiled() && u.fns[two as usize].version == 1, "first code installs past the lean point");
     });
     assert_eq!(run(one_entry), 1);
     // a live edit waits for a restart

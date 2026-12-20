@@ -48,7 +48,9 @@ use makepad_hal::{buffer_kind, format, usage, Attr, CmdWriter, Id};
 use makepad_script::{id, LiveId};
 use relax_base::{boot_stats as stats, run_state::Phase};
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use makepad_boot_galaxy::{dust_at, reach_of, size_of, spin, star_at, REACH0};
+#[cfg(test)]
+use makepad_boot_galaxy::{SIZE_LIGHT, SIZE_HEAVY};
 
 /// the buffer of the fixed instances and the dust
 const INSTANCES: u32 = 2;
@@ -57,7 +59,7 @@ const STAR_BUFFERS: u32 = 3;
 const FIRST_CHUNK: usize = 16 * 1024;
 /// chunks enough for every star an install count (u32) can number
 const CHUNKS: usize = 19;
-const DUST: usize = 1200;
+use makepad_boot_galaxy::DUST;
 /// the backdrop (four bands around the disk's square), the disk (core and arm glow), swap ring,
 /// corner brackets, warm-up arc
 const FIXED: usize = 8;
@@ -80,32 +82,10 @@ const BAKE_SPAN: f32 = 2.8;
 const BAKE_SETTLE: f32 = 0.25;
 /// a glint's length (boot.splash `ignition_stars`: `g`)
 const GLINT: f32 = 0.5;
-/// the warp's ease into the turn: the disk's spin speeds up from rest over about this (s)
-const SPIN_EASE: f32 = 0.9;
 /// functions installed per second at which the glitter is at 63% of its cap
 const GLITTER_RATE: f32 = 2000.0;
 
-// the spiral, shared with boot.splash (`arm_phase`): an arm at base angle b runs along
-// a = b - WIND * ln(r / R0), a logarithmic spiral of pitch atan(1 / WIND) (about 23 degrees)
-const WIND: f32 = 2.3;
-const R0: f32 = 0.08;
-/// the disk's reach after the first star and its growth: the reach after `g` stars is
-/// REACH0 + (1 - REACH0) * (1 - exp(-g / REACH_STARS))
-const REACH0: f32 = 0.18;
-const REACH_STARS: f32 = 5600.0;
 
-/// The weights (`boot_stats::weight_of`: 8 log2 of the code's bytes) of the lightest star and of
-/// the heaviest, 32 bytes and 8 KB: lighter code is as light, heavier as heavy. (A cold run's
-/// functions: median 116-144 bytes, p90 650-770, p99 4-7 KB, p99.9 16-44 KB, the largest 70-230 KB.)
-const WEIGHT_LIGHT: f32 = 8.0 * 5.0;
-const WEIGHT_HEAVY: f32 = 8.0 * 13.0;
-/// A star's size (boot.splash `star_px`, about its glow's sigma in 0.42 points at scale 1) for
-/// the lightest and the heaviest code; the shader reads the weight back from it.
-const SIZE_LIGHT: f32 = 0.45;
-const SIZE_HEAVY: f32 = 2.85;
-/// Stars up to about this many keep their full light; past it the light ones dim as
-/// sqrt(STARS_LIT / stars), the heaviest not at all (boot.splash `star_px`).
-const STARS_LIT: f32 = 6000.0;
 
 const KIND_STAR: f32 = 0.0;
 /// a spark's two records (boot.splash `ignition_stars`): its rays across, its rays down at rest;
@@ -250,71 +230,12 @@ pub struct Frame {
     pub stars: [f32; 4],
 }
 
-fn hash(x: u32, salt: u32) -> f32 {
-    let mut h = x.wrapping_mul(0x9E37_79B1) ^ salt.wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297A_2D39);
-    h ^= h >> 15;
-    (h >> 8) as f32 / (1u32 << 24) as f32
-}
-
 /// Star `entry`'s buffer and its record's place in it: chunk k holds the FIRST_CHUNK << k stars
 /// from FIRST_CHUNK * (2^k - 1) on, so a star's place never changes as more are born.
 fn chunk_of(entry: usize) -> (usize, usize) {
     let q = entry / FIRST_CHUNK + 1;
     let k = (usize::BITS - 1 - q.leading_zeros()) as usize;
     (k, entry - FIRST_CHUNK * ((1 << k) - 1))
-}
-
-fn reach_of(stars: f32) -> f32 {
-    REACH0 + (1.0 - REACH0) * (1.0 - (-stars / REACH_STARS).exp())
-}
-
-/// A star's size for its code's weight: from SIZE_LIGHT to SIZE_HEAVY by the square of the
-/// weight's place between WEIGHT_LIGHT and WEIGHT_HEAVY, so most functions are small points (the
-/// median about 0.6, a 1 KB function 1.4) and the heaviest few percent grow a halo and rays
-/// (boot.splash: from size 2.0, about 2.8 KB, in full from 2.8, about 7.5 KB).
-fn size_of(weight: u8) -> f32 {
-    let t = ((weight as f32 - WEIGHT_LIGHT) / (WEIGHT_HEAVY - WEIGHT_LIGHT)).clamp(0.0, 1.0);
-    SIZE_LIGHT + (SIZE_HEAVY - SIZE_LIGHT) * t * t
-}
-
-/// The angle and radius (in disk radii, before the turn) and seed of the `g`th star born: a tenth
-/// in the bulge, most along the arms (two main, two faint), the rest between them; the radius
-/// falls off exponentially inside the reach the disk had at its birth.
-fn star_at(g: u32) -> (f32, f32, f32) {
-    let h = |salt| hash(g, salt);
-    let reach = reach_of(g as f32);
-    let kind = h(1);
-    let (a, r) = if kind < 0.1 {
-        let r = (0.12 * (-(h(2).max(1e-4)).ln()).sqrt()).min(0.4).min(reach);
-        (h(3) * TAU, r)
-    } else {
-        // a truncated exponential on [0, 1] of scale 0.5
-        let s: f32 = 0.5;
-        let x = -s * (1.0 - h(2) * (1.0 - (-1.0 / s).exp())).ln();
-        let r = 0.03 + x * reach;
-        let (base, spread) = if kind < 0.86 {
-            let arm = h(4);
-            let base = if arm < 0.4 {
-                0.0
-            } else if arm < 0.8 {
-                PI
-            } else if arm < 0.9 {
-                0.5 * PI
-            } else {
-                1.5 * PI
-            };
-            // about Gaussian across the arm, wider outward
-            (base, (h(5) + h(6) - 1.0) * (0.26 + 0.2 * r))
-        } else {
-            (h(5) * TAU, 0.0)
-        };
-        (base + spread - WIND * (r / R0).ln(), r)
-    };
-    (a, r, h(8))
 }
 
 impl Field {
@@ -466,9 +387,8 @@ impl Field {
     /// Star `entry`'s record of `kind` (a live star's, or one of a spark's two).
     fn write_record(&mut self, pipe: &Pipeline, entry: usize, kind: f32) {
         let b = self.log[entry];
-        let (a, r, seed) = star_at(entry as u32);
-        let mark = |t: f32| if t > 0.0 { t + 1.0 } else { 0.0 };
-        self.push(pipe, [a, r, size_of(b.weight), b.at], [kind, mark(b.gold), mark(b.twinkle), seed]);
+        let (rect, info) = makepad_boot_galaxy::star_record(entry as u32, kind, b.weight, b.at, b.gold, b.twinkle);
+        self.push(pipe, rect, info);
     }
 
     /// Writes the records of stars `from..to` to their chunks, one update per chunk they are in.
@@ -500,24 +420,8 @@ impl Field {
         // radius in rect.w, the turn to it in info.z: the nearest ridge of an arm at about its own
         // radius, so every path is short) and when it starts (info.y)
         for i in 0..DUST {
-            let i = i as u32;
-            let h = |salt| hash(i, salt);
-            let a = h(11) * TAU;
-            let r = 0.08 + 1.02 * h(12).powf(0.65);
-            let to = (r * (0.9 + 0.1 * h(13))).min(1.0);
-            let kind = h(16);
-            let delta = if kind < 0.86 {
-                // two main arms, a few grains on the faint pair between them
-                let base = if kind < 0.7 { 0.0 } else { 0.5 * PI };
-                let spread = (h(17) + h(18) - 1.0) * (0.26 + 0.2 * to);
-                let ridge = base + spread - WIND * (to / R0).ln();
-                (ridge - a + 0.5 * PI).rem_euclid(PI) - 0.5 * PI
-            } else {
-                // between the arms: a small drift
-                (h(17) - 0.5) * 0.4
-            };
-            let size = 0.8 + 1.0 * h(14).powi(3);
-            self.push(pipe, [a, r, size, to], [KIND_DUST, h(19), delta, h(15)]);
+            let d = dust_at(i as u32);
+            self.push(pipe, [d.angle, d.radius, d.size, d.target], [KIND_DUST, d.delay, d.turn, d.seed]);
         }
         self.count = self.floats.len() / self.stride;
         self.upload(writer, self.instances, 0, self.stride);
@@ -633,16 +537,7 @@ impl Field {
         // ---- the geometry of the picture, in `region` (the window, or the halted view's part):
         // round at any size, the radius one length in points for both axes
         let [rx, ry, w, h] = region;
-        let narrow = w < 600.0;
-        let tiny = w < 300.0 || h < 220.0;
-        let (radius, cy) = if halted {
-            ((w * 0.40).min(h * 0.40).max(12.0), h * 0.5)
-        } else {
-            let radius = (w * if narrow { 0.36 } else { 0.30 })
-                .min(h * if tiny { 0.30 } else { 0.33 })
-                .max(16.0);
-            (radius, h * if tiny { 0.46 } else { 0.48 })
-        };
+        let (radius, cy) = makepad_boot_galaxy::geometry(w, h, halted);
         // the reach follows the stars born, eased over about half a second
         let stars = self.log.len() as f32;
         self.reach += (reach_of(stars) - self.reach) * (1.0 - (-dt * 4.0).exp());
@@ -653,7 +548,7 @@ impl Field {
             self.spin = if reduce_motion {
                 0.0
             } else {
-                0.035 * (time - SPIN_EASE * (1.0 - (-time / SPIN_EASE).exp()))
+                spin(time)
             };
         }
         // the glitter: the install rate, smoothed over about 0.4 s, eased into 0..1
@@ -696,7 +591,7 @@ impl Field {
             1.0
         } * if halted { 0.35 } else { 1.0 };
         // the faint stars' exposure: full up to STARS_LIT stars, then sqrt(STARS_LIT / stars)
-        let exposure = (STARS_LIT / stars.max(1.0)).sqrt().min(1.0);
+        let exposure = makepad_boot_galaxy::exposure(stars);
 
         // ---- the bake: a halted view draws every star (its colours change with the fault)
         let shown = if halted { None } else { self.bake(writer, stars_pipe, time, radius, dpi) };

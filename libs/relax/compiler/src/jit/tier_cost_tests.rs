@@ -568,11 +568,11 @@ fn warm_confirm_two_step_loop_and_verdict() {
         u.arm_counter(cold, u.slots.stub(cold));
         assert_eq!(flags(tier_rec(&u.slots, cold)), 0, "cold compiles count immediately");
         build_rir_mode(&mut *u, rebuilt, RirMode::Normal).unwrap();
-        assert!(u.fns[rebuilt as usize].rir.is_some());
-        assert_eq!(u.fns[rebuilt as usize].patch_gen, 0);
+        assert!(u.fns[rebuilt as usize].meta().rir.is_some());
+        assert_eq!(u.fns[rebuilt as usize].patch_gen(), 0);
         u.rearm_counter(rebuilt, rebuilt_code);
         assert_eq!(flags(rebuilt_rec), WARM_CONFIRM_INIT, "an unpatched rebuild preserves confirmation");
-        u.fns[rebuilt as usize].patch_gen = 1;
+        u.fns[rebuilt as usize].meta_mut().patch_gen = 1;
         u.rearm_counter(rebuilt, rebuilt_code);
         assert_eq!(flags(rebuilt_rec), 0, "a live edit clears image confirmation");
     });
@@ -679,7 +679,7 @@ fn warm_confirm_sub_window_preserves_heat_for_fast_sustained_caller() {
 /// dispatch and tier records without executing the synthetic prelinked bodies.
 fn prelinked_test_body(u: &mut Unit, id: u32) -> u64 {
     let code = u.slots.stub(id);
-    u.fns[id as usize].compiled = true;
+    u.fns[id as usize].set_compiled(true);
     u.fns[id as usize].code = code;
     u.fns[id as usize].code_len = 8;
     SlotWord::of(&u.slots, id).store(code, Ordering::SeqCst);
@@ -748,7 +748,7 @@ fn queued_leaf_finalization_persists_parked_verdict() {
         let mut rir = relax_backend::rir::Func::new("leaf".into(), 0);
         rir.block();
         rir.blocks[0].term = relax_backend::rir::Term::Ret(Vec::new());
-        u.fns[id as usize].rir = Some(std::sync::Arc::new(rir));
+        u.fns[id as usize].meta_mut().rir = Some(std::sync::Arc::new(rir));
         u.fns[id as usize].code_len = 32;
         note_frame(id, 0, 0, false);
         u.arm_counter(id, code);
@@ -765,9 +765,11 @@ fn queued_leaf_finalization_persists_parked_verdict() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The cap bounds what inlining adds to a recursive frame. A body's own
+/// locals are needed at every tier, so its O3 build is cached as it is.
 #[test]
-fn o3_recursive_frame_cap_caches_inlined_overflow_and_parks_own_huge_frame() {
-    isolated_test!(o3_recursive_frame_cap_caches_inlined_overflow_and_parks_own_huge_frame);
+fn o3_recursive_frame_cap_retries_inlined_overflow_and_caches_own_huge_frame() {
+    isolated_test!(o3_recursive_frame_cap_retries_inlined_overflow_and_caches_own_huge_frame);
     use crate::cache::{tests::open_test_cache, warm_count as wc, TierVerdict};
     crate::borrowck::lazy::disable_gandalf();
     let (mut u, ids) = crate::jit::tests::unit_of("recursive_frames", "#![no_std]
@@ -809,7 +811,7 @@ fn o3_recursive_frame_cap_caches_inlined_overflow_and_parks_own_huge_frame() {
         u.flush_cache_records();
         u.cache.as_mut().unwrap().flush().unwrap();
     });
-    assert!(u.fns[rec_inlined as usize].o3.load(Ordering::Acquire));
+    assert!(u.fns[rec_inlined as usize].is_o3(Ordering::Acquire));
     assert_eq!(wc::get(wc::O3_FRAME), frame);
     assert_eq!(wc::get(wc::O3_WRITTEN), written + 1);
     assert_eq!(open_test_cache(&u, &root).slot_entry_rank(&u, rec_inlined), Some(Some(7)));
@@ -818,9 +820,12 @@ fn o3_recursive_frame_cap_caches_inlined_overflow_and_parks_own_huge_frame() {
         u.flush_cache_records();
         u.cache.as_mut().unwrap().flush().unwrap();
     });
-    assert!(u.fns[rec_own_huge as usize].o3.load(Ordering::Acquire));
-    assert_eq!(wc::get(wc::O3_FRAME), frame + 1);
-    assert_eq!(open_test_cache(&u, &root).tier_verdict_key(key), TierVerdict::Parked);
+    assert!(u.fns[rec_own_huge as usize].is_o3(Ordering::Acquire));
+    assert_eq!(wc::get(wc::O3_FRAME), frame);
+    assert_eq!(wc::get(wc::O3_WRITTEN), written + 2);
+    let mut cache = open_test_cache(&u, &root);
+    assert_eq!(cache.slot_entry_rank(&u, rec_own_huge), Some(Some(7)));
+    assert_eq!(cache.tier_verdict_key(key), TierVerdict::Queued(1234));
     drop(u);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -840,7 +845,7 @@ fn settle_sweep_finalizes_unconfirmed_warm_baseline_without_o2_and_promotes_cold
         for id in [warm, cold] {
             let code = prelinked_test_body(&mut u, id);
             u.fns[id as usize].code_len = 256;
-            u.fns[id as usize].base_code.store(true, Ordering::Relaxed);
+            u.fns[id as usize].set_base_code(true, Ordering::Relaxed);
             if id == warm { u.arm_counters_with_verdicts(&[(id, code, TierVerdict::None, true, false)]); }
             else { u.arm_counter(id, code); }
             tier_charge(tier_rec(&u.slots, id), 2 * threshold);
@@ -850,7 +855,7 @@ fn settle_sweep_finalizes_unconfirmed_warm_baseline_without_o2_and_promotes_cold
         assert_eq!((*tier_rec(&u.slots, cold).add(5)).load(Ordering::Relaxed) & WARM_CONFIRM_MASK, 0);
         assert_eq!(settle_sweep(&mut *u), (2, 1, 1));
         assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_FINAL);
-        assert!(!installed_o2(&u, warm) && u.fns[warm as usize].base_code.load(Ordering::Relaxed));
+        assert!(!installed_o2(&u, warm) && u.fns[warm as usize].is_base_code(Ordering::Relaxed));
         assert!(installed_o2(&u, cold));
     });
     let present = wall_ns().max(1);
@@ -902,7 +907,7 @@ fn direct_stored_final_verdicts_and_lazy_rearm() {
         assert_eq!((word(6, 3), slot_word(&u, ids[6])), (T_COUNTING, word(6, 2)));
         let replacement = codes[6];
         u.fns[ids[7] as usize].code = replacement;
-        u.fns[ids[7] as usize].patch_gen = 1;
+        u.fns[ids[7] as usize].meta_mut().patch_gen = 1;
         SlotWord::of(&u.slots, ids[7]).store(replacement, Ordering::SeqCst);
         assert_eq!(settle_rearm_all(&mut *u, true), (0, 1, 2));
         assert_eq!((word(0, 3), slot_word(&u, ids[0])), (T_COUNTING, word(0, 2)));
@@ -1206,15 +1211,15 @@ fn enqueue_uncompiled_callees_skips_unreached_cold_relocs_and_keeps_twin_and_inl
         let twin = u.plain_twin(twinned);
         let borrowed_twin = u.plain_twin(borrowed);
         for id in [host, other_host, twin, borrowed_twin, built] {
-            u.fns[id as usize].compiled = true;
+            u.fns[id as usize].set_compiled(true);
         }
-        u.fns[borrowed as usize].borrowed = true;
+        u.fns[borrowed as usize].set_borrowed(true);
         insert_inlined_into(&mut *u, helper, borrowed_twin);
         insert_inlined_into(&mut *u, inlined, host);
         insert_inlined_into(&mut *u, inlined_other, other_host);
-        u.fns[glue as usize].key = FnKey::Glue(GLUE_DROP, u.tcx.tys.unit);
+        u.fns[glue as usize].meta_mut().key = FnKey::Glue(GLUE_DROP, u.tcx.tys.unit);
     });
-    let reached = |r: Reloc| uncompiled_replacement_callee_reached(&u, r, &[host]);
+    let reached = |r: Reloc| uncompiled_replacement_callee_reached(&u, r, &[host], &Default::default());
     assert_eq!(reached(Reloc::Call(cold)), None, "a cold branch's callee nothing ran stays lazy");
     assert_eq!(reached(Reloc::Slot(cold)), None, "... a reference to it too");
     assert_eq!(reached(Reloc::Call(twinned)), Some(twinned), "a callee whose SPEC-V twin ran in its place");
@@ -1229,8 +1234,8 @@ fn enqueue_uncompiled_callees_skips_unreached_cold_relocs_and_keeps_twin_and_inl
     assert_eq!(reached(Reloc::Call(u.fns.len() as u32)), None, "no slot");
     assert_eq!(reached(Reloc::Resume), None, "not a slot reference");
     owner::call(owner::Class::Program, || insert_inlined_into(&mut *u, glue, host));
-    assert_eq!(uncompiled_replacement_callee_reached(&u, Reloc::Call(glue), &[host]), Some(glue), "the host inlined the glue");
-    assert!(!u.fns[borrowed as usize].compiled);
+    assert_eq!(uncompiled_replacement_callee_reached(&u, Reloc::Call(glue), &[host], &Default::default()), Some(glue), "the host inlined the glue");
+    assert!(!u.fns[borrowed as usize].is_compiled());
     let relocs = [RelocAt { at: 0, kind: RelocKind::X64Branch32, target: Reloc::Call(helper) }];
     let callees = collect_uncompiled_replacement_callees(&u, borrowed, [], &relocs);
     assert_eq!(callees, vec![helper], "a Borrow build replaces its twin's inline copy");
@@ -1311,7 +1316,7 @@ fn o1v_cold_late_verdict_builds_verified_baseline_without_normal_inline_tree() {
         let (code, pc, relocs) = compile_fn(up, compiled).unwrap();
         u.install(compiled, &code, &relocs, pc, 0).unwrap();
         test_open_cache(up);
-        (&*up).fns[hot as usize].hot_hint.store(true, Ordering::Relaxed);
+        (&*up).fns[hot as usize].set_hot_hint(true, Ordering::Relaxed);
         assert!(o1v_base(up, cold, false, false), "a cold late verdict's slot: verified baseline");
         assert!(!o1v_base(up, cold, true, false), "a standalone inlinee needs a complete O1 entry");
         assert!(!o1v_base(up, cold, false, true), "a provisional body's completion: O1");
@@ -1320,7 +1325,7 @@ fn o1v_cold_late_verdict_builds_verified_baseline_without_normal_inline_tree() {
         let w = o1v_begin(up, cold).expect("a cold slot without an entry is rebuilt");
         assert!(w.o1 && w.prep.func.baseline, "verified baseline code");
         assert!(w.prep.deferred.is_empty() && w.prep.callees.is_empty(), "no inline tree");
-        assert!(!(&*up).fns[cold as usize].unverified.load(Ordering::Relaxed), "built from its clean verdict");
+        assert!(!(&*up).fns[cold as usize].is_unverified(Ordering::Relaxed), "built from its clean verdict");
         let done = w.run();
         o2_finish(up, done, false);
         (&mut *up).flush_cache_records();
@@ -1337,9 +1342,9 @@ fn o1v_cold_late_verdict_builds_verified_baseline_without_normal_inline_tree() {
         // split_upgrade stores it, its leaf inlined: no entry of its own)
         let w_base = o1v_begin(up, upgraded).expect("a cold slot without an entry is rebuilt");
         assert!(w_base.prep.func.baseline, "its rebuild: verified baseline code");
-        (&*up).fns[upgraded as usize].hot_hint.store(true, Ordering::Relaxed);
+        (&*up).fns[upgraded as usize].set_hot_hint(true, Ordering::Relaxed);
         let w_norm = o1v_begin(up, upgraded).expect("a hot-marked slot without an entry is rebuilt");
-        (&*up).fns[upgraded as usize].hot_hint.store(false, Ordering::Relaxed);
+        (&*up).fns[upgraded as usize].set_hot_hint(false, Ordering::Relaxed);
         let Ok(Ok((func, mut inlined, _))) = w_norm.run().built else { panic!("the Normal build of the slot failed") };
         assert!(!func.baseline && !upgradable(&func), "a verified Normal body");
         if !inlined.iter().any(|x| x.0 == leaf) {
@@ -1351,7 +1356,7 @@ fn o1v_cold_late_verdict_builds_verified_baseline_without_normal_inline_tree() {
         // The stale baseline build queued it again at O1.
         let _ = queue::cancel_o2(up as usize, upgraded);
         (&mut *up).flush_cache_records();
-        let r = (&*up).fns[upgraded as usize].rir.as_ref().expect("the slot keeps its RIR");
+        let r = (&*up).fns[upgraded as usize].meta().rir.as_ref().expect("the slot keeps its RIR");
         assert!(!r.baseline && !upgradable(r), "the Normal body is not clobbered by the baseline build");
         assert!((&*up).direct_inlined_deps(upgraded).contains(&leaf), "its inline deps kept");
         let rank = (&mut *up).cache.as_mut().unwrap().slot_entry_rank(&*up, upgraded);
@@ -1362,9 +1367,9 @@ fn o1v_cold_late_verdict_builds_verified_baseline_without_normal_inline_tree() {
         drop(work);
         assert!(o1v_enqueue(up, compiled, false));
         for id in [standalone, compiled] {
-            assert_eq!(u.fns[id as usize].compiled, id == compiled);
+            assert_eq!(u.fns[id as usize].is_compiled(), id == compiled);
             build_rir_mode(up, id, RirMode::Normal).unwrap();
-            let original = u.fns[id as usize].rir.clone().expect("the slot has a verified body");
+            let original = u.fns[id as usize].meta().rir.clone().expect("the slot has a verified body");
             assert!(!original.full && !upgradable(&original) && original.pending.is_empty(), "a complete verified Normal body");
             let work = o1v_begin(up, id).expect("a slot with complete Normal RIR needs only codegen");
             assert!(work.skip_opt && work.prep.deferred.is_empty() && work.prep.callees.is_empty(), "slot {id} reuses its stored body");
@@ -1372,7 +1377,7 @@ fn o1v_cold_late_verdict_builds_verified_baseline_without_normal_inline_tree() {
             u.flush_cache_records();
             let rank = u.cache.as_mut().unwrap().slot_entry_rank(&*up, id);
             assert_eq!(rank, Some(Some(crate::cache::RANK_O1)), "codegen records a complete O1 entry for slot {id}");
-            assert!(std::sync::Arc::ptr_eq(&original, u.fns[id as usize].rir.as_ref().unwrap()), "codegen preserves the original RIR for slot {id}");
+            assert!(std::sync::Arc::ptr_eq(&original, u.fns[id as usize].meta().rir.as_ref().unwrap()), "codegen preserves the original RIR for slot {id}");
         }
     });
     let _ = std::fs::remove_dir_all(&cdir);

@@ -19,13 +19,9 @@ pub const HALF: u32 = 21;
 pub const QUARTER_X: u32 = 22;
 pub const QUARTER: u32 = 23;
 
-/// The blurred app's darkening under the galaxy.
-pub const BLUR_DIM: f32 = 0.55;
-/// The blur's sigma, in quarter-size texels (one pass per direction).
-pub const SIGMA: f32 = 4.0;
+pub use makepad_boot_galaxy::{BLUR_DIM, SIGMA};
+use makepad_boot_galaxy::{smooth, Reveal};
 
-const FADE_IN: f32 = 0.5;
-const LIFT: f32 = 1.1;
 /// a UI wait's crossfade between the sharp app and the warm-up look, either way (s)
 pub const WAIT_FADE: f32 = 0.3;
 
@@ -95,11 +91,6 @@ pub struct Layer {
     wait_at: Option<Instant>,
     wait_from: f32,
     wait_out: bool,
-}
-
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 impl Layer {
@@ -224,17 +215,17 @@ impl Layer {
                 // the blurred app replaces the deep field behind the galaxy
                 if let Some(t) = since(self.warm_at) {
                     look.blur = true;
-                    look.backdrop = 1.0 - smooth(0.0, FADE_IN, t);
+                    look.backdrop = Reveal::backdrop(t);
                 }
                 look.progress = self.progress;
                 if let Some(t) = since(self.ready_at) {
                     // the arc closes and flares, then the sharp app comes in as the galaxy goes
-                    let lift = if reduce_motion { LIFT * 0.5 } else { LIFT };
+                    let reveal = Reveal::at(t, reduce_motion);
                     look.resolve = t;
                     look.progress = 1.0;
-                    look.sharp = smooth(0.3 * lift, lift, t);
-                    look.galaxy = 1.0 - smooth(0.25 * lift, 0.9 * lift, t);
-                    look.done = t >= lift;
+                    look.sharp = reveal.sharp;
+                    look.galaxy = reveal.galaxy;
+                    look.done = reveal.done;
                 }
             }
         }

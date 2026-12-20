@@ -147,3 +147,19 @@ pub fn decode(arch: Arch, code: &[u8], addr: u64) -> Vec<Insn> {
         Arch::Arm64 => super::dis_arm64::decode(code, addr),
     }
 }
+
+/// Drops what follows a body's last instruction that is not code: a run of traps / undecodable
+/// words after the first trap past the last real instruction (padding, constant pools). Returns
+/// the dropped byte count.
+pub fn trim_tail_data(insns: &mut Vec<Insn>) -> u32 {
+    let real = insns.iter().rposition(|i| !matches!(i.class, Class::Trap | Class::Unknown | Class::Nop));
+    let Some(r) = real else { return 0 };
+    // keep one trap right after it (the end of a noreturn call)
+    let keep = if insns.get(r + 1).is_some_and(|i| i.class == Class::Trap) { r + 2 } else { r + 1 };
+    if keep >= insns.len() {
+        return 0;
+    }
+    let bytes: u32 = insns[keep..].iter().map(|i| i.len as u32).sum();
+    insns.truncate(keep);
+    bytes
+}

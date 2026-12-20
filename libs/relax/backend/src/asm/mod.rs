@@ -9,7 +9,7 @@
 //! instructions: statements, comments, labels (named and numeric `1:` / `1b` / `1f`), the
 //! directives programs use (`.text` / `.data` / `.bss` / `.section`, `.p2align` / `.balign` /
 //! `.align`, `.globl` / `.hidden`, `.set` / `.equ`, `.rept` / `.endr`, `.macro` / `.endm`, data
-//! directives, `.cfi_*` ignored), expressions, and fixups. The instructions themselves are
+//! directives, `.cfi_*` and `.seh_*`), expressions, and fixups. The instructions themselves are
 //! encoded by [`x64`] (Intel syntax, the default; `att_syntax`) and [`arm64`].
 //!
 //! Output: bytes per section plus the fixups that refer to what the bytes cannot hold (symbols,
@@ -20,11 +20,14 @@
 // Disassembly is for the host. A cross-backends build can assemble both targets.
 #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
 pub mod arm64;
+pub mod cfi;
+pub use cfi::{CfiOp, CfiPointer, CfiProc, CfiSections};
 pub mod dis;
 #[cfg(target_arch = "aarch64")]
 pub mod dis_arm64;
 #[cfg(not(target_arch = "aarch64"))]
 pub mod dis_x64;
+pub mod policy;
 #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
 pub mod x64;
 
@@ -48,23 +51,25 @@ impl Arch {
     }
 }
 
-/// Instruction set to assemble. `Arch` continues to describe host-only consumers.
+/// Instruction set named by an assembly request or a cache record. A native-only
+/// build can validate either record format but only assemble for the host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum TargetArch {
-    #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
     X64,
-    #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
     Arm64,
 }
 
 impl TargetArch {
     pub fn is_arm64(self) -> bool {
-        match self {
-            #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
-            Self::Arm64 => true,
-            #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
-            Self::X64 => false,
-        }
+        self == Self::Arm64
+    }
+
+    fn encoder(self) -> Result<Box<dyn Encoder>, AsmError> {
+        #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+        if self == Self::X64 { return Ok(Box::new(x64::X64::default())); }
+        #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+        if self == Self::Arm64 { return Ok(Box::new(arm64::Arm64::default())); }
+        Err(err(0, format!("no assembler for {self:?} in this build")))
     }
 }
 
@@ -300,17 +305,13 @@ impl Lexer<'_> {
     /// `//` / `/* */` comments AsmLexer takes everywhere) and its statement separator.
     fn line_comment(&self) -> &'static [u8] {
         match (self.arch, self.format) {
-            #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
             (TargetArch::X64, _) => b"#",
-            #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
             (TargetArch::Arm64, Format::MachO) => b";",
-            #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
             (TargetArch::Arm64, _) => b"//",
         }
     }
     fn separator(&self) -> &'static [u8] {
         match (self.arch, self.format) {
-            #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
             (TargetArch::Arm64, Format::MachO) => b"%%",
             _ => b";",
         }
@@ -619,6 +620,18 @@ pub struct Output {
     pub seh: Vec<SehProc>,
 }
 
+/// Full assembly result for linkers that emit DWARF unwind information. Keep `Output`
+/// constructible by existing callers that build synthetic objects with struct literals.
+#[derive(Clone, Debug)]
+pub struct Assembled {
+    pub output: Output,
+    pub cfi_sections: CfiSections,
+    pub cfi: Vec<CfiProc>,
+    /// Inline blocks run inside a caller-owned procedure. Apply these (byte
+    /// offset, delta) pairs to the enclosing function's CFA at block placement.
+    pub inline_cfa_adjustments: Vec<(u32, i64)>,
+}
+
 /// A function's Windows x64 unwind description, from its `.seh_*` directives: what its
 /// RUNTIME_FUNCTION and UNWIND_INFO say (the placer writes them, `unwind_info`).
 #[derive(Clone, Debug, PartialEq)]
@@ -726,6 +739,10 @@ pub struct Ctx {
     fixups: Vec<Fixup>,
     /// label -> (section, offset)
     labels: HashMap<LabelId, (u32, u32)>,
+    /// the labels of the previous pass, for a difference of labels defined later
+    /// (`cmp x0, #(.Lend - .Lbegin)`); `forward`: this pass took one from there (the first: 0)
+    layout: Option<HashMap<LabelId, (u32, u32)>>,
+    forward: std::cell::Cell<bool>,
     /// numeric label n -> how many definitions so far
     local_count: HashMap<u32, u32>,
     /// `.set` symbols
@@ -739,6 +756,7 @@ pub struct Ctx {
     pushed_sections: Vec<u32>,
     /// Unplaced literal loads, grouped by the section whose pool they address.
     literals: HashMap<u32, Vec<(u32, u8, Value)>>,
+    cfi: cfi::Builder,
     /// the functions' unwind descriptions; the one `.seh_proc` opened, and whether its prologue
     /// ended
     seh: Vec<SehProc>,
@@ -749,8 +767,9 @@ pub struct Ctx {
 
 impl Ctx {
     fn new(arch: TargetArch, format: Format, att: bool, inline: bool) -> Ctx {
-        Ctx { arch, format, att, sections: vec![Section { name: ".text".to_string(), bytes: Vec::new(), exec: true, bss: false, align: 4 }], cur: 0, fixups: Vec::new(), labels: HashMap::new(), local_count: HashMap::new(), sets: HashMap::new(), globals: Vec::new(), defs_order: Vec::new(), inline,
+        Ctx { arch, format, att, sections: vec![Section { name: ".text".to_string(), bytes: Vec::new(), exec: true, bss: false, align: 4 }], cur: 0, fixups: Vec::new(), labels: HashMap::new(), layout: None, forward: std::cell::Cell::new(false), local_count: HashMap::new(), sets: HashMap::new(), globals: Vec::new(), defs_order: Vec::new(), inline,
             object: false, previous: 0, pushed_sections: Vec::new(), literals: HashMap::new(),
+            cfi: cfi::Builder::default(),
             seh: Vec::new(),
             seh_open: None,
             #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
@@ -889,11 +908,22 @@ impl Ctx {
                 (Value::Sym(s, k), Value::Const(y)) => Value::Sym(s, if plus { k + y as i64 } else { k - y as i64 }),
                 (Value::Const(x), Value::Label(l, k)) if plus => Value::Label(l, k + x as i64),
                 (Value::Const(x), Value::Sym(s, k)) if plus => Value::Sym(s, k + x as i64),
-                // label - label of one section, both defined: a constant
-                (Value::Label(l1, k1), Value::Label(l2, k2)) if !plus => match (self.label_pos(&l1), self.label_pos(&l2)) {
-                    (Some((s1, o1)), Some((s2, o2))) if s1 == s2 => Value::Const((o1 as i64 + k1 - o2 as i64 - k2) as i128),
-                    _ => return Err("expression: a difference of labels must be of labels defined before it in one section".to_string()),
-                },
+                // label - label of one section: a constant (a label defined later at its place in
+                // the previous pass; the first pass takes 0 and the block is assembled again)
+                (Value::Label(l1, k1), Value::Label(l2, k2)) if !plus => {
+                    let (mut p1, mut p2) = (self.label_pos(&l1), self.label_pos(&l2));
+                    if p1.is_none() || p2.is_none() {
+                        self.forward.set(true);
+                        match &self.layout {
+                            Some(prev) => (p1, p2) = (p1.or_else(|| prev.get(&l1).copied()), p2.or_else(|| prev.get(&l2).copied())),
+                            None => (p1, p2) = (Some((0, 0)), Some((0, 0))),
+                        }
+                    }
+                    match (p1, p2) {
+                        (Some((s1, o1)), Some((s2, o2))) if s1 == s2 => Value::Const((o1 as i64 + k1 - o2 as i64 - k2) as i128),
+                        _ => return Err("expression: a difference of labels must be of labels of one section".to_string()),
+                    }
+                }
                 _ => return Err("expression: unsupported combination of symbols".to_string()),
             };
         }
@@ -1048,28 +1078,39 @@ pub enum Kind {
     Object,
 }
 
-/// Assembles a template. `args` are the operands by index.
+/// Assembles a template. `args` are the operands by index. For DWARF metadata use
+/// [`assemble_with_cfi`]. Both entry points validate the same directives.
 pub fn assemble(arch: impl Into<TargetArch>, format: Format, kind: Kind, pieces: &[Piece], args: &[Arg], att: bool) -> Result<Output, AsmError> {
+    Ok(assemble_with_cfi(arch, format, kind, pieces, args, att)?.output)
+}
+
+/// Assembles the block and preserves each procedure's DWARF rules alongside its code.
+pub fn assemble_with_cfi(arch: impl Into<TargetArch>, format: Format, kind: Kind, pieces: &[Piece], args: &[Arg], att: bool) -> Result<Assembled, AsmError> {
     let arch = arch.into();
     let lexer = Lexer { arch, format, args };
     let stmts = lexer.lex(pieces).map_err(|msg| AsmError { line: 0, msg })?;
-    let mut ctx = Ctx::new(arch, format, att, kind == Kind::Inline);
-    ctx.object = kind == Kind::Object;
-    let mut enc: Box<dyn Encoder> = match arch {
-        #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
-        TargetArch::X64 => Box::new(x64::X64::default()),
-        #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
-        TargetArch::Arm64 => Box::new(arm64::Arm64::default()),
-    };
-    let mut macros: HashMap<String, Macro> = HashMap::new();
-    run(&mut ctx, &mut *enc, &stmts, &mut macros, 0)?;
-    if !ctx.literals.is_empty() {
-        for section in 0..ctx.sections.len() as u32 {
-            ctx.cur = section;
-            flush_literals(&mut ctx, &*enc).map_err(|why| err(0, why))?;
+    // A difference of labels defined later takes their places in the previous pass: the block is
+    // assembled again until those places stand.
+    let mut layout = None;
+    for _ in 0..16 {
+        let mut ctx = Ctx::new(arch, format, att, kind == Kind::Inline);
+        ctx.object = kind == Kind::Object;
+        ctx.layout = layout;
+        let mut enc = arch.encoder()?;
+        let mut macros: HashMap<String, Macro> = HashMap::new();
+        run(&mut ctx, &mut *enc, &stmts, &mut macros, 0)?;
+        if !ctx.literals.is_empty() {
+            for section in 0..ctx.sections.len() as u32 {
+                ctx.cur = section;
+                flush_literals(&mut ctx, &*enc).map_err(|why| err(0, why))?;
+            }
         }
+        if !ctx.forward.get() || ctx.layout.as_ref() == Some(&ctx.labels) {
+            return finish(ctx, &*enc);
+        }
+        layout = Some(std::mem::take(&mut ctx.labels));
     }
-    finish(ctx, &*enc)
+    Err(err(0, "label differences that depend on their own size never settle"))
 }
 
 #[derive(Clone)]
@@ -1152,7 +1193,7 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
             continue;
         }
         if let Some(m) = macros.get(&name).cloned() {
-            let body = expand_macro(&m, args).map_err(|m| err(line, m))?;
+            let body = bind_macro_args(&m, args).and_then(|bind| expand_macro(&m.body, &bind)).map_err(|m| err(line, m))?;
             run(ctx, enc, &body, macros, depth + 1)?;
             continue;
         }
@@ -1199,9 +1240,9 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                 let Some(Tok::Ident(sym)) = sym.first() else { return Err(err(line, ".irp needs a symbol")) };
                 let (body, end) = block_until(stmts, si, ".irp", ".endr").map_err(|m| err(line, m))?;
                 si = end;
+                let key = format!("\\{}", sym);
                 for v in vals {
-                    let m = Macro { params: vec![(sym.clone(), None)], body: body.clone() };
-                    let b = expand_macro(&m, v).map_err(|m| err(line, m))?;
+                    let b = expand_macro(&body, &HashMap::from([(key.clone(), v.to_vec())])).map_err(|m| err(line, m))?;
                     run(ctx, enc, &b, macros, depth + 1)?;
                 }
             }
@@ -1304,7 +1345,7 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
             }
             // visibility and symbol type/size: nothing to do for code Relax places itself
             ".hidden" | ".private_extern" | ".protected" | ".internal" | ".weak" | ".weak_definition" | ".weak_reference" | ".type" | ".size" | ".local" | ".file" | ".ident" | ".loc" | ".no_dead_strip" | ".alt_entry" | ".subsections_via_symbols" | ".build_version" | ".end" => {}
-            d if d.starts_with(".cfi_") => {}
+            d if d.starts_with(".cfi_") => ctx.cfi_directive(d, args, line).map_err(|m| err(line, format!("{d}: {m}")))?,
             #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
             d if !ctx.arch.is_arm64() && d.starts_with(".seh_") => seh_directive(ctx, d, args).map_err(|m| err(line, m))?,
             ".p2align" | ".balign" | ".align" | ".p2alignw" | ".p2alignl" | ".balignw" | ".balignl" => {
@@ -1740,23 +1781,49 @@ fn block_until(stmts: &[Stmt], from: usize, open: &str, close: &str) -> Result<(
     Err(format!("no {} for {}", close, open))
 }
 
-/// A macro body with `\param` replaced by the argument tokens (GNU as / LLVM macro semantics:
-/// positional arguments, separated by commas or spaces; defaults).
-fn expand_macro(m: &Macro, args: &[Tok]) -> Result<Vec<Stmt>, String> {
-    let mut vals: Vec<Vec<Tok>> = split_commas(args).iter().map(|p| p.to_vec()).collect();
-    if vals.len() == 1 && vals[0].is_empty() {
-        vals.clear();
+/// Binds a macro call's comma-separated arguments to `\param` keys (GNU as / LLVM macro
+/// semantics): positional arguments first, in order, then `name=value` keyword arguments in any
+/// order; an empty argument or an unbound parameter takes the default.
+fn bind_macro_args(m: &Macro, args: &[Tok]) -> Result<HashMap<String, Vec<Tok>>, String> {
+    let mut vals: Vec<Option<&[Tok]>> = vec![None; m.params.len()];
+    let mut positional = 0;
+    let mut keyword = false;
+    for arg in split_commas(args) {
+        // `name=value`; `name == value` is a comparison
+        if let [Tok::Ident(name), Tok::Punct(b'='), value @ ..] = arg {
+            if !value.first().is_some_and(|t| t.is(b'=')) {
+                let k = m.params.iter().position(|(p, _)| p == name)
+                    .ok_or_else(|| format!("the macro has no parameter `{}`", name))?;
+                if vals[k].replace(value).is_some() {
+                    return Err(format!("macro parameter `{}` given twice", name));
+                }
+                keyword = true;
+                continue;
+            }
+        }
+        if keyword {
+            return Err("a positional macro argument after a keyword argument".into());
+        }
+        match vals.get_mut(positional) {
+            Some(v) => *v = Some(arg).filter(|a| !a.is_empty()),
+            None if arg.is_empty() => {}
+            None => return Err(format!("too many macro arguments (the macro takes {})", m.params.len())),
+        }
+        positional += 1;
     }
-    let mut bind: HashMap<String, Vec<Tok>> = HashMap::new();
-    for (k, (p, def)) in m.params.iter().enumerate() {
-        let v = match vals.get(k) {
-            Some(v) if !v.is_empty() => v.clone(),
+    Ok(m.params.iter().zip(vals).map(|((p, def), v)| {
+        let v = match v {
+            Some(v) if !v.is_empty() => v.to_vec(),
             _ => def.clone().unwrap_or_default(),
         };
-        bind.insert(format!("\\{}", p), v);
-    }
+        (format!("\\{}", p), v)
+    }).collect())
+}
+
+/// A macro or `.irp` body with each `\param` replaced by its bound tokens.
+fn expand_macro(body: &[Stmt], bind: &HashMap<String, Vec<Tok>>) -> Result<Vec<Stmt>, String> {
     let mut out = Vec::new();
-    for st in &m.body {
+    for st in body {
         let mut toks = Vec::new();
         for t in &st.toks {
             match t {
@@ -1778,7 +1845,7 @@ fn expand_macro(m: &Macro, args: &[Tok]) -> Result<Vec<Stmt>, String> {
 }
 
 /// Resolves label fixups within a section and returns what is left.
-fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Output, AsmError> {
+fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Assembled, AsmError> {
     let mut sections = std::mem::take(&mut ctx.sections);
     let mut left = Vec::new();
     for f in std::mem::take(&mut ctx.fixups) {
@@ -1828,7 +1895,8 @@ fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Output, AsmError> {
     if ctx.seh_open.is_some() {
         return Err(err(0, ".seh_proc without its .seh_endproc"));
     }
-    Ok(Output { sections, fixups: left, defs, seh: ctx.seh })
+    let output = Output { sections, fixups: left, defs, seh: ctx.seh };
+    ctx.cfi.finish(output)
 }
 
 pub fn is_pc_relative(k: FixKind) -> bool {
@@ -1923,8 +1991,16 @@ fn kind_len(k: FixKind) -> usize {
 }
 
 #[cfg(test)]
+const TEST_ARCHES: &[TargetArch] = &[
+    #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+    TargetArch::X64,
+    #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+    TargetArch::Arm64,
+];
+
+#[cfg(test)]
 mod tests;
-#[cfg(all(test, not(target_arch = "aarch64")))]
+#[cfg(all(test, any(not(target_arch = "aarch64"), feature = "cross-backends")))]
 mod tests_x64;
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests_arm64;

@@ -96,6 +96,15 @@ pub struct Ring {
 unsafe impl Sync for Ring {}
 
 impl Ring {
+    fn new(tier: u8, os_id: u64, handle: u64, now: u64) -> Self {
+        // Request zeroed storage so untouched history can stay on demand-zero pages.
+        // SAFETY: UnsafeCell wraps four integers. All zero is an empty marker.
+        let recs = unsafe { Box::<[UnsafeCell<Rec>]>::new_zeroed_slice(RING_LEN[tier as usize]).assume_init() };
+        Self { recs, head: AtomicU64::new(0), handle: AtomicU64::new(handle),
+            occ: Mutex::new(vec![(0, os_id, handle)]), tier, wrap_t: AtomicU64::new(now),
+            elided: AtomicU64::new(0), floor: AtomicU64::new(0) }
+    }
+
     pub fn len(&self) -> usize {
         self.recs.len()
     }
@@ -204,16 +213,7 @@ fn claim(old: *const Ring, tier: u8) -> Option<&'static Ring> {
                 }
                 return None;
             }
-            let r: &'static Ring = Box::leak(Box::new(Ring {
-                recs: (0..n).map(|_| UnsafeCell::new(Rec { tk: 0, label: 0, a: 0, b: 0 })).collect(),
-                head: AtomicU64::new(0),
-                handle: AtomicU64::new(handle),
-                occ: Mutex::new(vec![(0, os_id, handle)]),
-                tier,
-                wrap_t: AtomicU64::new(now),
-                elided: AtomicU64::new(0),
-                floor: AtomicU64::new(0),
-            }));
+            let r: &'static Ring = Box::leak(Box::new(Ring::new(tier, os_id, handle, now)));
             RINGS.lock().unwrap_or_else(|e| e.into_inner()).push(r);
             r
         }
@@ -312,6 +312,25 @@ pub fn read_ring(r: &Ring, from: u64, f: &mut dyn FnMut(u64, u64, &Rec)) -> (u64
         f(occ[k - 1].1, occ[k - 1].2, x);
     }
     (head, lost)
+}
+
+#[test]
+fn stream_ring_preserves_history_across_wrap_reuse_and_cut() {
+    let ring = Ring::new(0, 3, 5, 0);
+    let len = ring.len() as u64;
+    assert_eq!(read_ring(&ring, 0, &mut |_, _, _| panic!("empty ring")), (0, 0));
+    for n in 0..len + 2 {
+        if n == len { ring.occ.lock().unwrap().push((n, 7, 9)); }
+        ring.write(Rec { tk: (1 << 60) | n, label: 0, a: n, b: n + 1 });
+    }
+    let mut seen = Vec::new();
+    let cursor = read_ring(&ring, 0, &mut |os, handle, x| seen.push((os, handle, x.t(), x.a, x.b)));
+    assert_eq!(cursor, (len + 2, 2));
+    assert_eq!(seen.len(), len as usize);
+    assert_eq!(seen[0], (3, 5, 2, 2, 3));
+    assert_eq!(seen[len as usize - 2], (7, 9, len, len, len + 1));
+    ring.floor.store(cursor.0, Release);
+    assert_eq!(read_ring(&ring, 0, &mut |_, _, _| panic!("old label")), (len + 2, 0));
 }
 
 // ------------------------------------------------------------------ JIT and GPU events

@@ -1,0 +1,18 @@
+[package]
+name = "relax-pool-wire"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Relax code pool wire contract: fixed little-endian, checked no_std byte codec shared by the JIT and MakepadOS"
+publish = false
+
+[lib]
+name = "relax_pool_wire"
+
+# No dependencies: the kernel, the boot loader, MakepadOS core, the JIT host, the OS tools and the
+# Relax compiler all read these bytes, and none of them may pull another crate in through it.
+[dependencies]
+
+[features]
+# Owned output (`Vec<u8>` as a `WireWriter`). Everything else needs no allocator.
+alloc = []

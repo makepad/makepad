@@ -333,6 +333,11 @@ impl fmt::Debug for StdinLock<'_> {
 
 /// print!/println! land here (frontend lowering, coord.md S2).
 pub fn _print(args: fmt::Arguments) {
+    #[cfg(relax_standalone)]
+    if (Raw { fd: 1 }).write_fmt(args).is_err() {
+        crate::process::abort();
+    }
+    #[cfg(not(relax_standalone))]
     if let Err(e) = stdout().write_fmt(args) {
         panic!("failed printing to stdout: {}", e);
     }
@@ -340,6 +345,11 @@ pub fn _print(args: fmt::Arguments) {
 
 /// eprint!/eprintln! land here.
 pub fn _eprint(args: fmt::Arguments) {
+    #[cfg(relax_standalone)]
+    if (Raw { fd: 2 }).write_fmt(args).is_err() {
+        crate::process::abort();
+    }
+    #[cfg(not(relax_standalone))]
     if let Err(e) = stderr().write_fmt(args) {
         panic!("failed printing to stderr: {}", e);
     }

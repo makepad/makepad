@@ -12,6 +12,7 @@ use crate::collected::ImageMap;
 use crate::lang_items::{LangItem, LangItems};
 
 mod collected;
+mod metadata;
 mod declarations;
 mod regions;
 pub mod arg_count;
@@ -624,6 +625,10 @@ pub(crate) struct AdtWfInfo {
 }
 
 pub struct Tcx {
+    pub(crate) codedb: Option<Box<metadata::Metadata>>,
+    /// Keep borrow-check inputs for every body in this unit, independent of the app scope.
+    /// Set before collecting declarations, while the context is still private.
+    pub force_user_types: bool,
     pub dcx: crate::infer::diagnostics::DiagCtxt,
     /// `adt_dtorck_constraint` per (ADT, recursion limit): a query in rustc; uncached, a chain of
     /// ADTs that each hold the previous one several times is exponential
@@ -702,7 +707,7 @@ pub struct Tcx {
     /// values (offset, size; in a live session their types too), its size and alignment -- a
     /// body edit whose new poll code has the same shape and the same code up to its last await
     /// may resume suspended values (reload.rs)
-    pub coro_shapes: crate::conc::MemoMap<TyId, u64>,
+    pub coro_shapes: crate::conc::MemoMap<TyId, [u8; 32]>,
     /// a coroutine poll slot's coroutine type (set when it is lowered)
     pub coro_slot_ty: crate::conc::MemoMap<u32, TyId>,
     /// async fns: their declared output type (the signature returns an opaque Future of it)
@@ -844,6 +849,8 @@ impl Tcx {
 
     fn with_types(tys: Types) -> Tcx {
         Tcx {
+            codedb: None,
+            force_user_types: false,
             tys,
             provided_option_layouts: crate::conc::MemoMap::new_kept(8),
             dcx: Default::default(),
@@ -1330,8 +1337,8 @@ impl Tcx {
         for i in 0..prog.defs.len() { defs.push(DefId(i as u32)); }
         self.lang_items.collect(prog, &defs, &mut self.errors);
         self.collect_all(cx, prog);
-        self.collect_nominal_region_contracts(cx, prog, defs.iter().copied());
-        self.collect_adt_destructors(prog);
+        self.collect_nominal_region_contracts(cx, prog, defs.iter().copied(), true);
+        self.collect_adt_destructors(prog, true);
         self.seal_collected_diagnostics();
         self.publish_collected();
     }
@@ -1388,20 +1395,24 @@ impl Tcx {
         // (a repaired trait argument may move an impl's `arg1` bucket)
         self.trait_dispatch.invalidate();
         let t1 = std::time::Instant::now();
-        for ii in 0..prog.impls.len() {
-            let d = prog.impls[ii].def;
-            self.resolve_impl_bounds(cx, d, prog);
+        // each impl's written bounds, lowered in parallel (`&self`) and recorded in impl order
+        let lowered = par_map(&idx, |ii| {
+            let cx_state = crate::tcx::EvalState::new();
+            let cx = &EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &cx_state);
+            self.with_errors(cx, || self.impl_bounds(cx, prog.impls[*ii as usize].def, prog))
+        });
+        for (ii, (bounds, errors)) in lowered.into_iter().enumerate() {
+            self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).extend(errors);
+            self.record_impl_bounds(prog.impls[ii].def, bounds);
         }
         let t1b = std::time::Instant::now();
-        for di in 0..prog.defs.len() {
-            let d = DefId(di as u32);
-            if prog.def(d).kind == DefKind::Trait {
-                if prog.def_path(d) == "core::marker::Copy" { self.copy_trait = Some(d); }
-            }
+        let traits: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|d| prog.def(*d).kind == DefKind::Trait).collect();
+        for &d in &traits {
+            if prog.def_path(d) == "core::marker::Copy" { self.copy_trait = Some(d); }
         }
-        for di in 0..prog.defs.len() {
-            let d = DefId(di as u32);
-            if prog.def(d).kind == DefKind::Trait { self.collect_trait_closure(prog, d); }
+        let closures = par_map(&traits, |&d| self.supertrait_closure(prog, d));
+        for (d, all) in traits.into_iter().zip(closures) {
+            self.traits.set_closure(prog.def(d).sub as usize, d, all);
         }
         let t2 = std::time::Instant::now();
         let adts: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|d| matches!(prog.def(*d).kind, DefKind::Struct | DefKind::Enum | DefKind::Union)).collect();
@@ -1452,6 +1463,7 @@ impl Tcx {
         let cx = &EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &cx_state);
         let lang_items = self.lang_items.items.clone();
         let r = self.collect_added_inner(cx, prog, defs, own_crate, false, visible);
+        let t_publish = std::time::Instant::now();
         if self.lang_items.items != lang_items {
             // Language items are process-wide inputs, even when supplied by a new crate.
             self.publish_declaration_inputs(None);
@@ -1463,6 +1475,9 @@ impl Tcx {
             self.publish_declaration_inputs_with_solver(Some(&own), self.additions_preserve_solver(prog, defs));
         } else {
             self.publish_declaration_inputs(visible);
+        }
+        if crate::preload::trace() {
+            eprintln!("boot-trace: collect_added: publish {:.1} ms", t_publish.elapsed().as_secs_f64() * 1e3);
         }
         r
     }
@@ -1523,8 +1538,8 @@ impl Tcx {
         self.impls.set(ii, d, row);
     }
 
-    /// Records trait `d`'s supertrait closure: it and its supertraits, transitively.
-    fn collect_trait_closure(&mut self, prog: &Program, d: DefId) {
+    /// Trait `d`'s supertrait closure: it and its supertraits, transitively.
+    fn supertrait_closure(&self, prog: &Program, d: DefId) -> Vec<DefId> {
         let mut all = Vec::new();
         let mut todo = vec![d];
         while let Some(x) = todo.pop() {
@@ -1533,7 +1548,7 @@ impl Tcx {
                 todo.extend(self.trait_supers(prog, x));
             }
         }
-        self.traits.set_closure(prog.def(d).sub as usize, d, all);
+        all
     }
 
     fn additions_preserve_solver(&self, prog: &Program, defs: &[DefId]) -> bool {
@@ -1558,14 +1573,25 @@ impl Tcx {
     fn collect_added_inner(&mut self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, defs: &[DefId], own_crate: bool, loaded: bool, visible: Option<&[bool]>) -> Vec<String> {
         // errors reported before this collection (body checks since the last one) are not its
         // errors: they go to `errors` first, and only this collection's are returned
+        // (RELAX_BOOT_TRACE: each step's time)
+        let trace = crate::preload::trace();
+        let mut marks = Vec::new();
+        let mut mark = |step: &'static str| if trace { marks.push((step, std::time::Instant::now())) };
+        mark("");
         self.flush_errs();
         let n0 = self.errors.len();
         self.reset_const_decls_with_misses();
+        mark("reset");
         self.declarations.prepare(prog, loaded, own_crate, visible);
+        mark("prepare");
         self.declarations.invalidate(prog, defs);
+        mark("invalidate");
         self.renumber_impls(prog);
+        mark("renumber");
         self.trait_dispatch.invalidate();
+        mark("dispatch");
         self.lang_items.collect(prog, defs, &mut self.errors);
+        mark("lang");
         // a crate added whole (a check's suffix over a collected image) has headers and
         // definitions by the thousand: lowered on the pool as `collect_all` lowers them
         let pooled = own_crate && !loaded && defs.len() >= POOLED_ADDITION;
@@ -1594,9 +1620,24 @@ impl Tcx {
             self.record_impl_head(prog, ii, d, h);
             impls_added.push(d);
         }
-        for &d in &impls_added {
-            self.resolve_impl_bounds(cx, d, prog);
+        mark("impl heads");
+        if pooled {
+            let lowered = par_map(&impls_added, |&d| {
+                let state = crate::tcx::EvalState::new();
+                let cx = &EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &state);
+                self.with_errors(cx, || self.impl_bounds(cx, d, prog))
+            });
+            for (&d, (bounds, errors)) in impls_added.iter().zip(lowered) {
+                self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).extend(errors);
+                self.record_impl_bounds(d, bounds);
+            }
+        } else {
+            for &d in &impls_added {
+                let bounds = self.impl_bounds(cx, d, prog);
+                self.record_impl_bounds(d, bounds);
+            }
         }
+        mark("bounds");
         let adts: Vec<DefId> = defs.iter().copied().filter(|d| matches!(prog.def(*d).kind, DefKind::Struct | DefKind::Enum | DefKind::Union)).collect();
         if pooled {
             let parts = par_map(&adts, |&d| self.adt_parts_captured(&EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &crate::tcx::EvalState::new()), prog, d));
@@ -1619,34 +1660,46 @@ impl Tcx {
             }
         }
         self.flush_errs();
+        mark("adts+sigs");
         // A crate of its own (a run-time module): nothing in the program names its items, so
         // only its own contracts are new. A reload recomputes every contract (a changed trait,
         // alias or associated type feeds the contracts of the items that name it).
         let sees = |d: &DefId| visible.map_or(true, |v| v.get(prog.def(*d).krate as usize).copied().unwrap_or(true));
         if own_crate {
-            self.collect_nominal_region_contracts(cx, prog, defs.iter().copied());
+            self.collect_nominal_region_contracts(cx, prog, defs.iter().copied(), pooled);
         } else if loaded {
             let mut items: Vec<DefId> = self.contracts_waiting.iter().copied().filter(sees).collect();
             items.extend_from_slice(defs);
             items.sort_unstable();
             items.dedup();
-            self.collect_nominal_region_contracts(cx, prog, items.into_iter());
+            self.collect_nominal_region_contracts(cx, prog, items.into_iter(), false);
         } else {
-            self.collect_nominal_region_contracts(cx, prog, (0..prog.defs.len() as u32).map(DefId).filter(sees));
+            self.collect_nominal_region_contracts(cx, prog, (0..prog.defs.len() as u32).map(DefId).filter(sees), false);
         }
+        mark("contracts");
         // A run-time module can only implement Drop for its own types (orphan rule, checked
         // before it is accepted): the host's destructors stay, its new ADTs are looked up.
         if own_crate {
             let adts: Vec<DefId> = defs.iter().copied().filter(|d| matches!(prog.def(*d).kind, DefKind::Struct | DefKind::Enum | DefKind::Union)).collect();
-            self.collect_adt_destructors_of(prog, &adts);
+            self.collect_adt_destructors_of(prog, &adts, pooled);
         } else {
-            self.collect_adt_destructors(prog);
+            self.collect_adt_destructors(prog, false);
         }
         // an added trait's supertraits, as `collect` records every trait's
+        mark("dtors");
         for &d in defs {
-            if prog.def(d).kind == DefKind::Trait { self.collect_trait_closure(prog, d); }
+            if prog.def(d).kind == DefKind::Trait {
+                let all = self.supertrait_closure(prog, d);
+                self.traits.set_closure(prog.def(d).sub as usize, d, all);
+            }
         }
         self.flush_errs();
+        mark("traits");
+        if trace {
+            let mut line = format!("boot-trace: collect_added: {} defs ({} in program):", defs.len(), prog.defs.len());
+            for w in marks.windows(2) { line.push_str(&format!(" {} {:.1}", w[1].0, (w[1].1 - w[0].1).as_secs_f64() * 1e3)); }
+            eprintln!("{line} ms");
+        }
         self.errors[n0..].to_vec()
     }
 
@@ -1758,28 +1811,37 @@ impl Tcx {
         self.adt_destructors.get(&adt).copied()
     }
 
-    fn collect_adt_destructors(&mut self, prog: &Program) {
+    fn collect_adt_destructors(&mut self, prog: &Program, pooled: bool) {
         self.adt_destructors.clear();
         self.destructor_impls.clear();
         let adts: Vec<DefId> = self.adts.keys().copied().collect();
-        self.collect_adt_destructors_of(prog, &adts);
+        self.collect_adt_destructors_of(prog, &adts, pooled);
     }
 
-    fn collect_adt_destructors_of(&mut self, prog: &Program, adts: &[DefId]) {
+    /// Records each ADT's destructor in `adts` order (`pooled`: looked up on the pool).
+    fn collect_adt_destructors_of(&mut self, prog: &Program, adts: &[DefId], pooled: bool) {
         let Some(drop_trait) = self.lang_items.get(LangItem::Drop) else { return };
-        for &adt in adts {
-            let Some(impls) = self.trait_impls.get(&(TyKey::Adt(adt), drop_trait)) else { continue };
-            for &imp in impls {
-                let Some(self_ty) = self.impl_self(prog, imp) else { continue };
-                if !matches!(self.tys.kind(self_ty), TyKind::Adt(d, _, _) if *d == adt) { continue; }
-                let data = &prog.impls[prog.def(imp).sub as usize];
-                let Some(&did) = data.items.first() else { continue };
-                if prog.def(did).kind == DefKind::AssocFn {
-                    self.adt_destructors.insert(adt, Destructor { did });
-                    self.destructor_impls.insert(adt, imp);
-                }
-            }
+        let found = if pooled {
+            par_map(adts, |&adt| self.adt_drop_impl(prog, drop_trait, adt))
+        } else {
+            adts.iter().map(|&adt| self.adt_drop_impl(prog, drop_trait, adt)).collect()
+        };
+        for (&adt, found) in adts.iter().zip(found) {
+            let Some((did, imp)) = found else { continue };
+            self.adt_destructors.insert(adt, Destructor { did });
+            self.destructor_impls.insert(adt, imp);
         }
+    }
+
+    /// `adt`'s `Drop::drop` and its impl: the last impl of the ADT itself that has the method.
+    fn adt_drop_impl(&self, prog: &Program, drop_trait: DefId, adt: DefId) -> Option<(DefId, DefId)> {
+        let impls = self.trait_impls.get(&(TyKey::Adt(adt), drop_trait))?;
+        impls.iter().rev().find_map(|&imp| {
+            let self_ty = self.impl_self(prog, imp)?;
+            if !matches!(self.tys.kind(self_ty), TyKind::Adt(d, _, _) if *d == adt) { return None; }
+            let &did = prog.impls[prog.def(imp).sub as usize].items.first()?;
+            (prog.def(did).kind == DefKind::AssocFn).then_some((did, imp))
+        })
     }
 
     /// Module scope used to resolve names inside an item.
@@ -1937,6 +1999,7 @@ impl Tcx {
     /// Impl `imp`'s collected header (one load: its row by `Def::sub`).
     #[inline]
     pub fn impl_row(&self, prog: &Program, imp: DefId) -> Option<ImplRow> {
+        if let Some(facts) = self.codedb.as_ref().and_then(|db| db.facts(imp)) { return Some(facts.header.row); }
         let def = prog.defs.get(imp.0 as usize)?;
         if def.kind != DefKind::Impl { return None; }
         self.impls.row(def.sub as usize)
@@ -1966,6 +2029,7 @@ impl Tcx {
     /// All impls of trait `td`.
     #[inline]
     pub fn trait_impls_of(&self, prog: &Program, td: DefId) -> &[DefId] {
+        if let Some(db) = &self.codedb { return db.trait_impls(self, prog, td).expect("complete trait impl set"); }
         let Some(def) = prog.defs.get(td.0 as usize) else { return &[] };
         if def.kind != DefKind::Trait { return &[]; }
         self.traits.impls_of.get(def.sub as usize).map_or(&[], Vec::as_slice)
@@ -1979,11 +2043,17 @@ impl Tcx {
     }
     /// Whether `td` is an `auto trait` (its flag is read once per trait and epoch).
     #[inline]
-    pub(crate) fn trait_is_auto(&self, prog: &Program, td: DefId) -> bool { self.trait_dispatch.is_auto(prog, td) }
+    pub(crate) fn trait_is_auto(&self, prog: &Program, td: DefId) -> bool {
+        if let Some(db) = &self.codedb {
+            if !prog.has_def(td) { return db.trait_header(td).expect("trait metadata").0; }
+        }
+        self.trait_dispatch.is_auto(prog, td)
+    }
 
     pub fn fn_generic_count(&self, prog: &Program, d: DefId) -> Option<u32> {
         // (a body-local definition is never a fn item: its body stays closed)
         if d.is_body_local() { return None; }
+        if self.codedb.is_some() && !prog.has_def(d) { return self.fn_sig(prog, d).map(|s| s.n_generics); }
         let def = prog.def(d);
         if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) {
             return None;
@@ -2041,7 +2111,7 @@ impl Tcx {
                 // (an impl header's trait ref takes no associated item constraints)
                 let ast = &prog.files[im.file as usize].ast;
                 if let Some(last) = ast.segs(tp.segs).last() { self.prohibit_constraints(cx, prog, im.file, ast.seg_args(*last)); }
-                let explicit = self.lower_generic_args(cx, prog, im.file, im.module, &env, tp);
+                let explicit = self.lower_generic_args_of_item(cx, prog, im.file, im.module, &env, tp, Some(td));
                 Some((td, self.fill_trait_defaults(cx, prog, td, st, explicit, trait_regions)))
             })
         });
@@ -2282,7 +2352,9 @@ impl Tcx {
     /// there), so a reader that needs only the ABI (a slot's entry linkage) does not compute
     /// the signature and its owner's bound-variable table. None: no fn signature.
     pub fn fn_abi(&self, prog: &Program, d: DefId) -> Option<Abi> {
-        let cell = self.sigs.get(&d)?;
+        let Some(cell) = self.sigs.get(&d) else {
+            return self.codedb.as_ref().and_then(|_| self.fn_sig(prog, d)).map(|s| s.header.abi);
+        };
         if let Some(parts) = cell.get() { return parts.sig.as_ref().map(|s| s.header.abi); }
         let def = prog.def(d);
         let file = &prog.files[def.file as usize];
@@ -2307,7 +2379,8 @@ impl Tcx {
     }
 
     pub fn fn_sig(&self, prog: &Program, d: DefId) -> Option<&FnSigT> {
-        self.signature_parts(prog, d)?.sig.as_ref()
+        if self.codedb.is_none() { return self.signature_parts(prog, d)?.sig.as_ref(); }
+        self.try_fn_sig(prog, d).expect("function signature metadata")
     }
 
     /// Diagnostics belong to the declaration and are available to every checker,
@@ -2335,14 +2408,15 @@ impl Tcx {
     pub fn check_def_signature(&self, prog: &Program, did: DefId) -> Vec<String> {
         let def = prog.def(did);
         let mut errors = Vec::new();
-        if prog.item_defs.get(&(def.file, def.item.0)) == Some(&did) {
+        let is_item = prog.item_defs.get(&(def.file, def.item.0)) == Some(&did);
+        if is_item {
             errors.extend(self.check_item_type_defaults(prog, did));
         }
         errors.extend_from_slice(self.signature_errors(prog, did));
         if def.kind == DefKind::OpaqueTy && self.validates(prog, def.file) {
             for e in self.opaque_bound_errors(prog, did) { if !errors.contains(e) { errors.push(e.clone()); } }
         }
-        if prog.item_defs.get(&(def.file, def.item.0)) == Some(&did) {
+        if is_item {
             errors.extend(crate::item_checks::duplicate_generic_params(prog, did));
             if self.validates(prog, def.file) { errors.extend(crate::item_checks::generic_param_rules(prog, did)); }
             errors.extend(crate::item_checks::repr_checks(prog, self, did));
@@ -2355,7 +2429,7 @@ impl Tcx {
             }
         }
         // predicates_of: the bounds and where-clauses of every item are lowered, used or not
-        if prog.item_defs.get(&(def.file, def.item.0)) == Some(&did) {
+        if is_item {
             for e in self.own_clauses_errors(prog, did) {
                 if !errors.contains(&e) { errors.push(e); }
             }
@@ -2368,7 +2442,7 @@ impl Tcx {
         // a variant's clauses (its enum's, lowered for the variant) are computed here too, not first
         // by a body that names the variant (body_facts.rs item_text: their errors are the enum's)
         if def.kind == DefKind::Variant { let _ = self.own_clauses_of(prog, did); }
-        if def.kind == DefKind::AssocFn && prog.item_defs.get(&(def.file, def.item.0)) == Some(&did) {
+        if def.kind == DefKind::AssocFn && is_item {
             // rustc_ast_passes ast_validation check_trait_fn_not_const (E0379)
             let ast = &prog.files[def.file as usize].ast;
             if let crate::ast::ItemKind::Fn(sig, _, _) = &ast.item(def.item).kind {
@@ -2535,7 +2609,7 @@ impl Tcx {
         let def = prog.def(d);
         let file = def.file;
         let module = self.item_module(prog, d);
-        let env = self.item_env(prog, d);
+        let mut env = self.item_env(prog, d);
         let n_parent = match prog.def(def.parent).kind {
             DefKind::Impl => self.impl_generic_count(prog, def.parent),
             DefKind::Trait => 1 + self.trait_generic_count(prog, def.parent) as u32,
@@ -2546,7 +2620,7 @@ impl Tcx {
             ItemKind::Fn(s, _, _) => ast.fn_sig(*s),
             _ => return,
         };
-        let mut params = Vec::new();
+        let mut params = Vec::with_capacity(ast.list(sig.params).len() + usize::from(sig.self_param.is_some()));
         let mut self_kind = 0;
         if let Some(sp) = &sig.self_param.get() {
             let st = env.self_ty.unwrap_or(self.tys.error);
@@ -2576,9 +2650,10 @@ impl Tcx {
         let bound_regions = env.regions.bound_count();
         let ret = match sig.ret.get() {
             Some(r) => {
-                let mut renv = env.clone();
-                renv.opaque_owner = Some(d);
-                self.lower_ty(cx, prog, file, module, &renv, r)
+                let outer = env.opaque_owner.replace(d);
+                let ty = self.lower_ty(cx, prog, file, module, &env, r);
+                env.opaque_owner = outer;
+                ty
             }
             None => self.tys.unit,
         };
@@ -2599,32 +2674,32 @@ impl Tcx {
                 ItemKind::Trait(r) => (&parent_ast.row(*r).generics, 1),
                 _ => unreachable!(),
             };
-            let mut penv = env.clone();
-            penv.impl_params.clear();
-            // The parent's bounds resolve their lifetimes and object lifetime defaults in the
-            // parent's own resolve_bound_vars table (rustc lowers predicates_of(parent) in the
-            // parent's ItemCtxt): the method's table has no entry for the parent's nodes, which
-            // left `F: Fn() -> Box<dyn Tr>` on an impl indeterminate (E0228).
-            penv.regions = self.bound_region_env(prog, def.parent);
-            self.collect_callable_signatures(cx, prog, parent.file, module, &penv, generics, offset, &mut callable_signatures);
-            parent_env = Some(penv);
+            if !generics.params.is_empty() || !generics.where_.is_empty() {
+                let mut penv = env.clone();
+                penv.impl_params.clear();
+                // Parent bounds resolve their lifetimes and object lifetime defaults in
+                // the parent's resolve_bound_vars table, which owns their syntax.
+                penv.regions = self.bound_region_env(prog, def.parent);
+                self.collect_callable_signatures(cx, prog, parent.file, module, &penv, generics, offset, &mut callable_signatures);
+                parent_env = Some(penv);
+            }
         }
         let mut tb = Vec::new();
-        for (bi, (pi, bfile, path)) in env.bounds.clone().into_iter().enumerate() {
+        for (bi, &(pi, bfile, ref path)) in env.bounds.iter().enumerate() {
             // the parent's own bounds lower in the parent's table too (same reason as above:
             // `F: Fn(usize, &(dyn Fn(usize) + Sync))` on an impl was E0228 in `FnExecutor::new`)
             let env = match &parent_env {
                 Some(penv) if bi < env.parent_bounds => penv,
                 _ => &env,
             };
-            if let Some(td) = self.resolve_type_path_def(prog, bfile, module, &path) {
+            if let Some(td) = self.resolve_type_path_def(prog, bfile, module, path) {
                 if pi == 0 && n_parent > 0 && prog.name(td) == "Sized" && prog.def(def.parent).kind == DefKind::Trait {
                     parts.self_sized = true;
                 }
                 if prog.def(td).kind != DefKind::Trait {
                     continue;
                 }
-                let targs = self.lower_generic_args(cx, prog, bfile, module, &env, &path);
+                let targs = self.lower_generic_args_of_item(cx, prog, bfile, module, env, path, Some(td));
                 // (default trait args filled: `D: OverlayEdgeData` is OverlayEdgeData<ShapeCountBoolean>,
                 // as the signature's `D::Store` projection spells it, and a binding's projection too)
                 let p = self.tys.intern(TyKind::Param(pi));
@@ -2678,9 +2753,6 @@ impl Tcx {
                     Some(penv) if wi >= sig_where.len() => (penv, impl_where_lo + (wi - sig_where.len()) as u32),
                     _ => (&env, sig.generics.where_.lo + wi as u32),
                 };
-                let mut wenv = base_env.clone();
-                wenv.regions = base_env.regions.with_binder(Some(resolve_bound_vars::BinderId::Where(where_id)));
-                let env = &wenv;
                 let simple = match f.ast.ty(*ty) {
                     ast::Ty::Path(p) => p.no_qself() && p.segs.len() == 1 && f.ast.seg_args(f.ast.segs(p.segs)[0]).is_none(),
                     _ => false,
@@ -2701,6 +2773,9 @@ impl Tcx {
                 if tds.is_empty() {
                     continue;
                 }
+                let mut wenv = base_env.clone();
+                wenv.regions = base_env.regions.with_binder(Some(resolve_bound_vars::BinderId::Where(where_id)));
+                let env = &wenv;
                 // a self type Relax cannot lower here (`M::Item` through a where-clause
                 // supertrait) only loses this inference aid: its errors are not the program's
                 let nerr = self.captured_len(cx).unwrap_or(0);
@@ -2714,7 +2789,7 @@ impl Tcx {
                     continue;
                 }
                 for (td, path) in tds {
-                    let targs = self.lower_generic_args(cx, prog, file, module, env, path);
+                    let targs = self.lower_generic_args_of_item(cx, prog, file, module, env, path, Some(td));
                     tyb.push((st, td, targs));
                 }
             }
@@ -2887,7 +2962,7 @@ impl Tcx {
                         // `trait KeyFn<T, K>: Fn(&T) -> K`): that signature (rustc elaborates the
                         // bound to its supertraits; closures passed for F are typed by it)
                         if prog.def(td).kind == DefKind::Trait && !matches!(n, "Fn" | "FnMut" | "FnOnce") {
-                            let targs = self.lower_generic_args(cx, prog, file, module, env, path);
+                            let targs = self.lower_generic_args_of_item(cx, prog, file, module, env, path, Some(td));
                             let p = self.tys.intern(TyKind::Param(i));
                             for (sd, sa) in self.trait_super_refs_of(cx, prog, td, p, &targs) {
                                 if matches!(prog.name(sd), "Fn" | "FnMut" | "FnOnce") {
@@ -3407,7 +3482,7 @@ impl Tcx {
             let mut predicate_env = env.clone();
             predicate_env.regions = env.regions.with_binder(Some(resolve_bound_vars::BinderId::Trait(path.segs.lo)));
             let env = &predicate_env;
-            let regions = self.lower_region_args(cx.infcx, prog, file, module, env, path);
+            let regions = self.lower_region_args_of_item(cx.infcx, prog, file, env, path, Some(td));
             let mut ambiguous = false;
             let region = self.object_region_with_bounds(cx.infcx, prog, file, outer_env, bounds, td, regions, source_ty, &mut ambiguous);
             if ambiguous && self.validates(prog, file) {
@@ -3575,8 +3650,8 @@ impl Tcx {
                     let name = prog.syms.get(f.seg_text(f.ast.segs(p.segs)[p.segs.len() - 1])).unwrap_or(u32::MAX);
                     if let Some(ad) = self.trait_assoc(prog, td, name) {
                         if prog.def(ad).kind == DefKind::AssocTy && !self.check_assoc_ty_args(cx, prog, file, ad, p, source_ty.is_none()) { return self.tys.error; }
-                        let tr = self.lower_region_args(cx.infcx, prog, file, module, env, tp);
-                        let explicit = self.lower_generic_args(cx, prog, file, module, env, tp);
+                        let tr = self.lower_region_args_of_item(cx.infcx, prog, file, env, tp, Some(td));
+                        let explicit = self.lower_generic_args_of_item(cx, prog, file, module, env, tp, Some(td));
                         let mut args = vec![self_t];
                         args.extend(self.fill_trait_defaults(cx, prog, td, self_t, explicit, tr));
                         let tr = if prog.def(ad).parent == td { tr } else { RegionArgsId::EMPTY };
@@ -3715,7 +3790,10 @@ impl Tcx {
             prog.relaxed_import(module, s, true, file, p.lo)
         };
         let mark = crate::program::missing_mark();
-        let d = match self.resolve_type_path_def(prog, file, module, p).or_else(relaxed) {
+        // Arguments use the written path's resolution. A relaxed import
+        // supplies a target for this use but leaves the written path unbound.
+        let resolved = self.resolve_type_path_def(prog, file, module, p);
+        let d = match resolved.or_else(relaxed) {
             Some(d) => d,
             None => {
                 // (lazy loading) the skipped files this lookup missed in may define it
@@ -3749,8 +3827,8 @@ impl Tcx {
             }
         }
         if source_ty.is_some() && self.prohibit_module_args(cx, prog, file, module, p) { return self.tys.error; }
-        let regions = self.lower_region_args(cx.infcx, prog, file, module, env, p);
-        let mut args = self.lower_generic_args(cx, prog, file, module, env, p);
+        let regions = self.lower_region_args_of_item(cx.infcx, prog, file, env, p, resolved);
+        let mut args = self.lower_generic_args_of_item(cx, prog, file, module, env, p, resolved);
         let def = prog.def(d);
         if source_ty.is_some() && matches!(def.kind, DefKind::Prim(_)) && p.segs.len() == 1 && p.no_qself() {
             let seg = &prog.files[file as usize].ast.segs(p.segs)[0];
@@ -4150,7 +4228,6 @@ impl Tcx {
     /// `lower_generic_args` for a path whose last segment's arguments belong to `item` (a path
     /// with a qualified self type resolves to nothing by itself).
     pub(crate) fn lower_generic_args_of_item(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, module: u32, env: &GenEnv, p: &ast::Path, item: Option<DefId>) -> Vec<TyId> {
-        let declaration = item.map(|d| (d, self.declaration_env(prog, d)));
         let mut out = Vec::new();
         let ast = &prog.files[file as usize].ast;
         if let Some(last) = ast.segs(p.segs).last() {
@@ -4161,16 +4238,19 @@ impl Tcx {
                 return vec![self.tys.intern(TyKind::Tuple(self.tys.mk_list(&args)))];
             }
             // check_generic_arg_count of a trait path (bounds, trait refs, `<T as Trait>::x`)
-            if let Some((d, _)) = &declaration {
-                if prog.def(*d).kind == DefKind::Trait {
-                    let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, *d, ast.gargs(ast.seg_args(*last)), ast, self.own_generic_counts(prog, *d, None), arg_count::ArgPosition::Type, false, false) };
+            if let Some(d) = item {
+                if prog.def(d).kind == DefKind::Trait {
+                    let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, d, ast.gargs(ast.seg_args(*last)), ast, self.own_generic_counts(prog, d, None), arg_count::ArgPosition::Type, false, false) };
                     if !errs.is_empty() {
                         for e in errs { self.err(cx, prog, file, ast.seg_name(*last).lo, e); }
-                        return vec![self.tys.error; self.trait_generic_count(prog, *d)];
+                        return vec![self.tys.error; self.trait_generic_count(prog, d)];
                     }
                 }
             }
             if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*last)) {
+                // Only written type and const arguments use the declaration's
+                // parameter kinds. Arity checks above also apply to bare paths.
+                let declaration = item.map(|d| (d, self.declaration_env(prog, d)));
                 // generics.rs generic_arg_mismatch_err: a type, placeholder or constant written before a lifetime
                 // argument is provided where the lifetime parameter (they come first) was expected
                 if self.validates(prog, file) {
@@ -4258,8 +4338,8 @@ impl Tcx {
         // hir_ty_lowering/mod.rs lower_generic_args_of_path: arguments beyond the declared
         // parameters are not lowered (E0107 reports them); the lowered list never exceeds the
         // declaration.
-        if let Some((count, _)) = declaration.as_ref().and_then(|(d, _)| self.own_param_counts(prog, *d)) {
-            out.truncate(count);
+        if !out.is_empty() {
+            if let Some((count, _)) = item.and_then(|d| self.own_param_counts(prog, d)) { out.truncate(count); }
         }
         out
     }
@@ -5058,17 +5138,23 @@ impl Tcx {
     }
 
     /// Written impl bounds for param-environment elaboration; proof goes through solve.
-    fn resolve_impl_bounds(&mut self, cx: &EvalCx<'_>, imp: DefId, prog: &Program) {
+    fn impl_bounds(&self, cx: &EvalCx<'_>, imp: DefId, prog: &Program) -> Vec<(u32, DefId, Vec<TyId>)> {
+        let mut bounds = Vec::new();
         if let Some(env) = self.impl_generics(prog, imp) {
             let module = self.item_module(prog, imp);
             for (param, file, path) in &env.bounds {
                 if let Some(td) = self.resolve_type_path_def(prog, *file, module, path) {
                     if prog.def(td).kind != DefKind::Trait { continue; }
-                    let args = self.lower_generic_args(cx, prog, *file, module, &env, path);
-                    self.impl_trait_bounds.entry(imp).or_default().push((*param, td, args));
+                    bounds.push((*param, td, self.lower_generic_args(cx, prog, *file, module, &env, path)));
                 }
             }
         }
+        bounds
+    }
+
+    /// Records impl `imp`'s written bounds (Tcx::impl_bounds).
+    fn record_impl_bounds(&mut self, imp: DefId, bounds: Vec<(u32, DefId, Vec<TyId>)>) {
+        if !bounds.is_empty() { self.impl_trait_bounds.entry(imp).or_default().extend(bounds); }
     }
 
 }
@@ -5133,7 +5219,9 @@ pub struct EvalState {
     pub(crate) const_too_generic: std::cell::Cell<bool>,
     /// const_eval::fold_without_execution: named constants fold without the query cache
     pub(crate) fold_only: std::cell::Cell<bool>,
-    pub(crate) const_generic_frame: std::cell::RefCell<Option<(GenEnv, Vec<TyId>)>>,
+    /// the constant being folded (its typeck answers type-relative paths and cast operands), its
+    /// generic environment and its type and const arguments
+    pub(crate) const_generic_frame: std::cell::RefCell<Option<(DefId, GenEnv, Vec<TyId>)>>,
     /// the declarations this evaluation is lowering, outermost first: one met again is a query
     /// cycle (rustc_query_system cycle_error, E0391; see Tcx::lowering_cycle)
     lowering: std::cell::RefCell<Vec<Lowering>>,

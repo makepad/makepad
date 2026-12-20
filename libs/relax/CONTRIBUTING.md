@@ -127,11 +127,12 @@ the behaviour diverges. Put that small program in the PR as a test file.
 
 ## Scope
 
-Relax is an experimental developer JIT: it runs, checks and tests Rust from source, in memory, for
-fast development iteration. It never writes executables, libraries or other build output, and it is
-not an ahead-of-time compiler. Release builds use rustc and cargo. Turning Relax into a compiler is
-permanently out of scope: a pull request that adds binary or library output, or a launcher that
-stands in for one, is closed. A test that needs a built binary runs under cargo, not Relax.
+Relax is Makepad's experimental developer JIT and AOT/self-hosting Rust compiler: it runs, checks,
+and tests Rust from source in memory for fast development iteration, emits `.wasm` via
+`RELAX_WASM_EXPORT`, compiles MakepadOS kernels on-device, and supports experimental size-optimized
+AOT binary emission on its supported backends. Release builds continue to use `rustc` and `cargo`
+where needed, while AOT emission is developed alongside the JIT toward self-hosting and minimal
+binary size.
 
 ## Rules
 

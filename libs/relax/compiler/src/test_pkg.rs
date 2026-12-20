@@ -14,6 +14,8 @@
 //! is an error that names the package's targets.
 //! A `harness = false` target runs as a plain program (`makepad run --plain-test --subject ..`),
 //! as cargo runs it: its exit status is its verdict.
+//! `--affected` runs only the tests that reach the items of the changed `.rs` files (git's, or the
+//! named ones), through `makepad code affected`; where that graph cannot say, every test runs.
 //! `--live` runs one test target across source edits (default: the lib, else the package's only harness target).
 //! Every run builds with the cargo profile `cargo test` takes: `test` (debug assertions and
 //! overflow checks as the workspace's `[profile.test]` / `[profile.dev]` set them, both on by
@@ -31,6 +33,9 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     let mut flags: Vec<String> = Vec::new();
     let mut feature_flags: Vec<String> = Vec::new();
     let mut live = false;
+    // `--affected [path..]` / `--changed <path>`: only the tests reaching the changed files
+    let mut affected = false;
+    let mut changed: Vec<String> = Vec::new();
     // `--release` / `--profile <name>`: the cargo profile (cargo test's `test` without either)
     let mut release = false;
     let mut profile: Option<String> = None;
@@ -42,6 +47,11 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         }
         if args[i] == "--release" {
             release = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--affected" {
+            affected = true;
             i += 1;
             continue;
         }
@@ -86,7 +96,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         i += 1;
     }
     let Some(package) = args.get(i).cloned() else {
-        eprintln!("usage: {tool} test <package> [--lib] [--bins] [--bin <name>] [--tests] [--test <name>] [--examples] [--example <name>] [cargo flags] [-- <test args>]", tool = crate::tool_name());
+        eprintln!("usage: {tool} test <package> [--lib] [--bins] [--bin <name>] [--tests] [--test <name>] [--examples] [--example <name>] [--affected [path..] | --changed <path>] [cargo flags] [-- <test args>]", tool = crate::tool_name());
         return 2;
     };
     let mut lib = false;
@@ -99,7 +109,7 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     let mut all_tests = false;
     let mut extra_package = false;
     let mut prog: Vec<String> = Vec::new();
-    let mut words = args[i + 1..].iter();
+    let mut words = args[i + 1..].iter().peekable();
     while let Some(w) = words.next() {
         match w.as_str() {
             "--" => {
@@ -107,6 +117,17 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
                 break;
             }
             "--live" => live = true,
+            "--affected" => {
+                affected = true;
+                while let Some(path) = words.next_if(|w| !w.starts_with('-')) { changed.push(path.clone()); }
+            }
+            "--changed" => match words.next() {
+                Some(path) => { affected = true; changed.push(path.clone()); }
+                None => {
+                    eprintln!("relax test: --changed needs a path");
+                    return 2;
+                }
+            },
             "--lib" => { lib = true; selections += 1; }
             "--bins" => {
                 all_bins = true;
@@ -212,6 +233,10 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         eprintln!("relax test: {e}");
         return 101;
     }
+    if affected && live {
+        eprintln!("relax test: --affected picks tests once; it does not combine with --live");
+        return 2;
+    }
     let sess = std::sync::Arc::new(crate::Session::default());
     let live_default = live && !lib && bins.is_none() && tests.is_none();
     let ws = crate::run::workspace_dir();
@@ -287,7 +312,40 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
     // the daily case (one harness target, no bins to check beside it, not --live): its run is
     // this process's, as the child's would be (its own executable, its self-spawns, its exit
     // status), without a second process's start and unit graph. RELAX_TEST_IN_PROCESS=0: a child.
-    let in_process = runs_in_process(&runs, live, every_bin.len(), std::env::var("RELAX_TEST_IN_PROCESS").ok().as_deref());
+    let selection = if affected {
+        if changed.is_empty() {
+            changed = match git_changed(&ws) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!("relax test --affected: {e}");
+                    return 101;
+                }
+            };
+        }
+        if changed.is_empty() {
+            println!("affected: 0 affected tests (no changed .rs files)");
+            return 0;
+        }
+        Some(affected_tests(&exe, &package, &flags, &changed))
+    } else { None };
+    // the harness runs left, each with the words that select its affected tests
+    let runs: Vec<_> = runs.into_iter().filter_map(|run| {
+        let Some(selection) = &selection else { return Some((run, prog.clone())) };
+        let path = match &run {
+            Some((path, plain)) => (!plain).then_some(path.as_str()),
+            None => has_lib.as_ref().map(|l| l.path.as_str()),
+        };
+        match path.map_or(Selected::All, |path| selection.run(path, &prog)) {
+            Selected::All => Some((run, prog.clone())),
+            Selected::Words(words) => (!words.is_empty()).then_some((run, words)),
+        }
+    }).collect();
+    if let Some(selection) = &selection {
+        selection.report(&runs.iter().map(|r| &r.1).collect::<Vec<_>>(), &prog, changed.len());
+        if runs.is_empty() { return 0; }
+    }
+    let targets: Vec<_> = runs.iter().map(|r| r.0.clone()).collect();
+    let in_process = runs_in_process(&targets, live, every_bin.len(), std::env::var("RELAX_TEST_IN_PROCESS").ok().as_deref());
     // a signal ends the child run's group, then this command (stop.rs); an in-process run is
     // ended by it as any process is
     if !in_process {
@@ -305,31 +363,12 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
             }
         }
     }
-    for run in runs {
+    for (run, prog) in runs {
         if let Some((path, true)) = &run {
             let rel = path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\']));
             eprintln!("     Running {rel} (harness = false)");
         }
-        // the run's command line, with the loader options `pre` (the grants first)
-        let words = |pre: &[String]| -> Vec<String> {
-            let mut a: Vec<String> = vec!["run".to_string()];
-            match &run {
-                Some((path, true)) => a.extend(["--plain-test".to_string(), "--subject".to_string(), path.clone()]),
-                Some((path, false)) => a.extend(["--harness".to_string(), "--subject".to_string(), path.clone()]),
-                None => a.push("--harness".to_string()),
-            }
-            a.extend(["--profile".to_string(), profile.clone()]);
-            a.extend(pre.iter().cloned());
-            a.push(package.clone());
-            a.extend(flags.iter().cloned());
-            match &run {
-                Some(_) => a.extend(graph.iter().cloned()),
-                None => a.push("--lib".to_string()),
-            }
-            a.push("--".to_string());
-            a.extend(prog.iter().cloned());
-            a
-        };
+        let words = |pre: &[String]| run_words(&run, &profile, pre, &package, &flags, &graph, &prog);
         let what = match &run {
             Some((path, _)) => path.strip_prefix(pkg_dir.as_str()).map_or(path.as_str(), |r| r.trim_start_matches(['/', '\\'])).to_string(),
             None => "the lib's unit tests".to_string(),
@@ -416,6 +455,125 @@ pub fn cmd_test_package_with_session(run_sess: &std::sync::Arc<crate::Session>, 
         }
     }
     code
+}
+
+/// The `.rs` files git reports as changed in the workspace's checkout, as absolute paths.
+fn git_changed(workspace: &str) -> Result<Vec<String>, String> {
+    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = std::process::Command::new("git").current_dir(workspace).args(args).output().map_err(|e| format!("git: {e}"))?;
+        if !out.status.success() { return Err(format!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())); }
+        Ok(out.stdout)
+    };
+    let root = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?).trim_end().to_owned();
+    Ok(porcelain_paths(&git(&["status", "--porcelain", "-z", "--untracked-files=all"])?).into_iter()
+        .filter(|p| p.ends_with(".rs")).map(|p| format!("{root}/{p}")).collect())
+}
+
+/// `git status --porcelain -z`: `XY path`, a rename or copy followed by its old path.
+fn porcelain_paths(out: &[u8]) -> Vec<String> {
+    let mut entries = out.split(|&b| b == 0);
+    let mut paths = Vec::new();
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 { continue; }
+        paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+        if entry[..2].iter().any(|b| matches!(b, b'R' | b'C')) {
+            if let Some(old) = entries.next() { paths.push(String::from_utf8_lossy(old).into_owned()); }
+        }
+    }
+    paths
+}
+
+/// What `code affected` said: per crate root, its affected and other tests.
+#[derive(Default)]
+struct Affected {
+    /// why the selection is not trusted: every test runs
+    everything: Vec<String>,
+    notes: Vec<String>,
+    roots: Vec<String>,
+    /// (crate root, test name, affected)
+    tests: Vec<(String, String, bool)>,
+}
+
+enum Selected {
+    All,
+    /// the harness words that run exactly the affected tests; none: nothing to run
+    Words(Vec<String>),
+}
+
+impl Affected {
+    fn parse(json: &str) -> Result<Self, String> {
+        let rows = crate::json::parse(json.as_bytes())?;
+        let mut found = Self::default();
+        for row in rows.arr() {
+            let text = |key| row.get(key).map_or("", crate::json::Json::str).to_owned();
+            match row.get("kind").map_or("", crate::json::Json::str) {
+                "all" => found.everything.push(text("path")),
+                "note" => found.notes.push(text("path")),
+                "root" => found.roots.push(text("path")),
+                kind @ ("test" | "other") => found.tests.push((text("detail"), text("path"), kind == "test")),
+                _ => found.everything.push("the affected listing was cut short".into()),
+            }
+        }
+        Ok(found)
+    }
+
+    fn run(&self, root: &str, prog: &[String]) -> Selected {
+        let canon = |p: &str| crate::vfs::canonical(p);
+        let root = canon(root);
+        if !self.everything.is_empty() || !self.roots.iter().any(|r| canon(r) == root) { return Selected::All; }
+        // The harness runs a test any of its filters names, so the user's
+        // filters narrow the list here and only the flags are passed on.
+        let exact = prog.iter().any(|w| w == "--exact");
+        let (mut flags, mut filters) = (Vec::new(), Vec::new());
+        let mut words = prog.iter();
+        while let Some(word) = words.next() {
+            if !word.starts_with('-') { filters.push(word.as_str()); continue; }
+            flags.push(word.clone());
+            if matches!(word.as_str(), "--skip" | "--test-threads" | "--format" | "--color" | "-Z" | "--logfile") {
+                flags.extend(words.next().cloned());
+            }
+        }
+        let mut chosen: Vec<String> = self.tests.iter().filter(|(r, name, affected)| *affected && canon(r) == root
+            && (filters.is_empty() || filters.iter().any(|f| if exact { name.as_str() == *f } else { name.contains(f) })))
+            .map(|t| t.1.clone()).collect();
+        if chosen.is_empty() { return Selected::Words(Vec::new()); }
+        if !exact { chosen.push("--exact".into()); }
+        chosen.extend(flags);
+        Selected::Words(chosen)
+    }
+
+    fn report(&self, runs: &[&Vec<String>], prog: &[String], files: usize) {
+        for note in &self.notes { println!("affected: {note}"); }
+        if !self.everything.is_empty() {
+            for why in &self.everything { println!("affected: {why}"); }
+            println!("affected: running every test for {files} changed file(s)");
+            return;
+        }
+        let chosen = runs.iter().filter(|words| ***words != *prog)
+            .flat_map(|words| words.iter().take_while(|w| !w.starts_with('-'))).count();
+        if runs.is_empty() { println!("affected: 0 affected tests for {files} changed file(s)"); }
+        else if runs.iter().any(|words| **words == *prog) {
+            println!("affected: running {chosen} selected tests, and whole targets the index does not cover, for {files} changed file(s)");
+        } else { println!("affected: running {chosen} of {} tests for {files} changed file(s)", self.tests.len()); }
+    }
+}
+
+/// Asks `code affected` in a process of its own, which leaves this one's loader
+/// state untouched and uses a resident check server when it can. No answer
+/// means every test.
+fn affected_tests(exe: &std::path::Path, package: &str, flags: &[String], changed: &[String]) -> Affected {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["code", "affected", package]).args(changed).args(["--json", "--tests", "--budget", "1000000000"]);
+    // (the package's features are not words of `code`: with them the listing is not asked)
+    let answer = if flags.iter().any(|f| is_feature_flag(f) || f == "--cfg") {
+        Err("feature flags select another program".to_string())
+    } else {
+        cmd.stderr(std::process::Stdio::inherit()).output().map_err(|e| e.to_string()).and_then(|out| {
+            if !out.status.success() { return Err("the package could not be indexed".into()); }
+            Affected::parse(&String::from_utf8_lossy(&out.stdout))
+        })
+    };
+    answer.unwrap_or_else(|why| Affected { everything: vec![why], ..Default::default() })
 }
 
 /// Requested selectors; an empty name list selects every target of that kind.
@@ -665,6 +823,28 @@ fn runs_in_process(runs: &[Option<(String, bool)>], live: bool, bins: usize, kil
     runs.len() == 1 && !live && bins == 0 && !runs[0].as_ref().is_some_and(|r| r.1) && kill != Some("0")
 }
 
+/// Keep the same subject, wrapper and profile on both routes. A filter
+/// belongs to the program argv and must never select a different build.
+fn run_words(run: &Option<(String, bool)>, profile: &str, pre: &[String], package: &str,
+    flags: &[String], graph: &[String], prog: &[String]) -> Vec<String> {
+    let mut a = vec!["run".to_string()];
+    match run {
+        Some((path, plain)) => {
+            a.push(if *plain { "--plain-test" } else { "--harness" }.into());
+            a.extend(["--subject".into(), path.clone()]);
+        }
+        None => a.push("--harness".into()),
+    }
+    a.extend(["--profile".into(), profile.into()]);
+    a.extend_from_slice(pre);
+    a.push(package.into());
+    a.extend_from_slice(flags);
+    if run.is_some() { a.extend_from_slice(graph); } else { a.push("--lib".into()); }
+    a.push("--".into());
+    a.extend_from_slice(prog);
+    a
+}
+
 fn live_accepts(runs: &[Option<(String, bool)>]) -> bool {
     runs.len() == 1
 }
@@ -760,6 +940,42 @@ fn is_rust_block(info: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn affected_runs_only_selected_tests() {
+        use super::{porcelain_paths, Affected, Selected};
+        assert_eq!(porcelain_paths(b" M a.rs\0?? b c.rs\0R  new.rs\0old.rs\0"), ["a.rs", "b c.rs", "new.rs", "old.rs"]);
+        let found = Affected::parse(r#"[{"kind":"root","path":"/w/lib.rs","detail":"","depth":0},
+            {"kind":"test","path":"a::one","detail":"/w/lib.rs","depth":0},
+            {"kind":"test","path":"a::two","detail":"/w/lib.rs","depth":0},
+            {"kind":"other","path":"b::three","detail":"/w/lib.rs","depth":0}]"#).unwrap();
+        let words = |run: Selected| match run { Selected::Words(w) => Some(w), Selected::All => None };
+        let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(words(found.run("/w/lib.rs", &[])), Some(owned(&["a::one", "a::two", "--exact"])));
+        assert_eq!(words(found.run("/w/lib.rs", &owned(&["two", "--nocapture"]))), Some(owned(&["a::two", "--exact", "--nocapture"])));
+        assert_eq!(words(found.run("/w/lib.rs", &owned(&["three"]))), Some(Vec::new()));
+        // A target the index never saw runs whole.
+        assert!(words(found.run("/w/tests/other.rs", &[])).is_none());
+    }
+
+    #[test]
+    fn harness_routes_keep_profile_subject_and_wrapper_before_filters() {
+        for profile in ["release-checks", "test", "dev"] {
+            for live in [false, true] {
+                let pre = if live { vec!["--live".into()] } else { vec![] };
+                for plain in [false, true] {
+                    let words = super::run_words(&Some(("tests/a.rs".into(), plain)), profile, &pre, "sample",
+                        &["--features=x".into()], &["--test".into(), "a".into()], &["--profile".into(), "filter".into()]);
+                    let wrapper = if plain { "--plain-test" } else { "--harness" };
+                    assert_eq!(&words[..6], ["run", wrapper, "--subject", "tests/a.rs", "--profile", profile]);
+                    assert_eq!(words[6] == "--live", live);
+                    assert_eq!(&words[6 + pre.len()..], ["sample", "--features=x", "--test", "a", "--", "--profile", "filter"]);
+                }
+            }
+        }
+        assert_eq!(super::run_words(&None, "test", &[], "sample", &[], &[], &[]),
+            ["run", "--harness", "--profile", "test", "sample", "--lib", "--"]);
+    }
+
     #[test]
     fn live_accepts_one_test_target() {
         use super::live_accepts;

@@ -34,7 +34,7 @@ pub(super) fn note_native_steps(prog: &Program, d: DefId) {
 #[cfg(test)]
 pub(crate) unsafe fn o2_build_now(up: *mut Unit, id: u32) -> bool {
     // (a hot slot's, as realtime_top_tier queues it: o2_hot)
-    (&*up).fns[id as usize].hot_hint.store(true, Ordering::Relaxed);
+    (&*up).fns[id as usize].set_hot_hint(true, Ordering::Relaxed);
     let Some(w) = owner::call(owner::Class::Program, || o2_begin(up, id)) else { return false };
     o2_build_install(up, w);
     true
@@ -50,13 +50,28 @@ pub(crate) unsafe fn build_normal(up: *mut Unit, id: u32) -> Result<(), String> 
 /// gates are the threads'). Returns the candidates it took.
 #[cfg(test)]
 pub(crate) unsafe fn ahead_o3_drain(up: *mut Unit) -> usize {
+    ahead_o3_drain_mode(up, false)
+}
+
+/// Exercise held first code even if a candidate can take O3 directly.
+/// A full drain also retires any speculative code superseded by O3.
+#[cfg(all(test, unix))]
+pub(crate) unsafe fn ahead_o3_until_held(up: *mut Unit) -> usize {
+    ahead_o3_drain_mode(up, true)
+}
+
+unsafe fn ahead_o3_drain_mode(up: *mut Unit, hold_first: bool) -> usize {
     let mut taken = 0;
     let mut idle_scans = 0;
     while idle_scans < 2 {
         match ahead_o3_pop(up) {
             Some((id, queue)) => {
-                ahead_o3_item(up, id, queue);
                 taken += 1;
+                if hold_first && matches!(owner::publish(|| ahead_o3_step(up, id, queue)), AheadStep::Compile | AheadStep::First) {
+                    assert!(ahead_o3_work(up, id, &AheadStep::Compile));
+                    break;
+                }
+                ahead_o3_item(up, id, queue);
                 idle_scans = 0;
             }
             None => {
@@ -81,7 +96,8 @@ pub(crate) unsafe fn ahead_o3_standin(up: *mut Unit, id: u32) -> Option<u64> {
 /// Tests: whether anything will build a slot again because `id` or its caller `id` is built.
 #[cfg(test)]
 pub(crate) unsafe fn registered_for_rebuild(up: *mut Unit, id: u32) -> bool {
-    let u = &*up;
+    let u = &mut *up;
+    u.fold_linked_copies();
     u.kept_users.contains_key(&id) || u.kept_users.values().any(|v| v.contains(&id))
         || UNVERIFIED_LEFT.lock().unwrap().iter().any(|&(k, _, r)| k == up as usize && r == id)
 }

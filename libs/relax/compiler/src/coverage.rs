@@ -150,7 +150,7 @@ pub fn instrument(up: *const Unit, slot: u32, f: &mut Func) {
 /// its lowered body (including after NeedsLoad); neither creates a runtime root.
 pub(crate) fn runtime_function(u: &Unit, slot: u32) -> bool {
     use crate::program::DefKind;
-    match u.fns[slot as usize].key {
+    match *u.fns[slot as usize].key() {
         crate::jit::FnKey::Inst(d, _) => !matches!(u.prog.def(d).kind,
             DefKind::Const | DefKind::AssocConst | DefKind::AnonConst | DefKind::Static),
         crate::jit::FnKey::Plain(base) | crate::jit::FnKey::Sandbox(base) | crate::jit::FnKey::Ctfe(base) => runtime_function(u, base),
@@ -266,7 +266,7 @@ pub unsafe fn functions(up: *const Unit) -> Vec<FnCoverage> {
         let k = *by_slot.entry(r.slot).or_insert_with(|| {
             let (file, line, col) = lc(r.pos[0]);
             let f = &u.fns[r.slot as usize];
-            let (kind, krate) = match &f.key {
+            let (kind, krate) = match f.key() {
                 crate::jit::FnKey::Inst(d, _) => ("inst", u.prog.syms.str(u.prog.crates[u.prog.def(*d).krate as usize].name).to_string()),
                 crate::jit::FnKey::Closure(..) => ("closure", String::new()),
                 crate::jit::FnKey::Shim(_) => ("shim", String::new()),

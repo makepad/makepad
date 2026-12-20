@@ -2021,21 +2021,36 @@ mod tests {
     fn the_scripts_run_on_the_real_vm_without_io() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
         let mut scripts = vec![("tools/ci_leg/default.ci.splash".to_string(), 3), ("apps/wm/ci.splash".to_string(), 7)];
-        let mut apps: Vec<String> = std::fs::read_dir(root.join("apps")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|app| app != "wm" && root.join("apps").join(app).join("ci.splash").is_file()).collect();
+        let mut apps = Vec::new();
+        for (dir, minimum) in [("apps", 6), ("apps/apps", 26)] {
+            let base = root.join(dir);
+            if dir == "apps/apps" && !base.join("Cargo.toml").is_file() {
+                continue;
+            }
+            let start = apps.len();
+            for entry in std::fs::read_dir(base).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if name != "wm" && entry.path().join("ci.splash").is_file() {
+                    apps.push((dir, name));
+                }
+            }
+            assert!(apps.len() - start >= minimum, "missing app scripts in {dir}: {apps:?}");
+        }
         apps.sort();
-        assert!(apps.len() >= 20, "the app scripts are missing: {apps:?}");
         // the default shape: check, launch, comes up. The terminal also builds the pty helper it
         // starts its shell through; Desk Host is a windowless service and the AI Hub's tray app
         // opens no window at start; the browser host only builds, and devhub's panel widgets are a
         // library its app shows (devhub's own script smokes the panel's window alone, 11-24).
-        scripts.extend(apps.into_iter().map(|app| {
+        scripts.extend(apps.into_iter().map(|(dir, app)| {
             let steps = match app.as_str() {
+                "aires" => 5, // also launches the design preview window
                 "terminal" => 4,
                 "browser_host" => 2,
                 "deskhost" | "aihub" | "devhub_panel" => 1,
                 _ => 3,
             };
-            (format!("apps/{app}/ci.splash"), steps)
+            (format!("{dir}/{app}/ci.splash"), steps)
         }));
         let target = Target { package: "test".into(), binary: "test".into(), cwd: ".".into() };
         let out = std::env::temp_dir().join(format!("ci-leg-contract-{}", std::process::id()));

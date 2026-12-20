@@ -1719,6 +1719,7 @@ pub(super) const SYSREGS: &[(&str, u32, u32, u32, u32, u32)] = &[
     ("contextidr_el1", 3, 0, 13, 0, 1),
     ("sctlr_el2", 3, 4, 1, 0, 0),
     ("hcr_el2", 3, 4, 1, 1, 0),
+    ("mdcr_el2", 3, 4, 1, 1, 1),
     ("cptr_el2", 3, 4, 1, 1, 2),
     ("hstr_el2", 3, 4, 1, 1, 3),
     ("ttbr0_el2", 3, 4, 2, 0, 0),

@@ -99,23 +99,22 @@ pub(crate) fn publish_macros(table: &mut MacroTable, name: &str, defs: &[MacroRe
     macro_use: &[String], deps: &[(String, String)]) {
     for d in defs { table.push(d.clone()); }
     for (k, v) in aliases { table.add_alias(k.0.clone(), k.1.clone(), v.clone()); }
-    let mut externs = mods.externs.clone();
+    let mut mods = mods.unresolved();
     for (n, dep) in deps {
         // std / core / alloc are in every extern prelude already.
-        if !matches!(n.as_str(), "std" | "core" | "alloc") { externs.insert(n.clone(), dep.clone()); }
+        if !matches!(n.as_str(), "std" | "core" | "alloc") { mods.externs.insert(n.clone(), dep.clone()); }
     }
     // A single-crate prescan does not know the dependency names yet. Retry extern aliases
     // (`use ::dep as alias`) now that they are available, while leaving unavailable crates
     // named in discarded macro input out of the extern prelude.
-    for u in mods.uses.values().flatten() {
+    for u in mods.uses.get(&mods.root).into_iter().flatten() {
         if let Some(bind) = &u.bind {
-            if u.module == mods.root && u.path.len() == 2 && u.path[0].is_empty() {
-                if let Some(target) = crate::macros::extern_target(&externs, &u.path[1]) { externs.insert(bind.clone(), target); }
+            if u.path.len() == 2 && u.path[0].is_empty() {
+                if let Some(target) = crate::macros::extern_target(&mods.externs, &u.path[1]) { mods.externs.insert(bind.clone(), target); }
             }
         }
     }
-    let mods = Arc::new(crate::macros::CrateMods { root: mods.root.clone(), src: mods.src.clone(), mods: mods.mods.clone(), items: mods.items.clone(), inner_macro_use: mods.inner_macro_use.clone(), uses: mods.uses.clone(), externs, renames: mods.renames.clone(), recursion_limit: mods.recursion_limit, ..Default::default() });
-    table.add_crate(name.to_string(), mods);
+    table.add_crate(name.to_string(), Arc::new(mods));
     if !macro_use.is_empty() {
         let v = table.macro_use.entry(name.to_string()).or_default();
         for u in macro_use {
@@ -165,6 +164,7 @@ struct Job {
     path: String,
     mod_path: String,
     src: Vec<u8>,
+    hash: u128,
     toks: Vec<Tok>,
     /// a skeleton lex's `T::LazyBody` tokens and their flags (`lexer::lex_skeleton_into`)
     lazy_meta: Vec<crate::lexer::LazyBodyTok>,
@@ -184,6 +184,8 @@ struct CrateCtx {
     name: String,
     edition: u16,
     cfg: CfgSet,
+    /// the crate's graph node environment (Pool::crate_env): its parses' FileCtx::env
+    env: Option<Arc<crate::crates::CrateEnv>>,
     table: Arc<MacroTable>,
     /// the loader thread's macro-world state for this crate (macro_reg in_world, world_builder),
     /// taken when it starts the crate's parses: a job runs with it on whichever thread parses it.
@@ -198,6 +200,8 @@ fn world_state() -> (bool, bool) {
 
 /// (crate index, file, its dir for `mod x;`, its module path)
 type ScanKey = (usize, String, String, String);
+/// A parse candidate, skeleton body flags and hash of its authored input.
+type FileScan = (Scanned, Vec<crate::lexer::LazyBodyTok>, u128);
 /// Lowerings before Rust work; unblock dependency crates first, largest file
 /// first within each crate. Large leaf crates must not delay the loader's first
 /// lowered dependency (and the serial macro work that can overlap later scans).
@@ -206,6 +210,8 @@ type ScanPriority = (usize, u64);
 /// Final cfgs in load order. Only streaming plans need to wait for unfilled slots.
 struct CfgSlots {
     cfgs: Vec<std::sync::OnceLock<CfgSet>>,
+    /// per crate, its graph node environment, set before its cfg (a pending crate's with it)
+    envs: Vec<std::sync::OnceLock<Arc<crate::crates::CrateEnv>>>,
     remaining: Mutex<Result<usize, String>>,
     wake: Condvar,
 }
@@ -244,6 +250,14 @@ impl PoolFailure {
     }
 }
 
+/// Publication installs a crate's files together, largest first with stable ties.
+/// Workers skip the entire queue until the dependency macro scope is available.
+#[derive(Default)]
+struct ParseQueue {
+    files: std::collections::VecDeque<Job>,
+    ready: bool,
+}
+
 struct PoolState {
     cfg_pending: Vec<bool>,
     cfg_prefix: usize,
@@ -253,8 +267,6 @@ struct PoolState {
     /// have published never comes, so the loader's waits fail with this (take_ahead, wait_inner)
     /// and the workers end, rather than wait for work nobody owns.
     failed: Option<PoolFailure>,
-    /// Crates whose parse scope has dependency imports and their own scan publication.
-    parse_ready: HashSet<u32>,
     /// Crates successfully collected and sealed by the loader.
     loaded: Vec<bool>,
     images: Vec<Option<crate::crate_image::CrateImage>>,
@@ -269,7 +281,7 @@ struct PoolState {
     /// per crate: scans queued or running
     scan_left: Vec<usize>,
     /// per crate: each file's scan and its skeleton lex's lazy bodies (scan_file)
-    scanned: Vec<HashMap<ScanKey, Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)>>>,
+    scanned: Vec<HashMap<ScanKey, Option<FileScan>>>,
     /// One publisher owns the table outside the queue lock until its crate commits.
     publishing: bool,
     /// crates whose definitions and parse jobs are out, in load order
@@ -279,9 +291,7 @@ struct PoolState {
     /// the macro table as the next crate to publish starts
     table: MacroTable,
     ahead: HashMap<u32, CrateAhead>,
-    /// parse jobs by (crate, larger first, arrival)
-    jobs: std::collections::BTreeMap<(u32, std::cmp::Reverse<usize>, u64), Job>,
-    job_seq: u64,
+    jobs: Vec<ParseQueue>,
     done: HashMap<(u32, String), Parsed>,
     priority_crate: Option<u32>,
     running: HashSet<(u32, String)>,
@@ -328,7 +338,21 @@ enum Work {
 impl Pool {
     fn cfg(&self, ci: usize) -> &CfgSet { self.cfgs.cfgs[ci].get().expect("unlocked before scan") }
 
+    /// Crate `ci`'s graph node environment (crates::CrateEnv), which its parses and proc-macro
+    /// calls read; None: the crate is known by its name alone.
+    pub fn crate_env(&self, ci: usize) -> Option<Arc<crate::crates::CrateEnv>> {
+        self.cfgs.envs[ci].get().cloned()
+    }
+
     pub fn unlock_crate(&self, ci: usize, cfg: CfgSet) {
+        self.unlock_crate_with_env(ci, cfg, None);
+    }
+
+    /// unlock_crate with the crate's graph node environment, which its build script's output
+    /// completes together with its cfg.
+    pub fn unlock_crate_with_env(&self, ci: usize, cfg: CfgSet, env: Option<Arc<crate::crates::CrateEnv>>) {
+        if self.cfgs.cfgs[ci].get().is_some() { return; }
+        if let Some(env) = env { let _ = self.cfgs.envs[ci].set(env); }
         if self.cfgs.cfgs[ci].set(cfg).is_err() { return; }
         let mut st = self.st.lock().unwrap();
         if std::mem::take(&mut st.cfg_pending[ci]) {
@@ -370,12 +394,17 @@ impl Pool {
     }
     /// Set queued jobs' scope; entering the crate replaces an early snapshot with the loader's.
     pub fn start_parsing(&self, ci: u32, table: Arc<MacroTable>) {
-        let mut st = self.st.lock().unwrap();
         let c = &self.crates[ci as usize];
-        let ctx = Arc::new(CrateCtx { context: self.contexts[ci as usize].clone(), name: c.name.clone(), edition: c.edition, cfg: self.cfg(ci as usize).clone(), table, world: world_state() });
-        for job in st.jobs.values_mut().filter(|j| j.krate == ci) { job.ctx = ctx.clone(); }
-        st.parse_ready.insert(ci);
+        let ctx = Arc::new(CrateCtx { context: self.contexts[ci as usize].clone(), name: c.name.clone(), edition: c.edition, cfg: self.cfg(ci as usize).clone(), env: self.crate_env(ci as usize), table, world: world_state() });
+        let mut st = self.st.lock().unwrap();
+        let queue = &mut st.jobs[ci as usize];
+        // Retire the shared macro snapshot outside the queue lock.
+        let old = queue.files.front().map(|job| job.ctx.clone());
+        for job in &mut queue.files { job.ctx = ctx.clone(); }
+        queue.ready = true;
+        drop(st);
         self.cv.notify_all();
+        drop(old);
     }
 
     /// Start published crates as soon as all their dependencies have been collected.
@@ -385,7 +414,7 @@ impl Pool {
             st.loaded[loaded as usize] = true;
             if st.through.is_some() { return; }
             self.crates.iter().enumerate().filter_map(|(ci, c)| {
-                if st.parse_ready.contains(&(ci as u32)) || !c.image_deps.iter().all(|&d| st.loaded[d]) { return None; }
+                if st.jobs[ci].ready || st.jobs[ci].files.is_empty() || !c.image_deps.iter().all(|&d| st.loaded[d]) { return None; }
                 let a = st.ahead.get(&(ci as u32))?;
                 Some((ci as u32, a.defs.clone(), a.aliases.clone(), a.mods.clone(), a.macro_use.clone()))
             }).collect()
@@ -475,17 +504,15 @@ impl Pool {
             }
             st.priority_crate = Some(key.0);
             if !st.running.contains(key) {
-                let k = st.jobs.iter().find(|(_, j)| j.krate == key.0 && j.path == key.1).map(|(k, _)| *k);
-                let Some(k) = k else { return Ok(None) };
-                let mut job = st.jobs.remove(&k).unwrap();
-                {
-                    if let Some(table) = table {
-                        let ctx = &job.ctx;
-                        job.ctx = Arc::new(CrateCtx { context: ctx.context.clone(), name: ctx.name.clone(), edition: ctx.edition, cfg: ctx.cfg.clone(), table, world: ctx.world });
-                    }
-                }
-                self.cv.notify_all();
+                let Some(queue) = st.jobs.get_mut(key.0 as usize) else { return Ok(None) };
+                let Some(k) = queue.files.iter().position(|j| j.path == key.1) else { return Ok(None) };
+                let mut job = queue.files.remove(k).unwrap();
                 drop(st);
+                self.cv.notify_all();
+                if let Some(table) = table {
+                    let ctx = &job.ctx;
+                    job.ctx = Arc::new(CrateCtx { context: ctx.context.clone(), name: ctx.name.clone(), edition: ctx.edition, cfg: ctx.cfg.clone(), env: ctx.env.clone(), table, world: ctx.world });
+                }
                 return Ok(Some(parse_job(crate::parser::lazy_auto(), job, true, self.sink.get()).1));
             }
             let _wait = crate::load_profile::span(sess.runtime.profile, "wait-parse", &key.1);
@@ -496,9 +523,12 @@ impl Pool {
     /// Files a crate's modules did not load (cfg'd out in ways the scan cannot see): drop their
     /// jobs and results.
     pub fn cancel(&self, krate: u32, paths: &[String]) {
-        let mut st = self.st.lock().unwrap();
+        if paths.is_empty() { return; }
         let set: HashSet<&String> = paths.iter().collect();
-        st.jobs.retain(|_, j| j.krate != krate || !set.contains(&j.path));
+        let mut st = self.st.lock().unwrap();
+        if let Some(queue) = st.jobs.get_mut(krate as usize) {
+            queue.files.retain(|j| !set.contains(&j.path));
+        }
         for p in paths {
             let key = (krate, p.clone());
             st.done.remove(&key);
@@ -525,11 +555,13 @@ impl Pool {
         let c = &self.crates[key.0];
         // Rust scans preserve the full macro surface regardless of selection.
         // They can run before the closure; only their parse jobs need its answer.
+        let scan_env = ScanEnv::enter(self.crate_env(key.0));
         let r = scan_file(&key.1, &key.2, &key.3, &c.name, c.edition, self.cfg(key.0), &self.contexts[key.0]);
+        drop(scan_env);
         let lock = crate::load_profile::span(self.cfg(key.0).session.runtime.profile, "scan-publish-lock", &key.1);
         let mut st = self.st.lock().unwrap();
         drop(lock);
-        if let Some((s, _)) = &r {
+        if let Some((s, _, _)) = &r {
             for (p, d, m) in &s.children {
                 let k = (key.0, p.clone(), d.clone(), m.clone());
                 // rustc_expand: a file that includes itself through `mod` items is an error the
@@ -556,10 +588,9 @@ impl Pool {
     }
 
     fn next_scan(st: &PoolState, loader: Option<usize>) -> Option<ScanPriority> {
-        st.scans.iter().find(|(_, key)| {
-            let ci = &key.0;
-            st.through.map_or(true, |t| *ci <= t as usize) && loader.map_or(true, |t| *ci <= t)
-        }).map(|(priority, _)| *priority)
+        // Both limits are upper bounds on the first component of the priority.
+        let (&priority, _) = st.scans.first_key_value()?;
+        (st.through.map_or(true, |t| priority.0 <= t as usize) && loader.map_or(true, |t| priority.0 <= t)).then_some(priority)
     }
 
     // Candidates are source-validated during preload setup. Selection validation
@@ -612,37 +643,21 @@ impl Pool {
             let valid = st.valid[ci];
             drop(st);
             let t = std::time::Instant::now();
-            let publication = self.publish_inner(ci, &mut table, scanned, image, valid);
+            let mut publication = self.publish_inner(ci, &mut table, scanned, image, valid);
+            publication.jobs.sort_by_key(|job| std::cmp::Reverse(job.src.len()));
             PUBLISH_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             st = self.st.lock().unwrap();
             let _commit = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-commit", &c.name);
-            let queued: HashSet<_> = st.jobs.range(
-                (ci as u32, std::cmp::Reverse(usize::MAX), 0)..=(ci as u32, std::cmp::Reverse(0), u64::MAX)
-            ).map(|(_, job)| job.path.clone()).collect();
-            let mut redundant = Vec::new();
-            for job in publication.jobs {
-                let key = (ci as u32, job.path.clone());
-                if st.done.contains_key(&key) || st.running.contains(&key)
-                    || queued.contains(&job.path) {
-                    // A reached parse can finish while publication builds. The
-                    // loader still validates it against its actual macro scope.
-                    redundant.push(job);
-                    continue;
-                }
-                st.job_seq += 1;
-                let priority = (ci as u32, std::cmp::Reverse(job.src.len()), st.job_seq);
-                st.jobs.insert(priority, job);
-            }
+            // Only the publisher can enqueue work, once per crate. publish_inner
+            // selects the first occurrence of each path and splits off image hits.
+            debug_assert!(st.jobs[ci].files.is_empty());
+            st.jobs[ci].files = publication.jobs.into();
             for (path, file) in publication.done { st.done.insert((ci as u32, path), Parsed { file, pre_defs: None }); }
             st.table = table;
             st.ahead.insert(ci as u32, publication.ahead);
             st.published += 1;
             self.cv.notify_all();
             drop(_commit);
-            drop(st);
-            // Retire unused speculative input buffers outside the queue lock too.
-            drop(redundant);
-            st = self.st.lock().unwrap();
             // Planning may have completed while the table was detached.
             self.resolve_images(&mut st);
         }
@@ -651,7 +666,7 @@ impl Pool {
     }
 
     fn publish_inner(&self, ci: usize, table: &mut MacroTable,
-        mut scanned: HashMap<ScanKey, Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)>>,
+        mut scanned: HashMap<ScanKey, Option<FileScan>>,
         image: Option<crate::crate_image::CrateImage>, valid: bool) -> Publication {
         let c = &self.crates[ci];
         let _profile = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish", &c.name);
@@ -691,7 +706,7 @@ impl Pool {
         for (e, n) in &c.deps {
             cmods.externs.insert(e.clone(), n.clone());
         }
-        let mut lexed: Vec<(String, Vec<u8>, Vec<Tok>, Vec<crate::lexer::LazyBodyTok>)> = Vec::new();
+        let mut lexed = Vec::new();
         let replay = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-replay", &c.name);
         while let Some((path, dir, mpath)) = stack.pop() {
             if !walked.insert((path.clone(), mpath.clone())) {
@@ -703,14 +718,14 @@ impl Pool {
             if first {
                 seen.insert(path.clone(), mpath.clone());
             }
-            let (s, lazy_meta) = match scanned.remove(&(ci, path.clone(), dir, mpath)) {
+            let (s, lazy_meta, hash) = match scanned.remove(&(ci, path.clone(), dir, mpath)) {
                 Some(Some(s)) => s,
                 // (a file that includes itself: the scan stopped at the repeat)
                 _ if !first => continue,
                 _ => { complete = false; continue; }
             };
             if first {
-                inputs.push((path.clone(), crate::crate_image::file_hash(&path, &s.src[..s.src_len])));
+                inputs.push((path.clone(), hash));
                 inputs.extend(s.included);
             }
             probes.extend(s.probes);
@@ -729,22 +744,7 @@ impl Pool {
             }
             cmods.items.extend(s.mod_items);
             cmods.inner_macro_use.extend(s.inner_macro_use);
-            for u in s.uses {
-                if let Some(b) = &u.bind {
-                    if u.path.last() != Some(b) {
-                        cmods.renames.insert(b.clone());
-                    }
-                    // `extern crate self as b;` or `extern crate x as b;` at the root: b is in the extern prelude
-                    if u.module == c.name {
-                        if u.path.len() == 1 && u.path[0] == "crate" {
-                            cmods.externs.insert(b.clone(), c.name.clone());
-                        } else if u.path.len() == 2 && u.path[0].is_empty() {
-                            if let Some(target) = crate::macros::extern_target(&cmods.externs, &u.path[1]) { cmods.externs.insert(b.clone(), target); }
-                        }
-                    }
-                }
-                cmods.uses.entry(u.module.clone()).or_default().push(u);
-            }
+            for u in s.uses { cmods.add_use(u); }
             for u in s.macro_use {
                 let v = table.macro_use.entry(c.name.clone()).or_default();
                 if !v.contains(&u) {
@@ -755,7 +755,10 @@ impl Pool {
             // Stack traversal must publish sibling definitions in source order.
             stack.extend(s.children.into_iter().rev());
             if first && !self.demand_plan.as_ref().is_some_and(|p| p.skips_at(Some(ci + self.plan_offset), &c.root, self.cfg(ci).holds("test"), &path)) {
-                lexed.push((path, s.src[..s.src_len].to_vec(), s.toks.into_vec(), lazy_meta));
+                // The scan worker already made the parser's mutable copy.
+                let mut src = match s.src { ScanBytes::Owned(v) => v, other => other.to_vec() };
+                src.truncate(s.src_len);
+                lexed.push((hash, (path, src, s.toks.into_vec(), lazy_meta)));
             }
         }
         if c.name == "core" {
@@ -780,20 +783,20 @@ impl Pool {
         let mut done = Vec::new();
         if let Some(previous) = &self.previous[ci] {
             let _reuse = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-previous-images", &c.name);
-            lexed.retain(|(path, src, _, _)| match previous(path, crate::crate_image::file_hash(path, src), &seen[path]) {
+            lexed.retain(|(hash, (path, ..))| match previous(path, *hash, &seen[path]) {
                 Some(x) => { done.push((path.clone(), x)); false }
                 None => true,
             });
             PREVIOUS_FILES.fetch_add(done.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if self.parse {
-            let ctx = Arc::new(CrateCtx { context: self.contexts[ci].clone(), name: c.name.clone(), edition: c.edition, cfg: self.cfg(ci).clone(), table: Arc::new(table.clone()), world: world_state() });
-            for (path, src, toks, lazy_meta) in lexed {
+            let ctx = Arc::new(CrateCtx { context: self.contexts[ci].clone(), name: c.name.clone(), edition: c.edition, cfg: self.cfg(ci).clone(), env: self.crate_env(ci), table: Arc::new(table.clone()), world: world_state() });
+            for (hash, (path, src, toks, lazy_meta)) in lexed {
                 let mod_path = seen[&path].clone();
-                jobs.push(Job { krate: ci as u32, path, mod_path, src, toks, lazy_meta, ctx: ctx.clone() });
+                jobs.push(Job { krate: ci as u32, path, mod_path, src, hash, toks, lazy_meta, ctx: ctx.clone() });
             }
         } else {
-            prelexed = lexed;
+            prelexed = lexed.into_iter().map(|(_, input)| input).collect();
         }
         drop(snapshot);
         let _inputs = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-inputs", &c.name);
@@ -832,23 +835,23 @@ impl Pool {
                 let mut st = self.st.lock().unwrap();
                 loop {
                     if st.stopped || st.failed.is_some() { return; }
-                    let scan = Self::next_scan(&st, None);
                     // Syntax, derives and file preparation run on workers. The loader
                     // validates recorded macro lookups in its exact textual environment
                     // before publishing definitions/imports, for both Rust and lowered input.
-                    let eligible = |ci: u32| st.parse_ready.contains(&ci) && st.through.map_or(true, |t| ci <= t);
-                    let ready = st.priority_crate.filter(|&ci| eligible(ci)).and_then(|ci| {
-                        st.jobs.range((ci, std::cmp::Reverse(usize::MAX), 0)..=(ci, std::cmp::Reverse(0), u64::MAX)).next()
-                    }).or_else(|| st.jobs.iter().find(|((ci, _, _), _)| eligible(*ci))).map(|(k, _)| *k);
-                    if let Some(key) = ready {
-                        let j = st.jobs.remove(&key).unwrap();
+                    let end = st.through.map_or(st.published, |t| st.published.min(t as usize + 1));
+                    let queues = &st.jobs[..end];
+                    let ready = |q: &ParseQueue| q.ready && !q.files.is_empty();
+                    let next = st.priority_crate.map(|ci| ci as usize).filter(|&ci| queues.get(ci).is_some_and(ready))
+                        .or_else(|| queues.iter().position(ready));
+                    if let Some(ci) = next {
+                        let j = st.jobs[ci].files.pop_front().unwrap();
                         st.running.insert((j.krate, j.path.clone()));
                         break Work::Parse(j);
                     }
-                    if let Some(key) = scan {
+                    if let Some(key) = Self::next_scan(&st, None) {
                         break Work::Scan(st.scans.remove(&key).unwrap());
                     }
-                    if st.published == self.crates.len() && st.jobs.is_empty() {
+                    if st.published == self.crates.len() && st.jobs.iter().all(|q| q.files.is_empty()) {
                         return;
                     }
                     let _wait = crate::load_profile::span(sess.runtime.profile, "worker-wait", "no eligible scan or parse; awaiting scan completion / loader macro scope");
@@ -871,6 +874,28 @@ impl Pool {
                 }
             }
         }
+    }
+}
+
+thread_local! {
+    /// The graph node environment of the crate this thread scans (Pool::scan): the hosted item
+    /// macros its prescan runs (builtins::prescan_defs) read it. None outside a pool's scan.
+    static SCAN_ENV: std::cell::RefCell<Option<Arc<crate::crates::CrateEnv>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// SCAN_ENV for one scan; the value before it comes back when it drops.
+struct ScanEnv(Option<Arc<crate::crates::CrateEnv>>);
+
+impl ScanEnv {
+    fn enter(env: Option<Arc<crate::crates::CrateEnv>>) -> Self {
+        ScanEnv(SCAN_ENV.with(|e| e.replace(env)))
+    }
+}
+
+impl Drop for ScanEnv {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        let _ = SCAN_ENV.try_with(|e| *e.borrow_mut() = before);
     }
 }
 
@@ -897,7 +922,7 @@ impl Drop for OwnedPlan {
 /// finished parse's image is written here, by the thread that made it (Program::write_image): the
 /// loader no longer encodes the files it publishes as they are, and their arrays leave the heap now.
 fn parse_job(lazy_auto: bool, job: Job, in_scope: bool, sink: Option<&Arc<dyn crate::parser::ImageSink>>) -> ((u32, String), Parsed) {
-    let Job { krate, path, mod_path, src, toks, lazy_meta, ctx } = job;
+    let Job { krate, path, mod_path, src, hash, toks, lazy_meta, ctx } = job;
     struct World((bool, bool));
     impl Drop for World {
         fn drop(&mut self) { crate::macro_reg::set_in_world(self.0 .0); crate::macro_reg::set_world_builder(self.0 .1); }
@@ -911,7 +936,7 @@ fn parse_job(lazy_auto: bool, job: Job, in_scope: bool, sink: Option<&Arc<dyn cr
     if trace() && crate::memstat::enabled() { eprintln!("boot-trace-job-start: {} {} src={}KB", ctx.name, path, src_len >> 10); }
     // RELAX_BOOT_TRACE with RELAX_MEM_REPORT: the bytes this job retains on its thread and its peak
     let (live0, peak) = (crate::memstat::thread_live(), crate::memstat::peak_start());
-    let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&ctx.name, &path, &mod_path, &ctx.cfg));
+    let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&ctx.name, &path, &mod_path, &ctx.cfg).with_env(ctx.env.clone()));
     let (r, derive_failures) = crate::macro_reg::capture_derive_failures(|| {
         // the scan's rows become the parser's columns here, on the worker
         ctx.context.parse_input(src, Some(crate::lexer::LexToks::from_aos_with_meta(&toks, lazy_meta)), ctx.edition, Some(crate::macros::MacroScope::new(ctx.table.clone())), bctx, lazy_auto)
@@ -924,7 +949,10 @@ fn parse_job(lazy_auto: bool, job: Job, in_scope: bool, sink: Option<&Arc<dyn cr
     }
     let mut error = None;
     let mut parsed = match r {
-        Ok((pf, used)) => Some((pf, used.unwrap())),
+        Ok((pf, used)) => {
+            pf.seed_source_hash(path.clone(), hash);
+            Some((pf, used.unwrap()))
+        }
         Err(e) => {
             if trace() { eprintln!("boot-trace-parse-error: {path} in_scope={in_scope} {e}"); }
             if in_scope { error = Some(e); }
@@ -1030,7 +1058,7 @@ pub fn jobs() -> usize {
     if SINGLE.with(|s| s.get()) {
         return 1;
     }
-    std::env::var("RELAX_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(crate::options::default_parse_jobs).clamp(1, 32)
+    crate::options::parse_jobs(std::env::var_os("RELAX_JOBS"))
 }
 
 /// A scanned file's source bytes: its own, a mapped image's, or the registry's authored bytes
@@ -1116,12 +1144,13 @@ thread_local! {
 /// included file's and owns it).
 fn scan_included(path: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context, surface: ScanSurface) -> Option<(u128, Scanned)> {
     if INCLUDING.with(|c| c.borrow().iter().any(|p| p == path)) { return None; }
-    let src = context.read_source(path).ok()?.src.to_vec();
-    let hash = crate::crate_image::file_hash(path, &src);
+    let source = context.read_source(path).ok()?;
+    let hash = source.hash_for(path);
+    let src = ScanBytes::from(&source.src);
     let mut toks = Vec::with_capacity(src.len() / 4);
     crate::lexer::lex(&src, edition, &mut toks).ok()?;
     INCLUDING.with(|c| c.borrow_mut().push(path.to_string()));
-    let s = scan_tokens(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src.len(), src.into(), toks, context, surface);
+    let s = scan_tokens(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src.len(), src, toks, context, surface);
     INCLUDING.with(|c| { c.borrow_mut().pop(); });
     Some((hash, s?))
 }
@@ -1353,9 +1382,12 @@ fn inner_macro_use(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
 
 /// A file's scan, with its skeleton lex's lazy bodies and their flags (the parse job reads them
 /// and scans no body again).
-fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context) -> Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)> {
+fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context) -> Option<FileScan> {
     let _profile = crate::load_profile::span(cfg.session.runtime.profile, "prescan", path);
-    scan_text_lexed(path, dir, mpath, krate, edition, cfg, context.read_source(path).ok()?.src.to_vec().into(), context, false)
+    let source = context.read_source(path).ok()?;
+    let hash = source.hash_for(path);
+    let (scan, lazy) = scan_text_lexed(path, dir, mpath, krate, edition, cfg, source.src.to_vec().into(), context, false)?;
+    Some((scan, lazy, hash))
 }
 
 fn scan_text(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context) -> Option<Scanned> {
@@ -1727,7 +1759,8 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     let close = lazy::demand::close(&toks, i + 2);
                     if close < toks.len() && surface == ScanSurface::Macros && decl_attrs(&src, &toks, i, cfg).active {
                         let arg = &src[toks[i + 2].hi as usize..toks[close].lo as usize];
-                        defs.extend(crate::builtins::prescan_defs(cfg, &String::from_utf8_lossy(text(i)), arg, krate));
+                        let env = SCAN_ENV.with(|e| e.borrow().clone());
+                        defs.extend(crate::builtins::prescan_defs(cfg, &String::from_utf8_lossy(text(i)), arg, krate, env.as_ref()));
                     }
                     i = close;
                 }
@@ -1788,22 +1821,28 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
 /// `jobs()` < 2: the loader scans and parses itself). `base`: the macro table before the first
 /// of them loads.
 pub fn start(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
-    start_with_plan(sess, crates, base, images, bounded, sources, None)
+    start_with_plan(sess, crates, Vec::new(), base, images, bounded, sources, None)
 }
 
-pub fn start_with_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, plan: Option<Arc<DemandPlan>>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
-    start_with_contexts_plan(sess, crates, base, images, bounded, sources, None, plan, None)
+/// `envs`: each crate's graph node environment (Pool::crate_env), index for index with `crates`,
+/// or empty when every crate is known by its name alone.
+pub fn start_with_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, envs: CrateEnvs, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, plan: Option<Arc<DemandPlan>>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
+    start_with_contexts_plan(sess, crates, envs, base, images, bounded, sources, None, plan, None)
 }
 
-pub fn start_with_contexts(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, contexts: Option<Vec<Arc<crate::source_context::Context>>>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
-    start_with_contexts_plan(sess, crates, base, images, bounded, sources, contexts, None, None)
+pub fn start_with_contexts(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, envs: CrateEnvs, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, contexts: Option<Vec<Arc<crate::source_context::Context>>>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
+    start_with_contexts_plan(sess, crates, envs, base, images, bounded, sources, contexts, None, None)
 }
 
-pub fn start_preload_streaming(sess: &Arc<crate::Session>, crates: Vec<PreCrate>, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, pending: Vec<bool>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
-    start_with_contexts_plan(sess, crates, base, images, bounded, sources, None, None, Some(pending))
+/// A pending crate's environment comes with its cfg (Pool::unlock_crate_with_env), not from `envs`.
+pub fn start_preload_streaming(sess: &Arc<crate::Session>, crates: Vec<PreCrate>, envs: CrateEnvs, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, pending: Vec<bool>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
+    start_with_contexts_plan(sess, crates, envs, base, images, bounded, sources, None, None, Some(pending))
 }
 
-fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, contexts: Option<Vec<Arc<crate::source_context::Context>>>, plan: Option<Arc<DemandPlan>>, pending: Option<Vec<bool>>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
+/// Per crate of a preload, its graph node environment (empty: none has one).
+pub type CrateEnvs = Vec<Option<Arc<crate::crates::CrateEnv>>>;
+
+fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<PreCrate>, envs: CrateEnvs, base: &MacroTable, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, sources: Arc<crate::source::SourceRegistry>, contexts: Option<Vec<Arc<crate::source_context::Context>>>, plan: Option<Arc<DemandPlan>>, pending: Option<Vec<bool>>) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
     let _profile = crate::load_profile::span(sess.runtime.profile, "front-preload-setup", "main");
     let images = if sources.overridden_paths().is_empty() { images } else { None };
     if let Some(images) = images.filter(|_| pending.is_none()) { images.begin_load(&crates); }
@@ -1821,9 +1860,14 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
     let streaming = pending.is_some();
     let pending = pending.unwrap_or_else(|| vec![false; n]);
     assert_eq!(pending.len(), n);
+    assert!(envs.is_empty() || envs.len() == n, "one environment per crate");
     let cfgs = Arc::new(CfgSlots {
         cfgs: crates.iter().zip(&pending).map(|(c, &pending)| {
             if pending { Default::default() } else { std::sync::OnceLock::from(c.cfg.clone()) }
+        }).collect(),
+        envs: (0..n).map(|ci| match envs.get(ci) {
+            Some(Some(env)) if !pending[ci] => std::sync::OnceLock::from(env.clone()),
+            _ => std::sync::OnceLock::new(),
         }).collect(),
         remaining: Mutex::new(Ok(pending.iter().filter(|p| **p).count() + usize::from(streaming))), wake: Condvar::new(),
     });
@@ -1906,7 +1950,6 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         stopped: false,
         planning,
         failed: None,
-        parse_ready: Default::default(),
         loaded: vec![false; n],
         images: restored,
         pending_images,
@@ -1922,9 +1965,8 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         through: bounded.then_some(1),
         table: base.clone(),
         ahead: HashMap::default(),
-        jobs: Default::default(),
+        jobs: (0..n).map(|_| ParseQueue::default()).collect(),
         priority_crate: None,
-        job_seq: 0,
         done: HashMap::default(),
         running: HashSet::default(),
         cancelled: HashSet::default(),
@@ -2036,7 +2078,7 @@ pub fn check_macros(prog: &mut crate::program::Program, krate: u32, files: &[(u3
         contexts.push((k as u32, reachable, mods, scans));
     }
     let table = std::sync::Arc::make_mut(&mut prog.macros);
-    for defs in table.defs.values_mut() { defs.retain(|d| d.krate != name); }
+    for defs in Arc::make_mut(&mut table.defs).values_mut() { defs.retain(|d| d.krate != name); }
     table.aliases.remove(&name); table.macro_use.remove(&name); table.exp_uses.remove(&name); table.forget_expansion_index(&name); table.sealed.remove(&name);
     table.crates.remove(&name); table.crates.remove(&format!("{}\u{1}lib", name));
     let mut reached = Vec::new();
@@ -2064,6 +2106,28 @@ mod cold_tests {
     use super::*;
 
     #[test]
+    fn preload_reuses_authored_hash_for_the_scanned_path_only() {
+        let session = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&session, &[]);
+        let source = b"pub fn run() -> u32 { 42 }";
+        let registry = crate::source::SourceRegistry::default().overlay("shared.rs", Arc::from(&source[..]));
+        let context = crate::source_context::Context::new("shared.rs", Arc::new(registry), &session);
+        for path in ["shared.rs", "./shared.rs"] {
+            let (scan, lazy_meta, hash) = scan_file(path, ".", "test", "test", 2021, &cfg, &context).unwrap();
+            assert_eq!(hash, crate::crate_image::file_hash(path, source));
+            let ScanBytes::Owned(src) = scan.src else { panic!("missing owned parse input") };
+            let ctx = Arc::new(CrateCtx { context: context.clone(), name: "test".into(), edition: 2021,
+                cfg: cfg.clone(), env: None, table: Arc::default(), world: (false, false) });
+            let job = Job { krate: 0, path: path.into(), mod_path: "test".into(), src, hash,
+                toks: scan.toks.into_vec(), lazy_meta, ctx };
+            let (_, result) = parse_job(false, job, true, None);
+            let (pf, _) = result.file.parsed.unwrap();
+            assert_eq!(pf.source_hash(path), hash);
+            assert_eq!(pf.source_hash("other.rs"), crate::crate_image::file_hash("other.rs", source));
+        }
+    }
+
+    #[test]
     fn preload_script_failure_wakes_loader_and_lazy_selection() {
         let mut session = crate::Session::default();
         session.options.rs_lazy = true;
@@ -2072,7 +2136,7 @@ mod cold_tests {
         let c = PreCrate { name: "scripted".into(), root: "scripted.rs".into(), edition: 2021,
             cfg: CfgSet::host(&sess, &[]), deps: vec![], image_deps: vec![], image_dep_names: vec![],
             proc_macro: false, is_bin: false, harness: false };
-        let (pool, workers) = start_preload_streaming(&sess, vec![c], &MacroTable::default(), None, false, Default::default(), vec![true]);
+        let (pool, workers) = start_preload_streaming(&sess, vec![c], Vec::new(), &MacroTable::default(), None, false, Default::default(), vec![true]);
         let plan = pool.demand_plan.as_ref().unwrap();
         assert_eq!(plan.early_prefix(), 0);
         std::thread::scope(|s| {
@@ -2097,10 +2161,11 @@ mod cold_tests {
         crate::lexer::lex(src, 2021, &mut toks).map_err(|e| e.msg).unwrap();
         let ctx = Arc::new(CrateCtx {
             context: crate::source_context::Context::new(path, Default::default(), &session),
-            name: "test".into(), edition: 2021, cfg: cfg.clone(), table: Arc::default(), world: (false, false),
+            name: "test".into(), edition: 2021, cfg: cfg.clone(), env: None, table: Arc::default(), world: (false, false),
         });
         let collect = |deferred: bool| {
-            let job = Job { krate: 0, path: path.into(), mod_path: "test".into(), src: src.to_vec(), toks: toks.clone(), lazy_meta: Vec::new(), ctx: ctx.clone() };
+            let job = Job { krate: 0, path: path.into(), mod_path: "test".into(), src: src.to_vec(),
+                hash: crate::crate_image::file_hash(path, src), toks: toks.clone(), lazy_meta: Vec::new(), ctx: ctx.clone() };
             let (_, result) = parse_job(true, job, true, None);
             let (pf, _) = result.file.parsed.unwrap();
             assert!(pf.lazy.is_some() && pf.part.get().is_none());
@@ -2189,9 +2254,10 @@ mod cold_tests {
         crate::lexer::lex(src, 2021, &mut toks).map_err(|e| e.msg).unwrap();
         let ctx = Arc::new(CrateCtx {
             context: crate::source_context::Context::new(path.0, Default::default(), &sess),
-            name: "test".into(), edition: 2021, cfg, table: Arc::default(), world: (false, false),
+            name: "test".into(), edition: 2021, cfg, env: None, table: Arc::default(), world: (false, false),
         });
-        let job = Job { krate: 0, path: path.0.into(), mod_path: "test".into(), src: src.to_vec(), toks, lazy_meta: Vec::new(), ctx };
+        let job = Job { krate: 0, path: path.0.into(), mod_path: "test".into(), src: src.to_vec(),
+            hash: crate::crate_image::file_hash(path.0, src), toks, lazy_meta: Vec::new(), ctx };
         let (_, preparsed) = parse_job(false, job, false, None);
         assert!(preparsed.file.parsed.is_some(), "worker discarded the fixture's parse");
         assert!(!crate::builtins::has_pre_derive_entries(path.0), "worker missed the seeded entry");
@@ -2481,7 +2547,7 @@ mod cold_tests {
                 if let Some(bind) = &u.bind {
                     if u.path.last() != Some(bind) { mods.renames.insert(bind.clone()); }
                 }
-                mods.uses.entry(u.module.clone()).or_default().push(u);
+                Arc::make_mut(&mut mods.uses).entry(u.module.clone()).or_default().push(u);
             }
             for def in scan.defs { table.define(def); }
             table.add_crate(name.into(), Arc::new(mods));
@@ -2517,21 +2583,37 @@ mod cold_tests {
 
     #[test]
     fn cold_preparse_stays_within_load_window_and_drains() {
-        let sess = &std::sync::Arc::new(crate::Session::default());
+        let mut session = crate::Session::default();
+        session.options.source_eager = true;
+        let sess = &std::sync::Arc::new(session);
         let dir = std::env::temp_dir().join(format!("relax-cold-pool-{}-{}", std::process::id(), crate::clock::wall_ns()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("leaf.rs"), "pub fn leaf() {}").unwrap();
         let crates: Vec<_> = (0..5).map(|i| {
             let root = dir.join(format!("c{}.rs", i)).to_string_lossy().into_owned();
-            std::fs::write(&root, "pub fn f() -> u32 { 1 }").unwrap();
+            std::fs::write(&root, "pub mod leaf; pub fn f() -> u32 { 1 }").unwrap();
             PreCrate { is_bin: false, harness: false,  name: format!("c{}", i), root, edition: 2021, cfg: CfgSet::host(sess, &[]), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![] }
         }).collect();
         let (pool, workers) = start(sess, crates, &MacroTable::default(), None, true, Default::default());
         for ci in 0..5 {
             let a = pool.take_ahead(ci);
             assert!(pool.st.lock().unwrap().published <= ci as usize + 2);
+            assert_eq!(a.files.len(), 2);
+            if pool.parse {
+                let st = pool.st.lock().unwrap();
+                let files = &st.jobs[ci as usize].files;
+                assert_eq!(files.len(), 2);
+                assert!(files[0].src.len() > files[1].src.len());
+                let table = files[0].ctx.table.clone();
+                let leaf = files[1].path.clone();
+                drop(st);
+                // Cancellation is local to this crate even for the same path.
+                if ci == 0 { pool.cancel(ci, &[leaf]); }
+                pool.start_parsing(ci, table);
+            }
             for path in a.files {
                 // With a single parse job configured, the load would use a.prelexed instead.
-                if pool.parse { assert!(pool.wait(sess, ci, &path).is_some()); }
+                if pool.parse { assert_eq!(pool.wait(sess, ci, &path).is_some(), ci != 0 || !path.ends_with("leaf.rs")); }
             }
         }
         for w in workers { w.join().unwrap(); }

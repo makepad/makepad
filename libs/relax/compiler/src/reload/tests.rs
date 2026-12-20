@@ -592,6 +592,21 @@ mod round43_tests {
 #[cfg(test)]
 mod split_operator_tests {
     #[test]
+    fn token_changes_distinguish_operators_literals_and_printed_arguments() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let file = |expr: &str| crate::parser::parse_owned(&session, format!("fn f() {{ {expr} }}").into_bytes(), 2021).unwrap();
+        let same = |a, b| {
+            let (a, b) = (file(a), file(b));
+            super::same_toks(&a, 0, a.src_len, &[], &b, 0, b.src_len, &[])
+        };
+        assert!(same("a && b", "a/* c */&&\nb"));
+        assert!(!same("a && b", "a & &b"));
+        assert!(!same("\"a b\"", "\"a  b\""));
+        assert!(!same("\"__relax_12\"", "\"__relax_34\""));
+        assert!(!same("stringify!(a+b)", "stringify!(a + b)"));
+    }
+
+    #[test]
     fn split_glued_operators_read_as_written() {
         isolated_test!(split_glued_operators_read_as_written);
         let session = std::sync::Arc::new(crate::Session::default());
@@ -620,13 +635,15 @@ mod split_operator_tests {
                 t.lo >= body.lo && t.hi <= body.hi && t.lo > prev.hi && t.lo > 0
                 && matches!(old.src.get(t.lo as usize - 1), Some(b'<' | b'>' | b'&' | b'|' | b'+'))), "no split in item {}", i);
             assert!(super::same_toks(&old, a.lo, a.hi, &[], &new, b.lo, b.hi, &[]), "item {} differs", i);
-            let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            let mut expected = Vec::new();
-            for part in source[a.lo as usize..a.hi as usize].split(u8::is_ascii_whitespace).filter(|p| !p.is_empty()) {
-                if expected.last().copied().is_some_and(word) && word(part[0]) { expected.push(b' '); }
-                expected.extend_from_slice(part);
-            }
-            assert_eq!(super::toks_norm(&old, a.lo, a.hi, &[]), vec![expected], "item {} lost source text", i);
+            let expected = match old.text(a.name) {
+                "a" => "fn a(v:&[&String],s:&String)->bool{v.contains(&&s)}",
+                // Joining the split generic close with the assignment would make `>>=`.
+                "b" => "fn b(){let v:Vec<Vec<u8>> =Vec::new();}",
+                "c" => "fn c(){let f=|_:bool|||true;}",
+                "d" => "fn d(){let r=&&mut 1;}",
+                name => panic!("unexpected item {name}"),
+            };
+            assert_eq!(super::toks_norm(&old, a.lo, a.hi, &[]), vec![expected.as_bytes().to_vec()], "item {} lost source text", i);
         }
     }
 }

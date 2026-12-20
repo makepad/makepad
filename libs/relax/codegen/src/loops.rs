@@ -2,11 +2,115 @@
 //! single-block counted loops.
 
 use relax_base::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
+use relax_base::range_domain::Congruence;
+use relax_backend::analysis::{FuncAnalysis, PassMut};
 use relax_backend::regalloc::{for_defs, for_uses};
 use relax_backend::rir::*;
+use crate::OptObjective;
+// (vectorize.rs names loops by it too)
+pub(crate) use relax_backend::remark::head_pos;
 
 fn unroll_on(options: &relax_session::Options) -> bool {
     !options.no_unroll
+}
+
+/// A loop bound is a loop-invariant register or a constant.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Bound {
+    Reg(VReg),
+    Imm(i64),
+}
+
+fn writes_reg(inst: &Inst, v: VReg) -> bool {
+    let mut writes = false;
+    inst.defs(|d| writes |= d == v);
+    writes
+}
+
+/// When rem = n % k, both n - rem (chunks_exact) and n on the rem == 0
+/// edge are multiples of k. Neither operand may have been overwritten.
+fn remainder_alignment(before: &[Inst], n: VReg, rem: VReg) -> Congruence {
+    for (i, inst) in before.iter().enumerate().rev() {
+        if writes_reg(inst, n) { break; }
+        if !writes_reg(inst, rem) { continue; }
+        let modulus = match *inst {
+            Inst::IBinI(IOp::And, U64, _, x, mask) if x == n && mask >= 0 && (mask as u64 + 1).is_power_of_two() => mask as u64 + 1,
+            Inst::IBinI(IOp::Rem, U64, _, x, k) if x == n && k > 0 => k as u64,
+            Inst::IBin(IOp::Rem, U64, _, x, divisor) if x == n => {
+                let Some(Inst::Iconst(_, k)) = before[..i].iter().rev().find(|j| writes_reg(j, divisor)) else { break };
+                if *k == 0 { break; }
+                *k as u64
+            }
+            _ => break,
+        };
+        return Congruence::new(modulus, 0);
+    }
+    Congruence::TOP
+}
+
+/// Recover low bits on this incoming edge. Follow copies in reverse
+/// instruction order since registers can be overwritten.
+fn entry_congruence(block: &Block, head: u32, mut v: VReg) -> Congruence {
+    if let (Term::Branch(c, t, e), Some((Inst::ICmpI(cc, _, d, r, 0), before))) = (&block.term, block.insts.split_last()) {
+        if c == d && *d != v && t != e && ((*cc == Cond::Eq && *t == head) || (*cc == Cond::Ne && *e == head)) {
+            let aligned = remainder_alignment(before, v, *r);
+            if aligned != Congruence::TOP { return aligned; }
+        }
+    }
+    for (i, inst) in block.insts.iter().enumerate().rev() {
+        if !writes_reg(inst, v) { continue; }
+        match *inst {
+            Inst::Mov(_, src) => v = src,
+            Inst::Iconst(_, k) => return Congruence::new(0, k as u64),
+            // Both a mask clearing low bits and a chunk count scaled back
+            // to elements preserve these zero bits even on unsigned wrap.
+            Inst::IBinI(IOp::And | IOp::Mul, _, _, _, k) =>
+                return Congruence::new(1u64 << k.trailing_zeros().min(63), 0),
+            Inst::IBinI(IOp::Shl, ty, _, _, k) if (0..i64::from(ty.bits.min(64))).contains(&k) =>
+                return Congruence::new(1u64 << k, 0),
+            Inst::IBin(IOp::Sub, U64, _, n, rem) =>
+                return remainder_alignment(&block.insts[..i], n, rem),
+            _ => break,
+        }
+    }
+    Congruence::TOP
+}
+
+/// All external entries into this single-latch loop must agree that
+/// (end - start) is a whole number of groups. Order is guarded separately.
+pub(crate) fn whole_groups(f: &Func, head: u32, latch: u32, start: VReg, end: Bound, group: u64) -> bool {
+    if head == 0 || !group.is_power_of_two() { return false; }
+    let mut found = false;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if bi as u32 == latch || !b.term.succs().any(|s| s == head) { continue; }
+        let n = match end {
+            Bound::Reg(v) => entry_congruence(b, head, v),
+            Bound::Imm(k) => Congruence::new(0, k as u64),
+        };
+        if !n.implies(group, n.rem) || !entry_congruence(b, head, start).implies(group, n.rem) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+pub fn unroll_loops_with_objective(options: &relax_session::Options, f: &mut Func, objective: OptObjective) -> bool {
+    objective == OptObjective::Speed && unroll_loops(options, f)
+}
+
+// The scalar remainder and the reduction vectorizer both require a
+// conditional backedge to the same block, with a distinct exit.
+fn loop_branch(bi: usize, term: &Term) -> Option<(VReg, bool, u32)> {
+    match *term {
+        Term::Branch(c, t, e) if t as usize == bi && e != t => Some((c, true, e)),
+        Term::Branch(c, t, e) if e as usize == bi && t != e => Some((c, false, t)),
+        _ => None,
+    }
+}
+
+fn has_loop_branch(f: &Func) -> bool {
+    f.blocks.iter().enumerate().skip(1).any(|(i, b)| loop_branch(i, &b.term).is_some())
 }
 
 /// A single-block loop `B: body; i += 1; c = i < n; branch c -> B, exit` (or `!=`), with nothing
@@ -34,6 +138,13 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
     }
     let nb0 = f.blocks.len();
+    let changed = has_loop_branch(f) && unroll_single_block_loops(f, nb0);
+    // Larger pairs paid for the duplicated conditional body on AArch64.
+    let body_limit = if options.target.starts_with("aarch64-") { 48 } else { 28 };
+    changed | unroll_conditional_loops(f, nb0, body_limit, options.target.starts_with("x86_64-"))
+}
+
+fn unroll_single_block_loops(f: &mut Func, nb0: usize) -> bool {
     let mut ndef = vec![0u32; f.vregs.len()];
     let mut nuse = vec![0u32; f.vregs.len()];
     for b in &f.blocks {
@@ -52,11 +163,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     let mut changed = false;
     for bi in 1..nb0 {
-        let (c, cont_on_true, exit) = match f.blocks[bi].term {
-            Term::Branch(c, t, e) if t as usize == bi && e as usize != bi => (c, true, e),
-            Term::Branch(c, t, e) if e as usize == bi && t as usize != bi => (c, false, t),
-            _ => continue,
-        };
+        let Some((c, cont_on_true, exit)) = loop_branch(bi, &f.blocks[bi].term) else { continue };
         // entered through an unwind edge: a landing pad, leave it
         if f.blocks.iter().any(|x| matches!(x.term, Term::Invoke(_, w) if w as usize == bi)) {
             continue;
@@ -69,8 +176,8 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         // the compare: the last instruction, on the counter
         let (cond, signed, iv, bound) = match b.insts[n - 1] {
-            Inst::ICmpI(cc, s, d, i, k) if d == c => (cc, s, i, Err(k)),
-            Inst::ICmp(cc, s, d, i, m) if d == c => (cc, s, i, Ok(m)),
+            Inst::ICmpI(cc, s, d, i, k) if d == c => (cc, s, i, Bound::Imm(k)),
+            Inst::ICmp(cc, s, d, i, m) if d == c => (cc, s, i, Bound::Reg(m)),
             _ => continue,
         };
         let test = match (cond, cont_on_true) {
@@ -81,7 +188,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         };
         // n is not defined in the loop (loop invariant); i has one def here: i = i + 1, or
         // t = i + 1; i = t
-        if let Ok(m) = bound {
+        if let Bound::Reg(m) = bound {
             if m == iv || b.insts.iter().any(|i| {
                 let mut d = false;
                 for_defs(i, |x| d |= x == m);
@@ -154,26 +261,34 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         let k: i64 = if n <= 12 { 4 } else { 2 };
         let span = k * step;
+        // After H, a positive multiple of span remains. Each group reaches
+        // at most the bound, so neither the H2 guard nor HL is needed.
+        let exact = test == Cond::Lt && !signed && it.bits == 64
+            && whole_groups(f, bi as u32, bi as u32, iv, bound, span as u64);
         let h = f.blocks.len() as u32;
         let pos = f.blocks[bi].term_pos;
         let body: Vec<_> = b.insts[..n - 1].iter().enumerate().map(|(j, i)| (i.clone(), b.pos.get(j).copied().unwrap_or(pos))).collect();
         let bvreg = match bound {
-            Ok(m) => m,
-            Err(_) => f.vreg(Cls::I),
+            Bound::Reg(m) => m,
+            Bound::Imm(_) => f.vreg(Cls::I),
         };
         // H: i < n (or !=): from outside, i >= n still runs the do-while's one iteration (B)
         let g1 = f.vreg(Cls::I);
         let mut hi: Vec<Inst> = Vec::new();
-        if let Err(kc) = bound {
+        if let Bound::Imm(kc) = bound {
             hi.push(Inst::Iconst(bvreg, kc));
         }
         hi.push(Inst::ICmp(test, signed, g1, iv, bvreg));
         let hb = Block { insts: hi.clone(), pos: vec![pos; hi.len()], term: Term::Branch(g1, h + 1, bi as u32), term_pos: pos, count: -1.0 };
         // H2: n - i >= K (unsigned; i < n, so no wrap)
-        let (rem, g2, lim) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        // lim = n - K: U runs while i <= lim (n - i >= K here, so n - K does not overflow)
-        let h2i = vec![Inst::IBin(IOp::Sub, U64_TY, rem, bvreg, iv), Inst::IBinI(IOp::Sub, U64_TY, lim, bvreg, span), Inst::ICmpI(Cond::Ge, false, g2, rem, span)];
-        let h2 = Block { insts: h2i.clone(), pos: vec![pos; h2i.len()], term: Term::Branch(g2, h + 2, bi as u32), term_pos: pos, count: -1.0 };
+        let (guard, limit) = if exact {
+            (None, bvreg)
+        } else {
+            let (rem, g2, lim) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            let insts = vec![Inst::IBin(IOp::Sub, U64_TY, rem, bvreg, iv), Inst::IBinI(IOp::Sub, U64_TY, lim, bvreg, span), Inst::ICmpI(Cond::Ge, false, g2, rem, span)];
+            let h2 = Block { pos: vec![pos; insts.len()], insts, term: Term::Branch(g2, h + 2, bi as u32), term_pos: pos, count: -1.0 };
+            (Some(h2), lim)
+        };
         // U: t_j = i + j up front; copy c of the body reads i as t_(c + increments so far);
         // the increments go; i += K; loop while n - i >= K
         let tv: Vec<VReg> = (0..=k).map(|j| if j == 0 { iv } else { f.vreg(Cls::I) }).collect();
@@ -261,13 +376,10 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         let g4 = f.vreg(Cls::I);
         ui.push(Inst::IBinI(IOp::Add, it, iv, iv, span));
-        ui.push(Inst::ICmp(Cond::Le, signed, g4, iv, lim));
+        ui.push(Inst::ICmp(if exact { Cond::Lt } else { Cond::Le }, signed, g4, iv, limit));
         up.extend([pos, pos]);
-        let ub = Block { insts: ui, pos: up, term: Term::Branch(g4, h + 2, h + 3), term_pos: pos, count: -1.0 };
-        // HL: the rest (< K iterations) in B, or none
-        let g3 = f.vreg(Cls::I);
-        let hl = vec![Inst::ICmp(test, signed, g3, iv, bvreg)];
-        let hlb = Block { insts: hl, pos: vec![pos], term: Term::Branch(g3, bi as u32, exit), term_pos: pos, count: -1.0 };
+        let term = if exact { Term::Branch(g4, h + 1, exit) } else { Term::Branch(g4, h + 2, h + 3) };
+        let ub = Block { insts: ui, pos: up, term, term_pos: pos, count: -1.0 };
         // outside entries into B now enter H
         for pb in 0..nb0 {
             if pb != bi {
@@ -275,14 +387,17 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
             }
         }
         f.blocks.push(hb);
-        f.blocks.push(h2);
+        f.blocks.extend(guard);
         f.blocks.push(ub);
-        f.blocks.push(hlb);
+        if !exact {
+            // HL: the rest (< K iterations) in B, or none
+            let g3 = f.vreg(Cls::I);
+            let hl = vec![Inst::ICmp(test, signed, g3, iv, bvreg)];
+            f.blocks.push(Block { insts: hl, pos: vec![pos], term: Term::Branch(g3, bi as u32, exit), term_pos: pos, count: -1.0 });
+        }
         changed = true;
     }
-    // Larger pairs paid for the duplicated conditional body on AArch64.
-    let body_limit = if options.target.starts_with("aarch64-") { 48 } else { 28 };
-    changed | unroll_conditional_loops(f, nb0, body_limit, options.target.starts_with("x86_64-"))
+    changed
 }
 
 /// Arithmetic that can run whether or not its result is wanted: no memory, no trap, no call.
@@ -357,6 +472,114 @@ fn cond_store_addr_keys(f: &Func, reach: &[bool], ndef: &[u32], sites: &[Option<
         }
     }
     keys
+}
+
+/// A byte offset (reg << shift) + displacement, projected back through an
+/// instruction. Work modulo the pointer width. Reject narrow arithmetic.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexExpr(VReg, u8, i64);
+
+impl IndexExpr {
+    fn before(self, i: &Inst) -> Option<Self> {
+        let Self(x, s, k) = self;
+        match *i {
+            Inst::Mov(d, a) if d == x => Some(Self(a, s, k)),
+            Inst::IBinI(IOp::Add, t, d, a, n) if d == x && t.bits == 64 =>
+                Some(Self(a, s, k.wrapping_add(n.wrapping_shl(s.into())))),
+            Inst::IBinI(IOp::Shl, t, d, a, n) if d == x && t.bits == 64 && (0..64 - i64::from(s)).contains(&n) =>
+                Some(Self(a, s + n as u8, k)),
+            _ => {
+                let mut same = true;
+                for_defs(i, |d| same &= d != x);
+                same.then_some(self)
+            }
+        }
+    }
+}
+
+/// In a single-path loop, replace a reload with the value stored one iteration
+/// earlier. Side exits (including bounds failures) stay in place. Prove the
+/// first read from an existing seed store, without speculating any access.
+pub fn forward_loop_store(f: &mut Func) -> bool {
+    let is_pure = |i: &Inst| relax_backend::passes::is_pure(i) && !matches!(i, Inst::StorageDead(..));
+    use relax_backend::regalloc::{preds_of, reachable};
+    let mut preds = None;
+    let mut path = Vec::new();
+    let mut changed = false;
+    for latch in 1..f.blocks.len() {
+        let b = &f.blocks[latch];
+        let Some((sk, &Inst::StoreX(mem @ Mem::Int(8, _), base, idx, shift, off, value))) =
+            b.insts.iter().enumerate().rfind(|(_, i)| !is_pure(i)) else { continue };
+        let Some((lk, &Inst::LoadX(_, dst, _, x, s, k))) = b.insts[..sk].iter().enumerate().rev()
+            .find(|(_, i)| matches!(i, Inst::LoadX(m, _, p, ..) if *m == mem && *p == base)) else { continue };
+        let (reach, edges) = preds.get_or_insert_with(|| {
+            let reach = reachable(f);
+            let edges = preds_of(f, &reach);
+            (reach, edges)
+        });
+        if !reach[latch] { continue; }
+        path.clear();
+        let mut h = latch;
+        while h != 0 {
+            path.push(h);
+            let [p] = edges[h].as_slice() else { break };
+            h = *p as usize;
+        }
+        if h == 0 { continue; }
+        let [a, b] = *edges[h].as_slice() else { continue };
+        let mut pre = if a as usize == latch { b } else if b as usize == latch { a } else { continue } as usize;
+        let unchanged = |i: &Inst| {
+            let mut ok = true;
+            for_defs(i, |d| ok &= d != base);
+            ok
+        };
+        let project = |mut addr: IndexExpr, mut end: usize| {
+            for &bi in &path {
+                let block = &f.blocks[bi].insts;
+                for i in block[..end.min(block.len())].iter().rev() {
+                    addr = addr.before(i)?;
+                }
+                end = usize::MAX;
+            }
+            Some(addr)
+        };
+        if !path.iter().all(|&bi| f.blocks[bi].insts.iter().enumerate().all(|(j, i)|
+            (bi == latch && j == sk) || (is_pure(i) && unchanged(i)))) { continue; }
+        // Compare both addresses at the loop header, including any IV update
+        // after the store. A different step or a truncated index cannot match.
+        let Some(load) = project(IndexExpr(x, s, k.into()), lk) else { continue };
+        let Some(next) = project(load, usize::MAX) else { continue };
+        if project(IndexExpr(idx, shift, off.into()), sk) != Some(next) { continue; }
+        // Rotation can leave a zero-trip test between the seed and header.
+        // Cross only pure, single-entry guards preserving the address.
+        while pre != 0 {
+            let [p] = edges[pre].as_slice() else { break };
+            if !f.blocks[pre].insts.iter().all(|i| is_pure(i) && unchanged(i) && load.before(i) == Some(load)) { break; }
+            pre = *p as usize;
+        }
+        if path.contains(&pre) { continue; }
+        let ins = &f.blocks[pre].insts;
+        let Some((seed, &Inst::Store(m, p, initial, first))) = ins.iter().enumerate().rfind(|(_, i)| !is_pure(i)) else { continue };
+        if m != mem || p != base || !ins[seed + 1..].iter().all(unchanged) { continue; }
+        let mut at = load;
+        let seeded = ins.iter().rev().find_map(|i| {
+            if let Inst::Iconst(d, n) = *i {
+                if d == at.0 { return Some(n.wrapping_shl(at.1.into()).wrapping_add(at.2) == i64::from(initial)); }
+            }
+            at = match at.before(i) { Some(a) => a, None => return Some(false) };
+            None
+        });
+        if seeded != Some(true) { continue; }
+        let carry = f.vreg(Cls::I);
+        f.blocks[latch].insts[lk] = Inst::Mov(dst, carry);
+        for (bi, pos, src) in [(pre, seed, first), (latch, sk, value)] {
+            let b = &mut f.blocks[bi];
+            if b.pos.len() == b.insts.len() { b.pos.insert(pos + 1, b.pos[pos]); }
+            b.insts.insert(pos + 1, Inst::Mov(carry, src));
+        }
+        changed = true;
+    }
+    changed
 }
 
 fn forwarded_load(m: Mem, dst: VReg, src: VReg) -> Inst {
@@ -667,6 +890,12 @@ pub(crate) fn fold_overwriting_arm_stores(options: &relax_session::Options, f: &
 /// in each copy. Only omit a latch comparison when two unit steps fit below
 /// the exclusive bound. The original do-while handles short entries and the tail.
 fn unroll_conditional_loops(f: &mut Func, original: usize, body_limit: usize, x64: bool) -> bool {
+    // Both supported shapes require a head and latch branching to each other.
+    if !(1..original).any(|head| {
+        let Term::Branch(_, a, b) = f.blocks[head].term else { return false };
+        a != b && [a, b].into_iter().any(|n| (n as usize) < original && n as usize != head
+            && matches!(f.blocks[n as usize].term, Term::Branch(_, y, z) if y == head as u32 || z == head as u32))
+    }) { return false; }
     let mut changed = false;
     let reach = relax_backend::regalloc::reachable(f);
     let preds = relax_backend::regalloc::preds_of(f, &reach);
@@ -790,10 +1019,13 @@ fn vectorize_on(options: &relax_session::Options) -> bool {
     !options.no_vectorize && options.target != "x86_64-unknown-none"
 }
 
-/// A loop head's source position (makepad inspect remarks): its first instruction's, else its
-/// terminator's.
-pub(crate) fn head_pos(f: &Func, head: usize) -> u64 {
-    f.blocks.get(head).map_or(0, |b| b.pos.first().copied().unwrap_or(b.term_pos))
+/// Size builds can still fold straight-line expressions without introducing
+/// a vector loop, runtime checks, or a scalar remainder.
+pub fn vectorize_reductions_with_objective(options: &relax_session::Options, f: &mut Func, objective: OptObjective) -> bool {
+    if objective == OptObjective::Speed {
+        return vectorize_reductions(options, f);
+    }
+    crate::vectorize::compact_expressions(options, f, vectorize_on(options))
 }
 
 /// Integer sum reductions over a contiguous array, vectorised: a single-block counted loop
@@ -812,23 +1044,28 @@ pub(crate) fn head_pos(f: &Func, head: usize) -> u64 {
 /// Exact: the sums are wrapping 64-bit adds, which reassociate, and k * sum(x) = sum(k * x) in
 /// wrapping arithmetic. K = 16 (u32) or 8 (u64) elements per round. Returns whether anything changed.
 pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> bool {
+    vectorize_reductions_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+pub fn vectorize_reductions_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
     let fast = crate::opt::simd_fast(f);
     // first: a loop whose only branch this folds is one block for everything below and for unroll_loops
     let mut changed = fold_overwriting_arm_stores(options, f);
     changed |= fast && crate::opt::fast_float_folds(f);
     if fast { changed |= crate::opt::fast_minmax_selects(f); }
-    if !vectorize_on(options) {
-        return changed | (fast && crate::opt::contract_fast_products(options, f));
+    a.apply_if(changed, PassMut::Cfg);
+    if vectorize_on(options) {
+        changed |= crate::vectorize::vectorize_stream_maps_with_analysis(options, f, a);
+        changed |= crate::vectorize::vectorize_lane_accumulators_with_analysis(options, f, a);
     }
-    changed |= crate::vectorize::vectorize_stream_maps(options, f);
-    changed |= vectorize_lane_accumulators(options, f);
-    if fast { changed |= crate::opt::contract_fast_products(options, f); }
+    if fast { changed |= a.apply_if(crate::opt::contract_fast_products(options, f), PassMut::InstsOnly); }
+    if !vectorize_on(options) || !has_loop_branch(f) { return changed; }
     let nb0 = f.blocks.len();
     let mut ndef = vec![0u32; f.vregs.len()];
     let mut nuse = vec![0u32; f.vregs.len()];
     // uses in blocks nothing reaches (a bounds check's panic call once the check folded) count
     // for nothing
-    let reach = relax_backend::regalloc::reachable(f);
+    let reach = a.reachable(f);
     for (bk, b) in f.blocks.iter().enumerate() {
         if !reach[bk] {
             continue;
@@ -844,11 +1081,7 @@ pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> b
         }
     }
     for bi in 1..nb0 {
-        let (c, cont_on_true, exit) = match f.blocks[bi].term {
-            Term::Branch(c, t, e) if t as usize == bi && e as usize != bi => (c, true, e),
-            Term::Branch(c, t, e) if e as usize == bi && t as usize != bi => (c, false, t),
-            _ => continue,
-        };
+        let Some((c, cont_on_true, exit)) = loop_branch(bi, &f.blocks[bi].term) else { continue };
         relax_backend::remark::loop_try("reduction", head_pos(f, bi));
         if f.blocks.iter().any(|x| matches!(x.term, Term::Invoke(_, w) if w as usize == bi)) {
             continue;
@@ -907,7 +1140,8 @@ pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> b
                 _ => return None,
             };
             // on entry: each other predecessor's last write of w or i is `w = i`
-            let entry_ok = f.blocks.iter().enumerate().filter(|(pb, p)| *pb != bi && reach[*pb] && p.term.succs().any(|s2| s2 as usize == bi)).all(|(_, p)| {
+            // Blocks appended for an earlier reduction can feed this loop.
+            let entry_ok = f.blocks.iter().enumerate().filter(|(pb, p)| *pb != bi && reach.get(*pb) != Some(&false) && p.term.succs().any(|s2| s2 as usize == bi)).all(|(_, p)| {
                 p.insts.iter().rev().find(|i| {
                     let mut d = false;
                     for_defs(i, |x| d |= x == w || x == iv);
@@ -1161,9 +1395,11 @@ pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> b
         f.blocks.push(h2);
         f.blocks.push(vb_);
         f.blocks.push(veb);
+        f.used_features |= IrFeature::SlpVectorize.bit();
         relax_backend::remark::loop_done();
         changed = true;
     }
+    a.apply_if(f.blocks.len() != nb0, PassMut::Cfg);
     changed
 }
 
@@ -1224,7 +1460,7 @@ pub fn flatten_step_chains(f: &mut Func) -> bool {
 }
 
 // Kept as the entry point used by the loop pipeline and its callers.
-pub use crate::vectorize::vectorize_lane_accumulators;
+pub use crate::vectorize::{vectorize_lane_accumulators, vectorize_lane_accumulators_with_objective};
 
 /// Four consecutive f32 stores to the lanes of one 16 bytes, `[p + o + 4j] = v_j` (j = 0..3, no
 /// other instruction between them), become one vector store of the four values (splat v0, insert
@@ -1335,6 +1571,7 @@ pub fn merge_lane_stores(options: &relax_session::Options, f: &mut Func) -> bool
                     pos.push(p);
                     t = t2;
                 }
+                f.used_features |= IrFeature::SlpVectorize.bit();
                 out.push(Inst::VStore(base, o, t));
                 pos.push(p);
                 changed = true;
@@ -1722,15 +1959,27 @@ fn unroll_trace() -> Option<&'static str> {
 /// vreg each, so constant folding sees single definitions). Copy j's back edge enters copy j+1;
 /// the last copy's back edge enters the original loop with c restored (never taken: its compare
 /// folds to the exit). Exits from inside the body stay as they are. Run `simplify` after it.
+/// Every way into the loop sets c (an enclosing loop's next entry would otherwise resume it).
 /// RELAX_NO_FULL_UNROLL=1 off. Returns whether anything changed.
 pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> bool {
+    unroll_const_loops_with_objective(options, f, OptObjective::Speed)
+}
+
+pub fn unroll_const_loops_with_objective(options: &relax_session::Options, f: &mut Func, objective: OptObjective) -> bool {
+    unroll_const_loops_with_analysis(options, f, objective, &mut FuncAnalysis::new())
+}
+
+pub fn unroll_const_loops_with_analysis(options: &relax_session::Options, f: &mut Func, objective: OptObjective, a: &mut FuncAnalysis) -> bool {
+    let changed = unroll_const_loops_in(options, f, objective, a);
+    a.apply_if(changed, PassMut::Cfg)
+}
+
+fn unroll_const_loops_in(options: &relax_session::Options, f: &mut Func, objective: OptObjective, a: &mut FuncAnalysis) -> bool {
     if !full_unroll_on(options) || f.blocks.len() < 2 {
         return false;
     }
     let tr = unroll_trace().is_some_and(|w| f.name.ends_with(w));
-    let reach = relax_backend::regalloc::reachable(f);
-    let preds = relax_backend::regalloc::preds_of(f, &reach);
-    let loops = relax_backend::regalloc::natural_loops(f, &reach, &preds, false);
+    let (_, preds, loops) = a.loops_cfg(f);
     if loops.is_empty() {
         return false;
     }
@@ -1760,7 +2009,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
     let mut budget = 800usize;
     // innermost first (natural_loops sorts by size); loops nested in a changed one are skipped
     let mut touched = vec![false; f.blocks.len()];
-    'next: for (h, m0) in &loops {
+    'next: for (h, m0) in loops {
         let h = *h;
         let core: Vec<u32> = (0..m0.len() as u32).filter(|b| m0[*b as usize]).collect();
         if core.iter().any(|b| touched[*b as usize]) {
@@ -1938,7 +2187,9 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         }
         let doms = sb != l || step_in_latches;
         let dom = relax_backend::passes::DomTree::build(f);
-        let dom_by = |a: u32, b: u32| dom.pre[a as usize] <= dom.pre[b as usize]
+        // (an unreachable block has no number: it neither dominates nor is dominated)
+        let dom_by = |a: u32, b: u32| dom.pre[a as usize] != u32::MAX && dom.pre[b as usize] != u32::MAX
+            && dom.pre[a as usize] <= dom.pre[b as usize]
             && dom.post[b as usize] <= dom.post[a as usize];
         if doms && (sb == h || !latches.iter().all(|&x| dom_by(sb, x))) {
             if tr {
@@ -1971,7 +2222,33 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             relax_backend::regalloc::term_uses(&b.term, &mut term_reads);
             for v in &term_reads { used_outside[v.0 as usize] = true; }
         }
-        let start_of = |v: VReg, ty: IntTy| -> Option<(Base, i64)> {
+        // The copies start a counter at its initial value on every entry. Inside an enclosing loop
+        // an entry need not pass the block that sets it: `while c < 4 { c += 1; .. break }` (or a
+        // `(0..4).filter(..)` cursor) set in front of the outer loop resumes from where the last
+        // entry left it. Whether some outside block entering h is reachable from the step without
+        // passing `init_blk`, on the current blocks (an earlier loop's copies of this pass too).
+        let reenters_without_init = |init_blk: u32, step_blk: u32| -> bool {
+            if !changed && outside.iter().all(|&x| x == init_blk) {
+                return false;
+            }
+            let mut seen = vec![false; f.blocks.len()];
+            seen[init_blk as usize] = true;
+            seen[step_blk as usize] = true;
+            let mut stack = vec![step_blk];
+            while let Some(b) = stack.pop() {
+                for s in f.blocks[b as usize].term.succs() {
+                    if s == h && m.get(b as usize) != Some(&true) {
+                        return true;
+                    }
+                    if !seen[s as usize] {
+                        seen[s as usize] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            false
+        };
+        let start_of = |v: VReg, step_blk: u32, ty: IntTy| -> Option<(Base, i64)> {
             let (init_blk, inst) = initial.get(&v).copied().flatten()?;
             if !dom_by(init_blk, h) || used_outside[v.0 as usize] { return None; }
             let (base, offset) = match *inst {
@@ -1989,9 +2266,10 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                 if !f.params.contains(&x) && !def1.get(&x.0).is_some_and(|(b, _)|
                     m.get(*b as usize) != Some(&true) && dom_by(*b, h)) { return None; }
             }
+            if reenters_without_init(init_blk, step_blk) { return None; }
             Some((base, offset))
         };
-        let Some((cbase, c0)) = start_of(c, it) else { continue };
+        let Some((cbase, c0)) = start_of(c, sb, it) else { continue };
         let slot_cursor = matches!(cbase, Base::Slot(_)) && !relax_backend::stats::opt_off(options, "-unrollcursor");
         let lockstep_on = !relax_backend::stats::opt_off(options, "-unrolllockstep");
         let mut counters = vec![UnrollIv { reg: c, block: sb, at: ak, ty: it, step,
@@ -2007,7 +2285,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                     if !matches!(def1.get(&tmp.0), Some((b, Inst::IBinI(IOp::Add, t, _, src, k)))
                         if *b == block && *src == reg && *k == step && *t == ty) { continue; }
                 }
-                if let Some((base, value)) = start_of(reg, ty) {
+                if let Some((base, value)) = start_of(reg, block, ty) {
                     counters.push(UnrollIv { reg, block, at, ty, step, step_const, base, value });
                     if counters.len() == 5 { break; }
                 }
@@ -2139,6 +2417,30 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             }
         }
         let trips = if in_latch { t } else { t - 1 };
+        if objective != OptObjective::Speed {
+            // Use the trip proof without making any copies. A latch that
+            // never repeats (or a header that never enters) just exits.
+            if trips > 1 || core.iter().any(|&b| !dom_by(h, b)) { continue; }
+            let exit = if stay_on_true { be } else { bt };
+            if in_latch || trips == 0 {
+                let test = if in_latch { l } else { h };
+                f.blocks[test as usize].term = Term::Jump(exit);
+            } else {
+                // A one-trip pre-test normally executes the header twice.
+                // Bypass the final visit only if it does nothing but compute
+                // a comparison whose result is dead outside the loop.
+                let header = &f.blocks[h as usize];
+                let Term::Branch(cv, _, _) = header.term else { unreachable!() };
+                if header.insts.len() != 1 || used_outside[cv.0 as usize] { continue; }
+                f.blocks[h as usize].term = Term::Jump(if stay_on_true { bt } else { be });
+                for &b in &latches {
+                    retarget(&mut f.blocks[b as usize].term, |s| if s == h { exit } else { s });
+                }
+            }
+            for &b in &members { touched[b as usize] = true; }
+            changed = true;
+            continue;
+        }
         if local_gain && trips > 4 && !(lockstep_on && indexes_local && trips <= 8 && size * t <= 320) {
             if tr {
                 eprintln!("  early exits: {} copies, over 4", t);
@@ -2664,6 +2966,15 @@ fn zerofill_dump_dir() -> Option<&'static str> {
 /// bytes stay loops (unrolling and store merging make them a few wide stores). RELAX_OPT=-zerofill
 /// off. Returns whether anything changed; the body is left unreachable (clear_unreachable).
 pub fn zero_fill_loops(options: &relax_session::Options, f: &mut Func) -> bool {
+    zero_fill_loops_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+pub fn zero_fill_loops_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
+    let changed = zero_fill_loops_in(options, f, a);
+    a.apply_if(changed, PassMut::Cfg)
+}
+
+fn zero_fill_loops_in(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
     let Some(ms) = MEMSET.get().copied() else { return false };
     if relax_backend::stats::opt_off(options, "-zerofill") || f.blocks.len() < 3 {
         return false;
@@ -2676,9 +2987,7 @@ pub fn zero_fill_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     // $RELAX_DUMP_DIR/zerofill.txt (stderr of compile threads is not kept)
     let tr = zerofill_trace().is_some_and(|w| f.name.contains(w));
     let mut log = String::new();
-    let reach = relax_backend::regalloc::reachable(f);
-    let preds = relax_backend::regalloc::preds_of(f, &reach);
-    let loops = relax_backend::regalloc::natural_loops(f, &reach, &preds, false);
+    let (_, preds, loops) = a.loops_cfg(f);
     if loops.is_empty() {
         return false;
     }
@@ -2716,7 +3025,7 @@ pub fn zero_fill_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     let single_k = |v: VReg| if ndef[v.0 as usize] == 1 { kconst[v.0 as usize] } else { None };
     let mut changed = false;
-    'next: for (h, m) in &loops {
+    'next: for (h, m) in loops {
         let h = *h as usize;
         let members: Vec<usize> = (0..m.len()).filter(|b| m[*b]).collect();
         if tr {
@@ -2799,7 +3108,9 @@ pub fn zero_fill_loops(options: &relax_session::Options, f: &mut Func) -> bool {
                     };
                     spans.push((k as i64, k as i64 + size));
                 }
-                Inst::VStore(p, k, z) if Some(p) == addr && zero[z.0 as usize] && ndef[z.0 as usize] == 1 => spans.push((k as i64, k as i64 + 16)),
+                Inst::VStore(p, k, z) if Some(p) == addr && zero[z.0 as usize] && ndef[z.0 as usize] == 1 => {
+                    spans.push((k as i64, k as i64 + relax_backend::passes::vec_bytes(&f.vregs, z)));
+                }
                 _ => continue 'next,
             }
         }
@@ -2882,7 +3193,135 @@ pub(crate) unsafe fn reset_statics() {
 #[cfg(test)]
 mod cond_store_tests {
     use super::*;
+    use relax_backend::rir_eval::{self, Arg, EvalInput};
     use relax_session::Options;
+
+    #[test]
+    fn chunks_endpoint_and_remainder_guard_need_the_same_length() {
+        let [n, k, rem, end, c] = [0, 1, 2, 3, 4].map(VReg);
+        for remainder in [Inst::IBin(IOp::Rem, U64, rem, n, k), Inst::IBinI(IOp::And, U64, rem, n, 3)] {
+            let mut b = Block {
+                insts: vec![Inst::Iconst(k, 4), remainder, Inst::IBin(IOp::Sub, U64, end, n, rem),
+                    Inst::ICmpI(Cond::Eq, false, c, rem, 0)],
+                pos: vec![0; 4], term: Term::Branch(c, 1, 2), term_pos: 0, count: -1.0,
+            };
+            assert!(entry_congruence(&b, 1, n).implies(4, 0));
+            assert!(!entry_congruence(&b, 2, n).implies(4, 0));
+            assert!(entry_congruence(&b, 2, end).implies(4, 0));
+            b.insts.insert(2, Inst::IBinI(IOp::Add, U64, n, n, 1));
+            b.pos.insert(2, 0);
+            assert!(!entry_congruence(&b, 1, n).implies(4, 0));
+            assert!(!entry_congruence(&b, 2, end).implies(4, 0));
+        }
+    }
+
+    #[test]
+    fn unroll_requires_whole_groups_on_every_entry() {
+        let mut scalar = Func::new("masked_trip".into(), 0);
+        let [n, flag, i, again, sum] = std::array::from_fn(|_| scalar.vreg(Cls::I));
+        scalar.params = vec![n, flag];
+        scalar.rets = vec![Cls::I];
+        for _ in 0..5 { scalar.block(); }
+        scalar.blocks[0].insts = vec![Inst::Iconst(sum, 0)];
+        scalar.blocks[0].term = Term::Branch(flag, 1, 2);
+        scalar.blocks[1].insts = vec![Inst::Iconst(i, 0), Inst::IBinI(IOp::And, U64, n, n, -4)];
+        scalar.blocks[1].term = Term::Jump(3);
+        scalar.blocks[2].term = Term::Jump(3);
+        scalar.blocks[3].insts = vec![
+            Inst::IBin(IOp::Add, U64, sum, sum, i),
+            Inst::IBinI(IOp::Add, U64, i, i, 1),
+            Inst::ICmp(Cond::Lt, false, again, i, n),
+        ];
+        scalar.blocks[3].term = Term::Branch(again, 3, 4);
+        scalar.blocks[4].term = Term::Ret(vec![sum]);
+        for start in [0, 1, 4] {
+            scalar.blocks[2].insts = vec![
+                Inst::Iconst(i, start), Inst::IBinI(IOp::Shr, U64, n, n, 2),
+                Inst::IBinI(IOp::Shl, U64, n, n, 2),
+            ];
+            for b in &mut scalar.blocks { b.pos.resize(b.insts.len(), 0); }
+            scalar.verify().unwrap();
+            let mut f = scalar.clone();
+            assert!(unroll_loops(&Options::default(), &mut f));
+            f.verify().unwrap();
+            // Only a misaligned second entry needs the remaining-count guard and tail.
+            assert_eq!(f.blocks.len(), if start == 1 { 9 } else { 7 }, "{}", f.dump());
+            for flag in 0..2 {
+                for len in 0..20 {
+                    let input = EvalInput { args: vec![Arg::I(len), Arg::I(flag)], bufs: vec![], ro: vec![] };
+                    assert_eq!(rir_eval::eval(&f, &input), rir_eval::eval(&scalar, &input));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn carried_store_needs_the_seed_and_an_exact_backedge_address() {
+        let mut f = Func::new("prefix".into(), 0);
+        let [p, n, seed, iv, i, byte, next, old, val, test] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let word = Mem::Int(8, false);
+        f.params.extend([p, n, seed]);
+        for _ in 0..4 { f.block(); }
+        f.blocks[0].insts = vec![Inst::Store(word, p, 0, seed), Inst::Iconst(iv, 0)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![
+            Inst::Mov(i, iv),
+            Inst::IBinI(IOp::Shl, U64, byte, i, 3),
+            Inst::IBinI(IOp::Add, U64, next, i, 1),
+            Inst::Mov(iv, next),
+            Inst::ICmp(Cond::Lt, false, test, i, n),
+        ];
+        f.blocks[1].term = Term::Branch(test, 2, 3);
+        f.blocks[2].insts = vec![
+            Inst::LoadX(word, old, p, byte, 0, 0),
+            Inst::IBin(IOp::Add, U64, val, old, next),
+            Inst::StoreX(word, p, next, 3, 0, val),
+        ];
+        f.blocks[2].term = Term::Jump(1);
+        f.blocks[3].term = Term::Ret(Vec::new());
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.verify().unwrap();
+        let mut folded = f.clone();
+        assert!(forward_loop_store(&mut folded));
+        folded.verify().unwrap();
+        assert!(!folded.blocks[2].insts.iter().any(|i| matches!(i, Inst::LoadX(..))));
+        assert!(!forward_loop_store(&mut folded));
+        let mut rotated = f.clone();
+        rotated.block();
+        rotated.blocks[0].term = Term::Jump(4);
+        rotated.blocks[4].term = Term::Branch(n, 1, 3);
+        assert!(forward_loop_store(&mut rotated));
+        rotated.verify().unwrap();
+        for (bi, k, bad) in [
+            (0, 0, Inst::Store(word, p, 8, seed)),
+            (0, 1, Inst::Iconst(iv, 1)),
+            (1, 1, Inst::IBinI(IOp::Shl, U32, byte, i, 3)),
+            (1, 3, Inst::IBinI(IOp::Add, U64, iv, i, 2)),
+            (2, 2, Inst::StoreX(word, p, next, 3, 8, val)),
+        ] {
+            let mut other = f.clone();
+            other.blocks[bi].insts[k] = bad;
+            assert!(!forward_loop_store(&mut other));
+        }
+        for clobber in [Inst::Store(word, p, 0, seed), Inst::Mov(p, n)] {
+            let mut other = f.clone();
+            other.blocks[1].insts.push(clobber);
+            assert!(!forward_loop_store(&mut other));
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        for func in [&f, &folded, &rotated] {
+            use relax_backend::standalone::{emit, Alloc};
+            let code = emit(&Options::default(), func, Alloc::Thorough, &|_| None).unwrap();
+            // SAFETY: the three word parameters match the generated function.
+            let entry: relax_backend::host_fn_ptr!(fn(*mut u64, u64, u64)) = unsafe { std::mem::transmute(code.code.ptr()) };
+            for n in 0..=8 {
+                let mut row = [0; 9];
+                // SAFETY: the loop accesses indices 0 through n and the code is live.
+                unsafe { entry(row.as_mut_ptr(), n, 7) };
+                assert_eq!(row, std::array::from_fn(|i| if i as u64 <= n { 7 + (i * (i + 1) / 2) as u64 } else { 0 }));
+            }
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq)]
     enum Arm { Bounce, Divide, StrayLoad }
@@ -3285,7 +3724,7 @@ pub fn dead_slot_init(options: &relax_session::Options, f: &mut Func) -> bool {
 
 mod slot_init {
     use super::*;
-    use relax_backend::passes::{mem_size, slot_scan, SlotScan};
+    use relax_backend::passes::{mem_size, slot_scan, vec_bytes, SlotScan};
     use relax_backend::regalloc::{natural_loops, preds_of, reachable, term_uses};
 
     fn fill_args(i: &Inst, memset: Option<Sym>) -> Option<(VReg, VReg)> {
@@ -3417,25 +3856,25 @@ mod slot_init {
         false
     }
 
-    fn load(i: &Inst) -> Option<(VReg, i32, i64)> {
+    fn load(vregs: &[Cls], i: &Inst) -> Option<(VReg, i32, i64)> {
         match *i {
             Inst::Load(m, _, p, k) => Some((p, k, mem_size(m).into())),
-            Inst::VLoad(_, p, k) => Some((p, k, 16)),
+            Inst::VLoad(d, p, k) => Some((p, k, vec_bytes(vregs, d))),
             _ => None,
         }
     }
 
-    fn store(i: &Inst) -> Option<(VReg, i32, i64)> {
+    fn store(vregs: &[Cls], i: &Inst) -> Option<(VReg, i32, i64)> {
         match *i {
             Inst::Store(m, p, k, _) => Some((p, k, mem_size(m).into())),
-            Inst::VStore(p, k, _) => Some((p, k, 16)),
+            Inst::VStore(p, k, v) => Some((p, k, vec_bytes(vregs, v))),
             _ => None,
         }
     }
 
     fn indexed_read(i: &Inst) -> Option<VReg> {
         match *i {
-            Inst::LoadX(_, _, p, ..) | Inst::VLoadX(_, p, ..) | Inst::VGather(_, p, _) => Some(p),
+            Inst::LoadX(_, _, p, ..) | Inst::VLoadX(_, p, ..) | Inst::VGather(_, p, _) | Inst::VMaskLoad(_, p, ..) => Some(p),
             _ => None,
         }
     }
@@ -3490,7 +3929,7 @@ mod slot_init {
 
     /// First pass within a block. Record exact fill sizes at the call's position:
     /// a later assignment to a mutable length cannot change an earlier call.
-    fn local_writes(b: &Block, slots: &Slots, defs: &Defs, memset: Option<Sym>,
+    fn local_writes(vregs: &[Cls], b: &Block, slots: &Slots, defs: &Defs, memset: Option<Sym>,
                     mut dead: impl FnMut(usize), mut candidate: impl FnMut(usize, u32, i64)) {
         let mut fills = FxHashMap::default();
         if b.insts.iter().any(|i| fill_args(i, memset).is_some()) {
@@ -3509,11 +3948,11 @@ mod slot_init {
             if let Some(&(s, span)) = fills.get(&ii) {
                 if overwrite(killed.entry(s).or_default(), span) { dead(ii); }
                 else if span.0 == 0 { candidate(ii, s, span.1); }
-            } else if let Some((p, k, n)) = store(i) {
+            } else if let Some((p, k, n)) = store(vregs, i) {
                 if let Some((s, span)) = slots.span(p, k, n) {
                     if overwrite(killed.entry(s).or_default(), span) { dead(ii); }
                 }
-            } else if let Some((p, k, n)) = load(i) {
+            } else if let Some((p, k, n)) = load(vregs, i) {
                 if let Some(spans) = slots.may(p).and_then(|s| killed.get_mut(&s)) {
                     if let Some((_, span)) = slots.span(p, k, n) { subtract(spans, span); }
                     else { spans.clear(); }
@@ -3710,7 +4149,7 @@ mod slot_init {
                                         && first + i64::from(disp) >= 0 && pre_index((lb, li));
                                 }
                             }
-                            reads_prefix(ins, slots, s, hi)
+                            reads_prefix(&self.f.vregs, ins, slots, s, hi)
                         }));
                     if reads_safe { return Some(hi.max(start.checked_add(trips)?.checked_mul(width)?)); }
                 }
@@ -3719,8 +4158,8 @@ mod slot_init {
         }
     }
 
-    fn reads_prefix(i: &Inst, slots: &Slots, s: u32, hi: i64) -> bool {
-        if let Some((p, k, n)) = load(i) {
+    fn reads_prefix(vregs: &[Cls], i: &Inst, slots: &Slots, s: u32, hi: i64) -> bool {
+        if let Some((p, k, n)) = load(vregs, i) {
             return slots.may(p) != Some(s) || slots.span(p, k, n).is_some_and(|(_, (_, end))| end <= hi);
         }
         if indexed_read(i).is_some_and(|p| slots.may(p) == Some(s)) { return false; }
@@ -3755,10 +4194,10 @@ mod slot_init {
             }
             let block = &f.blocks[b];
             for i in &block.insts[start..] {
-                if !reads_prefix(i, slots, s, hi) { return None; }
+                if !reads_prefix(&f.vregs, i, slots, s, hi) { return None; }
                 let write = match *i {
                     Inst::Copy(dst, _, bytes) => Some((dst, 0, i64::from(bytes))),
-                    _ => store(i),
+                    _ => store(&f.vregs, i),
                 };
                 if let Some((sl, (lo, end))) = write.and_then(|(p, k, n)| slots.span(p, k, n)) {
                     if sl == s && lo <= hi {
@@ -3797,7 +4236,7 @@ mod slot_init {
         let mut dead = vec![Vec::new(); f.blocks.len()];
         let mut candidates = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate().filter(|(b, _)| reach[*b]) {
-            local_writes(b, &slots, &defs, memset, |i| dead[bi].push(i), |ii, s, n| {
+            local_writes(&f.vregs, b, &slots, &defs, memset, |i| dead[bi].push(i), |ii, s, n| {
                 if n == i64::from(f.slots[s as usize].size) && n <= 4096 {
                     candidates.push(((bi, ii), s, n));
                 }

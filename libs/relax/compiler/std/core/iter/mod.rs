@@ -276,6 +276,7 @@ pub trait Iterator {
         R::from_output(())
     }
 
+    #[inline]
     fn fold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
     where
         Self: Sized,
@@ -298,6 +299,7 @@ pub trait Iterator {
         Some(s.fold(first, f))
     }
 
+    #[inline]
     fn all<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool
     where
         Self: Sized,
@@ -311,6 +313,7 @@ pub trait Iterator {
         true
     }
 
+    #[inline]
     fn any<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool
     where
         Self: Sized,
@@ -324,6 +327,7 @@ pub trait Iterator {
         false
     }
 
+    #[inline]
     fn find<P: FnMut(&Self::Item) -> bool>(&mut self, predicate: P) -> Option<Self::Item>
     where
         Self: Sized,
@@ -351,6 +355,7 @@ pub trait Iterator {
     }
 
     #[rustc_inherit_overflow_checks]
+    #[inline]
     fn position<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>
     where
         Self: Sized,
@@ -762,10 +767,12 @@ pub trait DoubleEndedIterator: Iterator {
 }
 
 pub trait ExactSizeIterator: Iterator {
+    #[inline]
     fn len(&self) -> usize {
         let (lower, _upper) = self.size_hint();
         lower
     }
+    #[inline]
     fn is_empty(&self) -> bool {
         self.len() == 0
     }

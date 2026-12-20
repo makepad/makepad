@@ -224,7 +224,7 @@ pub fn frame_derived(f: &Func, reach: &[bool]) -> Vec<bool> {
                     Inst::SlotAddr(..) => true,
                     // a loaded value is not the address it was loaded from (an address stored in
                     // memory has escaped already)
-                    Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::AtomicLoad(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::VGather(..) | Inst::VTbl(..) => false,
+                    Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VMaskLoad(..) | Inst::AtomicLoad(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::VGather(..) | Inst::VTbl(..) => false,
                     Inst::Call(Callee::Asm(_), _, _) => true,
                     // a callee known to return the frame address it got (Func::nocapture)
                     Inst::Call(c, args, _) => args.iter().enumerate().any(|(k, a)| d[a.0 as usize] && f.nocapture.iter().any(|x| x.0 == *c && x.1 as usize == k && x.2)),
@@ -278,6 +278,8 @@ pub fn escapes(f: &Func, reach: &[bool], d: &[bool], targets: &[usize]) -> Vec<E
             match i {
                 Inst::Store(_, _, _, s) | Inst::StoreX(_, _, _, _, _, s) | Inst::VStore(_, _, s) | Inst::VStoreX(_, _, _, _, s) | Inst::AtomicStore(_, _, _, s) | Inst::AtomicRmw(_, _, _, _, _, s) if d[s.0 as usize] => out.push(Escape::Other),
                 Inst::AtomicCas(_, _, _, _, _, e, n) if d[e.0 as usize] || d[n.0 as usize] => out.push(Escape::Other),
+                // (the mask as well as the stored lanes: conservatively)
+                Inst::VMaskStore(_, _, s, _, m) if d[s.0 as usize] || d[m.0 as usize] => out.push(Escape::Other),
                 Inst::Call(c, args, _) => {
                     if matches!(c, Callee::Indirect(v) | Callee::CIndirect(v, _) if d[v.0 as usize]) {
                         out.push(Escape::Other);

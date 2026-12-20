@@ -691,9 +691,18 @@ pub fn compact(store: &Store) -> Result<(), String> {
 /// makepad run's own folder: $RELAX_HOME, else ~/.relax (%USERPROFILE%\.relax);
 /// its stores are in `cache/` there.
 pub fn relax_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("RELAX_HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(h);
-    }
+    relax_home_override().unwrap_or_else(default_relax_home)
+}
+
+/// $RELAX_HOME when it names another folder than the default, spelled by its components: unset,
+/// empty and the default spelled out are one home, so they are one input to every key built
+/// from the environment.
+pub fn relax_home_override() -> Option<PathBuf> {
+    let home: PathBuf = PathBuf::from(std::env::var_os("RELAX_HOME").filter(|h| !h.is_empty())?).components().collect();
+    (home != default_relax_home()).then_some(home)
+}
+
+fn default_relax_home() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| ".".into());
     home.join(".relax")
 }

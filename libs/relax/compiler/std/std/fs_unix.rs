@@ -19,9 +19,11 @@ use crate::time::SystemTime;
 
 // ---- Relax's VFS (fs_vfs.rs): a git run's files come from the repository's store.
 
+#[cfg(not(relax_standalone))]
 use super::vfs;
 
 /// The stat of a virtual entry (a regular file of its size and time, or a folder).
+#[cfg(not(relax_standalone))]
 pub(crate) fn vfs_stat(k: &vfs::Kind) -> stat_t {
     match k {
         vfs::Kind::File(s) => stat_t::synthetic(sys::S_IFREG | 0o644, s.len as i64, s.mtime_ns),
@@ -98,9 +100,11 @@ fn cvt_r<F: FnMut() -> c_int>(mut f: F) -> io::Result<c_int> {
 pub struct File {
     fd: OwnedFd,
     /// A virtual file's stat (its bytes are a private copy in `fd`).
+    #[cfg(not(relax_standalone))]
     virtual_stat: Option<vfs::Stat>,
 }
 
+#[cfg(not(relax_standalone))]
 extern "C" {
     /// An anonymous file of this process, close-on-exec, made by the host (compiler jit.rs
     /// `relax_anon_fd`; a confined build script's broker makes it there): -1 and errno on failure.
@@ -108,6 +112,7 @@ extern "C" {
 }
 
 /// A virtual file's private copy: an anonymous file, which names nothing on any disk.
+#[cfg(not(relax_standalone))]
 fn virtual_fd() -> io::Result<OwnedFd> {
     let fd = cvt_r(|| unsafe { __relax_anon_fd() })?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -115,6 +120,7 @@ fn virtual_fd() -> io::Result<OwnedFd> {
 
 /// A folder fd that names no folder: a fresh empty folder in the temp folder, removed once it is
 /// open (the fd stays a folder's: fstat and fsync work on it, reads fail EISDIR).
+#[cfg(not(relax_standalone))]
 fn virtual_dir_fd() -> io::Result<OwnedFd> {
     static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let pid = unsafe { sys::getpid() };
@@ -156,6 +162,7 @@ impl OpenOptions {
         self.custom_flags = flags;
     }
     pub fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
+        #[cfg(not(relax_standalone))]
         if let Some((abs, k)) = vfs::kind(path.as_ref()) {
             if self.write || self.append || self.truncate || self.create || self.create_new {
                 // the run's edits folder, if it has one (else read-only)
@@ -196,6 +203,7 @@ impl OpenOptions {
                 vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
             };
         }
+        #[cfg(not(relax_standalone))]
         if self.read {
             vfs::note(path.as_ref(), b'f');
         }
@@ -246,7 +254,8 @@ impl OpenOptions {
         let flags = sys::os::O_CLOEXEC | self.access_mode()? | self.creation_mode()? | (self.custom_flags & !3);
         let mode = self.mode;
         let fd = cvt_r(|| unsafe { sys::open(path.as_ptr(), flags, mode as core::ffi::c_uint) })?;
-        Ok(File { fd: unsafe { OwnedFd::from_raw_fd(fd) }, virtual_stat: None })
+        // SAFETY: open returned a new descriptor, transferred to this File.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 }
 
@@ -259,6 +268,7 @@ impl File {
         Ok(())
     }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
+        #[cfg(not(relax_standalone))]
         if self.virtual_stat.is_some() {
             return Err(vfs::read_only());
         }
@@ -269,6 +279,7 @@ impl File {
         Ok(())
     }
     pub fn metadata(&self) -> io::Result<Metadata> {
+        #[cfg(not(relax_standalone))]
         if let Some(stat) = self.virtual_stat {
             return Ok(Metadata { st: vfs_stat(&vfs::Kind::File(stat)) });
         }
@@ -277,7 +288,11 @@ impl File {
         Ok(Metadata { st })
     }
     pub fn try_clone(&self) -> io::Result<File> {
-        Ok(File { fd: self.fd.try_clone()?, virtual_stat: self.virtual_stat })
+        Ok(File {
+            fd: self.fd.try_clone()?,
+            #[cfg(not(relax_standalone))]
+            virtual_stat: self.virtual_stat,
+        })
     }
     pub fn set_permissions(&self, perm: Permissions) -> io::Result<()> {
         cvt_r(|| unsafe { sys::fchmod(self.raw(), perm.mode as sys::mode_t) })?;
@@ -329,6 +344,7 @@ impl File {
         }
     }
     fn write_raw(&self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(not(relax_standalone))]
         if self.virtual_stat.is_some() {
             return Err(vfs::read_only());
         }
@@ -342,6 +358,7 @@ impl File {
     }
     /// One writev(2) of the buffers (real std's File::write_vectored)
     fn write_vectored_raw(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        #[cfg(not(relax_standalone))]
         if self.virtual_stat.is_some() {
             return Err(vfs::read_only());
         }
@@ -422,7 +439,7 @@ impl AsFd for File {
 }
 impl FromRawFd for File {
     unsafe fn from_raw_fd(fd: RawFd) -> File {
-        File { fd: OwnedFd::from_raw_fd(fd), virtual_stat: None }
+        File::from(OwnedFd::from_raw_fd(fd))
     }
 }
 impl IntoRawFd for File {
@@ -437,7 +454,11 @@ impl From<File> for OwnedFd {
 }
 impl From<OwnedFd> for File {
     fn from(fd: OwnedFd) -> File {
-        File { fd, virtual_stat: None }
+        File {
+            fd,
+            #[cfg(not(relax_standalone))]
+            virtual_stat: None,
+        }
     }
 }
 impl crate::io::IsTerminal for File {
@@ -666,6 +687,7 @@ pub struct ReadDir {
     pub(super) root: Arc<PathBuf>,
     end: bool,
     /// a virtual folder's entries (name, is folder), taken from the back
+    #[cfg(not(relax_standalone))]
     virt: Vec<(Vec<u8>, bool)>,
 }
 
@@ -693,6 +715,7 @@ impl Iterator for ReadDir {
         if self.end {
             return None;
         }
+        #[cfg(not(relax_standalone))]
         if self.dir.is_null() {
             return match self.virt.pop() {
                 Some((name, is_dir)) => Some(Ok(DirEntry { root: self.root.clone(), name, d_type: if is_dir { DT_DIR } else { DT_REG } })),
@@ -784,6 +807,7 @@ impl DirBuilder {
     /// refused every other overlay lease while it stood (11-28).
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let path = path.as_ref();
+        #[cfg(not(relax_standalone))]
         if let Some(Ok(disk)) = vfs::edit_target(path, vfs::Edit::Dir) {
             return DirBuilder { mode: self.mode, recursive: true }.create_on_disk(&disk);
         }
@@ -807,6 +831,7 @@ impl DirBuilder {
 // ---- free functions
 
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    #[cfg(not(relax_standalone))]
     if let Some((abs, k)) = vfs::kind(path.as_ref()) {
         vfs::note(&abs, b'p');
         return match k {
@@ -814,6 +839,7 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
             k => Ok(Metadata { st: vfs_stat(&k) }),
         };
     }
+    #[cfg(not(relax_standalone))]
     vfs::note(path.as_ref(), b'p');
     run_path_with_cstr(path.as_ref(), &|c| {
         let mut st = stat_t::zeroed();
@@ -823,6 +849,7 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 }
 
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    #[cfg(not(relax_standalone))]
     if let Some((abs, _)) = vfs::kind(path.as_ref()) {
         // a symlink the run made in a virtual folder (its edits folder's entry) is a symlink, its
         // target there or not; every other virtual path has none (metadata follows nothing)
@@ -836,6 +863,7 @@ pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
         }
         return metadata(path);
     }
+    #[cfg(not(relax_standalone))]
     vfs::note(path.as_ref(), b'p');
     lstat(path.as_ref())
 }
@@ -862,6 +890,7 @@ pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
 }
 
 pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    #[cfg(not(relax_standalone))]
     if let Some(disk) = vfs::edit_target(path.as_ref(), vfs::Edit::Existing) {
         return run_path_with_cstr(&disk?, &|c| {
             cvt(unsafe { sys::unlink(c.as_ptr()) })?;
@@ -876,16 +905,18 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     // within a virtual folder: between the edited files on disk
+    #[cfg(not(relax_standalone))]
     let from = match vfs::edit_target(from.as_ref(), vfs::Edit::Existing) {
         Some(d) => d?,
         None => from.as_ref().to_path_buf(),
     };
+    #[cfg(not(relax_standalone))]
     let to = match vfs::edit_target(to.as_ref(), vfs::Edit::Replace) {
         Some(d) => d?,
         None => to.as_ref().to_path_buf(),
     };
-    run_path_with_cstr(&from, &|a| {
-        run_path_with_cstr(&to, &|b| {
+    run_path_with_cstr(from.as_ref(), &|a| {
+        run_path_with_cstr(to.as_ref(), &|b| {
             cvt(unsafe { sys::rename(a.as_ptr(), b.as_ptr()) })?;
             Ok(())
         })
@@ -926,6 +957,7 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     // in a virtual folder: a folder the run made there (in its edits folder; NotFound without
     // one). It went to rmdir(2) on the virtual path, which is on no disk: NotFound for a folder
     // create_dir had just made (11-25).
+    #[cfg(not(relax_standalone))]
     if let Some(disk) = vfs::edit_target(path.as_ref(), vfs::Edit::Existing) {
         return run_path_with_cstr(&disk?, &|c| {
             cvt(unsafe { sys::rmdir(c.as_ptr()) })?;
@@ -938,6 +970,8 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     })
 }
 
+// A directory created on the first run may only need cleanup on a later one.
+#[relax(keep_reachable)]
 pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = path.as_ref();
     let meta = symlink_metadata(path)?;
@@ -979,6 +1013,7 @@ fn remove_dir_all_recursive(path: &Path) -> io::Result<()> {
 
 pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let path = path.as_ref();
+    #[cfg(not(relax_standalone))]
     if let Some((abs, k)) = vfs::kind(path) {
         vfs::note(&abs, b'd');
         return match k {
@@ -992,17 +1027,23 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
             vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
         };
     }
+    #[cfg(not(relax_standalone))]
     vfs::note(path, b'd');
     run_path_with_cstr(path, &|c| {
         let dir = unsafe { sys::opendir(c.as_ptr()) };
         if dir.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(ReadDir { dir, root: Arc::new(path.to_path_buf()), end: false, virt: Vec::new() })
+        Ok(ReadDir {
+            dir, root: Arc::new(path.to_path_buf()), end: false,
+            #[cfg(not(relax_standalone))]
+            virt: Vec::new(),
+        })
     })
 }
 
 pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    #[cfg(not(relax_standalone))]
     if let Some((abs, k)) = vfs::kind(path.as_ref()) {
         if matches!(k, vfs::Kind::Missing) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -1034,6 +1075,7 @@ pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
 pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
     // in a virtual folder: a symlink the run made there is its edits folder's entry; a store file
     // or folder is no link (EINVAL, readlink(2)'s answer for one: 22 on Linux and the Apple OSes)
+    #[cfg(not(relax_standalone))]
     if let Some((abs, k)) = vfs::kind(path.as_ref()) {
         return match vfs::edit_target(&abs, vfs::Edit::Read) {
             Some(Ok(disk)) => read_link_disk(&disk),
@@ -1133,6 +1175,7 @@ pub(crate) fn symlink_raw(original: &Path, link: &Path) -> io::Result<()> {
     // file it creates there; `original` is kept as written (the link's text, resolved by whoever
     // follows it). Over a file or folder the virtual folder has: EEXIST (17 on Linux and the
     // Apple OSes), as symlink(2) answers.
+    #[cfg(not(relax_standalone))]
     let link = match vfs::kind(link) {
         Some((_, k)) if !matches!(k, vfs::Kind::Missing) => return Err(io::Error::from_raw_os_error(17)),
         Some((abs, _)) => vfs::edit_target(&abs, vfs::Edit::Replace).unwrap_or_else(|| Err(vfs::read_only()))?,

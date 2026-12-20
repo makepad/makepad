@@ -18,7 +18,7 @@ fn run_ahead_o3_waits_while_the_program_computes() {
 #[test]
 fn run_ahead_o3_threads_share_one_view_of_the_load() {
     isolated_test!(run_ahead_o3_threads_share_one_view_of_the_load);
-    assert_eq!((ahead_o3_width(2, 0), ahead_o3_width(8, 0), ahead_o3_width(64, 0), ahead_o3_width(64, 1)), (2, 4, 6, 1), "half the cores, two to six, or as asked");
+    assert_eq!((ahead_o3_width(2, 0), ahead_o3_width(8, 0), ahead_o3_width(64, 0), ahead_o3_width(64, 1)), (2, 6, 48, 1), "three-quarters of cores on larger machines, or as asked");
     const MS: u64 = 1_000_000;
     // four threads at work: their time together is theirs, whatever one of them used
     let mut load = AheadLoad::new(0, 0, 0);
@@ -109,12 +109,15 @@ fn compile_settle_growth_bounds() {
     assert_eq!(compile_settle_growth(64 * G), 1024 << 20);
     assert_eq!(compile_settle_growth(128 * G), 1024 << 20);
 
-    // Hard RAM guard pauses only above machine headroom `(ram / 6).clamp(1.5 GB, 4 GB)` or `ram / 2`.
+    // The total limit still protects small machines. Growth scales on larger ones.
     assert!(!ahead_o3_hard_ram_full(2 * G, 4 * G, 16 * G), "2 GB growth on 16 GB stays under 2.67 GB headroom");
     assert!(ahead_o3_hard_ram_full(2 * G, 5 * G, 16 * G), "3 GB growth on 16 GB exceeds 2.67 GB headroom");
     assert!(ahead_o3_hard_ram_full(7 * G, 8 * G + 1, 16 * G), "exceeding ram/2 pauses even on small delta");
     assert!(!ahead_o3_hard_ram_full(2 * G, 6 * G, 128 * G), "4 GB growth on 128 GB fits headroom");
-    assert!(ahead_o3_hard_ram_full(2 * G, 6 * G + 1, 128 * G), "past 4 GB headroom on 128 GB pauses");
+    for ram in [32 * G, 128 * G, 512 * G] {
+        assert!(!ahead_o3_hard_ram_full(2 * G, 2 * G + ram / 6, ram));
+        assert!(ahead_o3_hard_ram_full(2 * G, 2 * G + ram / 6 + 1, ram));
+    }
 }
 
 #[test]
@@ -313,18 +316,18 @@ pub fn queued_caller(x: i64) -> i64 { queued_callee(x) + 4 }
         let queued_caller = u.fn_id(FnKey::Inst(d_caller, Vec::new()));
         for id in [standin_done, inline_only, queued_callee, queued_caller] {
             unsafe { build_rir(up, id) }.unwrap();
-            assert!(!u.fns[id as usize].compiled, "none of these slots were called/installed");
-            assert!(u.fns[id as usize].rir.is_some());
+            assert!(!u.fns[id as usize].is_compiled(), "none of these slots were called/installed");
+            assert!(u.fns[id as usize].meta().rir.is_some());
         }
-        assert!(u.fns[queued_caller as usize].rir_refs.contains(&queued_callee));
-        assert!(u.fns[standin_done as usize].rir_refs.contains(&inline_only));
+        assert!(u.fns[queued_caller as usize].meta().rir_refs.contains(&queued_callee));
+        assert!(u.fns[standin_done as usize].meta().rir_refs.contains(&inline_only));
         (
             standin_done,
             inline_only,
             queued_callee,
             queued_caller,
-            u.fns[standin_done as usize].calls.clone(),
-            u.fns[standin_done as usize].rir_refs.clone(),
+            u.fns[standin_done as usize].meta().calls.clone(),
+            u.fns[standin_done as usize].meta().rir_refs.clone(),
         )
     });
 
@@ -339,28 +342,27 @@ pub fn queued_caller(x: i64) -> i64 { queued_callee(x) + 4 }
     drops.release();
 
     crate::owner::call(crate::owner::Class::Program, || {
-        assert!(u.fns[standin_done as usize].rir.is_none(), "completed uncalled ahead stand-in RIR must be evicted");
-        assert!(u.fns[standin_done as usize].normal_rir.is_none() && u.fns[standin_done as usize].lowering.is_none());
+        assert!(u.fns[standin_done as usize].meta().rir.is_none(), "completed uncalled ahead stand-in RIR must be evicted");
+        assert!(u.fns[standin_done as usize].meta().normal_rir.is_none() && u.fns[standin_done as usize].meta().lowering.is_none());
         assert!(!u.bodies.contains_key(&standin_done), "completed uncalled ahead stand-in body must be evicted");
-        assert!(u.fns[inline_only as usize].rir.is_none(), "unpinned uncalled inline-only RIR must be evicted");
+        assert!(u.fns[inline_only as usize].meta().rir.is_none(), "unpinned uncalled inline-only RIR must be evicted");
         assert!(!u.bodies.contains_key(&inline_only));
-        assert!(u.fns[queued_caller as usize].rir.is_some(), "queued ahead caller must stay pinned");
-        assert!(u.fns[queued_callee as usize].rir.is_some(), "transitive rir_ref callee of queued ahead caller must stay pinned");
-        assert_eq!(u.fns[standin_done as usize].calls, saved_calls, "calls must survive RIR eviction");
-        assert_eq!(u.fns[standin_done as usize].rir_refs, saved_refs, "rir_refs must survive RIR eviction");
+        assert!(u.fns[queued_caller as usize].meta().rir.is_some(), "queued ahead caller must stay pinned");
+        assert!(u.fns[queued_callee as usize].meta().rir.is_some(), "transitive rir_ref callee of queued ahead caller must stay pinned");
+        assert_eq!(u.fns[standin_done as usize].meta().calls, saved_calls, "calls must survive RIR eviction");
+        assert_eq!(u.fns[standin_done as usize].meta().rir_refs, saved_refs, "rir_refs must survive RIR eviction");
         // Verify on-demand rebuild still works cleanly after uncalled-slot eviction.
         unsafe { build_rir(up, standin_done) }.unwrap();
-        assert!(u.fns[standin_done as usize].rir.is_some(), "build_rir must cleanly rebuild evicted uncalled slot");
+        assert!(u.fns[standin_done as usize].meta().rir.is_some(), "build_rir must cleanly rebuild evicted uncalled slot");
     });
 
     // Once queued_caller leaves the ahead queue, both queued_caller and queued_callee are evicted too.
     with_ahead_o3(up, |a| { a.queues[0].clear(); });
-    let mut drops2 = crate::owner::call(crate::owner::Class::Program, || unsafe { settle_drop(up) });
-    drops2.release();
+    unsafe { reclaim_for_prewarm(up); }
     crate::owner::call(crate::owner::Class::Program, || {
-        assert!(u.fns[queued_caller as usize].rir.is_none());
-        assert!(u.fns[queued_callee as usize].rir.is_none());
-        assert!(u.fns[standin_done as usize].rir.is_none());
+        assert!(u.fns[queued_caller as usize].meta().rir.is_none());
+        assert!(u.fns[queued_callee as usize].meta().rir.is_none());
+        assert!(u.fns[standin_done as usize].meta().rir.is_none());
     });
     drop(u);
 }
@@ -500,6 +502,8 @@ impl StandinCacheFixture {
         std::fs::write(&path, src).unwrap();
         let mut session = crate::Session::default();
         session.options.tyck_ahead = false;
+        // (the counted tier is opt-in: RELAX_PGO=1)
+        session.options.pgo = true;
         let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "standin_cache_fixture", false).unwrap();
         crate::layout::set_root_crate(krate);
         let mut tcx = crate::tcx::Tcx::new();
@@ -566,6 +570,112 @@ fn run_standin_cache_phases(test_path: &str, phase_env: &str, dir_env: &str, pha
 }
 
 #[test]
+fn prewarmed_o3_stays_armed_until_profiled() {
+    let Some((phase, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::prewarmed_o3_stays_armed_until_profiled",
+        "RELAX_O3_ACTIVE_PHASE",
+        "RELAX_O3_ACTIVE_DIR",
+        &["cold", "warm", "promoted"],
+    ) else { return };
+    queue::stop_workers(std::time::Duration::from_secs(1));
+    set_ahead_level(crate::options::AheadLevel::AotMax);
+    set_o3_baseline_config(O3BaselineConfig { enabled: true, ..Default::default() });
+    let mut x = StandinCacheFixture::open(&dir, STANDIN_CACHE_SRC);
+    let up = x.up();
+    let id = x.slot("heavy");
+    let report = unsafe { precompile_o3_from(up, &[id], true) };
+    let f = &x.u.fns[id as usize];
+    let at = f.code;
+    assert!(f.is_compiled());
+    if phase == "promoted" {
+        assert!(report.linked_from_cache > 0 && f.is_o3(Ordering::Acquire));
+        assert!(!f.is_o3_baseline(Ordering::Acquire));
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+        return;
+    }
+    assert!(f.is_o3_baseline(Ordering::Acquire), "{phase} must immediately protect baseline O3");
+    assert!(!f.is_o3(Ordering::Acquire), "prewarm has no profile");
+    assert!(owner::call(owner::Class::Program, || unsafe { o2_superseded(up, id) }));
+    let rec = tier_rec(&x.u.slots, id);
+    unsafe {
+        assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_COUNTING);
+        assert_eq!((*rec.add(1)).load(Ordering::Acquire), at);
+        assert_eq!(SlotWord::of(&x.u.slots, id).load(Ordering::Acquire), (*rec.add(2)).load(Ordering::Acquire));
+    }
+    run_o3((id, Q_MARKED, wall_ns(), 0));
+    assert_eq!(x.u.fns[id as usize].code, at, "no unprofiled replacement");
+    if phase == "cold" {
+        assert!(report.compiled_o3 > 0);
+    } else {
+        assert!(report.linked_from_cache > 0);
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+        assert!(owner::call(owner::Class::Program, || unsafe { queue_counting(&*up, id, rec, Q_CALLS, u64::MAX) }));
+        run_o3((id, Q_CALLS, wall_ns(), u64::MAX));
+        assert!(x.u.frequency_profiles.contains_key(&id), "even a direct O3 candidate collects counts");
+        run_o3((id, Q_PROFILED, wall_ns(), 0));
+        assert!(!x.u.fns[id as usize].is_o3(Ordering::Acquire), "empty window is not a profile");
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+        assert!(x.u.frequency_profiles[&id].counters[0].load(Ordering::Relaxed) > 0);
+        run_o3((id, Q_PROFILED, wall_ns(), 0));
+        assert!(x.u.fns[id as usize].is_o3(Ordering::Acquire));
+        assert!(!x.u.fns[id as usize].is_o3_baseline(Ordering::Acquire));
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+    }
+    assert!(owner::call(owner::Class::Program, || unsafe { test_write_cache(up) }) > 0);
+}
+
+#[test]
+fn active_run_ahead_keeps_the_same_body_after_first_call() {
+    isolated_test!(active_run_ahead_keeps_the_same_body_after_first_call);
+    set_o3_baseline_config(O3BaselineConfig { enabled: true, ..Default::default() });
+    let dir = std::env::temp_dir().join(format!("relax-active-ahead-{}", std::process::id()));
+    let mut x = StandinCacheFixture::open(&dir, STANDIN_CACHE_SRC);
+    let up = x.up();
+    assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+    let id = x.slot("heavy");
+    unsafe { ahead_o3_drain(up) };
+    let f = &x.u.fns[id as usize];
+    assert!(f.is_compiled() && f.is_o3_baseline(Ordering::Acquire));
+    assert!(f.meta().spec.is_none() && unsafe { ahead_o3_standin(up, id) }.is_none());
+    let at = f.code;
+    for n in [2, 500] {
+        assert_eq!(x.call("go_into", [n, 0, 0])[1], standin_cache_want(n, 0));
+        assert_eq!(x.u.fns[id as usize].code, at);
+        assert_eq!(unsafe { (*tier_rec(&x.u.slots, id).add(3)).load(Ordering::Acquire) }, T_COUNTING);
+    }
+    drop(x);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn static_worker_o3_remains_eligible_for_profile() {
+    isolated_test!(static_worker_o3_remains_eligible_for_profile);
+    crate::borrowck::lazy::disable_gandalf();
+    queue::stop_workers(std::time::Duration::from_secs(1));
+    set_ahead_level(crate::options::AheadLevel::AotMax);
+    set_o3_baseline_config(O3BaselineConfig { enabled: true, ..Default::default() });
+    let (mut u, ids) = crate::jit::tests::unit_of("static_worker",
+        "#![no_std] pub fn hot(x: u32) -> u32 { x ^ 17 } pub fn marked(x: u32) -> u32 { x ^ 19 }",
+        &["hot", "marked"], false);
+    let up: *mut Unit = &mut *u;
+    for (id, why) in [(ids[0], Q_LOOP), (ids[1], Q_MARKED)] {
+        unsafe { compile_slot(up, id); }
+        let before = u.fns[id as usize].code;
+        let rec = tier_rec(&u.slots, id);
+        if why == Q_LOOP { assert!(unsafe { direct_o3_shape(up, id) }); }
+        assert!(owner::call(owner::Class::Program, || unsafe { queue_counting(&*up, id, rec, why, u64::MAX) }));
+        run_o3((id, why, wall_ns(), u64::MAX));
+        let f = &u.fns[id as usize];
+        assert_ne!(before, f.code);
+        assert!(f.is_o3_baseline(Ordering::Acquire) && !f.is_o3(Ordering::Acquire));
+        assert_eq!(unsafe { (*rec.add(3)).load(Ordering::Acquire) }, T_COUNTING);
+        assert_eq!(unsafe { (*rec.add(1)).load(Ordering::Acquire) }, f.code);
+        assert_eq!(SlotWord::of(&u.slots, id).load(Ordering::Acquire), unsafe { (*rec.add(2)).load(Ordering::Acquire) });
+    }
+    TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+}
+
+#[test]
 fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
     let Some((phase, dir)) = run_standin_cache_phases(
         "jit::ahead_o3_tests::ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call",
@@ -586,7 +696,7 @@ fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
             let stats = ahead_o3_stats();
             assert!(stats[AO_COMPILED] >= 1 && stats[AO_CACHED] == 0, "cold should compile stand-in: {stats:?}");
             assert!(unsafe { ahead_o3_standin(up, heavy) }.is_some(), "cold stand-in ready in RAM");
-            assert!(!x.u.fns[heavy as usize].compiled, "heavy was never called in cold run");
+            assert!(!x.u.fns[heavy as usize].is_compiled(), "heavy was never called in cold run");
             crate::owner::call(crate::owner::Class::Program, || unsafe {
                 if let Some(c) = (*up).cache.as_mut() {
                     c.record_ahead_persisted(crate::layout::root_crate());
@@ -610,13 +720,13 @@ fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
             assert!(stats[AO_CACHED] >= 1 && stats[AO_COMPILED] == 0, "warm `--ahead` must hit cache with zero recompilation: {stats:?}");
             assert!(unsafe { ahead_o3_standin(up, heavy) }.is_none(), "linked ahead without building a fresh stand-in");
             let f = &x.u.fns[heavy as usize];
-            assert!(!f.compiled && !f.o3.load(Ordering::Relaxed) && f.rir.is_none(), "not installed, not full O3, never lowered");
+            assert!(!f.is_compiled() && !f.is_o3(Ordering::Relaxed) && f.meta().rir.is_none(), "not installed, not full O3, never lowered");
             assert!(
-                f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_none() && d.o2 && d.provisional.is_none())),
+                f.meta().spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_none() && d.o2 && d.provisional.is_none())),
                 "linked stand-in waits as LinkedAhead with o2=true, tier1=None, provisional=None"
             );
             let linked_as_standin = crate::owner::call(crate::owner::Class::Program, || unsafe {
-                (*up).cache.as_ref().is_some_and(|c| c.standin_o3_linked.contains(&heavy))
+                (*up).cache.as_ref().is_some_and(|c| c.is_standin_o3(heavy))
             });
             assert!(linked_as_standin, "cache records heavy in standin_o3_linked");
         }
@@ -631,7 +741,7 @@ fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
                 let u = &*up;
                 let st = (*tier_rec(&u.slots, heavy).add(3)).load(Ordering::Relaxed);
                 let v = u.cache.as_ref().and_then(|c| c.tier_verdict(heavy));
-                (st, v, u.fns[heavy as usize].o3.load(Ordering::Relaxed))
+                (st, v, u.fns[heavy as usize].is_o3(Ordering::Relaxed))
             });
             assert!(!is_o3, "provisional stand-in is not yet full PGO O3");
             assert!(verdict_opt.is_none(), "unparked stand-in returns None verdict so count_stub stays armed");
@@ -639,7 +749,7 @@ fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
             assert!(unsafe { counted_build(up, heavy, false) }, "heavy gets counted build");
             assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
             assert!(unsafe { compile_tier1(up, heavy) }, "heavy promotes to full PGO O3");
-            assert!(x.u.fns[heavy as usize].o3.load(Ordering::Relaxed), "heavy now runs full PGO O3");
+            assert!(x.u.fns[heavy as usize].is_o3(Ordering::Relaxed), "heavy now runs full PGO O3");
             assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
             let written = crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) });
             assert!(written > 0, "full PGO O3 replacement must write to disk");
@@ -653,15 +763,15 @@ fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
             assert!(stats[AO_CACHED] >= 1 && stats[AO_COMPILED] == 0, "warm_full links full O3 without compiling: {stats:?}");
             let f = &x.u.fns[heavy as usize];
             assert!(
-                f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())),
+                f.meta().spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())),
                 "upgraded disk entry must link as full PGO O3 (tier1.is_some())"
             );
             let linked_as_standin = crate::owner::call(crate::owner::Class::Program, || unsafe {
-                (*up).cache.as_ref().is_some_and(|c| c.standin_o3_linked.contains(&heavy))
+                (*up).cache.as_ref().is_some_and(|c| c.is_standin_o3(heavy))
             });
             assert!(!linked_as_standin, "full PGO O3 entry must not be tagged as standin_o3_linked");
             assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
-            assert!(x.u.fns[heavy as usize].o3.load(Ordering::Relaxed), "first call installs full PGO O3");
+            assert!(x.u.fns[heavy as usize].is_o3(Ordering::Relaxed), "first call installs full PGO O3");
         }
         other => panic!("unexpected phase {other}"),
     }
@@ -687,7 +797,7 @@ fn ahead_o3_standin_never_downgrades_full_pgo_o3_entry() {
             assert!(unsafe { counted_build(up, heavy, false) });
             assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
             assert!(unsafe { compile_tier1(up, heavy) });
-            assert!(x.u.fns[heavy as usize].o3.load(Ordering::Relaxed));
+            assert!(x.u.fns[heavy as usize].is_o3(Ordering::Relaxed));
             assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) }) > 0);
         }
         "warm_protect" => {
@@ -698,7 +808,7 @@ fn ahead_o3_standin_never_downgrades_full_pgo_o3_entry() {
                 let mut c = u.cache.take().unwrap();
                 let before = c.slot_entry_rank(u, heavy);
                 let digest = crate::gate::of_func(&synthetic_rir("heavy_dummy", 1));
-                let p = c.defer_record_o3_standin(u, heavy, &[0x90; 16], &[], &[], &[], &[], digest);
+                let p = c.defer_record_o3_standin(u, heavy, &[0x90; 16], &[], &[], 1, &[], &[], digest);
                 u.cache = Some(c);
                 if let Some(p) = p {
                     u.defer_cache_record(p);
@@ -720,7 +830,7 @@ fn ahead_o3_standin_never_downgrades_full_pgo_o3_entry() {
             unsafe { ahead_o3_drain(up) };
             let f = &x.u.fns[heavy as usize];
             assert!(
-                f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())),
+                f.meta().spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())),
                 "entry still links as full PGO O3"
             );
             assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
@@ -763,6 +873,43 @@ fn ahead_o3_cached_standin_invalidates_on_callee_edit() {
         assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 5), "first call runs updated code");
     }
     std::mem::forget(x.u);
+}
+
+#[test]
+#[cfg(unix)]
+fn ahead_leaves_a_lazy_mapped_winner_for_demand_until_an_edit() {
+    isolated_test!(ahead_leaves_a_lazy_mapped_winner_for_demand_until_an_edit);
+    let src = r#"#![no_std]
+        pub extern "C" fn callback() -> u64 { 7 }
+        pub extern "C" fn main() -> usize { callback as usize }
+    "#;
+    crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, boot| {
+        let session = out.unit.session.clone();
+        let gate = out.unit.hydrate.clone();
+        let bridge = gate.pool_bridge().unwrap();
+        let id = (0..bridge.slot_count() as u32).find(|&s| bridge.slot_binding(s).unwrap().name.contains("callback")).unwrap();
+        assert!(bridge.complete_o3 && bridge.mapped_o3(id) && bridge.installed(id).is_none());
+        let up = &mut *out.unit as *mut Unit;
+        // SAFETY: this isolated test holds the unit through synchronous attach.
+        unsafe { set_runtime_unit(up); }
+        gate.request(HydrateDemand::Host);
+        let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+        // SAFETY: the test pins the unit. CodeDB selection runs off the owner.
+        unsafe { Unit::materialize_pool_slots(up, owner::Class::Program, &[id], &|| Ok::<_, String>(())) }.unwrap();
+        owner::call(owner::Class::Program, || {
+            let u = &mut *out.unit;
+            assert!(u.published_slot_key(id).is_some());
+            assert!(!u.fns[id as usize].is_compiled());
+            let mut queue = AheadO3::default();
+            u.ahead_o3_offer(&mut queue, id, 0, false);
+            assert!(queue.seen.is_empty());
+            u.patch_gen = 1;
+            u.ahead_o3_offer(&mut queue, id, 0, false);
+            assert_eq!(queue.queues[0].pop_front(), Some(id));
+        });
+        // SAFETY: no background work was posted from this private queue.
+        unsafe { clear_runtime_unit_for_test(up); }
+    });
 }
 
 #[test]
@@ -814,12 +961,12 @@ pub fn other_fn(x: i64) -> i64 { x + 1 }
         std::env::set_var("RELAX_CACHE_DIR", &cdir);
         test_open_cache(up);
         assert!(!(&*up).ahead_o3_inlined_cached(other));
-        (&mut *up).fns[other as usize].compiled = true;
-        (&*up).fns[other as usize].cached_o2.store(true, Ordering::Relaxed);
+        (&mut *up).fns[other as usize].set_compiled(true);
+        (&*up).fns[other as usize].set_cached_o2(true, Ordering::Relaxed);
         assert!(!(&*up).ahead_o3_inlined_cached(other), "cold boot (warm_code_boot=false) never skips");
         (&mut *up).cache.as_mut().unwrap().warm_code_boot = true;
         assert!((&*up).ahead_o3_inlined_cached(other), "warm boot cached O2 without rir_refs is inlined-cached");
-        (&*up).fns[other as usize].cached_o2.store(false, Ordering::Relaxed);
+        (&*up).fns[other as usize].set_cached_o2(false, Ordering::Relaxed);
         assert!(!(&*up).ahead_o3_inlined_cached(other), "warm boot compiled O1/baseline is not inlined-cached");
         let _ = std::fs::remove_dir_all(&cdir);
     });
@@ -957,7 +1104,7 @@ fn ahead_batch_step_and_link_cuts_publishes_by_10x() {
         assert!(with_ahead_o3(up, |a| a.working.is_empty()), "no slot stays pinned");
         for &id in &ids {
             let f = &x.u.fns[id as usize];
-            assert!(!f.compiled && f.spec.as_ref().is_some_and(|s| s.deferred.is_some()), "linked and left for its first call");
+            assert!(!f.is_compiled() && f.meta().spec.as_ref().is_some_and(|s| s.deferred.is_some()), "linked and left for its first call");
         }
         batch_calls_right(&mut x, N);
     }
@@ -1055,7 +1202,7 @@ fn ahead_keep_batch_commits_standins_and_drops_stale_epoch() {
         assert_eq!(at.is_some(), !STALE.contains(&k), "late{k}");
         if let Some(at) = at {
             assert_eq!(x.u.find_fn(at), Some(id), "late{k}'s stand-in is indexed as its slot's code");
-            assert!(!x.u.fns[id as usize].compiled, "and the slot is left as it was");
+            assert!(!x.u.fns[id as usize].is_compiled(), "and the slot is left as it was");
         }
     }
     batch_calls_right(&mut x, N);
@@ -1239,7 +1386,7 @@ fn ahead_o3_warm_drain_and_standin_persistence_end_to_end() {
         assert!(stats[AO_COMPILED] >= N as u64 && stats[AO_CACHED] == 0, "cold builds the stand-ins: {stats:?}");
         for (k, &id) in ids.iter().enumerate() {
             assert!(unsafe { ahead_o3_standin(up, id) }.is_some(), "late{k}'s stand-in was built and kept: none lost");
-            assert!(!x.u.fns[id as usize].compiled);
+            assert!(!x.u.fns[id as usize].is_compiled());
         }
         assert!(with_ahead_o3(up, |a| a.working.is_empty() && a.pending_installs.is_empty()), "nothing pinned, nothing waiting");
         crate::owner::call(crate::owner::Class::Program, || unsafe {
@@ -1255,12 +1402,12 @@ fn ahead_o3_warm_drain_and_standin_persistence_end_to_end() {
         assert!(stats[AO_CACHED] >= N as u64 && stats[AO_COMPILED] == 0, "warm links, builds nothing: {stats:?}");
         assert!(publishes as u64 * 10 <= stats[AO_CACHED] * 3, "{publishes} publishes stepped and linked {} cached slots (three each before)", stats[AO_CACHED]);
         let as_standins = crate::owner::call(crate::owner::Class::Program, || unsafe {
-            (*up).cache.as_ref().map_or(0, |c| ids.iter().filter(|&id| c.standin_o3_linked.contains(id)).count())
+            (*up).cache.as_ref().map_or(0, |c| ids.iter().filter(|&id| c.is_standin_o3(*id)).count())
         });
         assert_eq!(as_standins, N, "each linked as the stand-in the cold run stored");
         for (k, &id) in ids.iter().enumerate() {
             let f = &x.u.fns[id as usize];
-            assert!(!f.compiled && f.spec.as_ref().is_some_and(|s| s.deferred.is_some()), "late{k} waits for its first call");
+            assert!(!f.is_compiled() && f.meta().spec.as_ref().is_some_and(|s| s.deferred.is_some()), "late{k} waits for its first call");
         }
         assert!(with_ahead_o3(up, |a| a.working.is_empty() && a.pending_installs.is_empty()));
         batch_calls_right(&mut x, N);

@@ -20,7 +20,7 @@ g() { git -C "$dir/repo" -c user.name=merge-break -c user.email= -c commit.gpgsi
 put() { mkdir -p "$dir/repo/$(dirname "$1")"; printf '%s\n' "$2" > "$dir/repo/$1"; }
 # Stub the gate packages affected.py looks up. The suite uses shape, just as plan and tool do.
 stubs="apps/stage:makepad-stage apps/scope:makepad-scope apps/sandbox:makepad-sandbox apps/fab:makepad-fab
-  apps/synth:makepad-app-synth apps/calculator:makepad-app-calculator platform:makepad-platform draw:makepad-draw
+  apps/synth:makepad-app-synth apps/apps/calculator:makepad-app-calculator platform:makepad-platform draw:makepad-draw
   examples/counter:makepad-example-counter story/web_export:makepad-story-web-export widgets/core:makepad-widgets-core
   libs/render:makepad-render"
 members='"shape", "plan*", "tool"'
@@ -145,10 +145,10 @@ diff -u - "$dir/affected" <<'EXPECTED' || fail="$fail new-crate-output"
 why files 2; changed: merge-break-plan-extra; affected gate packages: makepad-app-calculator; feature flips: -
 jit no
 devhub no
-check makepad-app-calculator apps/calculator
+check makepad-app-calculator apps/apps/calculator
 check merge-break-plan-extra plan-extra
 tests merge-break-plan-extra plan-extra
-present makepad-app-calculator apps/calculator --no-default-features --features standalone
+present makepad-app-calculator apps/apps/calculator --no-default-features --features standalone
 EXPECTED
 gate test-alone ok test
 gate unused-helper warned unused

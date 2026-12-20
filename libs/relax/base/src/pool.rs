@@ -51,7 +51,10 @@ pub trait Source: Sync {
 /// Err: no idle worker, and the OS refused a new thread (a memory limit counts each worker's
 /// stack): the source decides what its drains do without it.
 pub fn drain(source: &'static dyn Source) -> std::io::Result<()> {
+    let parent = current_job();
     let task: Task = zone_alloc::kept_with(|| Box::new(move || {
+        // A queue can install a separate CurrentJob for each item it picks.
+        let _job = parent.map(|p| CurrentJob::inherited(p, "queue drain"));
         source.run();
         Done(None)
     }));
@@ -64,17 +67,121 @@ pub struct JobClass {
     /// the job's threads asleep on other work now (`suspend`)
     asleep: AtomicU32,
     label: &'static str,
-    children: Mutex<Vec<std::sync::Weak<JobClass>>>,
+    priority: Mutex<Priority>,
+}
+
+// Lower class numbers run first. Keep reclassification separate from boosts
+// so dropping a guard never undoes a waiter's concurrent change.
+struct Priority {
+    base: u8,
+    inherited: u8,
+    boosts: [usize; 2],
+    children: Vec<std::sync::Weak<JobClass>>,
+}
+impl Priority {
+    fn boost(&self) -> u8 {
+        if self.boosts[0] != 0 { budget::INTERACTIVE }
+        else if self.boosts[1] != 0 { self.inherited.min(budget::VISIBLE) }
+        else { self.inherited }
+    }
 }
 impl JobClass {
+    fn new(base: u8, inherited: u8, label: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            desired: AtomicU8::new(base.min(inherited)), asleep: AtomicU32::new(0), label,
+            priority: Mutex::new(Priority { base, inherited, boosts: [0; 2], children: Vec::new() }),
+        })
+    }
     pub fn class(&self) -> u8 { self.desired.load(Ordering::Acquire) }
     /// The job waits for other work (`suspend`): it uses no CPU meanwhile.
     pub fn asleep(&self) -> bool { self.asleep.load(Ordering::Acquire) != 0 }
     pub fn reclass(&self, class: u8) {
-        let _kept = zone_alloc::kept();
-        self.desired.store(class, Ordering::Release);
-        let children: Vec<_> = self.children.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
-        for child in children { child.reclass(class); }
+        self.publish(&mut self.priority.lock().unwrap_or_else(|e| e.into_inner()), Some(class));
+        if class < budget::BACKGROUND && URGENT_ACTIVE.load(Ordering::Relaxed) != 0 {
+            wake_checkpoints();
+        }
+        apply_current_class();
+    }
+    // The only nested locks go from parent to child. Registration under
+    // the same lock cannot miss a change, nor can two updates overtake one
+    // another on the way down. No callbacks or scheduler calls under a lock.
+    fn publish(&self, p: &mut Priority, base: Option<u8>) {
+        if let Some(class) = base { p.base = class; }
+        let boost = p.boost();
+        self.desired.store(p.base.min(boost), Ordering::Release);
+        p.children.retain(|weak| {
+            let Some(child) = weak.upgrade() else { return false };
+            let mut c = child.priority.lock().unwrap_or_else(|e| e.into_inner());
+            c.inherited = boost;
+            child.publish(&mut c, base);
+            true
+        });
+    }
+
+    /// Raise this job and all its sections until the guard drops. Overlapping
+    /// guards may end in any order. Background is a no-op.
+    pub fn boost(self: &Arc<Self>, class: u8) -> UrgencyGuard {
+        assert!(class <= budget::BACKGROUND);
+        let guard = UrgencyGuard { job: self.clone(), class };
+        if class < budget::BACKGROUND {
+            let mut p = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            p.boosts[class as usize] += 1;
+            self.publish(&mut p, None);
+            drop(p);
+            if URGENT_ACTIVE.fetch_add(1, Ordering::Release) != 0 {
+                // This job itself may be parked behind another boost.
+                wake_checkpoints();
+            }
+            apply_current_class();
+        }
+        guard
+    }
+}
+
+static URGENT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static URGENT_LOCK: Mutex<()> = Mutex::new(());
+static URGENT_DONE: Condvar = Condvar::new();
+
+fn wake_checkpoints() {
+    // Pair with the predicate check under the lock: no lost last wake.
+    let _g = URGENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    URGENT_DONE.notify_all();
+}
+
+#[must_use]
+pub struct UrgencyGuard {
+    job: Arc<JobClass>,
+    class: u8,
+}
+impl Drop for UrgencyGuard {
+    fn drop(&mut self) {
+        if self.class == budget::BACKGROUND { return; }
+        let mut p = self.job.priority.lock().unwrap_or_else(|e| e.into_inner());
+        p.boosts[self.class as usize] -= 1;
+        self.job.publish(&mut p, None);
+        drop(p);
+        if URGENT_ACTIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
+            wake_checkpoints();
+        }
+        apply_current_class();
+    }
+}
+
+/// Boost the current job, or give a caller outside the pool a scoped job
+/// whose urgency its sections can inherit.
+pub fn with_urgency<R>(class: u8, f: impl FnOnce() -> R) -> R {
+    let mut root = None;
+    let job = current_job().unwrap_or_else(|| {
+        root.insert(CurrentJob::new(class, "urgent")).control()
+    });
+    let _guard = job.boost(class);
+    f()
+}
+
+fn apply_current_class() {
+    if let Some(job) = current_job() {
+        let class = job.class();
+        if budget::thread_class() != Some(class) { budget::set_thread_class(class); }
     }
 }
 thread_local! {
@@ -110,45 +217,67 @@ pub fn current_job_label() -> Option<&'static str> {
     CURRENT.try_with(|c| c.borrow().as_ref().map(|job| job.label)).ok().flatten()
 }
 
-pub struct CurrentJob { old: Option<Arc<JobClass>>, job: Arc<JobClass> }
+pub struct CurrentJob { old: Option<Arc<JobClass>>, job: Arc<JobClass>, old_class: u8 }
 impl CurrentJob {
     pub fn new(class: u8, label: &'static str) -> Self {
-        let job = zone_alloc::kept_with(|| Arc::new(JobClass {
-            desired: AtomicU8::new(class), asleep: AtomicU32::new(0), label, children: Mutex::new(Vec::new()),
-        }));
+        Self::enter(zone_alloc::kept_with(|| JobClass::new(class, budget::BACKGROUND, label)))
+    }
+    fn enter(job: Arc<JobClass>) -> Self {
+        let old_class = budget::thread_class().unwrap_or(budget::INTERACTIVE);
         let old = CURRENT.with(|c| c.replace(Some(job.clone())));
-        budget::set_thread_class(class);
-        Self { old, job }
+        budget::set_thread_class(job.class());
+        Self { old, job, old_class }
     }
     /// Section tasks follow their parent's class, including later changes.
     fn inherited(parent: Arc<JobClass>, label: &'static str) -> Self {
         let _kept = zone_alloc::kept();
-        let job = Arc::new(JobClass {
-            desired: AtomicU8::new(parent.class()), asleep: AtomicU32::new(0), label, children: Mutex::new(Vec::new()),
-        });
-        {
-            let mut children = parent.children.lock().unwrap_or_else(|e| e.into_inner());
-            job.desired.store(parent.class(), Ordering::Release);
-            children.retain(|child| child.strong_count() != 0);
-            children.push(Arc::downgrade(&job));
-        }
-        let old = CURRENT.with(|c| c.replace(Some(job.clone())));
-        budget::set_thread_class(job.class());
-        Self { old, job }
+        let job = {
+            let mut p = parent.priority.lock().unwrap_or_else(|e| e.into_inner());
+            let job = JobClass::new(p.base, p.boost(), label);
+            p.children.retain(|child| child.strong_count() != 0);
+            p.children.push(Arc::downgrade(&job));
+            job
+        };
+        Self::enter(job)
     }
     pub fn control(&self) -> Arc<JobClass> { self.job.clone() }
 }
 impl Drop for CurrentJob {
     fn drop(&mut self) {
+        let class = self.old.as_ref().map_or(self.old_class, |job| job.class());
         CURRENT.with(|c| { c.replace(self.old.take()); });
+        if !budget::thread_idle() { budget::set_thread_class(class); }
     }
 }
 
-/// At a pass boundary, reapply the job's current class and placement.
+/// At a pass boundary give urgent work a head start. Bound each park so
+/// urgent work depending on this very job can always make progress.
+#[inline]
 pub fn checkpoint() {
-    if let Some(job) = current_job() {
-        budget::set_thread_class(job.class());
-    }
+    if URGENT_ACTIVE.load(Ordering::Relaxed) == 0 { return; }
+    checkpoint_urgent();
+}
+
+#[cold]
+fn checkpoint_urgent() {
+    let Some(job) = current_job() else { return };
+    let class = job.class();
+    budget::set_thread_class(class);
+    if class != budget::BACKGROUND || relax_session::sync::held_lock().0 != 0 { return; }
+    let g = URGENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let timeout = std::time::Duration::from_millis(2);
+    #[cfg(test)]
+    let timeout = tests::PARKING.with(|slot| match slot.take() {
+        Some(tx) => {
+            tx.send(()).unwrap();
+            std::time::Duration::from_secs(5)
+        }
+        None => timeout,
+    });
+    drop(URGENT_DONE.wait_timeout_while(g, timeout, |_| {
+        URGENT_ACTIVE.load(Ordering::Acquire) != 0 && job.class() == budget::BACKGROUND
+    }));
+    budget::set_thread_class(job.class());
 }
 
 pub struct Suspended { lent: bool, job: Option<Arc<JobClass>> }
@@ -426,6 +555,9 @@ static REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
 /// says a refused thread again, in its own output. (POOL's idle workers end in retire_idle.)
 pub(crate) unsafe fn reset_statics() {
     relax_session::reset_static(&REFUSAL_SAID, AtomicBool::new(false));
+    relax_session::reset_static(&URGENT_ACTIVE, AtomicUsize::new(0));
+    relax_session::reset_static(&URGENT_LOCK, Mutex::new(()));
+    relax_session::reset_static(&URGENT_DONE, Condvar::new());
 }
 
 thread_local! {
@@ -538,7 +670,7 @@ where
         done: Condvar::new(),
         refused: Mutex::new(std::collections::VecDeque::new()),
     }));
-    let scope = Scope { pool, data, scope: PhantomData, env: PhantomData, class: current_class(), parent: CURRENT.try_with(|c| c.borrow().clone()).ok().flatten() };
+    let scope = Scope { pool, data, scope: PhantomData, env: PhantomData, class: current_class(), parent: current_job() };
     let innermost = Innermost::enter(&scope.data);
     let result = catch_unwind(AssertUnwindSafe(|| f(&scope)));
     scope.data.wait_all();
@@ -562,13 +694,19 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         self.data.pending.fetch_add(1, Ordering::Relaxed);
         let (p, data) = (packet.clone(), self.data.clone());
         let class = self.class;
-        let parent = self.parent.clone();
+        let parent = self.parent.clone().or_else(current_job);
+        let transient = zone_alloc::transient_active();
+        let source = crate::vfs::source();
         let main = move || {
             // finishes the task whatever happens below, also when dropping a result panics; on a
             // normal return the worker drops it once it is idle again
             let innermost = Innermost::enter(&data);
             let done = Done(Some(data));
+            // An unjoined result may release the last block when the worker
+            // drops its packet. Return the shard after that, before Done.
+            let _transient = transient.then(|| zone_alloc::burst_job("front section", true));
             let r = catch_unwind(AssertUnwindSafe(|| {
+                let _source = source.map(crate::vfs::bind_source);
                 let _job = match parent {
                     Some(parent) => Some(CurrentJob::inherited(parent, "front section")),
                     // a section of a thread that runs no job (the UI thread, the owner between
@@ -626,7 +764,116 @@ impl<'scope, T> ScopedJoinHandle<'scope, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use budget::{BACKGROUND, INTERACTIVE, VISIBLE};
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn live_reclass_and_boost_reach_two_levels_of_sections() {
+        let _s = zone_alloc::test_serial();
+        let root = CurrentJob::new(BACKGROUND, "parent");
+        let control = root.control();
+        let (ready, children) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        scope(|s| {
+            let outer = s.spawn(move || {
+                let child = current_job().unwrap();
+                scope(|s| {
+                    s.spawn(move || {
+                        ready.send((child, current_job().unwrap())).unwrap();
+                        wait.recv().unwrap();
+                        current_class()
+                    }).join().unwrap()
+                })
+            });
+            let (child, grandchild) = children.recv().unwrap();
+            let classes = || (child.class(), grandchild.class());
+            let initial = classes();
+            control.reclass(VISIBLE);
+            let upgraded = classes();
+            let boost = control.boost(INTERACTIVE);
+            let boosted = classes();
+            control.reclass(BACKGROUND);
+            let still_boosted = classes();
+            drop(boost);
+            let restored = classes();
+            control.reclass(INTERACTIVE);
+            release.send(()).unwrap();
+            assert_eq!(outer.join().unwrap(), INTERACTIVE);
+            assert_eq!(initial, (BACKGROUND, BACKGROUND));
+            assert_eq!(upgraded, (VISIBLE, VISIBLE));
+            assert_eq!(boosted, (INTERACTIVE, INTERACTIVE));
+            assert_eq!(still_boosted, boosted);
+            assert_eq!(restored, initial);
+        });
+    }
+
+    #[test]
+    fn overlapping_boosts_and_unwind_restore_the_job() {
+        let _s = zone_alloc::test_serial();
+        let root = CurrentJob::new(BACKGROUND, "prewarm");
+        let job = root.control();
+        let outer = job.boost(VISIBLE);
+        let inner = job.boost(INTERACTIVE);
+        drop(outer);
+        assert_eq!(current_class(), INTERACTIVE);
+        assert_eq!(URGENT_ACTIVE.load(Ordering::Acquire), 1);
+        drop(inner);
+        assert_eq!(current_class(), BACKGROUND);
+        let panic = catch_unwind(AssertUnwindSafe(|| with_urgency(VISIBLE, || {
+            with_urgency(INTERACTIVE, || {
+                let _weaker = job.boost(VISIBLE);
+                assert_eq!(current_class(), INTERACTIVE);
+                panic!("interrupted hydration");
+            })
+        })));
+        assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"interrupted hydration"));
+        assert_eq!(job.class(), BACKGROUND);
+        assert_eq!(budget::thread_class(), Some(BACKGROUND));
+        assert_eq!(URGENT_ACTIVE.load(Ordering::Acquire), 0);
+        drop(root);
+        with_urgency(VISIBLE, || scope(|s| {
+            assert_eq!(s.spawn(current_class).join().unwrap(), VISIBLE);
+        }));
+        assert!(current_job().is_none());
+        assert_eq!(URGENT_ACTIVE.load(Ordering::Acquire), 0);
+    }
+
+    thread_local! {
+        pub(super) static PARKING: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn last_guard_wakes_background_checkpoint() {
+        let _s = zone_alloc::test_serial();
+        let root = CurrentJob::new(BACKGROUND, "prewarm");
+        let other = JobClass::new(BACKGROUND, BACKGROUND, "edit");
+        let urgent = other.boost(INTERACTIVE);
+        let (parking, parked) = std::sync::mpsc::channel();
+        let (done, resumed) = std::sync::mpsc::channel();
+        scope(|s| {
+            // A dependency must still be able to finish while urgent work waits for it.
+            let (send, receive) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                checkpoint();
+                send.send(()).unwrap();
+            });
+            let limit = std::time::Duration::from_secs(1);
+            receive.recv_timeout(limit).unwrap();
+            s.spawn(move || {
+                // Signal under the wait mutex. A long test deadline distinguishes
+                // a notification from the production timeout on a busy machine.
+                PARKING.with(|slot| slot.set(Some(parking)));
+                checkpoint();
+                done.send(current_class()).unwrap();
+            });
+            parked.recv_timeout(limit).unwrap();
+            assert!(resumed.try_recv().is_err());
+            drop(urgent);
+            assert_eq!(resumed.recv_timeout(limit).unwrap(), BACKGROUND);
+        });
+        assert_eq!(URGENT_ACTIVE.load(Ordering::Acquire), 0);
+        assert_eq!(root.control().class(), BACKGROUND);
+    }
 
     #[test]
     fn tasks_borrow_the_callers_locals_and_the_scope_waits() {
@@ -882,6 +1129,55 @@ mod tests {
             });
         }
         assert_eq!(survived.load(Ordering::Relaxed), 0);
+        retire_idle();
+    }
+
+    #[test]
+    fn scope_propagates_vfs_source_without_leaking() {
+        struct View(&'static [u8]);
+        impl crate::vfs::ScopedVfs for View {
+            fn root(&self) -> &str { "/pool-scoped-test" }
+            fn identity(&self) -> String { "pool-test".into() }
+            fn read(&self, rel: &str) -> std::io::Result<Arc<[u8]>> {
+                if rel == "build.rs" { Ok(Arc::from(self.0)) } else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) }
+            }
+            fn metadata(&self, rel: &str) -> std::io::Result<crate::vfs::Metadata> {
+                let b = self.read(rel)?;
+                Ok(crate::vfs::Metadata { len: b.len() as u64, is_file: true, is_dir: false, is_symlink: false, modified: std::time::UNIX_EPOCH })
+            }
+            fn list(&self, _: &str) -> std::io::Result<Vec<(String, bool)>> { Ok(vec![("build.rs".into(), false)]) }
+        }
+        let _s = crate::zone_alloc::test_serial();
+        let hits = AtomicUsize::new(0);
+        {
+            let _guard = crate::vfs::bind_source(Arc::new(View(b"fn main() {}")));
+            scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        if crate::vfs::read("/pool-scoped-test/build.rs").ok().as_deref() == Some(b"fn main() {}") {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                let panicking = s.spawn(|| {
+                    assert!(crate::vfs::source().is_some());
+                    panic!("scoped panic");
+                });
+                assert!(panicking.join().is_err());
+            });
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        let leaked = AtomicUsize::new(0);
+        scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    if crate::vfs::source().is_some() {
+                        leaked.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(leaked.load(Ordering::Relaxed), 0);
         retire_idle();
     }
 }

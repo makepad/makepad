@@ -28,6 +28,8 @@ use std::{
 
 struct Run {
     window: Id,
+    /// A package run waits for the boot frame at domain launch, once its crate graph is known.
+    first: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     spec: Option<AppSpec>,
     domain: u32,
     initial_failed: bool,
@@ -65,7 +67,7 @@ enum Update {
     /// What an app's start does before its compile (getting its source).
     Status(String),
     /// The app's name and icon, once its package is known (`Run::unnamed`).
-    Identity(String, Option<Icon>),
+    Identity(String, Option<HostIcon>),
     SourcesChanged,
     Document(Document),
     Environment(Environment),
@@ -919,8 +921,8 @@ fn start_compile_thread() {
         .stack_size(8 << 20)
         .spawn(move || {
             // this thread boots and, for an app without the HAL, runs its main (what the loader's
-            // main thread did): a compiler phase, not a swap-quiesced compiler worker
-            let _compiler = relax_compiler::zone_alloc::compiler();
+            // main thread did). The run enters the compiler phase where it compiles: a launch
+            // linked from the pool never does (`relax_compiler::run`).
             let mut compile = COMPILE.lock().unwrap_or_else(|e| e.into_inner()).take().expect("the run's compile");
             compile_runs(&mut compile, run);
             *COMPILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(compile);
@@ -1033,6 +1035,10 @@ fn compile_runs(compile: &mut Box<dyn FnMut() -> i32 + Send>, run: u64) {
         // (a restart took the run under it, or takes it now: `next_run` starts the next one)
         if relax_compiler::run_end::ended_in_place(run) || relax_compiler::run_end::restarting() {
             return;
+        }
+        // A build error or loader update may have arrived before the crate list.
+        if let Err(error) = finish_window() {
+            eprintln!("makepad: {error}");
         }
         // (a compiler panic's line: the hook keeps a build's panics quiet, they become its compile
         // error, so a run that ends on one says it here or nowhere)
@@ -1209,11 +1215,18 @@ pub fn run(mut compile: Box<dyn FnMut() -> i32 + Send>) -> i32 {
     code.unwrap_or_else(|| EXIT.load(Ordering::Acquire))
 }
 
-fn document(package_dir: &str) -> Result<Document, String> {
+/// The package's manifest, read once for its document and its identity.
+type Manifest = Result<relax_compiler::toml::TomlDocument, String>;
+
+fn manifest(package_dir: &str) -> Manifest {
     let manifest = format!("{package_dir}/Cargo.toml");
     let text =
         relax_compiler::vfs::read_to_string(&manifest).map_err(|e| format!("{manifest}: {e}"))?;
-    let manifest = relax_compiler::toml::parse_toml(&text).map_err(|e| e.to_string())?;
+    relax_compiler::toml::parse_toml(&text).map_err(|e| e.to_string())
+}
+
+fn document(package_dir: &str, manifest: &Manifest) -> Result<Document, String> {
+    let manifest = manifest.as_ref().map_err(String::clone)?;
     let Some(value) = manifest.get_path(&["package", "metadata", "makepad", "bootloader"]) else {
         // the binary's own document: embedded, never the source tree's copy
         return Ok(Document::bundled());
@@ -1232,13 +1245,38 @@ fn document(package_dir: &str) -> Result<Document, String> {
     })
 }
 
-fn identity(package: &str, package_dir: &str) -> (String, Option<Icon>) {
-    let manifest = relax_compiler::vfs::read_to_string(format!("{package_dir}/Cargo.toml"))
-        .ok()
-        .and_then(|text| relax_compiler::toml::parse_toml(&text).ok());
+/// A bare window has no splash texture. Keep only the first available PNG
+/// until it needs one, with the remaining choices in case it cannot decode.
+#[derive(Clone)]
+enum HostIcon {
+    Pixels(Icon),
+    Png(Vec<u8>, std::vec::IntoIter<PathBuf>),
+}
+
+impl HostIcon {
+    fn install(self, host: &mut HostWindow, deferred: Option<&mut Deferred>) {
+        if let Some(d) = deferred {
+            d.icon = Some(self);
+        } else if let Some(icon) = self.decode() {
+            host.icon(icon);
+        }
+    }
+
+    fn decode(self) -> Option<Icon> {
+        match self {
+            Self::Pixels(icon) => Some(icon),
+            Self::Png(bytes, paths) => std::iter::once(bytes)
+                .chain(paths.filter_map(|path| relax_compiler::vfs::read(path).ok()))
+                .find_map(|png| Icon::decode(&png)),
+        }
+    }
+}
+
+fn identity(package: &str, package_dir: &str, manifest: &Manifest) -> (String, Option<HostIcon>) {
     let metadata = |path: &[&str]| {
         manifest
-            .as_ref()?
+            .as_ref()
+            .ok()?
             .get_path(path)?
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1274,11 +1312,25 @@ fn identity(package: &str, package_dir: &str) -> (String, Option<Icon>) {
         }
         paths.push(root.join(format!("resources/icon_{size}.png")));
     }
-    let icon = paths.into_iter().find_map(|path| {
-        let bytes = relax_compiler::vfs::read(&path).ok()?;
-        Icon::decode(&bytes)
-    });
+    let mut paths = paths.into_iter();
+    let bytes = paths.find_map(|path| relax_compiler::vfs::read(path).ok());
+    let mut icon = bytes.map(|png| HostIcon::Png(png, paths));
+    if !relax_compiler::run::is_warm_boot() {
+        icon = icon.and_then(HostIcon::decode).map(HostIcon::Pixels);
+    }
     (name, icon)
+}
+
+/// The HAL hosts domains, including programs that only use its codecs. The same metadata
+/// that arms Relax's first-frame watch determines whether to make a load screen. The
+/// resolved crate directories become available after build scripts, before loading crates.
+fn presents() -> Option<bool> {
+    // a launch linked from the pool: its seal says it, before any crate folder is known
+    if let Some(presents) = relax_compiler::run::presents_hint() {
+        return Some(presents);
+    }
+    let crates = relax_compiler::run::crate_dirs();
+    (!crates.is_empty()).then(|| crates.iter().any(|(_, dir)| relax_compiler::unitgraph::presents(dir)))
 }
 
 /// Called after graph resolution, before build scripts or application sources; for an app's
@@ -1297,9 +1349,10 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
         if run.unnamed && !package_dir.is_empty() {
             run.unnamed = false;
             let _kept = relax_compiler::zone_alloc::kept();
-            let (app, icon) = identity(package, package_dir);
+            let manifest = manifest(package_dir);
+            let (app, icon) = identity(package, package_dir, &manifest);
             post(Update::Identity(app, icon));
-            match document(package_dir) {
+            match document(package_dir, &manifest) {
                 Ok(document) if document.live => post(Update::Document(document)),
                 Ok(_) => {}
                 Err(e) => post(Update::Message(e)),
@@ -1321,7 +1374,9 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
     // MAKEPAD_HAL_DPI: the scale of a hidden window, as for every app's (a hidden run's pixel
     // proof at a HiDPI screen's scale)
     let dpi_hint = std::env::var("MAKEPAD_HAL_DPI").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let opening = relax_compiler::clock::ms_since_process_start();
     let info = hal.open_host(&OpenReq::from_env(0, flags, dpi_hint));
+    let device = relax_compiler::clock::ms_since_process_start();
     if info.backend == makepad_hal::backend_id::NONE {
         return Err("could not open the host HAL session".into());
     }
@@ -1360,16 +1415,19 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
             .join(format!("{key:016x}.timings")),
     );
     let unnamed = package_dir.is_empty();
+    let manifest = if unnamed { Err(String::new()) } else { manifest(package_dir) };
     let document = if unnamed {
         Document::bundled()
     } else {
-        document(package_dir).unwrap_or_else(|e| {
+        document(package_dir, &manifest).unwrap_or_else(|e| {
             post(Update::Message(e));
             Document::bundled()
         })
     };
+    let (ready, first) = std::sync::mpsc::sync_channel(1);
     *state() = Some(Run {
         window: Id::NONE,
+        first: Some(first),
         spec: None,
         domain: 0,
         initial_failed: false,
@@ -1382,13 +1440,10 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
     });
     relax_compiler::tui::track_for_host();
     relax_compiler::inspect::events::set_run_state_observer(panic_changed);
-    relax_compiler::inspect::events::run_state_available(
-        info.dialect != makepad_hal::dialect::NONE && !unseen(),
-    );
     let (app, icon) = if unnamed {
         (std::env::var("MAKEPAD_APP_TITLE").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| package.to_owned()), None)
     } else {
-        identity(package, package_dir)
+        identity(package, package_dir, &manifest)
     };
     let initial = State {
         app,
@@ -1398,7 +1453,6 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
     let package_name = package.to_owned();
     let package_dir = PathBuf::from(package_dir);
     let watched_document = document.clone();
-    let (ready, first) = std::sync::mpsc::sync_channel(1);
     *PUMP.lock().unwrap_or_else(|e| e.into_inner()) = Some(
         std::thread::Builder::new()
             .name("run-window".into())
@@ -1415,33 +1469,79 @@ pub fn open(package: &str, package_dir: &str) -> Result<(), String> {
                 }
                 let _stop = StopLoop;
                 let _kept = relax_compiler::zone_alloc::kept();
-                let mut host = match HostWindow::new(info, document, initial.clone(), geometry, launch.is_some(), remembered.is_some()) {
-                    Ok(host) => host,
-                    Err(error) => {
-                        let _ = ready.try_send(Err(error));
+                let mut host = HostWindow::new(info, initial.clone(), geometry);
+                // Compiler events wake this session. Keep serving the HAL until the graph
+                // arrives, or a build that couldn't produce it needs a diagnostic window.
+                let show = loop {
+                    if unnamed { break true; }
+                    let finished = state().as_ref().is_none_or(|r| r.first.is_none());
+                    if let Some(show) = presents() { break show; }
+                    if finished { break !unseen(); }
+                    if QUIT.load(Ordering::Acquire) || !host.turn(u64::MAX, false) {
                         return;
                     }
                 };
+                // A launch linked from the pool: the app presents within a few frames. Its window
+                // opens bare, and the views come when the host has something of its own to show
+                // (`Deferred`). A probed, dumped or restarted start shows them from its first frame.
+                let bare = show
+                    && !unnamed
+                    && !host.dumping()
+                    && relax_compiler::run::is_warm_boot()
+                    && std::env::var_os("RELAX_BOOT_PROBE").is_none()
+                    && relax_compiler::run_end::run_input("RELAX_RESTART_T0").is_none();
+                let mut deferred = None;
+                if bare {
+                    host.open_window_bare(info, launch.is_some(), remembered.is_some());
+                    deferred = host.window().map(|_| Deferred { info, document, icon: None, since: Instant::now(), started: None });
+                    if std::env::var_os("RELAX_JIT_OBS").is_some() {
+                        eprintln!("relax pool: host at ms opening={opening:.1} device={device:.1} window={:.1}",
+                            relax_compiler::clock::ms_since_process_start());
+                    }
+                } else if show {
+                    if let Err(error) = host.open_window(info, document, launch.is_some(), remembered.is_some()) {
+                        let _ = ready.try_send(Err(error));
+                        return;
+                    }
+                }
+                relax_compiler::inspect::events::run_state_available(host.window().is_some() && !unseen());
                 let environment = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default();
                 host.environment(environment);
-                if let Some(icon) = icon { host.icon(icon); }
-                if remember {
+                if let Some(icon) = icon {
+                    icon.install(&mut host, deferred.as_mut());
+                }
+                if remember && show {
                     let _ = GEOMETRY.set(state_path.clone());
                 }
                 pump(
                     host,
                     initial,
                     history,
-                    remember.then_some(state_path),
+                    (remember && show).then_some(state_path),
                     package_name,
                     package_dir,
                     watched_document,
                     ready,
+                    deferred,
                 );
             })
             .map_err(|e| e.to_string())?,
     );
-    first.recv().map_err(|e| e.to_string())?
+    if unnamed {
+        finish_window()?;
+    }
+    Ok(())
+}
+
+/// Only the compiler waits. A launch record opens immediately, before it fetches source.
+/// A package build can finish (or fail) before its progress has woken the window thread.
+fn finish_window() -> Result<(), String> {
+    let first = state().as_mut().and_then(|r| r.first.take());
+    if let Some(first) = first {
+        Hal::global().wake_session(HOST);
+        first.recv().map_err(|e| e.to_string())??;
+    }
+    Ok(())
 }
 
 /// The boot window's geometry for `MAKEPAD_WINDOW=WxH@scale` (a replay's `RELAX_REPLAY_WINDOW`
@@ -1459,6 +1559,13 @@ fn launch_window(dpi: f32) -> Option<[f32; 4]> {
 }
 
 pub fn start(spec: AppSpec) -> Result<(), String> {
+    // A window opened before the graph (an app launch or a retry) may have nothing
+    // to hand off to. Platform programs have their own quiet-main watch (batch).
+    let already_open = state().as_ref().is_some_and(|r| r.first.is_none() && !r.window.is_none());
+    if already_open && presents() == Some(false) {
+        batch();
+    }
+    finish_window()?;
     let _kept = relax_compiler::zone_alloc::kept();
     // the spec is built by the boot in the compiler phase; the run state keeps it for the whole run
     let spec = spec.clone();
@@ -1625,6 +1732,10 @@ pub fn undo_exec() {
 pub fn observe(id: u32, next: &DomainState) {
     crate::sources::observe_domain(id, next);
     if state().as_ref().is_some_and(|r| r.domain == id) {
+        if matches!(next, DomainState::Running) && relax_compiler::run::is_warm_boot()
+            && std::env::var_os("RELAX_JIT_OBS").is_some() {
+            eprintln!("relax pool: host at ms domain={:.1}", relax_compiler::clock::ms_since_process_start());
+        }
         post(Update::Domain(next.clone()));
     }
 }
@@ -1724,7 +1835,10 @@ fn watch_roots(package_dir: &Path, document_path: &Path, app_dirs: Vec<PathBuf>)
     roots
 }
 
-fn work(rx: std::sync::mpsc::Receiver<Work>, package_dir: PathBuf, document: Document) {
+/// The run's source watcher, on a thread of its own: FSEvents can take seconds to start or stop
+/// a stream while fseventsd is busy, and the quit waits for the action worker (its pending
+/// saves), never for this thread, which ends with the process.
+fn watch_sources(requests: std::sync::mpsc::Receiver<(Vec<PathBuf>, Option<SystemTime>)>, package_dir: PathBuf, document: Document) {
     let _kept = relax_compiler::zone_alloc::kept();
     // only a package's own document is watched (the bundled one is the binary's)
     let document_path = if document.live { document.path } else { PathBuf::new() };
@@ -1770,6 +1884,33 @@ fn work(rx: std::sync::mpsc::Receiver<Work>, package_dir: PathBuf, document: Doc
         .ok()
     };
     let mut _watcher = start_watcher(Vec::new());
+    for (dirs, since) in requests {
+        // set_roots emits a rescan for each directory, which would retry without a save.
+        let roots = watch_roots(&package_dir, &document_path, dirs.clone());
+        if let Some(next) = start_watcher(dirs) {
+            _watcher = Some(next);
+            // a save between the failed build's read of its sources and this watcher is
+            // nobody's: the old watcher never covered the app's other crates. One walk
+            // of the roots (this thread's, never the UI's) finds it, and the retry path
+            // takes it from there. The save the build did read may be found too: that
+            // costs one retry, which fails the same way, holds again with a newer
+            // `since` and finds nothing newer.
+            if since.is_some_and(|since| changed_since(&roots, since)) {
+                post(Update::SourcesChanged);
+            }
+        }
+    }
+}
+
+fn work(rx: std::sync::mpsc::Receiver<Work>, package_dir: PathBuf, document: Document) {
+    let _kept = relax_compiler::zone_alloc::kept();
+    let (watch, requests) = std::sync::mpsc::channel();
+    if let Err(e) = std::thread::Builder::new()
+        .name("run-source-watch".into())
+        .spawn(move || watch_sources(requests, package_dir, document))
+    {
+        eprintln!("makepad: run source watcher: {e}");
+    }
     let mut editor = crate::boot_editor::Editor::new();
     loop {
         for error in editor.poll() {
@@ -1791,20 +1932,7 @@ fn work(rx: std::sync::mpsc::Receiver<Work>, package_dir: PathBuf, document: Doc
         };
         match work {
             Work::WatchAppDirs(dirs, since) => {
-                // set_roots emits a rescan for each directory, which would retry without a save.
-                let roots = watch_roots(&package_dir, &document_path, dirs.clone());
-                if let Some(next) = start_watcher(dirs) {
-                    _watcher = Some(next);
-                    // a save between the failed build's read of its sources and this watcher is
-                    // nobody's: the old watcher never covered the app's other crates. One walk
-                    // of the roots (this thread's, never the UI's) finds it, and the retry path
-                    // takes it from there. The save the build did read may be found too: that
-                    // costs one retry, which fails the same way, holds again with a newer
-                    // `since` and finds nothing newer.
-                    if since.is_some_and(|since| changed_since(&roots, since)) {
-                        post(Update::SourcesChanged);
-                    }
-                }
+                let _ = watch.send((dirs, since));
             }
             Work::Save(path, text) => {
                 if let Err(e) = crate::boot_progress::save(&path, &text) {
@@ -1961,6 +2089,7 @@ fn close_run_window(host: &mut HostWindow, why: &str) -> WindowGone {
         return WindowGone::Apps;
     }
     if !host.close_window() {
+        host.hide_window(true);
         return WindowGone::Tile;
     }
     eprintln!("relax: the run's window closes: {why}");
@@ -1969,6 +2098,55 @@ fn close_run_window(host: &mut HostWindow, why: &str) -> WindowGone {
         r.window = Id::NONE;
     }
     WindowGone::Closed
+}
+
+/// What a window opened bare still lacks (`HostWindow::open_renderer`), and since when.
+struct Deferred {
+    info: makepad_hal::HalInfo,
+    document: Document,
+    icon: Option<HostIcon>,
+    since: Instant,
+    /// when the linked app's domain started running: the link has handed off
+    started: Option<Instant>,
+}
+
+impl Deferred {
+    /// Until the app's first present (`booting`) the window stays bare: its views compile the
+    /// load screen's shaders under the HAL's lock, which the link's hand-off and the app's first
+    /// frame then wait on (Metal: 0.6-0.8 s). They come for a stall only: a frontend load the app
+    /// waits on (`loading`), or a link or an app start past its bound.
+    fn document_due(&self, booting: bool, loading: bool) -> bool {
+        if !booting {
+            return self.document.live;
+        }
+        loading || match self.started {
+            None => self.since.elapsed() >= WARM_LINK_STALL,
+            Some(at) => at.elapsed() >= WARM_START_STALL,
+        }
+    }
+
+    /// Upload the host program when it first has a view to show. A restart
+    /// that uses the badge layer waits for the program's shaders to be ready.
+    fn open(self, host: &mut HostWindow) -> bool {
+        if let Err(error) = host.open_renderer(self.info, self.document) {
+            eprintln!("relax: the run window's views: {error}");
+            return false;
+        }
+        if let Some(icon) = self.icon { icon.install(host, None); }
+        self.info.flags & makepad_hal::info_flags::WINDOW_BADGES != 0
+    }
+}
+
+/// How long a linked launch's link has, from its bare window, before the load screen comes.
+const WARM_LINK_STALL: Duration = Duration::from_millis(1000);
+/// How long a linked app has, from its domain's start, for its first present before the load
+/// screen comes.
+const WARM_START_STALL: Duration = Duration::from_millis(1000);
+
+/// The app waits on a frontend load (a restore for a cold miss): seconds, the load screen's.
+fn frontend_loading() -> bool {
+    relax_compiler::postframe::hydrate_status()
+        .is_some_and(|s| s.urgent || s.state == relax_compiler::jit::HydrateState::Hydrating)
 }
 
 fn pump(
@@ -1980,19 +2158,12 @@ fn pump(
     package_dir: PathBuf,
     document: Document,
     ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+    mut deferred: Option<Deferred>,
 ) {
     let hal = Hal::global();
-    let mut ai_watch = AiStatusWatch::new(&package_name, &data.app, &package_dir);
-    let (send, recv) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::Builder::new()
-        .name("run-run-actions".into())
-        .spawn(move || work(recv, package_dir, document))
-        .expect("run action worker");
-    let mut work_pending = VecDeque::new();
-    let mut work_full = false;
     let mut has_window = host.window().is_some();
     let unseen = unseen();
-    let mut probe = crate::boot_probe::Probe::from_env();
+    let mut probe = crate::boot_probe::Probe::from_env(has_window);
     if probe.is_some() {
         host.measure_input();
     }
@@ -2008,12 +2179,22 @@ fn pump(
     if !restarted && restart_t0 {
         host.continues_start_screen();
     }
-    let mut ready = if has_window && !restarted {
+    // (a bare window draws nothing either: the app's start does not wait for a present of it)
+    let mut ready = if has_window && !restarted && deferred.is_none() {
         Some(ready)
     } else {
         let _ = ready.try_send(Ok(()));
         None
     };
+    // The bare window can already be lent while the host prepares its own actions.
+    let mut ai_watch = AiStatusWatch::new(&package_name, &data.app, &package_dir);
+    let (send, recv) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("run-run-actions".into())
+        .spawn(move || work(recv, package_dir, document))
+        .expect("run action worker");
+    let mut work_pending = VecDeque::new();
+    let mut work_full = false;
     let mut selected = 0usize;
     let mut input = crate::boot_input::Input::default();
     let mut return_entry: Option<(String, String)> = None;
@@ -2046,6 +2227,7 @@ fn pump(
     // when the app began to fade to the start screen, and in from it
     let mut leave_at: Option<Instant> = None;
     let mut arrive_at: Option<Instant> = None;
+    let mut opening_badges = false;
     let mut dot_noted = None;
     let ring = ring_on();
     // A dump-only preview: after the running app's first half second, show a UI wait's look
@@ -2085,6 +2267,7 @@ fn pump(
         if QUIT.load(Ordering::Acquire) {
             break;
         }
+        let mut batch = false;
         let updates = std::mem::take(&mut *UPDATES.lock().unwrap_or_else(|e| e.into_inner()));
         for update in updates {
             dirty = true;
@@ -2180,12 +2363,11 @@ fn pump(
                     overlay_dismissed = false;
                     action_failed = true;
                 }
-                Update::Batch => {
-                    if close_run_window(&mut host, "the program went quiet without starting an app: a batch program draws no frame") == WindowGone::Closed {
-                        has_window = false;
-                    }
-                }
-                Update::Document(document) => host.reload(document),
+                Update::Batch => batch = true,
+                Update::Document(document) => match &mut deferred {
+                    Some(d) => d.document = document,
+                    None => host.reload(document),
+                },
                 Update::Status(text) => {
                     data.domain = text;
                     data.current.clear();
@@ -2194,7 +2376,7 @@ fn pump(
                     ai_watch.add_app_alias(&app);
                     data.app = app;
                     if let Some(icon) = icon {
-                        host.icon(icon);
+                        icon.install(&mut host, deferred.as_mut());
                     }
                 }
                 Update::Environment(environment) => host.environment(environment),
@@ -2220,7 +2402,14 @@ fn pump(
                         data.current = name;
                         data.domain = "Compiling".into();
                     }
+                    DomainState::Running if !has_window || window_hidden => {
+                        active = false;
+                        data.domain = "Running".into();
+                    }
                     DomainState::Running => {
+                        if let Some(d) = &mut deferred {
+                            d.started.get_or_insert_with(Instant::now);
+                        }
                         data.domain = "Starting".into();
                         progress.phase(Phase::FirstFrame);
                         data.phase = Phase::FirstFrame;
@@ -2411,46 +2600,43 @@ fn pump(
                 failed = false;
                 data.domain = "Running".into();
                 EXIT.store(0, Ordering::Release);
-                let (path, contents) = progress.finish(data.warm);
-                enqueue(&mut work_pending, Work::Save(path, contents));
+                if let Some((path, contents)) = progress.finish(data.warm) {
+                    enqueue(&mut work_pending, Work::Save(path, contents));
+                }
                 dirty = true;
             }
         }
-        // The app showed itself without the run's window (a tray app: its first present was its
-        // tray, or a window of its own such as a dropdown): nothing will take the load screen
-        // over, so it goes now, as a batch program's does. A window the app opens later is one of
-        // its own. A WM's tile cannot close without ending the process: it is hidden (the WM
-        // shows a minimised tile, as for a tray app's closed window) and comes back below.
-        if active && !lent_to_app && domain != 0 {
-            if let Some(ago) = relax_compiler::domain::presented_ago(domain) {
+        // A quiet main without an app, or a tray app's own first present, ends the
+        // load screen. A slow app alone never does. Closing a WM tile would end the
+        // process, so it hides until the app takes it or a new start needs it.
+        let unclaimed = active && !lent_to_app && has_window;
+        let presented = if unclaimed && domain != 0 { relax_compiler::domain::presented_ago(domain) } else { None };
+        if unclaimed && (batch || presented.is_some()) {
+            let why = if presented.is_some() {
+                "the app showed itself without it (a tray app)"
+            } else {
+                "a batch program draws no frame"
+            };
+            let gone = close_run_window(&mut host, why);
+            if gone != WindowGone::Apps {
+                window_hidden = gone == WindowGone::Tile;
+                has_window = host.window().is_some();
                 active = false;
                 failed = false;
                 stage = Stage::Running;
                 data.domain = "Running".into();
                 EXIT.store(0, Ordering::Release);
-                let (path, contents) = progress.finish(data.warm);
-                enqueue(&mut work_pending, Work::Save(path, contents));
                 dirty = true;
-                let gone = if !has_window {
-                    "had no window"
-                } else {
-                    match close_run_window(&mut host, "the app showed itself without it (a tray app)") {
-                        WindowGone::Closed => {
-                            has_window = false;
-                            "closes"
-                        }
-                        WindowGone::Tile => {
-                            host.hide_window(true);
-                            window_hidden = true;
-                            "hides (a WM's tile)"
-                        }
-                        WindowGone::Apps => "stays: the app draws in it",
+                if let Some(ago) = presented {
+                    if let Some((path, contents)) = progress.finish(data.warm) {
+                        enqueue(&mut work_pending, Work::Save(path, contents));
                     }
-                };
-                eprintln!(
-                    "relax: the app showed itself without the run's window (a tray app), {:.0} ms ago: the load screen {gone}",
-                    ago.as_secs_f64() * 1000.0
-                );
+                    let gone = if window_hidden { "hides (a WM's tile)" } else { "closes" };
+                    eprintln!(
+                        "relax: the app showed itself without the run's window (a tray app), {:.0} ms ago: the load screen {gone}",
+                        ago.as_secs_f64() * 1000.0
+                    );
+                }
             }
         }
         // the hidden tile comes back with something to show: the app's window (the app took it),
@@ -2554,13 +2740,29 @@ fn pump(
             data.mode = mode;
             dirty = true;
         }
+        // A bare window stays quiet like a restarted one, for this turn too. A
+        // quick app never needs the bundled splash. Validate a package's own
+        // live document even then, so errors still reach the run's view.
+        let quiet = restarted || deferred.is_some();
+        let leaving = LEAVING.load(Ordering::SeqCst);
+        if let Some(d) = deferred.take_if(|d| {
+            overlay
+                || failed
+                || update_ready
+                || leaving
+                || data.parked.is_some()
+                || !relax_compiler::run::is_warm_boot()
+                || d.document_due(active, active && frontend_loading())
+        }) {
+            opening_badges = d.open(&mut host);
+        }
         let visible = overlay
             || (has_window
                 && may_present
                 && (failed
                     || update_ready
                     || data.parked.is_some()
-                    || (active && !restarted)));
+                    || (active && !quiet)));
         // the window layer: the boot field the app's first frames go under, the warm-up
         // after its first present (until the JIT's readiness signal). An opaque overlay, a failure
         // or a stop takes it away. A later sustained UI wait brings the warm-up look back, below.
@@ -2594,7 +2796,8 @@ fn pump(
             stage => stage,
         };
         // the restart itself: the window goes to the start screen, in its badge layer
-        let leaving = LEAVING.load(Ordering::SeqCst);
+        opening_badges &= !host.badges();
+        let leaving = leaving && (!opening_badges || overlay || !lent_to_app || !has_window);
         if leaving {
             stage = Stage::Running;
             if leave_at.is_none() {
@@ -2606,8 +2809,8 @@ fn pump(
         // a backend without window layers: the start screen in the badge layer from the moment
         // the app has the window, so its first frames land under it; the first present fades in
         // (a window layer does this itself: `Stage`)
-        let veil_holds = !host.layers() && host.badges() && lent_to_app && active && !restarted && !overlay && !failed && host.field_mode();
-        if first_present && !active && !restarted && !host.layers() && host.badges() && lent_to_app {
+        let veil_holds = !host.layers() && host.badges() && lent_to_app && active && !quiet && !overlay && !failed && host.field_mode();
+        if first_present && !active && !quiet && !host.layers() && host.badges() && lent_to_app {
             arrive_at = Some(Instant::now());
         }
         let veil = if leaving {
@@ -2658,7 +2861,11 @@ fn pump(
             Some(RingAlert::PatchFailed) => patch_notice.as_deref(),
             _ => None,
         };
-        let ai_status = if running && ring && host.badges() {
+        // Until the first view, only the backend's capabilities are known.
+        // Keep listening to the same ring and wait signals while parked bare.
+        let capabilities = deferred.as_ref().map_or(0, |d| d.info.flags);
+        let check_ring = running && ring && (host.badges() || capabilities & makepad_hal::info_flags::WINDOW_BADGES != 0);
+        let ai_status = if check_ring {
             ai_watch.poll(Instant::now(), unix_now_ms())
         } else {
             None
@@ -2681,7 +2888,8 @@ fn pump(
         // The existing wait hook is the only idle check. No wait work (layout or drawing) until
         // it is armed. An app present (or an episode gap without a wait) ends the episode, and
         // with it the wait's look.
-        let can_wait = running && layers && !update_ready && patch_notice.is_none() && !action_failed
+        let can_wait = running && (layers || capabilities & makepad_hal::info_flags::WINDOW_LAYERS != 0)
+            && !update_ready && patch_notice.is_none() && !action_failed
             && document_errors.is_empty() && !matches!(alert, Some(RingAlert::RebuildFailed | RingAlert::UpdateReady));
         // ui_blocked_ns is the episode's: a load's thousands of short waits count as one wait
         // until the UI thread has been free for an episode gap (it drew a frame), so the look
@@ -2689,6 +2897,7 @@ fn pump(
         let waiting = can_wait && UI_WAIT_ARMED.load(Ordering::Acquire)
             && relax_compiler::postframe::ui_blocked_ns() > WAIT_AFTER.as_nanos() as u64;
         if waiting {
+            if let Some(d) = deferred.take() { opening_badges = d.open(&mut host); }
             want = Some(LayerWant::Waiting);
         }
         if waiting != wait_at.is_some() {
@@ -2726,8 +2935,11 @@ fn pump(
             *LEFT.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
             LEFT.1.notify_all();
         }
-        if running && ring && host.badges() {
+        if check_ring {
             let want = watch.look(host.dump_ms(), restart_asked).filter(|_| data.parked.is_none());
+            if want.is_some() || alert.is_some() || ai_status.is_some() {
+                if let Some(d) = deferred.take() { opening_badges = d.open(&mut host); }
+            }
             if inspect_open {
                 let summary = ring_detail.map(str::to_owned)
                     .unwrap_or_else(|| format!("JIT · {}", relax_boot::ring_summary(want, alert)));
@@ -3193,6 +3405,35 @@ fn pump(
     }
 }
 
+#[test]
+fn a_quick_app_skips_the_bundled_splash_but_still_checks_its_own_document() {
+    let mut views = Deferred {
+        info: Default::default(),
+        document: Document::bundled(),
+        icon: None,
+        since: Instant::now(),
+        started: None,
+    };
+    assert!(!views.document_due(true, false), "a warm link in progress keeps the window bare");
+    assert!(views.document_due(true, true), "a frontend load the app waits on needs the splash at once");
+    views.since = Instant::now() - WARM_LINK_STALL;
+    assert!(views.document_due(true, false), "a stalled link needs the splash");
+    views.started = Some(Instant::now());
+    assert!(!views.document_due(true, false), "the app's start after the hand-off keeps the window bare");
+    views.started = Some(Instant::now() - WARM_START_STALL);
+    assert!(views.document_due(true, false), "a late first present needs the splash");
+    assert!(!views.document_due(false, false), "the stall bounds no longer apply after present");
+    views.document.live = true;
+    assert!(views.document_due(false, false), "the app's live document can report diagnostics");
+}
+
+#[test]
+fn a_deferred_icon_tries_the_next_candidate_after_a_bad_png() {
+    let fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("android_host/resources/android/res/mipmap-mdpi/ic_launcher.png");
+    let icon = HostIcon::Png(b"invalid".to_vec(), vec![fallback].into_iter());
+    assert!(icon.decode().is_some());
+}
+
 #[cfg(test)]
 mod remembered_rect_tests {
     use super::{remembered_rect, window_state};
@@ -3402,7 +3643,7 @@ mod crash_offer_tests {
         std::fs::create_dir_all(&home).unwrap();
         let log = home.join("live.jsonl");
         std::env::set_var("RELAX_LIVE_LOG", &log);
-        let run = |domain, initial_failed| Some(Run { window: Id::NONE, spec: None, domain, initial_failed, retry: false, unnamed: false });
+        let run = |domain, initial_failed| Some(Run { window: Id::NONE, first: None, spec: None, domain, initial_failed, retry: false, unnamed: false });
         *state() = run(7, false);
         for _ in 0..2 {
             assert_eq!(sources_changed_after_failure(), Ok(AfterFailure::Offered));
@@ -3441,7 +3682,7 @@ mod crash_offer_tests {
     #[test]
     fn a_restart_ends_a_failed_builds_wait_for_its_retry() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let run = |retry| Some(Run { window: Id::NONE, spec: None, domain: 0, initial_failed: true, retry, unnamed: false });
+        let run = |retry| Some(Run { window: Id::NONE, first: None, spec: None, domain: 0, initial_failed: true, retry, unnamed: false });
         *state() = run(true);
         assert!(wait_for_retry(state()), "the window's retry compiles again");
         assert!(state().as_ref().is_some_and(|r| !r.retry && !r.initial_failed), "the retry is taken");

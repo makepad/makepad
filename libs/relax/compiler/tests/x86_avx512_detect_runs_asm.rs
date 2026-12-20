@@ -1,7 +1,7 @@
 // What `is_x86_feature_detected!` reports runs: a program that picks an AVX-512 kernel written with
 // `asm!` naming zmm registers when "avx512f" is detected (as pulp does) runs that kernel or the other
-// one, never one Relax cannot assemble (relax PR #114: Relax's assembler encodes no EVEX, so it reports
-// no AVX-512 features).
+// one, never one Relax cannot assemble (Relax's assembler encodes the F, VL, BW and DQ EVEX forms its
+// std reports; the extensions it does not encode report absent).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[inline(never)]

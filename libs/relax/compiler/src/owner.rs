@@ -39,14 +39,15 @@ pub enum Class {
     /// the program's threads (its main thread among them, in one FIFO: OWNERARCH.DESIGN.md step 6),
     /// patches, structural steps (loads, adopts), inspect
     Program = 2,
+    /// Speculative work. Never serves a dependency inside an owner pump.
+    Background = 3,
 }
-pub const CLASSES: usize = 3;
-const CLASS_OF: [Class; CLASSES] = [Class::Job, Class::Publish, Class::Program];
-/// The order the owner serves its lanes in (OWNERARCH.DESIGN.md §4: Job, Program, Publish)
-const SERVICE_ORDER: [usize; CLASSES] = [Class::Job as usize, Class::Program as usize, Class::Publish as usize];
-pub const CLASS_NAMES: [&str; CLASSES] = ["job", "publish", "program"];
+pub const CLASSES: usize = 4;
+const CLASS_OF: [Class; CLASSES] = [Class::Job, Class::Publish, Class::Program, Class::Background];
+const SERVICE_ORDER: [usize; CLASSES] = [Class::Job as usize, Class::Program as usize, Class::Publish as usize, Class::Background as usize];
+pub const CLASS_NAMES: [&str; CLASSES] = ["job", "publish", "program", "background"];
 /// makepad inspect's timeline span names of the owner's service, by class
-const SERVE_NAMES: [&str; CLASSES] = ["serve job", "serve publish", "serve program"];
+const SERVE_NAMES: [&str; CLASSES] = ["serve job", "serve publish", "serve program", "serve background"];
 
 impl Class {
     /// a publish: never refused, served inside pumps
@@ -97,6 +98,9 @@ const OWNER_MAIN_SPIN_US: u32 = 1000;
 static SPIN_PER_US: AtomicU32 = AtomicU32::new(0);
 
 fn calibrate() {
+    // When the requester and owner share one CPU, spinning delays the
+    // thread whose progress ends the wait.
+    if makepad_cpu_budget::machine_cores() == 1 { return; }
     static PROBE: AtomicU32 = AtomicU32::new(0);
     const N: u32 = 4000;
     let mut best = u128::MAX;
@@ -124,8 +128,13 @@ struct Req {
     site: &'static std::panic::Location<'static>,
     /// requester (os thread id)
     from: u64,
-    /// asked by background work (a Publish or Job of one of Relax's
-    /// own threads): the I-PURE census counts what it runs (`pure_note`)
+    /// Captured on the requester. A domain can stop while this request is queued.
+    ui: bool,
+    /// One structural step of a loader. Never run in a pump.
+    loader: bool,
+    /// Number of requests that can still pass this background step.
+    passes: Cell<Option<usize>>,
+    /// Asked by background work: the I-PURE census counts what it runs (`pure_note`).
     bg: bool,
     /// the requester's query context
     ctx: *const (),
@@ -186,18 +195,20 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 /// The owner thread ends when no request is left (`stop`).
 static STOP: AtomicBool = AtomicBool::new(false);
 static OWNER_JOIN: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
-/// Program requests queued: long work on the owner stops for them (program_waiting, request_waiting)
+/// Foreground Program requests queued. A demand front never gives way to a loader.
 static FOREGROUND: AtomicU32 = AtomicU32::new(0);
-/// the main thread's requests queued
+/// All queued work ahead of the Background lane, including posts and loaders.
+static PRIORITY_QUEUED: AtomicU32 = AtomicU32::new(0);
+/// queued requests of the main thread and interactive domains
 static MAIN_QUEUED: AtomicU32 = AtomicU32::new(0);
-/// the main thread's queued publish requests (its lazy compiles' finishes): served first (pick)
+/// those threads' queued publishes (their lazy compiles' finishes): served first (pick)
 static MAIN_PUBLISH: AtomicU32 = AtomicU32::new(0);
 /// Job requests queued that a thread waits for (not posted ones, nor probes of a free owner): long
 /// work stops for them too (request_waiting)
 static JOBS_WAITING: AtomicU32 = AtomicU32::new(0);
 /// requests queued (any class): the idle owner spins on it
 static QUEUED_N: AtomicU32 = AtomicU32::new(0);
-/// the owner sleeps on WAKE (a push then notifies it; otherwise it is spinning or busy)
+/// Only the owner waits on WAKE, either in its outer loop or a nested pump.
 static OWNER_ASLEEP: AtomicBool = AtomicBool::new(false);
 /// the owner is inside `serve` (a heuristic only: the requesters' spin budget reads it)
 static OWNER_SERVING: AtomicBool = AtomicBool::new(false);
@@ -595,8 +606,7 @@ thread_local! {
     static SERVING_REQ: Cell<usize> = const { Cell::new(0) };
     /// a publish runs on this thread (`publish`: PUB_STRICT, `publish_or_bail`: PUB_BAIL, 0: none)
     static PUBLISHING: Cell<u8> = const { Cell::new(0) };
-    /// this thread is one of Relax's own (run-*, gandalf*), not the program's (None: not looked up)
-    static RELAX_THREAD: Cell<Option<bool>> = const { Cell::new(None) };
+    static RELAX_THREAD: Cell<Option<Worker>> = const { Cell::new(None) };
 }
 
 // ------------------------------------------------------------ I-PURE census
@@ -622,24 +632,58 @@ pub const PURE_NAMES: [&str; PURE_N] = ["bg_fronts", "bg_evals", "bg_jit_calls",
 pub static PURE_BAILS: [AtomicU64; PURE_N] = [const { AtomicU64::new(0) }; PURE_N];
 pub static PURE_AT_PRESENT: [AtomicU64; PURE_N] = [const { AtomicU64::new(0) }; PURE_N];
 
-fn relax_thread() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Worker { Program, Compiler, Prewarm }
+
+fn relax_thread() -> Worker {
     RELAX_THREAD
         .try_with(|r| match r.get() {
-            Some(b) => b,
+            Some(worker) => worker,
             None => {
+                #[cfg(unix)]
+                let mut buf = [0; 64];
+                #[cfg(unix)]
+                let name = {
+                    let len = crate::os::thread::own_name(&mut buf);
+                    std::str::from_utf8(&buf[..len]).unwrap_or_default()
+                };
+                #[cfg(windows)]
                 let name = crate::os::thread::name(me());
-                let b = name.starts_with("run-") || name.starts_with("gandalf");
-                r.set(Some(b));
-                b
+                // pool::scope uses run-jit-* workers even for a host prewarm.
+                let worker = if name.starts_with("jit-o3-prewarm") || name.starts_with("o3-")
+                    || name.starts_with("run-o3-") || name.starts_with("run-jit-") || name.starts_with("pool-") {
+                    Worker::Prewarm
+                } else if name.starts_with("run-") || name.starts_with("gandalf") {
+                    Worker::Compiler
+                } else {
+                    Worker::Program
+                };
+                r.set(Some(worker));
+                worker
             }
         })
-        .unwrap_or(false)
+        .unwrap_or(Worker::Program)
+}
+
+/// A prewarm worker can execute JIT code without running an interactive domain.
+pub(crate) fn background_thread() -> bool {
+    is_owner() || relax_thread() != Worker::Program && !foreground_thread()
+}
+
+/// A domain thread may have inherited the name of the host that started it.
+pub(crate) fn foreground_thread() -> bool {
+    !is_owner() && (crate::jit::MAIN_TID.load(Ordering::Relaxed) == crate::os::thread::current()
+        || crate::domain::foreground_domain() && relax_thread() != Worker::Prewarm)
 }
 
 fn is_background_request(class: Class) -> bool {
     match class {
-        Class::Publish | Class::Job => relax_thread(),
-        _ => false,
+        Class::Background => true,
+        // A shared pool worker may instead be doing a job promoted by a waiter.
+        // Consult the current job on each request, even with its thread name cached.
+        Class::Program => relax_thread() == Worker::Prewarm && !foreground_thread()
+            && (crate::pool::current_job_label().is_none() || crate::pool::current_class() == makepad_cpu_budget::BACKGROUND),
+        Class::Publish | Class::Job => background_thread(),
     }
 }
 
@@ -720,6 +764,12 @@ fn resume_said(p: Box<dyn std::any::Any + Send>) -> ! {
 #[inline]
 #[track_caller]
 pub fn forbid_in_publish(what: &'static str, slot: u32) {
+    forbid_in_publish_at(std::panic::Location::caller(), what, slot)
+}
+
+/// `forbid_in_publish` for what the code at `at` asks for.
+#[inline]
+fn forbid_in_publish_at(at: &'static std::panic::Location<'static>, what: &'static str, slot: u32) {
     match PUBLISHING.try_with(|p| p.get()).unwrap_or(0) {
         0 => {}
         PUB_BAIL => {
@@ -747,7 +797,6 @@ pub fn forbid_in_publish(what: &'static str, slot: u32) {
         _ => {
             // said here, before it unwinds: on the owner the panic hook is silent (a request's
             // panic resumes in its requester, where no hook runs)
-            let at = std::panic::Location::caller();
             eprintln!("relax: BUG: {} inside a publish to the compiler's owner at {}:{} (rule I-PUB), slot {}", what, at.file(), at.line(), slot);
             crate::inspect::flightrec::event("ipub.violation", what, slot as u64, at.line() as u64);
             // (with the stack: where the publish was entered from)
@@ -787,7 +836,7 @@ pub fn publish<R>(f: impl FnOnce() -> R) -> R {
 
 /// `publish`, one copy for every closure.
 fn publish_dyn(site: &'static std::panic::Location<'static>, run: &mut dyn FnMut()) {
-    let ran = request_dyn(site, Class::Publish, None, false, false, &mut || {
+    let ran = request_dyn(site, Class::Publish, None, Request::Normal, false, &mut || {
         let _p = Publishing::enter(PUB_STRICT);
         run()
     });
@@ -815,7 +864,7 @@ fn publish_or_bail_dyn(site: &'static std::panic::Location<'static>, run: &mut d
         return Ok(());
     }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let ran = request_dyn(site, Class::Publish, None, false, false, &mut || {
+        let ran = request_dyn(site, Class::Publish, None, Request::Normal, false, &mut || {
             let _p = Publishing::enter(PUB_BAIL);
             let _ = take_needs();
             let _clear = ClearNeeds;
@@ -941,28 +990,30 @@ pub fn for_main() -> bool {
     main != 0 && if is_owner() { serving().1 == main } else { me() == main }
 }
 
-/// A program request waits now (a program thread's, a live patch's or its landing check, a structural
-/// step, inspect), or the publish that finishes the main thread's lazy compile: a lazy compile
-/// front gives the owner back for either (may_yield), and long work stops for them (request_waiting).
-/// (Stopping for the main thread's alone, a live session's landing checks waited 565-747 ms behind
-/// a mid-run write, whose startup manifest held the owner 1-6 s.)
+/// A Job, Program or Publish is queued. Background work can yield at each
+/// checkpoint without entering the queue or taking its lock.
 pub fn program_waiting() -> bool {
+    PRIORITY_QUEUED.load(Ordering::Relaxed) != 0
+}
+
+/// A demand front must not give way to a loader or a background publish.
+fn demand_waiting() -> bool {
     FOREGROUND.load(Ordering::Relaxed) + MAIN_PUBLISH.load(Ordering::Relaxed) > 0
 }
 
-/// A main-thread request is queued: an install-ahead batch gives the owner back between links.
+/// A UI request is queued: an install-ahead batch gives the owner back between links.
 pub(crate) fn main_waiting() -> bool {
     MAIN_QUEUED.load(Ordering::Relaxed) + MAIN_PUBLISH.load(Ordering::Relaxed) > 0
 }
 
 /// A request waits now that long work on the owner (the cache's mid-run writes, the settle
-/// rebuild) gives the owner back for, at its next check: what `program_waiting` counts, or a Job
+/// rebuild) gives the owner back for, at its next check: what `demand_waiting` counts, or a Job
 /// a thread waits for (a back end's constant or static, a report, inspect). Background publishes,
 /// posted requests and probes of a free owner (`call_within` 0, which are withdrawn rather than
 /// waited for) wait for the work to end. (A startup write held the owner 4.7 s with a
 /// back end's Job queued, since it stopped only for program requests.)
 pub fn request_waiting() -> bool {
-    program_waiting() || JOBS_WAITING.load(Ordering::Relaxed) > 0
+    demand_waiting() || JOBS_WAITING.load(Ordering::Relaxed) > 0
 }
 
 /// What the owner serves now (diagnostics): "idle", or the class and its requester's name.
@@ -1088,7 +1139,7 @@ pub(crate) fn stop() {
     STOP.store(true, Ordering::SeqCst);
     {
         let _q = Q.lock().unwrap_or_else(|e| e.into_inner());
-        WAKE.notify_all();
+        WAKE.notify_one();
     }
     if let Some(thread) = OWNER_JOIN.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = thread.join();
@@ -1108,21 +1159,55 @@ pub(crate) fn void_posts() {
     Q.lock().unwrap_or_else(|e| e.into_inner()).void = true;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request { Normal, Demand, Load }
+
+/// Job and Publish can release resources an owner pump is waiting for.
+/// Only independent program work can move to the speculative lane.
+fn classify(class: Class) -> (Class, bool) {
+    let bg = is_background_request(class);
+    if bg && class == Class::Program && !exit_active() && crate::jit::paused_for() != crate::os::thread::current() {
+        (Class::Background, true)
+    } else {
+        (class, bg)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOAD_MAX_CPU: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One complete loader transaction. Go back through the queue for every step,
+/// even on a host where the desktop thread is not MAIN_TID.
+#[track_caller]
+pub(crate) fn load<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    let f = || {
+        let start = relax_session::clock::cpu_ns();
+        let result = f();
+        let elapsed = relax_session::clock::cpu_ns().saturating_sub(start);
+        LOAD_MAX_CPU.with(|n| n.set(n.get().max(elapsed)));
+        result
+    };
+    request(std::panic::Location::caller(), Class::Program, None, Request::Load, false, f).unwrap()
+}
+
 /// Runs `f` on the owner thread and returns its result (its panic resumes here). On the owner it
 /// runs at once (nested: constant evaluation's JIT code compiling what it calls). The caller
 /// waits, so `f` may borrow its locals (as `std::thread::scope`'s threads do).
 #[track_caller]
 pub fn call<R>(class: Class, f: impl FnOnce() -> R) -> R {
-    request(std::panic::Location::caller(), class, None, false, false, f).unwrap()
+    request(std::panic::Location::caller(), class, None, Request::Normal, false, f).unwrap()
 }
 
 /// `call` for a program thread's lazy compile front: served outermost, it may give the owner back
 /// instead of waiting there for a build another thread runs while program requests queue behind
 /// it (`yield_for_build`). None: it did, and that build has ended since; the caller asks again. The
-/// main thread's front is never given back (it would queue behind the requests it let go first).
+/// UI's front is never given back (it would queue behind the requests it let go first).
 #[track_caller]
 pub fn call_or_yield<R>(class: Class, f: impl FnOnce() -> R) -> Option<R> {
-    request(std::panic::Location::caller(), class, None, true, false, f)
+    request(std::panic::Location::caller(), class, None, Request::Demand, false, f)
 }
 
 /// `call`, unless the owner has not started it within `ms`: then it is withdrawn (None).
@@ -1130,16 +1215,16 @@ pub fn call_or_yield<R>(class: Class, f: impl FnOnce() -> R) -> Option<R> {
 pub fn call_within<R>(class: Class, ms: u64, f: impl FnOnce() -> R) -> Option<R> {
     // (at least 2 ms: an idle owner picks a request up in microseconds; 0 means "only if the
     // owner is free now": a probe, which long work does not give way for)
-    request(std::panic::Location::caller(), class, Some(std::time::Instant::now() + std::time::Duration::from_millis(ms.max(2))), false, ms == 0, f)
+    request(std::panic::Location::caller(), class, Some(std::time::Instant::now() + std::time::Duration::from_millis(ms.max(2))), Request::Normal, ms == 0, f)
 }
 
 /// `request_dyn` for a closure's result. Generic only here: `f` is compiled once, in the closure
 /// both the owner's own path and the queued one call.
 #[inline]
-fn request<R>(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, f: impl FnOnce() -> R) -> Option<R> {
+fn request<R>(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, kind: Request, probe: bool, f: impl FnOnce() -> R) -> Option<R> {
     let mut f = Some(f);
     let mut out: Option<R> = None;
-    if !request_dyn(site, class, deadline, yields, probe, &mut || out = Some((f.take().unwrap())())) {
+    if !request_dyn(site, class, deadline, kind, probe, &mut || out = Some((f.take().unwrap())())) {
         return None;
     }
     Some(out.unwrap())
@@ -1148,18 +1233,18 @@ fn request<R>(site: &'static std::panic::Location<'static>, class: Class, deadli
 /// Runs `run` on the owner, for every caller and result type (one copy): at once on the owner,
 /// queued from any other thread. False when the request was withdrawn or given back (`run` did not
 /// run), and the caller asks again.
-fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, run: &mut dyn FnMut()) -> bool {
-    forbid_in_publish("a request", u32::MAX);
+fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, kind: Request, probe: bool, run: &mut dyn FnMut()) -> bool {
+    forbid_in_publish_at(site, "a request", u32::MAX);
     debug_assert!(!NO_WAIT.try_with(|n| n.get()).unwrap_or(false), "relax: a request to the compiler's owner on a JIT call's path (rule I-CALL: rt_hot waits for nothing)");
     if is_owner() || CHILD.load(Ordering::Relaxed) {
         run();
         return true;
     }
-    request_queued(site, class, deadline, yields, probe, run)
+    request_queued(site, class, deadline, kind, probe, run)
 }
 
 /// `request_dyn` past the owner's own path.
-fn request_queued(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, run: &mut dyn FnMut()) -> bool {
+fn request_queued(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, kind: Request, probe: bool, run: &mut dyn FnMut()) -> bool {
     assert_no_leaf("a request to the compiler's owner");
     // the owner may wait for that read to take a front write: a waited request here deadlocks
     debug_assert!(!crate::run::capturing(), "relax: an owner request from the collected capture under its front read ({site})");
@@ -1173,7 +1258,9 @@ fn request_queued(site: &'static std::panic::Location<'static>, class: Class, de
     // SAFETY: the request is done (or withdrawn) before this frame returns; the owner runs the
     // closure only between this push and the Done store
     let run: *mut (dyn FnMut() + 'static) = unsafe { std::mem::transmute(run) };
+    let (class, bg) = classify(class);
     let on_main = crate::jit::MAIN_TID.load(Ordering::Relaxed) == me();
+    let ui = !bg && kind != Request::Load && !probe && foreground_thread();
     let main_after = on_main && matches!(class, Class::Program | Class::Publish) && crate::jit::FIRST_PRESENT.load(Ordering::Acquire) && !crate::jit::QUIT_SEEN.load(Ordering::Relaxed);
     let main_wait = main_after && class == Class::Program;
     // a thread waiting for its work on the owner is not a compile job meanwhile (an allocator
@@ -1185,7 +1272,8 @@ fn request_queued(site: &'static std::panic::Location<'static>, class: Class, de
         class,
         site,
         from: me(),
-        bg: is_background_request(class),
+        ui,
+        bg,
         ctx: crate::query::context_ptr(),
         rec: crate::jit::main_rec_target(),
         job: crate::pool::current_job(),
@@ -1194,9 +1282,11 @@ fn request_queued(site: &'static std::panic::Location<'static>, class: Class, de
         panic_at: Cell::new(crate::lifeline::NO_PANIC_AT),
         waited: true,
         probe,
-        yields: yields && !on_main,
+        yields: kind == Request::Demand && !ui,
+        loader: kind == Request::Load,
+        passes: Cell::new(None),
         yielded: Cell::new(None),
-        waiter_class: thread_class(),
+        waiter_class: if ui { makepad_cpu_budget::INTERACTIVE } else { thread_class() },
         reader: crate::jit::front_reads_held() > 0,
         t_push: if class == Class::Program && on_main { crate::jit::wall_ns().max(1) } else { 0 },
         t_main: if main_after { crate::jit::wall_ns().max(1) } else { 0 },
@@ -1216,16 +1306,14 @@ fn request_queued(site: &'static std::panic::Location<'static>, class: Class, de
     let behind_rt = req.t_push != 0 && crate::jit::RT_STEPS_ON.load(Ordering::Relaxed) > 0;
     let t_req = std::time::Instant::now();
     let t0 = if main_wait { crate::jit::wall_ns() } else { 0 };
-    if req.t_push != 0 {
-        crate::postframe::ui_wait_begin();
-    }
+    let ui_wait = ui.then(crate::postframe::ui_wait);
     push(&req as *const Req as usize, class);
     let withdrawn = {
         let _w = crate::waits::begin(crate::waits::Kind::Owner, class as u64, OWNER_TID.load(Ordering::Relaxed), CLASS_NAMES[class as usize]);
         wait(&req, deadline)
     };
+    drop(ui_wait);
     if req.t_push != 0 {
-        crate::postframe::ui_wait_end();
         let now = crate::jit::wall_ns();
         let w = now.saturating_sub(req.t_push);
         let done = req.t_done.load(Ordering::Relaxed);
@@ -1312,14 +1400,14 @@ fn request_queued(site: &'static std::panic::Location<'static>, class: Class, de
 /// Posts `f` to the owner and returns at once (it runs later, in class order).
 #[track_caller]
 pub fn post(class: Class, f: impl FnOnce() + Send + 'static) {
-    if is_owner() {
+    if is_owner() && class != Class::Background {
         f();
         return;
     }
     post_queued(class, f);
 }
 
-/// `post`, but queued also when called on the owner (`post` runs `f` at once there): work the
+/// `post`, but queued also on the owner for every class: work the
 /// owner hands itself for later, after the requests waiting now.
 #[track_caller]
 pub fn post_queued(class: Class, f: impl FnOnce() + Send + 'static) {
@@ -1335,12 +1423,14 @@ fn post_dyn(site: &'static std::panic::Location<'static>, class: Class, mut run:
     }
     start();
     let run: Box<dyn FnMut()> = run;
+    let (class, bg) = classify(class);
     let req = Box::new(Req {
         run: Box::into_raw(run),
         class,
         site,
         from: me(),
-        bg: is_background_request(class),
+        ui: !bg && foreground_thread(),
+        bg,
         ctx: std::ptr::null(),
         rec: std::ptr::null(),
         job: None,
@@ -1350,6 +1440,8 @@ fn post_dyn(site: &'static std::panic::Location<'static>, class: Class, mut run:
         waited: false,
         probe: false,
         yields: false,
+        loader: false,
+        passes: Cell::new(None),
         yielded: Cell::new(None),
         waiter_class: makepad_cpu_budget::INTERACTIVE,
         reader: false,
@@ -1372,32 +1464,42 @@ fn push(r: usize, class: Class) {
     }
     // a lane grows in the kept heap, whichever phase the requester is in
     crate::zone_alloc::kept_with(|| q.lanes[class as usize].push_back(r));
+    if class != Class::Background {
+        PRIORITY_QUEUED.fetch_add(1, Ordering::Relaxed);
+    }
     if class == Class::Program {
-        FOREGROUND.fetch_add(1, Ordering::Relaxed);
-        if from_main(r) {
+        // SAFETY: the queue lock keeps the queued request alive.
+        if !unsafe { (*(r as *const Req)).loader } { FOREGROUND.fetch_add(1, Ordering::Relaxed); }
+        if from_ui(r) {
             MAIN_QUEUED.fetch_add(1, Ordering::Relaxed);
         }
-    } else if class == Class::Publish && from_main(r) {
+    } else if class == Class::Publish && from_ui(r) {
         MAIN_PUBLISH.fetch_add(1, Ordering::Relaxed);
     } else if class == Class::Job && job_waited(r) {
         JOBS_WAITING.fetch_add(1, Ordering::Relaxed);
     }
     QUEUED_N.fetch_add(1, Ordering::SeqCst);
-    // makepad inspect's timeline: this thread ends the owner's idle wait, spinning or asleep (owner_loop)
+    // The owner sets ASLEEP under Q before waiting. A wake can preempt a
+    // background producer immediately. Leave the queue available to both
+    // the owner and any foreground caller before that handoff.
+    let wake = OWNER_ASLEEP.load(Ordering::SeqCst);
+    drop(q);
     crate::inspect::timeline::relax_wake(&WAKE as *const Condvar as usize);
-    if OWNER_ASLEEP.load(Ordering::SeqCst) {
-        WAKE.notify_all();
-    }
+    if wake { WAKE.notify_one(); }
 }
 
 fn dequeued(class: usize, r: usize) {
     QUEUED_N.fetch_sub(1, Ordering::SeqCst);
+    if class != Class::Background as usize {
+        PRIORITY_QUEUED.fetch_sub(1, Ordering::Relaxed);
+    }
     if class == Class::Program as usize {
-        FOREGROUND.fetch_sub(1, Ordering::Relaxed);
-        if from_main(r) {
+        // SAFETY: the queue lock keeps the dequeued request alive.
+        if !unsafe { (*(r as *const Req)).loader } { FOREGROUND.fetch_sub(1, Ordering::Relaxed); }
+        if from_ui(r) {
             MAIN_QUEUED.fetch_sub(1, Ordering::Relaxed);
         }
-    } else if class == Class::Publish as usize && from_main(r) {
+    } else if class == Class::Publish as usize && from_ui(r) {
         MAIN_PUBLISH.fetch_sub(1, Ordering::Relaxed);
     } else if class == Class::Job as usize && job_waited(r) {
         JOBS_WAITING.fetch_sub(1, Ordering::Relaxed);
@@ -1416,11 +1518,10 @@ fn job_waited(r: usize) -> bool {
     is_waited(r) && !unsafe { (*(r as *const Req)).probe }
 }
 
-/// A queued request asked by the program's main thread.
-fn from_main(r: usize) -> bool {
+/// A request asked by the program's main thread or an interactive domain.
+fn from_ui(r: usize) -> bool {
     // SAFETY: a queued request stays alive until the owner releases it
-    let from = unsafe { (*(r as *const Req)).from };
-    from != 0 && from == crate::jit::MAIN_TID.load(Ordering::Relaxed)
+    unsafe { (*(r as *const Req)).ui }
 }
 
 /// Waits for `req` to be done; true: withdrawn at the deadline before it started.
@@ -1495,23 +1596,49 @@ fn pick(q: &mut Queue, mode: Mode) -> Option<usize> {
         e => (e, false),
     };
     let helper = EXIT_HELPER.load(Ordering::Acquire);
-    // The UI (main) thread's own requests go first, ahead of every other program thread's and every
-    // background publish: it waits with no frame meanwhile, and its lazy compile's finish is a
-    // publish that queued behind the O2/O3 workers' takes (a large app's cold start: seconds of UI waits
-    // behind background work). A pump serves only its publish (Class::keeps_job), as for any requester.
-    if only == 0 && MAIN_QUEUED.load(Ordering::Relaxed) + MAIN_PUBLISH.load(Ordering::Relaxed) > 0 {
+    // Interactive domains pass other program threads and background publishes.
+    // A pump serves only their publishes (Class::keeps_job), as for any requester.
+    if only == 0 && main_waiting() {
         for c in [Class::Program as usize, Class::Publish as usize] {
             if mode == Mode::Pump && !CLASS_OF[c].keeps_job() {
                 continue;
             }
             let lane = &mut q.lanes[c];
-            if let Some(i) = lane.iter().position(|r| from_main(*r)) {
+            if let Some(i) = lane.iter().position(|r| from_ui(*r)) {
                 let r = lane.remove(i).unwrap();
                 dequeued(c, r);
                 if i > 0 || q.lanes.iter().enumerate().any(|(k, l)| k != c && !l.is_empty()) {
                     MAIN_AHEAD.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(r);
+            }
+        }
+    }
+    // Program threads on an embedded host need not be MAIN_TID. Let their
+    // calls and installs pass a loader or a prewarm publish. Bound passes
+    // by the queue at the first turn so new arrivals cannot starve the head.
+    if only == 0 && q.lanes[Class::Job as usize].is_empty() {
+        let lanes = if mode == Mode::Top { &[Class::Program, Class::Publish][..] } else { &[Class::Publish][..] };
+        if let Some(head) = lanes.iter().find_map(|&c| q.lanes[c as usize].front().copied()) {
+            // SAFETY: the queue lock keeps each request alive until removal.
+            let req = unsafe { &*(head as *const Req) };
+            if req.loader || req.bg || req.waiter_class == makepad_cpu_budget::BACKGROUND {
+                let left = req.passes.get().unwrap_or_else(|| lanes.iter().map(|&c| q.lanes[c as usize].len()).sum());
+                if left > 0 {
+                    for &c in lanes {
+                        let lane = &mut q.lanes[c as usize];
+                        if let Some(i) = lane.iter().position(|&r| {
+                            // SAFETY: Q is held here too.
+                            let r = unsafe { &*(r as *const Req) };
+                            !r.loader && !r.bg && r.waited && !r.probe && r.waiter_class != makepad_cpu_budget::BACKGROUND
+                        }) {
+                            req.passes.set(Some(left - 1));
+                            let r = lane.remove(i).unwrap();
+                            dequeued(c as usize, r);
+                            return Some(r);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1529,6 +1656,8 @@ fn pick(q: &mut Queue, mode: Mode) -> Option<usize> {
         }
     }
     for c in SERVICE_ORDER {
+        // A pause or exit may have held back other program requests.
+        if c == Class::Background as usize && program_waiting() { break; }
         // a pump serves only what the awaited thread may be waiting for: a job's request, a
         // publish. Never a program thread's request: it opens builds of its own on top of the
         // request that pumps -- which holds its own state open meanwhile (a game hung
@@ -1766,7 +1895,7 @@ fn owner_loop() {
                 hook();
             }
         }
-        main_last = from_main(r);
+        main_last = from_ui(r);
         serve(r, void);
         crate::lifeline::beat();
         // between top-level requests: the vtables made for real-time trait-object types
@@ -1945,7 +2074,7 @@ fn stack_blocked() -> ! {
 /// session's landing checks waited 374-583 ms behind an app thread's front that waited there for
 /// its callees' back ends, 2026-11-04.)
 pub fn may_yield() -> bool {
-    is_owner() && !nested() && program_waiting() && with_serving(|r| r.yields).unwrap_or(false)
+    is_owner() && !nested() && demand_waiting() && with_serving(|r| r.yields).unwrap_or(false)
 }
 
 /// The owner serves a request whose requester holds a front read: a front write for it would
@@ -1984,7 +2113,7 @@ fn thread_class() -> u8 {
 /// Interactive, on the owner the requester's class counts. Never Background: a Background job that
 /// waits may have a program thread waiting for it by now, whose class came after this wait began.
 pub(crate) fn waiter_class() -> u8 {
-    if for_main() {
+    if foreground_thread() {
         return makepad_cpu_budget::INTERACTIVE;
     }
     with_serving(|r| r.waiter_class).unwrap_or_else(thread_class).min(makepad_cpu_budget::VISIBLE)
@@ -2004,7 +2133,7 @@ pub fn wake() {
         return;
     }
     let _q = Q.lock().unwrap_or_else(|e| e.into_inner());
-    WAKE.notify_all();
+    WAKE.notify_one();
 }
 
 /// The process is ending on this thread: from now on the owner serves only its requests and its
@@ -2111,6 +2240,71 @@ pub fn fork_child() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn background_waits_for_every_other_owner_lane() {
+        isolated_test!(background_waits_for_every_other_owner_lane);
+        use Class::*;
+        // The abort reporter's warm-up may also have queued its Job probe.
+        let check = || {
+            let q = Q.lock().unwrap();
+            let n = q.lanes[..Background as usize].iter().map(VecDeque::len).sum::<usize>();
+            assert_eq!(PRIORITY_QUEUED.load(Ordering::Relaxed) as usize, n);
+            assert_eq!(program_waiting(), n != 0);
+        };
+        let (send, received) = std::sync::mpsc::channel();
+        call(Program, || {
+            for class in [Background, Program, Publish, Job] {
+                let send = send.clone();
+                post_queued(class, move || send.send(serving().0).unwrap());
+                check();
+            }
+            assert_eq!(queued_in(Background), 1);
+        });
+        // A final request in the same FIFO fences the posted closures.
+        call(Background, check);
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [Job, Program, Publish, Background]);
+    }
+
+    #[test]
+    fn prewarm_workers_yield_program_work_but_keep_pump_dependencies() {
+        isolated_test!(prewarm_workers_yield_program_work_but_keep_pump_dependencies);
+        for name in ["jit-o3-prewarm", "o3-baseline", "run-o3-base-1", "pool-1", "run-jit-1"] {
+            std::thread::Builder::new().name(name.into()).spawn(move || {
+                assert!(background_thread(), "{name}");
+                assert!(!foreground_thread());
+                for (asked, expected) in [(Class::Program, Class::Background), (Class::Job, Class::Job), (Class::Publish, Class::Publish)] {
+                    let served = call(asked, || (serving().0, SERVING_BG.with(Cell::get)));
+                    assert_eq!(served, (expected, true), "{name}");
+                }
+                if name == "run-jit-1" {
+                    let job = crate::pool::CurrentJob::new(makepad_cpu_budget::BACKGROUND, "test");
+                    assert_eq!(call(Class::Program, || serving().0), Class::Background);
+                    job.control().reclass(makepad_cpu_budget::INTERACTIVE);
+                    assert_eq!(call(Class::Program, || serving().0), Class::Program);
+                }
+            }).unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_domain_publish_passes_an_ordinary_program_request() {
+        isolated_test!(a_domain_publish_passes_an_ordinary_program_request);
+        let (send, received) = std::sync::mpsc::channel();
+        call(Class::Program, || {
+            let first = send.clone();
+            post_queued(Class::Program, move || first.send(serving().0).unwrap());
+            std::thread::Builder::new().name("domain-main".into()).spawn(move || {
+                crate::domain::register_boot("fixture", 0x7100_0000);
+                assert_ne!(me(), crate::jit::MAIN_TID.load(Ordering::Relaxed));
+                assert!(foreground_thread());
+                post_queued(Class::Publish, move || send.send(serving().0).unwrap());
+            }).unwrap().join().unwrap();
+            assert!(main_waiting());
+        });
+        call(Class::Background, || assert!(!main_waiting()));
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [Class::Publish, Class::Program]);
+    }
+
     /// A game's hang (2026-10-21): the owner, serving a main-thread request, pumped
     /// inside it (a query latch) and took a queued background request -- a speculative build --
     /// which reached the slot lock the outer request held. A pump serves Job and Publish requests
@@ -2165,7 +2359,8 @@ mod tests {
                     SECTIONS.fetch_add(1, Ordering::SeqCst);
                     std::thread::yield_now();
                 }
-                (SECTIONS.load(Ordering::SeqCst), program_waiting(), JOBS_WAITING.load(Ordering::SeqCst) > 0)
+                assert!(program_waiting(), "the queued Job must block the background lane");
+                (SECTIONS.load(Ordering::SeqCst), demand_waiting(), JOBS_WAITING.load(Ordering::SeqCst) > 0)
             })
         });
         while !RUNNING.load(Ordering::SeqCst) {
@@ -2510,6 +2705,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&STARTED, std::sync::Once::new());
     reset(&STOP, AtomicBool::new(false));
     reset(&FOREGROUND, AtomicU32::new(0));
+    reset(&PRIORITY_QUEUED, AtomicU32::new(0));
     reset(&MAIN_QUEUED, AtomicU32::new(0));
     reset(&MAIN_PUBLISH, AtomicU32::new(0));
     reset(&JOBS_WAITING, AtomicU32::new(0));

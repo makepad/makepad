@@ -23,67 +23,36 @@ const DECIMAL_PAIRS: &[u8; 200] = b"\
       6061626364656667686970717273747576777879\
       8081828384858687888990919293949596979899";
 
-/// Port of real core's `_fmt_inner` (library/core/src/fmt/num.rs): four decimals per step from the pair
-/// table, then two, then the last one, right-aligned below `out + end`; returns the first written
-/// index (the caller's buffer holds every decimal of `$T` below `end`).
-/// `$Unsigned` arithmetic: u32 for values that fit (real core formats u8..u32 at their width), else u64.
-/// Unchecked accesses where real core states the bounds (`assert_unchecked(offset >= 4)`, the pair
-/// indices below 100 from `% 1_00_00 / 100` and `% 100`, which its optimiser proves).
-macro_rules! dec_inner {
-    ($name:ident, $T:ty) => {
-        unsafe fn $name(n: $T, out: *mut u8, end: usize) -> usize {
-            let mut offset = end;
-            let mut remain = n;
-            let pairs = DECIMAL_PAIRS.as_ptr();
-            while remain > 999 {
-                offset -= 4;
-                let quad = remain % 1_00_00;
-                remain /= 1_00_00;
-                let pair1 = (quad / 100) as usize;
-                let pair2 = (quad % 100) as usize;
-                // SAFETY: 20 bytes hold any u64's 20 decimals and the loop writes 4 more only
-                // while at least 4 decimals remain (offset >= 4); pair1, pair2 < 100
-                unsafe {
-                    *out.add(offset) = *pairs.add(pair1 * 2);
-                    *out.add(offset + 1) = *pairs.add(pair1 * 2 + 1);
-                    *out.add(offset + 2) = *pairs.add(pair2 * 2);
-                    *out.add(offset + 3) = *pairs.add(pair2 * 2 + 1);
-                }
-            }
-            if remain > 9 {
-                offset -= 2;
-                let pair = (remain % 100) as usize;
-                remain /= 100;
-                // SAFETY: two more decimals fit (see above); pair < 100
-                unsafe {
-                    *out.add(offset) = *pairs.add(pair * 2);
-                    *out.add(offset + 1) = *pairs.add(pair * 2 + 1);
-                }
-            }
-            if remain != 0 || n == 0 {
-                offset -= 1;
-                let last = (remain & 15) as usize;
-                // SAFETY: one more decimal fits; last < 10
-                unsafe { *out.add(offset) = *pairs.add(last * 2 + 1) };
-            }
-            offset
+/// Write backwards from `end`. The caller provides enough room for the digits of `n`.
+unsafe fn dec_u64(mut n: u64, out: *mut u8, mut end: usize) -> usize {
+    let pairs = DECIMAL_PAIRS.as_ptr();
+    // SAFETY: Each step consumes two decimal places. The last step writes one or
+    // two digits, including a single zero for zero. Every pair index is below 100.
+    unsafe {
+        while n >= 100 {
+            let pair = (n % 100) as usize * 2;
+            n /= 100;
+            end -= 2;
+            *out.add(end) = *pairs.add(pair);
+            *out.add(end + 1) = *pairs.add(pair + 1);
         }
-    };
+        let pair = n as usize * 2;
+        end -= 1;
+        *out.add(end) = *pairs.add(pair + 1);
+        if n >= 10 {
+            end -= 1;
+            *out.add(end) = *pairs.add(pair);
+        }
+    }
+    end
 }
-dec_inner!(dec_u32, u32);
-dec_inner!(dec_u64, u64);
 
 /// Decimal digits of `n` with the sign decided by `is_nonnegative`.
 pub(crate) fn fmt_u64(n: u64, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 20];
-    let out = buf.as_mut_ptr();
-    let i = unsafe { if n <= u32::MAX as u64 { dec_u32(n as u32, out, 20) } else { dec_u64(n, out, 20) } };
+    // SAFETY: a u64 has at most 20 decimal digits.
+    let i = unsafe { dec_u64(n, buf.as_mut_ptr(), buf.len()) };
     f.pad_integral(is_nonnegative, "", ascii(&buf[i..]))
-}
-
-/// The decimals of a u64, at u32 width when they fit, below `out + end` (20 bytes there).
-unsafe fn dec_any_u64(n: u64, out: *mut u8, end: usize) -> usize {
-    if n <= u32::MAX as u64 { dec_u32(n as u32, out, end) } else { dec_u64(n, out, end) }
 }
 
 pub(crate) fn fmt_u128(n: u128, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
@@ -94,30 +63,23 @@ pub(crate) fn fmt_u128(n: u128, is_nonnegative: bool, f: &mut Formatter<'_>) -> 
 
 /// The decimals of a u128 below `out + end` (39 bytes there); the first written index.
 unsafe fn dec_u128(n: u128, out: *mut u8, end: usize) -> usize {
-    let mut i = end;
+    const CHUNK: u128 = 10_000_000_000_000_000_000;
+    let mut end = end;
     let mut n = n;
-    // 19-digit chunks through u64 arithmetic
-    while n >= 10_000_000_000_000_000_000u128 {
-        let mut low = (n % 10_000_000_000_000_000_000u128) as u64;
-        n /= 10_000_000_000_000_000_000u128;
-        let mut k = 0;
-        while k < 19 {
-            i -= 1;
-            *out.add(i) = b'0' + (low % 10) as u8;
-            low /= 10;
-            k += 1;
+    // SAFETY: each full chunk reserves exactly 19 digits, leaving enough
+    // space for the nonzero high part. Only the leading chunk omits zeroes.
+    unsafe {
+        while n >= CHUNK {
+            let mut start = dec_u64((n % CHUNK) as u64, out, end);
+            n /= CHUNK;
+            end -= 19;
+            while start > end {
+                start -= 1;
+                *out.add(start) = b'0';
+            }
         }
+        dec_u64(n as u64, out, end)
     }
-    let mut n = n as u64;
-    loop {
-        i -= 1;
-        *out.add(i) = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    i
 }
 
 fn prefix(shift: u32) -> &'static str {
@@ -325,6 +287,5 @@ macro_rules! format_into {
         )*
     };
 }
-format_into!(dec_u32; i8 u8 u32, i16 u16 u32, i32 u32 u32);
-format_into!(dec_any_u64; i64 u64 u64, isize usize u64);
+format_into!(dec_u64; i8 u8 u64, i16 u16 u64, i32 u32 u64, i64 u64 u64, isize usize u64);
 format_into!(dec_u128; i128 u128 u128);

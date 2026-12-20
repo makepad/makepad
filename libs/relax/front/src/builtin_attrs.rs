@@ -211,7 +211,9 @@ pub const BUILTIN_ATTRS: &[&str] = &[
 ];
 
 /// The tools whose `#[tool::attr]` attributes are never resolved (rustc_resolve BUILTIN_TOOLS).
-pub const BUILTIN_TOOLS: &[&str] = &["clippy", "diagnostic", "miri", "rust_analyzer", "rustdoc", "rustfmt"];
+/// `relax` holds the verified contracts (`#[cfg_attr(relax, relax::no_panic)]`); `makepad` is its older
+/// spelling of the effect directives.
+pub const BUILTIN_TOOLS: &[&str] = &["clippy", "diagnostic", "makepad", "miri", "relax", "rust_analyzer", "rustdoc", "rustfmt"];
 
 pub fn is_builtin_attr(name: &str) -> bool {
     BUILTIN_ATTRS.binary_search(&name).is_ok()

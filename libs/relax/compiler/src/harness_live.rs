@@ -400,7 +400,7 @@ pub(crate) fn fault(up: *mut crate::jit::Unit, p: &crate::jit::PanicInfo) {
     super::reach::fault();
     let group = crate::owner::call(crate::owner::Class::Program, || unsafe {
         let u = &*up;
-        p.frames.iter().filter_map(|pc| u.find_fn(*pc)).map(|id| u.fns[id as usize].patch_gen).max().unwrap_or(0)
+        p.frames.iter().filter_map(|pc| u.find_fn(*pc)).map(|id| u.fns[id as usize].patch_gen()).max().unwrap_or(0)
     });
     if group > 0 {
         let _k = crate::zone_alloc::kept();
@@ -451,6 +451,31 @@ pub(crate) unsafe fn reset_statics() {
 mod tests {
     use super::{Edit, Verdict};
     use crate::json::Json;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn restart_preserves_the_edit_and_drops_the_old_sessions_verdict() {
+        isolated_test!(restart_preserves_the_edit_and_drops_the_old_sessions_verdict);
+        super::start(None).unwrap();
+        let args = ["run", "--harness", "--profile", "release-checks", "--live", "pkg", "--", "--harness-restart", "filter"];
+        {
+            let mut s = super::LIVE.get().unwrap().0.lock().unwrap();
+            s.edit.group = 7;
+            s.edit.paths.push("src/lib.rs".into());
+            s.edit.patch = Some((1, 2));
+            s.results = Some((7, vec![], Verdict::plain("previous", 101).tests.into()));
+        }
+        let once = super::restart_args(args.map(Into::into).to_vec());
+        assert_eq!(super::restart_args(once.clone()), once);
+        assert_eq!(&once[3..], &args[1..]);
+        // SAFETY: this isolated process has no harness or watcher thread.
+        unsafe { super::reset_statics(); }
+        super::start(once[2].to_str()).unwrap();
+        let s = super::LIVE.get().unwrap().0.lock().unwrap();
+        assert!(s.edit.restarted && s.results.is_none() && s.edit.patch.is_none());
+        assert_eq!((s.edit.group, s.runs), (7, 0));
+        assert_eq!(s.edit.paths, ["src/lib.rs"]);
+    }
 
     #[test]
     fn plain_exit_status_is_the_live_verdict() {

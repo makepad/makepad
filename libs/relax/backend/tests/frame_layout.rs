@@ -91,6 +91,72 @@ fn sequential_lifetimes_share_and_overlapping_ones_do_not() {
     assert!(!share(&g, s0, s1));
 }
 
+fn escape(f: &mut Func, b: usize, size: u32, dst: VReg) -> u32 {
+    let (s, a) = slot(f, b, size);
+    push(f, b, Inst::Store(M, dst, 0, a));
+    s
+}
+
+#[test]
+fn disjoint_escaped_slots_share_until_a_path_connects_their_addresses() {
+    let (mut f, x) = func(4);
+    f.blocks[0].term = Term::Branch(x, 1, 2);
+    f.blocks[1].term = Term::Jump(3);
+    f.blocks[2].term = Term::Jump(3);
+    f.blocks[3].term = Term::Ret(vec![]);
+    // Two large by-value arguments on either path. Both on one path must fit at once.
+    let size = 65536 + 64;
+    let a = escape(&mut f, 1, size, x);
+    let b = escape(&mut f, 2, size, x);
+    let c = escape(&mut f, 1, size, x);
+    let d = escape(&mut f, 2, size, x);
+    assert!(slot_sets(&f).unwrap().1.into_iter().all(|e| e));
+    assert_eq!(slot_layout(&f, 0, false, true).1, 4 * i64::from(size));
+    assert_eq!(slot_layout(&f, 0, true, true).1, 2 * i64::from(size));
+    assert!(!share(&f, a, c));
+    assert!(!share(&f, b, d));
+    let join = escape(&mut f, 3, 4096, x);
+    assert!(share(&f, a, b));
+    assert!(!share(&f, a, join));
+    f.blocks[3].term = Term::Jump(0);
+    assert_eq!(slot_layout(&f, 0, true, true).1, 4 * i64::from(size) + 4096, "another iteration can take the other branch");
+    f.blocks[3].term = Term::Ret(vec![]);
+    let again = f.vreg(Cls::I);
+    push(&mut f, 3, Inst::SlotAddr(again, a));
+    assert!(!share(&f, a, b), "every address of a slot matters");
+}
+
+#[test]
+fn disjoint_slot_proof_includes_unwind_and_existing_colour_members() {
+    let (mut f, x) = func(4);
+    // Both addresses must get past the entry-block filter to exercise the unwind edge.
+    f.blocks[0].term = Term::Jump(1);
+    let a = escape(&mut f, 1, 4096, x);
+    push(&mut f, 1, Inst::Call(Callee::Fn(7), vec![], vec![]));
+    f.blocks[1].term = Term::Invoke(2, 3);
+    f.blocks[2].term = Term::Ret(vec![]);
+    let pad = escape(&mut f, 3, 8192, x);
+    f.blocks[3].term = Term::Resume;
+    assert!(!share(&f, a, pad), "the larger slot can be reached by unwinding");
+
+    let (mut f, x) = func(3);
+    f.blocks[0].term = Term::Branch(x, 1, 2);
+    f.blocks[1].term = Term::Ret(vec![]);
+    f.blocks[2].term = Term::Ret(vec![]);
+    let (a, p) = slot(&mut f, 1, 8192);
+    use_slot(&mut f, 1, p, x);
+    let b = escape(&mut f, 2, 4096, x);
+    assert!(share(&f, a, b));
+    let (c, q) = slot(&mut f, 2, 64);
+    use_slot(&mut f, 2, q, x);
+    assert!(share(&f, a, c));
+    assert!(!share(&f, b, c), "a small member of the first colour conflicts");
+    let (entry, r) = slot(&mut f, 0, 64);
+    use_slot(&mut f, 0, r, x);
+    assert!(share(&f, a, entry), "pruning an entry colour preserves the original sharing");
+    assert!(!share(&f, b, entry));
+}
+
 /// `b0 -> head -> (body -> head | exit)`, optionally numbered against the flow: a slot written before
 /// the loop and read after it is live around it, so the loop's own slot keeps other storage; a
 /// slot used after that read shares with it.

@@ -170,14 +170,22 @@ impl Tcx {
 
     pub(crate) fn lower_region_args(&self, infcx: Option<&crate::infer::InferCtxt<'_>>, prog: &Program, file: u32, module: u32, env: &GenEnv, p: &ast::Path) -> RegionArgsId {
         if !env.regions.enabled { return RegionArgsId::EMPTY; }
+        self.lower_region_args_of_item(infcx, prog, file, env, p, self.resolve_type_path_def(prog, file, module, p))
+    }
+
+    /// Use the same path resolution for explicit and elided lifetime arguments.
+    pub(super) fn lower_region_args_of_item(&self, infcx: Option<&crate::infer::InferCtxt<'_>>, prog: &Program, file: u32, env: &GenEnv, p: &ast::Path, item: Option<DefId>) -> RegionArgsId {
+        if !env.regions.enabled { return RegionArgsId::EMPTY; }
         let mut out = self.written_lifetimes(infcx, prog, file, env, p);
-        if let Some((_, count)) = self.resolve_type_path_def(prog, file, module, p).and_then(|d| self.own_param_counts(prog, d)) {
+        if !out.is_empty() {
             // rustc lowers only the declared lifetime parameters; an incomplete list takes
             // error regions for the rest (E0107 reports the count).
-            if !out.is_empty() { out.resize(count, self.tys.intern_region(RegionKind::ReError)); }
+            if let Some((_, count)) = item.and_then(|d| self.own_param_counts(prog, d)) {
+                out.resize(count, self.tys.intern_region(RegionKind::ReError));
+            }
         }
         if out.is_empty() {
-            if let Some(d) = self.resolve_type_path_def(prog, file, module, p) {
+            if let Some(d) = item {
                 let df = prog.def(d);
                 if !matches!(df.kind, DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::TypeAlias | DefKind::Trait | DefKind::AssocTy) { return RegionArgsId::EMPTY; }
                 let a = &prog.files[df.file as usize].ast;

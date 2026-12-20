@@ -1,7 +1,7 @@
 use super::{next_id, DepNodeIndex, Fingerprint, QueryEngine, QueryError, QueryId};
-use crate::fxhash::{FxHasher, HashMap};
+use super::dep_graph::{hash, IndexTable};
 use crate::CachePadded;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::{OnceLock, RwLock};
 
 const SHARDS: usize = 32;
@@ -14,12 +14,12 @@ struct Slot<K, V> {
     key: K,
     value: Option<V>,
     verified_at: u64,
-    // This index also addresses the engine's in-progress job slot.
+    // Offline reads all share the empty dependency.
     node: DepNodeIndex,
 }
 
 struct Shard<K, V> {
-    keys: HashMap<K, u32>,
+    keys: IndexTable,
     slots: Vec<Slot<K, V>>,
 }
 
@@ -62,17 +62,13 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         self.shards.get_or_init(|| {
             let mut shards = Vec::with_capacity(SHARDS);
             for _ in 0..SHARDS {
-                shards.push(CachePadded::new(RwLock::new(Shard { keys: HashMap::default(), slots: Vec::new() })));
+                shards.push(CachePadded::new(RwLock::new(Shard { keys: IndexTable::default(), slots: Vec::new() })));
             }
             shards
         })
     }
 
-    fn shard(key: &K) -> usize {
-        let mut hash = FxHasher::default();
-        key.hash(&mut hash);
-        (hash.finish() >> 40) as usize % SHARDS
-    }
+    fn shard(hash: u64) -> usize { (hash >> 40) as usize % SHARDS }
 
     /// rustc_middle/src/query/caches.rs:31: inspect completed query entries.
     /// The callback must not enter this table while its shard is read-locked.
@@ -91,7 +87,7 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         for shard in self.shards() {
             let shard = shard.read().unwrap_or_else(|e| e.into_inner());
             n += shard.slots.len();
-            b += shard.slots.capacity() * std::mem::size_of::<Slot<K, V>>() + shard.keys.capacity() * (std::mem::size_of::<(K, u32)>() + 1) * 8 / 7;
+            b += shard.slots.capacity() * std::mem::size_of::<Slot<K, V>>() + shard.keys.bytes();
             for s in &shard.slots { b += s.value.as_ref().map_or(0, |v| deep(&s.key, v)); }
         }
         (n, b)
@@ -108,16 +104,18 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
     /// computed and no read is recorded (a caller outside any query asking only whether the work
     /// is done already).
     pub fn peek(&self, engine: &QueryEngine, key: &K) -> Option<V> {
-        let shard = self.shards()[Self::shard(key)].read().unwrap_or_else(|e| e.into_inner());
-        let slot = &shard.slots[*shard.keys.get(key)? as usize];
+        let h = hash(key);
+        let shard = self.shards()[Self::shard(h)].read().unwrap_or_else(|e| e.into_inner());
+        let slot = &shard.slots[shard.find(h, key).ok()? as usize];
         if slot.verified_at != engine.revision() { return None; }
         slot.value.clone()
     }
 
     pub fn query_id(&self, key: &K) -> Option<QueryId> {
-        let shard_index = Self::shard(key);
+        let h = hash(key);
+        let shard_index = Self::shard(h);
         let shard = self.shards()[shard_index].read().unwrap_or_else(|e| e.into_inner());
-        let &slot = shard.keys.get(key)?;
+        let slot = shard.find(h, key).ok()?;
         Some(QueryId { kind: self.kind, key: slot * SHARDS as u32 + shard_index as u32 })
     }
 
@@ -129,12 +127,17 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         force: &dyn Fn(QueryId) -> Result<(), QueryError>,
     ) -> Result<V, QueryError> {
         self.bind(engine)?;
-        let shard_index = Self::shard(&key);
+        let h = hash(&key);
+        let shard_index = Self::shard(h);
+        let id = |index: u32| {
+            let key = index.checked_mul(SHARDS as u32).and_then(|v| v.checked_add(shard_index as u32)).expect("query key limit");
+            QueryId { kind: self.kind, key }
+        };
         let shard_lock = &self.shards()[shard_index];
         let found = {
             let shard = shard_lock.read().unwrap_or_else(|e| e.into_inner());
-            match shard.keys.get(&key) {
-                Some(&slot_index) => {
+            match shard.find(h, &key) {
+                Ok(slot_index) => {
                     let slot = &shard.slots[slot_index as usize];
                     if slot.verified_at == engine.revision() {
                         if let Some(value) = slot.value.as_ref() {
@@ -145,39 +148,52 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
                     }
                     Some((slot_index, slot.node))
                 }
-                None => None,
+                Err(_) => None,
             }
         };
         let (slot_index, node) = match found {
             Some(found) => found,
             None => {
-                let fingerprint = (self.key_fingerprint)(&key);
+                let fingerprint = engine.incremental.then(|| (self.key_fingerprint)(&key));
                 let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
-                match shard.keys.get(&key) {
-                    Some(&index) => (index, shard.slots[index as usize].node),
-                    None => {
+                match shard.find(h, &key) {
+                    Ok(index) => (index, shard.slots[index as usize].node),
+                    Err(bucket) => {
                         let index = u32::try_from(shard.slots.len()).expect("query key limit");
-                        let key_index =
-                            index.checked_mul(SHARDS as u32).and_then(|v| v.checked_add(shard_index as u32)).expect("query key limit");
-                        let node = engine.intern(QueryId { kind: self.kind, key: key_index }, fingerprint, false)?;
+                        let node = match fingerprint {
+                            Some(fp) => engine.intern(id(index), fp, false)?,
+                            None => engine.empty_anon(),
+                        };
                         shard.slots.push(Slot { key: key.clone(), value: None, verified_at: 0, node });
-                        shard.keys.insert(key.clone(), index);
+                        shard.index(bucket, index, h);
                         (index, node)
                     }
                 }
             }
         };
         engine.with_task(
-            node,
+            id(slot_index), node,
             &mut || {
+                // A competing provider may have completed between our shard
+                // miss and winning this job. Offline the slot alone records it.
+                if !engine.incremental {
+                    let shard = shard_lock.read().unwrap_or_else(|e| e.into_inner());
+                    let slot = &shard.slots[slot_index as usize];
+                    if slot.verified_at == engine.revision() && slot.value.is_some() { return Ok(Fingerprint::default()); }
+                }
                 let value = compute(key.clone())?;
-                let fingerprint = (self.value_fingerprint)(&value);
-                shard_lock.write().unwrap_or_else(|e| e.into_inner()).slots[slot_index as usize].value = Some(value);
+                let fingerprint = if engine.incremental { (self.value_fingerprint)(&value) } else { Fingerprint::default() };
+                let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
+                let slot = &mut shard.slots[slot_index as usize];
+                slot.value = Some(value);
+                if !engine.incremental { slot.verified_at = engine.revision(); }
                 Ok(fingerprint)
             },
             force,
         )?;
-        let value = {
+        let value = if !engine.incremental {
+            shard_lock.read().unwrap_or_else(|e| e.into_inner()).slots[slot_index as usize].value.clone()
+        } else {
             let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
             let slot = &mut shard.slots[slot_index as usize];
             slot.verified_at = engine.revision();
@@ -201,15 +217,73 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
     /// Drop the completed values `keep` does not want; the nodes stay green and `get` derives a
     /// dropped value again on demand. Returns how many were dropped.
     pub fn retire(&self, keep: &dyn Fn(&K, &V) -> bool) -> usize {
+        self.retire_values(keep, |_| {})
+    }
+
+    /// Between offline waves an evicted value must go back through the job
+    /// table. Otherwise every worker that hits the green node with no value
+    /// can independently re-run the same provider.
+    pub fn retire_between_waves(&self, engine: &mut QueryEngine, keep: &dyn Fn(&K, &V) -> bool) -> usize {
+        if engine.incremental { return self.retire(keep); }
+        self.bind(engine).expect("retiring a table in its owning engine");
+        let state = engine.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        self.retire_values(keep, |index| {
+            if Some(&index) != engine.empty_anon.get() { state.graph.set_revision(index, false, 0); }
+        })
+    }
+
+    fn retire_values(&self, keep: &dyn Fn(&K, &V) -> bool, mut retired: impl FnMut(DepNodeIndex)) -> usize {
         let mut n = 0;
         for shard in self.shards() {
             let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
-            for slot in shard.slots.iter_mut() {
-                if slot.value.as_ref().is_some_and(|v| !keep(&slot.key, v)) { slot.value = None; n += 1; }
+            for slot in &mut shard.slots {
+                if slot.value.as_ref().is_some_and(|v| !keep(&slot.key, v)) {
+                    retired(slot.node);
+                    slot.verified_at = 0;
+                    slot.value = None;
+                    n += 1;
+                }
             }
         }
         RETIRED_VALUES.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         n
+    }
+
+    /// Reclaim the keys as well for private caches whose callers hold no
+    /// QueryIds across offline waves. Preserve IDs referenced by errors or
+    /// by nodes created before the engine switched to one-shot compilation.
+    pub fn compact_between_waves(&mut self, engine: &mut QueryEngine, keep: &dyn Fn(&K, &V) -> bool) -> usize {
+        let n = self.retire_between_waves(engine, keep);
+        if engine.incremental { return n; }
+        let state = engine.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !state.graph.errors.is_empty() { return n; }
+        let Some(shards) = self.shards.get_mut() else { return n };
+        for shard in shards {
+            let shard = shard.get_mut().unwrap_or_else(|e| e.into_inner());
+            if shard.slots.iter().any(|s| Some(&s.node) != engine.empty_anon.get()) { continue; }
+            let len = shard.slots.len();
+            shard.slots.retain(|s| s.value.is_some());
+            if shard.slots.len() == len { continue; }
+            shard.slots.shrink_to_fit();
+            shard.keys = IndexTable::default();
+            for i in 0..shard.slots.len() {
+                let key = &shard.slots[i].key;
+                let h = hash(key);
+                let bucket = shard.find(h, key).unwrap_err();
+                shard.index(bucket, i as u32, h);
+            }
+        }
+        n
+    }
+}
+
+impl<K: Hash + Eq, V> Shard<K, V> {
+    fn find(&self, h: u64, key: &K) -> Result<u32, usize> {
+        self.keys.probe(h, |i| self.slots[i as usize].key == *key)
+    }
+
+    fn index(&mut self, bucket: usize, i: u32, h: u64) {
+        self.keys.insert(bucket, i, h, |j| hash(&self.slots[j as usize].key));
     }
 }
 

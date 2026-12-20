@@ -4,16 +4,26 @@ use super::*;
 use crate::mir::{AggregateKind, AssertKind, BinOp, CastKind, PointerCoercion, UnOp};
 
 impl Interp<'_> {
-    pub(super) fn step(&mut self) -> R<()> {
-        let (body, block, stmt) = { let f = self.frames.last().unwrap(); (f.body.clone(), f.block, f.stmt) };
-        let bb = &body.basic_blocks[block.0 as usize];
-        if stmt < bb.statements.len() {
-            self.statement(&bb.statements[stmt].kind)?;
-            self.frames.last_mut().unwrap().stmt += 1;
-            return Ok(());
+    /// Runs the frames above `depth` to their returns. The top frame's body is held once while
+    /// its blocks run: a statement never switches frames, and the blocks go on while the top
+    /// frame after a terminator runs that body.
+    pub(super) fn run_to(&mut self, depth: usize) -> R<()> {
+        while self.frames.len() > depth {
+            let body = Rc::clone(&self.frames.last().unwrap().body);
+            loop {
+                let (block, mut stmt) = { let f = self.frames.last().unwrap(); (f.block, f.stmt) };
+                let bb = &body.basic_blocks[block.0 as usize];
+                while stmt < bb.statements.len() {
+                    self.statement(&bb.statements[stmt].kind)?;
+                    stmt += 1;
+                    self.frames.last_mut().unwrap().stmt = stmt;
+                }
+                let Some(t) = &bb.terminator else { return unsupported("unterminated block") };
+                self.terminator(&t.kind)?;
+                if self.frames.len() <= depth || !Rc::ptr_eq(&self.frames.last().unwrap().body, &body) { break; }
+            }
         }
-        let Some(t) = &bb.terminator else { return unsupported("unterminated block") };
-        self.terminator(&t.kind)
+        Ok(())
     }
 
     fn in_std_fn(&self) -> bool {
@@ -31,20 +41,22 @@ impl Interp<'_> {
                 let dest = self.eval_place(place)?;
                 self.rvalue(dest, rv)?;
                 // const_eval machine.rs enforce_validity: an assignment of an uninhabited type is validated (and fails)
-                if self.layout(dest.ty)?.uninhabited { self.validate_assigned(dest)?; }
+                // (a scalar or a pointer is inhabited: no layout to ask for)
+                let scalar = matches!(self.tcx.tys.kind(dest.ty), TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Char | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..));
+                if !scalar && self.layout(dest.ty)?.uninhabited { self.validate_assigned(dest)?; }
                 Ok(())
             }
             StatementKind::SetDiscriminant { place, variant_index } => { let p = self.eval_place(place)?; self.write_discriminant(p, variant_index.0) }
             StatementKind::StorageLive(l) => {
                 let ty = self.frames.last().unwrap().body.local_decls.ty(*l);
                 let (size, align) = self.size_align(ty)?;
-                if let Some(old) = self.frames.last().unwrap().locals[l.0 as usize] { self.allocs[old as usize].live = false; }
-                let a = self.alloc(Alloc::new(size, align, Kind::Stack));
+                if let Some(old) = self.frames.last().unwrap().locals[l.0 as usize] { self.end_local(old); }
+                let a = self.stack_alloc(size, align);
                 self.frames.last_mut().unwrap().locals[l.0 as usize] = Some(a);
                 Ok(())
             }
             StatementKind::StorageDead(l) => {
-                if let Some(a) = self.frames.last_mut().unwrap().locals[l.0 as usize].take() { self.allocs[a as usize].live = false; }
+                if let Some(a) = self.frames.last_mut().unwrap().locals[l.0 as usize].take() { self.end_local(a); }
                 Ok(())
             }
             StatementKind::Intrinsic(i) => match i {
@@ -626,7 +638,7 @@ impl Interp<'_> {
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty, variant: None, packed: None };
         let depth = self.frames.len();
         self.push_frame(body, args, Some((place, None)))?;
-        while self.frames.len() > depth { self.step()?; }
+        self.run_to(depth)?;
         Ok(ret)
     }
 

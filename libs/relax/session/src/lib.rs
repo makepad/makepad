@@ -26,8 +26,28 @@ pub struct Session {
     pub runtime: RuntimeOptions,
 }
 
-// This crate's source stamp (build.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// Decodes the 32 hexadecimal digits emitted by the source-stamp build script.
+pub const fn parse_src_stamp(s: &str) -> u128 {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() == 32, "source stamp must have 32 hex digits");
+    let mut stamp = 0u128;
+    let mut i = 0;
+    while i < 32 {
+        let byte = bytes[i];
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => panic!("invalid source stamp hex digit"),
+        };
+        stamp = (stamp << 4) | digit as u128;
+        i += 1;
+    }
+    stamp
+}
+
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = parse_src_stamp(env!("RELAX_SRC_STAMP"));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub unsafe fn reset_statics() {

@@ -6,7 +6,7 @@ use std::io::IsTerminal;
 
 /// The word a command line starts with, for every command `makepad` knows (help pages or not).
 pub const COMMANDS: &[&str] = &[
-    "run", "app", "fetch", "export", "pack-src", "inspect", "check", "selftest", "test", "live", "fix", "clean", "serve", "schema", "hover", "definition",
+    "run", "precompile", "app", "fetch", "export", "pack-src", "inspect", "check", "selftest", "test", "live", "fix", "clean", "serve", "schema", "hover", "definition",
     "parse", "resolve", "file", "std-surface", "lex", "hub", "remote-relay", "remote", "help",
 ];
 
@@ -130,6 +130,7 @@ fn relax_main_page(st: &Style) -> String {
     p.usage(&format!("{} <command> [options]", command()));
     p.section("Commands:");
     p.row("run <package>", "Run a package of the workspace in this folder");
+    p.row("precompile <package>", "Build the reachable program at O3 without running it");
     p.row("run <git-url> <package>", "Run a package straight from a git repository");
     p.row("test <package>", "Run a package's tests");
     p.row("test <file.rs> [filter]", "Run the tests of one file");
@@ -169,6 +170,7 @@ fn main_page(st: &Style) -> String {
     p.usage("makepad <command> [options]");
     p.section("Commands:");
     p.row("run <package>", "Run an app from this workspace");
+    p.row("precompile <package>", "Build the reachable app at O3 without opening it");
     p.row("run <git-url> <package>", "Run an app straight from a git repository");
     p.row("run --src <store> <package>", "Run an app from a packed source archive (no checkout)");
     p.row("app [--home <dir>] <id>", "Run an app the runner set up (its launch record; macOS: from its own .app)");
@@ -203,6 +205,29 @@ fn main_page(st: &Style) -> String {
     p.out
 }
 
+fn precompile_page(st: &Style) -> String {
+    let mut p = Page::new(st, 24);
+    title(&mut p, "precompile a desktop app at O3");
+    p.blank();
+    p.usage(&format!("{} precompile [options] <package> [cargo flags]", command()));
+    p.usage(&format!("{} precompile --app <id>", command()));
+    p.blank();
+    p.text("Builds the reachable functions and publishes the desktop launch cache.");
+    p.text("Use the same checkout and Cargo flags for the next run. The app stays");
+    p.text("closed. Build scripts and procedural macros run as for a normal build.");
+    p.text("Native libraries built with --allow-c require a normal run.");
+    p.text("A complete O3 cache is verified and reused when its inputs match.");
+    p.row("--app <id>", "Use a Runner launch record for a local checkout");
+    p.row("--force", "Rebuild even when an O3 cache is up to date");
+    p.row("MAKEPAD_FORCE_PRECOMPILE=1", "Force a rebuild, including in --app mode");
+    p.row("RELAX_REPORT_TO", "Progress file for --app mode");
+    p.row("--report-to <file>", "Append tab-separated progress and O3 coverage");
+    p.row("--quiet", "Show errors only");
+    p.row("--verbose", "Show build phases, timings and memory use");
+    p.row("RELAX_JOBS", "Limit workers within the process CPU budget");
+    p.out
+}
+
 fn run_page(st: &Style) -> String {
     let mut p = Page::new(st, 28);
     title(&mut p, "run an app");
@@ -219,6 +244,7 @@ fn run_page(st: &Style) -> String {
     p.row("--quiet", "Hide the compile-error stream");
     p.row("--ahead", "While the program is idle, spare cores get what it can\nreach ready before it is called: its code, and an\noptimised build for the first call. A later launch\nlinks the cached code ahead too. Live edits work as\nbefore. Also RELAX_AHEAD_O3=1; RELAX_AHEAD_THREADS=n");
     p.row("--ahead=<level>", "Compile ahead of the calls: minimal (only what runs,\nfor editing), balanced (default: what the UI is\nabout to need), aot-max (a background pass over\neverything reachable, all workers) or aot-min (the\nsame pass slowly, in the OS background class); also\nRELAX_AHEAD");
+    p.row("--o3-only", "Start at O3 on first calls and live edits. Statically\ncold functions can use fast emission unless marked\nfor O3. Also RELAX_O3_ONLY=1");
     p.row("--check-first", "Borrow-check each function before it first runs (the\ndefault checks in the background and never waits)");
     p.row("--units <json>", "Use a saved unit graph instead of cargo");
     p.row("--agent", "Park panics for an agent; print events on stderr");
@@ -443,6 +469,8 @@ fn inspect_page(st: &Style) -> String {
     p.text(&format!("Hosts are added with `{tool} remote add <name> --ssh user@host` or paired with", tool = command()));
     p.text(&format!("`{tool} remote pair <name> --hub <addr>` (the device dials `{tool} hub --listen`).", tool = command()));
     p.text("`--env NAME=value` on `remote add` (hosts.toml: env = { DISPLAY = \":0\" }) sets the environment of its sessions.");
+    p.text(&format!("`{tool} remote app <pid> <command>` and `{tool} remote mcp <pid>` are makepad-remote's app client", tool = command()));
+    p.text("and stdio MCP server, built in.");
     p.out
 }
 
@@ -475,6 +503,7 @@ fn page(st: &Style, cmd: Option<&str>) -> Option<String> {
     Some(match cmd {
         None | Some("help") => main_page(st),
         Some("run") => run_page(st),
+        Some("precompile") => precompile_page(st),
         Some("fetch") => fetch_page(st),
         Some("export") => export_page(st),
         Some("pack-src") => pack_src_page(st),

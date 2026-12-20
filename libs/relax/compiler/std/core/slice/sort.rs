@@ -18,7 +18,7 @@ pub fn insertion_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F)
     }
 }
 
-/// Stable driftsort, retaining the old entry point used by slice and Vec.
+/// Stable sort for slice and Vec.
 pub fn merge_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     if mem::size_of::<T>() == 0 || v.len() < 2 {
         return;
@@ -69,6 +69,9 @@ fn driftsort_main<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
             )
         }
     };
+    #[cfg(relax_web)]
+    stable::merge::sort(v, scratch, is_less);
+    #[cfg(not(relax_web))]
     stable::drift::sort(
         v,
         scratch,
@@ -77,7 +80,7 @@ fn driftsort_main<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     );
 }
 
-/// Unstable ipnsort.
+/// In-place unstable sort.
 pub fn quicksort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     if mem::size_of::<T>() == 0 || v.len() < 2 {
         return;
@@ -93,21 +96,31 @@ pub fn quicksort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
         }
         return;
     }
-    let limit = 2 * (v.len() | 1).ilog2();
-    unstable::quicksort::quicksort(v, None, limit, is_less);
+    #[cfg(relax_web)]
+    unstable::heapsort::heapsort(v, is_less);
+    #[cfg(not(relax_web))]
+    {
+        let limit = 2 * (v.len() | 1).ilog2();
+        unstable::quicksort::quicksort(v, None, limit, is_less);
+    }
 }
 
 pub fn heapsort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     unstable::heapsort::heapsort(v, is_less);
 }
 
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn partition_at_index_fail(index: usize, len: usize) -> ! {
+    crate::panicking::panic_fmt(format_args!(
+        "partition_at_index index {} greater than length of slice {}", index, len
+    ))
+}
+
 pub fn select_nth<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], index: usize, is_less: &mut F) {
     if index >= v.len() {
-        crate::panicking::panic_fmt(format_args!(
-            "partition_at_index index {} greater than length of slice {}",
-            index,
-            v.len()
-        ));
+        partition_at_index_fail(index, v.len());
     }
     if mem::size_of::<T>() == 0 {
         return;
@@ -1395,6 +1408,24 @@ mod stable {
         use crate::mem::MaybeUninit;
         use crate::{cmp, ptr};
 
+        // Keep only one merge algorithm per comparator in Web modules.
+        // Each split needs at most half the original scratch space.
+        #[cfg(relax_web)]
+        pub(crate) fn sort<T, F: FnMut(&T, &T) -> bool>(
+            v: &mut [T], scratch: &mut [MaybeUninit<T>], is_less: &mut F,
+        ) {
+            if v.len() <= 20 {
+                crate::slice::sort::insertion_sort(v, is_less);
+                return;
+            }
+            let mid = v.len() / 2;
+            sort(&mut v[..mid], scratch, is_less);
+            sort(&mut v[mid..], scratch, is_less);
+            if is_less(&v[mid], &v[mid - 1]) {
+                merge(v, scratch, mid, is_less);
+            }
+        }
+
         /// Merges non-decreasing runs `v[..mid]` and `v[mid..]` using `scratch` as
         /// temporary storage, and stores the result into `v[..]`.
         pub fn merge<T, F: FnMut(&T, &T) -> bool>(
@@ -2107,7 +2138,16 @@ mod unstable {
                     let right_is_lt = is_less(&*state.right, pivot);
                     let left = v_base.add(state.num_lt);
 
-                    ptr::copy(left, state.gap.pos, 1);
+                    // Keep the small unrolled loop branchless. For wide elements
+                    // a full overlap-safe move can keep the loop body out of line.
+                    if size_of::<T>() <= 16 {
+                        ptr::copy(left, state.gap.pos, 1);
+                    } else if left != state.gap.pos {
+                        // SAFETY: both point to slots in v, even on the final
+                        // step where right points to the saved value. Distinct
+                        // slots are disjoint. A self-copy leaves the gap intact.
+                        ptr::copy_nonoverlapping(left, state.gap.pos, 1);
+                    }
                     ptr::copy_nonoverlapping(state.right, left, 1);
 
                     state.gap.pos = state.right;

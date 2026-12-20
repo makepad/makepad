@@ -2,7 +2,7 @@
 name = "relax-cli-exit"
 version = "0.1.0"
 edition = "2021"
-description = "A command-line program that links the HAL and opens no window: under `makepad run` it is hosted in the run window, and its process still ends with the program's code (tools/run/fixture/cli_exit.sh)"
+description = "A command-line program hosted by the HAL without a load screen, for tools/run/fixture/cli_exit.sh"
 license = "MIT OR Apache-2.0"
 publish = false
 

@@ -187,7 +187,7 @@ pub fn code_installed(u: &crate::jit::Unit, id: u32) {
     let hits: Vec<(Owner, bool)> = {
         let w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
         w.iter()
-            .filter(|x| !super::codever::own_slot(u, id, &x.targets) && super::codever::map_holds(u, &u.fns[id as usize].pc_map, &x.lines))
+            .filter(|x| !super::codever::own_slot(u, id, &x.targets) && super::codever::map_holds(u, &u.fns[id as usize].meta().pc_map, &x.lines))
             .map(|x| (x.owner, x.pin))
             .collect()
     };
@@ -246,14 +246,14 @@ static REPLACED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// Unit::install (and rollback): slot `id` gets code that is not an instrumented build. When it
 /// has instruments, they go into the new code again (posted to the owner: the installer may hold
 /// the unit). Cheap when nothing is instrumented.
-pub fn replaced(id: u32, sibling: Option<u32>) {
+pub fn replaced(id: u32, sibling: impl FnOnce() -> Option<u32>) {
     if INSTRUMENTED.load(std::sync::atomic::Ordering::Acquire) == 0 || INSTRUMENTING.try_with(|c| c.get()).unwrap_or(false) {
         return;
     }
     let from = if active(id) {
         id
     } else {
-        match sibling.filter(|&s| active(s)) {
+        match sibling().filter(|&s| active(s)) {
             Some(s) => s,
             None => return,
         }
@@ -290,7 +290,7 @@ unsafe fn reinstrument_replaced(up: *mut crate::jit::Unit) {
         if edits.is_empty() {
             continue;
         }
-        let under = { let u = &*up; let f = &u.fns[id as usize]; (f.compiled && f.code_len > 0).then(|| super::codever::kind_at(u, f.code)) };
+        let under = { let u = &*up; let f = &u.fns[id as usize]; (f.is_compiled() && f.code_len > 0).then(|| super::codever::kind_at(u, f.code)) };
         match rebuild(up, id, &edits, under) {
             Ok((gen, _)) => {
                 let first_gen = if from == id { gen } else { m.get(&id).map_or(gen, |s| s.first_gen) };
@@ -476,7 +476,7 @@ pub unsafe fn add(up: *mut crate::jit::Unit, id: u32, owner: Owner, edit: Edit) 
     if matches!(edit, Edit::Uninline | Edit::Pin) && edits.iter().any(|e| e.0 == owner && std::mem::discriminant(&e.1) == std::mem::discriminant(&edit)) {
         return Ok(true);
     }
-    let before = m.get(&id).map_or_else(|| { let f = &(&*up).fns[id as usize]; if f.compiled { f.code } else { 0 } }, |s| s.before);
+    let before = m.get(&id).map_or_else(|| { let f = &(&*up).fns[id as usize]; if f.is_compiled() { f.code } else { 0 } }, |s| s.before);
     edits.push((owner, edit));
     let under = (before != 0).then(|| super::codever::kind_at(&*up, before));
     let (gen, hits) = rebuild(up, id, &edits, under)?;
@@ -518,7 +518,7 @@ pub unsafe fn remove_owner(up: *mut crate::jit::Unit, owner: Owner) -> usize {
     for &id in &ids {
         let mut edits = m.get(&id).map(|s| s.edits.clone()).unwrap_or_default();
         edits.retain(|e| e.0 != owner);
-        let gen = (&*up).fns[id as usize].patch_gen;
+        let gen = (&*up).fns[id as usize].patch_gen();
         restore_or_rebuild(up, id, m, edits, gen);
     }
     ids.len()

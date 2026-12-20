@@ -43,9 +43,9 @@ pub(crate) unsafe fn compile_tier1_inspect(up: *mut Unit, id: u32, edit: Option<
 /// makepad inspect: slot `id`'s RIR built again at O1 (an inliner of an instrumented fn: the
 /// fn is not inlined this time, callee_attrs refuses it).
 pub(crate) unsafe fn rebuild_rir_for_inspect(up: *mut Unit, id: u32) -> Result<(), String> {
-    (&mut *up).fns[id as usize].rir = None;
+    (&mut *up).fns[id as usize].meta_mut().rir = None;
     build_rir_mode(up, id, RirMode::Normal)?;
-    if (&*up).fns[id as usize].rir.is_none() {
+    if (&*up).fns[id as usize].meta().rir.is_none() {
         return Err("no RIR".into());
     }
     Ok(())
@@ -56,11 +56,159 @@ pub(crate) fn slot_word(u: &Unit, id: u32) -> u64 {
     SlotWord::of(&u.slots, id).load(Ordering::SeqCst)
 }
 
-/// Slot `id`'s replaceable body word. Every write goes through `store` /
-/// `compare_exchange`, which bring the slot's thunk head in step (calls.DESIGN.md): calls go
-/// `call thunk` -> `jmp code`, direct both, whatever the word is set to (tier-up, patch,
-/// rollback, count stubs, twins). Live entries keep the mark wrapper in the call table and
-/// replace only its body word, so neither a patch nor a counter can bypass the mark.
+#[cfg(test)]
+thread_local! {
+    pub(super) static WATCH_SLOT_STORES: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+use relax_pool_wire::{LoweringMode, TierRank, TierVerdict as PoolVerdict};
+
+/// A profile generation is evidence supplied by the measured build or by a
+/// validated object. Neither the old final bit nor a hot slot supplies one.
+impl CodeKind {
+    pub fn pool_tier(self, mode: LoweringMode, verified: bool, provisional: bool,
+        countable: bool, capped: bool, profile_gen: u64) -> Option<PoolVerdict> {
+        if self.origin == origin::INSPECT { return None; }
+        let rank = match self.tier {
+            tier::BASELINE => TierRank::InternalBase,
+            tier::O1 => TierRank::O1,
+            tier::O2 => TierRank::O2,
+            tier::O3 if profile_gen == 0 => TierRank::O3Baseline,
+            tier::O3 if self.origin != origin::O3_BASELINE => TierRank::O3Pgo,
+            // Counted bodies, probes, stubs and forwarders have no object.
+            _ => return None,
+        };
+        let v = PoolVerdict { rank, mode, verified, provisional, capped,
+            counting_eligible: countable && !capped && mode != LoweringMode::Ctfe && rank != TierRank::O3Pgo,
+            profile_present: profile_gen != 0, profile_gen };
+        v.validate().ok().map(|_| v)
+    }
+
+    pub fn from_pool_tier(v: PoolVerdict, origin: u8) -> Option<Self> {
+        v.validate().ok()?;
+        if origin == origin::INSPECT || origin == origin::O3_BASELINE && v.rank != TierRank::O3Baseline
+            || v.counting_eligible && (v.capped || v.profile_present || v.mode == LoweringMode::Ctfe) { return None; }
+        let tier = match v.rank {
+            TierRank::InternalBase => tier::BASELINE,
+            TierRank::O1 => tier::O1,
+            TierRank::O2 => tier::O2,
+            TierRank::O3Baseline | TierRank::O3Pgo => tier::O3,
+        };
+        Some(Self::new(tier, origin))
+    }
+}
+
+pub(super) fn pool_promotes(candidate: PoolVerdict, current: Option<PoolVerdict>) -> bool {
+    candidate.eligible() && !candidate.provisional
+        && current.is_none_or(|v| !v.capped && candidate.better_than(&v))
+}
+
+/// Whether a body may take its slot in this process. A certified one only where it beats the body
+/// there. One without a certificate (its borrow check is pending, it answered from an unfinished
+/// body, or it has no object form: an error stub, a forwarder, probes) runs here and is never
+/// published; it takes over no certified body, except for the user's probes.
+pub(super) fn pool_installs(candidate: Option<PoolVerdict>, current: Option<PoolVerdict>, kind: CodeKind) -> bool {
+    let certified = |v: &PoolVerdict| v.eligible() && !v.provisional;
+    match (candidate, current) {
+        (Some(v), _) if certified(&v) => pool_promotes(v, current),
+        (_, None) => true,
+        (_, Some(old)) if certified(&old) => kind.origin == origin::INSPECT,
+        (Some(v), Some(old)) => v.mode == old.mode && !old.capped && !old.better_than(&v),
+        (None, Some(_)) => true,
+    }
+}
+
+impl Unit {
+    pub(crate) fn pool_candidate(&self, id: u32, kind: CodeKind, provisional: bool, capped: bool,
+        profile_gen: u64) -> Option<PoolVerdict> {
+        self.pool_candidate_with_unverified(id, kind, self.fns[id as usize].is_unverified(Ordering::Acquire),
+            provisional || self.fns[id as usize].meta().rir.as_ref().is_some_and(|r| !r.pending.is_empty()), capped, profile_gen)
+    }
+
+    /// The certificate a build of slot `id` has earned: `built_unverified` is whether that build
+    /// was lowered before its owner's verdict, which the slot's flag no longer tells once the
+    /// verdict is in.
+    pub(crate) fn pool_candidate_with_unverified(&self, id: u32, kind: CodeKind, built_unverified: bool,
+        provisional: bool, capped: bool, profile_gen: u64) -> Option<PoolVerdict> {
+        let f = &self.fns[id as usize];
+        let (mode, owner) = match *f.key() {
+            FnKey::Plain(b) => (LoweringMode::Plain, b),
+            FnKey::Ctfe(_) => (LoweringMode::Ctfe, id),
+            FnKey::Sandbox(_) => (LoweringMode::Sandbox, id),
+            _ => (LoweringMode::Normal, id),
+        };
+        kind.pool_tier(mode, self.verdict_clean(owner) && !built_unverified, provisional,
+            counted_key(self, f.key()), capped, profile_gen)
+    }
+
+    /// The installed body's certificate, never that of a borrowed twin or
+    /// exemplar. A temporary PGO build has no certificate of its own.
+    pub fn pool_verdict(&self, id: u32) -> Option<PoolVerdict> {
+        if id as usize >= self.fns.len() { return None; }
+        let f = &self.fns[id as usize];
+        if !f.is_compiled() || f.is_borrowed() || f.alias_of().is_some() { return None; }
+        self.code_groups.lock().unwrap_or_else(|e| e.into_inner()).pool_tiers.get(&f.code).copied()
+    }
+
+    pub(super) fn pool_incumbent(&self, id: u32) -> Option<PoolVerdict> {
+        let f = &self.fns[id as usize];
+        if !f.is_compiled() || f.is_borrowed() || f.alias_of().is_some() { return None; }
+        let groups = self.code_groups.lock().unwrap_or_else(|e| e.into_inner());
+        groups.pool_tiers.get(&f.code).or_else(|| {
+            // A counted body runs only during sampling. Compare the next
+            // candidate with the durable body displaced for that window.
+            let prev = f.meta().history.as_ref()?.prev.last()?;
+            groups.pool_tiers.get(&prev.0)
+        }).copied()
+    }
+}
+
+/// Pool slots have three naturally aligned words: permanent entry, publication
+/// sequence, replaceable body. The layout belongs to the table for its lifetime.
+/// In particular taking the cache out of a Unit cannot switch the dispatch ABI.
+pub(super) const POOL_STRIDE: u64 = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DispatchVersion {
+    sequence: u64,
+    target: u64,
+}
+
+impl DispatchVersion {
+    /// Stub addresses are permanent. Preserve the captured publication
+    /// sequence even if this slot has since been redirected back to its stub.
+    pub(super) fn for_stub(self, slots: &relax_backend::rir::SlotTable, id: u32) -> Self {
+        Self { target: slots.stub(id), ..self }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallError {
+    Stale,
+    Memory(os::mem::CodeMemError),
+}
+
+impl From<os::mem::CodeMemError> for InstallError {
+    fn from(e: os::mem::CodeMemError) -> Self { Self::Memory(e) }
+}
+
+pub(super) fn check_pool_caps(caps: os::mem::CodeMemCaps) -> Result<(), os::mem::CodeMemError> {
+    if !caps.strict_wx || !caps.checked_sync {
+        return Err(os::mem::CodeMemError::Unsupported);
+    }
+    Ok(())
+}
+
+impl Unit {
+    pub(crate) fn immutable_dispatch(&self) -> bool {
+        self.slots.table_stride() == POOL_STRIDE
+    }
+}
+
+/// Legacy writes keep a direct branch in step with the word. Pool thunks and
+/// their entry wrappers are immutable, including on rollback and alias changes,
+/// but for the head of a receiver thunk (arm64 `x64::write_receiver_thunk`),
+/// which every commit keeps in step under its claim.
 pub(crate) struct SlotWord<'a> {
     pub(super) slots: &'a relax_backend::rir::SlotTable,
     pub(super) id: u32,
@@ -70,17 +218,116 @@ impl<'a> SlotWord<'a> {
     pub(crate) fn of(slots: &'a relax_backend::rir::SlotTable, id: u32) -> Self {
         SlotWord { slots, id }
     }
-    pub(super) fn word(&self) -> &AtomicU64 {
+    fn word(&self) -> &AtomicU64 {
         unsafe { &*(self.slots.body(self.id) as *const AtomicU64) }
     }
     pub(crate) fn load(&self, o: Ordering) -> u64 {
         self.word().load(o)
     }
+    fn sequence(&self) -> &AtomicU64 {
+        debug_assert_eq!(self.slots.table_stride(), POOL_STRIDE);
+        // SAFETY: word one of the pool slot is reserved for this atomic.
+        unsafe { &*((self.slots.table(self.id) + 8) as *const AtomicU64) }
+    }
+
+    pub(super) fn initialized(&self) -> bool { self.sequence().load(Ordering::Acquire) != 0 }
+
+    pub(super) fn version(&self) -> DispatchVersion {
+        DispatchVersion { sequence: self.sequence().load(Ordering::Acquire), target: self.load(Ordering::Acquire) }
+    }
+
+    /// The caller has registered the code, dependencies and unwind information.
+    /// Empty spans are for redirects to already published targets only. Synchronize
+    /// outside the claim: a counter never waits for a publisher or for the OS.
+    /// Even sequences are stable. Claiming the sequence also rejects A -> B -> A.
+    ///
+    /// # Safety
+    /// The caller owns all new, readable RX ranges until publication. The target
+    /// and all its dependencies stay resident through the Unit's lifetime.
+    pub(super) unsafe fn commit_install(&self, expected: DispatchVersion, target: u64,
+        spans: &[(u64, usize)], cancel: &dyn relax_pool_wire::Cancel, before_release: impl FnOnce(),
+    ) -> Result<(), InstallError> {
+        use os::mem::CodeMemError;
+        if expected.sequence & 1 != 0 || expected.sequence.checked_add(2).is_none() || target == 0 {
+            return Err(InstallError::Stale);
+        }
+        let seq = self.sequence();
+        if seq.load(Ordering::Acquire) != expected.sequence { return Err(InstallError::Stale); }
+        if !spans.is_empty() {
+            if !spans.iter().any(|&(at, len)| at == target && len != 0) { return Err(CodeMemError::InvalidRange.into()); }
+            check_pool_caps(os::mem::code_mem_caps())?;
+            os::mem::try_sync_icache_all(spans, cancel)?;
+        }
+        if cancel.cancelled() { return Err(CodeMemError::Cancelled.into()); }
+        seq.compare_exchange(expected.sequence, expected.sequence + 1, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| InstallError::Stale)?;
+        // Only atomic operations while claimed. Readers always see a whole target.
+        if self.load(Ordering::Acquire) != expected.target {
+            seq.store(expected.sequence, Ordering::Release);
+            return Err(InstallError::Stale);
+        }
+        before_release();
+        self.word().store(target, Ordering::SeqCst);
+        #[cfg(target_arch = "aarch64")]
+        self.sync_head(target);
+        seq.store(expected.sequence + 2, Ordering::Release);
+        Ok(())
+    }
+
+    /// A receiver thunk's head for the target just stored, while the claim is held: a direct `b`
+    /// to sealed code (`os::mem::sealed_code`: published where no core could have fetched it
+    /// before), in reach; else the table-word path (a lazy or count stub, a single install, code
+    /// out of reach). A core may run either head while it changes (both are `b`), and either
+    /// reaches a live target. A thunk without a head (an entry wrapper, `immutable_thunk`) stays
+    /// as it is.
+    #[cfg(target_arch = "aarch64")]
+    fn sync_head(&self, target: u64) {
+        if os::mem::no_codegen() {
+            return;
+        }
+        let at = self.slots.thunk(self.id);
+        // SAFETY: a published thunk is readable code for the Unit's lifetime.
+        let head = unsafe { std::ptr::read_volatile(at as *const u32) };
+        if !x64::is_thunk_head(head) {
+            return;
+        }
+        let want = if os::mem::sealed_code(target) { x64::thunk_head(at, target) } else { x64::THUNK_HEAD_TABLE };
+        if head != want {
+            // SAFETY: one aligned word of a thunk in the Unit's code memory.
+            unsafe { os::mem::patch_code_u32(at, want) };
+        }
+    }
+
+    /// Owner-only redirect. An off-owner counter can win between sampling
+    /// and committing. The owner still owns the slot's semantic version.
     pub(crate) fn store(&self, v: u64, o: Ordering) {
+        if self.slots.table_stride() == POOL_STRIDE {
+            loop {
+                let current = self.version();
+                assert!(current.sequence != 0 && current.sequence < u64::MAX - 1 && v != 0, "invalid pool redirect");
+                // SAFETY: owner redirects reuse resident targets, including the
+                // lazy stub, a synced count stub or another slot's entry.
+                if unsafe { self.commit_install(current, v, &[], &relax_pool_wire::NeverCancel, || {}) }.is_ok() { return; }
+                std::hint::spin_loop();
+            }
+        }
+        #[cfg(test)]
+        if let Some((id, n)) = WATCH_SLOT_STORES.get() {
+            if id == self.id { WATCH_SLOT_STORES.set(Some((id, n + 1))); }
+        }
         self.word().store(v, o);
         sync_thunk(self.slots, self.id);
     }
     pub(crate) fn compare_exchange(&self, cur: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
+        if self.slots.table_stride() == POOL_STRIDE {
+            let expected = DispatchVersion { sequence: self.sequence().load(Ordering::Acquire), target: cur };
+            // SAFETY: counter transitions only exchange the already published
+            // stub and the body that was synchronized before arming it.
+            if expected.sequence != 0 && unsafe { self.commit_install(expected, new, &[], &relax_pool_wire::NeverCancel, || {}) }.is_ok() {
+                return Ok(cur);
+            }
+            return Err(self.load(err));
+        }
         let r = self.word().compare_exchange(cur, new, ok, err);
         if r.is_ok() {
             sync_thunk(self.slots, self.id);
@@ -93,7 +340,8 @@ impl<'a> SlotWord<'a> {
 /// thunk's table-word path. Racing writers converge: each writes the head for the value it read
 /// and reads the word again until the two agree, so the last head written is for the last value.
 /// A thread still running the old head reaches the old target, which stays valid code.
-pub(super) fn sync_thunk(slots: &relax_backend::rir::SlotTable, id: u32) {
+fn sync_thunk(slots: &relax_backend::rir::SlotTable, id: u32) {
+    debug_assert_ne!(slots.table_stride(), POOL_STRIDE);
     if os::mem::no_codegen() {
         return;
     }
@@ -207,7 +455,7 @@ pub(super) fn drain_tier_inbox() {
         churn_queued(id);
         tier_push_locked(id, why, rate, now);
         // (a slot's key never changes, its flag is an atomic: read off the owner)
-        if (id as usize) < fns.len() && (fns[id as usize].unverified.load(Ordering::Relaxed) || matches!(fns[id as usize].key, FnKey::Plain(_))) {
+        if (id as usize) < fns.len() && (fns[id as usize].is_unverified(Ordering::Relaxed) || matches!(*fns[id as usize].key(), FnKey::Plain(_))) {
             verdicts.push(id);
         }
     }
@@ -245,6 +493,7 @@ pub(crate) fn prioritize_hot_verdicts() {
 /// Unit lock held.
 pub(super) unsafe fn record_queued(up: *mut Unit, id: u32, rate: u64) {
     let u = &mut *up;
+    if u.immutable_dispatch() { return; }
     if let Some(mut c) = u.cache.take() {
         c.record_tier_queued(u, id, rate);
         u.cache = Some(c);
@@ -256,6 +505,7 @@ pub(super) unsafe fn record_queued(up: *mut Unit, id: u32, rate: u64) {
 /// under the threshold): a backlog the workers never reached is mostly startup bursts, which the
 /// next launch's counted builds parked.
 pub(crate) fn record_queued_at_exit(u: &mut Unit) {
+    if u.immutable_dispatch() { return; }
     let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return };
     if u.cache.is_none() {
         return;
@@ -416,10 +666,10 @@ pub(super) const PEND_WHY_NAMES: [&str; 6] = ["verdict pending", "no RIR", "base
 /// (an index into PEND_WHY).
 pub(super) fn pend_why(u: &Unit, m: u32) -> usize {
     let f = &u.fns[m as usize];
-    if f.unverified.load(Ordering::Relaxed) && verdict_awaited(u, m) {
+    if f.is_unverified(Ordering::Relaxed) && verdict_awaited(u, m) {
         return 0;
     }
-    if f.building {
+    if f.is_building() {
         return 5;
     }
     match inline_body(f) {
@@ -444,7 +694,7 @@ pub(crate) fn provisional_summary() -> String {
 /// slot is never inlined into verified code.
 pub(super) fn pending_final(u: &Unit, m: u32) -> bool {
     let f = &u.fns[m as usize];
-    if f.unverified.load(Ordering::Relaxed) {
+    if f.is_unverified(Ordering::Relaxed) {
         return !verdict_awaited(u, m);
     }
     inline_body(f).is_none_or(|r| r.baseline || r.pending.is_empty())
@@ -454,7 +704,63 @@ pub(super) fn pending_final(u: &Unit, m: u32) -> bool {
 /// verified (an unverified one is rebuilt at its verdict: the specv sweep) and its pending slots
 /// are all final.
 pub(super) fn completion_ready(u: &Unit, s: u32, pending: &[u32]) -> bool {
-    !u.fns[s as usize].unverified.load(Ordering::Relaxed) && pending.iter().all(|&m| pending_final(u, m))
+    !u.fns[s as usize].is_unverified(Ordering::Relaxed) && pending.iter().all(|&m| pending_final(u, m))
+}
+
+/// Recover a missing record from source without installing any code. A fresh
+/// caller can still inherit provisional inputs from inline costs or tail facts.
+/// Repair only those normal bodies, leaves first, then rebuild the caller.
+///
+/// SAFETY: the owner pins the cold unit for this entire build.
+pub(crate) unsafe fn compile_pool_recovery(up: *mut Unit, root: u32)
+    -> Option<(Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, u64)> {
+    if !owner::is_owner() { return None; }
+    let take = TierTake::capture(&*up, root)?;
+    let epoch = (&*up).tcx.collect_epoch.load(Ordering::SeqCst);
+    let ready = |u: &Unit, id: u32| {
+        if id as usize >= u.fns.len() || build_request_tainted() || crate::preempt::is_stopped()
+            || u.tcx.collect_epoch.load(Ordering::SeqCst) != epoch || u.prog.has_edit_versions()
+            || take.pin(u, root, &u.hydrate).is_err() { return false; }
+        let f = &u.fns[id as usize];
+        f.patch_gen() == 0 && !f.is_patched(Ordering::Acquire) && f.meta().build_err.is_none()
+            && !f.is_building() && !f.is_borrowed() && !f.is_inflight(Ordering::Acquire) && f.alias_of().is_none()
+            && !matches!(f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_))
+            && u.verdict_clean(id)
+    };
+    if !ready(&*up, root) || !(&*up).refresh_verified(root) { return None; }
+    rebuild_rir_for_inspect(up, root).ok()?;
+    if !(&*up).fns[root as usize].meta().rir.as_ref()?.pending.is_empty() {
+        let mut stack = vec![(root, false)];
+        let mut expanded = crate::fxhash::HashSet::default();
+        while let Some((id, rebuild)) = stack.pop() {
+            if !ready(&*up, id) || !(&*up).refresh_verified(id) { return None; }
+            let f = &(&*up).fns[id as usize];
+            let Some(r) = inline_body(f).filter(|r| !r.pending.is_empty()) else { continue };
+            if !rebuild {
+                // A shared dependency is complete by its next visit. An
+                // unfinished second visit closes a cycle, so fail closed.
+                if !expanded.insert(id) { return None; }
+                stack.push((id, true));
+                stack.extend(r.pending.iter().rev().map(|&c| (c, false)));
+                continue;
+            }
+            if id != root && !export_full() && f.meta().rir.as_ref().is_some_and(|r| r.full) {
+                // Keep the full O2 input alongside its new normal body.
+                (&mut *up).fns[id as usize].meta_mut().normal_rir = None;
+                build_rir_mode(up, id, RirMode::Normal).ok()?;
+            } else {
+                rebuild_rir_for_inspect(up, id).ok()?;
+            }
+            let fresh = inline_body(&(&*up).fns[id as usize])?;
+            if upgradable(fresh) || !fresh.pending.is_empty() { return None; }
+        }
+    }
+    let input = (&*up).fns[root as usize].meta().rir.clone()?;
+    if !ready(&*up, root) || upgradable(&input) || !input.pending.is_empty() { return None; }
+    let code = compile_fn_with_features(up, root).ok()?;
+    let f = &(&*up).fns[root as usize];
+    (ready(&*up, root) && !f.is_unverified(Ordering::Acquire)
+        && std::sync::Arc::ptr_eq(&input, f.meta().rir.as_ref()?)).then_some(code)
 }
 
 /// Slot `id`'s completion build: a verified O1 rebuild (o1v_enqueue: once per slot), noted in
@@ -641,7 +947,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
             for id in at..end {
                 let f = &u.fns[id];
                 let was_cleared = cleared.contains(&(id as u32));
-                if !was_cleared && !f.unverified.load(Ordering::Relaxed) { continue; }
+                if !was_cleared && !f.is_unverified(Ordering::Relaxed) { continue; }
                 // A flagged slot's verdict turns clean only when its owner's verdict is recorded, or with
                 // a patch / a new collect epoch (then every flagged slot is looked at again). Its flag may
                 // be raised after its owner's record was taken: a slot flagged since the last sweep is
@@ -650,17 +956,17 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
                     || !owners.is_empty() && u.verdict_owner(id as u32).is_some_and(|d| owners.contains(&d));
                 if was_cleared || looked && u.refresh_verified(id as u32) {
                     if specv_trace() {
-                        eprintln!("specv @{:.3} verified #{} {} (o3={} plain_calls={})", wall_ns() as f64 / 1e9, id, short_name(&f.name), f.o3.load(Ordering::Relaxed), f.rir.as_ref().map_or(false, |r| r.plain_calls));
+                        eprintln!("specv @{:.3} verified #{} {} (o3={} plain_calls={})", wall_ns() as f64 / 1e9, id, short_name(&f.name()), f.is_o3(Ordering::Relaxed), f.meta().rir.as_ref().map_or(false, |r| r.plain_calls));
                     }
                     // D3: the installed code lacks the verdict's disjoint-index checks; O3 code built
                     // while unverified lacks its noalias facts: built again
-                    if f.compiled && !f.d3_lowered.load(Ordering::Relaxed) && u.disjoint_checks(id as u32).is_some() {
+                    if f.is_compiled() && !f.is_d3_lowered(Ordering::Relaxed) && u.disjoint_checks(id as u32).is_some() {
                         // (its run-time checks are correctness: built at its pick, hot or not)
                         relower_fix.push(id as u32);
-                    } else if f.compiled && f.o3.load(Ordering::Relaxed) {
+                    } else if f.is_compiled() && f.is_o3(Ordering::Relaxed) {
                         relower.push(id as u32);
                     } else {
-                        if f.compiled { crate::cache::warm_count::add(crate::cache::warm_count::SPECV_LATE, 1); }
+                        if f.is_compiled() { crate::cache::warm_count::add(crate::cache::warm_count::SPECV_LATE, 1); }
                         verified.push(id as u32);
                     }
                 } else if looked && matches!(u.verdict_state(id as u32), Verdict::Failed(_)) {
@@ -712,10 +1018,10 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
                     return k == up as usize;
                 }
                 if specv_trace() {
-                    eprintln!("specv @{:.3} awaited twin caller verified #{} {}", wall_ns() as f64 / 1e9, c, short_name(&u.fns[c as usize].name));
+                    eprintln!("specv @{:.3} awaited twin caller verified #{} {}", wall_ns() as f64 / 1e9, c, short_name(&u.fns[c as usize].name()));
                 }
                 if !relower.contains(&c) && !relower_fix.contains(&c) && !tc.below.contains(&c) && !tc.o3.contains(&c) {
-                    if u.fns[c as usize].o3.load(Ordering::Relaxed) { tc.o3.push(c) } else { tc.below.push(c) }
+                    if u.fns[c as usize].is_o3(Ordering::Relaxed) { tc.o3.push(c) } else { tc.below.push(c) }
                 }
                 false
             });
@@ -730,7 +1036,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
                 if k != up as usize {
                     return false;
                 }
-                if !verified.contains(&c) && !relower.contains(&c) && !relower_fix.contains(&c) || !u.fns[r as usize].o3.load(Ordering::Relaxed) {
+                if !verified.contains(&c) && !relower.contains(&c) && !relower_fix.contains(&c) || !u.fns[r as usize].is_o3(Ordering::Relaxed) {
                     return true;
                 }
                 if !again.contains(&r) && !relower.contains(&r) && !relower_fix.contains(&r) {
@@ -744,7 +1050,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
         // their entry (their code and entry were the unverified lowering; the twin callers among
         // them get their O2 build above)
         for &c in &verified {
-            if u.fns[c as usize].compiled && !tc.below.contains(&c) {
+            if u.fns[c as usize].is_compiled() && !tc.below.contains(&c) {
                 o1v_enqueue(up, c, false);
             }
         }
@@ -761,19 +1067,19 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
         }
         for &r in &rejected_in {
             if specv_trace() {
-                eprintln!("specv @{:.3} O3 #{} {} built again: it inlined a callee the borrow checker rejected", wall_ns() as f64 / 1e9, r, short_name(&u.fns[r as usize].name));
+                eprintln!("specv @{:.3} O3 #{} {} built again: it inlined a callee the borrow checker rejected", wall_ns() as f64 / 1e9, r, short_name(&u.fns[r as usize].name()));
             }
             (&mut *up).retier_fix(r);
         }
         for &r in &again {
             if specv_trace() {
-                eprintln!("specv @{:.3} O3 #{} {} built again: a callee it left out unverified is verified", wall_ns() as f64 / 1e9, r, short_name(&u.fns[r as usize].name));
+                eprintln!("specv @{:.3} O3 #{} {} built again: a callee it left out unverified is verified", wall_ns() as f64 / 1e9, r, short_name(&u.fns[r as usize].name()));
             }
             (&mut *up).retier(r);
         }
         if (!verified.is_empty() || !relower.is_empty() || !relower_fix.is_empty() || !failed.is_empty()) && crate::inspect::flightrec::on() {
             // (why code is rebuilt right after: the recorder's answer to a verdict-driven change)
-            let first = relower.iter().chain(relower_fix.iter()).chain(tc.below.iter()).take(4).map(|&c| short_name(&u.fns[c as usize].name).to_string()).collect::<Vec<_>>().join(", ");
+            let first = relower.iter().chain(relower_fix.iter()).chain(tc.below.iter()).take(4).map(|&c| short_name(&u.fns[c as usize].name()).to_string()).collect::<Vec<_>>().join(", ");
             crate::inspect::flightrec::event("specv.sweep", &format!("{} verified late, {} O3 rebuilt, {} twin callers to O2, {} rejected; {} bases run twin code so far: {}", verified.len(), relower.len() + relower_fix.len(), tc.below.len(), failed.len(), SPECV_BORROWS.load(Ordering::Relaxed), first), verified.len() as u64, (relower.len() + relower_fix.len()) as u64);
         }
         let released: Vec<(u32, Await)> = {
@@ -785,7 +1091,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
             let all = std::mem::take(&mut *a);
             let (go, keep): (Vec<_>, Vec<_>) = crate::zone_alloc::kept_with(|| all.into_iter().partition(|(id, w)| match w {
                 Await::Tier(..) => u.o3_allowed(*id),
-                Await::O2 => !u.fns[*id as usize].unverified.load(Ordering::Relaxed),
+                Await::O2 => !u.fns[*id as usize].is_unverified(Ordering::Relaxed),
             }));
             *a = keep;
             go
@@ -809,7 +1115,7 @@ pub(super) const SWEEP_CHUNK: usize = 4096;
 pub(super) unsafe fn borrow_build_enqueue(up: *mut Unit, id: u32) {
     if !queue::takes_jobs() { return; }
     // (an O2 build: marked hot, as o2_base marks the slots it queues)
-    (&*up).fns[id as usize].hot_hint.store(true, Ordering::Relaxed);
+    (&*up).fns[id as usize].set_hot_hint(true, Ordering::Relaxed);
     O2_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((up as usize, id));
     crate::zone_alloc::kept_with(|| queue::o2(up as usize, id, queue::O2Kind::Borrow, wall_ns()));
 }
@@ -828,7 +1134,7 @@ pub(super) fn note_twin_kept(u: &Unit, caller: u32, twin: u32, why: TwinKept) {
     TWIN_KEPT[0][why as usize].fetch_add(1, Ordering::Relaxed);
     let new = crate::zone_alloc::kept_with(|| TWIN_KEPT_AT.lock().unwrap_or_else(|e| e.into_inner()).insert((u as *const Unit as usize, caller, twin), why).is_none());
     if new && specv_trace() {
-        eprintln!("specv @{:.3} linked #{} {} keeps its call to twin #{} {}: {}", wall_ns() as f64 / 1e9, caller, short_name(&u.fns[caller as usize].name), twin, short_name(&u.fns[twin as usize].name), TWIN_KEPT_NAMES[why as usize]);
+        eprintln!("specv @{:.3} linked #{} {} keeps its call to twin #{} {}: {}", wall_ns() as f64 / 1e9, caller, short_name(&u.fns[caller as usize].name()), twin, short_name(&u.fns[twin as usize].name()), TWIN_KEPT_NAMES[why as usize]);
     }
 }
 
@@ -854,18 +1160,18 @@ pub(crate) fn twin_kept_summary() -> Option<String> {
 pub(super) unsafe fn twin_base_build(up: *mut Unit, t: u32, hot: bool) -> bool {
     let u = &*up;
     if !queue::takes_jobs() || u.cache.is_none() { return false; }
-    let FnKey::Plain(b) = u.fns[t as usize].key else { return false };
+    let FnKey::Plain(b) = *u.fns[t as usize].key() else { return false };
     if (b as usize) >= u.fns.len() || relax_backend::stats::opt_off(&u.prog.session.options, "-twinlink") {
         return false;
     }
     let f = &u.fns[b as usize];
-    let already_fast = f.compiled && (!hot || f.o3.load(Ordering::Relaxed) || f.cached_o2.load(Ordering::Relaxed));
-    if already_fast || f.build_err.is_some() || !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..)) || matches!(u.verdict_state(b), Verdict::Failed(_)) {
+    let already_fast = f.is_compiled() && (!hot || f.is_o3(Ordering::Relaxed) || f.is_o3_baseline(Ordering::Acquire) || f.is_cached_o2(Ordering::Relaxed));
+    if already_fast || f.meta().build_err.is_some() || !matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..)) || matches!(u.verdict_state(b), Verdict::Failed(_)) {
         return false;
     }
     let queued = o2_twin_base(up, b);
-    if hot && !f.o3.load(Ordering::Relaxed) {
-        if !queued && f.compiled && f.rir_from == RIR_TIER_UP {
+    if hot && !f.is_o3(Ordering::Relaxed) {
+        if !queued && f.is_compiled() && f.meta().rir_from == RIR_TIER_UP {
             take_twin_o3_base(up, b);
             take_twin_heat(u, b, t);
             return queue_now(u, b, Q_MARKED, 0);
@@ -879,7 +1185,7 @@ pub(super) unsafe fn twin_base_build(up: *mut Unit, t: u32, hot: bool) -> bool {
     if !queued { return false; }
     TWIN_BASE_BUILDS.fetch_add(1, Ordering::Relaxed);
     if specv_trace() {
-        eprintln!("specv @{:.3} #{} {}: base of {}twin #{} built in the background", wall_ns() as f64 / 1e9, b, short_name(&u.fns[b as usize].name), if hot { "hot " } else { "" }, t);
+        eprintln!("specv @{:.3} #{} {}: base of {}twin #{} built in the background", wall_ns() as f64 / 1e9, b, short_name(&u.fns[b as usize].name()), if hot { "hot " } else { "" }, t);
     }
     true
 }
@@ -890,8 +1196,8 @@ pub(super) unsafe fn twin_base_build(up: *mut Unit, t: u32, hot: bool) -> bool {
 pub(super) unsafe fn twin_stored(up: *mut Unit, t: u32, o3: bool) {
     if !o3 { return; }
     let u = &mut *up;
-    let FnKey::Plain(b) = u.fns[t as usize].key else { return };
-    if (b as usize) >= u.fns.len() || u.fns[b as usize].compiled {
+    let FnKey::Plain(b) = *u.fns[t as usize].key() else { return };
+    if (b as usize) >= u.fns.len() || u.fns[b as usize].is_compiled() {
         return;
     }
     let mut c = u.cache.take();
@@ -916,6 +1222,467 @@ pub(super) unsafe fn twin_stored(up: *mut Unit, t: u32, o3: bool) {
 mod tests {
     use super::*;
 
+    use relax_pool_wire::NeverCancel;
+
+    fn pool_unit(tag: &str) -> Box<Unit> {
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, _) = crate::jit::tests::unit_of(tag, r#"#![no_std]
+            pub fn first(wait: extern "C" fn(usize) -> u64, ctx: usize) -> u64 { wait(ctx) ^ 1 }
+            pub fn other() -> u64 { 7 }
+        "#, &[], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        owner::call(owner::Class::Program, || {
+            let names = ["first", "other"];
+            assert_eq!(u.new_pool_slots(&names, &NeverCancel).unwrap(), 0);
+            for (i, name) in names.into_iter().enumerate() {
+                let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+                assert!(u.name_slot_as(i as u32, FnKey::Inst(d, vec![]), Some(name)));
+            }
+        });
+        u
+    }
+
+    fn image(at: u64, len: usize) -> Vec<u8> {
+        // SAFETY: tests keep their Unit and these complete RX spans alive.
+        unsafe { std::slice::from_raw_parts(at as *const u8, len).to_vec() }
+    }
+
+    rt_fn! { leaf fn seven() -> u64 { 7 } }
+    rt_fn! { leaf fn nine() -> u64 { 9 } }
+
+    fn run(at: u64) -> u64 {
+        // SAFETY: only called on a retargeted thunk or a test stub with this ABI.
+        let call: rt_fn_ty!(fn() -> u64) = unsafe { std::mem::transmute(at as usize) };
+        call()
+    }
+
+    #[test]
+    fn immutable_tier_eligibility_and_profile_order() {
+        let v = |tier, gen| CodeKind::new(tier, origin::FRESH).pool_tier(LoweringMode::Normal, true, false, true, false, gen);
+        let mut current = None;
+        for (i, (tier, gen)) in [(tier::BASELINE, 0), (tier::O1, 0), (tier::O2, 0), (tier::O3, 0), (tier::O3, 7)].into_iter().enumerate() {
+            let next = v(tier, gen).unwrap();
+            assert_eq!(next.rank as usize, i);
+            assert_eq!(next.counting_eligible, i < 4);
+            assert_eq!(CodeKind::from_pool_tier(next, origin::IMAGE).unwrap().tier, tier);
+            assert!(pool_promotes(next, current));
+            current = Some(next);
+        }
+        let o1 = v(tier::O1, 0).unwrap();
+        let o2 = v(tier::O2, 0).unwrap();
+        let pgo = current.unwrap();
+        assert!(!pool_promotes(o2, current));
+        assert!(!pool_promotes(pgo, current));
+        assert!(!pool_promotes(v(tier::O3, 6).unwrap(), current));
+        assert!(pool_promotes(v(tier::O3, 8).unwrap(), current));
+        assert!(!pool_promotes(PoolVerdict { verified: false, ..pgo }, Some(o1)));
+        assert!(!pool_promotes(PoolVerdict { provisional: true, ..pgo }, Some(o1)));
+        assert!(!pool_promotes(PoolVerdict { mode: LoweringMode::Plain, ..pgo }, Some(o1)));
+        let cap = CodeKind::new(tier::O1, origin::FRESH).pool_tier(LoweringMode::Normal, true, false, true, true, 0).unwrap();
+        assert!(pool_promotes(cap, None) && !cap.counting_eligible);
+        assert!(!pool_promotes(o2, Some(cap)));
+        assert!(pool_promotes(o2, Some(o1)));
+        assert_eq!(v(tier::COUNTED, 0), None);
+        assert_eq!(v(tier::O1, 1), None);
+        let old = CodeKind::new(tier::O3, origin::CACHE).pool_tier(LoweringMode::Plain, true, false, true, false, 0).unwrap();
+        assert_eq!((old.rank, old.profile_present), (TierRank::O3Baseline, false));
+        for (strict_wx, checked_sync) in [(false, true), (true, false)] {
+            assert_eq!(check_pool_caps(os::mem::CodeMemCaps { strict_wx, checked_sync }), Err(os::mem::CodeMemError::Unsupported));
+        }
+    }
+
+    #[test]
+    fn immutable_thunk_tiers_rearm_alias_and_rollback() {
+        isolated_test!(immutable_thunk_tiers_rearm_alias_and_rollback);
+        let mut u = pool_unit("pool_ladder");
+        owner::call(owner::Class::Program, || unsafe {
+            let body = x64::jump_to(seven as *const () as u64);
+            let better = x64::jump_to(nine as *const () as u64);
+            let digest = std::sync::Arc::new(crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() });
+            let thunk = u.slots.thunk(0);
+            let snapshot = image(thunk, 2 * THUNK_SIZE);
+            let check = |u: &Unit, n: u64, value| {
+                assert_eq!(image(thunk, 2 * THUNK_SIZE), snapshot);
+                assert_eq!(SlotWord::of(&u.slots, 0).version().sequence, 2 * n);
+                assert_eq!(run(thunk), value);
+            };
+            let first = u.install(0, &body, &[], vec![], 0).unwrap();
+            check(&u, 2, 7);
+            u.arm_counter(0, first);
+            let stub = slot_word(&u, 0);
+            let bytes = image(stub, x64::COUNT_STUB_SIZE);
+            check(&u, 3, 7);
+            let rec = tier_rec(&u.slots, 0);
+            assert!(settle_final(&u, 0));
+            check(&u, 4, 7);
+            {
+                let _kind = code_as(CodeKind::new(tier::COUNTED, origin::FRESH));
+                u.install(0, &body, &[], vec![], 0).unwrap();
+                assert_eq!(u.pool_verdict(0), None);
+                assert_eq!(u.pool_incumbent(0).unwrap().rank, TierRank::O1);
+            }
+            check(&u, 5, 7);
+            {
+                let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
+                u.install(0, &better, &[], vec![], 0).unwrap();
+            }
+            check(&u, 6, 9);
+            assert_eq!((*rec.add(3)).swap(T_REARMING, Ordering::SeqCst), T_FINAL);
+            FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+            let base = u.install_pool_o3(0, &body, &[], &[], &[], &digest, 0, true).unwrap();
+            (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
+            assert!(!settle_final(&u, 0));
+            assert_ne!(stub, slot_word(&u, 0));
+            assert_eq!((*rec.add(1)).load(Ordering::Acquire), base);
+            assert_eq!(image(stub, x64::COUNT_STUB_SIZE), bytes);
+            check(&u, 7, 7);
+            {
+                let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
+                assert!(u.install(0, &better, &[], vec![], 0).is_err());
+            }
+            check(&u, 7, 7);
+            let pgo = u.install_pool_o3(0, &better, &[], &[], &[], &digest, 1, false).unwrap();
+            check(&u, 8, 9);
+            assert_eq!(u.pool_verdict(0).unwrap().rank, TierRank::O3Pgo);
+            assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0);
+            assert_eq!((*rec.add(1)).load(Ordering::Acquire), pgo);
+            assert!(u.install_pool_o3(0, &body, &[], &[], &[], &digest, 1, false).is_err());
+            let gen = u.begin_patch();
+            let patched = u.install(0, &body, &[], vec![], gen).unwrap();
+            check(&u, 9, 7);
+            assert!(u.install(0, &body, &[], vec![], gen).is_err());
+            let promoted = {
+                let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
+                u.install(0, &body, &[], vec![], 0).unwrap()
+            };
+            check(&u, 10, 7);
+            assert_eq!(u.rollback_gen(gen), vec![0]);
+            assert!(crate::stale::lookup(patched).is_some());
+            assert!(crate::stale::lookup(promoted).is_some());
+            assert_eq!(slot_word(&u, 0), pgo);
+            assert!(u.fns[0].is_o3(Ordering::Acquire));
+            check(&u, 11, 9);
+            u.attach_alias(1, 0);
+            assert_eq!(run(u.slots.thunk(1)), 9);
+            assert_eq!(u.pool_verdict(1), None);
+            u.detach_alias(1);
+            assert_eq!(SlotWord::of(&u.slots, 1).version().sequence, 6);
+            check(&u, 11, 9);
+            assert_eq!(run(first), 7);
+            assert_eq!(u.code.read().unwrap().slot_at(first), Some(0));
+            TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+        });
+    }
+
+    #[test]
+    fn immutable_cap_and_plain_borrow_are_slot_local() {
+        isolated_test!(immutable_cap_and_plain_borrow_are_slot_local);
+        let mut u = pool_unit("pool_cap");
+        owner::call(owner::Class::Program, || {
+            let code = x64::jump_to(seven as *const () as u64);
+            let digest = std::sync::Arc::new(crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() });
+            let cap = u.pool_candidate(0, CodeKind::new(tier::O1, origin::FRESH), false, true, 0).unwrap();
+            let version = u.fns[0].version;
+            let at = u.install_pool_body(0, version, &code, &[], &[], &[], &digest, cap, false, &NeverCancel).unwrap();
+            assert_eq!(u.pool_verdict(0), Some(cap));
+            u.arm_counter(0, at);
+            assert_eq!(slot_word(&u, 0), at);
+            let twin = u.new_pool_slots(&["plain"], &NeverCancel).unwrap();
+            assert!(u.name_slot_as(twin, FnKey::Plain(1), Some("plain")));
+            u.install(twin, &code, &[], vec![], 0).unwrap();
+            assert_eq!(u.pool_verdict(twin).unwrap().mode, LoweringMode::Plain);
+            u.fns[1].set_borrowed(true);
+            u.follow_twin(twin);
+            assert_eq!(run(u.slots.thunk(1)), 7);
+            assert_eq!(u.pool_verdict(1), None);
+            let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
+            assert!(u.install(0, &code, &[], vec![], 0).is_err());
+            u.install(1, &x64::jump_to(nine as *const () as u64), &[], vec![], 0).unwrap();
+            assert_eq!(run(u.slots.thunk(1)), 9);
+            assert_eq!(u.pool_verdict(1).unwrap().mode, LoweringMode::Normal);
+            assert_eq!(u.pool_verdict(0), Some(cap));
+        });
+    }
+
+    /// Code a hot site calls out of through its callee's body word runs the callee's newest code,
+    /// whichever path installed the caller.
+    #[test]
+    fn immutable_body_calls_follow_their_callee() {
+        isolated_test!(immutable_body_calls_follow_their_callee);
+        use relax_backend::rir::Reloc;
+        let mut u = pool_unit("pool_body_call");
+        owner::call(owner::Class::Program, || {
+            let caller = |callee| {
+                #[cfg(target_arch = "aarch64")]
+                return x64::immutable_thunk(Reloc::Body(callee), x64::DispatchForm::Pool, x64::ReceiverSync::Isb);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let (code, reloc) = x64::immutable_thunk(Reloc::Body(callee), x64::DispatchForm::Pool);
+                    (code, [reloc])
+                }
+            };
+            let unknown = u.fns.len() as u32;
+            let (code, relocs) = caller(unknown);
+            let e = u.install(0, &code, &relocs, vec![], 0).unwrap_err();
+            assert!(e.contains(&format!("slot {unknown}")), "{e}");
+            let (code, relocs) = caller(1);
+            u.install(0, &code, &relocs, vec![], 0).unwrap();
+            u.install(1, &x64::jump_to(seven as *const () as u64), &[], vec![], 0).unwrap();
+            assert_eq!(run(u.slots.thunk(0)), 7);
+            let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
+            u.install(1, &x64::jump_to(nine as *const () as u64), &[], vec![], 0).unwrap();
+            assert_eq!(run(u.slots.thunk(0)), 9);
+        });
+    }
+
+    #[test]
+    fn immutable_sync_failure_and_cancellation_preserve_target() {
+        isolated_test!(immutable_sync_failure_and_cancellation_preserve_target);
+        use os::mem::{inject::{self, Op}, CodeMemError};
+        let mut u = pool_unit("pool_sync");
+        owner::call(owner::Class::Program, || unsafe {
+            let body = x64::jump_to(seven as *const () as u64);
+            let at = u.emit_linked(&body, &[]).unwrap();
+            let slot = SlotWord::of(&u.slots, 0);
+            let expected = slot.version();
+            let spans = [(at, body.len())];
+            let failed = inject::fail(Op::Sync, None, CodeMemError::SyncFailed);
+            assert_eq!(slot.commit_install(expected, at, &spans, &NeverCancel, || {}),
+                Err(InstallError::Memory(CodeMemError::SyncFailed)));
+            assert_eq!(failed.hits(), 1);
+            assert_eq!(slot.version(), expected);
+            drop(failed);
+            assert_eq!(slot.commit_install(expected, at, &spans, &AtomicBool::new(true), || {}),
+                Err(InstallError::Memory(CodeMemError::Cancelled)));
+            assert_eq!(slot.version(), expected);
+            let failed = inject::fail(Op::Sync, None, CodeMemError::SyncFailed);
+            assert!(u.install(0, &body, &[], vec![], 0).is_err());
+            assert_eq!(failed.hits(), 1);
+            assert!(!u.fns[0].is_compiled());
+            assert_eq!(SlotWord::of(&u.slots, 0).version(), expected);
+        });
+    }
+
+    #[test]
+    fn immutable_publishers_reject_aba_and_return_through_old_frame() {
+        isolated_test!(immutable_publishers_reject_aba_and_return_through_old_frame);
+        use std::sync::Barrier;
+        extern "C" fn wait(ctx: usize) -> u64 {
+            // SAFETY: the scoped worker joins before its caller drops the barrier.
+            let gate = unsafe { &*(ctx as *const Barrier) };
+            gate.wait();
+            gate.wait();
+            42
+        }
+        let mut u = pool_unit("pool_publish");
+        let (old, a, b) = owner::call(owner::Class::Program, || unsafe {
+            let (code, pc, relocs) = compile_fn(&mut *u, 0).unwrap();
+            let old = u.install(0, &code, &relocs, pc, 0).unwrap();
+            let mut fresh = |target| {
+                let bytes = x64::jump_to(target);
+                let at = u.emit_linked(&bytes, &[]).unwrap();
+                u.index_code(at, bytes.len() as u32, 0, None, None);
+                (at, bytes.len())
+            };
+            (old, fresh(seven as *const () as u64), fresh(nine as *const () as u64))
+        });
+        let slot = SlotWord::of(&u.slots, 0);
+        let expected = slot.version();
+        let thunk = u.slots.thunk(0);
+        let gate = Barrier::new(2);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let old_call = scope.spawn(|| {
+                // SAFETY: the installed function has this signature until it enters wait.
+                let f: rt_fn_ty!(fn(extern "C" fn(usize) -> u64, usize) -> u64) = unsafe { std::mem::transmute(thunk as usize) };
+                f(wait, &gate as *const Barrier as usize)
+            });
+            gate.wait();
+            let publish = |span: (u64, usize)| {
+                start.wait();
+                // SAFETY: indexed and fully written before spawning, retained until join.
+                unsafe { slot.commit_install(expected, span.0, &[span], &NeverCancel, || {}) }
+            };
+            let one = scope.spawn(move || publish(a));
+            let two = publish(b);
+            let one = one.join().unwrap();
+            gate.wait();
+            assert_eq!(old_call.join().unwrap(), 43);
+            assert!(matches!((one, two), (Ok(()), Err(InstallError::Stale)) | (Err(InstallError::Stale), Ok(()))));
+            assert_eq!(run(thunk), if one.is_ok() { 7 } else { 9 });
+        });
+        assert_eq!(u.code.read().unwrap().slot_at(old), Some(0));
+        slot.store(old, Ordering::Release);
+        assert_eq!(unsafe { slot.commit_install(expected, a.0, &[a], &NeverCancel, || {}) }, Err(InstallError::Stale));
+        assert_eq!(slot.load(Ordering::Acquire), old);
+    }
+
+    /// A receiver thunk's head follows its slot's target under the claim (`SlotWord::sync_head`):
+    /// a direct `b` to sealed code, the table-word path to anything else. Eight threads call
+    /// through the thunk all the while, four with a JIT thread block and four without one (a
+    /// native audio thread before its first entry), and every call reaches a live target, also
+    /// after a sealed target they ran is retired by a trap fill.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn receiver_thunk_heads_follow_their_target_under_eight_callers() {
+        isolated_test!(receiver_thunk_heads_follow_their_target_under_eight_callers);
+        use std::sync::atomic::AtomicBool;
+        rt_fn! { leaf fn eleven() -> u64 { 11 } }
+        rt_fn! { leaf fn thirteen() -> u64 { 13 } }
+        const ROUNDS: usize = 300;
+        let u = pool_unit("pool_heads");
+        let page = os::mem::page_size();
+        // Each target on a page of its own (a trap fill takes whole pages): sealed in the band
+        // where there is one, or a single install.
+        let place = |f: u64, sealed: bool| owner::call(owner::Class::Program, || {
+            let code = x64::jump_to(f);
+            if !sealed || u.sealed_end == 0 {
+                let at = u.code_bump(WIN_CODE, page, page);
+                // SAFETY: a fresh page of the code window, published below before any call.
+                unsafe {
+                    os::mem::try_write_code(at, &code).unwrap();
+                    os::mem::try_sync_icache(at, code.len()).unwrap();
+                }
+                return (at, code.len());
+            }
+            let at = try_bump(&u.sealed_next, page, page, u.sealed_end).unwrap();
+            let (next, used) = (AtomicU64::new(at), AtomicU64::new(0));
+            let piece = [PoolCode { kind: PoolCodeKind::Jump, code: &code, relocs: &[], binds: &[], align: 16, group: None }];
+            let batch = PoolBatch { code: &piece, target: PoolTarget::Window { next: &next, end: at + page, used: &used, seal: true },
+                tls_key: None, tls_slow: None, resume: None, separate_groups: None, strict_wx: true, workers: 1 };
+            let published = link_pool_batch(None, &batch, &NeverCancel).unwrap();
+            assert!(published.sealed && os::mem::sealed_code(published.at[0]));
+            (published.at[0], code.len())
+        });
+        let sealed = u.sealed_window().is_some();
+        assert_eq!(sealed, os::mem::seal_kind() != os::mem::Seal::None);
+        let (a, b, d) = (place(seven as *const () as u64, true), place(nine as *const () as u64, true), place(thirteen as *const () as u64, true));
+        let c = place(eleven as *const () as u64, false);
+        assert!(!os::mem::sealed_code(c.0));
+        let thunk = u.slots.thunk(1);
+        let slot = SlotWord::of(&u.slots, 1);
+        // SAFETY: the slot's thunk is published and permanent.
+        let head = || unsafe { std::ptr::read_volatile(thunk as *const u32) };
+        assert!(x64::is_thunk_head(head()), "a pool slot's thunk has a head: {:#x}", head());
+        let commit = |to: (u64, usize)| {
+            // SAFETY: every target is published, resident code for the test's lifetime.
+            unsafe { slot.commit_install(slot.version(), to.0, &[], &NeverCancel, || {}) }.unwrap();
+            let want = if sealed && to != c { x64::thunk_head(thunk, to.0) } else { x64::THUNK_HEAD_TABLE };
+            assert_eq!(head(), want, "the head for {:#x}", to.0);
+        };
+        commit(a);
+        let (stop, wrong, calls) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+        let generation = AtomicU64::new(0);
+        let seen: [AtomicU64; 8] = Default::default();
+        // The callers stop however the writer leaves, a failed check too: the scope joins them.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            for (r, seen) in seen.iter().enumerate() {
+                let (stop, wrong, calls, generation) = (&stop, &wrong, &calls, &generation);
+                scope.spawn(move || {
+                    if r % 2 == 0 {
+                        // a JIT thread block, as a thread that entered the program has
+                        let _ = crate::jit::tls_block();
+                    }
+                    let mut synced = u64::MAX;
+                    while !stop.load(Ordering::Relaxed) {
+                        let now = generation.load(Ordering::Acquire);
+                        if now != synced {
+                            // SAFETY: an isb: what this thread fetches next was written before `now`.
+                            unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+                            synced = now;
+                        }
+                        if !matches!(run(thunk), 7 | 9 | 11 | 13) {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        seen.store(now, Ordering::Release);
+                    }
+                });
+            }
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let t0 = std::time::Instant::now();
+                while !done() {
+                    assert!(t0.elapsed().as_secs() < 30, "{what}");
+                    std::thread::yield_now();
+                }
+            };
+            wait("the callers never ran", &|| calls.load(Ordering::Relaxed) >= 8);
+            for _ in 0..ROUNDS {
+                for to in [b, c, d, a, d, b, a] { commit(to); }
+            }
+            // Retire d: no head names it, every caller has synchronised since, then its page
+            // holds the trap. A call that still reached it would trap.
+            commit(a);
+            let retired = generation.fetch_add(1, Ordering::AcqRel) + 1;
+            wait("a caller never synchronised", &|| seen.iter().all(|s| s.load(Ordering::Acquire) >= retired));
+            crate::invalid::trap_fill(&mut [(0, d.0, d.0 + d.1 as u64)]);
+            let before = calls.load(Ordering::Relaxed);
+            for _ in 0..ROUNDS {
+                for to in [b, c, a, c, b, a] { commit(to); }
+            }
+            wait("the callers stopped after the fill", &|| calls.load(Ordering::Relaxed) >= before + 8);
+        });
+        assert_eq!(wrong.load(Ordering::Relaxed), 0, "every call reached a live target ({} calls)", calls.load(Ordering::Relaxed));
+        assert!(image(d.0, d.1).chunks_exact(4).all(|w| w == crate::invalid::TRAP));
+        assert_eq!(run(thunk), 7);
+    }
+
+    #[test]
+    fn immutable_terminal_invalidation_spares_live_neighbor() {
+        isolated_test!(immutable_terminal_invalidation_spares_live_neighbor);
+        use crate::invalid::{self, Group};
+        let mut u = pool_unit("pool_retire");
+        owner::call(owner::Class::Program, || {
+            let gen = u.begin_patch();
+            let dead = u.install(0, &x64::jump_to(seven as *const () as u64), &[], vec![], gen).unwrap();
+            let live = u.install(1, &x64::jump_to(nine as *const () as u64), &[], vec![], gen).unwrap();
+            assert_eq!(dead / os::mem::page_size(), live / os::mem::page_size());
+            u.arm_counter(0, dead);
+            assert_ne!(slot_word(&u, 0), dead);
+            assert_eq!(run(u.slots.thunk(0)), 7);
+            let g = Group::Patch { slot: 0, gen };
+            assert_eq!(invalid::invalidate(&mut u, |x| x == g, gen, "invalidated code", None, "layout change").0, 1);
+            assert_eq!(slot_word(&u, 0), u.slots.stub(0));
+            assert!(invalid::is_dead(&u, g));
+            let rec = tier_rec(&u.slots, 0);
+            // SAFETY: terminal invalidation retains the tier record.
+            unsafe {
+                assert_eq!((*rec.add(3)).load(Ordering::Acquire), 0);
+                assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0);
+                assert_eq!((*rec.add(1)).load(Ordering::Acquire), u.slots.stub(0));
+            }
+            TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+            assert!(crate::stale::lookup(dead + 4).is_some());
+            assert!(image(dead, 16).chunks_exact(4).all(|word| word == invalid::TRAP));
+            assert_eq!(run(u.slots.thunk(1)), 9);
+            assert!(crate::stale::lookup(live).is_none());
+        });
+    }
+
+    #[test]
+    fn immutable_module_unload_keeps_its_slots_words() {
+        isolated_test!(immutable_module_unload_keeps_its_slots_words);
+        use crate::invalid::{self, Group};
+        let mut u = pool_unit("pool_unload");
+        owner::call(owner::Class::Program, || {
+            let FnKey::Inst(d, _) = u.fns[0].key() else { panic!("the first slot is a function's") };
+            let krate = u.prog.def(*d).krate;
+            crate::modules::note_module_crate(krate);
+            let gone = u.install(0, &x64::jump_to(seven as *const () as u64), &[], vec![], 0).unwrap();
+            assert_eq!(run(u.slots.thunk(0)), 7);
+            let of_module = |g: Group| matches!(g, Group::Module { krate: k, .. } if k == krate);
+            assert_eq!(invalid::invalidate(&mut u, of_module, 0, "unloaded module", None, "unload").0, 1);
+            // a stale call faults in the module's unreachable chunk, instead of building it again
+            assert_eq!(slot_word(&u, 0), gone);
+            assert!(crate::stale::lookup(gone).is_some());
+        });
+    }
+
     fn check_prelinked_twin(o3: bool) {
         use crate::cache::{Cache, CacheCell, Mode};
         crate::borrowck::lazy::disable_gandalf();
@@ -925,15 +1692,15 @@ mod tests {
         owner::call(owner::Class::Program, || unsafe {
             let base = ids[0];
             let t = u.plain_twin(base);
-            let (code, pc, relocs) = compile_fn(&mut *u, t).unwrap();
+            let (code, pc, relocs, used_features) = compile_fn_with_features(&mut *u, t).unwrap();
             let mut c = Cache::open_in(&u, Mode::ReadOnly, root.clone()).unwrap();
             c.mode = Mode::On;
             if o3 {
                 let digest = crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() };
-                let p = c.defer_record_o3(&u, t, &code, &relocs, &pc, &[], &[], std::sync::Arc::new(digest)).unwrap();
+                let p = c.defer_record_o3(&u, t, &code, &relocs, &pc, used_features, &[], &[], std::sync::Arc::new(digest)).unwrap();
                 c.record_pending(&u, &p);
             } else {
-                c.record(&u, t, &code, &relocs, &pc);
+                c.record(&u, t, &code, &relocs, &pc, used_features);
             }
             assert!(c.record_manifest(&u, 0, &[t], 1, &|| false));
             c.flush().unwrap();
@@ -943,8 +1710,8 @@ mod tests {
             u.cache = Some(Box::new(CacheCell::new(c)));
             assert_eq!(prelink_startup(&mut *u), 1, "the image installed the twin");
             let t = u.plain_twin_of(base).unwrap();
-            assert!(u.fns[t as usize].compiled);
-            assert_eq!(u.fns[t as usize].o3.load(Ordering::Relaxed), o3);
+            assert!(u.fns[t as usize].is_compiled());
+            assert_eq!(u.fns[t as usize].is_o3(Ordering::Relaxed), o3);
             assert_eq!(BASE.lock().unwrap().twins.len(), usize::from(o3), "only O3 waits for release");
             release_base(&mut *u);
             // Demand and speculative links also report cold twins directly.
@@ -957,7 +1724,7 @@ mod tests {
             CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
             owner::call(owner::Class::Program, || {
                 u.borrow_callees(std::iter::once(base));
-                assert!(!u.fns[base as usize].borrowed, "a cached twin waits for a cache link");
+                assert!(!u.fns[base as usize].is_borrowed(), "a cached twin waits for a cache link");
             });
             let before = LAZY_FRONTS.load(Ordering::Relaxed);
             unsafe { compile_slot(&mut *u, base); }
@@ -1007,12 +1774,12 @@ mod tests {
             for name in ["fresh", "stale"] {
                 let b = slot(&writer, index["app"], name);
                 let t = writer.plain_twin(b);
-                let (code, pc, relocs) = compile_fn(&mut *writer, t).unwrap();
-                c.record(&writer, t, &code, &relocs, &pc);
+                let (code, pc, relocs, used_features) = compile_fn_with_features(&mut *writer, t).unwrap();
+                c.record(&writer, t, &code, &relocs, &pc, used_features);
                 if name == "stale" {
                     let dep = slot(&writer, index["dep"], "input");
                     writer.body_deps.insert(b, vec![dep]);
-                    c.record(&writer, b, &code, &relocs, &pc);
+                    c.record(&writer, b, &code, &relocs, &pc, used_features);
                 }
             }
             c.flush().unwrap();
@@ -1046,17 +1813,17 @@ mod tests {
                 let rejected = u.cache.as_ref().unwrap().stats.cert_rejects;
                 let w = borrow_begin(up, b).expect("only the base's own valid code can satisfy its borrow");
                 assert!(!w.o1 && !w.prep.func.baseline);
-                assert!(u.fns[b as usize].borrowed && !u.fns[b as usize].compiled);
+                assert!(u.fns[b as usize].is_borrowed() && !u.fns[b as usize].is_compiled());
                 assert_eq!(u.cache.as_ref().unwrap().stats.cert_rejects - rejected, u64::from(stale));
-                u.fns[callee as usize].ran_before.store(true, Ordering::Relaxed);
+                u.fns[callee as usize].set_ran_before(true, Ordering::Relaxed);
                 w
             });
             work.kind = queue::O2Kind::Borrow; // run_o2 stamps the dequeued kind
             unsafe { o2_build_install(up, work); }
             owner::call(owner::Class::Program, || unsafe {
-                assert!(u.fns[b as usize].compiled && !u.fns[b as usize].borrowed);
-                assert!(u.fns[callee as usize].compiled, "callee built ahead of the borrow install");
-                assert!(u.fns[other as usize].borrowed && installed_o2(&u, other),
+                assert!(u.fns[b as usize].is_compiled() && !u.fns[b as usize].is_borrowed());
+                assert!(u.fns[callee as usize].is_compiled(), "callee built ahead of the borrow install");
+                assert!(u.fns[other as usize].is_borrowed() && installed_o2(&u, other),
                     "callee running its twin borrowed and queued for O2");
                 assert!(!O1V_SEEN.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(up as usize, other))),
                     "borrowed callee already queued for O2 is not duplicated as O1v");
@@ -1078,7 +1845,7 @@ mod tests {
             u.cache = Some(Box::new(crate::cache::CacheCell::new(c)));
             let base = ids[0];
             let t = u.plain_twin(base);
-            u.fns[base as usize].compiled = true;
+            u.fns[base as usize].set_compiled(true);
             let up: *mut Unit = &mut *u;
             assert!(!twin_base_build(up, t, false));
             assert!(twin_base_build(up, t, true));
@@ -1086,10 +1853,10 @@ mod tests {
             assert!(installed_o2(&u, base) && take_twin_o3_base(up, base));
             assert!(!take_twin_o3_base(up, base), "unique O3 follow-up");
             o2_forget(up, base);
-            u.fns[base as usize].cached_o2.store(true, Ordering::Relaxed);
+            u.fns[base as usize].set_cached_o2(true, Ordering::Relaxed);
             assert!(!twin_base_build(up, t, true));
-            u.fns[base as usize].cached_o2.store(false, Ordering::Relaxed);
-            u.fns[base as usize].o3.store(true, Ordering::Relaxed);
+            u.fns[base as usize].set_cached_o2(false, Ordering::Relaxed);
+            u.fns[base as usize].set_o3(true, Ordering::Relaxed);
             assert!(!twin_base_build(up, t, true));
         });
         std::fs::remove_dir_all(root).unwrap();
@@ -1120,7 +1887,7 @@ pub(super) fn take_twin_o3_base(up: *mut Unit, id: u32) -> bool {
 /// SPEC-V: whether uncompiled slot `c` ran inside twin code without code of its own: its twin was
 /// lowered (an O3 inline candidate of twin code) but has no standalone code to lend (borrow_twin).
 pub(super) fn ran_in_twin_code(u: &Unit, c: u32) -> bool {
-    u.plain_twin_of(c).is_some_and(|t| u.fns[t as usize].rir.is_some() && !u.fns[t as usize].compiled)
+    u.plain_twin_of(c).is_some_and(|t| u.fns[t as usize].meta().rir.is_some() && !u.fns[t as usize].is_compiled())
 }
 
 /// A background replacement (O3 build, O2 worker build) about to be installed calls, through
@@ -1160,16 +1927,16 @@ pub(super) unsafe fn prebuild_callees(up: *mut Unit, relocs: &[relax_backend::ri
             cands.into_iter().filter(|&c| {
                 if c as usize >= u.fns.len() { return false; }
                 let f = &u.fns[c as usize];
-                if f.compiled || f.build_err.is_some() || !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Glue(..)) {
+                if f.is_compiled() || f.meta().build_err.is_some() || !matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Glue(..)) {
                     return false;
                 }
-                if f.twin_ran.load(Ordering::Relaxed) {
+                if f.is_twin_ran(Ordering::Relaxed) {
                     if u.twin_linked_from_cache(c) { return true; }
                     if u.borrow_twin(c).is_some() { return false; }
                 }
                 // Ran inside other code, or was left out of the replacement's inline tree.
                 let f = &u.fns[c as usize];
-                f.ran_before.load(Ordering::Relaxed) || ran_in_twin_code(u, c) || !f.history().inlined_into.is_empty() || absent.contains(&c)
+                f.is_ran_before(Ordering::Relaxed) || ran_in_twin_code(u, c) || u.has_copies(c) || absent.contains(&c)
             }).collect()
         });
         // the stored entry's link, one take per slot (rule I-PUB): a link may need what a publish
@@ -1185,7 +1952,7 @@ pub(super) unsafe fn prebuild_callees(up: *mut Unit, relocs: &[relax_backend::ri
             built += 1;
             // (an O2 build: marked hot, as o2_base marks the slots it queues)
             let front = owner::publish(|| {
-                (&*up).fns[c as usize].hot_hint.store(true, Ordering::Relaxed);
+                (&*up).fns[c as usize].set_hot_hint(true, Ordering::Relaxed);
                 (&*up).front.clone()
             });
             O2_TAKEN.fetch_add(1, Ordering::Relaxed);
@@ -1196,11 +1963,11 @@ pub(super) unsafe fn prebuild_callees(up: *mut Unit, relocs: &[relax_backend::ri
                 todo.extend(calls(&cc.relocs));
             }
             owner::publish(|| o2_finish(up, done, false));
-            if owner::publish(|| (&*up).fns[c as usize].compiled) {
+            if owner::publish(|| (&*up).fns[c as usize].is_compiled()) {
                 SPECV_PREBUILT.fetch_add(1, Ordering::Relaxed);
             }
             if specv_trace() {
-                let n = owner::publish(|| short_name(&(&*up).fns[c as usize].name).to_string());
+                let n = owner::publish(|| short_name(&(&*up).fns[c as usize].name()).to_string());
                 eprintln!("specv @{:.3} #{} {} built ahead of a replacement that calls it (it ran inside twin code)", wall_ns() as f64 / 1e9, c, n);
             }
         }
@@ -1228,25 +1995,25 @@ pub(super) struct TwinCallers { pub(super) o3: Vec<u32>, pub(super) below: Vec<u
 /// O3 twin, and (`twin`) the lowerings that called `twin` (TWIN_USERS: every RIR with calls to a
 /// twin is recorded there, set_rir: no scan of every slot's RIR at a twin's install).
 pub(super) fn twin_callers(u: &Unit, cands: &[u32], twin: Option<u32>) -> TwinCallers {
-    let hot = |t: u32| matches!(u.fns[t as usize].key, FnKey::Plain(_)) && match twin {
+    let hot = |t: u32| matches!(*u.fns[t as usize].key(), FnKey::Plain(_)) && match twin {
         Some(w) => t == w,
-        None => u.fns[t as usize].o3.load(Ordering::Relaxed),
+        None => u.fns[t as usize].is_o3(Ordering::Relaxed),
     };
     let mut out = TwinCallers::default();
     let classify = |out: &mut TwinCallers, c: u32| {
         let f = &u.fns[c as usize];
-        if !f.compiled || matches!(f.key, FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_) | FnKey::Glue(..) | FnKey::Shim(_)) || out.o3.contains(&c) || out.below.contains(&c) || out.unverified.contains(&c) {
+        if !f.is_compiled() || matches!(*f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_) | FnKey::Glue(..) | FnKey::Shim(_)) || out.o3.contains(&c) || out.below.contains(&c) || out.unverified.contains(&c) {
             return;
         }
-        if f.unverified.load(Ordering::Relaxed) {
+        if f.is_unverified(Ordering::Relaxed) {
             out.unverified.push(c);
-        } else if f.o3.load(Ordering::Relaxed) {
+        } else if f.is_o3(Ordering::Relaxed) {
             out.o3.push(c);
         } else {
             out.below.push(c);
         }
     };
-    let rir_calls = |c: u32| u.fns[c as usize].rir.as_ref().is_some_and(|r| r.plain_calls && r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(t), _, _) if hot(*t)))));
+    let rir_calls = |c: u32| u.fns[c as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls && r.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(t), _, _) if hot(*t)))));
     cands.iter().copied().filter(|&c| rir_calls(c)).for_each(|c| classify(&mut out, c));
     // the lowerings that called `twin` (TWIN_USERS, kept when their RIR is dropped): a twin's
     // callers are mostly twins themselves (a twin calls twins), so the chain is walked up to the
@@ -1261,7 +2028,7 @@ pub(super) fn twin_callers(u: &Unit, cands: &[u32], twin: Option<u32>) -> TwinCa
                     continue;
                 }
                 seen.push(c);
-                if matches!(u.fns[c as usize].key, FnKey::Plain(_)) {
+                if matches!(*u.fns[c as usize].key(), FnKey::Plain(_)) {
                     if seen.len() < 256 { todo.push(c); }
                 } else {
                     classify(&mut out, c);
@@ -1307,7 +2074,7 @@ pub(super) fn twin_seen(u: &Unit, caller: u32, twin: u32) {
         new
     });
     drop(m);
-    if new && u.fns[twin as usize].o3.load(Ordering::Relaxed) {
+    if new && u.fns[twin as usize].is_o3(Ordering::Relaxed) {
         if let Ok(mut p) = TWIN_PENDING.try_lock() {
             crate::zone_alloc::kept_with(|| p.push((key.0, caller)));
         }
@@ -1325,13 +2092,13 @@ pub(super) unsafe fn drain_twin_pending(up: *mut Unit) {
     let mut tc = TwinCallers::default();
     for c in ids {
         let f = &u.fns[c as usize];
-        if !f.compiled || matches!(f.key, FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_) | FnKey::Glue(..) | FnKey::Shim(_)) {
+        if !f.is_compiled() || matches!(*f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_) | FnKey::Glue(..) | FnKey::Shim(_)) {
             continue;
         }
-        if f.unverified.load(Ordering::Relaxed) { tc.unverified.push(c) } else if f.o3.load(Ordering::Relaxed) { tc.o3.push(c) } else { tc.below.push(c) }
+        if f.is_unverified(Ordering::Relaxed) { tc.unverified.push(c) } else if f.is_o3(Ordering::Relaxed) { tc.o3.push(c) } else { tc.below.push(c) }
     }
     if specv_trace() {
-        let l = |v: &Vec<u32>| format!("{} [{}]", v.len(), v.iter().take(4).map(|&c| format!("#{} {}", c, short_name(&u.fns[c as usize].name))).collect::<Vec<_>>().join(", "));
+        let l = |v: &Vec<u32>| format!("{} [{}]", v.len(), v.iter().take(4).map(|&c| format!("#{} {}", c, short_name(&u.fns[c as usize].name()))).collect::<Vec<_>>().join(", "));
         eprintln!("specv @{:.3} twin callers seen: unverified {} / verified-O3 {} / verified-below-O3 {}", wall_ns() as f64 / 1e9, l(&tc.unverified), l(&tc.o3), l(&tc.below));
     }
     for &c in &tc.o3 {
@@ -1365,7 +2132,7 @@ pub(super) unsafe fn relower_twin_callers(up: *mut Unit, tc: &TwinCallers) {
         if specv_trace() {
             for &c in &tc.unverified {
                 let v = match u.verdict_state(c) { Verdict::Clean => "clean".to_string(), Verdict::Failed(e) => format!("failed ({} events)", e.len()), Verdict::Pending => "pending".to_string(), Verdict::Unverifiable(w) => format!("unverifiable: {}", w) };
-                eprintln!("specv twin caller #{} {} verdict {}", c, u.fns[c as usize].name, v);
+                eprintln!("specv twin caller #{} {} verdict {}", c, u.fns[c as usize].name(), v);
             }
         }
     }
@@ -1382,15 +2149,15 @@ pub(super) unsafe fn prioritize_verdicts(up: *mut Unit, ids: &[u32]) {
         let u = &*up;
         if specv_trace() {
             for &t in ids {
-                if let FnKey::Plain(b) = u.fns[t as usize].key {
+                if let FnKey::Plain(b) = *u.fns[t as usize].key() {
                     if (b as usize) < u.fns.len() && !matches!(u.verdict_state(b), Verdict::Pending) {
                         let v = match u.verdict_state(b) { Verdict::Clean => "clean".to_string(), Verdict::Failed(_) => "rejected".to_string(), Verdict::Pending => "pending".to_string(), Verdict::Unverifiable(w) => format!("unverifiable ({w})") };
-                        eprintln!("specv @{:.3} twin #{} hot, its base #{} {}: {}", wall_ns() as f64 / 1e9, t, b, u.fns[b as usize].name, v);
+                        eprintln!("specv @{:.3} twin #{} hot, its base #{} {}: {}", wall_ns() as f64 / 1e9, t, b, u.fns[b as usize].name(), v);
                     }
                 }
             }
         }
-        let mut v: Vec<u32> = ids.iter().map(|&c| match u.fns[c as usize].key { FnKey::Plain(b) | FnKey::Ctfe(b) if (b as usize) < u.fns.len() => b, _ => c })
+        let mut v: Vec<u32> = ids.iter().map(|&c| match *u.fns[c as usize].key() { FnKey::Plain(b) | FnKey::Ctfe(b) if (b as usize) < u.fns.len() => b, _ => c })
             .filter(|&c| matches!(u.verdict_state(c), Verdict::Pending)).collect();
         v.sort_unstable();
         v.dedup();
@@ -1399,7 +2166,7 @@ pub(super) unsafe fn prioritize_verdicts(up: *mut Unit, ids: &[u32]) {
     if specv_trace() {
         let u = &*up;
         for &c in &ids {
-            eprintln!("specv @{:.3} #{} asks for its verdict ({:?}): {}", wall_ns() as f64 / 1e9, c, u.verdict_owner(c), u.fns[c as usize].name);
+            eprintln!("specv @{:.3} #{} asks for its verdict ({:?}): {}", wall_ns() as f64 / 1e9, c, u.verdict_owner(c), u.fns[c as usize].name());
         }
     }
     for &c in &ids {
@@ -1504,7 +2271,7 @@ pub(super) unsafe fn count_again_after_bail(up: *mut Unit, id: u32, why: (&'stat
         let (what, slot, af) = why;
         let name = owner::publish(|| {
             let u = &*up;
-            let name = |s: u32| format!("#{} {}", s, short_name(&u.fns[s as usize].name));
+            let name = |s: u32| format!("#{} {}", s, short_name(&u.fns[s as usize].name()));
             (name(id), slot.filter(|&s| (s as usize) < u.fns.len()).map(name))
         });
         let on = match name.1 {

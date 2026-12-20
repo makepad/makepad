@@ -3,6 +3,7 @@ use super::*;
 use relax_backend::rir::{Callee, Func, Inst};
 use relax_codegen::opt::{self, OptCfg};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::{Arc, atomic::AtomicPtr};
 use std::time::Duration;
 use relax_session::sync::{Mutex, Condvar};
@@ -13,7 +14,15 @@ pub struct O3BaselineConfig {
     pub workers: usize,
     pub start_delay_ns: u64,
     pub demand_quiet_ns: u64,
+    /// A UI-busy streak this old is how a continuously presenting app (a live trace, a game,
+    /// video) always looks, not a burst: the probe stops holding the sweep. Every other gate
+    /// still applies, and a demand compile still holds it and bails a running build.
+    pub steady_busy_ns: u64,
     pub min_free_ram_bytes: u64,
+    /// Zero uses half the initial headroom, bounded to 16..=128 MiB.
+    pub max_fn_burst_bytes: usize,
+    /// Wall time per attempted upgrade, including a retry without inlining. Zero disables it.
+    pub max_fn_compile_ms: u64,
     pub max_code_bytes: u64,
     pub min_o1_code_len: u32,
     pub max_o1_code_len: u32,
@@ -27,7 +36,10 @@ impl Default for O3BaselineConfig {
             workers: if makepad_cpu_budget::machine_cores() >= 8 { 2 } else { 1 },
             start_delay_ns: 5_000_000_000,
             demand_quiet_ns: 1_000_000_000,
+            steady_busy_ns: 5_000_000_000,
             min_free_ram_bytes: 256 << 20,
+            max_fn_burst_bytes: 0,
+            max_fn_compile_ms: if PERSISTENT { 15_000 } else { 0 },
             max_code_bytes: if crate::stack::physical_memory() as u64 <= 2 << 30 { 32 << 20 } else { 64 << 20 },
             min_o1_code_len: 49,
             max_o1_code_len: 64 << 10,
@@ -37,43 +49,90 @@ impl Default for O3BaselineConfig {
 }
 
 const O3_BASELINE_INLINE_CAP: usize = 32;
+const BURST_FLOOR: usize = 16 << 20;
+const BURST_CEILING: usize = 128 << 20;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+// MakepadOS keeps the app resident, including when a hot path keeps the PGO queue busy.
+const PERSISTENT: bool = cfg!(feature = "makepados");
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MIN_FREE_RAM: AtomicU64 = AtomicU64::new(256 << 20);
 static UI_BUSY: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+// When the probe's current busy streak began; 0 when it last read idle.
+static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
 static FREE_RAM: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static O3_BASELINE_INSTALLED: AtomicU32 = AtomicU32::new(0);
 static O3_BASELINE_ELIGIBLE: AtomicU32 = AtomicU32::new(0);
 static O3B_ACTIVE: AtomicU8 = AtomicU8::new(0);
+// Odd during explicit work. A worker descheduled across a complete turn
+// still sees the change when it next checks its wall budget.
+static IDLE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static O3B_CODE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Sweep {
     cfg: Option<O3BaselineConfig>,
     generation: u64,
+    unit: usize,
     scanned_at: Option<u64>,
     scanning: bool,
+    partial: Option<Scan>,
+    building: usize,
+    deferred: Vec<u32>,
+    skipped: BTreeSet<u32>,
+    retry_at: Option<u64>,
+    delay_ns: u64,
     slots: Vec<u32>,
     workers: usize,
+    idle_holds: usize,
     reclaim: Vec<u32>,
 }
 static SWEEP: Mutex<Sweep> = Mutex::new(Sweep {
-    cfg: None, generation: 0, scanned_at: None, scanning: false,
-    slots: Vec::new(), workers: 0, reclaim: Vec::new(),
+    cfg: None, generation: 0, unit: 0, scanned_at: None, scanning: false,
+    partial: None, building: 0, deferred: Vec::new(), retry_at: None, delay_ns: 0,
+    slots: Vec::new(), workers: 0, idle_holds: 0, reclaim: Vec::new(), skipped: BTreeSet::new(),
 });
 static WAKE: Condvar = Condvar::new();
-thread_local! {
-    static IN_O3_BASELINE: Cell<bool> = const { Cell::new(false) };
-    static WORKER_UNIT: Cell<usize> = const { Cell::new(0) };
+
+#[derive(Clone, Copy)]
+struct BaselineWorker {
+    unit: usize,
+    work: Work,
+    epoch: u64,
+    start: std::time::Instant,
+    max_ms: u64,
+    steady_ns: u64,
+    burst_limit: usize,
+    pressure_limited: bool,
 }
-pub(super) struct O3BaselineBail;
+
+thread_local! {
+    static BASELINE_WORKER: Cell<Option<BaselineWorker>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathologicalReason { BurstLimit, RamFloor, Timeout }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum O3BaselineBail {
+    Transient,
+    Pathological { reason: PathologicalReason, burst_bytes: usize, elapsed_ms: u64, free_ram: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Installed,
+    Recorded,
+    Deferred,
+    Interrupted,
+    // A changed program may produce a different body. Don't retry the same wave.
+    Parked,
+    Skipped(PathologicalReason),
+}
 
 pub fn set_o3_baseline_config(cfg: O3BaselineConfig) {
     let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     s.cfg = Some(cfg);
-    s.generation = s.generation.wrapping_add(1);
-    s.scanned_at = None;
-    s.slots.clear();
+    s.restart();
     MIN_FREE_RAM.store(cfg.min_free_ram_bytes, Ordering::Relaxed);
     ENABLED.store(cfg.enabled, Ordering::Release);
     WAKE.notify_all();
@@ -85,9 +144,30 @@ pub fn set_o3_baseline_probes(ui_busy: fn() -> bool, free_ram_bytes: fn() -> u64
     wake();
 }
 
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+/// The installed rank belongs to the slot even when the optional OS sweep is off.
+/// Hydration may revisit a slot. Count it once for an active sweep.
+pub(crate) fn note_linked(f: &FnEntry) {
+    if !f.swap_o3_baseline(true, Ordering::AcqRel) && enabled() {
+        let n = O3_BASELINE_INSTALLED.fetch_add(1, Ordering::Relaxed) + 1;
+        O3_BASELINE_ELIGIBLE.fetch_max(n, Ordering::Relaxed);
+    }
+}
+
 pub fn o3_baseline_counts() -> (u32, u32, u8) {
     (O3_BASELINE_INSTALLED.load(Ordering::Relaxed), O3_BASELINE_ELIGIBLE.load(Ordering::Relaxed),
      O3B_ACTIVE.load(Ordering::Relaxed))
+}
+
+/// Physical slots the baseline compiler will refuse for the life of this unit.
+/// A prewarm planner can look past them without holding the sweep lock across
+/// a pool read or an owner turn. The pointer is only used as an identity.
+pub fn prewarm_skipped_slots(up: *mut Unit) -> BTreeSet<u32> {
+    let s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    if s.unit == up as usize { s.skipped.clone() } else { BTreeSet::new() }
 }
 
 fn wake() {
@@ -96,76 +176,180 @@ fn wake() {
     WAKE.notify_all();
 }
 
+/// An explicit pool job and the idle walk share the same slots. Give the
+/// job priority through its commit, including on machines with one core.
+#[must_use]
+pub fn pause_idle_sweep() -> impl Drop {
+    struct Hold;
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+            s.idle_holds -= 1;
+            if s.idle_holds == 0 {
+                IDLE_EPOCH.fetch_add(1, Ordering::Release);
+                WAKE.notify_all();
+            }
+        }
+    }
+    let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    if s.idle_holds == 0 { IDLE_EPOCH.fetch_add(1, Ordering::Release); }
+    s.idle_holds += 1;
+    Hold
+}
+
 fn busy() -> bool {
     let p = UI_BUSY.load(Ordering::Acquire);
     !p.is_null() && unsafe { std::mem::transmute::<*mut (), fn() -> bool>(p)() }
 }
 
-fn free_ram() -> u64 {
+/// Whether the host's UI probe holds the sweep: only while its busy streak is younger than
+/// `steady_ns`. A touch, a stall or a first submit is waited out; an app that presents
+/// continuously never reads idle, and holding it would starve the sweep for its whole life.
+fn ui_holds(now: u64, steady_ns: u64) -> bool {
+    if !busy() {
+        BUSY_SINCE.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let since = match BUSY_SINCE.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => now,
+        Err(since) => since,
+    };
+    now.saturating_sub(since) < steady_ns
+}
+
+pub(super) fn free_ram() -> u64 {
     let p = FREE_RAM.load(Ordering::Acquire);
     if p.is_null() { u64::MAX } else { unsafe { std::mem::transmute::<*mut (), fn() -> u64>(p)() } }
 }
 
-fn stopped(up: *mut Unit) -> bool {
-    !ENABLED.load(Ordering::Acquire) || up.is_null() || TIER_UNIT.load(Ordering::Acquire) != up
+/// Headroom above the host's reserve. Below it even the last speculative worker pauses.
+fn ram_headroom(free: u64) -> Option<u64> {
+    free.checked_sub(MIN_FREE_RAM.load(Ordering::Relaxed))
+}
+
+pub(crate) fn available_ram() -> Option<u64> { ram_headroom(free_ram()) }
+
+fn unit_stopped(up: *mut Unit) -> bool {
+    up.is_null() || TIER_UNIT.load(Ordering::Acquire) != up
         || SPEC_STOP.load(Ordering::Acquire) || TIER_STOP.load(Ordering::Acquire)
         || crate::preempt::is_stopped() || crate::run_threads::ending() || owner::exit_tid() != 0
 }
 
+fn stopped(up: *mut Unit) -> bool {
+    !enabled() || unit_stopped(up)
+}
+
+fn profile_pressure() -> bool {
+    queue::counts()[2] != 0 || queue::running()[2] != 0 || !TIER_INBOX.is_empty()
+        || queue::o2_non_verified_pending() != 0 || pgo_counting()
+}
+
+fn tier_pressure() -> bool {
+    profile_pressure() || !TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Work {
+    Idle(usize),
+    Walk,
+    Selected,
+}
+
+impl Work {
+    // The automatic walk can leave cold callees at a lower tier. The pool
+    // explicitly requests each elected body, even on an infrequent path.
+    pub(super) fn wants(self, u: &Unit, id: u32) -> bool {
+        matches!(self, Self::Selected) || !skip_cold_o3(u, id)
+    }
+}
+
+// Both limits latch for this unit and config. Park on the usual wake, instead
+// of periodically asking for code space that cannot come back.
+fn code_full(u: &Unit, cfg: O3BaselineConfig) -> bool {
+    u.lean_now() || O3B_CODE_BYTES.load(Ordering::Relaxed) >= cfg.max_code_bytes
+}
+
 unsafe fn admitted(up: *mut Unit, cfg: O3BaselineConfig) -> bool {
+    admitted_for(up, cfg, Work::Idle(0))
+}
+
+unsafe fn admitted_for(up: *mut Unit, cfg: O3BaselineConfig, work: Work) -> bool {
     let now = wall_ns();
-    !stopped(up) && FIRST_PRESENT.load(Ordering::Acquire)
+    (!matches!(work, Work::Idle(_)) || IDLE_EPOCH.load(Ordering::Acquire) & 1 == 0)
+        && !stopped(up) && FIRST_PRESENT.load(Ordering::Acquire)
         && now.saturating_sub(FIRST_PRESENT_NS.load(Ordering::Acquire)) >= cfg.start_delay_ns
         && DEMAND_COMPILES.load(Ordering::SeqCst) == 0
         && now.saturating_sub(DEMAND_LAST.load(Ordering::SeqCst)) >= cfg.demand_quiet_ns
-        && crate::postframe::ui_idle_ns() >= cfg.demand_quiet_ns && !busy()
+        && crate::postframe::ui_idle_ns() >= cfg.demand_quiet_ns && !ui_holds(now, cfg.steady_busy_ns)
         && !PATCH_OPEN.load(Ordering::SeqCst) && RELOADING.load(Ordering::Acquire) == 0
-        && queue::counts()[2] == 0 && queue::running()[2] == 0
-        && TIER_INBOX.is_empty() && TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-        && queue::o2_non_verified_pending() == 0 && !pgo_counting() && !settle_rebuild::running()
-        && !(*up).lean_now() && free_ram() >= cfg.min_free_ram_bytes
-        && O3B_CODE_BYTES.load(Ordering::Relaxed) < cfg.max_code_bytes
+        // TIER_ACTIVE includes other workers' first builds in this same walk.
+        // pgo_busy still excludes active roots and inlinees at take and install.
+        && (PERSISTENT || match work {
+            Work::Idle(_) => !tier_pressure(),
+            Work::Walk | Work::Selected => !profile_pressure(),
+        }) && !settle_rebuild::running()
+        && !code_full(&*up, cfg) && free_ram() >= cfg.min_free_ram_bytes
 }
 
 pub(super) fn checkpoint() {
-    if IN_O3_BASELINE.get() {
-        let up = TIER_UNIT.load(Ordering::Acquire);
-        let worker_unit = WORKER_UNIT.get();
-        let unit_stopped = !ENABLED.load(Ordering::Acquire)
-            || (worker_unit != 0 && up as usize != worker_unit)
-            || SPEC_STOP.load(Ordering::Acquire)
-            || TIER_STOP.load(Ordering::Acquire)
-            || crate::preempt::is_stopped()
-            || crate::run_threads::ending()
-            || owner::exit_tid() != 0;
-        if unit_stopped
-            || DEMAND_COMPILES.load(Ordering::SeqCst) > 0
-            || PATCH_OPEN.load(Ordering::SeqCst)
-            || RELOADING.load(Ordering::Acquire) != 0
-            || queue::counts()[2] != 0
-            || queue::running()[2] != 0
-            || busy()
-            || free_ram() < MIN_FREE_RAM.load(Ordering::Relaxed)
-            || (!up.is_null() && unsafe { (*up).lean_now() })
-        {
-            std::panic::resume_unwind(Box::new(O3BaselineBail));
+    let Some(worker) = BASELINE_WORKER.get() else { return };
+    let up = worker.unit as *mut Unit;
+    let bail = if stopped(up) || DEMAND_COMPILES.load(Ordering::SeqCst) > 0
+        || PATCH_OPEN.load(Ordering::SeqCst)
+        || RELOADING.load(Ordering::Acquire) != 0
+        || matches!(worker.work, Work::Idle(_)) && (worker.epoch & 1 != 0 || worker.epoch != IDLE_EPOCH.load(Ordering::Acquire))
+        || ((!PERSISTENT || matches!(worker.work, Work::Idle(k) if k != 0)) && (queue::counts()[2] != 0 || queue::running()[2] != 0))
+        || ui_holds(wall_ns(), worker.steady_ns) || unsafe { (*up).lean_now() }
+    {
+        O3BaselineBail::Transient
+    } else {
+        let free_ram = free_ram();
+        let low = ram_headroom(free_ram).is_none();
+        let (burst_bytes, exceeded) = crate::zone_alloc::burst_usage();
+        let elapsed_ms = worker.start.elapsed().as_millis() as u64;
+        let reason = if low && burst_bytes >= BURST_FLOOR {
+            Some(PathologicalReason::RamFloor)
+        } else if low || exceeded && worker.pressure_limited {
+            None
+        } else if exceeded {
+            Some(PathologicalReason::BurstLimit)
+        } else if worker.max_ms != 0 && elapsed_ms >= worker.max_ms {
+            Some(PathologicalReason::Timeout)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            O3BaselineBail::Pathological { reason, burst_bytes, elapsed_ms, free_ram }
+        } else if low || exceeded {
+            O3BaselineBail::Transient
+        } else {
+            return;
         }
-    }
+    };
+    // The payload outlives the job. Keep it off the chunks we are about to release.
+    crate::zone_alloc::copy_out(|| std::panic::resume_unwind(Box::new(bail)));
 }
 
 struct CompileScope;
 impl CompileScope {
-    fn enter(up: usize) -> Self {
-        WORKER_UNIT.set(up);
-        IN_O3_BASELINE.set(true);
+    fn enter(unit: usize, work: Work, cfg: O3BaselineConfig) -> Self {
+        let burst_limit = if cfg.max_fn_burst_bytes == 0 {
+            (free_ram().saturating_sub(cfg.min_free_ram_bytes) / 2).clamp(BURST_FLOOR as u64, BURST_CEILING as u64) as usize
+        } else {
+            cfg.max_fn_burst_bytes
+        };
+        BASELINE_WORKER.set(Some(BaselineWorker {
+            unit, work, epoch: IDLE_EPOCH.load(Ordering::Acquire), start: std::time::Instant::now(),
+            max_ms: cfg.max_fn_compile_ms, steady_ns: cfg.steady_busy_ns, burst_limit,
+            pressure_limited: cfg.max_fn_burst_bytes == 0 && burst_limit < BURST_CEILING,
+        }));
         O3B_ACTIVE.fetch_add(1, Ordering::Relaxed);
         Self
     }
 }
 impl Drop for CompileScope {
     fn drop(&mut self) {
-        IN_O3_BASELINE.set(false);
-        WORKER_UNIT.set(0);
+        BASELINE_WORKER.set(None);
         O3B_ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -179,7 +363,72 @@ impl Drop for WorkerGuard {
 }
 
 fn wave_due(s: &Sweep, compiled: u64) -> bool {
-    s.scanned_at.is_none_or(|n| compiled.saturating_sub(n) >= 16)
+    // Admission already coalesces demand bursts until idle. An incremental
+    // rebuild may install just one function before the next shutdown.
+    s.scanned_at != Some(compiled)
+}
+
+impl Sweep {
+    // Both the explicit walk and the idle workers can be first to see a unit.
+    // Reconfiguring the same unit must not revive a skipped slot.
+    fn select_unit(&mut self, unit: usize) -> bool {
+        if self.unit == unit { return true; }
+        if self.workers != 0 { return false; }
+        self.unit = unit;
+        self.restart();
+        self.reclaim.clear();
+        self.skipped.clear();
+        true
+    }
+
+    fn restart(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.scanned_at = None;
+        self.partial = None;
+        self.deferred.clear();
+        self.retry_at = None;
+        self.delay_ns = 0;
+        self.slots.clear();
+    }
+
+    fn scan(&mut self, compiled: u64) -> Scan {
+        if let Some(scan) = self.partial.take() { return scan; }
+        let mut scan = Scan::new(compiled);
+        scan.skipped.clone_from(&self.skipped);
+        // A parked profile should not wake the entire program.
+        if self.scanned_at == Some(compiled) {
+            scan.retry = std::mem::take(&mut self.deferred);
+        }
+        scan
+    }
+
+    fn ready(&self, compiled: u64, now: u64) -> bool {
+        !self.scanning && self.building == 0 && self.slots.is_empty()
+            && (self.partial.is_some() || wave_due(self, compiled) || self.retry_at.is_some_and(|at| now >= at))
+    }
+
+    fn complete(&mut self, id: u32, outcome: Outcome, persistent: bool) {
+        match outcome {
+            Outcome::Installed => self.delay_ns = 0,
+            Outcome::Interrupted if !persistent => self.slots.push(id),
+            Outcome::Interrupted | Outcome::Deferred if persistent => self.deferred.push(id),
+            _ => {}
+        }
+        self.finish(wall_ns(), persistent);
+    }
+
+    // A verdict, counter or profile can change with no new compiled body. Retry a
+    // deferred wave after its last worker leaves. Covered waves park until new code.
+    fn finish(&mut self, now: u64, persistent: bool) {
+        if self.building != 0 || !self.slots.is_empty() { return; }
+        self.retry_at = if persistent && !self.deferred.is_empty() {
+            self.delay_ns = self.delay_ns.saturating_mul(2).clamp(RETRY_DELAY.as_nanos() as u64, 30_000_000_000);
+            Some(now.saturating_add(self.delay_ns))
+        } else {
+            self.delay_ns = 0;
+            None
+        };
+    }
 }
 
 pub(super) unsafe fn tick(up: *mut Unit) {
@@ -189,19 +438,82 @@ pub(super) unsafe fn tick(up: *mut Unit) {
     let count = COMPILED_FNS.load(Ordering::Relaxed);
     let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let Some(cfg) = s.cfg else { return };
+    if !s.select_unit(up as usize) {
+        WAKE.notify_all();
+        return;
+    }
+    if code_full(u, cfg) { return; }
     if s.workers < cfg.workers && !crate::run_threads::ending() {
         crate::run_threads::on_end(wake);
         while s.workers < cfg.workers {
             let k = s.workers;
             let unit = up as usize;
-            if let Err(e) = crate::run_threads::spawn(&format!("run-o3-baseline-{k}"), move || worker(unit, k)) {
+            if let Err(e) = crate::run_threads::spawn(&format!("run-o3-base-{k}"), move || worker(unit, k)) {
                 eprintln!("Relax idle O3 worker: {e}");
                 break;
             }
             s.workers += 1;
         }
     }
-    if wave_due(&s, count) && !s.scanning { WAKE.notify_all(); }
+    if s.ready(count, wall_ns()) { WAKE.notify_all(); }
+}
+
+// The explicit walk has its own UI and pressure gate between slots. Keep the
+// live install guards without imposing an idle delay on each visited body.
+pub(super) fn prewarm_config() -> Option<O3BaselineConfig> {
+    if !enabled() { return None; }
+    let cfg = SWEEP.lock().unwrap_or_else(|e| e.into_inner()).cfg?;
+    cfg.enabled.then_some(O3BaselineConfig { start_delay_ns: 0, demand_quiet_ns: 0, ..cfg })
+}
+
+unsafe fn run_compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> Outcome {
+    let _job = compile_job();
+    let result = {
+        let _scope = CompileScope::enter(up as usize, work, cfg);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(up, id, cfg, work)))
+    };
+    let bail = match result {
+        Ok(outcome) => return outcome,
+        Err(p) => match p.downcast::<O3BaselineBail>() {
+            Ok(bail) => *bail,
+            Err(p) if matches!(work, Work::Walk | Work::Selected) => std::panic::resume_unwind(p),
+            Err(p) if panic_payload(&*p).1 => O3BaselineBail::Transient,
+            Err(_) => return Outcome::Parked,
+        },
+    };
+    // The job arena and unwind payload are gone before trimming either heap.
+    crate::zone_alloc::compiler_hand_back_idle();
+    crate::zone_alloc::burst_trim();
+    let O3BaselineBail::Pathological { reason, burst_bytes, elapsed_ms, free_ram } = bail else {
+        return Outcome::Interrupted;
+    };
+    // Both the reserve and the derived burst budget can recover. Stop this
+    // attempt immediately, but let a later idle wave retry with more RAM.
+    if reason == PathologicalReason::RamFloor { return Outcome::Interrupted; }
+    let first = {
+        let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        s.unit == up as usize && s.skipped.insert(id)
+    };
+    if first {
+        let name = owner::publish(|| (&*up).display_name(id).into_owned());
+        eprintln!("[o3-baseline] skipped slot {id} ({name}): {reason:?} (burst={} MiB, elapsed={} ms, free={} MiB)",
+            burst_bytes >> 20, elapsed_ms, free_ram >> 20);
+    }
+    Outcome::Skipped(reason)
+}
+
+pub(super) unsafe fn upgrade_for_prewarm(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> bool {
+    if !admitted_for(up, cfg, work) { return false; }
+    let _z = crate::zone_alloc::compiler();
+    {
+        let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.select_unit(up as usize) || s.skipped.contains(&id) { return false; }
+    }
+    let result = run_compile(up, id, cfg, work);
+    if matches!(result, Outcome::Installed | Outcome::Recorded | Outcome::Deferred | Outcome::Parked) {
+        crate::zone_alloc::compiler_hand_back_idle();
+    }
+    matches!(result, Outcome::Installed | Outcome::Recorded)
 }
 
 fn worker(unit: usize, k: usize) {
@@ -213,109 +525,193 @@ fn worker(unit: usize, k: usize) {
     let up = unit as *mut Unit;
     loop {
         let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::run_threads::ending() || SPEC_STOP.load(Ordering::Acquire) || TIER_STOP.load(Ordering::Acquire)
-            || crate::preempt::is_stopped() || owner::exit_tid() != 0 || TIER_UNIT.load(Ordering::Acquire) != up { break; }
+        if unit_stopped(up) { break; }
         let count = COMPILED_FNS.load(Ordering::Relaxed);
         let Some(cfg) = s.cfg else {
             drop(WAKE.wait(s).unwrap_or_else(|e| e.into_inner()));
             continue;
         };
-        if !cfg.enabled || k >= cfg.workers || s.slots.is_empty() && (s.scanning || !wave_due(&s, count)) {
+        if !cfg.enabled || k >= cfg.workers || s.idle_holds != 0 || s.slots.is_empty() && !s.ready(count, wall_ns())
+            || unsafe { code_full(&*up, cfg) }
+        {
             drop(WAKE.wait(s).unwrap_or_else(|e| e.into_inner()));
             continue;
         }
         let gen = s.generation;
         drop(s);
-        if !unsafe { admitted(up, cfg) } {
+        // One idle-priority worker may coexist with unrelated tier work. The
+        // per-slot and inlinee checks still exclude the profile's actual inputs.
+        if !unsafe { admitted(up, cfg) } || (PERSISTENT && k != 0 && tier_pressure()) {
             if !crate::run_threads::sleep(RETRY_DELAY) { break; }
             continue;
         }
         s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
-        if s.generation != gen { continue; }
+        if s.generation != gen || s.idle_holds != 0 { continue; }
         if let Some(id) = s.slots.pop() {
-            drop(s);
-            let result = {
-                let _job = compile_job();
-                let _scope = CompileScope::enter(unit);
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { compile(up, id, cfg) }))
-            };
-            match result {
-                Ok(true) => unsafe { reclaim(up, id, cfg.reclaim_every) },
-                Ok(false) => {}
-                Err(p) if p.is::<O3BaselineBail>() => {
-                    let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
-                    if s.generation == gen { s.slots.push(id); }
-                    drop(s);
-                    if !crate::run_threads::sleep(RETRY_DELAY) { break; }
-                }
-                Err(_) => {}
+            if s.skipped.contains(&id) {
+                s.finish(wall_ns(), PERSISTENT);
+                continue;
             }
-        } else if !s.scanning && wave_due(&s, count) {
-            s.scanning = true;
+            s.building += 1;
             drop(s);
-            let slots = unsafe { discover(up, cfg) };
+            let result = unsafe { run_compile(up, id, cfg, Work::Idle(k)) };
+            let installed = result == Outcome::Installed;
+            if (installed || PERSISTENT && result != Outcome::Interrupted) && !unit_stopped(up) {
+                unsafe { reclaim(up, installed.then_some(id), cfg) }
+            }
+            s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+            s.building -= 1;
+            if s.generation == gen {
+                s.complete(id, result, PERSISTENT);
+            }
+            drop(s);
+            if result == Outcome::Interrupted && !crate::run_threads::sleep(RETRY_DELAY) { break; }
+        } else if s.ready(count, wall_ns()) {
+            s.scanning = true;
+            let mut scan = s.scan(count);
+            drop(s);
+            let complete = unsafe { scan.resume(up, cfg) };
+            let slots = complete.then(|| scan.slots());
             s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
             if gen == s.generation {
                 if let Some(slots) = slots {
                     O3_BASELINE_ELIGIBLE.store(O3_BASELINE_INSTALLED.load(Ordering::Relaxed).saturating_add(slots.len() as u32), Ordering::Relaxed);
+                    if wave_due(&s, scan.compiled) { s.delay_ns = 0; }
                     s.slots = slots;
-                    s.scanned_at = Some(count);
+                    s.scanned_at = Some(scan.compiled);
+                    s.deferred = scan.deferred;
+                    s.finish(wall_ns(), PERSISTENT);
+                } else if !unit_stopped(up) {
+                    s.partial = Some(scan);
                 }
             }
             s.scanning = false;
             WAKE.notify_all();
+            drop(s);
+            if !complete && !crate::run_threads::sleep(RETRY_DELAY) { break; }
         }
     }
 }
 
-fn pgo_busy(u: &Unit, id: u32) -> bool {
-    u.frequency_profiles.contains_key(&id) || TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+fn profile_build(u: &Unit, id: u32) -> bool {
+    TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
         || queue::has_o3(u as *const Unit as usize, id)
 }
 
-unsafe fn eligible(u: &Unit, id: u32, cfg: O3BaselineConfig) -> bool {
-    let f = &u.fns[id as usize];
-    f.compiled && !f.o3.load(Ordering::Acquire) && !f.o3_baseline.load(Ordering::Acquire)
-        && !f.unverified.load(Ordering::Acquire) && f.alias_of.is_none() && f.build_err.is_none()
-        && !f.building && !f.inflight.load(Ordering::Acquire)
-        && (cfg.min_o1_code_len..=cfg.max_o1_code_len).contains(&f.code_len)
-        && match f.key { FnKey::Inst(d, _) => matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn),
-                         FnKey::Closure(..) => true, _ => false }
-        && matches!((*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire), T_COUNTING | T_FINAL)
-        && u.forward_of(id).is_none() && u.o3_allowed(id) && u.verdict_clean(id)
-        && !crate::inspect::instrument::active(id) && !pgo_busy(u, id)
+fn pgo_busy(u: &Unit, id: u32) -> bool {
+    u.frequency_profiles.contains_key(&id) || profile_build(u, id)
 }
 
-unsafe fn discover(up: *mut Unit, cfg: O3BaselineConfig) -> Option<Vec<u32>> {
-    let end = owner::publish(|| (*up).fns.len() as u32);
-    let mut ranked = Vec::new();
-    for start in (0..end).step_by(1024) {
-        if !admitted(up, cfg) { return None; }
-        owner::publish(|| {
-            let u = &*up;
-            for id in start..start.saturating_add(1024).min(end) {
-                let f = &u.fns[id as usize];
-                if f.compiled && !f.o3.load(Ordering::Relaxed) && f.patch_gen == 0
-                    && u.cache.as_ref().is_some_and(|c| c.standin_o3_linked.contains(&id))
-                    && !f.o3_baseline.swap(true, Ordering::AcqRel) {
-                    O3_BASELINE_INSTALLED.fetch_add(1, Ordering::Relaxed);
-                }
-                if !eligible(u, id, cfg) { continue; }
-                let heat = (*tier_rec(&u.slots, id).add(9)).load(Ordering::Relaxed);
-                let library = u.ahead_o3_is_std(id);
-                ranked.push((if heat != 0 { 2 } else { u8::from(!library) }, heat, f.code_len, id));
-            }
-        });
+// A parked counting window can stay open indefinitely. An explicit pool
+// election may build static code for the next launch while preserving every
+// counter and the dispatch word of this launch.
+fn parked_profile(u: &Unit, id: u32, work: Work) -> bool {
+    if !matches!(work, Work::Selected) || !u.immutable_dispatch() || !u.cache.as_ref().is_some_and(|c| c.pool_only()) {
+        return false;
     }
-    ranked.sort_unstable();
-    Some(ranked.into_iter().map(|x| x.3).collect())
+    let Some(profile) = u.frequency_profiles.get(&id) else { return false };
+    !profile_build(u, id) && COUNTING.try_lock().is_ok_and(|windows| windows.iter().any(|e|
+        e.id == id && e.parked && !e.credited && std::ptr::eq(e.counters, profile.counters)))
 }
 
-unsafe fn reclaim(up: *mut Unit, id: u32, every: u32) {
+pub(super) fn candidate(u: &Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> bool {
+    if id as usize >= u.fns.len() { return false; }
+    let f = &u.fns[id as usize];
+    f.is_compiled() && !f.is_o3(Ordering::Acquire) && !f.is_o3_baseline(Ordering::Acquire)
+        && f.alias_of().is_none() && f.meta().build_err.is_none()
+        && (cfg.min_o1_code_len..=cfg.max_o1_code_len).contains(&f.code_len)
+        && match *f.key() { FnKey::Inst(d, _) => matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn),
+                         FnKey::Closure(..) => true, _ => is_synthetic_inline_key(f.key()) }
+        && work.wants(u, id)
+}
+
+// Named glue and shims have no count stub. A zero state on an ordinary slot
+// does not grant permission to replace it.
+fn can_upgrade(key: &FnKey, state: u64) -> bool {
+    if is_synthetic_inline_key(key) { state == 0 } else { matches!(state, T_COUNTING | T_FINAL) }
+}
+
+unsafe fn available(u: &Unit, id: u32, work: Work) -> bool {
+    let f = &u.fns[id as usize];
+    let state = (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire);
+    !f.is_unverified(Ordering::Acquire) && !f.is_building() && !f.is_inflight(Ordering::Acquire)
+        && (can_upgrade(f.key(), state) && !pgo_busy(u, id) || state == T_QUEUED && parked_profile(u, id, work))
+        && u.forward_of(id).is_none() && u.o3_allowed(id) && u.verdict_clean(id)
+        && !crate::inspect::instrument::active(id)
+}
+
+unsafe fn eligible(u: &Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> bool {
+    candidate(u, id, cfg, work) && available(u, id, work)
+}
+
+// Retain only IDs and ranking hints across interruptions. Compile and install
+// both recheck the live slot, never trusting a decision from a previous slice.
+struct Scan {
+    compiled: u64,
+    next: u32,
+    end: Option<u32>,
+    retry: Vec<u32>,
+    skipped: BTreeSet<u32>,
+    deferred: Vec<u32>,
+    ranked: Vec<(u8, u64, u32, u32)>,
+}
+
+impl Scan {
+    fn new(compiled: u64) -> Self {
+        Self { compiled, next: 0, end: None, retry: Vec::new(), skipped: BTreeSet::new(), deferred: Vec::new(), ranked: Vec::new() }
+    }
+
+    unsafe fn resume(&mut self, up: *mut Unit, cfg: O3BaselineConfig) -> bool {
+        while self.end.is_none_or(|end| self.next < end) {
+            if owner::main_waiting() || !admitted(up, cfg) { return false; }
+            let start = self.next;
+            owner::publish(|| self.batch(&*up, cfg, || owner::main_waiting() || owner::request_waiting() || owner::may_yield()));
+            if self.next == start && self.end != Some(start) { return false; }
+        }
+        true
+    }
+
+    /// One publish. Advance only past visited slots, including skipped and deferred ones.
+    unsafe fn batch(&mut self, u: &Unit, cfg: O3BaselineConfig, waiting: impl Fn() -> bool) {
+        let end = *self.end.get_or_insert_with(|| {
+            if self.retry.is_empty() { u.fns.len() as u32 } else { self.retry.len() as u32 }
+        });
+        let stop = self.next.saturating_add(if PERSISTENT { 512 } else { 2048 }).min(end);
+        while self.next < stop && !waiting() {
+            let i = self.next;
+            self.next += 1;
+            let id = self.retry.get(i as usize).copied().unwrap_or(i);
+            if self.skipped.contains(&id) || id as usize >= u.fns.len() { continue; }
+            let f = &u.fns[id as usize];
+            if f.is_compiled() && !f.is_o3(Ordering::Relaxed) && f.patch_gen() == 0
+                && u.cache.as_ref().is_some_and(|c| c.is_standin_o3(id))
+            {
+                note_linked(f);
+            }
+            if !candidate(u, id, cfg, Work::Idle(0)) { continue; }
+            if !u.refresh_verified(id) || !available(u, id, Work::Idle(0)) {
+                if PERSISTENT { self.deferred.push(id); }
+                continue;
+            }
+            let heat = (*tier_rec(&u.slots, id).add(9)).load(Ordering::Relaxed);
+            let library = u.ahead_o3_is_std(id);
+            self.ranked.push((if heat != 0 { 2 } else { u8::from(!library) }, heat, f.code_len, id));
+        }
+    }
+
+    fn slots(&mut self) -> Vec<u32> {
+        self.ranked.sort_unstable();
+        std::mem::take(&mut self.ranked).into_iter().map(|x| x.3).collect()
+    }
+}
+
+unsafe fn reclaim(up: *mut Unit, installed: Option<u32>, cfg: O3BaselineConfig) {
+    let pressure = PERSISTENT && (code_full(&*up, cfg) || free_ram() < cfg.min_free_ram_bytes);
     let ids = {
         let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
-        s.reclaim.push(id);
-        if s.reclaim.len() < every.max(1) as usize { return; }
+        if let Some(id) = installed { s.reclaim.push(id); }
+        let flush = pressure || PERSISTENT && s.slots.is_empty();
+        if s.reclaim.is_empty() || !flush && s.reclaim.len() < cfg.reclaim_every as usize { return; }
         std::mem::take(&mut s.reclaim)
     };
     let old = owner::publish(|| {
@@ -323,10 +719,10 @@ unsafe fn reclaim(up: *mut Unit, id: u32, every: u32) {
         let active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         ids.into_iter().filter_map(|s| {
             let f = &mut u.fns[s as usize];
-            (!f.building && !f.inflight.load(Ordering::Acquire) && !active.contains(&s)
+            (!f.is_building() && !f.is_inflight(Ordering::Acquire) && !active.contains(&s)
                 && !u.frequency_profiles.contains_key(&s)
                 && (*tier_rec(&u.slots, s).add(3)).load(Ordering::Acquire) != T_QUEUED)
-                .then(|| (f.rir.take(), f.normal_rir.take(), f.lowering.take()))
+                .then(|| (f.meta_mut().rir.take(), f.meta_mut().normal_rir.take(), f.meta_mut().lowering.take()))
         }).collect::<Vec<_>>()
     });
     drop(old);
@@ -334,19 +730,41 @@ unsafe fn reclaim(up: *mut Unit, id: u32, every: u32) {
     crate::zone_alloc::burst_trim();
 }
 
-type Snap = Vec<(u32, Arc<Func>, u8)>;
+pub(super) type Snap = Vec<(u32, Arc<Func>, u8)>;
 
-fn calls(f: &Func) -> impl Iterator<Item = u32> + '_ {
-    f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+/// Whether code with this frame may be cached and installed at a slot's first
+/// call. The caps bound what inlining adds to a frame: a recursive caller pays
+/// it at every level. A body that took in no other body has only its own
+/// locals, which each of its tiers needs too.
+pub(super) fn frame_fits(frame: u32, recursive: bool, inlined: bool) -> bool {
+    !inlined || frame <= if recursive { TIER1_CACHE_FRAME_MAX } else { TIER1_CACHE_FRAME_MAX_FLAT }
+}
+
+pub(super) fn calls_in(b: &relax_backend::rir::Block) -> impl Iterator<Item = u32> + '_ {
+    b.insts.iter().filter_map(|i| match i {
         Inst::Call(Callee::Fn(c), ..) => Some(*c), _ => None,
     })
+}
+
+// C ABI calls cannot be substituted by the Rust inliner but can recurse
+// into the caller and pay for its enlarged frame at every level.
+pub(super) fn calls_slot(f: &Func, slot: u32) -> bool {
+    f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+        Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), ..) if *c == slot))
+}
+
+// An upgrade may leave a retained body in place when the verified version
+// needs fresh lowering. Never optimize or inline it without the verdict's checks.
+fn needs_relower(u: &Unit, id: u32, rir: &Func) -> bool {
+    rir.plain_calls || upgradable(rir) && !u.fns[id as usize].is_d3_lowered(Ordering::Relaxed)
+        && u.disjoint_checks(id).is_some()
 }
 
 unsafe fn valid_callee(u: &Unit, id: u32) -> bool {
     if id as usize >= u.fns.len() { return false; }
     let f = &u.fns[id as usize];
-    !f.unverified.load(Ordering::Acquire) && !f.patched.load(Ordering::Acquire) && f.build_err.is_none()
-        && !matches!(f.key, FnKey::Ctfe(_) | FnKey::Plain(_) | FnKey::Sandbox(_))
+    !f.is_unverified(Ordering::Acquire) && !f.is_patched(Ordering::Acquire) && f.meta().build_err.is_none()
+        && !matches!(*f.key(), FnKey::Ctfe(_) | FnKey::Plain(_) | FnKey::Sandbox(_))
 }
 
 unsafe fn safe_callee(u: &Unit, id: u32) -> bool {
@@ -355,14 +773,40 @@ unsafe fn safe_callee(u: &Unit, id: u32) -> bool {
 }
 
 struct Take {
+    has_contracts: bool,
     root: Arc<Func>,
-    epoch: u64,
-    version: u32,
+    ticket: TierTake,
     cfg: OptCfg,
     env: x64::Env,
     ro: Option<relax_backend::passes::RoReader>,
     loops: Option<(relax_backend::rir::Sym, relax_backend::rir::Sym)>,
     copy_ver: Option<(relax_backend::rir::Sym, u64)>,
+}
+
+/// An O3 baseline's loops count only for a tier that reads the count: the
+/// next O3 build of a mutable dispatch, or a pool slot's PGO window. With
+/// PGO off a pool's O3 baseline is final, and rt_loop_hot only refills its
+/// word, so every back edge would pay for nothing.
+unsafe fn baseline_loops(u: &Unit, id: u32) -> Option<(relax_backend::rir::Sym, relax_backend::rir::Sym)> {
+    if u.immutable_dispatch() && !pgo_on(&u.session.options) { return None; }
+    loop_syms(u, id)
+}
+
+pub(super) fn baseline_env(u: &Unit) -> x64::Env {
+    let e = &u.env;
+    x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume,
+        opt_regs: true, syms: e.syms, sym_class: e.sym_class, near: e.near }
+}
+
+impl Take {
+    unsafe fn capture(u: &Unit, id: u32, root: Arc<Func>, loops: Option<(relax_backend::rir::Sym, relax_backend::rir::Sym)>) -> Result<Self, Outcome> {
+        Ok(Take {
+            has_contracts: relax_front::item_hints::has_contracts(&u.prog),
+            root, ticket: TierTake::capture(u, id).ok_or(Outcome::Deferred)?,
+            cfg: u.tier1.as_ref().ok_or(Outcome::Parked)?.opt, ro: u.ro_reader(), loops, copy_ver: copy_ver(u, id),
+            env: baseline_env(u),
+        })
+    }
 }
 
 struct Body {
@@ -372,21 +816,108 @@ struct Body {
     nounwind: Vec<(u32, bool)>,
     summaries: Vec<u32>,
     digest: Arc<crate::gate::CodeDigest>,
-    frame_max: u32,
+    rules: [u32; opt::RULE_NAMES.len()],
+    self_call: bool,
+    kept: Vec<u32>,
 }
 
-unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig) -> bool {
+pub(super) fn verify_precompile() -> bool {
+    static RIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(any(test, debug_assertions)) || relax_backend::rir::verify_passes_on()
+        || relax_backend::verify_sem::verify_sem_on()
+        || *RIR.get_or_init(|| std::env::var_os("RELAX_VERIFY_RIR").is_some_and(|v| v == "1"))
+}
+
+/// Static O3 for the resident sweep, first-code builds and the installer.
+fn optimize_baseline(
+    options: &crate::options::Options, id: u32, name: &str, func: Func,
+    snap: &[(u32, Arc<Func>, u8)], get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
+    single: &dyn Fn(u32, u32) -> bool, ro: Option<relax_backend::passes::RoReader>, cfg: &OptCfg,
+    policy: Tier1Opts,
+) -> Result<(Func, Vec<(u32, usize)>, [u32; opt::RULE_NAMES.len()]), String> {
+    let mut frequencies = |_: usize, f: &Func| {
+        if options.no_block_freq { return None; }
+        if relax_backend::profile::has_counts(f) {
+            if let Some(freq) = relax_backend::profile::inline_freqs(f) { return Some(freq); }
+        }
+        Some(inline_structural_freqs(f))
+    };
+    let mut rules = [0; opt::RULE_NAMES.len()];
+    let mut build = |f: &mut Func, nw: &dyn Fn(u32) -> bool| {
+        Ok(tier1_optimize_body_with(options, f, id, name, snap, get, single, ro, cfg, nw,
+            &mut frequencies, false, None, &mut rules, &INLINE_STATS, policy, None))
+    };
+    let (func, deps) = if policy.bounds.is_some() {
+        crate::nounwind::optimize_snapshot(func, snap, &mut build)
+    } else {
+        crate::nounwind::QueryCx::new(snap).optimize(id, func, &mut build)
+    }?;
+    // Always check resident builds, and both sides of the optimizer in verification modes.
+    if policy.bounds.is_none() || verify_precompile() { func.verify()?; }
+    Ok((func, deps, rules))
+}
+
+/// Static O3 of one body that inlines nothing (its calls stay calls); with the bodies the
+/// pipeline took in all the same.
+pub(super) fn optimize_alone(options: &crate::options::Options, id: u32, name: &str, func: Func) -> Result<(Func, Vec<(u32, usize)>), String> {
+    let tier = Tier1Cfg::from_options(options).ok_or("O3 disabled for target")?;
+    let cfg = OptCfg { inline: false, inline_all: false, ..tier.opt };
+    let (func, deps, _) = optimize_baseline(options, id, name, func, &[], &|_| None, &|_, _| false, None, &cfg, Tier1Opts::jit())?;
+    Ok((func, deps))
+}
+
+pub(super) const PRECOMPILE_DEPTH: usize = 3;
+
+/// Keep the lowering digest and the normal slot dispatch. Both backends try
+/// the streaming emitter on baseline RIR and handle unsupported ops themselves.
+pub(super) fn cold_cache_target(options: &crate::options::Options, mut func: Func) -> Result<Func, String> {
+    baseline_rir(options, &mut func, None);
+    opt::demote_invokes(&mut func, &|_| false);
+    relax_backend::passes::simplify_fold_dce(&mut func, None, OptCfg::from_options(options).imm);
+    func.baseline = true;
+    if verify_precompile() { func.verify()?; }
+    Ok(func)
+}
+
+pub(super) fn optimize_cache_target(options: &crate::options::Options, id: u32, name: &str, func: Func,
+    snap: &[(u32, Arc<Func>, u8)]) -> Result<(Func, Vec<u32>), String> {
+    let mut cfg = Tier1Cfg::from_options(options).ok_or("O3 disabled for target")?.opt;
+    cfg.inline &= !snap.is_empty();
+    cfg.inline_all &= cfg.inline;
+    let index = snap_index(snap);
+    let get = |c| index.get(&c).map(|&i| (Arc::as_ptr(&snap[i].1), snap[i].2));
+    // Also charge free copies to the tier's growth budget. Otherwise a large
+    // caller can pay for many times its own size in every subsequent pass.
+    let n = opt::inst_count(&func);
+    let insts = if has_backedge(&func) {
+        (3 * n).max(1000).min(n + 1600)
+    } else {
+        (2 * n).max(600).min(n + 800)
+    };
+    let bounds = opt::InlineBounds { depth: PRECOMPILE_DEPTH, insts };
+    let policy = Tier1Opts { lto: false, cold_tiny: false, shared_prep: false, bounds: Some(bounds) };
+    let (func, deps, _) = optimize_baseline(options, id, name, func, snap, &get, &|_, _| false, None, &cfg, policy)?;
+    let mut inlined = deps.into_iter().map(|(slot, _)| slot).chain(func.inl_slots.iter().copied()).collect::<Vec<_>>();
+    inlined.sort_unstable();
+    inlined.dedup();
+    Ok((func, inlined))
+}
+
+unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig, work: Work) -> Outcome {
     checkpoint();
+    if matches!(work, Work::Walk | Work::Selected) && !materialize_tier_root(up, id) { return Outcome::Deferred; }
     let Some((front, needs_front, need_rir, name)) = owner::publish(|| {
         let u = &*up;
-        if !eligible(u, id, cfg) { return None; }
+        // The verifier can finish after a lower-tier install. Clear a stale
+        // flag here only when its matching verdict is clean.
+        if !candidate(u, id, cfg, work) || !u.refresh_verified(id) || !available(u, id, work) { return None; }
         let f = &u.fns[id as usize];
-        let missing = f.rir.is_none();
-        let need_rir = missing || f.rir.as_ref().is_some_and(|r| upgradable(r));
-        let needs_front = missing || (need_rir && f.lowering.is_none());
+        let missing = f.meta().rir.is_none();
+        let need_rir = missing || f.meta().rir.as_ref().is_some_and(|r| upgradable(r));
+        let needs_front = !is_synthetic_inline_key(f.key()) && (missing || (need_rir && f.meta().lowering.is_none()));
         let (needs_front, front) = refront_settled(up, id, needs_front);
-        Some((front, needs_front, need_rir, f.name.clone()))
-    }) else { return false };
+        Some((front, needs_front, need_rir, f.name().to_string()))
+    }) else { return Outcome::Deferred };
     let _label = crate::postframe::ActiveLabelGuard::enter(1, &name);
     if need_rir {
         let _front_site = FrontSite::enter(7);
@@ -396,19 +927,14 @@ unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig) -> bool {
         build_off_owner(up, &[(id, RirMode::Normal)]);
     }
     checkpoint();
-    let Some(take) = owner::publish(|| {
+    let take = owner::publish(|| {
         let u = &*up;
-        if !eligible(u, id, cfg) { return None; }
-        let root = u.fns[id as usize].rir.as_ref()?.clone();
-        if root.plain_calls || root.naked || !root.pending.is_empty() { return None; }
-        let e = &u.env;
-        Some(Take {
-            root, version: u.fns[id as usize].version, epoch: PATCH_EPOCH.load(Ordering::SeqCst),
-            cfg: u.tier1.as_ref()?.opt, ro: u.ro_reader(), loops: loop_syms(u, id), copy_ver: copy_ver(u, id),
-            env: x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume,
-                opt_regs: true, syms: e.syms, sym_class: e.sym_class, near: e.near },
-        })
-    }) else { return false };
+        if !eligible(u, id, cfg, work) { return Err(Outcome::Deferred); }
+        let root = u.fns[id as usize].meta().rir.as_ref().ok_or(Outcome::Parked)?.clone();
+        if needs_relower(u, id, &root) || root.naked || !root.pending.is_empty() { return Err(Outcome::Parked); }
+        Take::capture(u, id, root, baseline_loops(u, id))
+    });
+    let take = match take { Ok(take) => take, Err(outcome) => return outcome };
     let mut snap = Snap::new();
     let mut singles = HashMap::new();
     let mut seen = std::collections::HashSet::from([id]);
@@ -418,19 +944,20 @@ unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig) -> bool {
         // Inspect the immutable IR off-owner. Each publish takes at most the remaining snapshot capacity.
         let mut candidates = Vec::new();
         for (parent, rir) in &round {
-            for c in calls(rir) {
+            for c in rir.blocks.iter().flat_map(calls_in) {
                 if seen.insert(c) { candidates.push((*parent, c)); }
                 if candidates.len() + snap.len() == O3_BASELINE_INLINE_CAP { break; }
             }
             if candidates.len() + snap.len() == O3_BASELINE_INLINE_CAP { break; }
         }
+        if candidates.is_empty() { break; }
         owner::publish(|| {
             let u = &*up;
             for (parent, c) in candidates {
                 if !safe_callee(u, c) { continue; }
                 let Some(r) = inline_body(&u.fns[c as usize]) else { continue };
                 let Ok(attrs) = callee_attrs(&u.sandbox, &u.prog, &u.tcx, &u.fns, u.core_crate, c, take.cfg.inline_all, true, false) else { continue };
-                if r.plain_calls || !r.pending.is_empty() || attrs & opt::ATTR_ALWAYS == 0 && opt::inst_count(r) > opt::INLINE_HINT_INSTS { continue; }
+                if needs_relower(u, c, r) || !r.pending.is_empty() || attrs & opt::ATTR_ALWAYS == 0 && opt::inst_count(r) > opt::INLINE_HINT_INSTS { continue; }
                 if u.single_ref(c) && !u.recursive_fn(c) { singles.insert(c, parent); }
                 next.push((c, r.clone()));
                 snap.push((c, r.clone(), attrs));
@@ -439,121 +966,400 @@ unsafe fn compile(up: *mut Unit, id: u32, cfg: O3BaselineConfig) -> bool {
         if next.is_empty() || snap.len() == O3_BASELINE_INLINE_CAP { break; }
         round = next;
     }
+    let body = match build_body(up, id, &name, &take, &snap, &singles, None) {
+        Ok(body) => body, Err(outcome) => return outcome,
+    };
+    checkpoint();
+    prebuild_callees(up, &body.compiled.relocs, &[]);
+    let rt = realtime_before_install(up, id, &body.compiled.relocs);
+    if rt.cut { return Outcome::Deferred; }
+    checkpoint();
+    owner::publish(|| {
+        if !admitted_for(up, cfg, work) { return Outcome::Deferred; }
+        install_body(&mut *up, id, cfg, work, take.ticket, body)
+    })
+}
+
+impl Body {
+    fn promote(&self, u: &mut Unit, id: u32, ticket: TierTake, rearm: bool) -> Result<u64, String> {
+        self.register_deps(u, id);
+        let c = &self.compiled;
+        u.promote_pool_o3(id, ticket, &c.code, &c.relocs, &c.pc_map, c.used_features,
+            &self.inlined, &self.nounwind, &self.digest, 0, rearm)
+    }
+
+    fn register_deps(&self, u: &mut Unit, id: u32) {
+        note_body_deps(u, id, self.inlined.iter().copied());
+        u.fact_deps.record_inlined(id, self.inlined.iter().copied());
+        u.fact_deps.record_nounwind(id, self.nounwind.iter().filter(|x| x.1).map(|x| x.0));
+        u.fact_deps.record_ip_summary(id, self.summaries.iter().copied());
+        note_body_deps(u, id, self.summaries.iter().copied());
+        for &callee in &self.inlined {
+            if callee != id { note_inlined_copy(u, callee, id); }
+        }
+    }
+}
+
+unsafe fn build_body(up: *mut Unit, id: u32, name: &str, take: &Take, snap: &Snap, singles: &HashMap<u32, u32>,
+    missing: Option<&std::collections::HashSet<u32>>) -> Result<Body, Outcome> {
     let session = unit_session(up);
     let options = &session.options;
-    let (summaries, summary_deps, _) = collect_ip_summaries(up, &ip_summary_asks(&take.root, &snap));
-    let index = snap_index(&snap);
+    let (summaries, mut summary_deps, _) = if relax_backend::stats::opt_off(options, "-ipsummary") {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        collect_ip_summaries(up, &ip_summary_asks(&take.root, snap))
+    };
+    let nocapture = if missing.is_none() || relax_backend::stats::opt_off(options, "-o3nocap") {
+        Vec::new()
+    } else {
+        let asks = o3_nocapture_asks(&take.root, snap);
+        if asks.is_empty() { Vec::new() } else { owner::publish(|| o3_nocapture_facts(up, id, &asks).0) }
+    };
+    let index = snap_index(snap);
     let get = |c| index.get(&c).map(|&i| (Arc::as_ptr(&snap[i].1), snap[i].2));
     let single = |parent, c| singles.get(&c) == Some(&parent);
+    let contract_root = if take.has_contracts && take.cfg.inline && take.cfg.fold && missing.is_none() {
+        contracts::specialize(up, options, id, &take.root, snap, &mut summary_deps, take.ticket.epoch)
+    } else { None };
     let mut cfg_opt = take.cfg;
     let mut retried = false;
     let body = loop {
         checkpoint();
+        // Only this function's optimizer and backend may unwind at the lower-layer hooks.
+        let _passes = BASELINE_WORKER.get().map(|w| crate::zone_alloc::watch_passes(w.burst_limit, checkpoint));
         let _arena = crate::zone_alloc::job("O3Baseline", session.runtime.burst_arena);
-        let mut func = (*take.root).clone();
+        let mut func = contract_root.as_ref().filter(|_| !retried).unwrap_or(&take.root).clone();
         func.copy_ver = take.copy_ver;
-        func.call_summaries.clone_from(&summaries);
-        let mut frequencies = |_: usize, f: &Func| (!options.no_block_freq).then(|| inline_structural_freqs(f));
-        let query = crate::nounwind::QueryCx::new(&snap);
-        let mut rules = [0; opt::RULE_NAMES.len()];
-        let Ok((func, deps)) = query.optimize(id, func, &mut |f, nw| {
-            Ok(tier1_optimize(options, f, id, &name, &snap, &get, &single, take.ro, &cfg_opt, nw,
-                &mut frequencies, false, None, &mut rules))
-        }) else { return false };
-        if func.verify().is_err() { return false; }
+        for fact in &nocapture {
+            if !func.nocapture.contains(fact) { func.nocapture.push(fact.clone()); }
+        }
+        if !summaries.is_empty() { func.call_summaries.clone_from(&summaries); }
+        checkpoint();
+        let optimized = optimize_baseline(options, id, name, func, snap, &get, &single, take.ro, &cfg_opt, Tier1Opts::jit());
+        checkpoint();
+        let Ok((func, deps, rules)) = optimized else { return Err(Outcome::Parked) };
         let mut o3_inlined: Vec<_> = deps.into_iter().map(|(c, _)| c).collect();
         o3_inlined.sort_unstable();
         o3_inlined.dedup();
         let mut inlined: Vec<_> = o3_inlined.iter().copied().chain(func.inl_slots.iter().copied()).collect();
         inlined.sort_unstable();
         inlined.dedup();
-        let recursive = inlined.contains(&id) || calls(&func).any(|c| c == id);
-        let frame_max = if recursive { TIER1_CACHE_FRAME_MAX } else { TIER1_CACHE_FRAME_MAX_FLAT };
         let cg = with_loop_counters(std::borrow::Cow::Borrowed(&func), take.loops);
         let freq = (!options.no_block_freq).then(|| inline_structural_freqs(&cg));
-        let Ok(compiled) = relax_codegen::native::compile_freq(options, &cg, &take.env, freq.as_deref()) else { return false };
-        if compiled.frame_size > frame_max {
-            if retried || inlined.is_empty() { return false; }
+        let compiled = compile_for_slots(options, &cg, &take.env, freq.as_deref());
+        checkpoint();
+        let Ok(compiled) = compiled else { return Err(Outcome::Parked) };
+        let self_call = calls_slot(&func, id);
+        if !frame_fits(compiled.frame_size, self_call || inlined.contains(&id), !inlined.is_empty()) {
+            if retried { return Err(Outcome::Parked); }
             retried = true;
             cfg_opt = OptCfg { inline: false, inline_all: false, ..cfg_opt };
             continue;
         }
+        if missing.is_some() {
+            code_sig(id, &func, &compiled.code, compiled.alloc_sig, true);
+            note_frame(id, compiled.frame_size, slot_bytes(&func), true);
+        }
+        let kept = crate::zone_alloc::copy_out(|| {
+            let Some(missing) = missing.filter(|m| !m.is_empty()) else { return Vec::new() };
+            let mut kept: Vec<_> = func.blocks.iter()
+                .filter(|b| !matches!(b.term, relax_backend::rir::Term::Unreachable | relax_backend::rir::Term::Resume))
+                .flat_map(|b| &b.insts).filter_map(|i| match i {
+                    Inst::Call(Callee::Fn(c), ..) if missing.contains(c) => Some(*c), _ => None,
+                }).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            kept
+        });
+        // Each source position covers the range to the next change. Keep debug
+        // and inline payloads intact, including consecutive equal words.
+        let mut compiled = compiled;
+        compiled.pc_map.dedup_by(|a, b| a.0 < relax_backend::dbgloc::PC_VARS && a.1 == b.1);
         let compiled = copied_out(compiled);
         let (inlined, o3_inlined, nounwind, digest) = crate::zone_alloc::copy_out(|| {
             (inlined.clone(), o3_inlined.clone(), func.nounwind_inputs.clone(), crate::gate::of_func(&func))
         });
-        break Body { compiled, inlined, o3_inlined, nounwind, summaries: summary_deps, digest, frame_max };
+        break Body { compiled, inlined, o3_inlined, nounwind, summaries: summary_deps, digest, rules, self_call, kept };
     };
-    checkpoint();
-    prebuild_callees(up, &body.compiled.relocs, &[]);
-    let rt = realtime_before_install(up, id, &body.compiled.relocs);
-    if rt.cut { return false; }
-    checkpoint();
-    owner::publish(|| install_body(&mut *up, id, cfg, take.version, take.epoch, body, rt.cut))
+    Ok(body)
 }
 
-struct FinalClaim<'a>(&'a AtomicU64);
-impl Drop for FinalClaim<'_> {
-    fn drop(&mut self) { self.0.store(T_FINAL, Ordering::SeqCst); }
+unsafe fn fresh(u: &Unit, id: u32) -> bool {
+    let f = &u.fns[id as usize];
+    !f.is_compiled() && !f.is_inflight(Ordering::Acquire) && !f.is_building()
+        && !f.is_o3(Ordering::Acquire) && f.patch_gen() == 0 && valid_callee(u, id)
+        && f.alias_of().is_none() && u.forward_of(id).is_none() && !u.ahead_o3_never(id)
+        && !u.lean_now() && !u.code_lean() && u.o3_allowed(id) && u.verdict_clean(id)
+        && !crate::inspect::instrument::active(id) && !inspect_o3_on()
+        && u.profile_of(id).is_none() && (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) == 0
+        && RELOADING.load(Ordering::Acquire) == 0 && !PATCH_OPEN.load(Ordering::SeqCst)
 }
 
-unsafe fn install_body(u: &mut Unit, id: u32, cfg: O3BaselineConfig, version: u32, epoch: u64, body: Body, cut: bool) -> bool {
+/// The first install has no hot call sites. Snapshot the ready graph and
+/// lower missing local or explicitly requested inline candidates one level
+/// at a time. Leave dependencies that need fresh verdicts to compile_tier1.
+unsafe fn ahead_snapshot(up: *mut Unit, id: u32, take: &Take, pool: bool, owner_ns: &Cell<u64>)
+    -> Option<(O3Assembled, std::collections::HashSet<u32>)> {
+    let session = unit_session(up);
+    let options = &session.options;
+    let mut seen = std::collections::HashSet::from([id]);
+    let mut callees = Vec::new();
+    for i in take.root.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::Call(Callee::Fn(c), ..) | Inst::FnAddr(_, c) = i {
+            if seen.insert(*c) { callees.push(*c); }
+        }
+    }
+    let mut views = HashMap::new();
+    let mut missing = std::collections::HashSet::new();
+    let mut frontier = callees.clone();
+    let inline_all = take.cfg.inline_all;
+    // Match the tier-one inliner's graph depth in compile_tier1_body.
+    const LEVELS: usize = 16;
+    for level in 0..LEVELS {
+        if frontier.is_empty() { break; }
+        let mut read = |ids: &[u32], required: bool| {
+            let mut wanted = Vec::new();
+            let mut todo = ids.iter();
+            while !todo.as_slice().is_empty() {
+                owner::publish(|| {
+                    let t = cpu_ns();
+                    let u = &*up;
+                    for &c in todo.by_ref() {
+                        let f = &u.fns[c as usize];
+                        let v = o3_view(u, c, pool.then_some(id));
+                        if let Some(r) = &v.rir {
+                            if !valid_callee(u, c) || needs_relower(u, c, r) || !r.pending.is_empty() { return None; }
+                        } else if required {
+                            return None;
+                        } else if let Ok(attrs) = callee_attrs(&u.sandbox, &u.prog, &u.tcx, &u.fns, u.core_crate, c, inline_all, true, false) {
+                            // callee_attrs also gives unannotated bodies the O3 pricing hint.
+                            let local = level == 0 && slot_crate(&u.prog, &u.fns, id) == slot_crate(&u.prog, &u.fns, c);
+                            let hinted = matches!(*f.key(), FnKey::Inst(d, _) if inline_attrs(&u.prog, d) & opt::ATTR_HINT != 0);
+                            if f.is_building() { return None; }
+                            if attrs & opt::ATTR_ALWAYS != 0 || (local || hinted) && inline_source_wanted(u, c, true) {
+                                if !valid_callee(u, c) || !splits_off_owner(u, c, false) { return None; }
+                                wanted.push((c, RirMode::Baseline));
+                            } else {
+                                missing.insert(c);
+                            }
+                        }
+                        views.insert(c, v);
+                        if owner::may_yield() || owner::main_waiting() { break; }
+                    }
+                    owner_ns.set(owner_ns.get() + cpu_ns() - t);
+                    Some(())
+                })?;
+            }
+            Some(wanted)
+        };
+        let wanted = read(&frontier, false)?;
+        if !wanted.is_empty() {
+            build_off_owner(up, &wanted);
+            let ids: Vec<_> = wanted.iter().map(|&(c, _)| c).collect();
+            read(&ids, true)?;
+        }
+        if level + 1 == LEVELS { break; }
+        let front = front_read("O3 first level");
+        frontier = o3_next_level(up, front.unit(up), options, id, inline_all, &frontier, &views, &mut callees, &mut seen);
+    }
+    let mut a = {
+        let front = front_read("O3 first snapshot");
+        o3_assemble(up, front.unit(up), id, &take.root, &callees, &views, inline_all)
+    };
+    if a.root_unverified || !a.unverified_in.is_empty() || !a.unverified_left.is_empty() { return None; }
+    if !a.snap.is_empty() {
+        owner::publish(|| {
+            let t = cpu_ns();
+            o3_assemble_owner(up, options, &mut a);
+            owner_ns.set(owner_ns.get() + cpu_ns() - t);
+        });
+    }
+    if !a.snap_counts.is_empty() {
+        let index = snap_index(&a.snap);
+        for (c, cc) in &a.snap_counts {
+            let r = &mut a.snap[index[c]].1;
+            *r = counted_body(*c, r, cc);
+        }
+    }
+    Some((a, missing))
+}
+
+unsafe fn install_first(u: &mut Unit, id: u32, take: &Take, body: &Body, owner_ns: u64, free_ns: u64) -> bool {
+    let ticket = take.ticket;
     let c = &body.compiled;
     let len = relax_backend::rir::split_unwind_info(&c.code).code_len;
-    if cut || PATCH_EPOCH.load(Ordering::SeqCst) != epoch || PATCH_OPEN.load(Ordering::SeqCst)
-        || RELOADING.load(Ordering::Acquire) != 0 || !admitted(u, cfg) || u.code_lean()
-        || !eligible(u, id, cfg) || u.fns[id as usize].version != version
-        || O3B_CODE_BYTES.load(Ordering::Relaxed).saturating_add(len as u64) > cfg.max_code_bytes
-        || !body.inlined.iter().all(|&c| c == id || valid_callee(u, c))
-        || !body.o3_inlined.iter().all(|&c| c == id || safe_callee(u, c))
+    u.stats.tier1_locked_ns += owner_ns;
+    u.stats.tier1_free_ns += free_ns;
+    if ticket.pin(u, id, &u.hydrate).is_err() || !u.immutable_dispatch() || !fresh(u, id)
+        || !u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| Arc::ptr_eq(r, &take.root))
+        || !body.inlined.iter().chain(&body.summaries).chain(body.nounwind.iter().filter(|x| x.1).map(|x| &x.0))
+            .all(|&c| valid_callee(u, c))
         || !u.link_check(&c.code[..len], &c.relocs)
         || crate::invalid::group_of(u, id, 0, &body.inlined).is_some_and(|g| crate::invalid::is_dead(u, g)) {
         return false;
     }
+    u.finish_link_walk();
+    for &callee in &body.kept {
+        let f = &u.fns[callee as usize];
+        if f.is_unverified(Ordering::Relaxed) || f.meta().rir.is_some() || f.is_building() { return false; }
+        if !f.is_compiled() && !f.is_ran_before(Ordering::Relaxed) {
+            crate::zone_alloc::kept_with(|| {
+                let users = u.kept_users.entry(callee).or_default();
+                if !users.contains(&id) { users.push(id); }
+            });
+        }
+    }
+    u.record_unverified_inlines(id, &[]);
+    if !u.aux { crate::harness::reach::note(id, body.inlined.iter().copied()); }
+    let Ok(at) = body.promote(u, id, ticket, false) else { return false };
+    u.stats.tier1_installed += 1;
+    u.stats.tier1_code_bytes += c.code.len() as u64;
+    for (n, t) in u.stats.inline_rules.iter_mut().zip(body.rules) { *n += t; }
+    TIER1_INSTALLS.fetch_add(1, Ordering::Relaxed);
+    busy::note(busy::O3);
+    crate::boot_stats::o3_installed(id, u.aux, c.code.len());
+    crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_INSTALLED, 0, free_ns, at);
+    bail_done(u, id);
+    true
+}
+
+/// Use the sweep's O3 optimizer and backend for a fresh slot. A caller with a
+/// profile, custom inline policy or incomplete inputs uses the full tier path.
+pub(super) unsafe fn try_ahead(up: *mut Unit, id: u32, pool: bool) -> bool {
+    let session = unit_session(up);
+    let options = &session.options;
+    if enabled() || export_o3_mode() || outline_requested(options) || reloc_sig_on()
+        || std::env::var_os("RELAX_DUMP").is_some() || std::env::var_os("RELAX_LOOP_TRACE").is_some() {
+        return false;
+    }
+    let _regular = pool.then(|| Counted::on(&(&*up).tier_regular_active));
+    let t0 = cpu_ns();
+    let owner_ns = Cell::new(0);
+    let Some((take, name, _pin)) = owner::publish(|| {
+        let start = cpu_ns();
+        let u = &*up;
+        let tier = u.tier1.as_ref()?;
+        if tier.noinl.is_some() || tier.noinl_callee.is_some() || !fresh(u, id) || pgo_busy(u, id)
+            || u.hydrate.pool_bridge().is_some() && !u.hydrate.is_ready() || relax_level(u, id) >= 3 { return None; }
+        let f = &u.fns[id as usize];
+        let root = f.meta().rir.as_ref()?;
+        if root.naked || needs_relower(u, id, root) || !root.pending.is_empty() || !root.withheld_noalias.is_empty()
+            || root.hints.contains(relax_base::hints::RelaxHints::DEVIRT) || !u.devirt_plan(id, root).is_empty() { return None; }
+        let name = f.name().to_string();
+        let take = Take::capture(u, id, root.clone(), None).ok()?;
+        TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        owner_ns.set(cpu_ns() - start);
+        Some((take, name, TierActive(id)))
+    }) else { return false };
+    if relax_codegen::interp::selected(&name) || relax_codegen::native::outline_whole(&name) { return false; }
+    let _label = crate::postframe::ActiveLabelGuard::enter(2, &name);
+    let _cost = relax_codegen::fncost::Record::new(id, 1, "O3");
+    let mut measure = tier1_stats_on().then(|| Tier1Measure::new(t0));
+    let Some((a, missing)) = ahead_snapshot(up, id, &take, pool, &owner_ns) else { return false };
+    let t1 = cpu_ns();
+    if let Some(m) = &mut measure { m.phase(1, t1); }
+    let Ok(body) = build_body(up, id, &name, &take, &a.snap, &a.singles, Some(&missing)) else { return false };
+    let t2 = cpu_ns();
+    if let Some(m) = &mut measure { m.phase(2, t2); }
+    let ticket = take.ticket;
+    let installed = if pool {
+        let owner_ns = owner_ns.get();
+        owner::publish(|| install_first(&mut *up, id, &take, &body, owner_ns, t2 - t1))
+    } else {
+        let c = body.compiled;
+        ahead_o3_enqueue_standin(up, PendingStandin {
+            id, version: ticket.version, epoch: ticket.epoch, code: c.code, map: c.pc_map, relocs: c.relocs,
+            used_features: c.used_features, inlined: body.inlined, nounwind_used: body.nounwind,
+            frame_size: c.frame_size, self_call: body.self_call, digest: body.digest, ip_summary_deps: body.summaries,
+            owner_ns: owner_ns.get(), free_ns: t2 - t1, enqueued_ns: wall_ns(),
+        }, false);
+        true
+    };
+    if let Some(m) = &mut measure { m.installed = installed; }
+    installed
+}
+
+struct TierClaim<'a>(&'a AtomicU64, u64);
+impl Drop for TierClaim<'_> {
+    fn drop(&mut self) { self.0.store(self.1, Ordering::SeqCst); }
+}
+
+unsafe fn install_body(u: &mut Unit, id: u32, cfg: O3BaselineConfig, work: Work, ticket: TierTake, body: Body) -> Outcome {
+    let c = &body.compiled;
+    let len = relax_backend::rir::split_unwind_info(&c.code).code_len;
+    if ticket.pin(u, id, &u.hydrate).is_err() || RELOADING.load(Ordering::Acquire) != 0 || u.code_lean()
+        || !eligible(u, id, cfg, work)
+        || !body.inlined.iter().all(|&c| c == id || valid_callee(u, c))
+        || !body.o3_inlined.iter().all(|&c| c == id || safe_callee(u, c)) {
+        return Outcome::Deferred;
+    }
+    if O3B_CODE_BYTES.load(Ordering::Relaxed).saturating_add(len as u64) > cfg.max_code_bytes
+        || !u.link_check(&c.code[..len], &c.relocs)
+        || crate::invalid::group_of(u, id, 0, &body.inlined).is_some_and(|g| crate::invalid::is_dead(u, g)) {
+        return Outcome::Parked;
+    }
     let rec = tier_rec(&u.slots, id);
     let st = (*rec.add(3)).load(Ordering::SeqCst);
-    if !matches!(st, T_COUNTING | T_FINAL) { return false; }
-    let claim = if st == T_FINAL {
-        if (*rec.add(3)).compare_exchange(T_FINAL, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() { return false; }
-        Some(FinalClaim(&*rec.add(3)))
+    if st == T_QUEUED && parked_profile(u, id, work) {
+        if c.used_features & relax_backend::rir::IrFeature::ContractBounds.bit() != 0 { return Outcome::Deferred; }
+        let gate = u.hydrate.clone();
+        let Ok(_source) = ticket.pin(u, id, &gate) else { return Outcome::Deferred };
+        let Some(record) = u.cache.as_ref().and_then(|cache| cache.defer_record_o3_baseline(
+            u, id, &c.code, &c.relocs, &c.pc_map, c.used_features, &body.inlined, &body.nounwind, body.digest))
+            else { return Outcome::Deferred };
+        u.defer_cache_record(record.with_summaries(u, &body.summaries));
+        return Outcome::Recorded;
+    }
+    if !can_upgrade(u.fns[id as usize].key(), st) { return Outcome::Deferred; }
+    // Exclude queue_counting and settle_unfinal until the entry and tier record agree.
+    let mut claim = if matches!(st, T_COUNTING | T_FINAL) {
+        if (*rec.add(3)).compare_exchange(st, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() { return Outcome::Deferred; }
+        Some(TierClaim(&*rec.add(3), st))
     } else { None };
     let old = u.fns[id as usize].code;
     let _kind = code_as(CodeKind::new(tier::O3, origin::O3_BASELINE));
-    let Ok(a) = u.install(id, &c.code, &c.relocs, c.pc_map.clone(), 0) else { return false };
-    if a == old { return false; }
-    if claim.is_some() {
+    let pool = u.immutable_dispatch();
+    let armed = if pool { claim.is_some() && pgo_on(&u.session.options) } else { st == T_COUNTING };
+    let installed = if pool {
+        body.promote(u, id, ticket, armed)
+    } else if st == T_COUNTING {
+        u.install_with_rearm(id, c)
+    } else {
+        u.install(id, &c.code, &c.relocs, c.pc_map.clone(), 0)
+    };
+    let Ok(a) = installed else { return Outcome::Parked };
+    if a == old { return Outcome::Parked; }
+    if pool {
+        if let Some(claim) = &mut claim { claim.1 = if armed { T_COUNTING } else { 0 }; }
+        if st == T_FINAL { FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed); }
+    } else if st == T_FINAL {
         (*rec.add(2)).store(0, Ordering::Release);
         (*rec.add(1)).store(a, Ordering::Release);
         (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |v| (v & !CODE_BYTES) | u64::from(u.fns[id as usize].code_len));
-        drop(claim);
-    } else {
-        u.rearm_counter(id, a);
     }
-    note_body_deps(u, id, body.inlined.iter().copied());
-    {
+    drop(claim);
+    if armed {
+        crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_REARM, a);
+    }
+    if !pool {
+        body.register_deps(u, id);
         let mut table = u.code.write().unwrap_or_else(|e| e.into_inner());
         table.note_inlined(a, &body.inlined);
         table.note_digest(a, Some(body.digest.clone()), crate::gate::DigestOrigin::O3);
     }
-    u.fact_deps.record_inlined(id, body.inlined.iter().copied());
-    u.fact_deps.record_nounwind(id, body.nounwind.iter().filter(|x| x.1).map(|x| x.0));
-    u.fact_deps.record_ip_summary(id, body.summaries.iter().copied());
-    note_body_deps(u, id, body.summaries.iter().copied());
-    for &callee in &body.inlined {
-        if callee != id { note_inlined_copy(u, callee, id); }
-    }
-    note_code_guard_reads(u, &c.relocs);
-    u.fns[id as usize].base_code.store(false, Ordering::Relaxed);
-    u.fns[id as usize].o3_baseline.store(true, Ordering::Release);
-    if c.frame_size <= body.frame_max && !inspect_o3_on() {
+    u.fns[id as usize].set_base_code(false, Ordering::Relaxed);
+    u.fns[id as usize].set_o3_baseline(true, Ordering::Release);
+    // (build_body keeps only a frame that fits: frame_fits)
+    if !pool && !inspect_o3_on() && c.used_features & relax_backend::rir::IrFeature::ContractBounds.bit() == 0 {
         if let Some(record) = u.cache.as_ref().and_then(|cache| cache.defer_record_o3_baseline(
-            u, id, &c.code, &c.relocs, &c.pc_map, &body.inlined, &body.nounwind, body.digest)) {
+            u, id, &c.code, &c.relocs, &c.pc_map, c.used_features, &body.inlined, &body.nounwind, body.digest)) {
             u.defer_cache_record(record);
         }
     }
     O3B_CODE_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     O3_BASELINE_INSTALLED.fetch_add(1, Ordering::Relaxed);
-    true
+    if !pool { jit_obs().inc_tier_promotions(1); }
+    Outcome::Installed
 }
 
 pub(super) unsafe fn reset_statics() {
@@ -561,22 +1367,539 @@ pub(super) unsafe fn reset_statics() {
     reset(&ENABLED, AtomicBool::new(false));
     reset(&MIN_FREE_RAM, AtomicU64::new(256 << 20));
     reset(&UI_BUSY, AtomicPtr::new(std::ptr::null_mut()));
+    reset(&BUSY_SINCE, AtomicU64::new(0));
     reset(&FREE_RAM, AtomicPtr::new(std::ptr::null_mut()));
     reset(&O3_BASELINE_INSTALLED, AtomicU32::new(0));
     reset(&O3_BASELINE_ELIGIBLE, AtomicU32::new(0));
     reset(&O3B_ACTIVE, AtomicU8::new(0));
+    reset(&IDLE_EPOCH, AtomicU64::new(0));
     reset(&O3B_CODE_BYTES, AtomicU64::new(0));
     reset(&SWEEP, Mutex::new(Sweep::default()));
     reset(&WAKE, Condvar::new());
-    IN_O3_BASELINE.set(false);
-    WORKER_UNIT.set(0);
+    BASELINE_WORKER.set(None);
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fmt::Write as _;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn scalar_cache_target_min_keeps_the_nan_proof() {
+        isolated_test!(scalar_cache_target_min_keeps_the_nan_proof);
+        use relax_backend::rir::{Cls, FOp, Inst, Term};
+        let opts = crate::options::Options { tier1: true, target: "x86_64-unknown-linux-gnu".into(), ..Default::default() };
+        for (constant, expected) in [(true, FOp::MinLt), (false, FOp::Min)] {
+            let mut f = Func::new("minimum".into(), 0);
+            let x = f.vreg(Cls::F64);
+            let y = f.vreg(Cls::F64);
+            let d = f.vreg(Cls::F64);
+            f.params.push(x);
+            f.rets.push(Cls::F64);
+            f.block();
+            if constant { f.blocks[0].insts.push(Inst::Fconst(y, 1.0f64.to_bits(), true)); }
+            else { f.params.push(y); }
+            f.blocks[0].insts.push(Inst::FBin(FOp::Min, true, d, x, y));
+            f.blocks[0].pos.resize(if constant { 2 } else { 1 }, 0);
+            f.blocks[0].term = Term::Ret(vec![d]);
+            let (bounded, _) = optimize_cache_target(&opts, 0, "minimum", f.clone(), &[]).unwrap();
+            let (full, _) = optimize_alone(&opts, 0, "minimum", f).unwrap();
+            for body in [bounded, full] {
+                assert!(body.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+                    Inst::FBin(op, true, ..) if *op == expected)));
+            }
+        }
+    }
+
+    /// The pool round trip owns this live unit and joins all workers.
+    #[cfg(unix)]
+    pub(crate) unsafe fn park_counted(up: *mut Unit, id: u32) {
+        // This fixture drives the O2 job itself. A queue worker must
+        // not claim it between parking the window and taking the job.
+        stop_queue_workers(std::time::Duration::from_secs(1));
+        owner::call(owner::Class::Program, || {
+            let u = &*up;
+            let rec = tier_rec(&u.slots, id);
+            assert_eq!((*rec.add(3)).swap(T_QUEUED, Ordering::SeqCst), T_COUNTING);
+            SlotWord::of(&u.slots, id).store(u.fns[id as usize].code, Ordering::SeqCst);
+        });
+        assert!(counted_build(up, id, true));
+        assert_eq!(prewarm_selected_o3(up, vec![id], 1, &|| Ok(false)).unwrap().compiled_o3, 0,
+            "a live window still decides its own build");
+        pgo_poll_at(wall_ns() + PGO_FIRST_PARK_NS);
+        let mut queued = false;
+        queue::retain(|job| {
+            let take = matches!(job, queue::Job::O2(unit, slot, queue::O2Kind::Normal) if *unit == up as usize && *slot == id);
+            queued |= take;
+            !take
+        });
+        if queued { run_o2_now(up as usize, id); }
+        assert_eq!(queue::o2_non_verified_pending(), 0);
+        owner::call(owner::Class::Program, || assert!(parked_profile(&*up, id, Work::Selected)));
+    }
+
+    #[test]
+    fn one_new_body_schedules_one_idle_wave() {
+        let mut sweep = Sweep::default();
+        assert!(wave_due(&sweep, 0));
+        sweep.scanned_at = Some(22_000);
+        assert!(!wave_due(&sweep, 22_000));
+        assert!(wave_due(&sweep, 22_001));
+        sweep.scanned_at = Some(22_001);
+        assert!(!wave_due(&sweep, 22_001));
+    }
+
+    #[test]
+    fn only_inlining_is_held_to_the_frame_caps() {
+        // core::array::from_fn::<[u8; 4096], 80, _> keeps a 320 KiB result in its own frame.
+        for recursive in [false, true] {
+            assert!(frame_fits(320 << 10, recursive, false));
+        }
+        assert!(frame_fits(TIER1_CACHE_FRAME_MAX_FLAT, false, true));
+        assert!(!frame_fits(TIER1_CACHE_FRAME_MAX_FLAT + 1, false, true));
+        assert!(frame_fits(TIER1_CACHE_FRAME_MAX, true, true));
+        assert!(!frame_fits(TIER1_CACHE_FRAME_MAX + 1, true, true));
+    }
+
+    #[test]
+    fn deferred_slots_retry_without_new_code_and_covered_waves_park() {
+        let mut s = Sweep { scanned_at: Some(12), ..Sweep::default() };
+        s.finish(100, true);
+        assert!(!s.ready(12, u64::MAX));
+        s.deferred.push(3);
+        s.building = 1;
+        s.finish(100, true);
+        assert!(!s.ready(13, u64::MAX));
+        s.building = 0;
+        s.finish(100, true);
+        let at = s.retry_at.unwrap();
+        assert!(!s.ready(12, at - 1));
+        assert!(s.ready(12, at));
+        assert!(s.ready(13, at - 1));
+        let mut scan = s.scan(12);
+        assert_eq!(scan.retry, [3]);
+        scan.next = 1;
+        s.partial = Some(scan);
+        assert_eq!(s.scan(12).next, 1);
+        s.deferred.push(3);
+        s.finish(at, true);
+        assert!(s.retry_at.unwrap() - at > at - 100);
+        assert!(s.scan(13).retry.is_empty());
+        s.finish(at, false);
+        assert!(!s.ready(12, u64::MAX));
+        s.restart();
+        assert!(s.ready(12, at));
+        assert!(s.deferred.is_empty());
+        s.scanned_at = Some(12);
+        s.complete(3, Outcome::Parked, true);
+        assert!(!s.ready(12, u64::MAX));
+        s.complete(4, Outcome::Interrupted, true);
+        assert_eq!(s.scan(12).retry, [4]);
+        s.complete(5, Outcome::Interrupted, false);
+        assert_eq!(s.slots, [5]);
+    }
+
+    #[test]
+    fn o3_baseline_skips_only_the_over_budget_functions() {
+        isolated_test!(o3_baseline_skips_only_the_over_budget_functions);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let (mut u, ids) = crate::jit::tests::unit_of(
+            "o3b_limits",
+            "#![no_std] pub fn a(x:u64)->u64{x ^ 42} pub fn b(x:u64)->u64{x ^ 43} pub fn c(x:u64)->u64{x ^ 44}",
+            &["a", "b", "c"], false,
+        );
+        let up = &mut *u as *mut Unit;
+        let (large, slow, next) = (ids[0], ids[1], ids[2]);
+        let cfg = test_cfg();
+        arm_baseline_env(up, cfg);
+        assert!(SWEEP.lock().unwrap().select_unit(up as usize));
+        // Foreground builds have no callback even under UI pressure.
+        set_o3_baseline_probes(|| true, || u64::MAX);
+        let old = ids.iter().map(|&id| compile_fn(up, id)).collect::<Vec<_>>();
+        assert!(old.iter().all(|&a| a != 0));
+        set_o3_baseline_probes(|| false, || u64::MAX);
+        let _compiler = crate::zone_alloc::compiler();
+        let before = crate::zone_alloc::burst_stats();
+        let tiny = O3BaselineConfig { max_fn_burst_bytes: 1, ..cfg };
+        let result = unsafe { run_compile(up, large, tiny, Work::Idle(0)) };
+        assert_eq!(result, Outcome::Skipped(PathologicalReason::BurstLimit));
+        let after = crate::zone_alloc::burst_stats();
+        assert!(after.1 <= before.1 && after.2 <= before.2, "{before:?} -> {after:?}");
+        assert_eq!(crate::zone_alloc::burst_usage(), (0, false));
+
+        // Advance the worker's elapsed time at its first UI probe, without sleeping.
+        set_o3_baseline_probes(|| {
+            if let Some(mut w) = BASELINE_WORKER.get() {
+                w.start -= Duration::from_secs(1);
+                BASELINE_WORKER.set(Some(w));
+            }
+            false
+        }, || u64::MAX);
+        let timed = O3BaselineConfig { max_fn_compile_ms: 500, ..cfg };
+        let timeout = unsafe { run_compile(up, slow, timed, Work::Idle(0)) };
+        assert_eq!(timeout, Outcome::Skipped(PathologicalReason::Timeout));
+        assert_eq!(prewarm_skipped_slots(up), BTreeSet::from([large, slow]));
+        assert!(prewarm_skipped_slots(std::ptr::null_mut()).is_empty());
+
+        // A budget derived from reduced headroom can grow again. Trigger its
+        // real pass checkpoint without allocating a large body in the test.
+        set_o3_baseline_probes(|| {
+            if let Some(mut w) = BASELINE_WORKER.get() {
+                w.burst_limit = 1;
+                BASELINE_WORKER.set(Some(w));
+            }
+            false
+        }, || 64 << 20);
+        assert_eq!(unsafe { run_compile(up, next, cfg, Work::Idle(0)) }, Outcome::Interrupted);
+        assert_eq!(prewarm_skipped_slots(up), BTreeSet::from([large, slow]));
+        set_o3_baseline_probes(|| false, || u64::MAX);
+
+        DEMAND_COMPILES.store(1, Ordering::SeqCst);
+        let interrupted = unsafe { run_compile(up, next, cfg, Work::Idle(0)) };
+        assert_eq!(interrupted, Outcome::Interrupted);
+        DEMAND_COMPILES.store(0, Ordering::SeqCst);
+        let mut scan = {
+            let mut s = SWEEP.lock().unwrap();
+            s.scanned_at = Some(1);
+            s.complete(large, result, true);
+            s.complete(slow, timeout, true);
+            s.complete(next, interrupted, true);
+            assert_eq!(s.scan(1).retry, [next]);
+            assert_eq!(s.skipped, BTreeSet::from([large, slow]));
+            s.scan(2)
+        };
+        assert!(unsafe { scan.resume(up, cfg) });
+        assert_eq!(scan.slots(), [next]);
+        assert!(!unsafe { upgrade_for_prewarm(up, large, cfg, Work::Walk) });
+        assert_eq!(unsafe { run_compile(up, next, cfg, Work::Idle(0)) }, Outcome::Installed);
+        owner::call(owner::Class::Program, || {
+            for i in 0..2 {
+                let f = &u.fns[ids[i] as usize];
+                assert_eq!(f.code, old[i]);
+                assert!(!f.is_o3_baseline(Ordering::Acquire));
+            }
+            assert!(u.fns[next as usize].is_o3_baseline(Ordering::Acquire));
+        });
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        std::mem::forget(u);
+    }
+
+    #[test]
+    fn queued_profiles_block_only_their_own_slots_on_makepados() {
+        isolated_test!(queued_profiles_block_only_their_own_slots_on_makepados);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let (mut u, ids) = crate::jit::tests::unit_of(
+            "o3b_queue",
+            "#![no_std] pub fn a(x:u64)->u64{(x & 255) + 1} pub fn b(x:u64)->u64{(x & 255) + 2}",
+            &["a", "b"], false,
+        );
+        let up = &mut *u as *mut Unit;
+        let cfg = test_cfg();
+        arm_baseline_env(up, cfg);
+        for &id in &ids { compile_fn(up, id); }
+        let compiled = COMPILED_FNS.load(Ordering::Relaxed);
+        let mut scan = Scan::new(compiled);
+        owner::call(owner::Class::Program, || unsafe {
+            let u = &*up;
+            for &id in &ids { assert!(eligible(u, id, cfg, Work::Idle(0)), "expected an idle compiled slot {id}"); }
+            queue::push(queue::Job::O3((ids[1], Q_CALLS, wall_ns(), 100)), wall_ns());
+        });
+        assert!(tier_pressure());
+        assert_eq!(unsafe { admitted(up, cfg) }, PERSISTENT);
+        {
+            let _secondary = CompileScope::enter(up as usize, Work::Idle(1), cfg);
+            assert!(std::panic::catch_unwind(compile_checkpoint).unwrap_err().is::<O3BaselineBail>());
+        }
+        {
+            let _scope = CompileScope::enter(up as usize, Work::Idle(0), cfg);
+            assert_eq!(std::panic::catch_unwind(compile_checkpoint).is_ok(), PERSISTENT);
+            if PERSISTENT {
+                assert!(unsafe { scan.resume(up, cfg) });
+                assert_eq!(scan.deferred, [ids[1]]);
+                assert!(scan.slots().contains(&ids[0]));
+                assert_eq!(unsafe { compile(up, ids[0], cfg, Work::Idle(0)) }, Outcome::Installed);
+            }
+        }
+        queue::retain(|_| false);
+        if PERSISTENT {
+            let mut retry = Scan::new(compiled);
+            retry.retry = scan.deferred;
+            assert!(unsafe { retry.resume(up, cfg) });
+            assert_eq!(retry.slots(), [ids[1]]);
+        }
+        let before = o3_baseline_counts().0;
+        owner::call(owner::Class::Program, || unsafe {
+            let u = &*up;
+            let f = &u.fns[ids[1] as usize];
+            note_linked(f);
+            note_linked(f);
+            assert!(!eligible(u, ids[1], cfg, Work::Idle(0)));
+        });
+        assert_eq!(o3_baseline_counts().0, before + 1);
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        assert!(!unsafe { admitted(up, cfg) });
+        let _scope = CompileScope::enter(up as usize, Work::Idle(0), cfg);
+        assert!(std::panic::catch_unwind(compile_checkpoint).unwrap_err().is::<O3BaselineBail>());
+        std::mem::forget(u);
+    }
+
+    #[test]
+    fn prewarm_plain_relinks_with_counts_and_yields_to_pgo() {
+        isolated_test!(prewarm_plain_relinks_with_counts_and_yields_to_pgo, cores = 4);
+        queue::stop_workers(Duration::from_secs(1));
+        CHECK_FIRST.store(true, Ordering::Relaxed);
+        crate::layout::set_root_crate(0);
+        let dir = std::env::temp_dir().join(format!("relax-o3b-twin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            let mut session = crate::Session::default();
+            session.options.tier1 = true;
+            session.options.tyck_ahead = false;
+            session.options.pgo = true;
+            let (mut u, ids) = crate::jit::tests::unit_of_session("prewarm_twin", r#"
+                #![no_std]
+                pub fn work(io: *mut [u64; 3]) {
+                    unsafe {
+                        let mut n = (*io)[0];
+                        let mut acc = 7u64;
+                        while n > 0 { acc = acc ^ n; n -= 1; }
+                        (*io)[1] = acc;
+                    }
+                }
+            "#, &["work"], session);
+            arm_baseline_env(&mut *u, test_cfg());
+            let twin = owner::call(owner::Class::Program, || {
+                let cache = crate::cache::tests::open_test_cache(&u, &dir);
+                u.set_cache(cache);
+                u.plain_twin(ids[0])
+            });
+            (u, ids, twin)
+        };
+        let check = |u: &mut Unit, twin: u32, rank: u8| {
+            owner::call(owner::Class::Program, || unsafe {
+                let mut c = u.cache.take().unwrap();
+                assert_eq!(c.slot_entry_rank(u, twin), Some(Some(rank)));
+                u.cache = Some(c);
+                let f = &u.fns[twin as usize];
+                assert!(f.is_compiled() && f.is_unverified(Ordering::Acquire) && f.alias_of().is_none());
+                assert_eq!(f.is_o3_baseline(Ordering::Acquire), rank == 6);
+                assert_eq!(f.is_o3(Ordering::Acquire), rank == 7);
+                if rank == 6 {
+                    let rec = tier_rec(&u.slots, twin);
+                    assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_COUNTING);
+                    assert_eq!(SlotWord::of(&u.slots, twin).load(Ordering::Acquire), (*rec.add(2)).load(Ordering::Acquire));
+                }
+            });
+        };
+        let (mut cold, _, twin) = open();
+        let up = &mut *cold as *mut Unit;
+        let (report, _) = unsafe { precompile_o3_parallel(up, &[twin], 1, &|| false, &|_| {}) }.unwrap();
+        assert_eq!(report.compiled_o3, 1, "{report:?}");
+        assert!(owner::call(owner::Class::Program, || unsafe { test_write_cache(up) }) > 0);
+        check(&mut cold, twin, 6);
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+
+        let (mut warm, ids, twin) = open();
+        let up = &mut *warm as *mut Unit;
+        CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
+        owner::call(owner::Class::Program, || unsafe {
+            assert!(cache_lookup(up, ids[0]).is_none(), "a provisional twin is not a base entry");
+            assert!(ready_code_locked(up, twin).is_some());
+        });
+        check(&mut warm, twin, 6);
+        assert!(unsafe { counted_build(up, twin, false) });
+        assert_eq!(call_io(up, twin, [3, 0, 0])[1], 7);
+        owner::call(owner::Class::Program, || {
+            let r = warm.fns[twin as usize].meta().rir.as_ref().unwrap();
+            assert!(r.noalias.is_empty());
+            assert!(warm.pgo_counts_for(twin, r).is_some());
+        });
+        assert!(unsafe { compile_tier1(up, twin) });
+        assert!(owner::call(owner::Class::Program, || unsafe { test_write_cache(up) }) > 0);
+        check(&mut warm, twin, 7);
+        COUNTING.lock().unwrap().clear();
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(dir);
+        std::mem::forget((cold, warm));
+    }
+
+    #[test]
+    fn provisional_twin_restores_inline_rejection_tracking_by_base() {
+        isolated_test!(provisional_twin_restores_inline_rejection_tracking_by_base);
+        let (mut u, ids) = crate::jit::tests::unit_of(
+            "twin_inputs", "#![no_std] pub fn caller(){} pub fn callee(){}", &["caller", "callee"], false,
+        );
+        let up = &mut *u as *mut Unit;
+        let dir = std::env::temp_dir().join(format!("relax-o3b-deps-{}", std::process::id()));
+        owner::call(owner::Class::Program, || {
+            u.set_cache(crate::cache::tests::open_test_cache(&u, &dir));
+            let caller = u.plain_twin(ids[0]);
+            let callee = u.plain_twin(ids[1]);
+            u.cache.as_mut().unwrap().note_standin_o3(caller);
+            u.attach_snapshot_inlines(caller, &[callee], &[]);
+            assert!(u.fns[caller as usize].is_unverified(Ordering::Acquire));
+            assert!(!u.fns[caller as usize].is_o3(Ordering::Acquire));
+            let registered = || UNVERIFIED_IN.lock().unwrap().contains(&(up as usize, ids[1], caller));
+            assert!(registered());
+            u.restore_twin_inputs(caller, &[]);
+            assert!(!registered(), "a replacement with no inlinees clears the old dependency");
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prewarm_excludes_active_slots_without_blocking_unrelated_upgrades() {
+        isolated_test!(prewarm_excludes_active_slots_without_blocking_unrelated_upgrades);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let (mut u, ids) = crate::jit::tests::unit_of(
+            "o3b_active",
+            "#![no_std] pub fn a(x:u64)->u64{x ^ 42} pub fn b(x:u64)->u64{x ^ 43} #[cold] pub fn c(x:u64)->u64{x ^ 44}",
+            &["a", "b", "c"], false,
+        );
+        let up = &mut *u as *mut Unit;
+        let cfg = test_cfg();
+        arm_baseline_env(up, cfg);
+        for &id in &ids { compile_fn(up, id); }
+        TIER_ACTIVE.lock().unwrap().push(ids[1]);
+        let active = TierActive(ids[1]);
+        assert!(tier_pressure());
+        assert_eq!(unsafe { admitted(up, cfg) }, PERSISTENT);
+        let (report, _) = unsafe { precompile_o3_parallel(up, &ids, 1, &|| false, &|_| {}) }.unwrap();
+        assert_eq!(report.compiled_o3, 1, "{report:?}");
+        assert!(u.fns[ids[0] as usize].is_o3_baseline(Ordering::Acquire));
+        assert!(!u.fns[ids[1] as usize].is_o3_baseline(Ordering::Acquire));
+        assert!(!u.fns[ids[2] as usize].is_o3_baseline(Ordering::Acquire));
+        let selected = unsafe { prewarm_selected_o3(up, ids[1..].to_vec(), 1, &|| Ok(false)) }.unwrap();
+        assert_eq!((selected.compiled_o3, selected.already_compiled), (1, 1));
+        assert!(u.fns[ids[2] as usize].is_o3_baseline(Ordering::Acquire));
+        assert!(!u.fns[ids[1] as usize].is_o3_baseline(Ordering::Acquire));
+        drop(active);
+        assert!(unsafe { upgrade_for_prewarm(up, ids[1], cfg, Work::Walk) });
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        std::mem::forget(u);
+    }
+
+    #[test]
+    fn prewarm_upgrades_installed_and_just_linked_lower_tiers_once() {
+        isolated_test!(prewarm_upgrades_installed_and_just_linked_lower_tiers_once, cores = 4);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let dir = std::env::temp_dir().join(format!("relax-o3b-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("RELAX_CACHE_DIR", &dir);
+        let (mut u, ids) = crate::jit::tests::unit_of(
+            "o3b_walk",
+            "#![no_std] pub fn a(x:u64)->u64{x ^ 42} pub fn b(x:u64)->u64{x ^ 43} pub fn c(x:u64)->u64{x ^ 44}",
+            &["a", "b", "c"], false,
+        );
+        let [live, disk, pgo] = [ids[0], ids[1], ids[2]];
+        let up = &mut *u as *mut Unit;
+        crate::layout::set_root_crate(0);
+        arm_baseline_env(up, test_cfg());
+        compile_fn(up, live);
+        compile_fn(up, pgo);
+        assert!(unsafe { compile_tier1(up, pgo) });
+        let final_code = owner::call(owner::Class::Program, || unsafe {
+            test_open_cache(up);
+            let (code, pc, relocs, used_features) = crate::jit::compile_fn_with_features(up, disk).unwrap();
+            let u = &mut *up;
+            let record = u.cache.as_ref().unwrap().defer_record_as(
+                u, disk, code, relocs, pc, used_features, crate::cache::RecKind::O2, None,
+            ).unwrap();
+            u.defer_cache_record(record);
+            // The first spill stores the body, its PC map and the crate dependency graph.
+            assert_eq!(test_write_cache(up), 3);
+            assert_eq!((&*up).cache.as_ref().unwrap().stats.recorded, 1);
+            test_open_cache(up);
+            CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
+            let u = &*up;
+            assert!(!u.fns[disk as usize].is_compiled());
+            u.fns[live as usize].set_unverified(true, Ordering::Release);
+            assert!(u.verdict_clean(live));
+            u.fns[pgo as usize].code
+        });
+
+        let (r, reached) = unsafe { precompile_o3_parallel(up, &ids, 2, &|| false, &|_| {}) }.unwrap();
+        assert_eq!(r.compiled_o3, 2, "{r:?}");
+        assert_eq!(r.already_compiled, 1, "{r:?}");
+        assert_eq!(reached.len(), 3);
+        assert!(ids.iter().all(|id| reached.contains(id)));
+        owner::call(owner::Class::Program, || unsafe {
+            let u = &*up;
+            assert_eq!(u.cache.as_ref().unwrap().stats.hits, 1);
+            for id in [live, disk] {
+                let f = &u.fns[id as usize];
+                assert!(f.is_o3_baseline(Ordering::Acquire) && !f.is_o3(Ordering::Acquire));
+                assert!(!f.is_unverified(Ordering::Acquire));
+            }
+            assert_eq!(u.fns[pgo as usize].code, final_code);
+            assert!(u.fns[pgo as usize].is_o3(Ordering::Acquire));
+            assert_eq!(test_write_cache(up), 4, "two upgrades and their PC maps");
+            assert_eq!((&*up).cache.as_ref().unwrap().stats.recorded, 2);
+        });
+        let (again, _) = unsafe { precompile_o3_parallel(up, &ids, 1, &|| false, &|_| {}) }.unwrap();
+        assert_eq!(again.compiled_o3, 0);
+        assert_eq!(again.already_compiled, 3);
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::mem::forget(u);
+    }
+
+    #[test]
+    fn prewarm_rebuilds_linked_generated_code_without_arming_counters() {
+        isolated_test!(prewarm_rebuilds_linked_generated_code_without_arming_counters, cores = 4);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+        let (mut u, ids) = crate::jit::tests::unit_of(
+            "o3b_generated",
+            "#![no_std] pub struct Wrap(pub u64); pub fn write(out: &mut u64) { *out = 0x1234; }",
+            &["Wrap", "write"], false,
+        );
+        let up = &mut *u as *mut Unit;
+        arm_baseline_env(up, test_cfg());
+        let ctor = ids[0];
+        let shim = owner::call(owner::Class::Program, || {
+            let FnKey::Inst(d, _) = *u.fns[ids[1] as usize].key() else { unreachable!() };
+            assert!(!can_upgrade(u.fns[ids[1] as usize].key(), 0));
+            let empty = u.fn_id(FnKey::Glue(GLUE_UNNAMED, u.tcx.tys.unit));
+            assert!(!can_upgrade(u.fns[empty as usize].key(), 0));
+            assert!(!splits_off_owner(&u, ctor, false));
+            u.fn_id(FnKey::Shim(ShimInstance { kind: ShimKind::Reify(d, None), args: vec![] }))
+        });
+        for id in [ctor, shim] { compile_fn(up, id); }
+        owner::call(owner::Class::Program, || unsafe {
+            for id in [ctor, shim] {
+                assert!(splits_off_owner(&u, id, false));
+                assert_eq!((*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire), 0);
+                assert!(eligible(&u, id, test_cfg(), Work::Walk));
+                // Match a lower-tier warm link with no retained lowering.
+                let f = &mut u.fns[id as usize];
+                f.meta_mut().rir = None;
+                f.meta_mut().normal_rir = None;
+                f.meta_mut().lowering = None;
+            }
+        });
+        let (report, _) = unsafe { precompile_o3_parallel(up, &[ctor, shim], 2, &|| false, &|_| {}) }.unwrap();
+        let entry = owner::call(owner::Class::Program, || unsafe {
+            for id in [ctor, shim] {
+                let f = &u.fns[id as usize];
+                assert!(f.is_o3_baseline(Ordering::Acquire), "{} {report:?}", f.name());
+                assert_eq!((*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire), 0);
+                assert_eq!(SlotWord::of(&u.slots, id).load(Ordering::Acquire), f.code);
+            }
+            u.entry(shim)
+        });
+        let mut out = 0u64;
+        unsafe { call_jit(up, entry, &mut out as *mut u64 as u64) }.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(out, 0x1234);
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        std::mem::forget(u);
+    }
 
     fn test_cfg() -> O3BaselineConfig {
         O3BaselineConfig {
@@ -589,6 +1912,7 @@ mod tests {
             min_o1_code_len: 1,
             max_o1_code_len: 64 << 10,
             reclaim_every: 32,
+            ..Default::default()
         }
     }
 
@@ -695,16 +2019,20 @@ pub fn go_final(io: *mut [u64; 3]) { unsafe { (*io)[1] = f_final((*io)[0]); } }
         assert_eq!(call_io(up, go_counting, [20, 0, 0])[1], want_loop(20, 11));
 
         // Part A: T_COUNTING -> O3Baseline -> re-armed count stub -> full PGO O3 promotion.
-        assert!(unsafe { compile(up, f_counting, cfg) }, "O3Baseline must upgrade T_COUNTING slot");
+        let before = jit_obs().snapshot().counters.tier_promotions;
+        owner::call(owner::Class::Program, || WATCH_SLOT_STORES.set(Some((f_counting, 0))));
+        assert_eq!(unsafe { run_compile(up, f_counting, cfg, Work::Idle(0)) }, Outcome::Installed, "O3Baseline must upgrade T_COUNTING slot");
         owner::call(owner::Class::Program, || unsafe {
+            assert_eq!(WATCH_SLOT_STORES.take(), Some((f_counting, 1)), "publish only the new count stub");
             let u = &*up;
             let f = &u.fns[f_counting as usize];
             let rec = tier_rec(&u.slots, f_counting);
+            assert!(!queue_now(u, f_counting, Q_MARKED, 0), "a redundant marked job would strand the counter");
             let sw = SlotWord::of(&u.slots, f_counting).load(Ordering::SeqCst);
             let stub = (*rec.add(2)).load(Ordering::Acquire);
-            assert!(!f.o3.load(Ordering::Acquire), "O3Baseline must keep f.o3 == false");
-            assert!(f.o3_baseline.load(Ordering::Acquire), "O3Baseline must set f.o3_baseline == true");
-            assert!(!f.base_code.load(Ordering::Relaxed), "O3Baseline must clear base_code");
+            assert!(!f.is_o3(Ordering::Acquire), "O3Baseline must keep f.o3 == false");
+            assert!(f.is_o3_baseline(Ordering::Acquire), "O3Baseline must set f.o3_baseline == true");
+            assert!(!f.is_base_code(Ordering::Relaxed), "O3Baseline must clear base_code");
             assert_ne!(f.code, old_counting, "O3Baseline must install fresh code");
             assert_eq!((*rec.add(3)).load(Ordering::SeqCst), T_COUNTING, "T_COUNTING preserved");
             assert_eq!((*rec.add(1)).load(Ordering::Acquire), f.code, "rec[1] tracks new O3Baseline code");
@@ -715,7 +2043,8 @@ pub fn go_final(io: *mut [u64; 3]) { unsafe { (*io)[1] = f_final((*io)[0]); } }
         assert!(unsafe { counted_build(up, f_counting, false) }, "O3Baseline slot still takes counted build");
         assert_eq!(call_io(up, go_counting, [20, 0, 0])[1], want_loop(20, 11));
         assert!(unsafe { compile_tier1(up, f_counting) }, "O3Baseline slot still promotes to full PGO O3");
-        assert!(u.fns[f_counting as usize].o3.load(Ordering::Acquire), "PGO promotion sets f.o3 == true");
+        assert!(u.fns[f_counting as usize].is_o3(Ordering::Acquire), "PGO promotion sets f.o3 == true");
+        assert!(jit_obs().snapshot().counters.tier_promotions >= before + 2);
         assert_eq!(call_io(up, go_counting, [20, 0, 0])[1], want_loop(20, 11));
         // Clear the finished PGO window entry (in production `pgo_poll` drains COUNTING before tier1).
         COUNTING.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -732,13 +2061,13 @@ pub fn go_final(io: *mut [u64; 3]) { unsafe { (*io)[1] = f_final((*io)[0]); } }
             (*rec.add(3)).store(T_FINAL, Ordering::SeqCst);
             FINAL_SLOTS.fetch_add(1, Ordering::Relaxed);
         });
-        assert!(unsafe { compile(up, f_final, cfg) }, "O3Baseline must upgrade T_FINAL slot");
+        assert_eq!(unsafe { run_compile(up, f_final, cfg, Work::Idle(0)) }, Outcome::Installed, "O3Baseline must upgrade T_FINAL slot");
         let new_final = owner::call(owner::Class::Program, || unsafe {
             let u = &*up;
             let f = &u.fns[f_final as usize];
             let rec = tier_rec(&u.slots, f_final);
-            assert!(!f.o3.load(Ordering::Acquire));
-            assert!(f.o3_baseline.load(Ordering::Acquire));
+            assert!(!f.is_o3(Ordering::Acquire));
+            assert!(f.is_o3_baseline(Ordering::Acquire));
             assert_ne!(f.code, old_final);
             assert_eq!((*rec.add(3)).load(Ordering::SeqCst), T_FINAL);
             assert_eq!((*rec.add(1)).load(Ordering::Acquire), f.code);
@@ -759,35 +2088,34 @@ pub fn go_final(io: *mut [u64; 3]) { unsafe { (*io)[1] = f_final((*io)[0]); } }
         });
         assert_eq!(call_io(up, go_final, [20, 0, 0])[1], want_loop(20, 23));
 
-        // Part C: queue_counting racing T_COUNTING install between u.install and rearm_counter
-        // leaves SlotWord == O3Baseline code, rec[3] == T_QUEUED, f.o3 == false, f.o3_baseline == true.
+        // Part C: callers of the standalone rearm_counter must still respect a queued slot.
         owner::call(owner::Class::Program, || unsafe {
             let u = &mut *up;
             let rec = tier_rec(&u.slots, f_race);
             let old_stub = (*rec.add(2)).load(Ordering::Acquire);
             assert_eq!((*rec.add(3)).load(Ordering::SeqCst), T_COUNTING);
             assert_eq!(SlotWord::of(&u.slots, f_race).load(Ordering::SeqCst), old_stub);
-            // Simulate O3Baseline installing new code `o3b_code` into SlotWord before rearm_counter,
-            // while an app thread concurrently fires queue_counting on the old stub.
+            // Simulate a body already published when queue_counting fires on the old stub.
             let o3b_code = new_final;
             SlotWord::of(&u.slots, f_race).store(o3b_code, Ordering::SeqCst);
             u.fns[f_race as usize].code = o3b_code;
-            u.fns[f_race as usize].o3_baseline.store(true, Ordering::Release);
+            u.fns[f_race as usize].set_o3_baseline(true, Ordering::Release);
             assert!(queue_counting(u, f_race, rec, Q_CALLS, 100), "queue_counting wins T_COUNTING -> T_QUEUED");
             assert!(!u.rearm_counter(f_race, o3b_code), "rearm_counter must refuse queued slot");
             assert_eq!(SlotWord::of(&u.slots, f_race).load(Ordering::SeqCst), o3b_code, "SlotWord keeps O3Baseline code");
             assert_eq!((*rec.add(3)).load(Ordering::SeqCst), T_QUEUED);
-            assert!(!u.fns[f_race as usize].o3.load(Ordering::Acquire));
-            assert!(u.fns[f_race as usize].o3_baseline.load(Ordering::Acquire));
+            assert!(!u.fns[f_race as usize].is_o3(Ordering::Acquire));
+            assert!(u.fns[f_race as usize].is_o3_baseline(Ordering::Acquire));
         });
         drain_tier_inbox();
         queue::retain(|_| false);
 
         // Part D: o2_finish must never downgrade a slot already upgraded by O3Baseline.
-        assert!(unsafe { compile(up, f_o2_guard, cfg) });
+        assert_eq!(unsafe { run_compile(up, f_o2_guard, cfg, Work::Idle(0)) }, Outcome::Installed);
         let o3b_o2_code = owner::call(owner::Class::Program, || unsafe { (&*up).fns[f_o2_guard as usize].code });
         let fake_o2 = O2Done {
             id: f_o2_guard,
+            version: None,
             epoch: PATCH_EPOCH.load(Ordering::SeqCst),
             snapshot: false,
             o1: false,
@@ -801,7 +2129,7 @@ pub fn go_final(io: *mut [u64; 3]) { unsafe { (*io)[1] = f_final((*io)[0]); } }
             o2_finish(up, fake_o2, false);
             let u = &*up;
             assert_eq!(u.fns[f_o2_guard as usize].code, o3b_o2_code, "o2_finish kept O3Baseline code");
-            assert!(u.fns[f_o2_guard as usize].o3_baseline.load(Ordering::Acquire));
+            assert!(u.fns[f_o2_guard as usize].is_o3_baseline(Ordering::Acquire));
         });
 
         TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
@@ -872,13 +2200,13 @@ pub fn caller_mix(n: u64) -> u64 {
             assert!(u.frequency_profiles.contains_key(&hot_callee));
             (*tier_rec(&u.slots, queued_callee).add(3)).store(T_QUEUED, Ordering::SeqCst);
             TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).push(active_callee);
-            u.fns[unverified_fn as usize].unverified.store(true, Ordering::Release);
-            u.fns[patched_fn as usize].patched.store(true, Ordering::Release);
-            u.fns[o3_fn as usize].o3.store(true, Ordering::Release);
-            u.fns[o3b_fn as usize].o3_baseline.store(true, Ordering::Release);
-            u.fns[building_fn as usize].building = true;
-            u.fns[inflight_fn as usize].inflight.store(true, Ordering::Release);
-            u.fns[alias_fn as usize].alias_of = Some(safe_leaf);
+            u.fns[unverified_fn as usize].set_unverified(true, Ordering::Release);
+            u.fns[patched_fn as usize].set_patched(true, Ordering::Release);
+            u.fns[o3_fn as usize].set_o3(true, Ordering::Release);
+            u.fns[o3b_fn as usize].set_o3_baseline(true, Ordering::Release);
+            u.fns[building_fn as usize].set_building(true);
+            u.fns[inflight_fn as usize].set_inflight(true, Ordering::Release);
+            u.fns[alias_fn as usize].set_alias_of(Some(safe_leaf));
             queue::push(queue::Job::O3((queue_o3_fn, Q_CALLS, wall_ns(), 100)), wall_ns());
 
             for &(bad, label) in &[
@@ -893,9 +2221,9 @@ pub fn caller_mix(n: u64) -> u64 {
                 (alias_fn, "f.alias_of"),
                 (queue_o3_fn, "queue::has_o3"),
             ] {
-                assert!(!eligible(u, bad, cfg), "eligible() must skip {label}");
+                assert!(!eligible(u, bad, cfg, Work::Idle(0)), "eligible() must skip {label}");
             }
-            assert!(eligible(u, caller_mix, cfg), "caller_mix must be eligible");
+            assert!(eligible(u, caller_mix, cfg, Work::Idle(0)), "caller_mix must be eligible");
 
             assert!(safe_callee(u, safe_leaf), "safe_leaf must be inline-safe");
             for &(bad, label) in &[
@@ -920,7 +2248,7 @@ pub fn caller_mix(n: u64) -> u64 {
             (u.stats.tier1_retier, queue::counts()[1])
         });
 
-        assert!(unsafe { compile(up, caller_mix, cfg) }, "O3Baseline compiles caller_mix");
+        assert_eq!(unsafe { run_compile(up, caller_mix, cfg, Work::Idle(0)) }, Outcome::Installed, "O3Baseline compiles caller_mix");
 
         owner::call(owner::Class::Program, || unsafe {
             let u = &*up;
@@ -1002,8 +2330,8 @@ pub fn f_o3(n: u64) -> u64 {
             let u = &mut *up;
             let bytes = vec![0x90u8; 32];
             if let Some(c) = u.cache.take() {
-                let p1 = c.defer_record_as(u, f_o1, &bytes, &[], &[], crate::cache::RecKind::First, None);
-                let p2 = c.defer_record_as(u, f_o2, &bytes, &[], &[], crate::cache::RecKind::O2, None);
+                let p1 = c.defer_record_as(u, f_o1, &bytes, &[], &[], 1, crate::cache::RecKind::First, None);
+                let p2 = c.defer_record_as(u, f_o2, &bytes, &[], &[], 1, crate::cache::RecKind::O2, None);
                 u.cache = Some(c);
                 if let Some(p) = p1 { u.defer_cache_record(p); }
                 if let Some(p) = p2 { u.defer_cache_record(p); }
@@ -1020,8 +2348,8 @@ pub fn f_o3(n: u64) -> u64 {
         assert_eq!(rank_of(f_o3), Some(Some(7)), "f_o3 starts at full O3 rank 7");
 
         // O3Baseline upgrades both already-linked O1 (f_o1) and O2 (f_o2) slots to rank 6.
-        assert!(unsafe { compile(up, f_o1, cfg) });
-        assert!(unsafe { compile(up, f_o2, cfg) });
+        assert_eq!(unsafe { run_compile(up, f_o1, cfg, Work::Idle(0)) }, Outcome::Installed);
+        assert_eq!(unsafe { run_compile(up, f_o2, cfg, Work::Idle(0)) }, Outcome::Installed);
         let written = owner::call(owner::Class::Program, || unsafe { test_write_cache(up) });
         assert!(written >= 2, "both O3Baseline upgrades must persist to disk cache");
         assert_eq!(rank_of(f_o1), Some(Some(6)), "f_o1 upgraded to rank 6 (TIER_O3 | TIER_PROVISIONAL)");
@@ -1031,10 +2359,10 @@ pub fn f_o3(n: u64) -> u64 {
         let (w_dup, w_o2, w_o3_true, w_o3_false) = owner::call(owner::Class::Program, || unsafe {
             let u = &mut *up;
             let bytes = vec![0x90u8; 40];
-            let digest = crate::gate::of_func(u.fns[f_o2 as usize].rir.as_ref().unwrap());
+            let digest = crate::gate::of_func(u.fns[f_o2 as usize].meta().rir.as_ref().unwrap());
             let defer_o3b = |u: &mut Unit, slot: u32| {
                 let c = u.cache.take().unwrap();
-                let p = c.defer_record_o3_baseline(u, slot, &bytes, &[], &[], &[], &[], digest.clone());
+                let p = c.defer_record_o3_baseline(u, slot, &bytes, &[], &[], 1, &[], &[], digest.clone());
                 u.cache = Some(c);
                 if let Some(p) = p { u.defer_cache_record(p); }
                 test_write_cache(u)
@@ -1042,16 +2370,16 @@ pub fn f_o3(n: u64) -> u64 {
             let w_dup = defer_o3b(u, f_o2);
             let w_o2 = {
                 let c = u.cache.take().unwrap();
-                let p = c.defer_record_as(u, f_o2, &bytes, &[], &[], crate::cache::RecKind::O2, None);
+                let p = c.defer_record_as(u, f_o2, &bytes, &[], &[], 1, crate::cache::RecKind::O2, None);
                 u.cache = Some(c);
                 if let Some(p) = p { u.defer_cache_record(p); }
                 test_write_cache(u)
             };
             let w_o3_true = defer_o3b(u, f_o3);
             // Even if f.o3 were transiently false against a rank-7 entry on disk, record_entry rejects rank >= 6.
-            u.fns[f_o3 as usize].o3.store(false, Ordering::Relaxed);
+            u.fns[f_o3 as usize].set_o3(false, Ordering::Relaxed);
             let w_o3_false = defer_o3b(u, f_o3);
-            u.fns[f_o3 as usize].o3.store(true, Ordering::Relaxed);
+            u.fns[f_o3 as usize].set_o3(true, Ordering::Relaxed);
             (w_dup, w_o2, w_o3_true, w_o3_false)
         });
         assert_eq!(w_dup, 0, "O3Baseline must not rewrite existing rank-6 entry");
@@ -1113,11 +2441,31 @@ pub fn f_o3(n: u64) -> u64 {
         O3B_CODE_BYTES.store(0, Ordering::Relaxed);
         assert!(unsafe { admitted(up, cfg) });
 
+        // A whole pool turn can pass while the idle compiler is descheduled.
+        // Its old timer must never exclude an elected slot from prewarm.
+        {
+            let _scope = CompileScope::enter(up as usize, Work::Idle(0), cfg);
+            let one = pause_idle_sweep();
+            let two = pause_idle_sweep();
+            drop(one);
+            assert!(!unsafe { admitted(up, cfg) });
+            assert!(unsafe { admitted_for(up, cfg, Work::Selected) });
+            drop(two);
+            assert!(unsafe { admitted(up, cfg) });
+            let err = std::panic::catch_unwind(compile_checkpoint).unwrap_err();
+            assert_eq!(err.downcast_ref::<O3BaselineBail>(), Some(&O3BaselineBail::Transient));
+        }
+        {
+            let _hold = pause_idle_sweep();
+            let _scope = CompileScope::enter(up as usize, Work::Selected, cfg);
+            compile_checkpoint();
+        }
+
         // Mid-compile bail via compile_checkpoint() under CompileScope without counting O3 panics.
         let panics0 = TIER1_PANICS.load(Ordering::Relaxed);
         let opt_panics0 = O3_OPT_PANICS[0].load(Ordering::Relaxed);
         {
-            let _scope = CompileScope::enter(up as usize);
+            let _scope = CompileScope::enter(up as usize, Work::Idle(0), cfg);
             assert_eq!(O3B_ACTIVE.load(Ordering::Relaxed), 1);
             // Idle: no bail.
             assert!(std::panic::catch_unwind(compile_checkpoint).is_ok());
@@ -1125,24 +2473,34 @@ pub fn f_o3(n: u64) -> u64 {
             // ui_busy triggers immediate O3BaselineBail.
             TEST_UI_BUSY.store(true, Ordering::Release);
             let err = std::panic::catch_unwind(compile_checkpoint).unwrap_err();
-            assert!(err.is::<O3BaselineBail>(), "ui_busy must unwind O3BaselineBail");
+            assert_eq!(err.downcast_ref::<O3BaselineBail>(), Some(&O3BaselineBail::Transient));
             TEST_UI_BUSY.store(false, Ordering::Release);
 
             // Demand compile triggers immediate O3BaselineBail.
             DEMAND_COMPILES.store(1, Ordering::SeqCst);
             let err = std::panic::catch_unwind(compile_checkpoint).unwrap_err();
-            assert!(err.is::<O3BaselineBail>(), "DEMAND_COMPILES > 0 must unwind O3BaselineBail");
+            assert_eq!(err.downcast_ref::<O3BaselineBail>(), Some(&O3BaselineBail::Transient));
             DEMAND_COMPILES.store(0, Ordering::SeqCst);
 
             // RAM floor breach triggers immediate O3BaselineBail.
             TEST_FREE_RAM.store(64 << 20, Ordering::Release);
             let err = std::panic::catch_unwind(compile_checkpoint).unwrap_err();
-            assert!(err.is::<O3BaselineBail>(), "free_ram < floor must unwind O3BaselineBail");
+            assert_eq!(err.downcast_ref::<O3BaselineBail>(), Some(&O3BaselineBail::Transient));
+            {
+                let _compiler = crate::zone_alloc::compiler();
+                let _passes = crate::zone_alloc::watch_passes(2 * BURST_FLOOR, checkpoint);
+                let _arena = crate::zone_alloc::job("O3Baseline", true);
+                let bytes = std::hint::black_box(Vec::<u8>::with_capacity(BURST_FLOOR));
+                let err = std::panic::catch_unwind(crate::zone_alloc::pass_checkpoint).unwrap_err();
+                assert!(matches!(err.downcast_ref::<O3BaselineBail>(),
+                    Some(O3BaselineBail::Pathological { reason: PathologicalReason::RamFloor, .. })));
+                drop(bytes);
+            }
             TEST_FREE_RAM.store(1 << 30, Ordering::Release);
 
             // optimize_tree_panicked re-throws O3BaselineBail without bumping panic counters.
             let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = optimize_tree_panicked(up, ids[0], Box::new(O3BaselineBail));
+                let _ = optimize_tree_panicked(up, ids[0], Box::new(O3BaselineBail::Transient));
             }))
             .unwrap_err();
             assert!(err.is::<O3BaselineBail>(), "optimize_tree_panicked must propagate O3BaselineBail");
@@ -1150,6 +2508,75 @@ pub fn f_o3(n: u64) -> u64 {
         assert_eq!(O3B_ACTIVE.load(Ordering::Relaxed), 0);
         assert_eq!(TIER1_PANICS.load(Ordering::Relaxed), panics0, "O3BaselineBail must not increment TIER1_PANICS");
         assert_eq!(O3_OPT_PANICS[0].load(Ordering::Relaxed), opt_panics0, "O3BaselineBail must not increment O3_OPT_PANICS");
+
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        std::mem::forget(u);
+    }
+
+    #[test]
+    fn o3_baseline_admits_a_continuously_presenting_app() {
+        isolated_test!(o3_baseline_admits_a_continuously_presenting_app);
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(Duration::from_secs(1));
+
+        // A live trace, a game or video: every frame keeps the host's UI probe busy.
+        static PRESENTING: AtomicBool = AtomicBool::new(true);
+        fn probe_busy() -> bool { PRESENTING.load(Ordering::Acquire) }
+        fn probe_ram() -> u64 { 1 << 30 }
+
+        let (mut u, _ids) = crate::jit::tests::unit_of(
+            "o3b_steady",
+            "#![no_std] pub fn work(x: u64) -> u64 { x.wrapping_mul(17).wrapping_add(3) }",
+            &["work"],
+            false,
+        );
+        let up = &mut *u as *mut Unit;
+        // The clock starts with the process. Size both windows to what has already elapsed,
+        // so a stamp at its origin is old and a stamp taken now is fresh.
+        std::thread::sleep(Duration::from_millis(100));
+        let half = wall_ns() / 2;
+        let cfg = O3BaselineConfig { demand_quiet_ns: half, steady_busy_ns: half, ..test_cfg() };
+        arm_baseline_env(up, cfg);
+        set_o3_baseline_probes(probe_busy, probe_ram);
+        let checkpoint_bails = || {
+            let _scope = CompileScope::enter(up as usize, Work::Idle(0), cfg);
+            std::panic::catch_unwind(compile_checkpoint)
+                .is_err_and(|p| p.downcast_ref::<O3BaselineBail>() == Some(&O3BaselineBail::Transient))
+        };
+
+        // A fresh busy streak is a burst: it holds admission and bails a running build.
+        assert!(!unsafe { admitted(up, cfg) }, "a young busy streak holds the sweep");
+        BUSY_SINCE.store(0, Ordering::Relaxed);
+        assert!(checkpoint_bails(), "a young busy streak bails a running build");
+
+        // Presenting since the clock's origin, with no demand compile in the quiet window.
+        BUSY_SINCE.store(1, Ordering::Relaxed);
+        assert!(unsafe { admitted(up, cfg) }, "continuous presentation with no demand compile admits");
+        assert!(!checkpoint_bails(), "a running build keeps going while frames present");
+
+        // A demand compile still holds the sweep and bails a running build.
+        DEMAND_COMPILES.store(1, Ordering::SeqCst);
+        assert!(!unsafe { admitted(up, cfg) }, "an open demand compile holds the sweep");
+        assert!(checkpoint_bails(), "an open demand compile bails a running build");
+        // Its end restarts the quiet window, however long frames have been presenting.
+        DEMAND_COMPILES.store(0, Ordering::SeqCst);
+        DEMAND_LAST.store(wall_ns(), Ordering::SeqCst);
+        assert!(!unsafe { admitted(up, cfg) }, "a fresh demand compile restarts the quiet window");
+        DEMAND_LAST.store(0, Ordering::SeqCst);
+        assert!(unsafe { admitted(up, cfg) });
+
+        // An explicit pool job's hold still defers the idle sweep.
+        {
+            let _hold = pause_idle_sweep();
+            assert!(!unsafe { admitted(up, cfg) }, "an idle-sweep hold defers the sweep");
+        }
+        assert!(unsafe { admitted(up, cfg) });
+
+        // An idle reading ends the streak: the next busy reading is a burst again.
+        PRESENTING.store(false, Ordering::Release);
+        assert!(unsafe { admitted(up, cfg) });
+        PRESENTING.store(true, Ordering::Release);
+        assert!(!unsafe { admitted(up, cfg) }, "a new busy streak holds the sweep again");
 
         TIER_UNIT.store(std::ptr::null_mut(), Ordering::SeqCst);
         std::mem::forget(u);
@@ -1177,8 +2604,19 @@ pub fn c(n: u64) -> u64 { let mut t = 0u64; let mut i = 0; while i < n { t = (t 
         for &id in &ids {
             compile_fn(up, id);
         }
-        let discovered = unsafe { discover(up, cfg) }.expect("discover finds backlog");
+        let mut scan = Scan::new(0);
+        assert!(unsafe { scan.resume(up, cfg) });
+        let discovered = scan.slots();
         assert!(discovered.len() >= 3, "expected >= 3 eligible slots, got {}", discovered.len());
+
+        // A foreground request after one visit must resume at the next slot, preserving rank.
+        let mut partial = Scan::new(0);
+        partial.retry = discovered.clone();
+        let seen = Cell::new(false);
+        owner::publish(|| unsafe { partial.batch(&*up, cfg, || seen.replace(true)) });
+        assert_eq!(partial.next, 1);
+        assert!(unsafe { partial.resume(up, cfg) });
+        assert_eq!(partial.slots(), discovered);
         {
             let mut s = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
             s.slots = discovered.clone();
@@ -1191,7 +2629,7 @@ pub fn c(n: u64) -> u64 { let mut t = 0u64; let mut i = 0; while i < n { t = (t 
         let tier1_before = TIER1_INSTALLS.load(Ordering::Relaxed);
         let settle_before = settle_activity();
         let installed_before = o3_baseline_counts().0;
-        assert!(unsafe { compile(up, ids[0], cfg) });
+        assert_eq!(unsafe { run_compile(up, ids[0], cfg, Work::Idle(0)) }, Outcome::Installed);
         assert_eq!(TIER1_INSTALLS.load(Ordering::Relaxed), tier1_before, "O3Baseline must not bump TIER1_INSTALLS");
         assert_eq!(settle_activity(), settle_before, "O3Baseline must not bump settle_activity");
         assert_eq!(o3_baseline_counts().0, installed_before + 1);
@@ -1227,7 +2665,7 @@ pub fn c(n: u64) -> u64 { let mut t = 0u64; let mut i = 0; while i < n { t = (t 
             let u = &mut *up;
             for &id in &ids {
                 let c0 = base_code(id, 1);
-                u.fns[id as usize].compiled = true;
+                u.fns[id as usize].set_compiled(true);
                 u.fns[id as usize].code = c0;
                 u.fns[id as usize].code_len = 64;
                 SlotWord::of(&u.slots, id).store(c0, Ordering::SeqCst);
@@ -1405,7 +2843,7 @@ pub fn s8(x: u64) -> u64 { x + 9 }
             let u = &mut *up;
             for &id in &ids {
                 let c = code_of(id, 1);
-                u.fns[id as usize].compiled = true;
+                u.fns[id as usize].set_compiled(true);
                 u.fns[id as usize].code = c;
                 u.fns[id as usize].code_len = 64;
                 SlotWord::of(&u.slots, id).store(c, Ordering::SeqCst);
@@ -1424,7 +2862,7 @@ pub fn s8(x: u64) -> u64 { x + 9 }
             // Owner installs patched code and calls arm_after_patch while tok1 is in flight.
             let new_code = code_of(s0, 2);
             u.fns[s0 as usize].code = new_code;
-            u.fns[s0 as usize].patch_gen = 1;
+            u.fns[s0 as usize].meta_mut().patch_gen = 1;
             SlotWord::of(&u.slots, s0).store(new_code, Ordering::SeqCst);
             u.arm_after_patch(s0, new_code);
             let new_stub = (*rec.add(2)).load(Ordering::Acquire);
@@ -1504,7 +2942,7 @@ pub fn s8(x: u64) -> u64 { x + 9 }
 
             let new_code = code_of(s4, 2);
             u.fns[s4 as usize].code = new_code;
-            u.fns[s4 as usize].patch_gen = 1;
+            u.fns[s4 as usize].meta_mut().patch_gen = 1;
             SlotWord::of(&u.slots, s4).store(new_code, Ordering::SeqCst);
             u.arm_after_patch(s4, new_code);
 
@@ -1555,16 +2993,11 @@ pub fn s8(x: u64) -> u64 { x + 9 }
                 let prev_code = code_of(slot, 1);
                 let patched_code = code_of(slot, 2);
                 let f = &mut u.fns[slot as usize];
-                f.history = Some(Box::new(SlotHistory {
-                    prev: vec![(prev_code, 64, PcMap::default(), 0)],
-                    retired: Vec::new(),
-                    inlined_into: Vec::new(),
-                    copy_hosts: Vec::new(),
-                }));
+                f.meta_mut().history.get_or_insert_with(Default::default).prev.push((prev_code, 64, PcMap::default(), 0));
                 f.code = patched_code;
                 f.code_len = 64;
-                f.patch_gen = 7;
-                f.o3_baseline.store(true, Ordering::Relaxed);
+                f.meta_mut().patch_gen = 7;
+                f.set_o3_baseline(true, Ordering::Relaxed);
                 let rec = tier_rec(&u.slots, slot);
                 (*rec.add(1)).store(patched_code, Ordering::SeqCst);
                 (*rec.add(3)).store(state, Ordering::SeqCst);
@@ -1579,7 +3012,7 @@ pub fn s8(x: u64) -> u64 { x + 9 }
                 assert_eq!((*rec.add(3)).load(Ordering::SeqCst), 0, "rollback_gen cleared rec[3]");
                 assert_eq!((*rec.add(2)).load(Ordering::SeqCst), 0, "rollback_gen cleared rec[2]");
                 assert_eq!((*rec.add(1)).load(Ordering::SeqCst), prev_code, "rollback_gen updated rec[1]");
-                assert!(!u.fns[slot as usize].o3_baseline.load(Ordering::Acquire), "rollback_gen cleared o3_baseline");
+                assert!(!u.fns[slot as usize].is_o3_baseline(Ordering::Acquire), "rollback_gen cleared o3_baseline");
                 assert_eq!(SlotWord::of(&u.slots, slot).load(Ordering::SeqCst), prev_code);
             }
             // count_again_now refuses a slot whose rec[2] == 0 (after rollback) without touching SlotWord.
@@ -1619,7 +3052,7 @@ pub fn s8(x: u64) -> u64 { x + 9 }
             let u = &mut *up;
             for &id in &ids {
                 let c = code_of(id, 1);
-                u.fns[id as usize].compiled = true;
+                u.fns[id as usize].set_compiled(true);
                 u.fns[id as usize].code = c;
                 u.fns[id as usize].code_len = 64;
                 SlotWord::of(&u.slots, id).store(c, Ordering::SeqCst);
@@ -1685,7 +3118,7 @@ pub fn s8(x: u64) -> u64 { x + 9 }
                     match (round as usize + i) % 3 {
                         0 => { let _ = u.rearm_counter(id, c); }
                         1 => {
-                            u.fns[id as usize].patch_gen = round as u32;
+                            u.fns[id as usize].meta_mut().patch_gen = round as u32;
                             u.arm_after_patch(id, c);
                         }
                         _ => {

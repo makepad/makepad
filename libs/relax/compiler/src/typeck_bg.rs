@@ -481,25 +481,18 @@ impl Drop for FastCoreGuard {
     }
 }
 
-/// At most this many workers check beside the background check's own thread.
-const MAX_BG_WORKERS: usize = 16;
-
-/// How many workers check: `RELAX_JOBS` when set (above 0), else the machine's background CPU
-/// budget, its threads and its RAM (2 GiB a worker: a big body's check peaks near that) allow.
+/// A positive `RELAX_JOBS` within the background CPU budget and available RAM
+/// (2 GiB a worker: a big body's check peaks near that).
 /// 1: the background check's own thread checks, no worker starts.
-fn worker_count(env_jobs: Option<usize>, bg_limit: usize, avail: usize, phys_mem: usize) -> usize {
-    if let Some(n) = env_jobs.filter(|&n| n > 0) {
-        return n.clamp(1, MAX_BG_WORKERS);
-    }
-    let ram_cap = if phys_mem == 0 { 4 } else { (phys_mem / (2 << 30)).clamp(1, MAX_BG_WORKERS) };
-    avail.min(bg_limit.max(1)).min(ram_cap).clamp(1, MAX_BG_WORKERS)
+fn worker_count(env_jobs: Option<usize>, bg_limit: usize, free_ram: u64) -> usize {
+    let wanted = env_jobs.filter(|&n| n > 0).unwrap_or(bg_limit);
+    (wanted.min(bg_limit) as u64).min(free_ram / (2 << 30)).max(1) as usize
 }
 
 fn bg_workers() -> usize {
     let env_jobs = std::env::var("RELAX_JOBS").ok().and_then(|v| v.parse::<usize>().ok());
     let bg_limit = makepad_cpu_budget::background_limit() as usize;
-    let avail = std::thread::available_parallelism().map_or(4, |n| n.get());
-    worker_count(env_jobs, bg_limit, avail, crate::stack::physical_memory())
+    worker_count(env_jobs, bg_limit, crate::unit_cache::worker_headroom())
 }
 
 /// Item definitions a worker claims at once (`run_ordered_chunked`): one turn, one front read.
@@ -549,8 +542,8 @@ struct PoolShared {
     idle_cv: Condvar,
 }
 
-/// The background check's workers: started at its first batch of more than one item (a warm run
-/// with nothing to check starts none), at the background CPU class, on threads of their own --
+/// The background check's workers: started as batches grow (a warm run with nothing to check
+/// starts none), at the background CPU class, on threads of their own --
 /// never the shared pool's (crate::pool: a Linux thread without CAP_SYS_NICE lowered to the
 /// background class cannot be raised again, and the pool's threads run interactive work). Each
 /// batch's results are committed on the calling thread in input order, so what the check reports
@@ -560,7 +553,7 @@ struct BgPool {
     max_workers: usize,
     shared: Arc<PoolShared>,
     handles: Vec<std::thread::JoinHandle<()>>,
-    spawn_tried: bool,
+    spawn_refused: bool,
 }
 
 /// A batch's results as its workers finish their chunks, taken in input order.
@@ -604,21 +597,25 @@ impl BgPool {
                 idle_cv: Condvar::new(),
             }),
             handles: Vec::new(),
-            spawn_tried: false,
+            spawn_refused: false,
         }
     }
 
-    /// Starts the workers, once; the ones the system refuses are done without.
-    fn ensure_started(&mut self) {
-        if self.spawn_tried { return; }
-        self.spawn_tried = true;
+    /// Grow to the largest batch so far, up to the background budget.
+    fn ensure_started(&mut self, len: usize) {
+        let wanted = self.max_workers.min(len);
+        if self.spawn_refused || self.handles.len() >= wanted { return; }
         // (no batch is out: each worker begins with the next one)
         let gen = self.shared.state.lock().unwrap_or_else(|p| p.into_inner()).gen;
-        for i in 0..self.max_workers {
+        for i in self.handles.len()..wanted {
             let shared = self.shared.clone();
             match crate::run_threads::spawn_sized(&format!("run-typeck-bg-{i}"), crate::run_threads::COMPILER_STACK, move || bg_worker(shared, gen)) {
                 Ok(h) => self.handles.push(h),
-                Err(_) => break,
+                Err(e) => {
+                    self.spawn_refused = true;
+                    eprintln!("relax: could not start background check worker {i} ({e})");
+                    break;
+                }
             }
         }
     }
@@ -636,7 +633,7 @@ impl BgPool {
         mut commit: impl FnMut(usize, R) -> ControlFlow<()>,
     ) -> (bool, u64) {
         if len == 0 { return (true, 0); }
-        if self.max_workers > 1 && len > 1 { self.ensure_started(); }
+        if self.max_workers > 1 && len > 1 { self.ensure_started(len); }
         if self.max_workers <= 1 || len <= 1 || self.handles.is_empty() {
             let chunk = chunk.max(1);
             let aborted = AtomicBool::new(false);
@@ -1247,38 +1244,47 @@ fn run(up: *mut Unit, scope: &Scope) {
             let body_crates: Vec<_> = misses.iter().copied().filter(|&k| keys[k as usize].is_some()).collect();
             crate::check::iface_inputs_with_skipped(r.of(&f).0, &misses, &body_crates, &skipped_text)
         };
-        crate::owner::call(crate::owner::Class::Publish, || {
-            // An edit can change the cache's interfaces between the two owner calls.
-            if crate::reload::program_edits() != 0 { return; }
-            let u = unsafe { &*(upn as *const Unit) };
-            let Some(c) = u.cache.as_ref() else { return };
-            let cache = unsafe { &mut *c.get() };
-            fp_keys = std::mem::replace(&mut keys, vec![None; todo.len()]);
-            for (i, &k) in misses.iter().enumerate() {
-                if let Some(item) = items.pending.get_mut(&k) {
-                    if item.iface_hit(cache, u, k, &inputs, i) {
-                        if let Some(fp) = item.fp { push_verdict_key(fp, StoredVerdict::Clean); }
-                        items.pending.remove(&k);
-                        items.stored += 1;
-                    }
-                }
-                if fp_keys[k as usize].is_none() { continue; }
-                let key = cache.app_check_key(k, inputs.own[k as usize], inputs.skipped[&k], inputs.deps(i));
-                match key.and_then(|key| cache.borrowck_stored(key)) {
-                    Some(verdict @ (StoredVerdict::Clean | StoredVerdict::Failed(_))) => {
-                        if let (Some(audit), Some(key), StoredVerdict::Clean) = (&mut audit, key, &verdict) {
-                            audit.hit(k, key);
-                            keys[k as usize] = Some(key);
-                            continue;
+        let mut next = 0;
+        while next < misses.len() {
+            let start = next;
+            crate::owner::call(crate::owner::Class::Publish, || {
+                // An edit can change the cache's interfaces between owner calls.
+                if crate::reload::program_edits() != 0 { return; }
+                let u = unsafe { &*(upn as *const Unit) };
+                let Some(c) = u.cache.as_ref() else { return };
+                let cache = unsafe { &mut *c.get() };
+                if start == 0 { fp_keys = std::mem::replace(&mut keys, vec![None; todo.len()]); }
+                // Yield between crates while preserving the original index into inputs.
+                while next < misses.len() && (next == start || !crate::owner::request_waiting()) {
+                    let i = next;
+                    let k = misses[i];
+                    next += 1;
+                    if let Some(item) = items.pending.get_mut(&k) {
+                        if item.iface_hit(cache, u, k, &inputs, i) {
+                            if let Some(fp) = item.fp { push_verdict_key(fp, StoredVerdict::Clean); }
+                            items.pending.remove(&k);
+                            items.stored += 1;
                         }
-                        todo[k as usize] = false;
-                        if let StoredVerdict::Failed(errors) = &verdict { stored_findings.push((k, errors.len())); }
-                        if let Some(fp_key) = fp_keys[k as usize] { push_verdict_key(fp_key, verdict); }
                     }
-                    _ => keys[k as usize] = key,
+                    if fp_keys[k as usize].is_none() { continue; }
+                    let key = cache.app_check_key(k, inputs.own[k as usize], inputs.skipped[&k], inputs.deps(i));
+                    match key.and_then(|key| cache.borrowck_stored(key)) {
+                        Some(verdict @ (StoredVerdict::Clean | StoredVerdict::Failed(_))) => {
+                            if let (Some(audit), Some(key), StoredVerdict::Clean) = (&mut audit, key, &verdict) {
+                                audit.hit(k, key);
+                                keys[k as usize] = Some(key);
+                                continue;
+                            }
+                            todo[k as usize] = false;
+                            if let StoredVerdict::Failed(errors) = &verdict { stored_findings.push((k, errors.len())); }
+                            if let Some(fp_key) = fp_keys[k as usize] { push_verdict_key(fp_key, verdict); }
+                        }
+                        _ => keys[k as usize] = key,
+                    }
                 }
-            }
-        });
+            });
+            if next == start { break; }
+        }
     }
     *STORED_FINDINGS.lock().unwrap_or_else(|p| p.into_inner()) = stored_findings;
     items.mark_done(w0);
@@ -1797,18 +1803,19 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// The workers: `RELAX_JOBS` when set above 0 (at most 16), else the background CPU budget,
-    /// the machine's threads and its RAM (a worker per 2 GiB), at least one.
     #[test]
     fn worker_count_respects_env_budget_and_ram() {
-        assert_eq!(worker_count(Some(1), 15, 32, 64 << 30), 1, "RELAX_JOBS=1: the check's own thread");
-        assert_eq!(worker_count(Some(4), 15, 32, 64 << 30), 4, "RELAX_JOBS=4");
-        assert_eq!(worker_count(Some(99), 15, 32, 64 << 30), 16, "RELAX_JOBS above the cap");
-        assert_eq!(worker_count(Some(0), 15, 32, 64 << 30), 15, "RELAX_JOBS=0 is no setting");
-        assert_eq!(worker_count(None, 15, 32, 64 << 30), 15, "the background budget");
-        assert_eq!(worker_count(None, 11, 14, 16 << 30), 8, "16 GiB of RAM");
-        assert_eq!(worker_count(None, 7, 16, 8 << 30), 4, "8 GiB of RAM");
-        assert_eq!(worker_count(None, 0, 4, 32 << 30), 1, "no background budget: one");
+        assert_eq!(worker_count(Some(1), 15, 64 << 30), 1, "RELAX_JOBS=1: the check's own thread");
+        assert_eq!(worker_count(Some(4), 15, 64 << 30), 4, "RELAX_JOBS=4");
+        assert_eq!(worker_count(Some(99), 15, 64 << 30), 15, "the background budget still applies");
+        assert_eq!(worker_count(Some(0), 15, 64 << 30), 15, "RELAX_JOBS=0 is no setting");
+        assert_eq!(worker_count(None, 15, 64 << 30), 15, "the background budget");
+        assert_eq!(worker_count(None, 11, 16 << 30), 8, "16 GiB of RAM");
+        assert_eq!(worker_count(None, 7, 8 << 30), 4, "8 GiB of RAM");
+        assert_eq!(worker_count(None, 0, 32 << 30), 1, "no background budget: one");
+        assert_eq!(worker_count(None, 48, 96 << 30), 48, "a wide grant with room to use it");
+        assert_eq!(worker_count(Some(32), 48, 40 << 30), 20, "available RAM limits an explicit request");
+        assert_eq!(worker_count(None, 48, 0), 1, "the coordinator can still make progress");
     }
 
     /// The check takes its turn only while none of the program's work waits (`RELAX_BG_COSCHED=0`:
@@ -2018,6 +2025,21 @@ mod tests {
         drop(pool);
     }
 
+    #[test]
+    fn bg_pool_grows_only_as_batches_need_workers() {
+        let mut pool = BgPool::new(4);
+        for (len, workers) in [(1, 0), (2, 2), (3, 3), (9, 4), (2, 4)] {
+            let mut committed = Vec::new();
+            let (done, _) = pool.run_ordered_chunked(len, 4, per_item(|i| i), |_, r| {
+                committed.push(r);
+                ControlFlow::Continue(())
+            });
+            assert!(done);
+            assert_eq!(committed, (0..len).collect::<Vec<_>>());
+            assert_eq!(pool.handles.len(), workers);
+        }
+    }
+
     /// One worker: every chunk runs on the calling thread, in order, and no worker starts; a chunk
     /// that ends early ends the batch there too.
     #[test]
@@ -2032,7 +2054,7 @@ mod tests {
         });
         assert!(done && order == (0..16).collect::<Vec<_>>(), "every item, in order");
         assert_eq!(cpu, 0, "no worker CPU time (the caller's clock has it)");
-        assert!(pool.handles.is_empty() && !pool.spawn_tried, "no worker started");
+        assert!(pool.handles.is_empty() && !pool.spawn_refused, "no worker start attempted");
         let mut committed = Vec::new();
         let stops: ChunkWork<usize> = Arc::new(|lo, hi, _aborted, out| out.extend((lo..hi).take_while(|&i| i < 9)));
         let (done, _) = pool.run_ordered_chunked(16, 4, stops, |i, _| {
@@ -2050,6 +2072,8 @@ mod tests {
     /// well-formedness errors already found. Checker panics count as the two passes counted them.
     #[test]
     fn item_pass_fused_matches_two_pass_errors_and_verdicts() {
+        // The preemption latch is shared by all background checks in a process.
+        isolated_test!(item_pass_fused_matches_two_pass_errors_and_verdicts);
         use crate::check::{def_item_errors, def_wf_errors};
         let sources = [
             ("fused_clean", "#![no_std] pub trait Mark {} pub struct Yes; impl Mark for Yes {} pub struct Needs<T: Mark>(pub T); pub fn f(_: Needs<Yes>) {}"),

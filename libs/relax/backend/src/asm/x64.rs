@@ -9,7 +9,11 @@
 //!   form (the assembler is single pass; no relaxation). A backward label within rel8 range
 //!   uses the short form, as LLVM does. `{disp32} jmp` in oracle sources forces LLVM's long form.
 //! - VMRUN, VMLOAD and VMSAVE also accept `[rax]` (AT&T `(%rax)`) for the implicit RAX operand.
-//! - EVEX (xmm16-31, zmm, opmask) is not supported.
+//!
+//! AVX-512: the opmask instructions (`kmovw` ...) and the EVEX forms of [`evex_info`] (F, VL, BW,
+//! DQ, VBMI, VBMI2) with `zmm0`..`zmm31`, `xmm16`..`xmm31`, write masks `{k1}`..`{k7}` / `{z}`
+//! and `{1toN}` broadcasts. An instruction with a VEX form keeps it unless an operand needs
+//! EVEX. Not supported: embedded rounding and `{sae}`, VSIB (gathers / scatters).
 
 use super::{split_commas, Ctx, Encoder, FixKind, PReg, Tok, Value};
 
@@ -131,6 +135,8 @@ struct M {
     index: Option<(R, u8)>,
     rip: bool,
     disp: Value,
+    /// an EVEX broadcast `{1toN}`: N (0 = none)
+    bcst: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +144,8 @@ enum Op {
     R(R),
     M(M),
     I(Value),
+    /// Opmask register `k0`..`k7`.
+    K(u8),
     /// Control register `cr0`..`cr15`.
     Cr(u8),
     /// Segment register (`es`=0, `cs`=1, `ss`=2, `ds`=3, `fs`=4, `gs`=5).
@@ -149,6 +157,20 @@ fn parse_cr(s: &str) -> Option<u8> {
     let d = l.strip_prefix("cr")?;
     let n = d.parse::<u8>().ok()?;
     (n < 16 && d == n.to_string()).then_some(n)
+}
+
+fn parse_k(s: &str) -> Option<u8> {
+    let l = s.to_ascii_lowercase();
+    let d = l.strip_prefix('k')?;
+    let n = d.parse::<u8>().ok()?;
+    (n < 8 && d == n.to_string()).then_some(n)
+}
+
+fn k_of(t: &Tok) -> Option<u8> {
+    match t {
+        Tok::Ident(s) => parse_k(s),
+        _ => None,
+    }
 }
 
 fn parse_sreg(s: &str) -> Option<u8> {
@@ -221,7 +243,7 @@ fn vneg(v: Value) -> Result<Value, String> {
 }
 
 fn mem_new() -> M {
-    M { size: 0, seg: 0, base: None, index: None, rip: false, disp: Value::Const(0) }
+    M { size: 0, seg: 0, base: None, index: None, rip: false, disp: Value::Const(0), bcst: 0 }
 }
 
 fn is_op(t: &Tok, c: u8) -> bool {
@@ -371,6 +393,9 @@ fn parse_intel(ctx: &Ctx, t: &[Tok]) -> Result<Op, String> {
             if let Some(sr) = sreg_of(&rest[0]) {
                 return Ok(Op::Sreg(sr));
             }
+            if let Some(k) = k_of(&rest[0]) {
+                return Ok(Op::K(k));
+            }
         }
         if rest.len() == 2 && rest[0].is(b'%') {
             if let Some(r) = reg_of(&rest[1]) {
@@ -381,6 +406,9 @@ fn parse_intel(ctx: &Ctx, t: &[Tok]) -> Result<Op, String> {
             }
             if let Some(sr) = sreg_of(&rest[1]) {
                 return Ok(Op::Sreg(sr));
+            }
+            if let Some(k) = k_of(&rest[1]) {
+                return Ok(Op::K(k));
             }
         }
         return Ok(Op::I(parse_imm(ctx, rest)?));
@@ -444,6 +472,9 @@ fn parse_att(ctx: &Ctx, t: &[Tok], branch: bool) -> Result<Op, String> {
         }
         if let Some(sr) = sreg_of(&t[1]) {
             return Ok(Op::Sreg(sr));
+        }
+        if let Some(k) = k_of(&t[1]) {
+            return Ok(Op::K(k));
         }
     }
     if t.len() == 1 {
@@ -590,10 +621,11 @@ fn rm_xb(rm: &Op) -> Result<(u8, u8), String> {
     match rm {
         Op::R(r) => {
             if r.vec && r.n >= 16 {
-                return Err("registers xmm16-xmm31 need EVEX, which is not supported".to_string());
+                return Err("registers xmm16-xmm31 need EVEX, which this instruction has no form for".to_string());
             }
             Ok((0, r.enc() >> 3))
         }
+        Op::K(_) => Ok((0, 0)),
         Op::M(m) => {
             let b = m.base.map_or(0, |b| b.n >> 3);
             let x = m.index.map_or(0, |(i, _)| i.n >> 3);
@@ -630,10 +662,12 @@ fn put_disp32(ctx: &mut Ctx, v: &Value, kind: Option<FixKind>) -> Result<(), Str
     Ok(())
 }
 
-fn put_modrm(ctx: &mut Ctx, reg: u8, rm: &Op, tail: usize) -> Result<(), String> {
+/// `n`: the scale of an 8-bit displacement (EVEX compressed displacement; 1 otherwise).
+fn put_modrm(ctx: &mut Ctx, reg: u8, rm: &Op, tail: usize, n: i128) -> Result<(), String> {
     let r3 = (reg & 7) << 3;
     match rm {
         Op::R(r) => ctx.emit_u8(0xC0 | r3 | (r.enc() & 7)),
+        Op::K(k) => ctx.emit_u8(0xC0 | r3 | (k & 7)),
         Op::M(m) => {
             if m.rip {
                 if m.base.is_some() || m.index.is_some() {
@@ -670,7 +704,7 @@ fn put_modrm(ctx: &mut Ctx, reg: u8, rm: &Op, tail: usize) -> Result<(), String>
                     let b3 = b.n & 7;
                     let (md, d8, d32): (u8, Option<i8>, bool) = match &m.disp {
                         Value::Const(0) if b3 != 5 => (0, None, false),
-                        Value::Const(k) if (-128..128).contains(k) => (1, Some(*k as i8), false),
+                        Value::Const(k) if k % n == 0 && (-128..128).contains(&(k / n)) => (1, Some((k / n) as i8), false),
                         _ => (2, None, true),
                     };
                     if idx.is_some() || b3 == 4 {
@@ -699,7 +733,7 @@ fn put_modrm(ctx: &mut Ctx, reg: u8, rm: &Op, tail: usize) -> Result<(), String>
 
 fn gen(ctx: &mut Ctx, f: &F, reg: u8, rm: &Op, imm: &[u8]) -> Result<(), String> {
     if reg >= 16 {
-        return Err("registers xmm16-xmm31 need EVEX, which is not supported".to_string());
+        return Err("registers xmm16-xmm31 need EVEX, which this instruction has no form for".to_string());
     }
     let (x, b) = rm_xb(rm)?;
     let r = reg >> 3;
@@ -729,7 +763,7 @@ fn gen(ctx: &mut Ctx, f: &F, reg: u8, rm: &Op, imm: &[u8]) -> Result<(), String>
         ctx.emit_u8(0x3A);
     }
     ctx.emit_u8(f.op);
-    put_modrm(ctx, reg, rm, imm.len())?;
+    put_modrm(ctx, reg, rm, imm.len(), 1)?;
     ctx.emit(imm);
     Ok(())
 }
@@ -764,7 +798,7 @@ fn gen_plus(ctx: &mut Ctx, f: &F, r: &R, imm: &[u8]) -> Result<(), String> {
 /// VEX-encoded instruction. `pp`: 0 none, 1 = 66, 2 = F3, 3 = F2.
 fn gen_vex(ctx: &mut Ctx, pp: u8, map: u8, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, rm: &Op, imm: &[u8]) -> Result<(), String> {
     if reg >= 16 || vvvv >= 16 {
-        return Err("registers xmm16-xmm31 need EVEX, which is not supported".to_string());
+        return Err("registers xmm16-xmm31 need EVEX, which this instruction has no form for".to_string());
     }
     let (x, b) = rm_xb(rm)?;
     let r = reg >> 3;
@@ -780,7 +814,31 @@ fn gen_vex(ctx: &mut Ctx, pp: u8, map: u8, w: bool, l: bool, op: u8, reg: u8, vv
         ctx.emit_u8(((w as u8) << 7) | ((!vvvv & 15) << 3) | ((l as u8) << 2) | pp);
     }
     ctx.emit_u8(op);
-    put_modrm(ctx, reg, rm, imm.len())?;
+    put_modrm(ctx, reg, rm, imm.len(), 1)?;
+    ctx.emit(imm);
+    Ok(())
+}
+
+/// EVEX-encoded instruction (`62 P0 P1 P2`): `reg` and `vvvv` are register numbers 0..31 (opmask
+/// 0..7), `vl` 0 / 1 / 2 for 128 / 256 / 512 bits, `b` the broadcast bit and `n` the scale of a
+/// compressed 8-bit displacement.
+fn gen_evex(ctx: &mut Ctx, e: &Ev, vl: u8, reg: u8, vvvv: u8, rm: &Op, mask: Mask, b: bool, n: i128, imm: &[u8]) -> Result<(), String> {
+    // EVEX.X is register bit 4 of a register r/m operand, the index's bit 3 of a memory one
+    let (x, bb) = match rm {
+        Op::R(r) => ((r.n >> 4) & 1, (r.n >> 3) & 1),
+        Op::K(_) => (0, 0),
+        Op::M(m) => (m.index.map_or(0, |(i, _)| (i.n >> 3) & 1), m.base.map_or(0, |r| (r.n >> 3) & 1)),
+        Op::I(_) | Op::Cr(_) | Op::Sreg(_) => return Err("internal: non-r/m operand used as r/m".to_string()),
+    };
+    let sp = take_pfx(ctx);
+    put_pre(ctx, rm);
+    ctx.emit(&sp);
+    let inv = |v: u8, bit: u8| (!v >> bit) & 1;
+    let p0 = (inv(reg, 3) << 7) | ((x ^ 1) << 6) | ((bb ^ 1) << 5) | (inv(reg, 4) << 4) | e.map;
+    let p1 = ((e.w as u8) << 7) | ((!vvvv & 15) << 3) | 4 | e.pp;
+    let p2 = ((mask.z as u8) << 7) | (vl << 5) | ((b as u8) << 4) | (inv(vvvv, 4) << 3) | mask.k;
+    ctx.emit(&[0x62, p0, p1, p2, e.op]);
+    put_modrm(ctx, reg, rm, imm.len(), n)?;
     ctx.emit(imm);
     Ok(())
 }
@@ -1828,6 +1886,7 @@ fn sse_info(mn: &str) -> Option<I> {
                 "pshufb" => (0x00, K::A),
                 "phaddw" => (0x01, K::A),
                 "phaddd" => (0x02, K::A),
+                "pmaddubsw" => (0x04, K::A),
                 "phsubw" => (0x05, K::A),
                 "phsubd" => (0x06, K::A),
                 "psignb" => (0x08, K::A),
@@ -1895,9 +1954,19 @@ fn wide(ops: &[Op]) -> bool {
 }
 fn no_zmm(ops: &[Op]) -> Result<(), String> {
     if ops.iter().any(|o| matches!(o, Op::R(r) if r.vec && r.bits == 512)) {
-        return Err("zmm registers need EVEX, which is not supported".to_string());
+        return Err("zmm registers need EVEX, which this instruction has no form for".to_string());
     }
     Ok(())
+}
+
+/// An operand only EVEX encodes: zmm, xmm16-31 / ymm16-31, an opmask register, a broadcast.
+fn needs_evex(o: &Op) -> bool {
+    match o {
+        Op::R(r) => r.vec && (r.n >= 16 || r.bits == 512),
+        Op::K(_) => true,
+        Op::M(m) => m.bcst != 0,
+        _ => false,
+    }
 }
 
 /// A vec reg (or gpr) dst + r/m with VEX or legacy encoding.
@@ -1939,15 +2008,32 @@ fn fma_info(nm: &str) -> Option<(u8, bool)> {
     Some((base + 8 + kind + scalar as u8, w))
 }
 
-fn sse_insn(ctx: &mut Ctx, mn: &str, ops: &[Op]) -> Result<bool, String> {
+fn sse_insn(ctx: &mut Ctx, mn: &str, ops: &[Op], mask: Mask) -> Result<bool, String> {
     let vex = mn.starts_with('v') && mn.len() > 2;
     let nm = if vex { &mn[1..] } else { mn };
-    let r = sse_insn2(ctx, mn, nm, vex, ops)?;
-    if !r && vex {
-        // legacy mnemonic that happens to start with v: none
-        return Ok(false);
+    if mask.k != 0 || ops.iter().any(needs_evex) {
+        if vex && evex_insn(ctx, mn, nm, ops, mask)? {
+            return Ok(true);
+        }
+        if mask.k != 0 || ops.iter().any(|o| matches!(o, Op::K(_)) || matches!(o, Op::M(m) if m.bcst != 0)) {
+            return Err(format!("unsupported operands for `{}`: no EVEX form takes them", mn));
+        }
+        // zmm or xmm16-31: the legacy / VEX form names the register it cannot encode
+        return sse_insn2(ctx, mn, nm, vex, ops);
     }
-    Ok(r)
+    let at = ctx.pos();
+    let r = sse_insn2(ctx, mn, nm, vex, ops);
+    if !vex || matches!(r, Ok(true)) || ctx.pos() != at {
+        return r;
+    }
+    // the EVEX-only mnemonics and operand shapes (`vpandd`, `vpermq ymm0, ymm1, ymm2`, ...); an
+    // instruction with a VEX form must be in the VEX tables, or it would get the EVEX one here,
+    // which needs AVX-512
+    match (evex_insn(ctx, mn, nm, ops, mask), r) {
+        (Ok(true), _) => Ok(true),
+        (e, Ok(false)) => e,
+        (_, r) => r,
+    }
 }
 
 fn sse_insn2(ctx: &mut Ctx, mn: &str, nm: &str, vex: bool, ops: &[Op]) -> Result<bool, String> {
@@ -2215,6 +2301,20 @@ fn sse_insn2(ctx: &mut Ctx, mn: &str, nm: &str, vex: bool, ops: &[Op]) -> Result
                 _ => Err(bad(mn)),
             };
         }
+        "psrlvd" | "psrlvq" | "psravd" | "psllvd" | "psllvq" if vex => {
+            let op = match &nm[..5] {
+                "psrlv" => 0x45,
+                "psrav" => 0x46,
+                _ => 0x47,
+            };
+            return match ops {
+                [d, s1, s2] if is_vecr(d) && is_vecr(s1) && is_vecrm(s2) => {
+                    gen_vex(ctx, 1, 2, nm.ends_with('q'), l, op, vn(d), vn(s1), s2, &[])?;
+                    Ok(true)
+                }
+                _ => Err(bad(mn)),
+            };
+        }
         "permd" | "permps" if vex => {
             let op = if nm == "permd" { 0x36 } else { 0x16 };
             return match ops {
@@ -2324,6 +2424,644 @@ fn cmp_pred(nm: &str) -> Option<u8> {
     })
 }
 
+// ---------------------------------------------------------------- AVX-512
+
+/// The write mask of an EVEX destination: `{k1}`..`{k7}` (0: none) and zeroing `{z}`.
+#[derive(Clone, Copy, Default)]
+struct Mask {
+    k: u8,
+    z: bool,
+}
+
+/// Splits the AVX-512 decorators off the end of an operand: a write mask `{k1}` (AT&T `{%k1}`),
+/// zeroing `{z}` and a memory broadcast `{1to16}` (N).
+fn decorators(t: &[Tok]) -> Result<(&[Tok], Mask, u16), String> {
+    let (mut t, mut mask, mut bcst) = (t, Mask::default(), 0u16);
+    while t.last().is_some_and(|x| x.is(b'}')) {
+        let open = t.iter().rposition(|x| x.is(b'{')).ok_or("unbalanced `}` in an operand")?;
+        match &t[open + 1..t.len() - 1] {
+            [Tok::Ident(s)] if s.eq_ignore_ascii_case("z") && !mask.z => mask.z = true,
+            [Tok::Ident(s)] | [Tok::Punct(b'%'), Tok::Ident(s)] if parse_k(s).is_some() && mask.k == 0 => {
+                mask.k = parse_k(s).filter(|&k| k != 0).ok_or("`k0` cannot be a write mask")?;
+            }
+            [Tok::Int(1), Tok::Ident(s)] if bcst == 0 => {
+                bcst = s.strip_prefix("to").and_then(|n| n.parse().ok()).filter(|&n| matches!(n, 2 | 4 | 8 | 16)).ok_or("invalid broadcast decorator")?;
+            }
+            _ => return Err("unsupported operand decorator (embedded rounding and `{sae}` are not supported)".to_string()),
+        }
+        t = &t[..open];
+    }
+    if mask.z && mask.k == 0 {
+        return Err("zeroing `{z}` needs a write mask `{k1}`..`{k7}`".to_string());
+    }
+    Ok((t, mask, bcst))
+}
+
+/// The opmask instructions (VEX encoded). The size letter picks the prefix and VEX.W: `w` none
+/// W0, `b` 66 W0, `q` none W1, `d` 66 W1.
+fn kmask_insn(ctx: &mut Ctx, mn: &str, ops: &[Op]) -> Result<bool, String> {
+    let Some(rest) = mn.strip_prefix('k') else { return Ok(false) };
+    let unpck = match rest {
+        "unpckbw" => Some((1, false)),
+        "unpckwd" => Some((0, false)),
+        "unpckdq" => Some((0, true)),
+        _ => None,
+    };
+    if let Some((pp, w)) = unpck {
+        let [Op::K(d), Op::K(a), b @ Op::K(_)] = ops else { return Err(bad(mn)) };
+        gen_vex(ctx, pp, 1, w, true, 0x4B, *d, *a, b, &[])?;
+        return Ok(true);
+    }
+    let Some(sz) = rest.chars().last() else { return Ok(false) };
+    let stem = &rest[..rest.len() - 1];
+    let (pp, w, bits) = match sz {
+        'w' => (0, false, 16),
+        'b' => (1, false, 8),
+        'q' => (0, true, 64),
+        'd' => (1, true, 32),
+        _ => return Ok(false),
+    };
+    match stem {
+        "mov" => {
+            // to and from a general register: none / 66 / F2 (d, q), a 32-bit register below q
+            let (gpp, gbits) = match sz {
+                'w' => (0, 32),
+                'b' => (1, 32),
+                'd' => (3, 32),
+                _ => (3, 64),
+            };
+            match ops {
+                [Op::K(d), s @ (Op::K(_) | Op::M(_))] if ibits(s).is_none_or(|b| b == bits) => gen_vex(ctx, pp, 1, w, false, 0x90, *d, 0, s, &[])?,
+                [m @ Op::M(mm), Op::K(s)] if mm.size == 0 || mm.size == bits => gen_vex(ctx, pp, 1, w, false, 0x91, *s, 0, m, &[])?,
+                [Op::K(d), g @ Op::R(r)] if !r.vec && r.bits == gbits => gen_vex(ctx, gpp, 1, sz == 'q', false, 0x92, *d, 0, g, &[])?,
+                [Op::R(r), s @ Op::K(_)] if !r.vec && r.bits == gbits => gen_vex(ctx, gpp, 1, sz == 'q', false, 0x93, r.n, 0, s, &[])?,
+                _ => return Err(bad(mn)),
+            }
+        }
+        "shiftl" | "shiftr" => {
+            // 66 0F3A 30 (r) / 32 (l): b W0, w W1; one up: d W0, q W1
+            let op = (if stem == "shiftl" { 0x32 } else { 0x30 }) + (bits >= 32) as u8;
+            let [Op::K(d), s @ Op::K(_), Op::I(v)] = ops else { return Err(bad(mn)) };
+            gen_vex(ctx, 1, 3, matches!(sz, 'w' | 'q'), false, op, *d, 0, s, &imm_le(konst(v)?, 1)?)?;
+        }
+        _ => {
+            let (op, three) = match stem {
+                "and" => (0x41, true),
+                "andn" => (0x42, true),
+                "not" => (0x44, false),
+                "or" => (0x45, true),
+                "xnor" => (0x46, true),
+                "xor" => (0x47, true),
+                "add" => (0x4A, true),
+                "ortest" => (0x98, false),
+                "test" => (0x99, false),
+                _ => return Ok(false),
+            };
+            match (three, ops) {
+                (true, [Op::K(d), Op::K(a), b @ Op::K(_)]) => gen_vex(ctx, pp, 1, w, true, op, *d, *a, b, &[])?,
+                (false, [Op::K(d), s @ Op::K(_)]) => gen_vex(ctx, pp, 1, w, false, op, *d, 0, s, &[])?,
+                _ => return Err(bad(mn)),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Operand kinds of an EVEX form.
+#[derive(Clone, Copy, PartialEq)]
+enum Ek {
+    /// a vector of the instruction's length
+    V,
+    /// half the length (256 of 512 bits)
+    H,
+    /// always xmm
+    X,
+    /// an opmask register
+    K,
+    G32,
+    G64,
+}
+
+/// Operand order of an EVEX form (Intel order).
+#[derive(Clone, Copy, PartialEq)]
+enum Ef {
+    /// dst (modrm.reg), src1 (vvvv), src2 (modrm.rm)
+    Rvm,
+    /// dst (modrm.reg), src (modrm.rm)
+    Rm,
+    /// dst (modrm.rm), src (modrm.reg)
+    Mr,
+    /// dst (vvvv), src (modrm.rm); the opcode extension in modrm.reg (shifts by an immediate)
+    Vm(u8),
+}
+
+/// An EVEX form: prefix (`pp` 0 none, 1 66, 2 F3, 3 F2), opcode map (1 0F, 2 0F38, 3 0F3A),
+/// opcode and W, then the operands.
+#[derive(Clone, Copy)]
+struct Ev {
+    pp: u8,
+    map: u8,
+    op: u8,
+    w: bool,
+    f: Ef,
+    /// a trailing imm8
+    imm: bool,
+    /// kind of the modrm.reg operand; vvvv is always a vector of the instruction's length
+    rk: Ek,
+    /// kind of the modrm.rm operand
+    mk: Ek,
+    /// bits a memory operand reads or writes (0: the width of `mk`)
+    mb: u16,
+    /// bytes of a `{1toN}` broadcast element (0: no broadcast form)
+    bc: u8,
+    /// scale of a compressed 8-bit displacement when it is not the access size (0)
+    n: u8,
+    /// vector lengths: bit 0 128, bit 1 256, bit 2 512
+    vls: u8,
+    /// takes a write mask
+    mask: bool,
+    /// the r/m operand: a register only / memory only
+    reg_only: bool,
+    mem_only: bool,
+}
+
+fn ev(pp: u8, map: u8, op: u8, w: bool, f: Ef) -> Ev {
+    Ev { pp, map, op, w, f, imm: false, rk: Ek::V, mk: Ek::V, mb: 0, bc: 0, n: 0, vls: 7, mask: true, reg_only: false, mem_only: false }
+}
+
+impl Ev {
+    fn i(self) -> Ev {
+        Ev { imm: true, ..self }
+    }
+    /// broadcasts dwords (W0) or qwords (W1)
+    fn b(self) -> Ev {
+        Ev { bc: if self.w { 8 } else { 4 }, ..self }
+    }
+    /// writes an opmask register (compares, tests)
+    fn kd(self) -> Ev {
+        Ev { rk: Ek::K, ..self }
+    }
+    fn src(self, mk: Ek, mb: u16) -> Ev {
+        Ev { mk, mb, ..self }
+    }
+    fn vl(self, vls: u8) -> Ev {
+        Ev { vls, ..self }
+    }
+    /// a scalar of `bits`: xmm registers, L'L ignored (encoded 0)
+    fn scalar(self, bits: u16) -> Ev {
+        Ev { vls: 1, mb: bits, ..self }
+    }
+    fn nomask(self) -> Ev {
+        Ev { mask: false, ..self }
+    }
+    /// Tuple1 Scalar of a full-vector access (compress / expand): disp8 scales by the element
+    fn t1s(self, n: u8) -> Ev {
+        Ev { n, ..self }
+    }
+}
+
+/// The EVEX form of `nm` (the mnemonic without its `v`) for these operands.
+fn evex_info(nm: &str, ops: &[Op]) -> Option<Ev> {
+    use Ef::*;
+    let imm_last = matches!(ops.last(), Some(Op::I(_)));
+    let store = matches!(ops.first(), Some(Op::M(_)));
+    let gpr = |i: usize| matches!(ops.get(i), Some(Op::R(r)) if !r.vec);
+    if let Some((op, w)) = fma_info(nm) {
+        let e = ev(1, 2, op, w, Rvm);
+        return Some(if nm.ends_with("ss") || nm.ends_with("sd") { e.scalar(if w { 64 } else { 32 }) } else { e.b() });
+    }
+    // the ps / pd / ss / sd families
+    if nm.len() > 3 {
+        let (stem, suf) = nm.split_at(nm.len() - 2);
+        let fam = match suf {
+            "ps" => Some((0, false, false)),
+            "pd" => Some((1, true, false)),
+            "ss" => Some((2, false, true)),
+            "sd" => Some((3, true, true)),
+            _ => None,
+        };
+        if let Some((pp, w, scalar)) = fam {
+            let arith = |op: u8| {
+                let e = ev(pp, 1, op, w, Rvm);
+                if scalar {
+                    e.scalar(if w { 64 } else { 32 })
+                } else {
+                    e.b()
+                }
+            };
+            let packed = |map: u8, op: u8, f: Ef| (!scalar).then(|| ev(if map == 1 { pp } else { 1 }, map, op, w, f).b());
+            let e = match stem {
+                "add" => Some(arith(0x58)),
+                "mul" => Some(arith(0x59)),
+                "sub" => Some(arith(0x5C)),
+                "min" => Some(arith(0x5D)),
+                "div" => Some(arith(0x5E)),
+                "max" => Some(arith(0x5F)),
+                "sqrt" if scalar => Some(arith(0x51)),
+                "sqrt" => packed(1, 0x51, Rm),
+                "cmp" => Some(arith(0xC2).i().kd()),
+                "and" => packed(1, 0x54, Rvm),
+                "andn" => packed(1, 0x55, Rvm),
+                "or" => packed(1, 0x56, Rvm),
+                "xor" => packed(1, 0x57, Rvm),
+                "unpckl" => packed(1, 0x14, Rvm),
+                "unpckh" => packed(1, 0x15, Rvm),
+                "shuf" => packed(1, 0xC6, Rvm).map(Ev::i),
+                "blendm" => packed(2, 0x65, Rvm),
+                "permi2" => packed(2, 0x77, Rvm),
+                "permt2" => packed(2, 0x7F, Rvm),
+                "perm" if imm_last && w => packed(3, 0x01, Rm).map(|e| e.i().vl(6)),
+                "perm" => packed(2, 0x16, Rvm).map(|e| e.vl(6)),
+                _ => None,
+            };
+            if e.is_some() {
+                return e;
+            }
+        }
+    }
+    // data movement
+    let e = match nm {
+        "movdqa32" | "movdqa64" | "movdqu32" | "movdqu64" | "movdqu8" | "movdqu16" => {
+            let pp = match &nm[..6] {
+                "movdqa" => 1,
+                _ if nm == "movdqu8" || nm == "movdqu16" => 3,
+                _ => 2,
+            };
+            let w = nm.ends_with("64") || nm.ends_with("16");
+            if store {
+                ev(pp, 1, 0x7F, w, Mr)
+            } else {
+                ev(pp, 1, 0x6F, w, Rm)
+            }
+        }
+        "movups" | "movupd" | "movaps" | "movapd" => {
+            let pd = nm.ends_with('d');
+            let op = if nm.starts_with("movu") { 0x10 } else { 0x28 };
+            if store {
+                ev(pd as u8, 1, op + 1, pd, Mr)
+            } else {
+                ev(pd as u8, 1, op, pd, Rm)
+            }
+        }
+        "movd" if gpr(0) || store => ev(1, 1, 0x7E, false, Mr).src(Ek::G32, 0).vl(1).nomask(),
+        "movd" => ev(1, 1, 0x6E, false, Rm).src(Ek::G32, 0).vl(1).nomask(),
+        "movq" if gpr(0) => ev(1, 1, 0x7E, true, Mr).src(Ek::G64, 0).vl(1).nomask(),
+        "movq" if gpr(1) => ev(1, 1, 0x6E, true, Rm).src(Ek::G64, 0).vl(1).nomask(),
+        "movq" if store => ev(1, 1, 0xD6, true, Mr).src(Ek::X, 64).vl(1).nomask(),
+        "movq" => ev(2, 1, 0x7E, true, Rm).src(Ek::X, 64).vl(1).nomask(),
+        "pbroadcastb" | "pbroadcastw" | "pbroadcastd" | "pbroadcastq" => {
+            let (k, bits) = match nm {
+                "pbroadcastb" => (0u8, 8u16),
+                "pbroadcastw" => (1, 16),
+                "pbroadcastd" => (2, 32),
+                _ => (3, 64),
+            };
+            if gpr(1) {
+                ev(1, 2, 0x7A + k.min(2), k == 3, Rm).src(if k == 3 { Ek::G64 } else { Ek::G32 }, 0)
+            } else {
+                ev(1, 2, [0x78, 0x79, 0x58, 0x59][k as usize], k == 3, Rm).src(Ek::X, bits)
+            }
+        }
+        "broadcastss" => ev(1, 2, 0x18, false, Rm).src(Ek::X, 32),
+        "broadcastsd" => ev(1, 2, 0x19, true, Rm).src(Ek::X, 64).vl(6),
+        // 128 / 256-bit lanes; the float and integer forms differ only in the opcode, W picks
+        // the element size (32x4 / 64x2, 32x8 / 64x4)
+        "broadcastf32x4" | "broadcasti32x4" => Ev { mem_only: true, ..ev(1, 2, if nm == "broadcastf32x4" { 0x1A } else { 0x5A }, false, Rm).src(Ek::X, 128).vl(6) },
+        "broadcastf64x4" | "broadcasti64x4" => Ev { mem_only: true, ..ev(1, 2, if nm == "broadcastf64x4" { 0x1B } else { 0x5B }, true, Rm).src(Ek::H, 256).vl(4) },
+        "extractf32x4" | "extractf64x2" | "extracti32x4" | "extracti64x2" => {
+            ev(1, 3, if nm.starts_with("extractf") { 0x19 } else { 0x39 }, nm.ends_with("x2"), Mr).i().src(Ek::X, 128).vl(6)
+        }
+        "extractf32x8" | "extractf64x4" | "extracti32x8" | "extracti64x4" => {
+            ev(1, 3, if nm.starts_with("extractf") { 0x1B } else { 0x3B }, nm.ends_with("x4"), Mr).i().src(Ek::H, 256).vl(4)
+        }
+        "insertf32x4" | "insertf64x2" | "inserti32x4" | "inserti64x2" => {
+            ev(1, 3, if nm.starts_with("insertf") { 0x18 } else { 0x38 }, nm.ends_with("x2"), Rvm).i().src(Ek::X, 128).vl(6)
+        }
+        "insertf32x8" | "insertf64x4" | "inserti32x8" | "inserti64x4" => {
+            ev(1, 3, if nm.starts_with("insertf") { 0x1A } else { 0x3A }, nm.ends_with("x4"), Rvm).i().src(Ek::H, 256).vl(4)
+        }
+        "shuff32x4" | "shuff64x2" | "shufi32x4" | "shufi64x2" => ev(1, 3, if nm.starts_with("shuff") { 0x23 } else { 0x43 }, nm.ends_with("x2"), Rvm).i().b().vl(6),
+        "pcompressb" | "pcompressw" | "pcompressd" | "pcompressq" | "pexpandb" | "pexpandw" | "pexpandd" | "pexpandq" => {
+            let (op, n) = match nm {
+                "pcompressb" => (0x63, 1),
+                "pcompressw" => (0x63, 2),
+                "pcompressd" => (0x8B, 4),
+                "pcompressq" => (0x8B, 8),
+                "pexpandb" => (0x62, 1),
+                "pexpandw" => (0x62, 2),
+                "pexpandd" => (0x89, 4),
+                _ => (0x89, 8),
+            };
+            ev(1, 2, op, n == 2 || n == 8, if nm.starts_with("pcompress") { Mr } else { Rm }).t1s(n)
+        }
+        "pmovm2b" | "pmovm2w" | "pmovm2d" | "pmovm2q" => {
+            let w = matches!(nm, "pmovm2w" | "pmovm2q");
+            Ev { reg_only: true, ..ev(2, 2, if matches!(nm, "pmovm2b" | "pmovm2w") { 0x28 } else { 0x38 }, w, Rm).src(Ek::K, 0).nomask() }
+        }
+        "pmovb2m" | "pmovw2m" | "pmovd2m" | "pmovq2m" => {
+            let w = matches!(nm, "pmovw2m" | "pmovq2m");
+            Ev { reg_only: true, ..ev(2, 2, if matches!(nm, "pmovb2m" | "pmovw2m") { 0x29 } else { 0x39 }, w, Rm).kd().nomask() }
+        }
+        "cvtdq2ps" => ev(0, 1, 0x5B, false, Rm).b(),
+        "cvtps2dq" => ev(1, 1, 0x5B, false, Rm).b(),
+        "cvttps2dq" => ev(2, 1, 0x5B, false, Rm).b(),
+        "cvtqq2pd" => ev(2, 1, 0xE6, true, Rm).b(),
+        "cvtpd2qq" => ev(1, 1, 0x7B, true, Rm).b(),
+        "pshufd" => ev(1, 1, 0x70, false, Rm).i().b(),
+        "pshufhw" => ev(2, 1, 0x70, false, Rm).i(),
+        "pshuflw" => ev(3, 1, 0x70, false, Rm).i(),
+        "permq" if imm_last => ev(1, 3, 0x00, true, Rm).i().b().vl(6),
+        "palignr" => ev(1, 3, 0x0F, false, Rvm).i(),
+        "pslldq" | "psrldq" if imm_last => ev(1, 1, 0x73, false, Vm(if nm == "pslldq" { 7 } else { 3 })).i().nomask(),
+        _ => {
+            // shifts by an immediate: 66 0F 71 / 72 / 73 (word, dword, qword) and /n
+            let by_imm = |n: u8, w_op: Option<u8>, d: u8, q: u8| -> Option<Ev> {
+                let (op, w, b) = match nm.as_bytes()[nm.len() - 1] {
+                    b'w' => (w_op?, false, false),
+                    b'd' => (d, false, true),
+                    _ => (q, true, true),
+                };
+                let e = ev(1, 1, op, w, Vm(n)).i();
+                Some(if b { e.b() } else { e })
+            };
+            let shift_imm = match &nm[..nm.len().saturating_sub(1)] {
+                _ if !imm_last || ops.len() != 3 => None,
+                "psll" => by_imm(6, Some(0x71), 0x72, 0x73),
+                "psrl" => by_imm(2, Some(0x71), 0x72, 0x73),
+                "psra" => by_imm(4, Some(0x71), 0x72, 0x72),
+                "prol" => by_imm(1, None, 0x72, 0x72),
+                "pror" => by_imm(0, None, 0x72, 0x72),
+                _ => None,
+            };
+            if shift_imm.is_some() {
+                return shift_imm;
+            }
+            return evex_int(nm);
+        }
+    };
+    Some(e)
+}
+
+/// The EVEX integer instructions (66 prefix) not shaped like a data move.
+fn evex_int(nm: &str) -> Option<Ev> {
+    use Ef::*;
+    // byte / word element operations (W ignored, encoded 0): 0F and 0F38
+    let bw = |map: u8, op: u8| Some(ev(1, map, op, false, Rvm));
+    let e = match nm {
+        "paddb" => bw(1, 0xFC),
+        "paddw" => bw(1, 0xFD),
+        "paddsb" => bw(1, 0xEC),
+        "paddsw" => bw(1, 0xED),
+        "paddusb" => bw(1, 0xDC),
+        "paddusw" => bw(1, 0xDD),
+        "psubb" => bw(1, 0xF8),
+        "psubw" => bw(1, 0xF9),
+        "psubsb" => bw(1, 0xE8),
+        "psubsw" => bw(1, 0xE9),
+        "psubusb" => bw(1, 0xD8),
+        "psubusw" => bw(1, 0xD9),
+        "pmullw" => bw(1, 0xD5),
+        "pmulhw" => bw(1, 0xE5),
+        "pmulhuw" => bw(1, 0xE4),
+        "pminub" => bw(1, 0xDA),
+        "pminsw" => bw(1, 0xEA),
+        "pmaxub" => bw(1, 0xDE),
+        "pmaxsw" => bw(1, 0xEE),
+        "pavgb" => bw(1, 0xE0),
+        "pavgw" => bw(1, 0xE3),
+        "packsswb" => bw(1, 0x63),
+        "packuswb" => bw(1, 0x67),
+        "punpcklbw" => bw(1, 0x60),
+        "punpcklwd" => bw(1, 0x61),
+        "punpckhbw" => bw(1, 0x68),
+        "punpckhwd" => bw(1, 0x69),
+        "pmaddwd" => bw(1, 0xF5),
+        "psadbw" => bw(1, 0xF6).map(Ev::nomask),
+        "pcmpeqb" => bw(1, 0x74).map(Ev::kd),
+        "pcmpeqw" => bw(1, 0x75).map(Ev::kd),
+        "pcmpgtb" => bw(1, 0x64).map(Ev::kd),
+        "pcmpgtw" => bw(1, 0x65).map(Ev::kd),
+        "pshufb" => bw(2, 0x00),
+        "pmaddubsw" => bw(2, 0x04),
+        "pmulhrsw" => bw(2, 0x0B),
+        "pminsb" => bw(2, 0x38),
+        "pminuw" => bw(2, 0x3A),
+        "pmaxsb" => bw(2, 0x3C),
+        "pmaxuw" => bw(2, 0x3E),
+        "pabsb" => Some(ev(1, 2, 0x1C, false, Rm)),
+        "pabsw" => Some(ev(1, 2, 0x1D, false, Rm)),
+        "pabsd" => Some(ev(1, 2, 0x1E, false, Rm).b()),
+        "pabsq" => Some(ev(1, 2, 0x1F, true, Rm).b()),
+        // shifts by an xmm count / 128-bit memory
+        "psllw" | "psrlw" | "psraw" | "pslld" | "psrld" | "psrad" | "psllq" | "psrlq" | "psraq" => {
+            let op = match nm {
+                "psllw" => 0xF1,
+                "pslld" => 0xF2,
+                "psllq" => 0xF3,
+                "psrlw" => 0xD1,
+                "psrld" => 0xD2,
+                "psrlq" => 0xD3,
+                "psraw" => 0xE1,
+                _ => 0xE2,
+            };
+            Some(ev(1, 1, op, nm.ends_with('q'), Rvm).src(Ek::X, 128))
+        }
+        _ => None,
+    };
+    if e.is_some() {
+        return e;
+    }
+    // element-size pairs chosen by W0 / W1: (map, opcode), broadcastable when the elements are
+    // dwords and qwords
+    let pairs: &[(&str, &str, u8, u8, bool)] = &[
+        ("pandd", "pandq", 1, 0xDB, true),
+        ("pandnd", "pandnq", 1, 0xDF, true),
+        ("pord", "porq", 1, 0xEB, true),
+        ("pxord", "pxorq", 1, 0xEF, true),
+        ("pmulld", "pmullq", 2, 0x40, true),
+        ("pminsd", "pminsq", 2, 0x39, true),
+        ("pminud", "pminuq", 2, 0x3B, true),
+        ("pmaxsd", "pmaxsq", 2, 0x3D, true),
+        ("pmaxud", "pmaxuq", 2, 0x3F, true),
+        ("psrlvd", "psrlvq", 2, 0x45, true),
+        ("psravd", "psravq", 2, 0x46, true),
+        ("psllvd", "psllvq", 2, 0x47, true),
+        ("permd", "permq", 2, 0x36, true),
+        ("permi2d", "permi2q", 2, 0x76, true),
+        ("permt2d", "permt2q", 2, 0x7E, true),
+        ("pblendmd", "pblendmq", 2, 0x64, true),
+        ("ptestmd", "ptestmq", 2, 0x27, true),
+        ("ptestnmd", "ptestnmq", 2, 0x27, true),
+        ("pternlogd", "pternlogq", 3, 0x25, true),
+        ("alignd", "alignq", 3, 0x03, true),
+        ("pcmpd", "pcmpq", 3, 0x1F, true),
+        ("pcmpud", "pcmpuq", 3, 0x1E, true),
+        ("permb", "permw", 2, 0x8D, false),
+        ("permi2b", "permi2w", 2, 0x75, false),
+        ("permt2b", "permt2w", 2, 0x7D, false),
+        ("pblendmb", "pblendmw", 2, 0x66, false),
+        ("ptestmb", "ptestmw", 2, 0x26, false),
+        ("ptestnmb", "ptestnmw", 2, 0x26, false),
+        ("pcmpb", "pcmpw", 3, 0x3F, false),
+        ("pcmpub", "pcmpuw", 3, 0x3E, false),
+    ];
+    if let Some(&(d, q, map, op, b)) = pairs.iter().find(|p| nm == p.0 || nm == p.1) {
+        let mut e = ev(if d.starts_with("ptestnm") { 2 } else { 1 }, map, op, nm == q, Rvm);
+        if b {
+            e = e.b();
+        }
+        if map == 3 {
+            e = e.i();
+        }
+        if d.starts_with("ptest") || d.starts_with("pcmp") {
+            e = e.kd();
+        }
+        if d == "permd" {
+            e = e.vl(6);
+        }
+        return Some(e);
+    }
+    // the rest of the W0 dword / W1 qword instructions without a pair
+    let (map, op, w) = match nm {
+        "paddd" => (1, 0xFE, false),
+        "paddq" => (1, 0xD4, true),
+        "psubd" => (1, 0xFA, false),
+        "psubq" => (1, 0xFB, true),
+        "punpckldq" => (1, 0x62, false),
+        "punpcklqdq" => (1, 0x6C, true),
+        "punpckhdq" => (1, 0x6A, false),
+        "punpckhqdq" => (1, 0x6D, true),
+        "pmuludq" => (1, 0xF4, true),
+        "pmuldq" => (2, 0x28, true),
+        "packssdw" => (1, 0x6B, false),
+        "packusdw" => (2, 0x2B, false),
+        "pcmpeqd" => (1, 0x76, false),
+        "pcmpgtd" => (1, 0x66, false),
+        "pcmpeqq" => (2, 0x29, true),
+        "pcmpgtq" => (2, 0x37, true),
+        _ => return None,
+    };
+    let e = ev(1, map, op, w, Rvm).b();
+    Some(if nm.starts_with("pcmp") { e.kd() } else { e })
+}
+
+/// An EVEX-encoded instruction; Ok(false) when `nm` has no EVEX form for the operand shape.
+fn evex_insn(ctx: &mut Ctx, mn: &str, nm: &str, ops: &[Op], mask: Mask) -> Result<bool, String> {
+    // `vcmpltps`: the predicate in the mnemonic
+    let (cmp, with_pred);
+    let (nm, ops) = match cmp_pred(nm) {
+        Some(p) => {
+            cmp = format!("cmp{}", &nm[nm.len() - 2..]);
+            with_pred = ops.iter().cloned().chain([Op::I(Value::Const(p as i128))]).collect::<Vec<_>>();
+            (cmp.as_str(), &with_pred[..])
+        }
+        None => (nm, ops),
+    };
+    let Some(e) = evex_info(nm, ops) else { return Ok(false) };
+    let nreg = if e.f == Ef::Rvm { 3 } else { 2 };
+    if ops.len() != nreg + e.imm as usize {
+        return Err(bad(mn));
+    }
+    let imm = match ops.last() {
+        Some(Op::I(v)) if e.imm => imm_le(konst(v)?, 1)?,
+        _ if e.imm => return Err(bad(mn)),
+        _ => Vec::new(),
+    };
+    // (operand, kind) of modrm.reg, vvvv and modrm.rm
+    let (reg, vvvv, rm) = match e.f {
+        Ef::Rvm => (Some((&ops[0], e.rk)), Some((&ops[1], Ek::V)), (&ops[2], e.mk)),
+        Ef::Rm => (Some((&ops[0], e.rk)), None, (&ops[1], e.mk)),
+        Ef::Mr => (Some((&ops[1], e.rk)), None, (&ops[0], e.mk)),
+        Ef::Vm(_) => (None, Some((&ops[0], Ek::V)), (&ops[1], e.mk)),
+    };
+    let slots = [reg, vvvv, Some(rm)];
+    // the vector length: the vector registers of the instruction's length (or half of it)
+    let mut bits = None;
+    for (o, k) in slots.iter().flatten() {
+        let b = match (o, k) {
+            (Op::R(r), Ek::V) if r.vec => r.bits,
+            (Op::R(r), Ek::H) if r.vec => r.bits * 2,
+            _ => continue,
+        };
+        if bits.is_some_and(|x| x != b) {
+            return Err(format!("operand size mismatch for `{}`", mn));
+        }
+        bits = Some(b);
+    }
+    let bits = match bits {
+        Some(b) => b,
+        None if e.vls.count_ones() == 1 => 128 << e.vls.trailing_zeros(),
+        None => return Err(bad(mn)),
+    };
+    let vl = match bits {
+        128 => 0,
+        256 => 1,
+        512 => 2,
+        _ => return Err(bad(mn)),
+    };
+    if e.vls & (1 << vl) == 0 {
+        return Err(format!("`{}` has no {}-bit form", mn, bits));
+    }
+    let fits = |o: &Op, k: Ek, rm: bool| match (o, k) {
+        (Op::R(r), Ek::V) => r.vec && r.bits == bits,
+        (Op::R(r), Ek::H) => r.vec && r.bits * 2 == bits,
+        (Op::R(r), Ek::X) => r.vec && r.bits == 128,
+        (Op::R(r), Ek::G32) => !r.vec && r.bits == 32,
+        (Op::R(r), Ek::G64) => !r.vec && r.bits == 64,
+        (Op::K(_), Ek::K) => true,
+        (Op::M(_), _) => rm && !e.reg_only,
+        _ => false,
+    };
+    if !slots.iter().enumerate().all(|(i, s)| s.is_none_or(|(o, k)| fits(o, k, i == 2))) || (e.mem_only && !matches!(rm.0, Op::M(_))) {
+        return Err(bad(mn));
+    }
+    if mask.k != 0 && !e.mask {
+        return Err(format!("`{}` does not take a write mask", mn));
+    }
+    if mask.z && matches!(ops[0], Op::M(_)) {
+        return Err(format!("zeroing `{{z}}` cannot apply to the memory destination of `{}`", mn));
+    }
+    if mask.z && matches!(ops[0], Op::K(_)) {
+        return Err(format!("zeroing `{{z}}` cannot apply to the opmask destination of `{}`", mn));
+    }
+    // a memory operand: its size, the broadcast bit and the compressed displacement's scale
+    let (mut bcast, mut n) = (false, 1i128);
+    if let Op::M(m) = rm.0 {
+        let access = match (e.mb, rm.1) {
+            (0, Ek::H) => bits / 2,
+            (0, Ek::G32) => 32,
+            (0, Ek::G64) => 64,
+            (0, _) => bits,
+            (b, _) => b,
+        };
+        let size = if m.bcst != 0 {
+            let elem = e.bc as u16 * 8;
+            if elem == 0 || m.bcst != bits / elem {
+                return Err(format!("invalid broadcast `{{1to{}}}` for `{}`", m.bcst, mn));
+            }
+            bcast = true;
+            elem
+        } else {
+            access
+        };
+        if m.size != 0 && m.size != size {
+            return Err(format!("memory operand size mismatch for `{}`", mn));
+        }
+        n = if e.n != 0 { e.n as i128 } else { size as i128 / 8 };
+    }
+    let num = |s: Option<(&Op, Ek)>| match s {
+        Some((Op::R(r), _)) => r.n,
+        Some((Op::K(k), _)) => *k,
+        _ => 0,
+    };
+    let regn = match e.f {
+        Ef::Vm(x) => x,
+        _ => num(reg),
+    };
+    gen_evex(ctx, &e, vl, regn, num(vvvv), rm.0, mask, bcast, n, &imm)?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------- the encoder
 
 #[derive(Default)]
@@ -2333,11 +3071,12 @@ fn is_branch(mn: &str) -> bool {
     matches!(mn, "jmp" | "call" | "loop" | "loope" | "loopne" | "loopz" | "loopnz" | "jrcxz" | "jecxz") || mn.strip_prefix('j').is_some_and(|c| cc_of(c).is_some())
 }
 
-fn dispatch(ctx: &mut Ctx, mn: &str, ops: &[Op]) -> Result<bool, String> {
-    if int_insn(ctx, mn, ops)? {
+fn dispatch(ctx: &mut Ctx, mn: &str, ops: &[Op], mask: Mask) -> Result<bool, String> {
+    let evex = mask.k != 0 || ops.iter().any(|o| matches!(o, Op::M(m) if m.bcst != 0));
+    if !evex && (int_insn(ctx, mn, ops)? || kmask_insn(ctx, mn, ops)?) {
         return Ok(true);
     }
-    sse_insn(ctx, mn, ops)
+    sse_insn(ctx, mn, ops, mask)
 }
 
 /// AT&T mnemonic spellings that are not `base + size suffix`.
@@ -2411,22 +3150,39 @@ impl Encoder for X64 {
         let att = ctx.att;
         let branch = is_branch(mn) || (att && mn.strip_suffix('q').is_some_and(is_branch));
         let mut parsed: Vec<Op> = Vec::new();
-        for g in split_commas(ops) {
-            parsed.push(if att { parse_att(ctx, g, branch)? } else { parse_intel(ctx, g)? });
+        let (mut mask, mut mask_at) = (Mask::default(), None);
+        for (i, g) in split_commas(ops).into_iter().enumerate() {
+            let (g, m, bcst) = decorators(g)?;
+            let mut op = if att { parse_att(ctx, g, branch)? } else { parse_intel(ctx, g)? };
+            if m.k != 0 {
+                if mask_at.is_some() {
+                    return Err("only the destination takes a write mask".to_string());
+                }
+                (mask, mask_at) = (m, Some(i));
+            }
+            if bcst != 0 {
+                let Op::M(mm) = &mut op else { return Err("a broadcast `{1toN}` needs a memory operand".to_string()) };
+                mm.bcst = bcst;
+            }
+            parsed.push(op);
         }
-        if att && !matches!(mn, "enter" | "invlpga") {
+        let reversed = att && !matches!(mn, "enter" | "invlpga");
+        if reversed {
             parsed.reverse();
         }
-        let first = dispatch(ctx, mn, &parsed);
+        if mask_at.is_some_and(|i| i != if reversed { parsed.len() - 1 } else { 0 }) {
+            return Err("only the destination takes a write mask".to_string());
+        }
+        let first = dispatch(ctx, mn, &parsed, mask);
         if let Ok(true) = first {
             return Ok(());
         }
-        if vm_insn(ctx, mn, &parsed)? {
+        if mask.k == 0 && vm_insn(ctx, mn, &parsed)? {
             return Ok(());
         }
         if att {
             if let Some(a) = att_alias(mn) {
-                if dispatch(ctx, a, &parsed)? {
+                if dispatch(ctx, a, &parsed, mask)? {
                     return Ok(());
                 }
             }
@@ -2436,7 +3192,7 @@ impl Encoder for X64 {
                 if let (Some(sb), Some(_)) = (att_bits(c[4]), att_bits(c[5])) {
                     set_mem_size(&mut parsed, sb);
                     let base = if mn.starts_with("movz") { "movzx" } else { "movsx" };
-                    if dispatch(ctx, base, &parsed)? {
+                    if dispatch(ctx, base, &parsed, mask)? {
                         return Ok(());
                     }
                 }
@@ -2445,7 +3201,7 @@ impl Encoder for X64 {
                 if let Some(bits) = att_bits(last) {
                     let base = &mn[..mn.len() - 1];
                     set_mem_size(&mut parsed, bits);
-                    if let Ok(true) = dispatch(ctx, base, &parsed) {
+                    if let Ok(true) = dispatch(ctx, base, &parsed, mask) {
                         return Ok(());
                     }
                 }

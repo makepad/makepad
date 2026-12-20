@@ -17,7 +17,8 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
     static COUNTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *COUNTS.get_or_init(|| std::env::var_os("RELAX_BODY_COUNTS").is_some()) { eprintln!("body-count instantiate-clone"); }
     // a body is instantiated with exactly its generics (a `fn main<T>()`, E0131, has no instance)
-    if args.len() != tcx.generic_indices_of(prog, body.def).types_consts.len() { return Err(crate::next_solver::NoSolution); }
+    let indices = tcx.generic_indices_of(prog, body.def);
+    if args.len() != indices.types_consts.len() { return Err(crate::next_solver::NoSolution); }
     let mut b = body.clone();
     let root_errors = tcx.dcx.clone();
     let checkpoint = root_errors.checkpoint();
@@ -28,13 +29,22 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
     // The body now uses the caller's parameters, including consts nested in
     // types. Keep their clauses for subsequent borrowck type operations.
     b.param_env = (env.param_env != crate::tcx::ParamEnvId::EMPTY).then_some(env.param_env);
-    let indices = tcx.generic_indices_of(prog, body.def);
     let regions = tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; indices.lifetimes.len()]);
     let full = tcx.complete_args(prog, body.def, args, regions);
     let mut folded = HashMap::default();
     let mut s = |ty: TyId| {
+        use crate::types::TypeFlags;
+        // Neither the binder nor the normalizer rewrites an alias-free
+        // type without parameters. Region erasure still applies.
+        if !tcx.tys.flags(ty).intersects(TypeFlags::HAS_PARAM | TypeFlags::HAS_ALIAS) {
+            return Ok(tcx.tys.erase_regions(ty));
+        }
         if let Some(&ty) = folded.get(&ty) { return Ok(ty); }
-        let instantiated = crate::types::fold::EarlyBinder::bind(&tcx.tys, ty).instantiate(&tcx.tys, &indices, &full);
+        // Every lifetime argument above is erased. Substitute into the
+        // cached erased form to avoid interning an intermediate for each
+        // instance. Nested binders keep their bound regions.
+        let erased = tcx.tys.erase_regions(ty);
+        let instantiated = crate::types::fold::EarlyBinder::bind(&tcx.tys, erased).instantiate(&tcx.tys, &indices, &full);
         let result = tcx.try_normalize_erasing_regions(prog, env, instantiated).inspect_err(|_| {
             // RELAX_NORMALIZE_TRACE=1: which type of which body has no normal form
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -59,10 +69,20 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
     b.ret = s(b.ret)?;
     for ty in b.hidden_types.values_mut() { *ty = s(*ty)?; }
     let tys = &tcx.tys;
-    let sl = |l: &mut crate::types::TyList, s: &mut dyn FnMut(TyId) -> Result<TyId, crate::next_solver::NoSolution>| -> Result<(), crate::next_solver::NoSolution> {
+    let mut changed = Vec::new();
+    let mut sl = |l: &mut crate::types::TyList, s: &mut dyn FnMut(TyId) -> Result<TyId, crate::next_solver::NoSolution>| -> Result<(), crate::next_solver::NoSolution> {
         if l.is_empty() { return Ok(()); }
-        let v = tys.list(*l).iter().map(|&t| s(t)).collect::<Result<Vec<_>, _>>()?;
-        *l = tys.mk_list(&v);
+        let old = tys.list(*l);
+        changed.clear();
+        for (i, &ty) in old.iter().enumerate() {
+            let new = s(ty)?;
+            if changed.is_empty() {
+                if new == ty { continue; }
+                changed.extend_from_slice(&old[..i]);
+            }
+            changed.push(new);
+        }
+        if !changed.is_empty() { *l = tys.mk_list(&changed); }
         Ok(())
     };
     for args in b.res_args.values_mut() { sl(args, &mut s)?; }

@@ -1,6 +1,6 @@
 // ported from N:rustc_errors/src/lib.rs @8d1a764
 use crate::next_solver::fulfill::ObligationCause;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, OnceLock};
 use relax_session::sync::Mutex;
 
 thread_local! { static THREAD_EMITTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -47,38 +47,42 @@ struct DiagCtxtInner {
 /// deduplicated one (lib.rs:1362-1371), taints its owner (the InferCtxt).
 #[derive(Clone, Default)]
 pub struct DiagCtxt {
-    data: Arc<Mutex<DiagCtxtInner>>,
-    tainted_with_errors: Option<Arc<AtomicBool>>,
-    /// a check's handle: the errors it emitted (each is its own once)
-    emitted: Option<Arc<Mutex<Vec<(ObligationCause, String)>>>>,
+    // Clean checks only load the cell, even when many workers share this session.
+    data: Arc<OnceLock<Mutex<DiagCtxtInner>>>,
+    /// Initialized by the first error through this handle, including a duplicate.
+    emitted: Option<Arc<OnceLock<Mutex<Vec<(ObligationCause, String)>>>>>,
 }
 #[derive(Clone, Copy)]
 pub struct DiagnosticCheckpoint { errors: usize, warnings: usize }
 impl DiagCtxt {
     pub fn checkpoint(&self) -> DiagnosticCheckpoint {
-        let data = self.data.lock().unwrap();
+        let Some(data) = self.data.get() else { return DiagnosticCheckpoint { errors: 0, warnings: 0 } };
+        let data = data.lock().unwrap();
         DiagnosticCheckpoint { errors: data.errors.len(), warnings: data.warnings.len() }
     }
-    pub fn err_count(&self) -> usize { self.data.lock().unwrap().errors.iter().filter(|e| !e.echo).count() }
+    fn session(&self) -> &Mutex<DiagCtxtInner> { self.data.get_or_init(Default::default) }
+    pub fn err_count(&self) -> usize {
+        self.data.get().map_or(0, |d| d.lock().unwrap().errors.iter().filter(|e| !e.echo).count())
+    }
     /// A handle on the same session diagnostics with its own taint flag (one check's).
     pub fn into_taintable(&self) -> Self {
-        Self { data: self.data.clone(), tainted_with_errors: Some(Arc::new(AtomicBool::new(false))), emitted: Some(Arc::new(Mutex::new(Vec::new()))) }
+        Self { data: self.data.clone(), emitted: Some(Arc::default()) }
     }
     /// The session diagnostics without this handle's taint flag.
-    pub fn untainted(&self) -> Self { Self { data: self.data.clone(), tainted_with_errors: None, emitted: None } }
-    pub fn tainted_with_errors(&self) -> bool { self.tainted_with_errors.as_ref().is_some_and(|t| t.load(Ordering::Relaxed)) }
-    fn taint(&self) { if let Some(t) = &self.tainted_with_errors { t.store(true, Ordering::Relaxed); } }
-    pub fn has_errors(&self) -> bool { self.data.lock().unwrap().reported_error }
-    pub fn note_reported_error(&self) { self.data.lock().unwrap().reported_error = true; }
+    pub fn untainted(&self) -> Self { Self { data: self.data.clone(), emitted: None } }
+    pub fn tainted_with_errors(&self) -> bool { self.emitted.as_ref().is_some_and(|t| t.get().is_some()) }
+    fn taint(&self) { if let Some(t) = &self.emitted { t.get_or_init(Default::default); } }
+    pub fn has_errors(&self) -> bool { self.data.get().is_some_and(|d| d.lock().unwrap().reported_error) }
+    pub fn note_reported_error(&self) { self.session().lock().unwrap().reported_error = true; }
     pub fn report(&self, cause: ObligationCause, message: String) {
         self.taint();
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.session().lock().unwrap();
         data.reported_error = true;
         self.emit_error(&mut data.errors, cause, message);
     }
     pub fn report_to_buffer(&self, cause: ObligationCause, message: String) -> Option<Diagnostic> {
         self.taint();
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.session().lock().unwrap();
         data.reported_error = true;
         let index = data.errors.len();
         self.emit_error(&mut data.errors, cause, message);
@@ -93,7 +97,7 @@ impl DiagCtxt {
         std::panic::resume_unwind(Box::new(FatalError(message)));
     }
     pub fn warn(&self, cause: ObligationCause, message: String) {
-        Self::emit(&mut self.data.lock().unwrap().warnings, cause, message);
+        Self::emit(&mut self.session().lock().unwrap().warnings, cause, message);
     }
     /// Diagnostics (errors and warnings, also deduplicated ones) this thread has emitted so far:
     /// a check that ran on one thread compares it before and after to know it found nothing.
@@ -111,7 +115,7 @@ impl DiagCtxt {
     /// `UNOWNED`): where it is printed does not depend on which body or signature first asked, on
     /// its thread, for the lazy query that reported it.
     pub fn report_unowned(&self, cause: ObligationCause, message: String) {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.session().lock().unwrap();
         data.reported_error = true;
         Self::emit_as(&mut data.errors, cause, message, UNOWNED);
     }
@@ -119,7 +123,7 @@ impl DiagCtxt {
     /// echo of it), once per check.
     fn emit_error(&self, log: &mut Vec<Emitted>, cause: ObligationCause, message: String) {
         let first_here = self.emitted.as_ref().is_some_and(|m| {
-            let mut m = m.lock().unwrap();
+            let mut m = m.get().unwrap().lock().unwrap();
             let first = !m.iter().any(|(c, s)| *c == cause && *s == message);
             if first { m.push((cause, message.clone())); }
             first
@@ -135,13 +139,14 @@ impl DiagCtxt {
         Self::emit(log, cause, message);
     }
     pub fn delayed_bug(&self, cause: ObligationCause, message: String) {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.session().lock().unwrap();
         if !data.delayed_bugs.iter().any(|d| d.cause == cause && d.message == message) {
             data.delayed_bugs.push(Diagnostic { cause, message });
         }
     }
     pub fn drain_reported(&self) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
-        let mut data = self.data.lock().unwrap();
+        let Some(data) = self.data.get() else { return Default::default() };
+        let mut data = data.lock().unwrap();
         let mut errors = Vec::new();
         for e in data.errors.iter_mut().filter(|e| !e.delivered) {
             e.delivered = true;
@@ -156,7 +161,8 @@ impl DiagCtxt {
     pub fn take_since(&self, checkpoint: DiagnosticCheckpoint) -> Taken {
         #[cfg(test)]
         if let Some(hook) = BEFORE_TAKE.with(|h| h.get()) { hook(self); }
-        let mut data = self.data.lock().unwrap();
+        let Some(data) = self.data.get() else { return Taken::default() };
+        let mut data = data.lock().unwrap();
         let thread = crate::conc::thread_id();
         let mut taken = Taken::default();
         for e in data.errors[checkpoint.errors..].iter_mut().filter(|e| e.thread == thread) {
@@ -174,8 +180,8 @@ impl DiagCtxt {
     /// When this check took no errors, identify the first one its handle emitted and where it went.
     pub fn first_untaken(&self) -> Option<(Diagnostic, Untaken)> {
         // emit_error holds data when it locks emitted. Drop the emitted guard before reading data.
-        let (cause, message) = self.emitted.as_ref()?.lock().unwrap().first()?.clone();
-        let data = self.data.lock().unwrap();
+        let (cause, message) = self.emitted.as_ref()?.get()?.lock().unwrap().first()?.clone();
+        let data = self.session().lock().unwrap();
         let entry = data.errors.iter().find(|e| e.diagnostic.cause == cause && e.diagnostic.message == message)?;
         let how = if entry.delivered {
             Untaken::Delivered
@@ -200,12 +206,14 @@ impl DiagCtxt {
     /// The delayed bugs not yet turned into errors, taken (a check reports each as an internal
     /// failure instead of ending the session on them).
     pub fn take_delayed(&self) -> Vec<String> {
-        let mut data = self.data.lock().unwrap();
+        let Some(data) = self.data.get() else { return Vec::new() };
+        let mut data = data.lock().unwrap();
         std::mem::take(&mut data.delayed_bugs).into_iter().map(|bug| bug.message).collect()
     }
     pub fn flush_delayed(&self) {
         let bugs = {
-            let mut data = self.data.lock().unwrap();
+            let Some(data) = self.data.get() else { return };
+            let mut data = data.lock().unwrap();
             let bugs = std::mem::take(&mut data.delayed_bugs);
             if data.reported_error { return; }
             bugs

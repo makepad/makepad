@@ -58,7 +58,7 @@ pub(super) fn classify_edit(u: &mut Unit, edits: &[Edit], mut pre: Vec<Option<Re
 
 /// The classified changes that no patch applies, found before the commit: each adds its reason to
 /// `edit.restart`. Returns the changed consts' keys as the running text has them.
-pub(super) unsafe fn validate_restarts(up: *mut Unit, edit: &mut Edited) -> ConstKeys {
+pub(super) unsafe fn validate_restarts(up: *mut Unit, edit: &mut Edited, pool: bool, base: &IncludeBase) -> ConstKeys {
     let u = &mut *up;
     let Edited { versions, changes, static_type_defs, restart, .. } = edit;
     // Lead decisions 49-50: checking a changed const fn must not execute
@@ -78,7 +78,7 @@ pub(super) unsafe fn validate_restarts(up: *mut Unit, edit: &mut Edited) -> Cons
     // a const that sized a type (array length, const generic argument) changes types
     for c in changes.iter() {
         if let Change::Const(d) = c {
-            if u.tcx.const_was_evaluated(*d) {
+            if u.tcx.const_was_evaluated(*d) || pool && pool_type_const(u, *d) {
                 restart.push(format!("{}const `{}` is used in a type (an array length or const generic argument): its users' types change -- restart the app", new_pos(u, &versions, *d), def_name(&u.prog, *d)));
             }
         }
@@ -86,12 +86,31 @@ pub(super) unsafe fn validate_restarts(up: *mut Unit, edit: &mut Edited) -> Cons
     // Code linked from the disk cache was lowered by an earlier run, and what it read (const_readers,
     // const_was_evaluated) is known only for code this run lowered. The keys show its readers: each
     // changed const's closure before the edit, to compare after it (a const with no node has no key).
-    let linked_process = crate::cache::linked_code(up);
+    let legacy_linked = crate::cache::linked_code(up);
+    let linked_process = legacy_linked || pool;
+    // The certificate proves the installed expansion. A changed macro or an
+    // include without a running hash cannot be compared to that expansion.
+    if pool {
+        if changes.iter().any(|c| matches!(c, Change::Macro(_))) {
+            restart.push("a macro changed outside the pool's recorded expansion inputs -- restart the app".into());
+        }
+        for (v, _) in versions.iter() {
+            let pf = &u.prog.files[v.old as usize];
+            let path = &u.prog.file_paths[v.old as usize];
+            let exp = ExpIncludes::of(pf, path);
+            if !exp.any() && !names_include(&pf.src) { continue; }
+            let missing = |p: &String| !base.contains_key(p);
+            if file_includes(pf, path, &exp).iter().any(missing)
+                || pf.ast.items.iter().any(|it| item_includes(pf, path, it, &exp).iter().any(missing)) {
+                restart.push(format!("{path}: an included file has no running pool input hash -- restart the app"));
+            }
+        }
+    }
     let const_before = {
         let consts: Vec<DefId> = changes.iter().filter_map(|c| if let Change::Const(d) = c { Some(*d) } else { None }).collect();
         if consts.is_empty() { Vec::new() } else { crate::cache::const_closures(up, &consts) }
     };
-    if linked_process {
+    if legacy_linked {
         for (d, closure) in &const_before {
             if closure.is_none() {
                 restart.push(if crate::cache::in_skipped_file(&u.prog, *d) {
@@ -117,5 +136,5 @@ pub(super) unsafe fn validate_restarts(up: *mut Unit, edit: &mut Edited) -> Cons
             restart.push(why);
         }
     }
-    ConstKeys { linked_process, const_before }
+    ConstKeys { linked_process, legacy_linked, const_before }
 }

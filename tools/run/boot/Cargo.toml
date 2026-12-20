@@ -20,6 +20,7 @@ desktop = [
 baremetal = []
 
 [dependencies]
+makepad-boot-galaxy = { path = "../../../libs/boot_galaxy" }
 # The exact same provided crate instances/features as the Relax host (when `desktop` is enabled).
 makepad-hal = { path = "../../../platform/hal" }
 makepad-font-core = { path = "../../../libs/font_core" }

@@ -2,6 +2,765 @@
 
 use super::*;
 
+use crate::cache::pool_cert::{self, Cert, Coverage, Fact, FactEnv, ReadKind, Subject};
+use crate::cache::pool_bind::{owner_def, Bridge, Installed};
+use crate::cache::pool_identity::DefPathId;
+use crate::cache::pool_symbols::{SymArena, SymRef, TwinBorrow};
+use crate::fxhash::{HashMap, HashSet};
+use relax_pool_wire::index::{FunctionEntry, Selection};
+use relax_pool_wire::{Digest32, LoweringMode};
+use std::sync::{Arc, Weak};
+
+/// Only the installed identity and edges without a home in Unit. The copy, summary,
+/// const-reader and vtable-maker lists are the same ones fresh lowering writes.
+/// Code starts survive rollback. A store election never changes an install.
+#[derive(Default)]
+struct PoolIndex {
+    // Structural edges require no local definition numbers. Keep the
+    // installation address so a rollback can reuse its original proof.
+    struct_by_sym: HashMap<Digest32, Vec<u32>>,
+    struct_by_key: HashMap<Digest32, Vec<(ReadKind, u32)>>,
+    by_owner: HashMap<Digest32, Vec<u32>>,
+    blind_installed: HashSet<(u32, u64)>,
+    pending: HashSet<(u32, u64)>,
+    source: Option<relax_pool_wire::SourceFence>,
+    installed: HashMap<(u32, u64), Selection>,
+    incomplete: HashSet<(u32, u64)>,
+    hosts: HashMap<u32, Vec<u32>>,
+    definitions: HashMap<DefId, Vec<u32>>,
+    files: HashMap<u32, Vec<u32>>,
+    interfaces: HashMap<u32, Vec<u32>>,
+    type_consts: HashSet<DefId>,
+    vtables: HashMap<u64, (TyId, TyId)>,
+}
+
+/// The code tables, unlike the front, stay with the running unit across attach.
+/// A weak key cannot alias a later unit allocated at the same address.
+type PoolUnit = (Weak<std::sync::RwLock<jit::CodeTables>>, PoolIndex);
+static POOL_UNITS: relax_session::sync::Mutex<Vec<PoolUnit>> = relax_session::sync::Mutex::new(Vec::new());
+
+fn pool_index<R>(u: &Unit, read: impl FnOnce(&PoolIndex) -> R) -> Option<R> {
+    let units = POOL_UNITS.lock().unwrap_or_else(|e| e.into_inner());
+    units.iter().find(|(code, _)| code.as_ptr() == Arc::as_ptr(&u.code)).map(|(_, index)| read(index))
+}
+
+fn update_pool<R>(u: &Unit, write: impl FnOnce(&mut PoolIndex) -> R) -> R {
+    let _keep = crate::zone_alloc::kept();
+    let mut units = POOL_UNITS.lock().unwrap_or_else(|e| e.into_inner());
+    units.retain(|(code, _)| code.strong_count() != 0);
+    let at = units.iter().position(|(code, _)| code.as_ptr() == Arc::as_ptr(&u.code)).unwrap_or_else(|| {
+        units.push((Arc::downgrade(&u.code), PoolIndex::default()));
+        units.len() - 1
+    });
+    write(&mut units[at].1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolInput {
+    Conflict,
+    Definition(DefId),
+    TypeConst(DefId),
+    File(u32),
+    Interface(u32),
+    Vtable(u64, TyId, TyId),
+    Storage,
+    IndexedProof,
+}
+
+/// The front join supplies the local identities of non-code certificate subjects.
+/// The installer must start a registration even when reload_deps_ref is missing.
+/// Dropping it unfinished leaves a restart barrier, never a partial graph.
+pub struct PoolReload<'a> {
+    unit: &'a mut Unit,
+    slot: u32,
+    at: u64,
+    selected: Selection,
+    inputs: HashMap<Digest32, PoolInput>,
+}
+
+impl Unit {
+    /// Owner thread, at pre-front install log replay or lazy publication. Pass the
+    /// code start and selection from the install itself, before releasing the owner.
+    pub fn pool_reload(&mut self, slot: u32, at: u64, selected: Selection) -> Result<PoolReload<'_>, &'static str> {
+        if slot as usize >= self.fns.len() { return Err("unknown pool slot"); }
+        let f = &self.fns[slot as usize];
+        let slot = if f.is_borrowed() && !f.is_compiled() { self.plain_twin_of(slot).ok_or("missing borrowed twin")? } else { slot };
+        let f = &self.fns[slot as usize];
+        if !f.is_compiled() || f.code != at || at == 0 { return Err("pool code is no longer installed"); }
+        if let Some(hit) = self.hydrate.pool_bridge().and_then(|b| b.installed(slot)).filter(|h| h.code == at) {
+            if hit.object.entry().map(|e| e.selection()) != Some(selected) { return Err("wrong installed pool selection"); }
+        }
+        update_pool(self, |p| {
+            if let Some(old) = p.installed.get(&(slot, at)) {
+                if *old != selected { return Err("different object at installed pool address"); }
+                if p.pending.remove(&(slot, at)) { p.incomplete.insert((slot, at)); }
+            } else {
+                p.installed.insert((slot, at), selected);
+                p.incomplete.insert((slot, at));
+            }
+            Ok(())
+        })?;
+        Ok(PoolReload { unit: self, slot, at, selected, inputs: Default::default() })
+    }
+
+    /// The actual installed selection, including after a rollback. A deferred
+    /// writer additionally has to match its epoch, slot version and source.
+    pub fn pool_selection(&self, slot: u32) -> Option<Selection> {
+        if slot as usize >= self.fns.len() { return None; }
+        let f = &self.fns[slot as usize];
+        let slot = if f.is_borrowed() && !f.is_compiled() { self.plain_twin_of(slot)? } else { slot };
+        let f = &self.fns[slot as usize];
+        let key = (slot, f.code);
+        pool_index(self, |p| p.installed.get(&key).copied().filter(|_| f.is_compiled() && !p.incomplete.contains(&key) && !p.blind_installed.contains(&key))).flatten()
+    }
+
+    pub fn pool_write_current(&self, slot: u32, version: u32, epoch: u64, selected: Selection) -> bool {
+        if slot as usize >= self.fns.len() || jit::patch_epoch() != epoch
+            || jit::PATCH_OPEN.load(Ordering::Acquire) || jit::RELOADING.load(Ordering::Acquire) != 0 { return false; }
+        let f = &self.fns[slot as usize];
+        if let Some(b) = self.hydrate.pool_bridge() {
+            if !b.boot.current.try_read().is_ok_and(|s| *s == b.boot.launch.source) { return false; }
+        }
+        f.is_compiled() && f.version == version && f.patch_gen() == 0 && self.prog.is_current_version(f.file) && !self.prog.is_edit_version(f.file)
+            && self.pool_selection(slot) == Some(selected)
+    }
+}
+
+impl PoolReload<'_> {
+    fn input(&mut self, key: Digest32, value: PoolInput) {
+        let old = self.inputs.entry(key).or_insert(value);
+        if *old != value { *old = PoolInput::Conflict; }
+    }
+
+    /// A keyed fact or the owner of an inline-only input with no local slot.
+    pub fn definition(&mut self, key: Digest32, d: DefId) { self.input(key, PoolInput::Definition(d)); }
+    pub fn type_const(&mut self, key: Digest32, d: DefId) { self.input(key, PoolInput::TypeConst(d)); }
+    pub fn file(&mut self, key: Digest32, file: u32) { self.input(key, PoolInput::File(file)); }
+    pub fn interface(&mut self, key: Digest32, krate: u32) { self.input(key, PoolInput::Interface(krate)); }
+    pub fn vtable(&mut self, key: Digest32, addr: u64, src: TyId, dy: TyId) { self.input(key, PoolInput::Vtable(addr, src, dy)); }
+
+    /// Resolve against the frozen symbol map, including slots without standalone
+    /// code. Validate every question (context and fact included) before publishing.
+    pub fn bind(self, entry: &FunctionEntry, cert: &Cert, env: &dyn FactEnv, arena: &SymArena, owner: SymRef,
+        slot_of: impl Fn(SymRef) -> Option<u32>) -> Result<(), &'static str> {
+        if owner.index() >= arena.len() || !cert.validate(&arena.sym(owner), env).is_hit() {
+            return Err("stale pool reload certificate");
+        }
+        self.bind_validated(entry, cert, arena, owner, slot_of)
+    }
+
+    /// Direct publication validates the environment above. Bridge::publish
+    /// already validated its immutable proof against the launch environment.
+    fn bind_validated(self, entry: &FunctionEntry, cert: &Cert, arena: &SymArena, owner: SymRef,
+        slot_of: impl Fn(SymRef) -> Option<u32>) -> Result<(), &'static str> {
+        use ReadKind::*;
+        let Self { unit: u, slot, at, selected, inputs } = self;
+        if entry.selection() != selected || selected.object_id.is_zero() || entry.fn_code_key.is_zero()
+            || cert.digest() != selected.cert_digest || cert.summary_digest() != entry.dep_summary_digest {
+            return Err("pool reload record does not match installed object");
+        }
+        let kind = u.code.read().unwrap_or_else(|e| e.into_inner()).kind_of(at);
+        let gate = u.hydrate.clone();
+        let joined = gate.pool_bridge().and_then(|b| b.installed(slot)).filter(|h| h.code == at);
+        if let Some(hit) = joined {
+            if hit.object.entry() != Some(*entry) || entry.cert_digest.is_zero()
+                || gate.pool_bridge().and_then(|b| b.symbol(slot)) != Some(arena.sym(owner)) {
+                return Err("wrong pool join record");
+            }
+        }
+        if (joined.is_none() || kind != jit::CodeKind::default()) && (!matches!(kind.origin, jit::origin::IMAGE | jit::origin::CACHE)
+            || jit::CodeKind::from_pool_tier(entry.verdict, kind.origin) != Some(kind))
+            || u.pool_verdict(slot).is_some_and(|v| v != entry.verdict) {
+            return Err("wrong installed pool tier or origin");
+        }
+        let resolve = |r: SymRef| {
+            if r.index() >= arena.len() { return None; }
+            let r = arena.resolve(r);
+            let id = slot_of(r)?;
+            if id as usize >= u.fns.len() || !arena.node(r).has_code() { return None; }
+            let mode = match *u.fns[id as usize].key() {
+                FnKey::Glue(jit::GLUE_UNNAMED, _) if joined.is_some() => arena.mode(r),
+                FnKey::Plain(_) => LoweringMode::Plain,
+                FnKey::Sandbox(_) => LoweringMode::Sandbox,
+                FnKey::Ctfe(_) => LoweringMode::Ctfe,
+                _ => LoweringMode::Normal,
+            };
+            (arena.mode(r) == mode).then_some(id)
+        };
+        if resolve(owner) != Some(slot) || !arena.node(owner).has_code() || !entry.verdict.verified
+            || pool_cert::admit(arena.mode(owner), &entry.verdict).is_err() {
+            return Err("wrong pool reload owner or lowering mode");
+        }
+        if let FnKey::Plain(base) = *u.fns[slot as usize].key() {
+            let crate::cache::pool_symbols::Node::Plain { base: b } = arena.node(owner) else { return Err("missing Plain symbol") };
+            if resolve(*b) != Some(base) || TwinBorrow::new(arena, *b, owner).is_err() { return Err("wrong Plain base"); }
+        }
+        if cert.coverage() != Coverage::Exact {
+            return Err("blind or stale pool reload certificate");
+        }
+        let mut own = false;
+        let mut edges = Vec::new();
+        let mut keys = Vec::new();
+        let mut makers = Vec::new();
+        let mut guards = Vec::new();
+        let mut refs = jit::RefList::default();
+        // restore_pool_bodies already published the relocation, copy, guard
+        // and summary rows. Only supplement the missing reverse edges.
+        if let Some(hit) = joined {
+            let links = &hit.object.links;
+            edges.extend(links.taken.iter().map(|&s| (AddressTaken, s)));
+            edges.extend(links.kept.iter().map(|&s| (KeptCall, s)));
+            for sym in &links.guards {
+                let target = u.syms.tier_slot(sym.id).ok_or("missing pool guard slot")?;
+                edges.push((GuardProducer, target));
+            }
+        }
+        for r in cert.reads() {
+            let k = r.kind;
+            if k == OwnLowering {
+                if r.subject != Subject::SelfRef || !matches!(r.fact, Fact::Digest(_)) { return Err("invalid lowering proof"); }
+                own = true;
+                continue;
+            }
+            if k == InlineCopy && r.context != pool_cert::inline_context(false) && r.context != pool_cert::inline_context(true)
+                && !(joined.is_some() && r.context == pool_cert::retained_context()) {
+                return Err("missing inline copy context");
+            }
+            let target = match r.subject {
+                Subject::SelfRef => slot,
+                Subject::Code(sym) => arena.lookup(&sym).and_then(resolve).ok_or("unbound pool callee")?,
+                Subject::InlineOnly(sym) => {
+                    let callee = arena.lookup(&sym).ok_or("unknown inline input")?;
+                    if let Some(id) = resolve(callee) { id } else {
+                        if !arena.node(arena.resolve(callee)).has_code() || r.proof_input().is_none() {
+                            return Err("invalid inline input");
+                        }
+                        match inputs.get(&sym) {
+                            Some(&PoolInput::Definition(d)) if u.prog.has_def(d) => keys.push(PoolInput::Definition(d)),
+                            Some(PoolInput::IndexedProof) if joined.is_some() => {}
+                            _ => return Err("unbound inline input"),
+                        }
+                        continue;
+                    }
+                }
+                Subject::Symbolic(sym) if !matches!(k, FoldedLoad | Allocator) => {
+                    let s = arena.lookup(&sym).ok_or("unknown symbolic input")?;
+                    if !matches!(arena.node(s), crate::cache::pool_symbols::Node::Symbolic { .. })
+                        || !matches!(k, KeptCall | CallContract | Nounwind | Nocapture | IpSummary | RealtimeNote | AddressTaken) {
+                        return Err("invalid symbolic input");
+                    }
+                    continue;
+                }
+                Subject::Key(key) | Subject::Symbolic(key) => {
+                    let input = *inputs.get(&key).ok_or("unbound pool reload input")?;
+                    match input {
+                        PoolInput::Definition(d) | PoolInput::TypeConst(d) if u.prog.has_def(d) => {
+                            let constant = matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst);
+                            if matches!(k, ConstValue | AssocConst | FoldedLoad) && !constant { return Err("invalid constant binding"); }
+                            if !matches!(k, Source | Layout | ConstReader | ConstValue | AssocConst | FoldedLoad | Allocator | Projection | TraitImpl | NameLookup | Specialization | CallContract)
+                                || matches!(input, PoolInput::TypeConst(_)) && !constant { return Err("invalid definition binding"); }
+                        }
+                        PoolInput::Storage if k == Layout && joined.is_some() => {}
+                        PoolInput::File(f) if (f as usize) < u.prog.files.len() && matches!(k, Source | CoarseFile) => {}
+                        PoolInput::Interface(c) if (c as usize) < u.prog.crates.len() && matches!(k, CoarseInterface | NameLookup | TraitImpl | Specialization | Projection | Allocator | Layout) => {}
+                        PoolInput::Vtable(a, src, dy) if k == VtableMaker && u.syms.is_vtable(a)
+                            && !src.is_scratch() && !dy.is_scratch() && u.tcx.tys.contains(src)
+                            && u.tcx.tys.contains(dy) && matches!(u.tcx.tys.kind(dy), crate::types::TyKind::Dyn(..)) => {
+                            let name = u.syms.data_at(a).and_then(|s| match u.syms.kind(s.id)? {
+                                crate::syms::SymKind::Data(i) => { refs.data.push(i); u.syms.obj_name(i) }
+                                _ => None,
+                            });
+                            let (ty, dyn_ty) = name.as_deref().and_then(crate::syms::vtable_name_parts).ok_or("unnamed pool vtable")?;
+                            if ty != crate::syms::stable_ty(u, src) || dyn_ty != crate::syms::stable_ty(u, dy) {
+                                return Err("wrong pool vtable types");
+                            }
+                            let mut tables = vec![a];
+                            let mut seen = HashSet::default();
+                            while let Some(t) = tables.pop() {
+                                if !seen.insert(t) { continue; }
+                                makers.push(t);
+                                crate::syms::vtable_supers(u, t, &mut tables);
+                            }
+                            let mut methods = Vec::new();
+                            crate::syms::data_thunks(u, a, &mut methods);
+                            if methods.iter().any(|&s| s as usize >= u.fns.len()) { return Err("unbound pool vtable method"); }
+                            edges.extend(methods.into_iter().map(|s| (k, s)));
+                        }
+                        _ => return Err("invalid pool reload input"),
+                    }
+                    keys.push(input);
+                    continue;
+                }
+            };
+            match k {
+                CoarseFile | CoarseInterface | VtableMaker => return Err("missing pool data binding"),
+                AddressTaken | KeptCall | GuardedTarget => refs.slot(target, k == AddressTaken),
+                PatchOffset => {
+                    // One read per tier symbol. The signed addend belongs to
+                    // this install, never to the address space of its writer.
+                    let off = [jit::PATCH_FLAG_OFF, jit::COPY_VER_OFF].into_iter()
+                        .find(|&off| r.fact == pool_cert::offsets_fact(&[off])).ok_or("invalid pool guard offset")?;
+                    guards.push((target, off));
+                }
+                ConstValue | ConstReader | FoldedLoad | AssocConst => {
+                    if let Some((d, _)) = slot_instance(u, target) {
+                        if matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst) {
+                            keys.push(PoolInput::Definition(d));
+                        } else if k != ConstReader { return Err("unbound const value"); }
+                    } else if k != ConstReader { return Err("missing const owner"); }
+                }
+                _ => {}
+            }
+            edges.push((k, target));
+        }
+        if !own { return Err("missing pool lowering proof"); }
+        if pool_index(u, |p| !p.incomplete.contains(&(slot, at))) == Some(true) { return Ok(()); }
+        let _keep = crate::zone_alloc::kept();
+        let mut inline: Vec<_> = edges.iter().filter_map(|&(k, s)| (k == InlineCopy).then_some(s)).collect();
+        if let Some(hit) = joined {
+            inline.extend_from_slice(&hit.object.links.inlined);
+            inline.sort_unstable();
+            inline.dedup();
+        }
+        // Preserve the relocation references a lazy install already collected.
+        // Joined image bodies may not have any until this point.
+        {
+            let mut code = u.code.write().unwrap_or_else(|e| e.into_inner());
+            let mut supplement = joined.is_none_or(|hit| inline.len() != hit.object.links.inlined.len());
+            if let Some(old) = code.refs_at(at) {
+                supplement |= refs.slots.iter().any(|s| old.slots().binary_search(s).is_err())
+                    || refs.taken.iter().any(|s| old.taken().binary_search(s).is_err())
+                    || refs.data.iter().any(|s| old.data().binary_search(s).is_err());
+                refs.slots.extend_from_slice(old.slots());
+                refs.taken.extend_from_slice(old.taken());
+                refs.data.extend_from_slice(old.data());
+                refs.statics.extend_from_slice(old.statics());
+                refs.notes.extend_from_slice(old.notes());
+            }
+            if supplement { code.attach_snapshot_deps(at, refs, Some(&inline)); }
+        }
+        let mut symbols: Vec<_> = guards.into_iter().map(|(target, off)| {
+            let mut sym = jit::loop_counter_sym(u, target);
+            sym.off += off;
+            sym
+        }).collect();
+        if let Some(hit) = joined {
+            let old = &hit.object.links.guards;
+            if symbols.iter().all(|s| old.contains(s)) { symbols.clear(); } else { symbols.extend_from_slice(old); }
+        }
+        if !symbols.is_empty() { jit::note_guard_reads(u, symbols.into_iter()); }
+        for &s in &inline {
+            if s != slot && joined.is_none_or(|hit| !hit.object.links.inlined.contains(&s)) { jit::note_inlined_copy(u, s, slot); }
+        }
+        u.fact_deps.record_inlined(slot, inline.iter().copied());
+        u.restore_linked_twin_inputs(slot, &inline);
+        let deps = |kind| edges.iter().filter_map(move |&(k, s)| (k == kind).then_some(s));
+        u.fact_deps.record_nounwind(slot, deps(Nounwind));
+        u.fact_deps.record_nocapture(slot, deps(Nocapture));
+        u.fact_deps.record_ip_summary(slot, deps(IpSummary));
+        u.note_vtable_makers(&makers, slot);
+        let mut readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
+        for &input in &keys {
+            if let PoolInput::Definition(d) | PoolInput::TypeConst(d) = input {
+                if matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst) {
+                    let v = readers.entry(d).or_default();
+                    if !v.contains(&slot) { v.push(slot); }
+                }
+            }
+        }
+        drop(readers);
+        update_pool(u, |p| {
+            for (k, s) in edges {
+                if s != slot && !matches!(k, Nounwind | Nocapture | IpSummary | InlineCopy) {
+                    p.hosts.entry(s).or_default().push(slot);
+                }
+            }
+            for input in keys {
+                match input {
+                    PoolInput::TypeConst(d) => { p.type_consts.insert(d); }
+                    PoolInput::Definition(d) if matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst | DefKind::AnonConst) => {}
+                    PoolInput::Definition(d) => p.definitions.entry(d).or_default().push(slot),
+                    PoolInput::Conflict | PoolInput::IndexedProof => unreachable!(),
+                    PoolInput::Storage => {}
+                    PoolInput::File(f) => p.files.entry(u.prog.first_version(f)).or_default().push(slot),
+                    PoolInput::Interface(c) => p.interfaces.entry(c).or_default().push(slot),
+                    PoolInput::Vtable(a, src, dy) => { p.vtables.insert(a, (src, dy)); }
+                }
+            }
+            p.incomplete.remove(&(slot, at));
+        });
+        jit::jit_obs().inc_dep_records_materialized(1);
+        Ok(())
+    }
+}
+
+/// By address so a restored table and a newly lowered one of the same type both count.
+pub(super) fn stored_vtables(u: &Unit) -> HashMap<u64, (TyId, TyId)> {
+    let mut tables = pool_index(u, |p| p.vtables.clone()).unwrap_or_default();
+    tables.extend(u.vtables.snapshot().into_iter().map(|(types, a)| (a, types)));
+    tables
+}
+
+pub(super) fn pool_holders(u: &Unit) -> Vec<u32> {
+    pool_index(u, |p| {
+        let mut holders = Vec::new();
+        for &(s, _) in p.installed.keys() {
+            holders.push(s);
+            holders.extend_from_slice(u.fact_deps.inlined_of(s));
+        }
+        holders
+    }).unwrap_or_default()
+}
+
+pub(super) fn pool_type_const(u: &Unit, d: DefId) -> bool {
+    pool_index(u, |p| p.type_consts.contains(&d)).unwrap_or(false)
+}
+
+const MISSING: &str = "missing, blind or incomplete reload dependencies for installed pool code -- restart the app";
+
+/// A build input moved. A source transaction advances its own fence only
+/// after all fallible checks, under the same owner as the slot install.
+pub(super) fn advance_pool_source(gate: &jit::HydrateGate) {
+    if let Some(b) = gate.pool_bridge() {
+        let mut current = b.boot.current.write().unwrap_or_else(|e| e.into_inner());
+        current.sequence = current.sequence.wrapping_add(1);
+    }
+}
+
+pub(super) fn pool_source(u: &Unit) -> Option<relax_pool_wire::SourceFence> {
+    let b = u.hydrate.pool_bridge()?;
+    let current = *b.boot.current.try_read().ok()?;
+    let running = pool_index(u, |p| p.source).flatten().unwrap_or(b.boot.launch.source);
+    (current == running).then_some(running)
+}
+
+pub(super) fn publish_pool_source(u: &Unit, current: &mut relax_pool_wire::SourceFence) {
+    current.sequence = current.sequence.wrapping_add(1);
+    update_pool(u, |p| p.source = Some(*current));
+}
+
+fn owner_key(a: &SymArena, r: SymRef) -> Option<Digest32> {
+    Some(crate::cache::pool_pack::digest(&owner_def(a, r)?.0))
+}
+
+fn impl_query(kind: ReadKind) -> bool {
+    matches!(kind, ReadKind::TraitImpl | ReadKind::Specialization | ReadKind::Projection
+        | ReadKind::NameLookup | ReadKind::CoarseInterface)
+}
+
+impl PoolIndex {
+    fn index_body(&mut self, u: &Unit, b: &Bridge, slot: u32, hit: &Installed) {
+        let object = &hit.object;
+        let install = (slot, hit.code);
+        if self.installed.contains_key(&install) { return; }
+        let Some(entry) = object.entry() else {
+            self.blind_installed.insert(install);
+            return;
+        };
+        self.installed.insert(install, entry.selection());
+        let cert = &object.proof;
+        let Some((a, owner)) = b.ready_arena().and_then(|a| Some((a, a.lookup(&b.symbol(slot)?)?))) else {
+            self.blind_installed.insert(install);
+            return;
+        };
+        if entry.cert_digest.is_zero() || cert.coverage() != Coverage::Exact
+            || cert.digest() != entry.cert_digest || cert.summary_digest() != entry.dep_summary_digest
+            || !cert.reads().iter().any(|r| r.kind == ReadKind::OwnLowering && r.subject == Subject::SelfRef
+                && matches!(r.fact, Fact::Digest(d) if !d.is_zero())) {
+            self.blind_installed.insert(install);
+            return;
+        }
+        self.pending.insert(install);
+        if let Some(key) = owner_key(a, owner) {
+            self.by_owner.entry(key).or_default().push(slot);
+        }
+        for &alias in u.aliased_by.get(&slot).into_iter().flatten() {
+            if let Some(key) = b.symbol(alias).and_then(|s| a.lookup(&s)).and_then(|r| owner_key(a, r)) {
+                self.by_owner.entry(key).or_default().push(alias);
+            }
+        }
+        for r in cert.reads() {
+            match r.subject {
+                Subject::Code(sym) | Subject::InlineOnly(sym) => {
+                    let readers = self.struct_by_sym.entry(sym).or_default();
+                    // A contextual read and a retained copy are one edit edge.
+                    if readers.last() == Some(&slot) && r.proof_input().is_some() { continue; }
+                    let Some(callee) = a.lookup(&sym) else {
+                        self.blind_installed.insert(install);
+                        return;
+                    };
+                    readers.push(slot);
+                    if let Some(id) = b.slot(sym) {
+                        if let Some(key) = owner_key(a, callee) {
+                            self.struct_by_key.entry(key).or_default().push((r.kind, slot));
+                            self.by_owner.entry(key).or_default().push(id);
+                        }
+                    } else {
+                        let Some(keys) = r.proof_input().and_then(|_| crate::cache::pool_bind::proof_keys(a, callee)) else {
+                            self.blind_installed.insert(install);
+                            return;
+                        };
+                        for key in keys { self.struct_by_key.entry(key).or_default().push((r.kind, slot)); }
+                    }
+                }
+                Subject::Key(key) | Subject::Symbolic(key) => self.struct_by_key.entry(key).or_default().push((r.kind, slot)),
+                Subject::SelfRef if impl_query(r.kind) => {
+                    self.struct_by_key.entry(a.sym(owner)).or_default().push((r.kind, slot));
+                }
+                Subject::SelfRef => {}
+            }
+        }
+        let links = &object.links;
+        for &hash in &links.summary_files {
+            let key = pool_cert::key_of(b"relax-summary-file-v1", &[&hash.to_le_bytes()]);
+            self.struct_by_key.entry(key).or_default().push((ReadKind::CoarseFile, slot));
+        }
+        let guards = links.guards.iter().filter_map(|s| u.syms.tier_slot(s.id));
+        for s in links.inlined.iter().chain(&links.kept).chain(&links.nounwind).chain(&links.nocapture)
+            .chain(&links.taken).chain(&links.body_calls).copied().chain(guards) {
+            if let Some(sym) = b.symbol(s) {
+                self.struct_by_sym.entry(sym).or_default().push(slot);
+                if let Some(key) = a.lookup(&sym).and_then(|r| owner_key(a, r)) {
+                    self.by_owner.entry(key).or_default().push(s);
+                }
+            }
+        }
+    }
+}
+
+/// A later store winner has no bearing on the proof of installed code.
+/// Demand can install a new body even after attachment, so visit the journal
+/// again on subsequent edits. Only new cells contribute edges.
+pub(super) fn pool_linked(u: &mut Unit) -> Result<usize, &'static str> {
+    if let Some(b) = u.hydrate.pool_bridge() {
+        update_pool(u, |p| {
+            for (slot, hit) in b.bodies() {
+                p.index_body(u, b, slot, hit);
+            }
+        });
+    }
+    if u.cache.is_none() || u.hydrate.pool_bridge().is_some() {
+        let linked: Vec<_> = {
+            let code = u.code.read().unwrap_or_else(|e| e.into_inner());
+            u.fns.iter().enumerate().filter(|(_, f)| f.is_compiled() && f.alias_of().is_none() && matches!(code.kind_of(f.code).origin,
+                jit::origin::CACHE | jit::origin::IMAGE)).map(|(i, f)| (i as u32, f.code)).collect()
+        };
+        if !linked.is_empty() && !pool_index(u, |p| linked.iter().all(|k| p.installed.contains_key(k))).unwrap_or(false) {
+            return Err(MISSING);
+        }
+    }
+    pool_index(u, |p| {
+        if !p.incomplete.is_empty() || !p.blind_installed.is_empty() {
+            return Err(MISSING);
+        }
+        Ok(p.installed.len())
+    }).unwrap_or(Ok(0))
+}
+
+fn pool_definition_key(u: &Unit, d: DefId, anchors: &crate::dirs::Anchors) -> Option<Digest32> {
+    let krate = u.pool_logical(u.prog.def(d).krate).or_else(|| {
+        if u.prog.crates.len() != 1 || u.prog.codedb_generation().is_some() { return None; }
+        Some(u.hydrate.pool_bridge()?.boot.launch.root)
+    })?;
+    DefPathId::of(&u.prog, krate, d, anchors).ok().map(|p| p.digest())
+}
+
+fn file_keys(path: &str, anchors: &crate::dirs::Anchors) -> impl Iterator<Item = Digest32> {
+    let hash = jit::DepGraph::file_path_hash(path);
+    std::iter::once(pool_cert::key_of(b"relax-summary-file-v1", &[&hash.to_le_bytes()]))
+        .chain(crate::cache::pool_runtime::pool_file_id(anchors, path))
+}
+
+fn interface_keys(u: &Unit, krate: u32) -> impl Iterator<Item = Digest32> {
+    let id = crate::cache::cache_crate_ident(&u.prog, krate as usize);
+    std::iter::once(pool_cert::key_of(b"relax-crate-v1", &[&id.to_le_bytes()]))
+        .chain(u.pool_logical(krate).map(|id| id.0))
+}
+
+/// Resolve only requested inputs. Unresolved keyed reads must not turn
+/// into a negative answer just because their defining file isn't resident.
+fn pool_input(u: &Unit, b: &Bridge, hit: &Installed, kind: ReadKind, key: Digest32,
+    anchors: &crate::dirs::Anchors, touched: &HashMap<Digest32, DefId>) -> Option<PoolInput> {
+    use ReadKind::*;
+    if matches!(kind, CoarseFile | Source) {
+        for (f, path) in u.prog.file_paths.iter().enumerate() {
+            if file_keys(path, anchors).any(|k| k == key) { return Some(PoolInput::File(f as u32)); }
+        }
+    }
+    if matches!(kind, CoarseInterface | NameLookup | TraitImpl | Specialization | Projection | Allocator | Layout) {
+        for k in 0..u.prog.crates.len() as u32 {
+            if interface_keys(u, k).any(|subject| subject == key) { return Some(PoolInput::Interface(k)); }
+        }
+    }
+    if let Some(image) = b.boot.storage.images.as_ref().and_then(|g| g.image(hit.object.domain, key)) {
+        if kind == VtableMaker {
+            let ((src, dy), addr) = u.vtables.snapshot().into_iter().find(|(_, addr)| *addr == image.address)?;
+            return Some(PoolInput::Vtable(addr, src, dy));
+        }
+        if let Some((&d, _)) = u.statics.iter().find(|(_, a)| **a == image.address) {
+            return Some(PoolInput::Definition(d));
+        }
+        if kind == Layout && hit.object.data.ids().any(|id| id == key) { return Some(PoolInput::Storage); }
+    }
+    let def = if let Some(&d) = touched.get(&key) { d } else {
+        let mut matching = (0..u.prog.defs.len() as u32).map(DefId)
+            .filter(|&d| !matches!(u.prog.def(d).kind, DefKind::Prim(_)) && pool_definition_key(u, d, anchors) == Some(key));
+        let def = matching.next()?;
+        if matching.next().is_some() { return None; }
+        def
+    };
+    Some(if kind == Layout && matches!(u.prog.def(def).kind, DefKind::Const | DefKind::AssocConst | DefKind::AnonConst) {
+        PoolInput::TypeConst(def)
+    } else { PoolInput::Definition(def) })
+}
+
+fn bind_pool_body(u: &mut Unit, b: &Bridge, slot: u32, hit: &Installed, anchors: &crate::dirs::Anchors,
+    touched: &HashMap<Digest32, DefId>) -> Result<(), &'static str> {
+    let a = b.ready_arena().ok_or(MISSING)?;
+    let owner = b.symbol(slot).and_then(|s| a.lookup(&s)).ok_or(MISSING)?;
+    let cert = &hit.object.proof;
+    let mut inputs = Vec::new();
+    for r in cert.reads() {
+        let (key, subject) = match r.subject {
+            Subject::Key(k) => (k, k),
+            Subject::Symbolic(k) if matches!(r.kind, ReadKind::FoldedLoad | ReadKind::Allocator) => (k, k),
+            Subject::InlineOnly(sym) if b.slot(sym).is_none() => {
+                // index_body walked the complete identity before accepting
+                // this install. An edit need not open unrelated source here.
+                inputs.push((sym, PoolInput::IndexedProof));
+                continue;
+            }
+            _ => continue,
+        };
+        let input = pool_input(u, b, hit, r.kind, subject, anchors, touched).ok_or(MISSING)?;
+        inputs.push((key, input));
+    }
+    let entry = hit.object.entry().ok_or(MISSING)?;
+    let mut reload = u.pool_reload(slot, hit.code, entry.selection()).map_err(|_| MISSING)?;
+    for (key, input) in inputs { reload.input(key, input); }
+    reload.bind_validated(&entry, cert, a, owner, |r| b.slot(a.sym(r))).map_err(|_| MISSING)
+}
+
+pub(super) enum PoolBindings {
+    Bound(Vec<u32>),
+    NeedSlots(Vec<u32>),
+}
+
+/// Identify any missing local identities before touching the installed
+/// dependencies. The reload worker can then select their sources off-owner.
+pub(super) fn pool_bind_affected(u: &mut Unit, files: &[u32], defs: &[DefId], names: bool, impls: bool) -> Result<PoolBindings, &'static str> {
+    let Some(b) = u.hydrate.pool_bridge().cloned() else { return Ok(PoolBindings::Bound(Vec::new())) };
+    let arena = b.ready_arena().ok_or(MISSING)?;
+    let anchors = crate::dirs::Anchors::current(&crate::std_dir());
+    let mut keys = Vec::new();
+    let mut touched = HashMap::default();
+    for &d in defs {
+        if let Some(key) = pool_definition_key(u, d, &anchors) {
+            if touched.insert(key, d).is_some_and(|old| old != d) { return Err(MISSING); }
+            keys.push(key);
+        } else if u.prog.codedb_generation().is_some() { return Err(MISSING); }
+    }
+    for &file in files {
+        keys.extend(file_keys(&u.prog.file_paths[file as usize], &anchors));
+        keys.extend(interface_keys(u, u.prog.file_crate[file as usize]));
+    }
+    // Work in generation ordinals here. The edited front may not contain
+    // a single caller yet. Unknown owners must still be checked.
+    let hidden = if let Some(db) = u.pool_reader().filter(|_| names) {
+        let crates = &db.root().recipe.crates;
+        let mut changed = Vec::new();
+        for &file in files {
+            let id = u.pool_logical(u.prog.file_crate[file as usize]).ok_or(MISSING)?;
+            let k = crates.iter().position(|c| c.id.logical == id.0).ok_or(MISSING)?;
+            changed.push(k as u32);
+        }
+        crates.iter().enumerate().filter(|(k, _)| changed.iter().all(|&d| db.sees(*k as u32, d) == Some(false)))
+            .map(|(_, c)| c.id.logical).collect::<HashSet<_>>()
+    } else { HashSet::default() };
+    let mut work = u.slots_of_defs(defs.iter().copied());
+    let mut roots = Vec::new();
+    pool_index(u, |p| {
+        for key in &keys {
+            if let Some(v) = p.by_owner.get(key) { work.extend(v); }
+            if let Some(v) = p.struct_by_key.get(key) { roots.extend(v.iter().map(|&(_, s)| s)); }
+        }
+        if names {
+            // A new blanket impl has no previous DefId. Prior negative
+            // answers and specialization/lookup reads are dependencies too.
+            for &(kind, slot) in p.struct_by_key.values().flatten() {
+                if !(impls && impl_query(kind) || matches!(kind, ReadKind::NameLookup | ReadKind::CoarseInterface)) { continue; }
+                let owner = b.symbol(slot).and_then(|s| arena.lookup(&s)).map(|r| arena.krate(r));
+                if owner.is_some_and(|id| hidden.contains(&id)) { continue; }
+                roots.push(slot);
+            }
+        }
+        work.extend_from_slice(&roots);
+        let mut seen = HashSet::default();
+        while let Some(slot) = work.pop() {
+            if !seen.insert(slot) { continue; }
+            if let Some(v) = b.symbol(slot).and_then(|s| p.struct_by_sym.get(&s)) {
+                work.extend(v);
+                roots.extend_from_slice(v);
+            }
+            work.extend(u.copies_of(slot).iter().copied());
+            if let Some(id) = u.fns[slot as usize].alias_of() { work.push(id); }
+            if let Some(v) = u.aliased_by.get(&slot) { work.extend(v); }
+        }
+        work.extend(seen);
+    });
+    work.sort_unstable();
+    let missing: Vec<_> = work.iter().copied().filter(|&slot|
+        matches!(*u.fns[slot as usize].key(), FnKey::Glue(jit::GLUE_UNNAMED, _))).collect();
+    if !missing.is_empty() {
+        // A published key is immutable. A contradictory entry could
+        // never make progress by requesting the same slot again.
+        if u.pool_reader().is_none() || missing.iter().any(|&s| u.published_slot_key(s).is_some()) { return Err(MISSING); }
+        return Ok(PoolBindings::NeedSlots(missing));
+    }
+    crate::zone_alloc::with_transient_job("pool reload binding", u.session.runtime.burst_arena, || {
+        for slot in work {
+            let Some(hit) = b.installed(slot) else { continue };
+            if u.fns[slot as usize].code != hit.code { continue; }
+            if pool_index(u, |p| p.pending.contains(&(slot, hit.code))) == Some(true) {
+                bind_pool_body(u, &b, slot, hit, &anchors, &touched)?;
+            }
+        }
+        Ok::<_, &'static str>(())
+    })?;
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(PoolBindings::Bound(roots))
+}
+
+pub(super) fn pool_readers(u: &Unit, files: &[u32], defs: &[DefId], visible: &[bool]) -> Vec<u32> {
+    // Analysis can discover secondary layout and const changes. Match
+    // them to slotless readers as well, outside the installed-index lock.
+    let keys = if u.hydrate.pool_bridge().is_some() {
+        let anchors = crate::dirs::Anchors::current(&crate::std_dir());
+        defs.iter().filter(|&&d| u.prog.has_def(d)).filter_map(|&d| pool_definition_key(u, d, &anchors)).collect::<Vec<_>>()
+    } else { Vec::new() };
+    pool_index(u, |p| {
+        let mut roots = Vec::new();
+        for &file in files {
+            if let Some(v) = p.files.get(&u.prog.first_version(file)) { roots.extend_from_slice(v); }
+        }
+        for (&krate, v) in &p.interfaces {
+            if visible[krate as usize] { roots.extend_from_slice(v); }
+        }
+        for d in defs {
+            if let Some(v) = p.definitions.get(d) { roots.extend_from_slice(v); }
+        }
+        for key in keys {
+            if let Some(v) = p.struct_by_key.get(&key) {
+                roots.extend(v.iter().map(|&(_, slot)| slot));
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        roots
+    }).unwrap_or_default()
+}
+
 /// A frame's slot runs text the program no longer has (JP-L F2): a fn an edit removed or
 /// replaced (its def stays in a version of its file that is no longer current), or a closure or
 /// coroutine inside one, up the chain of its parents; a twin as its slot. Or a closure a patch
@@ -18,7 +777,7 @@ pub(crate) fn retired_text(u: &Unit, id: u32) -> Option<String> {
         if let Some(&(gen, why)) = u.kept_old.get(&s) {
             return Some(format!("in the code patch gen {gen} kept it on ({why})"));
         }
-        match &u.fns[s as usize].key {
+        match u.fns[s as usize].key() {
             FnKey::Inst(d, _) => {
                 // (a body-local definition is in its skeleton owner's text: named by it, not opened)
                 let d = &d.skeleton();
@@ -54,7 +813,7 @@ pub(super) fn retired_in(u: &Unit, t: TyId, depth: u32) -> Option<String> {
 /// came from a call (its parent's code ran and called it), it has code, then by slot.
 pub(super) fn closure_rank(u: &Unit, k: u32) -> u64 {
     let f = &u.fns[k as usize];
-    ((!f.first_by_call.load(Ordering::Acquire)) as u64) << 33 | ((!f.compiled) as u64) << 32 | k as u64
+    ((!f.is_first_by_call(Ordering::Acquire)) as u64) << 33 | ((!f.is_compiled()) as u64) << 32 | k as u64
 }
 
 /// retired_in with the rank of what it found (closure_rank; a fn item or an unnamed closure after
@@ -76,7 +835,7 @@ pub(super) fn retired_hit(u: &Unit, t: TyId, depth: u32) -> Option<(String, u64)
         FnDef(d, args, _) => if gone(d) { Some((format!("`{}`, of text an edit retired", u.prog.def_path(d)), UNNAMED)) } else { any(args) },
         Closure(file, expr, c) => {
             if u.kept_at.contains(&(file, expr)) {
-                let kept = u.kept_old.iter().filter(|e| matches!(u.fns[*e.0 as usize].key, FnKey::Closure(f, x, _) if (f, x) == (file, expr))).min_by_key(|e| *e.0);
+                let kept = u.kept_old.iter().filter(|e| matches!(*u.fns[*e.0 as usize].key(), FnKey::Closure(f, x, _) if (f, x) == (file, expr))).min_by_key(|e| *e.0);
                 return Some(match kept {
                     Some((k, (gen, why))) => (format!("{}, which patch gen {gen} kept on its old code ({why})", slot_shown(u, *k)), closure_rank(u, *k)),
                     None => ("a closure a patch kept on its old code".to_string(), UNNAMED),
@@ -85,7 +844,7 @@ pub(super) fn retired_hit(u: &Unit, t: TyId, depth: u32) -> Option<(String, u64)
             match tys.kind(c.parent_args).clone() {
                 FnDef(d, _, _) if gone(d) => {
                     // (a closure has a slot per parent slot that lowered it: the one with code)
-                    let slot = u.closures_of_files(&[file]).into_iter().filter(|&k| matches!(u.fns[k as usize].key, FnKey::Closure(f, e, _) if (f, e) == (file, expr))).min_by_key(|&k| (!u.fns[k as usize].compiled, k));
+                    let slot = u.closures_of_files(&[file]).into_iter().filter(|&k| matches!(*u.fns[k as usize].key(), FnKey::Closure(f, e, _) if (f, e) == (file, expr))).min_by_key(|&k| (!u.fns[k as usize].is_compiled(), k));
                     return Some(match slot {
                         Some(k) => (format!("{}, of text an edit retired", slot_shown(u, k)), closure_rank(u, k)),
                         None => (format!("a closure of `{}`, of text an edit retired", u.prog.def_path(d)), UNNAMED),
@@ -102,6 +861,10 @@ pub(super) fn retired_hit(u: &Unit, t: TyId, depth: u32) -> Option<(String, u64)
     }
 }
 
+pub(super) fn twins_of(u: &Unit, s: u32) -> impl Iterator<Item = u32> {
+    crate::sandbox::twin_of(u, s).into_iter().chain(crate::ctfe_twin::twin_of(u, s)).chain(u.plain_twin_of(s))
+}
+
 /// Slot `s`'s hosts: the slots whose code took its body in, as a copy (`inlined_into`) or as an
 /// answer read from it without a copy (`facts`: a callee's nocapture or nounwind answer,
 /// Unit::fact_deps). A change of its body builds them again, as their next call needs: a caller's
@@ -116,7 +879,7 @@ pub(super) fn retired_hit(u: &Unit, t: TyId, depth: u32) -> Option<(String, u64)
 /// Once every direct callee is built or linked, their own lists carry the chain and the file is
 /// not asked.
 pub(super) fn hosts_of(u: &Unit, s: u32, facts: &crate::fxhash::HashMap<u32, Vec<u32>>) -> Vec<u32> {
-    let mut v = u.fns[s as usize].history().inlined_into.clone();
+    let mut v = u.copies_of(s).into_owned();
     let coarse = !u.fact_deps.summary_file_hosts.is_empty();
     if facts.get(&s).is_none() && !coarse {
         return v;
@@ -140,7 +903,7 @@ fn slot_source_file(u: &Unit, mut s: u32) -> Option<u32> {
         if s as usize >= u.fns.len() {
             return None;
         }
-        match &u.fns[s as usize].key {
+        match u.fns[s as usize].key() {
             FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => s = *b,
             FnKey::Inst(d, _) => return Some(u.prog.def(*d).file),
             FnKey::Closure(file, ..) => return Some(*file),
@@ -154,13 +917,31 @@ fn slot_source_file(u: &Unit, mut s: u32) -> Option<u32> {
 /// order): one pass per patch.
 pub(super) fn fact_readers(u: &Unit) -> crate::fxhash::HashMap<u32, Vec<u32>> {
     let mut m: crate::fxhash::HashMap<u32, Vec<u32>> = Default::default();
-    for deps in [&u.fact_deps.nocapture, &u.fact_deps.nounwind, &u.fact_deps.ip_summary] {
+    let summaries = u.summary_deps();
+    for deps in [&summaries.nocapture, &summaries.nounwind] {
         for (&caller, deps) in deps {
             for &d in deps {
-                m.entry(d).or_default().push(caller);
+                if let Some(slot) = u.resolve_callee(d).as_slot() {
+                    if slot != caller { m.entry(slot).or_default().push(caller); }
+                }
             }
         }
     }
+    for (&caller, deps) in &u.fact_deps.ip_summary {
+        for &d in deps { m.entry(d).or_default().push(caller); }
+    }
+    pool_index(u, |p| {
+        for (&s, hosts) in &p.hosts { m.entry(s).or_default().extend_from_slice(hosts); }
+        // Rollback restores the old code word. Staging may already have
+        // consumed its reverse copies, so recover them from the forward list.
+        for &(host, at) in p.installed.keys() {
+            if u.fns[host as usize].code != at { continue; }
+            for &s in u.fact_deps.inlined_of(host) { m.entry(s).or_default().push(host); }
+            if let FnKey::Plain(base) = *u.fns[host as usize].key() {
+                if u.fns[base as usize].is_borrowed() { m.entry(host).or_default().push(base); }
+            }
+        }
+    });
     for v in m.values_mut() {
         v.sort_unstable();
         v.dedup();
@@ -176,13 +957,14 @@ pub(super) fn fact_readers(u: &Unit) -> crate::fxhash::HashMap<u32, Vec<u32>> {
 /// before the pairing, it may have taken the copy in again). Not the old closures of the rebuilt
 /// parents (rebound: their code is a forwarder; kept: their own old code) nor those parents (their
 /// new code lowers the new closures).
-pub(super) fn rebound_hosts(u: &Unit, rebind: &[(u32, u32)], rebuilt: &[u32]) -> Vec<u32> {
-    let parent = |c: u32| match u.fns[c as usize].key { FnKey::Closure(_, _, p) => Some(p), _ => None };
+pub(super) fn rebound_hosts(u: &mut Unit, rebind: &[(u32, u32)], rebuilt: &[u32]) -> Vec<u32> {
+    u.fold_linked_copies();
+    let parent = |c: u32| match *u.fns[c as usize].key() { FnKey::Closure(_, _, p) => Some(p), _ => None };
     let olds: Vec<u32> = u.closures_of_slots(rebuilt.iter().copied()).into_iter().filter(|&c| !lowered_now(u, c)).chain(rebind.iter().map(|x| x.0)).collect();
     let mut seen: crate::fxhash::HashSet<u32> = olds.iter().copied().collect();
     seen.extend(olds.iter().filter_map(|&c| parent(c)));
     for &(o, _) in rebind {
-        u.fns[o as usize].patched.store(true, Ordering::Relaxed);
+        jit::mark_patched(u, o);
     }
     let mut hosts = Vec::new();
     let mut work: Vec<u32> = rebind.iter().map(|x| x.0).collect();
@@ -191,9 +973,7 @@ pub(super) fn rebound_hosts(u: &Unit, rebind: &[(u32, u32)], rebuilt: &[u32]) ->
         let mut deps = hosts_of(u, s, &facts);
         // (a rebound version's own twins are other builds of its old body, not hosts)
         if !rebind.iter().any(|x| x.0 == s) {
-            deps.extend(crate::sandbox::twin_of(u, s));
-            deps.extend(crate::ctfe_twin::twin_of(u, s));
-            deps.extend(u.plain_twin_of(s));
+            deps.extend(twins_of(u, s));
         }
         for d in deps {
             if seen.insert(d) {
@@ -220,7 +1000,7 @@ pub(super) fn key_types(u: &Unit, slot: u32) -> Vec<TyId> {
         if s as usize >= u.fns.len() {
             break;
         }
-        match &u.fns[s as usize].key {
+        match u.fns[s as usize].key() {
             FnKey::Inst(_, args) => return args.clone(),
             FnKey::Shim(sh) => return sh.args.clone(),
             FnKey::Glue(_, t) => return vec![*t],
@@ -269,6 +1049,9 @@ pub(super) fn stored_in_objects(u: &Unit, ty_hit: &dyn Fn(TyId) -> Option<(Strin
         let a = *a;
         if lowered.contains(&a) || !made.is_made(u, &cached, a) {
             continue;
+        }
+        if let Some((src, _)) = pool_index(u, |p| p.vtables.get(&a).copied()).flatten() {
+            if let Some((h, _)) = ty_hit(src) { return Some((object_type_name(u, src), h)); }
         }
         thunks.clear();
         crate::syms::data_thunks(u, a, &mut thunks);
@@ -363,7 +1146,7 @@ pub(super) fn kept_stored(u: &Unit) -> Option<String> {
 pub(super) fn closure_owner_def(u: &Unit, c: u32) -> Option<DefId> {
     let mut s = c;
     for _ in 0..64 {
-        match &u.fns[s as usize].key {
+        match u.fns[s as usize].key() {
             FnKey::Closure(_, _, p) => s = *p,
             FnKey::Sandbox(t) | FnKey::Plain(t) | FnKey::Ctfe(t) => s = *t,
             // (a body-local definition's owning fn is its skeleton owner)
@@ -382,7 +1165,7 @@ pub(super) fn closure_owner_def(u: &Unit, c: u32) -> Option<DefId> {
 /// entry). The rebind blocks pair state-A closures of a rebuilt parent with its others, and
 /// kept_retired is the complement.
 pub(crate) fn lowered_now(u: &Unit, c: u32) -> bool {
-    let FnKey::Closure(file, _, _) = u.fns[c as usize].key else { return false };
+    let FnKey::Closure(file, _, _) = *u.fns[c as usize].key() else { return false };
     closure_owner_def(u, c).is_some_and(|d| {
         let now = u.prog.def(d).file;
         now == file && u.prog.is_current_version(now)
@@ -542,7 +1325,7 @@ pub(super) fn closure_name(u: &Unit, file: u32, e: u32, owner: Option<(DefId, &[
 pub(super) fn stored_vtable_type_name(u: &Unit, a: u64) -> Option<String> {
     let mut thunks = Vec::new();
     crate::syms::data_thunks(u, a, &mut thunks);
-    let keys = || thunks.iter().map(|&s| &u.fns[s as usize].key);
+    let keys = || thunks.iter().map(|&s| u.fns[s as usize].key());
     if let Some(t) = keys().find_map(|k| match k {
         FnKey::Glue(crate::jit::GLUE_DROP, t) => Some(*t),
         _ => None,
@@ -569,9 +1352,9 @@ pub(super) fn override_of(prog: &crate::program::Program, tcx: &crate::tcx::Tcx,
 /// its place, a library's closure by the program's closure it carries (closure_desc), anything
 /// else by its path in backticks. A closure's own name (`{closure#462}@21`) is the JIT's number.
 pub(crate) fn slot_shown(u: &Unit, s: u32) -> String {
-    match &u.fns[s as usize].key {
+    match u.fns[s as usize].key() {
         FnKey::Closure(file, e, _) => closure_desc(u, *file, *e, slot_instance(u, s), None),
-        _ => format!("`{}`", u.fns[s as usize].name),
+        _ => format!("`{}`", u.fns[s as usize].name()),
     }
 }
 
@@ -579,8 +1362,9 @@ pub(crate) fn slot_shown(u: &Unit, s: u32) -> String {
 pub(super) fn slot_instance(u: &Unit, s: u32) -> Option<(DefId, &[TyId])> {
     let mut k = s;
     for _ in 0..64 {
-        match &u.fns[k as usize].key {
-            FnKey::Closure(_, _, p) => k = *p,
+        if k as usize >= u.fns.len() { return None; }
+        match u.fns[k as usize].key() {
+            FnKey::Closure(_, _, p) | FnKey::Plain(p) | FnKey::Sandbox(p) | FnKey::Ctfe(p) => k = *p,
             FnKey::Inst(d, args) => return Some((*d, args)),
             _ => return None,
         }
@@ -673,6 +1457,7 @@ pub(super) fn ty_adts(u: &Unit, t: TyId, out: &mut Vec<DefId>, depth: u32) {
 /// This module's part of reload::reset_statics.
 pub(super) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
+    reset(&POOL_UNITS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&UNLOWERED_PARENTS, std::sync::atomic::AtomicU64::new(0));
 }
 

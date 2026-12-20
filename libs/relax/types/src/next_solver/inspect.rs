@@ -88,7 +88,7 @@ impl Probe {
     }
 }
 pub struct GoalEvaluation {
-    pub uncanonicalized_goal: Goal, pub orig_values: Vec<GenericArg>, pub final_revision: Probe, pub result: QueryResult, pub required_depth: super::search_graph::RequiredDepth,
+    pub uncanonicalized_goal: Goal, pub orig_values: Vec<GenericArg>, pub final_revision: std::sync::Arc<Probe>, pub result: QueryResult, pub required_depth: super::search_graph::RequiredDepth,
 }
 #[derive(Default)]
 pub(crate) struct ProofTreeBuilder { state: Option<Option<Probe>> }
@@ -179,7 +179,7 @@ impl EvaluationStepBuilder {
 
 pub struct InspectGoal<'a, 'tcx> {
     pub infcx: &'a InferCtxt<'tcx>, pub prog: &'a crate::program::Program, pub goal: Goal, orig_values: Vec<GenericArg>, prev_universe: UniverseIndex,
-    final_revision: Probe, pub result: Result<Certainty, NoSolution>,
+    final_revision: std::sync::Arc<Probe>, pub result: Result<Certainty, NoSolution>,
 }
 pub struct InspectCandidate<'a, 'tcx> {
     pub goal: &'a InspectGoal<'a, 'tcx>, pub kind: &'a ProbeKind, steps: Vec<&'a ProbeStep>,

@@ -67,7 +67,7 @@ fn settle_rebuild_segregates_slot_lifetimes() {
             let id = u.fn_id(FnKey::Inst(def, vec![]));
             if i < 8 {
                 assert!(unsafe { spec_build(up, id) });
-                assert!(u.fns[id as usize].spec.is_some(), "real speculative build for {name}");
+                assert!(u.fns[id as usize].meta().spec.is_some(), "real speculative build for {name}");
             } else {
                 let (code, map, relocs) = unsafe { compile_fn(up, id) }.unwrap();
                 u.install(id, &code, &relocs, map.clone(), 0).unwrap();
@@ -95,8 +95,12 @@ fn settle_rebuild_segregates_slot_lifetimes() {
         let mut populated = [false; 8];
         for f in u.fns.iter() {
             check((f as *const FnEntry).cast(), 1, "fns chunk");
-            check(f.name.as_ptr(), f.name.len(), "name");
-            match &f.key {
+            if let Some(m) = &f.meta {
+                check((&**m as *const crate::jit::FnCompilerMeta).cast(), 1, "compiler state");
+                if let Some(b) = &m.build { check((&**b as *const crate::jit::FnBuildState).cast(), 1, "build state"); }
+            }
+            check(f.name().as_ptr(), f.name().len(), "name");
+            match f.key() {
                 FnKey::Inst(_, args) | FnKey::Shim(ShimInstance { args, .. }) => {
                     populated[0] |= !args.is_empty();
                     check(args.as_ptr().cast(), args.capacity(), "key");
@@ -106,31 +110,31 @@ fn settle_rebuild_segregates_slot_lifetimes() {
             let map = |m: &PcMap| {
                 if let Some(p) = m.own_ptr() { check(p, m.bytes(), "pc map"); }
             };
-            populated[1] |= f.pc_map.bytes() != 0;
-            map(&f.pc_map);
-            if let Some(h) = &f.history {
+            populated[1] |= f.meta().pc_map.bytes() != 0;
+            map(&f.meta().pc_map);
+            if let Some(h) = &f.meta().history {
                 populated[2] |= !h.prev.is_empty() || !h.retired.is_empty();
                 check((&**h as *const SlotHistory).cast(), 1, "history");
                 check(h.prev.as_ptr().cast(), h.prev.capacity(), "previous versions");
                 check(h.retired.as_ptr().cast(), h.retired.capacity(), "retired versions");
-                check(h.inlined_into.as_ptr().cast(), h.inlined_into.capacity(), "inlining callers");
+                for (p, bytes) in h.copy_storage() { check(p, bytes, "inlining callers"); }
                 for p in &h.prev { map(&p.2); }
                 for p in &h.retired { map(&p.2); }
             }
-            populated[3] |= !f.calls.is_empty();
-            populated[4] |= !f.rir_refs.is_empty();
-            check(f.calls.as_ptr().cast(), f.calls.len(), "calls");
-            check(f.rir_refs.as_ptr().cast(), f.rir_refs.len(), "RIR refs");
-            if let Some(e) = &f.build_err {
+            populated[3] |= !f.meta().calls.is_empty();
+            populated[4] |= !f.meta().rir_refs.is_empty();
+            check(f.meta().calls.as_ptr().cast(), f.meta().calls.len(), "calls");
+            check(f.meta().rir_refs.as_ptr().cast(), f.meta().rir_refs.len(), "RIR refs");
+            if let Some(e) = &f.meta().build_err {
                 populated[5] = true;
                 check(e.as_ptr(), e.len(), "build error");
             }
-            if let Some(s) = &f.spec {
+            if let Some(s) = &f.meta().spec {
                 populated[6] |= !s.code.is_empty();
-                populated[7] |= !s.map.is_empty() && !s.relocs.is_empty();
+                populated[7] |= s.map.bytes() != 0 && !s.relocs.is_empty();
                 check((&**s as *const SpecCode).cast(), 1, "spec");
                 check(s.code.as_ptr(), s.code.capacity(), "spec code");
-                check(s.map.as_ptr().cast(), s.map.capacity(), "spec map");
+                if let Some(p) = s.map.own_ptr() { check(p, s.map.bytes(), "spec map"); }
                 check(s.relocs.as_ptr().cast(), s.relocs.capacity(), "spec relocations");
             }
         }
@@ -159,7 +163,7 @@ fn settle_rebuild_segregates_slot_lifetimes() {
         let after_fields = check_slots(&u);
         assert!(!after_fields[5], "rebuild clears build errors");
         assert!(after_fields[..5].iter().chain(&after_fields[6..]).all(|p| *p));
-        assert!(u.fns.iter().all(|f| f.rir.is_none()), "replace drops disposable RIR");
+        assert!(u.fns.iter().all(|f| f.meta().rir.is_none()), "replace drops disposable RIR");
         assert!(settle_rebuild::replaced_fronts_alive().is_empty(), "nothing may keep the replaced front state alive");
         crate::zone_alloc::compiler_hand_back();
     });
@@ -180,7 +184,7 @@ fn settle_rebuild_segregates_slot_lifetimes() {
     crate::owner::call(crate::owner::Class::Program, || {
         let fields = check_slots(&u);
         assert!(fields[..5].iter().chain(&fields[6..]).all(|p| *p), "slot fields survive a rebuild from the stored image");
-        assert!(u.fns.iter().all(|f| f.rir.is_none()));
+        assert!(u.fns.iter().all(|f| f.meta().rir.is_none()));
     });
     // The isolated process owns the runtime globals; no workers survive the child.
     std::mem::forget(u);
@@ -194,6 +198,19 @@ fn settle_rebuild_segregates_slot_lifetimes() {
 #[test]
 fn settle_rebuild_covers_a_crate_added_at_run_time() {
     isolated_test!(settle_rebuild_covers_a_crate_added_at_run_time);
+    settle_rebuild_over_an_added_crate(false);
+}
+
+/// The same once a domain's load brought the crate under the open cache (register_for_domain
+/// extends its tables): the rebuild records the image from the boot's prefix of those tables.
+/// It was refused ("the cache does not describe the boot's crates").
+#[test]
+fn settle_rebuild_covers_a_crate_a_domain_registered() {
+    isolated_test!(settle_rebuild_covers_a_crate_a_domain_registered);
+    settle_rebuild_over_an_added_crate(true);
+}
+
+fn settle_rebuild_over_an_added_crate(registered: bool) {
     std::env::set_var("RELAX_CACHE", "on");
     crate::borrowck::lazy::disable_gandalf();
     let dir = std::env::temp_dir().join(format!("relax-added-crate-{}", std::process::id()));
@@ -235,7 +252,7 @@ fn settle_rebuild_covers_a_crate_added_at_run_time() {
     fn named(u: &Unit, name: &str) -> Option<DefId> {
         (0..u.prog.defs.len()).map(|d| DefId(d as u32)).find(|&d| u.prog.name(d) == name)
     }
-    let slot = crate::owner::call(crate::owner::Class::Program, || {
+    crate::owner::call(crate::owner::Class::Program, || {
         let cache = crate::cache::Cache::open(&u, crate::cache::Mode::On).unwrap();
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         // the domain's crate, loaded into the running program
@@ -245,6 +262,13 @@ fn settle_rebuild_covers_a_crate_added_at_run_time() {
         }];
         let loaded = unsafe { crate::modules::add_crates(up, &new, false, None) }.unwrap_or_else(|e| panic!("the crate did not load: {e:?}"));
         assert!(loaded.errs.is_empty(), "{:?}", loaded.errs);
+    });
+    if registered {
+        // (as a domain's load does, off the owner and before the crate's code is built)
+        unsafe { crate::cache::register_dynamic_crate(up, 1) }.expect("the domain's crate registers");
+        assert!(crate::owner::load(|| u.cache.as_ref().is_some_and(|c| c.covers_crate(1))), "the cache covers the added crate");
+    }
+    let slot = crate::owner::call(crate::owner::Class::Program, || {
         let id = u.fn_id(FnKey::Inst(named(&u, "added_value").expect("the added crate's fn"), vec![]));
         let (code, map, relocs) = unsafe { compile_fn(up, id) }.unwrap();
         u.install(id, &code, &relocs, map, 0).unwrap();
@@ -261,7 +285,7 @@ fn settle_rebuild_covers_a_crate_added_at_run_time() {
         assert_eq!(u.prog.crates.len(), 2, "the rebuilt program has the added crate");
         assert_eq!(u.prog.syms.str(u.prog.crates[1].name), "settle_added");
         assert!(named(&u, "Part").is_some_and(|d| u.prog.file_paths[u.prog.def(d).file as usize].ends_with("part.rs")));
-        assert!(u.fns.iter().all(|f| f.rir.is_none()), "replace drops disposable RIR");
+        assert!(u.fns.iter().all(|f| f.meta().rir.is_none()), "replace drops disposable RIR");
         // the added crate's code compiles from the rebuilt program
         unsafe { compile_fn(up, slot) }.expect("the added crate's fn compiles after the rebuild");
     });
@@ -275,6 +299,93 @@ fn settle_rebuild_covers_a_crate_added_at_run_time() {
     }
     assert_eq!(settle_rebuild::encodes(), encodes + 1, "a rebuild of a program the store holds encodes nothing");
     assert!(crate::pmhost::world_alive(), "the rebuild leaves the world alive");
+    // The isolated process owns the runtime globals; no workers survive the child.
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A settle rebuild keeps each crate's graph node: code built after the replace folds the TypeId
+/// code built before it folded. A collected image holds no node (Program::restore_collected_batch)
+/// and the restored crates had none, so their definitions' identities hashed the crates' names and
+/// roots instead (stable::crate_ident): a value boxed as `dyn Any` before the rebuild failed
+/// `downcast_mut` in code built after it (Cx::get_global's unwraps, tens of seconds into a run).
+#[test]
+fn settle_rebuild_keeps_crate_nodes_and_type_ids() {
+    isolated_test!(settle_rebuild_keeps_crate_nodes_and_type_ids);
+    std::env::set_var("RELAX_CACHE", "on");
+    crate::borrowck::lazy::disable_gandalf();
+    let dir = std::env::temp_dir().join(format!("relax-settle-node-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::dirs::set_relax_dir(dir.join("run"));
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"settle_node\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
+    let id_of = "unsafe { intrinsics_mem::type_id::<Global>() ^ intrinsics_mem::type_id_hi::<Global>() }";
+    std::fs::write(dir.join("lib.rs"), format!("#![no_std]\npub struct Global {{ pub n: u32 }}\n\
+        mod intrinsics_mem {{ extern \"relax-intrinsic\" {{ pub fn type_id<T>() -> u64; pub fn type_id_hi<T>() -> u64; }} }}\n\
+        pub fn before(out: &mut u64) {{ *out = {id_of}; }}\npub fn after(out: &mut u64) {{ *out = {id_of}; }}\n")).unwrap();
+    let mut session = crate::Session::default();
+    session.options.ctfe = crate::options::Ctfe::Off;
+    let session = std::sync::Arc::new(session);
+    let cfg = crate::cfg::CfgSet::host(&session, &[]);
+    let root = dir.join("lib.rs").to_string_lossy().into_owned();
+    let pre = vec![crate::preload::PreCrate {
+        is_bin: false, harness: false,
+        name: "settle_node".into(), root: root.clone(), edition: 2021,
+        cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![],
+    }];
+    settle_rebuild::remember_boot(&pre);
+    let _compiler = crate::zone_alloc::compiler();
+    let mut prog = Program::new(&session);
+    prog.record_front = true;
+    prog.front_sink = Some(crate::cache::FrontSink::for_dir(&crate::dirs::cache_dir()));
+    // the crate's node, as a run's graph gives it (run.rs)
+    const NODE: u128 = 0x5e77_1e00_0000_0000_0000_0000_0000_00de;
+    prog.set_crate_env(pre[0].key(), std::sync::Arc::new(crate::crates::CrateEnv::from_recorded("settle_node", NODE, 7, &[])));
+    prog.preload(pre.clone());
+    prog.load_crate("settle_node", &root, 2021, cfg, vec![]).unwrap();
+    prog.resolve_imports();
+    assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+    crate::cache::ColdFront::default().finish_in(&mut prog, crate::dirs::cache_dir());
+    let mut tcx = Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, 0);
+    let up = &mut *u as *mut Unit;
+    fn named(u: &Unit, name: &str) -> DefId {
+        (0..u.prog.defs.len()).map(|d| DefId(d as u32)).find(|&d| u.prog.name(d) == name).unwrap()
+    }
+    // what slot `name` returns, built from the program the unit has now
+    let run = |name: &str| -> u64 {
+        let entry = crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let u = &mut *up;
+            let id = u.fn_id(FnKey::Inst(named(u, name), vec![]));
+            let (code, map, relocs) = compile_fn(up, id).unwrap();
+            u.install(id, &code, &relocs, map, 0).unwrap();
+            u.entry(id)
+        });
+        let mut out = 0u64;
+        unsafe { call_jit(up, entry, &mut out as *mut u64 as u64) }.unwrap_or_else(|p| panic!("JIT call panicked: {}", p.message));
+        out
+    };
+    let folded = || crate::owner::call(crate::owner::Class::Program, || {
+        let u = unsafe { &*up };
+        let ty = u.tcx.tys.intern(TyKind::Adt(named(u, "Global"), u.tcx.tys.mk_list(&[]), crate::types::RegionArgsId::EMPTY));
+        let h = crate::stable::type_hash(&u.prog, &u.tcx, ty);
+        (h as u64 ^ (h >> 64) as u64, u.prog.crates[0].node())
+    });
+    crate::owner::call(crate::owner::Class::Program, || {
+        let cache = crate::cache::Cache::open(&u, crate::cache::Mode::On).unwrap();
+        u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
+    });
+    let (id, node) = folded();
+    assert_eq!(node, Some(NODE));
+    assert_eq!(run("before"), id, "code folds the program's TypeId");
+    FIRST_PRESENT.store(true, Ordering::Release);
+    match settle_rebuild::run(up, false) {
+        settle_rebuild::Outcome::Done => {}
+        o => panic!("settle rebuild did not replace: {}", o.why()),
+    }
+    assert_eq!(folded(), (id, Some(NODE)), "the rebuilt program keeps the crate's node and its TypeIds");
+    assert_eq!(run("after"), id, "code built after the rebuild folds the TypeId code built before it folded");
     // The isolated process owns the runtime globals; no workers survive the child.
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
@@ -364,7 +475,7 @@ fn settle_rebuild_keeps_coroutines() {
         crate::owner::call(crate::owner::Class::Program, || {
             let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
             for ((&ty, &slot), coroutine) in types.iter().zip(&slots).zip([false, true]) {
-                assert_eq!(u.fns[slot as usize].key, FnKey::Inst(method, vec![ty]), "the slot keeps its key");
+                assert_eq!(*u.fns[slot as usize].key(), FnKey::Inst(method, vec![ty]), "the slot keeps its key");
                 assert_eq!(ty, closure_ty(&u.tcx, exprs[coroutine as usize]), "the key's type keeps its id in the new interner");
                 assert_eq!(u.tcx.is_coroutine(ty), coroutine, "after the {round} rebuild: the {} type of a slot made before it", if coroutine { "coroutine's" } else { "closure's" });
                 // a query that asks (Tcx::needs_drop: a coroutine always has its state to drop)
@@ -463,6 +574,34 @@ fn retry_foreign_settle_image(up: *mut Unit, expected: &str) {
     assert_eq!(round.tries, 2, "the other instance's image is restored once, then this one's encoded: {said:?}");
     assert!(said[0].starts_with(expected), "the image is checked before the replace: {said:?}");
     assert_eq!(settle_rebuild::encodes(), encodes + 1, "the second try encodes this instance's image");
+}
+
+#[test]
+fn settle_rebuild_preserves_crate_node_identity() {
+    isolated_test!(settle_rebuild_preserves_crate_node_identity);
+    use crate::types::{List, RegionArgsId};
+    let (dir, load) = settle_instance_loader();
+    let _compiler = crate::zone_alloc::compiler();
+    let (mut prog, tcx) = load();
+    let value = (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|&d| prog.name(d) == "value").unwrap();
+    let ty = tcx.tys.intern(TyKind::FnDef(value, List::EMPTY, RegionArgsId::EMPTY));
+    let ci = prog.def(value).krate as usize;
+    let c = &prog.crates[ci];
+    let name = prog.syms.str(c.name);
+    let key = crate::preload::crate_key(name, c.root_path(), &c.cfg);
+    let env = crate::crates::CrateEnv::from_recorded(name, 0x1234, 23, &[]);
+    prog.set_crate_env(key, std::sync::Arc::new(env));
+    assert_eq!(prog.crates[ci].node(), Some(0x1234));
+    let type_hash = crate::stable::type_hash(&prog, &tcx, ty);
+    let ident = crate::cache::cache_crate_ident(&prog, ci);
+    let (u, _) = store_settle_boot(prog, tcx);
+    crate::owner::call(crate::owner::Class::Program, || {
+        assert_eq!(u.prog.crates[ci].node(), Some(0x1234));
+        assert_eq!(crate::stable::type_hash(&u.prog, &u.tcx, ty), type_hash);
+        assert_eq!(crate::cache::cache_crate_ident(&u.prog, ci), ident);
+    });
+    std::mem::forget(u);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Two instances of a program on one cache: the store's collected image is the other instance's,
@@ -817,20 +956,20 @@ fn main() {}
         cache.mode = crate::cache::Mode::On;
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         if phase == "cold" {
-            let first = unsafe { compile_fn(up, id) }.unwrap();
+            let first = unsafe { compile_fn_with_features(up, id) }.unwrap();
             let initial = u.install(id, &first.0, &first.2, first.1.clone(), 0).unwrap();
             let mut cache = u.cache.take().unwrap();
-            cache.record_o2(&u, id, &first.0, &first.2, &first.1);
+            cache.record_o2(&u, id, &first.0, &first.2, &first.1, first.3);
             assert!(cache.pending_bytes() > 0);
             u.cache = Some(cache);
             first_slot = Some(first);
             initial_slot = Some(initial);
         } else {
             entry = Some(unsafe { ready_code_locked(up, id) }.expect("hot O3 must link on the second launch"));
-            assert!(u.fns[id as usize].o3.load(Ordering::Relaxed));
+            assert!(u.fns[id as usize].is_o3(Ordering::Relaxed));
             assert_eq!(u.stats.tier1_cached, 1);
             assert_eq!(u.stats.tier1_installed, 0, "warm linking must not rebuild O3");
-            assert!(u.fns[id as usize].rir.is_none());
+            assert!(u.fns[id as usize].meta().rir.is_none());
             assert_eq!(unsafe { (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) }, T_QUEUED);
             assert_eq!(queue::counts()[2], 0, "warm linking must not queue O3");
             assert_eq!(queue::counts()[1], 0, "warm linking must not queue O2");
@@ -859,7 +998,7 @@ fn main() {}
             let recorded = cache.stats.recorded;
             let bytes = cache.pending_bytes();
             // Simulate an O2 build finishing after O3 has installed.
-            cache.record_o2(&u, id, &first.0, &first.2, &first.1);
+            cache.record_o2(&u, id, &first.0, &first.2, &first.1, first.3);
             assert_eq!(cache.stats.recorded, recorded);
             assert_eq!(cache.pending_bytes(), bytes);
             let spill = cache.spill_take().unwrap();
@@ -927,10 +1066,10 @@ fn main() {}
         cache.mode = crate::cache::Mode::On;
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         if phase == "quit" {
-            let built = unsafe { compile_fn(up, id) }.unwrap();
+            let built = unsafe { compile_fn_with_features(up, id) }.unwrap();
             let entry = u.install(id, &built.0, &built.2, built.1.clone(), 0).unwrap();
             let mut cache = u.cache.take().unwrap();
-            cache.record_o2(&u, id, &built.0, &built.2, &built.1);
+            cache.record_o2(&u, id, &built.0, &built.2, &built.1, built.3);
             u.cache = Some(cache);
             (id, entry)
         } else {
@@ -1011,7 +1150,7 @@ fn main() {}
     });
     let compile = |id: u32| match crate::owner::call(crate::owner::Class::Program, || unsafe { compile_slot_locked(up, id, false) }) {
         Compiled::Code(c) => c,
-        Compiled::Back(_) => panic!("a nested compile builds here"),
+        Compiled::Back(_) | Compiled::FirstO3 => panic!("a nested compile builds here"),
     };
     let run = |entry: u64| {
         let mut out = 0u32;
@@ -1106,10 +1245,10 @@ fn main() {}
             // the entry that names it, so the warm link has to run its initializer
             let cache = crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap();
             u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
-            let built = unsafe { compile_fn(up, id) }.unwrap();
+            let built = unsafe { compile_fn_with_features(up, id) }.unwrap();
             let mut cache = u.cache.take().unwrap();
             cache.mode = crate::cache::Mode::On;
-            cache.record_o2(&u, id, &built.0, &built.2, &built.1);
+            cache.record_o2(&u, id, &built.0, &built.2, &built.1, built.3);
             let spill = cache.spill_take().unwrap();
             u.cache = Some(cache);
             spill
@@ -1170,7 +1309,7 @@ fn prebuild_builds_callees_that_ran_before() {
     let (ran, never) = crate::owner::call(crate::owner::Class::Program, || {
         let ran = u.fn_id(FnKey::Inst(ran, Vec::new()));
         // (as the startup image's prelink marks the callees its code inlined)
-        u.fns[ran as usize].ran_before.store(true, Ordering::Relaxed);
+        u.fns[ran as usize].set_ran_before(true, Ordering::Relaxed);
         (ran, u.fn_id(FnKey::Inst(never, Vec::new())))
     });
     FIRST_PRESENT.store(true, Ordering::Release);
@@ -1179,7 +1318,7 @@ fn prebuild_builds_callees_that_ran_before() {
         let call = |c| relax_backend::rir::RelocAt { at: 0, kind: relax_backend::rir::RelocKind::Pool64, target: relax_backend::rir::Reloc::Call(c) };
         unsafe { prebuild_callees(up, &[call(ran), call(never)], &[]) };
     }
-    let (ran, never) = crate::owner::call(crate::owner::Class::Program, || (u.fns[ran as usize].compiled, u.fns[never as usize].compiled));
+    let (ran, never) = crate::owner::call(crate::owner::Class::Program, || (u.fns[ran as usize].is_compiled(), u.fns[never as usize].is_compiled()));
     assert!(ran, "a callee that ran in the image's session is built before the install");
     assert!(!never, "a callee with no sign of having run stays lazy");
     std::mem::forget(u);
@@ -1215,9 +1354,13 @@ fn apply(x: u32) -> u32 {
 }
 fn main() { let _ = apply(4); }
 fn unrelated(x: u32) -> u32 { x + 1 }
-"#.replace("let a =", &format!("{}let a =", "let _ = x; ".repeat(50)));
-    std::fs::write(&path, &source).unwrap();
-    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "settle_test", false).unwrap();
+"#;
+    std::fs::write(&path, source).unwrap();
+    // The last closure reader can release its parent's RIR only when
+    // O1 need not keep it for inlining. A lazy body can be one token.
+    let mut session = crate::Session::default();
+    session.options.inline_src = Some(0);
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "settle_test", false).unwrap();
     let def = prog.defs.iter().enumerate().find_map(|(i, d)| {
         let id = DefId(i as u32);
         (d.krate == krate && prog.name(id) == "apply").then_some(id)
@@ -1229,11 +1372,12 @@ fn unrelated(x: u32) -> u32 { x + 1 }
     let up = &mut *u as *mut Unit;
     let (id, file, first, spill) = crate::owner::call(crate::owner::Class::Program, || {
         let id = u.fn_id(FnKey::Inst(def, Vec::new()));
+        assert!(!inline_source_wanted(&u, id, false));
         let file = u.prog.def(def).file;
-        let first = unsafe { compile_fn(up, id) }.unwrap();
+        let first = unsafe { compile_fn_with_features(up, id) }.unwrap();
         u.install(id, &first.0, &first.2, first.1.clone(), 0).unwrap();
         let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::On).unwrap();
-        cache.record(&u, id, &first.0, &first.2, &first.1);
+        cache.record(&u, id, &first.0, &first.2, &first.1, first.3);
         if cache.pending_bytes() == 0 {
             use crate::types::fold::{TypeFolder, super_fold_ty};
             struct KeyAudit(std::collections::HashSet<TyId>);
@@ -1255,11 +1399,11 @@ fn unrelated(x: u32) -> u32 { x + 1 }
                     region
                 }
             }
-            for &(callee, _) in &u.fns[id as usize].rir.as_ref().unwrap().nounwind_inputs {
+            for &(callee, _) in &u.fns[id as usize].meta().rir.as_ref().unwrap().nounwind_inputs {
                 let entry = &u.fns[callee as usize];
-                let types = match &entry.key { FnKey::Inst(_, args) => args.iter().map(|t| crate::typeck::ty_to_string(false, &u.prog, &u.tcx, *t)).collect::<Vec<_>>(), _ => Vec::new() };
-                eprintln!("settle cache input: {} {:?} {:?}", entry.name, entry.key, types);
-                if let FnKey::Inst(_, args) = &entry.key {
+                let types = match entry.key() { FnKey::Inst(_, args) => args.iter().map(|t| crate::typeck::ty_to_string(false, &u.prog, &u.tcx, *t)).collect::<Vec<_>>(), _ => Vec::new() };
+                eprintln!("settle cache input: {} {:?} {:?}", entry.name(), entry.key(), types);
+                if let FnKey::Inst(_, args) = entry.key() {
                     let mut audit = KeyAudit(Default::default());
                     for &ty in args {
                         eprintln!("settle cache arg: {ty:?}, monomorphic {}, erased {}, flags {:?}", u.tcx.tys.is_concrete(ty), u.tcx.tys.erase_regions(ty) == ty, u.tcx.tys.flags(ty));
@@ -1277,17 +1421,17 @@ fn unrelated(x: u32) -> u32 { x + 1 }
     let (mut verify, rir, calls, closure, closure_rir, mut dropped, retired) = crate::owner::call(crate::owner::Class::Program, || {
         let mut verify = crate::cache::Cache::open(&u, crate::cache::Mode::Verify).unwrap();
         assert!(matches!(verify.lookup(&mut u, id), Some(_)), "verification must have a real disk entry");
-        let rir = u.fns[id as usize].rir.as_ref().unwrap().dump();
-        let calls = u.fns[id as usize].calls.clone();
+        let rir = u.fns[id as usize].meta().rir.as_ref().unwrap().dump();
+        let calls = u.fns[id as usize].meta().calls.clone();
         let definition_body = u.tcx.typeck(&u.prog, def);
         let closure = u.fns.iter().enumerate().find_map(|(i, f)| {
-            matches!(f.key, FnKey::Closure(_, _, p) if p == id).then_some(i as u32)
+            matches!(*f.key(), FnKey::Closure(_, _, p) if p == id).then_some(i as u32)
         }).unwrap();
         unsafe { build_rir(up, closure) }.unwrap();
-        let closure_rir = u.fns[closure as usize].rir.as_ref().unwrap().dump();
+        let closure_rir = u.fns[closure as usize].meta().rir.as_ref().unwrap().dump();
         let c = unsafe { compile_fn(up, closure) }.unwrap();
         u.install(closure, &c.0, &c.2, c.1, 0).unwrap();
-        assert!(u.fns[id as usize].rir.is_none(), "last closure reader releases its installed owner");
+        assert!(u.fns[id as usize].meta().rir.is_none(), "last closure reader releases its installed owner");
         assert!(!u.has_body(id, file));
         unsafe { build_rir(up, id) }.unwrap();
         assert!(std::sync::Arc::ptr_eq(&definition_body, &u.tcx.typeck(&u.prog, def)), "settling instance storage preserves the definition query");
@@ -1298,7 +1442,7 @@ fn unrelated(x: u32) -> u32 { x + 1 }
         let unrelated = u.fn_id(FnKey::Inst(unrelated_def, Vec::new()));
         let code = unsafe { compile_fn(up, unrelated) }.unwrap();
         u.install(unrelated, &code.0, &code.2, code.1, 0).unwrap();
-        let saved_refs = std::mem::replace(&mut u.fns[id as usize].rir_refs, crate::zone_alloc::slots_with(|| vec![unrelated].into_boxed_slice()));
+        let saved_refs = std::mem::replace(&mut u.fns[id as usize].meta_mut().rir_refs, crate::zone_alloc::slots_with(|| vec![unrelated].into_boxed_slice()));
         // Pending and popped/in-flight O3 jobs both pin their input slots.
         queue::queue().lock().unwrap().push(queue::Job::O3((id, Q_CALLS, wall_ns(), 0)), wall_ns());
         TIER_ACTIVE.lock().unwrap().push(closure);
@@ -1307,51 +1451,51 @@ fn unrelated(x: u32) -> u32 { x + 1 }
         drop_completed_body(&mut u, id);
         drop_completed_body(&mut u, closure);
         unsafe { settle_drop(up) };
-        assert!(u.fns[id as usize].rir.is_some());
-        assert!(u.fns[closure as usize].rir.is_some());
-        assert!(u.fns[unrelated as usize].rir.is_some(), "queued readers pin their known callee inputs too");
-        u.fns[id as usize].rir_refs = saved_refs;
+        assert!(u.fns[id as usize].meta().rir.is_some());
+        assert!(u.fns[closure as usize].meta().rir.is_some());
+        assert!(u.fns[unrelated as usize].meta().rir.is_some(), "queued readers pin their known callee inputs too");
+        u.fns[id as usize].meta_mut().rir_refs = saved_refs;
         queue::retain(|job| !matches!(job, queue::Job::O3(_)));
         drop(active);
         assert!(reclaim_generation() > generation, "finishing the last reader must wake reclamation without a new install");
         // A suspended O1 front must keep all of its not-yet-snapshotted candidates.
-        u.fns[id as usize].building = true;
-        let saved_calls = std::mem::replace(&mut u.fns[id as usize].calls, crate::zone_alloc::slots_with(|| vec![closure].into_boxed_slice()));
+        u.fns[id as usize].set_building(true);
+        let saved_calls = std::mem::replace(&mut u.fns[id as usize].meta_mut().calls, crate::zone_alloc::slots_with(|| vec![closure].into_boxed_slice()));
         let checking = FRONT_RW.read().unwrap();
         let partial = unsafe { settle_drop(up) };
         assert!(partial.front_pending, "a busy ahead checker postpones only shared memo removal");
-        assert!(u.fns[id as usize].rir.is_some());
-        assert!(u.fns[closure as usize].rir.is_some(), "a suspended front pins its inline candidate");
-        assert!(u.fns[unrelated as usize].rir.is_none(), "an unrelated completed body need not wait for that front");
+        assert!(u.fns[id as usize].meta().rir.is_some());
+        assert!(u.fns[closure as usize].meta().rir.is_some(), "a suspended front pins its inline candidate");
+        assert!(u.fns[unrelated as usize].meta().rir.is_none(), "an unrelated completed body need not wait for that front");
         drop(checking);
-        u.fns[id as usize].calls = saved_calls;
-        u.fns[id as usize].building = false;
-        u.fns[id as usize].inflight.store(true, Ordering::Release);
+        u.fns[id as usize].meta_mut().calls = saved_calls;
+        u.fns[id as usize].set_building(false);
+        u.fns[id as usize].set_inflight(true, Ordering::Release);
         unsafe { settle_drop(up) };
-        assert!(u.fns[id as usize].rir.is_some());
-        u.fns[id as usize].inflight.store(false, Ordering::Release);
+        assert!(u.fns[id as usize].meta().rir.is_some());
+        u.fns[id as usize].set_inflight(false, Ordering::Release);
         drop_completed_body(&mut u, id);
-        assert!(u.fns[id as usize].rir.is_none(), "installation releases the completed slot immediately");
+        assert!(u.fns[id as usize].meta().rir.is_none(), "installation releases the completed slot immediately");
         assert!(!u.has_body(id, file));
         unsafe { build_rir(up, closure) }.unwrap();
-        let retired = std::sync::Arc::downgrade(u.fns[closure as usize].rir.as_ref().unwrap());
+        let retired = std::sync::Arc::downgrade(u.fns[closure as usize].meta().rir.as_ref().unwrap());
         let dropped = unsafe { settle_drop(up) };
         assert!(dropped.fns >= 1);
-        assert!(u.fns[id as usize].rir.is_none());
-        assert!(u.fns[closure as usize].rir.is_none());
+        assert!(u.fns[id as usize].meta().rir.is_none());
+        assert!(u.fns[closure as usize].meta().rir.is_none());
         assert!(retired.upgrade().is_some(), "unlinking must defer destruction until after unlocking");
         (verify, rir, calls, closure, closure_rir, dropped, retired)
     });
     dropped.release();
     crate::owner::call(crate::owner::Class::Program, || {
         assert!(retired.upgrade().is_none(), "retired RIR must actually be released off the unit lock");
-        assert_eq!(u.fns[id as usize].calls, calls);
+        assert_eq!(u.fns[id as usize].meta().calls, calls);
         assert!(!u.has_body(id, file));
         // Rebuild the closure FIRST: its compiled parent no longer has a checked body or RIR.
         unsafe { build_rir(up, closure) }.unwrap();
-        assert_eq!(u.fns[closure as usize].rir.as_ref().unwrap().dump(), closure_rir);
+        assert_eq!(u.fns[closure as usize].meta().rir.as_ref().unwrap().dump(), closure_rir);
         let rebuilt = unsafe { compile_fn(up, id) }.unwrap();
-        assert_eq!(u.fns[id as usize].rir.as_ref().unwrap().dump(), rir);
+        assert_eq!(u.fns[id as usize].meta().rir.as_ref().unwrap().dump(), rir);
         assert_eq!(rebuilt.0, first.0, "O1 machine code changed after settle");
         assert_eq!(verify.verify_entry(&u, id, &rebuilt.0, &rebuilt.2), Some(true), "cache verify after settle");
         unsafe { settle_drop(up) };
@@ -1368,9 +1512,9 @@ fn unrelated(x: u32) -> u32 { x + 1 }
     assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
     crate::owner::call(crate::owner::Class::Program, || {
         assert!(u.has_body(id, file), "reload must preserve the old closure owner");
-        u.fns[closure as usize].rir = None;
+        u.fns[closure as usize].meta_mut().rir = None;
         unsafe { build_rir(up, closure) }.unwrap();
-        assert_eq!(u.fns[closure as usize].rir.as_ref().unwrap().dump(), closure_rir);
+        assert_eq!(u.fns[closure as usize].meta().rir.as_ref().unwrap().dump(), closure_rir);
         // Unit normally lives to process exit; leak it here to avoid tearing down process-global
         // JIT workers from this test. The test process releases its executable reservation.
         std::mem::forget(u);
@@ -1449,13 +1593,13 @@ fn round42_const_and_build_cancellation_are_retryable() {
             unsafe { build_rir_mode(up, id, RirMode::Tier0) }
         }));
         assert!(result.is_err_and(|p| crate::preempt::is_preempted(&*p)));
-        assert!(!u.fns[id as usize].building);
-        assert!(u.fns[id as usize].build_err.is_none());
-        assert!(u.fns[id as usize].rir.is_none());
+        assert!(!u.fns[id as usize].is_building());
+        assert!(u.fns[id as usize].meta().build_err.is_none());
+        assert!(u.fns[id as usize].meta().rir.is_none());
         assert!(BUILD_STACK.with(|s| s.borrow().is_empty()));
         drop(writer);
         unsafe { build_rir_mode(up, id, RirMode::Tier0) }.unwrap();
-        assert!(u.fns[id as usize].rir.is_some());
+        assert!(u.fns[id as usize].meta().rir.is_some());
     });
 }
 
@@ -1761,7 +1905,7 @@ fn live_o3_split_keeps_the_saved_host_current() {
         } else {
             assert_eq!(part, saved, "the default build keeps its patched path in the function");
             let mut split = false;
-            host.pc_map.each(|off, pos| { split |= off != u32::MAX && relax_backend::rir::pos_patched(pos); true });
+            host.meta().pc_map.each(|off, pos| { split |= off != u32::MAX && relax_backend::rir::pos_patched(pos); true });
             assert!(split, "the default build has a patched path");
         }
     }
@@ -1818,7 +1962,7 @@ fn part_flag_misses_register_each_slot_once() {
         words.extend(part_trailer_words(16, trailer.len()));
         let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let ver = |u: &Unit| unsafe { (*tier_rec(&u.slots, host).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
-        set_patched(&u, early);
+        set_patched(&mut u, early);
         let mut inlined = vec![listed];
         let n = append_part_flags(&u, &code, &relocs, &mut inlined);
         assert_eq!(n, 2, "only distinct missing flags in P's range");
@@ -1827,11 +1971,11 @@ fn part_flag_misses_register_each_slot_once() {
         register_part_flags(&mut u, host, &inlined[inlined.len() - n..]);
         assert_eq!(TIER1_STATS.lock().unwrap().as_ref().unwrap().outline[&("flag miss", "absent from inlined")].0, 2);
         assert_eq!(ver(&u), 1, "a pre-set flag moves the host once");
-        set_patched(&u, late);
+        set_patched(&mut u, late);
         assert_eq!(ver(&u), 2, "a later patch moves the registered host");
         for c in [early, late] {
-            assert_eq!(u.fns[c as usize].history().copy_hosts, [host]);
-            assert_eq!(u.fns[c as usize].history().inlined_into, [host]);
+            assert_eq!(u.copy_hosts_of(c).as_ref(), [host]);
+            assert_eq!(u.copies_of(c).as_ref(), [host]);
         }
     });
     std::fs::remove_file(path).unwrap();
@@ -1875,11 +2019,11 @@ fn copy_versions_move_with_the_flags_their_code_reads() {
             relax_backend::rir::Sym { id: s.id, off: s.off + off }
         };
         let ver = |u: &Unit, id: u32| unsafe { (*tier_rec(&u.slots, id).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
-        set_patched(&u, early);
+        set_patched(&mut u, early);
         let reads = [at(&u, early, PATCH_FLAG_OFF), at(&u, late, PATCH_FLAG_OFF), at(&u, hot, COPY_VER_OFF)];
         note_guard_reads(&mut u, reads.into_iter());
         assert_eq!(ver(&u, hot), 1, "a callee patched before the install is caught at it");
-        set_patched(&u, late);
+        set_patched(&mut u, late);
         assert_eq!(ver(&u, hot), 2, "a callee patched after the install moves the version at the patch");
         let reads = [at(&u, cool, COPY_VER_OFF)];
         note_guard_reads(&mut u, reads.into_iter());
@@ -1889,14 +2033,14 @@ fn copy_versions_move_with_the_flags_their_code_reads() {
         let version = at(&u, split_host, COPY_VER_OFF);
         note_guard_reads(&mut u, [flag].into_iter());
         note_guard_reads(&mut u, [version].into_iter());
-        set_patched(&u, split_leaf);
+        set_patched(&mut u, split_leaf);
         let split = ver(&u, split_host);
 
         let flag = at(&u, joined_leaf, PATCH_FLAG_OFF);
         let version = at(&u, joined_host, COPY_VER_OFF);
         note_guard_reads(&mut u, [flag, version].into_iter());
         let joined_before = ver(&u, joined_host);
-        set_patched(&u, joined_leaf);
+        set_patched(&mut u, joined_leaf);
         let joined_after = ver(&u, joined_host);
 
         let version = at(&u, later_host, COPY_VER_OFF);
@@ -1907,7 +2051,7 @@ fn copy_versions_move_with_the_flags_their_code_reads() {
         cache.mode = crate::cache::Mode::On;
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         for (id, stored) in [(cool, true), (hot, false)] {
-            let built = unsafe { compile_fn(up, id) }.unwrap();
+            let built = unsafe { compile_fn_with_features(up, id) }.unwrap();
             // the code with a pool word naming the slot's copy version (unlinked: zero)
             let mut code = built.0.clone();
             let word = code.len() as u32;
@@ -1916,9 +2060,9 @@ fn copy_versions_move_with_the_flags_their_code_reads() {
             relocs.push(relax_backend::rir::RelocAt { at: word, kind: relax_backend::rir::RelocKind::Pool64, target: relax_backend::rir::Reloc::Sym(at(&u, id, COPY_VER_OFF)) });
             let mut cache = u.cache.take().unwrap();
             let before = cache.stats.recorded;
-            let pending = cache.defer_record(&u, id, &code, &relocs, &built.1, None).expect("a fresh install is deferrable");
+            let pending = cache.defer_record(&u, id, &code, &relocs, &built.1, built.3, None).expect("a fresh install is deferrable");
             cache.record_pending(&u, &pending);
-            assert_eq!(cache.stats.recorded > before, stored, "{}: a record naming a copy version at {} is {}", u.fns[id as usize].name, ver(&u, id), if stored { "encoded" } else { "never encoded" });
+            assert_eq!(cache.stats.recorded > before, stored, "{}: a record naming a copy version at {} is {}", u.fns[id as usize].name(), ver(&u, id), if stored { "encoded" } else { "never encoded" });
             u.cache = Some(cache);
         }
         (split, joined_before, joined_after, already_set)
@@ -1961,13 +2105,13 @@ fn a_copy_that_reads_no_flag_moves_its_hosts_version() {
         note_inlined_copy(&mut u, leaf, host);
         note_inlined_copy(&mut u, calm, calm_host);
         assert_eq!(ver(&u, host), 0);
-        set_patched(&u, leaf);
+        set_patched(&mut u, leaf);
         assert_eq!(ver(&u, host), 1, "a patch of a body the host holds a copy of moves its version");
-        set_patched(&u, early);
+        set_patched(&mut u, early);
         note_inlined_copy(&mut u, early, late_host);
         assert_eq!(ver(&u, late_host), 1, "a body patched before the install moves the version at it");
         assert_eq!(ver(&u, calm_host), 0, "a host of a copy of a body not patched keeps its version");
-        assert!(u.fns[leaf as usize].history().inlined_into.contains(&host));
+        assert!(u.copies_of(leaf).contains(&host));
     });
     std::fs::remove_dir_all(&dir).unwrap();
     std::mem::forget(u);
@@ -2014,9 +2158,9 @@ fn deferred_cache_record_is_dropped_when_a_source_changed() {
         let mut cache = crate::cache::Cache::open(&u, crate::cache::Mode::ReadOnly).unwrap();
         cache.mode = crate::cache::Mode::On;
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
-        let built = unsafe { compile_fn(up, id) }.unwrap();
+        let built = unsafe { compile_fn_with_features(up, id) }.unwrap();
         let mut cache = u.cache.take().unwrap();
-        let pending = cache.defer_record(&u, id, &built.0, &built.2, &built.1, None).expect("a fresh install is deferrable");
+        let pending = cache.defer_record(&u, id, &built.0, &built.2, &built.1, built.3, None).expect("a fresh install is deferrable");
         if phase == "stale" {
             bump_patch_epoch();
         }
@@ -2072,11 +2216,11 @@ fn invalid_inliner_built_after_patch_is_in_its_group() {
     let inl_id = u.fn_id(FnKey::Inst(inl, vec![]));
     assert!(u.body_deps.get(&late_id).is_some_and(|d| d.contains(&inl_id)), "late inlined inl: {:?}", u.body_deps.get(&late_id));
     let code = u.fns[late_id as usize].code;
-    assert!(u.fns[late_id as usize].compiled && u.fns[late_id as usize].patch_gen == 0);
+    assert!(u.fns[late_id as usize].is_compiled() && u.fns[late_id as usize].patch_gen() == 0);
     assert!(crate::stale::lookup(code).is_none());
     unsafe { crate::reload::rollback(up, outcome.undo.unwrap(), "test") }.unwrap();
     assert!(crate::stale::lookup(code).is_some(), "late's code (built after the patch, it inlined the patched helper) is invalidated by the rollback");
-    assert!(!u.fns[late_id as usize].compiled, "late is back at its lazy stub");
+    assert!(!u.fns[late_id as usize].is_compiled(), "late is back at its lazy stub");
     unsafe { call_jit(up, late_entry, &mut result as *mut u32 as u64).unwrap_or_else(|p| panic!("{}", p.message)) };
     assert_eq!(result, 100, "late is built again from the restored helper");
     std::fs::remove_file(path).unwrap();
@@ -2186,7 +2330,7 @@ fn a_preempted_check_gives_way_to_a_pause() {
                 .and_then(|c| u.install(id, &c.0, &c.2, c.1, 0).map(|_| ()).map_err(|e| format!("install: {e:?}")))
                 .and_then(|_| build_rir(up, id).map(|_| ()).map_err(|e| format!("build_rir: {e:?}")));
             let f = &u.fns[id as usize];
-            (id, built, (f.compiled, f.building, f.inflight.load(Ordering::Acquire)), f.rir.is_some() && !inline_source_wanted(&u, id, false))
+            (id, built, (f.is_compiled(), f.is_building(), f.is_inflight(Ordering::Acquire)), f.meta().rir.is_some() && !inline_source_wanted(&u, id, false))
         });
         built.unwrap();
         assert_eq!(state, (true, false, false), "the slot is compiled, not building, not in flight");
@@ -2234,7 +2378,7 @@ fn a_preempted_check_gives_way_to_a_pause() {
         joined.unwrap();
         assert!(tiers.expect("fork-child tiers blocked on QUEUE"), "fork-child tiers must be empty");
         assert!(dropped, "fork-child drop_completed_body blocked on TIER_ACTIVE");
-        assert!(u.fns[id as usize].rir.is_some(), "a fork child keeps the completed slot's lowered body");
+        assert!(u.fns[id as usize].meta().rir.is_some(), "a fork child keeps the completed slot's lowered body");
         drop(u);
     }
     #[cfg(not(unix))]
@@ -2284,7 +2428,7 @@ fn a_settle_sweep_lets_main_through_between_steps() {
             unsafe { build_rir(up, id) }.unwrap();
         }
         let bodies = built.iter().filter(|&&id| u.bodies.contains_key(&id)).count();
-        let rir_kept = built.iter().all(|&id| u.fns[id as usize].rir.is_some());
+        let rir_kept = built.iter().all(|&id| u.fns[id as usize].meta().rir.is_some());
         (built, bodies, rir_kept)
     });
     assert!(rir_kept && bodies > 0, "the fixture's compiled slots have RIR ({rir_kept}) and checked bodies ({bodies})");
@@ -2321,7 +2465,7 @@ fn a_settle_sweep_lets_main_through_between_steps() {
     assert_eq!(drops.fns, built.len(), "the stepped sweep took the RIR of every compiled slot");
     crate::owner::call(crate::owner::Class::Program, || {
         for &id in &built {
-            assert!(u.fns[id as usize].rir.is_none() && !u.bodies.contains_key(&id), "slot {id} kept its RIR or body");
+            assert!(u.fns[id as usize].meta().rir.is_none() && !u.bodies.contains_key(&id), "slot {id} kept its RIR or body");
         }
     });
     assert!(drops.retired_bodies.len() == bodies && drops.retired_rir.len() == built.len(), "the bodies and RIR are freed by the requester");
@@ -2383,7 +2527,7 @@ fn a_twin_left_out_of_a_verified_build_holds_no_settle() {
     // held verdicts: `inner` is lowered as unverified code, its call going to leaf's twin
     call(inner_entry, 3, "inner, unverified");
     let twin = u.plain_twin_of(leaf).expect("inner's call made leaf's twin");
-    assert!(u.fns[inner as usize].rir.as_ref().is_some_and(|r| r.plain_calls), "inner's lowering calls the twin");
+    assert!(u.fns[inner as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls), "inner's lowering calls the twin");
     // every verdict comes clean (outer never ran: its check is asked for); inner's flag clears, its
     // lowering still names the twin
     specv_release();
@@ -2394,16 +2538,16 @@ fn a_twin_left_out_of_a_verified_build_holds_no_settle() {
         assert!(t0.elapsed().as_secs() < 20, "no clean verdicts");
     }
     assert!(u.refresh_verified(inner));
-    assert!(u.fns[inner as usize].rir.as_ref().is_some_and(|r| r.plain_calls), "the test needs inner's lowering from before its verdict");
-    assert!(u.fns[twin as usize].unverified.load(Ordering::Relaxed), "a twin stays flagged");
+    assert!(u.fns[inner as usize].meta().rir.as_ref().is_some_and(|r| r.plain_calls), "the test needs inner's lowering from before its verdict");
+    assert!(u.fns[twin as usize].is_unverified(Ordering::Relaxed), "a twin stays flagged");
     // outer runs as verified code. Its O3 snapshot meets the twin among its candidates (in an app, a
     // callee whose body was lowered before its verdict still names it): the twin stays a call, and
     // the build waits for no verdict
     let outer_entry = crate::owner::call(crate::owner::Class::Program, || u.entry(outer));
     call(outer_entry, 4, "outer, verified");
-    assert!(!u.fns[outer as usize].unverified.load(Ordering::Relaxed), "outer is verified code");
-    let rir = u.fns[outer as usize].rir.clone().expect("outer's RIR");
-    let views: std::collections::HashMap<u32, O3View> = [(twin, o3_view(&u, twin))].into_iter().collect();
+    assert!(!u.fns[outer as usize].is_unverified(Ordering::Relaxed), "outer is verified code");
+    let rir = u.fns[outer as usize].meta().rir.clone().expect("outer's RIR");
+    let views: std::collections::HashMap<u32, O3View> = [(twin, o3_view(&u, twin, None))].into_iter().collect();
     let mut a = crate::owner::call(crate::owner::Class::Program, || unsafe { o3_assemble(up, owner_front(up), outer, &rir, &[twin], &views, false) });
     assert!(!a.snap.iter().any(|x| x.0 == twin), "verified code never inlines a twin");
     crate::owner::call(crate::owner::Class::Program, || unsafe { o3_assemble_owner(up, &unit_session(up).options, &mut a) });

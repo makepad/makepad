@@ -270,6 +270,7 @@ fn try_allocation_layout(size: usize, align: usize, buckets: usize) -> Result<(L
 // allocation addresses, and a different hash can visit another control group
 // or need an equality comparison that the training lookup never made.
 #[relax(keep_reachable)]
+#[inline]
 fn probe_find<F: FnMut(usize) -> bool>(ctrl: *const u8, buckets: usize, hash: u64, mut eq: F) -> Option<usize> {
     if buckets == 0 { return None; }
     let mask = buckets - 1;
@@ -278,9 +279,11 @@ fn probe_find<F: FnMut(usize) -> bool>(ctrl: *const u8, buckets: usize, hash: u6
     loop {
         let group = unsafe { Group::load(ctrl.add(probe.pos)) };
         let mut matches = group.match_byte(tag);
-        while let Some(bit) = matches.next() {
-            let i = (probe.pos + bit) & mask;
+        while !matches.is_empty() {
+            let i = (probe.pos + matches.trailing_zeros()) & mask;
             if eq(i) { return Some(i); }
+            // Only a tag collision needs the remaining candidates.
+            let _ = matches.next();
         }
         if !group.match_empty().is_empty() { return None; }
         probe.move_next(mask);
@@ -549,6 +552,7 @@ impl<T> RawTable<T> {
     pub(crate) unsafe fn get_mut(&mut self, i: usize) -> &mut T { &mut *self.bucket_ptr(i) }
     #[inline]
     pub(crate) fn slot_ptr(&mut self, i: usize) -> *mut T { self.bucket_ptr(i) }
+    #[inline]
     pub(crate) fn find<F: FnMut(&T) -> bool>(&self, hash: u64, mut eq: F) -> Option<usize> {
         probe_find(self.inner.ctrl, self.inner.bucket_count, hash, |i| eq(unsafe { self.get(i) }))
     }

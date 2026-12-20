@@ -4,19 +4,20 @@ use super::*;
 
 /// Installs the staged code and forwarders as one patch group, retires what a layout change
 /// replaced, and leaves `out.undo` for a rollback.
-pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[DefId], consts_hit: Vec<DefId>, fresh_held: &[DefId], field_counts: (usize, usize), kept: Option<usize>, rekeyed: bool, cache_ahead0: u64, transaction: u64, tables: Tables, fv_cx: Option<std::rc::Rc<crate::borrowck::field_views::SummaryCx>>, rebuild: &Rebuild, staged: Staged, pause: LayoutPause, t3: Instant, out: &mut Outcome) {
-    let Tables { news, news_pairs, added_defs, removed_defs, mut use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, .. } = tables;
+pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[DefId], consts_hit: Vec<DefId>, reached: &Reached, added_impls: &[DefId], field_counts: (usize, usize), kept: Option<usize>, rekeyed: bool, cache_ahead0: u64, transaction: u64, mut tables: Tables, fv_cx: Option<std::rc::Rc<crate::borrowck::field_views::SummaryCx>>, rebuild: &Rebuild, mut batch: Staged, pause: LayoutPause, t3: Instant, out: &mut Outcome) {
     let Rebuild { slots, fresh, flagged, inlining_callers, .. } = rebuild;
-    let Staged { staged, pre, pending_ahead, pre_n, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
-    let LayoutPause { staged_keeps, breaking, pre_paused, .. } = pause;
+    let Staged { staged, pre, pending_ahead, pre_n, rebind, retarget, homes, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = &mut batch;
+    let LayoutPause { staged_keeps, breaking, pre_paused, .. } = &pause;
     let (field_named, field_deps) = field_counts;
     let u = &mut *up;
+    let pool = u.hydrate.pool_bridge().is_some();
+    let mut failed = false;
     let gen = u.begin_patch();
     out.group = gen;
-    if !fresh_held.is_empty() {
+    if !reached.fresh_held.is_empty() {
         crate::zone_alloc::kept_with(|| u.layout_groups.push(gen));
     }
-    crate::zone_alloc::kept_with(|| for &(_, n) in &news { u.file_gen.insert(n, gen); });
+    crate::zone_alloc::kept_with(|| for &(_, n) in &tables.news { u.file_gen.insert(n, gen); });
     // the rebound older versions run the new ones through forwarders (jit::install_forward): per
     // new slot, its lineage's cell jumps to it, and every other older version paired with it jumps
     // to the cell (and is never looked at again). A lineage without a cell yet makes its oldest
@@ -41,11 +42,21 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     };
     trace_count("forwarders", forwards.len());
     // (a layout patch installs under the pause its frames were asked in: `breaking` above)
-    let paused = pre_paused;
-    for (id, r) in pre {
+    let paused = *pre_paused;
+    for (id, r) in pre.drain(..) {
         match r {
+            // These slots were lazy. A body lowered against this edit must
+            // roll back with it. Unrelated failures can stay lazy.
+            Ok(c) if pool => {
+                if let Err(e) = jit::install_patched(up, id, &c.0, c.1, &c.2, gen) {
+                    out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name(), e));
+                    failed = true;
+                    break;
+                }
+            }
+            Err(_) if pool => {}
             Ok(c) => {
-                jit::install_first(up, id, &c.0, c.1, &c.2);
+                jit::install_first(up, id, &c.0, c.1, &c.2, c.3);
             }
             Err(e) => {
                 jit::install_failed(up, id, &e);
@@ -66,28 +77,31 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     trace_count("spcs_exemplars_evicted", evicted_exemplars.len());
     {
         let u = &mut *up;
-        for &(l, p) in &aliases_before {
-            if u.fns[l as usize].alias_of == Some(p) && u.detach_alias_keep_word(l).is_some() {
+        for &(l, p) in aliases_before.iter() {
+            if u.fns[l as usize].alias_of() == Some(p) && u.detach_alias_keep_word(l).is_some() {
                 detached_aliases.push((l, p));
             }
         }
-        for (id, _) in &staged {
+        for (id, _) in staged.iter() {
             for l in u.detach_all_aliases_of(*id) {
                 detached_aliases.push((l, *id));
             }
         }
     }
     let logical: crate::fxhash::HashSet<_> = detached_aliases.iter().map(|&(l, _)| l).collect();
-    let (aliases, others): (Vec<_>, Vec<_>) = staged.into_iter().partition(|(id, _)| logical.contains(id));
+    let (aliases, others): (Vec<_>, Vec<_>) = staged.drain(..).partition(|(id, _)| logical.contains(id));
     for (id, c) in aliases.into_iter().chain(others) {
+        if failed { break; }
         let installed = if homes.contains(&id) { jit::install_unforwarded(up, id, &c.0, c.1, &c.2, gen) } else { jit::install_patched(up, id, &c.0, c.1, &c.2, gen) };
         match installed {
             Ok(_) => {
                 let u = &*up;
-                out.names.push(u.fns[id as usize].name.to_string());
+                out.names.push(u.fns[id as usize].name().to_string());
             }
-            // linking cannot fail for code that compiled (a full code region is fatal anyway)
-            Err(e) => out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name, e)),
+            Err(e) => {
+                out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name(), e));
+                failed = pool;
+            }
         }
     }
     crate::zone_alloc::kept_with(|| (&mut *up).built_digests.clear());
@@ -98,58 +112,75 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     // (the slots outside the real-time set are its walk's to take from here: their new code is in)
     drop(rt);
     for (id, target, cell) in forwards {
+        if failed { break; }
         if let Err(e) = jit::install_forward(up, id, target, cell, gen) {
-            out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name, e));
+            out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name(), e));
+            failed = pool;
         }
     }
     // the closures this patch leaves on code of a text the program no longer has: entered in
     // kept_old before the checks, with this generation (a later keep of one leaves its first)
     {
         let u = &mut *up;
-        for &o in &staged_keeps {
+        for &o in staged_keeps {
+            if failed { break; }
             // (never inlined again: no build takes a superseded body, I3)
-            u.fns[o as usize].patched.store(true, Ordering::Relaxed);
+            jit::mark_patched(u, o);
             // (a cell that keeps forwarding to its kept target is that target's line)
             let cell = matches!(u.forward_of(o), Some((_, true)));
             if let Some(e) = u.kept_old.get_mut(&o) {
                 e.0 = gen;
                 let why = e.1;
                 if !cell {
-                    eprintln!("relax live: kept `{}`{} on the code of a text the program no longer has (patch gen {gen}: {why})", u.fns[o as usize].name, closure_at(u, o));
+                    eprintln!("relax live: kept `{}`{} on the code of a text the program no longer has (patch gen {gen}: {why})", u.fns[o as usize].name(), closure_at(u, o));
                 }
             }
         }
     }
     // (the instances that resolve to another fn now: no lineage, each jumps to its fn)
-    for &(id, target) in &retarget {
+    for &(id, target) in retarget.iter() {
+        if failed { break; }
         let u = &*up;
-        if !matches!(u.fns[id as usize].key, FnKey::Plain(_)) {
-            out.lines.push(format!("forwarded: `{}` runs `{}`", u.fns[id as usize].name, u.fns[target as usize].name));
+        if !matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) {
+            out.lines.push(format!("forwarded: `{}` runs `{}`", u.fns[id as usize].name(), u.fns[target as usize].name()));
         }
         if let Err(e) = jit::install_forward(up, id, target, false, gen) {
-            out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name, e));
+            out.lines.push(format!("link error in {}: {}", (&*up).fns[id as usize].name(), e));
+            failed = pool;
         }
     }
+    if failed {
+        // A pool link or icache sync can fail after earlier slots released.
+        // Retire that generation before resuming frames or changing the fence.
+        let u = &mut *up;
+        u.rollback_gen(gen);
+        u.layout_groups.retain(|&g| g != gen);
+        for &(_, file) in &tables.news { u.file_gen.remove(&file); }
+        aliases_before.extend(detached_aliases);
+        rollback_refused(up, &consts_hit, added_impls, &reached.visible_crates, rekeyed, &mut tables, rebuild, &mut batch, &pause, out);
+        out.rung = Rung::Restart;
+        out.names.clear();
+        return;
+    }
+    let Tables { news, news_pairs, added_defs, removed_defs, mut use_undo, redeclared, saved_adts, saved_variants, saved_traits, saved_consts, saved_failed, scope, full_inputs, .. } = tables;
     // the hosts built again over the rebound versions call them now: no copy of theirs is left
     // there (a later patch of a version does not build those hosts again)
     if !rebuilt_hosts.is_empty() {
         let u = &mut *up;
-        for &(o, _) in &rebind {
-            if let Some(h) = &mut u.fns[o as usize].history {
-                h.inlined_into.retain(|x| !rebuilt_hosts.contains(x));
-            }
+        for &(o, _) in rebind.iter() {
+            u.retain_copies(o, |x| !rebuilt_hosts.contains(x));
         }
     }
     // the new bodies are installed: the guards of their copies inlined before call them now
     for &id in flagged.iter() {
-        jit::set_patched(&*up, id);
+        jit::set_patched(&mut *up, id);
         // (which running code that reaches: the fns whose code was built with a copy of it)
         let u = &*up;
-        let hosts = &u.fns[id as usize].history().copy_hosts;
+        let hosts = &u.copy_hosts_of(id);
         if !hosts.is_empty() {
-            let mut names: Vec<&str> = hosts.iter().take(4).map(|&h| &u.fns[h as usize].name[..]).collect();
+            let mut names: Vec<&str> = hosts.iter().take(4).map(|&h| &u.fns[h as usize].name()[..]).collect();
             if hosts.len() > 4 { names.push(".."); }
-            out.lines.push(format!("patched path: `{}` was inlined into {} fn(s): a frame in their code leaves for its patched path at its next exit (a guard), whose copies call it now: {}", u.fns[id as usize].name, hosts.len(), names.join(", ")));
+            out.lines.push(format!("patched path: `{}` was inlined into {} fn(s): a frame in their code leaves for its patched path at its next exit (a guard), whose copies call it now: {}", u.fns[id as usize].name(), hosts.len(), names.join(", ")));
         }
     }
     let u = &mut *up;
@@ -195,8 +226,8 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     trace_count("invalidated_transients", transient.len());
     for id in transient {
         let f = &mut u.fns[id as usize];
-        f.build_err = None;
-        f.spec = None;
+        f.meta_mut().build_err = None;
+        f.meta_mut().spec = None;
     }
     for d in &consts_hit {
         if !const_defs.contains(d) {
@@ -206,7 +237,7 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     out.files = olds.iter().map(|o| news.iter().find(|(x, _)| x == o).map_or(*o, |(_, n)| *n)).collect();
     // (the slots the patch made that run another instance's code: its precompile's, built
     // from the new text, or an exemplar's that a rollback may replace)
-    let attached_aliases: Vec<u32> = (rebuild.n0..u.fns.len()).filter(|&s| u.fns[s].alias_of.is_some()).map(|s| s as u32).collect();
+    let attached_aliases: Vec<u32> = (rebuild.n0..u.fns.len()).filter(|&s| u.fns[s].alias_of().is_some()).map(|s| s as u32).collect();
     out.undo = Some(Undo { rekeyed, group: gen, versions: news.clone(), pairs: news_pairs.clone(), added: added_defs.clone(), removed: removed_defs.clone(), consts: saved_consts, consts_hit: consts_hit.clone(), adts: saved_adts, variants: saved_variants, const_failed: saved_failed, full_inputs, scope: scope.clone(), uses: std::mem::take(&mut use_undo), traits: saved_traits, redeclared, detached_aliases, attached_aliases });
     out.rung = Rung::Patch;
     if let Some(fv_cx) = fv_cx { fv_session_keep(transaction, fv_cx); }
@@ -214,11 +245,11 @@ pub(super) unsafe fn commit_patch(up: *mut Unit, olds: &[u32], const_defs: &[Def
     if let Some(n) = kept {
         out.lines.push(format!("incomplete: {} item(s) kept at their running version", n));
     }
-    out.work = [slots.len() + fresh.len(), pre_n, (jit::CACHE_AHEAD.load(std::sync::atomic::Ordering::Relaxed) - cache_ahead0) as usize, field_named, field_deps];
+    out.work = [slots.len() + fresh.len(), *pre_n, (jit::CACHE_AHEAD.load(std::sync::atomic::Ordering::Relaxed) - cache_ahead0) as usize, field_named, field_deps];
     trace_stage("install");
     trace_count("background_slots", pending_ahead.len());
     if !pending_ahead.is_empty() {
-        jit::spec_seed(up, &pending_ahead);
+        jit::spec_seed(up, pending_ahead);
     }
     out.ms[3] = t3.elapsed().as_secs_f64() * 1e3;
 }

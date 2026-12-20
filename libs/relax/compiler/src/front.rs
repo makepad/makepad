@@ -321,6 +321,75 @@ pub static RECORDED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// images found but not used (another parse result: a bug or a stale store)
 pub static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
+// Like the stores behind a restored parse, the anonymous backing must outlive
+// the whole run, including any registry or shared parse that outlives its unit.
+static PRECOMPILE_FILES: relax_session::sync::Mutex<Vec<crate::pack::Bytes>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// Keep the installer's immutable arrays pageable. No path is reopened after
+/// parsing, even if a diagnostic needs expansion text after a concurrent edit.
+pub(crate) fn spill_precompile_files(prog: &mut crate::program::Program, dir: &std::path::Path) -> std::io::Result<()> {
+    let per = prog.files.len().div_ceil(crate::cache::pass_threads(prog.files.len())).max(1);
+    let result = crate::pool::scope(|scope| {
+        let jobs: Vec<_> = prog.files.chunks_mut(per).map(|chunk| scope.spawn(move || spill_files(chunk, dir))).collect();
+        let mut result = Ok(());
+        for job in jobs {
+            result = result.and(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        result
+    });
+    for (i, pf) in prog.files.iter().enumerate() {
+        if pf.src.is_mapped() {
+            prog.share_mapped_source(&prog.file_paths[i], prog.file_crate[i], pf);
+        }
+    }
+    result
+}
+
+fn spill_files(chunk: &mut [std::sync::Arc<ParsedFile>], dir: &std::path::Path) -> std::io::Result<()> {
+    use crate::ast::*;
+    let mut files: Vec<_> = chunk.iter_mut().filter_map(std::sync::Arc::get_mut)
+        .filter(|pf| !pf.src.is_mapped() && !pf.toks.is_mapped()).map(|pf| (pf, 0..0)).collect();
+    if files.is_empty() { return Ok(()); }
+    let mut end = 0;
+    let backing = crate::pack::Scratch::default().append(dir, |out| {
+        for (pf, range) in &mut files {
+            let mut w = Writer::default();
+            w.add(S_SRC, &pf.src);
+            w.add(S_TOKS, pf.toks.words());
+            write_ast(&mut w, &pf.ast);
+            w.write_to(out)?;
+            *range = end..end + w.len();
+            end = range.end;
+        }
+        Ok(())
+    })?;
+    // SAFETY: Scratch owns an immutable, unlinked file. Pin the mapping
+    // through run_end, which resets it only after every reader has retired.
+    let bytes = unsafe { std::slice::from_raw_parts(backing.as_ptr(), backing.len()) };
+    {
+        let _keep = crate::zone_alloc::kept();
+        PRECOMPILE_FILES.lock().unwrap_or_else(|e| e.into_inner()).push(backing);
+    }
+    for (pf, range) in files {
+        let r = Reader::new(&bytes[range]).expect("private parse image");
+        pf.src = FileSrc::mapped(r.bytes(0, S_SRC).unwrap());
+        pf.toks = PackedToks::mapped(r.slice(1, S_TOKS).unwrap()).unwrap().into();
+        let mut k = 2;
+        macro_rules! map {
+            ($($loc:ident $f:ident: $t:ident),*) => {
+                $(
+                    let rows = r.slice::<$t>(k, S_AST + k as u32 - 2).unwrap();
+                    map_array!($loc, pf.ast, $f, rows);
+                    k += 1;
+                )*
+            };
+        }
+        ast_arrays!(map);
+        let _ = k;
+    }
+    Ok(())
+}
+
 fn mismatch(path: &str, section: &str) -> bool {
     MISMATCHED.fetch_add(1, Ordering::Relaxed);
     if crate::preload::trace() {
@@ -332,6 +401,62 @@ fn mismatch(path: &str, section: &str) -> bool {
 pub fn verify() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("RELAX_FRONT_VERIFY").map_or(false, |v| v == "1"))
+}
+
+/// A loaded file as metadata names it.
+pub(crate) struct FileRow {
+    /// SHA-256 of its own source, without the expansions after it.
+    pub source: [u8; 32],
+    /// The module its items are in. Two modules can load one path.
+    pub module: Option<u32>,
+    /// A macro call parsed again on its own, with positions of its own.
+    pub fragment: bool,
+}
+
+/// SHA-256 of each immutable authored prefix. A recipe only needs the
+/// original sources. A full file manifest includes expansion fragments.
+pub(crate) fn source_digests(prog: &crate::program::Program, include_fragments: bool) -> impl Iterator<Item = (usize, [u8; 32])> + '_ {
+    let start = std::time::Instant::now();
+    let files = prog.files.iter().enumerate().filter(move |(f, _)| include_fragments || !prog.front_macro_fragments.contains(f));
+    let pending: Vec<_> = files.clone().filter_map(|(_, pf)| (!pf.src.has_authored_sha256(pf.src_len)).then_some(pf.as_ref())).collect();
+    let digest = |pf: &ParsedFile| pf.src.authored_sha256(pf.src_len, makepad_core_util::sha256::sha256);
+    let hash = |part: &[&ParsedFile]| for pf in part { digest(pf); };
+    let workers = crate::cache::pass_threads(pending.len());
+    if workers > 1 {
+        // Generated source sizes vary widely. Divide by bytes and keep file order.
+        let bytes: u64 = pending.iter().map(|pf| pf.src_len as u64).sum();
+        let per = bytes.div_ceil(workers as u64).max(1);
+        crate::pool::scope(|scope| {
+            let mut rest = pending.as_slice();
+            loop {
+                let mut size = 0;
+                let Some(end) = rest.iter().position(|pf| { size += pf.src_len as u64; size >= per }) else { break };
+                if end + 1 == rest.len() { break; }
+                let (part, tail) = rest.split_at(end + 1);
+                scope.spawn(move || hash(part));
+                rest = tail;
+            }
+            hash(rest);
+        });
+    } else { hash(&pending); }
+    if !pending.is_empty() && crate::preload::trace() {
+        eprintln!("boot-trace: codedb: hash {} files {:.1} ms", pending.len(), start.elapsed().as_secs_f64() * 1e3);
+    }
+    files.map(move |(i, pf)| (i, digest(pf)))
+}
+
+/// Every loaded file, by file index.
+pub(crate) fn file_manifest(prog: &crate::program::Program) -> Vec<FileRow> {
+    let mut rows: Vec<FileRow> = source_digests(prog, true).map(|(f, source)| FileRow {
+        source, module: None, fragment: prog.front_macro_fragments.contains(&f),
+    }).collect();
+    let mut note = |file: u32, module: u32| if let Some(row) = rows.get_mut(file as usize) { row.module.get_or_insert(module); };
+    for (m, md) in prog.mods.iter().enumerate() {
+        let inner = md.lexical_parent.is_some() || md.parent_mod.is_some_and(|p| prog.mods[p as usize].file == md.file);
+        if !inner { note(md.file, m as u32); }
+    }
+    for d in prog.defs.iter() { note(d.file, d.scope); }
+    rows
 }
 
 /// The image of a loaded file (its arrays as they are after the load; the lazily parsed part
@@ -357,6 +482,17 @@ fn image_inner(pf: &ParsedFile, force_disk: bool) -> Writer<'_> {
     local.add_origins(&mut w, S_TOKEN_ORIGINS, &pf.token_origins);
     w.add_chunks(S_SOURCES, source_chunks(pf, &local, &pf.token_origins));
     let a = &pf.ast;
+    write_ast(&mut w, a);
+    w.add_owned(S_GATED, &gated_words(a));
+    w.add(S_PM_EDITIONS, pf.pm_editions.bytes());
+    let n = pf.numbering();
+    w.add_owned(S_NUMBERING, &[n as u64, (n >> 64) as u64]);
+    w.add(S_META_ORIGIN, pf.meta_origin.bytes());
+    w.add_owned(S_LAZY_FLAGS, &lazy_flag_words(pf));
+    w
+}
+
+fn write_ast<'a>(w: &mut Writer<'a>, a: &'a crate::ast::Ast) {
     let mut k = 0u32;
     macro_rules! put {
         ($($loc:ident $f:ident: $t:ident),*) => {
@@ -365,13 +501,6 @@ fn image_inner(pf: &ParsedFile, force_disk: bool) -> Writer<'_> {
     }
     ast_arrays!(put);
     let _ = k;
-    w.add_owned(S_GATED, &gated_words(a));
-    w.add(S_PM_EDITIONS, pf.pm_editions.bytes());
-    let n = pf.numbering();
-    w.add_owned(S_NUMBERING, &[n as u64, (n >> 64) as u64]);
-    w.add(S_META_ORIGIN, pf.meta_origin.bytes());
-    w.add_owned(S_LAZY_FLAGS, &lazy_flag_words(pf));
-    w
 }
 
 fn lazy_flag_words(pf: &ParsedFile) -> Vec<u32> {
@@ -417,7 +546,7 @@ pub fn apply(path: &str, pf: &mut ParsedFile, img: &'static [u8]) -> bool {
         };
     }
     let v = verify();
-    let (src, keep_cold_src) = if let Some(raw) = r.slice::<u8>(0, S_SRC) {
+    let (mut src, keep_cold_src) = if let Some(raw) = r.slice::<u8>(0, S_SRC) {
         if raw != &pf.src[..] {
             return mismatch(path, "src");
         }
@@ -568,6 +697,12 @@ const P_AST: u32 = 300;
 
 pub static PARTS_MAPPED: AtomicU64 = AtomicU64::new(0);
 pub static PARTS_RECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// Collected files with a deferred segment, actual first demands, and misses
+/// that went through parse_part (also included in parser::LAZY_PARSED).
+pub(crate) static PARTS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PART_DEMANDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PART_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// The image of a file's lazily parsed bodies (tests: the published part).
 pub fn encode_part(pf: &ParsedFile) -> Option<Vec<u8>> {
@@ -744,6 +879,31 @@ pub fn map_part(path: &str, pf: &ParsedFile, fp: &mut crate::parser::FilePart, a
     true
 }
 
+/// Decode privately. A deferred segment must continue this exact tree, cover
+/// every skipped item in source order, and use the file's existing registry.
+pub(crate) fn deferred_part(path: &str, pf: &ParsedFile, img: &'static [u8]) -> Option<(crate::parser::FilePart, crate::ast::Ast)> {
+    if pf.ast.part.get().is_some() { return None; }
+    let mut sources = pf.sources.clone();
+    let base = (pf.src.len(), pf.toks.len(), pf.rules_exp.len());
+    let ends = pf.ast.ends();
+    let (fp, ast) = part_from_image(path, ends, base, img, &mut sources, true)?;
+    if sources.is_some() != pf.sources.is_some() || !part_qualifies(&fp, &ast) { return None; }
+    let mut rows = fp.bodies.iter();
+    let (mut expr, mut pat) = (ends[0], ends[1]);
+    for (i, it) in pf.ast.items.iter().enumerate() {
+        let crate::ast::ItemKind::Fn(sig, body, _) = it.kind else { continue };
+        if body.is_some() || pf.ast.fn_sig(sig).lazy_body.is_none() { continue; }
+        let (item, result) = rows.next()?;
+        let (block, [e0, e1, p0, p1]) = result.ok()?;
+        if item as usize != i || !ast.has_block(block) || (e0, p0) != (expr, pat) || e1 < e0 || p1 < p0 { return None; }
+        (expr, pat) = (e1, p1);
+    }
+    let end = ast.ends();
+    if rows.next().is_some() || (expr, pat) != (end[0], end[1]) { return None; }
+    drop(rows);
+    Some((fp, ast))
+}
+
 /// Warm restore before anything asked for bodies. Verify mode compares a fresh parse.
 /// `certified`: the image belongs to a certified collected graph (restore_origins).
 pub fn apply_part(path: &str, pf: &mut ParsedFile, img: &'static [u8], cfg: &crate::cfg::CfgSet, certified: bool) -> bool {
@@ -898,10 +1058,11 @@ pub fn summary() -> Option<String> {
     let (m, r) = (MAPPED_FILES.load(Ordering::Relaxed), RECORDED_FILES.load(Ordering::Relaxed));
     let bad = MISMATCHED.load(Ordering::Relaxed);
     let worker = crate::preload::WORKER_IMAGES.load(Ordering::Relaxed);
-    if m + r + bad == 0 {
+    let deferred = PARTS_DEFERRED.load(Ordering::Relaxed);
+    if m + r + bad + deferred == 0 {
         return None;
     }
-    Some(format!(
+    let mut line = format!(
         "relax front: {} parts (lazily parsed bodies) mapped, {} recorded; {} files mapped from images ({:.1} MB of heap released), {} recorded ({:.1} MB; {} by parse workers, {} of them for parses the load made again or did not take, {:.1} MB), {} images not matching the parse, {} mapped arrays copied back by a change ({:.1} MB); {} files of parsed crates taken from earlier images",
         PARTS_MAPPED.load(Ordering::Relaxed),
         PARTS_RECORDED.load(Ordering::Relaxed),
@@ -916,7 +1077,12 @@ pub fn summary() -> Option<String> {
         crate::arena::COPIES.load(Ordering::Relaxed),
         crate::arena::COPIED_BYTES.load(Ordering::Relaxed) as f64 / 1e6,
         crate::preload::PREVIOUS_FILES.load(Ordering::Relaxed)
-    ))
+    );
+    if deferred != 0 {
+        line.push_str(&format!(", {deferred} deferred parts, {} demanded, {} source fallbacks",
+            PART_DEMANDS.load(Ordering::Relaxed), PART_FALLBACKS.load(Ordering::Relaxed)));
+    }
+    Some(line)
 }
 
 macro_rules! count_ast_arrays {
@@ -1331,6 +1497,51 @@ mod tests {
 
     const DIR_PATH: &str = "directory.rs";
 
+    #[cfg(unix)]
+    #[test]
+    fn desktop_precompile_keeps_the_parsed_snapshot_across_edits() {
+        isolated_test!(desktop_precompile_keeps_the_parsed_snapshot_across_edits);
+        let dir = crate::run::desktop_pool_tests::Checkout::new();
+        let path = dir.0.join("lib.rs");
+        let text = b"#![no_std]\npub fn answer() -> u32 { 42 }";
+        std::fs::write(&path, text).unwrap();
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let load = || {
+            let mut prog = crate::program::Program::new(&sess);
+            prog.load_crate("fixture", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&sess, &[]), vec![]).unwrap();
+            prog
+        };
+        let mut prog = load();
+        let original = load();
+        let held = prog.files[0].clone();
+        spill_precompile_files(&mut prog, &dir.0).unwrap();
+        assert!(!held.src.is_mapped());
+        drop(held);
+        spill_precompile_files(&mut prog, &dir.0).unwrap();
+        std::fs::write(&path, b"changed").unwrap();
+        crate::pack::release_scratch();
+        let f = &prog.files[0];
+        assert!(f.src.is_mapped() && f.toks.is_mapped() && f.ast.items.is_mapped());
+        verify_file(f, &original.files[0]);
+        let id = prog.sources.find(&prog.file_paths[0]).unwrap();
+        assert_eq!(&*prog.sources.get(id).unwrap().src, text);
+    }
+
+    #[test]
+    fn authored_digest_follows_source_replacement_and_excludes_expansion_text() {
+        let hash = makepad_core_util::sha256::sha256;
+        let mut src = FileSrc::from(b"abc".to_vec());
+        assert_eq!(src.authored_sha256(3, hash), relax_base::sha256::sha256(b"abc"));
+        src.extend_from_slice(b"expanded");
+        assert_eq!(src.authored_sha256(3, |_| panic!("already hashed")), hash(b"abc"));
+        assert_eq!(src.authored_sha256(2, hash), hash(b"ab"));
+        assert!(src.take_owned_vec().is_some());
+        src.extend_from_slice(b"def");
+        assert_eq!(src.authored_sha256(3, hash), hash(b"def"));
+        src = FileSrc::mapped(b"xyz");
+        assert_eq!(src.authored_sha256(3, hash), hash(b"xyz"));
+    }
+
     fn directory_fixture(large: bool) -> (ParsedFile, Vec<u8>, &'static [u8], FileDir) {
         let session = &std::sync::Arc::new(crate::Session::default());
         let cfg = crate::cfg::CfgSet::host(session, &[]);
@@ -1381,6 +1592,10 @@ mod tests {
             let mut meta = crate::crate_image::decode(&bytes).unwrap();
             let a = restore_certified(&mut meta, img).unwrap();
             let b = restore_from_dir(&mut crate::crate_image::decode(&bytes).unwrap(), img, &dir, &[]).unwrap();
+            let materialized = a.src.is_materialized();
+            assert_eq!(a.src.authored_sha256(a.src_len, makepad_core_util::sha256::sha256),
+                relax_base::sha256::sha256(&fresh.src[..fresh.src_len as usize]));
+            assert_eq!(a.src.is_materialized(), materialized);
             if large {
                 let pos = fresh.src.iter().position(|&b| b == b'=').unwrap() as u32;
                 assert_eq!(b.ast.gated_syntax(), &[("default_field_values", pos)]);
@@ -2238,6 +2453,7 @@ mod tests {
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
+    reset(&PRECOMPILE_FILES, relax_session::sync::Mutex::new(Vec::new()));
     reset(&MAPPED_FILES, AtomicU64::new(0));
     reset(&MAPPED_BYTES, AtomicU64::new(0));
     reset(&RECORDED_FILES, AtomicU64::new(0));
@@ -2245,5 +2461,8 @@ pub(crate) unsafe fn reset_statics() {
     reset(&MISMATCHED, AtomicU64::new(0));
     reset(&PARTS_MAPPED, AtomicU64::new(0));
     reset(&PARTS_RECORDED, AtomicU64::new(0));
+    reset(&PARTS_DEFERRED, AtomicU64::new(0));
+    reset(&PART_DEMANDS, AtomicU64::new(0));
+    reset(&PART_FALLBACKS, AtomicU64::new(0));
     crate::packed::clear_sparse_cache();
 }

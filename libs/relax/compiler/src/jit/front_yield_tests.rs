@@ -52,7 +52,7 @@ fn a_program_request_is_not_held_behind_a_front_waiting_for_a_build() {
     let s = served.clone();
     let check = std::thread::spawn(move || crate::owner::call(crate::owner::Class::Program, || unsafe {
         s.store(true, Ordering::SeqCst);
-        (&*(up as *mut Unit)).fns[f as usize].inflight.load(Ordering::Acquire)
+        (&*(up as *mut Unit)).fns[f as usize].is_inflight(Ordering::Acquire)
     }));
     let t0 = std::time::Instant::now();
     while !served.load(Ordering::SeqCst) {
@@ -71,7 +71,7 @@ fn a_program_request_is_not_held_behind_a_front_waiting_for_a_build() {
     // the build ends (its finish): the front is asked again and builds `triple` itself
     crate::owner::publish(|| unsafe { end_flight(up as *mut Unit, &[f]) });
     assert_ne!(app.join().unwrap(), 0);
-    assert!(u.fns[f as usize].build_err.is_none(), "{:?}", u.fns[f as usize].build_err);
+    assert!(u.fns[f as usize].meta().build_err.is_none(), "{:?}", u.fns[f as usize].meta().build_err);
     // (the isolated process owns the runtime globals)
     std::mem::forget(u);
     let _ = std::fs::remove_file(&path);
@@ -164,7 +164,7 @@ fn compile_jobs_run_while_every_app_token_is_held() {
     }
     assert_ne!(caller.join().unwrap(), 0, "the program thread waiting through the owner gets its code");
     for &f in &fns {
-        assert!(u.fns[f as usize].build_err.is_none(), "a build failed: {:?}", u.fns[f as usize].build_err);
+        assert!(u.fns[f as usize].meta().build_err.is_none(), "a build failed: {:?}", u.fns[f as usize].meta().build_err);
     }
     let held = budget::tokens();
     assert!(held.holders.iter().all(|h| h.client == budget::APP), "only the app holds tokens: {}", budget::report_string());
@@ -211,7 +211,7 @@ fn app_jobs_are_admitted_while_every_drain_builds() {
         std::thread::yield_now();
     }
     for &f in &fns {
-        assert!(u.fns[f as usize].build_err.is_none(), "a build failed: {:?}", u.fns[f as usize].build_err);
+        assert!(u.fns[f as usize].meta().build_err.is_none(), "a build failed: {:?}", u.fns[f as usize].meta().build_err);
     }
     std::mem::forget(u);
     let _ = std::fs::remove_file(&path);

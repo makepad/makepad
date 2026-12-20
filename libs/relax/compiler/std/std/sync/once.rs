@@ -18,10 +18,12 @@ use crate::sync::raw::{futex_wait, futex_wake_all, WAIT_ONCE};
 type State = u8;
 #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
 type State = u32;
-const INCOMPLETE: State = 3;
+// In a standalone image, uninitialized Once and OnceLock statics can
+// share the zero-fill segment with other locks.
+const INCOMPLETE: State = if cfg!(relax_standalone) { 0 } else { 3 };
 const POISONED: State = 2;
 const RUNNING: State = 1;
-const COMPLETE: State = 0;
+const COMPLETE: State = if cfg!(relax_standalone) { 3 } else { 0 };
 const QUEUED: u32 = 4;
 const STATE_MASK: u32 = 0b11;
 

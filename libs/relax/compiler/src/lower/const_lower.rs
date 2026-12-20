@@ -491,7 +491,7 @@ impl<'a> Lcx<'a> {
                 let p = self.static_ptr(d);
                 self.read_place(&Place::Mem(p, 0), t)
             }
-            DefKind::ForeignStatic => match self.u.foreign_sym(d) {
+            DefKind::ForeignStatic => match self.u.foreign_code_sym(d) {
                 // `extern { static X: T; }`: the C global's current value
                 Some(addr) => {
                     let p = self.f.vreg(Cls::I);
@@ -628,7 +628,7 @@ impl<'a> Lcx<'a> {
                 d
             }
             // type layouts never have vector leaves
-            Cls::F64 | Cls::V128 | Cls::V256 => {
+            Cls::F64 | Cls::V128 | Cls::V256 | Cls::V512 => {
                 let d = self.f.vreg(Cls::F64);
                 self.emit(Inst::Fconst(d, raw, true));
                 d

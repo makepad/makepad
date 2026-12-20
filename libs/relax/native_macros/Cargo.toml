@@ -11,6 +11,7 @@ include = ["../build_sources.rs", "../self_stamp.rs", "../base/src/sha256.rs", "
 
 [dependencies]
 relax-base = { workspace = true }
+relax-session = { workspace = true }
 makepad-micro-proc-macro = { workspace = true, features = ["relax-tokens"] }
 makepad-live-id-macros-impl = { workspace = true }
 makepad-micro-serde-derive-impl = { workspace = true }

@@ -313,7 +313,7 @@ pub(super) fn describe_code(u: &Unit, pc: u64) -> Option<String> {
     let v = version.map(|v| format!(" v{}", v)).unwrap_or_default();
     let gen = if c.gen > 0 { format!(" gen {}", c.gen) } else { String::new() };
     let dead = if crate::stale::lookup(c.start).is_some() { ", invalidated" } else { "" };
-    Some(format!("fn `{}`{} ({} {}, {}{}{}) {:#x}+{:#x} at {}", short_name(&u.fns[c.slot as usize].name), v, c.kind.tier_name(), c.kind.origin_name(), c.state, gen, dead, c.start, pc - c.start, c.at))
+    Some(format!("fn `{}`{} ({} {}, {}{}{}) {:#x}+{:#x} at {}", short_name(&u.display_name(c.slot)), v, c.kind.tier_name(), c.kind.origin_name(), c.state, gen, dead, c.start, pc - c.start, c.at))
 }
 
 pub(super) enum CallKind {
@@ -359,7 +359,7 @@ pub(super) fn stored_where(u: &Unit, pc: u64) -> Vec<String> {
     let mut out = Vec::new();
     for id in 0..u.fns.len() as u32 {
         if slot_word(u, id) == pc {
-            out.push(format!("slot `{}`'s table word", short_name(&u.fns[id as usize].name)));
+            out.push(format!("slot `{}`'s table word", short_name(&u.display_name(id))));
         }
     }
     for ((t, d), at) in u.vtables.snapshot() {
@@ -383,7 +383,7 @@ pub(super) unsafe fn stale_how_in(u: &Unit, pc: u64, sp_top: u64, sp_below: u64,
         let rec = crate::invalid::why_at(start, |w| (w.installs.iter().find(|i| i.at == start).copied(), w.by_gen, w.group));
         if let Some((ins, by, g)) = rec {
             let age = ins.map(|i| format!("installed {} ms before as v{}", crate::clock::wall_ns().saturating_sub(i.t_ns) / 1_000_000, i.version)).unwrap_or_default();
-            history = format!("; slot `{}`: this code ({:?}) {}, invalidated by {}; the slot now runs v{} at {:#x}", short_name(&f.name), g, age, if by > 0 { format!("patch gen {}", by) } else { "the module's unload".to_string() }, f.version, slot_word(u, id));
+            history = format!("; slot `{}`: this code ({:?}) {}, invalidated by {}; the slot now runs v{} at {:#x}", short_name(&u.display_name(id)), g, age, if by > 0 { format!("patch gen {}", by) } else { "the module's unload".to_string() }, f.version, slot_word(u, id));
         }
     }
     let returned = if cfg!(target_arch = "aarch64") { lr == pc } else { sp_below == pc };
@@ -402,8 +402,8 @@ pub(super) unsafe fn stale_how_in(u: &Unit, pc: u64, sp_top: u64, sp_below: u64,
     let how = match call_before(ret) {
         CallKind::Direct(t) if t == pc => format!("CALLED DIRECTLY by {}: that code was linked to this version's address when it was built (the caller's code version stored it)", caller),
         CallKind::Direct(t) => match u.slots.find(0, t) {
-            Some((slot, _)) if slot_word(u, slot) == pc => format!("CALLED through slot `{}`'s thunk by {}: the slot still names this code (a fn pointer the program kept is the slot's thunk; its code was invalidated and nothing replaced it)", short_name(&u.fns[slot as usize].name), caller),
-            Some((slot, _)) => format!("CALLED through slot `{}`'s thunk by {}: the thunk head still jumped to this version (a call racing the slot word's update; the word is now {:#x})", short_name(&u.fns[slot as usize].name), caller, slot_word(u, slot)),
+            Some((slot, _)) if slot_word(u, slot) == pc => format!("CALLED through slot `{}`'s thunk by {}: the slot still names this code (a fn pointer the program kept is the slot's thunk; its code was invalidated and nothing replaced it)", short_name(&u.display_name(slot)), caller),
+            Some((slot, _)) => format!("CALLED through slot `{}`'s thunk by {}: the thunk head still jumped to this version (a call racing the slot word's update; the word is now {:#x})", short_name(&u.display_name(slot)), caller, slot_word(u, slot)),
             None if u.veneers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, &v)| v == t) => format!("CALLED through a veneer at {:#x} by {}: the veneer was placed for this version's address", t, caller),
             None => format!("CALLED by {} through {:#x}", caller, t),
         },
@@ -593,6 +593,12 @@ pub(crate) fn payload_text(p: &(dyn std::any::Any + Send)) -> String {
     "(a panic payload of another type)".to_string()
 }
 
+/// An owner request transfers its original panic position to the requester.
+/// Read it here, before a further call to the owner can replace it.
+pub(crate) fn panic_diagnostic(p: &(dyn std::any::Any + Send)) -> String {
+    format!("{}{}", payload_text(p), ice_location())
+}
+
 /// Runs the body of a native entry JIT code calls (rt_fn!, and the `extern "C"` hooks std::relax
 /// and the runtime glue call) so that a native panic never unwinds into the JIT frames above it:
 /// rt_boundary_panic.
@@ -626,7 +632,7 @@ pub(crate) fn rt_boundary_panic(entry: &str, p: Box<dyn std::any::Any + Send>) -
         }
         Err(p) => p,
     };
-    let message = format!("internal error in the JIT runtime entry `{}`: {}", entry, payload_text(&*p));
+    let message = format!("internal error in the JIT runtime entry `{}`: {}", entry, panic_diagnostic(&*p));
     eprintln!("relax: {}", message);
     crate::inspect::flightrec::event("rt.boundary", &message, 0, 0);
     drop(p);
@@ -751,42 +757,50 @@ pub(crate) fn leave_thread(kind: &str, message: String) -> ! {
 // (frame pointer, return address) as arguments 6 and 7 (x6/x7 on arm64, the first two
 // stack arguments on x86-64), so entries keep up to six arguments of their own.
 
+pub(super) const HYDRATE_FAILED_KIND: &str = "hydration failed";
+
 rt_fn! {
 #[allow(clippy::too_many_arguments)]
-pub(super) leaf fn rt_hydrate_failed(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, regs: *const u64, _a7: u64) -> ! {
+pub(super) fn rt_hydrate_failed(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, regs: *const u64, _a7: u64) {
     let ctx = unsafe { *ctx_ptr() };
     let end = has_end_ctx();
-    let shutdown = owner::exit_active() || crate::run_threads::ending() || crate::domain::current_is_ending();
-    let msg = unsafe { &*cur_unit() }.hydrate.failure_message().unwrap_or_else(|| {
-        if !shutdown && owner::is_owner() { "hydration unavailable on compiler owner thread".into() }
-        else { "hydration unavailable during shutdown".into() }
+    let u = unsafe { &*cur_unit() };
+    // what stops a lazy call's wait for the restore (pool_before_front: the app quit, the
+    // run's code ended, the exit began), or the thread's domain ending
+    let shutdown = u.pool_stopped() || crate::domain::current_is_ending();
+    let failure = u.hydrate.failure_message();
+    let stranded = ctx == 0 && !end;
+    // A native call with no recovery point cannot return through a missing
+    // function. Thread-local destructors have their own point in tls_dtor.
+    let leave = shutdown || stranded && failure.is_some();
+    let msg = failure.unwrap_or_else(|| {
+        if shutdown { "hydration unavailable during shutdown".into() }
+        else if owner::is_owner() { "hydration unavailable on compiler owner thread".into() }
+        else { "cannot resolve lazy pool slot".into() }
     });
-    if ctx != 0 && is_cleaning(ctx) {
-        eprintln!("relax: {msg}");
-        std::process::abort();
-    }
-    if shutdown {
-        if ctx != 0 || end {
-            drop(msg);
-            CLEANING.with(|c| c.set(0));
-            UNWINDING.with(|c| c.set(false));
-            unsafe { leave_ended_run() }
+    // Host TLS may already be destroyed. Leave the destructor without a stack walk.
+    if in_thread_exit() && ctx != 0 { leave_thread(HYDRATE_FAILED_KIND, msg); }
+    if leave {
+        if stranded {
+            eprintln!("relax: a thread with no way back stops in code it cannot get ({HYDRATE_FAILED_KIND}: {msg})");
         }
-        eprintln!("relax: {msg}");
-        std::process::abort();
+        drop(msg);
+        CLEANING.with(|c| c.set(0));
+        UNWINDING.with(|c| c.set(false));
+        unsafe { leave_ended_run() }
     }
     if ctx == 0 {
-        if end { leave_thread("panic", msg); }
+        if end { leave_thread(HYDRATE_FAILED_KIND, msg); }
         eprintln!("relax: {msg}");
         std::process::abort();
     }
     let frames = if regs.is_null() { Vec::new() } else { unsafe { collect_frames(*regs, *regs.add(1), true) } };
     let location = PANIC_LOC.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    let info = PanicInfo { kind: "panic".into(), message: msg, site: u64::MAX, frames, fault_addr: 0, location };
-    UNWINDING.with(|c| c.set(true));
+    // Neither a cleanup pad nor std's panic hook can safely make another
+    // lazy call through a failed front. Return to the host recovery point.
+    let info = PanicInfo { kind: HYDRATE_FAILED_KIND.into(), message: msg, site: u64::MAX, frames, fault_addr: 0, location };
     PANIC.with(|p| *p.borrow_mut() = Some(info));
     FMT.with(|f| { let mut v = f.borrow_mut(); v.clear(); v.push(String::new()); });
-    if !regs.is_null() { unsafe { unwind_walk(regs) } }
     leave_pending_panic()
 }
 }

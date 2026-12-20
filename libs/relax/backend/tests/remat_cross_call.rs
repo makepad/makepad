@@ -3,7 +3,7 @@
 //! a hot loop `Call` and used once in a depth-0 exit block must get `Loc::None` (remat at the
 //! rare exit, zero callee-saved register pressure, zero stack reloads around the loop call).
 
-use relax_backend::{regalloc, rir::*};
+use relax_backend::rir::*;
 
 const U64: IntTy = IntTy { bits: 64, signed: false };
 const ERR4: i64 = 0x0000_0004_0000_0001u64 as i64;
@@ -79,10 +79,13 @@ fn reference(n: u64, seed: u64) -> u64 {
 
 #[test]
 fn regalloc_arm64_remats_2insn_const_across_loop_call_instead_of_reload() {
-    let (f, err4) = build();
+    let built = build();
+    let f = built.0;
 
     #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
     {
+        use relax_backend::regalloc;
+        let err4 = built.1;
         let opts = relax_session::Options::default();
         let cfg = relax_backend::arm64::reg_config();
         assert_eq!((cfg.remat_cost)(&regalloc::Remat::Const(ERR4)), 2, "ERR4 should be a 2-insn ARM64 constant");

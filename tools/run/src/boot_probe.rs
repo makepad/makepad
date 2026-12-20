@@ -40,8 +40,12 @@ pub struct Probe {
 }
 
 impl Probe {
-    pub fn from_env() -> Option<Probe> {
+    pub fn from_env(has_window: bool) -> Option<Probe> {
         std::env::var_os("RELAX_BOOT_PROBE")?;
+        if !has_window {
+            eprintln!("relax boot-probe: no run window");
+            return None;
+        }
         Some(Probe {
             start: Instant::now(),
             last_turn: None,

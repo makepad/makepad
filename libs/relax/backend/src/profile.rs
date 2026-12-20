@@ -413,6 +413,7 @@ pub fn layout(f: &mut Func) -> bool {
     let mut old: Vec<Option<Block>> = std::mem::take(&mut f.blocks).into_iter().map(Some).collect();
     for b in &order {
         let mut blk = old[*b as usize].take().unwrap();
+        if blk.count == 0.0 { f.used_features |= crate::rir::IrFeature::ColdSplit.bit(); }
         blk.term.map_succs(|t| map[t as usize]);
         f.blocks.push(blk);
     }
@@ -451,6 +452,7 @@ mod tests {
         ]);
         let mut f = f0.clone();
         assert!(layout(&mut f));
+        assert_ne!(f.used_features & crate::rir::IrFeature::ColdSplit.bit(), 0);
         // entry, hot arm, join, cold arm
         let order: Vec<f32> = f.blocks.iter().map(|b| b.count).collect();
         assert_eq!(order, vec![100.0, 100.0, 100.0, 0.0]);

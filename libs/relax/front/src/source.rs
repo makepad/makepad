@@ -133,6 +133,12 @@ impl SourceFile {
         *self.hash.get_or_init(|| crate::crate_image::file_hash(&self.path, &self.src))
     }
 
+    /// Two module paths can share a registry entry. Outside the anchors
+    /// the exact spelling remains part of each image's input hash.
+    pub(crate) fn hash_for(&self, path: &str) -> u128 {
+        if self.path == path { self.hash() } else { crate::crate_image::file_hash(path, &self.src) }
+    }
+
     pub fn line_col(&self, pos: u32) -> (usize, usize) {
         line_col(&self.src, self.lines.get_or_init(|| line_starts(&self.src)), pos)
     }

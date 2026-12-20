@@ -14,7 +14,16 @@
 
 /// Types whose values are plain bytes: no pointers, no Drop, every bit pattern written by
 /// this build reads back as the same value. Implemented only for such types.
-pub unsafe trait Pod: Copy + 'static {}
+pub unsafe trait Pod: Copy + 'static {
+    /// Borrow padding-free rows. Types with inactive bytes must initialize
+    /// them before the image is hashed, compared or written.
+    fn image_bytes(rows: &[Self]) -> std::borrow::Cow<'_, [u8]> {
+        // SAFETY: the default implementation requires plain, initialized rows.
+        std::borrow::Cow::Borrowed(unsafe {
+            std::slice::from_raw_parts(rows.as_ptr().cast(), std::mem::size_of_val(rows))
+        })
+    }
+}
 
 unsafe impl Pod for u8 {}
 unsafe impl Pod for u16 {}
@@ -50,7 +59,42 @@ unsafe impl Pod for crate::ast::Stmt {}
 unsafe impl Pod for crate::ast::Ty {}
 unsafe impl Pod for crate::ast::TyId {}
 
-unsafe impl Pod for crate::ast::Item {}
+unsafe impl Pod for crate::ast::Item {
+    fn image_bytes(rows: &[Self]) -> std::borrow::Cow<'_, [u8]> {
+        use crate::ast::{Item, ItemId, ItemKind::*, List, Opt};
+        const SIZE: usize = std::mem::size_of::<Item>();
+        const KIND: usize = std::mem::offset_of!(Item, kind);
+        // All fields outside the kind are packed words. For the one nested
+        // enum, check this build's empty encoding and fully occupied payload.
+        const _: () = assert!(SIZE == 60);
+        // SAFETY: both representations are verified by constant evaluation.
+        const _: () = assert!(matches!(unsafe { std::mem::zeroed::<Opt<List<ItemId>>>() }, Opt::None));
+        const _: [u8; 12] = unsafe { std::mem::transmute(Opt::Some(List::<ItemId>::EMPTY)) };
+
+        let mut bytes = vec![0; std::mem::size_of_val(rows)];
+        for (row, dst) in rows.iter().zip(bytes.chunks_exact_mut(SIZE)) {
+            // repr(u32) gives each variant a four-byte tag followed by
+            // its fields in declaration order. Skip the one unused span.
+            let (lo, hi) = match row.kind {
+                Use(_) | Struct(_) | Union(_) | Enum(_) | TypeAlias(_) | Trait(_) | TraitAlias(_)
+                    | Impl(_) | ForeignMod(_) | Mac(_) => (8, 16),
+                ExternCrate(_) | Const(..) | MacroRules(_) => (12, 16),
+                Fn(..) => (13, 16),
+                Static(..) => (5, 8),
+                Mod(Opt::None) => (4, 16),
+                Mod(Opt::Some(_)) => (16, 16),
+            };
+            let src = std::ptr::from_ref(row).cast::<u8>();
+            // SAFETY: copy only the initialized portions of this row, into
+            // the same offsets of a disjoint, zero-initialized image row.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), KIND + lo);
+                std::ptr::copy_nonoverlapping(src.add(KIND + hi), dst.as_mut_ptr().add(KIND + hi), SIZE - KIND - hi);
+            }
+        }
+        std::borrow::Cow::Owned(bytes)
+    }
+}
 unsafe impl Pod for crate::ast::FnSig {}
 unsafe impl Pod for crate::ast::Param {}
 unsafe impl Pod for crate::ast::FieldDef {}
@@ -100,7 +144,14 @@ pub enum Chunk<'a> {
     Shared(std::sync::Arc<[u8]>),
     Image(std::sync::Arc<Writer<'a>>),
 }
-impl Chunk<'_> {
+impl<'a> Chunk<'a> {
+    fn rows<'b: 'a, T: Pod>(v: &'b [T], borrow: impl FnOnce(&'b [u8]) -> Self) -> Self {
+        match T::image_bytes(v) {
+            std::borrow::Cow::Borrowed(b) => borrow(b),
+            std::borrow::Cow::Owned(b) => Self::Owned(b),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(b) => b.len(), Self::Mapped(b) => b.len(), Self::Owned(b) => b.len(),
@@ -126,41 +177,35 @@ pub struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     pub fn add<T: Pod>(&mut self, id: u32, v: &'a [T]) {
-        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
-        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Borrowed(bytes)], v.len() as u64));
+        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::rows(v, Chunk::Borrowed)], v.len() as u64));
     }
 
     /// Keep an immutable mapped array by reference, including across snapshot freezing.
     pub fn add_mapped<T: Pod>(&mut self, id: u32, v: &'static [T]) {
-        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
-        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Mapped(bytes)], v.len() as u64));
+        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::rows(v, Chunk::Mapped)], v.len() as u64));
     }
 
     /// One array with a mapped prefix and a newly generated tail (its elements' bytes, taken as
     /// they are), in the same section.
     pub fn add_mapped_prefix<T: Pod>(&mut self, id: u32, mapped: &'static [T], tail: Vec<u8>) {
         debug_assert!(tail.len() % std::mem::size_of::<T>() == 0);
-        let mapped_bytes = unsafe { std::slice::from_raw_parts(mapped.as_ptr() as *const u8, std::mem::size_of_val(mapped)) };
         let n = mapped.len() + tail.len() / std::mem::size_of::<T>();
-        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Mapped(mapped_bytes), Chunk::Owned(tail)], n as u64));
+        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::rows(mapped, Chunk::Mapped), Chunk::Owned(tail)], n as u64));
     }
 
     /// One array from a mapped prefix and borrowed runs, in the same section: the bytes of
     /// `add_mapped_prefix(id, mapped, &runs.concat())` without the concatenated copy.
     pub fn add_parts<T: Pod>(&mut self, id: u32, mapped: &'static [T], runs: Vec<&'a [T]>) {
-        fn bytes<T: Pod>(v: &[T]) -> &[u8] {
-            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
-        }
         let n = mapped.len() + runs.iter().map(|r| r.len()).sum::<usize>();
-        let mut chunks = vec![Chunk::Mapped(bytes(mapped))];
-        chunks.extend(runs.into_iter().map(|r| Chunk::Borrowed(bytes(r))));
+        let mut chunks = vec![Chunk::rows(mapped, Chunk::Mapped)];
+        chunks.extend(runs.into_iter().map(|r| Chunk::rows(r, Chunk::Borrowed)));
         self.secs.push((id, std::mem::size_of::<T>() as u32, chunks, n as u64));
     }
 
     /// Small generated sections whose temporary backing array does not outlive the writer.
     pub fn add_owned<T: Pod>(&mut self, id: u32, v: &[T]) {
-        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
-        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Owned(bytes.to_vec())], v.len() as u64));
+        let bytes = T::image_bytes(v).into_owned();
+        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Owned(bytes)], v.len() as u64));
     }
 
     /// A section of encoded bytes (read back with `Reader::bytes`).
@@ -367,6 +412,35 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_images_preserve_fields_and_clear_unused_variant_bytes() {
+        use crate::ast::{Item, ItemKind::*, FnSigId, Ident, List, Opt, OptBlockId, OptExprId, OptIdent, Row, TyId, Vis};
+        let kinds = [
+            ForeignMod(Row::new(17)), Fn(FnSigId(12), OptBlockId(15), true),
+            Static(true, TyId(27), OptExprId(16)), ExternCrate(OptIdent::NONE),
+            Mod(Opt::None), Mod(Opt::Some(List::new(2, 9))),
+        ];
+        let mut rows = kinds.map(|k| Item::new(true, [1, 2, 3, 4], List::EMPTY, Vis::PUB, Ident { lo: 4, hi: 7 }, k, 1, 10));
+        let offset = std::mem::offset_of!(Item, kind);
+        let padding = [8..16, 13..16, 5..8, 12..16, 4..16, 16..16];
+        for (row, pad) in rows.iter_mut().zip(padding.clone()) {
+            if matches!(row.kind, Mod(_)) { continue; }
+            // SAFETY: poison only the inactive payload and padding.
+            let dst = std::ptr::from_mut(row).cast::<u8>();
+            unsafe { dst.add(offset + pad.start).write_bytes(0xa5, pad.len()); }
+        }
+        let bytes = Item::image_bytes(&rows);
+        for ((bytes, row), pad) in bytes.chunks_exact(std::mem::size_of::<Item>()).zip(rows).zip(padding) {
+            assert!(bytes[offset..][pad].iter().all(|&b| b == 0));
+            // SAFETY: this is one full native image row, with the original
+            // active fields and no requirement on the buffer's alignment.
+            let restored = unsafe { bytes.as_ptr().cast::<Item>().read_unaligned() };
+            assert_eq!(format!("{:?}", restored.kind), format!("{:?}", row.kind));
+            assert_eq!((restored.ranges, restored.name, restored.hi), (row.ranges, row.name, row.hi));
+            assert!(restored.is_default());
+        }
+    }
 
     #[test]
     fn streamed_image_matches_format_bytes() {

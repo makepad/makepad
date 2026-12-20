@@ -624,10 +624,15 @@ pub fn config_env_value(key: &str) -> Option<String> {
 /// file's contents, an `env!` value (crate_env_named), or cargo's `[env]` value a proc macro read
 /// (config_env_value alone).
 pub fn late_value_now(krate: &str, kind: u8, name: &str) -> Option<Vec<u8>> {
+    late_value_in(None, krate, kind, name)
+}
+
+/// late_value_now in the crate's node environment when it has one (crate_env_in).
+pub fn late_value_in(env: Option<&CrateEnv>, krate: &str, kind: u8, name: &str) -> Option<Vec<u8>> {
     match crate::sip::late_base(kind) {
         crate::sip::LATE_FILE => crate::vfs::read(name).ok(),
         crate::sip::LATE_CONFIG_ENV => config_env_value(name).map(String::into_bytes),
-        _ => crate_env_named(krate, name).map(String::into_bytes),
+        _ => crate_env_in(env, krate, name).map(String::into_bytes),
     }
 }
 
@@ -635,10 +640,187 @@ pub fn late_value_now(krate: &str, kind: u8, name: &str) -> Option<Vec<u8>> {
 /// the run was started with: a variable the run set for its program (set_program_env) reads as it
 /// was before, as rustc never sees the run-time variables of the target cargo runs.
 pub fn crate_env_named(krate: &str, key: &str) -> Option<String> {
-    crate_env_registered(krate, key).or_else(|| config_env_value(key)).or_else(|| match program_env_before(key) {
+    crate_env_registered(krate, key).or_else(|| config_env_value(key)).or_else(|| process_env_before(key))
+}
+
+/// crate_env_named for a crate with a node environment: the node's value, or for a name the
+/// node does not set the process environment as the run was started. No name-keyed table is read.
+pub fn crate_env_in(env: Option<&CrateEnv>, krate: &str, key: &str) -> Option<String> {
+    match env {
+        Some(env) => env.get(key).map(str::to_string).or_else(|| process_env_before(key)),
+        None => crate_env_named(krate, key),
+    }
+}
+
+/// Notes a late input read in a crate (sip): under its graph node when it has a node
+/// environment, else under its name alone.
+pub fn note_late_input_in(env: Option<&CrateEnv>, krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
+    match env {
+        Some(env) => crate::sip::note_node_late_input(env.node(), krate, kind, name, content),
+        None => crate::sip::note_late_input(krate, kind, name, content),
+    }
+}
+
+/// The process environment before the target program's runtime overrides.
+pub fn process_env_before(key: &str) -> Option<String> {
+    match program_env_before(key) {
         Some(before) => before.and_then(|v| v.into_string().ok()),
         None => std::env::var(key).ok(),
-    })
+    }
+}
+
+/// One crate as a node of its graph: what its identity (CrateEnv::node) is made of.
+pub struct CrateNode<'a> {
+    /// the name as Relax knows it and code observes it (`smallvec__relax_v0_6_14`)
+    pub name: &'a str,
+    /// package version ("1.15.1"; empty when unknown)
+    pub version: &'a str,
+    /// a registry or git package (CrateUnit::registry)
+    pub registry: bool,
+    /// the root source file
+    pub root: &'a str,
+    pub edition: u16,
+    pub proc_macro: bool,
+    pub bin: bool,
+    pub harness: bool,
+    /// the host side's copy (the macro world's), not the program's
+    pub host: bool,
+    pub features: &'a [String],
+    /// the effective cfg set: features, `test`, build-script cfgs, the profile's checks
+    pub cfg: &'a [String],
+    /// the crate's compile-time environment as its graph lists it; the first entry of a name wins
+    /// (crate_env_registered)
+    pub env: &'a [(String, String)],
+    /// (index of the dependency in the same node list, extern alias)
+    pub deps: &'a [(usize, String)],
+}
+
+impl<'a> CrateNode<'a> {
+    /// The program (target) side of `unit`, with its effective cfg set and environment.
+    pub fn target(unit: &'a CrateUnit, cfg: &'a [String], env: &'a [(String, String)]) -> Self {
+        CrateNode { name: &unit.name, version: &unit.version, registry: unit.registry, root: &unit.src_path, edition: unit.edition,
+            proc_macro: unit.proc_macro, bin: unit.bin, harness: unit.harness, host: false, features: &unit.features, cfg, env, deps: &unit.deps }
+    }
+}
+
+/// A crate-graph node's compile-time environment, immutable: what `env!`, `option_env!` and the
+/// proc macros it calls read in that crate. Its own variables (cargo's per-crate ones, build-script
+/// `rustc-env`), then cargo's `[env]` for names it does not set; a name it does not set at all
+/// reads the process environment (crate_env_in), as rustc's does. `node` names the node: two
+/// crates of one name whose dependencies, cfgs, edition, aliases or environment differ are two nodes.
+pub struct CrateEnv {
+    node: u128,
+    env: u128,
+    name: Box<str>,
+    /// sorted by name, one entry per name
+    vars: Box<[(Box<str>, Box<str>)]>,
+}
+
+impl CrateEnv {
+    /// Restore a sealed node with its original, strictly name-ordered variables.
+    pub fn from_recorded(name: &str, node: u128, env: u128, vars: &[(String, String)]) -> Self {
+        let vars = vars.iter().map(|(k, v)| (k.as_str().into(), v.as_str().into())).collect();
+        Self { node, env, name: name.into(), vars }
+    }
+
+    /// The node's identity: its name, version, origin, root, edition, kind and side, features,
+    /// cfg set, environment and its (alias, dependency node) edges, never its position in a graph.
+    pub fn node(&self) -> u128 { self.node }
+    /// The crate's name as Relax knows it.
+    pub fn name(&self) -> &str { &self.name }
+    /// `key`'s value; None when the node does not set it (an empty value is Some("")).
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars.binary_search_by(|(k, _)| (**k).cmp(key)).ok().map(|i| &*self.vars[i].1)
+    }
+    /// Every variable the node sets, sorted by name.
+    pub fn vars(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.vars.iter().map(|(k, v)| (&**k, &**v))
+    }
+    /// The environment alone as a hash: equal for equal variables in any order of listing.
+    pub fn digest(&self) -> u128 { self.env }
+
+    /// Node `n`'s environment and identity. `deps`: its dependencies' identities, one per entry
+    /// of `n.deps`; `config`: cargo's `[env]` (set_config_env's). One alias naming two crates is
+    /// refused; a dependency listed twice is one edge.
+    pub fn new(n: &CrateNode<'_>, deps: &[u128], config: &[(String, String)]) -> Result<CrateEnv, String> {
+        if deps.len() != n.deps.len() {
+            return Err(format!("crate `{}` has {} dependencies, {} identities were given", n.name, n.deps.len(), deps.len()));
+        }
+        let mut edges: Vec<(&str, u128)> = n.deps.iter().zip(deps).map(|((_, alias), d)| (alias.as_str(), *d)).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        if let Some(w) = edges.windows(2).find(|w| !w[0].0.is_empty() && w[0].0 == w[1].0) {
+            return Err(format!("crate `{}` names two crates `{}`", n.name, w[0].0));
+        }
+        Ok(Self::build(n, &edges, config))
+    }
+
+    fn build(n: &CrateNode<'_>, edges: &[(&str, u128)], config: &[(String, String)]) -> CrateEnv {
+        let mut seen = std::collections::HashSet::new();
+        let mut vars: Vec<(Box<str>, Box<str>)> = n.env.iter().chain(config).filter(|(k, _)| seen.insert(k.as_str()))
+            .map(|(k, v)| (k.as_str().into(), v.as_str().into())).collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut h = crate::sip::Sip128::new();
+        h.str("relax-crate-env-v1");
+        h.u64(vars.len() as u64);
+        for (k, v) in &vars {
+            h.str(k);
+            h.str(v);
+        }
+        let env = h.finish128();
+        let set = |h: &mut crate::sip::Sip128, items: &[String]| {
+            let mut v: Vec<&str> = items.iter().map(String::as_str).collect();
+            v.sort_unstable();
+            v.dedup();
+            h.u64(v.len() as u64);
+            for s in v { h.str(s); }
+        };
+        let mut h = crate::sip::Sip128::new();
+        h.str("relax-crate-node-v1");
+        h.str(n.name);
+        h.str(n.version);
+        h.u8(n.registry as u8);
+        h.str(&crate::vfs::normalize_path(n.root));
+        h.u32(n.edition as u32);
+        h.u8(n.proc_macro as u8 | (n.bin as u8) << 1 | (n.harness as u8) << 2 | (n.host as u8) << 3);
+        set(&mut h, n.features);
+        set(&mut h, n.cfg);
+        h.u128(env);
+        h.u64(edges.len() as u64);
+        for (alias, dep) in edges {
+            h.str(alias);
+            h.u128(*dep);
+        }
+        CrateEnv { node: h.finish128(), env, name: n.name.into(), vars: vars.into() }
+    }
+}
+
+/// The node environments of a crate graph, index for index with `nodes`; `config`: cargo's
+/// `[env]` (set_config_env's). A node's identity takes its dependencies' identities, so each is
+/// worked out after its dependencies and none depends on the order of `nodes`. A dependency index
+/// outside `nodes`, a cycle, or one alias naming two crates is refused.
+pub fn crate_envs(nodes: &[CrateNode<'_>], config: &[(String, String)]) -> Result<Vec<std::sync::Arc<CrateEnv>>, String> {
+    fn visit(i: usize, nodes: &[CrateNode<'_>], config: &[(String, String)], out: &mut [Option<std::sync::Arc<CrateEnv>>], visiting: &mut [bool]) -> Result<u128, String> {
+        if let Some(env) = &out[i] { return Ok(env.node); }
+        let n = &nodes[i];
+        if std::mem::replace(&mut visiting[i], true) { return Err(format!("the crate graph has a cycle through `{}`", n.name)); }
+        let mut deps = Vec::with_capacity(n.deps.len());
+        for (d, _) in n.deps {
+            if *d >= nodes.len() { return Err(format!("crate `{}` depends on crate {d}, which its graph does not have", n.name)); }
+            deps.push(visit(*d, nodes, config, out, visiting)?);
+        }
+        let env = CrateEnv::new(n, &deps, config)?;
+        visiting[i] = false;
+        let node = env.node;
+        out[i] = Some(std::sync::Arc::new(env));
+        Ok(node)
+    }
+    let mut out = vec![None; nodes.len()];
+    let mut visiting = vec![false; nodes.len()];
+    for i in 0..nodes.len() {
+        visit(i, nodes, config, &mut out, &mut visiting)?;
+    }
+    Ok(out.into_iter().flatten().collect())
 }
 
 /// What the run changed in its own process for its program, as it was before: each variable it set
@@ -739,6 +921,118 @@ fn a_package_crate_never_keeps_a_sysroot_name() {
         assert_eq!(base_crate_name(&own), name);
     }
     assert_eq!(own_crate_name("alloc_menu".to_string()), "alloc_menu");
+}
+
+#[cfg(test)]
+mod crate_env_tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+    fn kv(v: &[(&str, &str)]) -> Vec<(String, String)> { v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect() }
+
+    /// (name, root, edition, cfg, env, deps): the parts these tests vary.
+    type Spec = (&'static str, &'static str, u16, Vec<String>, Vec<(String, String)>, Vec<(usize, String)>);
+
+    fn envs(specs: &[Spec], config: &[(String, String)]) -> Result<Vec<std::sync::Arc<CrateEnv>>, String> {
+        let nodes: Vec<CrateNode> = specs.iter().map(|(name, root, edition, cfg, env, deps)| CrateNode { name: *name, version: "1.0.0", registry: false, root: *root,
+            edition: *edition, proc_macro: false, bin: false, harness: false, host: false, features: &[], cfg, env, deps }).collect();
+        crate_envs(&nodes, config)
+    }
+
+    /// A graph holding `twin` (one name, one root) seven times: over another transitive dependency,
+    /// cfg, edition, alias, and with a variable unset, empty or set. Each is its own node.
+    fn twins() -> Vec<Spec> {
+        let dep = |i: usize, alias: &str| vec![(i, alias.to_string())];
+        vec![
+            ("a13_leaf", "/g/leaf/lib.rs", 2021, s(&["feature=\"a\""]), kv(&[]), vec![]),
+            ("a13_leaf", "/g/leaf/lib.rs", 2021, s(&["feature=\"b\""]), kv(&[]), vec![]),
+            ("a13_mid", "/g/mid/lib.rs", 2021, s(&[]), kv(&[]), dep(0, "leaf")),
+            ("a13_mid", "/g/mid/lib.rs", 2021, s(&[]), kv(&[]), dep(1, "leaf")),
+            ("a13_twin", "/g/twin/lib.rs", 2021, s(&[]), kv(&[]), dep(2, "mid")),
+            ("a13_twin", "/g/twin/lib.rs", 2021, s(&[]), kv(&[]), dep(3, "mid")),
+            ("a13_twin", "/g/twin/lib.rs", 2021, s(&["test"]), kv(&[]), dep(2, "mid")),
+            ("a13_twin", "/g/twin/lib.rs", 2018, s(&[]), kv(&[]), dep(2, "mid")),
+            ("a13_twin", "/g/twin/lib.rs", 2021, s(&[]), kv(&[]), dep(2, "middle")),
+            ("a13_twin", "/g/twin/lib.rs", 2021, s(&[]), kv(&[("TWIN_V", "")]), dep(2, "mid")),
+            ("a13_twin", "/g/twin/lib.rs", 2021, s(&[]), kv(&[("TWIN_V", "x")]), dep(2, "mid")),
+        ]
+    }
+
+    #[test]
+    fn equal_named_crates_are_distinct_nodes_with_their_own_environment() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<CrateEnv>();
+        let e = envs(&twins(), &[]).unwrap();
+        let ids: Vec<u128> = e[4..].iter().map(|e| e.node()).collect();
+        let mut distinct = ids.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), ids.len(), "transitive dep, cfg, edition, alias and unset/empty/set each make another node");
+        assert_ne!(e[2].node(), e[3].node(), "mid over leaf[a] and mid over leaf[b]");
+        assert!(e[4..].iter().all(|e| e.name() == "a13_twin"));
+        assert_eq!((e[4].get("TWIN_V"), e[9].get("TWIN_V"), e[10].get("TWIN_V")), (None, Some(""), Some("x")));
+        assert_ne!(e[4].digest(), e[9].digest(), "unset and empty are different environments");
+        assert_eq!(e[4].digest(), e[5].digest(), "equal variables, equal digest");
+        // the same node again (another graph, same content): the same identity
+        assert_eq!(envs(&twins(), &[]).unwrap()[10].node(), e[10].node());
+    }
+
+    #[test]
+    fn node_identities_and_late_provenance_ignore_insertion_order() {
+        let specs = twins();
+        let base = envs(&specs, &[]).unwrap();
+        // reversed: every index moves, dependencies remapped
+        let n = specs.len();
+        let rev: Vec<Spec> = specs.iter().rev().map(|(a, b, c, d, e, deps)| (*a, *b, *c, d.clone(), e.clone(), deps.iter().map(|(i, x)| (n - 1 - i, x.clone())).collect())).collect();
+        let back = envs(&rev, &[]).unwrap();
+        for i in 0..n {
+            assert_eq!(base[i].node(), back[n - 1 - i].node(), "node {i}");
+            assert_eq!(base[i].digest(), back[n - 1 - i].digest());
+        }
+        // reads noted under each order land on the same node records, with the same digest
+        let read = |envs: &[std::sync::Arc<CrateEnv>], order: Vec<usize>| {
+            for i in order {
+                let env = &*envs[i];
+                note_late_input_in(Some(env), env.name(), crate::sip::LATE_ENV, "TWIN_V", env.get("TWIN_V").map(str::as_bytes));
+            }
+        };
+        read(&base[..], (0..n).collect());
+        let digests: Vec<u128> = base.iter().map(|e| crate::sip::late_digest(&crate::sip::late_inputs_of_node(e.node()))).collect();
+        read(&back[..], (0..n).rev().collect());
+        for i in 0..n {
+            assert_eq!(crate::sip::late_digest(&crate::sip::late_inputs_of_node(back[n - 1 - i].node())), digests[i]);
+        }
+        assert_ne!(digests[4], digests[9], "an unset read and an empty read are different provenance");
+    }
+
+    #[test]
+    fn a_graph_with_a_missing_cyclic_or_ambiguous_link_is_refused() {
+        let node = |deps: Vec<(usize, String)>| -> Spec { ("c", "/g/c/lib.rs", 2021, vec![], vec![], deps) };
+        let dep = |i: usize, alias: &str| (i, alias.to_string());
+        assert!(envs(&[node(vec![dep(3, "x")])], &[]).err().unwrap().contains("does not have"));
+        assert!(envs(&[node(vec![dep(1, "x")]), node(vec![dep(0, "y")])], &[]).err().unwrap().contains("cycle"));
+        let other: Spec = ("d", "/g/d/lib.rs", 2021, vec![], vec![], vec![]);
+        assert!(envs(&[node(vec![]), other, node(vec![dep(0, "x"), dep(1, "x")])], &[]).err().unwrap().contains("two crates"));
+        // the same dependency listed twice is one edge
+        assert_eq!(envs(&[node(vec![]), node(vec![dep(0, "x"), dep(0, "x")])], &[]).unwrap()[1].node(), envs(&[node(vec![]), node(vec![dep(0, "x")])], &[]).unwrap()[1].node());
+    }
+
+    #[test]
+    fn the_crate_wins_over_cargo_config_and_its_first_entry_wins() {
+        let own = kv(&[("OUT_DIR", "/out/1"), ("OUT_DIR", "/out/2"), ("SHARED", "crate")]);
+        let config = kv(&[("SHARED", "config"), ("ONLY_CONFIG", ""), ("ONLY_CONFIG", "later")]);
+        let e = envs(&[("c", "/g/c/lib.rs", 2021, vec![], own, vec![])], &config).unwrap().remove(0);
+        assert_eq!((e.get("OUT_DIR"), e.get("SHARED"), e.get("ONLY_CONFIG"), e.get("UNSET")), (Some("/out/1"), Some("crate"), Some(""), None));
+        assert_eq!(e.vars().map(|(k, _)| k).collect::<Vec<_>>(), ["ONLY_CONFIG", "OUT_DIR", "SHARED"]);
+        let plain = envs(&[("c", "/g/c/lib.rs", 2021, vec![], kv(&[("OUT_DIR", "/out/1"), ("SHARED", "crate")]), vec![])], &[]).unwrap().remove(0);
+        assert_ne!(plain.node(), e.node(), "cargo's [env] is part of the node");
+        // a node environment answers alone: no name-keyed table, a name it does not set reads the process
+        set_crate_env("crate_env_in_legacy", kv(&[("SHARED", "legacy")]));
+        assert_eq!(crate_env_in(Some(&*e), "crate_env_in_legacy", "SHARED").as_deref(), Some("crate"));
+        assert_eq!(crate_env_in(None, "crate_env_in_legacy", "SHARED").as_deref(), Some("legacy"));
+        assert_eq!(crate_env_in(Some(&*e), "crate_env_in_legacy", "A1_3_NEVER_SET_9F2C"), None);
+        assert_eq!(late_value_in(Some(&*e), "c", crate::sip::LATE_ENV, "ONLY_CONFIG"), Some(Vec::new()));
+    }
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.

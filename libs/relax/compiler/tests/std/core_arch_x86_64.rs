@@ -36,8 +36,8 @@ macro_rules! arch_test {
 
 /// AVX-512 as this CPU and its OS give it (CPUID and XCR0, as std's detection reads them; `bw`
 /// asks for AVX512BW too), for the tests that run real AVX-512 code. Not is_x86_feature_detected:
-/// Relax's std reports no AVX-512 while its asm! assembler encodes no EVEX, though the intrinsics
-/// here compute, so on an AVX-512 host the two runs took different branches.
+/// Relax's std reports AVX-512 features only where its asm! assembler encodes their forms, which
+/// rustc's std need not match: CPUID keeps the two runs on the same branch.
 unsafe fn cpu_avx512(bw: bool) -> bool {
     if real::__get_cpuid_max(0).0 < 7 || real::__cpuid(1).ecx & (1 << 27) == 0 {
         return false;

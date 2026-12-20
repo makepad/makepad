@@ -1,6 +1,6 @@
 // ported from N:rustc_ty_utils/src/assoc.rs @8d1a764
 use crate::ast::ItemKind;
-use crate::program::{Def, DefId, DefKind, Program, path_segs};
+use crate::program::{Def, DefId, DefKind, Program, Sym, path_segs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImplTraitInTraitData {
@@ -45,9 +45,10 @@ pub fn collect_in(prog: &mut Program, visible: Option<&[bool]>) {
         if visible.is_some() && prog.traits[ti].first().is_none_or(|&m| !sees(prog, m)) { continue; }
         link_trait(prog, ti, &previous);
     }
+    let mut indexes = TraitIndexes::default();
     for ii in 0..prog.impls.len() {
         if !sees(prog, prog.impls[ii].def) { continue; }
-        link_impl(prog, ii, &previous);
+        link_impl(prog, ii, &previous, &mut indexes);
     }
 }
 
@@ -112,12 +113,36 @@ pub fn collect_loaded_with(prog: &mut Program, first_def: usize, visible: &[bool
         }
     }
     for &ti in &traits { link_trait(prog, ti, &previous); }
-    for &ii in &impls { link_impl(prog, ii, &previous); }
+    let mut indexes = TraitIndexes::default();
+    for &ii in &impls { link_impl(prog, ii, &previous, &mut indexes); }
+}
+
+/// The items of each trait with many, by (name, in the type namespace): the first one in
+/// order that is not a synthesized RPITIT type (link_impl's lookup), built at the trait's
+/// first impl of a pass. The impls a pass links add no trait items.
+#[derive(Default)]
+struct TraitIndexes(crate::fxhash::HashMap<DefId, crate::fxhash::HashMap<(Sym, bool), DefId>>);
+
+impl TraitIndexes {
+    /// The trait's index, when it has more items than a scan of them per impl item is worth.
+    fn of(&mut self, prog: &Program, trait_def: DefId, trait_items: &[DefId]) -> Option<&crate::fxhash::HashMap<(Sym, bool), DefId>> {
+        if trait_items.len() <= 8 { return None; }
+        Some(self.0.entry(trait_def).or_insert_with(|| {
+            let mut index = crate::fxhash::HashMap::default();
+            for &td in trait_items {
+                if prog.impl_trait_in_trait_data.contains_key(&td) { continue; }
+                let d = prog.def(td);
+                index.entry((d.name, d.kind == DefKind::AssocTy)).or_insert(td);
+            }
+            index
+        }))
+    }
 }
 
 fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>) {
     let mut items = Vec::new();
-    for method in prog.traits[ti].clone() {
+    // (synthesizing reads no trait's item list)
+    for method in std::mem::take(&mut prog.traits[ti]) {
         if previous.contains_key(&method) { continue; }
         items.push(method);
         if prog.def(method).kind != DefKind::AssocFn { continue; }
@@ -137,7 +162,7 @@ fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<D
     prog.traits[ti] = items;
 }
 
-fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>) {
+fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>, indexes: &mut TraitIndexes) {
     prog.impls[ii].items.retain(|d| !previous.contains_key(d));
     let imp = prog.impls[ii].def;
     let def = prog.def(imp);
@@ -145,39 +170,51 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
     let segs = path_segs(prog, def.file, &path);
     let Some(trait_def) = prog.resolve_mod_path(def.scope, path.global(), &segs, false, false) else { return; };
     if prog.def(trait_def).kind != DefKind::Trait { return; }
-    let trait_items = prog.traits[prog.def(trait_def).sub as usize].clone();
-    let trait_path = segs.iter().map(|s| prog.syms.str(s.1).to_string()).collect::<Vec<_>>().join("::");
+    // (linking adds impl items only: the impl's list is put back whole at the end)
+    let impl_items = std::mem::take(&mut prog.impls[ii].items);
+    // rustc_resolve late.rs:3837-3960 check_trait_item: each impl item's trait item, the item's
+    // namespace first, then the other one
+    let found: Vec<Option<DefId>> = {
+        let trait_items = &prog.traits[prog.def(trait_def).sub as usize];
+        let index = indexes.of(prog, trait_def, trait_items);
+        let type_ns = |k: DefKind| k == DefKind::AssocTy;
+        impl_items.iter().map(|&item| {
+            let def = prog.def(item);
+            let lookup = |ty: bool| match index {
+                Some(index) => index.get(&(def.name, ty)).copied(),
+                None => trait_items.iter().copied().find(|&td| {
+                    !prog.impl_trait_in_trait_data.contains_key(&td) && prog.def(td).name == def.name && type_ns(prog.def(td).kind) == ty
+                }),
+            };
+            lookup(type_ns(def.kind)).or_else(|| lookup(!type_ns(def.kind)))
+        }).collect()
+    };
+    // (named in an error only)
+    let trait_path = |prog: &Program| segs.iter().map(|s| prog.syms.str(s.1)).collect::<Vec<_>>().join("::");
     let mut seen: Vec<(DefId, DefId)> = Vec::new();
-    let mut items = Vec::new();
-    for item in prog.impls[ii].items.clone() {
+    let mut items = Vec::with_capacity(impl_items.len());
+    for (item, found) in impl_items.into_iter().zip(found) {
         items.push(item);
         let def = prog.def(item);
-        // rustc_resolve late.rs:3837-3960 check_trait_item: the item's namespace first,
-        // then the other one; missing -> E0407/E0437/E0438, a second impl item for one
-        // trait item -> E0201, another kind -> E0323/E0324/E0325.
-        let type_ns = |k: DefKind| k == DefKind::AssocTy;
-        let lookup = |ty: bool| trait_items.iter().copied().find(|&td| {
-            !prog.impl_trait_in_trait_data.contains_key(&td) && prog.def(td).name == def.name && type_ns(prog.def(td).kind) == ty
-        });
-        let found = lookup(type_ns(def.kind)).or_else(|| lookup(!type_ns(def.kind)));
-        let name = prog.syms.str(def.name).to_string();
-        let (file, pos) = (def.file, prog.files[def.file as usize].ast.item(def.item).lo);
+        // missing -> E0407/E0437/E0438, a second impl item for one trait item -> E0201, another
+        // kind -> E0323/E0324/E0325
         let error = match found {
             None => Some(match def.kind {
-                DefKind::AssocTy => format!("E0437: type `{name}` is not a member of trait `{trait_path}`"),
-                DefKind::AssocConst => format!("E0438: const `{name}` is not a member of trait `{trait_path}`"),
-                _ => format!("E0407: method `{name}` is not a member of trait `{trait_path}`"),
+                DefKind::AssocTy => format!("E0437: type `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                DefKind::AssocConst => format!("E0438: const `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                _ => format!("E0407: method `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
             }),
-            Some(td) if seen.iter().any(|&(t, _)| t == td) => Some(format!("E0201: duplicate definitions with name `{name}`:")),
+            Some(td) if seen.iter().any(|&(t, _)| t == td) => Some(format!("E0201: duplicate definitions with name `{}`:", prog.syms.str(def.name))),
             Some(td) if prog.def(td).kind != def.kind => Some(match def.kind {
-                DefKind::AssocConst => format!("E0323: item `{name}` is an associated const, which doesn't match its trait `{trait_path}`"),
-                DefKind::AssocTy => format!("E0325: item `{name}` is an associated type, which doesn't match its trait `{trait_path}`"),
-                _ => format!("E0324: item `{name}` is an associated method, which doesn't match its trait `{trait_path}`"),
+                DefKind::AssocConst => format!("E0323: item `{}` is an associated const, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                DefKind::AssocTy => format!("E0325: item `{}` is an associated type, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                _ => format!("E0324: item `{}` is an associated method, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
             }),
             Some(_) => None,
         };
         if let Some(td) = found { if !seen.iter().any(|&(t, _)| t == td) { seen.push((td, item)); } }
         if let Some(message) = error {
+            let (file, pos) = (def.file, prog.files[def.file as usize].ast.item(def.item).lo);
             let e = prog.record_error(file, pos, "resolve", message);
             if !prog.errors.contains(&e) { prog.errors.push(e); }
             continue;

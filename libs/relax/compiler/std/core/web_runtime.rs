@@ -87,3 +87,18 @@ pub unsafe fn panic_bounds(index: usize, len: usize, file: *const u8, file_len: 
     let loc = crate::panic::Location::internal_constructor(crate::slice::from_raw_parts(file, file_len), line, col);
     crate::panicking::panic_at(format_args!("index out of bounds: the len is {} but the index is {}", len, index), &loc)
 }
+
+#[cold]
+#[inline(never)]
+pub unsafe fn panic_site_noloc(msg: *const u8, len: usize) -> ! {
+    // SAFETY: the caller supplies the same message as panic_site. The empty
+    // file includes the nul required by Location::file_as_c_str.
+    unsafe { panic_site(msg, len, b"\0".as_ptr(), 1, 0, 0) }
+}
+
+#[cold]
+#[inline(never)]
+pub fn panic_bounds_noloc(index: usize, len: usize) -> ! {
+    // SAFETY: the one-byte file is a nul-terminated empty string.
+    unsafe { panic_bounds(index, len, b"\0".as_ptr(), 1, 0, 0) }
+}

@@ -140,6 +140,7 @@ impl<'a> Lcx<'a> {
             _ => None,
         };
         let b = &mut self.f.blocks[self.cur as usize];
+        self.f.used_features |= i.ir_features();
         b.insts.push(i);
         b.pos.push(((self.b.file as u64) << 32) | self.pos as u64);
         if let Some(pad) = pad {
@@ -304,6 +305,7 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn term(&mut self, t: Term) {
         let b = &mut self.f.blocks[self.cur as usize];
+        self.f.used_features |= t.ir_features();
         b.term = t;
         b.term_pos = ((self.b.file as u64) << 32) | self.pos as u64;
     }
@@ -393,6 +395,8 @@ impl<'a> Lcx<'a> {
             None => {
                 let erased = u.tcx.tys.erase_regions(t);
                 let (l, served) = u.layout_of_served(erased);
+                // A wide parameter or return uses the two-word ABI even in a pure copy.
+                if l.size == 16 && self.is_wide(t) { self.f.used_features |= IrFeature::Int128.bit(); }
                 if served.is_empty() { self.partial_tys.remove(&t); } else { self.partial_tys.insert(t, served); }
                 self.check_explicit_discriminants(t);
                 let too_big = u.lay.is_too_big(erased);

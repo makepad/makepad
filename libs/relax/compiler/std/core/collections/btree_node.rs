@@ -28,26 +28,56 @@ pub(crate) struct Cursor {
 }
 pub(crate) const NIL: Cursor = Cursor { node: 0 as *mut Node, idx: 0 };
 
+/// `off` rounded up to `align`, a power of two.
+#[inline(always)]
+const fn align_up(off: usize, align: usize) -> usize {
+    (off + align - 1) & !(align - 1)
+}
+
+/// The node offsets of the key, value and edge arrays for keys of size `ks`
+/// and alignment `ka` and values of `vs` and `va`: where `Layout::extend`
+/// places them after the header, by arithmetic alone. Every node in use was
+/// allocated through `NodeLayout::layout`, which checks those sizes.
+#[inline(always)]
+const fn kv_offsets(ks: usize, ka: usize, vs: usize, va: usize) -> (usize, usize, usize) {
+    let keys = align_up(mem::size_of::<Node>(), ka);
+    let vals = align_up(keys + ks * CAPACITY, va);
+    let edges = align_up(vals + vs * CAPACITY, mem::align_of::<*mut Node>());
+    (keys, vals, edges)
+}
+
+/// Every access to a key, value or child goes through these offsets, so a
+/// map's element walk folds them to constants. Only allocation and freeing
+/// build a `Layout`.
 #[derive(Clone, Copy)]
 pub(crate) struct NodeLayout {
     keys: usize,
     vals: usize,
     edges: usize,
     key_size: usize,
+    key_align: usize,
     val_size: usize,
-    leaf: Layout,
-    internal: Layout,
+    val_align: usize,
 }
 
 impl NodeLayout {
-    #[inline]
-    pub fn new(ks: usize, ka: usize, vs: usize, va: usize) -> NodeLayout {
-        let k = Layout::from_size_align(ks.checked_mul(CAPACITY).expect("capacity overflow"), ka).expect("capacity overflow");
-        let v = Layout::from_size_align(vs.checked_mul(CAPACITY).expect("capacity overflow"), va).expect("capacity overflow");
+    #[inline(always)]
+    pub const fn new(ks: usize, ka: usize, vs: usize, va: usize) -> NodeLayout {
+        let (keys, vals, edges) = kv_offsets(ks, ka, vs, va);
+        NodeLayout { keys, vals, edges, key_size: ks, key_align: ka, val_size: vs, val_align: va }
+    }
+
+    /// A leaf's allocation (header, keys, values) or an internal node's (and
+    /// its edges), with the size checks that make `kv_offsets` exact. Every
+    /// node is allocated here first, so its accesses use the offsets checked.
+    fn layout(&self, leaf: bool) -> Layout {
+        let k = Layout::from_size_align(self.key_size.checked_mul(CAPACITY).expect("capacity overflow"), self.key_align).expect("capacity overflow");
+        let v = Layout::from_size_align(self.val_size.checked_mul(CAPACITY).expect("capacity overflow"), self.val_align).expect("capacity overflow");
         let (l, keys) = Layout::new::<Node>().extend(k).expect("capacity overflow");
         let (l, vals) = l.extend(v).expect("capacity overflow");
         let (internal, edges) = l.extend(Layout::array::<*mut Node>(CAPACITY + 1).expect("capacity overflow")).expect("capacity overflow");
-        NodeLayout { keys, vals, edges, key_size: ks, val_size: vs, leaf: l.pad_to_align(), internal: internal.pad_to_align() }
+        assert!(keys == self.keys && vals == self.vals && edges == self.edges, "B-tree node offsets");
+        if leaf { l.pad_to_align() } else { internal.pad_to_align() }
     }
 
     #[inline]
@@ -81,14 +111,14 @@ impl NodeLayout {
         }
     }
     unsafe fn alloc(&self, leaf: bool) -> *mut Node {
-        let layout = if leaf { self.leaf } else { self.internal };
+        let layout = self.layout(leaf);
         let n = heap::alloc(layout) as *mut Node;
         if n.is_null() { heap::handle_alloc_error(layout); }
         ptr::write(n, Node { parent: ptr::null_mut(), parent_idx: 0, len: 0, leaf });
         n
     }
     unsafe fn free(&self, n: *mut Node) {
-        heap::dealloc(n as *mut u8, if (*n).leaf { self.leaf } else { self.internal });
+        heap::dealloc(n as *mut u8, self.layout((*n).leaf));
     }
     unsafe fn move_kv(&self, src: Cursor, dst: Cursor, count: usize) {
         ptr::copy(self.key(src), self.key(dst), count * self.key_size);

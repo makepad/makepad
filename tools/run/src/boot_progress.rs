@@ -1,5 +1,6 @@
 //! Per-app cold/warm timing metadata. The boot document owns the weighted target
 //! and easing; this module only reports measured work and previous phase durations.
+use relax_compiler::cache::PoolBackendMode;
 use relax_compiler::run_state::{Phase, State};
 use std::{
     path::{Path, PathBuf},
@@ -20,6 +21,7 @@ impl History {
             cold: [1.0; 6],
             warm: [1.0; 6],
         };
+        if PoolBackendMode::selected() == PoolBackendMode::PoolV2 { return history; }
         if let Ok(text) = std::fs::read_to_string(&history.path) {
             let mut lines = text.lines();
             if lines.next() == Some("relax-boot-timings 1") {
@@ -112,11 +114,9 @@ impl Progress {
             .filter_map(|(weight, done)| done.then_some(*weight))
             .sum();
     }
-    pub fn finish(&mut self, warm: bool) -> (PathBuf, String) {
+    pub fn finish(&mut self, warm: bool) -> Option<(PathBuf, String)> {
         self.measured[self.phase as usize] += self.entered.elapsed().as_secs_f64();
-        (
-            self.history.path.clone(),
-            self.history.record(warm, self.measured),
-        )
+        let contents = self.history.record(warm, self.measured);
+        (PoolBackendMode::selected() == PoolBackendMode::LegacyV1).then(|| (self.history.path.clone(), contents))
     }
 }

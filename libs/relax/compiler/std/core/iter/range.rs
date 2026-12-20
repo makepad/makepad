@@ -146,6 +146,7 @@ impl Step for char {
 
 impl<A: Step> Iterator for Range<A> {
     type Item = A;
+    #[inline]
     fn next(&mut self) -> Option<A> {
         if self.start < self.end {
             // SAFETY: start < end, so start + 1 <= end does not overflow (rustc's Range::next)
@@ -155,6 +156,7 @@ impl<A: Step> Iterator for Range<A> {
             None
         }
     }
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.start < self.end {
             Step::steps_between(&self.start, &self.end)
@@ -213,6 +215,7 @@ impl<A: Step> Iterator for Range<A> {
 }
 
 impl<A: Step> DoubleEndedIterator for Range<A> {
+    #[inline]
     fn next_back(&mut self) -> Option<A> {
         if self.start < self.end {
             // SAFETY: start < end, so end - 1 >= start does not overflow
@@ -312,7 +315,7 @@ impl<A: Step> RangeInclusiveIteratorImpl for RangeInclusive<A> {
         F: FnMut(B, A) -> R,
         R: Try<Output = B>,
     {
-        if self.is_empty() {
+        if RangeInclusive::is_empty(self) {
             // rustc: `return try { init };` (a try block, which is `R::from_output`)
             return R::from_output(init);
         }
@@ -342,7 +345,7 @@ impl<A: Step> RangeInclusiveIteratorImpl for RangeInclusive<A> {
         F: FnMut(B, A) -> R,
         R: Try<Output = B>,
     {
-        if self.is_empty() {
+        if RangeInclusive::is_empty(self) {
             // rustc: `return try { init };` (a try block, which is `R::from_output`)
             return R::from_output(init);
         }
@@ -371,7 +374,7 @@ impl<A: Step> Iterator for RangeInclusive<A> {
 
     #[inline]
     fn next(&mut self) -> Option<A> {
-        if self.is_empty() {
+        if RangeInclusive::is_empty(self) {
             return None;
         }
 
@@ -405,7 +408,7 @@ impl<A: Step> Iterator for RangeInclusive<A> {
 
     #[inline]
     fn nth(&mut self, n: usize) -> Option<A> {
-        if self.is_empty() {
+        if RangeInclusive::is_empty(self) {
             return None;
         }
 
@@ -468,7 +471,7 @@ impl<A: Step> Iterator for RangeInclusive<A> {
 impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
     #[inline]
     fn next_back(&mut self) -> Option<A> {
-        if self.is_empty() {
+        if RangeInclusive::is_empty(self) {
             return None;
         }
 
@@ -480,7 +483,7 @@ impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
 
     #[inline]
     fn nth_back(&mut self, n: usize) -> Option<A> {
-        if self.is_empty() {
+        if RangeInclusive::is_empty(self) {
             return None;
         }
 

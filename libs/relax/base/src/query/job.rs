@@ -1,4 +1,4 @@
-use super::{Cycle, DepNodeIndex, QueryEngine, QueryError, State};
+use super::{Cycle, DepNodeIndex, Fingerprint, QueryEngine, QueryError, QueryId, State};
 use std::sync::Arc;
 use relax_session::sync::{Condvar, Mutex};
 
@@ -9,7 +9,7 @@ pub(super) struct QueryJob {
     pub active: bool,
     /// the thread running it (WaitHook::me; 0 without a hook)
     pub runner: u64,
-    pub waiting_on: Option<DepNodeIndex>,
+    pub waiting_on: Option<QueryId>,
     pub latch: Option<Arc<QueryLatch>>,
 }
 
@@ -84,17 +84,17 @@ impl QueryLatch {
 /// Both synchronous children and condvar waits are edges, as in
 /// rustc_query_impl/src/job.rs:119,131,159. Insertion and cycle checking share a lock.
 /// Since each running job can await only one other job, the walk is a chain.
-pub(super) fn check_cycle(state: &State, parent: DepNodeIndex, target: DepNodeIndex) -> Result<(), QueryError> {
+pub(super) fn check_cycle(state: &State, parent: QueryId, target: QueryId) -> Result<(), QueryError> {
     let mut next = Some(target);
     while let Some(index) = next {
         if index == parent {
-            let mut stack = vec![state.graph.query(parent).unwrap()];
+            let mut stack = vec![parent];
             let mut index = target;
             while index != parent {
-                stack.push(state.graph.query(index).unwrap());
+                stack.push(index);
                 index = state.jobs[&index].waiting_on.unwrap();
             }
-            stack.push(state.graph.query(parent).unwrap());
+            stack.push(parent);
             return Err(QueryError::Cycle(Cycle { stack }));
         }
         next = state.jobs.get(&index).and_then(|job| job.waiting_on);
@@ -104,7 +104,7 @@ pub(super) fn check_cycle(state: &State, parent: DepNodeIndex, target: DepNodeIn
 
 pub(super) struct WaitGuard<'a> {
     pub engine: &'a QueryEngine,
-    pub parent: Option<DepNodeIndex>,
+    pub parent: Option<QueryId>,
 }
 
 impl Drop for WaitGuard<'_> {
@@ -123,6 +123,7 @@ impl Drop for WaitGuard<'_> {
 /// runs the query itself. If that panics as well, the panic is that caller's own.
 pub(super) struct ActiveJob<'a> {
     pub engine: &'a QueryEngine,
+    pub query: QueryId,
     pub index: DepNodeIndex,
 }
 
@@ -130,22 +131,25 @@ impl ActiveJob<'_> {
     pub fn cancel(self) {
         let latch = {
             let mut state = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.jobs.remove(&self.index).unwrap().latch
+            state.jobs.remove(&self.query).unwrap().latch
         };
         if let Some(latch) = latch { latch.complete(Completion::Retry); }
     }
 
-    pub fn complete(self, result: Result<(), QueryError>) {
-        let latch = {
-            let mut state = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &result {
-                Err(error) => { state.graph.errors.insert(self.index, (self.engine.revision, error.clone())); }
-                Ok(()) => { state.graph.errors.remove(&self.index); }
+    /// Publish the graph update, retire this job and clear its caller's wait
+    /// edge in one critical section. A green node keeps its earlier reads.
+    pub fn finish(&self, waiting: &mut WaitGuard<'_>, result: &Result<Option<Fingerprint>, QueryError>, reads: &[u32]) -> Option<Arc<QueryLatch>> {
+        let mut state = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Err(error) => { state.graph.errors.insert(self.query, (self.engine.revision, error.clone())); }
+            Ok(value) => {
+                if let Some(fp) = value.filter(|_| self.engine.incremental) { state.graph.complete(self.index, self.engine.revision, fp, reads); }
+                state.graph.errors.remove(&self.query);
             }
-            state.jobs.remove(&self.index).unwrap().latch
-        };
-        if let Some(latch) = latch {
-            latch.complete(Completion::Value(result));
         }
+        if let Some(parent) = waiting.parent.take() {
+            if let Some(job) = state.jobs.get_mut(&parent) { job.waiting_on = None; }
+        }
+        state.jobs.remove(&self.query).unwrap().latch
     }
 }

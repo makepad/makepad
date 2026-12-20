@@ -22,6 +22,24 @@ pub fn report(profile: bool) {
 static UPDATE: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
 static GRAPH: std::sync::RwLock<Option<std::sync::Arc<Graph>>> = std::sync::RwLock::new(None);
 
+/// Registration and reload publish a fresh, immutable graph. A weak pin
+/// distinguishes even successive graphs with identical package names.
+#[derive(Clone)]
+pub(crate) struct Producers(Option<std::sync::Weak<Graph>>);
+
+impl Producers {
+    pub(crate) fn capture() -> Self {
+        Self(GRAPH.read().unwrap().as_ref().map(std::sync::Arc::downgrade))
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Mismatch {
@@ -177,8 +195,19 @@ impl Graph {
         Mismatch { package: u.name.clone(), file: u.src_path.clone(), reason: format!("entry {} is not built into {tool}", entry.fname, tool = crate::tool_name()) }.to_string()
     }
     fn verdict(&self) -> Result<(), String> { self.verdicts.iter().find(|v| v.is_err()).cloned().unwrap_or(Ok(())) }
+    fn boot_change(&self) -> Option<crate::provided::ProvidedChange> {
+        let mut crate_name: Option<String> = None;
+        let mut files = Vec::new();
+        for own in self.own.iter().flatten() {
+            if let Err(m) = own {
+                if crate_name.is_none() { crate_name = Some(m.package.clone()); }
+                if !files.contains(&m.file) { files.push(m.file.clone()); }
+            }
+        }
+        Some(crate::provided::ProvidedChange { crate_name: crate_name?, files, features: Vec::new() })
+    }
     fn find(&self, entry: &Entry) -> Result<Option<&'static Native>, String> {
-        self.verdicts[entry.unit].clone()?;
+        self.verdicts.get(entry.unit).ok_or("proc macro registration changed")?.clone()?;
         if self.own[entry.unit].is_none() { return Ok(None); }
         self.entries[entry.unit].get(&entry.fname).copied().map(Some).ok_or_else(|| self.missing(entry))
     }
@@ -231,6 +260,11 @@ pub fn find(entry: &Entry) -> Result<Option<&'static Native>, String> {
 }
 pub fn verdict() -> Result<(), String> {
     GRAPH.read().unwrap().as_ref().map_or(Ok(()), |g| g.verdict())
+}
+/// First mismatched native proc-macro package and its differing input files, for cold-boot
+/// sibling handoff or host rebuild when the tree's proc macros are newer than the running binary.
+pub fn boot_change() -> Option<crate::provided::ProvidedChange> {
+    GRAPH.read().unwrap().as_ref().and_then(|g| g.boot_change())
 }
 pub fn owns_path(path: &str) -> bool {
     let path = crate::vfs::normalize_path(path);
@@ -342,6 +376,10 @@ mod tests {
         let before = SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(graph.find(&entry).err().unwrap().contains("source bytes differ"));
         assert_eq!(SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed), before);
+        let change = graph.boot_change().expect("mismatched macro exposes a boot_change");
+        assert_eq!(change.crate_name, "makepad_micro_proc_macro");
+        assert_eq!(change.files.len(), 1);
+        assert_eq!(std::path::Path::new(&change.files[0]), helper.as_path());
         assert!(mismatch.to_string().contains("the proc macros in this tree differ from those built into relax: rebuild relax by starting it through cargo: cargo run --profile host -p makepad-run --bin makepad --"));
         std::fs::write(&helper, &original).unwrap();
         let before = SOURCE_READS.load(std::sync::atomic::Ordering::Relaxed);

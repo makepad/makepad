@@ -181,6 +181,7 @@ extern "C" {
     fn __ulock_wait(operation: u32, addr: *mut c_void, value: u64, timeout_us: u32) -> c_int;
     fn __ulock_wake(operation: u32, addr: *mut c_void, wake_value: u64) -> c_int;
     // the loader's: a signal ended a futex wait's system call (a test's watch may end the wait)
+    #[cfg(not(relax_standalone))]
     fn __relax_wait_interrupted();
 }
 
@@ -394,6 +395,7 @@ pub fn futex_wait(futex: &AtomicU32, expected: u32, timeout: Option<Duration>) -
                     continue;
                 }
                 if e == EINTR {
+                    #[cfg(not(relax_standalone))]
                     unsafe { __relax_wait_interrupted() };
                     continue;
                 }

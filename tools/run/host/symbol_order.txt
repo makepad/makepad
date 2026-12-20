@@ -1,0 +1,8 @@
+# build.sh expands patterns against the current host's mangled symbols.
+# Hot groups in order, then unmatched text, then the no-codegen tables
+# and their assembly aliases (some share a single input section).
+hot ^_?main$
+hot makepad_run|relax_runner
+hot makepad_hal|makepad_script|makepad_shader
+hot relax_compiler.*(launch_desktop|pool_fast_link|pool_link|pool_demand|pool_index|pool_runtime|reload_watch|watch_events|codedb)
+cold ^_?relax_(sg_.*|interp_.*)$

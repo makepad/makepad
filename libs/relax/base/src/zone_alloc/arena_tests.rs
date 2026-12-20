@@ -11,6 +11,154 @@ mod tests {
         (crate::zone_alloc::compiler(), enter_scratch())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn zero_init_arena_resident_under_64kb() {
+        use crate::zone_alloc::compiler::{Arena, ArenaTables};
+        extern "C" {
+            fn getpagesize() -> i32;
+            fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+        }
+        let _serial = crate::zone_alloc::test_serial();
+        let a = Arena::create().unwrap();
+        let page = unsafe { getpagesize() } as usize;
+        let count = |start: usize, size: usize| {
+            let lo = start & !(page - 1);
+            let len = start - lo + size;
+            let mut pages = vec![0; len.div_ceil(page)];
+            // SAFETY: the live arena covers every page queried, with one result byte per page.
+            assert_eq!(unsafe { mincore(lo as *mut std::ffi::c_void, len, pages.as_mut_ptr()) }, 0);
+            pages.iter().filter(|&&b| b & 1 != 0).count() * page
+        };
+        let tables: &ArenaTables = &a;
+        let resident = || {
+            count(&*a as *const Arena as usize, std::mem::size_of::<Arena>())
+                + count(tables as *const ArenaTables as usize, std::mem::size_of::<ArenaTables>())
+        };
+        let fresh = resident();
+        let small = Layout::from_size_align(64, 16).unwrap();
+        let large = Layout::from_size_align(CHUNK / 2, 16).unwrap();
+        for _ in 0..100 {
+            // SAFETY: both blocks are owned here until their matching frees.
+            unsafe {
+                let p = a.alloc(small);
+                let q = a.alloc(large);
+                assert!(!p.is_null() && !q.is_null());
+                p.write(1);
+                q.write(2);
+                a.dealloc(q, large);
+                a.dealloc(p, small);
+            }
+        }
+        let used = resident();
+        a.trim();
+        assert_eq!(a.census(), [0; 11]);
+        assert_eq!(a.stats(), (0, 0, 0));
+        a.densify(0);
+        let trimmed = resident();
+        eprintln!("arena mincore bytes: page={page} fresh={fresh} used={used} trimmed={trimmed}");
+        assert!(fresh.max(used).max(trimmed) < 128 * 1024);
+    }
+
+    #[test]
+    fn buddy_split_and_coalesce_all_orders() {
+        let _serial = crate::zone_alloc::test_serial();
+        let a = Arena::create().unwrap();
+        let mut pool = lock(&a.pool);
+        for order in 0..MAX_ORDER {
+            let step = 1 << order;
+            for i in 0..N / step {
+                assert_eq!(pool.take(order), Some(i * step));
+            }
+            assert_eq!(pool.take(0), None);
+            // Free alternate blocks, then unlink buddies from inside the list too.
+            for i in (0..N / step).step_by(2) {
+                pool.release(i * step, order);
+            }
+            for start in [3, 1] {
+                for i in (start..N / step).step_by(4) {
+                    pool.release(i * step, order);
+                }
+            }
+            assert_eq!(pool.take(MAX_ORDER), Some(0));
+            assert_eq!(pool.take(0), None);
+            pool.release(0, MAX_ORDER);
+        }
+    }
+
+    #[test]
+    fn remote_free_drains_on_reuse_and_handoff() {
+        use crate::memstat::release_unused_heap_pages;
+        use crate::zone_alloc::{compiler, compiler_fresh, memory_snapshot, slots};
+        let _serial = crate::zone_alloc::test_serial();
+        assert!(init() && compiler::init() && slots::init());
+        let _fresh = compiler_fresh();
+        release_unused_heap_pages();
+        let before = memory_snapshot().total;
+        let layout = Layout::from_size_align(8192, 16).unwrap();
+        let batch = || (0..100).map(|_| {
+            let p = unsafe { compiler::alloc(layout) };
+            assert!(!p.is_null());
+            p as usize
+        }).collect::<Vec<_>>();
+        let remote_free = |blocks: &[usize]| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for &p in blocks {
+                        // SAFETY: this worker owns the entire batch until the matching frees.
+                        unsafe { compiler::dealloc(p as *mut u8, layout) };
+                    }
+                });
+            });
+        };
+        let first = batch();
+        remote_free(&first);
+        assert_eq!(memory_snapshot().total.live_bytes, before.live_bytes);
+        let next = batch();
+        assert_eq!(next, first, "the owner drains the remote list before bumping");
+        remote_free(&next);
+        // Leave the second batch queued for handoff, plus idle sub-chunks in both other arenas.
+        let small = Layout::from_size_align(64, 16).unwrap();
+        unsafe {
+            let p = slots::alloc(small);
+            let q = alloc(small);
+            assert!(!p.is_null() && !q.is_null());
+            slots::dealloc(p, small);
+            dealloc(q, small);
+        }
+        assert!(memory_snapshot().total.committed_bytes > before.committed_bytes);
+        release_unused_heap_pages();
+        let after = memory_snapshot().total;
+        assert_eq!(after.committed_bytes, before.committed_bytes);
+        assert_eq!(after.live_bytes, before.live_bytes);
+    }
+
+    #[test]
+    fn unavailable_residency_invalidates_the_total() {
+        use crate::zone_alloc::ZoneMemorySnapshot;
+        let _serial = crate::zone_alloc::test_serial();
+        // Linux mincore rejects an unaligned start even for an otherwise valid range.
+        #[cfg(target_os = "linux")]
+        assert_eq!(unsafe { os::resident(&DEFAULT.storage as *const ArenaTables as usize | 1, PAGE) }, None);
+        trim();
+        let before = scan_memory(|_, _| None);
+        assert!(!before.mem_valid && before.resident_bytes.is_none());
+        let _scope = test_scope();
+        let blocks = unsafe { [checked(42, 8), checked(CHUNK, 8)] };
+        let valid = scan_memory(|_, n| Some(n));
+        let mut first = true;
+        let missing = scan_memory(|_, n| std::mem::take(&mut first).then_some(n));
+        for (p, l) in blocks { unsafe { RelaxAlloc.dealloc(p, l) }; }
+        trim();
+        assert!(valid.mem_valid && valid.resident_bytes == Some(valid.committed_bytes));
+        assert!(!missing.mem_valid && missing.resident_bytes.is_none());
+        let snapshot = ZoneMemorySnapshot::new(valid, missing, valid);
+        assert!(!snapshot.mem_valid && !snapshot.total.mem_valid);
+        assert_eq!(snapshot.total.resident_bytes, None);
+        assert_eq!(snapshot.total.live_bytes, 3 * (before.live_bytes + CHUNK + 42));
+        assert_eq!(snapshot.total.committed_bytes, 3 * valid.committed_bytes);
+    }
+
     unsafe fn checked(size: usize, align: usize) -> (*mut u8, Layout) {
         let l = Layout::from_size_align(size, align).unwrap();
         let p = RelaxAlloc.alloc(l);
@@ -459,14 +607,15 @@ mod tests {
         use std::mem::{align_of, offset_of, size_of};
         let line = align_of::<CachePadded<u8>>();
         assert_eq!(offset_of!(Arena, ro), 0);
+        assert_eq!(align_of::<ArenaTables>(), line);
         assert_eq!(size_of::<CachePadded<ArenaRo>>(), line, "read-mostly fields fit on one line");
         for (name, offset) in [
             ("counts", offset_of!(Arena, counts)), ("init", offset_of!(Arena, init)),
             ("trim_epoch", offset_of!(Arena, trim_epoch)), ("next", offset_of!(Arena, next)),
-            ("growing", offset_of!(Arena, growing)), ("warm", offset_of!(Arena, warm)),
-            ("warm_large", offset_of!(Arena, warm_large)), ("warm_sub", offset_of!(Arena, warm_sub)),
-            ("pool", offset_of!(Arena, pool)), ("partial", offset_of!(Arena, partial)),
-            ("sub_pool", offset_of!(Arena, sub_pool)), ("headers", offset_of!(Arena, headers)),
+            ("growing", offset_of!(Arena, growing)), ("warm", offset_of!(ArenaTables, warm)),
+            ("warm_large", offset_of!(ArenaTables, warm_large)), ("warm_sub", offset_of!(ArenaTables, warm_sub)),
+            ("pool", offset_of!(ArenaTables, pool)), ("partial", offset_of!(ArenaTables, partial)),
+            ("sub_pool", offset_of!(ArenaTables, sub_pool)), ("headers", offset_of!(ArenaTables, headers)),
         ] {
             assert!(offset >= line, "{name} shares the read-mostly line");
             assert_eq!(offset % line, 0, "{name} must start on its own line");
@@ -530,7 +679,7 @@ mod tests {
             assert_eq!(sub_check(kept), vec![kept as usize]);
             free_48(kept);
             // empty: it leaves use, and the trim decommits it
-            assert!(sub_probe(kept).released);
+            assert!(!sub_probe(kept).in_use);
             trim();
             assert_eq!(sub_probe(kept).committed, 0);
         }
@@ -586,6 +735,114 @@ mod tests {
             }
             free_48(low);
         }
+        trim();
+        assert_eq!(stats(), before);
+    }
+
+    /// Large zeroed runs past 64 MB (dozens of chunks, each with a history of its own) come out
+    /// whole while other workers churn sub-chunks, warm chunks and runs, free each
+    /// other's blocks, hand their shards back, and a trimmer drains everything under them. Every
+    /// 16 KB page of a run reads zero and is written; every block keeps its pattern until freed.
+    #[test]
+    fn large_zeroed_runs_stay_whole_under_churn_handbacks_and_trims() {
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trimmer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    trim();
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, Layout, u8)>>(4);
+        let freer = std::thread::spawn(move || {
+            for batch in rx {
+                for (p, l, tag) in batch {
+                    unsafe {
+                        assert!(std::slice::from_raw_parts(p as *const u8, l.size()).iter().all(|&b| b == tag), "block {p:#x} damaged");
+                        RelaxAlloc.dealloc(p as *mut u8, l);
+                    }
+                }
+            }
+        });
+        let workers: Vec<_> = (0..4u64).map(|k| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _scope = test_scope();
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (k + 1).wrapping_mul(0x2545_f491_4f6c_dd1d);
+                let mut next = move |n: usize| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed % n as u64) as usize
+                };
+                let mut live: Vec<(usize, Layout, u8)> = Vec::new();
+                let mut out = Vec::new();
+                for i in 0..1500usize {
+                    if i % 500 == 250 {
+                        // a run of 65..69 chunks, as the faulting block was
+                        let size = (64 << 20) + (1 << 20) + next(4 << 20);
+                        let l = Layout::from_size_align(size, 16).unwrap();
+                        unsafe {
+                            let p = RelaxAlloc.alloc_zeroed(l);
+                            assert!(!p.is_null() && owns(p), "a {size}-byte zeroed run");
+                            for at in (0..size).step_by(16 << 10).chain([size - 1]) {
+                                assert_eq!(*p.add(at), 0, "run {p:p} not zero at {at:#x}");
+                                *p.add(at) = 0xa5;
+                            }
+                            RelaxAlloc.dealloc(p, l);
+                        }
+                    }
+                    if live.len() < 300 && (live.is_empty() || next(100) < 55) {
+                        let size = match next(100) {
+                            0..=59 => 1 + next(SMALL_MAX),
+                            60..=89 => SMALL_MAX + 1 + next(1 << MAX_SHIFT),
+                            _ => (1 << MAX_SHIFT) + 1 + next(6 << 20),
+                        };
+                        let tag = (next(250) + 1) as u8;
+                        let l = Layout::from_size_align(size, [8, 16, 64][next(3)]).unwrap();
+                        unsafe {
+                            let p = RelaxAlloc.alloc(l);
+                            assert!(!p.is_null() && owns(p));
+                            std::ptr::write_bytes(p, tag, size);
+                            let b = (p as usize, l, tag);
+                            if next(4) == 0 { out.push(b) } else { live.push(b) }
+                        }
+                        if out.len() == 32 {
+                            tx.send(std::mem::take(&mut out)).unwrap();
+                        }
+                    } else {
+                        let (p, l, tag) = live.swap_remove(next(live.len()));
+                        unsafe {
+                            assert!(std::slice::from_raw_parts(p as *const u8, l.size()).iter().all(|&b| b == tag), "block {p:#x} damaged");
+                            RelaxAlloc.dealloc(p as *mut u8, l);
+                        }
+                    }
+                    if i % 97 == 0 {
+                        hand_back_burst();
+                    }
+                }
+                for (p, l, tag) in live {
+                    unsafe {
+                        assert!(std::slice::from_raw_parts(p as *const u8, l.size()).iter().all(|&b| b == tag), "block {p:#x} damaged");
+                        RelaxAlloc.dealloc(p as *mut u8, l);
+                    }
+                }
+                tx.send(out).unwrap();
+                hand_back_burst();
+            })
+        }).collect();
+        drop(tx);
+        for w in workers {
+            w.join().unwrap();
+        }
+        freer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        trimmer.join().unwrap();
         trim();
         assert_eq!(stats(), before);
     }

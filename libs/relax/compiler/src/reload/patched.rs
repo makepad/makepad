@@ -99,7 +99,7 @@ pub(super) static PATCHED: relax_session::sync::Mutex<Patched> = relax_session::
 /// were queued at the install, first in the borrow checker's queue (`RANK_EDIT`).
 pub(super) unsafe fn unverified_patch(up: *mut Unit, group: u32) -> Vec<u32> {
     let u = &*up;
-    (0..u.fns.len() as u32).filter(|&id| u.fns[id as usize].patch_gen == group && u.fns[id as usize].unverified.load(Ordering::Relaxed)).collect()
+    (0..u.fns.len() as u32).filter(|&id| u.fns[id as usize].patch_gen() == group && u.fns[id as usize].is_unverified(Ordering::Relaxed)).collect()
 }
 
 /// What an installed patch changed: the names of the items whose bodies it changed, and what it
@@ -358,12 +358,12 @@ pub(crate) fn settle_verdicts(up: *mut Unit, pending: &mut Vec<PendingPatch>, un
                 for &id in &p.ids {
                     // an unverified-mode twin is its base's body, never promoted: the base's verdict
                     // is the one to wait for and report (it said "did not check" of every twin)
-                    let of = match u.fns[id as usize].key { FnKey::Plain(b) | FnKey::Ctfe(b) => b, _ => id };
+                    let of = match *u.fns[id as usize].key() { FnKey::Plain(b) | FnKey::Ctfe(b) => b, _ => id };
                     match u.verdict_state(of) {
                         Verdict::Clean => {}
                         Verdict::Failed(events) => failed.extend(events),
                         // never verified, never reported: the slots stay unverified (baseline)
-                        Verdict::Unverifiable(why) => unchecked.push(format!("{}: {}", u.fns[id as usize].name, why)),
+                        Verdict::Unverifiable(why) => unchecked.push(format!("{}: {}", u.fns[id as usize].name(), why)),
                         Verdict::Pending => {
                             // the settle asks for the check itself, once per owner and epoch: the
                             // install's request may have gone nowhere, and nothing else asks again

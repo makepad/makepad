@@ -36,8 +36,9 @@ pub(super) struct Edited {
 
 /// The changed consts' cache keys before the commit (`validate_restarts`).
 pub(super) struct ConstKeys {
-    /// this process runs code linked from the disk cache
+    /// Includes pool hits with no legacy item graph.
     linked_process: bool,
+    legacy_linked: bool,
     const_before: Vec<(DefId, Option<u128>)>,
 }
 
@@ -276,8 +277,21 @@ pub(crate) unsafe fn apply_full(up: *mut Unit, edits: Vec<Edit>) -> Outcome {
 }
 
 pub(super) unsafe fn apply_mode(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u8, module: bool) -> Outcome {
+    let out = transact(up, edits, sources, partial, module);
+    // O3-only: the patch's slots run their O3 builds before the edit is said applied
+    if out.rung == Rung::Patch && jit::o3_only() { jit::upgrade_patch(up, out.group); }
+    out
+}
+
+unsafe fn transact(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit], partial: u8, module: bool) -> Outcome {
     // one transaction at a time (its back ends run off the unit)
     static PATCHING: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
+    if !(&*up).hydrate.is_ready() {
+        let mut out = idle_outcome(None, "the running program has no attached front end for this edit -- restart the app");
+        out.files = edits.iter().map(|e| e.file).collect();
+        out.rung = Rung::Restart;
+        return out;
+    }
     let transaction = TraceTransaction::begin(edits.len());
     let _p = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let _reloading = jit::Reloading::begin();
@@ -336,7 +350,7 @@ pub(super) unsafe fn apply_mode(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit
             } else { Vec::new() };
             (macro_table, epoch, snapshots)
         };
-        let (mut edits, mut cur) = call_traced("lock", || {
+        let (edits, mut cur) = call_traced("lock", || {
             trace_stage("lock");
             trace_count("program_defs", (&(*up).prog.defs).len());
             trace_count("program_slots", (*up).fns.len());
@@ -372,26 +386,39 @@ pub(super) unsafe fn apply_mode(up: *mut Unit, edits: Vec<Edit>, sources: &[Edit
             crate::program::share_import_edits(&mut snapshots, edits.iter().map(|e| e.src.as_slice()));
             let pre: Vec<Option<Result<crate::program::FileVersion, String>>> = edits.iter().zip(snapshots).map(|(e, s)| s.map(|s| s.parse(e.src.clone()))).collect();
             trace_stage("reparse");
+            let mut missing = Vec::new();
             let step = call_traced("relock", || {
                 trace_stage("relock");
                 // Runtime module loads publish macro tables; rollback also changes the collection
                 // epoch. Neither may make this snapshot stale while the parser runs off the unit.
                 if std::sync::Arc::ptr_eq(&macro_table, &(*up).prog.macros) && epoch == (*up).tcx.collect_epoch.load(std::sync::atomic::Ordering::Acquire) {
                     drop(macro_table); // allow commit's Arc::make_mut to update an unshared table
-                    let o = apply_locked(up, edits, pre, t0, partial, 8, module, &base);
+                    let o = apply_candidate(up, &edits, pre, t0, partial, 8, module, &base, Some(&mut missing));
                     // (the kept closures a trait object of which may come later: late_held)
-                    note_late(&*up);
+                    if missing.is_empty() { note_late(&*up); }
                     return Ok(o);
                 }
                 // a module load or a rollback moved the program while this parsed: parse again
                 // against it. Each pass follows such a move, and loads end (the parse itself
                 // moves nothing), so the edit applies once they do instead of being refused.
-                let cur = snap(&edits);
-                Err((edits, cur))
+                Err(snap(&edits))
             });
             match step {
-                Ok(outcome) => break outcome,
-                Err((e, c)) => { edits = e; cur = c; }
+                Ok(outcome) if missing.is_empty() => break outcome,
+                Ok(mut outcome) => {
+                    // PATCHING still serializes transactions. No part of this
+                    // candidate was published. A new snapshot rechecks the
+                    // source, collection epoch and complete dependency set.
+                    for slots in missing.chunks(Unit::POOL_BIND_BATCH) {
+                        if let Err(why) = Unit::materialize_pool_slots(up, crate::owner::Class::Program, slots, &|| Ok::<_, String>(())) {
+                            outcome.rung = Rung::Restart;
+                            outcome.lines.push(format!("cannot bind installed pool dependencies: {why}"));
+                            return outcome;
+                        }
+                    }
+                    cur = call_traced("pool bindings", || snap(&edits));
+                }
+                Err(c) => cur = c,
             }
         }
     })) {
@@ -471,7 +498,7 @@ pub(super) fn first_code(u: &Unit, bodies: &[DefId]) -> Vec<(DefId, Option<(u64,
     for id in 0..u.fns.len() {
         let mut base = id as u32;
         loop {
-            match &u.fns[base as usize].key {
+            match u.fns[base as usize].key() {
                 FnKey::Inst(d, _) => {
                     if let Some(ids) = slots.get_mut(d) { ids.push(id as u32); }
                     break;
@@ -492,17 +519,24 @@ pub(super) fn first_code(u: &Unit, bodies: &[DefId]) -> Vec<(DefId, Option<(u64,
             let f = &u.fns[id as usize];
             let ns = f.first_code_ns.load(Ordering::Acquire);
             if ns != 0 && first.is_none_or(|(t, _)| ns < t) {
-                first = Some((ns, f.first_by_call.load(Ordering::Acquire)));
+                first = Some((ns, f.is_first_by_call(Ordering::Acquire)));
             }
-            work.extend(f.history().inlined_into.iter().copied());
+            work.extend(u.copies_of(id).iter().copied());
         }
         (d, first.map(|(ns, by_call)| (ns / 1_000_000, by_call)))
     }).collect()
 }
 
 pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Option<Result<crate::program::FileVersion, String>>>, t0: Instant, partial: u8, retries: usize, module: bool, base: &IncludeBase) -> Outcome {
+    // A partial retry can use only dependencies resolved before publication.
+    apply_candidate(up, &edits, pre, t0, partial, retries, module, base, None)
+}
+
+unsafe fn apply_candidate(up: *mut Unit, edits: &[Edit], pre: Vec<Option<Result<crate::program::FileVersion, String>>>, t0: Instant,
+    partial: u8, retries: usize, module: bool, base: &IncludeBase, missing: Option<&mut Vec<u32>>) -> Outcome {
     let transaction = TRANSACTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let u = &mut *up;
+    u.fold_linked_copies();
     let olds: Vec<u32> = edits.iter().map(|e| e.file).collect();
     // the paths the new texts are parsed under: their diagnostics name them (`makepad live`'s
     // steps are other files than the ones they replace)
@@ -514,10 +548,10 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     // 1-2: parse and classify every file; nothing changes yet
     // a whole save holds back its restart-only items alone (hold_back): its texts stay at hand. A
     // live test session takes its restart at once, the whole edit with it: nothing waits there
-    let hold = partial == 0 && !module && retries > 0 && !crate::harness::live::enabled();
+    let hold = partial == 0 && !module && retries > 0 && !crate::harness::live::enabled() && u.hydrate.pool_bridge().is_none();
     // a hold_back round: where each file's held running texts start
     let held_from: Vec<(u32, crate::parser::LineOrigins)> = if partial == HOLD_ROUND { std::mem::take(&mut *HELD_FROM.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
-    let mut edit = classify_edit(u, &edits, pre, &held_from, partial, module, base, &mut out);
+    let mut edit = classify_edit(u, edits, pre, &held_from, partial, module, base, &mut out);
     let kept = edit.kept;
     out.kept = kept.unwrap_or(0);
     trace_stage("classify");
@@ -532,11 +566,60 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
         out.ms[0] = ms(t0);
         return out;
     }
-    let keys = validate_restarts(up, &mut edit);
+    let installs = match pool_linked(u) {
+        Ok(linked) => linked,
+        Err(why) => {
+            out.lines.push(why.into());
+            out.rung = Rung::Restart;
+            out.ms[0] = ms(t0);
+            return out;
+        }
+    };
+    let pool = installs != 0;
+    let bridge = u.hydrate.pool_bridge().cloned();
+    let source = pool_source(u);
+    let mut structural = Vec::new();
+    if bridge.is_some() {
+        if source.is_none() {
+            out.rung = Rung::Restart;
+            out.lines.push("pool source changed while preparing edit".into());
+            return out;
+        }
+        let mut defs: Vec<_> = edit.changes.iter().filter_map(|c| match *c {
+            Change::Body(d) | Change::Const(d) | Change::StaticInit(d) | Change::Layout(d) | Change::Vis(d) => Some(d),
+            Change::Macro(_) => None,
+        }).collect();
+        let mut names = edit.changes.iter().any(|c| matches!(c, Change::Vis(_)));
+        let mut impls = false;
+        for (v, plan) in &edit.versions {
+            defs.extend(&plan.removed);
+            names |= !plan.removed.is_empty() || !plan.added.is_empty() || !plan.removed_uses.is_empty();
+            impls |= plan.removed.iter().any(|&d| matches!(u.prog.def(d).kind, DefKind::Impl | DefKind::Trait))
+                || plan.added.iter().any(|&(i, _)| matches!(v.pf.ast.items[i as usize].kind, crate::ast::ItemKind::Impl(_) | crate::ast::ItemKind::Trait(_)));
+        }
+        if impls {
+            // New impls have no previous identity. Include the declaration
+            // of each trait from the changed crate, including negative reads.
+            defs.extend(u.prog.defs.iter().enumerate().filter(|(_, d)| d.kind == DefKind::Trait && olds.contains(&d.file))
+                .map(|(i, _)| DefId(i as u32)));
+        }
+        match pool_bind_affected(u, &olds, &defs, names, impls) {
+            Ok(PoolBindings::Bound(roots)) => structural = roots,
+            Ok(PoolBindings::NeedSlots(slots)) => {
+                if let Some(missing) = missing {
+                    *missing = slots;
+                    return out;
+                }
+                edit.restart.push("unbound pool dependencies during partial edit".into());
+            }
+            Err(why) => edit.restart.push(why.into()),
+        }
+    }
+    let keys = validate_restarts(up, &mut edit, pool, base);
     if !edit.restart.is_empty() {
         let mut why = None;
         if hold {
-            match hold_back(up, &edits, &edit.restart, t0, retries, base) {
+            match hold_back(up, edits, &edit.restart, t0, retries, base) {
                 Ok(r) => return r,
                 Err(w) => why = w,
             }
@@ -585,7 +668,21 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     out.changed += changes.len();
     let fresh_consts = std::mem::take(&mut reached.fresh_consts);
     let Some(mut consts_hit) = dependent_consts(u, &const_defs, fresh_consts, &reached.visible_crates, &reached.layout.late_restart, t0, &mut out) else { return out };
-    let mut rebuild = select_slots(u, &reached.body_defs, &consts_hit, &reached.layout_defs);
+    let old_files: Vec<u32> = versions.iter().map(|(v, _)| v.old).collect();
+    let mut ident_defs = reached.body_defs.clone();
+    ident_defs.extend(&consts_hit);
+    ident_defs.extend(&reached.layout_defs);
+    for (_, plan) in versions { ident_defs.extend(&plan.removed); }
+    let identities = u.ident_callees_for(&ident_defs, &old_files);
+    let pool_roots = if pool {
+        ident_defs.extend(&static_defs);
+        ident_defs.extend(&edit.static_type_defs);
+        structural.extend(pool_readers(u, &old_files, &ident_defs, &reached.visible_crates));
+        structural.sort_unstable();
+        structural.dedup();
+        structural
+    } else { Vec::new() };
+    let mut rebuild = select_slots(u, &reached.body_defs, &consts_hit, &reached.layout_defs, &identities, &pool_roots);
     trace_count("selected_slots", rebuild.slots.len() + rebuild.fresh.len());
     trace_stage("dependencies");
     // an armed real-time root's code is not replaced under it: the edit waits for the disarm
@@ -598,7 +695,6 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     // Settle can evict a current closure owner's typeck result. Restore it before its
     // source version is replaced, including owners of already compiled closures: O3
     // and closure matching may need those old bodies long after this edit.
-    let old_files: Vec<u32> = versions.iter().map(|(v, _)| v.old).collect();
     trace_sub("realtime_frozen");
     if let Err(e) = jit::preserve_closure_bodies(up, &old_files) {
         out.rung = Rung::Refuse;
@@ -685,14 +781,36 @@ pub(super) unsafe fn apply_locked(up: *mut Unit, edits: Vec<Edit>, pre: Vec<Opti
     trace_stage("compile");
     let t3 = Instant::now();
     out.ms[2] = (t3 - t2).as_secs_f64() * 1e3;
+    // Staging releases the owner. A new linked host was outside our walk.
+    if found.errs.is_empty() && pool_linked(&mut *up) != Ok(installs) {
+        found.errs.push("pool code linked during the edit -- restart the app".into());
+        found.as_restart = true;
+    }
     let pause = pause_for_layout(up, &reached, &tables, &rebuild, &staged, &mut found);
+    // Source ownership and final dispatch publication are one decision.
+    // A competing writer cannot wait on the owner while we hold its fence.
+    let mut publication = None;
+    if found.errs.is_empty() {
+        if let Some(b) = &bridge {
+            match b.boot.current.try_write() {
+                Ok(fence) if Some(*fence) == source => publication = Some(fence),
+                _ => {
+                    found.errs.push("pool source moved during edit -- restart the app".into());
+                    found.as_restart = true;
+                }
+            }
+        }
+    }
     if !found.errs.is_empty() {
         rollback_refused(up, &consts_hit, &added_impls, &reached.visible_crates, rekeyed, &mut tables, &rebuild, &mut staged, &pause, &mut out);
-        return report_refusal(up, &edits, out, kept, tables.retry_sources, &pause.breaking, pause.frame_restart, miss_mark, hold, t0, retries, module, base, found.errs, found.as_restart);
+        return report_refusal(up, edits, out, kept, tables.retry_sources, &pause.breaking, pause.frame_restart, miss_mark, hold, t0, retries, module, base, found.errs, found.as_restart);
     }
     // 6: install, one patch group
     let field_counts = (reached.layout.field_named, reached.layout.field_deps);
-    commit_patch(up, &olds, &const_defs, consts_hit, &reached.fresh_held, field_counts, kept, rekeyed, cache_ahead0, transaction, tables, before.fv_cx, &rebuild, staged, pause, t3, &mut out);
+    commit_patch(up, &olds, &const_defs, consts_hit, &reached, &added_impls, field_counts, kept, rekeyed, cache_ahead0, transaction, tables, before.fv_cx, &rebuild, staged, pause, t3, &mut out);
+    if let Some(mut fence) = publication {
+        if out.rung == Rung::Patch { publish_pool_source(&*up, &mut fence); }
+    }
     out
 }
 

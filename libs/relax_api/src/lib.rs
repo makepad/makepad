@@ -65,6 +65,42 @@ pub mod hint {
     pub use relax_api_macro::{cold_stub, devirt, escape_free, hot_loop, no_alias, pure, relax_hint, runtime_const, simd, simd_fast, specialize};
 }
 
+/// Static contracts checked by Relax. Use `use relax_api::effect as makepad;`
+/// and, for example, `#[makepad::no_alloc]` on a function, module or impl.
+/// Stock rustc validates the arguments and emits the original item unchanged.
+pub mod effect {
+    pub use relax_api_macro::{allow_effect, bounded_loop, effect_pure as pure, irq_context, lock_rank,
+        no_alloc, no_alloc_only, no_io, no_lock, no_net, no_panic, rt_audio, ui_thread};
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use crate::effect as makepad;
+
+    #[makepad::no_alloc]
+    #[makepad::no_alloc_only]
+    #[makepad::no_lock]
+    #[makepad::no_io]
+    #[makepad::no_net]
+    #[makepad::no_panic]
+    #[makepad::bounded_loop]
+    #[makepad::pure]
+    #[makepad::rt_audio]
+    #[makepad::irq_context]
+    #[makepad::ui_thread]
+    const fn echo(x: u32) -> u32 { x }
+
+    #[makepad::lock_rank(255)]
+    #[makepad::allow_effect(no_alloc, reason = "ranked, during setup")]
+    const fn setup() -> u32 { echo(42) }
+
+    #[test]
+    fn effects_attributes_preserve_const_functions() {
+        const VALUE: u32 = setup();
+        assert_eq!(VALUE, 42);
+    }
+}
+
 /// States that `cond` holds here, for Relax's optimizer. A debug build panics when it does not;
 /// a release build does nothing (the argument is still evaluated). This is a safe fn, so a false
 /// condition is never undefined behaviour: nothing may remove a safety check on its word alone.
@@ -213,6 +249,86 @@ pub const OPTION: u32 = 6;
 /// the text of JIT code's error at a use of it.
 pub const LOADER: u32 = 7;
 
+/// How rustc's spelling of the owner or marker contributes to a boundary key.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFormat {
+    Exact = 0,
+    Inherent = 1,
+    StaticMarker = 2,
+}
+
+impl KeyFormat {
+    pub fn format<'a>(self, a: &'a str, b: &str) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        match self {
+            Self::Exact => Cow::Borrowed(a),
+            Self::Inherent => Cow::Owned(format!("<{a}>::{b}")),
+            Self::StaticMarker => {
+                let (scope, _) = a.rsplit_once("::").expect("a static marker's def path");
+                Cow::Owned(format!("{scope}::{b}"))
+            }
+        }
+    }
+}
+
+/// Stable Rust permits taking a monomorphized `type_name` in a const, but not calling it.
+/// The target image's reader recognizes the constant address and length it returns.
+#[doc(hidden)]
+pub enum EntryName {
+    Literal(&'static str),
+    Type(fn() -> &'static str),
+}
+
+impl EntryName {
+    const fn parts(self) -> (&'static str, Option<fn() -> &'static str>) {
+        match self {
+            Self::Literal(s) => (s, None),
+            Self::Type(f) => ("", Some(f)),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub const fn const_type_name_of_val<T: ?Sized>(_: &T) -> EntryName {
+    EntryName::Type(core::any::type_name::<T>)
+}
+
+/// The `relax_api_meta` companion of one `relax_api` entry. Joining by address keeps the
+/// table independent of linker order and leaves the JIT-visible `Entry` layout unchanged.
+#[repr(C)]
+pub struct EntryMetadata {
+    pub entry: &'static Entry,
+    pub key_fmt: KeyFormat,
+    pub _pad: [u8; 7],
+    pub key_a: &'static str,
+    pub key_b: &'static str,
+    pub sig: &'static str,
+    pub key_a_type: Option<fn() -> &'static str>,
+    pub sig_type: Option<fn() -> &'static str>,
+}
+
+impl EntryMetadata {
+    #[doc(hidden)]
+    pub const fn new(entry: &'static Entry, key_fmt: KeyFormat, key_a: EntryName, key_b: &'static str, sig: EntryName) -> Self {
+        let (key_a, key_a_type) = key_a.parts();
+        let (sig, sig_type) = sig.parts();
+        Self { entry, key_fmt, _pad: [0; 7], key_a, key_b, sig, key_a_type, sig_type }
+    }
+
+    pub fn key_text(&self) -> &'static str {
+        self.key_a_type.map_or(self.key_a, |f| f())
+    }
+
+    pub fn format_key(&self) -> std::borrow::Cow<'static, str> {
+        self.key_fmt.format(self.key_text(), self.key_b)
+    }
+
+    pub fn signature(&self) -> &'static str {
+        self.sig_type.map_or(self.sig, |f| f())
+    }
+}
+
 /// `[size, align, payload_off, tag_bytes, none_tag, some_tag]` for `Option<X>`.
 /// When rustc niche-encodes it (`size_of::<Option<X>>() == size_of::<X>()`),
 /// `tag_bytes` is zero and no layout agreement is stated.
@@ -321,6 +437,17 @@ pub struct Entry {
     /// SHARED: the static's address, taken in its own module (`&raw const`); `size`/`align`
     /// are then rustc's `size_of`/`align_of` of its declared type.
     pub addr: Option<fn() -> usize>,
+}
+
+impl Entry {
+    /// Generated entries memoize the two formatted forms for the lifetime of the loader.
+    pub fn format_key(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed((self.key)())
+    }
+
+    pub fn signature(&self) -> &'static str {
+        (self.sig)()
+    }
 }
 
 /// An owned buffer in flight across the boundary: pointer, capacity and length (in elements).
@@ -515,4 +642,87 @@ unsafe fn between(start: *const Entry, stop: *const Entry) -> &'static [Entry] {
     }
     let n = bytes / size;
     core::slice::from_raw_parts(start, n)
+}
+
+#[test]
+fn provided_metadata_names_and_layout() {
+    use core::mem::{offset_of, size_of};
+    fn op(_: u32) {}
+    static ENTRY: Entry = anchor();
+    const META: EntryMetadata = EntryMetadata::new(&ENTRY, KeyFormat::Exact, const_type_name_of_val(&op),
+        "", EntryName::Type(core::any::type_name::<fn(u32)>));
+    assert_eq!(META.format_key(), core::any::type_name_of_val(&op));
+    assert_eq!(META.signature(), "fn(u32)");
+    assert_eq!(KeyFormat::Inherent.format("dep::T", "read"), "<dep::T>::read");
+    assert_eq!(KeyFormat::StaticMarker.format("dep::f::marker", "CELL"), "dep::f::CELL");
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(size_of::<Entry>(), 128);
+        assert_eq!(size_of::<EntryMetadata>(), 80);
+        assert_eq!(offset_of!(EntryMetadata, key_a), 16);
+        assert_eq!(offset_of!(EntryMetadata, key_b), 32);
+        assert_eq!(offset_of!(EntryMetadata, sig), 48);
+        assert_eq!(offset_of!(EntryMetadata, key_a_type), 64);
+        assert_eq!(offset_of!(EntryMetadata, sig_type), 72);
+    }
+}
+
+#[cfg(all(test, feature = "host-shims"))]
+extern crate self as relax_api;
+
+#[cfg(all(test, feature = "host-shims"))]
+mod provided {
+    use super::*;
+    use core::any::{type_name, type_name_of_val};
+
+    #[relax_api(handle, default, clone)]
+    #[derive(Default, Clone)]
+    struct Handle(String);
+
+    #[relax_api(plain)]
+    struct Plain(u32);
+
+    #[relax_api(run)]
+    fn op(x: Option<u32>) -> u32 { x.unwrap_or_default() }
+
+    #[relax_api]
+    impl Handle {
+        fn len(&self) -> usize { self.0.len() }
+    }
+
+    trait Value { fn value(&self) -> u32; }
+    #[relax_api]
+    impl Value for Plain {
+        fn value(&self) -> u32 { self.0 }
+    }
+
+    #[relax_api(loader = "loader only")]
+    fn setup() {}
+
+    #[relax_api]
+    static SHARED_VALUE: u32 = 1;
+
+    option_layouts!(i32);
+
+    #[test]
+    fn linked_keys_signatures_and_layouts() {
+        #[relax_api(per_side)]
+        static LOCAL: u8 = 2;
+        assert_eq!(LOCAL, 2);
+        let find = |kind, key: &str| entries().iter().find(|e| e.kind == kind && e.format_key() == key)
+            .unwrap_or_else(|| panic!("missing entry {key}"));
+        let f = find(OP, type_name_of_val(&op));
+        assert!(f.run && f.shim.is_some());
+        assert_eq!(f.signature(), type_name::<fn(Option<u32>) -> u32>());
+        assert_eq!(find(OP, &format!("<{}>::len", type_name::<Handle>())).signature(), type_name::<fn(&Handle) -> usize>());
+        assert_eq!(find(OP, type_name_of_val(&<Plain as Value>::value)).signature(), type_name::<fn(&Plain) -> u32>());
+        assert_eq!(find(OP, type_name_of_val(&Handle::default)).signature(), type_name::<fn() -> Handle>());
+        assert_eq!(find(OP, &format!("<{} as Clone>::clone", type_name::<Handle>())).signature(), "");
+        assert!(find(HANDLE, type_name::<Handle>()).drop.is_some());
+        assert_eq!(find(PLAIN, type_name::<Plain>()).offsets, &[0]);
+        assert_eq!(find(LOADER, type_name_of_val(&setup)).signature(), "loader only");
+        assert_eq!((find(SHARED, concat!(module_path!(), "::SHARED_VALUE")).addr.unwrap())(), (&raw const SHARED_VALUE) as usize);
+        assert_eq!(find(PER_SIDE, concat!(module_path!(), "::linked_keys_signatures_and_layouts::LOCAL")).signature(), "");
+        assert_eq!(find(OPTION, type_name::<Option<i32>>()).signature(), "option_layouts");
+        assert_eq!(find(OPTION, type_name::<Option<u32>>()).enum_layout, &option_layout::<u32>());
+    }
 }

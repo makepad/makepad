@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- MAP_JIT memory: the compute kernels (relax-backend exec.rs) -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <!-- Relax's code memory is a second view of ordinary pages (relax-compiler os/mem.rs), which
+         allow-jit does not cover: mapping it succeeds, and the first call into it is a SIGKILL -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+</dict>
+</plist>

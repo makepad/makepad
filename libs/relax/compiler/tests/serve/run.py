@@ -223,9 +223,12 @@ try:
     stopped, _ = cli('serve', 'stop')
     assert stopped.returncode == 0 and 'stopped the check server' in stopped.stderr, stopped
     assert child.wait(timeout=15) == 0 and not endpoint.exists()
-    # A server of another compiler is stopped by the pid it recorded, and the check runs in-process:
-    # one on a loopback port (a build before the Unix sockets: its endpoint is `port token pid`), and
-    # on a Unix host one on a Unix socket.
+    # A server of another compiler is stopped by the pid it recorded, and a plain check starts this
+    # compiler's (RELAX_CACHE=off checks in-process: the plain check here runs with the store, and
+    # verbose to say each step): one on a loopback port (a build before the Unix sockets: its
+    # endpoint is `port token pid`), and on a Unix host one on a Unix socket.
+    auto_env = {k: v for k, v in env.items() if k != 'RELAX_CACHE'}
+    auto_env['RELAX_VERBOSE'] = '1'
     for kind in ['tcp'] + (['unix'] if os.name != 'nt' else []):
         # (a short folder: macOS limits a socket path to 104 bytes)
         stale_args = [str(pathlib.Path(tempfile.mkdtemp(prefix='relax-stale-', dir='/tmp')) / 's.sock')] if kind == 'unix' else []
@@ -234,13 +237,18 @@ try:
         fd = os.open(endpoint, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         line = f'unix {where} {"0"*64} {stale.pid}\n' if kind == 'unix' else f'{where} {"0"*64} {stale.pid}\n'
         os.write(fd, line.encode()); os.close(fd)
-        upgraded, upgraded_rows = cli('check', '--json', 'serve_fixture')
+        p = subprocess.run([str(relax), 'check', '--json', 'serve_fixture'], cwd=fixture, env=auto_env, text=True, capture_output=True, timeout=180)
+        upgraded, upgraded_rows = p, [json.loads(s) for s in p.stdout.splitlines()]
         # it answers the ask to stop without stopping: SIGTERM ends it, a few seconds later, never minutes
-        assert 'runs another compiler (stale build): stopped it; checking in-process' in upgraded.stderr, (kind, upgraded.stderr)
+        assert 'runs another compiler (stale build): stopped it' in upgraded.stderr and 'starting the check server' in upgraded.stderr, (kind, upgraded.stderr)
         assert 'sending SIGTERM' in upgraded.stderr and 'SIGKILL' not in upgraded.stderr, (kind, upgraded.stderr)
         assert upgraded.returncode == one.returncode and stable(upgraded_rows) == stable(rows), (kind, upgraded, upgraded_rows)
         assert stale.wait(timeout=15) == (-signal.SIGTERM if os.name != 'nt' else 1)
-        stale.stdout.close(); endpoint.unlink()
+        stale.stdout.close()
+        c = Client(); c.call('shutdown'); c.close()
+        deadline = time.monotonic()+15
+        while endpoint.exists() and time.monotonic()<deadline: time.sleep(.02)
+        assert not endpoint.exists()
         if kind == 'unix': os.unlink(stale_args[0]); os.rmdir(os.path.dirname(stale_args[0]))
         stale = None
     # SIGTERM cleanup and idle cleanup exercise the exact same lease guard.

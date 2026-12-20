@@ -327,8 +327,9 @@ impl Tcx {
 mod tests {
     use super::*;
 
-    /// A crate collected as a suffix over its dependencies' declarations, its impl headers and
-    /// ADTs lowered on the pool, holds what a collection of the whole program holds: headers that
+    /// A crate collected as a suffix over its dependencies' declarations, its impl headers,
+    /// impl bounds, ADTs, region contracts and destructors lowered on the pool, holds what a
+    /// collection of the whole program holds, on the pool or on one thread: headers that
     /// read an earlier impl of the crate (an associated type or constant in a header or a field)
     /// are lowered again in impl order.
     #[test]
@@ -345,11 +346,27 @@ mod tests {
                 pub struct S{i} {{ pub a: {before}, pub b: [u8; {len}] }}
                 impl Name for S{i} {{ type Is = u16; const LEN: usize = {i} + 1; }}
                 impl Mark<{before}> for Of<S{i}> {{}}
-                impl S{i} {{ pub fn get(&self) -> u8 {{ self.b[0] }} }}"));
+                impl S{i} {{ pub fn get(&self) -> u8 {{ self.b[0] }} }}
+                pub trait Sub{i}: Name + 'static {{}}
+                pub type Ref{i}<'a> = &'a S{i};
+                impl<T: Sub{i} + Mark<S{i}>> Mark<(T, S{i})> for S{i} {{}}
+                impl Drop for S{i} {{ fn drop(&mut self) {{}} }}"));
         }
         let (prog, mut tcx, user) = crate::borrowck::mir_source_tests::load_source(&source, 2021, "suffix");
         let mut whole = Tcx::new();
         whole.collect(&prog);
+        let pool = crate::preload::SINGLE.with(|s| s.replace(true));
+        let mut one_thread = Tcx::new();
+        one_thread.collect(&prog);
+        crate::preload::SINGLE.with(|s| s.set(pool));
+        whole.verify_collected(&prog, &prog, &one_thread);
+        let s7 = DefId(prog.defs.iter().position(|d| d.krate == user && prog.syms.str(d.name) == "S7").unwrap() as u32);
+        let dropper = whole.destructor_impls[&s7];
+        assert_eq!(whole.impl_trait(&prog, dropper), whole.lang_items.get(LangItem::Drop), "S7's Drop impl");
+        assert_eq!(prog.def(whole.adt_destructor(s7).unwrap().did).parent, dropper, "and its drop method");
+        let bounded = prog.impls.iter().find(|im| prog.def(im.def).krate == user && whole.impl_trait_bounds.get(&im.def).is_some()).unwrap().def;
+        assert_eq!(whole.impl_trait_bounds[&bounded].iter().map(|(p, t, a)| (*p, prog.name(*t), a.len())).collect::<Vec<_>>(),
+            [(0, "Sub0", 0), (0, "Mark", 1)], "an impl's written bounds, in their order");
         let first = prog.defs.iter().position(|d| d.krate == user).unwrap();
         assert!(prog.defs.iter().skip(first).all(|d| d.krate == user), "the crate is the program's suffix");
         tcx.retain_collected_prefix(first);

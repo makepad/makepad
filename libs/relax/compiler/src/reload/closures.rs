@@ -19,10 +19,10 @@ pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed:
     let mut from: std::collections::HashMap<u32, u32> = Default::default();
     let path = |from: &std::collections::HashMap<u32, u32>, mut s: u32| -> String {
         let u = &*up;
-        let mut names = vec![u.fns[s as usize].name.to_string()];
+        let mut names = vec![u.fns[s as usize].name().to_string()];
         while let Some(&p) = from.get(&s) {
             if names.len() > 12 { names.push("..".into()); break; }
-            names.push(u.fns[p as usize].name.to_string());
+            names.push(u.fns[p as usize].name().to_string());
             s = p;
         }
         names.reverse();
@@ -34,7 +34,7 @@ pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed:
         let u = &*up;
         let mut k = s;
         let hit = loop {
-            match &u.fns[k as usize].key {
+            match u.fns[k as usize].key() {
                 FnKey::Inst(d, args) => break changed.contains(d) || args.iter().any(|t| ty_mentions(u, *t, layout_defs, 0)),
                 FnKey::Glue(_, t) => break ty_mentions(u, *t, layout_defs, 0),
                 FnKey::Shim(shim) => break shim.args.iter().any(|t| ty_mentions(u, *t, layout_defs, 0)),
@@ -46,27 +46,27 @@ pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed:
         // that completed: nothing it reaches is a dependency of the value (an indirect call in
         // core's panic machinery made every edit a restart: relax issue 137). An edit of the
         // callee itself is still one (`hit` above).
-        let body = match u.fns[s as usize].key { FnKey::Ctfe(base) => base, _ => s };
-        if let FnKey::Inst(d, _) = &u.fns[body as usize].key {
+        let body = match *u.fns[s as usize].key() { FnKey::Ctfe(base) => base, _ => s };
+        if let FnKey::Inst(d, _) = u.fns[body as usize].key() {
             if u.tcx.fn_sig(&u.prog, *d).is_some_and(|sig| matches!(u.tcx.tys.kind(sig.ret), crate::types::TyKind::Never)) {
                 continue;
             }
         }
-        if u.fns[s as usize].rir.is_none() {
-            jit::build_rir(up, s).map_err(|e| format!("`{}`: {}", (&*up).fns[s as usize].name, e))?;
+        if u.fns[s as usize].meta().rir.is_none() {
+            jit::build_rir(up, s).map_err(|e| format!("`{}`: {}", (&*up).fns[s as usize].name(), e))?;
         }
         let u = &*up;
-        let Some(rir) = u.fns[s as usize].rir.clone() else { return Err(format!("`{}` has no RIR", u.fns[s as usize].name)) };
+        let Some(rir) = u.fns[s as usize].meta().rir.clone() else { return Err(format!("`{}` has no RIR", u.fns[s as usize].name())) };
         fn reach(from: &mut std::collections::HashMap<u32, u32>, todo: &mut Vec<u32>, by: u32, c: u32) {
             from.entry(c).or_insert(by);
             todo.push(c);
         }
-        for &c in &u.fns[s as usize].calls { reach(&mut from, &mut todo, s, c); }
+        for &c in &u.fns[s as usize].meta().calls { reach(&mut from, &mut todo, s, c); }
         for i in rir.blocks.iter().flat_map(|b| &b.insts) {
             match i {
                 // (SlotAddr is a frame slot of this code, not a fn slot)
                 Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), _, _) | Inst::FnAddr(_, c) => reach(&mut from, &mut todo, s, *c),
-                Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), _, _) => return Err(format!("an indirect call in `{}`, reached as {}", u.fns[s as usize].name, path(&from, s))),
+                Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), _, _) => return Err(format!("an indirect call in `{}`, reached as {}", u.fns[s as usize].name(), path(&from, s))),
                 Inst::Addr(_, sym) => match u.syms.kind(sym.id) {
                     Some(crate::syms::SymKind::Thunk(c)) => reach(&mut from, &mut todo, s, c),
                     Some(crate::syms::SymKind::Static(d)) if changed.contains(&d) => return Ok(true),
@@ -79,7 +79,7 @@ pub(super) unsafe fn initializer_deps_changed(up: *mut Unit, root: u32, changed:
         for c in read {
             if changed.contains(&c) { return Ok(true); }
             if u.prog.def(c).kind == DefKind::AssocConst && u.prog.def(u.prog.def(c).parent).kind == DefKind::Trait {
-                return Err(format!("`{}` reads a trait's associated constant", u.fns[s as usize].name));
+                return Err(format!("`{}` reads a trait's associated constant", u.fns[s as usize].name()));
             }
             let keys: Vec<Vec<TyId>> = u.consts.keys().filter(|(x, _)| *x == c).map(|(_, a)| a.clone()).collect();
             for args in keys { reach(&mut from, &mut todo, s, u.fn_id(FnKey::Inst(c, args))); }
@@ -98,14 +98,14 @@ pub(super) fn referenced_slots(relocs: &[relax_backend::rir::RelocAt], out: &mut
     }
 }
 
-pub(super) type Code = (Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>);
+pub(super) type Code = jit::StagedCode;
 
 /// What an old closure's values need of the new closure they are paired with
 /// ([`align_closures`] says which that is): its signature, its captures' types (the
 /// environment's layout) and its owner's types. Coroutines (async blocks and bodies) have none:
 /// their suspended states keep the old poll code until coroutine versioning exists.
 pub(super) fn closure_shape(u: &Unit, slot: u32) -> Option<(TyId, Vec<TyId>, TyId)> {
-    let (file, ce, parent) = match &u.fns[slot as usize].key {
+    let (file, ce, parent) = match u.fns[slot as usize].key() {
         FnKey::Closure(f, e, p) => (*f, *e, *p),
         _ => return None,
     };
@@ -307,7 +307,7 @@ pub(super) fn align_closures(old: &ClosureTree, new: &ClosureTree) -> Vec<Result
 /// it jumps to `slot`, and the older versions that jump to that cell. A box made under any of
 /// them runs `slot`'s code.
 pub(super) fn lineage_of(u: &Unit, slot: u32) -> Vec<u32> {
-    let FnKey::Closure(_, _, parent) = u.fns[slot as usize].key else { return vec![slot] };
+    let FnKey::Closure(_, _, parent) = *u.fns[slot as usize].key() else { return vec![slot] };
     let sibs = u.closures_of_slots([parent]);
     let cells: Vec<u32> = sibs.iter().copied().filter(|&c| u.forward_of(c) == Some((slot, true))).collect();
     let mut v = vec![slot];
@@ -322,27 +322,27 @@ pub(super) fn lineage_of(u: &Unit, slot: u32) -> Vec<u32> {
 /// for it ([`HELD`]: the restart is offered and `session view` lists it). A closure only called
 /// in its parent's frame is not run again once its parent's new code runs: that line only says so.
 pub(super) fn kept_closure_line(u: &Unit, slot: u32, why: &str) -> String {
-    held_closure_line(u, slot, why).unwrap_or_else(|| match u.fns[slot as usize].key {
-        FnKey::Closure(..) => format!("kept: closure {}{} keeps its old code where it runs on ({why})", u.fns[slot as usize].name, closure_at(u, slot)),
-        _ => format!("kept: closure {} keeps its old code ({why})", u.fns[slot as usize].name),
+    held_closure_line(u, slot, why).unwrap_or_else(|| match *u.fns[slot as usize].key() {
+        FnKey::Closure(..) => format!("kept: closure {}{} keeps its old code where it runs on ({why})", u.fns[slot as usize].name(), closure_at(u, slot)),
+        _ => format!("kept: closure {} keeps its old code ({why})", u.fns[slot as usize].name()),
     })
 }
 
 /// The [`HELD`] line of an old closure that keeps its code (`why`), when trait objects of a value
 /// holding it were made (stored values of it may run the old code); None when none was.
 pub(super) fn held_closure_line(u: &Unit, slot: u32, why: &str) -> Option<String> {
-    let FnKey::Closure(_, _, parent) = u.fns[slot as usize].key else { return None };
+    let FnKey::Closure(_, _, parent) = *u.fns[slot as usize].key() else { return None };
     let at = closure_at(u, slot);
     // (by the trait objects made: of the source types of the vtables this run lowered, and by the
     // code those linked from the cache or the startup image hold, a warm session's; of every
     // version of its lineage that runs its code, as a box made under any of them does)
-    let versions: Vec<(u32, (u32, u32))> = lineage_of(u, slot).into_iter().filter_map(|v| match u.fns[v as usize].key {
+    let versions: Vec<(u32, (u32, u32))> = lineage_of(u, slot).into_iter().filter_map(|v| match *u.fns[v as usize].key() {
         FnKey::Closure(f, e, _) => Some((v, (f, e))),
         _ => None,
     }).collect();
     let ty_hit = |t: TyId| versions.iter().any(|x| holds_closure(&u.tcx.tys, t, x.1)).then(|| (String::new(), 0));
     let slot_hit = |sl: u32| (versions.iter().any(|x| x.0 == sl) || key_types(u, sl).into_iter().any(|t| versions.iter().any(|x| holds_closure(&u.tcx.tys, t, x.1)))).then(String::new);
-    stored_in_objects(u, &ty_hit, &slot_hit).map(|_| format!("{HELD}stored values of a closure of `{}` ({}{at}) keep its old code ({why})", u.fns[parent as usize].name, u.fns[slot as usize].name))
+    stored_in_objects(u, &ty_hit, &slot_hit).map(|_| format!("{HELD}stored values of a closure of `{}` ({}{at}) keep its old code ({why})", u.fns[parent as usize].name(), u.fns[slot as usize].name()))
 }
 
 /// " at <path>:<line>:<col> in `<fn>`": where closure `slot` is written (in the text it was
@@ -350,13 +350,13 @@ pub(super) fn held_closure_line(u: &Unit, slot: u32, why: &str) -> Option<String
 /// line that names it by its key (`{closure#<expr>}@<slot>`) can be read without the session.
 /// "" for a coroutine body or a text without the expression.
 pub(super) fn closure_at(u: &Unit, slot: u32) -> String {
-    let FnKey::Closure(file, ce, parent) = u.fns[slot as usize].key else { return String::new() };
+    let FnKey::Closure(file, ce, parent) = *u.fns[slot as usize].key() else { return String::new() };
     let (Some(pf), Some(path)) = (u.prog.files.get(file as usize), u.prog.file_paths.get(file as usize)) else { return String::new() };
     if ce & crate::tcx::ASYNC_FN_BODY != 0 || !pf.ast.has_expr(crate::ast::ExprId(ce)) {
         return String::new();
     }
     let (l, c) = pf.line_col(pf.ast.expr(crate::ast::ExprId(ce)).lo);
-    format!(" at {path}:{l}:{c} in `{}`", u.fns[parent as usize].name)
+    format!(" at {path}:{l}:{c} in `{}`", u.fns[parent as usize].name())
 }
 
 /// The kept closures with no trait object made when the last patch was decided (Unit::kept_old
@@ -408,7 +408,7 @@ pub(crate) unsafe fn late_held(up: *mut Unit) -> Vec<(String, String)> {
         let mut out = Vec::new();
         late.retain(|&(o, why)| match held_closure_line(u, o, why) {
             Some(l) => {
-                let path = match u.fns[o as usize].key { FnKey::Closure(f, _, _) => u.prog.file_paths.get(f as usize).cloned().unwrap_or_default(), _ => String::new() };
+                let path = match *u.fns[o as usize].key() { FnKey::Closure(f, _, _) => u.prog.file_paths.get(f as usize).cloned().unwrap_or_default(), _ => String::new() };
                 out.push((path, l));
                 false
             }
@@ -432,16 +432,16 @@ pub(super) fn holds_closure(tys: &crate::types::Types, t: TyId, at: (u32, u32)) 
 }
 
 pub(super) unsafe fn compile_guarded(up: *mut Unit, id: u32) -> Result<Code, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jit::compile_fn(up, id))) {
-        Ok(r) => r,
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jit::compile_fn_with_features(up, id))) {
+        Ok(r) => r.map(|(code, map, relocs, features)| (code, map, relocs, Some(features))),
         Err(p) => {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
             if p.is::<crate::preempt::OwnerBusy>() || p.is::<crate::preempt::PublishBail>() {
                 std::panic::resume_unwind(p);
             }
             let u = &mut *up;
-            u.fns[id as usize].building = false;
-            Err(format!("internal compiler error in {}: {} -- Relax bug, report it", u.fns[id as usize].name, msg))
+            u.fns[id as usize].set_building(false);
+            Err(format!("internal compiler error in {}: {} -- Relax bug, report it", u.fns[id as usize].name(), msg))
         }
     }
 }
@@ -473,7 +473,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
     let mut frontier: Vec<u32> = roots;
     let mut scanned = (&*up).fns.len();
     let mut errs = Vec::new();
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let threads = crate::unit_cache::frontend_workers();
     loop {
         let mut wave: Vec<u32> = Vec::new();
         for id in frontier.drain(..) {
@@ -481,7 +481,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
                 continue;
             }
             let f = &(&*up).fns[id as usize];
-            if f.compiled || f.building || f.inflight.load(std::sync::atomic::Ordering::Acquire) || matches!(f.key, FnKey::Ctfe(_)) || crate::sandbox::is_sandboxed_slot(&*up, id) {
+            if f.is_compiled() || f.is_building() || f.is_inflight(std::sync::atomic::Ordering::Acquire) || matches!(*f.key(), FnKey::Ctfe(_)) || crate::sandbox::is_sandboxed_slot(&*up, id) {
                 continue;
             }
             wave.push(id);
@@ -516,12 +516,12 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
         for id in host {
             let cacheable = {
                 let u = &*up;
-                unedited_inst(u, &u.fns[id as usize].key)
+                unedited_inst(u, u.fns[id as usize].key())
             };
             match if cacheable { jit::cache_lookup(up, id) } else { None } {
                 Some(c) => {
                     jit::count_cache_ahead();
-                    built.push((id, Ok(c)));
+                    built.push((id, Ok((c.0, c.1, c.2, None))));
                 }
                 None => to_compile.push(id),
             }
@@ -533,8 +533,8 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
             // call would install it and followed as a built one is
             let cached = module.is_some() && {
                 let u = &*up;
-                match u.fns[id as usize].key {
-                    FnKey::Sandbox(b) if (b as usize) < u.fns.len() => edited_crates().is_empty() || unedited_inst(u, &u.fns[b as usize].key),
+                match *u.fns[id as usize].key() {
+                    FnKey::Sandbox(b) if (b as usize) < u.fns.len() => edited_crates().is_empty() || unedited_inst(u, u.fns[b as usize].key()),
                     _ => false,
                 }
             };
@@ -552,7 +552,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
             frontier.extend(crate::sandbox::take_linked_refs(&*up));
         }
         for (id, r) in built {
-            if matches!((&*up).fns[id as usize].key, FnKey::Sandbox(_)) {
+            if matches!(*(&*up).fns[id as usize].key(), FnKey::Sandbox(_)) {
                 frontier.extend(crate::sandbox::extra_refs(&*up, id));
                 frontier.extend(crate::sandbox::extra_refs(&*up, u32::MAX));
             }
@@ -561,7 +561,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
             match &r {
                 Ok(c) if follow => referenced_slots(&c.2, &mut frontier),
                 Ok(_) => {}
-                Err(e) if mine(&*up, id) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name, e)),
+                Err(e) if mine(&*up, id) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name(), e)),
                 Err(_) => {}
             }
             out.push((id, r));
@@ -579,12 +579,12 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
 
 /// A sandboxed module's own functions: its twins and wrappers.
 pub(crate) fn module_own(u: &Unit, id: u32) -> bool {
-    !matches!(u.fns[id as usize].key, FnKey::Ctfe(_)) && under_lock(u, id)
+    !matches!(*u.fns[id as usize].key(), FnKey::Ctfe(_)) && under_lock(u, id)
 }
 
 /// Slots whose build must stay on the owner thread: sandbox/CTFE twins and module wrappers.
 pub(super) fn under_lock(u: &Unit, id: u32) -> bool {
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Sandbox(_) | FnKey::Ctfe(_) => true,
         FnKey::Inst(d, _) => crate::sandbox::is_wrapper_crate(u, u.prog.def(*d).krate),
         _ => false,

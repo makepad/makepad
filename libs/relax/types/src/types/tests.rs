@@ -47,6 +47,27 @@ fn bound_and_placeholder_identity_and_erasure() {
 }
 
 #[test]
+fn erasing_before_instance_substitution_preserves_nested_binders() {
+    use crate::consts::GenericArg;
+    let tys = Types::new();
+    let param = tys.intern(TyKind::Param(0));
+    let early = tys.intern_region(RegionKind::ReEarlyParam(0));
+    let args = [GenericArg::Lifetime(RegionId::ERASED), GenericArg::Type(reference(&tys, 0, 2))];
+    let indices = variance::GenericIndices { lifetimes: vec![0], types_consts: vec![1], consts: vec![] };
+    let free = tys.intern(TyKind::Ref(false, param, early));
+    let local = tys.intern(TyKind::Ref(false, param, region(&tys, 0, 0)));
+    let signature = tys.intern(TyKind::FnPtr(tys.mk_list(&[free, local]), param, FnHeader::RUST, 1));
+    let instantiate = |ty| fold::EarlyBinder::bind(&tys, ty).instantiate(&tys, &indices, &args);
+    let result = instantiate(tys.erase_regions(signature));
+    assert_eq!(result, tys.erase_regions(instantiate(signature)));
+    let shifted = reference(&tys, 1, 2);
+    let input = tys.intern(TyKind::Ref(false, shifted, RegionId::ERASED));
+    let bound = tys.intern(TyKind::Ref(false, shifted, region(&tys, 0, 0)));
+    assert_eq!(result, tys.intern(TyKind::FnPtr(tys.mk_list(&[input, bound]), shifted, FnHeader::RUST, 1)));
+    assert_eq!(tys.subst(tys.erase_regions(free), &[tys.u32_]), tys.erase_regions(tys.subst(free, &[tys.u32_])));
+}
+
+#[test]
 fn flags_distinguish_bound_from_escaping_and_placeholder() {
     let tys = Types::new();
     let b = bound(&tys, 0, 0);

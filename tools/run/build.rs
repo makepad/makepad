@@ -14,6 +14,7 @@ use build_stamp::vfs;
 
 /// The crates this binary provides (src/lib.rs registers them).
 const PROVIDED: &[&str] = &[
+    #[cfg(feature = "test-host")]
     "relax-provided-fixture",
     "makepad-live-id",
     "makepad-script",

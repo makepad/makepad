@@ -85,11 +85,11 @@ mod tests {
             let words = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
             parse_args(&words).map(|opts| opts.target)
         };
-        for triple in ["aarch64-linux-android", "wasm32-unknown-unknown"] {
+        for triple in ["aarch64-linux-android", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
             assert_eq!(parse(&["--target", triple, "out.store", "pkg"]).unwrap().as_deref(), Some(triple));
         }
         assert_eq!(parse(&["out.store", "pkg"]).unwrap(), None);
-        for triple in ["aarch64-unknown-linux-gnu", ""] {
+        for triple in ["aarch64-unknown-linux-musl", ""] {
             let error = parse(&["--target", triple, "out.store", "pkg"]).unwrap_err();
             assert!(error.contains(&format!("unknown target `{triple}`")), "{error}");
             for supported in CheckTarget::supported_triples() {

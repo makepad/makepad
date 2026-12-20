@@ -23,9 +23,16 @@ pub mod patched;
 pub mod ranges;
 pub mod version;
 pub mod web32;
+#[cfg(test)]
+mod pass_oracle_tests;
+#[cfg(all(test, target_arch = "aarch64"))]
+mod interp_oracle_tests;
 
-// This crate's source stamp (build.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// One objective from middle-end optimization through switch lowering.
+pub use relax_backend::switch::SwitchObjective as OptObjective;
+
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub unsafe fn reset_statics() {

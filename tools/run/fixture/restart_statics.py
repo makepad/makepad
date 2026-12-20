@@ -144,7 +144,8 @@ def scan_file(path, modpath, found, resets):
         m = re.match(r'#\[path\s*=\s*"([^"]+)"\]', line.strip())
         if m:
             path_attr = m.group(1)
-        if t.startswith("#[") and "test" in t and t.startswith("#[cfg("):
+        # A production backend selected by not(test) still owns process statics.
+        if t.startswith("#[cfg(") and "test" in re.sub(r"\bnot\s*\(\s*test\s*\)", "", t):
             test_attr = True
         if re.match(r"#\[cfg\((?:all\()?test\b", t):
             test_only = True

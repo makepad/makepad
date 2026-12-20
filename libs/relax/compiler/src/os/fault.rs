@@ -1316,19 +1316,19 @@ mod imp {
         let x17 = *reg(SS + 17 * 8);
         // the code tables without waiting (the faulting thread may hold them)
         let find = |a: u64| u.code.try_read().ok().and_then(|t| t.slot_at(a));
-        let nm = |a: u64| find(a).map(|id| format!("{}#{}", u.fns[id as usize].name, id)).unwrap_or("-".to_string());
+        let nm = |a: u64| find(a).map(|id| format!("{}#{}", u.fns[id as usize].name(), id)).unwrap_or("-".to_string());
         let mut slots = Vec::new();
         for id in 0..u.fns.len() {
             let t = *(u.slots.table(id as u32) as *const u64);
             if t == x16 || t == pc {
-                slots.push(format!("{}={}", id, u.fns[id].name));
+                slots.push(format!("{}={}", id, u.fns[id].name()));
             }
         }
         let ins = |a: u64| if a >= 8 { *((a) as *const u32) } else { 0 };
         eprintln!("relax fault-regs: pc {:#x} ({}) lr {:#x} ({}) fp {:#x} x16 {:#x} ({}) x17 {:#x}; table slots holding x16/pc: {:?}; insts at lr-12..lr: {:08x} {:08x} {:08x}", pc, nm(pc), lr, nm(lr), fp, x16, nm(x16), x17, slots, ins(lr - 12), ins(lr - 8), ins(lr - 4));
         if let Some(id) = find(lr) {
             let f = &u.fns[id as usize];
-            eprintln!("relax fault-regs: caller {} code {:#x} len {} lr off {:#x}", f.name, f.code, f.code_len, lr.wrapping_sub(f.code));
+            eprintln!("relax fault-regs: caller {} code {:#x} len {} lr off {:#x}", f.name(), f.code, f.code_len, lr.wrapping_sub(f.code));
         }
         // the call's slot address from the movz/movk sequence before `ldr x16, [x16]; blr x16`
         let mut a: u64 = 0;
@@ -1348,7 +1348,7 @@ mod imp {
             let id = id as usize;
             let t = *(a as *const u64);
             let f = &u.fns[id];
-            eprintln!("relax fault-regs: called slot {} = {} (compiled {}, code {:#x}) table now {:#x} ({})", id, f.name, f.compiled, f.code, t, nm(t));
+            eprintln!("relax fault-regs: called slot {} = {} (compiled {}, code {:#x}) table now {:#x} ({})", id, f.name(), f.is_compiled(), f.code, t, nm(t));
         } else {
             eprintln!("relax fault-regs: slot addr {:#x} not in the table", a);
         }

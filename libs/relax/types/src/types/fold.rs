@@ -40,27 +40,29 @@ pub trait TypeFolder {
     fn fold_region(&mut self, _tys: &Types, r: RegionId, _depth: DebruijnIndex) -> RegionId { r }
 }
 
-/// Folds each element; `None`: no element changed (nothing is allocated for an unchanged list).
-fn fold_elems<T: Copy + PartialEq>(old: &[T], mut each: impl FnMut(T) -> T) -> Option<Vec<T>> {
-    let mut new: Option<Vec<T>> = None;
+/// Visit exactly once in order. Only a change needs storage, and most
+/// substitutions fit on the stack until the interner takes their slice.
+fn fold_elems<T: Copy + PartialEq, R>(old: &[T], mut each: impl FnMut(T) -> T, intern: impl FnOnce(&[T]) -> R) -> Option<R> {
     for (i, &e) in old.iter().enumerate() {
         let n = each(e);
-        match &mut new {
-            Some(v) => v.push(n),
-            None if n != e => {
-                let mut v = Vec::with_capacity(old.len());
-                v.extend_from_slice(&old[..i]);
-                v.push(n);
-                new = Some(v);
-            }
-            None => {}
-        }
+        if n == e { continue; }
+        let mut inline = [n; 8];
+        let mut heap;
+        let new = if old.len() <= inline.len() {
+            &mut inline[..old.len()]
+        } else {
+            heap = vec![n; old.len()];
+            &mut heap[..]
+        };
+        new[..i].copy_from_slice(&old[..i]);
+        for (slot, &t) in new[i + 1..].iter_mut().zip(&old[i + 1..]) { *slot = each(t); }
+        return Some(intern(new));
     }
-    new
+    None
 }
 
 fn fold_ty_list<F: TypeFolder + ?Sized>(tys: &Types, v: TyList, f: &mut F, depth: DebruijnIndex) -> TyList {
-    match fold_elems(tys.list(v), |t| f.fold_ty(tys, t, depth)) { Some(n) => tys.mk_list(&n), None => v }
+    fold_elems(tys.list(v), |t| f.fold_ty(tys, t, depth), |n| tys.mk_list(n)).unwrap_or(v)
 }
 
 /// rustc_type_ir/src/fold.rs `super_fold_with`, with rustc's flags short-circuit (`if
@@ -91,10 +93,7 @@ fn super_fold_ty_kind<F: TypeFolder + ?Sized>(tys: &Types, t: TyId, f: &mut F, d
         TyKind::FnPtr(ps, r, c, n) => TyKind::FnPtr(fold_ty_list(tys, *ps, f, depth + 1), f.fold_ty(tys, *r, depth + 1), *c, *n),
         TyKind::Dyn(d, v, bs, rs, r, n, autos) => {
             let v = fold_ty_list(tys, *v, f, depth + 1);
-            let old = tys.list(*bs);
-            let mut changed = false;
-            let new: Vec<_> = old.iter().map(|(d, t, n)| { let t2 = f.fold_ty(tys, *t, depth + 1); changed |= t2 != *t; (*d, t2, *n) }).collect();
-            let bs = if changed { tys.mk_list(&new) } else { *bs };
+            let bs = fold_elems(tys.list(*bs), |(d, t, n)| (d, f.fold_ty(tys, t, depth + 1), n), |v| tys.mk_list(v)).unwrap_or(*bs);
             TyKind::Dyn(*d, v, bs, fold_regions(tys, *rs, f, depth + 1), f.fold_region(tys, *r, depth), *n, *autos)
         }
         TyKind::Closure(fi, e, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => TyKind::Closure(*fi, *e, crate::types::ClosureArgs { parent_args: f.fold_ty(tys, *o, depth), closure_kind_ty: f.fold_ty(tys, *closure_kind_ty, depth), closure_sig_as_fn_ptr_ty: f.fold_ty(tys, *s, depth), tupled_upvars_ty: f.fold_ty(tys, *u, depth) }),
@@ -108,7 +107,7 @@ fn super_fold_ty_kind<F: TypeFolder + ?Sized>(tys: &Types, t: TyId, f: &mut F, d
 
 fn fold_regions<F: TypeFolder + ?Sized>(tys: &Types, rs: RegionArgsId, f: &mut F, depth: DebruijnIndex) -> RegionArgsId {
     if rs == RegionArgsId::EMPTY { return rs; }
-    match fold_elems(&tys.region_args(rs),|r| f.fold_region(tys, r, depth)) { Some(n) => tys.intern_region_args(&n), None => rs }
+    fold_elems(tys.region_args(rs), |r| f.fold_region(tys, r, depth), |n| tys.intern_region_args(n)).unwrap_or(rs)
 }
 
 pub(crate) struct Shifter {
@@ -256,8 +255,8 @@ pub fn super_fold_const<F: TypeFolder + ?Sized>(tys: &Types, ct: Const, f: &mut 
                 GenericArg::Const(ct) => GenericArg::Const(f.fold_const(tys, ct, depth)),
             };
             // (an unchanged list is kept, not interned again)
-            match fold_elems(tys.list(alias.args), |a| fold(f, a)) {
-                Some(args) => alias.args = tys.mk_list(&args),
+            match fold_elems(tys.list(alias.args), |a| fold(f, a), |n| tys.mk_list(n)) {
+                Some(args) => alias.args = args,
                 None => return ct,
             }
             ConstKind::Alias(rigid, alias)
@@ -295,5 +294,23 @@ impl Types {
             }
         }
         RigidnessFolder.fold_ty(self, ty, 0)
+    }
+}
+
+#[test]
+fn instance_fold_visits_each_element_once_and_only_interns_changes() {
+    for n in [0, 1, 8, 9, 64] {
+        let old: Vec<_> = (0..n).collect();
+        for change in 0..=n {
+            let mut next = 0;
+            let folded = fold_elems(&old, |v| {
+                assert_eq!(v, next);
+                next += 1;
+                if v >= change { v + 1 } else { v }
+            }, |v| v.to_vec());
+            assert_eq!(next, n);
+            let expected = (change < n).then(|| (0..=n).filter(|&v| v != change).collect::<Vec<_>>());
+            assert_eq!(folded, expected);
+        }
     }
 }

@@ -83,7 +83,30 @@ impl EvalCtxt<'_, '_> {
         let tcx = self.delegate.tcx;
         let (def, args) = self.alias_args(&p.alias); let trait_def = self.solver.prog.def(def).parent;
         self.add_item_clauses(env, def, &args, GoalSource::AliasWellFormed, true)?;
-        let item = tcx.fetch_eligible_assoc_item(self.solver.prog, def, imp);
+        let item = tcx.try_fetch_eligible_assoc_item(self.solver.prog, def, imp)
+            .map_err(|e| self.solver.read_failed(e))?;
+        if !self.solver.prog.has_def(item) {
+            // The declaration contains the RHS in the impl's identity binder.
+            // Replace the trait prefix with the selected impl arguments, keeping
+            // any GAT parameters in their original order.
+            use crate::codedb_types::ReadError;
+            if !matches!(p.alias, AliasTerm::Ty(_)) { return Err(self.solver.read_failed(ReadError::Unavailable).into()); }
+            let parent = tcx.generic_indices_of(self.solver.prog, trait_def);
+            let mut target = impl_args.to_vec();
+            target.extend_from_slice(&args[parent.lifetimes.len() + parent.types_consts.len()..]);
+            let mut indices = tcx.generic_indices_of(self.solver.prog, imp).clone();
+            for (i, arg) in target.iter().enumerate().skip(impl_args.len()) {
+                match arg {
+                    GenericArg::Lifetime(_) => indices.lifetimes.push(i as u32),
+                    GenericArg::Type(_) => indices.types_consts.push(i as u32),
+                    GenericArg::Const(_) => { indices.types_consts.push(i as u32); indices.consts.push(i as u32); }
+                }
+            }
+            let rhs = tcx.try_type_of(self.solver.prog, item).and_then(|ty| ty.ok_or(ReadError::Unavailable))
+                .map_err(|e| self.solver.read_failed(e))?;
+            let ty = crate::types::fold::EarlyBinder::bind(&tcx.tys, rhs).instantiate(&tcx.tys, &indices, &target);
+            return self.instantiate_normalizes_to_term(env, p, Term::Ty(ty));
+        }
         if !tcx.associated_item_has_value(self.solver.prog, item) {
             if self.delegate.impl_self_is_guaranteed_unsized(self.solver.prog, imp) {
                 if matches!(self.delegate.typing_mode.get(), crate::tcx::TypingMode::Coherence) {

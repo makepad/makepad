@@ -10,7 +10,7 @@
 //! other slots' code (their pc maps), `versions <fn>` and `tier <fn> o1|o3|auto`.
 
 use super::{json_str, short};
-use crate::jit::{CodeKind, FnKey, PcMap, Unit};
+use crate::jit::{Callee, CodeKind, FnKey, PcMap, Unit};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Source lines a slot's own fn spans: (file, first line, last line). Closures and twins are
@@ -23,7 +23,7 @@ fn fn_lines_depth(u: &Unit, id: u32, depth: u32) -> Option<(u32, u32, u32)> {
     if depth > 8 || id as usize >= u.fns.len() {
         return None;
     }
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => def_lines(u, *d),
         FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => fn_lines_depth(u, *b, depth + 1),
         FnKey::Closure(_, _, p) => fn_lines_depth(u, *p, depth + 1),
@@ -100,8 +100,8 @@ pub struct Body<'a> {
 pub fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
     let f = &u.fns[id as usize];
     let mut v = Vec::new();
-    if f.compiled && f.code_len > 0 {
-        v.push(Body { start: f.code, len: f.code_len, map: &f.pc_map, state: "installed", gen: f.patch_gen });
+    if f.is_compiled() && f.code_len > 0 {
+        v.push(Body { start: f.code, len: f.code_len, map: &f.meta().pc_map, state: "installed", gen: f.patch_gen() });
     }
     for (c, l, m, g) in f.history().prev.iter().rev() {
         if *l > 0 && *c != f.code {
@@ -133,7 +133,7 @@ pub fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, gen: u32)
     let mut s = format!(
         "{{\"slot\":{},\"fn\":{},\"tier\":\"{}\",\"origin\":\"{}\",\"code\":\"{:#x}+{:#x}\",\"state\":\"{}\"",
         id,
-        json_str(&short(&f.name, 140)),
+        json_str(&short(&f.name(), 140)),
         k.tier_name(),
         k.origin_name(),
         start,
@@ -153,21 +153,21 @@ pub fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, gen: u32)
 /// The installed code of slot `id` as JSON (`body_json` of its code now; "none" when it has none).
 pub fn installed_json(u: &Unit, id: u32) -> String {
     let f = &u.fns[id as usize];
-    if f.borrowed && !f.compiled {
+    if f.is_borrowed() && !f.is_compiled() {
         // SPEC-V: it runs its twin's code until its own build (background) is installed
-        let twin = u.plain_twin_of(id).map_or(String::new(), |t| format!(" (#{} {})", t, short(&u.fns[t as usize].name, 120)));
-        return format!("{{\"slot\":{},\"fn\":{},\"state\":{}}}", id, json_str(&short(&f.name, 140)), json_str(&format!("no code of its own yet: runs its unverified-mode twin's code{} until its own build (queued in the background) is installed", twin)));
+        let twin = u.plain_twin_of(id).map_or(String::new(), |t| format!(" (#{} {})", t, short(&u.fns[t as usize].name(), 120)));
+        return format!("{{\"slot\":{},\"fn\":{},\"state\":{}}}", id, json_str(&short(&f.name(), 140)), json_str(&format!("no code of its own yet: runs its unverified-mode twin's code{} until its own build (queued in the background) is installed", twin)));
     }
-    if !f.compiled || f.code_len == 0 {
-        return format!("{{\"slot\":{},\"fn\":{},\"state\":\"no code (lazy: compiled on its next call)\"}}", id, json_str(&short(&f.name, 140)));
+    if !f.is_compiled() || f.code_len == 0 {
+        return format!("{{\"slot\":{},\"fn\":{},\"state\":\"no code (lazy: compiled on its next call)\"}}", id, json_str(&short(&f.name(), 140)));
     }
-    body_json(u, id, f.code, f.code_len, "installed", f.patch_gen)
+    body_json(u, id, f.code, f.code_len, "installed", f.patch_gen())
 }
 
 /// Slot `id`'s installed code before a change: its JSON and kind.
 pub fn snapshot(u: &Unit, id: u32) -> (String, Option<CodeKind>) {
     let f = &u.fns[id as usize];
-    (installed_json(u, id), (f.compiled && f.code_len > 0).then(|| kind_at(u, f.code)))
+    (installed_json(u, id), (f.is_compiled() && f.code_len > 0).then(|| kind_at(u, f.code)))
 }
 
 /// The fields of an answer row about a slot inspect rebuilt: the code it replaced, the code now,
@@ -239,7 +239,7 @@ pub unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, target
         let before = snapshot(u, c);
         let r = super::patches::add(up, c, owner, if pin { super::patches::Edit::Pin } else { super::patches::Edit::Uninline });
         let u = &*up;
-        let still = map_holds(u, &u.fns[c as usize].pc_map, &lines);
+        let still = map_holds(u, &u.fns[c as usize].meta().pc_map, &lines);
         let now_tier = kind_at(u, u.fns[c as usize].code).tier_name();
         let why = match (&r, pin, still) {
             (Ok(true), true, _) => "its code held an inlined copy: built again at O1 (the pinned fn runs at O1 here too)".to_string(),
@@ -291,6 +291,43 @@ pub struct Inlined {
     pub stack: Vec<(String, Option<crate::program::DefId>, String)>,
     /// a chain deeper than the context field holds
     pub lost: bool,
+}
+
+/// Copy the handles before any decode or type query, which can reenter the owner.
+fn inlined(u: &Unit, start: u64) -> Option<Vec<Callee>> {
+    u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(start).map(<[Callee]>::to_vec)
+}
+
+/// The first `limit` names for a version report and the complete inline count.
+pub fn inlined_names(u: &Unit, start: u64, limit: usize) -> Option<(Vec<String>, usize)> {
+    let list = inlined(u, start)?;
+    let names = list.iter().take(limit).map(|&c| {
+        if let Some(slot) = u.resolve_callee(c).as_slot() {
+            return u.fns[slot as usize].name().to_string();
+        }
+        u.callee_symbol(c).map(|s| s.0).unwrap_or_else(|| match c.as_ident() {
+            Some((lin, id)) => format!("ident#{lin}:{id}"),
+            None => "(unknown)".to_string(),
+        })
+    }).collect();
+    Some((names, list.len()))
+}
+
+/// What the code body took in directly and what came through the host's RIR.
+pub(super) fn inline_inputs(u: &Unit, id: u32, start: u64) -> Vec<Callee> {
+    let mut inputs = inlined(u, start).unwrap_or_default();
+    let mut work = vec![id];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(s) = work.pop() {
+        if !seen.insert(s) { continue; }
+        if let Some(deps) = u.body_deps.get(&s) {
+            for &c in deps {
+                inputs.push(Callee::from_slot(c));
+                work.push(c);
+            }
+        }
+    }
+    inputs
 }
 
 /// Finds which fn an inlined position belongs to: the slots the code inlined (O3 bodies record
@@ -390,22 +427,22 @@ impl Resolver {
     /// The fn an inlined level's position names: the innermost fn item spanning it; among fns that
     /// share that span (derived impls), the one the body at `start` inlined, else all of them named
     /// as one ambiguous level (never a wrong single name).
-    fn level_fn(&mut self, u: &Unit, id: u32, start: u64, p: u64) -> (Option<crate::program::DefId>, Option<String>) {
+    fn level_fn(&mut self, u: &Unit, id: u32, inputs: &[Callee], symbols: &[(String, crate::program::DefId)], p: u64) -> (Option<crate::program::DefId>, Option<String>) {
         let ds = self.fns_at(u, p);
         if ds.len() <= 1 {
             return (ds.first().copied(), None);
         }
         // what the body took in: its inlined slots (O3) and, transitively, what their RIR (and the
         // slot's own) took in at O1 (a derived impl inlined into an O1 callee the O3 body inlined)
-        let mut slots: Vec<u32> = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(start).map_or_else(Vec::new, |s| s.to_vec());
+        let mut slots: Vec<u32> = inputs.iter().filter_map(|&c| u.resolve_callee(c).as_slot()).collect();
         slots.push(id);
         let mut seen = std::collections::HashSet::new();
-        let mut inlined: Vec<crate::program::DefId> = Vec::new();
+        let mut inlined: Vec<crate::program::DefId> = symbols.iter().map(|s| s.1).collect();
         while let Some(c) = slots.pop() {
             if !seen.insert(c) || seen.len() > 4096 || (c as usize) >= u.fns.len() {
                 continue;
             }
-            if let FnKey::Inst(d, _) = u.fns[c as usize].key {
+            if let FnKey::Inst(d, _) = *u.fns[c as usize].key() {
                 inlined.push(d);
             }
             if let Some(deps) = u.body_deps.get(&c) {
@@ -442,6 +479,12 @@ impl Resolver {
             true
         });
         let pstr = |q: u64| u.pos_str(relax_backend::rir::pos_file(q), q as u32);
+        let inputs = inlined(u, start).unwrap_or_default();
+        let symbols: Vec<_> = inputs.iter().filter_map(|&c| {
+            u.resolve_callee(c).as_ident()?;
+            let (name, def) = u.callee_symbol(c)?;
+            Some((name, def?))
+        }).collect();
         let mut stack = Vec::new();
         let mut cur = p;
         let mut lost = false;
@@ -457,12 +500,18 @@ impl Resolver {
             let (call, anchor) = (table[(c as usize - 1) * 2], table[(c as usize - 1) * 2 + 1]);
             // the callee's anchor (a position in its own body), else this level's own position
             // (where the pc is in that fn: it lies in its body too)
-            let (mut def, mut amb) = self.level_fn(u, id, start, anchor);
+            let (mut def, mut amb) = self.level_fn(u, id, &inputs, &symbols, anchor);
             if def.is_none() && amb.is_none() {
-                (def, amb) = self.level_fn(u, id, start, cur);
+                (def, amb) = self.level_fn(u, id, &inputs, &symbols, cur);
             }
             let name = match (def, amb) {
-                (Some(d), _) => crate::lower::display_path(&u.prog, d),
+                (Some(d), _) => {
+                    let mut matches = symbols.iter().filter(|s| s.1 == d);
+                    match matches.next() {
+                        Some((name, _)) if matches.all(|s| s.0 == *name) => name.clone(),
+                        _ => crate::lower::display_path(&u.prog, d),
+                    }
+                }
                 (None, Some(n)) => n,
                 (None, None) => "(inlined fn)".to_string(),
             };
@@ -471,7 +520,11 @@ impl Resolver {
         }
         stack.push((super::display_name(u, id, 0), None, pstr(cur)));
         let (name, def) = (stack[0].0.clone(), stack[0].1);
-        let slot = def.and_then(|d| u.fns.iter().position(|f| matches!(&f.key, FnKey::Inst(x, _) if *x == d)).map(|i| i as u32));
+        let slot = def.and_then(|d| {
+            // A slot for a different specialization is not the inlined one.
+            if symbols.iter().any(|s| s.1 == d) { return None; }
+            u.fns.iter().position(|f| matches!(f.key(), FnKey::Inst(x, _) if *x == d)).map(|i| i as u32)
+        });
         Some(Inlined { slot, name, stack, lost })
     }
 
@@ -482,38 +535,30 @@ impl Resolver {
             if same_file(u, f, pf) && pl >= lo && pl <= hi {
                 return None;
             }
-        } else if !matches!(u.fns[id as usize].key, FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Plain(..) | FnKey::Ctfe(..)) {
+        } else if !matches!(*u.fns[id as usize].key(), FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Plain(..) | FnKey::Ctfe(..)) {
             // glue and shims: generated code, positions of what they forward to
             return None;
         }
         // candidates: what this body (O3) or the slot's RIR (O1) took in
-        let mut cands: Vec<u32> = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(start).map(|s| s.to_vec()).unwrap_or_default();
-        {
-            let mut work = vec![id];
-            let mut seen = std::collections::HashSet::new();
-            while let Some(s) = work.pop() {
-                if !seen.insert(s) || seen.len() > 4096 {
-                    continue;
+        let mut best: Option<(u32, Callee, Option<String>)> = None;
+        for c in inline_inputs(u, id, start) {
+            let c = u.resolve_callee(c);
+            let (lines, name) = match c.as_slot() {
+                Some(id) => (fn_lines(u, id), None),
+                None => {
+                    let Some((name, Some(d))) = u.callee_symbol(c) else { continue };
+                    (def_lines(u, d), Some(name))
                 }
-                if let Some(d) = u.body_deps.get(&s) {
-                    for &c in d {
-                        cands.push(c);
-                        work.push(c);
-                    }
-                }
-            }
-        }
-        // the innermost fn spanning the line
-        let mut best: Option<(u32, u32)> = None;
-        for &c in &cands {
-            if let Some((f, lo, hi)) = fn_lines(u, c) {
-                if same_file(u, f, pf) && pl >= lo && pl <= hi && best.map_or(true, |b| hi - lo < b.1) {
-                    best = Some((c, hi - lo));
+            };
+            if let Some((f, lo, hi)) = lines {
+                if same_file(u, f, pf) && pl >= lo && pl <= hi && best.as_ref().is_none_or(|b| hi - lo < b.0) {
+                    best = Some((hi - lo, c, name));
                 }
             }
         }
-        if let Some((c, _)) = best {
-            return Some(Inlined { slot: Some(c), name: super::display_name(u, c, 0), stack: Vec::new(), lost: false });
+        if let Some((_, c, name)) = best {
+            let name = match name { Some(n) => n, None => super::display_name(u, c.as_slot()?, 0) };
+            return Some(Inlined { slot: c.as_slot(), name, stack: Vec::new(), lost: false });
         }
         // any fn item of the file that spans the line (innermost)
         let mut inner: Option<(u32, crate::program::DefId)> = None;
@@ -651,8 +696,14 @@ pub fn report_name(u: &Unit, pc: u64) -> Option<String> {
 /// (a branch to a host function or a far target): (name, module label). A profile sample on one
 /// is the cost of reaching the callee (a fetch of a thunk line that is not in the i-cache).
 pub fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
-    if let Some((_, name)) = u.code.read().unwrap_or_else(|e| e.into_inner()).glue_at(pc) {
-        return Some((name.to_string(), "jit/glue"));
+    if u.thunk_receivers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|range| range.contains(&pc)) {
+        return Some(("[thunk receiver]".to_string(), "jit/glue thunk"));
+    }
+    {
+        let code = u.code.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, name)) = code.glue_at(pc) {
+            return Some((name.to_string(), "jit/glue"));
+        }
     }
     // the hop between a slot's table word and its body word: the live harness's entry mark, or
     // an aux unit's plain thunk
@@ -705,7 +756,7 @@ pub fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec<(u32, 
             continue;
         }
         let f = &u.fns[id as usize];
-        if !f.compiled {
+        if !f.is_compiled() {
             continue;
         }
         // (a body is only read when the slot's file or what it inlined could hold the lines: any
@@ -730,7 +781,7 @@ pub fn own_slot(u: &Unit, id: u32, targets: &[u32]) -> bool {
         if targets.contains(&s) {
             return true;
         }
-        s = match u.fns[s as usize].key {
+        s = match *u.fns[s as usize].key() {
             FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => b,
             FnKey::Closure(_, _, p) => p,
             _ => return false,
@@ -795,13 +846,13 @@ pub fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option<Vec<St
 }
 
 /// The fn item slot `id` runs: an instance's own, a twin's base's, a closure's enclosing fn's.
-fn slot_def(u: &Unit, id: u32) -> Option<crate::program::DefId> {
+pub(super) fn slot_def(u: &Unit, id: u32) -> Option<crate::program::DefId> {
     let mut s = id;
     for _ in 0..8 {
         if s as usize >= u.fns.len() {
             return None;
         }
-        match &u.fns[s as usize].key {
+        match u.fns[s as usize].key() {
             FnKey::Inst(d, _) => return Some(*d),
             FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => s = *b,
             FnKey::Closure(_, _, p) => s = *p,
@@ -841,22 +892,28 @@ pub struct CopyCheck {
 
 /// The inlined copies in the installed code of `targets` that no edit of the inlined fn
 /// rebuilds (see cmd_cache_verify), the first `n` of them listed. On the owner.
-pub fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
-    let mut by_def: std::collections::HashMap<crate::program::DefId, Vec<u32>> = Default::default();
-    // the reload's host walk the other way round: per slot, the slots an edit of which builds
-    // it again -- those whose `inlined_into` names it, and the base of a twin (reload: a
-    // rebuilt slot's hosts and twins, transitively)
-    let mut took: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+pub fn check_copies(u: &mut Unit, targets: &[u32], n: usize) -> CopyCheck {
+    u.fold_linked_copies();
+    let mut by_def: crate::fxhash::HashMap<crate::program::DefId, Vec<Callee>> = Default::default();
+    // The reverse of reload's host walk. Include slotless copies, also
+    // through intermediate wrappers, and each twin's base.
+    let mut took: crate::fxhash::HashMap<u32, Vec<Callee>> = Default::default();
     for c in 0..u.fns.len() as u32 {
         if let Some(d) = slot_def(u, c) {
-            by_def.entry(d).or_default().push(c);
+            by_def.entry(d).or_default().push(Callee::from_slot(c));
         }
         let f = &u.fns[c as usize];
-        for &h in &f.history().inlined_into {
-            took.entry(h).or_default().push(c);
+        for &h in u.copies_of(c).iter() {
+            took.entry(h).or_default().push(Callee::from_slot(c));
         }
-        if let FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) = f.key {
-            took.entry(c).or_default().push(b);
+        if let FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) = *f.key() {
+            took.entry(c).or_default().push(Callee::from_slot(b));
+        }
+    }
+    for c in u.ident_copy_inputs() {
+        if let Some((d, _)) = u.callee_item(c) { by_def.entry(d).or_default().push(c); }
+        for &h in u.ident_copies_of(c) {
+            took.entry(h).or_default().push(c);
         }
     }
     let mut r = Resolver::new();
@@ -864,7 +921,7 @@ pub fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
     let mut out = CopyCheck::default();
     for &x in targets {
         let f = &u.fns[x as usize];
-        if !f.compiled || f.code_len == 0 {
+        if !f.is_compiled() || f.code_len == 0 {
             continue;
         }
         out.checked += 1;
@@ -873,7 +930,7 @@ pub fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
         // the line table's inline levels (call, anchor) and, per level, a position inside it
         let mut table: Vec<u64> = Vec::new();
         let mut inside: std::collections::HashMap<u64, u64> = Default::default();
-        f.pc_map.each(|o, p| {
+        f.meta().pc_map.each(|o, p| {
             if o == u32::MAX {
                 table.push(p);
             } else if o != relax_backend::dbgloc::PC_VARS {
@@ -915,41 +972,42 @@ pub fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
         if levels.is_empty() {
             continue;
         }
-        // the slots an edit of which rebuilds this code, and the inputs its entry recorded (what
-        // it inlined and, transitively, their body deps)
-        let mut reach: std::collections::HashSet<u32> = Default::default();
-        let mut work = vec![x];
-        while let Some(s) = work.pop() {
-            if reach.insert(s) {
-                if let Some(v) = took.get(&s) {
+        // The callees an edit of which rebuilds this code, and the inputs
+        // its entry recorded (what it inlined and their transitive body deps).
+        let mut reach = crate::fxhash::HashSet::default();
+        let mut work = vec![Callee::from_slot(x)];
+        while let Some(c) = work.pop() {
+            if reach.insert(c) {
+                if let Some(v) = c.as_slot().and_then(|s| took.get(&s)) {
                     work.extend(v.iter().copied());
                 }
             }
         }
-        let mut rec: std::collections::HashSet<u32> = Default::default();
-        let mut work: Vec<u32> = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(start).map_or_else(Vec::new, |s| s.to_vec());
-        work.push(x);
-        while let Some(s) = work.pop() {
-            if (s as usize) < u.fns.len() && rec.insert(s) {
-                if let Some(d) = u.body_deps.get(&s) {
-                    work.extend(d.iter().copied());
+        let mut rec = crate::fxhash::HashSet::default();
+        let mut work = inlined(u, start).unwrap_or_default();
+        work.push(Callee::from_slot(x));
+        while let Some(c) = work.pop() {
+            let c = u.resolve_callee(c);
+            if rec.insert(c) {
+                if let Some(d) = c.as_slot().and_then(|s| u.body_deps.get(&s)) {
+                    work.extend(d.iter().copied().map(Callee::from_slot));
                 }
             }
         }
         let kind = kind_at(u, start);
         for ds in levels {
             out.copies += 1;
-            let slots: Vec<u32> = ds.iter().flat_map(|d| by_def.get(d).into_iter().flatten().copied()).collect();
-            if slots.is_empty() {
+            let inputs: Vec<_> = ds.iter().flat_map(|d| by_def.get(d).into_iter().flatten().copied()).collect();
+            if inputs.is_empty() {
                 out.unmapped += 1;
                 continue;
             }
-            if slots.iter().any(|s| reach.contains(s)) {
+            if inputs.iter().any(|c| reach.contains(c)) {
                 continue;
             }
             out.untracked += 1;
-            let guarded = slots.iter().any(|&s| u.fns[s as usize].history().copy_hosts.binary_search(&x).is_ok());
-            let recorded = slots.iter().any(|s| rec.contains(s));
+            let guarded = inputs.iter().filter_map(|c| c.as_slot()).any(|s| u.copy_hosts_of(s).binary_search(&x).is_ok());
+            let recorded = inputs.iter().any(|c| rec.contains(c));
             out.unguarded += !guarded as u64;
             out.unrecorded += !recorded as u64;
             *out.by_code.entry(label(kind)).or_default() += 1;

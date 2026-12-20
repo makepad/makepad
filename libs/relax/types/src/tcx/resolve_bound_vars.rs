@@ -72,13 +72,16 @@ pub(crate) fn drop_trivial() {
 }
 
 impl ResolveBoundVars {
+    pub(crate) fn is_trivial(&self) -> bool {
+        self.names.is_empty() && self.named_variable_map.is_empty() && self.opaque_captured_lifetimes.is_empty()
+            && self.early_indices.is_empty() && self.late_bound_vars_map.len() == 1
+            && self.late_bound_vars_map.get(&BinderId::Item).is_some_and(|v| v.is_empty())
+    }
+
     /// An item without lifetimes: its answer depends only on its generic indices, so equal
     /// ones are one shared value (most items; each distinct index set is stored once).
     pub(crate) fn share(self) -> std::sync::Arc<ResolveBoundVars> {
-        let trivial = self.names.declarations.is_empty() && self.names.inherited.is_empty() && self.names.uses.is_empty() && self.names.binders.is_empty()
-            && self.named_variable_map.is_empty() && self.opaque_captured_lifetimes.is_empty() && self.early_indices.is_empty()
-            && self.late_bound_vars_map.len() == 1 && self.late_bound_vars_map.get(&BinderId::Item).is_some_and(|v| v.is_empty());
-        if !trivial { return std::sync::Arc::new(self); }
+        if !self.is_trivial() { return std::sync::Arc::new(self); }
         let mut table = TRIVIAL.lock().unwrap_or_else(|e| e.into_inner());
         table.get_or_insert_with(Default::default).entry(self.generic_indices.clone()).or_insert_with(|| std::sync::Arc::new(self)).clone()
     }

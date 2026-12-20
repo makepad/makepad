@@ -222,10 +222,12 @@ fn guard_filters_non_app() {
         assert!(!g.refuses()); assert_eq!(g.withheld, 1); assert!(rx.try_recv().is_err());
         assert!(matches!(verdict(0, bad, &[], epoch), FnVerdict::Errors(_)));
     }
-    let (prog, _) = fixture("app", SOURCE);
-    assert!(app_crate(&prog, 0));
+    let (app, _) = fixture("app", SOURCE);
+    assert!(app_crate(&app, 0));
     let (prog, _) = fixture("framework", SOURCE);
     assert!(!app_crate(&prog, 0));
+    assert!(admit(&app, 0), "the two programs both have a crate zero");
+    assert!(!admit(&prog, 0));
     // Membership is by the crate's root path: its directory or the project containing it
     // does not admit it; another spelling of the same root path does.
     let project = format!("{}/tests/gandalf_fixture", env!("CARGO_MANIFEST_DIR"));
@@ -233,8 +235,10 @@ fn guard_filters_non_app() {
     assert!(!app_crate(&prog, 0));
     set_app_scope(vec![format!("{project}/app/../framework/input-{}.rs", std::process::id())]);
     assert!(app_crate(&prog, 0));
+    assert!(admit(&prog, 0), "changing scope invalidates a cached rejection");
     set_app_scope(Vec::new());
     assert!(!app_crate(&prog, 0));
+    assert!(!admit(&prog, 0), "changing scope invalidates a cached admission");
     // The one all-crates switch applies on top of the compiled default. It is read once a run: a
     // change of the environment is seen after the run's end (reset_statics), as a fresh process
     // sees it.
@@ -263,6 +267,34 @@ fn a_check_reports_a_non_app_crate() {
         let events = report_checked(&prog, 0, epoch, bad, &[], vec![error.clone()], origin);
         assert_eq!(events.len(), reported, "{origin:?}");
     }
+}
+
+#[test]
+fn cancelled_install_leaves_the_owner_check_runnable() {
+    if child("cancelled_install_leaves_the_owner_check_runnable") { return; }
+    let front = TestFront::new(0);
+    let src: Arc<dyn FrontSource> = front.clone();
+    let bad = front.enqueue("bad", false);
+    let clean = named(&front.prog, "clean");
+    let epoch = front.epoch();
+    let check = |def| check_before_run(&front.prog, &front.tcx, &src, def, epoch, None, None);
+    for def in [bad, clean] {
+        let _opt_in = crate::preempt::Preemptible::on();
+        let _writer = crate::preempt::WriterWaiting::new();
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(def)));
+        assert!(stopped.is_err_and(|p| crate::preempt::is_preempted(&*p)));
+    }
+    assert_eq!(PANICS.load(Ordering::Relaxed), 0);
+    assert_eq!(front.enqueue("clean", false), clean);
+    for def in [bad, clean] {
+        assert_eq!(verdict(front.identity(), def, &[], epoch), FnVerdict::Pending);
+        assert!(queue_place(front.identity(), def, epoch).is_some());
+    }
+    assert_eq!(check(bad)[0].error.code, "E0502");
+    assert!(check(clean).is_empty());
+    assert_eq!(verdict(front.identity(), clean, &[], epoch), FnVerdict::Clean);
+    assert_eq!(queued(), 0);
+    stop();
 }
 
 #[test]
@@ -408,6 +440,9 @@ fn discovery_checks_every_owner(front: &TestFront, rx: &Receiver<GandalfEvent>, 
 #[test]
 fn discovery_releases_front_between_definitions_and_checks_all_owners() {
     if child("discovery_releases_front_between_definitions_and_checks_all_owners") { return; }
+    // Observe the first batch at the next read. Another worker could finish
+    // the discovery continuation while this reader waits at the barrier.
+    WORKER_TARGET.store(1, Ordering::SeqCst);
     let front = TestFront::of(&many_owners(80), 2);
     let src: Arc<dyn FrontSource> = front.clone();
     let (subscription, rx) = subscribe();

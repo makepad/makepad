@@ -425,7 +425,7 @@ pub(crate) fn line_at(prog: &Program, file: u32, pos: u32, tail: &str) -> String
 #[derive(Clone)]
 pub struct Placed {
     r: Reported,
-    rel: i64,
+    rel: u32,
     tail: String,
 }
 
@@ -460,13 +460,17 @@ pub fn place(prog: &Program, r: &Reported) -> Option<Placed> {
     let (f, pos) = r.at;
     if f != file || pos >= prog.files[file as usize].src_len || pos < lo || pos > hi { return None; }
     let tail = line_tail(prog, &r.line, file, pos)?.to_string();
-    Some(Placed { r: r.clone(), rel: pos as i64 - lo as i64, tail })
+    let pf = &prog.files[file as usize];
+    let rel = crate::lexer::TokenOffsets::new(pf.bytes(lo, hi), pf.edition)?.encode(pos - lo)?;
+    Some(Placed { r: r.clone(), rel, tail })
 }
 
 /// The report `p` where its definition's item is now; None: that is outside the file's text.
 pub fn relocated(prog: &Program, p: &Placed) -> Option<Reported> {
-    let (file, lo) = anchor(prog, p.r.def)?;
-    let pos = u32::try_from(lo as i64 + p.rel).ok().filter(|&x| x < prog.files[file as usize].src_len)?;
+    let (file, lo, hi) = item_range(prog, p.r.def)?;
+    let pf = &prog.files[file as usize];
+    let offset = crate::lexer::TokenOffsets::new(pf.bytes(lo, hi), pf.edition)?.decode(p.rel)?;
+    let pos = lo.checked_add(offset).filter(|&x| x < pf.src_len)?;
     Some(Reported { line: line_at(prog, file, pos, &p.tail), at: (file, pos), ..p.r.clone() })
 }
 

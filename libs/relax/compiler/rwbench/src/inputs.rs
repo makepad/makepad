@@ -88,7 +88,7 @@ pub fn png_setup() -> Box<dyn FnMut() -> u64> {
     use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
     use makepad_zune_png::makepad_zune_core::options::DecoderOptions;
     use makepad_zune_png::PngDecoder;
-    let files = ["apps/files/demos/rubber-duck-illustration.png", "apps/mail/resources/mail-icon.png", "apps/browser/resources/icon_1024.png"];
+    let files = ["apps/aihub/resources/icon_1024.png", "apps/wm/resources/icon_1024.png", "apps/browser/resources/icon_1024.png"];
     let pngs: Vec<Vec<u8>> = files.iter().map(|f| read(f)).collect();
     Box::new(move || {
         let mut h = 0u64;

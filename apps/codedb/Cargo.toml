@@ -1,0 +1,37 @@
+# codedb — a visual inspector over Relax's semantic code index (`makepad code`):
+# standalone window, and a module (src/module.rs) a host can seat in-process.
+
+[package]
+name = "makepad-app-codedb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+default-run = "makepad-app-codedb"
+
+[[bin]]
+name = "makepad-app-codedb"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[lib]
+name = "makepad_app_codedb"
+path = "src/lib.rs"
+
+[features]
+default = ["tweaker", "standalone"]
+# The design overlay (Shift+F10 with the dev overlays on). On for development
+# builds; the Runner's releases build without it (--no-default-features).
+tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
+# The standalone window. A host that links the MODULE leaves this off.
+standalone = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false, features = ["data"] }
+makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
+makepad-wm-api = { path = "../../libs/wm_api" }
+makepad-app-module = { path = "../../libs/app_module" }
+makepad-ai-services = { path = "../../libs/ai/services" }
+makepad-strict-json = { path = "../../libs/strict_json" }

@@ -70,6 +70,9 @@ fn type_param_key_fp(key: &(DefId, u32, crate::program::Sym)) -> Fingerprint {
     Fingerprint(h.0.finish128())
 }
 pub struct QueryCx {
+    // Checked before the offline walk, still waiting for a first consumer.
+    // The query table remains the only owner of the cached result.
+    awaiting_lower: Vec<std::sync::atomic::AtomicBool>,
     file_count: u32,
     crate_count: u32,
     type_param_clauses: QueryTable<(DefId, u32, crate::program::Sym), Vec<crate::next_solver::Predicate>>,
@@ -111,13 +114,18 @@ type Misses = std::sync::Arc<Vec<(u32, String)>>;
 
 /// `f` with this thread's miss notes started clean; returns its value and its misses, and
 /// leaves the enclosing notes plus these.
-pub(crate) fn with_misses<R>(f: impl FnOnce() -> R) -> (R, Misses) {
+pub(crate) fn collect_misses<R>(f: impl FnOnce() -> R) -> (R, Vec<(u32, String)>) {
     let enclosing = crate::program::missing_save();
     let r = f();
     let misses = crate::program::take_missing();
     crate::program::missing_restore(enclosing);
-    crate::program::note_misses(&misses);
-    // Most solver goals have no misses; share that immutable empty payload.
+    if !misses.is_empty() { crate::program::note_misses(&misses); }
+    (r, misses)
+}
+
+pub(crate) fn with_misses<R>(f: impl FnOnce() -> R) -> (R, Misses) {
+    let (r, misses) = collect_misses(f);
+    // Queries returning clones of their notes share the empty payload.
     static EMPTY: std::sync::OnceLock<Misses> = std::sync::OnceLock::new();
     let misses = if misses.is_empty() { EMPTY.get_or_init(|| crate::zone_alloc::kept_with(|| std::sync::Arc::new(Vec::new()))).clone() }
         else { std::sync::Arc::new(misses) };
@@ -164,6 +172,10 @@ fn note_typeck_read(def: DefId) {
 }
 
 impl QueryCx {
+    pub fn disable_incremental(&mut self) {
+        self.engine.disable_incremental();
+    }
+
     /// memory report (RELAX_MEM_REPORT): the solver cache and the bound-vars tables
     pub fn mem_lines(&self, tys: &crate::types::Types) -> Vec<(String, u64)> {
         let mut out = Vec::new();
@@ -171,6 +183,11 @@ impl QueryCx {
         p("resolved_bound_vars", self.resolved_bound_vars.mem_stats(&|_, v| { let (a, b) = v.1.heap_bytes_split(); if std::sync::Arc::strong_count(&v.1) > 1 { 8 } else { 16 + std::mem::size_of::<crate::tcx::resolve_bound_vars::ResolveBoundVars>() + a + b } }));
         p("resolved_body_bound_vars", self.resolved_body_bound_vars.mem_stats(&|_, v| { let (a, b) = v.1.heap_bytes_split(); if std::sync::Arc::strong_count(&v.1) > 1 { 8 } else { 16 + std::mem::size_of::<crate::tcx::resolve_bound_vars::ResolveBoundVars>() + a + b } }));
         p("lifetime_names Arc<LifetimeResolution>", self.lifetime_names.mem_stats(&|_, v| if std::sync::Arc::strong_count(&v.1) > 2 { 8 } else { 16 + v.1.heap_bytes() }));
+        p("needs_drop", self.drop.mem_stats(&|_, _| 0));
+        p("freeze", self.freeze.mem_stats(&|_, _| 0));
+        p("normalize", self.normalize.mem_stats(&|_, _| 0));
+        p("typeck slots", self.typeck.mem_stats(&|_, _| 0));
+        p("codegen_select", self.codegen_select.mem_stats(&|_, _| 0));
         out.extend(self.solver.mem_lines());
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -234,7 +251,7 @@ impl QueryCx {
         let mut engine = QueryEngine::new();
         engine.register_input(DECLARATIONS.kind, DECLARATIONS.key, Fingerprint::from_bytes(b"declarations")).unwrap();
         engine.set_input(DECLARATIONS.kind, DECLARATIONS.key, Fingerprint::from_bytes(&0u64.to_le_bytes())).unwrap();
-        Self { file_count: 0, crate_count: 0, type_param_clauses: QueryTable::new(20, type_param_key_fp, item_bounds_fp), specialization_graph: QueryTable::new(18, coherence_key_fp, property_bool_fp), inherent_overlap: QueryTable::new(19, opaque_def_fp, property_bool_fp), opaque_generics: QueryTable::new(15, opaque_def_fp, opaque_generics_fp), variances: QueryTable::new(17, opaque_def_fp, variances_fp), lifetime_names: QueryTable::new(13, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_bound_vars: QueryTable::new(14, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_body_bound_vars: QueryTable::new(27, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), param_env: QueryTable::new(12, opaque_def_fp, param_env_fp), compare_impl_item: QueryTable::new(11, opaque_def_fp, |r| property_bool_fp(&r.is_ok())), typeck: QueryTable::new(10, opaque_def_fp, typeck_fp), opaque_hidden_type: QueryTable::new(9, opaque_def_fp, opaque_ty_fp), engine, declarations: crate::next_solver::sizedness::DeclarationQueries::new(), solver: Default::default(), drop: QueryTable::new(1, type_fp, property_bool_fp), freeze: QueryTable::new(2, type_fp, property_bool_fp), normalize: QueryTable::new(3, type_fp, property_ty_fp),
+        Self { awaiting_lower: Vec::new(), file_count: 0, crate_count: 0, type_param_clauses: QueryTable::new(20, type_param_key_fp, item_bounds_fp), specialization_graph: QueryTable::new(18, coherence_key_fp, property_bool_fp), inherent_overlap: QueryTable::new(19, opaque_def_fp, property_bool_fp), opaque_generics: QueryTable::new(15, opaque_def_fp, opaque_generics_fp), variances: QueryTable::new(17, opaque_def_fp, variances_fp), lifetime_names: QueryTable::new(13, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_bound_vars: QueryTable::new(14, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_body_bound_vars: QueryTable::new(27, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), param_env: QueryTable::new(12, opaque_def_fp, param_env_fp), compare_impl_item: QueryTable::new(11, opaque_def_fp, |r| property_bool_fp(&r.is_ok())), typeck: QueryTable::new(10, opaque_def_fp, typeck_fp), opaque_hidden_type: QueryTable::new(9, opaque_def_fp, opaque_ty_fp), engine, declarations: crate::next_solver::sizedness::DeclarationQueries::new(), solver: Default::default(), drop: QueryTable::new(1, type_fp, property_bool_fp), freeze: QueryTable::new(2, type_fp, property_bool_fp), normalize: QueryTable::new(3, type_fp, property_ty_fp),
             const_eval: QueryTable::new(4, const_key_fp, const_value_fp),
             codegen_select: QueryTable::new(22, hash_fp, hash_fp), resolve_instance: QueryTable::new(23, hash_fp, hash_fp),
             dyn_compatibility: QueryTable::new(24, opaque_def_fp, hash_fp), own_vtable_entries: QueryTable::new(25, opaque_def_fp, hash_fp),
@@ -273,6 +290,21 @@ impl QueryCx {
         }
     }
 
+    /// The signature and body queries own their results. Once declaration
+    /// checking has joined, release the resolutions used to make them.
+    pub fn retire_resolutions(&mut self) -> usize {
+        // A shared singleton is pinned by its interner even with no
+        // readers. Release body answers before their signature and names.
+        let live = self.engine.incremental();
+        let mut values = self.resolved_body_bound_vars.compact_between_waves(&mut self.engine,
+            &|_, v| std::sync::Arc::strong_count(&v.1) > 1 && (live || !v.1.is_trivial()));
+        values += self.resolved_bound_vars.compact_between_waves(&mut self.engine,
+            &|_, v| std::sync::Arc::strong_count(&v.1) > 1 && (live || !v.1.is_trivial()));
+        values += self.lifetime_names.compact_between_waves(&mut self.engine,
+            &|_, v| std::sync::Arc::strong_count(&v.1) > 1 && (live || !v.1.is_empty()));
+        values
+    }
+
     /// Settle-time retirement (caller: exclusive Tcx borrow, FRONT_RW written): the solver cache and the
     /// values of the type-side query tables that a query derives again on demand. A body checked
     /// ahead that something else still holds (a second Arc) is not retired. Returns the number of
@@ -281,11 +313,7 @@ impl QueryCx {
         // a body with errors is kept: recomputing it would report the taint message instead of its
         // errors (the diagnostics context drops repeated reports)
         let mut values = self.typeck.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1 || !v.1.errors.is_empty());
-        // before resolved_bound_vars and lifetime_names: a body's values are made from theirs
-        values += self.resolved_body_bound_vars.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1);
-        values += self.resolved_bound_vars.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1);
-        // after resolved_bound_vars: its values hold the lifetime resolutions
-        values += self.lifetime_names.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1);
+        values += self.retire_resolutions();
         values += self.resolve_instance.retire(&|_, _| false);
         values += self.codegen_select.retire(&|_, _| false);
         let retired = std::mem::take(&mut self.solver);
@@ -330,9 +358,9 @@ impl QueryCx {
     /// Drops the stored type checks of the fns `done` names that nothing reads again
     /// (`Tcx::release_checked_bodies`). A body something holds, or one with errors or missed
     /// files (checked again, it would say another thing), is kept.
-    fn release_bodies(&self, done: &dyn Fn(DefId) -> bool) -> usize {
+    fn release_bodies(&self, done: &dyn Fn(DefId, &crate::typeck::Body) -> bool) -> usize {
         self.typeck.retire(&|&d, v| {
-            std::sync::Arc::strong_count(&v.1) > 1 || !v.1.errors.is_empty() || !v.1.deferred_misses.is_empty() || !done(d)
+            std::sync::Arc::strong_count(&v.1) > 1 || !v.1.errors.is_empty() || !v.1.deferred_misses.is_empty() || !done(d, &v.1)
         })
     }
 
@@ -365,6 +393,8 @@ impl QueryCx {
 
     fn read_key_declarations(&self, tcx: &Tcx, prog: &Program, env: TypingEnv, types: &[TyId], defs: &[DefId]) -> Result<(), QueryError> {
         use crate::consts::ConstKind;
+        // The traversal below only establishes incremental invalidation edges.
+        if !self.engine.incremental() { return Ok(()); }
         let all = |q: &Self| q.read_declarations().map(|_| ());
         if env.param_env != crate::tcx::ParamEnvId::EMPTY || !matches!(env.mode, crate::tcx::TypingMode::PostAnalysis | crate::tcx::TypingMode::Codegen) {
             return all(self);
@@ -407,6 +437,7 @@ impl QueryCx {
     }
 
     fn read_trait_ref_declarations(&self, tcx: &Tcx, prog: &Program, env: TypingEnv, tr: &crate::next_solver::TraitRef) -> Result<(), QueryError> {
+        if !self.engine.incremental() { return Ok(()); }
         let mut types = Vec::new();
         for arg in tcx.tys.list(tr.args) {
             match arg {
@@ -418,11 +449,14 @@ impl QueryCx {
         self.read_key_declarations(tcx, prog, env, &types, &[tr.def_id])
     }
 
-    pub(crate) fn read_def_declarations(&self, prog: &Program, def: DefId) -> Result<Fingerprint, QueryError> {
+    /// Only incremental queries consume the edge. A one-shot check has no
+    /// next revision and need not look up the fingerprint on every cell hit.
+    pub(crate) fn read_def_declarations(&self, prog: &Program, def: DefId) -> Result<(), QueryError> {
+        if !self.engine.incremental() { return Ok(()); }
         // (a body-local definition reads its own crate's, as its owner)
         let def = def.skeleton();
-        if (def.0 as usize) >= prog.defs.len() { return self.read_declarations(); }
-        self.read_crate_declarations(prog.def(def).krate)
+        if (def.0 as usize) >= prog.defs.len() { return self.read_declarations().map(|_| ()); }
+        self.read_crate_declarations(prog.def(def).krate).map(|_| ())
     }
 
     pub fn register_files(&mut self, count: usize) {
@@ -447,6 +481,7 @@ impl QueryCx {
     // an impl, a trait), whose lifetime uses are keyed by its file's nodes and positions,
     // which an edit of any body in the file renumbers (an edited version is parsed whole).
     fn read_owner(&self, prog: &Program, owner: DefId) -> Result<(), QueryError> {
+        if !self.engine.incremental() { return Ok(()); }
         self.read_def_declarations(prog, owner)?;
         self.engine.input(FILE_BODIES, prog.def(owner).file)?;
         Ok(())
@@ -502,10 +537,17 @@ impl Providers<'_> {
         },&|id| self.force(id))
     }
     pub(crate) fn crate_inherent_impls_overlap_check(&self, krate: DefId) -> Result<bool, QueryError> {
+        self.inherent_overlap_with(krate, None)
+    }
+    fn inherent_overlap_with(&self, krate: DefId, impls: Option<&[DefId]>) -> Result<bool, QueryError> {
         let q=&self.tcx.queries;
         q.inherent_overlap.get(&q.engine,krate,&mut |krate| {
             q.read_crate_declarations(krate.0)?;
-            Ok(crate::next_solver::inherent_impls_overlap::crate_inherent_impls_overlap_check(self.tcx,self.prog,krate.0))
+            use crate::next_solver::inherent_impls_overlap as overlap;
+            Ok(match impls {
+                Some(ids) => overlap::check_impls(self.tcx, self.prog, krate.0, ids.iter().copied()),
+                None => overlap::crate_inherent_impls_overlap_check(self.tcx, self.prog, krate.0),
+            })
         },&|id| self.force(id))
     }
     pub(crate) fn opaque_generics(&self, def: DefId) -> Result<crate::next_solver::rpitit::OpaqueGenerics, QueryError> {
@@ -654,6 +696,9 @@ impl Providers<'_> {
         }, &|id| self.force(id))?;
         // the post-boot loader's misses travel with the cached failure (Body::deferred_misses)
         if !body.deferred_misses.is_empty() { crate::program::note_misses(&body.deferred_misses); }
+        if let Some(waiting) = q.awaiting_lower.get(def.0 as usize) {
+            waiting.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         if crate::memstat::enabled() { note_typeck_read(def); }
         Ok(body)
     }
@@ -932,13 +977,50 @@ impl Tcx {
     ///
     /// Safe beside other crates' checks: only values nothing holds go.
     pub fn release_checked_bodies(&self, prog: &Program, krate: u32, holders: &crate::fxhash::HashSet<DefId>) -> usize {
-        self.queries.release_bodies(&|d| {
+        self.queries.release_bodies(&|d, _| {
             let def = prog.def(d);
             def.krate == krate && matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && !holders.contains(&d)
                 && prog.opaque_types_defined_by.get(&d).is_none_or(|o| o.is_empty())
                 // (read from the AST: a query here would run under the table's lock)
                 && { let ast = &prog.files[def.file as usize].ast; matches!(ast.item(def.item).kind, ItemKind::Fn(sig, _, _) if !ast.fn_sig(sig).konst) }
         })
+    }
+
+    /// Keep a clean app check through the first wave that reads it. Otherwise
+    /// the first checkpoint evicts the checks for every later frontier.
+    pub fn retain_precompile_checks(&mut self, prog: &Program) {
+        let q = &mut self.queries;
+        let mut waiting = Vec::new();
+        waiting.resize_with(prog.defs.len(), || std::sync::atomic::AtomicBool::new(false));
+        q.typeck.for_each(&mut |d, (_, body), _| {
+            let Some(flag) = waiting.get_mut(d.0 as usize) else { return };
+            if body.args.is_empty() && matches!(prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) {
+                *flag.get_mut() = true;
+            }
+        });
+        q.awaiting_lower = waiting;
+    }
+
+    /// An offline wave drops instance lowerings. Keep one identity body per
+    /// generic definition for later substitutions in the same collection.
+    pub fn precompile_wave_checkpoint(&mut self, max_solver_bytes: usize) {
+        let waiting = &self.queries.awaiting_lower;
+        self.queries.typeck.retire_between_waves(&mut self.queries.engine, &|d, (_, body)| {
+            if waiting.get(d.0 as usize).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) { return true; }
+            !body.args.is_empty() || std::sync::Arc::strong_count(body) > 1
+                || !body.errors.is_empty() || !body.deferred_misses.is_empty()
+        });
+        // Body checks can refill these after declaration settlement. The
+        // readers have joined, including the solver's proof-tree consumers.
+        let q = &mut self.queries;
+        q.retire_resolutions();
+        if !q.engine.incremental() {
+            q.codegen_select.compact_between_waves(&mut q.engine, &|_, _| false);
+            q.drop.compact_between_waves(&mut q.engine, &|_, _| false);
+            q.freeze.compact_between_waves(&mut q.engine, &|_, _| false);
+        }
+        q.check_wave_checkpoint(max_solver_bytes);
+        q.solver.clear_proof_trees();
     }
 
     /// typeck's value of `def` when the query holds it now (nothing is checked).
@@ -1065,7 +1147,7 @@ impl Tcx {
     /// input, until Q3 supplies rustc's per-item type_of query.
     pub fn field_ty(&self, prog: &Program, env: TypingEnv, adt: DefId, variant: u32, field: u32, args: &[TyId]) -> TyId {
         let decl = self.adts[&adt].variants[variant as usize].fields[field as usize].ty;
-        self.normalize_erasing_regions(prog, env, self.tys.subst(decl, args))
+        self.normalize_erasing_regions(prog, env, self.tys.subst(self.tys.erase_regions(decl), args))
     }
 
     /// rustc_middle/src/ty/normalize_erasing_regions.rs:41-66: outside type inference,
@@ -1446,6 +1528,36 @@ mod tests {
     }
 
     #[test]
+    fn precompile_instance_reuses_app_check_until_consumed() {
+        let (prog, mut tcx) = program(b"#![no_std] fn first() {} fn later() {} fn borrowed<'a>(x: &'a u8) -> &'a u8 { x } fn broken() -> u8 { false }");
+        let [first, later, broken] = ["first", "later", "broken"].map(|s| named(&prog, s));
+        tcx.queries.disable_incremental();
+        let checked = std::sync::Arc::downgrade(&tcx.typeck(&prog, later));
+        let errors = tcx.typeck(&prog, broken).errors.to_vec();
+        assert!(!errors.is_empty());
+        tcx.retain_precompile_checks(&prog);
+        drop(tcx.typeck(&prog, first));
+        drop(tcx.resolve_bound_vars(&prog, first));
+        let borrowed = named(&prog, "borrowed");
+        let vars = tcx.resolve_bound_vars(&prog, borrowed);
+        tcx.precompile_wave_checkpoint(usize::MAX);
+        assert!(tcx.queries.resolved_bound_vars.peek(&tcx.queries.engine, &borrowed).is_some());
+        drop(vars);
+        assert!(tcx.typeck_peek(&prog, first).is_none());
+        assert!(tcx.queries.resolved_bound_vars.query_id(&first).is_none());
+        assert!(tcx.queries.lifetime_names.query_id(&first).is_none());
+        assert!(std::sync::Arc::ptr_eq(&checked.upgrade().unwrap(), &tcx.typeck(&prog, later)));
+        assert_eq!(tcx.typeck(&prog, broken).errors.to_vec(), errors);
+        tcx.precompile_wave_checkpoint(usize::MAX);
+        assert!(checked.upgrade().is_none());
+        assert!(tcx.queries.resolved_bound_vars.peek(&tcx.queries.engine, &borrowed).is_none());
+        assert!(tcx.queries.lifetime_names.peek(&tcx.queries.engine, &borrowed).is_none());
+        drop(tcx.resolve_bound_vars(&prog, borrowed));
+        assert!(tcx.queries.resolved_bound_vars.peek(&tcx.queries.engine, &borrowed).is_some());
+        assert_eq!(tcx.typeck_peek(&prog, broken).unwrap().errors.to_vec(), errors);
+    }
+
+    #[test]
     fn typeck_is_definition_owned_and_invalidated() {
         let (prog, mut tcx) = program(b"#![no_std] fn identity<T>(value: T) -> T { let _closure = || (); value }");
         let def = named(&prog, "identity");
@@ -1752,6 +1864,20 @@ impl Tcx {
     /// The resolve_instance_raw query (provider: resolve_instance_raw_uncached).
     pub fn resolve_instance_raw(&self, prog: &Program, typing_env: TypingEnv, def: DefId, args: &[TyId]) -> Result<crate::instance::Instance, crate::next_solver::codegen::CodegenObligationError> {
         let list = if args.iter().all(|&t| self.tys.erase_regions(t) == t) {
+            // An offline walk can use the provider directly for normalized
+            // instances. Concrete trait calls still query impl selection and
+            // signature compatibility, without retaining a second query per
+            // method and substitution for the lifetime of the graph.
+            if !self.queries.engine.incremental() && self.lang_items.get(crate::lang_items::LangItem::DropGlue) != Some(def)
+                && args.iter().all(|&t| !self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_ALIAS | crate::types::TypeFlags::HAS_ANY_INFER))
+            {
+                let parent = prog.def(def).parent;
+                if parent == crate::program::NO_DEF || prog.def(parent).kind != DefKind::Trait
+                    || typing_env.param_env == crate::tcx::ParamEnvId::EMPTY && args.iter().all(|&t| self.tys.is_concrete(t))
+                {
+                    return self.resolve_instance_raw_uncached(prog, typing_env, def, args);
+                }
+            }
             self.tys.mk_list(args)
         } else {
             let erased: Vec<TyId> = args.iter().map(|&t| self.tys.erase_regions(t)).collect();
@@ -1849,25 +1975,41 @@ impl Tcx {
 
     /// `coherence_check` for the traits/inherent impls of `crates` only (None: every crate).
     pub fn coherence_check_of(&self, prog: &Program, crates: Option<&[u32]>) {
-        let providers=Providers { tcx:self,prog };
         // The collected per-trait index supplies impls; this pass preserves each crate's
         // traits in the order of its first impl of them (what a per-crate scan finds).
         let mut traits_of: Vec<Vec<DefId>> = vec![Vec::new(); prog.crates.len()];
+        let mut inherent = vec![Vec::new(); prog.crates.len()];
         let mut seen: crate::fxhash::HashSet<(u32, DefId)> = Default::default();
         for im in &prog.impls {
-            let Some(td)=self.impl_trait(prog, im.def) else { continue };
             let krate=prog.def(im.def).krate;
+            let Some(td)=self.impl_trait(prog, im.def) else {
+                inherent[krate as usize].push(im.def);
+                continue;
+            };
             if seen.insert((krate,td)) { traits_of[krate as usize].push(td); }
         }
-        for krate in 0..prog.crates.len() as u32 {
-            if matches!(prog.syms.str(prog.crates[krate as usize].name),"core"|"alloc"|"std"|"proc_macro") { continue; }
+        let mut checks = Vec::new();
+        for (i, traits) in traits_of.into_iter().enumerate() {
+            if matches!(prog.syms.str(prog.crates[i].name),"core"|"alloc"|"std"|"proc_macro") { continue; }
+            let krate = i as u32;
             if crates.is_some_and(|c| !c.contains(&krate)) { continue; }
-            let graph = |td: &DefId| { Providers { tcx: self, prog }.specialization_graph_with((krate,*td), Some(self.trait_impls_of(prog, *td))).expect("coherence query"); };
-            // a check of named crates (`makepad check`): their traits' graphs on the pool, each
-            // trait's its own (the check's sort orders what they report by place and text); a
-            // run's coherence stays on the thread asked
-            if crates.is_some() { crate::lint::par_each(&traits_of[krate as usize], graph); } else { traits_of[krate as usize].iter().for_each(graph); }
-            providers.crate_inherent_impls_overlap_check(DefId(krate)).expect("inherent coherence query");
+            checks.extend(traits.into_iter().map(|td| (krate, Some(td))));
+            checks.push((krate, None));
+        }
+        let check = |&(krate, td): &(u32, Option<DefId>)| {
+            let providers = Providers { tcx: self, prog };
+            if let Some(td) = td {
+                providers.specialization_graph_with((krate, td), Some(self.trait_impls_of(prog, td))).expect("coherence query");
+            } else {
+                providers.inherent_overlap_with(DefId(krate), Some(&inherent[krate as usize])).expect("inherent coherence query");
+            }
+        };
+        // The installer's full check and named checks can share the pool across
+        // crate boundaries. Background coherence stays on its calling thread.
+        if crates.is_some() || !self.queries.engine.incremental() {
+            crate::lint::par_each(&checks, check);
+        } else {
+            checks.iter().for_each(check);
         }
     }
 }

@@ -1,3 +1,5 @@
+//! For closed-world compilation from source see [static_aot].
+//!
 //! Trace-driven wasm export (`RELAX_WASM_EXPORT=<file.wasm>`): every function the run
 //! compiles is captured as the RIR its code is made from; at the end of the run the captured
 //! set and its static call/data-pointer closure become one module (relax_backend::wasm).
@@ -12,6 +14,11 @@
 //! First version for size work: run with a fresh cache (no code from disk) and
 //! `RELAX_O1=always RELAX_O3=0` so every function passes the capture.
 //! RELAX_WASM_EXPORT_STATS=1 prints the size breakdown.
+
+mod abi_opt;
+mod cargo_aot;
+mod sections;
+pub mod static_aot;
 
 use crate::jit::Unit;
 use crate::syms::SymKind;
@@ -60,7 +67,7 @@ pub(crate) fn note_samples(u: &Unit, it: impl Iterator<Item = (u32, u64)>) {
     let m = g.get_or_insert_with(HashMap::new);
     for (mut id, w) in it {
         // a twin's time is its slot's (the export ships the slot)
-        while let crate::jit::FnKey::Plain(p) | crate::jit::FnKey::Sandbox(p) | crate::jit::FnKey::Ctfe(p) = u.fns[id as usize].key {
+        while let crate::jit::FnKey::Plain(p) | crate::jit::FnKey::Sandbox(p) | crate::jit::FnKey::Ctfe(p) = *u.fns[id as usize].key() {
             if p == id || p as usize >= u.fns.len() { break; }
             id = p;
         }
@@ -248,25 +255,34 @@ fn splash_blank(path: &str, images: &mut [(u32, Vec<u8>)]) -> (usize, usize, usi
         }
     };
     let mut by_hash: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
-    let mut n_blocks = 0;
     let mut dropped = 0;
-    for b in rec.get("blocks").map(|b| b.arr()).unwrap_or(&[]) {
-        n_blocks += 1;
-        let Ok(h) = u64::from_str_radix(b.get("hash").map(|h| h.str()).unwrap_or(""), 16) else { continue };
-        let e = by_hash.entry(h).or_default();
-        for it in b.get("items").map(|i| i.arr()).unwrap_or(&[]) {
-            if matches!(it.get("used"), Some(crate::json::Json::Bool(false))) {
-                let (s, t) = (it.get("start").map_or(0.0, |v| v.num()) as usize, it.get("end").map_or(0.0, |v| v.num()) as usize);
-                if t > s {
-                    e.push((s, t));
-                    dropped += 1;
-                }
-            }
+    let mut record = |hash: &str, it: &crate::json::Json| {
+        let Ok(h) = u64::from_str_radix(hash, 16) else { return };
+        let ranges = by_hash.entry(h).or_default();
+        if !matches!(it.get("used"), Some(crate::json::Json::Bool(false))) { return; }
+        let (Some(crate::json::Json::Num(s)), Some(crate::json::Json::Num(t))) = (it.get("start"), it.get("end")) else { return };
+        if *s >= 0.0 && t > s && s.fract() == 0.0 && t.fract() == 0.0 {
+            ranges.push((*s as usize, *t as usize));
+            dropped += 1;
+        }
+    };
+    let blocks = rec.get("blocks").map(|v| v.arr()).unwrap_or_default();
+    for b in blocks {
+        let hash = b.get("hash").map(|h| h.str()).unwrap_or_default();
+        for it in b.get("items").map(|i| i.arr()).unwrap_or_default() { record(hash, it); }
+    }
+    // A trace host writes a flat list of statements. It need not include
+    // every evaluated file, so keep everything absent from that list.
+    if rec.get("format").is_some_and(|v| v.str() == "relax-web-trace/1") {
+        for it in rec.get("splash").and_then(|v| v.get("items")).map(|v| v.arr()).unwrap_or_default() {
+            record(it.get("block_hash").map(|h| h.str()).unwrap_or_default(), it);
         }
     }
+    let n_blocks = by_hash.len();
+    if n_blocks == 0 { return (0, 0, 0, 0, 0); }
     let (mut found, mut total, mut blanked, mut whole) = (0, 0, 0, 0usize);
     let mut unmatched: Vec<(usize, String)> = Vec::new();
-    let splash_files = splash_file_hashes();
+    let splash_files = if blocks.is_empty() { Default::default() } else { splash_file_hashes() };
     for (_, bytes) in images.iter_mut() {
         if bytes.len() < 16 {
             continue;
@@ -359,7 +375,8 @@ fn succs(t: &relax_backend::rir::Term) -> Vec<u32> {
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RELAX_WASM_EXPORT").is_some())
+    *ON.get_or_init(|| std::env::var_os("RELAX_WASM_EXPORT").is_some()
+        && std::env::var_os("RELAX_SCRIPT_DEPTH").is_none())
 }
 
 /// (slot, export name: None = a test fn, exported as `t<k>` in registration order)
@@ -421,7 +438,7 @@ static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static FORCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn capture(unit: usize, id: u32, f: &Func) {
-    if !enabled() || FINISHED.load(std::sync::atomic::Ordering::Acquire) {
+    if unit == 0 || !enabled() || FINISHED.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let mut g = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,7 +503,8 @@ fn data_of(u: &Unit, id: u32) -> Option<(Vec<u8>, u64, u64)> {
             if d2 != d {
                 return None;
             }
-            (size.max(1), 16)
+            let ty = u.tcx.const_ty(&u.prog, d)?;
+            (size.max(1), u64::from(u.layout_of(ty).align.max(1)))
         }
         _ => return None,
     };
@@ -509,16 +527,52 @@ fn data_of(u: &Unit, id: u32) -> Option<(Vec<u8>, u64, u64)> {
 /// match native addresses and must never be relocated or seed reachability.
 /// Storage without a described layout retains the conservative symbol scan.
 fn data_refs(u: &Unit, id: u32, bytes: &[u8]) -> Vec<(usize, Sym)> {
+    // Placement checks the same edges and reports any malformed image before writing.
+    relocations(u, id, bytes).unwrap_or_default()
+}
+
+fn relocations(u: &Unit, id: u32, bytes: &[u8]) -> Result<Vec<(usize, Sym)>, String> {
+    use crate::syms::DataKind;
     let pw = u.ptr_bytes() as usize;
-    let offsets: Vec<usize> = crate::syms::pointer_offsets(u, u.syms.addr(Sym::new(id)), bytes)
-        .map(|offsets| offsets.into_iter().map(|o| o as usize).collect())
-        .unwrap_or_else(|| (0..bytes.len() / pw).map(|i| i * pw).collect());
-    offsets.into_iter().filter_map(|k| {
-        if k + pw > bytes.len() { return None; }
-        let w = crate::syms::word_in(u, bytes, k);
-        if (if pw == 4 { w & 0xffff_ffff } else { w }) <= 0x1_0000 { return None; }
-        u.syms.symbol_at(w, u).map(|s| (k, s))
-    }).collect()
+    let start = u.syms.addr(Sym::new(id));
+    // Vtables and reloaded objects already carry exact symbolic targets. Do
+    // not rediscover those from a possibly truncated host address.
+    let mut refs: Vec<_> = match crate::syms::image_kind(u, start) {
+        Some((_, DataKind::Bytes)) => return Ok(Vec::new()),
+        Some((_, DataKind::Words(words))) => words.into_iter().enumerate()
+            .filter_map(|(i, s)| s.map(|s| (i * pw, s))).collect(),
+        Some((_, DataKind::Relocs(entries))) => entries.into_iter().map(|(i, s)| (i as usize, s)).collect(),
+        kind => {
+            let offsets = match kind {
+                Some((_, DataKind::Typed(t))) => crate::syms::value_pointer_offsets(u, t, bytes),
+                _ => None,
+            };
+            let described = offsets.is_some();
+            let offsets = offsets.unwrap_or_else(|| (0..bytes.len() / pw).map(|i| (i * pw) as u32).collect());
+            let mut found = Vec::new();
+            for offset in offsets {
+                let k = offset as usize;
+                if k + pw > bytes.len() { return Err(format!("pointer outside data symbol {id} at {k}")); }
+                let w = crate::syms::word_in(u, bytes, k);
+                if (if pw == 4 { w & 0xffff_ffff } else { w }) <= 0x1_0000 { continue; }
+                if let Some(s) = u.syms.symbol_at(w, u) {
+                    found.push((k, s));
+                } else if described && u.is_host_unit_addr(w) {
+                    return Err(format!("unregistered pointer in data symbol {id} at {k}"));
+                }
+            }
+            return Ok(found);
+        }
+    };
+    if refs.iter().any(|(k, _)| k + pw > bytes.len()) {
+        return Err(format!("pointer outside data symbol {id}"));
+    }
+    refs.sort_unstable_by_key(|r| r.0);
+    Ok(refs)
+}
+
+fn ro_reader(u: &Unit) -> relax_backend::passes::RoReader {
+    relax_backend::passes::RoReader::new(ro_read, std::ptr::from_ref(u) as usize)
 }
 
 /// Export-time constants include immutable statics' initial images, never the
@@ -526,7 +580,10 @@ fn data_refs(u: &Unit, id: u32, bytes: &[u8]) -> Vec<(usize, Sym)> {
 /// are deliberately not constants, even in the single-thread profile.
 pub(crate) fn ro_read(ctx: usize, s: Sym, n: u32) -> relax_backend::passes::RoRead {
     use relax_backend::passes::RoRead;
+    // SAFETY: ro_reader borrows the live unit. All scoped workers finish
+    // before the owner can mutate or retire the front.
     let u = unsafe { &*(ctx as *const Unit) };
+    if n == relax_backend::passes::FN_QUERY { return crate::syms::ro_read(ctx, s, n); }
     let Some(SymKind::Static(d)) = u.syms.kind(s.id) else {
         return crate::syms::ro_read(ctx, s, n);
     };
@@ -535,11 +592,15 @@ pub(crate) fn ro_read(ctx: usize, s: Sym, n: u32) -> relax_backend::passes::RoRe
         crate::ast::ItemKind::Static(false, _, e) if e.is_some()) { return RoRead::No; }
     let Some(ty) = u.tcx.const_ty(&u.prog, d) else { return RoRead::No };
     if !u.tcx.is_freeze(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), ty) { return RoRead::No; }
-    let image = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).get(&s.id).cloned();
-    let Some(image) = image else { return RoRead::No };
     let Ok(off) = usize::try_from(s.off) else { return RoRead::No };
-    if off > image.len() || n as usize > image.len() - off { return RoRead::No; }
-    if n == 0 { return RoRead::Range((image.len() - off) as u64); }
+    let image = {
+        let images = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(image) = images.get(&s.id) else { return RoRead::No };
+        let Some(len) = image.len().checked_sub(off) else { return RoRead::No };
+        if n == 0 { return RoRead::Range(len as u64); }
+        if n as usize > len { return RoRead::No; }
+        image.clone()
+    };
     let Some(ptrs) = crate::syms::pointer_offsets(u, u.syms.addr(Sym::new(s.id)), &image) else { return RoRead::No };
     let pw = u.ptr_bytes() as usize;
     for p in ptrs {
@@ -626,7 +687,7 @@ fn force_union(up: *mut Unit, hits: &HashMap<String, std::collections::HashSet<(
         if std::env::var_os("RELAX_WASM_EXPORT_STATS").is_some() {
             for key in &missing {
                 let slots: Vec<_> = (0..u.fns.len() as u32).filter(|id| crate::jit::slot_key(u, *id) == *key)
-                    .map(|id| (id, u.fns[id as usize].compiled, tried.contains(&id))).collect();
+                    .map(|id| (id, u.fns[id as usize].is_compiled(), tried.contains(&id))).collect();
                 eprintln!("wasm export: missing union key {key}: slots (id, compiled, tried) {slots:?}");
             }
         }
@@ -653,25 +714,38 @@ fn force_union(up: *mut Unit, hits: &HashMap<String, std::collections::HashSet<(
 
 /// Writes the module of the captured functions to the export path.
 pub fn finish(u: &Unit) {
+    if u.wasm_export_id == 0 { return; }
     let Some(path) = std::env::var("RELAX_WASM_EXPORT").ok() else { return };
     if FORCING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    let path = path.replace("%p", &std::process::id().to_string());
+    // Resolve the destinations before lowering. A failure shared by all
+    // variants must not leave an old successful build at any of their paths.
+    let outputs = match std::env::var("RELAX_WASM_EXPORT_VARIANTS") {
+        Ok(v) => v.split(';').filter(|v| !v.is_empty()).map(|var| {
+            let (name, opts) = var.split_once('=').unwrap_or((var, ""));
+            let dest = match path.strip_suffix(".wasm") {
+                Some(stem) => format!("{stem}.{name}.wasm"),
+                None => format!("{path}.{name}"),
+            };
+            (dest, opts.to_owned())
+        }).collect::<Vec<_>>(),
+        Err(_) => vec![(path, std::env::var("RELAX_WASM_OPT").unwrap_or_default())],
+    };
+    let fail = |error: &str| {
+        for (dest, _) in &outputs { export_failed(dest, error); }
+    };
     let (union, forced) = match read_union().and_then(|hits| force_union(u as *const Unit as *mut Unit, &hits).map(|forced| (hits, forced))) {
         Ok(result) => result,
-        Err(e) => {
-            eprintln!("wasm export: {e}; no module written");
-            FAILED.store(true, std::sync::atomic::Ordering::Release);
-            let _ = std::fs::remove_file(path.replace("%p", &std::process::id().to_string()));
-            return;
-        }
+        Err(e) => return fail(&e),
     };
     if FINISHED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    // `%p`: the process id (a run's child processes capture their own sets)
-    let path = path.replace("%p", &std::process::id().to_string());
-    let Some(captured) = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|g| g.remove(&u.wasm_export_id)) else { return };
+    let Some(captured) = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|g| g.remove(&u.wasm_export_id)) else {
+        return fail("no functions captured");
+    };
     ENTRY.store(MAINS.lock().unwrap_or_else(|e| e.into_inner()).get(&u.wasm_export_id).copied().unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
     let mut funcs = captured.funcs;
     // the trace: slots whose code was installed (called); a build made ahead of a call that
@@ -685,8 +759,8 @@ pub fn finish(u: &Unit) {
     // images are linked as data; their evaluator bodies are not runtime roots.
     // Use the coverage collector's same distinction, keeping every union root.
     funcs.retain(|id, _| (*id as usize) < u.fns.len()
-        && !matches!(u.fns[*id as usize].key, crate::jit::FnKey::Ctfe(_)) && (forced.contains(id)
-        || u.fns[*id as usize].compiled && crate::coverage::runtime_function(u, *id)));
+        && !matches!(*u.fns[*id as usize].key(), crate::jit::FnKey::Ctfe(_)) && (forced.contains(id)
+        || u.fns[*id as usize].is_compiled() && crate::coverage::runtime_function(u, *id)));
     if std::env::var_os("RELAX_WASM_EXPORT_STATS").is_some() {
         eprintln!("wasm export: {} slots captured, {} installed runtime/union roots (of {} slots in the unit); {} compiler initializer roots excluded", n_cap, funcs.len(), u.fns.len(), n_initializers);
     }
@@ -701,35 +775,18 @@ pub fn finish(u: &Unit) {
     // their calls/vtables. Snapshot coverage only after that closure is lowered.
     let (kept, kept_failed) = match keep_closure(&mut funcs, u, !block_profile()) {
         Ok(result) => result,
-        Err(error) => {
-            eprintln!("wasm export: {error}; no module written");
-            FAILED.store(true, std::sync::atomic::Ordering::Release);
-            let _ = std::fs::remove_file(&path);
-            return;
-        }
+        Err(error) => return fail(&error),
     };
     if !block_profile() && module_inline_on() {
-        let (sites, bodies) = module_inline(u, &mut funcs, &kept);
+        let (sites, bodies) = module_inline(u, &mut funcs, Some(&kept), None);
         if std::env::var_os("RELAX_WASM_EXPORT_STATS").is_some() {
             eprintln!("wasm export: module inline: {sites} call sites inlined into {bodies} bodies");
         }
     }
     let hits = crate::coverage::export_hits(u, &union);
-    // RELAX_WASM_EXPORT_VARIANTS="a=opts;b=opts": one module per variant from this capture
-    // (<path>.a.wasm, ...) for size work; else one module with RELAX_WASM_OPT
-    match std::env::var("RELAX_WASM_EXPORT_VARIANTS") {
-        Ok(v) => {
-            for var in v.split(';').filter(|v| !v.is_empty()) {
-                let (name, o) = var.split_once('=').unwrap_or((var, ""));
-                let p = match path.strip_suffix(".wasm") {
-                    Some(stem) => format!("{}.{}.wasm", stem, name),
-                    None => format!("{}.{}", path, name),
-                };
-                eprintln!("wasm export variant {} [{}]:", name, o);
-                emit(u, &funcs, &kept, kept_failed, &hits, &forced, o, &p);
-            }
-        }
-        Err(_) => emit(u, &funcs, &kept, kept_failed, &hits, &forced, &std::env::var("RELAX_WASM_OPT").unwrap_or_default(), &path),
+    for (dest, opts) in &outputs {
+        if outputs.len() > 1 { eprintln!("wasm export variant {dest} [{opts}]:"); }
+        emit(u, &funcs, &kept, kept_failed, &hits, &forced, opts, dest);
     }
 }
 
@@ -772,6 +829,12 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
                 "abort" => opts.panic_abort = on,
                 "byname" => opts.order_by_name = on,
                 "bybytes" => opts.order_by_bytes = on,
+                "hotcalls" => opts.hot_calls = on,
+                "locals" => opts.compact_locals = on,
+                "branches" => opts.compact_branches = on,
+                "switch" => opts.compact_switch = on,
+                "frames" => opts.compact_frames = on,
+                "offsets" => opts.fold_offsets = on,
                 "fold" => opts.fold_identical = on,
                 "st" => single = on,
                 "names" => opts.names = on,
@@ -809,6 +872,9 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         funcs
     };
     let mut m = Module::new(opts);
+    if u.web_target {
+        if let Err(error) = sections::emit(u, &mut m) { return export_failed(path, &error); }
+    }
     let mut roots: Vec<(u32, Option<String>)> = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if roots.is_empty() {
         roots.push((ENTRY.load(std::sync::atomic::Ordering::Relaxed), None));
@@ -819,7 +885,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         let names: HashMap<_, _> = exports.into_iter().map(|(name, def)| (def, name)).collect();
         for id in funcs.keys() {
             if roots.iter().any(|r| r.0 == *id) { continue; }
-            if let crate::jit::FnKey::Inst(def, args) = &u.fns[*id as usize].key {
+            if let crate::jit::FnKey::Inst(def, args) = u.fns[*id as usize].key() {
                 if args.is_empty() {
                     if let Some(name) = names.get(def) { roots.push((*id, Some(name.clone()))); }
                 }
@@ -877,7 +943,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         }
         if std::env::var_os("RELAX_WASM_EXPORT_UNTRACED").is_some() {
             for t in &un {
-                let n = if (*t as usize) < u.fns.len() { u.fns[*t as usize].name.to_string() } else { String::new() };
+                let n = if (*t as usize) < u.fns.len() { u.fns[*t as usize].name().to_string() } else { String::new() };
                 eprintln!("  untraced slot {} {}", t, n);
             }
         }
@@ -886,9 +952,12 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
     let merged_store: BTreeMap<u32, Func>;
     let funcs: &BTreeMap<u32, Func> = if merge {
         let mut w: BTreeMap<u32, Func> = reached.iter().map(|id| (*id, funcs[id].clone())).collect();
+        if std::env::var_os("RELAX_WASM_NO_LOCATION_DETAIL").is_some() {
+            static_aot::strip_locations(u, &mut w);
+        }
         let keep: std::collections::HashSet<u32> = seeds.iter().copied().collect();
         let mut next = (u.fns.len() as u32).max(w.keys().next_back().map_or(0, |k| k + 1));
-        let ms = relax_backend::merge::merge_similar(&mut w, &keep, &mut next, 16);
+        let ms = merge_bodies(u, &mut w, keep, &mut next, false);
         if std::env::var_os("RELAX_WASM_EXPORT_STATS").is_some() {
             eprintln!("wasm export: merge: {} rounds, {} groups, {} functions merged ({} thunks), {} extra params; {} -> {} functions", ms.rounds, ms.groups, ms.merged, ms.thunks, ms.params, reached.len(), w.len());
         }
@@ -913,136 +982,11 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
             }
         }
     }
-    // symbols the code names
-    let mut addr_syms: Vec<u32> = Vec::new();
-    let mut tls_syms: Vec<u32> = Vec::new();
-    let mut static_tls_syms = std::collections::BTreeSet::new();
-    let mut host_syms: Vec<u32> = Vec::new();
-    for f in reached.iter().map(|id| &funcs[id]) {
-        for b in &f.blocks {
-            for i in &b.insts {
-                match i {
-                    Inst::Addr(_, s) => addr_syms.push(s.id),
-                    Inst::TlsAddr(_, s) => tls_syms.push(s.id),
-                    Inst::TlsStatic(_, s) => { static_tls_syms.insert(s.id); }
-                    Inst::Call(relax_backend::rir::Callee::Host(s) | relax_backend::rir::Callee::CHost(s, _), _, _) => host_syms.push(s.id),
-                    _ => {}
-                }
-            }
-        }
-    }
-    addr_syms.sort_unstable();
-    addr_syms.dedup();
-    host_syms.sort_unstable();
-    host_syms.dedup();
-    let mut vals: HashMap<u32, u64> = HashMap::new();
-    let mut host: HashMap<u32, HostBind> = HashMap::new();
-    let web = u.web_target;
-    for id in host_syms {
-        let b = match u.syms.kind(id) {
-            Some(SymKind::Rt(n)) => match n {
-                "memcpy" => HostBind::Builtin(Builtin::Memcpy),
-                "memmove" => HostBind::Builtin(Builtin::Memmove),
-                "memset" => HostBind::Builtin(Builtin::Memset),
-                "catch_panic" => HostBind::Builtin(Builtin::CatchPanic),
-                "panicking" if abort => HostBind::Builtin(Builtin::Nop),
-                // (a vtable's first trait object tells the live loop: no patch reaches a module)
-                "made_late" => HostBind::Builtin(Builtin::Nop),
-                "rethrow" if abort => HostBind::Trap,
-                n => HostBind::Import("r".into(), n.to_string()),
-            },
-            Some(SymKind::Foreign(n)) => match web.then(|| web_binding(&n)).flatten().or_else(|| single.then(|| single_thread(&n)).flatten()) {
-                Some(b) => b,
-                // the web target: the module rustc imports it from (the page's `env.js_*`); a
-                // native capture's C symbols are `c.<name>`
-                None => {
-                    let d = u.syms.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied();
-                    let module = if web { d.and_then(|d| wasm_import_module(u, d)) } else { None };
-                    HostBind::Import(module.unwrap_or_else(|| "c".into()), n)
-                }
-            },
-            Some(SymKind::Provided(k)) => HostBind::Import("p".into(), k),
-            _ => HostBind::Trap,
+    let Placement { link, placed, mut images, n_unlinked, n_ptrs } =
+        match place_symbols(u, &mut m, reached.iter().map(|id| &funcs[id]), abort, single) {
+            Ok(p) => p,
+            Err(error) => return export_failed(path, &error),
         };
-        host.insert(id, b);
-    }
-    // data: placed on first reference, pointer words translated (worklist)
-    let tls = m.place(u.tls_next.max(1) as u64, 64);
-    let mut placed: HashMap<u32, (u64, u64)> = HashMap::new();
-    let mut pending: Vec<u32> = Vec::new();
-    let mut images: Vec<(u32, Vec<u8>)> = Vec::new();
-    let place = |m: &mut Module, id: u32, placed: &mut HashMap<u32, (u64, u64)>, pending: &mut Vec<u32>| -> Option<u64> {
-        if let Some((a, _)) = placed.get(&id) {
-            return Some(*a);
-        }
-        let (_, len, align) = data_of(u, id)?;
-        let a = m.place(len, align.min(4096));
-        placed.insert(id, (a, len));
-        pending.push(id);
-        Some(a)
-    };
-    // a thread-local symbol holds its offset in the thread's block: one block (one thread)
-    tls_syms.sort_unstable();
-    tls_syms.dedup();
-    for &id in &tls_syms {
-        let off = u.syms.value(Sym::new(id));
-        vals.insert(id, tls + off);
-    }
-    // Native static TLS offsets are signed offsets from the host's thread pointer,
-    // not offsets in the dynamic TLS block. Give each static its own zeroed image
-    // for the web profile's one thread; its existing first-use code initializes it.
-    for id in static_tls_syms {
-        let Some(SymKind::ThreadLocal(d)) = u.syms.kind(id) else {
-            eprintln!("wasm export: invalid static TLS symbol {}", id);
-            return;
-        };
-        let Some(ty) = u.tcx.const_ty(&u.prog, d) else {
-            eprintln!("wasm export: no layout for static TLS {}", u.prog.def_path(d));
-            return;
-        };
-        let layout = u.layout_of(ty);
-        let flag = u.tls_places.get(&d).is_some_and(|p| p.init.is_some());
-        let addr = m.place(u64::from(layout.size.max(1)) + u64::from(flag), u64::from(layout.align.max(1)));
-        vals.insert(id, addr);
-    }
-    let mut n_unlinked = 0usize;
-    for &id in &addr_syms {
-        let v = match u.syms.kind(id) {
-            Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => place(&mut m, id, &mut placed, &mut pending).unwrap_or(0),
-            Some(SymKind::Thunk(slot)) => m.table_index(slot) as u64,
-            Some(SymKind::Site(i)) => i as u64,
-            Some(SymKind::Rt("tls_base")) => tls,
-            Some(SymKind::Rt("web_memory_base")) => 0,
-            // a vtable's made cell (syms.rs made_cell): a byte of the module's own, which nothing
-            // outside it reads
-            Some(SymKind::Made(_)) => m.place(1, 1),
-            _ => {
-                n_unlinked += 1;
-                if stats_on() {
-                    eprintln!("wasm export: unlinked symbol {}: {}", id, crate::syms::describe(u, Sym::new(id)));
-                }
-                u.syms.value(Sym::new(id))
-            }
-        };
-        vals.insert(id, v);
-    }
-    let mut n_ptrs = 0usize;
-    while let Some(id) = pending.pop() {
-        let Some((mut bytes, _, _)) = data_of(u, id) else { continue };
-        let pw = u.ptr_bytes() as usize;
-        for (k, s) in data_refs(u, id, &bytes) {
-            let nv = match u.syms.kind(s.id) {
-                Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => place(&mut m, s.id, &mut placed, &mut pending).map(|a| a.wrapping_add(s.off as u64)),
-                Some(SymKind::Thunk(slot)) => Some(m.table_index(slot) as u64),
-                _ => None,
-            };
-            if let Some(nv) = nv {
-                unsafe { crate::syms::write_ptr(u, bytes[k..k + pw].as_mut_ptr() as u64, nv) };
-                n_ptrs += 1;
-            }
-        }
-        images.push((id, bytes));
-    }
     // Splash shaking: `RELAX_WASM_EXPORT_SPLASH=<splash use record>` (platform splash_trace.rs,
     // MAKEPAD_SPLASH_TRACE): in each embedded `script_mod!` text (found by its hash), the top-level
     // statements no run used are blanked to spaces (newlines kept): kept statements stay verbatim,
@@ -1073,46 +1017,27 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
     data_top.sort_by(|a, b| b.0.cmp(&a.0));
     let image_ids: Vec<_> = images.iter().map(|(id, _)| *id).collect();
     for (id, bytes) in images {
-        let a = placed[&id].0;
+        let a = placed[&id];
         m.data_at(a, bytes);
     }
-    let link = Linked { vals, host };
     let nf = reached.len();
-    let out = m.finish(&options, &link);
-    if !block_profile() && (n_unlinked != 0 || !out.stats.failed.is_empty() || !out.stats.untraced_calls.is_empty()) {
-        for (id, error) in &out.stats.failed {
-            eprintln!("wasm export: shipping function {} failed: {error}", funcs[id].name);
-        }
-        for (id, target) in &out.stats.untraced_calls {
-            eprintln!("wasm export: shipping call {} -> {} is unresolved", funcs[id].name, crate::syms::stable_fn_name(u, *target));
-        }
-        eprintln!("wasm export: incomplete shipping closure ({n_unlinked} unlinked symbols); no module written");
-        FAILED.store(true, std::sync::atomic::Ordering::Release);
-        let _ = std::fs::remove_file(path);
-        return;
-    }
-    if web {
-        let mut unsupported: Vec<String> = out.imports.iter()
-            .filter(|(module, name)| module != "env" || !name.starts_with("js_"))
-            .map(|(module, name)| format!("{module}.{name}")).collect();
-        unsupported.sort();
-        unsupported.dedup();
-        if !unsupported.is_empty() {
-            eprintln!("wasm export: unsupported web imports: {}; no module written", unsupported.join(", "));
-            FAILED.store(true, std::sync::atomic::Ordering::Release);
-            // A previous successful export at this path must not masquerade as
-            // the result of this failed capture.
-            if let Err(e) = std::fs::remove_file(path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("wasm export: could not remove stale module {path}: {e}");
-                }
-            }
-            return;
+    let mut out = m.finish(&options, &link);
+    if u.web_target {
+        let host = static_aot::StaticWasmOptions {
+            memory64: options.check_target.web() == Some(crate::options::PtrWidth::W64),
+            ..Default::default()
+        };
+        if let Err(error) = static_aot::host_exports(&mut out, &host) {
+            return export_failed(path, &error);
         }
     }
-    if let Err(e) = std::fs::write(path, &out.bytes) {
-        eprintln!("wasm export: {}: {}", std::path::Path::new(&path).display(), e);
-        return;
+    if let Err(error) = validate(&out, n_unlinked, !block_profile(), u.web_target, |id| {
+        funcs.get(&id).map(|f| f.name.to_string()).unwrap_or_else(|| crate::syms::stable_fn_name(u, id))
+    }) {
+        return export_failed(path, &error);
+    }
+    if let Err(error) = std::fs::write(path, &out.bytes) {
+        return export_failed(path, &format!("{path}: {error}"));
     }
     if let Ok(manifest) = std::env::var("RELAX_WASM_EXPORT_FUNCTIONS") {
         // A shipping body includes its inline instances even when those instances
@@ -1125,10 +1050,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
         }
         let keys = included.iter().map(|id| crate::jit::slot_key(u, *id)).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         if let Err(error) = std::fs::write(&manifest, format!("relax-shipped-functions/1\n{}\n", keys.join("\n"))) {
-            eprintln!("wasm export: function manifest {manifest}: {error}");
-            FAILED.store(true, std::sync::atomic::Ordering::Release);
-            let _ = std::fs::remove_file(path);
-            return;
+            return export_failed(path, &format!("function manifest {manifest}: {error}"));
         }
     }
     let origins = CLOSURE_ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1136,7 +1058,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
     let mut closure_rows = String::from("edge\tgeneric\tslot\tbytes\tkey\n");
     for (id, _, bytes) in &out.stats.fn_sizes {
         if let Some(edge) = origins.get(id) {
-            let generic = matches!(&u.fns[*id as usize].key, crate::jit::FnKey::Inst(_, args) if !args.is_empty());
+            let generic = matches!(u.fns[*id as usize].key(), crate::jit::FnKey::Inst(_, args) if !args.is_empty());
             let entry = growth.entry(edge).or_default();
             entry.0 += 1; entry.1 += bytes;
             if generic { let entry = growth.entry("generic (overlaps edges)").or_default(); entry.0 += 1; entry.1 += bytes; }
@@ -1212,7 +1134,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
             let parent = parents.get(id).map(u32::to_string).unwrap_or_default();
             let mut owner = *id;
             let krate = loop {
-                match &u.fns[owner as usize].key {
+                match u.fns[owner as usize].key() {
                     crate::jit::FnKey::Inst(d, _) => break u.prog.syms.str(u.prog.crates[u.prog.def(*d).krate as usize].name),
                     crate::jit::FnKey::Closure(_, _, p) | crate::jit::FnKey::Plain(p) | crate::jit::FnKey::Sandbox(p) | crate::jit::FnKey::Ctfe(p)
                         if *p != owner && (*p as usize) < u.fns.len() => owner = *p,
@@ -1233,7 +1155,7 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
                     },
                 },
             };
-            let generic = matches!(&u.fns[*id as usize].key, crate::jit::FnKey::Inst(_, args) if !args.is_empty());
+            let generic = matches!(u.fns[*id as usize].key(), crate::jit::FnKey::Inst(_, args) if !args.is_empty());
             let data = via.get(id).map(u32::to_string).unwrap_or_default();
             let (offset, len) = ranges[id];
             reachability.push_str(&format!("{id}\t{offset}\t{len}\t{edge}\t{generic}\t{parent}\t{data}\t{krate}\t{}\n", crate::jit::slot_key(u, *id)));
@@ -1316,6 +1238,230 @@ fn emit(u: &Unit, funcs: &BTreeMap<u32, Func>, kept: &std::collections::BTreeSet
     }
 }
 
+struct Placement {
+    link: Linked,
+    placed: HashMap<u32, u64>,
+    images: Vec<(u32, Vec<u8>)>,
+    n_unlinked: usize,
+    n_ptrs: usize,
+}
+
+/// All slots must be registered before placing any table index. Only the trace
+/// caller may edit the resulting images, before passing them to data_at.
+fn place_symbols<'a>(u: &Unit, m: &mut Module, funcs: impl Iterator<Item = &'a Func>, abort: bool, single: bool) -> Result<Placement, String> {
+    // symbols the code names
+    let mut addr_syms: Vec<u32> = Vec::new();
+    let mut tls_syms: Vec<u32> = Vec::new();
+    let mut static_tls_syms = Vec::new();
+    let mut host_syms: Vec<u32> = Vec::new();
+    for f in funcs {
+        for b in &f.blocks {
+            for i in &b.insts {
+                match i {
+                    Inst::Addr(_, s) => addr_syms.push(s.id),
+                    Inst::TlsAddr(_, s) => tls_syms.push(s.id),
+                    Inst::TlsStatic(_, s) => { static_tls_syms.push(s.id); }
+                    Inst::Call(relax_backend::rir::Callee::Host(s) | relax_backend::rir::Callee::CHost(s, _), _, _) => host_syms.push(s.id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Assign addresses and table slots on first use. Internal symbol
+    // numbers can reflect concurrent interning on the front.
+    let mut seen = std::collections::HashSet::new();
+    addr_syms.retain(|id| seen.insert(*id));
+    host_syms.sort_unstable();
+    host_syms.dedup();
+    let mut vals: HashMap<u32, u64> = HashMap::new();
+    let mut host: HashMap<u32, HostBind> = HashMap::new();
+    let web = u.web_target;
+    let mut n_unlinked = 0usize;
+    for id in host_syms {
+        let b = match u.syms.kind(id) {
+            Some(SymKind::Rt(n)) => match n {
+                "memcpy" => HostBind::Builtin(Builtin::Memcpy),
+                "memmove" => HostBind::Builtin(Builtin::Memmove),
+                "memset" => HostBind::Builtin(Builtin::Memset),
+                "catch_panic" => HostBind::Builtin(Builtin::CatchPanic),
+                "panicking" if abort => HostBind::Builtin(Builtin::Nop),
+                // (a vtable's first trait object tells the live loop: no patch reaches a module)
+                "made_late" => HostBind::Builtin(Builtin::Nop),
+                "rethrow" if abort => HostBind::Trap,
+                n => HostBind::Import("r".into(), n.to_string()),
+            },
+            // A declared Wasm import need not exist on the compiler host.
+            Some(SymKind::Missing(_)) if !web || u.syms.foreign_def(id).is_none() => {
+                n_unlinked += 1;
+                HostBind::Trap
+            }
+            Some(SymKind::Foreign(n) | SymKind::Missing(n)) => match web.then(|| web_binding(&n)).flatten().or_else(|| single.then(|| single_thread(&n)).flatten()) {
+                Some(b) => b,
+                // the web target: the module rustc imports it from (the page's `env.js_*`); a
+                // native capture's C symbols are `c.<name>`
+                None => {
+                    let d = u.syms.foreign_def(id);
+                    let module = if web { d.and_then(|d| wasm_import_module(u, d)) } else { None };
+                    HostBind::Import(module.unwrap_or_else(|| "c".into()), n)
+                }
+            },
+            Some(SymKind::Provided(k)) => HostBind::Import("p".into(), k),
+            _ => { n_unlinked += 1; HostBind::Trap }
+        };
+        host.insert(id, b);
+    }
+    // data: placed on first reference, pointer words translated (worklist). One thread: the
+    // thread-local block is data. A shared module (threads): thread-local symbols are offsets in
+    // each thread's block (`__tls_base`); the main thread's is placed after them.
+    let threaded = m.threaded();
+    let tls = if threaded { 0 } else { m.place(u.tls_next.max(1) as u64, 64) };
+    let (mut tls_end, mut tls_align) = (u.tls_next as u64, 8u64);
+    let mut placed = HashMap::new();
+    let mut pending = Vec::new();
+    let mut images: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut place = |m: &mut Module, id: u32, pending: &mut Vec<(u32, Vec<u8>)>, n_unlinked: &mut usize| {
+        if let Some(&a) = placed.get(&id) {
+            return a;
+        }
+        let Some((bytes, len, align)) = data_of(u, id) else {
+            *n_unlinked += 1;
+            if stats_on() {
+                eprintln!("wasm export: missing data layout for {}", crate::syms::describe(u, Sym::new(id)));
+            }
+            return 0;
+        };
+        let a = m.place(len, align);
+        placed.insert(id, a);
+        pending.push((id, bytes));
+        a
+    };
+    // a thread-local symbol holds its offset in the thread's block: one block (one thread)
+    tls_syms.sort_unstable();
+    tls_syms.dedup();
+    for &id in &tls_syms {
+        let off = u.syms.value(Sym::new(id));
+        vals.insert(id, tls + off);
+    }
+    // Native static TLS offsets are signed offsets from the host's thread pointer,
+    // not offsets in the dynamic TLS block. Give each static its own zeroed image
+    // (one thread) or its own zeroed bytes of each thread's block; its existing
+    // first-use code initializes it.
+    seen.clear();
+    for id in static_tls_syms {
+        if !seen.insert(id) { continue; }
+        let Some(SymKind::ThreadLocal(d)) = u.syms.kind(id) else {
+            return Err(format!("invalid static TLS symbol {id}"));
+        };
+        let Some(ty) = u.tcx.const_ty(&u.prog, d) else {
+            return Err(format!("no layout for static TLS {}", u.prog.def_path(d)));
+        };
+        let layout = u.layout_of(ty);
+        let flag = u.tls_places.get(&d).is_some_and(|p| p.init.is_some());
+        let (size, align) = (u64::from(layout.size.max(1)) + u64::from(flag), u64::from(layout.align.max(1)));
+        let addr = if !threaded {
+            m.place(size, align)
+        } else {
+            let at = tls_end.next_multiple_of(align);
+            tls_end = at + size;
+            tls_align = tls_align.max(align);
+            at
+        };
+        vals.insert(id, addr);
+    }
+    if threaded {
+        let base = m.place(tls_end.max(1), tls_align.max(64));
+        m.set_tls_layout(base, tls_end, tls_align);
+    }
+    let mut stack_bounds = Vec::new();
+    for &id in &addr_syms {
+        let v = match u.syms.kind(id) {
+            Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => place(m, id, &mut pending, &mut n_unlinked),
+            Some(SymKind::Thunk(slot)) => m.table_index(slot) as u64,
+            Some(SymKind::Site(i)) => i as u64,
+            Some(SymKind::Rt("tls_base")) if !threaded => tls,
+            // each thread's block is only reached through `__tls_base` (Inst::TlsAddr)
+            Some(SymKind::Rt("tls_base")) => return Err("the thread-local block's address as data in a shared module".into()),
+            Some(SymKind::Rt("web_memory_base")) => 0,
+            Some(SymKind::Foreign(name)) if web && matches!(name.as_str(), "__stack_low" | "__stack_high") => {
+                stack_bounds.push((id, name == "__stack_high"));
+                continue;
+            }
+            // a vtable's made cell (syms.rs made_cell): a byte of the module's own, which nothing
+            // outside it reads
+            Some(SymKind::Made(_)) => m.place(1, 1),
+            _ => {
+                n_unlinked += 1;
+                if stats_on() {
+                    eprintln!("wasm export: unlinked symbol {}: {}", id, crate::syms::describe(u, Sym::new(id)));
+                }
+                0
+            }
+        };
+        vals.insert(id, v);
+    }
+    let mut n_ptrs = 0usize;
+    while let Some((id, mut bytes)) = pending.pop() {
+        let pw = u.ptr_bytes() as usize;
+        for (k, s) in relocations(u, id, &bytes)? {
+            let nv = match u.syms.kind(s.id) {
+                Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => Some(place(m, s.id, &mut pending, &mut n_unlinked).wrapping_add(s.off as u64)),
+                Some(SymKind::Thunk(slot)) if s.off == 0 => Some(m.table_index(slot) as u64),
+                _ => { n_unlinked += 1; None }
+            };
+            if let Some(nv) = nv {
+                if pw == 4 && nv > u32::MAX as u64 { return Err("data pointer outside wasm32 memory".into()); }
+                bytes[k..k + pw].copy_from_slice(&nv.to_le_bytes()[..pw]);
+                n_ptrs += 1;
+            }
+        }
+        images.push((id, bytes));
+    }
+    if !stack_bounds.is_empty() {
+        // With data first, runtime TLS keys also precede the stack.
+        if host.values().any(|b| matches!(b, HostBind::Builtin(Builtin::KeyCreate | Builtin::KeyGet | Builtin::KeySet))) {
+            m.reserve_keys();
+        }
+        let (low, high) = m.stack_bounds();
+        for (id, end) in stack_bounds { vals.insert(id, if end { high } else { low }); }
+    }
+    Ok(Placement { link: Linked { vals, host }, placed, images, n_unlinked, n_ptrs })
+}
+
+fn validate(out: &wasm::Output, n_unlinked: usize, whole: bool, web: bool, name: impl Fn(u32) -> String) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if whole {
+        if n_unlinked != 0 { errors.push(format!("{n_unlinked} unlinked symbols")); }
+        for (id, error) in &out.stats.failed {
+            errors.push(format!("shipping function {} failed: {error}", name(*id)));
+        }
+        for &(id, target) in &out.stats.untraced_calls {
+            errors.push(format!("shipping call {} -> {} is unresolved", name(id), name(target)));
+        }
+        for &target in &out.stats.unresolved_table {
+            errors.push(format!("unresolved table entry for {}", name(target)));
+        }
+    }
+    if web {
+        let mut unsupported: Vec<_> = out.imports.iter()
+            .filter(|(module, name)| module != "env" || !name.starts_with("js_"))
+            .map(|(module, name)| format!("{module}.{name}")).collect();
+        unsupported.sort();
+        unsupported.dedup();
+        if !unsupported.is_empty() { errors.push(format!("unsupported web imports: {}", unsupported.join(", "))); }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+}
+
+fn export_failed(path: &str, error: &str) {
+    eprintln!("wasm export: {error}; no module written");
+    FAILED.store(true, std::sync::atomic::Ordering::Release);
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("wasm export: could not remove stale module {path}: {e}");
+        }
+    }
+}
+
 /// Slots whose address the captured code takes: `FnAddr`, thunk addresses, and function pointers
 /// in the data those functions name (vtables, statics), followed through data pointers.
 fn address_taken<'a>(u: &Unit, funcs: impl IntoIterator<Item = &'a Func>, out: &mut Vec<u32>, data_seen: &mut std::collections::HashSet<u32>) {
@@ -1346,8 +1492,17 @@ fn address_edges<'a>(u: &Unit, funcs: impl IntoIterator<Item = &'a Func>, visit:
         if !data_seen.insert(d) {
             continue;
         }
-        let Some((bytes, _, _)) = data_of(u, d) else { continue };
-        for (_, s) in data_refs(u, d, &bytes) {
+        // Walking a literal does not require copying its payload.
+        let refs = match crate::syms::image_kind(u, u.syms.addr(Sym::new(d))) {
+            Some((_, crate::syms::DataKind::Bytes)) => continue,
+            Some((_, crate::syms::DataKind::Relocs(entries))) => entries.into_iter().map(|(_, s)| s).collect(),
+            Some((_, crate::syms::DataKind::Words(words))) => words.into_iter().flatten().collect::<Vec<_>>(),
+            _ => {
+                let Some((bytes, _, _)) = data_of(u, d) else { continue };
+                data_refs(u, d, &bytes).into_iter().map(|(_, s)| s).collect()
+            }
+        };
+        for s in refs {
             match u.syms.kind(s.id) {
                 Some(SymKind::Thunk(t)) => visit(t, Some(d)),
                 Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => dwork.push(s.id),
@@ -1357,60 +1512,49 @@ fn address_edges<'a>(u: &Unit, funcs: impl IntoIterator<Item = &'a Func>, visit:
     }
 }
 
+fn direct_calls(f: &Func, work: &mut Vec<u32>) {
+    use relax_backend::rir::Callee;
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::Call(Callee::Fn(t) | Callee::CFn(t, _), _, _) = i { work.push(*t); }
+    }
+}
+
 /// The captured functions the entry reaches: by calls, function addresses, and function pointers
 /// stored in the data the reached code names (vtables).
 fn reach(u: &Unit, funcs: &BTreeMap<u32, Func>, roots: &[u32]) -> Vec<u32> {
-    use relax_backend::rir::Callee;
-    let mut seen: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    let mut data_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut work: Vec<u32> = roots.to_vec();
-    let mut dwork: Vec<u32> = Vec::new();
-    loop {
-        while let Some(id) = work.pop() {
-            if !funcs.contains_key(&id) || !seen.insert(id) {
-                continue;
-            }
-            for b in &funcs[&id].blocks {
-                for i in &b.insts {
-                    match i {
-                        Inst::Call(Callee::Fn(t) | Callee::CFn(t, _), _, _) | Inst::FnAddr(_, t) => work.push(*t),
-                        Inst::Addr(_, s) | Inst::TlsAddr(_, s) => match u.syms.kind(s.id) {
-                            Some(SymKind::Thunk(t)) => work.push(t),
-                            Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => dwork.push(s.id),
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let Some(d) = dwork.pop() else { break };
-        if !data_seen.insert(d) {
-            continue;
-        }
-        let Some((bytes, _, _)) = data_of(u, d) else { continue };
-        for (_, s) in data_refs(u, d, &bytes) {
-            match u.syms.kind(s.id) {
-                Some(SymKind::Thunk(t)) => work.push(t),
-                Some(SymKind::Data(_) | SymKind::Rw(_) | SymKind::Static(_)) => dwork.push(s.id),
-                _ => {}
-            }
-        }
+    let live = reachable(u, funcs, roots);
+    funcs.keys().copied().filter(|&id| live[id as usize]).collect()
+}
+
+fn reachable(u: &Unit, funcs: &BTreeMap<u32, impl std::borrow::Borrow<Func>>, roots: &[u32]) -> Vec<bool> {
+    let len = funcs.last_key_value().map_or(0, |(&id, _)| id as usize + 1);
+    let mut slots = vec![None; len];
+    for (&id, f) in funcs { slots[id as usize] = Some(f.borrow()); }
+    let mut seen = vec![false; len];
+    let mut data_seen = std::collections::HashSet::new();
+    let mut work = roots.to_vec();
+    while let Some(id) = work.pop() {
+        let Some(visited) = seen.get_mut(id as usize) else { continue };
+        if std::mem::replace(visited, true) { continue; }
+        let Some(f) = slots[id as usize] else { continue };
+        direct_calls(f, &mut work);
+        address_taken(u, [f], &mut work, &mut data_seen);
     }
-    seen.into_iter().collect()
+    seen
 }
 
 /// Web host binding table. Only page services remain imports. Arithmetic/string
 /// helpers and panics lower to core web code, System to the web dlmalloc port,
 /// and SPEC-V dispatch is absent before capture. These four architecture calls
 /// become instructions here. Atomic helpers select shared-memory instructions
-/// from Options::shared_max_pages; today's page profile is single-threaded,
-/// panic=abort (notify=0; wait traps on equality, returns 1 otherwise).
+/// from Options::shared_max_pages; a single-threaded profile's notify is 0 and its
+/// wait traps on equality (returns 1 otherwise).
 fn web_binding(name: &str) -> Option<HostBind> {
     Some(HostBind::Builtin(match name {
         "relax_web_memory_size" => Builtin::MemorySize,
         "relax_web_memory_grow" => Builtin::MemoryGrow,
         "relax_web_atomic_wait32" => Builtin::AtomicWait32,
+        "relax_web_atomic_wait64" => Builtin::AtomicWait64,
         "relax_web_atomic_notify" => Builtin::AtomicNotify,
         _ => return None,
     }))
@@ -1539,103 +1683,189 @@ fn module_inline_on() -> bool {
     *ON.get_or_init(|| std::env::var("RELAX_WASM_EXPORT_INLINE").map_or(true, |v| v != "0"))
 }
 
+fn inline_never(u: &Unit, id: u32) -> bool {
+    (id as usize) < u.fns.len() && match u.fns[id as usize].key() {
+        crate::jit::FnKey::Inst(d, _) => crate::jit::inline_never(&u.prog, *d),
+        _ => false,
+    }
+}
+
+/// Keep named, non-inlined call boundaries available to the registration
+/// stripper. A merge thunk alone preserves the export but redirects all its
+/// direct callers, so keep these bodies out of the merge and pin their callees.
+fn merge_bodies(u: &Unit, funcs: &mut BTreeMap<u32, Func>, mut keep: std::collections::HashSet<u32>,
+    next: &mut u32, compressed: bool) -> relax_backend::merge::Stats {
+    let separate: Vec<_> = funcs.extract_if(.., |id, _| inline_never(u, *id)).collect();
+    let mut calls = Vec::new();
+    for (_, f) in &separate { direct_calls(f, &mut calls); }
+    keep.extend(calls);
+    let merge = if compressed { relax_backend::merge::merge_compressed } else { relax_backend::merge::merge_similar };
+    let stats = merge(funcs, &keep, next, 16);
+    funcs.extend(separate);
+    stats
+}
+
 /// The shipping module's inlining, as a size-first AOT compiler's: bottom-up over the direct-call
 /// graph of the final bodies (a callee is finished before its callers take it), small callees --
 /// no bigger than their call, small leaves, accessors and the iterator / Result helpers O1 leaves
 /// as calls in cold code and in user crates -- inline at every site; each changed body is
 /// simplified again. Returns (call sites inlined, bodies changed).
-fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, Func>, kept: &std::collections::BTreeSet<u32>) -> (usize, usize) {
+fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, impl std::borrow::BorrowMut<Func>>, kept: Option<&std::collections::BTreeSet<u32>>, graph: Option<(&[u32], &[u32])>) -> (usize, usize) {
+    let exports = graph.map(|(roots, _)| roots);
     use relax_backend::rir::Callee;
-    let options = u.prog.session.options.clone();
-    let up = crate::jit::current_unit();
-    let ro = Some(relax_backend::passes::RoReader::new(ro_read, up as usize));
-    // post-order over direct calls (iterative DFS; a back edge of a cycle is not followed)
-    let ids: Vec<u32> = funcs.keys().copied().filter(|id| kept.contains(id)).collect();
-    let mut state: HashMap<u32, u8> = HashMap::new();
-    let mut order: Vec<u32> = Vec::with_capacity(ids.len());
-    for &root in &ids {
-        if state.contains_key(&root) {
-            continue;
-        }
-        let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
-        let callees = |id: u32| -> Vec<u32> {
-            let mut v: Vec<u32> = funcs[&id].blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
-                Inst::Call(Callee::Fn(c), _, _) if *c != id && funcs.contains_key(c) => Some(*c),
-                _ => None,
-            }).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        };
-        state.insert(root, 1);
-        stack.push((root, callees(root)));
-        while let Some((id, todo)) = stack.last_mut() {
-            match todo.pop() {
-                Some(c) => {
-                    if !state.contains_key(&c) {
-                        state.insert(c, 1);
-                        let cs = callees(c);
-                        stack.push((c, cs));
+    let options = &u.prog.session.options;
+    let ro = ro_reader(u);
+    // Slots are dense. A borrowed index also lets a worker take its caller
+    // without removing large values from the ordered map and reinserting them.
+    let len = funcs.last_key_value().map_or(0, |(&id, _)| id as usize + 1);
+    let mut taken = Vec::new();
+    address_taken(u, funcs.values().map(std::borrow::Borrow::borrow), &mut taken, &mut std::collections::HashSet::new());
+    let mut refs = vec![0usize; len];
+    for id in taken.into_iter().chain(exports.into_iter().flatten().copied()) {
+        if let Some(n) = refs.get_mut(id as usize) { *n = 2; }
+    }
+    let mut by_export = vec![false; len];
+    let mut slots: Vec<Option<&mut Func>> = (0..len).map(|_| None).collect();
+    let mut ids = Vec::with_capacity(funcs.len());
+    for (&id, f) in funcs.iter_mut() {
+        let f = f.borrow_mut();
+        if kept.is_none_or(|k| k.contains(&id)) {
+            if graph.is_none() { ids.push(id); }
+            let exported = exports.is_some_and(|roots| roots.contains(&id));
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                if let Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), ..) = i {
+                    if let Some(n) = refs.get_mut(*c as usize) {
+                        *n += 1;
+                        by_export[*c as usize] |= exported;
                     }
                 }
-                None => {
-                    let id = *id;
-                    state.insert(id, 2);
-                    order.push(id);
-                    stack.pop();
+            }
+        }
+        slots[id as usize] = Some(f);
+    }
+    if let Some((_, order)) = graph {
+        ids.extend(order.iter().copied().filter(|&id| slots.get(id as usize).is_some_and(Option::is_some)));
+    }
+    // Post-order over direct calls. Ignore back edges to active ancestors.
+    // Finish callees before their callers, preserving strict DFS for traces.
+    let mut levels: Vec<Vec<u32>> = Vec::new();
+    let mut depth = vec![0usize; len];
+    let mut active = vec![false; len];
+    let callees = |id: u32| {
+        let f = slots[id as usize].as_deref().unwrap();
+        let mut cs: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+            Inst::Call(Callee::Fn(c), ..) if *c != id && slots.get(*c as usize)?.is_some() => Some(*c),
+            _ => None,
+        }).collect();
+        if graph.is_none() { cs.sort_unstable(); }
+        cs.dedup();
+        cs
+    };
+    let mut stack = Vec::new();
+    for root in ids {
+        if active[root as usize] { continue; }
+        active[root as usize] = true;
+        stack.push((root, callees(root), 0usize));
+        while let Some((id, todo, level)) = stack.last_mut() {
+            if let Some(c) = todo.pop() {
+                if std::mem::replace(&mut active[c as usize], true) {
+                    *level = (*level).max(depth[c as usize]);
+                } else {
+                    stack.push((c, callees(c), 0));
                 }
+            } else {
+                let level = if exports.is_some() { *level } else { levels.len() };
+                if levels.len() == level { levels.push(Vec::new()); }
+                levels[level].push(*id);
+                depth[*id as usize] = level + 1;
+                stack.pop();
+                if let Some((_, _, parent)) = stack.last_mut() { *parent = (*parent).max(level + 1); }
             }
         }
     }
-    // size-first (rustc -Oz's rule): a callee no bigger than its call (RULE_TINY), and a callee
-    // with one call site in the module whose address nothing takes (its body moves, the
-    // function goes): never a copy that grows the module
-    let mut site_count: HashMap<u32, usize> = HashMap::new();
-    for id in &ids {
-        for i in funcs[id].blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), _, _) = i {
-                *site_count.entry(*c).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut taken: Vec<u32> = Vec::new();
-    address_taken(u, funcs.values(), &mut taken, &mut std::collections::HashSet::new());
-    let taken: std::collections::HashSet<u32> = taken.into_iter().collect();
-    // ... a loop-free one only: a browser engine tiers a function up when it is called again (no
-    // on-stack replacement), so a callee's loop moved into a caller that runs once (a decode
-    // driver) stays in baseline code (mp3 decode: first run 3.3x slower when merged)
+    drop(depth);
+    drop(active);
+    // Keep loops out of exported drivers that may run only once, without
+    // another entry for a browser to tier up. Fuse small internal loops.
+    let single_limit = if exports.is_some() { 800 } else { 400 };
+    let leaf_limit = if exports.is_some() { 8 } else { 0 };
     let loop_free = |f: &Func| relax_backend::regalloc::loop_depths(f, &relax_backend::regalloc::reachable(f)).iter().all(|d| *d == 0);
-    let single: std::collections::HashSet<u32> = site_count.iter().filter(|(c, n)| **n == 1 && !taken.contains(c)
-        && !((**c as usize) < u.fns.len() && crate::jit::keep_reachable(u, **c))
-        && funcs.get(c).is_some_and(|f| loop_free(f) && relax_codegen::opt::inst_count(f) <= 400)).map(|(c, _)| *c).collect();
-    let never: std::collections::HashSet<u32> = funcs.keys().copied().filter(|&c| (c as usize) < u.fns.len() && match &u.fns[c as usize].key {
-        crate::jit::FnKey::Inst(d, _) => crate::jit::inline_never(&u.prog, *d),
-        _ => false,
-    }).collect();
-    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: 0, leaf_blocks: 0, hint_insts: 0, chain_insts: 0, chain_single_insts: 0, always_insts: 4000, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: relax_codegen::opt::XCratePolicy::disabled() };
+    let mut single = vec![false; len];
+    let mut never = vec![false; len];
+    for (i, slot) in slots.iter().enumerate() {
+        let Some(f) = slot else { continue };
+        never[i] = inline_never(u, i as u32);
+        if refs[i] != 1 || i < u.fns.len() && crate::jit::keep_reachable(u, i as u32) { continue; }
+        let size = relax_codegen::opt::inst_count(f);
+        single[i] = size <= single_limit && (exports.is_some() && size <= 120 && !by_export[i] || loop_free(f));
+    }
+    let lim = relax_codegen::opt::InlineLimits { budget: usize::MAX / 4, leaf_insts: leaf_limit, leaf_blocks: if leaf_limit > 0 { 2 } else { 0 }, hint_insts: 0, chain_insts: 0, chain_single_insts: 0, always_insts: if exports.is_some() { single_limit } else { 4000 }, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, bounds: None, cold_tiny: false, lto: exports.is_some(), xcrate: relax_codegen::opt::XCratePolicy::disabled() };
+    use relax_codegen::{opt, OptObjective};
+    let objective = if exports.is_some() { OptObjective::SizeCompressed } else { OptObjective::Speed };
+    let workers = if exports.is_some() { wasm::jobs() } else { 1 };
+    let attrs = |id: u32| if single[id as usize] { opt::ATTR_ALWAYS } else { 0u8 };
+    // Test a shape once per body revision, not once per call site.
+    let eligible = |id: u32, f: &Func| !never[id as usize]
+        && opt::inline_rule(f, id, f.params.len(), f.rets.len(), attrs(id), &lim).is_some();
+    let mut candidates: Vec<_> = slots.iter().enumerate()
+        .map(|(i, slot)| slot.as_deref().is_some_and(|f| eligible(i as u32, f))).collect();
     let (mut sites, mut bodies) = (0usize, 0usize);
-    for id in order {
-        let Some(mut f) = funcs.remove(&id) else { continue };
-        let calls_any = f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Call(Callee::Fn(_), _, _)));
-        if calls_any {
-            // `#[inline(never)]` stays a call, as rustc's and LLVM's inliners keep it
-            let get = |c: u32| -> Option<(*const Func, u8)> {
-                if never.contains(&c) {
-                    return None;
+    let mut batch = Vec::new();
+    let mut old_calls = Vec::new();
+    let mut new_calls = Vec::new();
+    for level in levels {
+        for id in level {
+            let slot = &mut slots[id as usize];
+            let Some(f) = slot.as_deref() else { continue };
+            if f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i, Inst::Call(Callee::Fn(c), ..) if candidates.get(*c as usize) == Some(&true) && *c != id)
+            }) {
+                if graph.is_some() { direct_calls(f, &mut old_calls); }
+                batch.push((id, slot.take().unwrap(), 0));
+            }
+        }
+        let get = |c: u32| -> Option<(*const Func, u8)> {
+            if candidates.get(c as usize) != Some(&true) { return None; }
+            slots[c as usize].as_deref().map(|g| (g as *const Func, attrs(c)))
+        };
+        wasm::parallel_mut(&mut batch, workers, |_, (id, f, n)| {
+            *n = opt::inline_calls_with_objective(options, f, *id, &get, &|_| true, &lim, objective).len();
+            if *n > 0 {
+                if exports.is_some() {
+                    static_aot::optimize_body(options, ro, f, objective);
+                } else {
+                    relax_backend::passes::simplify(options, f, Some(ro), true, true);
+                    relax_backend::passes::live_dce(f);
+                    relax_backend::passes::dce(f);
+                    relax_backend::passes::relayout(f);
                 }
-                funcs.get(&c).map(|g| (g as *const Func, if single.contains(&c) { relax_codegen::opt::ATTR_ALWAYS } else { 0u8 }))
-            };
-            let n = relax_codegen::opt::inline_calls(&options, &mut f, id, &get, &|_| true, &lim).len();
+            }
+        });
+        for (id, f, n) in batch.drain(..) {
             if n > 0 {
                 sites += n;
                 bodies += 1;
-                relax_backend::passes::simplify(&options, &mut f, ro, true, true);
-                relax_backend::passes::live_dce(&mut f);
-                relax_backend::passes::dce(&mut f);
-                relax_backend::passes::relayout(&mut f);
+                candidates[id as usize] = eligible(id, f);
+            }
+            if graph.is_some() { direct_calls(f, &mut new_calls); }
+            slots[id as usize] = Some(f);
+        }
+        // Keep address-taken functions and exports pinned. Count every new
+        // edge before removing old edges: inlining can copy a call into more
+        // than one caller at this level. Release private IR on the last use.
+        for id in new_calls.drain(..) {
+            if let Some(n) = refs.get_mut(id as usize) { *n += 1; }
+        }
+        while let Some(id) = old_calls.pop() {
+            let Some(n) = refs.get_mut(id as usize) else { continue };
+            *n -= 1;
+            if *n != 0 { continue; }
+            if let Some(f) = slots[id as usize].take() {
+                direct_calls(f, &mut old_calls);
+                *f = Func::new(String::new(), 0);
+                candidates[id as usize] = false;
             }
         }
-        funcs.insert(id, f);
     }
     (sites, bodies)
 }
@@ -1644,7 +1874,7 @@ fn module_inline(u: &Unit, funcs: &mut BTreeMap<u32, Func>, kept: &std::collecti
 fn slot_crate(u: &Unit, id: u32) -> Option<&crate::program::CrateInfo> {
     let mut owner = id;
     loop {
-        match &u.fns[owner as usize].key {
+        match u.fns[owner as usize].key() {
             crate::jit::FnKey::Inst(d, _) => return u.prog.crates.get(u.prog.def(*d).krate as usize),
             crate::jit::FnKey::Closure(_, _, p) | crate::jit::FnKey::Plain(p) | crate::jit::FnKey::Sandbox(p) | crate::jit::FnKey::Ctfe(p)
                 if *p != owner && (*p as usize) < u.fns.len() => owner = *p,
@@ -1678,7 +1908,7 @@ pub(crate) fn o3_crate(u: &Unit, id: u32) -> bool {
 fn generic_instance(u: &Unit, id: u32) -> bool {
     let mut owner = id;
     loop {
-        match &u.fns[owner as usize].key {
+        match u.fns[owner as usize].key() {
             crate::jit::FnKey::Inst(_, args) => return !args.is_empty(),
             crate::jit::FnKey::Closure(_, _, p) | crate::jit::FnKey::Plain(p) | crate::jit::FnKey::Sandbox(p) | crate::jit::FnKey::Ctfe(p)
                 if *p != owner && (*p as usize) < u.fns.len() => owner = *p,
@@ -1707,7 +1937,6 @@ fn block_profile() -> bool {
 /// the same abort/thread bindings used by emit(), not observations of a run.
 /// In particular, unwind-only cleanup edges cannot execute in panic=abort.
 pub(crate) fn prepare_shipping(u: &Unit, f: &mut Func) {
-    use relax_backend::rir::{Callee, Term};
     static PROFILE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     let &(abort, single) = PROFILE.get_or_init(|| {
         let variants = std::env::var("RELAX_WASM_EXPORT_VARIANTS").ok();
@@ -1723,16 +1952,28 @@ pub(crate) fn prepare_shipping(u: &Unit, f: &mut Func) {
             (abort, single)
         }).fold((true, true), |a, b| (a.0 && b.0, a.1 && b.1))
     });
+    prepare_body(u, f, abort, single);
+}
+
+fn prepare_body(u: &Unit, f: &mut Func, abort: bool, single: bool) {
+    use relax_backend::rir::{Callee, Term};
+    let record = |index: usize| {
+        if u.wasm_export_id != 0 { POSTOPT_EFFECTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    };
     for b in &mut f.blocks {
         if abort {
-            b.term = match b.term {
+            match b.term {
                 Term::Invoke(next, _) => {
-                    POSTOPT_EFFECTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Term::Jump(next)
+                    record(0);
+                    b.term = Term::Jump(next);
                 }
-                Term::Resume => Term::Unreachable,
-                ref t => t.clone(),
-            };
+                Term::Resume => b.term = Term::Unreachable,
+                _ => {}
+            }
+        }
+        if b.pos.len() == b.insts.len() && !b.insts.iter().any(|i| matches!(i,
+            Inst::Coverage { .. } | Inst::Call(Callee::Host(_) | Callee::CHost(..), ..))) {
+            continue;
         }
         let mut insts = Vec::with_capacity(b.insts.len());
         let old_pos = std::mem::take(&mut b.pos);
@@ -1755,7 +1996,7 @@ pub(crate) fn prepare_shipping(u: &Unit, f: &mut Func) {
                     // The web binding returns a constant integer and has no
                     // effects. Argument computations still execute normally.
                     let one = builtin == Builtin::One;
-                    POSTOPT_EFFECTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    record(1);
                     insts.extend(rets.iter().map(|r| Inst::Iconst(*r, i64::from(one))));
                 }
                 (_, Some(HostBind::Trap)) => {
@@ -1763,7 +2004,7 @@ pub(crate) fn prepare_shipping(u: &Unit, f: &mut Func) {
                     // arguments. This is a semantic trap, never a cold stub.
                     b.term = Term::Unreachable;
                     b.term_pos = pos;
-                    POSTOPT_EFFECTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    record(2);
                     break;
                 }
                 _ => insts.push(i),
@@ -1779,11 +2020,15 @@ pub(crate) fn prepare_shipping(u: &Unit, f: &mut Func) {
 /// last use of a vtable, DCE removes the table address and its unrelated methods
 /// never enter the closure. Escaping tables keep all of their described edges.
 pub(crate) fn shipping_fn_addresses(u: &Unit, f: &mut Func) -> bool {
+    resolve_fn_addresses(ro_reader(u), f)
+}
+
+fn resolve_fn_addresses(reader: relax_backend::passes::RoReader, f: &mut Func) -> bool {
     let mut changed = false;
     for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::Addr(d, s) = i {
             if s.off != 0 { continue; }
-            if let Some(SymKind::Thunk(slot)) = u.syms.kind(s.id) {
+            if let Some(slot) = reader.fn_slot(*s) {
                 *i = Inst::FnAddr(*d, slot);
                 POSTOPT_EFFECTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 changed = true;
@@ -1874,9 +2119,7 @@ fn keep_closure(funcs: &mut BTreeMap<u32, Func>, u: &Unit, whole: bool) -> Resul
     let mut removed_edges = Vec::new();
     let mut expand = |parent: u32, f: &Func, work: &mut Vec<u32>, data_seen: &mut std::collections::HashSet<u32>| {
         let start = work.len();
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call(Callee::Fn(t) | Callee::CFn(t, _), _, _) = i { work.push(*t); }
-        }
+        direct_calls(f, work);
         for id in &work[start..] { if !original.contains(id) { origins.entry(*id).or_insert("direct-call"); parents.entry(*id).or_insert(parent); } }
         address_edges(u, std::iter::once(f), &mut |id, data| {
             work.push(id);

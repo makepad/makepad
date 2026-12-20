@@ -104,7 +104,7 @@ pub(crate) fn add(hook: &str, src: Vec<u8>, mutate: bool, low: bool) -> Result<(
     let src_text = String::from_utf8_lossy(&src).into_owned();
     crate::owner_loading(30_000, || -> Result<Result<(Arc<Probe>, Vec<String>, Vec<String>), crate::FrontBusy>, String> {
         let u = unsafe { &mut *up };
-        let found = crate::instrument::find_all(u, &hook, 8);
+        let found = crate::instrument::find_targets(u, &hook, 8);
         if found.is_empty() {
             return Err(format!("no compiled fn or line matches `{}`{}", hook, crate::instrument::closest(u, &hook)));
         }
@@ -154,7 +154,7 @@ pub(crate) fn add(hook: &str, src: Vec<u8>, mutate: bool, low: bool) -> Result<(
         let owner = crate::patches::Owner::Probe(id);
         for &(slot, line) in &ok {
             let u = unsafe { &*up };
-            let fname = u.fns[slot as usize].name.clone();
+            let fname = u.display_name(slot).into_owned();
             let file = crate::codever::fn_lines(u, slot).map_or(u32::MAX, |x| x.0);
             let edit = match (&by_name, line) {
                 (Some(params), Some(l)) => crate::patches::Edit::ProbeLocals {

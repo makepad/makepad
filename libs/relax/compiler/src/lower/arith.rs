@@ -274,7 +274,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn fn_item_addr(&mut self, d: DefId, args: Vec<TyId>) -> VReg {
         let r = self.f.vreg(Cls::I);
         if self.u.prog.def(d).kind == DefKind::ForeignFn {
-            if let Some(a) = self.u.foreign_sym(d) {
+            if let Some(a) = self.u.foreign_code_sym(d) {
                 self.emit(Inst::Addr(r, a));
                 return r;
             }
@@ -435,6 +435,7 @@ impl<'a> Lcx<'a> {
 
     /// Arithmetic / bit ops on (lo, hi) pairs.
     pub(super) fn wide_arith(&mut self, op: BinOp, signed: bool, a: (VReg, VReg), b: (VReg, VReg)) -> Option<(VReg, VReg)> {
+        self.f.used_features |= IrFeature::Int128.bit();
         if matches!(op, BinOp::Div | BinOp::Rem) {
             return Some(self.wide_divrem(op == BinOp::Rem, signed, a, b));
         }
@@ -579,6 +580,7 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn wide_cmp(&mut self, op: BinOp, signed: bool, a: (VReg, VReg), b: (VReg, VReg)) -> VReg {
+        self.f.used_features |= IrFeature::Int128.bit();
         let one = self.iconst(1);
         match op {
             BinOp::Eq | BinOp::Ne => {
@@ -615,6 +617,7 @@ impl<'a> Lcx<'a> {
 
     /// Expressions with a 128-bit operand or result.
     pub(super) fn lower_wide(&mut self, e: ExprId, t: TyId) -> Val {
+        self.f.used_features |= IrFeature::Int128.bit();
         let ast = self.ast();
         let ex = ast.expr(e);
         match &ex.kind() {

@@ -303,6 +303,50 @@ pub fn note_late_input(krate: &str, kind: u8, name: &str, content: Option<&[u8]>
     note_late_hash(krate, kind, name, late_hash(content));
 }
 
+/// Late inputs by crate-graph node (relax-front `CrateEnv::node`): (node, kind, name) -> content
+/// hash. Two crates of one name are two nodes, so neither sees the other's reads here.
+static LATE_NODE: crate::sync::Mutex<Option<std::collections::HashMap<(u128, u8, String), u128>>> = crate::sync::Mutex::new(None);
+
+/// A late input read in graph node `node` (crate `krate`). The read is also noted under the crate's
+/// name (note_late_input), so the name-keyed ledgers keep seeing every read.
+pub fn note_node_late_input(node: u128, krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
+    let hash = late_hash(content);
+    LATE_NODE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((node, kind, name.to_string()), hash);
+    note_late_hash(krate, kind, name, hash);
+}
+
+/// The node-keyed late inputs seen so far, sorted: (node, kind, name, content hash).
+pub fn node_late_inputs() -> Vec<(u128, u8, String, u128)> {
+    let g = LATE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<_> = g.as_ref().map_or(Vec::new(), |m| m.iter().map(|((n, k, s), h)| (*n, *k, s.clone(), *h)).collect());
+    v.sort();
+    v
+}
+
+/// The late inputs graph node `node` read, sorted: (kind, name, content hash).
+pub fn late_inputs_of_node(node: u128) -> Vec<(u8, String, u128)> {
+    let g = LATE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<_> = g.as_ref().map_or(Vec::new(), |m| m.iter().filter(|((n, ..), _)| *n == node).map(|((_, k, s), h)| (*k, s.clone(), *h)).collect());
+    v.sort();
+    v
+}
+
+/// One node's late-read provenance as a hash: the same records in any order give the same value.
+pub fn late_digest(records: &[(u8, String, u128)]) -> u128 {
+    let mut sorted: Vec<&(u8, String, u128)> = records.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut h = Sip128::new();
+    h.str("relax-late-reads-v1");
+    h.u64(sorted.len() as u64);
+    for (kind, name, hash) in sorted {
+        h.u8(*kind);
+        h.str(name);
+        h.u128(*hash);
+    }
+    h.finish128()
+}
+
 /// The late inputs seen so far, sorted: (crate, kind, name, content hash).
 pub fn late_inputs() -> Vec<(String, u8, String, u128)> {
     let g = LATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -330,10 +374,37 @@ pub fn late_moved() -> Vec<(String, u8, String)> {
 pub fn reset_late() {
     *LATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LATE_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LATE_NODE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub(crate) unsafe fn reset_statics() {
     use crate::reset_static as reset;
     reset(&LATE, crate::sync::Mutex::new(None));
     reset(&LATE_FIRST, crate::sync::Mutex::new(None));
+    reset(&LATE_NODE, crate::sync::Mutex::new(None));
+}
+
+#[cfg(test)]
+mod late_node_tests {
+    use super::*;
+
+    /// Two nodes of one crate name keep their own reads; unset and empty stay apart; the
+    /// digest ignores record order.
+    #[test]
+    fn node_late_inputs_never_bleed_between_equal_names() {
+        let (a, b) = (0x5e55_0001_u128 << 64, 0x5e55_0002_u128 << 64);
+        note_node_late_input(a, "late_node_twin", LATE_ENV, "TWIN_VAR", None);
+        note_node_late_input(b, "late_node_twin", LATE_ENV, "TWIN_VAR", Some(b""));
+        note_node_late_input(b, "late_node_twin", LATE_FILE, "/twin/b.txt", Some(b"b"));
+        let (of_a, of_b) = (late_inputs_of_node(a), late_inputs_of_node(b));
+        assert_eq!(of_a, [(LATE_ENV, "TWIN_VAR".to_string(), late_hash(None))]);
+        assert_eq!(of_b.len(), 2);
+        assert_ne!(late_hash(None), late_hash(Some(b"")), "unset and empty must hash apart");
+        assert!(late_inputs().iter().any(|(c, k, n, _)| c == "late_node_twin" && *k == LATE_ENV && n == "TWIN_VAR"), "the name-keyed ledger still sees the read");
+        let mut reversed = of_b.clone();
+        reversed.reverse();
+        assert_eq!(late_digest(&of_b), late_digest(&reversed));
+        assert_ne!(late_digest(&of_a), late_digest(&of_b));
+        assert!(node_late_inputs().iter().any(|(n, ..)| *n == a));
+    }
 }

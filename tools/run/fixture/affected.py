@@ -307,7 +307,11 @@ def package_group(root, pkg_dir, ws_roots):
     workspace = ws_roots[pkg_dir]
     if workspace != root:
         return workspace.relative_to(root).as_posix()
-    parts = pkg_dir.relative_to(root).parts
+    return product_group(pkg_dir.relative_to(root).parts)
+
+
+def product_group(parts):
+    """Keep distinct apps in the same nested repository in separate groups."""
     if parts[:2] in (("apps", "commercial"), ("apps", "apps")):
         return "/".join(parts[:3]) if len(parts) >= 3 else None
     if len(parts) >= 2 and parts[0] in ("apps", "examples"):
@@ -568,9 +572,8 @@ def main():
         for name in SMOKE:
             if name not in PRESENT_ARGS:
                 continue
-            parts = by_name[name].relative_to(root).parts
-            app = "/".join(parts[:3] if parts[:2] == ("apps", "commercial") else parts[:2])
-            if parts[0] == "apps" and any(p.startswith(app + "/") for p in compiled):
+            app = product_group(by_name[name].relative_to(root).parts)
+            if app and app.startswith("apps/") and any(p.startswith(app + "/") for p in compiled):
                 selected.add(name)
         selected |= retry_presents
         print(f"why files {len(files)}; changed: {' '.join(sorted(packages[d]['name'] for d in touched)) or '-'}; affected gate packages: {' '.join(sorted(selected)) or '-'}; feature flips: -{retry_why}")

@@ -1,5 +1,25 @@
 use relax_lex::lexer::{lex, lex_with, LexOptions, LineIndex, Tok, T};
 
+#[test]
+fn token_offsets_relocate_positions_inside_tokens_and_reject_trivia() {
+    use relax_lex::lexer::TokenOffsets;
+    let a = " x && b\"a  b\" /* trailing */";
+    let b = "/* outer /* nested */ */ x\n&&b\"a  b\"";
+    let old = TokenOffsets::new(a.as_bytes(), 2021).unwrap();
+    let new = TokenOffsets::new(b.as_bytes(), 2021).unwrap();
+    for (needle, offset) in [("x", 0), ("&&", 1), ("a  b", 2)] {
+        let token = old.encode((a.find(needle).unwrap() + offset) as u32).unwrap();
+        assert_eq!(new.decode(token), Some((b.find(needle).unwrap() + offset) as u32));
+    }
+    let end = old.encode(a.len() as u32).unwrap();
+    assert_eq!(new.decode(end), Some(b.len() as u32));
+    assert_eq!(new.decode(end + 1), None);
+    for byte in [0, 2, a.len() as u32 - 1, u32::MAX] {
+        assert_eq!(old.encode(byte), None);
+    }
+    assert!(TokenOffsets::new(b"/* open", 2021).is_none());
+}
+
 fn scan(source: &str, trivia: bool) -> Vec<Tok> {
     let mut out = Vec::new();
     lex_with(source.as_bytes(), &LexOptions { edition: 2021, trivia }, &mut out).unwrap();

@@ -64,21 +64,23 @@
 //! and module probes the front's images rest on). The next check of that command line whose
 //! certificate is current prints it right after the build scripts, with no load at all.
 //!
-//! No key names where the checkout lies: a path is in a key in its anchored spelling (dirs.rs:
+//! File keys use anchored paths (dirs.rs:
 //! `\0ws\0src/lib.rs`), and so the payloads store the places their diagnostics name (`Stow`). A copy
-//! of the tree elsewhere (another worktree, the land gate's tree) over the same store finds every
-//! verdict of the same text and prints it with its own folders. A path that reaches the output
+//! of the tree elsewhere can share a verdict when the graph node also agrees (a node may bind a
+//! checkout through its root or compile environment). A path that reaches the output
 //! otherwise stays in it: a late input's value (`env!("CARGO_MANIFEST_DIR")`) is in its verdict's
 //! key, and a payload that names the checkout in any other way is stored as it is, bound to its
 //! worktree.
 use crate::cache::CheckNode;
 use crate::check_order::{Entry, GroupAt, Out, Phase, Stage};
-use crate::program::{Program, NO_DEF};
+use crate::crates::CrateEnv;
+use crate::program::{DefId, DefKind, Program, NO_DEF};
 use crate::sip::Sip128;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 11;
 const KIND_CRATE: u32 = 1;
 const KIND_RUN: u32 = 2;
 /// a checked crate's interface by node (`Table`), under its identity and interface hash
@@ -113,7 +115,7 @@ struct Stored { phase: Phase, step: u8, flags: u8, seq: u32, group: GroupAt, tex
 
 /// A decoded verdict.
 struct Verdict {
-    /// (crate name, kind, name, content hash): the late inputs it rests on
+    /// (node key or legacy crate name, kind, name, content hash): the late inputs it rests on
     late: Vec<(String, u8, String, u128)>,
     /// (crate identity, its text): the other crates its diagnostics point into
     refs: Vec<(u128, u128)>,
@@ -396,6 +398,15 @@ struct CheckWrite {
     complete: bool,
 }
 
+/// A checked crate's body verdict base (`Reuse::body_base`): the blob's store key, and the
+/// interfaces its bodies are checked against now -- the crate's own, and (identity, interface) of
+/// each interface-keyed crate of its closure, sorted.
+pub(crate) struct BodyBase {
+    pub(crate) key: u128,
+    pub(crate) iface: u128,
+    pub(crate) deps: Vec<(u128, u128)>,
+}
+
 /// One check's reuse: the checked crates' keys, the hits and their diagnostics.
 pub(crate) struct Reuse {
     path: PathBuf,
@@ -452,6 +463,7 @@ pub(crate) struct Reuse {
     pub(crate) skipped: (usize, usize),
     /// every crate's files, (path, content hash): the texts the keys rest on (Early::record)
     files: Vec<(String, u128)>,
+    sources: LateSources,
     /// the hits' late inputs
     late: Vec<(String, u8, String, u128)>,
     /// `record` stored a verdict of every crate that did not hit, and the run record: the next
@@ -469,6 +481,9 @@ pub(crate) struct Reuse {
     /// read and still current (kept when the store starts again from this check's)
     bodies_new: Vec<(u128, Vec<u8>)>,
     bodies_keep: Vec<(u128, Vec<u8>)>,
+    /// the tables of the interfaces those blobs were checked against, to store with them
+    /// (`body_dirty` compares a later interface with them)
+    bodies_tables: Vec<crate::pack::NewEntry>,
     /// this checkout's anchors (the stored payloads' places are read under them), and its
     /// spellings when the check stores (`Stow`)
     anchors: crate::dirs::Anchors,
@@ -486,19 +501,26 @@ pub(crate) struct Reuse {
 /// How a check runs, not what it rests on: the threads it checks on (`RELAX_JOBS`: the check and
 /// the boot hand every pass's results back in item order) and whom the run works for
 /// (`RELAX_RUN_OWNER`: a build farm's job or lease, which names it in the build-script claims it
-/// holds), and the `check -p` command it is one package's check of (`RELAX_CHECK_GROUP`: that
-/// command's pid, its pass: store.rs). So a store one lease filled, on any number of cores, serves
-/// the next, and one `check -p` serves the next. Only the variables named here leave the keys: any
-/// other `RELAX_*` one, one the keys do not know among them, checks again (a cold check is safe, a
-/// stale verdict is not).
-pub(crate) const RUN_RESOURCE_VARS: [&str; 3] = ["RELAX_JOBS", "RELAX_RUN_OWNER", "RELAX_CHECK_GROUP"];
+/// holds), the `check -p` command it is one package's check of (`RELAX_CHECK_GROUP`: that
+/// command's pid, its pass: store.rs), and whether a check server answers it and how long one
+/// waits (serve_rpc.rs: `RELAX_AUTO_SERVE`, `RELAX_NO_SERVE`, `RELAX_SERVE_IDLE_MIN`). So a store
+/// one lease filled, on any number of cores, serves the next, and one `check -p` serves the next.
+/// Only the variables named here leave the keys: any other `RELAX_*` one, one the keys do not know
+/// among them, checks again (a cold check is safe, a stale verdict is not).
+pub(crate) const RUN_RESOURCE_VARS: [&str; 6] = ["RELAX_JOBS", "RELAX_RUN_OWNER", "RELAX_CHECK_GROUP", "RELAX_AUTO_SERVE", "RELAX_NO_SERVE", "RELAX_SERVE_IDLE_MIN"];
 
 pub(crate) fn env_key(prog: &Program) -> u128 {
+    session_env_key(&prog.session)
+}
+
+/// `env_key` of a session before any program loads (serve_rpc.rs: a check server answers only a
+/// check of the environment it was started under).
+pub(crate) fn session_env_key(session: &crate::Session) -> u128 {
     let mut h = Sip128::new();
     h.str("relax-check-env");
     h.u32(VERSION);
     h.u128(crate::codegen_id::id());
-    h.u128(prog.session.options.fingerprint());
+    h.u128(session.options.fingerprint());
     // the policy for third-party compile-time code: what a check of expanded code rests on
     // (crate_image::parse_options)
     h.u8((crate::sandbox::policy() == crate::sandbox::Policy::Sandboxed) as u8);
@@ -513,7 +535,7 @@ pub(crate) fn env_key(prog: &Program) -> u128 {
     h.u32(vars.len() as u32);
     let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some();
     for (k, v) in vars {
-        if trace { eprintln!("check-reuse-trace: env {k}={v}"); }
+        if trace { eprintln!("check-reuse-trace: env {k} {:032x}", crate::sip::hash_bytes(v.as_bytes())); }
         h.str(&k);
         h.str(&v);
     }
@@ -539,8 +561,13 @@ fn interface_stands_for(prog: &Program, c: u32) -> bool {
         && !BODY_READING_FEATURES.iter().any(|f| prog.crates[c as usize].features(prog).has(f))
 }
 
-/// The crate's identity: as rustc is invoked on it.
+/// The store groups checks by their preload recipe. Individual verdicts also bind the
+/// fully resolved node, including compile environment and transitive dependencies.
 pub(crate) fn ident(prog: &Program, c: u32) -> u128 {
+    prog.crates[c as usize].node().unwrap_or_else(|| recipe_ident(prog, c))
+}
+
+fn recipe_ident(prog: &Program, c: u32) -> u128 {
     let ci = &prog.crates[c as usize];
     crate::crate_image::fingerprint_head(prog.syms.str(ci.name), ci.root_path(), ci.edition, ci.proc_macro, &ci.cfg.set).finish128()
 }
@@ -723,7 +750,7 @@ fn set_key(root: u128, mut checked: Vec<u128>) -> u128 {
     h.finish128()
 }
 
-/// `set_key` before the load, of the crates as the load will make them (`ident` of each): the
+/// `set_key` before the load, of the crates as the load will make them (`recipe_ident` of each): the
 /// root and the checked ones.
 pub(crate) fn pre_set<'a>(root: &crate::preload::PreCrate, checked: impl Iterator<Item = &'a crate::preload::PreCrate>) -> u128 {
     let ident = |c: &crate::preload::PreCrate| crate::crate_image::fingerprint_head(&c.name, &c.root, c.edition, c.proc_macro, &c.cfg.set).finish128();
@@ -798,13 +825,124 @@ fn deep_text(prog: &Program, c: u32, texts: &[u128]) -> u128 {
     h.finish128()
 }
 
-/// The current value of a late input (as the front validates its images: cache.rs).
-pub(crate) fn late_now(c: &str, kind: u8, name: &str) -> u128 {
-    let content = crate::crates::late_value_now(c, kind, name);
-    crate::sip::late_hash(content.as_deref())
+type LateRead = (String, u8, String, u128);
+
+/// The body store has a string field for the producer. A tag outside Rust crate
+/// names keeps graph nodes and the remaining name-only producers disjoint.
+fn node_key(node: u128) -> String { format!("@{node:032x}") }
+
+fn known_read(kind: u8) -> bool {
+    matches!(crate::sip::late_base(kind), crate::sip::LATE_FILE | crate::sip::LATE_ENV | crate::sip::LATE_CONFIG_ENV)
 }
 
-fn late_current(c: &str, kind: u8, name: &str, hash: u128) -> bool { late_now(c, kind, name) == hash }
+/// Indexed once per check. `keys` follows Program order for closure walks. A
+/// legacy ledger can only be lifted into a restored node with one possible owner.
+struct LateSources {
+    keys: Vec<String>,
+    nodes: HashMap<String, Arc<CrateEnv>>,
+    unique: HashMap<String, Option<usize>>,
+    restored: HashSet<usize>,
+}
+
+impl LateSources {
+    fn new<'a>(crates: impl Iterator<Item = (&'a str, Option<&'a Arc<CrateEnv>>, bool)>) -> Self {
+        let mut sources = Self { keys: Vec::new(), nodes: HashMap::new(), unique: HashMap::new(), restored: HashSet::new() };
+        for (i, (name, env, restored)) in crates.enumerate() {
+            sources.unique.entry(name.to_string()).and_modify(|slot| *slot = None).or_insert(Some(i));
+            if restored { sources.restored.insert(i); }
+            let key = match env {
+                Some(env) => {
+                    let key = node_key(env.node());
+                    sources.nodes.insert(key.clone(), env.clone());
+                    key
+                }
+                None => name.to_string(),
+            };
+            sources.keys.push(key);
+        }
+        sources
+    }
+
+    fn value(&self, key: &str, kind: u8, name: &str) -> Option<Option<Vec<u8>>> {
+        if !known_read(kind) { return None; }
+        let env = self.nodes.get(key);
+        let krate = match env {
+            Some(e) => e.name(),
+            None => {
+                let i = (*self.unique.get(key)?)?;
+                if self.keys[i] != key || key.starts_with('@') { return None; }
+                key
+            }
+        };
+        Some(crate::crates::late_value_in(env.map(Arc::as_ref), krate, kind, name))
+    }
+
+    fn now(&self, key: &str, kind: u8, name: &str) -> Option<u128> {
+        Some(crate::sip::late_hash(self.value(key, kind, name)?.as_deref()))
+    }
+
+    /// The session mirrors every node record into the old name table. Two nodes
+    /// can disagree there. Keep both node records and never treat that last
+    /// writer as the source of either value.
+    fn snapshot(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
+        let reads = self.attributed(names)?;
+        reads.iter().all(|r| known_read(r.1)).then_some(reads)
+    }
+
+    fn attributed(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
+        let mut reads = Vec::new();
+        let mut mirrors = HashSet::new();
+        if self.nodes.is_empty() {
+            // Callers outside the graph still use the name ledger alone.
+            return names.iter().filter(|(c, ..)| self.unique.contains_key(c))
+                .map(|r| self.unique[&r.0].map(|_| r.clone())).collect();
+        }
+        let records = if self.nodes.len() == 1 {
+            let node = self.nodes.values().next()?.node();
+            crate::sip::late_inputs_of_node(node).into_iter().map(|(k, n, h)| (node, k, n, h)).collect()
+        } else {
+            // One pass over the shared ledger for the entire graph.
+            crate::sip::node_late_inputs()
+        };
+        for (node, kind, name, hash) in records {
+            let key = node_key(node);
+            let env = self.nodes.get(&key)?;
+            mirrors.insert((env.name(), kind, name.clone(), hash));
+            reads.push((key, kind, name, hash));
+        }
+        for (krate, kind, name, hash) in names {
+            if mirrors.contains(&(krate.as_str(), *kind, name.clone(), *hash)) { continue; }
+            let i = (*self.unique.get(krate)?)?;
+            let key = &self.keys[i];
+            if self.nodes.contains_key(key) && (!self.restored.contains(&i) || self.now(key, *kind, name)? != *hash) { return None; }
+            reads.push((key.clone(), *kind, name.clone(), *hash));
+        }
+        Some(reads)
+    }
+
+    /// Replayed reads must reach later verdicts as well. Validate the entire
+    /// set before publishing any read back to the node and compatibility ledgers.
+    fn replay(&self, reads: &[LateRead]) -> Option<()> {
+        let mut values = Vec::new();
+        for (key, kind, name, hash) in reads {
+            let value = self.value(key, *kind, name)?;
+            if crate::sip::late_hash(value.as_deref()) != *hash { return None; }
+            values.push(value);
+        }
+        for ((key, kind, name, _), value) in reads.iter().zip(values) {
+            let env = self.nodes.get(key).map(Arc::as_ref);
+            crate::crates::note_late_input_in(env, env.map_or(key.as_str(), CrateEnv::name), *kind, name, value.as_deref());
+        }
+        Some(())
+    }
+}
+
+/// check_bodies.rs validates legacy producers here after unstow_late has
+/// checked and replayed every graph node against its own environment.
+pub(crate) fn late_now(c: &str, kind: u8, name: &str) -> u128 {
+    let content = crate::crates::late_value_in(None, c, kind, name);
+    crate::sip::late_hash(content.as_deref())
+}
 
 /// How a check's payloads name places apart from where its checkout lies (module doc): a path
 /// under an anchor in its anchored spelling, and so each place a diagnostic names (an anchor's
@@ -962,9 +1100,32 @@ impl Reuse {
         let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
         let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
         let env = env_key(prog);
-        let set = set_key(idents[root as usize], checked.iter().map(|&c| idents[c as usize]).collect());
+        let set = set_key(recipe_ident(prog, root), checked.iter().map(|&c| recipe_ident(prog, c)).collect());
+        let sources = LateSources::new(prog.crates.iter().enumerate().map(|(i, c)| {
+            // ColdFront marks fresh parses restored when their writes are queued.
+            // Only a load from an image has no newly encoded front.
+            let restored = prog.front_restored.get(i) == Some(&true)
+                && prog.front_ahead.get(i).is_some_and(Vec::is_empty);
+            (prog.syms.str(c.name), c.env(), restored)
+        }));
+        let observed = sources.attributed(&crate::sip::late_inputs())
+            .filter(|_| idents.iter().collect::<HashSet<_>>().len() == n);
+        let tracked = observed.as_ref().is_some_and(|reads| reads.iter().all(|r| known_read(r.1)));
+        // A caller can use a previously tracked verdict if its unchecked dependency
+        // just expanded the macro again and its freshly computed interface matches
+        // exactly. Never reuse the expansion itself, a macro's code, or a body here.
+        let readable = tracked || observed.as_ref().is_some_and(|reads| reads.iter().filter(|r| !known_read(r.1)).all(|r| {
+            if r.1 != 0 || r.2 != crate::pmhost::UNTRACKED_CALL { return false; }
+            let Some(i) = sources.keys.iter().position(|k| k == &r.0) else { return false };
+            iface_of[i] && !is_checked[i] && !sources.restored.contains(&i)
+                && !prog.crates.iter().enumerate().any(|(m, c)| c.proc_macro && prog.crate_sees(m as u32, i as u32))
+        }));
+        if !tracked && std::env::var_os("RELAX_CHECK_TIMES").is_some() {
+            eprintln!("check-reuse: untracked reads, attributed {}, caller verdicts eligible {readable}", observed.is_some());
+        }
+        let write = write && tracked;
         let path = store_path(dir, set);
-        let store = if verify { None } else { open_check_store(&path, write) };
+        let store = if verify || !readable { None } else { open_check_store(&path, write) };
         // The active set includes a local fact record per crate, a cached interface per
         // table and a std-clean record. Copy hit payloads only for an upcoming compaction.
         let tables = iface_of.iter().filter(|&&of| of).count();
@@ -975,7 +1136,7 @@ impl Reuse {
         let mut summaries = Summaries::default();
         let mut digests = Digests::new(prog, crates, &skipped);
         let parse_keys: Vec<_> = digests.crates.iter().map(|c|
-            if verify { None } else { crate_parse_key(prog, c) }).collect();
+            if verify || !tracked { None } else { crate_parse_key(prog, c) }).collect();
         let mut fact_hits = 0;
         let mut attr_masks = vec![u8::MAX; n];
         let facts: Vec<_> = parse_keys.iter().enumerate().map(|(c, &key)| {
@@ -991,7 +1152,7 @@ impl Reuse {
             facts
         }).collect();
         let places = crate::cache::places_crates(prog, &facts);
-        if !verify { digests.keyed(prog, (0..n).filter(|&c| iface_of[c] || is_checked[c]), &places); }
+        if !verify && tracked { digests.keyed(prog, (0..n).filter(|&c| iface_of[c] || is_checked[c]), &places); }
         let mut ifaces = vec![0; n];
         let mut missing = Vec::new();
         let mut iface_keys = vec![None; n];
@@ -1060,8 +1221,8 @@ impl Reuse {
             stored: Vec::new(), run_key, run_hit: false, idents, texts, parse_keys, heads, ifaces, summaries, table_stored: vec![false; n],
             digests, tables: (0..n).map(|_| None).collect(), deps, restore: Vec::new(), drop_all, sig_clean: false, t_keys: Default::default(),
             skipped: (skipped.iter().filter(|s| is_checked[s.0 as usize]).count(), skipped.iter().filter(|s| !is_checked[s.0 as usize]).count()),
-            files: Vec::new(), late: Vec::new(), complete: false, recorded: Vec::new(),
-            verify, env, set, bodies_new: Vec::new(), bodies_keep: Vec::new(), anchors, checkout,
+            sources, files: Vec::new(), late: Vec::new(), complete: false, recorded: Vec::new(),
+            verify, env, set, bodies_new: Vec::new(), bodies_keep: Vec::new(), bodies_tables: Vec::new(), anchors, checkout,
         };
         r.restore = vec![false; r.checked.len()];
         // RELAX_CHECK_REUSE_TRACE: each crate's key parts (two checks' traces diff to what changed)
@@ -1103,10 +1264,13 @@ impl Reuse {
                     if trace { eprintln!("check-reuse-trace: {}: its verdict is another worktree's", crate_name); }
                     continue;
                 };
-                let late: Vec<_> = late.into_iter().map(|(c, k, name)| {
-                    let h = *late_memo.entry((c.clone(), k, name.clone())).or_insert_with(|| late_now(&c, k, &name));
-                    (c, k, name, h)
-                }).collect();
+                let Some(late) = late.into_iter().map(|(c, k, name)| {
+                    let h = match late_memo.entry((c.clone(), k, name.clone())) {
+                        std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::hash_map::Entry::Vacant(e) => *e.insert(r.sources.now(&c, k, &name)?),
+                    };
+                    Some((c, k, name, h))
+                }).collect::<Option<Vec<_>>>() else { continue };
                 if trace { for (c, k, name, h) in &late { eprintln!("check-reuse-trace: {crate_name}: late {c} {k} {name} {h:032x}"); } }
                 let vkey = verdict_key(r.keys[j], &late);
                 let Some((KIND_CRATE, p)) = store.get_checked(vkey) else {
@@ -1117,7 +1281,7 @@ impl Reuse {
                     if trace { eprintln!("check-reuse-trace: {}: its verdict is another worktree's", crate_name); }
                     continue;
                 };
-                let late_ok = v.late.iter().all(|(c, k, name, h)| *late_memo.entry((c.clone(), *k, name.clone())).or_insert_with(|| late_now(c, *k, name)) == *h);
+                let late_ok = v.late == late;
                 let refs_ok = v.refs.iter().all(|(i, t)| by_ident.get(i).is_some_and(|&c| r.texts[c as usize] == *t));
                 // (the key holds the closure's interface-keyed crates by identity: these are they)
                 if !late_ok || !refs_ok || v.deps.len() != r.deps[j].len() {
@@ -1133,6 +1297,7 @@ impl Reuse {
                     if i != i2 { since.push((u32::MAX, 0)); break; }
                     if was != now { since.push((by_ident[i], *was)); }
                 }
+                if !tracked && !since.is_empty() { continue; }
                 r.vkeys[j] = vkey;
                 r.raw[j] = Some(p.to_vec());
                 r.late_names[j] = Some(names.to_vec());
@@ -1145,7 +1310,8 @@ impl Reuse {
                 }
             }
             if !changed.is_empty() {
-                let dirty = Dirty::of(prog, &mut r, store, &changed, trace);
+                let pairs: Vec<(u32, u128)> = changed.iter().flat_map(|x| x.2.iter().copied()).filter(|p| p.0 != u32::MAX).collect();
+                let dirty = Dirty::of(prog, &mut r, store, &pairs, &[], trace);
                 let stow = Stow::new(&r.anchors, r.checkout.as_ref(), prog.file_paths.iter().map(String::as_str));
                 for (j, v, since) in changed {
                     let c = r.checked[j];
@@ -1166,10 +1332,24 @@ impl Reuse {
                     }
                 }
             }
+            r.late.sort_unstable();
+            r.late.dedup();
+            // A hit can be the only reader of an input from a lazy body.
+            // Republish its provenance before any subsequent cache writer.
+            if r.sources.replay(&r.late).is_none() {
+                r.hit.fill(false);
+                r.restore.fill(false);
+                r.stored.clear();
+                r.late.clear();
+                r.write = false;
+                r.files = text_files.into_iter().flatten().collect();
+                r.t_keys = t0.elapsed();
+                return r;
+            }
             r.run_hit = matches!(store.get_checked(r.run_key), Some((KIND_RUN, _)));
         }
         // Verify reads stored bodies to compare them, while all crate and item summaries miss.
-        r.store = if verify { open_check_store(&r.path, false) } else { store };
+        r.store = if !tracked { None } else if verify { open_check_store(&r.path, false) } else { store };
         r.files = text_files.into_iter().flatten().collect();
         r.t_keys = t0.elapsed();
         r
@@ -1266,16 +1446,18 @@ impl Reuse {
             if verbose { eprintln!("relax check: verdicts not stored: sites accepted only in relaxed Rust"); }
             return;
         }
-        let mut by_path: HashMap<&str, u32> = HashMap::new();
+        let mut by_path: HashMap<&str, Option<u32>> = HashMap::new();
         for (f, p) in prog.file_paths.iter().enumerate() {
-            if let Some(&c) = prog.file_crate.get(f) { by_path.entry(p.as_str()).or_insert(c); }
+            if let Some(&c) = prog.file_crate.get(f) {
+                by_path.entry(p.as_str()).and_modify(|k| { if *k != Some(c) { *k = None; } }).or_insert(Some(c));
+            }
         }
         let mut per: Vec<Vec<usize>> = vec![Vec::new(); self.checked.len()];
         for (i, e) in entries.iter().enumerate() {
             let text = match &e.out { Out::Warning(s) => s.as_str(), _ => return };
             // whose check reported it: the definition it was reported in, else its place's crate
             let producer = if e.stage.group != NO_DEF && (e.stage.group.0 as usize) < prog.defs.len() { Some(prog.def(e.stage.group).krate) }
-                else { crate::check_order::path_of(text).and_then(|p| by_path.get(p).copied()) };
+                else { crate::check_order::path_of(text).and_then(|p| by_path.get(p).copied().flatten()) };
             let Some(j) = producer.and_then(|k| self.checked.binary_search(&k).ok()) else {
                 if verbose { eprintln!("relax check: verdicts not stored: a diagnostic of no checked crate: {}", text.lines().next().unwrap_or("")); }
                 return;
@@ -1285,7 +1467,7 @@ impl Reuse {
         }
         let stages: Vec<Stage> = entries.iter().map(|e| e.stage).collect();
         let groups = crate::check_order::groups_at(prog, &stages);
-        let late = crate::sip::late_inputs();
+        let Some(late) = self.reads(&crate::sip::late_inputs()) else { return };
         // the names the text of each crate that did not hit writes (its fragments' and expansions'
         // among them)
         let fresh: Vec<usize> = (0..self.checked.len()).filter(|&j| !self.hit[j]).collect();
@@ -1309,7 +1491,8 @@ impl Reuse {
                 let Out::Warning(text) = &entries[i].out else { continue };
                 let group = match &groups[i] { GroupAt::Path(p, ..) => Some(p.as_str()), _ => None };
                 for p in crate::check_order::paths_named(text).into_iter().chain(group) {
-                    if let Some(&k) = by_path.get(p) {
+                    if let Some(&owner) = by_path.get(p) {
+                        let Some(k) = owner else { return };
                         if k != c { refs.push((self.idents[k as usize], self.texts[k as usize])); }
                     }
                 }
@@ -1362,11 +1545,26 @@ impl Reuse {
                 new.push(crate::pack::NewEntry { key: table_key(self.idents[c as usize], self.ifaces[c as usize]), kind: KIND_TABLE, payload: encode_table(t) });
             }
         }
+        // (the body blobs' tables, but one written above)
+        let tables: HashSet<u128> = new.iter().filter(|e| e.kind == KIND_TABLE).map(|e| e.key).collect();
+        new.extend(self.bodies_tables.drain(..).filter(|e| !tables.contains(&e.key)));
         self.append(CheckWrite { entries: new, compact: drop_all, complete: self.sig_clean }, verbose);
     }
 
     /// `record` stored every verdict and the run record (`complete`).
     pub(crate) fn complete(&self) -> bool { self.complete }
+
+    /// Include dependencies read only by a hit's lazy bodies. No single snapshot
+    /// certifies a check that saw two values for the same node, kind and input.
+    fn reads(&self, names: &[LateRead]) -> Option<Vec<LateRead>> {
+        let mut reads = self.sources.snapshot(names)?;
+        if self.late.is_empty() { return Some(reads); }
+        reads.extend_from_slice(&self.late);
+        reads.sort_unstable();
+        reads.dedup();
+        if reads.windows(2).any(|p| p[0].0 == p[1].0 && p[0].1 == p[1].1 && p[0].2 == p[1].2) { return None; }
+        Some(reads)
+    }
 
     /// The late inputs (as `late` holds them) checked crate `j`'s check rests on: its own, its
     /// proc-macro dependencies' and theirs (their code runs in the expansions), those of a
@@ -1376,7 +1574,7 @@ impl Reuse {
     /// item expansion is interface text already). So a value read only in a dependency's fn bodies (the
     /// `env!("CARGO_MANIFEST_DIR")` of a resource path) checks no crate above it again.
     fn late_of<'a>(&self, prog: &Program, j: usize, late: &'a [(String, u8, String, u128)]) -> Vec<&'a (String, u8, String, u128)> {
-        let name_of = |d: u32| prog.syms.str(prog.crates[d as usize].name);
+        let name_of = |d: u32| self.sources.keys[d as usize].as_str();
         let mut full: HashSet<&str> = std::iter::once(name_of(self.checked[j])).collect();
         let (mut unchecked, mut other) = (HashSet::new(), HashSet::new());
         for &d in &self.closures[j] {
@@ -1408,7 +1606,9 @@ impl Reuse {
     /// read, sorted; `late`: every late input it read (`sip::late_inputs`).
     pub(crate) fn late_inputs_of(&self, prog: &Program, c: u32, late: &[(String, u8, String, u128)]) -> Vec<(String, u8, String, u128)> {
         let Ok(j) = self.checked.binary_search(&c) else { return Vec::new() };
-        let mut v: Vec<_> = self.late_of(prog, j, late).into_iter().cloned().collect();
+        // put_bodies discards the entire batch if provenance is incomplete.
+        let Some(reads) = self.reads(late) else { return Vec::new() };
+        let mut v: Vec<_> = self.late_of(prog, j, &reads).into_iter().cloned().collect();
         v.sort_unstable();
         v
     }
@@ -1422,18 +1622,29 @@ impl Reuse {
         }
     }
 
-    /// A blob's late inputs (`stow_late`) as this checkout reads them. None: another worktree's.
+    /// Validate and replay the node reads of a blob. Return the remaining
+    /// legacy reads to check_bodies.rs, or None for a stale or unbound blob.
     pub(crate) fn unstow_late(&self, tree: u128, late: Vec<(String, u8, String, u128)>) -> Option<Vec<(String, u8, String, u128)>> {
         let u = Unstow::of(&self.anchors, tree)?;
-        late.into_iter().map(|(c, kind, name, h)| Some((c, kind, u.late_name(kind, name)?, h))).collect()
+        let (nodes, legacy): (Vec<_>, Vec<_>) = late.into_iter()
+            .map(|(c, kind, name, h)| Some((c, kind, u.late_name(kind, name)?, h)))
+            .collect::<Option<Vec<_>>>()?.into_iter().partition(|(c, ..)| c.starts_with('@'));
+        for (c, kind, _, _) in &legacy {
+            let i = (*self.sources.unique.get(c)?)?;
+            if !known_read(*kind) || self.sources.keys[i] != *c { return None; }
+        }
+        self.sources.replay(&nodes)?;
+        Some(legacy)
     }
 
-    /// The key of checked crate `c`'s body verdicts (check_bodies.rs): what each of its bodies'
-    /// checks rests on besides the body's own text -- the crate key's parts without the crate's
-    /// text (the environment, the checked set, the crate's head, binary or not, test harness, its
-    /// closure), the crate's own interface and its interface-keyed dependencies' interfaces (an interface
-    /// change is a new key). The crate's file digests are kept (`digest`).
-    pub(crate) fn body_base(&mut self, prog: &Program, c: u32) -> Option<u128> {
+    /// The base of checked crate `c`'s body verdicts (check_bodies.rs): its key, what each of its
+    /// bodies' checks rests on besides the body's own text and the interfaces -- the crate key's
+    /// parts without the crate's text (the environment, the checked set, the crate's head, binary
+    /// or not, test harness, its closure by identity, the text of the crates not keyed by
+    /// interface) -- and the interfaces now: the crate's own and its interface-keyed dependencies'
+    /// (a blob stored under other interfaces replays what they do not reach: `body_dirty`). The
+    /// crate's file digests are kept (`digest`).
+    pub(crate) fn body_base(&mut self, prog: &Program, c: u32) -> Option<BodyBase> {
         let j = self.checked.binary_search(&c).ok()?;
         let k = c as usize;
         let added: Vec<_> = (self.digests.open_files..prog.files.len()).filter(|&f| prog.file_crate.get(f) == Some(&c)).collect();
@@ -1452,13 +1663,16 @@ impl Reuse {
         } else { self.digests.iface(k, self.heads[k], &self.anchors) };
         let mut parts: Vec<(u128, u128)> = self.closures[j].iter().filter(|&&d| d != c).map(|&d| {
             if prog.crates[d as usize].proc_macro { (1, deep_text(prog, d, &self.texts)) }
-            else if self.iface_of[d as usize] { (self.idents[d as usize], self.ifaces[d as usize]) }
+            else if self.iface_of[d as usize] { (0, self.idents[d as usize]) }
             else { (2, self.texts[d as usize]) }
         }).collect();
         parts.sort_unstable();
+        let mut deps: Vec<(u128, u128)> = self.closures[j].iter().filter(|&&d| d != c && !prog.crates[d as usize].proc_macro && self.iface_of[d as usize])
+            .map(|&d| (self.idents[d as usize], self.ifaces[d as usize])).collect();
+        deps.sort_unstable();
         let ci = &prog.crates[c as usize];
         let mut h = Sip128::new();
-        h.str("relax-check-bodies");
+        h.str("relax-check-bodies-v2");
         h.u32(VERSION);
         h.u32(crate::check_bodies::BLOB_VERSION);
         h.u128(self.env);
@@ -1466,10 +1680,32 @@ impl Reuse {
         h.u128(self.heads[c as usize]);
         h.u8(ci.is_bin as u8);
         h.u8(ci.harness as u8);
-        h.u128(iface);
         h.u32(parts.len() as u32);
         for (a, b) in parts { h.u128(a); h.u128(b); }
-        Some(h.finish128())
+        Some(BodyBase { key: h.finish128(), iface, deps })
+    }
+
+    /// Red/green for the body verdicts of checked crate `c` stored under other interfaces:
+    /// `iface` its own then, `deps` its interface-keyed dependencies' then (BodyBase). The names
+    /// dirty since (`Dirty`): a stored body whose names (check_bodies.rs `dep_names`) hold none of
+    /// them stands. None: what changed is not known (no stored table of an interface, another
+    /// closure) or no name shows it (a coarse change in the crate or its closure).
+    pub(crate) fn body_dirty(&mut self, prog: &Program, c: u32, iface: u128, deps: &[(u128, u128)]) -> Option<crate::fxhash::HashSet<u64>> {
+        let j = self.checked.binary_search(&c).ok()?;
+        let base = self.body_base(prog, c)?;
+        if base.deps.len() != deps.len() { return None; }
+        let mut pairs: Vec<(u32, u128)> = Vec::new();
+        if base.iface != iface { pairs.push((c, iface)); }
+        for (&(i, was), &(i2, now)) in deps.iter().zip(&base.deps) {
+            if i != i2 { return None; }
+            if was != now { pairs.push((self.idents.iter().position(|&x| x == i)? as u32, was)); }
+        }
+        let store = self.store.take()?;
+        let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some();
+        let dirty = Dirty::of(prog, self, &store, &pairs, &[c], trace);
+        self.store = Some(store);
+        let coarse = dirty.coarse.get(c as usize).copied().unwrap_or(true) || dirty.reaches(&self.closures[j], &[]);
+        (dirty.unknown.is_empty() && !coarse).then_some(dirty.names)
     }
 
     /// How a constant of crate `c` can read a position (items.rs places_crates).
@@ -1489,16 +1725,29 @@ impl Reuse {
     }
 
     /// Body verdict blobs to store: `new` with this check's other entries (`record`, else
-    /// `flush_bodies`), `keep` (read and still current) again when the store starts over.
-    pub(crate) fn put_bodies(&mut self, new: Vec<(u128, Vec<u8>)>, keep: Vec<(u128, Vec<u8>)>) {
+    /// `flush_bodies`), `keep` (read and still current) again when the store starts over; with
+    /// the table of each interface they were checked against (`ifaces`: (crate, interface) of
+    /// every blob) the store does not hold.
+    pub(crate) fn put_bodies(&mut self, prog: &Program, new: Vec<(u128, Vec<u8>)>, keep: Vec<(u128, Vec<u8>)>, ifaces: &[(u32, u128)]) {
+        if !self.write || self.reads(&crate::sip::late_inputs()).is_none() { return; }
         self.bodies_new = new;
         self.bodies_keep = keep;
+        let want: Vec<(u32, u128)> = ifaces.iter().copied().filter(|&(c, iface)| self.drop_all
+            || !self.store.as_ref().is_some_and(|s| s.has_entry(table_key(self.idents[c as usize], iface), KIND_TABLE))).collect();
+        let missing: Vec<u32> = want.iter().map(|x| x.0).filter(|&c| self.tables[c as usize].is_none()).collect();
+        if !missing.is_empty() {
+            let user = crate::cache::user_names(prog);
+            for (c, v) in self.nodes_now(prog, &missing, &user) { self.tables[c as usize] = Some(Table::of(self.heads[c as usize], &v)); }
+        }
+        self.bodies_tables = want.into_iter().filter_map(|(c, iface)| Some(crate::pack::NewEntry {
+            key: table_key(self.idents[c as usize], iface), kind: KIND_TABLE, payload: encode_table(self.tables[c as usize].as_ref()?) })).collect();
     }
 
     /// A check with errors still stores its clean bodies and immutable parse summaries.
     pub(crate) fn flush_bodies(&mut self, verbose: bool) {
-        if !self.write || self.verify { return; }
+        if !self.write || self.verify || self.reads(&crate::sip::late_inputs()).is_none() { return; }
         let mut new: Vec<crate::pack::NewEntry> = self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }).collect();
+        new.append(&mut self.bodies_tables);
         new.append(&mut self.summaries.new);
         if new.is_empty() { return; }
         self.append(CheckWrite { entries: new, ..Default::default() }, verbose);
@@ -1575,9 +1824,7 @@ impl Reuse {
         if self.verify { return false; }
         let Some((KIND_STD_CLEAN, payload)) = self.store.as_ref().and_then(|s| s.get_checked(key)) else { return false };
         let Some(late) = decode_std_clean(payload, &self.anchors) else { return false };
-        if !late.iter().all(|(c, k, name, hash)| late_current(c, *k, name, *hash)) { return false; }
-        // Front and early records made after this hit must carry the same inputs.
-        for (c, kind, name, hash) in late { crate::sip::note_late_hash(&c, kind, &name, hash); }
+        if self.sources.replay(&late).is_none() { return false; }
         if let Some(batch) = self.after_std.as_mut().filter(|b| b.compact) {
             batch.entries.push(crate::pack::NewEntry { key, kind: KIND_STD_CLEAN, payload: payload.to_vec() });
         }
@@ -1589,13 +1836,16 @@ impl Reuse {
         if !self.write || self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std)
             || relax_types::borrowck::relaxed_pending() || crate::relaxed::pending() { return; }
         let mut names = HashSet::new();
+        let mut keys = HashSet::new();
         for &k in std {
             for d in std::iter::once(k).chain(crate::check::dependency_closure(prog, k)) {
                 names.insert(prog.syms.str(prog.crates[d as usize].name));
+                keys.insert(self.sources.keys[d as usize].as_str());
             }
         }
         if crate::sip::late_moved().iter().any(|(c, ..)| names.contains(c.as_str())) { return; }
-        let late = crate::sip::late_inputs().into_iter().filter(|(c, ..)| names.contains(c.as_str())).collect();
+        let Some(mut late) = self.sources.snapshot(&crate::sip::late_inputs()) else { return };
+        late.retain(|(c, ..)| keys.contains(c.as_str()));
         let (tree, late) = self.stow_late(late);
         let mut w = W(Vec::new());
         w.u128(tree);
@@ -1667,14 +1917,49 @@ impl Dirty {
         grew
     }
 
-    /// What changed in the interfaces `changed` (each verdict's (crate, the interface it saw))
-    /// since. The tables made now are kept (`Reuse::tables`: the check stores the missing ones).
-    fn of(prog: &Program, r: &mut Reuse, store: &crate::store::Store, changed: &[(usize, Verdict, Vec<(u32, u128)>)], trace: bool) -> Dirty {
+    /// A named import of a trait brings the trait's items into scope for method calls and paths
+    /// through a type, which write the item's name and not the import's (`use core::fmt::Write;`
+    /// and `s.write_str(..)`): the item names of each trait an import outside the sysroot binds
+    /// under a dirty name not looked at yet (`seen`) are dirty. (A body that went through an
+    /// import names it: check_bodies.rs `dep_names`; one removed binds nothing now.) Whether
+    /// that added a name.
+    fn trait_imports(&mut self, prog: &Program, seen: &mut crate::fxhash::HashSet<u64>) -> bool {
+        let fresh: crate::fxhash::HashSet<u64> = self.names.iter().copied().filter(|m| !seen.contains(m)).collect();
+        if fresh.is_empty() { return false; }
+        seen.extend(fresh.iter().copied());
+        // (these lookups are no uses of the imports: the unused-import lint counts the bodies')
+        let _quiet = crate::program::QuietLookups::begin();
+        let mut traits: Vec<DefId> = Vec::new();
+        for imp in prog.imports.iter() {
+            let Some(bind) = imp.bind.filter(|_| !imp.glob && !imp.ext) else { continue };
+            let Some(m) = prog.mods.get(imp.module as usize) else { continue };
+            if sysroot_crate(prog, m.krate as usize) || !fresh.contains(&crate::cache::name_of(prog.syms.str(bind).as_bytes())) { continue; }
+            if let Some(t) = prog.lookup_in_module(imp.module, bind, true, &mut Vec::new()) {
+                if prog.def(t).kind == DefKind::Trait { traits.push(t); }
+            }
+        }
+        if traits.is_empty() { return false; }
+        traits.sort_unstable();
+        traits.dedup();
+        let mut grew = false;
+        for def in prog.defs.iter() {
+            if matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy) && traits.binary_search(&def.parent).is_ok() {
+                grew |= self.names.insert(crate::cache::name_of(prog.syms.str(def.name).as_bytes()));
+            }
+        }
+        grew
+    }
+
+    /// What changed in the interfaces `pairs` ((crate, the interface a verdict saw)) since. The
+    /// tables made now are kept (`Reuse::tables`: the check stores the missing ones). The names go
+    /// through the nodes of the crates with an interface and those of `walk` (a body verdict's own
+    /// crate: a binary's constant carries a dependency's change to its bodies).
+    fn of(prog: &Program, r: &mut Reuse, store: &crate::store::Store, pairs: &[(u32, u128)], walk: &[u32], trace: bool) -> Dirty {
         let t0 = std::time::Instant::now();
         let n = prog.crates.len();
         let mut d = Dirty { unknown: HashSet::new(), coarse: vec![false; n], names: Default::default() };
         let user = crate::cache::user_names(prog);
-        let mut pairs: Vec<(u32, u128)> = changed.iter().flat_map(|x| x.2.iter().copied()).filter(|p| p.0 != u32::MAX).collect();
+        let mut pairs = pairs.to_vec();
         pairs.sort_unstable();
         pairs.dedup();
         let mut first: Vec<u32> = pairs.iter().map(|p| p.0).collect();
@@ -1707,13 +1992,14 @@ impl Dirty {
             // every node of every crate with an interface that names a dirty name is dirty, and so
             // are the names it is found under: whichever crate's (a check of a crate that sees
             // both finds an impl of one for a type the other names), to a fixpoint
-            let rest: Vec<u32> = (0..n as u32).filter(|&c| r.ifaces[c as usize] != 0 && now[c as usize].is_none()).collect();
+            let rest: Vec<u32> = (0..n as u32).filter(|&c| (r.ifaces[c as usize] != 0 || walk.contains(&c)) && now[c as usize].is_none()).collect();
             for (c, v) in r.nodes_now(prog, &rest, &user) {
                 if !r.table_stored[c as usize] { r.tables[c as usize] = Some(Table::of(r.heads[c as usize], &v)); }
                 now[c as usize] = Some(v);
             }
             let mut done: Vec<Vec<bool>> = now.iter().map(|v| vec![false; v.as_ref().map_or(0, Vec::len)]).collect();
             let mut closures: HashMap<usize, Vec<u32>> = HashMap::new();
+            let mut imported: crate::fxhash::HashSet<u64> = Default::default();
             loop {
                 passes += 1;
                 let mut grew = false;
@@ -1734,7 +2020,7 @@ impl Dirty {
                         grew |= d.mark(&x.keys, &x.wide, x.named_head, &user.aliases, &mut traits);
                     }
                 }
-                if !grew { break; }
+                if !grew && !d.trait_imports(prog, &mut imported) { break; }
             }
         }
         if trace || prog.session.options.verbose {
@@ -1767,6 +2053,7 @@ pub(crate) fn graph_key(g: &crate::unitgraph::Graph) -> u128 {
     let strs = |h: &mut Sip128, v: &[String]| { h.u32(v.len() as u32); for s in v { h.str(s); } };
     let deps = |h: &mut Sip128, v: &[(usize, String)]| { h.u32(v.len() as u32); for (d, a) in v { h.u32(*d as u32); h.str(a); } };
     let env = |h: &mut Sip128, v: &[(String, String)]| { h.u32(v.len() as u32); for (k, x) in v { h.str(k); h.str(x); } };
+    env(&mut h, &crate::crates::config_env());
     h.u32(g.crates.len() as u32);
     for (ci, c) in g.crates.iter().enumerate() {
         h.str(&c.name); h.str(&crate::dirs::anchored(&c.src_path)); h.u32(c.edition as u32); strs(&mut h, &c.features); deps(&mut h, &c.deps);
@@ -1807,6 +2094,7 @@ pub(crate) struct Early {
     /// the certificate's inputs: a record is stored only when the check's files are these
     inputs: HashMap<String, u128>,
     n_probes: usize,
+    sysroot: Vec<String>,
     /// this checkout's anchors (a record's places are read under them)
     anchors: crate::dirs::Anchors,
 }
@@ -1848,19 +2136,24 @@ impl Early {
         let path = crate::dirs::relax_dir().join("cache").join(format!("check-early-{:016x}.rcs", cert.identity as u64));
         Some(Early {
             path, key: h.finish128(), write: mode == crate::cache::Mode::On, inputs: cert.inputs.iter().cloned().collect(), n_probes: cert.probes.len(),
+            sysroot: pre.iter().take_while(|c| matches!(c.name.as_str(), "core" | "alloc" | "std")).map(|c| c.name.clone()).collect(),
             anchors,
         })
     }
 
     /// The stored output printed when the record is current (its late inputs unchanged): the
     /// check's exit code. None: no current record.
-    pub(crate) fn replay(&self) -> Option<i32> {
+    pub(crate) fn replay(&self, envs: &[Arc<CrateEnv>]) -> Option<i32> {
         let times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
         let found = open_check_store(&self.path, self.write).and_then(|store| match store.get_checked(self.key) {
             Some((KIND_EARLY, p)) => decode_early(p, &self.anchors),
             _ => None,
         });
-        let current = found.filter(|r| r.late.iter().all(|(c, k, name, h)| late_current(c, *k, name, *h)));
+        let current = found.filter(|r| {
+            let sources = LateSources::new(self.sysroot.iter().map(|c| (c.as_str(), None, false))
+                .chain(envs.iter().map(|env| (env.name(), Some(env), false))));
+            sources.replay(&r.late).is_some()
+        });
         if times {
             eprintln!("relax check: early record ({} inputs, {} probes): {}", self.inputs.len(), self.n_probes, if current.is_some() { "current" } else { "none" });
         }
@@ -1878,8 +2171,7 @@ impl Early {
             if verbose { eprintln!("relax check: early record not stored: {} is not the certificate's", p); }
             return;
         }
-        let mut late = reuse.late.clone();
-        late.extend(crate::sip::late_inputs());
+        let Some(mut late) = reuse.reads(&crate::sip::late_inputs()) else { return };
         late.sort_unstable();
         late.dedup();
         let mut stores: Vec<String> = crate::store::live().into_iter().map(|p| p.display().to_string()).collect();
@@ -2084,4 +2376,47 @@ fn decode(p: &[u8], anchors: &crate::dirs::Anchors) -> Option<Verdict> {
         entries.push(Stored { phase, step, flags, seq, group, text: u.text(r.str()?)? });
     }
     r.0.is_empty().then_some(Verdict { late, refs, deps, names, entries })
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+    use crate::sip::{late_hash, late_inputs, late_inputs_of_node, LATE_ENV};
+
+    #[test]
+    fn late_input_replay_is_node_scoped_and_rejects_untracked_reads() {
+        isolated_test!(late_input_replay_is_node_scoped_and_rejects_untracked_reads);
+        const NAME: &str = "check_reuse_twins";
+        const VAR: &str = "CHECK_REUSE_TWIN_VAR";
+        std::env::remove_var(VAR);
+        crate::crates::set_crate_env(NAME, vec![(VAR.into(), "legacy".into())]);
+        let make = |value: Option<&str>| {
+            let env: Vec<_> = value.into_iter().map(|v| (VAR.into(), v.into())).collect();
+            Arc::new(CrateEnv::new(&crate::crates::CrateNode {
+                name: NAME, root: "src/lib.rs", version: "1", edition: 2021, registry: false, host: false,
+                proc_macro: false, bin: false, harness: false, cfg: &[], features: &[], env: &env, deps: &[],
+            }, &[], &[]).unwrap())
+        };
+        let (a, b) = (make(None), make(Some("")));
+        let sources = LateSources::new([&a, &b].into_iter().map(|e| (NAME, Some(e), false)));
+        let read = |key: &str, value: Option<&[u8]>| (key.to_string(), LATE_ENV, VAR.to_string(), late_hash(value));
+        let mut rows = vec![read(&sources.keys[0], None), read(&sources.keys[1], Some(b""))];
+        assert_ne!(rows[0].0, rows[1].0);
+        assert!(sources.snapshot(&[read(NAME, None)]).is_none());
+        let single = |restored| LateSources::new(std::iter::once((NAME, Some(&b), restored)));
+        assert!(single(false).snapshot(&[read(NAME, Some(b""))]).is_none());
+        assert!(single(true).snapshot(&[read(NAME, None)]).is_none());
+        assert_eq!(single(true).snapshot(&[read(NAME, Some(b""))]).unwrap(), [rows[1].clone()]);
+        assert!(sources.replay(&[rows[0].clone(), read(&sources.keys[1], None)]).is_none());
+        assert!(late_inputs_of_node(a.node()).is_empty());
+        sources.replay(&rows).unwrap();
+        assert_eq!(late_inputs_of_node(a.node()), [(LATE_ENV, VAR.into(), late_hash(None))]);
+        assert_eq!(late_inputs_of_node(b.node()), [(LATE_ENV, VAR.into(), late_hash(Some(b"")))]);
+        rows.sort_unstable();
+        assert_eq!(sources.snapshot(&late_inputs()).unwrap(), rows);
+        assert!(sources.now(NAME, LATE_ENV, VAR).is_none());
+        assert!(sources.now(&node_key(make(Some("x")).node()), LATE_ENV, VAR).is_none());
+        crate::sip::note_node_late_input(a.node(), NAME, 0, "untracked", None);
+        assert!(sources.snapshot(&late_inputs()).is_none());
+    }
 }

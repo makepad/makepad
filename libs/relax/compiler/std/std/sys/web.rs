@@ -4,11 +4,11 @@
 //! started by std. With atomics, blocking uses `memory.atomic.wait32` / `notify`;
 //! without atomics, sync and TLS select rustc's no_threads implementations. There is no
 //! clock, no file system, no processes, no sockets; standard output is a sink. The sys API is
-//! posix.rs's / windows.rs's (the `portable` module, re-exported as `sys::*`); the thread-local
-//! keys are the Relax runtime's, as there.
+//! posix.rs's / windows.rs's (the `portable` module, re-exported as `sys::*`); thread-locals
+//! are `#[thread_local]` statics (thread/local.rs), no runtime keys.
 
 use alloc::string::String;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_char;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
 
@@ -107,36 +107,26 @@ pub mod portable {
         0
     }
 
-    static ID_KEY: AtomicU32 = AtomicU32::new(0);
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-
-    extern "C" fn id_dtor(_: *mut c_void) {}
-
-    /// The calling thread's id (nonzero, unique among live threads): a counter value kept in a
-    /// thread-local key.
+    /// The calling thread's id (nonzero, unique among the threads): a counter value kept in a
+    /// thread-local (zero on each new thread until it first asks).
     #[cfg(not(target_feature = "atomics"))]
     pub fn current_thread() -> usize { 1 }
 
     #[cfg(target_feature = "atomics")]
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+    #[cfg(target_feature = "atomics")]
+    #[thread_local]
+    static THREAD_ID: core::cell::Cell<usize> = core::cell::Cell::new(0);
+
+    #[cfg(target_feature = "atomics")]
     pub fn current_thread() -> usize {
-        let mut k = ID_KEY.load(Ordering::Acquire);
-        if k == 0 {
-            let new = key_create(id_dtor, true).unwrap();
-            k = match ID_KEY.compare_exchange(0, new + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => new + 1,
-                Err(other) => {
-                    key_delete(new);
-                    other
-                }
-            };
-        }
-        let key = k - 1;
-        let id = key_get(key) as usize;
+        let id = THREAD_ID.get();
         if id != 0 {
             return id;
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        key_set(key, id as *const c_void);
+        THREAD_ID.set(id);
         id
     }
 
@@ -150,21 +140,6 @@ pub mod portable {
     pub fn join_thread(t: NativeThread) {
         t.0
     }
-
-    /// A thread-local storage key whose destructor runs with the thread's value at thread exit.
-    pub type Key = u32;
-    extern "C" {
-        fn __relax_key_create(dtor: extern "C" fn(*mut c_void), late: u32) -> u32;
-        fn __relax_key_delete(key: u32);
-        fn __relax_key_get(key: u32) -> *mut c_void;
-        fn __relax_key_set(key: u32, value: *const c_void);
-    }
-    /// `late`: the value type has no drop glue; its slot stays readable through every destructor
-    /// round and is freed (by `dtor`) after them.
-    pub fn key_create(dtor: extern "C" fn(*mut c_void), late: bool) -> Option<Key> { Some(unsafe { __relax_key_create(dtor, late as u32) }) }
-    pub fn key_delete(key: Key) { unsafe { __relax_key_delete(key); } }
-    pub fn key_get(key: Key) -> *mut c_void { unsafe { __relax_key_get(key) } }
-    pub fn key_set(key: Key, value: *const c_void) { unsafe { __relax_key_set(key, value); } }
 
     /// rustc's sys/stdio/unsupported.rs: standard output and error are a sink that takes every byte.
     pub fn stdio_write(_fd: i32, buf: &[u8]) -> Result<usize, i32> {

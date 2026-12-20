@@ -105,6 +105,8 @@ struct Chunk {
 /// The unit's invalidatable code (Unit::code_groups).
 #[derive(Default)]
 pub struct CodeGroups {
+    /// Per-version evidence survives promotion and rollback with the text.
+    pub(crate) pool_tiers: crate::fxhash::HashMap<u64, relax_pool_wire::TierVerdict>,
     groups: std::collections::HashMap<Group, GroupCode>,
     arenas: std::collections::HashMap<u32, Arena>,
 }
@@ -134,7 +136,7 @@ pub(crate) fn group_of(u: &Unit, id: u32, gen: u32, inlined: &[u32]) -> Option<G
     let own = if gen > 0 {
         gen
     } else {
-        match f.key {
+        match *f.key() {
             // (a twin's base may be no slot: the sandbox's invalid-fn-pointer stand-in)
             FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) if (b as usize) < u.fns.len() => source_gen(u, id).max(source_gen(u, b)),
             _ => source_gen(u, id),
@@ -145,7 +147,7 @@ pub(crate) fn group_of(u: &Unit, id: u32, gen: u32, inlined: &[u32]) -> Option<G
     // generation's code too, so a rollback of it (or a later layout patch) invalidates it
     let g = own.max(inlined_gen(u, id, inlined));
     if crate::modules::any_module_crate() {
-        let base = match f.key {
+        let base = match *f.key() {
             FnKey::Sandbox(b) | FnKey::Ctfe(b) => b,
             FnKey::Inst(..) | FnKey::Closure(..) => id,
             _ => u32::MAX,
@@ -165,9 +167,9 @@ pub(crate) fn group_of(u: &Unit, id: u32, gen: u32, inlined: &[u32]) -> Option<G
 fn source_gen(u: &Unit, id: u32) -> u32 {
     let f = &u.fns[id as usize];
     if u.file_gen.is_empty() {
-        return f.patch_gen;
+        return f.patch_gen();
     }
-    f.patch_gen.max(u.file_gen.get(&u.key_file(&f.key)).copied().unwrap_or(0))
+    f.patch_gen().max(u.file_gen.get(&u.key_file(f.key())).copied().unwrap_or(0))
 }
 
 /// The latest patch generation among the slots whose RIR the code of `id` took in: `inlined`
@@ -180,7 +182,7 @@ pub(crate) fn inlined_gen(u: &Unit, id: u32, inlined: &[u32]) -> u32 {
     if u.patch_gen == 0 {
         return 0;
     }
-    let base = match u.fns[id as usize].key {
+    let base = match *u.fns[id as usize].key() {
         FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) if (b as usize) < u.fns.len() => Some(b),
         _ => None,
     };
@@ -204,7 +206,7 @@ pub(crate) fn inlined_gen(u: &Unit, id: u32, inlined: &[u32]) -> u32 {
 }
 
 fn slot_crate(u: &Unit, id: u32) -> Option<u32> {
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => Some(u.prog.def(*d).krate),
         FnKey::Closure(f, _, _) => u.prog.file_crate.get(*f as usize).copied(),
         _ => None,
@@ -217,7 +219,7 @@ fn slot_crate(u: &Unit, id: u32) -> Option<u32> {
 pub(crate) fn alloc(u: &Unit, g: Group, len: u64, align: u64, chunk: impl FnOnce(u64, u64) -> u64) -> Result<u64, String> {
     let mut map = u.code_groups.lock().unwrap_or_else(|e| e.into_inner());
     let _k = crate::zone_alloc::kept();
-    let CodeGroups { groups, arenas } = &mut *map;
+    let CodeGroups { groups, arenas, .. } = &mut *map;
     let e = groups.entry(g).or_insert_with(|| {
         GROUPS.fetch_add(1, Ordering::Relaxed);
         GroupCode::default()
@@ -272,7 +274,7 @@ fn align_up(at: u64, align: u64) -> u64 {
     (at + align - 1) & !(align - 1)
 }
 
-/// Records an install into group `g` (after the slot took the code: its version is known).
+/// Records the body and its assigned version in the invalidation group.
 pub(crate) fn note_install(u: &Unit, g: Group, slot: u32, at: u64, len: u32, version: u32) {
     let mut map = u.code_groups.lock().unwrap_or_else(|e| e.into_inner());
     let _k = crate::zone_alloc::kept();
@@ -304,6 +306,20 @@ pub fn why_at<R>(addr: u64, f: impl FnOnce(&Why) -> R) -> Option<R> {
     w.iter().find(|w| addr >= w.lo && addr < w.hi).map(f)
 }
 
+/// Supersession never enters this path. Terminal retirement needs an RX
+/// protection transition that excludes instruction fetch on every core and
+/// a distinct writable alias for the exact bytes in a mixed slab.
+pub(crate) fn check_terminal(u: &Unit) -> Result<(), String> {
+    if !u.immutable_dispatch() { return Ok(()); }
+    let caps = crate::os::mem::code_mem_caps();
+    if cfg!(all(feature = "makepados", makepad_os)) || !caps.strict_wx || !caps.checked_sync {
+        let why = "cannot exclude execution during pool code retirement";
+        crate::reload::offer_restart(why);
+        return Err(format!("{why}; restart the app"));
+    }
+    Ok(())
+}
+
 /// Invalidates every live group `pick` selects: each range is registered as a stale range, then
 /// made unrunnable -- a module's chunks and the arena chunks nothing lives in any more
 /// inaccessible, a patch group's ranges in a chunk that holds live code too trap-filled
@@ -313,6 +329,7 @@ pub fn why_at<R>(addr: u64, f: impl FnOnce(&Why) -> R) -> Option<R> {
 /// `kind` / `name` are what a stale access into it says ("stale access into the <kind> `<name>`"):
 /// "invalidated code" and the fns it held, or "unloaded module" and the module's name.
 pub(crate) fn invalidate(u: &mut Unit, pick: impl Fn(Group) -> bool, by_gen: u32, kind: &'static str, name: Option<&str>, reason: &str) -> (usize, u64) {
+    if check_terminal(u).is_err() { return (0, 0); }
     // (group, its ranges: a module's chunks, a patch group's arena ranges; installs)
     let mut dead: Vec<(Group, Vec<(u64, u64)>, Vec<Install>)> = Vec::new();
     // arena chunks nothing lives in now; dead ranges in chunks that hold live code (chunk lo, lo, hi)
@@ -321,7 +338,7 @@ pub(crate) fn invalidate(u: &mut Unit, pick: impl Fn(Group) -> bool, by_gen: u32
     {
         let mut map = u.code_groups.lock().unwrap_or_else(|e| e.into_inner());
         let _k = crate::zone_alloc::kept();
-        let CodeGroups { groups, arenas } = &mut *map;
+        let CodeGroups { groups, arenas, .. } = &mut *map;
         for (g, e) in groups.iter_mut() {
             if e.invalidated.is_some() || !pick(*g) {
                 continue;
@@ -365,7 +382,7 @@ pub(crate) fn invalidate(u: &mut Unit, pick: impl Fn(Group) -> bool, by_gen: u32
     for (g, ranges, installs) in &dead {
         let mut names: Vec<String> = Vec::new();
         for i in installs {
-            let n = u.fns[i.slot as usize].name.to_string();
+            let n = u.fns[i.slot as usize].name().to_string();
             if !names.contains(&n) {
                 names.push(n);
             }
@@ -403,11 +420,18 @@ pub(crate) fn invalidate(u: &mut Unit, pick: impl Fn(Group) -> bool, by_gen: u32
         crate::os::mem::invalidate_code(lo, (hi - lo) as usize);
         PROT_BYTES.fetch_add(hi - lo, Ordering::Relaxed);
     }
-    // the slots off the dead code before it is filled: calls go to their stubs from here on
+    // the slots off the dead code before it is filled: calls go to their stubs from here on.
+    // An unloaded module's slots keep their words under either dispatch: its chunks are out of
+    // reach as a whole, so a stale call faults there and names the module, where a stub would
+    // compile the gone module's function again.
     for (g, _, installs) in &dead {
         if matches!(g, Group::Patch { .. }) {
             for i in installs {
+                let current = u.fns[i.slot as usize].code;
                 u.stub_if_invalidated(i.slot);
+                if u.immutable_dispatch() && current != u.fns[i.slot as usize].code {
+                    u.reset_retired_counter(i.slot);
+                }
             }
         }
     }
@@ -429,6 +453,9 @@ pub(crate) struct FirstFill {
 /// Retire the bump-shared bodies replaced by this layout patch. The index includes earlier
 /// tier installs and gives the whole extent of a body with a joined patched path.
 pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str) -> FirstFill {
+    if let Err(why) = check_terminal(u) {
+        return FirstFill { warnings: vec![why], ..FirstFill::default() };
+    }
     if crate::os::mem::no_codegen() {
         return FirstFill::default();
     }
@@ -445,12 +472,12 @@ pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str) -> FirstFill {
     // before publishing any of them.
     let mut words = Vec::new();
     for &id in &affected {
-        let partner = match u.fns[id as usize].key {
+        let partner = match *u.fns[id as usize].key() {
             FnKey::Plain(base) => Some(base).filter(|&b| (b as usize) < u.fns.len()),
             _ => u.plain_twin_of(id),
         };
         let aliases = u.aliased_by.get(&id).map_or(&[][..], |v| v.as_slice());
-        for slot in [Some(id), partner, u.fns[id as usize].alias_of].into_iter().flatten().chain(aliases.iter().copied()) {
+        for slot in [Some(id), partner, u.fns[id as usize].alias_of()].into_iter().flatten().chain(aliases.iter().copied()) {
             words.push((SlotWord::of(&u.slots, slot).load(Ordering::SeqCst), slot));
         }
     }
@@ -461,14 +488,22 @@ pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str) -> FirstFill {
         let hi = lo + u64::from(len);
         let k = words.partition_point(|&(at, _)| at < lo);
         if let Some(&(at, id)) = words.get(k).filter(|&&(at, _)| at < hi) {
-            let line = format!("layout patch gen {gen}: live slot #{id} points to {at:#x} inside slot #{slot}'s replaced code [{lo:#x}, {hi:#x}). Skipped trap fill; restart the app");
-            eprintln!("relax: {line}");
-            result.warnings.push(line);
-            continue;
+            let line = format!("layout patch gen {gen}: live slot #{id} points to {at:#x} inside slot #{slot}'s replaced code [{lo:#x}, {hi:#x}).");
+            if u.immutable_dispatch() {
+                // Exclusion is established. A dangling alias must fault just
+                // like a stale return PC, never keep the old layout callable.
+                crate::reload::offer_restart(&line);
+                result.warnings.push(format!("{line} Stale target blocked; restart the app"));
+            } else {
+                let line = format!("{line} Skipped trap fill; restart the app");
+                eprintln!("relax: {line}");
+                result.warnings.push(line);
+                continue;
+            }
         }
         let group = Group::Patch { slot, gen: 0 };
         crate::zone_alloc::kept_with(|| WHYS.lock().unwrap_or_else(|e| e.into_inner()).push(Why { lo, hi, group, by_gen: gen, installs: Vec::new() }));
-        crate::stale::register(lo, hi, "invalidated code", u.fns[slot as usize].name.to_string(), 0, why.to_string());
+        crate::stale::register(lo, hi, "invalidated code", u.fns[slot as usize].name().to_string(), 0, why.to_string());
         fill.push((0, lo, hi));
         result.bodies.push((lo, len, slot));
         result.bytes += hi - lo;
@@ -704,7 +739,7 @@ pub(crate) fn report_old_frames(u: &Unit, gen: u32, why: &str, bodies: &[(u64, u
                 });
                 if let Some((k, pc, start, len, slot)) = hit {
                     let path = if crate::inspect::codever::in_patched_path(u, slot, start, pc) { ", its patched path" } else { "" };
-                    let what = format!("slot #{} `{}` first-version code [{:#x}, {:#x}) (+{:#x}{})", slot, u.fns[slot as usize].name, start, start + len as u64, pc - start, path);
+                    let what = format!("slot #{} `{}` first-version code [{:#x}, {:#x}) (+{:#x}{})", slot, u.fns[slot as usize].name(), start, start + len as u64, pc - start, path);
                     reports.push((c.t.os_id, c.frames, k, what));
                 }
             }
@@ -739,12 +774,14 @@ pub(crate) static FRAME_CHECK_MISSES: AtomicU64 = AtomicU64::new(0);
 /// are read, those of a walk that ends short too: a frame found is the answer. Err: none was
 /// found, and a stack could not be read to its end (what it hides is not known).
 pub(crate) fn frame_in(u: &Unit, slots: &crate::fxhash::HashSet<u32>) -> Result<Option<String>, String> {
+    check_terminal(u)?;
     let caps = crate::inspect::capture_all(&crate::inspect::instrument::program_thread)?;
     // (a thread is named as reports name it: one nobody named is its program thread, or `unnamed`)
     let listed: Vec<crate::inspect::threads::Thread> = caps.iter().map(|c| c.t.clone()).collect();
     // the hosts of copies of a closure a patch kept on its old code, for linked code below O3 (the
     // image and disk-cache links note `inlined_into`, not a list per code body)
-    let hosts: crate::fxhash::HashMap<u32, u32> = u.kept_old.keys().flat_map(|&k| u.fns[k as usize].history().inlined_into.iter().map(move |&h| (h, k))).collect();
+    let mut hosts = crate::fxhash::HashMap::default();
+    for &k in u.kept_old.keys() { hosts.extend(u.copies_of(k).iter().map(|&h| (h, k))); }
     // a closure by the fn that makes it and its place, not by the JIT's number for it
     let shown = |slot: u32| crate::reload::slot_shown(u, slot);
     let mut unread = None;
@@ -779,6 +816,9 @@ pub(crate) fn frame_in(u: &Unit, slots: &crate::fxhash::HashSet<u32>) -> Result<
                 code.entry_at(a).map(|(start, _, slot)| (start, slot, code.inlined_at(start).map(|l| l.to_vec()), code.kind_of(start).origin))
             };
             let Some((start, slot, inlined, origin)) = found else { continue };
+            // Only slots can have retained bodies or appear in the rebuild
+            // set. Resolve even a later demand-created slot, outside the lock.
+            let inlined = inlined.map(|list| list.into_iter().filter_map(|c| u.callee_slot(c)).collect::<Vec<_>>());
             let f = &u.fns[slot as usize];
             // what of retired text the frame runs or reaches; for a slot the patch rebuilds too, so
             // the reason names both
@@ -847,13 +887,13 @@ fn earlier_body(u: &Unit, slot: u32, start: u64, inlined: Option<&[u32]>, rebuil
     let f = &u.fns[slot as usize];
     let h = f.history();
     let Some(gen) = h.prev.iter().chain(h.retired.iter()).find(|b| b.0 == start && b.1 > 0).map(|b| b.3) else { return EarlierBody::Stale };
-    if gen != f.patch_gen || crate::stale::lookup(start).is_some() {
+    if gen != f.patch_gen() || crate::stale::lookup(start).is_some() {
         return EarlierBody::Stale;
     }
     if let Some(&c) = inlined.and_then(|list| list.iter().find(|c| rebuilt.contains(c))) {
         return EarlierBody::Holds(c);
     }
-    match rebuilt.iter().copied().filter(|&c| (c as usize) < u.fns.len() && u.fns[c as usize].history().inlined_into.contains(&slot)).min() {
+    match rebuilt.iter().copied().filter(|&c| (c as usize) < u.fns.len() && u.copies_of(c).contains(&slot)).min() {
         Some(c) => EarlierBody::Holds(c),
         None => EarlierBody::SameText,
     }

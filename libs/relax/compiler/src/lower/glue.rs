@@ -16,7 +16,9 @@ pub fn location_const(u: &Unit, path: &str, line: u32, col: u32) -> relax_backen
 }
 
 pub(super) fn location_addr(u: &Unit, path: &str, line: u32, col: u32) -> u64 {
-    let key = (path.to_string(), line, col);
+    // keyed by the file as the object names it: two spellings of one file (a module another
+    // crate declares with `#[path]`) are one object, as the pool identifies it by that name
+    let key = (crate::builtins::file_macro_path(path), line, col);
     if let Some(&a) = u.locations.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return a;
     }
@@ -31,8 +33,7 @@ pub(super) fn location_addr(u: &Unit, path: &str, line: u32, col: u32) -> u64 {
     if lay.fields.len() != 3 {
         return 0;
     }
-    let shown = crate::builtins::file_macro_path(path);
-    let path = shown.as_str();
+    let path = key.0.as_str();
     // `file_bytes_with_nul` (rustc Location::file_as_c_str): the name plus its terminating nul
     let mut file_bytes = path.as_bytes().to_vec();
     file_bytes.push(0);
@@ -67,7 +68,7 @@ pub(super) fn location_addr(u: &Unit, path: &str, line: u32, col: u32) -> u64 {
 /// Does fn instance slot `id` take the implicit caller location (a #[track_caller] fn)?
 pub fn takes_caller_loc(u: &Unit, id: u32) -> bool {
     let ahead = crate::jit::lower_ahead_fn_key(id);
-    match ahead.as_ref().unwrap_or_else(|| &u.fns[id as usize].key) {
+    match ahead.as_ref().unwrap_or_else(|| u.fns[id as usize].key()) {
         FnKey::Inst(d, _) => u.tcx.fn_sig(&u.prog, *d).map_or(false, |s| s.track_caller()),
         FnKey::Shim(ShimInstance { kind: ShimKind::ClosureOnce { track_caller, .. }, .. }) => *track_caller,
         FnKey::Shim(ShimInstance { kind: ShimKind::VTable(d), .. }) => u.tcx.fn_sig(&u.prog, *d).is_some_and(|s| s.track_caller()),
@@ -716,6 +717,33 @@ pub(super) fn glue_drop_seq(f: &mut Func, cur: &mut u32, items: &[(Callee, VReg,
     }
 }
 
+/// rustc_mir_transform/src/elaborate_drop.rs: drop_loop_pair. Drops elements `i..n` of the array
+/// at `p` with `drop`; `i` moves on before each call, so the unwind path's loop goes on after
+/// the element whose destructor panicked.
+fn glue_drop_loop(f: &mut Func, cur: &mut u32, p: VReg, i: VReg, n: i64, stride: i64, drop: u32, may: bool) {
+    let (head, body, exit) = (f.block(), f.block(), f.block());
+    f.blocks[*cur as usize].term = Term::Jump(head);
+    let more = f.vreg(Cls::I);
+    push(f, head, Inst::ICmpI(Cond::Lt, false, more, i, n));
+    f.blocks[head as usize].term = Term::Branch(more, body, exit);
+    let off = f.vreg(Cls::I);
+    push(f, body, Inst::IBinI(IOp::Mul, U64, off, i, stride));
+    let a = f.vreg(Cls::I);
+    push(f, body, Inst::IBin(IOp::Add, U64, a, p, off));
+    push(f, body, Inst::IBinI(IOp::Add, U64, i, i, 1));
+    push(f, body, Inst::Call(Callee::Fn(drop), vec![a], Vec::new()));
+    f.blocks[body as usize].term = if may {
+        let pad = f.block();
+        let mut rest = pad;
+        glue_drop_loop(f, &mut rest, p, i, n, stride, drop, false);
+        f.blocks[rest as usize].term = Term::Resume;
+        Term::Invoke(head, pad)
+    } else {
+        Term::Jump(head)
+    };
+    *cur = exit;
+}
+
 /// rustc_mir_transform/src/elaborate_drop.rs: open_drop_for_multivariant builds a
 /// field ladder for the active variant on both normal and destructor-unwind paths.
 pub(super) fn glue_drop_enum(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg, t: TyId, unwind: bool) {
@@ -964,6 +992,12 @@ pub(super) fn drop_glue_body(u: &mut Unit, f: &mut Func, cur: &mut u32, p: VReg,
             let unwind = options.unwind;
             let id = u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, e));
             let may = unwind && u.drop_may_unwind(e);
+            if n > super::drop_plan::ARRAY_MAX {
+                let i = f.vreg(Cls::I);
+                push(f, *cur, Inst::Iconst(i, 0));
+                glue_drop_loop(f, cur, p, i, n as i64, stride as i64, id, may);
+                return;
+            }
             let mut items = Vec::new();
             for i in 0..n as u32 {
                 let a = addr_off(f, *cur, p, i * stride);

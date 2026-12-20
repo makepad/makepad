@@ -119,6 +119,10 @@ mod disabled {
     pub fn stats() -> (usize, usize, usize) {
         (0, 0, 0)
     }
+    pub fn memory_stats() -> super::ArenaStats {
+        super::ArenaStats::default()
+    }
+    pub fn hand_back_burst() {}
     pub fn census() -> [usize; 11] {
         [0; 11]
     }
@@ -196,6 +200,46 @@ pub use burst::{copy_out, stats as burst_stats, trim as burst_trim, ScratchGuard
 thread_local! {
     /// Net bytes this thread allocated in the burst arena minus what it freed there.
     static JOB_LIVE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static PASS_CHECK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    static BURST_BUDGET: std::cell::Cell<Option<BurstBudget>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct BurstBudget {
+    start: isize,
+    limit: usize,
+    exceeded: Option<usize>,
+}
+
+/// Check only between passes, where the caller may unwind. Never called by the allocator.
+#[inline(always)]
+pub fn pass_checkpoint() {
+    if let Some(check) = PASS_CHECK.get() { check(); }
+}
+
+/// Scope the callback and burst accounting to this thread's passes, including on unwind.
+#[must_use]
+pub struct PassGuard(Option<fn()>, Option<BurstBudget>, std::marker::PhantomData<*mut ()>);
+
+pub fn watch_passes(limit: usize, check: fn()) -> PassGuard {
+    let budget = BurstBudget { start: JOB_LIVE.get(), limit, exceeded: None };
+    PassGuard(PASS_CHECK.replace(Some(check)), BURST_BUDGET.replace(Some(budget)), std::marker::PhantomData)
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        PASS_CHECK.set(self.0);
+        BURST_BUDGET.set(self.1);
+    }
+}
+
+/// Live requested bytes since entry, or the latched over-budget peak even if a pass freed it.
+pub fn burst_usage() -> (usize, bool) {
+    let Some(b) = BURST_BUDGET.get() else { return (0, false) };
+    match b.exceeded {
+        Some(peak) => (peak, true),
+        None => (JOB_LIVE.get().saturating_sub(b.start).max(0) as usize, false),
+    }
 }
 
 static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -204,7 +248,22 @@ static SURVIVOR_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 #[inline(always)]
 fn job_count(bytes: isize) {
-    let _ = JOB_LIVE.try_with(|c| c.set(c.get() + bytes));
+    let _ = JOB_LIVE.try_with(|c| {
+        let live = c.get().saturating_add(bytes);
+        c.set(live);
+        // Both allocation paths have returned from burst::alloc, including its chunk locks.
+        // Record only a high-water mark here. No callback, allocation or unwind in GlobalAlloc.
+        if bytes > 0 {
+            let _ = BURST_BUDGET.try_with(|cell| {
+                let Some(mut b) = cell.get() else { return };
+                let used = live.saturating_sub(b.start).max(0) as usize;
+                if used > b.exceeded.unwrap_or(b.limit) {
+                    b.exceeded = Some(used);
+                    cell.set(Some(b));
+                }
+            });
+        }
+    });
 }
 
 /// One env flag read without allocating (the allocator may be on the stack): 1 = set to "1".
@@ -263,9 +322,8 @@ pub fn job_check_on() -> bool {
 
 /// A compile job's arena scope: the optimiser and back end of one function build (O1 codegen,
 /// O2, counted, O3, split back-end jobs). Its working set dies with it; its result (code bytes,
-/// relocations, pc map, optimised RIR) is copied out (`copy_out`) where it is handed on. Front
-/// ends, type checks and lowering run in the compiler arena: their results are memoized by queries
-/// and interners, which a per-job arena would only pin. Nested scopes add nothing.
+/// relocations, pc map, optimised RIR) is copied out (`copy_out`) where it is handed on. Nested
+/// scopes add nothing. Use `with_transient_job` for isolated front-end work.
 /// `enabled` = RuntimeOptions::burst_arena (RELAX_BURST_ARENA=0 turns it off; with
 /// RELAX_COMPILER_ARENA=0 too every block is in the system heap, for ASan/valgrind runs).
 pub struct JobScope {
@@ -274,6 +332,7 @@ pub struct JobScope {
 
 thread_local! {
     static JOB_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TRANSIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn job(label: &'static str, enabled: bool) -> JobScope {
@@ -282,6 +341,43 @@ pub fn job(label: &'static str, enabled: bool) -> JobScope {
     }
     let scratch = if enabled { burst::enter_scratch() } else { burst::no_scratch() };
     JobScope { open: Some((scratch, JOB_LIVE.try_with(|c| c.get()).unwrap_or(0), label)) }
+}
+
+/// A transient job gives its empty chunks back at the outermost boundary.
+#[must_use]
+pub struct TransientJob {
+    outer: bool,
+    _job: JobScope,
+    _phase: PhaseGuard,
+}
+
+impl Drop for TransientJob {
+    fn drop(&mut self) {
+        if self.outer {
+            TRANSIENT.set(false);
+            burst::hand_back_burst();
+        }
+    }
+}
+
+/// Enter scratch space for a parse, type check or lowering job, including
+/// its scoped pool tasks. Pass the runtime's `burst_arena` setting.
+pub fn burst_job(label: &'static str, enabled: bool) -> TransientJob {
+    let phase = compiler();
+    let job = job(label, enabled);
+    let outer = burst::active() && !TRANSIENT.replace(true);
+    TransientJob { outer, _job: job, _phase: phase }
+}
+
+/// Run `f` in a `burst_job`. Build retained results in `compiler_with` or
+/// `slots_with`. Escaped scratch blocks remain readable until their owner drops them.
+pub fn with_transient_job<R>(label: &'static str, enabled: bool, f: impl FnOnce() -> R) -> R {
+    let _job = burst_job(label, enabled);
+    f()
+}
+
+pub(crate) fn transient_active() -> bool {
+    TRANSIENT.try_with(|t| t.get()).unwrap_or(false) && burst::active() && in_compiler()
 }
 
 impl Drop for JobScope {
@@ -320,6 +416,61 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_vendor = "apple")]
 use std::sync::atomic::AtomicBool;
 
+/// Payload only. Reservations exclude allocator metadata. Each committed sub-chunk
+/// counts separately, larger runs count by committed chunks. Idle units have no
+/// live bytes. Decommit counters count successful decommits, excluding page hints
+/// that leave the range committed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaStats {
+    pub mem_valid: bool,
+    pub live_bytes: usize,
+    pub committed_bytes: usize,
+    /// Available only if every residency query succeeded (`mem_valid`).
+    pub resident_bytes: Option<usize>,
+    pub reserved_bytes: usize,
+    pub chunks_total: usize,
+    pub chunks_active: usize,
+    pub chunks_idle: usize,
+    pub decommit_calls: u64,
+    pub decommitted_bytes: u64,
+}
+
+/// The three static arenas. Kept/system allocations, domains and executable
+/// mappings are outside this total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoneMemorySnapshot {
+    pub mem_valid: bool,
+    pub burst: ArenaStats,
+    pub compiler: ArenaStats,
+    pub slots: ArenaStats,
+    pub total: ArenaStats,
+}
+
+impl ZoneMemorySnapshot {
+    fn new(burst: ArenaStats, compiler: ArenaStats, slots: ArenaStats) -> Self {
+        let mut total = ArenaStats { resident_bytes: Some(0), ..ArenaStats::default() };
+        for a in [burst, compiler, slots] {
+            total.live_bytes += a.live_bytes;
+            total.committed_bytes += a.committed_bytes;
+            total.resident_bytes = total.resident_bytes.zip(a.resident_bytes).map(|(x, y)| x + y);
+            total.reserved_bytes += a.reserved_bytes;
+            total.chunks_total += a.chunks_total;
+            total.chunks_active += a.chunks_active;
+            total.chunks_idle += a.chunks_idle;
+            total.decommit_calls += a.decommit_calls;
+            total.decommitted_bytes += a.decommitted_bytes;
+        }
+        total.mem_valid = total.resident_bytes.is_some();
+        Self { mem_valid: total.mem_valid, burst, compiler, slots, total }
+    }
+}
+
+/// Diagnostic scan of committed ranges. Sample off latency-sensitive paths.
+/// Concurrent allocation can change the counts between chunks.
+pub fn memory_snapshot() -> ZoneMemorySnapshot {
+    ZoneMemorySnapshot::new(burst::memory_stats(), compiler::memory_stats(), slots::memory_stats())
+}
+
 /// (committed bytes, live requested bytes, committed 2 MB chunk equivalents) of the compiler arena.
 pub fn compiler_stats() -> (usize, usize, usize) {
     compiler::stats()
@@ -349,6 +500,8 @@ pub fn arena_census() -> ([usize; 11], [usize; 11]) {
 }
 
 /// The compiler and burst arenas' chunk states with resident bytes (arena.rs `states`).
+/// This numeric diagnostic uses commitment as an upper bound on query failure.
+/// Use `memory_snapshot` for residency measurements with explicit validity.
 pub fn arena_states() -> ([usize; 29], [usize; 29]) {
     (compiler::states(), burst::states())
 }
@@ -472,6 +625,14 @@ fn enabled() -> bool {
 pub fn compiler() -> PhaseGuard {
     enabled();
     relax_session::phase::compiler()
+}
+
+/// Allocate a survivor in the compiler arena even inside a scratch job.
+/// Construct or deep-copy it here. Moving an existing buffer keeps its storage.
+#[inline]
+pub fn compiler_with<R>(f: impl FnOnce() -> R) -> R {
+    let _phase = compiler();
+    copy_out(f)
 }
 
 /// `compiler()` for the first statement of a thread that compiles: when the thread ends its
@@ -853,10 +1014,9 @@ impl RelaxAlloc {
         // the job arena takes only compiler-phase blocks: kept state and JIT code's allocations
         // (kept phase) never land in it, whatever scope the thread is in
         if burst::active() && in_compiler() {
-            let p = burst::alloc(l);
+            let p = burst::alloc_zeroed(l);
             if !p.is_null() {
                 job_count(l.size() as isize);
-                std::ptr::write_bytes(p, 0, l.size());
                 return p;
             }
         }
@@ -1001,6 +1161,38 @@ mod routing_tests {
 
     fn serial() -> TestSerial {
         test_serial()
+    }
+
+    #[test]
+    fn burst_limit_latches_until_a_safe_pass_boundary() {
+        let _turn = serial();
+        let _compiler = compiler();
+        let before = burst_stats();
+        let result = std::panic::catch_unwind(|| {
+            let _watch = watch_passes(4096, || {
+                if burst_usage().1 { copy_out(|| std::panic::resume_unwind(Box::new(()))); }
+            });
+            let _job = job("test", true);
+            unsafe {
+                let (p, l) = put(4096, 8, 1);
+                assert!(burst_owns(p));
+                assert_eq!(burst_usage(), (4096, false));
+                pass_checkpoint();
+                let q = RelaxAlloc.alloc_zeroed(l);
+                assert!(burst_owns(q));
+                RelaxAlloc.dealloc(q, l);
+                RelaxAlloc.dealloc(p, l);
+            }
+            assert_eq!(burst_usage(), (8192, true));
+            pass_checkpoint();
+        });
+        assert!(result.unwrap_err().is::<()>());
+        pass_checkpoint();
+        assert_eq!(burst_usage(), (0, false));
+        burst_trim();
+        let after = burst_stats();
+        assert_eq!(after.1, before.1);
+        assert!(after.2 <= before.2);
     }
 
     unsafe fn put(size: usize, align: usize, byte: u8) -> (*mut u8, Layout) {
@@ -1246,6 +1438,22 @@ mod routing_tests {
             kept.write_bytes(0x31, l.size());
             let counted = report == "1";
             assert_eq!(crate::memstat::enabled(), counted, "child uses the requested accounting mode");
+            for align in [1, 8, 16, 64] {
+                let tag = crate::memstat::Tag::Types;
+                let before = crate::memstat::live_of(tag);
+                let layout = Layout::from_size_align(31, align).unwrap();
+                let p = crate::memstat::tagged(tag, || Counting.alloc_zeroed(layout));
+                assert!(!p.is_null() && p as usize % align == 0 && all_eq(p, 31, 0));
+                p.write_bytes(0x71, 31);
+                let q = Counting.realloc(p, layout, 93);
+                assert!(!q.is_null() && q as usize % align == 0 && all_eq(q, 31, 0x71));
+                if counted {
+                    assert_eq!(crate::memstat::live_of(tag) - before, 93);
+                    assert_eq!(crate::memstat::block_tag(q as usize - align.max(8)), tag as usize);
+                }
+                Counting.dealloc(q, Layout::from_size_align(93, align).unwrap());
+                assert_eq!(crate::memstat::live_of(tag), before);
+            }
 
             let storage = Layout::from_size_align(4096, 64).unwrap();
             let base = System.alloc(storage);
@@ -2113,6 +2321,29 @@ mod routing_tests {
             assert!(all_eq(p, 200, 0));
             RelaxAlloc.dealloc(p, l);
         }
+    }
+
+    /// A compile job's large zeroed scratch block (a pass's dataflow bitsets, past 64 MB) takes no
+    /// memory until it is written, and reads zero again after a dirty block of its run is freed.
+    #[test]
+    fn large_burst_zeroed_blocks_stay_untouched_and_read_zero_after_reuse() {
+        let _s = serial();
+        unsafe {
+            let _g = compiler();
+            let _job = job("test", true);
+            let l = Layout::from_size_align((64 << 20) + (5 << 19), 16).unwrap();
+            for round in 0..3 {
+                let p = RelaxAlloc.alloc_zeroed(l);
+                assert!(!p.is_null() && burst_owns(p), "round {round}");
+                if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+                    assert_eq!(burst::resident(p as usize, l.size()), 0, "round {round}: zeroing touched the block");
+                }
+                assert!(all_eq(p, l.size(), 0), "round {round}");
+                std::ptr::write_bytes(p, 0xa5, l.size());
+                RelaxAlloc.dealloc(p, l);
+            }
+        }
+        burst_trim();
     }
 
     #[test]

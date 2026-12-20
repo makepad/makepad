@@ -3,12 +3,61 @@
 use super::*;
 
 #[test]
+fn assembly_requires_an_enabled_encoder() {
+    for arch in [TargetArch::X64, TargetArch::Arm64] {
+        let result = assemble(arch, Format::Elf, Kind::Object, &[Piece::Text("nop".into())], &[], false);
+        if TEST_ARCHES.contains(&arch) {
+            assert!(result.is_ok(), "{arch:?}");
+        } else {
+            assert!(result.err().unwrap().msg.contains("no assembler"));
+        }
+    }
+}
+
+#[test]
 fn template_pieces() {
     let names = vec![("x".to_string(), 1u32)];
     let p = parse_template(&["mov {}, {x:e}", "add {0}, {{1}}"], &names, 1, 2, false).unwrap();
     assert_eq!(p, vec![Piece::Op(0, None), Piece::Text(", ".into()), Piece::Op(1, Some('e')), Piece::Text("\nadd ".into()), Piece::Op(0, None), Piece::Text(", {1}".into())].into_iter().skip(0).collect::<Vec<_>>()[..].iter().cloned().map(|x| x).collect::<Vec<_>>().into_iter().fold(vec![Piece::Text("mov ".into())], |mut a, x| { a.push(x); a }));
     assert!(parse_template(&["{2}"], &[], 0, 2, false).is_err());
     assert!(parse_template(&["}"], &[], 0, 0, false).is_err());
+}
+
+/// Macro calls bind positional arguments, then `name=value` keyword arguments in any order;
+/// empty and unbound parameters take their defaults, and a bound parameter reaches `.if`.
+#[test]
+fn macro_keyword_arguments() {
+    let data = |call: &str| {
+        let src = format!(
+            ".macro m a, b=2, c=3, d=4\n.byte \\a, \\b, \\c, \\d\n.endm\n\
+             .macro gate on=0\n.if 1 && \\on\n.byte 9\n.else\n.byte 8\n.endif\n.endm\n.data\n{call}\n"
+        );
+        assemble(TEST_ARCHES[0], Format::Elf, Kind::Object, &[Piece::Text(src)], &[], false)
+            .map(|o| o.sections.into_iter().find(|s| s.name == ".data").unwrap().bytes)
+    };
+    assert_eq!(data("m 1").unwrap(), [1, 2, 3, 4]);
+    assert_eq!(data("m 1, d=7, b=5").unwrap(), [1, 5, 3, 7]);
+    assert_eq!(data("m c=6, a=1").unwrap(), [1, 2, 6, 4]);
+    assert_eq!(data("m 1, , 6, d=7").unwrap(), [1, 2, 6, 7]);
+    assert_eq!(data("gate\ngate on=1\ngate 1\ngate on=0").unwrap(), [8, 9, 9, 8]);
+    for bad in ["m 1, a=2", "m b=5, 1", "m e=1", "m 1, 2, 3, 4, 5", "m a=1, a=1"] {
+        assert!(data(bad).is_err(), "`{bad}` must not assemble");
+    }
+}
+
+/// A difference of labels defined later is the distance of their final places (as LLVM takes
+/// `cmp x0, #(.Lend - .Lbegin)` ahead of both labels), also when it sizes what comes before them.
+#[test]
+fn forward_label_differences() {
+    let data = |src: &str| {
+        assemble(TEST_ARCHES[0], Format::Elf, Kind::Object, &[Piece::Text(format!(".data\n{src}\n"))], &[], false)
+            .map(|o| o.sections.into_iter().find(|s| s.name == ".data").unwrap().bytes)
+    };
+    assert_eq!(data(".byte .Lend - .Lbegin, 2f - 1f\n.Lbegin: .byte 7, 7, 7\n.Lend:\n1: .short 0\n2:").unwrap(), [3, 2, 7, 7, 7, 0, 0]);
+    assert_eq!(data(".rept .Lend - .Lbegin\n.byte 1\n.endr\n.Lbegin: .short 0\n.Lend:").unwrap(), [1, 1, 0, 0]);
+    // a label never defined, and a span that grows by its own length
+    assert!(data(".Lbegin: .byte .Lnowhere - .Lbegin").is_err());
+    assert!(data(".La: .rept .Lb - .La + 1\n.byte 0\n.endr\n.Lb:").is_err());
 }
 
 #[cfg(feature = "cross-backends")]
@@ -124,7 +173,7 @@ mod slice_3a_x64 {
         let out = assemble(TargetArch::X64, Format::Elf, Kind::Global, &[Piece::Text(cond_src.into())], &[], false).unwrap();
         assert_eq!(out.sections[0].bytes, vec![0x11, 0x22]);
 
-        // Test all 256 IDT stubs from os/makepad_os/kernel/src/arch/x86_64/idt.rs byte-for-byte vs clang.
+        // Test all 256 IDT stubs from os/kernel/src/arch/x86_64/idt.rs byte-for-byte vs clang.
         let pieces = parse_template(
             &[
                 ".if ({n} == 8) || ({n} == 10) || ({n} == 11) || ({n} == 12) || ({n} == 13) || ({n} == 14) || ({n} == 17) || ({n} == 21) || ({n} == 29) || ({n} == 30)",
@@ -323,7 +372,7 @@ mod slice_3a_x64 {
     fn smp_trampoline_bytes_verified() {
         // Read the real smp.rs from this checkout and extract AP_TRAMPOLINE_16_32 and the global_asm! .code64 tail.
         let smp_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../os/makepad_os/kernel/src/arch/x86_64/smp.rs");
+            .join("../../../os/kernel/src/arch/x86_64/smp.rs");
         let smp_src = std::fs::read_to_string(&smp_path).expect("read smp.rs");
 
         // Extract AP_TRAMPOLINE_16_32 bytes from smp.rs
@@ -435,7 +484,7 @@ mod slice_3a_x64 {
 
     #[test]
     fn asm_all_real_kernel_x64_blocks() {
-        // Every inline/naked/global asm pattern in os/makepad_os/kernel/src/arch/x86_64/ and shared x86_64 files.
+        // Every inline/naked/global asm pattern in os/kernel/src/arch/x86_64/ and shared x86_64 files.
         let r0 = Arg::Reg(PReg::int(0));
         let r1 = Arg::Reg(PReg::int(1));
         let r2 = Arg::Reg(PReg::int(2));
@@ -544,111 +593,110 @@ mod slice_3a_x64 {
 #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
 #[test]
 fn asm_all_real_kernel_arm64_blocks() {
-    // Verify EVERY real global_asm! and inline asm! block from os/makepad_os/kernel/src/arch/arm64/
-    let kernel_arm64 = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../os/makepad_os/kernel/src/arch/arm64");
-
-    let extract_raw_asm = |rel: &str, needle: &str| -> String {
-        let src = std::fs::read_to_string(kernel_arm64.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
-        let pos = src.find(needle).unwrap_or_else(|| panic!("{rel}: missing `{needle}`"));
-        let start = src[pos..].find("r#\"").unwrap() + pos + 3;
-        let end = src[start..].find("\"#").unwrap() + start;
-        src[start..end].to_string()
-    };
-
-    // 1. entry.rs global_asm!
-    let entry_tpl = extract_raw_asm("entry.rs", "global_asm!(");
-    let entry_names: Vec<(String, u32)> = [
-        "apple_main", "image_flags", "sctlr_off", "sctlr_on", "mair", "tcr",
-        "rx_attrs", "ro_attrs", "rw_attrs", "l0_lo", "l1_lo", "l2_lo",
-        "l0_hi", "l1_k", "l2_k", "l3_k", "tables", "boot_stack",
-        "sec_stacks", "stack_size", "main", "secondary_main",
-    ]
-    .iter()
-    .enumerate()
-    .map(|(i, s)| ((*s).to_string(), i as u32))
-    .collect();
-    let entry_args = vec![
-        Arg::Sym(SymRef::Name("apple_boot".into())),
-        Arg::Const(0xa),
-        Arg::Const(0x30d0_0800),
-        Arg::Const(0x30d0_1805),
-        Arg::Const(0x0044_ff00),
-        Arg::Const(0x0000_0005_b510_3510),
-        Arg::Const(0x0040_0000_0000_0700),
-        Arg::Const(0x0060_0000_0000_0780),
-        Arg::Const(0x0060_0000_0000_0700),
-        Arg::Const(0),
-        Arg::Const(0x1000),
-        Arg::Const(0x2000),
-        Arg::Const(0x6000),
-        Arg::Const(0x7000),
-        Arg::Const(0x8000),
-        Arg::Const(0x9000),
-        Arg::Sym(SymRef::Name("BOOT_TABLES".into())),
-        Arg::Sym(SymRef::Name("BOOT_STACK".into())),
-        Arg::Sym(SymRef::Name("SECONDARY_STACKS".into())),
-        Arg::Const(65536),
-        Arg::Sym(SymRef::Name("arm64_main".into())),
-        Arg::Sym(SymRef::Name("arm64_secondary_main".into())),
-    ];
-    let p = parse_template(&[&entry_tpl], &entry_names, 0, entry_args.len() as u32, false).unwrap();
-    let entry_out = assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &p, &entry_args, false)
-        .expect("entry.rs global_asm! must assemble cleanly");
-    assert!(entry_out.sections.iter().any(|s| s.name == ".head.text"));
-    assert!(entry_out.sections.iter().any(|s| s.name == ".text._start"));
-
-    // 2. apple_boot.rs (both global_asm! blocks)
-    let apple_src = std::fs::read_to_string(kernel_arm64.join("apple_boot.rs")).unwrap();
-    let mut off = 0;
-    let mut apple_blocks = Vec::new();
-    while let Some(pos) = apple_src[off..].find("global_asm!(") {
-        let abs = off + pos;
-        let s = apple_src[abs..].find("r#\"").unwrap() + abs + 3;
-        let e = apple_src[s..].find("\"#").unwrap() + s;
-        apple_blocks.push(&apple_src[s..e]);
-        off = e + 2;
+    // Every raw-string global_asm! block under os/kernel/src/arch/arm64/, then the inline asm!
+    // instructions of its files. A sym operand is its symbol; a const operand takes a value of the
+    // kind the kernel gives it (0 for struct offsets and the rest). Each block runs for the generic
+    // boards and for Apple, where only entry.rs's boot-core `MKP_DROP_TO_EL1 boot=1` passes
+    // `.if {board_apple} && \boot`.
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let p = e.unwrap().path();
+            if p.is_dir() { rs_files(&p, out) } else if p.extension().is_some_and(|x| x == "rs") { out.push(p) }
+        }
     }
-    assert_eq!(apple_blocks.len(), 2);
-    assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &[Piece::Text(apple_blocks[0].into())], &[], false)
-        .expect("apple_boot.rs block 1");
-    let ab2_names: Vec<(String, u32)> = [
-        "tables", "switch", "high", "k_l2", "k_pages", "fdt_pages", "io",
-        "kernel_l1", "kernel_l2", "io_l1", "fdt_l2", "fdt",
-        "rx", "ro", "rw", "rx_block", "mair", "tcr", "sctlr",
-    ]
-    .iter()
-    .enumerate()
-    .map(|(i, s)| ((*s).to_string(), i as u32))
-    .collect();
-    let ab2_args = vec![
-        Arg::Sym(SymRef::Name("TABLES".into())),
-        Arg::Const(0x4000), Arg::Const(0x8000), Arg::Const(0xc000), Arg::Const(0x10000), Arg::Const(0x14000), Arg::Const(0x18000),
-        Arg::Const(2047), Arg::Const(1984), Arg::Const(2046), Arg::Const(1985), Arg::Const(0xffff_ffff_8200_0000u64 as i128),
-        Arg::Const(0x0040_0000_0000_0703), Arg::Const(0x0060_0000_0000_0783), Arg::Const(0x0060_0000_0000_0703),
-        Arg::Const(0x0040_0000_0000_0701), Arg::Const(0x0044_ff00), Arg::Const(0x0000_0005_b510_3510), Arg::Const(0x30d0_1805),
-    ];
-    let p = parse_template(&[apple_blocks[1]], &ab2_names, 0, ab2_args.len() as u32, false).unwrap();
-    assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &p, &ab2_args, false).expect("apple_boot.rs block 2");
-
-    // 3. vectors.rs, context.rs, kexec.rs, apple_aic.rs, pal_arm64.rs
-    let vec_tpl = extract_raw_asm("vectors.rs", "global_asm!(");
-    let p = parse_template(&[&vec_tpl], &[("frame".into(), 0), ("trap".into(), 1)], 0, 2, false).unwrap();
-    assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &p, &[Arg::Const(816), Arg::Sym(SymRef::Name("arm64_trap".into()))], false)
-        .expect("vectors.rs");
-
-    for (file, needle) in [
-        ("context.rs", "global_asm!("),
-        ("kexec.rs", "global_asm!("),
-        ("apple_aic.rs", "global_asm!("),
-        ("pal_arm64.rs", "global_asm!("),
-    ] {
-        let tpl = extract_raw_asm(file, needle);
-        assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &[Piece::Text(tpl)], &[], false)
-            .unwrap_or_else(|e| panic!("arm64 {file}: {e}"));
+    let kernel_arm64 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../os/kernel/src/arch/arm64");
+    let mut files = Vec::new();
+    rs_files(&kernel_arm64, &mut files);
+    files.sort();
+    let (mut blocks, mut entry, mut failed) = (0, 0, Vec::new());
+    for apple in [false, true] {
+        let guard = if apple { 0 } else { 0x1000 };
+        let value = |name: &str| -> i128 {
+            match name {
+                "board_apple" => apple as i128,
+                "image_flags" => if apple { 0xc } else { 0xa },
+                "sctlr_off" => 0x30d0_0800,
+                "sctlr_on" | "sctlr" => 0x30d0_1805,
+                "mair" => 0x0044_ff00,
+                "tcr" => 0x0000_0005_b510_3510,
+                "rx_attrs" => 0x0040_0000_0000_0700,
+                "ro_attrs" => 0x0060_0000_0000_0780,
+                "rw_attrs" => 0x0060_0000_0000_0700,
+                "l1_lo" => 0x1000, "l2_lo" => 0x2000, "l0_hi" => 0x6000,
+                "l1_k" => 0x7000, "l2_k" => 0x8000, "l3_k" => 0x9000,
+                "boot_stack_size" => (256 << 10) + guard,
+                "stack_size" => (64 << 10) + guard,
+                "max_cpus" => 64,
+                // apple_boot's 16 KiB tables
+                "switch" => 0x4000, "high" => 0x8000, "k_l2" => 0xc000,
+                "k_pages" => 0x10000, "fdt_pages" => 0x14000, "io" => 0x18000,
+                "kernel_l1" => 2047, "kernel_l2" => 1984, "io_l1" => 2046, "fdt_l2" => 1985,
+                "fdt" => 0xffff_ffff_8200_0000,
+                "rx" => 0x0040_0000_0000_0703, "ro" => 0x0060_0000_0000_0783, "rw" => 0x0060_0000_0000_0703,
+                "rx_block" => 0x0040_0000_0000_0701,
+                "frame" => 816,
+                "efault" => -14,
+                "eagain" => -11,
+                _ => 0,
+            }
+        };
+        for path in &files {
+            let src = std::fs::read_to_string(path).unwrap();
+            let file = path.strip_prefix(&kernel_arm64).unwrap().display().to_string();
+            // `global_asm!(r#"template"#, name = const .., name = sym ..)`; concat! templates are skipped
+            for (k, (at, open)) in src.match_indices("global_asm!(").enumerate() {
+                let Some(rest) = src[at + open.len()..].trim_start().strip_prefix("r#\"") else { continue };
+                let (tpl, tail) = rest.split_once("\"#").unwrap();
+                let mut depth = 0;
+                let mut operands = vec![String::new()];
+                for c in tail.chars() {
+                    match c {
+                        ')' if depth == 0 => break,
+                        ',' if depth == 0 => {
+                            operands.push(String::new());
+                            continue;
+                        }
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        _ => {}
+                    }
+                    operands.last_mut().unwrap().push(c);
+                }
+                let (mut names, mut args) = (Vec::new(), Vec::new());
+                for (name, operand) in operands.iter().filter_map(|o| o.split_once('=')) {
+                    let (name, operand) = (name.trim(), operand.trim());
+                    names.push((name.to_string(), args.len() as u32));
+                    args.push(match operand.strip_prefix("sym ") {
+                        Some(sym) => Arg::Sym(SymRef::Name(sym.rsplit("::").next().unwrap().trim().into())),
+                        None if operand.starts_with("const ") => Arg::Const(value(name)),
+                        None => panic!("{file}: operand `{name} = {operand}`"),
+                    });
+                }
+                blocks += 1;
+                let out = match parse_template(&[tpl], &names, 0, args.len() as u32, false)
+                    .and_then(|p| assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &p, &args, false).map_err(|e| e.to_string())) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        failed.push(format!("{file} global_asm! #{k} (apple: {apple}): {e}"));
+                        continue;
+                    }
+                };
+                if file == "entry.rs" {
+                    entry += 1;
+                    assert!(out.sections.iter().any(|s| s.name == ".head.text"));
+                    assert!(out.sections.iter().any(|s| s.name == ".text._start"));
+                    let refs = |name: &str| out.fixups.iter()
+                        .filter(|f| matches!(&f.target, Value::Sym(SymRef::Name(n), _) if n == name)).count();
+                    assert_eq!(refs("mkp_apple_read_ro_ranges"), apple as usize, "apple: {apple}");
+                    assert_eq!(refs("mkp_apple_root"), apple as usize, "apple: {apple}");
+                }
+            }
+        }
     }
+    assert!(failed.is_empty(), "{} of {blocks} blocks failed:\n{}", failed.len(), failed.join("\n"));
+    assert!(entry == 2 && blocks >= 2 * 10, "{entry} entry.rs runs, {blocks} blocks");
 
-    // 4. All inline ARM64 sysregs, dc/ic/tlbi, hvc/smc, barriers used in arm64 kernel files
+    // All inline ARM64 sysregs, dc/ic/tlbi, hvc/smc, barriers used in arm64 kernel files
     let inline_tpl = r#"
         mrs x0, cntfrq_el0
         isb
@@ -704,4 +752,283 @@ fn asm_all_real_kernel_arm64_blocks() {
     "#;
     assemble(TargetArch::Arm64, Format::Elf, Kind::Inline, &[Piece::Text(inline_tpl.into())], &[], false)
         .expect("arm64 inline kernel asm");
+}
+
+mod self_host {
+    use super::*;
+
+    fn source(path: &str) -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    // The inline and naked sites start with a comma-separated run of Rust string
+    // literals. Stop at the operand list, leaving placeholders to parse_template.
+    fn templates(path: &str, marker: &str) -> Vec<String> {
+        source(path).split(marker).skip(1).map(|mut rest| {
+            let mut lines = Vec::new();
+            while let Some(line) = rest.trim_start().strip_prefix('"') {
+                let (s, tail) = line.split_once('"').unwrap();
+                lines.push(s);
+                let Some(tail) = tail.trim_start().strip_prefix(',') else { break };
+                rest = tail;
+            }
+            assert!(!lines.is_empty(), "expected template in {path} after {marker}");
+            lines.join("\n").replace("\\n", "\n")
+        }).collect()
+    }
+
+    fn run(arch: TargetArch, format: Format, kind: Kind, src: &str, operands: &[(&str, Arg)]) -> Assembled {
+        let names: Vec<_> = operands.iter().enumerate().map(|(i, (s, _))| (s.to_string(), i as u32)).collect();
+        let args: Vec<_> = operands.iter().map(|(_, a)| a.clone()).collect();
+        let pieces = parse_template(&[src], &names, args.len() as u32, args.len() as u32, false).unwrap();
+        assemble_with_cfi(arch, format, kind, &pieces, &args, false)
+            .unwrap_or_else(|e| panic!("{arch:?} {format:?}: {e}\n{src}"))
+    }
+
+    fn sym(name: &str) -> Arg {
+        Arg::Sym(SymRef::Name(name.into()))
+    }
+
+    fn reg(n: u8) -> Arg {
+        Arg::Reg(PReg::int(n))
+    }
+
+    #[test]
+    fn heap_naked_trampolines() {
+        let heap = templates("compiler/src/inspect/heap.rs", "::naked_asm!(");
+        assert_eq!(heap.len(), 36);
+        for &arch in TEST_ARCHES {
+            let start = if arch.is_arm64() { 18 } else { 0 };
+            for src in &heap[start..start + 18] {
+                let cell = src.contains("{t}");
+                let operand = if cell { "t" } else { "f" };
+                let a = run(arch, Format::MachO, Kind::Global, src, &[(operand, sym(operand))]);
+                let kinds: Vec<_> = a.output.fixups.iter().map(|f| f.kind).collect();
+                match (arch.is_arm64(), cell) {
+                    (true, true) => assert_eq!(kinds, [FixKind::A64Page21, FixKind::A64Lo12 { scale: 3 }]),
+                    (true, false) => assert_eq!(kinds, [FixKind::A64Branch26]),
+                    (false, true) => assert_eq!(kinds, [FixKind::X64Rel32 { tail: 0 }]),
+                    (false, false) => assert_eq!(kinds, [FixKind::X64Branch32]),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_switches_and_seh() {
+        let path = "base/src/stack.rs";
+        let stack = templates(path, "::asm!(");
+        assert_eq!(stack.len(), 4);
+        for &arch in TEST_ARCHES {
+            let switch = &stack[usize::from(!arch.is_arm64())];
+            let a = run(arch, Format::Elf, Kind::Inline, switch, &[("sp", reg(8)), ("f", reg(9)), ("ret", reg(10))]);
+            assert!(a.output.fixups.is_empty(), "3f must resolve inside the block");
+            if !arch.is_arm64() {
+                let args = [("top", reg(8)), ("lo", reg(9)), ("base", reg(10)), ("last_frame", reg(11)), ("ret", reg(3))];
+                run(arch, Format::Coff, Kind::Inline, &stack[2], &args);
+                run(arch, Format::Elf, Kind::Inline, &stack[3], &[]);
+                for path in [path, "compiler/src/value_tests.rs"] {
+                    let seh = templates(path, "::global_asm!(");
+                    let a = run(arch, Format::Coff, Kind::Global, &seh[0], &[]);
+                    assert_eq!(a.output.seh.len(), 1);
+                    assert!(a.cfi.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_runtime_and_inspection() {
+        let inline = |path| templates(path, "::asm!(");
+        let alloc = inline("base/src/zone_alloc/arena.rs");
+        let tls = inline("compiler/src/os/tls.rs");
+        let jit = inline("compiler/src/jit.rs");
+        let heap = inline("compiler/src/inspect/heap.rs");
+        let threads = inline("compiler/src/inspect/threads.rs");
+        for &arch in TEST_ARCHES {
+            let args = [("", reg(8)), ("", reg(9)), ("", reg(10)), ("", reg(11))];
+            let one = |s: &str| run(arch, Format::Elf, Kind::Inline, s, &args);
+            if arch.is_arm64() {
+                run(arch, Format::MachO, Kind::Inline, &alloc[1], &[("t", reg(9)), ("k", reg(10)), ("v", reg(11))]);
+                for s in [&tls[1], &tls[2], &jit[1], &heap[0], &threads[0]] {
+                    one(s);
+                }
+                for path in ["compiler/src/os/fault.rs", "compiler/src/os/mem.rs", "backend/src/exec.rs", "codegen/src/interp.rs"] {
+                    for s in inline(path) {
+                        one(&s);
+                    }
+                }
+                let tier = inline("compiler/src/jit/tier_up.rs");
+                let a = run(arch, Format::MachO, Kind::Inline, &tier[0], &[("target", reg(9))]);
+                assert!(a.output.fixups.is_empty());
+                assert_eq!(a.output.sections[0].bytes.len(), 8);
+            } else {
+                for s in [&alloc[0], &tls[0], &jit[0], &heap[1], &threads[1], &threads[2], &threads[3], &threads[4]] {
+                    one(s);
+                }
+                one(&inline("compiler/std/core/arch/x86_64.rs")[0]);
+                let operands = [("rbp", reg(8)), ("poll", sym("poll"))];
+                let inline = run(arch, Format::Elf, Kind::Inline, &threads[5], &operands);
+                assert!(inline.cfi.is_empty());
+                assert_eq!(inline.inline_cfa_adjustments, [(1, 8), (5, 8), (17, -8), (18, -8)]);
+                // In a complete function the same adjustments have a known base.
+                let poll = format!(".cfi_startproc\n{}\n.cfi_endproc", threads[5]);
+                let a = run(arch, Format::Elf, Kind::Global, &poll, &operands);
+                assert_eq!(a.cfi[0].ops, [(1, CfiOp::DefCfaOffset(16)), (5, CfiOp::DefCfaOffset(24)),
+                    (17, CfiOp::DefCfaOffset(16)), (18, CfiOp::DefCfaOffset(8))]);
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_assembly_fixtures() {
+        let path = "compiler/src/aot_kernel_tests.rs";
+        let text = source(path);
+        let globals: Vec<_> = text.split("::global_asm!(r#\"").skip(1)
+            .map(|s| s.split_once("\"#").unwrap().0).collect();
+        assert_eq!(globals.len(), 19);
+        let naked = templates(path, "::naked_asm!(");
+        let inline = templates(path, "::asm!(");
+        for &arch in TEST_ARCHES {
+            let arm = arch.is_arm64();
+            let i = usize::from(!arm);
+            run(arch, Format::Elf, Kind::Inline, &inline[i], &[("", reg(8)), ("", sym("__bss_end"))]);
+            run(arch, Format::Elf, Kind::Global, &naked[i], &[]);
+            // The x64 startup uses a macro defined in the preceding global block.
+            for block in &globals {
+                if block.contains(".macro park_cpu") || block.contains("\n    b ") != arm {
+                    continue;
+                }
+                if block.contains("CFG_BYTES:") {
+                    let args = [("on", Arg::Const(1)), ("off", Arg::Const(0)), ("not_on", Arg::Const(0)), ("flags", Arg::Const(0xc))];
+                    let a = run(arch, Format::Elf, Kind::Object, block, &args);
+                    assert!(a.output.defs.iter().any(|d| d.name == "CFG_BYTES" && d.global));
+                    assert!(a.output.sections.iter().any(|s| s.bytes == [1, 0, 0, 0xc]));
+                    continue;
+                }
+                let src = if block.contains("park_cpu") { format!("{}\n{block}", globals[1]) } else { block.to_string() };
+                let a = run(arch, Format::Elf, Kind::Object, &src, &[]);
+                assert!(a.output.defs.iter().any(|d| d.name == "_start" && d.global));
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_and_backend_assembly_fixtures() {
+        let inline = |path| templates(path, "::asm!(");
+        let global = |path| templates(path, "::global_asm!(");
+        let lint = "compiler/src/check_lint_tests.rs";
+        for &arch in TEST_ARCHES {
+            let arm = arch.is_arm64();
+            let i = usize::from(arm);
+            let block = |s: &str, args: &[(&str, Arg)]| run(arch, Format::Elf, Kind::Inline, s, args);
+            let regs = [("", reg(10)), ("", reg(11))];
+            let backend = if arm { "backend/src/arm64.rs" } else { "backend/src/x64.rs" };
+            for s in inline(backend) {
+                block(&s, &[("catch", sym("catch_domain_frame"))]);
+            }
+            if arm {
+                for path in ["backend/tests/reg_pressure.rs", "compiler/tests/fp_env.rs", "compiler/tests/strict_errors/inline_asm.rs"] {
+                    for s in inline(path) {
+                        block(&s, &regs);
+                    }
+                }
+            } else {
+                for path in ["compiler/tests/global_asm_left_out/app/src/main.rs", "compiler/tests/global_asm_left_out/user/src/lib.rs"] {
+                    run(arch, Format::Elf, Kind::Global, &global(path)[0], &[]);
+                }
+                // Negative fixture: uses an AVX-512 VPOPCNTDQ op Relax deliberately leaves unsupported.
+                let wide = global("compiler/tests/global_asm_left_out/wide/src/lib.rs");
+                let pieces = parse_template(&[&wide[0]], &[], 0, 0, false).unwrap();
+                let e = assemble(arch, Format::Elf, Kind::Global, &pieces, &[], false).unwrap_err();
+                assert!(e.msg.contains("zmm registers need EVEX, which this instruction has no form for"), "{e}");
+                // Positive fixture: EVEX zmm loads/stores now assemble cleanly.
+                let avx = inline("compiler/tests/x86_avx512_detect_runs_asm.rs");
+                block(&avx[0], &[("src", reg(10)), ("dst", reg(11))]);
+            }
+            for s in ["", "nop", &inline(lint)[i]] {
+                block(s, &regs);
+            }
+            run(arch, Format::Elf, Kind::Global, &global(lint)[0], &[("a", Arg::Const(3)), ("f", sym("named_by_asm"))]);
+            run(arch, Format::Elf, Kind::Global, &global("compiler/tests/strict_errors/global_asm.rs")[0], &[]);
+            run(arch, Format::Elf, Kind::Global, ".p2align 2\nrestored_asm_label:\n  ret", &[]);
+            let barrier = templates("compiler/tests/barrier_live_values.rs", "asm!(");
+            block(&barrier[i], &[("i", reg(10)), ("o", reg(11))]);
+            for path in ["compiler/tests/live/m10_raw_asm/v0.rs", "compiler/tests/live/m10_raw_asm/v1.rs"] {
+                block(&inline(path)[i], &[("t", reg(8)), ("s", reg(9)), ("d", reg(10)), ("k", reg(11))]);
+            }
+            let comments = inline("compiler/tests/asm_comment_operand.rs");
+            for s in &comments[..5] {
+                block(s, &regs);
+            }
+            block(&comments[5 + i], &regs);
+            let goto = inline("compiler/tests/asm_goto_label.rs");
+            let labels = [("", sym(".Lfirst")), ("", sym(".Lsecond"))];
+            block(&goto[i], &[("", reg(8)), labels[0].clone(), labels[1].clone()]);
+            block(&goto[2 + i], &labels);
+            block(&goto[4 + i], &labels);
+            block(&inline("compiler/tests/n01_round35_asm_goto.rs")[i], &labels);
+        }
+    }
+
+    // Two entries exercise both PC-relative fixups at distinct locations.
+    // Optimized tests also check the full multi-megabyte pool layout.
+    const POOL_ENTRIES: u32 = if cfg!(debug_assertions) { 2 } else { 262144 };
+
+    // The interpreter global templates also use gsym! (Apple's leading
+    // underscore) and a two-instruction page-address macro.
+    fn glue(src: &str, index: usize, format: Format) -> String {
+        let body = src.split("std::arch::global_asm!(").nth(index + 1).unwrap().split_once("\n);").unwrap().0;
+        let mut lines = Vec::new();
+        let apple = format == Format::MachO;
+        for line in body.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with("//") || line.contains(" = sym ") {
+                continue;
+            }
+            if line.starts_with("concat!(") {
+                let (_, tail) = line.split_once("gsym!(\"").unwrap();
+                let (name, _) = tail.split_once('"').unwrap();
+                let name = if apple { format!("_{name}") } else { name.into() };
+                lines.push(if line.contains(".globl ") { format!(".globl {name}") }
+                    else if line.contains("\":\"") { format!("{name}:") }
+                    else { format!("  b {name}") });
+            } else if line.starts_with("adrp_add_x16!(") {
+                let name = line.split('"').nth(1).unwrap();
+                lines.push(if apple { format!("adrp x16, _{name}@PAGE\nadd x16, x16, _{name}@PAGEOFF") }
+                    else { format!("adrp x16, {name}\nadd x16, x16, :lo12:{name}") });
+            } else {
+                lines.push(line.strip_prefix('"').unwrap().strip_suffix("\",").unwrap().replace("\\\\", "\\"));
+            }
+        }
+        lines.join("\n").replace(".rept 262144", &format!(".rept {POOL_ENTRIES}"))
+    }
+
+    #[test]
+    fn interpreter_pools_and_calls() {
+        let interp = source("codegen/src/interp.rs");
+        for &arch in TEST_ARCHES {
+            for format in [Format::Elf, Format::MachO] {
+                let src = glue(&interp, usize::from(!arch.is_arm64()), format);
+                let a = run(arch, format, Kind::Global, &src, &[("enter", sym("enter")), ("resume_target", sym("resume_target"))]);
+                assert_eq!(a.output.defs.iter().filter(|d| d.global).count(), 5);
+                assert_eq!(a.output.fixups.len(), if arch.is_arm64() { 4 } else { 0 });
+                if arch.is_arm64() {
+                    let offset = |suffix| a.output.defs.iter().find(|d| d.name.ends_with(suffix)).unwrap().offset;
+                    assert_eq!(offset("relax_interp_call") - offset("relax_interp_pool"), POOL_ENTRIES * 8);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+    #[test]
+    fn static_entry_glue() {
+        let src = glue(&source("compiler/src/static_glue.rs"), 0, Format::MachO);
+        let args = ["table", "rt_compile", "rt_hot", "panic_site", "panic_bounds", "panic_impl", "resume"].map(|s| (s, sym(s)));
+        let a = run(TargetArch::Arm64, Format::MachO, Kind::Global, &src, &args);
+        let offset = |name| a.output.defs.iter().find(|d| d.name == name).unwrap().offset;
+        assert_eq!(offset("_relax_sg_lazy_entry") - offset("_relax_sg_stubs"), POOL_ENTRIES * 8);
+        assert_eq!(a.output.defs.iter().filter(|d| d.global).count(), 11);
+    }
 }

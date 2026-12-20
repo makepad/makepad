@@ -15,18 +15,19 @@ struct PadAdapter<'a, 'b> {
 
 impl<'a, 'b> Write for PadAdapter<'a, 'b> {
     fn write_str(&mut self, s: &str) -> Result {
-        let mut rest = s;
-        while !rest.is_empty() {
-            let line = match rest.find('\n') {
-                Some(i) => &rest[..i + 1],
-                None => rest,
-            };
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let mut end = start + 1;
+            while end < bytes.len() && bytes[end - 1] != b'\n' {
+                end += 1;
+            }
             if self.state.on_newline {
                 self.buf.write_str("    ")?;
             }
-            self.state.on_newline = line.ends_with('\n');
-            self.buf.write_str(line)?;
-            rest = &rest[line.len()..];
+            self.state.on_newline = bytes[end - 1] == b'\n';
+            self.buf.write_str(&s[start..end])?;
+            start = end;
         }
         Ok(())
     }
@@ -39,16 +40,74 @@ impl<'a, 'b> Write for PadAdapter<'a, 'b> {
     }
 }
 
-/// Runs `f` with a formatter that writes through a PadAdapter over `fmt`'s sink.
-fn padded(fmt: &mut Formatter<'_>, state: &mut PadState, f: &mut dyn FnMut(&mut Formatter<'_>) -> Result) -> Result {
-    let flags = fmt.flags;
-    let fill = fmt.fill;
-    let align = fmt.align;
-    let width = fmt.width;
-    let precision = fmt.precision;
-    let mut pad = PadAdapter { buf: &mut *fmt.buf, state };
-    let mut sub = Formatter { flags, fill, align, width, precision, buf: &mut pad };
-    f(&mut sub)
+#[derive(Copy, Clone)]
+enum Field<'a> {
+    Named(&'a str),
+    Tuple,
+    Entry,
+    Key,
+    Value,
+}
+
+impl Field<'_> {
+    fn write(self, fmt: &mut Formatter<'_>, first: bool, value: &dyn Debug, state: &mut PadState) -> Result {
+        let pretty = fmt.alternate();
+        // A map value continues its key's line, including the indentation state.
+        if !matches!(self, Field::Value) {
+            if first {
+                let prefix = match self {
+                    Field::Named(_) => if pretty { " {\n" } else { " { " },
+                    Field::Tuple => if pretty { "(\n" } else { "(" },
+                    _ => if pretty { "\n" } else { "" },
+                };
+                if !prefix.is_empty() {
+                    fmt.write_str(prefix)?;
+                }
+            } else if !pretty {
+                fmt.write_str(", ")?;
+            }
+            state.on_newline = true;
+        }
+
+        if pretty {
+            let mut pad = PadAdapter { buf: &mut *fmt.buf, state };
+            let mut sub = Formatter { buf: &mut pad, ..*fmt };
+            self.write_value(&mut sub, value, true)
+        } else {
+            self.write_value(fmt, value, false)
+        }
+    }
+
+    fn write_value(self, fmt: &mut Formatter<'_>, value: &dyn Debug, pretty: bool) -> Result {
+        if let Field::Named(name) = self {
+            fmt.write_str(name)?;
+            fmt.write_str(": ")?;
+        }
+        value.fmt(fmt)?;
+        if matches!(self, Field::Key) {
+            fmt.write_str(": ")
+        } else if pretty {
+            fmt.write_str(",\n")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn pretty_rest(fmt: &mut Formatter<'_>, close: &str) -> Result {
+    fmt.write_str("    ")?;
+    fmt.write_str("..\n")?;
+    fmt.write_str(close)
+}
+
+fn non_exhaustive(fmt: &mut Formatter<'_>, has_fields: bool, empty: &str, plain: &str, close: &str) -> Result {
+    if !has_fields {
+        fmt.write_str(empty)
+    } else if fmt.alternate() {
+        pretty_rest(fmt, close)
+    } else {
+        fmt.write_str(plain)
+    }
 }
 
 // ---------------------------------------------------------------- DebugStruct
@@ -67,52 +126,16 @@ pub(super) fn debug_struct_new<'a, 'b>(fmt: &'a mut Formatter<'b>, name: &str) -
 impl<'a, 'b: 'a> DebugStruct<'a, 'b> {
     pub fn field(&mut self, name: &str, value: &dyn Debug) -> &mut DebugStruct<'a, 'b> {
         if self.result.is_ok() {
-            self.result = if self.fmt.alternate() {
-                self.field_pretty(name, value)
-            } else {
-                let prefix = if self.has_fields { ", " } else { " { " };
-                self.field_plain(prefix, name, value)
-            };
+            let mut state = PadState { on_newline: true };
+            self.result = Field::Named(name).write(self.fmt, !self.has_fields, value, &mut state);
         }
         self.has_fields = true;
         self
     }
 
-    fn field_plain(&mut self, prefix: &str, name: &str, value: &dyn Debug) -> Result {
-        self.fmt.write_str(prefix)?;
-        self.fmt.write_str(name)?;
-        self.fmt.write_str(": ")?;
-        value.fmt(self.fmt)
-    }
-
-    fn field_pretty(&mut self, name: &str, value: &dyn Debug) -> Result {
-        if !self.has_fields {
-            self.fmt.write_str(" {\n")?;
-        }
-        let mut state = PadState { on_newline: true };
-        padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| {
-            w.write_str(name)?;
-            w.write_str(": ")?;
-            value.fmt(w)?;
-            w.write_str(",\n")
-        })
-    }
-
     pub fn finish_non_exhaustive(&mut self) -> Result {
         if self.result.is_ok() {
-            self.result = if self.has_fields {
-                if self.fmt.alternate() {
-                    let mut state = PadState { on_newline: true };
-                    match padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| w.write_str("..\n")) {
-                        Ok(()) => self.fmt.write_str("}"),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    self.fmt.write_str(", .. }")
-                }
-            } else {
-                self.fmt.write_str(" { .. }")
-            };
+            self.result = non_exhaustive(self.fmt, self.has_fields, " { .. }", ", .. }", "}");
         }
         self.result
     }
@@ -142,44 +165,16 @@ pub(super) fn debug_tuple_new<'a, 'b>(fmt: &'a mut Formatter<'b>, name: &str) ->
 impl<'a, 'b: 'a> DebugTuple<'a, 'b> {
     pub fn field(&mut self, value: &dyn Debug) -> &mut DebugTuple<'a, 'b> {
         if self.result.is_ok() {
-            self.result = if self.fmt.alternate() { self.field_pretty(value) } else { self.field_plain(value) };
+            let mut state = PadState { on_newline: true };
+            self.result = Field::Tuple.write(self.fmt, self.fields == 0, value, &mut state);
         }
         self.fields += 1;
         self
     }
 
-    fn field_plain(&mut self, value: &dyn Debug) -> Result {
-        let prefix = if self.fields == 0 { "(" } else { ", " };
-        self.fmt.write_str(prefix)?;
-        value.fmt(self.fmt)
-    }
-
-    fn field_pretty(&mut self, value: &dyn Debug) -> Result {
-        if self.fields == 0 {
-            self.fmt.write_str("(\n")?;
-        }
-        let mut state = PadState { on_newline: true };
-        padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| {
-            value.fmt(w)?;
-            w.write_str(",\n")
-        })
-    }
-
     pub fn finish_non_exhaustive(&mut self) -> Result {
         if self.result.is_ok() {
-            self.result = if self.fields > 0 {
-                if self.fmt.alternate() {
-                    let mut state = PadState { on_newline: true };
-                    match padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| w.write_str("..\n")) {
-                        Ok(()) => self.fmt.write_str(")"),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    self.fmt.write_str(", ..)")
-                }
-            } else {
-                self.fmt.write_str("(..)")
-            };
+            self.result = non_exhaustive(self.fmt, self.fields > 0, "(..)", ", ..)", ")");
         }
         self.result
     }
@@ -209,40 +204,24 @@ struct DebugInner<'a, 'b: 'a> {
 impl<'a, 'b: 'a> DebugInner<'a, 'b> {
     fn entry(&mut self, entry: &dyn Debug) {
         if self.result.is_ok() {
-            self.result = if self.fmt.alternate() { self.entry_pretty(entry) } else { self.entry_plain(entry) };
+            let mut state = PadState { on_newline: true };
+            self.result = Field::Entry.write(self.fmt, !self.has_fields, entry, &mut state);
         }
         self.has_fields = true;
     }
 
-    fn entry_plain(&mut self, entry: &dyn Debug) -> Result {
-        if self.has_fields {
-            self.fmt.write_str(", ")?;
-        }
-        entry.fmt(self.fmt)
-    }
-
-    fn entry_pretty(&mut self, entry: &dyn Debug) -> Result {
-        if !self.has_fields {
-            self.fmt.write_str("\n")?;
-        }
-        let mut state = PadState { on_newline: true };
-        padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| {
-            entry.fmt(w)?;
-            w.write_str(",\n")
-        })
-    }
-
-    fn non_exhaustive(&mut self) -> Result {
-        if self.has_fields {
-            if self.fmt.alternate() {
-                let mut state = PadState { on_newline: true };
-                padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| w.write_str("..\n"))
-            } else {
-                self.fmt.write_str(", ..")
+    fn finish(&mut self, close: &str, exhaustive: bool) -> Result {
+        if self.result.is_ok() && !exhaustive {
+            if self.has_fields && self.fmt.alternate() {
+                self.result = pretty_rest(self.fmt, close);
+                return self.result;
             }
-        } else {
-            self.fmt.write_str("..")
+            self.result = self.fmt.write_str(if self.has_fields { ", .." } else { ".." });
         }
+        if self.result.is_ok() {
+            self.result = self.fmt.write_str(close);
+        }
+        self.result
     }
 }
 
@@ -267,16 +246,10 @@ impl<'a, 'b: 'a> DebugSet<'a, 'b> {
         self
     }
     pub fn finish_non_exhaustive(&mut self) -> Result {
-        if self.inner.result.is_ok() {
-            self.inner.result = self.inner.non_exhaustive();
-        }
-        self.finish()
+        self.inner.finish("}", false)
     }
     pub fn finish(&mut self) -> Result {
-        if self.inner.result.is_ok() {
-            self.inner.result = self.inner.fmt.write_str("}");
-        }
-        self.inner.result
+        self.inner.finish("}", true)
     }
 }
 
@@ -301,16 +274,10 @@ impl<'a, 'b: 'a> DebugList<'a, 'b> {
         self
     }
     pub fn finish_non_exhaustive(&mut self) -> Result {
-        if self.inner.result.is_ok() {
-            self.inner.result = self.inner.non_exhaustive();
-        }
-        self.finish()
+        self.inner.finish("]", false)
     }
     pub fn finish(&mut self) -> Result {
-        if self.inner.result.is_ok() {
-            self.inner.result = self.inner.fmt.write_str("]");
-        }
-        self.inner.result
+        self.inner.finish("]", true)
     }
 }
 
@@ -342,7 +309,7 @@ impl<'a, 'b: 'a> DebugMap<'a, 'b> {
             if self.has_key {
                 crate::panicking::panic_str("attempted to begin a new map entry without completing the previous one");
             }
-            self.result = if self.fmt.alternate() { self.key_pretty(key) } else { self.key_plain(key) };
+            self.result = Field::Key.write(self.fmt, !self.has_fields, key, &mut self.state);
             if self.result.is_ok() {
                 self.has_key = true;
             }
@@ -350,38 +317,12 @@ impl<'a, 'b: 'a> DebugMap<'a, 'b> {
         self
     }
 
-    fn key_plain(&mut self, key: &dyn Debug) -> Result {
-        if self.has_fields {
-            self.fmt.write_str(", ")?;
-        }
-        key.fmt(self.fmt)?;
-        self.fmt.write_str(": ")
-    }
-
-    fn key_pretty(&mut self, key: &dyn Debug) -> Result {
-        if !self.has_fields {
-            self.fmt.write_str("\n")?;
-        }
-        self.state = PadState { on_newline: true };
-        padded(self.fmt, &mut self.state, &mut |w: &mut Formatter<'_>| {
-            key.fmt(w)?;
-            w.write_str(": ")
-        })
-    }
-
     pub fn value(&mut self, value: &dyn Debug) -> &mut DebugMap<'a, 'b> {
         if self.result.is_ok() {
             if !self.has_key {
                 crate::panicking::panic_str("attempted to format a map value before its key");
             }
-            self.result = if self.fmt.alternate() {
-                padded(self.fmt, &mut self.state, &mut |w: &mut Formatter<'_>| {
-                    value.fmt(w)?;
-                    w.write_str(",\n")
-                })
-            } else {
-                value.fmt(self.fmt)
-            };
+            self.result = Field::Value.write(self.fmt, false, value, &mut self.state);
             self.has_key = false;
         }
         self.has_fields = true;
@@ -397,19 +338,7 @@ impl<'a, 'b: 'a> DebugMap<'a, 'b> {
 
     pub fn finish_non_exhaustive(&mut self) -> Result {
         if self.result.is_ok() {
-            self.result = if self.has_fields {
-                if self.fmt.alternate() {
-                    let mut state = PadState { on_newline: true };
-                    match padded(self.fmt, &mut state, &mut |w: &mut Formatter<'_>| w.write_str("..\n")) {
-                        Ok(()) => self.fmt.write_str("}"),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    self.fmt.write_str(", ..}")
-                }
-            } else {
-                self.fmt.write_str("..}")
-            };
+            self.result = non_exhaustive(self.fmt, self.has_fields, "..}", ", ..}", "}");
         }
         self.result
     }

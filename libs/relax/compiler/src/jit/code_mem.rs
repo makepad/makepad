@@ -30,6 +30,7 @@ pub(super) fn code_as_now() -> Option<CodeKind> {
 /// callable address it takes (a fn pointer it makes), the data objects it names (their `syms`
 /// index: vtables, fn tables), the statics and thread-locals it names (their DefId), and its
 /// call-site notes (symbol ids). Each part is sorted and holds each id once.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct CodeRefs {
     pub(super) ids: Box<[u32]>,
     /// where `taken`, `data`, `statics` and `notes` start in `ids`
@@ -45,15 +46,15 @@ impl Span {
 
     fn is_present(self) -> bool { self.off != u32::MAX }
 
-    fn append(pool: &mut Vec<u32>, ids: &[u32]) -> Option<Self> {
+    fn append<T, I: Copy + Into<T>>(pool: &mut Vec<T>, ids: &[I]) -> Option<Self> {
         if ids.is_empty() { return Some(Self::EMPTY); }
         if pool.len().checked_add(ids.len())? >= u32::MAX as usize { return None; }
         let span = Self { off: pool.len() as u32, len: ids.len() as u32 };
-        pool.extend_from_slice(ids);
+        pool.extend(ids.iter().copied().map(Into::<T>::into));
         Some(span)
     }
 
-    fn slice(self, pool: &[u32]) -> &[u32] {
+    fn slice<T>(self, pool: &[T]) -> &[T] {
         &pool[self.off as usize..self.off as usize + self.len as usize]
     }
 }
@@ -90,6 +91,16 @@ pub(crate) struct RefList {
 }
 
 impl RefList {
+    pub(crate) fn reloc(&mut self, target: relax_backend::rir::Reloc, syms: &crate::syms::Syms) {
+        use relax_backend::rir::Reloc;
+        match target {
+            Reloc::Call(c) | Reloc::Body(c) | Reloc::Slot(c) => self.slot(c, false),
+            Reloc::Thunk(c) => self.slot(c, true),
+            Reloc::Sym(s) => self.sym_ref(s.id, syms),
+            _ => {}
+        }
+    }
+
     /// A relocation naming slot `c` (`taken`: as a callable address).
     pub(crate) fn slot(&mut self, c: u32, taken: bool) {
         self.slots.push(c);
@@ -98,33 +109,41 @@ impl RefList {
         }
     }
 
-    /// A relocation naming a symbol of kind `k`.
-    pub(crate) fn sym_ref(&mut self, id: u32, k: Option<&crate::syms::SymKind>) {
+    /// A relocation naming a symbol, including the vtable behind its made cell.
+    pub(crate) fn sym_ref(&mut self, id: u32, syms: &crate::syms::Syms) {
         use crate::syms::SymKind;
-        match k {
+        match syms.kind_ref(id) {
             Some(SymKind::Thunk(c)) => self.slot(*c, true),
             Some(SymKind::Data(i)) => self.data.push(*i),
+            // O3 can remove the trait object but keep its made-cell write.
+            // Linking that cell reconstructs the whole table, including its thunks.
+            Some(SymKind::Made(v)) => {
+                if let Some(SymKind::Data(i)) = syms.kind_ref(*v) {
+                    self.data.push(*i);
+                }
+            }
             Some(SymKind::Static(d) | SymKind::StaticAddr(d) | SymKind::ThreadLocal(d)) => self.statics.push(d.0),
             Some(SymKind::Note(_)) => self.notes.push(id),
             _ => {}
         }
     }
 
-    /// Append the five sorted sets and keep the scratch buffers for the next body.
+    /// Append the five sorted sets and keep the scratch buffers for the next
+    /// body. Leave every set available for an out-of-line record on overflow.
     pub(crate) fn append_to(&mut self, ids: &mut Vec<u32>) -> Option<RefsMeta> {
         let start = ids.len();
+        let mut end = start;
         let mut ends = [0; 4];
-        for (k, part) in [&mut self.slots, &mut self.taken, &mut self.data, &mut self.statics, &mut self.notes].into_iter().enumerate() {
-            if k > 0 { ends[k - 1] = (ids.len() - start) as u32; }
+        let mut parts = [&mut self.slots, &mut self.taken, &mut self.data, &mut self.statics, &mut self.notes];
+        for (k, part) in parts.iter_mut().enumerate() {
+            if k > 0 { ends[k - 1] = (end - start) as u32; }
             part.sort_unstable();
             part.dedup();
-            if !ids.len().checked_add(part.len()).is_some_and(|n| n < u32::MAX as usize) {
-                ids.truncate(start);
-                return None;
-            }
-            ids.append(part);
+            end = end.checked_add(part.len()).filter(|&n| n < u32::MAX as usize)?;
         }
-        let len = (ids.len() - start) as u32;
+        ids.reserve(end - start);
+        for part in parts { ids.append(part); }
+        let len = (end - start) as u32;
         Some(if len == 0 { RefsMeta::EMPTY } else { RefsMeta { off: start as u32, len, ends } })
     }
 
@@ -139,16 +158,8 @@ impl RefList {
 
 impl CodeRefs {
     pub(crate) fn of_relocs(u: &Unit, relocs: &[relax_backend::rir::RelocAt]) -> CodeRefs {
-        use relax_backend::rir::Reloc;
         let mut l = RefList::default();
-        for r in relocs {
-            match r.target {
-                Reloc::Call(c) | Reloc::Body(c) | Reloc::Slot(c) => l.slot(c, false),
-                Reloc::Thunk(c) => l.slot(c, true),
-                Reloc::Sym(s) => l.sym_ref(s.id, u.syms.kind_ref(s.id)),
-                _ => {}
-            }
-        }
+        for r in relocs { l.reloc(r.target, &u.syms); }
         CodeRefs::new(l)
     }
 
@@ -198,6 +209,8 @@ impl<'a> CodeRefsRef<'a> {
     }
 }
 
+type BodyDigest = (Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin);
+
 #[derive(Default)]
 pub struct CodeTables {
     /// (code start, code len, slot) of every code body ever installed, in address order
@@ -211,31 +224,30 @@ pub struct CodeTables {
     /// order, and nothing else keeps when each body went in. Written per install, never per call.
     pub(super) installs: Vec<(u32, u32)>,
     pub(super) next_install: u32,
-    /// the slots an O3 body inlined (fresh or from the cache), by code start: an inlined frame
+    /// the callees an O3 body inlined (fresh or from the cache), by code start: an inlined frame
     /// names its fn, `versions` its inliners
     inlined_spans: Vec<Span>,
-    inlined_pool: Vec<u32>,
-    inlined_unindexed: crate::fxhash::HashMap<u64, Box<[u32]>>,
-    /// the digest gate (gate.rs): what each code body was built from, by code start -- its own
-    /// lowering's digest and its inline contexts' (built, linked from the cache or the image)
-    pub(super) digests: crate::fxhash::HashMap<u64, std::sync::Arc<crate::gate::CodeDigest>>,
-    /// the install path, even when that path had no digest to keep
-    pub(super) digest_origin: crate::fxhash::HashMap<u64, crate::gate::DigestOrigin>,
+    inlined_pool: Vec<Callee>,
+    inlined_unindexed: crate::fxhash::HashMap<u64, Box<[Callee]>>,
+    /// One digest and its install path per body. An interpreter redirect
+    /// can have a digest without an entry in the native address index.
+    digests: Vec<Option<BodyDigest>>,
+    digests_unindexed: crate::fxhash::HashMap<u64, BodyDigest>,
     /// what each code body references, by code start, recorded at its install whatever made it
     /// (a build, the disk cache, the startup image, a forwarder): the real-time walk reads these
     refs_meta: Vec<RefsMeta>,
     refs_pool: Vec<u32>,
     refs_unindexed: crate::fxhash::HashMap<u64, CodeRefs>,
     /// unwind info (callee-saved register saves, frame size, landing stubs) by function start
-    pub unwind: crate::fxhash::HashMap<u64, UnwindInfo>,
+    unwind: Vec<Option<UnwindInfo>>,
+    /// A joined body has one index entry but two unwind starts.
+    part_unwind: crate::fxhash::HashMap<u64, UnwindInfo>,
     /// (owner start, part offset), sorted by owner. A joined body has one index entry.
     pub(super) parts: Vec<(u64, u32)>,
     /// unwind trailers of code installed from the startup image, read in place there (code
-    /// start, trailer address and length; ascending): parsed when a frame of that code
-    /// unwinds. `image_keeps` pins every contributing mapping.
-    pub(super) image_unwind: Vec<(u64, u64, u32)>,
-    // CRC and verification state of immutable snapshot trailers (0 unchecked, 1 valid, 2 invalid).
-    image_unwind_crc: crate::fxhash::HashMap<u64, (u32, AtomicU8)>,
+    /// start, trailer address, length and optional checksum; ascending): parsed when a frame
+    /// of that code unwinds. `image_keeps` pins every contributing mapping.
+    pub(super) image_unwind: Vec<(u64, u64, u32, Option<SnapshotCrc>)>,
     pub(super) image_keeps: Vec<std::sync::Arc<PcFiles>>,
     /// glue that calls out with a frame record (lazy and hot entries, `enter`, the TLS slow path,
     /// register-block trampolines): (start, len, fp - sp at its call, name)
@@ -247,35 +259,38 @@ pub struct CodeTables {
 
 impl CodeTables {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn install_body(
+    pub(super) fn install_body<T: Copy + Into<Callee>>(
         &mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>,
-        part: Option<(u32, UnwindInfo)>, kind: CodeKind, twin: bool, inlined: Option<&[u32]>,
-        digest: Option<(Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin)>,
-        refs: Option<CodeRefs>,
+        part: Option<(u32, UnwindInfo)>, kind: CodeKind, twin: bool, inlined: Option<&[T]>,
+        digest: Option<BodyDigest>, refs: Option<CodeRefs>, installed_ms: u32,
     ) {
-        self.add(at, len, id, unwind, part, kind, twin);
+        self.add_at(at, len, id, unwind, part, kind, twin, installed_ms);
         if let Some(inlined) = inlined { self.note_inlined(at, inlined); }
         if let Some((digest, origin)) = digest { self.note_digest(at, digest, origin); }
         if let Some(refs) = refs { self.note_refs(at, refs); }
     }
 
+    #[cfg(test)]
     pub(super) fn add(&mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>, part: Option<(u32, UnwindInfo)>, kind: CodeKind, twin: bool) {
+        self.add_at(at, len, id, unwind, part, kind, twin, crate::clock::ms_since_start() as u32);
+    }
+
+    fn add_at(&mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>,
+        part: Option<(u32, UnwindInfo)>, kind: CodeKind, twin: bool, installed_ms: u32) {
         // identity state (panics and faults walk it): the tables are the program's
         let _k = crate::zone_alloc::kept();
         if twin {
             self.twins.insert(at);
         }
-        if let Some(i) = unwind {
-            self.unwind.insert(at, i.clone());
-        }
         if let Some((off, i)) = part {
-            self.unwind.insert(at + off as u64, i.clone());
+            self.part_unwind.insert(at + off as u64, i.clone());
             self.note_part(at, off);
         }
-        let install = (self.next_install, crate::clock::ms_since_start() as u32);
+        let install = (self.next_install, installed_ms);
         self.next_install += 1;
         let k = self.insertion_point(at);
         self.insert_entry(k, (at, len, id), kind, install, RefsMeta::ABSENT, Span::ABSENT);
+        self.unwind[k] = unwind.clone();
         if let Some(inlined) = self.inlined_unindexed.remove(&at) {
             self.set_inlined(k, at, &inlined);
         }
@@ -290,18 +305,28 @@ impl CodeTables {
     }
 
     fn index_of(&self, at: u64) -> Option<usize> {
+        // Equal starts insert newest first. Only a unique tail can skip the search.
+        let n = self.index.len();
+        if n != 0 && self.index[n - 1].0 == at && (n == 1 || self.index[n - 2].0 < at) {
+            return Some(n - 1);
+        }
         let k = self.index.partition_point(|x| x.0 < at);
         self.index.get(k).filter(|x| x.0 == at).map(|_| k)
     }
 
     fn insert_entry(&mut self, k: usize, entry: (u64, u32, u32), kind: CodeKind, install: (u32, u32), refs: RefsMeta, inlined: Span) {
+        let digest = self.digests_unindexed.remove(&entry.0);
         if k == self.index.len() {
+            self.digests.push(digest);
+            self.unwind.push(None);
             self.index.push(entry);
             self.kinds.push(kind.pack());
             self.installs.push(install);
             self.refs_meta.push(refs);
             self.inlined_spans.push(inlined);
         } else {
+            self.digests.insert(k, digest);
+            self.unwind.insert(k, None);
             self.index.insert(k, entry);
             self.kinds.insert(k, kind.pack());
             self.installs.insert(k, install);
@@ -341,10 +366,22 @@ impl CodeTables {
     }
 
     /// If the whole batch cannot use u32 offsets, reserve only as individual spans fit.
-    fn reserve_batch_pool(pool: &mut Vec<u32>, add: usize) -> bool {
+    fn reserve_batch_pool<T>(pool: &mut Vec<T>, add: usize) -> bool {
         if !pool.len().checked_add(add).is_some_and(|end| end < u32::MAX as usize) { return false; }
         Self::reserve_batch(pool, add, 4096);
         true
+    }
+
+    pub(crate) fn reserve_prelinked(&mut self, n: usize, trailers: usize) {
+        let _k = crate::zone_alloc::kept();
+        Self::reserve_batch(&mut self.index, n, 1024);
+        Self::reserve_batch(&mut self.kinds, n, 1024);
+        Self::reserve_batch(&mut self.installs, n, 1024);
+        Self::reserve_batch(&mut self.digests, n, 1024);
+        Self::reserve_batch(&mut self.unwind, n, 1024);
+        Self::reserve_batch(&mut self.refs_meta, n, 1024);
+        Self::reserve_batch(&mut self.inlined_spans, n, 1024);
+        Self::reserve_batch(&mut self.image_unwind, trailers, 1024);
     }
 
     pub(crate) fn install_prelinked_batch(&mut self, batch: &crate::cache::PrelinkBatch, all_survived: bool, fns: &crate::conc::AppendVec<FnEntry>) {
@@ -368,11 +405,6 @@ impl CodeTables {
                 && order.windows(2).all(|w| batch.slots[w[0]].at < batch.slots[w[1]].at)
         };
         let _k = crate::zone_alloc::kept();
-        Self::reserve_batch(&mut self.index, n, 1024);
-        Self::reserve_batch(&mut self.kinds, n, 1024);
-        Self::reserve_batch(&mut self.installs, n, 1024);
-        Self::reserve_batch(&mut self.refs_meta, n, 1024);
-        Self::reserve_batch(&mut self.inlined_spans, n, 1024);
         let mut refs = if all_survived { batch.refs_pool.len() } else { 0 };
         let mut inlined = 0;
         let mut trailers = 0;
@@ -386,7 +418,7 @@ impl CodeTables {
                 trailers += 1 + usize::from(magic == relax_backend::rir::UNWIND_MAGIC_PART as u8);
             }
         }
-        Self::reserve_batch(&mut self.image_unwind, trailers, 1024);
+        self.reserve_prelinked(n, trailers);
         let refs_fit = Self::reserve_batch_pool(&mut self.refs_pool, refs);
         let inlined_fit = Self::reserve_batch_pool(&mut self.inlined_pool, inlined);
         let refs_base = if all_survived && refs_fit {
@@ -425,20 +457,20 @@ impl CodeTables {
                         if !self.inlined_unindexed.is_empty() { self.inlined_unindexed.remove(&s.at); }
                         span
                     }
-                    None => { self.inlined_unindexed.insert(s.at, ids.into()); Span::ABSENT }
+                    None => { self.inlined_unindexed.insert(s.at, ids.iter().copied().map(Callee::from_slot).collect()); Span::ABSENT }
                 }
             } else {
                 Span::ABSENT
             };
             self.insert_entry(k, (s.at, s.len, s.id), super::startup::image_code_kind(s),
                 (base_seq + img_idx as u32, now_ms), m, inlined);
-            if !batch.sandbox_free && matches!(fns[s.id as usize].key, FnKey::Sandbox(_)) { self.twins.insert(s.at); }
+            if !batch.sandbox_free && matches!(*fns[s.id as usize].key(), FnKey::Sandbox(_)) { self.twins.insert(s.at); }
             if batch.pre_split_trailers {
                 if !s.trailer.is_empty() {
-                    self.add_snapshot_trailer(s.at, s.trailer, s.trailer_crc32);
+                    self.add_image_unwind_in_kept(s.at, s.trailer, s.trailer_crc32);
                 }
                 if let Some((off, bytes)) = s.part_trailer {
-                    self.add_snapshot_trailer(s.at + u64::from(off), bytes, s.part_trailer_crc32);
+                    self.add_image_unwind_in_kept(s.at + u64::from(off), bytes, s.part_trailer_crc32);
                     self.note_part_in_kept(s.at, off);
                 }
                 self.keep_mapping(&s.pc, &mut last_keep);
@@ -492,109 +524,116 @@ impl CodeTables {
         }
     }
 
-    /// The slots inlined by the body at `start`: bodies built in this run (from their RIR,
+    /// The callees inlined by the body at `start`: bodies built in this run (from their RIR,
     /// O3 bodies from their own list), or O3 bodies linked from the cache or startup image.
     /// An empty record means the body inlined nothing. Other linked code has no record.
-    pub fn inlined_at(&self, start: u64) -> Option<&[u32]> {
+    pub(crate) fn inlined_at(&self, start: u64) -> Option<&[Callee]> {
         if let Some(span) = self.index_of(start).map(|k| self.inlined_spans[k]).filter(|s| s.is_present()) {
             return Some(span.slice(&self.inlined_pool));
         }
         self.inlined_unindexed.get(&start).map(|b| &b[..])
     }
 
-    pub(super) fn note_inlined(&mut self, start: u64, inlined: &[u32]) {
+    pub(super) fn note_inlined<T: Copy + Into<Callee>>(&mut self, start: u64, inlined: &[T]) {
         let _k = crate::zone_alloc::kept();
         if let Some(k) = self.index_of(start) {
             self.set_inlined(k, start, inlined);
         } else {
-            self.inlined_unindexed.insert(start, inlined.into());
+            self.inlined_unindexed.insert(start, inlined.iter().copied().map(Into::into).collect());
         }
     }
 
-    fn set_inlined(&mut self, k: usize, start: u64, inlined: &[u32]) {
+    fn set_inlined<T: Copy + Into<Callee>>(&mut self, k: usize, start: u64, inlined: &[T]) {
         self.inlined_spans[k] = match Span::append(&mut self.inlined_pool, inlined) {
             Some(span) => { self.inlined_unindexed.remove(&start); span }
-            None => { self.inlined_unindexed.insert(start, inlined.into()); Span::ABSENT }
+            None => { self.inlined_unindexed.insert(start, inlined.iter().copied().map(Into::into).collect()); Span::ABSENT }
         };
     }
 
-    /// The digests the code body at `start` was built from (gate.rs).
+    pub(super) fn unwind_at(&self, base: u64) -> Option<&UnwindInfo> {
+        self.index_of(base).and_then(|i| self.unwind[i].as_ref()).or_else(|| self.part_unwind.get(&base))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unwind_starts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.index.iter().zip(&self.unwind).filter_map(|(e, u)| u.as_ref().map(|_| e.0))
+            .chain(self.part_unwind.keys().copied())
+    }
+
+    fn digest_entry(&self, start: u64) -> Option<&BodyDigest> {
+        match self.index_of(start) {
+            Some(i) => self.digests[i].as_ref(),
+            None => self.digests_unindexed.get(&start),
+        }
+    }
+
+    fn digest_entries(&self) -> impl Iterator<Item = (u64, &BodyDigest)> {
+        self.index.iter().zip(&self.digests).filter_map(|(e, d)| Some((e.0, d.as_ref()?)))
+            .chain(self.digests_unindexed.iter().map(|(&at, d)| (at, d)))
+    }
+
     pub(crate) fn digest_at(&self, start: u64) -> Option<std::sync::Arc<crate::gate::CodeDigest>> {
-        self.digests.get(&start).cloned()
+        self.digest_entry(start)?.0.clone()
     }
 
     pub(crate) fn digest_origin_at(&self, start: u64) -> Option<crate::gate::DigestOrigin> {
-        self.digest_origin.get(&start).copied()
+        Some(self.digest_entry(start)?.1)
     }
 
     pub(super) fn note_digest(&mut self, start: u64, d: Option<std::sync::Arc<crate::gate::CodeDigest>>, origin: crate::gate::DigestOrigin) {
-        if !crate::gate::keeping() {
-            return;
-        }
-        let _k = crate::zone_alloc::kept();
-        self.digest_origin.insert(start, origin);
-        match d {
-            Some(d) => self.digests.insert(start, d),
-            None => self.digests.remove(&start),
-        };
+        if crate::gate::keeping() { self.store_digest(start, (d, origin)); }
     }
 
-    /// The digest gate lets go of the bodies no slot runs and no rollback restores: the digests
-    /// and install paths of every code start outside `active_starts` go. A patch compares only
-    /// the digest of the code a slot runs now (gate::running) or comes back to. Everything a
-    /// frame still in an old body needs stays: its index entry, kind and install, its references
-    /// (the real-time walk reads a replaced body's), its unwind info, parts and inlined slots.
-    /// Returns (entries dropped, their approximate bytes).
+    pub(super) fn store_digest(&mut self, start: u64, entry: BodyDigest) {
+        if let Some(i) = self.index_of(start) {
+            self.digests[i] = Some(entry);
+        } else {
+            let _k = crate::zone_alloc::kept();
+            self.digests_unindexed.insert(start, entry);
+        }
+    }
+
+    /// Keep code and unwind data for retired frames. Only active and
+    /// rollback bodies still need their digest and install path.
     pub(crate) fn retire_superseded(&mut self, active_starts: &crate::fxhash::HashSet<u64>) -> (usize, usize) {
         let (mut n, mut bytes) = (0usize, 0usize);
-        self.digests.retain(|at, d| {
-            let keep = active_starts.contains(at);
-            if !keep {
+        let mut retire = |at: &u64, entry: &BodyDigest| {
+            if active_starts.contains(at) { return false; }
+            n += 1;
+            if let Some(d) = &entry.0 {
                 n += 1;
-                bytes += std::mem::size_of::<(u64, std::sync::Arc<crate::gate::CodeDigest>)>();
-                if std::sync::Arc::strong_count(d) == 1 { bytes += d.heap_bytes(); }
+                if std::sync::Arc::strong_count(d) == 1 {
+                    bytes += std::mem::size_of::<crate::gate::CodeDigest>() + d.heap_bytes();
+                }
             }
-            keep
-        });
-        self.digest_origin.retain(|at, _| {
-            let keep = active_starts.contains(at);
-            if !keep {
-                n += 1;
-                bytes += std::mem::size_of::<(u64, crate::gate::DigestOrigin)>();
-            }
-            keep
-        });
-        let _k = crate::zone_alloc::kept();
-        if self.digests.capacity() > 2 * self.digests.len() + 1024 { self.digests.shrink_to_fit(); }
-        if self.digest_origin.capacity() > 2 * self.digest_origin.len() + 1024 { self.digest_origin.shrink_to_fit(); }
+            true
+        };
+        for (body, entry) in self.index.iter().zip(&mut self.digests) {
+            if entry.as_ref().is_some_and(|d| retire(&body.0, d)) { *entry = None; }
+        }
+        self.digests_unindexed.retain(|at, d| !retire(at, d));
         (n, bytes)
     }
 
-    /// (code starts with digests, with install paths): the settle sweep's measure of what
-    /// `retire_superseded` could let go.
     pub(crate) fn digest_counts(&self) -> (usize, usize) {
-        (self.digests.len(), self.digest_origin.len())
+        self.digest_entries().fold((0, 0), |(n, paths), (_, d)| (n + usize::from(d.0.is_some()), paths + 1))
     }
 
-    /// The code starts whose digests still hold one as taken at lowering (gate::Dg::Taken): the
-    /// work of `gate::compact_taken_digests`.
     pub(crate) fn taken_digest_starts(&self) -> Vec<u64> {
-        self.digests.iter().filter(|(_, d)| d.holds_taken()).map(|(&at, _)| at).collect()
+        self.digest_entries().filter_map(|(at, d)| d.0.as_ref()?.holds_taken().then_some(at)).collect()
     }
 
-    /// The body at `start` keeps `d` in place of its digests (their resolved form); a body whose
-    /// digests went meanwhile takes none.
     pub(crate) fn replace_digest(&mut self, start: u64, d: std::sync::Arc<crate::gate::CodeDigest>) {
-        if let Some(e) = self.digests.get_mut(&start) {
-            *e = d;
-        }
+        let entry = match self.index_of(start) {
+            Some(i) => self.digests[i].as_mut(),
+            None => self.digests_unindexed.get_mut(&start),
+        };
+        if let Some((Some(old), _)) = entry { *old = d; }
     }
 
-    /// The body at `start` holds digests `d` whether or not this run keeps them (gate::keeping).
     #[cfg(test)]
     pub(crate) fn set_digest(&mut self, start: u64, d: std::sync::Arc<crate::gate::CodeDigest>, origin: crate::gate::DigestOrigin) {
-        self.digests.insert(start, d);
-        self.digest_origin.insert(start, origin);
+        self.store_digest(start, (Some(d), origin));
     }
 
     /// memory report (RELAX_MEM_REPORT): the side tables by code start
@@ -603,17 +642,21 @@ impl CodeTables {
         fn table<V>(m: &crate::fxhash::HashMap<u64, V>) -> usize { m.capacity() * (size_of::<(u64, V)>() + 1) }
         let inlined = self.inlined_spans.capacity() * size_of::<Span>() + self.inlined_pool.capacity() * 4
             + table(&self.inlined_unindexed) + self.inlined_unindexed.values().map(|v| v.len() * 4).sum::<usize>();
-        let digests = table(&self.digests) + self.digests.values().map(|d| size_of::<crate::gate::CodeDigest>() + 16 + d.heap_bytes()).sum::<usize>();
-        let taken = self.digests.values().filter(|d| d.holds_taken()).count();
+        let (count, paths) = self.digest_counts();
+        let held = || self.digest_entries().filter_map(|(_, d)| d.0.as_ref());
+        let digests = self.digests.capacity() * size_of::<Option<BodyDigest>>() + table(&self.digests_unindexed)
+            + held().map(|d| size_of::<crate::gate::CodeDigest>() + 16 + d.heap_bytes()).sum::<usize>();
+        let taken = held().filter(|d| d.holds_taken()).count();
         let refs = self.refs_meta.capacity() * size_of::<RefsMeta>() + self.refs_pool.capacity() * 4
             + table(&self.refs_unindexed) + self.refs_unindexed.values().map(|r| r.ids.len() * 4).sum::<usize>();
-        let unwind = table(&self.unwind) + self.unwind.values().map(|i| i.saved.len() * 4 + (i.pads.len() + i.staged.len()) * 8).sum::<usize>();
+        let infos = || self.unwind.iter().flatten().chain(self.part_unwind.values());
+        let unwind = self.unwind.capacity() * size_of::<Option<UnwindInfo>>() + table(&self.part_unwind)
+            + infos().map(|i| i.saved.len() * 4 + (i.pads.len() + i.staged.len()) * 8).sum::<usize>();
         vec![
-            (format!("code tables: inlined slots by code start ({})", self.inlined_spans.iter().filter(|s| s.is_present()).count() + self.inlined_unindexed.len()), inlined as u64),
-            (format!("code tables: digests ({}; {} still as taken at lowering)", self.digests.len(), taken), digests as u64),
-            (format!("code tables: digest install paths ({})", self.digest_origin.len()), table(&self.digest_origin) as u64),
+            (format!("code tables: inlined callees by code start ({})", self.inlined_spans.iter().filter(|s| s.is_present()).count() + self.inlined_unindexed.len()), inlined as u64),
+            (format!("code tables: digests ({count} of {paths} install paths, {taken} as taken at lowering)"), digests as u64),
             (format!("code tables: references ({})", self.refs_meta.iter().filter(|m| m.is_present()).count() + self.refs_unindexed.len()), refs as u64),
-            (format!("code tables: unwind info ({})", self.unwind.len()), unwind as u64),
+            (format!("code tables: unwind info ({})", infos().count()), unwind as u64),
         ]
     }
 
@@ -644,6 +687,19 @@ impl CodeTables {
         }
     }
 
+    /// Record the checked pool edges directly in the resident PC table.
+    pub(super) fn note_pool_refs(&mut self, start: u64, refs: &mut RefList) {
+        let _k = crate::zone_alloc::kept();
+        if let Some(k) = self.index_of(start) {
+            if let Some(meta) = refs.append_to(&mut self.refs_pool) {
+                self.refs_meta[k] = meta;
+                self.refs_unindexed.remove(&start);
+                return;
+            }
+        }
+        self.note_refs(start, CodeRefs::new(std::mem::take(refs)));
+    }
+
     fn set_refs(&mut self, k: usize, start: u64, refs: CodeRefs) {
         self.refs_meta[k] = match Span::append(&mut self.refs_pool, &refs.ids) {
             Some(span) => {
@@ -652,16 +708,6 @@ impl CodeTables {
             }
             None => { self.refs_unindexed.insert(start, refs); RefsMeta::ABSENT }
         };
-    }
-
-    /// The starts of every slot's code bodies in the index, in one pass (for a walk that visits
-    /// many slots: `bodies_of` scans the whole index per slot).
-    pub(crate) fn starts_by_slot(&self) -> crate::fxhash::HashMap<u32, Vec<u64>> {
-        let mut m: crate::fxhash::HashMap<u32, Vec<u64>> = Default::default();
-        for e in &self.index {
-            m.entry(e.2).or_default().push(e.0);
-        }
-        m
     }
 
     /// Every code body of slot `id` in the index: (start, len, kind), in address order.
@@ -677,9 +723,9 @@ impl CodeTables {
 
     fn add_image_trailers_in_kept(&mut self, at: u64, len: u32, trailer: &'static [u8], pc_map: &PcMap, last_keep: &mut *const PcFiles) {
         if let Some((host, part)) = relax_backend::rir::split_unwind_region(trailer, len) {
-            self.add_image_unwind_in_kept(at, host);
+            self.add_image_unwind_in_kept(at, host, None);
             if let Some((off, p)) = part {
-                self.add_image_unwind_in_kept(at + off as u64, p);
+                self.add_image_unwind_in_kept(at + off as u64, p, None);
                 self.note_part_in_kept(at, off);
             }
             self.keep_mapping(pc_map, last_keep);
@@ -698,20 +744,13 @@ impl CodeTables {
         }
     }
 
-    fn add_snapshot_trailer(&mut self, at: u64, bytes: &'static [u8], checksum: Option<u32>) {
-        self.add_image_unwind_in_kept(at, bytes);
-        if let Some(crc) = checksum {
-            self.image_unwind_crc.insert(at, (crc, AtomicU8::new(0)));
-        }
-    }
-
     pub(crate) fn attach_snapshot_deps(&mut self, start: u64, refs: RefList, inlined: Option<&[u32]>) {
         self.note_refs(start, CodeRefs::new(refs));
         if let Some(ids) = inlined { self.note_inlined(start, ids); }
     }
 
-    fn add_image_unwind_in_kept(&mut self, at: u64, trailer: &'static [u8]) {
-        let e = (at, trailer.as_ptr() as u64, trailer.len() as u32);
+    fn add_image_unwind_in_kept(&mut self, at: u64, trailer: &'static [u8], checksum: Option<u32>) {
+        let e = (at, trailer.as_ptr() as u64, trailer.len() as u32, checksum.map(SnapshotCrc::new));
         if self.image_unwind.last().map_or(true, |l| l.0 < at) {
             self.image_unwind.push(e);
         } else {
@@ -756,7 +795,7 @@ impl CodeTables {
         if let Some((start, _, _)) = self.entry_at(pc) {
             let base = self.function_base(start, pc);
             let off = (ret - base) as u32;
-            let info = match self.unwind.get(&base) {
+            let info = match self.unwind_at(base) {
                 Some(i) => i.fp_from_sp(off, sp),
                 None => self.image_unwind_at(base).ok_or("its code has no unwind info")?.fp_from_sp(off, sp),
             };
@@ -768,7 +807,7 @@ impl CodeTables {
     pub(super) fn saved_regs_at(&self, pc: u64) -> Option<(u64, Vec<u32>)> {
         let (start, _, _) = self.entry_at(pc)?;
         let base = self.function_base(start, pc);
-        match self.unwind.get(&base) {
+        match self.unwind_at(base) {
             Some(i) => Some((base, i.saved.to_vec())),
             None => self.image_unwind_at(base).map(|i| (base, i.saved.into_vec())),
         }
@@ -777,16 +816,98 @@ impl CodeTables {
     /// The unwind info of the startup image code at `start` (its trailer, parsed now).
     pub(super) fn image_unwind_at(&self, start: u64) -> Option<relax_backend::rir::UnwindInfo> {
         let k = self.image_unwind.partition_point(|x| x.0 < start);
-        let &(at, t, n) = self.image_unwind.get(k)?;
+        let &(at, t, n, ref checksum) = self.image_unwind.get(k)?;
         if at != start {
             return None;
         }
-        if let Some((crc, state)) = self.image_unwind_crc.get(&at) {
+        if let Some(check) = checksum {
             let bytes = unsafe { std::slice::from_raw_parts(t as *const u8, n as usize) };
-            if !valid_snapshot_crc(bytes, *crc, state) { return None; }
+            if !check.valid(bytes) { return None; }
         }
         unsafe { relax_backend::rir::read_unwind_info(t, n as u64) }
     }
+
+    /// Registers one published pool batch that occupies [span.0, span.1): its bodies' code ranges,
+    /// kinds and owned unwind records (a joined body's part too) and its glue frames. Fresh code
+    /// memory holds no registered range, so each list takes the batch as one run in address order:
+    /// one rotation per list, never an insertion per body. Every allocation comes before the first
+    /// change, so an error changes nothing. Earlier versions' entries stay until the unit goes.
+    fn add_pool_batch(&mut self, span: (u64, u64), bodies: Vec<PoolEntry>, glue: &[(u64, u32, u32, &'static str)], installed_ms: u32) -> Result<(), &'static str> {
+        let (lo, hi) = span;
+        let ordered = |a: (u64, u32), b: u64| a.0.checked_add(u64::from(a.1)).is_some_and(|end| end <= b);
+        let k = self.index.partition_point(|x| x.0 < lo);
+        let g = self.glue.partition_point(|x| x.0 < lo);
+        let p = self.parts.partition_point(|x| x.0 < lo);
+        let overlaps = k.checked_sub(1).is_some_and(|j| !ordered((self.index[j].0, self.index[j].1), lo))
+            || self.index.get(k).is_some_and(|x| x.0 < hi)
+            || g.checked_sub(1).is_some_and(|j| !ordered((self.glue[j].0, self.glue[j].1), lo))
+            || self.glue.get(g).is_some_and(|x| x.0 < hi)
+            || self.parts.get(p).is_some_and(|x| x.0 < hi);
+        if overlaps {
+            return Err("a registered code range overlaps the batch");
+        }
+        let m = bodies.len();
+        let parts = bodies.iter().filter(|b| b.part.is_some()).count();
+        let twins = bodies.iter().filter(|b| b.twin).count();
+        let seq = self.next_install;
+        let next = u32::try_from(m).ok().and_then(|m| seq.checked_add(m)).ok_or("install numbers are exhausted")?;
+        // identity state (panics and faults walk it): the tables are the program's
+        let _k = crate::zone_alloc::kept();
+        let full = |_| "no memory for the batch's entries";
+        self.index.try_reserve(m).map_err(full)?;
+        self.kinds.try_reserve(m).map_err(full)?;
+        self.installs.try_reserve(m).map_err(full)?;
+        self.digests.try_reserve(m).map_err(full)?;
+        self.unwind.try_reserve(m).map_err(full)?;
+        self.refs_meta.try_reserve(m).map_err(full)?;
+        self.inlined_spans.try_reserve(m).map_err(full)?;
+        self.parts.try_reserve(parts).map_err(full)?;
+        self.part_unwind.try_reserve(parts).map_err(full)?;
+        self.twins.try_reserve(twins).map_err(full)?;
+        self.glue.try_reserve(glue.len()).map_err(full)?;
+        self.next_install = next;
+        for (j, b) in bodies.into_iter().enumerate() {
+            if b.twin {
+                self.twins.insert(b.at);
+            }
+            if let Some((off, part)) = b.part {
+                self.part_unwind.insert(b.at + u64::from(off), part);
+                self.parts.push((b.at, off));
+            }
+            let digest = self.digests_unindexed.remove(&b.at);
+            self.digests.push(digest);
+            self.index.push((b.at, b.len, b.id));
+            self.kinds.push(b.kind.pack());
+            self.installs.push((seq + j as u32, installed_ms));
+            self.unwind.push(Some(b.unwind));
+            self.refs_meta.push(RefsMeta::ABSENT);
+            self.inlined_spans.push(Span::ABSENT);
+        }
+        self.glue.extend_from_slice(glue);
+        self.index[k..].rotate_right(m);
+        self.kinds[k..].rotate_right(m);
+        self.installs[k..].rotate_right(m);
+        self.digests[k..].rotate_right(m);
+        self.unwind[k..].rotate_right(m);
+        self.refs_meta[k..].rotate_right(m);
+        self.inlined_spans[k..].rotate_right(m);
+        self.parts[p..].rotate_right(parts);
+        self.glue[g..].rotate_right(glue.len());
+        Ok(())
+    }
+}
+
+/// One body of a published pool batch for the code tables (`publish_pool_batch`): its final
+/// range, slot and kind, and owned copies of its unwind records (a joined body's part with its
+/// offset), never views of the bytes it was loaded from.
+pub(super) struct PoolEntry {
+    at: u64,
+    len: u32,
+    id: u32,
+    kind: CodeKind,
+    twin: bool,
+    unwind: UnwindInfo,
+    part: Option<(u32, UnwindInfo)>,
 }
 
 /// Lowering runs on `&Unit` (phase B2): every Unit state it changes is behind interior
@@ -799,6 +920,399 @@ pub(super) fn _assert_unit_sync() {
 
 pub(super) unsafe fn write_bytes(addr: u64, b: &[u8]) {
     std::ptr::copy_nonoverlapping(b.as_ptr(), addr as *mut u8, b.len());
+}
+
+/// The instruction set of the code this process runs.
+#[cfg(target_arch = "aarch64")]
+const HOST_ARCH: relax_backend::asm::TargetArch = relax_backend::asm::TargetArch::Arm64;
+#[cfg(not(target_arch = "aarch64"))]
+const HOST_ARCH: relax_backend::asm::TargetArch = relax_backend::asm::TargetArch::X64;
+
+/// What one piece of a pool batch is to the code tables.
+#[derive(Clone, Copy, Debug)]
+pub enum PoolCodeKind {
+    /// A slot's body. Its unlinked bytes end in its unwind trailer (a joined body's two), which must
+    /// describe its code: the tables index the body and keep owned copies of its records.
+    Body { id: u32, kind: CodeKind, twin: bool },
+    /// Glue that calls out with a frame record (`frame`: fp - sp at its call): the tables keep it.
+    Glue { frame: u32, name: &'static str },
+    /// Code no frame stays in (a thunk, a stub, a wrapper that tail-calls): no table entry.
+    Jump,
+}
+
+/// One unlinked piece of a pool batch: its bytes, relocations and what their locals are bound to.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolCode<'a> {
+    pub kind: PoolCodeKind,
+    pub code: &'a [u8],
+    pub relocs: &'a [relax_pool_wire::WireReloc],
+    pub binds: &'a [pool_layout::Bind],
+    pub align: u64,
+    pub group: Option<u32>,
+}
+
+/// Where `publish_pool_batch` puts a batch's code.
+#[derive(Clone, Copy, Debug)]
+pub enum PoolTarget<'a> {
+    /// A code reservation of its own, held by the result and given back on any error.
+    Reserve,
+    /// A subrange of a region the caller owns (a unit's code window, `Unit::pool_window`), bumped
+    /// from `next` up to `end` and counted in `used`. Every batch shares the region's one OS code
+    /// mapping and the bounds the fault handler, watchdog, sampler and unwinder already know. The
+    /// region keeps the memory: code only grows, and a refused batch leaves its subrange unnamed.
+    /// `seal`: the region is a sealed band (`Unit::sealed_window`): the batch takes whole pages
+    /// of it where pages are what seals (`os::mem::Seal::Pages`), and is published by
+    /// `os::mem::seal_and_sync_code_pages`, so a slot's thunk head may branch straight to it.
+    Window { next: &'a AtomicU64, end: u64, used: &'a AtomicU64, seal: bool },
+}
+
+/// A batch for `publish_pool_batch`, with the receiver's singleton targets.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolBatch<'a> {
+    pub code: &'a [PoolCode<'a>],
+    pub target: PoolTarget<'a>,
+    pub tls_key: Option<crate::cache::pool_reloc::Key>,
+    pub tls_slow: Option<u64>,
+    pub resume: Option<u64>,
+    /// Pages of their own for each revocable group (`pool_layout::LayoutRequest::separate_groups`).
+    pub separate_groups: Option<u64>,
+    /// The batch relies on W^X (no page writable and executable at once): refused where the host
+    /// cannot give it.
+    pub strict_wx: bool,
+    /// Fill workers: each writes its own disjoint range.
+    pub workers: usize,
+}
+
+/// A published batch. The code tables name its memory, and frames may still run it after a newer
+/// version replaces it: its owner holds `memory` as long as the unit.
+#[must_use = "dropping the memory frees code the code tables still name"]
+#[derive(Debug)]
+pub struct PublishedPoolBatch {
+    /// The batch's own reservation (`PoolTarget::Reserve`); None in a window, whose owner holds it.
+    pub memory: Option<os::mem::CodeReservation>,
+    /// The first address of the batch's range; `len` bytes from here hold its code and islands.
+    pub base: u64,
+    /// The final address of each piece, in batch order.
+    pub at: Vec<u64>,
+    pub len: u64,
+    pub islands: usize,
+    pub passes: u32,
+    /// Published sealed (`PoolTarget::Window::seal`): a thunk head may branch straight to it.
+    pub sealed: bool,
+}
+
+/// The step of a publication that executable memory refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolPublishStage {
+    Reserve,
+    Write,
+    Sync,
+}
+
+/// Why a pool batch was not published. Whatever the step, nothing of it stays: no reservation, no
+/// code tables entry, no address handed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolPublishError {
+    Cancelled,
+    /// The host cannot give what the batch relies on.
+    Unsupported(&'static str),
+    /// Piece `item`'s unwind records are missing or do not fit its code.
+    Unwind { item: u32, what: &'static str },
+    /// A relocation of piece `item` was refused: checked before reserving, patched at its final pc.
+    Reloc { item: u32, err: crate::cache::pool_reloc::RelocError },
+    Layout(pool_layout::LayoutError),
+    /// Executable memory refused a step. `at`: the dropped reservation's base (0: none yet).
+    Mem { stage: PoolPublishStage, err: os::mem::CodeMemError, at: u64 },
+    /// A fill worker panicked.
+    Worker,
+    /// The code tables refused the entries (no memory, or a registered range overlaps the batch).
+    Tables(&'static str),
+}
+
+impl std::fmt::Display for PoolPublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PoolPublishError::Cancelled => f.write_str("cancelled"),
+            PoolPublishError::Unsupported(what) => write!(f, "this host cannot give {what}"),
+            PoolPublishError::Unwind { item, what } => write!(f, "piece {item}: {what}"),
+            PoolPublishError::Reloc { item, err } => write!(f, "piece {item}: relocation refused ({err:?})"),
+            PoolPublishError::Layout(e) => write!(f, "placement: {e}"),
+            PoolPublishError::Mem { stage, err, at } => write!(f, "{stage:?} of code memory at {at:#x}: {err}"),
+            PoolPublishError::Worker => f.write_str("a fill worker panicked"),
+            PoolPublishError::Tables(what) => write!(f, "code tables: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for PoolPublishError {}
+
+fn layout_err(e: pool_layout::LayoutError) -> PoolPublishError {
+    match e {
+        pool_layout::LayoutError::Cancelled => PoolPublishError::Cancelled,
+        e => PoolPublishError::Layout(e),
+    }
+}
+
+/// A body's unwind records: its own and a joined body's part with its offset.
+type PoolUnwind = (UnwindInfo, Option<(u32, UnwindInfo)>);
+
+/// A piece's code length and, for a body, its unwind records, checked against the code they
+/// describe before anything may run it.
+fn pool_unwind(item: u32, c: &PoolCode<'_>) -> Result<(usize, Option<PoolUnwind>), PoolPublishError> {
+    let bad = |what| PoolPublishError::Unwind { item, what };
+    let (text, unwind) = match c.kind {
+        PoolCodeKind::Body { .. } => {
+            let s = relax_backend::rir::split_unwind_info(c.code);
+            let host = s.host.ok_or(bad("a body without its unwind record"))?;
+            let host_len = s.part.as_ref().map_or(s.code_len, |p| p.0 as usize);
+            check_frame(&host, host_len).map_err(bad)?;
+            if let Some((off, part)) = &s.part {
+                check_frame(part, s.code_len - *off as usize).map_err(bad)?;
+            }
+            (s.code_len, Some((host, s.part)))
+        }
+        PoolCodeKind::Glue { .. } | PoolCodeKind::Jump => (c.code.len(), None),
+    };
+    if text == 0 || u32::try_from(text).is_err() {
+        return Err(bad("code of no or too many bytes"));
+    }
+    Ok((text, unwind))
+}
+
+/// Whether a function's unwind record fits the `len` bytes of its code: every return and landing
+/// offset inside it and every saved register a real one.
+fn check_frame(info: &UnwindInfo, len: usize) -> Result<(), &'static str> {
+    let len = len as u64;
+    if info.pads.iter().any(|&(ret, pad)| u64::from(ret) > len || u64::from(pad) >= len) {
+        return Err("a landing pad outside its function");
+    }
+    if info.staged.iter().any(|&(ret, _)| u64::from(ret) > len) {
+        return Err("a staged call outside its function");
+    }
+    if info.saved.iter().any(|&r| r & 0x7f >= 32) {
+        return Err("a saved register that does not exist");
+    }
+    Ok(())
+}
+
+/// Publishes one pool batch (the v3 linker contract, steps 4 to 7). It checks every piece's unwind
+/// records and relocations, takes code memory from the batch's target (a fresh `try_reserve_code`
+/// or a subrange of the caller's window), places the batch at its final addresses
+/// (`pool_layout::plan_link`), fills disjoint ranges through the private writable view with every
+/// field linked for its final pc, makes the instruction cache see every changed span
+/// (`try_sync_icache_all`), and only then registers the bodies' code ranges, owned unwind records
+/// and glue frames in one sorted batch. Nothing may point at the code before it returns Ok. On any
+/// error no entry and no address is left behind: a reservation drops, a window subrange stays
+/// unnamed.
+pub fn publish_pool_batch(
+    tables: &std::sync::RwLock<CodeTables>, batch: &PoolBatch<'_>, cancel: &dyn relax_pool_wire::Cancel,
+) -> Result<PublishedPoolBatch, PoolPublishError> {
+    link_pool_batch(Some(tables), batch, cancel)
+}
+
+/// Demand holds its own checked unwind records until the owner wins the
+/// slot. Leave the synchronized range unnamed until that transaction.
+pub(super) fn link_pool_batch(
+    tables: Option<&std::sync::RwLock<CodeTables>>, batch: &PoolBatch<'_>, cancel: &dyn relax_pool_wire::Cancel,
+) -> Result<PublishedPoolBatch, PoolPublishError> {
+    use pool_layout::{Item, LayoutError, LayoutRequest};
+    let arch = HOST_ARCH;
+    let caps = os::mem::code_mem_caps();
+    if batch.strict_wx && !caps.strict_wx {
+        return Err(PoolPublishError::Unsupported("strict W^X"));
+    }
+    if !caps.checked_sync {
+        return Err(PoolPublishError::Unsupported("a checked instruction-cache sync"));
+    }
+    // Everything that needs no memory first.
+    let n = batch.code.len();
+    let (mut texts, mut sites) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let mut registration = tables.map(|tables| (tables, Vec::with_capacity(n)));
+    for (k, c) in batch.code.iter().enumerate() {
+        if cancel.cancelled() {
+            return Err(PoolPublishError::Cancelled);
+        }
+        let item = u32::try_from(k).map_err(|_| PoolPublishError::Layout(LayoutError::Overflow))?;
+        let (text, unwind) = pool_unwind(item, c)?;
+        crate::cache::pool_reloc::validate_relocs(arch, &c.code[..text], c.relocs, c.binds.len() as u64)
+            .map_err(|err| PoolPublishError::Reloc { item, err })?;
+        sites.push(pool_layout::sites_of(arch, item, c.relocs, c.binds, batch.tls_slow, batch.resume).map_err(layout_err)?);
+        texts.push(text);
+        if let Some((_, unwinds)) = &mut registration { unwinds.push(unwind); }
+    }
+    let items: Vec<Item<'_>> = batch.code.iter().zip(&texts).zip(&sites)
+        .map(|((c, &text), sites)| Item { len: text as u64, align: c.align, group: c.group, sites }).collect();
+    // The bound holds an island for every branch; the plan takes what it needs of it.
+    let need = pool_layout::bound(arch, &items, batch.separate_groups, cancel).map_err(layout_err)?;
+    let overflow = PoolPublishError::Layout(LayoutError::Overflow);
+    let window = pool_layout::addressing_window(arch);
+    if cancel.cancelled() {
+        return Err(PoolPublishError::Cancelled);
+    }
+    let refused = |err| PoolPublishError::Mem { stage: PoolPublishStage::Reserve, err, at: 0 };
+    let (memory, base, size) = match batch.target {
+        PoolTarget::Reserve => {
+            let size = need.checked_next_multiple_of(os::mem::page_size()).ok_or(overflow)?.min(window);
+            let memory = os::mem::try_reserve_code(usize::try_from(size).map_err(|_| overflow)?, 0).map_err(refused)?;
+            let base = memory.base();
+            (Some(memory), base, size)
+        }
+        PoolTarget::Window { next, end, used, seal } => {
+            // Each item's padding is in the bound, so any start the islands accept will do. A
+            // batch that seals pages has its pages to itself.
+            let page = if seal && os::mem::seal_kind() == os::mem::Seal::Pages { os::mem::page_size() } else { 1 };
+            let align = batch.code.iter().map(|c| c.align).max().unwrap_or(1).max(pool_layout::ISLAND_ALIGN).max(page);
+            let size = need.min(window).checked_next_multiple_of(page).ok_or(overflow)?;
+            let base = try_bump(next, size, align, end).ok_or(refused(os::mem::CodeMemError::OutOfMemory))?;
+            used.fetch_add(size, Ordering::Relaxed);
+            jit_obs().note_exec_range(base, base + size);
+            (None, base, size)
+        }
+    };
+    let sealed = matches!(batch.target, PoolTarget::Window { seal: true, .. });
+    let end = base.checked_add(size).ok_or(overflow)?;
+    let req = LayoutRequest { arch, base, end, separate_groups: batch.separate_groups, items: &items };
+    let plan = pool_layout::plan_link(&req, cancel).map_err(layout_err)?;
+    // Both staged and immediately registered batches need ordered,
+    // disjoint ranges, including glue and jump pieces.
+    let hi = base.checked_add(plan.len).ok_or(overflow)?;
+    let mut previous = base;
+    for (&at, &text) in plan.at.iter().zip(&texts) {
+        let end = at.checked_add(text as u64).ok_or(overflow)?;
+        if at < base || end > hi { return Err(PoolPublishError::Tables("an entry outside its batch")); }
+        if at < previous { return Err(PoolPublishError::Tables("the batch's entries are out of address order")); }
+        previous = end;
+    }
+    let ranges = plan.fill_ranges(batch.workers);
+    let fill = |r: &pool_layout::FillRange| {
+        let mut linked = Ok(());
+        // SAFETY: the range lies in this batch's fresh reservation, which no thread runs before it is published.
+        let wrote = unsafe { os::mem::try_fill_code(r.rx, r.len as usize, |rw| linked = fill_pool_range(&plan, batch, &texts, &sites, r, rw)) };
+        wrote.map_err(|err| PoolPublishError::Mem { stage: PoolPublishStage::Write, err, at: base })?;
+        linked
+    };
+    let filled = if ranges.len() == 1 {
+        fill(&ranges[0])
+    } else {
+        let fill = &fill;
+        crate::pool::scope(|scope| {
+            let workers: Vec<_> = ranges[1..].iter().map(|r| scope.spawn(move || fill(r))).collect();
+            let mut result = fill(&ranges[0]);
+            for w in workers {
+                let r = w.join().unwrap_or(Err(PoolPublishError::Worker));
+                result = result.and(r);
+            }
+            result
+        })
+    };
+    filled?;
+    let spans: Vec<(u64, usize)> = ranges.iter().map(|r| (r.rx, r.len as usize)).collect();
+    let synced = if sealed {
+        if cancel.cancelled() {
+            return Err(PoolPublishError::Cancelled);
+        }
+        // SAFETY: [base, base + size) is this unpublished batch's own: its filled code, the
+        // rest never written.
+        unsafe { os::mem::seal_and_sync_code_pages(base, size as usize) }
+    } else {
+        // SAFETY: every span is filled code of this unpublished batch.
+        unsafe { os::mem::try_sync_icache_all(&spans, cancel) }
+    };
+    synced.map_err(|err| match err {
+        os::mem::CodeMemError::Cancelled => PoolPublishError::Cancelled,
+        err => PoolPublishError::Mem { stage: PoolPublishStage::Sync, err, at: base },
+    })?;
+    if cancel.cancelled() {
+        return Err(PoolPublishError::Cancelled);
+    }
+    if let Some((tables, unwinds)) = registration {
+        let (mut bodies, mut glue) = (Vec::new(), Vec::new());
+        for (k, (c, unwind)) in batch.code.iter().zip(unwinds).enumerate() {
+            let (at, len) = (plan.at[k], texts[k] as u32);
+            match (c.kind, unwind) {
+                (PoolCodeKind::Body { id, kind, twin }, Some((unwind, part))) => bodies.push(PoolEntry { at, len, id, kind, twin, unwind, part }),
+                (PoolCodeKind::Glue { frame, name }, _) => glue.push((at, len, frame, name)),
+                _ => {}
+            }
+        }
+        tables.write().unwrap_or_else(|e| e.into_inner())
+            .add_pool_batch((base, hi), bodies, &glue, crate::clock::ms_since_start() as u32)
+            .map_err(PoolPublishError::Tables)?;
+    }
+    Ok(PublishedPoolBatch { memory, base, at: plan.at, len: plan.len, islands: plan.islands.len(), passes: plan.passes, sealed })
+}
+
+/// `link_pool_batch` into `sealed` (a unit's sealed band, `Unit::sealed_window`) when there is one
+/// with room for the batch, else (or when the OS refused the seal's protection change) into
+/// `batch.target`.
+pub(super) fn link_sealed_first(
+    tables: Option<&std::sync::RwLock<CodeTables>>, sealed: Option<PoolTarget<'_>>, batch: &PoolBatch<'_>, cancel: &dyn relax_pool_wire::Cancel,
+) -> Result<PublishedPoolBatch, PoolPublishError> {
+    use os::mem::CodeMemError::{OutOfMemory, ProtectFailed};
+    if let Some(target) = sealed {
+        match link_pool_batch(tables, &PoolBatch { target, ..*batch }, cancel) {
+            Err(PoolPublishError::Mem { stage: PoolPublishStage::Reserve, err: OutOfMemory, .. })
+            | Err(PoolPublishError::Mem { stage: PoolPublishStage::Sync, err: ProtectFailed, .. }) => {}
+            published => return published,
+        }
+    }
+    link_pool_batch(tables, batch, cancel)
+}
+
+/// Writes one fill range: each piece's code linked at its final address, each island, and trap
+/// bytes in every gap, so no byte of the reservation is left as it was.
+fn fill_pool_range(
+    plan: &pool_layout::LinkPlan, batch: &PoolBatch<'_>, texts: &[usize], sites: &[Vec<pool_layout::Site>],
+    r: &pool_layout::FillRange, rw: &mut [u8],
+) -> Result<(), PoolPublishError> {
+    use crate::cache::pool_reloc::{patch_reloc_with_scratch, Receiver};
+    const ISLAND: usize = pool_layout::ISLAND_SIZE as usize;
+    // int3 / udf #0
+    let trap = if plan.arch == relax_backend::asm::TargetArch::X64 { 0xcc } else { 0 };
+    let island = |rw: &mut [u8], cur: &mut usize, i: u32| {
+        let island = plan.islands[i as usize];
+        let off = (island.at - r.rx) as usize;
+        rw[*cur..off].fill(trap);
+        rw[off..off + ISLAND].copy_from_slice(&pool_layout::island_code(plan.arch, island.target));
+        *cur = off + ISLAND;
+    };
+    let mut cur = 0;
+    let mut islands = r.islands.clone().peekable();
+    let (mut relocs, mut locals, mut patches) = (Vec::new(), Vec::new(), Vec::new());
+    for k in r.items.clone() {
+        let (c, at, text) = (&batch.code[k as usize], plan.at[k as usize], texts[k as usize]);
+        while let Some(i) = islands.next_if(|&i| plan.islands[i as usize].at < at) {
+            island(rw, &mut cur, i);
+        }
+        let off = (at - r.rx) as usize;
+        rw[cur..off].fill(trap);
+        let dest = &mut rw[off..off + text];
+        dest.copy_from_slice(&c.code[..text]);
+        plan.link_inputs_into(k, c.relocs, c.binds, &sites[k as usize], &mut relocs, &mut locals).map_err(layout_err)?;
+        let receiver = Receiver { locals: &locals, tls_key: batch.tls_key, tls_slow: batch.tls_slow, resume: batch.resume };
+        patch_reloc_with_scratch(plan.arch, dest, at, &relocs, &receiver, &mut patches)
+            .map_err(|err| PoolPublishError::Reloc { item: k, err })?;
+        cur = off + text;
+    }
+    for i in islands {
+        island(rw, &mut cur, i);
+    }
+    rw[cur..].fill(trap);
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct FarBranches(std::cell::RefCell<crate::fxhash::HashMap<u64, u64>>);
+
+impl FarBranches {
+    fn resolve(&self, u: &Unit, kind: relax_backend::rir::RelocKind, target: u64, pc: u64) -> Option<u64> {
+        if let Some(&v) = self.0.borrow().get(&target) {
+            if relax_backend::rir::branch_reaches(kind, pc, v) { return Some(v); }
+        }
+        let v = u.veneer(kind, target, pc)?;
+        self.0.borrow_mut().insert(target, v);
+        Some(v)
+    }
 }
 
 impl Unit {
@@ -818,7 +1332,8 @@ impl Unit {
 
     /// Code in reach of the branch at `pc` that jumps to `target` (a host function, a runtime
     /// entry, a thunk past an arm64 `bl`'s 128 MB): the last veneer placed for `target` while it is
-    /// in reach, else a new one from the code area, which is next to the code being linked.
+    /// in reach, else a new one from the code area. A large snapshot can put
+    /// its earliest branches out of range even of a freshly allocated veneer.
     pub(crate) fn veneer(&self, kind: relax_backend::rir::RelocKind, target: u64, pc: u64) -> Option<u64> {
         let mut m = self.veneers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&v) = m.get(&target) {
@@ -827,18 +1342,27 @@ impl Unit {
             }
         }
         let v = self.emit_code(&x64::veneer(target), "relax::veneer");
+        if !relax_backend::rir::branch_reaches(kind, pc, v) { return None; }
         crate::zone_alloc::kept_with(|| m.insert(target, v));
         Some(v)
+    }
+
+    /// One ordered link pass can reference the same external target thousands
+    /// of times. Reuse its placement without taking the unit lock at each site.
+    /// Keep checking reach from the actual instruction, including mixed widths.
+    pub(crate) fn far_branch_resolver(&self) -> impl FnMut(relax_backend::rir::RelocKind, u64, u64) -> Option<u64> + '_ {
+        let placed = FarBranches::default();
+        move |kind, target, pc| placed.resolve(self, kind, target, pc)
     }
 
     /// Installs an index entry through the production table writer for the contention test.
     #[cfg(test)]
     pub(crate) fn index_code(&mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>, part: Option<(u32, UnwindInfo)>) {
         let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
-        let twin = matches!(self.fns[id as usize].key, FnKey::Sandbox(_));
+        let twin = matches!(*self.fns[id as usize].key(), FnKey::Sandbox(_));
         {
             let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
-            tables.install_body(at, len, id, unwind, part, kind, twin, None, None, None);
+            tables.install_body::<Callee>(at, len, id, unwind, part, kind, twin, None, None, None, crate::clock::ms_since_start() as u32);
         }
         self.notify_code_indexed(id, len, kind);
     }
@@ -846,10 +1370,19 @@ impl Unit {
     /// Notifies the flight recorder and any viewing profiler after releasing the code tables.
     pub(super) fn notify_code_indexed(&self, id: u32, len: u32, kind: CodeKind) {
         crate::inspect::flightrec::jit_install(id, len, kind.tier, kind.origin);
+        if crate::inspect::pstream::viewing() { self.notify_viewer(id, len, kind); }
+    }
+
+    pub(super) fn notify_linked_code(&self, rows: &[(u32, u32, CodeKind)]) {
+        crate::inspect::flightrec::jit_install_batch(rows);
         if crate::inspect::pstream::viewing() {
-            let src = crate::inspect::codever::fn_lines(self, id).and_then(|(f, lo, _)| self.prog.file_paths.get(f as usize).map(|p| format!("{}:{}", p, lo))).unwrap_or_default();
-            crate::inspect::pstream::jit_install(&self.fns[id as usize].name, src, id, len, kind.tier, kind.origin);
+            for &(id, len, kind) in rows { self.notify_viewer(id, len, kind); }
         }
+    }
+
+    fn notify_viewer(&self, id: u32, len: u32, kind: CodeKind) {
+        let src = crate::inspect::codever::fn_lines(self, id).and_then(|(f, lo, _)| self.prog.file_paths.get(f as usize).map(|p| format!("{}:{}", p, lo))).unwrap_or_default();
+        crate::inspect::pstream::jit_install(&self.fns[id as usize].name(), src, id, len, kind.tier, kind.origin);
     }
 
     /// The kind of new code for slot `id` when its install path did not say (`code_as`): what
@@ -857,7 +1390,7 @@ impl Unit {
     pub(super) fn default_code_kind(&self, id: u32) -> CodeKind {
         // (not the O3 mark: it stays set over later installs; O3 installs say what they are)
         let f = &self.fns[id as usize];
-        let t = if f.rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
+        let t = if f.meta().rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
         CodeKind::new(t, origin::FRESH)
     }
 
@@ -887,11 +1420,38 @@ impl Unit {
     }
 
     pub(crate) fn emit_linked(&self, code: &[u8], relocs: &[relax_backend::rir::RelocAt]) -> Result<u64, String> {
+        self.emit_linked_mut(&mut code.to_vec(), relocs)
+    }
+
+    /// The caller can discard this text on a failed relocation. Write executable
+    /// memory only after every field has been patched for its final address.
+    pub(super) fn emit_linked_mut(&self, code: &mut [u8], relocs: &[relax_backend::rir::RelocAt]) -> Result<u64, String> {
         let at = self.code_bump(WIN_CODE, code.len() as u64, code_start_align());
-        let mut c = code.to_vec();
-        self.link_code(&mut c, at, relocs)?;
-        unsafe { os::mem::write_code(at, &c) };
+        self.link_code(code, at, relocs)?;
+        unsafe { os::mem::write_code(at, code) };
         crate::coverage::installed(self, at, relocs);
+        Ok(at)
+    }
+
+    /// Only the executable prefix enters the code window. A failed link
+    /// abandons the reservation without registering or publishing it.
+    pub(super) fn emit_stored(&self, code: &[u8], relocs: &[relax_backend::rir::RelocAt], turn: &LinkTurn, defer: bool) -> Result<u64, String> {
+        let align = code_start_align();
+        let at = self.code_bump(WIN_CODE, code.len() as u64, align);
+        let rw = os::mem::code_alias(at, code.len());
+        // SAFETY: this is a fresh, committed and unpublished bump interval.
+        // Its writable view is exclusive until relocation has completed.
+        let dest = unsafe { std::slice::from_raw_parts_mut(rw as *mut u8, code.len()) };
+        dest.copy_from_slice(code);
+        relax_backend::rir::link_with(dest, at, relocs, &|r| self.env.reloc_value(r), &|k, t, pc| turn.far.resolve(self, k, t, pc))?;
+        if defer {
+            // SAFETY: this exact code_bump reservation is now complete.
+            unsafe { turn.wrote_body(self, at, code.len(), align) };
+        } else {
+            // SAFETY: the RX interval aliases the complete, relocated body.
+            unsafe { os::mem::flush_code(at, code.len()) };
+            crate::coverage::installed(self, at, relocs);
+        }
         Ok(at)
     }
 
@@ -977,29 +1537,29 @@ impl Unit {
     /// runs now. Owner thread.
     pub(crate) fn borrow_twin(&mut self, id: u32) -> Option<u64> {
         let f = &self.fns[id as usize];
-        if f.compiled || f.build_err.is_some() || !f.twin_ran.load(Ordering::Relaxed) || !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..)) {
+        if f.is_compiled() || f.meta().build_err.is_some() || !f.is_twin_ran(Ordering::Relaxed) || !matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..)) {
             return None;
         }
-        if f.borrowed {
+        if f.is_borrowed() {
             return Some(SlotWord::of(&self.slots, id).load(Ordering::SeqCst));
         }
         let t = self.plain_twin_of(id)?;
         let tw = &self.fns[t as usize];
-        if !tw.compiled || tw.build_err.is_some() || crate::stale::lookup(tw.code).is_some() {
+        if !tw.is_compiled() || tw.meta().build_err.is_some() || crate::stale::lookup(tw.code).is_some() {
             return None;
         }
         // A borrowed body must still enter its twin's mark and inline tree.
         let at = if crate::harness::live::enabled() && !self.aux { self.slots.thunk(t) } else { tw.code };
-        self.fns[id as usize].borrowed = true;
+        self.fns[id as usize].set_borrowed(true);
         self.note_first_code(id);
         SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
         self.propagate_aliases(id, at);
         let n = SPECV_BORROWS.fetch_add(1, Ordering::Relaxed);
         if n < 4096 && crate::inspect::flightrec::on() {
-            crate::inspect::flightrec::event("specv.borrow", &format!("#{} {} runs its twin's code until its own build", id, short_name(&self.fns[id as usize].name)), id as u64, at);
+            crate::inspect::flightrec::event("specv.borrow", &format!("#{} {} runs its twin's code until its own build", id, short_name(&self.fns[id as usize].name())), id as u64, at);
         }
         if specv_trace() {
-            eprintln!("specv @{:.3} #{} {} borrows its twin's code (#{})", wall_ns() as f64 / 1e9, id, short_name(&self.fns[id as usize].name), t);
+            eprintln!("specv @{:.3} #{} {} borrows its twin's code (#{})", wall_ns() as f64 / 1e9, id, short_name(&self.fns[id as usize].name()), t);
         }
         unsafe { borrow_build_enqueue(self as *mut Unit, id) };
         Some(at)
@@ -1013,7 +1573,7 @@ impl Unit {
     /// (borrow_twin): the code's first calls run code, not lazy compiles. Owner thread.
     pub(crate) fn borrow_callees(&mut self, callees: impl Iterator<Item = u32>) {
         for c in callees {
-            if (c as usize) < self.fns.len() && !self.fns[c as usize].compiled && self.fns[c as usize].twin_ran.load(Ordering::Relaxed)
+            if (c as usize) < self.fns.len() && !self.fns[c as usize].is_compiled() && self.fns[c as usize].is_twin_ran(Ordering::Relaxed)
                 && !self.twin_linked_from_cache(c) {
                 self.borrow_twin(c);
             }
@@ -1023,23 +1583,23 @@ impl Unit {
     /// SPEC-V: twin `t`'s code changed (installed, invalidated, rolled back): a base slot borrowing
     /// it runs the twin's current code, or its own lazy stub when the twin has none. Owner thread.
     pub(super) fn follow_twin(&mut self, t: u32) {
-        let FnKey::Plain(b) = self.fns[t as usize].key else { return };
+        let FnKey::Plain(b) = *self.fns[t as usize].key() else { return };
         if (b as usize) >= self.fns.len() {
             return;
         }
         let tw = &self.fns[t as usize];
-        let live = tw.compiled && tw.build_err.is_none() && code_as_now().is_none_or(|k| k.tier != tier::STUB) && crate::stale::lookup(tw.code).is_none();
-        if live && !self.fns[b as usize].twin_ran.swap(true, Ordering::Relaxed) {
+        let live = tw.is_compiled() && tw.meta().build_err.is_none() && code_as_now().is_none_or(|k| k.tier != tier::STUB) && crate::stale::lookup(tw.code).is_none();
+        if live && !self.fns[b as usize].swap_twin_ran(true, Ordering::Relaxed) {
             TWINS_RAN.fetch_add(1, Ordering::Relaxed);
         }
         let bf = &self.fns[b as usize];
-        if !bf.borrowed || bf.compiled {
+        if !bf.is_borrowed() || bf.is_compiled() {
             return;
         }
         let at = if live {
             if crate::harness::live::enabled() && !self.aux { self.slots.thunk(t) } else { tw.code }
         } else { self.slots.stub(b) };
-        self.fns[b as usize].borrowed = live;
+        self.fns[b as usize].set_borrowed(live);
         if live { self.note_first_code(b); }
         SlotWord::of(&self.slots, b).store(at, Ordering::SeqCst);
         self.propagate_aliases(b, at);
@@ -1047,23 +1607,24 @@ impl Unit {
 
     pub(crate) fn stub_if_invalidated(&mut self, id: u32) {
         let f = &self.fns[id as usize];
-        if !f.compiled || f.code_len == 0 || crate::stale::lookup(f.code).is_none() {
+        if !f.is_compiled() || f.code_len == 0 || crate::stale::lookup(f.code).is_none() {
             return;
         }
         let stub = self.slots.stub(id);
         let f = &mut self.fns[id as usize];
-        let old_map = std::mem::take(&mut f.pc_map);
-        crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((f.code, f.code_len, old_map, f.patch_gen)));
+        let old_map = std::mem::take(&mut f.meta_mut().pc_map);
+        let row = (f.code, f.code_len, old_map, f.patch_gen());
+        crate::zone_alloc::slots_with(|| f.meta_mut().history.get_or_insert_with(Default::default).retired.push(row));
         f.code = stub;
         f.code_len = 0;
-        f.compiled = false;
-        f.rir = None;
-        f.o3.store(false, Ordering::Relaxed);
-        f.o3_baseline.store(false, Ordering::Relaxed);
+        f.set_compiled(false);
+        f.meta_mut().rir = None;
+        f.set_o3(false, Ordering::Relaxed);
+        f.set_o3_baseline(false, Ordering::Relaxed);
         f.version += 1;
         SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
         self.detach_all_aliases_of(id);
-        if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
+        if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
             self.follow_twin(id);
         }
     }
@@ -1072,9 +1633,12 @@ impl Unit {
     /// that inlined their old bodies before running the fixture again.
     #[cfg(test)]
     pub(crate) fn reset_allocator_shims(&mut self) {
+        self.fold_linked_copies();
         let mut work = std::collections::VecDeque::new();
+        let mut defs = Vec::new();
         let mut seed = |name, args| {
             if let Some(def) = self.core_path(&["heap", name]) {
+                defs.push(def);
                 if let Some(id) = self.fn_map.get(&FnKey::Inst(def, args)) {
                     work.push_back(id);
                 }
@@ -1090,39 +1654,85 @@ impl Unit {
             }
         }
 
+        for c in self.ident_callees_for(&defs, &[]) {
+            work.extend(self.ident_copies_of(c).iter().copied());
+        }
         let mut seen = crate::fxhash::HashSet::default();
         while let Some(id) = work.pop_front() {
             if !seen.insert(id) { continue; }
+            work.extend(self.copies_of(id).iter().copied());
             let f = &mut self.fns[id as usize];
-            work.extend(f.history().inlined_into.iter().copied());
-            if !f.compiled && f.rir.is_none() { continue; }
-            if f.compiled && f.code_len != 0 {
-                let old_map = std::mem::take(&mut f.pc_map);
-                crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((f.code, f.code_len, old_map, f.patch_gen)));
+            if !f.is_compiled() && f.meta().rir.is_none() { continue; }
+            if f.is_compiled() && f.code_len != 0 {
+                let old_map = std::mem::take(&mut f.meta_mut().pc_map);
+                let row = (f.code, f.code_len, old_map, f.patch_gen());
+                crate::zone_alloc::slots_with(|| f.meta_mut().history.get_or_insert_with(Default::default).retired.push(row));
             }
             let stub = self.slots.stub(id);
             f.code = stub;
             f.code_len = 0;
-            f.compiled = false;
-            f.rir = None;
-            f.normal_rir = None;
-            f.lowering = None;
-            f.o3.store(false, Ordering::Relaxed);
-            f.o3_baseline.store(false, Ordering::Relaxed);
+            f.set_compiled(false);
+            f.meta_mut().rir = None;
+            f.meta_mut().normal_rir = None;
+            f.meta_mut().lowering = None;
+            f.set_o3(false, Ordering::Relaxed);
+            f.set_o3_baseline(false, Ordering::Relaxed);
             f.version += 1;
             SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
-            if matches!(f.key, FnKey::Plain(_)) {
+            if matches!(*f.key(), FnKey::Plain(_)) {
                 self.follow_twin(id);
             }
             self.detach_all_aliases_of(id);
         }
     }
 
+    /// Record addresses only. Residency sampling must never borrow a Unit across teardown.
+    pub(super) fn watch_code_window(&self) {
+        jit_obs().watch_exec(self.exec_base, self.code_next.load(Ordering::Acquire), self.code_end);
+    }
+
+    /// Where this unit's pool batches go: subranges of its own code window.
+    pub(super) fn pool_window(&self) -> PoolTarget<'_> {
+        PoolTarget::Window { next: &self.code_next, end: self.code_end, used: &self.window_use[WIN_CODE], seal: false }
+    }
+
+    /// Where pool batches go that a slot's thunk head may branch straight to: the sealed band
+    /// (`os::mem::seal_and_sync_code_pages`). None: no band here, or the run's code ended.
+    pub(super) fn sealed_window(&self) -> Option<PoolTarget<'_>> {
+        (self.sealed_end != 0 && !self.code_ended.load(Ordering::Acquire))
+            .then(|| PoolTarget::Window { next: &self.sealed_next, end: self.sealed_end, used: &self.window_use[WIN_SEALED], seal: true })
+    }
+
+    /// What a sealed batch takes of the band at the least: a page where pages seal
+    /// (`os::mem::Seal::Pages`), else a byte.
+    pub(super) fn seal_granule(&self) -> u64 {
+        if os::mem::seal_kind() == os::mem::Seal::Pages { os::mem::page_size() } else { 1 }
+    }
+
+    /// Takes the sealed band (`os::mem::reserve_sealed_band`) from the code window right after the
+    /// entry glue, before anything is written past it: the thunks reserved after it reach all of
+    /// it with a direct branch (+-128 MiB).
+    pub(super) fn reserve_sealed_band(&mut self) {
+        let at = self.code_next.load(Ordering::Relaxed);
+        let len = SEALED_BAND.min(self.code_end.saturating_sub(at) / 4) & !(os::mem::page_size() - 1);
+        if self.prog.ptr_bytes != 8 || len == 0 || !os::mem::reserve_sealed_band(at, len as usize) {
+            return;
+        }
+        self.sealed_next = AtomicU64::new(at);
+        self.sealed_end = at + len;
+        self.code_next.store(at + len, Ordering::Relaxed);
+    }
+
     /// `size` bytes of the code window at `align`, counted as what they are for (`kind`, WIN_NAMES).
     pub(super) fn code_bump(&self, kind: usize, size: u64, align: u64) -> u64 {
-        let at = bump(&self.code_next, size, align, self.code_end, "out of code memory");
+        self.try_code_bump(kind, size, align).unwrap_or_else(|| code_full(size))
+    }
+
+    pub(super) fn try_code_bump(&self, kind: usize, size: u64, align: u64) -> Option<u64> {
+        let at = try_bump(&self.code_next, size, align, self.code_end)?;
         self.window_use[kind].fetch_add(size, Ordering::Relaxed);
-        at
+        jit_obs().note_exec_range(at, at + size);
+        Some(at)
     }
 
     /// A block of `len` bytes of code memory, aligned for O3 code (hot_align), not written (the
@@ -1214,7 +1824,7 @@ impl Unit {
     }
 
     /// A shared provided static is already initialized by the loader.
-    pub(crate) fn static_is_shared(&mut self, d: DefId) -> bool {
+    pub(crate) fn static_is_shared(&self, d: DefId) -> bool {
         if self.provided.iter().any(|(k, _)| *k == self.prog.def(d).krate) {
             if let Some(t) = self.tcx.const_ty(&self.prog, d) {
                 return matches!(crate::provided::static_use(self, d, t), crate::provided::StaticUse::Shared(_));
@@ -1244,7 +1854,9 @@ impl Unit {
     /// A shared static's loader address, named identically by lowering and constant evaluation.
     pub fn shared_static_sym(&self, d: DefId, addr: usize) -> relax_backend::rir::Sym {
         let key = crate::provided::norm(&self.prog.def_path(d));
-        self.syms.intern(crate::syms::SymKind::Provided(format!("static:{key}")), addr as u64)
+        // Preserve the relocation identity, but CTFE cannot read the host loader's storage.
+        let value = if self.cache_target_only { 0 } else { addr as u64 };
+        self.syms.intern(crate::syms::SymKind::Provided(format!("static:{key}")), value)
     }
 
     /// The static containing `addr` (pointers to statics stored in constants), with the
@@ -1279,6 +1891,7 @@ impl Unit {
     }
 
     /// Resolves a sentinel address emitted by `aot_foreign_addr` back to its `SymKind::Foreign`.
+    #[cfg(feature = "cross-backends")]
     pub(crate) fn aot_foreign_sym_at(&self, addr: u64) -> Option<relax_backend::rir::Sym> {
         if (addr & 0xFF00_0000_0000_0000) != 0xEE00_0000_0000_0000 {
             return None;
@@ -1289,6 +1902,7 @@ impl Unit {
 
     /// True if `addr` falls within any host-side memory owned by this unit (so an unresolved
     /// pointer there in AOT data capture is a missing relocation, not a literal target address).
+    #[cfg(feature = "cross-backends")]
     pub(crate) fn is_host_unit_addr(&self, addr: u64) -> bool {
         (addr >= self.ro_base && addr < self.data_end)
             || self.in_rw(addr, 1)
@@ -1296,9 +1910,18 @@ impl Unit {
             || (addr & 0xFF00_0000_0000_0000) == 0xEE00_0000_0000_0000
     }
 
+    /// Code references in a target cache need the declaration for their relocation,
+    /// never a build-host address. Initializers still use foreign_sym and reject
+    /// unresolved target pointers.
+    pub(crate) fn foreign_code_sym(&self, d: DefId) -> Option<relax_backend::rir::Sym> {
+        if !self.cache_target_only { return self.foreign_sym(d); }
+        Some(self.syms.target_import(d, crate::global_asm::foreign_link_name(&self.prog, d)))
+    }
+
     /// A C symbol (function or foreign static) as a symbol; a fn this host lacks is its
     /// panicking stand-in.
     pub fn foreign_sym(&self, d: DefId) -> Option<relax_backend::rir::Sym> {
+        if let Some(sym) = self.bind_pool_foreign_if_known(d) { return Some(sym); }
         if self.aot_target {
             return Some(self.aot_foreign_sym(d));
         }
@@ -1307,7 +1930,9 @@ impl Unit {
         let missing = self.missing_stubs.lock().unwrap_or_else(|e| e.into_inner()).get(&name) == Some(&a);
         let k = if missing { crate::syms::SymKind::Missing(name) } else { crate::syms::SymKind::Foreign(name) };
         let s = self.syms.intern(k, a);
-        crate::zone_alloc::kept_with(|| { self.syms.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).entry(s.id).or_insert(d); });
+        crate::zone_alloc::kept_with(|| {
+            self.syms.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).by_symbol.entry(s.id).or_insert(d);
+        });
         if !missing {
             self.note_sincos(&self.link_name(d));
         }
@@ -1350,7 +1975,7 @@ impl Unit {
                 if a.len() != 1 || r.len() != 1 {
                     continue;
                 }
-                let FnKey::Inst(d, _) = &self.fns[*c as usize].key else { continue };
+                let FnKey::Inst(d, _) = self.fns[*c as usize].key() else { continue };
                 if self.prog.def(*d).krate != self.core_crate {
                     continue;
                 }
@@ -1373,7 +1998,7 @@ impl Unit {
         if (id as usize) < self.fns.len() {
             // A thunk observed as a pointer (e.g. in constant data) escaped even
             // when no current RIR contains the FnAddr that originally made it.
-            self.fns[id as usize].entry_ref.store(true, Ordering::Relaxed);
+            self.fns[id as usize].set_entry_ref(true, Ordering::Relaxed);
             Some(id)
         } else {
             None
@@ -1446,7 +2071,9 @@ impl Unit {
     /// The code window's use by kind (`window_use`): what is left over is alignment.
     pub(crate) fn window_line(&self) -> String {
         let mb = |b: u64| b as f64 / 1048576.0;
-        let used = self.code_next.load(Ordering::Relaxed).saturating_sub(self.exec_base);
+        // (the sealed band's untaken rest is no one's)
+        let band_left = self.sealed_end.saturating_sub(self.sealed_next.load(Ordering::Relaxed));
+        let used = self.code_next.load(Ordering::Relaxed).saturating_sub(self.exec_base) - band_left;
         let mut counted = 0;
         let mut by = Vec::new();
         for k in 0..WIN_NAMES.len() {
@@ -1521,7 +2148,7 @@ impl Unit {
     /// `n` slots with the most (versions, code bytes now, name). Owner thread (or on its behalf).
     pub(crate) fn version_stats(&self, n: usize) -> (u64, Vec<(u32, u32, &str)>) {
         let total: u64 = self.fns.iter().map(|f| f.version as u64).sum();
-        let mut v: Vec<(u32, u32, &str)> = self.fns.iter().filter(|f| f.version > 1).map(|f| (f.version, f.code_len, &*f.name)).collect();
+        let mut v: Vec<(u32, u32, &str)> = self.fns.iter().filter(|f| f.version > 1).map(|f| (f.version, f.code_len, &*f.name())).collect();
         v.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
         v.truncate(n);
         (total, v)
@@ -1587,9 +2214,16 @@ pub(super) const WIN_COUNTERS: usize = 4;
 
 pub(super) const WIN_GLUE: usize = 5;
 
-pub(super) const WIN_KINDS: usize = 6;
+/// pool code published sealed, in the sealed band (`Unit::sealed_window`)
+pub(super) const WIN_SEALED: usize = 6;
 
-pub(super) const WIN_NAMES: [&str; WIN_KINDS] = ["slot code", "O3 chunks", "group pages", "thunks", "count stubs", "glue and the startup image"];
+pub(super) const WIN_KINDS: usize = 7;
+
+pub(super) const WIN_NAMES: [&str; WIN_KINDS] = ["slot code", "O3 chunks", "group pages", "thunks", "count stubs", "glue and the startup image", "sealed pool code"];
+
+/// The sealed band's size (`Unit::reserve_sealed_band`): with the thunks after it, within a
+/// direct branch's reach.
+const SEALED_BAND: u64 = 96 << 20;
 
 /// the size of one O3 code chunk (`Unit::emit_hot`)
 pub(super) const HOT_CHUNK: u64 = 1 << 20;
@@ -1601,24 +2235,26 @@ pub(super) fn code_start_align() -> u64 {
 }
 
 pub(super) fn bump(next: &AtomicU64, size: u64, align: u64, end: u64, full: &str) -> u64 {
+    if let Some(at) = try_bump(next, size, align, end) {
+        return at;
+    }
+    // (a constant that asks for more memory than the compiler has is a constant-evaluation
+    // error, not a compiler bug: rustc's `MemoryExhausted`)
+    std::panic::resume_unwind(Box::new(crate::infer::diagnostics::FatalError(format!("E0080: tried to allocate more memory than available to compiler ({full})"))));
+}
+
+/// `size` bytes at `align` from the bump `next` below `end`, lock-free; None when they do not fit.
+pub(super) fn try_bump(next: &AtomicU64, size: u64, align: u64, end: u64) -> Option<u64> {
     let a = align.max(1);
     let mut cur = next.load(Ordering::Relaxed);
     loop {
-        let at = (cur + a - 1) / a * a;
-        if at + size > end {
-            if full == "out of code memory" {
-                // code is append-only (every version stays mapped): nowhere is left to put code
-                code_full(size);
-            }
-            // (a constant that asks for more memory than the compiler has is a constant-evaluation
-            // error, not a compiler bug: rustc's `MemoryExhausted`)
-            std::panic::resume_unwind(Box::new(crate::infer::diagnostics::FatalError(format!("E0080: tried to allocate more memory than available to compiler ({full})"))));
-        }
-        match next.compare_exchange_weak(cur, at + size, Ordering::AcqRel, Ordering::Relaxed) {
+        let at = cur.checked_next_multiple_of(a)?;
+        let stop = at.checked_add(size).filter(|&stop| stop <= end)?;
+        match next.compare_exchange_weak(cur, stop, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => {
                 // where pages are committed on demand (Windows), the range becomes usable here
                 os::mem::commit(at, size as usize);
-                return at;
+                return Some(at);
             }
             Err(x) => cur = x,
         }
@@ -1653,7 +2289,10 @@ unsafe impl Sync for UnitPtr {}
 
 /// A constant's stable name (its data object's identity, syms.rs).
 pub fn const_name(u: &Unit, d: DefId, args: &[TyId]) -> String {
-    let mut s = format!("const:{}", u.prog.def_path(d));
+    // The printed path omits the impl header and block owner of local constants.
+    let mut h = crate::sip::Sip128::new();
+    crate::stable::def_ident(&u.prog, d, &mut h);
+    let mut s = format!("const:{}#{:032x}", u.prog.def_path(d), h.finish128());
     for t in args {
         s.push(',');
         s.push_str(&crate::syms::stable_ty(u, *t));
@@ -1667,27 +2306,31 @@ pub fn count_cache_ahead() {
 
 /// The disk cache's code for slot `id`, linked (unit lock held); None: compile it.
 pub(crate) unsafe fn cache_lookup(up: *mut Unit, id: u32) -> Option<(Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>)> {
+    cache_lookup_checked(up, id, None).map(|(text, pc, relocs)| (text.bytes.into_owned(), pc.entries(), relocs))
+}
+
+pub(super) unsafe fn cache_lookup_checked<'src>(up: *mut Unit, id: u32, checked: Option<crate::cache::CheckedLink<'src, '_>>) -> Option<crate::cache::LinkedRow<'src>> {
     let _mem = crate::memstat::tag(crate::memstat::Tag::CacheLoad);
     let u = &mut *up;
-    if matches!(u.fns[id as usize].key, FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) {
+    if matches!(*u.fns[id as usize].key(), FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) {
         relax_codegen::warm::reason(id, "foreign veneer");
         return None;
     }
     if u.cache.is_none() { relax_codegen::warm::reason(id, "cache absent during nested lookup"); }
     // --check-first: cached code is no way around the check (a refused body is built, and its
     // build installs the error stub: install_built)
-    if CHECK_FIRST.load(Ordering::Relaxed) && u.fns[id as usize].patch_gen == 0 && !u.fns[id as usize].compiled && !u.check_first_events(id).is_empty() {
+    if CHECK_FIRST.load(Ordering::Relaxed) && u.fns[id as usize].patch_gen() == 0 && !u.fns[id as usize].is_compiled() && !u.check_first_events(id).is_empty() {
         relax_codegen::warm::reason(id, "check-first refused");
         return None;
     }
-    crate::cache::lookup_unit(up, id)
+    crate::cache::lookup_unit(up, id, checked)
 }
 
 /// Before replacing a file, restore any evicted closure owners while the old definition
 /// still names its source. Compiled closures may later need RIR too (retier / inlining).
 /// put_body moves these to old_bodies when a new version is checked.
 pub(crate) unsafe fn preserve_closure_bodies(up: *mut Unit, files: &[u32]) -> Result<(), String> {
-    let mut owners: Vec<(u32, u32)> = (&*up).closures_of_files(files).into_iter().filter_map(|id| match (&*up).fns[id as usize].key {
+    let mut owners: Vec<(u32, u32)> = (&*up).closures_of_files(files).into_iter().filter_map(|id| match *(&*up).fns[id as usize].key() {
         FnKey::Closure(file, _, parent) if files.contains(&file) => Some((parent, file)),
         _ => None,
     }).collect();
@@ -1706,7 +2349,7 @@ pub(crate) unsafe fn preserve_closure_bodies(up: *mut Unit, files: &[u32]) -> Re
         let holders = u.closure_owners.of_files(&u.tcx, &u.prog, files);
         crate::reload::trace_count("preserve_holders", holders.len());
         for id in u.slots_of_defs(holders.iter().copied()) {
-            if let FnKey::Inst(d, _) = &u.fns[id as usize].key {
+            if let FnKey::Inst(d, _) = u.fns[id as usize].key() {
                 let file = u.prog.def(*d).file;
                 if files.contains(&file) && done.insert((id, file)) { owners.push((id, file)); }
             }
@@ -1811,7 +2454,7 @@ pub(super) unsafe fn missing_owner_facts(up: *mut Unit, id: u32, file: u32) -> S
     let u = &*up;
     let f = &u.fns[id as usize];
     let path = |v: u32| u.prog.file_paths.get(v as usize).map_or("?", |p| p.as_str());
-    let (now, at) = match &f.key {
+    let (now, at) = match f.key() {
         FnKey::Inst(d, _) => {
             let def = u.prog.def(*d);
             (def.file, u.pos_str(def.file, u.prog.files[def.file as usize].ast.item(def.item).lo))
@@ -1834,7 +2477,7 @@ pub(super) unsafe fn missing_owner_facts(up: *mut Unit, id: u32, file: u32) -> S
     // (the owner's position names its file: another one's path only when the closure's is not it)
     let version = if path(file) == path(now) { format!("v{file}, replaced by v{now}") } else { format!("{} v{file}, replaced by {} v{now}", path(file), path(now)) };
     format!("owner `{}` (slot {id}, {at}); the closure's version {version}; owner bodies held: {held}; {edit}; owner code {} {}, compiled {}, patched {}, patch gen {}, inlined into {} slot(s), RIR {}",
-        f.name, code.tier_name(), code.origin_name(), f.compiled, f.patched.load(Ordering::Relaxed), f.patch_gen, f.history().inlined_into.len(), if f.rir.is_some() { "held" } else { "none" })
+        f.name(), code.tier_name(), code.origin_name(), f.is_compiled(), f.is_patched(Ordering::Relaxed), f.patch_gen(), u.copies_of(id).len(), if f.meta().rir.is_some() { "held" } else { "none" })
 }
 
 /// The owners (file, def, args) of the closure types of `files` that type `t` names (closure
@@ -1884,7 +2527,13 @@ pub(crate) unsafe fn ensure_parent_body(up: *mut Unit, id: u32, file: u32, depth
     if depth > 32 || (&*up).has_body(id, file) {
         return Ok(());
     }
-    let key = (&*up).fns[id as usize].key.clone();
+    if let Some((epoch, b)) = (&*up).front.desktop_parents.get().and_then(|parents| parents.get(&id)) {
+        if epoch == (&*up).tcx.collect_epoch.load(Ordering::SeqCst) && (file == u32::MAX || b.file == file) {
+            (&mut *up).put_body(id, b);
+            return Ok(());
+        }
+    }
+    let key = (&*up).fns[id as usize].key().clone();
     let body = match key {
         FnKey::Inst(d, args) => {
             let u = &mut *up;
@@ -1892,7 +2541,7 @@ pub(crate) unsafe fn ensure_parent_body(up: *mut Unit, id: u32, file: u32, depth
                 return Err(format!("internal compiler error: closure parent body missing (its file version was replaced): {}", missing_owner_facts(up, id, file)));
             }
             let _o = crate::clock::origin("closure-owner");
-            match take_ahead(&u.prog, &u.front, &u.tcx, d, &args) {
+            match take_ahead(u, d, &args) {
                 Ok(b) => b,
                 Err(_) => {
                     // the type check on the owner: inside a take its thread checks the parent
@@ -1946,13 +2595,13 @@ pub(super) unsafe fn spec_enqueue_cached(up: *mut Unit, ids: &[u32], depth: u8) 
     let mut add = Vec::new();
     for &id in ids {
         let f = &u.fns[id as usize];
-        if f.compiled || f.spec.is_some() || f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some() || f.spec_depth <= depth + 1 {
+        if f.is_compiled() || f.meta().spec.is_some() || f.is_inflight(Ordering::Acquire) || f.is_building() || f.meta().build_err.is_some() || f.meta().spec_depth <= depth + 1 {
             continue;
         }
-        if matches!(f.key, FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) || add.contains(&id) || !c.has(u, id) {
+        if matches!(*f.key(), FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) || add.contains(&id) || !c.has(u, id) {
             continue;
         }
-        u.fns[id as usize].spec_depth = depth + 1;
+        u.fns[id as usize].meta_mut().spec_depth = depth + 1;
         u.spec_cached.insert(id, ());
         add.push(id);
     }
@@ -1982,7 +2631,7 @@ pub(super) fn mark_spec_cached(u: &mut Unit, ids: &[u32]) {
         None => return,
     };
     for &id in ids {
-        if !matches!(u.fns[id as usize].key, FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) && c.has(u, id) {
+        if !matches!(*u.fns[id as usize].key(), FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) && c.has(u, id) {
             u.spec_cached.insert(id, ());
         }
     }
@@ -2000,20 +2649,38 @@ pub struct PcMap(pub(super) PcBytes);
 #[derive(Clone)]
 pub(super) enum PcBytes {
     Own(Box<[u8]>),
-    Mapped(&'static [u8], std::sync::Arc<PcFiles>),
-    Checked(&'static [u8], std::sync::Arc<PcFiles>, std::sync::Arc<(u32, AtomicU8)>),
+    /// Function record, with its local file ordinals resolved to this unit.
+    Linked(Box<[u8]>, std::sync::Arc<[u32]>),
+    Mapped(&'static [u8], std::sync::Arc<PcFiles>, Option<SnapshotCrc>),
 }
 
-// A reentrant frame walk may repeat a checksum on immutable mapped bytes.
-// No reader waits on an interrupted reader to publish its result.
-fn valid_snapshot_crc(bytes: &[u8], crc: u32, state: &AtomicU8) -> bool {
-    match state.load(Ordering::Relaxed) {
-        0 => {
-            let valid = relax_base::inflate::crc32(bytes) == crc;
-            state.store(if valid { 1 } else { 2 }, Ordering::Relaxed);
-            valid
+/// Keep the checksum beside the immutable range it guards. Clones and reentrant
+/// frame walks can repeat a check without waiting on an interrupted reader.
+pub(super) struct SnapshotCrc {
+    expected: u32,
+    state: AtomicU8, // 0 unchecked, 1 valid, 2 invalid
+}
+
+impl Clone for SnapshotCrc {
+    fn clone(&self) -> Self {
+        Self { expected: self.expected, state: AtomicU8::new(self.state.load(Ordering::Relaxed)) }
+    }
+}
+
+impl SnapshotCrc {
+    fn new(expected: u32) -> Self {
+        Self { expected, state: AtomicU8::new(0) }
+    }
+
+    fn valid(&self, bytes: &[u8]) -> bool {
+        match self.state.load(Ordering::Relaxed) {
+            0 => {
+                let valid = relax_base::inflate::crc32(bytes) == self.expected;
+                self.state.store(if valid { 1 } else { 2 }, Ordering::Relaxed);
+                valid
+            }
+            n => n == 1,
         }
-        n => n == 1,
     }
 }
 
@@ -2026,7 +2693,7 @@ impl Default for PcBytes {
 /// A startup image's files in this run (u32::MAX: a file version this run has not loaded: its
 /// positions are unknown), and what keeps the image mapped.
 pub struct PcFiles {
-    pub files: Vec<u32>,
+    pub files: std::sync::Arc<[u32]>,
     pub keep: Box<dyn std::any::Any + Send + Sync>,
 }
 
@@ -2041,7 +2708,7 @@ impl PcMap {
     /// belong to the startup image; their shared keeper is allocated in the slot arena.
     pub(super) fn into_slots(self) -> Self {
         match &self.0 {
-            PcBytes::Own(b) if !b.is_empty() && !crate::zone_alloc::slots_owns(b.as_ptr()) => {
+            PcBytes::Own(b) | PcBytes::Linked(b, _) if !b.is_empty() && !crate::zone_alloc::slots_owns(b.as_ptr()) => {
                 crate::zone_alloc::slots_with(|| self.clone())
             }
             _ => self,
@@ -2054,6 +2721,11 @@ impl PcMap {
         PcMap::encode_to(&mut b, v);
         PcMap(PcBytes::Own(b.into_boxed_slice()))
     }
+
+    // Inline positions use offset u32::MAX. An overlong zero cannot be a
+    // canonical offset delta. Leave the first position in plain form so
+    // instruction lookups stop before they encounter the packed suffix.
+    const INLINE_TAIL: [u8; 2] = [0x80, 0];
 
     /// Appends the bytes of the map of `v` to `b`.
     pub fn encode_to(b: &mut Vec<u8>, v: impl Iterator<Item = (u32, u64)>) {
@@ -2069,6 +2741,7 @@ impl PcMap {
         // the variable table (relax_backend::dbgloc): its length entry as any other, then its
         // bytes as they are (the four of each chunk entry, the last one's remainder)
         let mut raw = 0usize;
+        let mut inline_tail = None;
         for (o, p) in v {
             if raw > 0 && o == relax_backend::dbgloc::PC_VARS {
                 let n = raw.min(4);
@@ -2084,13 +2757,34 @@ impl PcMap {
             pp = p;
             if o == relax_backend::dbgloc::PC_VARS {
                 raw = p as u32 as usize;
+            } else if o == u32::MAX && inline_tail.is_none() {
+                inline_tail = Some(b.len());
             }
+        }
+        if let Some(start) = inline_tail {
+            relax_base::lz4::pack_tail(b, start, &Self::INLINE_TAIL);
         }
     }
 
     /// The entries of the map whose bytes (`encode_to`'s) are `b`.
     pub fn decode(b: &[u8]) -> Vec<(u32, u64)> {
-        PcMap(PcBytes::Own(b.into())).entries()
+        Self::decode_bytes(b, None)
+    }
+
+    /// Retain the compact stream exactly once. Worker scratch is reused after
+    /// installation, so neither the bytes nor the file table can borrow it.
+    pub(crate) fn linked(b: &[u8], files: std::sync::Arc<[u32]>) -> Self {
+        if b.is_empty() { return Self::default(); }
+        crate::zone_alloc::slots_with(|| Self(PcBytes::Linked(b.into(), files)))
+    }
+
+    fn decode_bytes(b: &[u8], files: Option<&[u32]>) -> Vec<(u32, u64)> {
+        let mut v = Vec::new();
+        Self::for_each_byte_entry(b, files, |o, p| {
+            v.push((o, p));
+            true
+        });
+        v
     }
 
     /// What keeps the image a mapped map is read from mapped.
@@ -2100,18 +2794,18 @@ impl PcMap {
 
     fn files(&self) -> Option<&std::sync::Arc<PcFiles>> {
         match &self.0 {
-            PcBytes::Mapped(_, f) | PcBytes::Checked(_, f, _) => Some(f),
-            PcBytes::Own(_) => None,
+            PcBytes::Mapped(_, f, _) => Some(f),
+            PcBytes::Own(_) | PcBytes::Linked(..) => None,
         }
     }
 
     /// The map whose bytes (`encode_to`'s) are `b`, read in place, its files indices into `files`.
     pub fn mapped(b: &'static [u8], files: std::sync::Arc<PcFiles>) -> PcMap {
-        PcMap(PcBytes::Mapped(b, files))
+        PcMap(PcBytes::Mapped(b, files, None))
     }
 
     pub(crate) fn mapped_checked(b: &'static [u8], files: std::sync::Arc<PcFiles>, crc: u32) -> Self {
-        Self(PcBytes::Checked(b, files, crate::zone_alloc::slots_with(|| std::sync::Arc::new((crc, Default::default())))))
+        Self(PcBytes::Mapped(b, files, Some(SnapshotCrc::new(crc))))
     }
 
     /// Every (code offset, position) entry in order, until `f` answers false.
@@ -2119,19 +2813,28 @@ impl PcMap {
         self.for_each(f)
     }
 
-    pub(super) fn for_each(&self, mut f: impl FnMut(u32, u64) -> bool) {
-        let (b, files): (&[u8], Option<&[u32]>) = match &self.0 {
+    fn view(&self) -> (&[u8], Option<&[u32]>) {
+        match &self.0 {
             PcBytes::Own(b) => (b, None),
-            PcBytes::Mapped(b, files) => (b, Some(&files.files)),
-            PcBytes::Checked(b, files, check) => {
-                if !valid_snapshot_crc(b, check.0, &check.1) { return; }
-                let map = files.keep.downcast_ref::<crate::cache::code_snap::SnapshotFiles>()
-                    .and_then(|f| f.translated.get()).unwrap_or(&files.files);
-                (b, Some(map))
+            PcBytes::Linked(b, files) => (b, Some(files)),
+            PcBytes::Mapped(b, files, None) => (b, Some(&files.files)),
+            PcBytes::Mapped(b, files, Some(check)) => {
+                if !check.valid(b) { return (&[], None); }
+                (b, Some(&files.files))
             }
-        };
+        }
+    }
+
+    pub(super) fn for_each(&self, f: impl FnMut(u32, u64) -> bool) {
+        let (b, files) = self.view();
+        Self::for_each_byte_entry(b, files, f)
+    }
+
+    fn for_each_byte_entry(b: &[u8], files: Option<&[u32]>, mut f: impl FnMut(u32, u64) -> bool) {
+        let unpacked = std::cell::OnceCell::new();
+        let mut b = b;
         let mut i = 0;
-        let get = |i: &mut usize| -> u64 {
+        let get = |b: &[u8], i: &mut usize| -> u64 {
             let mut x = 0u64;
             let mut sh = 0;
             while *i < b.len() {
@@ -2147,8 +2850,8 @@ impl PcMap {
         };
         let (mut o, mut p) = (0u32, 0u64);
         while i < b.len() {
-            o = o.wrapping_add(get(&mut i) as u32);
-            let z = get(&mut i);
+            o = o.wrapping_add(get(b, &mut i) as u32);
+            let z = get(b, &mut i);
             p = p.wrapping_add((((z >> 1) as i64) ^ -((z & 1) as i64)) as u64);
             let q = match files {
                 // (the inline context in the top bits stays)
@@ -2171,6 +2874,12 @@ impl PcMap {
                         return;
                     }
                 }
+            } else if o == u32::MAX && b[i..].starts_with(&Self::INLINE_TAIL) {
+                if unpacked.get().is_some() { return; }
+                let frame = &b[i + Self::INLINE_TAIL.len()..];
+                let Some(tail) = relax_base::lz4::decompress_framed(frame, u32::MAX as usize) else { return };
+                b = unpacked.get_or_init(|| tail);
+                i = 0;
             }
         }
     }
@@ -2190,25 +2899,22 @@ impl PcMap {
     }
 
     pub fn entries(&self) -> Vec<(u32, u64)> {
-        let mut v = Vec::new();
-        self.for_each(|o, p| {
-            v.push((o, p));
-            true
-        });
-        v
+        let (b, files) = self.view();
+        Self::decode_bytes(b, files)
     }
 
     pub fn bytes(&self) -> usize {
         match &self.0 {
             PcBytes::Own(b) => b.len(),
-            PcBytes::Mapped(..) | PcBytes::Checked(..) => 0,
+            PcBytes::Linked(b, files) => b.len() + std::mem::size_of_val(&**files),
+            PcBytes::Mapped(..) => 0,
         }
     }
 
     /// The map's own bytes, if it has any (memory placement reports).
     pub fn own_ptr(&self) -> Option<*const u8> {
         match &self.0 {
-            PcBytes::Own(b) if !b.is_empty() => Some(b.as_ptr()),
+            PcBytes::Own(b) | PcBytes::Linked(b, _) if !b.is_empty() => Some(b.as_ptr()),
             _ => None,
         }
     }
@@ -2305,6 +3011,117 @@ mod tests {
     use crate::gate::{CodeDigest, Dg, DigestOrigin};
 
     #[test]
+    fn owned_cache_text_matches_borrowed_install() {
+        isolated_test!(owned_cache_text_matches_borrowed_install);
+        use relax_backend::rir::{part_trailer_words, unwind_info_words, Reloc, RelocAt, RelocKind};
+        use std::borrow::Cow;
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("cache_text",
+            "#![no_std] pub fn a() {} pub fn b() {} pub fn c() {}", &["a", "b", "c"], false);
+        owner::call(owner::Class::Program, || {
+            let mut bytes = vec![0; 32];
+            let host = unwind_info_words(&[3], &[], &[], 32);
+            let part = unwind_info_words(&[4], &[], &[], 64);
+            let footer = part_trailer_words(16, part.len());
+            bytes.extend(host.into_iter().chain(part).chain(footer).flat_map(u32::to_le_bytes));
+            let field = RelocAt { at: 8, kind: RelocKind::Pool64, target: Reloc::Slot(ids[0]) };
+            let a = u.install(ids[0], &bytes, &[field], vec![], 0).unwrap();
+            assert_eq!(bytes[..32], [0; 32]);
+            let b = u.install_unchecked(ids[1], Cow::Owned(bytes.clone()), &[field], &[], 0).unwrap();
+            let mut expected = [0; 32];
+            expected[8..16].copy_from_slice(&u.slots.table(ids[0]).to_le_bytes());
+            for (id, at) in [(ids[0], a), (ids[1], b)] {
+                assert_eq!(u.fns[id as usize].code_len, 32);
+                // SAFETY: both installs own 32 immutable text bytes in the live unit.
+                assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, 32) }, &expected);
+                let tables = u.code.read().unwrap();
+                assert_eq!(tables.unwind_at(at).unwrap().sp_off, 32);
+                assert_eq!(tables.unwind_at(at + 16).unwrap().sp_off, 64);
+            }
+            // A second field inside the trailer fails after patching the first.
+            let bad = [field, RelocAt { at: 32, ..field }];
+            assert!(u.install_unchecked(ids[2], Cow::Owned(bytes), &bad, &[], 0).is_err());
+            assert!(!u.fns[ids[2] as usize].is_compiled());
+        });
+    }
+
+    #[test]
+    fn pc_map_decode_with_files_matches_positions_and_variables() {
+        use relax_backend::{dbgloc::pc_entries, rir::pos_with_ctx};
+        let vars = [0x80, 0xff, 0, 9, 0x81, 3];
+        let mut raw = vec![(3, pos_with_ctx(7, 5)), (321, 1 << 32 | 13), (322, 6 << 32 | 17)];
+        raw.extend(pc_entries(&vars, 0));
+        let mut b = Vec::new();
+        PcMap::encode_to(&mut b, raw.iter().copied());
+        assert_eq!(PcMap::decode(&b), raw);
+        let unknown = (u32::MAX as u64) << 32;
+        let mut mapped = vec![(3, pos_with_ctx(41 << 32 | 7, 5)), (321, unknown | 13), (322, unknown | 17)];
+        mapped.extend(pc_entries(&vars, 41));
+        let pc = PcMap::linked(&b, [41, u32::MAX].into());
+        assert_eq!(pc.bytes(), b.len() + 8);
+        b.fill(0);
+        assert_eq!(pc.entries(), mapped);
+        assert_eq!(pc.clone().into_slots().lookup(3), Some(mapped[0].1));
+        assert_eq!(pc.lookup(321), Some(unknown | 13));
+        assert!(PcMap::linked(&[], [].into()).entries().is_empty());
+    }
+
+    #[test]
+    fn inline_tail_preserves_positions_and_stops_before_unpacking() {
+        use relax_backend::rir::pos_with_ctx;
+        let mut rows = vec![(3, 5), (11, pos_with_ctx(7, 3))];
+        rows.extend(relax_backend::dbgloc::pc_entries(&[0x80, 0, 3, 4, 5], 0));
+        let first = rows.len() + 1;
+        for i in 0..512 {
+            rows.push((u32::MAX, pos_with_ctx(9, i % 4)));
+            rows.push((u32::MAX, 1 << 32 | 13));
+        }
+        let mut b = vec![99];
+        PcMap::encode_to(&mut b, rows.iter().copied());
+        assert_eq!(b[0], 99);
+        let b = &b[1..];
+        let mut prefix = Vec::new();
+        PcMap::encode_to(&mut prefix, rows[..first].iter().copied());
+        assert_eq!(&b[..prefix.len()], &prefix);
+        assert!(b[prefix.len()..].starts_with(&PcMap::INLINE_TAIL));
+        assert_eq!(PcMap::decode(b), rows);
+        let pc = PcMap::linked(b, [6, 8].into());
+        assert_eq!(pc.lookup(11), Some(pos_with_ctx(6 << 32 | 7, 3)));
+        assert_eq!(pc.entries().last(), Some(&(u32::MAX, 8 << 32 | 13)));
+        let cut = PcMap::linked(&b[..prefix.len() + 2], [6, 8].into());
+        assert_eq!(cut.lookup(11), pc.lookup(11));
+        assert_eq!(cut.entries(), pc.entries()[..first]);
+    }
+
+    #[test]
+    fn snapshot_checks_follow_clones_and_interleaved_trailers() {
+        use relax_base::inflate::crc32;
+        use std::sync::{Arc, OnceLock};
+
+        let files = Arc::new(PcFiles { files: [3].into(), keep: Box::new(()) });
+        let bytes = &[1, 2];
+        let good = PcMap::mapped_checked(bytes, files.clone(), crc32(bytes));
+        let bad = PcMap::mapped_checked(bytes, files, crc32(bytes) ^ 1);
+        for map in [good.clone(), good] { assert_eq!(map.lookup(1), Some(3 << 32 | 1)); }
+        assert!(bad.entries().is_empty());
+        assert!(bad.clone().entries().is_empty());
+
+        static WORDS: OnceLock<Vec<u8>> = OnceLock::new();
+        let trailer = WORDS.get_or_init(|| relax_backend::rir::unwind_info_words(&[3], &[], &[], 32)
+            .into_iter().flat_map(u32::to_le_bytes).collect());
+        let crc = crc32(trailer);
+        let mut tables = CodeTables::default();
+        tables.add_image_unwind_in_kept(0x2000, trailer, Some(crc ^ 1));
+        tables.add_image_unwind_in_kept(0x1000, trailer, Some(crc));
+        tables.add_image_unwind_in_kept(0x1800, trailer, None);
+        assert!(tables.image_unwind_at(0x1000).is_some());
+        assert!(tables.image_unwind_at(0x1800).is_some());
+        assert!(tables.image_unwind_at(0x2000).is_none());
+        tables.add_image_unwind_in_kept(0x2000, trailer, None);
+        assert!(tables.image_unwind_at(0x2000).is_some(), "the latest trailer owns its own check");
+    }
+
+    #[test]
     fn install_prelinked_batch_o3_hot_first_partition_matches_sorted() {
         use crate::cache::{PrelinkBatch, PrelinkedSlot, TierVerdict};
         use relax_backend::rir::{part_trailer_words, unwind_info_words};
@@ -2341,7 +3158,7 @@ mod tests {
             words.extend(footer);
             words.into_iter().flat_map(u32::to_le_bytes).collect()
         });
-        let file_set = || Arc::new(PcFiles { files: Vec::new(), keep: Box::new(()) });
+        let file_set = || Arc::new(PcFiles { files: Default::default(), keep: Box::new(()) });
         for i in [1, 2] {
             batch.slots[i].trailer = trailer;
             batch.slots[i].pc = PcMap::mapped(&[], file_set());
@@ -2350,7 +3167,7 @@ mod tests {
         assert_eq!(tables.index.iter().map(|e| e.0).collect::<Vec<_>>(), [0x100, 0x1000, 0x2000, 0x3000]);
         assert_eq!(tables.installs.iter().map(|i| i.0).collect::<Vec<_>>(), [0, 2, 3, 1]);
         assert_eq!(tables.inlined_at(0x1000), Some(&[][..]), "O3 recorded no inlines");
-        assert_eq!(tables.inlined_at(0x2000), Some(&[6][..]));
+        assert_eq!(tables.inlined_at(0x2000), Some(&[Callee::from_slot(6)][..]));
         assert_eq!(tables.inlined_at(0x3000), None, "non-O3 image body uses reload fallback");
         assert!(tables.refs_at(0x3000).unwrap().ids.is_empty(), "reachable with no outgoing references");
         assert_eq!(tables.refs_at(0x2000).unwrap().taken(), &[5]);
@@ -2369,8 +3186,8 @@ mod tests {
         for (i, s) in later.slots.iter_mut().enumerate() {
             s.refs_meta = RefList { taken: vec![10 + i as u32], ..Default::default() }.append_to(&mut later.refs_pool).unwrap();
         }
-        fns[4].compiled = true;
-        later.slots.retain(|s| !fns[s.id as usize].compiled);
+        fns[4].set_compiled(true);
+        later.slots.retain(|s| !fns[s.id as usize].is_compiled());
         let before = tables.refs_pool.len();
         tables.install_prelinked_batch(&later, false, &fns);
         assert_eq!(&tables.refs_pool[before..], &[10, 12], "only surviving refs copied");
@@ -2382,14 +3199,15 @@ mod tests {
 
         let taken = |id| CodeRefs::new(RefList { taken: vec![id], ..Default::default() });
         tables.note_refs(0x4000, taken(20));
-        tables.note_inlined(0x4000, &[3]);
+        let mixed = [Callee::from_slot(3), Callee::try_from_ident(126, 0x00ff_ffff).unwrap()];
+        tables.note_inlined(0x4000, &mixed);
         assert_eq!(tables.refs_at(0x4000).unwrap().taken(), &[20]);
         tables.add(0x4000, 16, 6, None, None, CodeKind::default(), false);
         assert!(tables.refs_unindexed.is_empty() && tables.inlined_unindexed.is_empty());
         assert_eq!(tables.refs_at(0x4000).unwrap().taken(), &[20]);
-        assert_eq!(tables.inlined_at(0x4000), Some(&[3][..]));
+        assert_eq!(tables.inlined_at(0x4000), Some(&mixed[..]));
         tables.note_refs(0x4000, taken(21));
-        tables.note_inlined(0x4000, &[]);
+        tables.note_inlined::<Callee>(0x4000, &[]);
         tables.note_refs(0x5000, taken(22));
         tables.retire_superseded(&Default::default());
         assert_eq!(tables.refs_at(0x4000).unwrap().taken(), &[21]);
@@ -2439,7 +3257,7 @@ mod tests {
             let unwind = UnwindInfo { saved: vec![19, 20].into(), pads: vec![(4, 8)].into(), sp_off: 32, staged: Vec::new().into() };
             t.add(at, 64, slot, Some(unwind), None, CodeKind::new(if k == 2 { tier::O3 } else { tier::O1 }, origin::FRESH), false);
             t.note_refs(at, CodeRefs::new(RefList { taken: if k == 0 { vec![taken] } else { Vec::new() }, ..Default::default() }));
-            t.note_inlined(at, &[3, 4]);
+            t.note_inlined(at, &[3u32, 4]);
             t.set_digest(at, std::sync::Arc::new(CodeDigest { own: Dg::Resolved(k as u128 + 1), ctx: Vec::new().into() }), DigestOrigin::Built);
         }
         let active: crate::fxhash::HashSet<u64> = [active_at, prev_at].into_iter().collect();
@@ -2452,9 +3270,302 @@ mod tests {
         assert!(t.refs_at(retired_at).is_some(), "a replaced body's references stay (a frame may still run it)");
         assert!(t.taken_slots().contains(&taken), "a fn pointer the replaced body took is still taken");
         assert_eq!(t.entry_at(retired_at + 8), Some((retired_at, 64, slot)), "its index entry stays");
-        assert!(t.unwind.get(&retired_at).is_some_and(|i| i.sp_off == 32), "and its unwind info");
-        assert_eq!(t.inlined_at(retired_at), Some(&[3u32, 4][..]), "and the slots it inlined");
+        assert!(t.unwind_at(retired_at).is_some_and(|i| i.sp_off == 32), "and its unwind info");
+        assert_eq!(t.inlined_at(retired_at), Some(&[Callee::from_slot(3), Callee::from_slot(4)][..]), "and the slots it inlined");
         assert_eq!(t.version_of(active_at).map(|v| (v.0, v.1)), Some((3, 3)), "every install is still counted");
         assert_eq!(t.retire_superseded(&active), (0, 0), "nothing more to let go");
+    }
+
+    use crate::cache::pool_reloc::Local;
+    use pool_layout::Bind;
+    use relax_pool_wire::{NeverCancel, RelocField, RelocRole, WireReloc};
+
+    /// Where a test body's direct call field starts, and its field: an arm64 `bl` at 4, an x64
+    /// `call rel32` whose opcode is at 1.
+    const CALL: u32 = if cfg!(target_arch = "aarch64") { 4 } else { 2 };
+    const BRANCH: RelocField = if cfg!(target_arch = "aarch64") { RelocField::A64Branch26 } else { RelocField::X64Branch32 };
+
+    /// 32 bytes of host code with a direct call at CALL and a zero pool word at 8, followed by a
+    /// joined body's unwind records: the host's (frame `sp`) for its first 16 bytes and the part's
+    /// (frame `part_sp`) for the rest. `pad` is the host's landing pad.
+    fn pool_body(sp: u32, part_sp: u32, pad: u32) -> Vec<u8> {
+        use relax_backend::rir::{part_trailer_words, unwind_info_words};
+        let mut b: Vec<u8> = if cfg!(target_arch = "aarch64") {
+            [0xd503_201f_u32, 0x9400_0000, 0, 0, 0xd503_201f, 0xd503_201f, 0xd503_201f, 0xd503_201f].iter().flat_map(|w| w.to_le_bytes()).collect()
+        } else {
+            let mut b = vec![0x90; 32];
+            b[1..6].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+            b[8..16].fill(0);
+            b
+        };
+        let host = unwind_info_words(&[3], &[(8, pad)], &[], sp);
+        let part = unwind_info_words(&[4], &[(4, 8)], &[], part_sp);
+        let footer = part_trailer_words(16, part.len());
+        b.extend(host.into_iter().chain(part).chain(footer).flat_map(u32::to_le_bytes));
+        b
+    }
+
+    fn pool_relocs() -> [WireReloc; 2] {
+        [WireReloc { off: CALL, field: BRANCH, role: RelocRole::Sym, local: 0, addend: 0 },
+            WireReloc { off: 8, field: RelocField::Pool64, role: RelocRole::Sym, local: 1, addend: 0 }]
+    }
+
+    fn pool_batch<'a>(code: &'a [PoolCode<'a>], workers: usize) -> PoolBatch<'a> {
+        PoolBatch { code, target: PoolTarget::Reserve, tls_key: None, tls_slow: None, resume: None, separate_groups: None, strict_wx: false, workers }
+    }
+
+    fn body_kind(id: u32, tier: u8, twin: bool) -> PoolCodeKind {
+        PoolCodeKind::Body { id, kind: CodeKind::new(tier, origin::FRESH), twin }
+    }
+
+    /// Where the direct call of the linked body at `at` lands.
+    fn call_dest(at: u64) -> u64 {
+        let pc = at + CALL as u64;
+        // SAFETY: the published batch maps the body's bytes readable.
+        let word = |a: u64| unsafe { std::ptr::read_unaligned(a as *const u32) };
+        if cfg!(target_arch = "aarch64") {
+            pc.wrapping_add_signed(((word(pc) as i32) << 6 >> 6) as i64 * 4)
+        } else {
+            (pc + 4).wrapping_add_signed(word(pc) as i32 as i64)
+        }
+    }
+
+    #[test]
+    fn pool_batch_reuses_reference_sets_without_changing_their_contents() {
+        let mut tables = CodeTables::default();
+        let mut refs = RefList::default();
+        let fill = |refs: &mut RefList| {
+            refs.slots.extend([11, 3, 11]);
+            refs.slot(7, true);
+            refs.slot(7, true);
+            refs.data.extend([9, 3, 9]);
+            refs.statics.extend([5, 6, 5]);
+            refs.notes.extend([4, 4, 3]);
+        };
+        let expected = {
+            let mut list = RefList::default();
+            fill(&mut list);
+            CodeRefs::new(list)
+        };
+        fill(&mut refs);
+        let allocation = refs.slots.as_ptr();
+        for at in [0x100, 0x200, 0x300] {
+            tables.add(at, 8, 0, None, None, CodeKind::default(), false);
+            tables.note_pool_refs(at, &mut refs);
+            assert_eq!(refs.slots.as_ptr(), allocation);
+            if at == 0x100 { refs.taken.extend([8, 8]); }
+        }
+        let all = tables.refs_at(0x100).unwrap();
+        assert_eq!(all.ids, &*expected.ids);
+        assert_eq!(all.ends, expected.ends);
+        let taken = tables.refs_at(0x200).unwrap();
+        assert_eq!(taken.ids, &[8]);
+        assert_eq!(taken.taken(), &[8]);
+        assert!(taken.slots().is_empty());
+        assert!(tables.refs_at(0x300).unwrap().ids.is_empty());
+
+        fill(&mut refs);
+        tables.note_pool_refs(0x400, &mut refs);
+        assert_eq!(tables.refs_at(0x400).unwrap().ids, &*expected.ids);
+        tables.add(0x400, 8, 0, None, None, CodeKind::default(), false);
+        assert_eq!(tables.refs_at(0x400).unwrap().ends, expected.ends);
+    }
+
+    /// Two batches, the second superseding a slot of the first, between entries already in the
+    /// tables: every list stays sorted, both versions keep their code ranges, versions and both
+    /// unwind records (the joined part's too), glue keeps its frame, a jump piece takes no entry,
+    /// and the published bytes are linked for their final address, a far call through its island.
+    #[test]
+    fn pool_batches_publish_sorted_unwind_and_keep_old_versions() {
+        let tables = std::sync::RwLock::new(CodeTables::default());
+        {
+            let mut t = tables.write().unwrap();
+            t.add(0x1000, 16, 9, None, None, CodeKind::default(), false);
+            t.add(u64::MAX - 0x1000, 16, 9, None, None, CodeKind::default(), false);
+        }
+        let (far, value) = (0x1000u64, 0x1234_5678_9abc_u64);
+        let binds = [Bind::Fixed(Local::Symbol(far)), Bind::Fixed(Local::Symbol(value))];
+        let relocs = pool_relocs();
+        let (v1, other, v2) = (pool_body(32, 64, 12), pool_body(16, 16, 0), pool_body(48, 80, 12));
+        let (glue, jump) = (vec![0u8; 16], vec![0u8; 32]);
+        fn piece<'a>(kind: PoolCodeKind, code: &'a [u8], relocs: &'a [WireReloc], binds: &'a [Bind], align: u64) -> PoolCode<'a> {
+            PoolCode { kind, code, relocs, binds, align, group: None }
+        }
+        let first = [
+            piece(body_kind(1, tier::O1, false), &v1, &relocs, &binds, 16),
+            piece(body_kind(2, tier::O1, true), &other, &[], &[], 16),
+            piece(PoolCodeKind::Glue { frame: 16, name: "relax::pool test glue" }, &glue, &[], &[], 16),
+            piece(PoolCodeKind::Jump, &jump, &[], &[], 32),
+        ];
+        let b1 = publish_pool_batch(&tables, &pool_batch(&first, 2), &NeverCancel).unwrap();
+        let second = [piece(body_kind(1, tier::O3, false), &v2, &relocs, &binds, 64)];
+        let b2 = publish_pool_batch(&tables, &pool_batch(&second, 1), &NeverCancel).unwrap();
+        let t = tables.read().unwrap();
+        let starts: Vec<u64> = t.index.iter().map(|e| e.0).collect();
+        assert_eq!(starts.len(), 5);
+        assert!(starts.windows(2).all(|w| w[0] < w[1]), "one sorted index: {starts:x?}");
+        assert_eq!((starts[0], starts[4]), (0x1000, u64::MAX - 0x1000), "both batches went between the older entries");
+        assert_eq!((t.kinds.len(), t.installs.len(), t.unwind.len(), t.digests.len(), t.refs_meta.len(), t.inlined_spans.len()), (5, 5, 5, 5, 5, 5));
+        assert!(t.parts.windows(2).all(|w| w[0].0 < w[1].0), "parts sorted");
+        let mut published = 0;
+        for (at, sp, part_sp, version, batch) in [(b1.at[0], 32, 64, 1, &b1), (b2.at[0], 48, 80, 2, &b2)] {
+            assert_eq!(t.entry_at(at + 4), Some((at, 32, 1)), "each version keeps its code range");
+            assert_eq!(t.version_of(at).map(|v| (v.0, v.1)), Some((version, 2)));
+            assert_eq!(t.unwind_at(at).map(|i| (i.sp_off, i.pads.to_vec())), Some((sp, vec![(8, 12)])), "and its own unwind record");
+            assert_eq!(t.unwind_at(at + 16).map(|i| i.sp_off), Some(part_sp), "and its part's");
+            assert_eq!(t.saved_regs_at(at + 4), Some((at, vec![3])));
+            assert_eq!(t.saved_regs_at(at + 20), Some((at + 16, vec![4])), "a pc in the part unwinds by the part");
+            assert_eq!(t.code_bounds(at + 4), Some((at, at + 16)));
+            assert!(t.parts.contains(&(at, 16)));
+            // SAFETY: the batch maps its bodies readable while it lives.
+            let pool = unsafe { std::ptr::read_unaligned((at + 8) as *const u64) };
+            assert_eq!(pool, value, "the pool word is linked");
+            let dest = call_dest(at);
+            let kind = if cfg!(target_arch = "aarch64") { relax_backend::rir::RelocKind::A64Branch26 } else { relax_backend::rir::RelocKind::X64Branch32 };
+            let pc = at + CALL as u64 + if cfg!(target_arch = "aarch64") { 0 } else { 4 };
+            if relax_backend::rir::branch_reaches(kind, pc, far) {
+                assert_eq!((dest, batch.islands), (far, 0));
+            } else {
+                assert!(dest >= batch.base && dest + 16 <= batch.base + batch.len, "the island is in the batch");
+                // SAFETY: as above, for the island.
+                let island = unsafe { std::slice::from_raw_parts(dest as *const u8, 16) };
+                assert_eq!(island, pool_layout::island_code(HOST_ARCH, far), "the far call lands on an island that jumps to it");
+                assert_eq!(batch.islands, 1);
+            }
+            published += 1;
+        }
+        assert_eq!(published, 2);
+        assert!(t.is_twin(b1.at[1]) && !t.is_twin(b1.at[0]));
+        assert_eq!(t.glue_at(b1.at[2] + 4), Some((16, "relax::pool test glue")));
+        assert_eq!(t.entry_at(b1.at[3]), None, "a jump piece has no entry");
+        assert_eq!(b1.at[3] % 32, 0);
+        assert_eq!(t.kind_of(b2.at[0]).tier, tier::O3);
+    }
+
+    /// A refused reservation, write or sync, a relocation that fails at the final address, and
+    /// every check made before reserving all leave nothing: no code tables entry, no unwind record,
+    /// the reservation given back. Checks before reserving never reach the reservation. The next
+    /// clean batch publishes.
+    #[test]
+    fn pool_batch_failures_leave_nothing() {
+        use os::mem::inject::{self, Op};
+        use os::mem::CodeMemError;
+        let tables = std::sync::RwLock::new(CodeTables::default());
+        let empty = |tables: &std::sync::RwLock<CodeTables>| {
+            let t = tables.read().unwrap();
+            t.index.is_empty() && t.unwind_starts().next().is_none() && t.parts.is_empty() && t.glue.is_empty()
+                && t.twins.is_empty() && t.next_install == 0
+        };
+        let binds = [Bind::Fixed(Local::Symbol(0x1000)), Bind::Fixed(Local::Symbol(7))];
+        let relocs = pool_relocs();
+        let code = pool_body(32, 64, 12);
+        let glue = vec![0u8; 16];
+        let pieces = [
+            PoolCode { kind: body_kind(1, tier::O1, true), code: &code, relocs: &relocs, binds: &binds, align: 16, group: None },
+            PoolCode { kind: PoolCodeKind::Glue { frame: 16, name: "relax::pool test glue" }, code: &glue, relocs: &[], binds: &[], align: 16, group: None },
+        ];
+        let caps = os::mem::code_mem_caps();
+        for (op, err, stage) in [(Op::Reserve, CodeMemError::OutOfMemory, PoolPublishStage::Reserve), (Op::Write, CodeMemError::ProtectFailed, PoolPublishStage::Write),
+            (Op::Sync, CodeMemError::SyncFailed, PoolPublishStage::Sync)]
+        {
+            let fault = inject::fail(op, None, err);
+            let failed = publish_pool_batch(&tables, &pool_batch(&pieces, 2), &NeverCancel).unwrap_err();
+            // The first range is written on this thread; the second may be too if no worker takes it.
+            let hits = fault.hits();
+            assert!(hits == 1 || (op == Op::Write && hits == 2), "{op:?}: {hits} hits");
+            drop(fault);
+            let PoolPublishError::Mem { stage: s, err: e, at } = failed else { panic!("{op:?}: {failed}") };
+            assert_eq!((s, e, at == 0), (stage, err, op == Op::Reserve));
+            if at != 0 && caps.strict_wx {
+                // SAFETY: a sync reads nothing and writes nothing of the range.
+                assert_eq!(unsafe { os::mem::try_sync_icache(at, 1) }, Err(CodeMemError::InvalidRange), "{op:?}: the failed batch's code memory is given back");
+            }
+            assert!(empty(&tables), "{op:?}: nothing registered");
+        }
+
+        // A field the final address cannot encode fails while filling, after the reservation.
+        let imm = [WireReloc { off: 12, field: RelocField::Imm32, role: RelocRole::Sym, local: 0, addend: 0 }];
+        let wide = [Bind::Fixed(Local::Symbol(1 << 40))];
+        let unencodable = [PoolCode { relocs: &imm, binds: &wide, ..pieces[0] }];
+        assert_eq!(publish_pool_batch(&tables, &pool_batch(&unencodable, 1), &NeverCancel).err(),
+            Some(PoolPublishError::Reloc { item: 0, err: crate::cache::pool_reloc::RelocError::Range(12) }));
+        assert!(empty(&tables));
+
+        // Refused before any reservation: the tripwire never fires.
+        let tripwire = inject::fail(Op::Reserve, None, CodeMemError::OutOfMemory);
+        let no_trailer = code[..32].to_vec();
+        let far_pad = pool_body(32, 64, 40);
+        let in_trailer = [WireReloc { off: 32, field: RelocField::Pool64, role: RelocRole::Sym, local: 0, addend: 0 }];
+        let item_slot = [WireReloc { off: 8, field: RelocField::Pool64, role: RelocRole::Slot, local: 0, addend: 0 }];
+        let to_item = [Bind::Item(0)];
+        let cases: [(PoolCode<'_>, PoolPublishError); 5] = [
+            (PoolCode { code: &no_trailer, relocs: &[], binds: &[], ..pieces[0] }, PoolPublishError::Unwind { item: 0, what: "a body without its unwind record" }),
+            (PoolCode { code: &far_pad, ..pieces[0] }, PoolPublishError::Unwind { item: 0, what: "a landing pad outside its function" }),
+            (PoolCode { relocs: &in_trailer, ..pieces[0] }, PoolPublishError::Reloc { item: 0, err: crate::cache::pool_reloc::RelocError::Bounds(32) }),
+            (PoolCode { relocs: &item_slot, binds: &to_item, ..pieces[0] },
+                PoolPublishError::Layout(pool_layout::LayoutError::Item { item: 0, what: "a batch item bound to a role that names no code" })),
+            (PoolCode { align: 24, ..pieces[0] }, PoolPublishError::Layout(pool_layout::LayoutError::Align { item: 0, align: 24 })),
+        ];
+        for (piece, expected) in cases {
+            assert_eq!(publish_pool_batch(&tables, &pool_batch(&[piece], 1), &NeverCancel).err(), Some(expected));
+            assert_eq!(link_pool_batch(None, &pool_batch(&[piece], 1), &NeverCancel).err(), Some(expected));
+        }
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(publish_pool_batch(&tables, &pool_batch(&pieces, 1), &cancelled).err(), Some(PoolPublishError::Cancelled));
+        assert_eq!(link_pool_batch(None, &pool_batch(&pieces, 1), &cancelled).err(), Some(PoolPublishError::Cancelled));
+        let strict = publish_pool_batch(&tables, &PoolBatch { strict_wx: true, ..pool_batch(&pieces, 1) }, &NeverCancel);
+        if caps.strict_wx {
+            assert_eq!(strict.err(), Some(PoolPublishError::Mem { stage: PoolPublishStage::Reserve, err: CodeMemError::OutOfMemory, at: 0 }), "a strict W^X claim stands here");
+        } else {
+            assert_eq!(strict.err(), Some(PoolPublishError::Unsupported("strict W^X")), "a strict W^X claim is refused on a writable executable view");
+        }
+        assert_eq!(tripwire.hits(), u32::from(caps.strict_wx), "only the batch that passed every check reached the reservation");
+        drop(tripwire);
+        assert!(empty(&tables));
+
+        let clean = publish_pool_batch(&tables, &pool_batch(&pieces, 2), &NeverCancel).unwrap();
+        let t = tables.read().unwrap();
+        assert_eq!((t.index.len(), t.glue.len(), t.parts.len(), t.next_install), (1, 1, 1, 1), "the next clean batch publishes");
+        assert!(t.unwind_at(clean.at[0]).is_some() && t.unwind_at(clean.at[0] + 16).is_some() && t.is_twin(clean.at[0]));
+    }
+
+    /// More single-body batches than macOS has code regions (64) all live in one window of one
+    /// reservation: each is linked, registered and synced in its own subrange, none is a
+    /// reservation, and a batch the window cannot hold is refused before anything is written.
+    #[test]
+    fn window_batches_share_one_code_region() {
+        const BATCHES: usize = 160;
+        let tables = std::sync::RwLock::new(CodeTables::default());
+        let region = os::mem::try_reserve_code(1 << 20, 0).unwrap();
+        let (next, used) = (AtomicU64::new(region.base()), AtomicU64::new(0));
+        let end = region.base() + region.code_len() as u64;
+        let target = PoolTarget::Window { next: &next, end, used: &used, seal: false };
+        let value = 0x5eed_0000_u64;
+        let binds = [Bind::Fixed(Local::Symbol(region.base())), Bind::Fixed(Local::Symbol(value))];
+        let relocs = pool_relocs();
+        let code = pool_body(32, 64, 12);
+        let mut starts = Vec::with_capacity(BATCHES);
+        for id in 0..BATCHES as u32 {
+            let piece = [PoolCode { kind: body_kind(id, tier::O1, false), code: &code, relocs: &relocs, binds: &binds, align: 16, group: None }];
+            let b = publish_pool_batch(&tables, &PoolBatch { target, ..pool_batch(&piece, 1) }, &NeverCancel).unwrap();
+            assert!(b.memory.is_none() && b.base >= region.base() && b.base + b.len <= end, "batch {id} is a subrange of the window");
+            // SAFETY: the window's region maps the published body readable while it lives.
+            assert_eq!(unsafe { std::ptr::read_unaligned((b.at[0] + 8) as *const u64) }, value, "batch {id} is linked");
+            // SAFETY: a sync reads nothing and writes nothing of the range.
+            assert_eq!(unsafe { os::mem::try_sync_icache(b.at[0], 32) }, Ok(()), "batch {id} is in a registered code region");
+            starts.push(b.at[0]);
+        }
+        assert!(starts.windows(2).all(|w| w[0] < w[1]), "subranges follow each other");
+        let taken = used.load(Ordering::Relaxed);
+        assert!(taken > 0 && taken <= next.load(Ordering::Relaxed) - region.base(), "the window counts what it handed out");
+        let t = tables.read().unwrap();
+        assert_eq!(t.index.len(), BATCHES);
+        assert!(starts.iter().enumerate().all(|(id, &at)| t.entry_at(at + 4) == Some((at, 32, id as u32)) && t.unwind_at(at + 16).is_some()));
+        drop(t);
+        let full = PoolTarget::Window { next: &next, end: next.load(Ordering::Relaxed) + 8, used: &used, seal: false };
+        let piece = [PoolCode { kind: body_kind(0, tier::O1, false), code: &code, relocs: &relocs, binds: &binds, align: 16, group: None }];
+        assert_eq!(publish_pool_batch(&tables, &PoolBatch { target: full, ..pool_batch(&piece, 1) }, &NeverCancel).err(),
+            Some(PoolPublishError::Mem { stage: PoolPublishStage::Reserve, err: os::mem::CodeMemError::OutOfMemory, at: 0 }));
+        assert_eq!(tables.read().unwrap().index.len(), BATCHES, "a refused batch registers nothing");
     }
 }

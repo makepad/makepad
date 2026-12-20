@@ -161,11 +161,39 @@ impl RawLine {
         }
         self.put(&d[i..])
     }
+    /// The pc map and the identity registry are owner data. In a signal
+    /// handler we can list candidates from the protected code table alone.
+    fn inline_idents(&mut self, inlined: &[Callee]) {
+        let mut first = true;
+        for (lin, id) in inlined.iter().filter_map(|c| c.as_ident()) {
+            if self.buf.len() - self.n < b", inline candidates: ident#126:16777215 ...\n".len() {
+                self.put(b" ...");
+                break;
+            }
+            if first {
+                self.put(b", inline candidates:");
+                first = false;
+            }
+            self.put(b" ident#").dec(lin as u64).put(b":").dec(id as u64);
+        }
+    }
+
     pub(super) fn flush(&mut self) {
         self.put(b"\n");
         os::fault::raw_stderr(&self.buf[..self.n]);
         self.n = 0;
     }
+}
+
+#[test]
+fn raw_inline_ids_use_only_the_frame_buffer() {
+    let mut line = RawLine::new();
+    let last = Callee::try_from_ident(126, 0x00ff_ffff).unwrap();
+    let mixed = [Callee::from_slot(3), Callee::try_from_ident(0, 0).unwrap(), Callee::NO_SLOT, last];
+    line.inline_idents(&mixed);
+    assert_eq!(&line.buf[..line.n], b", inline candidates: ident#0:0 ident#126:16777215");
+    line.inline_idents(&[last; 128]);
+    assert!(line.n < line.buf.len() && line.buf[..line.n].ends_with(b" ..."));
 }
 
 /// Names address `a` into `l` from a fault handler: JIT code (its fn, slot, the code version's
@@ -190,7 +218,7 @@ pub(super) unsafe fn raw_name(l: &mut RawLine, a: u64, sp: u64) {
                 let k = t.kind_of(start);
                 l.put(b"JIT ");
                 if (id as usize) < u.fns.len() {
-                    let name = u.fns[id as usize].name.as_bytes();
+                    let name = u.fns[id as usize].name().as_bytes();
                     l.put(&name[..name.len().min(300)]);
                 }
                 l.put(b" +").hex(a - start).put(b" (slot ").dec(id as u64).put(b", ").put(k.tier_name().as_bytes()).put(b" ").put(k.origin_name().as_bytes());
@@ -204,18 +232,19 @@ pub(super) unsafe fn raw_name(l: &mut RawLine, a: u64, sp: u64) {
                     l.put(if frac < 10 { &b"00"[..] } else if frac < 100 { &b"0"[..] } else { &b""[..] }).dec(frac).put(b" s");
                 }
                 l.put(b", code ").hex(start).put(b"+").hex(len as u64).put(b")");
+                if let Some(inlined) = t.inlined_at(start) { l.inline_idents(inlined); }
                 return;
             }
             drop(t);
             for (kind, what) in [(0usize, &b"JIT thunk of slot "[..]), (1, &b"JIT lazy stub of slot "[..])] {
                 if let Some((id, off)) = u.slots.find(kind, a).filter(|(id, _)| (*id as usize) < u.fns.len()) {
-                    let name = u.fns[id as usize].name.as_bytes();
+                    let name = u.fns[id as usize].name().as_bytes();
                     l.put(what).dec(id as u64).put(b" ").put(&name[..name.len().min(300)]).put(b" +").hex(off);
                     return;
                 }
             }
             if let Some((id, start, marked)) = u.entry_thunk_at(a).filter(|e| (e.0 as usize) < u.fns.len()) {
-                let name = u.fns[id as usize].name.as_bytes();
+                let name = u.fns[id as usize].name().as_bytes();
                 l.put(if marked { &b"JIT entry mark of slot "[..] } else { &b"JIT entry thunk of slot "[..] }).dec(id as u64).put(b" ").put(&name[..name.len().min(300)]).put(b" +").hex(a - start);
                 return;
             }
@@ -404,7 +433,7 @@ pub(crate) fn raw_fatal_signal(f: &os::fault::Fault, why: &str, alt: (u64, u64))
             let u = cur_unit();
             let fns = if u.is_null() { None } else { Some(unsafe { &(*u).fns }) };
             if let Some(fns) = fns.filter(|fns| (slot as usize) < fns.len()) {
-                let fname = fns[slot as usize].name.as_bytes();
+                let fname = fns[slot as usize].name().as_bytes();
                 l.put(b" `").put(&fname[..fname.len().min(300)]).put(b"`");
             }
         }
@@ -501,7 +530,7 @@ impl Drop for IceScope {
 /// gets the position of the item being evaluated, as every other diagnostic carries one.
 pub(super) fn positioned_fatal(u: &Unit, id: u32, msg: &str) -> String {
     if msg.starts_with("E0080: tried to allocate") {
-        if let FnKey::Inst(d, _) = &u.fns[id as usize].key {
+        if let FnKey::Inst(d, _) = u.fns[id as usize].key() {
             let def = u.prog.def(*d);
             let lo = u.prog.files[def.file as usize].ast.item(def.item).lo;
             u.tcx.dcx.report(relax_types::next_solver::fulfill::ObligationCause { span: lo, body_id: *d }, msg.to_string());
@@ -557,7 +586,7 @@ pub(super) unsafe fn build_failure(up: *mut Unit, id: u32, ice: String) -> Strin
         let mut slots = HashSet::new();
         let mut slot = id;
         while (slot as usize) < u.fns.len() && slots.insert(slot) {
-            let args: &[TyId] = match &u.fns[slot as usize].key {
+            let args: &[TyId] = match u.fns[slot as usize].key() {
                 FnKey::Inst(d, args) => {
                     crates.push(u.prog.def(*d).krate);
                     args
@@ -639,7 +668,7 @@ pub fn poisoned_note() -> Option<String> {
 pub(crate) unsafe fn fault_policy(label: &str, info: &PanicInfo, guard_depth: u32, const_eval_depth: u32) -> bool {
     let u = &*cur_unit();
     let tname = os::thread::name(os::thread::current());
-    let at = owner::call(owner::Class::Job, || info.frames.first().and_then(|f| u.pc_to_src(*f).map(|(id, loc)| (id, loc, u.code.read().unwrap_or_else(|e| e.into_inner()).code_label(*f)))).map(|(id, loc, code)| format!("{} ({}; {})", u.fns[id as usize].name, loc, code)).unwrap_or_else(|| { let pc = info.frames.first().copied().unwrap_or(0); match crate::inspect::symbols::host_symbol(pc) { Some((name, image, 0)) => format!("{:#x} (host {}, {})", pc, name, image), Some((name, image, off)) => format!("{:#x} (host {}+{:#x}, {})", pc, name, off, image), None => format!("{:#x}", pc) } }));
+    let at = owner::call(owner::Class::Job, || info.frames.first().and_then(|f| u.pc_to_src(*f).map(|(id, loc)| (id, loc, u.code.read().unwrap_or_else(|e| e.into_inner()).code_label(*f)))).map(|(id, loc, code)| format!("{} ({}; {})", u.display_name(id), loc, code)).unwrap_or_else(|| { let pc = info.frames.first().copied().unwrap_or(0); match crate::inspect::symbols::host_symbol(pc) { Some((name, image, 0)) => format!("{:#x} (host {}, {})", pc, name, image), Some((name, image, off)) => format!("{:#x} (host {}+{:#x}, {})", pc, name, off, image), None => format!("{:#x}", pc) } }));
     // a fault while a constant is evaluated in a check (a null or dangling dereference, a stack
     // overflow from unbounded recursion, an abort): the evaluation fails, which rustc reports
     // as E0080 (the interpreter rejects the same accesses); the initializer's caller reports it.
@@ -1015,8 +1044,6 @@ pub(crate) fn has_end_ctx() -> bool {
     END_CTX.with(|c| unsafe { *(c.get() as *const u64) != 0 })
 }
 
-pub(super) fn is_cleaning(ctx: u64) -> bool { CLEANING.with(|c| c.get() == ctx) }
-
 #[derive(Clone)]
 pub struct PanicInfo {
     pub kind: String,
@@ -1181,8 +1208,11 @@ pub(super) unsafe fn unwind_walk(regs: *const u64) -> ! {
         let Some((start, _, _)) = entry else { break };
         let base = tables.function_base(start, pc);
         let image_info;
-        let info = match tables.unwind.get(&base) {
+        let info = match tables.unwind_at(base) {
             Some(i) => i,
+            // Every pool body and split part owns its unwind. A missing
+            // entry must never send a pool panic through the v1 decoder.
+            None if u.immutable_dispatch() => break,
             None => match tables.image_unwind_at(base) {
                 Some(i) => {
                     image_info = i;
@@ -1403,17 +1433,19 @@ pub struct ArgsRet {
 }
 
 rt_fn! {
-/// (argc, argv) as C sees them, built once (the strings and the array live forever).
+/// (argc, argv) as C sees them. Domain-owned argv lives with the domain and drops on teardown;
+/// process-level argv is built once under key 0.
 pub(super) fn rt_args() -> ArgsRet {
     // a domain started by `domain::start` has its own argv; any other thread the process's
     let base = crate::domain::current();
-    let own = crate::domain::args_of(base);
-    let key = if own.is_some() { base } else { 0 };
+    if let Some((argc, argv)) = crate::domain::c_args_of(base) {
+        return ArgsRet { argc: argc as u64, argv: argv as u64 };
+    }
     let mut tab = ARGV.lock().unwrap_or_else(|e| e.into_inner());
-    let (argc, argv) = match tab.iter().find(|x| x.0 == key) {
+    let (argc, argv) = match tab.iter().find(|x| x.0 == 0) {
         Some(x) => (x.1, x.2),
         None => {
-            let mut v = own.unwrap_or_else(|| PROGRAM_ARGS.lock().map(|a| a.clone()).unwrap_or_default());
+            let mut v = PROGRAM_ARGS.lock().map(|a| a.clone()).unwrap_or_default();
             if v.is_empty() {
                 v = os::proc::args_bytes();
             }
@@ -1426,7 +1458,7 @@ pub(super) fn rt_args() -> ArgsRet {
             let n = ptrs.len();
             ptrs.push(std::ptr::null());
             let argv = Box::leak(ptrs.into_boxed_slice()).as_ptr() as usize;
-            tab.push((key, n, argv));
+            tab.push((0, n, argv));
             (n, argv)
         }
     };
@@ -1458,17 +1490,17 @@ pub(super) fn park_compile_error(up: usize, slot: u32) -> u64 {
     let (message, location, ice) = owner::call(owner::Class::Program, || unsafe {
         let u = &*(up as *mut Unit);
         let f = &u.fns[slot as usize];
-        let e = f.build_err.as_deref().unwrap_or("its build failed");
+        let e = f.meta().build_err.as_deref().unwrap_or("its build failed");
         // (an internal error's position may need the very tables that failed)
         let ice = e.starts_with("internal compiler error");
-        let location = match &f.key {
+        let location = match f.key() {
             FnKey::Inst(d, _) if !ice => {
                 let def = u.prog.def(*d);
                 u.pos_str(def.file, u.prog.files[def.file as usize].ast.item(def.item).lo)
             }
             _ => String::new(),
         };
-        (format!("compile error in {}: {}", f.name, e.lines().next().unwrap_or("")), location, ice)
+        (format!("compile error in {}: {}", f.name(), e.lines().next().unwrap_or("")), location, ice)
     });
     if ice { return compile_ice(up, &message); }
     let mut frames = [0u64; crate::inspect::heap::DEPTH];
@@ -1700,6 +1732,13 @@ pub(crate) fn rt_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
         // does not stop it, it leaves for the next recovery point out to the thread's start
         // (the exiting thread of a rustc build never comes back either)
         Err(p) if p.kind == crate::domain::EXIT_KIND => leave_thread(crate::domain::EXIT_KIND, p.message),
+        // A failed compiler cannot run the program's payload hook. Pass
+        // the original error through nested catches to the host intact.
+        Err(p) if p.kind == HYDRATE_FAILED_KIND => {
+            if unsafe { *ctx_ptr() } == 0 { leave_thread(HYDRATE_FAILED_KIND, p.message); }
+            PANIC.with(|slot| *slot.borrow_mut() = Some(p));
+            leave_pending_panic()
+        }
         // the run ended: the code this returns to faults, on to the next recovery point
         Err(p) if p.kind == RUN_ENDED_KIND => 1,
         Err(p) => {
@@ -1785,6 +1824,14 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
             capture();
         }
     });
+    // A strict callback must never enter a linker, owner request or wait,
+    // even on an unexpected lazy edge.
+    let u = unsafe { &*(up as *const Unit) };
+    if u.hydrate.pool_bridge().is_some() && (pool_demand::armed_thread()
+        || RT_ARMED.load(Ordering::Acquire) != 0 && realtime_thread_entry()) {
+        RT_LAZY.fetch_add(1, Ordering::Relaxed);
+        return u.hydrate_fail_stub;
+    }
     // JIT code made a lazy call inside a compile with no call_jit_in between: only an interruption
     // (a signal handler the trampoline did not run) gets there, and it would wait for itself
     if CompileInnermost::get() {
@@ -1803,31 +1850,79 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
             return (&*(up as *mut Unit)).glue_end;
         }
     }
-    let u = unsafe { &*(up as *const Unit) };
-    if !u.hydrate.is_ready() {
+    if !u.hydrate.is_ready() && u.hydrate.pool_bridge().is_some() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            pool_before_front(up as *mut Unit, slot as u32)
+        }));
+        match result {
+            Ok(Some(at)) => {
+                if at != u.hydrate_fail_stub && at != u.glue_end {
+                    u.fns[slot as usize].set_first_by_call(true, Ordering::Release);
+                }
+                return at;
+            }
+            Ok(None) => {}
+            Err(p) => {
+                let message = format!("pool demand for slot {slot} panicked: {}", panic_diagnostic(&*p));
+                eprintln!("relax: {message}");
+                u.hydrate.mark_failed(message);
+                return u.failed_hydration_target();
+            }
+        }
+    } else if !u.hydrate.is_ready() {
         let owner = owner::is_owner();
         let tid = MAIN_TID.load(Ordering::Relaxed);
         let main = !owner && tid != 0 && current_thread_id() == tid;
-        if owner || u.hydrate.wait_ready_for_compile(main, || {
+        if owner || u.hydrate.wait_for_demand(super::HydrateDemand::Slot(slot as u32), main, || {
             u.code_ended.load(Ordering::Acquire) || owner::exit_active() || crate::run_threads::ending()
         }).is_err() {
-            if u.code_ended.load(Ordering::Acquire) { return u.glue_end; }
-            if u.hydrate_fail_stub == 0 { std::process::abort(); }
-            return u.hydrate_fail_stub;
+            return u.failed_hydration_target();
         }
     }
     let first = u.fns[slot as usize].first_code_ns.load(Ordering::Acquire) == 0;
     let note_call = |a| {
         if first && a != PARK_AT_ERROR {
-            let f = unsafe { &(&*(up as *mut Unit)).fns[slot as usize] };
+            let u = unsafe { &*(up as *const Unit) };
+            let f = &u.fns[slot as usize];
             // Error stubs never set first_code_ns; only a successful first compile counts.
-            if f.first_code_ns.load(Ordering::Acquire) != 0 {
-                f.first_by_call.store(true, Ordering::Release);
+            if f.first_code_ns.load(Ordering::Acquire) != 0
+                && !f.swap_first_by_call(true, Ordering::Release) && u.immutable_dispatch()
+                && !u.hydrate.pool_bridge().is_some_and(|b| b.installed(slot as u32).is_some()) {
+                // A post-attach pool hit already has a durable receipt.
+                // Pair the call sequence with the idle bit of a sleeping
+                // writer. The program never waits for a publication.
+                u.pool_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(writer) = u.pool_writer.get() { writer.wake_one(); }
             }
         }
         a
     };
     if in_thread_exit() && !owner::is_owner() {
+        // A prepared image can serve destructors after an attach too.
+        // Elect the flight on the caller, before entering the owner.
+        if let Some(at) = unsafe { pool_demand::demand_post_attach(up as *mut Unit, slot as u32) } {
+            return note_call(at);
+        }
+        if u.needs_pool_binding(slot as u32) {
+            // During exit the owner serves the exiting thread and its helper,
+            // but neither can join a worker that needs its own Program turn.
+            if u.pool_call_stopped() {
+                return u.failed_hydration_target();
+            }
+            // Host TLS may already be gone on this thread. Select on a
+            // persistent compiler worker before submitting the build.
+            let bound = crate::pool::scope(|s| s.spawn(move || {
+                // A refused task runs inline. Neither this thread nor
+                // the owner can select CodeDB inputs during teardown.
+                if in_thread_exit() { return Err("no compiler worker available for CodeDB selection".into()); }
+                // SAFETY: the scope joins before the destructor leaves the live Unit.
+                unsafe { Unit::demand_pool_slot(up as *mut Unit, slot as u32) }
+            }).join());
+            if let Err(why) = bound.unwrap_or_else(|p| Err(panic_diagnostic(&*p))) {
+                eprintln!("relax: cannot bind pool slot {slot} during thread exit: {why}");
+                return u.failed_hydration_target();
+            }
+        }
         return note_call(owner::call(owner::Class::Program, || unsafe { compile_slot(up as *mut Unit, slot as u32) }));
     }
     let _frame = crate::inspect::timeline::CompileMark::begin();
@@ -1868,10 +1963,10 @@ pub(super) const COMPILE_CANCEL_RETRIES: u32 = 1000;
 #[cold]
 #[inline(never)]
 pub(super) fn compile_failed_stub(up: usize, slot: u32, p: &(dyn std::any::Any + Send)) -> u64 {
-    let text = payload_text(p);
+    let text = panic_diagnostic(p);
     owner::call(owner::Class::Program, || unsafe {
         let u = &mut *(up as *mut Unit);
-        let name = if (slot as usize) < u.fns.len() { u.fns[slot as usize].name.to_string() } else { format!("slot {}", slot) };
+        let name = if (slot as usize) < u.fns.len() { u.display_name(slot).into_owned() } else { format!("slot {}", slot) };
         let message = format!("internal compiler error compiling `{}` (slot {}) on its first call: {}", name, slot, text);
         eprintln!("relax: {}", message);
         crate::inspect::flightrec::event("compile.ice", &message, slot as u64, 0);
@@ -1946,7 +2041,7 @@ pub(crate) fn slot_name(id: u32) -> Option<String> {
             return None;
         }
         let u = &*cur_unit();
-        ((id as usize) < u.fns.len()).then(|| u.fns[id as usize].name.to_string())
+        ((id as usize) < u.fns.len()).then(|| u.fns[id as usize].name().to_string())
     }
 }
 
@@ -1957,7 +2052,7 @@ pub(crate) fn slot_name(id: u32) -> Option<String> {
 pub(crate) fn with_slot_name(id: u32, f: &mut dyn FnMut(&[u8])) {
     unsafe {
         if !cur_unit().is_null() && (id as usize) < (&*cur_unit()).fns.len() {
-            f((&*cur_unit()).fns[id as usize].name.as_bytes());
+            f((&*cur_unit()).fns[id as usize].name().as_bytes());
         }
     }
 }
@@ -1969,7 +2064,7 @@ pub(crate) fn fn_name_at(pc: u64) -> String {
             return "-".to_string();
         }
         let u = &*cur_unit();
-        u.find_fn(pc).map(|id| u.fns[id as usize].name.to_string()).unwrap_or("-".to_string())
+        u.find_fn(pc).map(|id| u.fns[id as usize].name().to_string()).unwrap_or("-".to_string())
     }
 }
 

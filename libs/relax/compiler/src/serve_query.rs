@@ -220,6 +220,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
     let at = at as u32;
     let mut owners: Vec<_> = p.defs.iter().enumerate().filter(|(_,d)|matches!(d.kind,DefKind::Fn|DefKind::AssocFn)).filter_map(|(i,d)| {
         let pf = &p.files[d.file as usize];
+        if !pf.ast.has_item(d.item) { return None; }
         let it = pf.ast.item(d.item);
         source_extent(p, d.file, it.lo, it.hi, query_path, at).map(|n| (n, DefId(i as u32)))
     }).collect(); owners.sort_by_key(|v|v.0);
@@ -290,7 +291,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
         }
     }
     let scope = owners.first().map(|(_,d)|p.def(*d).scope).unwrap_or_else(|| {
-        p.defs.iter().filter(|d|d.item.0!=u32::MAX).filter_map(|d| {
+        p.defs.iter().filter(|d|d.item.0!=u32::MAX && p.files[d.file as usize].ast.has_item(d.item)).filter_map(|d| {
             let it=p.files[d.file as usize].ast.item(d.item);
             source_extent(p,d.file,it.lo,it.hi,query_path,at).map(|n| (n,if d.kind == DefKind::Mod { d.sub } else { d.scope }))
         }).min_by_key(|v|v.0).map_or(p.crates[s.root as usize].root_mod,|v|v.1)
@@ -300,6 +301,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
     for (i,d) in p.defs.iter().enumerate() {
         if d.item.0 == u32::MAX { continue; }
         let pf = &p.files[d.file as usize];
+        if !pf.ast.has_item(d.item) { continue; }
         if !pf.token_input && p.file_paths[d.file as usize] != query_path { continue; }
         if (pf.token_input || p.name(DefId(i as u32))==name) && hit(p,d.file,pf.ast.item(d.item).name.lo,query_path,at) {
             let d=DefId(i as u32); return Ok(answer(hover(s,d),definition(p,d),only));

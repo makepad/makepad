@@ -13,7 +13,9 @@
 //! the guard does not hold, the original runs every check at the iteration it always did, with the
 //! same panic message and payload. Nothing is speculated about panics.
 use relax_base::fxhash::HashMap as FxHashMap;
-use relax_backend::regalloc::{for_defs, for_uses, reachable, term_uses};
+use relax_backend::analysis::{DomTree, FuncAnalysis, PassMut};
+use relax_backend::regalloc::{for_defs, for_uses, term_uses};
+use relax_backend::remark::{self, BceReason, BceRemark};
 use relax_backend::rir::*;
 
 const U64_TY: IntTy = IntTy { bits: 64, signed: false };
@@ -21,8 +23,11 @@ const U64_TY: IntTy = IntTy { bits: 64, signed: false };
 /// Largest loop versioned (instructions over its blocks, blocks): bounds the code size it adds.
 const MAX_INSTS: usize = 96;
 const MAX_BLOCKS: usize = 10;
-/// Versioned loops per function.
-const MAX_LOOPS: usize = 4;
+/// Versioned loops per function (`SparseLu::solve` has five counted loops in a row; numeric and
+/// render kernels about as many).
+const MAX_LOOPS: usize = 8;
+/// prev_iv_copies' rewrites per function (one per round).
+const MAX_PREV_IV: usize = 8;
 
 fn version_on(options: &relax_session::Options) -> bool {
     !relax_backend::stats::opt_off(options, "-version")
@@ -33,11 +38,9 @@ fn trace() -> bool {
     *E.get_or_init(|| std::env::var("RELAX_VERSION_TRACE").is_ok())
 }
 
-pub use relax_backend::dom::Dom;
-
 /// The one definition of `v` inside the loop when it runs before `at` on every path (so `at` reads
 /// the value of this iteration's definition), else None.
-fn local_def(f: &Func, l: &Loop, dom: &Dom, v: VReg, at: (u32, usize)) -> Option<(u32, usize)> {
+fn local_def(f: &Func, l: &Loop, dom: &DomTree, v: VReg, at: (u32, usize)) -> Option<(u32, usize)> {
     let d = defs_in(f, l, v);
     (d.len() == 1 && dom.before(d[0], at)).then(|| d[0])
 }
@@ -113,7 +116,7 @@ pub fn version_loop(f: &mut Func, l: &Loop, guard: Vec<Inst>, g: VReg, facts: &[
     // fresh names: vregs defined once in the loop, read only in the loop (and in blocks the clone
     // cannot reach) and only after that definition within the iteration; definitions outside the
     // loop do not matter then (a storage-dead zero after the loop)
-    let dom = Dom::new(f);
+    let dom = DomTree::build(f);
     let mut inside_uses: Vec<Vec<(u32, usize)>> = vec![Vec::new(); nv];
     for &b in &l.blocks {
         let bl = &f.blocks[b as usize];
@@ -191,21 +194,18 @@ pub fn version_loop(f: &mut Func, l: &Loop, guard: Vec<Inst>, g: VReg, facts: &[
 
 /// Natural loops of `f` (innermost first) that version_loop can clone: header not the entry
 /// block, not entered through an unwind edge, no member that is another loop's header (innermost).
-fn candidate_loops(f: &Func) -> Vec<Loop> {
-    let reach = reachable(f);
-    let preds = relax_backend::regalloc::preds_of(f, &reach);
-    let loops = relax_backend::regalloc::natural_loops(f, &reach, &preds, false);
-    let headers: Vec<u32> = loops.iter().map(|(h, _)| *h).collect();
+fn candidate_loops(f: &Func, a: &mut FuncAnalysis) -> Vec<Loop> {
+    let loops = a.natural_loops(f);
     let mut out = Vec::new();
-    for (h, m) in loops {
+    for &(h, ref m) in loops {
         if h == 0 {
             continue;
         }
         let blocks: Vec<u32> = (0..f.blocks.len() as u32).filter(|&b| m[b as usize]).collect();
-        if headers.iter().any(|&h2| h2 != h && m[h2 as usize]) {
+        if loops.iter().any(|&(h2, _)| h2 != h && m[h2 as usize]) {
             continue;
         }
-        out.push(Loop { header: h, member: m, blocks });
+        out.push(Loop { header: h, member: m.clone(), blocks });
     }
     out
 }
@@ -326,7 +326,7 @@ enum Off {
 /// was just tested `< n`: t = i read at a fresh point (after the header's test, before the
 /// increment in the iteration); each value of the chain defined once in the loop, before its read;
 /// the vregs of the offset loop-invariant.
-fn fresh_offset(f: &Func, l: &Loop, dom: &Dom, cnt: &Counted, stale: &[bool], x: VReg, at: (u32, usize), depth: u32) -> Option<Vec<Off>> {
+fn fresh_offset(f: &Func, l: &Loop, dom: &DomTree, cnt: &Counted, stale: &[bool], x: VReg, at: (u32, usize), depth: u32) -> Option<Vec<Off>> {
     if depth > 8 {
         return None;
     }
@@ -370,24 +370,36 @@ fn fresh_at(l: &Loop, cnt: &Counted, stale: &[bool], b: u32, k: usize) -> bool {
 /// `len >= k && n <= len - k` per check (k < 0: `n <= len && i >= -k` with step 1), and the clone
 /// runs without them. Returns whether anything changed.
 pub fn version_bounds_loops(options: &relax_session::Options, f: &mut Func) -> bool {
+    version_bounds_loops_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+pub fn version_bounds_loops_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
     if !version_on(options) || f.blocks.len() < 3 {
         return false;
     }
     let mut changed = 0;
+    // makepad inspect `remarks` (a build that collects them): what became of each bounds check
+    let rk = remark::on();
     // one loop at a time: block numbers stay valid for the loops found before (clones append)
-    let loops = candidate_loops(f);
+    let loops = candidate_loops(f, a);
     for mut l in loops {
         if changed >= MAX_LOOPS {
-            break;
+            if !rk {
+                break;
+            }
+            bce_refused(f, &l, BceReason::MaxLoopsCap);
+            continue;
         }
         // blocks an earlier versioning added (clones, guards: a later loop's exit may now go to
         // one) are members of no other loop
         l.member.resize(f.blocks.len(), false);
         if l.blocks.len() > MAX_BLOCKS {
+            bce_refused(f, &l, BceReason::LoopTooLarge);
             continue;
         }
         let size: usize = l.blocks.iter().map(|&b| f.blocks[b as usize].insts.len()).sum();
         if size > MAX_INSTS {
+            bce_refused(f, &l, BceReason::LoopTooLarge);
             continue;
         }
         // calls in the loop: not a kernel; Invoke edges, switches: leave
@@ -395,11 +407,23 @@ pub fn version_bounds_loops(options: &relax_session::Options, f: &mut Func) -> b
             let bl = &f.blocks[b as usize];
             bl.insts.iter().any(|i| matches!(i, Inst::Call(..))) || matches!(bl.term, Term::Invoke(..) | Term::Switch(..) | Term::Resume)
         }) {
+            bce_refused(f, &l, BceReason::CallOrInvokeInLoop);
             continue;
         }
-        let Some(cnt) = counted(f, &l) else { continue };
-        let Some(stale) = after_increment(f, &l, cnt.inc) else { continue };
-        let dom = Dom::new(f);
+        let Some(cnt) = counted(f, &l) else {
+            bce_refused(f, &l, BceReason::NotCountedLoop);
+            continue;
+        };
+        let Some(stale) = after_increment(f, &l, cnt.inc) else {
+            bce_refused(f, &l, BceReason::NotCountedLoop);
+            continue;
+        };
+        let lpos = if rk { remark::head_pos(f, l.header as usize) } else { 0 };
+        // (the versioned checks' positions)
+        let mut versioned: Vec<u64> = Vec::new();
+        // the cached tree until a versioning changes the blocks
+        let fresh;
+        let dom = if changed == 0 { a.dom(f) } else { fresh = DomTree::build(f); &fresh };
         // the checks
         let mut facts: Vec<Taken> = Vec::new();
         let mut conds: Vec<(VReg, Vec<Off>)> = Vec::new(); // (len, offset)
@@ -424,11 +448,20 @@ pub fn version_bounds_loops(options: &relax_session::Options, f: &mut Func) -> b
                 Cond::Ge if cold(t) && !cold(e) => e,
                 _ => continue,
             };
+            let at = bl.insts.iter().rposition(|i| matches!(i, Inst::ICmp(_, _, dd, _, _) if *dd == c)).unwrap();
+            let check = |why: BceReason| {
+                if rk {
+                    remark::note_bce(BceRemark { pos: bl.pos.get(at).copied().unwrap_or(0), loop_pos: lpos, reason: why });
+                }
+            };
             if !defs_in(f, &l, len).is_empty() || len == x {
+                check(BceReason::VariantBound);
                 continue;
             }
-            let at = bl.insts.iter().rposition(|i| matches!(i, Inst::ICmp(_, _, dd, _, _) if *dd == c)).unwrap();
-            let Some(mut off) = fresh_offset(f, &l, &dom, &cnt, &stale, x, (b, at), 0) else { continue };
+            let Some(mut off) = fresh_offset(f, &l, &dom, &cnt, &stale, x, (b, at), 0) else {
+                check(BceReason::NonLinearIndex);
+                continue;
+            };
             // constants summed (wrapping, as the loop's arithmetic), symbols kept in order
             let ksum = off.iter().fold(0i64, |a, t| if let Off::K(c) = t { a.wrapping_add(*c) } else { a });
             off.retain(|t| !matches!(t, Off::K(_)));
@@ -436,6 +469,9 @@ pub fn version_bounds_loops(options: &relax_session::Options, f: &mut Func) -> b
                 off.push(Off::K(ksum));
             }
             facts.push(Taken { block: b, to: ok_to });
+            if rk {
+                versioned.push(bl.pos.get(at).copied().unwrap_or(0));
+            }
             if !conds.contains(&(len, off.clone())) {
                 conds.push((len, off));
             }
@@ -530,8 +566,24 @@ pub fn version_bounds_loops(options: &relax_session::Options, f: &mut Func) -> b
         }
         version_loop(f, &l, guard, g, &facts, &[]);
         changed += 1;
+        for pos in versioned {
+            remark::note_bce(BceRemark { pos, loop_pos: lpos, reason: BceReason::VersionedFastLoop });
+        }
     }
-    changed > 0
+    a.apply_if(changed > 0, PassMut::Cfg)
+}
+
+/// makepad inspect `remarks`: loop `l` keeps every bounds check it has (`why`); a loop without
+/// one is no remark.
+fn bce_refused(f: &Func, l: &Loop, why: BceReason) {
+    if !remark::on() {
+        return;
+    }
+    let cold = |x: u32| matches!(f.blocks[x as usize].term, Term::Unreachable) && !l.member.get(x as usize).copied().unwrap_or(false);
+    if l.blocks.iter().any(|&b| matches!(f.blocks[b as usize].term, Term::Branch(_, t, e) if cold(t) != cold(e))) {
+        let at = remark::head_pos(f, l.header as usize);
+        remark::note_bce(BceRemark { pos: at, loop_pos: at, reason: why });
+    }
 }
 
 /// Loop unswitching: an innermost loop with a branch on a loop-invariant condition (defined
@@ -539,11 +591,15 @@ pub fn version_bounds_loops(options: &relax_session::Options, f: &mut Func) -> b
 /// front: `c` true runs the clone (the branch a jump to its true side), false the original (a jump
 /// to its false side). Small loops only (the loop is duplicated). Returns whether anything changed.
 pub fn unswitch_loops(options: &relax_session::Options, f: &mut Func) -> bool {
+    unswitch_loops_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+pub fn unswitch_loops_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
     if relax_backend::stats::opt_off(options, "-unswitch") || f.blocks.len() < 3 {
         return false;
     }
     let mut changed = 0;
-    for mut l in candidate_loops(f) {
+    for mut l in candidate_loops(f, a) {
         if changed >= 2 || l.blocks.len() > MAX_BLOCKS {
             continue;
         }
@@ -564,7 +620,7 @@ pub fn unswitch_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         version_loop(f, &l, vec![Inst::Mov(g, c)], g, &[Taken { block: b, to: t }], &[Taken { block: b, to: e }]);
         changed += 1;
     }
-    changed > 0
+    a.apply_if(changed > 0, PassMut::Cfg)
 }
 
 /// Copies of an induction variable's previous value: in a loop where `r` steps by constants
@@ -579,13 +635,18 @@ pub fn unswitch_loops(options: &relax_session::Options, f: &mut Func) -> bool {
 /// `*gap = *left`). Exits leave B only at its end, so the equality holds on every entry too.
 /// Returns whether anything changed.
 pub fn prev_iv_copies(options: &relax_session::Options, f: &mut Func) -> bool {
+    prev_iv_copies_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+/// The rewrites add instructions only: the blocks' analyses stay.
+pub fn prev_iv_copies_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
     if relax_backend::stats::opt_off(options, "-previv") || f.blocks.len() < 2 {
         return false;
     }
     let mut changed = false;
     // one rewrite per round (tables are rebuilt); a rewritten loop's reads no longer name g
-    for _ in 0..MAX_LOOPS * 2 {
-        let Some((g, r, sites)) = prev_iv_find(f) else { break };
+    for _ in 0..MAX_PREV_IV {
+        let Some((g, r, sites)) = prev_iv_find(f, a) else { break };
         for &(lb, k, delta) in sites.iter().rev() {
             let t = f.vreg(Cls::I);
             let pos = f.blocks[lb as usize].pos[k];
@@ -599,6 +660,7 @@ pub fn prev_iv_copies(options: &relax_session::Options, f: &mut Func) -> bool {
             f.blocks[lb as usize].insts.insert(k, Inst::IBinI(IOp::Add, U64_TY, t, r, delta));
             f.blocks[lb as usize].pos.insert(k, pos);
         }
+        a.apply(PassMut::InstsOnly);
         changed = true;
     }
     changed
@@ -624,7 +686,7 @@ fn sym_step(i: &Inst, sym: &mut FxHashMap<u32, i64>) {
 }
 
 /// prev_iv_copies' analysis: (g, r, the reads of g with the offset `g - r` at each) of one loop.
-fn prev_iv_find(f: &Func) -> Option<(VReg, VReg, Vec<(u32, usize, i64)>)> {
+fn prev_iv_find(f: &Func, a: &mut FuncAnalysis) -> Option<(VReg, VReg, Vec<(u32, usize, i64)>)> {
     let nv = f.vregs.len();
     let mut ndef = vec![0u32; nv];
     let mut def_at: Vec<(u32, usize)> = vec![(u32::MAX, 0); nv];
@@ -662,8 +724,9 @@ fn prev_iv_find(f: &Func) -> Option<(VReg, VReg, Vec<(u32, usize, i64)>)> {
         }
         (v, k)
     };
-    let dom = Dom::new(f);
-    for l in candidate_loops(f) {
+    let loops = candidate_loops(f, a);
+    let dom = a.dom(f);
+    for l in loops {
         // blocks from which the header can be reached (backwards from it, outside the loop)
         let mut to_header = vec![false; f.blocks.len()];
         {
@@ -813,4 +876,128 @@ fn prev_iv_find(f: &Func) -> Option<(VReg, VReg, Vec<(u32, usize, i64)>)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(f: &mut Func, b: u32, insts: Vec<Inst>, term: Term) {
+        f.blocks[b as usize].pos = vec![1; insts.len()];
+        f.blocks[b as usize].insts = insts;
+        f.blocks[b as usize].term = term;
+    }
+
+    /// Six counted loops in a row, `for i in 0..n { y[i] += 1 }` each (its bounds check `i < len`
+    /// in the shape fold_ranges leaves): every one gets its check-free clone, as each of
+    /// `SparseLu::solve`'s five loops should (a cap of four left the fifth checked).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Check {
+        /// `i < len`, len a parameter
+        Counter,
+        /// `i < len`, len loaded in the loop
+        VariantLen,
+        /// `y[0] < len`, the index loaded in the loop
+        LoadedIndex,
+    }
+
+    /// Counted loops in a row, `for i in 0..n { y[x] += 1 }` each with one bounds check `x < len`
+    /// of the kind `checks` names. Loop k's head is at position 0x200 + k, its check at 0x100 + k.
+    fn checked_loops(checks: &[Check]) -> Func {
+        let mut f = Func::new("checked_loops".into(), 0);
+        let [y, len, n] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![y, len, n];
+        let mut pre = f.block();
+        for (k, &check) in checks.iter().enumerate() {
+            let [i, c, t, i2, cy, off, a, v, v2, sym, own] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let [h, body, ok, cold, next] = std::array::from_fn(|_| f.block());
+            put(&mut f, pre, vec![Inst::Iconst(i, 0)], Term::Jump(h));
+            put(&mut f, h, vec![Inst::ICmp(Cond::Lt, false, c, i, n)], Term::Branch(c, body, next));
+            f.blocks[h as usize].pos = vec![0x200 + k as u64];
+            let mut insts = vec![Inst::Mov(t, i), Inst::IBinI(IOp::Add, U64_TY, i2, i, 1), Inst::Mov(i, i2)];
+            let (x, bound) = match check {
+                Check::Counter => (t, len),
+                Check::VariantLen => {
+                    insts.push(Inst::Load(Mem::Int(8, false), own, y, 0));
+                    (t, own)
+                }
+                Check::LoadedIndex => {
+                    insts.push(Inst::Load(Mem::Int(8, false), own, y, 0));
+                    (own, len)
+                }
+            };
+            insts.push(Inst::ICmp(Cond::Lt, false, cy, x, bound));
+            put(&mut f, body, insts, Term::Branch(cy, ok, cold));
+            *f.blocks[body as usize].pos.last_mut().unwrap() = 0x100 + k as u64;
+            put(
+                &mut f,
+                ok,
+                vec![Inst::IBinI(IOp::Shl, U64_TY, off, x, 2), Inst::IBin(IOp::Add, U64_TY, a, y, off), Inst::Load(Mem::Int(4, false), v, a, 0), Inst::IBinI(IOp::Add, U64_TY, v2, v, 1), Inst::Store(Mem::Int(4, false), a, 0, v2)],
+                Term::Jump(h),
+            );
+            put(&mut f, cold, vec![Inst::Iconst(sym, 0), Inst::Call(Callee::Host(Sym { id: 5, off: 0 }), vec![x, bound, sym], Vec::new())], Term::Unreachable);
+            pre = next;
+        }
+        put(&mut f, pre, vec![], Term::Ret(vec![]));
+        f.verify().unwrap();
+        f
+    }
+
+    /// The bounds-check remarks of one versioning: (check or loop position, loop position, reason),
+    /// sorted.
+    fn bce_remarks(checks: &[Check]) -> Vec<(u64, u64, BceReason)> {
+        let mut f = checked_loops(checks);
+        let c = remark::begin();
+        version_bounds_loops(&relax_session::Options::default(), &mut f);
+        f.verify().unwrap();
+        let mut v: Vec<_> = remark::take(c).bce.iter().map(|r| (r.pos, r.loop_pos, r.reason)).collect();
+        v.sort_by_key(|r| (r.0, r.1));
+        v
+    }
+
+    /// makepad inspect `remarks`: each check a versioning drops, each it keeps and why, and the
+    /// loops past the per-fn cap.
+    #[test]
+    fn version_remarks_name_each_check_and_the_capped_loop() {
+        use BceReason as R;
+        assert_eq!(bce_remarks(&[Check::VariantLen, Check::LoadedIndex, Check::Counter]), [(0x100, 0x200, R::VariantBound), (0x101, 0x201, R::NonLinearIndex), (0x102, 0x202, R::VersionedFastLoop)]);
+        let got = bce_remarks(&[Check::Counter; MAX_LOOPS + 1]);
+        let versioned: Vec<u64> = got.iter().filter(|r| r.2 == R::VersionedFastLoop && r.1 == r.0 + 0x100).map(|r| r.0 - 0x100).collect();
+        let capped: Vec<u64> = got.iter().filter(|r| r.2 == R::MaxLoopsCap && r.0 == r.1).map(|r| r.0 - 0x200).collect();
+        assert_eq!((versioned.len(), capped.len(), got.len()), (MAX_LOOPS, 1, MAX_LOOPS + 1), "{got:x?}");
+        assert!(!versioned.contains(&capped[0]), "{got:x?}");
+    }
+
+    #[test]
+    fn versions_every_counted_loop_of_a_long_function() {
+        let mut f = Func::new("six_loops".into(), 0);
+        let [y, len, n] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![y, len, n];
+        let mut headers = Vec::new();
+        let mut pre = f.block();
+        for _ in 0..6 {
+            let [i, c, t, i2, cy, off, a, v, v2, sym] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let [h, body, ok, cold, next] = std::array::from_fn(|_| f.block());
+            put(&mut f, pre, vec![Inst::Iconst(i, 0)], Term::Jump(h));
+            put(&mut f, h, vec![Inst::ICmp(Cond::Lt, false, c, i, n)], Term::Branch(c, body, next));
+            put(&mut f, body, vec![Inst::Mov(t, i), Inst::IBinI(IOp::Add, U64_TY, i2, i, 1), Inst::Mov(i, i2), Inst::ICmp(Cond::Lt, false, cy, t, len)], Term::Branch(cy, ok, cold));
+            put(
+                &mut f,
+                ok,
+                vec![Inst::IBinI(IOp::Shl, U64_TY, off, t, 2), Inst::IBin(IOp::Add, U64_TY, a, y, off), Inst::Load(Mem::Int(4, false), v, a, 0), Inst::IBinI(IOp::Add, U64_TY, v2, v, 1), Inst::Store(Mem::Int(4, false), a, 0, v2)],
+                Term::Jump(h),
+            );
+            put(&mut f, cold, vec![Inst::Iconst(sym, 0), Inst::Call(Callee::Host(Sym { id: 5, off: 0 }), vec![t, len, sym], Vec::new())], Term::Unreachable);
+            headers.push(h);
+            pre = next;
+        }
+        put(&mut f, pre, vec![], Term::Ret(vec![]));
+        f.verify().unwrap();
+        assert!(version_bounds_loops(&relax_session::Options::default(), &mut f));
+        f.verify().unwrap();
+        for h in headers {
+            // the guard in front of it runs the original loop when it fails
+            assert!(f.blocks.iter().any(|b| matches!(b.term, Term::Branch(_, _, e) if e == h)), "the loop at b{h} has no check-free clone\n{}", f.dump());
+        }
+    }
 }

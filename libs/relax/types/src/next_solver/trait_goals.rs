@@ -68,7 +68,7 @@ impl EvalCtxt<'_, '_> {
                 // rustc_middle/src/ty/trait_def.rs::for_each_relevant_impl uses simplify_type:
                 // in particular, `Send for &T` does not suppress the structural impl for &mut T.
                 // Only impls under the type's own head or blanket impls count.
-                if tcx.trait_dispatch.has_explicit_impl_for_auto(tcx, ecx.solver.prog, tr.def_id, ty) { return Err(NoSolution.into()); }
+                if tcx.trait_dispatch.try_has_explicit_impl_for_auto(tcx, ecx.solver.prog, tr.def_id, ty).map_err(|e| ecx.solver.read_failed(e))? { return Err(NoSolution.into()); }
                 // We need to make sure to stall any coroutines we are inferring to avoid query cycles.
                 if tcx.is_coroutine(ty) && matches!(ecx.delegate.typing_mode.get(), crate::tcx::TypingMode::ErasedNotCoherence) {
                     // (trying to continue in the erased mode is not worth it)

@@ -30,11 +30,13 @@ mod sys {
 struct Alignment(usize);
 
 impl Alignment {
+    #[inline]
     /// # Safety: `align` must be a nonzero power of two.
     const unsafe fn new(align: usize) -> Alignment {
         Alignment(align)
     }
 
+    #[inline]
     const fn get(self) -> usize {
         self.0
     }
@@ -67,6 +69,7 @@ impl fmt::Display for LayoutError {
 impl crate::error::Error for LayoutError {}
 
 impl Layout {
+    #[inline]
     pub const fn from_size_align(size: usize, align: usize) -> Result<Layout, LayoutError> {
         if align == 0 || (align & (align - 1)) != 0 {
             return Err(LayoutError);
@@ -76,27 +79,34 @@ impl Layout {
         }
         Ok(unsafe { Layout::from_size_align_unchecked(size, align) })
     }
+    #[inline]
     pub const unsafe fn from_size_align_unchecked(size: usize, align: usize) -> Layout {
         Layout { size, align: Alignment::new(align) }
     }
+    #[inline]
     pub const fn size(&self) -> usize {
         self.size
     }
+    #[inline]
     pub const fn align(&self) -> usize {
         self.align.get()
     }
+    #[inline]
     pub const fn new<T>() -> Layout {
         unsafe { Layout::from_size_align_unchecked(crate::mem::size_of::<T>(), crate::mem::align_of::<T>()) }
     }
+    #[inline]
     pub const fn for_value<T: ?Sized>(t: &T) -> Layout {
         unsafe { Layout::from_size_align_unchecked(crate::mem::size_of_val(t), crate::mem::align_of_val(t)) }
     }
+    #[inline]
     /// # Safety
     /// The pointer metadata must describe a valid layout fitting in `isize` (an initialized
     /// slice length or a valid vtable). The pointee need not contain an initialized value.
     pub const unsafe fn for_value_raw<T: ?Sized>(t: *const T) -> Layout {
         Layout::from_size_align_unchecked(crate::intrinsics_mem::size_of_val(t), crate::intrinsics_mem::align_of_val(t))
     }
+    #[inline]
     pub const fn array<T>(n: usize) -> Result<Layout, LayoutError> {
         let size = match crate::mem::size_of::<T>().checked_mul(n) {
             Some(s) => s,
@@ -104,18 +114,22 @@ impl Layout {
         };
         Layout::from_size_align(size, crate::mem::align_of::<T>())
     }
+    #[inline]
     pub const fn align_to(&self, align: usize) -> Result<Layout, LayoutError> {
         Layout::from_size_align(self.size, if align > self.align() { align } else { self.align() })
     }
+    #[inline]
     pub const fn pad_to_align(&self) -> Layout {
         let new_size = (self.size + self.align() - 1) & !(self.align() - 1);
         Layout { size: new_size, align: self.align }
     }
+    #[inline]
     pub const fn padding_needed_for(&self, align: usize) -> usize {
         let len = self.size;
         let rounded = (len + align - 1) & !(align - 1);
         rounded - len
     }
+    #[inline]
     pub const fn extend(&self, next: Layout) -> Result<(Layout, usize), LayoutError> {
         let new_align = if next.align() > self.align() { next.align() } else { self.align() };
         let pad = self.padding_needed_for(next.align());
@@ -130,6 +144,7 @@ impl Layout {
         let layout = Layout::from_size_align(new_size, new_align)?;
         Ok((layout, offset))
     }
+    #[inline]
     pub const fn extend_packed(&self, next: Layout) -> Result<Layout, LayoutError> {
         let new_size = match self.size.checked_add(next.size) {
             Some(s) => s,
@@ -154,6 +169,7 @@ impl Layout {
             Err(e) => Err(e),
         }
     }
+    #[inline]
     pub const fn repeat_packed(&self, n: usize) -> Result<Layout, LayoutError> {
         let size = match self.size.checked_mul(n) {
             Some(s) => s,
@@ -161,11 +177,13 @@ impl Layout {
         };
         Layout::from_size_align(size, self.align())
     }
+    #[inline]
     pub fn dangling(&self) -> crate::ptr::NonNull<u8> {
         self.dangling_ptr()
     }
     /// rustc 1.95.0 (alloc_layout_extra): returns a dangling pointer aligned for this layout.
     #[must_use]
+    #[inline]
     pub const fn dangling_ptr(&self) -> NonNull<u8> {
         NonNull::without_provenance(unsafe { crate::num::NonZeroUsize::new_unchecked(self.align()) })
     }

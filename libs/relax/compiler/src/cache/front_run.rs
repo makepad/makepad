@@ -201,9 +201,18 @@ pub(super) fn resolve(dir: &Path, b: &[u8], check: bool) -> Option<(ImageLoc, &'
     if let Some(img) = own {
         return Some((ImageLoc { store: name.into(), key }, img));
     }
-    let path = dir.join(name);
+    let (st, i) = open_run(dir.join(name), key)?;
+    let (kind, img) = st.get_mapped_at(i, key)?;
+    if kind != KIND_FRONT || (check && !st.verify_at(i)) { return None; }
+    // SAFETY: FRONT_STORES keeps the store (and its mapping) for the rest of the process, and a
+    // committed payload never changes (store.rs)
+    let img: &'static [u8] = unsafe { std::slice::from_raw_parts(img.as_ptr(), img.len()) };
+    Some((ImageLoc { store: name.into(), key }, img))
+}
+
+fn open_run(path: PathBuf, key: u128) -> Option<(Arc<Store>, usize)> {
     let find = |st: &Store| st.index.binary_search_by(|e| { let k = e.key; k.cmp(&key) }).ok();
-    let (st, i) = with_open(|open, missing| {
+    with_open(|open, missing| {
         if missing.contains(&(path.clone(), key)) { return None; }
         let opened = open.get(&path).cloned();
         match opened.as_ref().and_then(|st| Some((st.clone(), find(st)?))) {
@@ -229,12 +238,55 @@ pub(super) fn resolve(dir: &Path, b: &[u8], check: bool) -> Option<(ImageLoc, &'
                 }
             }
         }
-    })?;
-    let (kind, img) = st.get_mapped_at(i, key)?;
-    if kind != KIND_FRONT || (check && !st.verify_at(i)) { return None; }
-    // SAFETY: FRONT_STORES keeps the store (and its mapping) for the rest of the process, and a
-    // committed payload never changes (store.rs)
-    let img: &'static [u8] = unsafe { std::slice::from_raw_parts(img.as_ptr(), img.len()) };
+    })
+}
+
+/// The index and its backing generation stay pinned with the file, even if a
+/// later boot replaces this path. No reference or body bytes are read here.
+pub(super) fn defer_part(pf: &mut ParsedFile, store: &Arc<Store>, row: usize) -> bool {
+    let Some(main) = pf.image.clone() else { return false };
+    let numbering = pf.numbering();
+    let store = store.clone();
+    let attached = pf.defer_part(move |file| {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::front::PART_DEMANDS.fetch_add(1, Relaxed);
+        let got = (|| {
+            if file.image.as_ref() != Some(&main) || file.numbering() != numbering || !file.src.is_mapped() { return None; }
+            let (path, hash) = file.source_hash.get()?;
+            let key = Cache::front_part_key(path, *hash);
+            let (loc, img) = read_part(&store, row, key)?;
+            let (mut fp, ast) = crate::front::deferred_part(path, file, img)?;
+            fp.image = Some(loc);
+            Some((fp, ast))
+        })();
+        if got.is_some() {
+            crate::front::PARTS_MAPPED.fetch_add(1, Relaxed);
+        } else {
+            crate::front::PART_FALLBACKS.fetch_add(1, Relaxed);
+        }
+        got
+    });
+    if attached { crate::front::PARTS_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    attached
+}
+
+/// A deferred read crosses a lifetime boundary. Check the original crate
+/// generation, reference checksum and content-specific run key even in the
+/// current epoch. Check lengths before touching a possibly truncated mapping.
+fn read_part(store: &Store, row: usize, base: u128) -> Option<(ImageLoc, &'static [u8])> {
+    if store.index.get(row)?.key != base || crate::store::header_generation(&store.path)? != store.generation
+        || std::fs::metadata(crate::store::current(&store.path)).ok()?.len() < store.file_len() { return None; }
+    let (KIND_FRONT_REF, reference) = store.get_mapped_checked(base)? else { return None };
+    let (name, key) = decode_ref(reference)?;
+    if !crate::store::name_ours(name) { return None; }
+    let path = store.path.parent()?.join(name);
+    let (run, i) = open_run(path, key)?;
+    if std::fs::metadata(crate::store::current(&run.path)).ok()?.len() < run.file_len() { return None; }
+    let (KIND_FRONT, img) = run.get_mapped_at(i, key)? else { return None };
+    if crate::store::encoded_run_key(base, img.len(), &|out| out.write_all(img)).ok()? != key { return None; }
+    // SAFETY: open_run pins every mapping in FRONT_STORES for the process
+    // lifetime. Committed run payloads are immutable.
+    let img = unsafe { std::slice::from_raw_parts(img.as_ptr(), img.len()) };
     Some((ImageLoc { store: name.into(), key }, img))
 }
 

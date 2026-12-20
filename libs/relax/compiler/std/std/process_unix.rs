@@ -3,13 +3,16 @@
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_short, c_void};
-use super::{ChildDir, ExitStatusError, Output, Stdio, TOOL_REFUSED};
+use super::{ChildDir, ExitStatusError, Output, Stdio};
+#[cfg(not(relax_standalone))]
+use super::TOOL_REFUSED;
 use core::fmt;
 
 use crate::ffi::{OsStr, OsString};
 use crate::fs::File;
 use crate::io::{self, Read, Write};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+#[cfg(not(relax_standalone))]
 use crate::path::Path;
 use crate::sys;
 
@@ -18,6 +21,8 @@ pub fn id() -> u32 {
 }
 
 pub fn exit(code: i32) -> ! {
+    // Native exit runs stdout_cell's atexit handler if stdout was initialized.
+    #[cfg(not(relax_standalone))]
     crate::io::cleanup();
     unsafe { sys::exit(code) }
 }
@@ -307,6 +312,7 @@ impl Command {
     /// (Relax's command line up to `--`, then the new arguments), whatever they are. A spawn of
     /// the loader by its own name (`$RELAX_LOADER run <package>`, `... test`) is not this path, and
     /// runs as written.
+    #[cfg(not(relax_standalone))]
     fn self_exec_args(&self) -> Option<Vec<OsString>> {
         let pre = crate::env::host_var_os("RELAX_SELF_EXEC")?.into_string().ok()?;
         // inside a build script (RELAX_AS_RUSTC): its spawns of this executable are RUSTC
@@ -334,6 +340,7 @@ impl Command {
     /// answers an option-led question of the script's own `$RUSTC` in this process: its handle.
     /// 0: a process answers (always, outside a script's run). `TOOL_REFUSED`: the spawn is refused
     /// (a confined build script starts no process).
+    #[cfg(not(relax_standalone))]
     fn tool_spawn(&self, stdin: &Option<OwnedFd>, stdout: &Option<OwnedFd>, stderr: &Option<OwnedFd>, plain: bool) -> u64 {
         let mut argv: Vec<u8> = Vec::new();
         for a in core::iter::once(&self.program).chain(self.args.iter().skip(1)) {
@@ -348,21 +355,29 @@ impl Command {
     /// CommandExt::exec: replaces this process (real std sys/process/unix/unix.rs exec:
     /// stdio inherited by default, cwd, process group, SIGPIPE default, then execvp).
     pub(crate) fn exec_replace(&mut self) -> io::Error {
-        match self.spawn_with_mode(Stdio(StdioKind::Inherit), true) {
+        match self.spawn_with_mode::<true>(Stdio(StdioKind::Inherit)) {
             Err(e) => e,
             Ok(_) => io::const_error!(io::ErrorKind::Other, "exec returned"),
         }
     }
 
     fn spawn_with(&mut self, default: Stdio) -> io::Result<Child> {
-        self.spawn_with_mode(default, false)
+        self.spawn_with_mode::<false>(default)
+    }
+
+    // Keep exec separate at compile time so an exec-only program does not link
+    // fork, posix_spawn, or child-process management.
+    #[cfg(relax_standalone)]
+    fn spawn_with_mode<const EXEC: bool>(&mut self, default: Stdio) -> io::Result<Child> {
+        self.spawn_now::<EXEC>(default, &ChildDir::Real)
     }
 
     /// A current folder under Relax's VFS (a git repository run) is no folder the OS knows: the
     /// child keeps this process's real folder and gets the virtual one as RELAX_WORKSPACE plus the
     /// mount table (RELAX_VFS), which a Relax program's std and Relax itself serve paths from. A
     /// real current folder clears an inherited virtual one.
-    fn spawn_with_mode(&mut self, default: Stdio, exec: bool) -> io::Result<Child> {
+    #[cfg(not(relax_standalone))]
+    fn spawn_with_mode<const EXEC: bool>(&mut self, default: Stdio) -> io::Result<Child> {
         // NDK r28 spawn.h: addchdir_np requires API 34; spawning itself requires API 28.
         // The launcher will provide --cwd; never change the Activity process's cwd or fork it.
         #[cfg(target_os = "android")]
@@ -376,14 +391,14 @@ impl Command {
                 Some(None) => ChildDir::Real,
                 Some(Some(v)) => ChildDir::Virtual(v.into_os_string(), OsString::from(crate::fs::vfs::mounts())),
             };
-            return self.spawn_now(default, exec, &here);
+            return self.spawn_now::<EXEC>(default, &here);
         };
         let r = match crate::fs::vfs::kind(Path::new(&dir)) {
             Some((abs, _)) => {
                 self.cwd = None;
-                self.spawn_now(default, exec, &ChildDir::Virtual(abs.as_os_str().to_os_string(), OsString::from(crate::fs::vfs::mounts())))
+                self.spawn_now::<EXEC>(default, &ChildDir::Virtual(abs.as_os_str().to_os_string(), OsString::from(crate::fs::vfs::mounts())))
             }
-            None => self.spawn_now(default, exec, &ChildDir::Real),
+            None => self.spawn_now::<EXEC>(default, &ChildDir::Real),
         };
         self.cwd = Some(dir);
         r
@@ -391,7 +406,7 @@ impl Command {
 
     /// A spawn in one order: the stdio, the host's question (`tool_spawn`), then everything that
     /// starts a process (`spawn_process`, out of line: a confined build script never reaches it).
-    fn spawn_now(&mut self, default: Stdio, exec: bool, dir: &ChildDir) -> io::Result<Child> {
+    fn spawn_now<const EXEC: bool>(&mut self, default: Stdio, dir: &ChildDir) -> io::Result<Child> {
         let default_piped = match default.0 {
             StdioKind::Piped => true,
             _ => false,
@@ -402,7 +417,9 @@ impl Command {
         // a build script's `$RUSTC` question: this process answers it with the child's ends of
         // the stdio (Relax tool.rs), and no process starts; a refused spawn is a program that is
         // not there
-        let plain = !exec && self.closures.is_empty() && self.uid.is_none() && self.gid.is_none();
+        #[cfg(not(relax_standalone))]
+        let plain = !EXEC && self.closures.is_empty() && self.uid.is_none() && self.gid.is_none();
+        #[cfg(not(relax_standalone))]
         match self.tool_spawn(&stdin_child, &stdout_child, &stderr_child, plain) {
             0 => {}
             TOOL_REFUSED => return Err(io::Error::from_raw_os_error(sys::os::ENOENT)),
@@ -420,12 +437,11 @@ impl Command {
                 });
             }
         }
-        self.spawn_process(exec, dir, (stdin_child, stdin_parent), (stdout_child, stdout_parent), (stderr_child, stderr_parent))
+        self.spawn_process::<EXEC>(dir, (stdin_child, stdin_parent), (stdout_child, stdout_parent), (stderr_child, stderr_parent))
     }
 
-    #[inline(never)]
-    fn spawn_process(&mut self, exec: bool, dir: &ChildDir, stdin: (Option<OwnedFd>, Option<OwnedFd>), stdout: (Option<OwnedFd>, Option<OwnedFd>), stderr: (Option<OwnedFd>, Option<OwnedFd>)) -> io::Result<Child> {
-        let ((stdin_child, stdin_parent), (stdout_child, stdout_parent), (stderr_child, stderr_parent)) = (stdin, stdout, stderr);
+    #[cfg(not(relax_standalone))]
+    fn host_args(&self, exec: bool) -> (Option<Vec<OsString>>, Vec<(OsString, OsString)>) {
         let mut self_exec = self.self_exec_args();
         // the program again: what this process compiled goes to the disk cache first, so the new
         // process starts from it (Relax run.rs relax_self_spawn)
@@ -446,6 +462,38 @@ impl Command {
                 host.push((OsString::from("RELAX_EXEC_ORIGIN_EPOCH"), t0));
             }
         }
+        (self_exec, host)
+    }
+
+    #[cfg(relax_standalone)]
+    fn native_envp(&self) -> io::Result<Envp> {
+        let mut out = Vec::new();
+        if !self.env_clear {
+            crate::env::each_env(|entry, i| {
+                let key = &entry.to_bytes()[..i];
+                if !self.env.iter().any(|(k, _)| k.as_encoded_bytes() == key) {
+                    out.push(CString::from(entry));
+                }
+            });
+        }
+        for (key, value) in &self.env {
+            if let Some(value) = value {
+                let mut entry = key.as_encoded_bytes().to_vec();
+                entry.push(b'=');
+                entry.extend_from_slice(value.as_encoded_bytes());
+                out.push(cstring(entry)?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn spawn_process<const EXEC: bool>(&mut self, _dir: &ChildDir, stdin: (Option<OwnedFd>, Option<OwnedFd>), stdout: (Option<OwnedFd>, Option<OwnedFd>), stderr: (Option<OwnedFd>, Option<OwnedFd>)) -> io::Result<Child> {
+        let ((stdin_child, stdin_parent), (stdout_child, stdout_parent), (stderr_child, stderr_parent)) = (stdin, stdout, stderr);
+        #[cfg(not(relax_standalone))]
+        let (self_exec, host) = self.host_args(EXEC);
+        #[cfg(relax_standalone)]
+        let self_exec: Option<Vec<OsString>> = None;
         let prog = match &self_exec {
             Some(v) => cstring(v[0].as_encoded_bytes().to_vec())?,
             None => cstring(self.program.as_encoded_bytes().to_vec())?,
@@ -459,7 +507,10 @@ impl Command {
             argv.push(a.as_ptr());
         }
         argv.push(core::ptr::null());
-        let envp_c = self.envp(self_exec.is_some(), dir, &host)?;
+        #[cfg(not(relax_standalone))]
+        let envp_c = self.envp(self_exec.is_some(), _dir, &host)?;
+        #[cfg(relax_standalone)]
+        let envp_c = self.native_envp()?;
         let mut envp: Vec<*const c_char> = Vec::new();
         for e in &envp_c {
             envp.push(e.as_ptr());
@@ -473,40 +524,38 @@ impl Command {
 
         #[cfg(not(target_os = "android"))]
         // (posix_spawn cannot change the child's user or group: real std forks for them too)
-        if !self.closures.is_empty() || self.uid.is_some() || self.gid.is_some() || self.searches_own_path() || self.apple_relative_with_cwd(prog.as_bytes()) {
-            if exec {
-                // CommandExt::exec: real std runs the closures in this process before the exec
-                for p in self.closures.iter_mut() {
-                    unsafe { p.call()? };
-                }
-            } else {
-                // real std: no posix_spawn when there are pre_exec closures or the Command's own
-                // PATH finds the program -- fork, set the child up, run the closures, exec; a
-                // CLOEXEC pipe carries a failure's errno back
-                let pid = unsafe { self.fork_exec(&prog, &argv, envp_ptr, &cwd, &stdin_child, &stdout_child, &stderr_child)? };
-                drop(stdin_child);
-                drop(stdout_child);
-                drop(stderr_child);
-                return Ok(Child {
-                    pid,
-                    tool: Tool(0),
-                    status: None,
-                    stdin: match stdin_parent {
-                        Some(fd) => Some(ChildStdin { fd }),
-                        None => None,
-                    },
-                    stdout: match stdout_parent {
-                        Some(fd) => Some(ChildStdout { fd }),
-                        None => None,
-                    },
-                    stderr: match stderr_parent {
-                        Some(fd) => Some(ChildStderr { fd }),
-                        None => None,
-                    },
-                });
-            }
+        if !EXEC && (!self.closures.is_empty() || self.uid.is_some() || self.gid.is_some() || self.searches_own_path() || self.apple_relative_with_cwd(prog.as_bytes())) {
+            // real std: no posix_spawn when there are pre_exec closures or the Command's own
+            // PATH finds the program -- fork, set the child up, run the closures, exec; a
+            // CLOEXEC pipe carries a failure's errno back
+            let pid = unsafe { self.fork_exec(&prog, &argv, envp_ptr, &cwd, &stdin_child, &stdout_child, &stderr_child)? };
+            drop(stdin_child);
+            drop(stdout_child);
+            drop(stderr_child);
+            return Ok(Child {
+                pid,
+                #[cfg(not(relax_standalone))]
+                tool: Tool(0),
+                status: None,
+                stdin: match stdin_parent {
+                    Some(fd) => Some(ChildStdin { fd }),
+                    None => None,
+                },
+                stdout: match stdout_parent {
+                    Some(fd) => Some(ChildStdout { fd }),
+                    None => None,
+                },
+                stderr: match stderr_parent {
+                    Some(fd) => Some(ChildStderr { fd }),
+                    None => None,
+                },
+            });
         }
-        if exec {
+        if EXEC {
+            #[cfg(not(any(target_os = "android", relax_standalone)))]
+            for p in self.closures.iter_mut() {
+                unsafe { p.call()? };
+            }
             // CommandExt::exec is real std's do_exec on every Unix: this process gets the child's
             // stdio, folder and process group and SIGPIPE back to its default, then execvp with the
             // new program's environment in place, whose PATH it searches (exec_path_env); it
@@ -532,7 +581,14 @@ impl Command {
                     }
                 }
                 signal(SIGPIPE, 0);
+                #[cfg(relax_standalone)]
+                for p in self.closures.iter_mut() {
+                    p.call()?;
+                }
+                #[cfg(not(relax_standalone))]
                 let _env = crate::env::env_read_lock();
+                #[cfg(relax_standalone)]
+                let _env = crate::env::env_write_lock();
                 exec_path_env(prog.as_ptr(), argv.as_ptr(), envp_ptr);
                 return Err(io::Error::last_os_error());
             }
@@ -586,6 +642,7 @@ impl Command {
         drop(stderr_child);
         Ok(Child {
             pid,
+            #[cfg(not(relax_standalone))]
             tool: Tool(0),
             status: None,
             stdin: match stdin_parent {
@@ -617,7 +674,9 @@ impl Command {
         // (a stub reached there anyway ends it with the function's name, never a hang).
         // A child that reached code built only now (a vtable's fn) ended before its exec, with
         // none of its effects left: the loader built that code, and the fork goes again.
+        #[cfg(not(relax_standalone))]
         let loader = ForkLoader::get();
+        #[cfg(not(relax_standalone))]
         if let Some(pre) = loader.precompile {
             // each root bounded on its own (the loader's FORK_PRECOMPILE_MAX)
             let half = Self::fork_child_half as usize;
@@ -627,9 +686,13 @@ impl Command {
                 pre(&run, 1, false);
             }
         }
+        #[cfg(not(relax_standalone))]
         let mut again = 0;
         loop {
             let (err_r, err_w) = anon_pipe()?;
+            #[cfg(relax_standalone)]
+            let pid = fork();
+            #[cfg(not(relax_standalone))]
             let pid = match loader.fork_exec {
                 Some(f) => f(),
                 None => fork(),
@@ -642,6 +705,9 @@ impl Command {
             }
             drop(err_w);
             let r = self.fork_exec_wait(pid, err_r);
+            #[cfg(relax_standalone)]
+            return r;
+            #[cfg(not(relax_standalone))]
             match loader.fork_exec_done {
                 Some(done) if done(pid) != 0 && again < 64 => {
                     let mut status: c_int = 0;
@@ -748,20 +814,21 @@ pub(crate) unsafe fn run_pre_exec<F: FnMut() -> io::Result<()>>(f: *mut u8) -> i
 
 /// The loader's fork-for-exec entry points (jit.rs / forkexec.rs), found through dlsym.
 /// When the symbols are unavailable, spawning uses plain fork.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", relax_standalone)))]
 struct ForkLoader {
     precompile: Option<unsafe extern "C" fn(*const usize, usize, bool) -> u64>,
     fork_exec: Option<extern "C" fn() -> sys::pid_t>,
     fork_exec_done: Option<extern "C" fn(sys::pid_t) -> u32>,
 }
 
+#[cfg(not(relax_standalone))]
 extern "C" {
     /// Relax run.rs relax_self_spawn: the disk cache written before this program spawns or execs
     /// itself again.
     fn __relax_self_spawn();
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", relax_standalone)))]
 impl ForkLoader {
     fn get() -> ForkLoader {
         unsafe fn sym(name: &core::ffi::CStr) -> usize {
@@ -805,6 +872,7 @@ unsafe fn exec_path_env(file: *const c_char, argv: *const *const c_char, envp: *
     sys::os::set_environ(was);
 }
 
+#[cfg(not(relax_standalone))]
 extern "C" {
     /// Relax tool.rs: a build script's `$RUSTC` question answered by this process (a handle), or 0
     fn __relax_tool_spawn(argv: *const u8, len: usize, stdin: i64, stdout: i64, stderr: i64, plain: i32) -> u64;
@@ -814,6 +882,7 @@ extern "C" {
 
 pub(super) type Envp = Vec<CString>;
 
+#[cfg(not(relax_standalone))]
 pub(super) fn decode_envp(mut s: &[u8]) -> io::Result<Envp> {
     let mut out = Vec::new();
     while let Some(colon) = s.iter().position(|&b| b == b':') {
@@ -951,7 +1020,7 @@ extern "C" {
     fn sigaddset(set: *mut SigSet, sig: c_int) -> c_int;
     #[cfg(not(target_os = "android"))]
     fn fork() -> sys::pid_t;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", relax_standalone)))]
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     #[cfg(not(target_os = "android"))]
     #[link_name = "setpgid"]
@@ -1019,6 +1088,7 @@ fn read2(out: Option<ChildStdout>, err: Option<ChildStderr>) -> io::Result<(Vec<
 pub struct Child {
     pid: sys::pid_t,
     /// a build script's `$RUSTC` question this process answers, or none (a process)
+    #[cfg(not(relax_standalone))]
     tool: Tool,
     status: Option<ExitStatus>,
     pub stdin: Option<ChildStdin>,
@@ -1029,6 +1099,7 @@ pub struct Child {
 impl Child {
     /// (an answer of this process's: this process's id)
     pub fn id(&self) -> u32 {
+        #[cfg(not(relax_standalone))]
         if self.tool.0 != 0 {
             return id();
         }
@@ -1036,7 +1107,11 @@ impl Child {
     }
     pub fn kill(&mut self) -> io::Result<()> {
         // (an answer ends by itself: it reads at most what the script writes to its stdin)
-        if self.status.is_some() || self.tool.0 != 0 {
+        #[cfg(not(relax_standalone))]
+        if self.tool.0 != 0 {
+            return Ok(());
+        }
+        if self.status.is_some() {
             return Ok(());
         }
         self.kill_process()
@@ -1046,6 +1121,7 @@ impl Child {
         if let Some(s) = self.status {
             return Ok(s);
         }
+        #[cfg(not(relax_standalone))]
         if self.tool.0 != 0 {
             let s = ExitStatus(((unsafe { __relax_tool_wait(self.tool.0, 1) } as c_int) & 0xff) << 8);
             self.status = Some(s);
@@ -1057,6 +1133,7 @@ impl Child {
         if let Some(s) = self.status {
             return Ok(Some(s));
         }
+        #[cfg(not(relax_standalone))]
         if self.tool.0 != 0 {
             let code = unsafe { __relax_tool_wait(self.tool.0, 0) };
             if code < 0 {
@@ -1118,8 +1195,10 @@ impl Child {
 
 /// A build script's `$RUSTC` question this process answers (Relax tool.rs): its handle, 0 for a
 /// process. It goes with the Child.
+#[cfg(not(relax_standalone))]
 struct Tool(u64);
 
+#[cfg(not(relax_standalone))]
 impl Drop for Tool {
     fn drop(&mut self) {
         if self.0 != 0 {

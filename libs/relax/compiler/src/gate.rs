@@ -18,7 +18,7 @@
 //! A run without a cache resolves by this run's ids, which only this run compares. Unknown
 //! (no digest, an identity that cannot be named) counts as changed: never less safe than today.
 
-use crate::jit::Unit;
+use crate::jit::{Callee, Unit};
 use crate::syms::SymKind;
 use relax_backend::rir::{BodyDigest, Func};
 use relax_session::sip::Sip128;
@@ -63,15 +63,13 @@ impl DigestOrigin {
 }
 
 /// What a code version was built from: its own lowering's digest and, per inline context, the
-/// context's slot (NO_SLOT: unknown), the digest of the body it took in, and whether a frame can
+/// context's callee (NO_SLOT: unknown), the digest of the body it took in, and whether a frame can
 /// wait inside that copy (it holds a call or a cycle).
 #[derive(Debug)]
 pub(crate) struct CodeDigest {
     pub(crate) own: Dg,
-    pub(crate) ctx: Box<[(u32, Dg, bool)]>,
+    pub(crate) ctx: Box<[(Callee, Dg, bool)]>,
 }
-
-pub(crate) const NO_SLOT: u32 = u32::MAX;
 
 impl CodeDigest {
     /// Whether a digest of it is still as taken at lowering (its body digest's lists alive).
@@ -85,7 +83,7 @@ impl CodeDigest {
             Dg::Taken(b) if Arc::strong_count(b) == 1 => std::mem::size_of::<BodyDigest>() + 16 + (b.slots.capacity() + b.syms.capacity()) * 4,
             _ => 0,
         };
-        self.ctx.len() * std::mem::size_of::<(u32, Dg, bool)>() + taken(&self.own) + self.ctx.iter().map(|c| taken(&c.1)).sum::<usize>()
+        self.ctx.len() * std::mem::size_of::<(Callee, Dg, bool)>() + taken(&self.own) + self.ctx.iter().map(|c| taken(&c.1)).sum::<usize>()
     }
 }
 
@@ -164,7 +162,7 @@ pub(crate) fn compact_taken_digests_at(u: &mut Unit, starts: &[u64]) -> usize {
             g => g.clone(),
         };
         olds.iter().map(|(at, d)| {
-            let (own, ctx): (Dg, Vec<(u32, Dg, bool)>) = (fix(&d.own), d.ctx.iter().map(|(s, g, w)| (*s, fix(g), *w)).collect());
+            let (own, ctx): (Dg, Vec<(Callee, Dg, bool)>) = (fix(&d.own), d.ctx.iter().map(|(s, g, w)| (*s, fix(g), *w)).collect());
             (*at, crate::zone_alloc::kept_with(|| Arc::new(CodeDigest { own, ctx: ctx.into() })))
         }).collect()
     });
@@ -192,7 +190,7 @@ pub(crate) fn compact_taken_digests(u: &mut Unit, budget: usize) -> usize {
 pub(crate) fn of_func(f: &Func) -> Arc<CodeDigest> {
     crate::zone_alloc::kept_with(|| {
         let ctx = (0..f.inl_slots.len())
-            .map(|k| (f.inl_slots[k], f.inl_digest.get(k).cloned().flatten().map_or(Dg::Unknown, Dg::Taken), f.inl_waits.get(k).copied().unwrap_or(true)))
+            .map(|k| (Callee::from_slot(f.inl_slots[k]), f.inl_digest.get(k).cloned().flatten().map_or(Dg::Unknown, Dg::Taken), f.inl_waits.get(k).copied().unwrap_or(true)))
             .collect();
         Arc::new(CodeDigest { own: f.digest.clone().map_or(Dg::Unknown, Dg::Taken), ctx })
     })
@@ -208,6 +206,31 @@ pub(crate) fn running(u: &Unit, id: u32) -> Option<Arc<CodeDigest>> {
         return None;
     }
     u.code.read().unwrap_or_else(|e| e.into_inner()).digest_at(at)
+}
+
+/// The reads code built from `d` stands on, into a pool certificate (cache/pool_cert.rs): its own
+/// lowering, and per inline context the body it copied, by the subject `name` gives its callee,
+/// with whether a frame can wait inside the copy. A copy of the code's own body is a self read. A
+/// digest that does not resolve, or a callee that cannot be named (NO_SLOT, an unbound one), is an
+/// unknown read: such a certificate never certifies a hit.
+pub(crate) fn cert_reads(d: &CodeDigest, resolve: &mut dyn FnMut(&Dg) -> Option<u128>, name: &mut dyn FnMut(Callee) -> Option<crate::cache::pool_cert::Subject>,
+    out: &mut crate::cache::pool_cert::CertBuilder) {
+    cert_inputs(d, resolve, name, |kind, answer| match answer {
+        Some((s, ctx, x)) => out.read(kind, s, ctx, crate::cache::pool_cert::Fact::legacy(x)),
+        None => out.unknown(kind),
+    });
+}
+
+/// Name every copy before the encoder takes over its proof.
+pub(crate) fn cert_inputs<T>(d: &CodeDigest, mut resolve: impl FnMut(&Dg) -> Option<T>,
+    mut name: impl FnMut(Callee) -> Option<crate::cache::pool_cert::Subject>,
+    mut input: impl FnMut(crate::cache::pool_cert::ReadKind, Option<(crate::cache::pool_cert::Subject, relax_pool_wire::Digest32, T)>)) {
+    use crate::cache::pool_cert::{inline_context, ReadKind, Subject};
+    input(ReadKind::OwnLowering, resolve(&d.own).map(|x| (Subject::SelfRef, relax_pool_wire::Digest32::ZERO, x)));
+    for (callee, g, waits) in d.ctx.iter() {
+        let subject = if *callee == Callee::CTX_SELF { Some(Subject::SelfRef) } else if *callee == Callee::NO_SLOT { None } else { name(*callee) };
+        input(ReadKind::InlineCopy, subject.zip(resolve(g)).map(|(s, x)| (s, inline_context(*waits), x)));
+    }
 }
 
 // ------------------------------------------------------------ identities
@@ -240,14 +263,75 @@ impl Ids for Session {
 pub(crate) struct Resolver<'a, I: Ids + ?Sized> {
     u: &'a Unit,
     ids: &'a mut I,
-    slots: HashMap<u32, Option<u128>>,
-    syms: HashMap<u32, Option<u128>>,
-    taken: HashMap<usize, Option<u128>>,
+    slots: crate::fxhash::HashMap<u32, Option<u128>>,
+    syms: crate::fxhash::HashMap<u32, Option<u128>>,
+    taken: crate::fxhash::HashMap<usize, Option<u128>>,
+}
+
+/// Resolving these symbols reads only published names and descriptors.
+pub(crate) fn front_symbol(kind: &SymKind) -> bool {
+    !matches!(kind, SymKind::Data(_) | SymKind::SbPlace(_) | SymKind::SbTls(_) | SymKind::Made(_))
+}
+
+/// The immutable body plus its range in a receipt's name table. The owner
+/// resolves mutable slot and object identities, the encoder hashes them.
+pub(crate) enum NamedBody {
+    Resolved(u128),
+    Taken { raw: u128, start: usize, slots: usize, syms: usize },
+}
+
+fn body_hash(raw: u128, slots: usize, syms: usize, mut name: impl FnMut(usize) -> Option<u128>) -> Option<u128> {
+    let mut h = Sip128::new();
+    h.str("relax gate body");
+    h.u128(raw);
+    for range in [0..slots, slots..slots + syms] {
+        h.u32(range.len() as u32);
+        for i in range { h.u128(name(i)?); }
+    }
+    Some(h.finish128())
+}
+
+impl NamedBody {
+    pub(crate) fn digest(self, names: &[u128]) -> Option<u128> {
+        match self {
+            Self::Resolved(x) => Some(x),
+            Self::Taken { raw, start, slots, syms } => body_hash(raw, slots, syms, |i| names.get(start + i).copied()),
+        }
+    }
 }
 
 impl<'a, I: Ids + ?Sized> Resolver<'a, I> {
     pub(crate) fn new(u: &'a Unit, ids: &'a mut I) -> Self {
-        Resolver { u, ids, slots: HashMap::new(), syms: HashMap::new(), taken: HashMap::new() }
+        Resolver { u, ids, slots: Default::default(), syms: Default::default(), taken: Default::default() }
+    }
+
+    fn name_at(&mut self, b: &BodyDigest, i: usize) -> Option<u128> {
+        if i < b.slots.len() { self.slot(b.slots[i]) } else { self.sym(b.syms[i - b.slots.len()]) }
+    }
+
+    /// A desktop front read pins slot identities and the symbol table.
+    /// Following data or nested symbols also needs the owner's storage.
+    pub(crate) fn resolve_front(&mut self, d: &mut Dg) {
+        let Dg::Taken(b) = d else { return };
+        let key = body_hash(b.raw, b.slots.len(), b.syms.len(), |i| {
+            if i < b.slots.len() { return self.ids.slot(self.u, b.slots[i]); }
+            let id = b.syms[i - b.slots.len()];
+            if !front_symbol(self.u.syms.kind_ref(id)?) { return None; }
+            self.sym_uncached(id)
+        });
+        if let Some(key) = key { *d = Dg::Resolved(key); }
+    }
+
+    pub(crate) fn name_body(&mut self, d: &Dg, names: &mut Vec<u128>) -> Option<NamedBody> {
+        match d {
+            Dg::Resolved(x) => Some(NamedBody::Resolved(*x)),
+            Dg::Unknown => None,
+            Dg::Taken(b) => {
+                let start = names.len();
+                for i in 0..b.slots.len() + b.syms.len() { names.push(self.name_at(b, i)?); }
+                Some(NamedBody::Taken { raw: b.raw, start, slots: b.slots.len(), syms: b.syms.len() })
+            }
+        }
     }
 
     pub(crate) fn resolve(&mut self, d: &Dg) -> Option<u128> {
@@ -259,20 +343,7 @@ impl<'a, I: Ids + ?Sized> Resolver<'a, I> {
                 if let Some(r) = self.taken.get(&k) {
                     return *r;
                 }
-                let r = (|| {
-                    let mut h = Sip128::new();
-                    h.str("relax gate body");
-                    h.u128(b.raw);
-                    h.u32(b.slots.len() as u32);
-                    for &s in &b.slots {
-                        h.u128(self.slot(s)?);
-                    }
-                    h.u32(b.syms.len() as u32);
-                    for &y in &b.syms {
-                        h.u128(self.sym(y)?);
-                    }
-                    Some(h.finish128())
-                })();
+                let r = body_hash(b.raw, b.slots.len(), b.syms.len(), |i| self.name_at(b, i));
                 self.taken.insert(k, r);
                 r
             }
@@ -319,7 +390,7 @@ impl<'a, I: Ids + ?Sized> Resolver<'a, I> {
     }
 
     /// A symbol's identity: what code reading it gets, not this run's number for it.
-    fn sym(&mut self, id: u32) -> Option<u128> {
+    pub(crate) fn sym(&mut self, id: u32) -> Option<u128> {
         if let Some(r) = self.syms.get(&id) {
             return *r;
         }
@@ -471,11 +542,12 @@ pub(crate) fn site_identity(file: &[u8], line: u32, col: u32, msg: &str) -> u128
 
 /// A context whose slot is the code's own (an inlined recursive call).
 const CTX_SELF: u32 = u32::MAX - 1;
+const NO_SLOT: u32 = u32::MAX;
 
 /// Writes the digests `d` of code whose entry lists `inlined` (in the order written) to a record:
 /// a flag and its own digest; per context its slot (an index into `inlined`, CTX_SELF, or NO_SLOT),
 /// a flags byte (1 known, 2 can wait) and the digest. Unknown is written as unknown.
-pub(crate) fn encode(resolve: &mut dyn FnMut(&Dg) -> Option<u128>, id: u32, d: Option<&CodeDigest>, inlined: &[u32], out: &mut Vec<u8>) {
+pub(crate) fn encode(resolve: &mut dyn FnMut(&Dg) -> Option<u128>, id: u32, d: Option<&CodeDigest>, inlined: impl ExactSizeIterator<Item = Callee>, out: &mut Vec<u8>) {
     fn put(out: &mut Vec<u8>, known: Option<u128>, waits: bool) {
         out.push(known.is_some() as u8 | (waits as u8) << 1);
         out.extend_from_slice(&known.unwrap_or(0).to_le_bytes());
@@ -489,20 +561,61 @@ pub(crate) fn encode(resolve: &mut dyn FnMut(&Dg) -> Option<u128>, id: u32, d: O
     out.extend_from_slice(&(d.ctx.len() as u32).to_le_bytes());
     // (each slot's first position: a large body has thousands of contexts and of inlined keys,
     // and a scan per context made this quadratic: 2-4 ms of a record)
-    let mut at: HashMap<u32, u32> = HashMap::with_capacity(inlined.len());
-    for (i, &x) in inlined.iter().enumerate() {
+    let mut at: HashMap<Callee, u32> = HashMap::with_capacity(inlined.len());
+    for (i, x) in inlined.enumerate() {
         at.entry(x).or_insert(i as u32);
     }
     for (s, g, waits) in d.ctx.iter() {
-        let ix = if *s == id { CTX_SELF } else { at.get(s).copied().unwrap_or(NO_SLOT) };
+        let ix = if s.as_slot() == Some(id) { CTX_SELF } else { at.get(s).copied().unwrap_or(NO_SLOT) };
         out.extend_from_slice(&ix.to_le_bytes());
         put(out, resolve(g), *waits);
+    }
+}
+
+/// Bind known contexts as we parse. Only the owner can supply the host,
+/// missing slots and identities materialized for instrumentation or twins.
+pub(crate) struct ParsedDigest(Arc<CodeDigest>, Vec<(u32, u32)>);
+
+impl ParsedDigest {
+    pub(crate) fn read(b: &[u8], inlined: &[Callee]) -> Option<Self> {
+        let mut patches = Vec::new();
+        let mut pos = 0;
+        let digest = read_digest(b, |ix| {
+            let at = pos;
+            pos += 1;
+            let callee = match ix {
+                CTX_SELF => Callee::CTX_SELF,
+                i if i >= 1 << 31 => return Callee::NO_SLOT,
+                i => inlined.get(i as usize).copied().unwrap_or(Callee::NO_SLOT),
+            };
+            if callee.as_slot().is_none() { patches.push((at, ix)); }
+            callee
+        })?;
+        Some(Self(digest, patches))
+    }
+
+    pub(crate) fn resolve(mut self, id: u32, inlined: &[Callee]) -> Arc<CodeDigest> {
+        if self.1.is_empty() { return self.0; }
+        let d = Arc::get_mut(&mut self.0).expect("unpublished digest");
+        for (at, ix) in self.1 {
+            d.ctx[at as usize].0 = if ix == CTX_SELF { Callee::from_slot(id) }
+                else { inlined.get(ix as usize).copied().unwrap_or(Callee::NO_SLOT) };
+        }
+        self.0
     }
 }
 
 /// Reads what `encode` wrote. `slot_of(i)`: the slot of the record's i-th inlined key (None:
 /// unknown here).
 pub(crate) fn decode(b: &[u8], id: u32, slot_of: &dyn Fn(u32) -> Option<u32>) -> Option<Arc<CodeDigest>> {
+    read_digest(b, |ix| match ix {
+        CTX_SELF => Callee::from_slot(id),
+        NO_SLOT => Callee::NO_SLOT,
+        i => slot_of(i).map_or(Callee::NO_SLOT, Callee::from_slot),
+    })
+}
+
+fn read_digest(b: &[u8], mut slot: impl FnMut(u32) -> Callee) -> Option<Arc<CodeDigest>> {
     struct Rd<'a> {
         b: &'a [u8],
         p: usize,
@@ -525,18 +638,15 @@ pub(crate) fn decode(b: &[u8], id: u32, slot_of: &dyn Fn(u32) -> Option<u32>) ->
     let mut d = Rd { b, p: 0 };
     let (own, _) = d.dg()?;
     let n = d.u32()? as usize;
-    let mut ctx = Vec::with_capacity(n.min(1 << 16));
+    if n > (b.len() - d.p) / 21 { return None; }
+    let _kept = crate::zone_alloc::kept();
+    let mut ctx = Vec::with_capacity(n);
     for _ in 0..n {
         let ix = d.u32()?;
         let (g, waits) = d.dg()?;
-        let s = match ix {
-            CTX_SELF => id,
-            NO_SLOT => NO_SLOT,
-            i => slot_of(i).unwrap_or(NO_SLOT),
-        };
-        ctx.push((s, g, waits));
+        ctx.push((slot(ix), g, waits));
     }
-    Some(crate::zone_alloc::kept_with(|| Arc::new(CodeDigest { own, ctx: ctx.into() })))
+    Some(Arc::new(CodeDigest { own, ctx: ctx.into() }))
 }
 
 // ------------------------------------------------------------ the patch's count
@@ -644,7 +754,7 @@ pub(crate) unsafe fn patch_opened(up: *mut Unit) {
     if !probe_parts().is_empty() {
         let ids: Vec<u32> = {
             let u = &*up;
-            (0..u.fns.len() as u32).filter(|&i| u.fns[i as usize].code != 0 && { let n = u.fns[i as usize].name.to_string(); probe_parts().iter().any(|p| n.contains(p.as_str())) }).collect()
+            (0..u.fns.len() as u32).filter(|&i| u.fns[i as usize].code != 0 && { let n = u.fns[i as usize].name().to_string(); probe_parts().iter().any(|p| n.contains(p.as_str())) }).collect()
         };
         for id in ids {
             let before = crate::jit::gate_lower(up, id);
@@ -705,7 +815,7 @@ pub(crate) fn installed(u: &Unit, id: u32, old: Option<CodeVersion>, at: u64) {
         ((at, code.digest_at(at)), code.digest_origin_at(at).is_some())
     };
     if !noted && gate_trace() {
-        let held = if u.fns[id as usize].rir.is_some() { "not noted; the slot holds its RIR" } else { "not noted; the slot held no RIR at its install" };
+        let held = if u.fns[id as usize].meta().rir.is_some() { "not noted; the slot holds its RIR" } else { "not noted; the slot held no RIR at its install" };
         UNNOTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(at, held);
     }
     let mut g = PATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -728,26 +838,44 @@ pub(crate) unsafe fn patch_closed(up: *mut Unit) {
     // unchanged": an always-inlined reader has no code of its own, so no walk selects it)
     let tl = relax_session::clock::cpu_ns();
     let misses = (CLOSURE_ORDINAL_FILE_MISSES.load(Ordering::Relaxed), relax_front::program::STABLE_CLOSURE_NAME_FILE_MISSES.load(Ordering::Relaxed));
-    let mut lowered: HashMap<u32, Lowered> = HashMap::new();
-    {
-        let mut built: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Resolve the patch's names before borrowing the cache for digest resolution.
+    // Two tables may have used distinct ordinals for the very same inlined body.
+    let mut aliases = HashMap::new();
+    let mut need = {
+        let u = &*up;
+        let mut by_bytes = HashMap::new();
+        let mut canonical = |c: Callee| {
+            if c.as_ident().is_none() { return c; }
+            *aliases.entry(c).or_insert_with(|| {
+                if let Some(slot) = u.callee_slot(c) { return Callee::from_slot(slot); }
+                let Some(bytes) = u.callee_bytes(c) else { return Callee::NO_SLOT };
+                *by_bytes.entry(bytes).or_insert(c)
+            })
+        };
+        let mut built = std::collections::HashSet::new();
         for (id, _, (_, new)) in &p.builds {
-            built.insert(*id);
+            built.insert(Callee::from_slot(*id));
             if let Some(n) = new {
-                built.extend(n.ctx.iter().map(|c| c.0));
+                built.extend(n.ctx.iter().map(|c| canonical(c.0)));
             }
         }
-        let mut need: Vec<u32> = p.builds.iter().filter_map(|b| b.1 .1.as_ref()).flat_map(|o| o.ctx.iter().map(|c| c.0)).filter(|s| *s != NO_SLOT && !built.contains(s)).collect();
-        need.sort_unstable();
-        need.dedup();
-        for s in need {
-            lowered.insert(s, crate::jit::gate_lower(up, s));
-        }
+        p.builds.iter().filter_map(|b| b.1 .1.as_ref()).flat_map(|o| o.ctx.iter())
+            .map(|c| canonical(c.0)).filter(|s| *s != Callee::NO_SLOT && !built.contains(s)).collect::<Vec<_>>()
+    };
+    need.sort_unstable();
+    need.dedup();
+    let mut lowered = HashMap::new();
+    for c in need {
+        let body = match (&mut *up).materialize_callee(c) {
+            Some(s) => crate::jit::gate_lower(up, s),
+            None => Err("unavailable inline context".to_string()),
+        };
+        lowered.insert(c, body);
     }
     let lower_ns = relax_session::clock::cpu_ns().saturating_sub(tl);
     let u = &*up;
     let t = relax_session::clock::cpu_ns();
-    let (line, names) = with_resolver(u, |r| classify(u, r, &p.builds, &lowered));
+    let (line, names) = with_resolver(u, |r| classify(u, r, &p.builds, &aliases, &lowered));
     let resolve_ns = relax_session::clock::cpu_ns().saturating_sub(t);
     eprintln!(
         "relax reload: gate: {line}; digests {:.1} ms at lowering this patch ({:.1} ms over {} bodies this run), resolving {:.1} ms, lowering {:.1} ms, {} contexts lowered for the check ({:.1} ms, {} not lowered), closure ordinal file misses {} ({} more in the check), stable closure name file misses {} ({} more in the check)",
@@ -766,7 +894,7 @@ pub(crate) unsafe fn patch_closed(up: *mut Unit) {
     );
     if gate_trace() {
         for (class, id) in names {
-            let name = if (id as usize) < u.fns.len() { u.fns[id as usize].name.to_string() } else { "?".to_string() };
+            let name = if (id as usize) < u.fns.len() { u.fns[id as usize].name().to_string() } else { "?".to_string() };
             eprintln!("relax reload: gate {class}: {name}");
         }
     }
@@ -827,8 +955,14 @@ fn sym_name(u: &Unit, y: u32) -> String {
 }
 
 fn slot_name(u: &Unit, id: u32) -> String {
-    let name = if (id as usize) < u.fns.len() { &u.fns[id as usize].name } else { "?" };
+    let name = if (id as usize) < u.fns.len() { u.display_name(id) } else { "?".into() };
     format!("slot #{id} {name}")
+}
+
+fn context_name(u: &Unit, c: Callee) -> String {
+    if let Some(s) = c.as_slot() { return slot_name(u, s); }
+    if let Some((lineage, ident)) = c.as_ident() { return format!("ident#{lineage}:{ident}"); }
+    "unknown context".to_string()
 }
 
 fn origin_name(u: &Unit, at: u64) -> &'static str {
@@ -849,31 +983,33 @@ fn unknown_digest<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, g: &Dg, at
 
 /// Classes each install: changed (its own digest differs), a host (its own is equal, and a body
 /// its running code copied changed or is unknown), digest-equal (dropped by the gate), unknown.
-fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, CodeVersion, CodeVersion)], lowered: &HashMap<u32, Lowered>) -> (String, Vec<(String, u32)>) {
+fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, CodeVersion, CodeVersion)], aliases: &HashMap<Callee, Callee>, lowered: &HashMap<Callee, Lowered>) -> (String, Vec<(String, u32)>) {
     let traced = gate_trace();
     // the new digest of each body this patch's code took in, its own and its copies' (two
     // different ones: unknown)
-    let mut new_of: HashMap<u32, Option<u128>> = HashMap::new();
+    let canonical = |c: Callee| aliases.get(&c).copied().unwrap_or(c);
+    let mut new_of: HashMap<Callee, Option<u128>> = HashMap::new();
     let mut new_unknown = HashMap::new();
-    let mut put = |s: u32, g: &Dg, at: u64| {
+    let mut put = |s: Callee, g: &Dg, at: u64| {
+        let s = canonical(s);
         let v = r.resolve(g);
-        if s == NO_SLOT {
+        if s == Callee::NO_SLOT {
             return;
         }
         if traced && v.is_none() {
-            new_unknown.entry(s).or_insert_with(|| format!("new digest for {}: {}", slot_name(u, s), unknown_digest(u, r, g, at)));
+            new_unknown.entry(s).or_insert_with(|| format!("new digest for {}: {}", context_name(u, s), unknown_digest(u, r, g, at)));
         }
         let e = new_of.entry(s).or_insert(v);
         if *e != v {
             *e = None;
             if traced {
-                new_unknown.entry(s).or_insert_with(|| format!("two different new digests for {}", slot_name(u, s)));
+                new_unknown.entry(s).or_insert_with(|| format!("two different new digests for {}", context_name(u, s)));
             }
         }
     };
     for (id, _, (at, new)) in builds {
         if let Some(n) = new {
-            put(*id, &n.own, *at);
+            put(Callee::from_slot(*id), &n.own, *at);
             for (s, g, _) in n.ctx.iter() {
                 put(*s, g, *at);
             }
@@ -908,8 +1044,9 @@ fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, 
                 let mut unknown = false;
                 let mut reason = None;
                 for (s, g, _) in o.ctx.iter() {
-                    match (r.resolve(g), new_of.get(s)) {
-                        _ if *s == NO_SLOT => {
+                    let s = canonical(*s);
+                    match (r.resolve(g), new_of.get(&s)) {
+                        _ if s == Callee::NO_SLOT => {
                             unknown = true;
                             if traced && reason.is_none() { reason = Some("a context without a slot".to_string()); }
                         }
@@ -919,27 +1056,27 @@ fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, 
                         }
                         (_, Some(None)) => {
                             unknown = true;
-                            if traced && reason.is_none() { reason = Some(new_unknown.get(s).cloned().unwrap_or_else(|| format!("no new digest for {}", slot_name(u, *s)))); }
+                            if traced && reason.is_none() { reason = Some(new_unknown.get(&s).cloned().unwrap_or_else(|| format!("no new digest for {}", context_name(u, s)))); }
                         }
                         (Some(a), Some(Some(b))) if a != *b => changed = true,
                         // no code of this patch took it in: its lowering from the new text decides
-                        (Some(a), None) => match lowered.get(s) {
+                        (Some(a), None) => match lowered.get(&s) {
                             Some(Ok(b)) => match r.resolve(&Dg::Taken(b.clone())) {
                                 Some(x) if x != a => changed = true,
                                 Some(_) => {}
                                 None => {
                                     unknown = true;
-                                    if traced && reason.is_none() { reason = Some(format!("{} lowered now: unresolved {}", slot_name(u, *s), r.first_unresolved(b).unwrap_or_else(|| "(no unresolved name found)".to_string()))); }
+                                    if traced && reason.is_none() { reason = Some(format!("{} lowered now: unresolved {}", context_name(u, s), r.first_unresolved(b).unwrap_or_else(|| "(no unresolved name found)".to_string()))); }
                                 }
                             },
                             Some(Err(e)) => {
                                 unknown = true;
-                                if traced && reason.is_none() { reason = Some(format!("{} not lowered: {e}", slot_name(u, *s))); }
+                                if traced && reason.is_none() { reason = Some(format!("{} not lowered: {e}", context_name(u, s))); }
                             }
                             // (the check lowers every context the patch built nothing for)
                             None => {
                                 unknown = true;
-                                if traced && reason.is_none() { reason = Some(format!("{} built by this patch without a digest", slot_name(u, *s))); }
+                                if traced && reason.is_none() { reason = Some(format!("{} built by this patch without a digest", context_name(u, s))); }
                             }
                         },
                         _ => {}
@@ -987,7 +1124,7 @@ fn classify<I: Ids + ?Sized>(u: &Unit, r: &mut Resolver<'_, I>, builds: &[(u32, 
 mod tests {
     use super::*;
 
-    fn flat(d: &CodeDigest) -> (Option<u128>, Vec<(u32, Option<u128>, bool)>) {
+    fn flat(d: &CodeDigest) -> (Option<u128>, Vec<(Callee, Option<u128>, bool)>) {
         let v = |g: &Dg| match g {
             Dg::Resolved(x) => Some(*x),
             _ => None,
@@ -1000,20 +1137,50 @@ mod tests {
     /// bit. A cut-off tail reads as unknown, and code without digests as unknown digests.
     #[test]
     fn a_records_digests_round_trip_and_a_cut_tail_is_unknown() {
-        let d = CodeDigest { own: Dg::Resolved(7), ctx: vec![(40, Dg::Resolved(8), true), (3, Dg::Unknown, false), (99, Dg::Resolved(9), false), (NO_SLOT, Dg::Resolved(10), true)].into() };
+        let d = CodeDigest { own: Dg::Resolved(7), ctx: vec![(Callee::from_slot(40), Dg::Resolved(8), true), (Callee::from_slot(3), Dg::Unknown, false), (Callee::from_slot(99), Dg::Resolved(9), false), (Callee::NO_SLOT, Dg::Resolved(10), true)].into() };
         let mut out = Vec::new();
         let resolved = &mut |g: &Dg| match g {
             Dg::Resolved(x) => Some(*x),
             _ => None,
         };
-        encode(resolved, 3, Some(&d), &[50, 40], &mut out);
+        encode(resolved, 3, Some(&d), [50, 40].into_iter().map(Callee::from_slot), &mut out);
         let back = decode(&out, 3, &|i| [50, 40].get(i as usize).copied()).unwrap();
-        assert_eq!(flat(&back), (Some(7), vec![(40, Some(8), true), (3, None, false), (NO_SLOT, Some(9), false), (NO_SLOT, Some(10), true)]), "a context outside the entry's inlined keys has no slot");
+        for slots in [&[50, 40][..], &[5, 6], &[]] {
+            let parsed = ParsedDigest::read(&out, &[]).unwrap();
+            let storage = parsed.0.ctx.as_ptr();
+            let inlined: Vec<_> = slots.iter().copied().map(Callee::from_slot).collect();
+            let linked = parsed.resolve(3, &inlined);
+            assert_eq!(storage, linked.ctx.as_ptr());
+            let serial = decode(&out, 3, &|i| slots.get(i as usize).copied()).unwrap();
+            assert_eq!(flat(&linked), flat(&serial));
+            let wire = |d: &CodeDigest| {
+                let mut bytes = Vec::new();
+                encode(&mut |g| if let Dg::Resolved(x) = g { Some(*x) } else { None }, 3, Some(d), inlined.iter().copied(), &mut bytes);
+                bytes
+            };
+            assert_eq!(wire(&linked), wire(&serial));
+        }
+        assert_eq!(flat(&back), (Some(7), vec![(Callee::from_slot(40), Some(8), true), (Callee::from_slot(3), None, false), (Callee::NO_SLOT, Some(9), false), (Callee::NO_SLOT, Some(10), true)]), "a context outside the entry's inlined keys has no slot");
+        let lazy = Callee::try_from_ident(126, (1 << 24) - 1).unwrap();
+        let inlined = [Callee::from_slot(50), lazy];
+        let linked = ParsedDigest::read(&out, &inlined).unwrap().resolve(3, &inlined);
+        let bound = [inlined[0], Callee::from_slot(55)];
+        let patched = ParsedDigest::read(&out, &inlined).unwrap().resolve(3, &bound);
+        assert_eq!(patched.ctx[0].0, bound[1]);
+        assert_eq!(patched.ctx[1].0, Callee::from_slot(3));
+        assert_eq!(flat(&linked), (Some(7), vec![(lazy, Some(8), true), (Callee::from_slot(3), None, false),
+            (Callee::NO_SLOT, Some(9), false), (Callee::NO_SLOT, Some(10), true)]));
+        let mut wire = Vec::new();
+        encode(resolved, 3, Some(&linked), inlined.into_iter(), &mut wire);
+        assert_eq!(out, wire, "a lazy callee still writes the same local ordinal");
+        wire[21..25].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert_eq!(ParsedDigest::read(&wire, &inlined).unwrap().resolve(3, &inlined).ctx[0].0, Callee::NO_SLOT);
         for end in 0..out.len() {
+            assert!(ParsedDigest::read(&out[..end], &inlined).is_none());
             assert!(decode(&out[..end], 3, &|_| None).is_none(), "a tail cut at {end} of {} decoded", out.len());
         }
         let mut none = Vec::new();
-        encode(resolved, 3, None, &[], &mut none);
+        encode(resolved, 3, None, std::iter::empty(), &mut none);
         assert_eq!(flat(&decode(&none, 3, &|_| None).unwrap()), (None, vec![]));
     }
 
@@ -1031,11 +1198,15 @@ mod tests {
         let (own_weak, copied_weak) = (Arc::downgrade(&own), Arc::downgrade(&copied));
         let digest = |own: &Arc<BodyDigest>, copied: &Arc<BodyDigest>| Arc::new(CodeDigest {
             own: Dg::Taken(own.clone()),
-            ctx: vec![(b, Dg::Taken(copied.clone()), true), (NO_SLOT, Dg::Unknown, false), (a, Dg::Resolved(5), false)].into(),
+            ctx: vec![(Callee::from_slot(b), Dg::Taken(copied.clone()), true), (Callee::NO_SLOT, Dg::Unknown, false), (Callee::from_slot(a), Dg::Resolved(5), false)].into(),
         });
         let first = digest(&own, &copied);
         let (want_own, want_copied) = with_resolver(&u, |r| (r.resolve(&first.own), r.resolve(&first.ctx[0].1)));
         assert!(want_own.is_some() && want_copied.is_some() && want_own != want_copied, "the fixture's digests resolve");
+        let mut names = Vec::new();
+        let prepared = with_resolver(&u, |r| [&first.own, &first.ctx[0].1, &first.ctx[1].1, &first.ctx[2].1]
+            .map(|d| r.name_body(d, &mut names)));
+        assert_eq!(prepared.map(|p| p.and_then(|b| b.digest(&names))), [want_own, want_copied, None, Some(5)]);
         {
             let mut code = u.code.write().unwrap();
             code.set_digest(0x1000, first, DigestOrigin::Built);
@@ -1051,7 +1222,7 @@ mod tests {
         for at in [0x1000, 0x2000] {
             let d = u.code.read().unwrap().digest_at(at).unwrap();
             assert!(!d.holds_taken());
-            assert_eq!(flat(&d), (want_own, vec![(b, want_copied, true), (NO_SLOT, None, false), (a, Some(5), false)]), "the body at {at:#x}");
+            assert_eq!(flat(&d), (want_own, vec![(Callee::from_slot(b), want_copied, true), (Callee::NO_SLOT, None, false), (Callee::from_slot(a), Some(5), false)]), "the body at {at:#x}");
         }
         assert_eq!(with_resolver(&u, |r| r.resolve(&u.code.read().unwrap().digest_at(0x1000).unwrap().own)), want_own, "a patch's comparison reads the same value");
         drop(u);

@@ -116,6 +116,7 @@ pub unsafe fn end(up: *mut Unit, grace: Duration) -> Ended {
     crate::jit::stop_compiling();
     let stayed = crate::run_threads::end_all(THREADS_GRACE);
     crate::jit::stop_queue_workers(WORKERS_REPORT);
+    crate::superopt::end_run();
     crate::pool::retire_idle();
     makepad_cpu_budget::end_run();
     ms[2] = mark();
@@ -400,7 +401,10 @@ pub mod leftovers {
             }
             // (a restored static's padding holds whatever the stack held; these only name addresses)
             let restored_here = restored.iter().any(|&(a, n)| at < a + n && a < at + size as usize);
-            if !gone.is_empty() && !restored_here && !name.contains("5waits5TABLE") && !name.contains("6domain3LOW") {
+            // (the compiler's own arena names its own blocks alone, and four of its 16-bit free masks
+            // side by side read as an address)
+            let compilers = name.contains("10zone_alloc8compiler7DEFAULT");
+            if !gone.is_empty() && !restored_here && !compilers && !name.contains("5waits5TABLE") && !name.contains("6domain3LOW") {
                 let words = unsafe { std::slice::from_raw_parts(at as *const u8, size as usize) }.chunks_exact(8);
                 // Not a pointer into a heap: its first address as the end of the mapping below it
                 // (a spare stack's top), or a word whose low half is zero (a lock's state and flag

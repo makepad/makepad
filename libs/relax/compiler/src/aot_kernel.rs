@@ -61,8 +61,14 @@ struct KernelPackage {
     has_lib: bool,
     bin: Option<(String, PathBuf)>,
     features: TomlTable,
-    // Canonical manifest path and the features requested on this dependency.
-    deps: BTreeMap<PathBuf, BTreeSet<String>>,
+    deps: BTreeMap<String, KernelEdge>,
+}
+
+struct KernelEdge {
+    manifest: PathBuf,
+    features: BTreeSet<String>,
+    optional: bool,
+    defaults: bool,
 }
 
 fn kernel_manifest_path(path: &Path) -> Result<PathBuf, String> {
@@ -95,7 +101,7 @@ impl KernelPackage {
         } else {
             None
         };
-        let mut edges = Vec::new();
+        let mut deps = BTreeMap::new();
         let mut scan = |table: &TomlTable, active: bool| -> Result<(), String> {
             for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 let Some(values) = table.get(kind) else { continue };
@@ -110,7 +116,13 @@ impl KernelPackage {
                             .map(|v| v.as_array().ok_or("invalid dependency features")).transpose()?.unwrap_or(&[]);
                         let features = requested.iter().map(|v| v.as_str().map(str::to_owned).ok_or("invalid feature name"))
                             .collect::<Result<Vec<_>, _>>()?;
-                        edges.push((dir.join(local).join("Cargo.toml"), features));
+                        let edge = deps.entry(key.clone()).or_insert_with(|| KernelEdge {
+                            manifest: dir.join(local).join("Cargo.toml"), features: BTreeSet::new(),
+                            optional: true, defaults: false,
+                        });
+                        edge.features.extend(features);
+                        edge.optional &= dep.get("optional").and_then(Toml::as_bool) == Some(true);
+                        edge.defaults |= dep.get("default-features").and_then(Toml::as_bool) != Some(false);
                     }
                 }
             }
@@ -123,6 +135,9 @@ impl KernelPackage {
                 let compact: String = condition.chars().filter(|c| !c.is_whitespace()).collect();
                 let enabled = if let Some(a) = compact.strip_prefix("cfg(target_arch=\"").and_then(|s| s.strip_suffix("\")")) {
                     a == arch_name
+                } else if compact == "cfg(makepad_os)" {
+                    // the hosted std shim: a bare-metal kernel has no std to give it
+                    false
                 } else if condition.starts_with("cfg(") {
                     return Err(format!("unsupported kernel dependency condition {condition}"));
                 } else {
@@ -131,27 +146,44 @@ impl KernelPackage {
                 scan(values.as_table().ok_or("invalid target dependencies")?, enabled)?;
             }
         }
-        let mut deps = BTreeMap::<_, BTreeSet<_>>::new();
-        for (dep, features) in edges {
-            deps.entry(kernel_manifest_path(&dep)?).or_default().extend(features);
-        }
         let features = doc.root.get("features").map(|v| v.as_table().ok_or("invalid [features]")).transpose()?.cloned().unwrap_or_default();
         Ok(Self { name, edition: ed, lib_name, lib_path, has_lib, bin, features, deps })
     }
 
-    fn enable(&self, requested: &str, enabled: &mut BTreeSet<String>) -> Result<(), String> {
-        let mut pending = vec![requested];
-        let mut visited = BTreeSet::new();
+    /// Expand this package's local switches and pass dependency features to their owners.
+    fn resolve(&self, requested: &BTreeSet<String>) -> Result<(BTreeSet<String>, BTreeMap<PathBuf, BTreeSet<String>>), String> {
+        let mut pending: Vec<_> = requested.iter().map(String::as_str).collect();
+        let mut local = BTreeSet::new();
+        let mut active = BTreeSet::new();
+        let mut forwarded = BTreeMap::<_, BTreeSet<String>>::new();
         while let Some(feature) = pending.pop() {
-            if !visited.insert(feature) { continue; }
-            let values = self.features.get(feature).and_then(Toml::as_array)
-                .ok_or_else(|| format!("{}: unknown or invalid feature {feature:?}", self.name))?;
-            enabled.insert(format!("feature=\"{feature}\""));
-            for value in values {
-                pending.push(value.as_str().ok_or("invalid feature name")?);
+            if let Some(dep) = feature.strip_prefix("dep:") {
+                active.insert(dep);
+            } else if let Some((dep, child)) = feature.split_once('/') {
+                let name = dep.trim_end_matches('?');
+                if dep == name { active.insert(name); }
+                forwarded.entry(name).or_default().insert(child.to_owned());
+            } else if let Some(values) = self.features.get(feature) {
+                if !local.insert(feature.to_owned()) { continue; }
+                for value in values.as_array().ok_or("invalid feature list")? {
+                    pending.push(value.as_str().ok_or("invalid feature name")?);
+                }
+            } else if self.deps.get(feature).is_some_and(|edge| edge.optional) {
+                active.insert(feature);
+                local.insert(feature.to_owned());
+            } else if feature != "default" {
+                return Err(format!("{}: unknown feature {feature:?}", self.name));
             }
         }
-        Ok(())
+        let mut edges = BTreeMap::<_, BTreeSet<_>>::new();
+        for (name, edge) in &self.deps {
+            if edge.optional && !active.contains(name.as_str()) { continue; }
+            let child = edges.entry(kernel_manifest_path(&edge.manifest)?).or_default();
+            child.extend(edge.features.iter().cloned());
+            if edge.defaults { child.insert("default".into()); }
+            child.extend(forwarded.remove(name.as_str()).unwrap_or_default());
+        }
+        Ok((local, edges))
     }
 }
 
@@ -163,27 +195,38 @@ impl KernelBuildSpec {
     ) -> Result<Self, String> {
         let root_path = kernel_manifest_path(manifest_path)?;
         let mut packages = BTreeMap::new();
+        let mut requests = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+        let root_features = requests.entry(root_path.clone()).or_default();
+        root_features.insert("default".into());
+        root_features.extend(features.iter().map(|name| name.to_string()));
         let mut pending = vec![root_path.clone()];
+        let mut resolved = BTreeMap::new();
         while let Some(path) = pending.pop() {
-            if packages.contains_key(&path) { continue; }
-            let pkg = KernelPackage::read(&path, arch, path == root_path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            pending.extend(pkg.deps.keys().cloned());
-            packages.insert(path, pkg);
+            if !packages.contains_key(&path) {
+                let pkg = KernelPackage::read(&path, arch, path == root_path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                packages.insert(path.clone(), pkg);
+            }
+            let (local, edges) = packages[&path].resolve(&requests[&path])?;
+            for (child, features) in &edges {
+                let new = !requests.contains_key(child);
+                let requested = requests.entry(child.clone()).or_default();
+                if new || !features.is_subset(requested) {
+                    requested.extend(features.iter().cloned());
+                    pending.push(child.clone());
+                }
+            }
+            resolved.insert(path, (local, edges));
         }
         let root = &packages[&root_path];
         let (bin_name, bin_path) = root.bin.as_ref().ok_or("missing kernel binary")?;
         let src_path = |p: &Path| p.to_str().map(str::to_owned).ok_or_else(|| format!("non-UTF-8 kernel source path: {}", p.display()));
         let mut enabled = BTreeSet::new();
-        for feature in features { root.enable(feature, &mut enabled)?; }
         let mut deps = Vec::new();
         for (path, pkg) in &packages {
-            let mut names = Vec::new();
-            for (child, features) in &pkg.deps {
-                let dep = &packages[child];
-                for feature in features { dep.enable(feature, &mut enabled)?; }
-                names.push(dep.lib_name.clone());
-            }
+            let (local, edges) = &resolved[path];
+            enabled.extend(local.iter().map(|feature| format!("feature=\"{feature}\"")));
+            let names = edges.keys().map(|child| packages[child].lib_name.clone()).collect();
             if path == &root_path && !pkg.has_lib { continue; }
             if !pkg.has_lib { return Err(format!("{}: dependency has no library", path.display())); }
             deps.push(KernelDep { name: pkg.lib_name.clone(), root: src_path(&pkg.lib_path)?, edition: pkg.edition, deps: names });
@@ -340,7 +383,7 @@ fn def_symbol(prog: &Program, d: DefId) -> String {
 }
 
 fn slot_symbol(u: &Unit, id: u32) -> String {
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, args) if args.is_empty() => def_symbol(&u.prog, *d),
         _ => format!(".Lrust.fn.{id}"),
     }
@@ -518,6 +561,17 @@ mod linker {
             groups.push(SectionSummary { name: NAMES[g].into(), address: start, size, alignment: aligns[g] });
         }
         Ok(Layout { addresses, groups, end: align(cursor, page_size)?, page_size })
+    }
+
+    /// The output sections' sizes and the largest input sections: what an oversized image holds.
+    fn image_breakdown(objects: &[asm::Output], layout: &Layout) -> String {
+        let mut inputs: Vec<_> = objects.iter().flat_map(|o| o.sections.iter().enumerate().map(move |(si, s)| {
+            let def = o.defs.iter().find(|d| d.section as usize == si && d.offset == 0);
+            (s.bytes.len(), def.map_or(&s.name, |d| &d.name))
+        })).collect();
+        inputs.sort_by(|a, b| b.0.cmp(&a.0));
+        let groups = layout.groups.iter().filter(|g| g.size > 0).map(|g| format!("{} {:#x}", g.name, g.size));
+        groups.chain(inputs.iter().take(8).map(|(size, name)| format!("{name} {size:#x}"))).collect::<Vec<_>>().join(", ")
     }
 
     fn symbol(table: &BTreeMap<String, u64>, name: &str) -> Result<u64, String> {
@@ -712,7 +766,7 @@ mod linker {
         let rodata_end = if spec.arch == KernelArch::Aarch64 { groups[DATA].address } else { groups[RODATA].address + groups[RODATA].size };
         let image_size = layout.end - spec.link_base;
         if image_size > MAX_KERNEL_IMAGE_BYTES {
-            return Err(format!("kernel image size {image_size:#x} exceeds maximum {MAX_KERNEL_IMAGE_BYTES:#x} (16 MiB)"));
+            return Err(format!("kernel image size {image_size:#x} exceeds maximum {MAX_KERNEL_IMAGE_BYTES:#x} (16 MiB): {}", image_breakdown(&objects, &layout)));
         }
         for (name, val) in [
             ("__kernel_start", spec.link_base), ("__text_start", spec.link_base), ("__text_end", text_end),
@@ -1041,7 +1095,26 @@ fn decode_const_int(unit: &Unit, bytes: &[u8], ty: crate::types::TyId) -> Result
     Ok(if signed && size < 16 { let shift = 128 - size * 8; (bits << shift) >> shift } else { bits })
 }
 
+/// A `bool` term of an assembly constant (`true`, `cfg!(..)`, their negations), as rustc
+/// expands `cfg!` by the crate's cfg; None for a term of another shape.
+fn asm_bool(unit: &Unit, file: u32, module: u32, expr: crate::ast::ExprId) -> Option<bool> {
+    let f = &unit.prog.files[file as usize];
+    match f.ast.expr(expr).kind() {
+        ExprKind::Lit(crate::ast::LitKind::Bool(v)) => Some(v),
+        ExprKind::Paren(inner) => asm_bool(unit, file, module, inner),
+        ExprKind::Unary(crate::ast::UnOp::Not, inner) => asm_bool(unit, file, module, inner).map(|v| !v),
+        ExprKind::Mac(r) => {
+            let m = f.ast.row(r);
+            if !f.ast.segs(m.path.segs).last().is_some_and(|s| f.seg_text(*s) == "cfg") { return None; }
+            let krate = unit.prog.mods[module as usize].krate;
+            Some(crate::cfg::eval_tokens(f.src_view(), m.toks.lo as usize, m.toks.hi as usize, &unit.prog.crates[krate as usize].cfg))
+        }
+        _ => None,
+    }
+}
+
 fn asm_integer(unit: &mut Unit, file: u32, module: u32, expr: crate::ast::ExprId) -> Result<i128, String> {
+    if let Some(v) = asm_bool(unit, file, module, expr) { return Ok(v.into()); }
     let (kind, lo, hi) = {
         let f = &unit.prog.files[file as usize];
         let node = f.ast.expr(expr);
@@ -1100,19 +1173,7 @@ fn asm_integer(unit: &mut Unit, file: u32, module: u32, expr: crate::ast::ExprId
         ExprKind::Paren(e) => asm_integer(unit, file, module, e),
         ExprKind::Block(b, _) => block_value(unit, b),
         ExprKind::If(cond, yes, no) => {
-            let yes_taken = {
-                let f = &unit.prog.files[file as usize];
-                match f.ast.expr(cond).kind() {
-                    ExprKind::Lit(crate::ast::LitKind::Bool(v)) => v,
-                    ExprKind::Mac(r) => {
-                        let m = f.ast.row(r);
-                        if !f.ast.segs(m.path.segs).last().is_some_and(|s| f.seg_text(*s) == "cfg") { return Err("unsupported assembly constant condition".into()); }
-                        let krate = unit.prog.mods[module as usize].krate;
-                        crate::cfg::eval_tokens(f.src_view(), m.toks.lo as usize, m.toks.hi as usize, &unit.prog.crates[krate as usize].cfg)
-                    }
-                    _ => return Err("unsupported assembly constant condition".into()),
-                }
-            };
+            let yes_taken = asm_bool(unit, file, module, cond).ok_or("unsupported assembly constant condition")?;
             if yes_taken { block_value(unit, yes) } else { asm_integer(unit, file, module, no.get().ok_or("assembly constant needs an else expression")?) }
         }
         _ => {
@@ -1242,7 +1303,7 @@ fn symbol_name(unit: &Unit, id: u32) -> Result<String, String> {
     })
 }
 
-fn materialize_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<(MaterializedData, Option<String>, Vec<u32>), String> {
+pub(crate) fn materialize_data(unit: &Unit, id: u32, kind: &SymKind) -> Result<(MaterializedData, Option<String>, Vec<u32>), String> {
     let start = unit.syms.addr(rir::Sym::new(id));
     let (len, align, writable, section) = match *kind {
         SymKind::Static(d) | SymKind::StaticAddr(d) => {
@@ -1364,7 +1425,7 @@ fn closure_parent_body(unit: &mut Unit, parent: u32, file: u32) -> Result<Arc<cr
     if (parent as usize) >= unit.fns.len() {
         return Err("missing closure parent".into());
     }
-    let key = unit.fns[parent as usize].key.clone();
+    let key = unit.fns[parent as usize].key().clone();
     match key {
         FnKey::Inst(d, args) => {
             let b = crate::typeck::try_codegen_body(&unit.prog, &unit.tcx, d, &args).ok_or("cannot monomorphize closure parent")?;
@@ -1396,11 +1457,11 @@ fn aot_ro_reader(unit: &Unit) -> Option<relax_backend::passes::RoReader> {
     Some(relax_backend::passes::RoReader::new(aot_ro_read, unit as *const Unit as usize))
 }
 
-struct LoweredKernelFn {
+pub(crate) struct LoweredKernelFn {
     name: String,
     section: String,
-    func: Arc<rir::Func>,
-    inlinable: bool,
+    pub(crate) func: Arc<rir::Func>,
+    pub(crate) inlinable: bool,
     inline_attrs: u8,
 }
 
@@ -1435,7 +1496,7 @@ fn is_exported_root_fn(unit: &Unit, id: u32, section: &str, naked: bool) -> bool
     if naked || section != ".text" {
         return true;
     }
-    let FnKey::Inst(d, args) = &unit.fns[id as usize].key else {
+    let FnKey::Inst(d, args) = unit.fns[id as usize].key() else {
         return false;
     };
     if !args.is_empty() || unit.aot_builtins_crate == Some(unit.prog.def(*d).krate) {
@@ -1447,16 +1508,16 @@ fn is_exported_root_fn(unit: &Unit, id: u32, section: &str, naked: bool) -> bool
         || attr(&unit.prog, *d, "alloc_error_handler").is_some()
 }
 
-fn lower_instance(
+pub(crate) fn lower_instance(
     unit: &mut Unit,
-    spec: &KernelBuildSpec,
+    target: (asm::TargetArch, asm::Format),
     id: u32,
     audit: bool,
     ro: Option<relax_backend::passes::RoReader>,
     report: &mut KernelAuditReport,
 ) -> Result<LoweredKernelFn, String> {
-    let key = unit.fns[id as usize].key.clone();
-    let plain = match key { FnKey::Plain(base) => unit.fns[base as usize].key.clone(), key => key };
+    let key = unit.fns[id as usize].key().clone();
+    let plain = match key { FnKey::Plain(base) => unit.fns[base as usize].key().clone(), key => key };
     let (mut func, section) = if let FnKey::Shim(ref shim) = plain {
         let func = crate::lower::shim_func(unit, shim, id)?;
         report.functions_lowered += 1;
@@ -1466,8 +1527,8 @@ fn lower_instance(
             let d = unit.tcx.lang_items.get(crate::lang_items::LangItem::CloneFn).ok_or("missing clone lang item")?;
             let args = vec![ty];
             let body = crate::typeck::Body::empty(d, args, unit.prog.def(d).file, unit.tcx.tys.unit);
-            let mut lcx = crate::lower::Lcx::new(unit, &body, unit.fns[id as usize].name.to_string(), id);
-            lcx.asm_target = Some((spec.arch.asm(), asm::Format::Elf));
+            let mut lcx = crate::lower::Lcx::new(unit, &body, unit.fns[id as usize].name().to_string(), id);
+            lcx.asm_target = Some(target);
             lcx.fold = false;
             lcx.lower_clone_shim(ty);
             lcx.finish();
@@ -1493,17 +1554,17 @@ fn lower_instance(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| audit_mir(unit, &body, &plain)));
             match result {
                 Ok(Ok(())) => report.functions_built_mir += 1,
-                Ok(Err(reason)) => report.mir_diagnostics.push(format!("{}: {reason}", unit.fns[id as usize].name)),
+                Ok(Err(reason)) => report.mir_diagnostics.push(format!("{}: {reason}", unit.fns[id as usize].name())),
                 Err(error) if crate::preempt::is_cancelled(&*error) => std::panic::resume_unwind(error),
-                Err(_) => report.mir_diagnostics.push(format!("{}: analysis MIR query unwound", unit.fns[id as usize].name)),
+                Err(_) => report.mir_diagnostics.push(format!("{}: analysis MIR query unwound", unit.fns[id as usize].name())),
             }
         }
         let statics: BTreeSet<_> = body.res.values().filter_map(|r| match r {
             crate::typeck::Res::Def(d) if unit.prog.def(*d).kind == DefKind::Static => Some(d.0), _ => None,
         }).collect();
         for d in statics { prepare_static(unit, DefId(d))?; }
-        let mut lcx = crate::lower::Lcx::new(unit, &body, unit.fns[id as usize].name.to_string(), id);
-        lcx.asm_target = Some((spec.arch.asm(), asm::Format::Elf));
+        let mut lcx = crate::lower::Lcx::new(unit, &body, unit.fns[id as usize].name().to_string(), id);
+        lcx.asm_target = Some(target);
         lcx.fold = false;
         match plain {
             FnKey::Inst(d, _) => lcx.lower_fn_body(d),
@@ -1674,15 +1735,19 @@ fn prepare(session: &Arc<crate::Session>, spec: &KernelBuildSpec, audit: bool, r
     unit.aot_panic_handler = panic_handler;
     unit.aot_alloc_error_handler = alloc_error_handler;
     unit.tier1 = None;
+    with_aot_unit(unit, |u| compile_unit(u, &blocks, spec, audit, report))
+}
+
+pub(crate) fn with_aot_unit<T>(mut unit: Box<Unit>, compile: impl FnOnce(&mut Unit) -> Result<T, String>) -> Result<T, String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::owner::call(crate::owner::Class::Program, || compile_unit(&mut unit, &blocks, spec, audit, report))
+        crate::owner::call(crate::owner::Class::Program, || compile(&mut unit))
     }));
-    // This unit owns no running code. Reclaim its reservations without stopping
+    // SAFETY: This unit owns no running code. Reclaim its reservations without stopping
     // borrow checking or invalidating the host application's unit.
     unsafe { crate::jit::retire_unit(&mut *unit) };
     result.unwrap_or_else(|p| {
         let message = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("compiler query unwound");
-        Err(format!("kernel compilation failed: {message}"))
+        Err(format!("AOT compilation failed: {message}"))
     })
 }
 
@@ -1796,7 +1861,7 @@ fn lower_reachable_kernel(
         let result = match needed {
             Needed::Function(id) => {
                 if !seen_fns.insert(id) { continue; }
-                lower_instance(unit, spec, id, audit, ro, report).map(|entry| {
+                lower_instance(unit, (spec.arch.asm(), asm::Format::Elf), id, audit, ro, report).map(|entry| {
                     if is_exported_root_fn(unit, id, &entry.section, entry.func.naked) {
                         roots.insert(id);
                     }
@@ -1804,7 +1869,7 @@ fn lower_reachable_kernel(
                     queue.extend(fns.into_iter().map(Needed::Function));
                     queue.extend(syms.into_iter().map(Needed::Symbol));
                     lowered.insert(id, entry);
-                }).map_err(|e| format!("{}: {e}", unit.fns[id as usize].name))
+                }).map_err(|e| format!("{}: {e}", unit.fns[id as usize].name()))
             }
             Needed::Symbol(id) => {
                 if !seen_syms.insert(id) { continue; }
@@ -2067,7 +2132,7 @@ fn optimize_kernel_o3(
 
 fn aot_worker_count() -> usize {
     std::env::var("RELAX_AOT_THREADS").ok().and_then(|s| s.parse::<i64>().ok())
-        .map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8),
+        .map_or_else(crate::unit_cache::frontend_workers,
             |n| n.clamp(1, 16) as usize)
 }
 
@@ -2156,13 +2221,13 @@ fn emit_kernel_o3(
             let entry = if let Some(e) = state.lowered.get(&id) {
                 e
             } else {
-                match lower_instance(unit, spec, id, audit, ro, report) {
+                match lower_instance(unit, (spec.arch.asm(), asm::Format::Elf), id, audit, ro, report) {
                     Ok(e) => {
                         state.lowered.insert(id, e);
                         &state.lowered[&id]
                     }
                     Err(e) => {
-                        report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name));
+                        report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name()));
                         if !audit { break; }
                         continue;
                     }
@@ -2287,7 +2352,7 @@ fn emit_kernel_o3(
                     }
                 }
                 if let Some(why) = missing_reloc {
-                    report.gaps.push(format!("{}: {why}", unit.fns[id as usize].name));
+                    report.gaps.push(format!("{}: {why}", unit.fns[id as usize].name()));
                     if !audit { break; }
                     continue;
                 }
@@ -2296,7 +2361,7 @@ fn emit_kernel_o3(
                 report.functions_emitted_o3 += 1;
             }
             Err(e) => {
-                report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name));
+                report.gaps.push(format!("{}: {e}", unit.fns[id as usize].name()));
                 if !audit { break; }
             }
         }

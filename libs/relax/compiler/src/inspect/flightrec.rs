@@ -93,7 +93,10 @@ unsafe impl<T: Copy + Send> Sync for Slots<T> {}
 impl<T: Copy> Slots<T> {
     pub fn new(n: usize) -> Slots<T> {
         assert!(n.is_power_of_two());
-        Slots { head: AtomicU64::new(0), seq: (0..n).map(|_| AtomicU64::new(0)).collect(), data: (0..n).map(|_| UnsafeCell::new(std::mem::MaybeUninit::uninit())).collect() }
+        // The sequence words can stay on demand-zero pages until publication.
+        // SAFETY: all zero is AtomicU64::new(0), the unpublished sequence.
+        let seq = unsafe { Box::<[AtomicU64]>::new_zeroed_slice(n).assume_init() };
+        Slots { head: AtomicU64::new(0), seq, data: (0..n).map(|_| UnsafeCell::new(std::mem::MaybeUninit::uninit())).collect() }
     }
 
     pub fn push(&self, v: T) {
@@ -148,6 +151,18 @@ impl<T: Copy> Slots<T> {
     pub fn fill(&self) -> (u64, u64) {
         (self.head.load(Relaxed), self.seq.len() as u64)
     }
+}
+
+#[test]
+fn flightrec_slots_preserve_cursor_and_loss_on_wrap() {
+    let slots = Slots::<u64>::new(4);
+    assert_eq!(slots.fill(), (0, 4));
+    assert!(slots.seq.iter().all(|s| s.load(Relaxed) == 0));
+    for n in 0..6 { slots.push(20 + n); }
+    let mut seen = Vec::new();
+    assert_eq!(slots.read(0, &mut |n, x| seen.push((n, x))), (6, 2));
+    assert_eq!(seen, [(2, 22), (3, 23), (4, 24), (5, 25)]);
+    assert_eq!(slots.read(6, &mut |_, _| panic!("duplicate slot")), (6, 0));
 }
 
 /// A short text copied into a slot (cut at a char boundary).
@@ -331,6 +346,18 @@ pub fn jit_install(id: u32, len: u32, tier: u8, origin: u8) {
         return;
     }
     jits().push(Jit { t: crate::clock::wall_ns(), os_id: super::threads::self_os_id(), id, len, tier, origin });
+}
+
+/// One clock and thread sample per turn. Publish one sequence at a time:
+/// advancing head by a whole turn would look like lost records to readers.
+pub(crate) fn jit_install_batch(rows: &[(u32, u32, crate::jit::CodeKind)]) {
+    if rows.is_empty() || !on() { return; }
+    let ring = jits();
+    let t = crate::clock::wall_ns();
+    let os_id = super::threads::self_os_id();
+    for &(id, len, kind) in rows {
+        ring.push(Jit { t, os_id, id, len, tier: kind.tier, origin: kind.origin });
+    }
 }
 
 /// A UI frame ended (timeline's frame watch): its summary.

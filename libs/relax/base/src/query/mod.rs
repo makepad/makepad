@@ -59,7 +59,8 @@ pub(super) fn next_id() -> u64 {
 #[derive(Default)]
 struct State {
     graph: DepGraph,
-    jobs: HashMap<DepNodeIndex, QueryJob>,
+    // A job needs a typed key even when there is no incremental graph.
+    jobs: HashMap<QueryId, QueryJob>,
     // Zero denotes an input kind; other owners are typed table identities.
     kinds: HashMap<u16, u64>,
 }
@@ -67,6 +68,7 @@ struct State {
 pub struct QueryEngine {
     id: u64,
     revision: u64,
+    incremental: bool,
     state: Mutex<State>,
     task_reads: Mutex<Vec<TaskReads>>,
     empty_anon: std::sync::OnceLock<DepNodeIndex>,
@@ -94,12 +96,22 @@ impl QueryEngine {
         Self {
             id: next_id(),
             revision: 1,
+            incremental: true,
             state: Mutex::new(State::default()),
             task_reads: Mutex::new(Vec::new()),
             empty_anon: Default::default(),
             anon_index: Default::default(),
         }
     }
+
+    /// A one-shot compilation only reuses values within the same revision.
+    /// This is irreversible: after any input change even queries computed
+    /// before the switch can transitively depend on an unrecorded read.
+    pub fn disable_incremental(&mut self) {
+        self.incremental = false;
+    }
+
+    pub fn incremental(&self) -> bool { self.incremental }
 
     /// Exact backing capacities for the graph's compact stores. Called by the
     /// opt-in memory report, never on the query hit path.
@@ -209,13 +221,23 @@ impl QueryEngine {
 
     /// Every value read, including a memo hit, passes here (graph.rs:450 in rustc).
     pub fn read_index(&self, index: DepNodeIndex) {
-        dep_graph::read_index(self.id, index, &self.task_reads);
+        if self.incremental { dep_graph::read_index(self.id, index, &self.task_reads); }
+    }
+
+    fn empty_anon(&self) -> DepNodeIndex {
+        *self.empty_anon.get_or_init(|| {
+            crate::solver_work::count(crate::solver_work::ANON_LOCKS);
+            let (key, _) = dep_graph::anon_fingerprint(0, &[]);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.graph.push_anon(0, key, &[])
+        })
     }
 
     /// graph.rs:347-365,405-481: retain the task's ordered reads and record
     /// its node in the caller. Cached consumers must call read_index again.
     pub fn with_anon_task<R>(&self, op: &mut dyn FnMut() -> R) -> (R, DepNodeIndex) {
         crate::solver_work::count(crate::solver_work::ANON_TASKS);
+        if !self.incremental { return (op(), self.empty_anon()); }
         let frame = TaskDeps::new(self.id, dep_graph::current_job(self.id), true);
         let task = TaskGuard::enter(&frame, &self.task_reads);
         let result = op();
@@ -223,12 +245,7 @@ impl QueryEngine {
         task.with_reads(&mut |reads| {
             index = Some(match reads {
                 [only] => DepNodeIndex(*only),
-                [] => *self.empty_anon.get_or_init(|| {
-                    crate::solver_work::count(crate::solver_work::ANON_LOCKS);
-                    let (key, _) = dep_graph::anon_fingerprint(0, &[]);
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.graph.push_anon(0, key, &[])
-                }),
+                [] => self.empty_anon(),
                 _ => self.anon_index.get_or_init(AnonIndex::new).intern(self.revision, reads, |key| {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.graph.push_anon(self.revision, key, reads)
@@ -243,62 +260,68 @@ impl QueryEngine {
 
     fn with_task(
         &self,
+        query: QueryId,
         index: DepNodeIndex,
         compute: &mut dyn FnMut() -> Result<Fingerprint, QueryError>,
         force: &dyn Fn(QueryId) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         loop {
             let parent = dep_graph::current_job(self.id);
-            let latch = {
+            let (latch, validate) = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((revision, error)) = state.graph.errors.get(&index) {
+                if let Some((revision, error)) = state.graph.errors.get(&query) {
                     if *revision == self.revision { return Err(error.clone()); }
                 }
-                if state.graph.revision(index, false) == self.revision {
+                if self.incremental && state.graph.revision(index, false) == self.revision {
                     return Ok(());
                 }
+                // A new node has no earlier reads to validate. Only its active
+                // job can publish a fingerprint while this revision is live.
+                let validate = self.incremental && state.graph.nodes[index.0 as usize].has_fingerprint();
                 if let Some(parent) = parent {
-                    job::check_cycle(&state, parent, index)?;
-                    state.jobs.get_mut(&parent).unwrap().waiting_on = Some(index);
+                    job::check_cycle(&state, parent, query)?;
+                    state.jobs.get_mut(&parent).unwrap().waiting_on = Some(query);
                 }
-                let job = state.jobs.entry(index).or_default();
-                if job.active {
+                let job = state.jobs.entry(query).or_default();
+                let latch = if job.active {
                     Some((Arc::clone(job.latch.get_or_insert_with(|| Arc::new(QueryLatch::new()))), job.runner))
                 } else {
                     job.active = true;
                     job.runner = job::runner_id();
                     None
-                }
+                };
+                (latch, validate)
             };
-            let _waiting = WaitGuard { engine: self, parent };
+            let mut waiting = WaitGuard { engine: self, parent };
             if let Some((latch, runner)) = latch {
                 match latch.wait(runner) {
                     job::Completion::Value(result) => return result,
                     job::Completion::Retry => { crate::preempt::point(); continue; },
                 }
             }
-            let job = ActiveJob { engine: self, index };
+            let job = ActiveJob { engine: self, query, index };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Validation must not leak forced dependencies into the caller's read set.
-                let frame = TaskDeps::new(self.id, Some(index), false);
+                let frame = TaskDeps::new(self.id, Some(query), false);
                 let task = TaskGuard::enter(&frame, &self.task_reads);
-                (|| {
-                    if self.try_mark_green(index, force)? {
-                        return Ok(());
-                    }
-                    task.record();
-                    let fingerprint = compute()?;
-                    task.with_reads(&mut |reads| {
-                        self.state.lock().unwrap_or_else(|e| e.into_inner()).graph.complete(index, self.revision, fingerprint, reads);
-                    });
-                    Ok(())
-                })()
+                let computed = (|| {
+                    if validate && self.try_mark_green(index, force)? { return Ok(None); }
+                    if self.incremental { task.record(); }
+                    compute().map(Some)
+                })();
+                let mut wake = None;
+                task.with_reads(&mut |reads| wake = job.finish(&mut waiting, &computed, reads));
+                (computed.map(|_| ()), wake)
             }));
             match result {
-                Ok(result) => { job.complete(result.clone()); return result; }
+                Ok((result, wake)) => {
+                    // Wake after releasing the graph lock and restoring the caller's task.
+                    if let Some(latch) = wake { latch.complete(job::Completion::Value(result.clone())); }
+                    return result;
+                }
                 Err(payload) => {
                     // The task/read frame has already dropped, before waiters may retry.
-                    drop(_waiting);
+                    drop(waiting);
                     job.cancel();
                     std::panic::resume_unwind(payload);
                 }
@@ -365,11 +388,12 @@ impl QueryEngine {
 
     pub fn color(&self, query: QueryId) -> DepNodeColor {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.graph.errors.get(&query).is_some_and(|(rev, _)| *rev == self.revision) {
+            return DepNodeColor::Red;
+        }
         let Some(index) = state.graph.find(query) else { return DepNodeColor::Unknown };
         let node = &state.graph.nodes[index.0 as usize];
-        if state.graph.errors.get(&index).is_some_and(|(rev, _)| *rev == self.revision) {
-            DepNodeColor::Red
-        } else if !node.has_fingerprint() || (!state.graph.eval_always(index) && state.graph.revision(index, false) != self.revision) {
+        if !node.has_fingerprint() || (!state.graph.eval_always(index) && state.graph.revision(index, false) != self.revision) {
             DepNodeColor::Unknown
         } else if state.graph.revision(index, true) == self.revision {
             DepNodeColor::Red

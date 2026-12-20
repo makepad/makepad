@@ -538,7 +538,7 @@ impl<'a> Lcx<'a> {
         let def = match &callee {
             Callee::Fn(id) | Callee::CFn(id, _) => {
                 let ahead = crate::jit::lower_ahead_fn_key(*id);
-                match ahead.as_ref().unwrap_or_else(|| &self.u.fns[*id as usize].key) {
+                match ahead.as_ref().unwrap_or_else(|| self.u.fns[*id as usize].key()) {
                     FnKey::Inst(d, _) => Some(*d),
                     FnKey::Shim(shim) => Some(shim.kind.def_id()),
                     _ => None,
@@ -769,6 +769,12 @@ impl<'a> Lcx<'a> {
             }
             InstanceKind::Item(d) => {
                 let u = self.u;
+                if u.cache_target_only && u.session.options.check_target == crate::options::CheckTarget::Host
+                    && !args.is_empty() && u.prog.def(d).krate == u.core_crate && u.prog.prelude_crate == Some(u.core_crate) {
+                    if let Some(result) = self.core_wrapper(d, &args, &vals, ret) {
+                        return result;
+                    }
+                }
                 let sig = u.tcx.fn_item_sig(&u.prog, d).expect("item signature");
                 let foreign = self.u.prog.def(d).kind == DefKind::ForeignFn;
                 let mut types = Vec::new();
@@ -781,7 +787,7 @@ impl<'a> Lcx<'a> {
                     return Val::L(SmallVRegs::single(self.iconst(1)));
                 }
                 let callee = if foreign {
-                    let Some(address) = self.u.foreign_sym(d) else {
+                    let Some(address) = self.u.foreign_code_sym(d) else {
                         self.err(self.pos, format!("unknown foreign function `{}` -- link its library (#[link])", self.u.prog.name(d)));
                         return self.dummy_val(ret);
                     };

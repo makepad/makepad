@@ -17,6 +17,10 @@
 //!   every other fault goes to the handler it replaced (Relax's own, std's), and the replaced
 //!   handlers come back when the session ends. Sessions are serial (one context, one lock).
 //!
+//! A per-session watchdog targets only this pthread with SIGURG (normally ignored).
+//! An expired generation can redirect execution only between saving and restoring
+//! the trampoline frame. The same guard covers timed batches and baseline calls.
+//!
 //! Unix (macOS, Linux, Android) on aarch64 and x86_64; elsewhere a session is refused.
 
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -89,6 +93,8 @@ mod imp {
         fn munmap(addr: *mut u8, len: usize) -> i32;
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
         fn pthread_self() -> usize;
+        fn pthread_kill(t: usize, sig: i32) -> i32;
+        fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
         #[cfg(target_vendor = "apple")]
         fn pthread_jit_write_protect_np(enabled: i32);
         #[cfg(target_vendor = "apple")]
@@ -181,16 +187,16 @@ mod imp {
     impl GuardedBuf {
         /// `bytes` against the trailing guard (`right`) or the leading one; read-only unless
         /// `writable`.
-        pub(crate) fn new(bytes: &[u8], right: bool, writable: bool) -> Result<GuardedBuf, String> {
+        pub(crate) fn new(bytes: &[u8], right: bool, writable: bool, offset: usize) -> Result<GuardedBuf, String> {
             let p = page();
-            let payload = round_up(bytes.len(), p);
+            let payload = round_up(bytes.len() + offset, p);
             let map_len = payload + 2 * p;
             unsafe {
                 let base = mmap(std::ptr::null_mut(), map_len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
                 if base as isize == -1 || base.is_null() {
                     return Err("mmap of a guarded buffer failed".to_string());
                 }
-                let data = if right { base.add(p + payload - bytes.len()) } else { base.add(p) };
+                let data = if right { base.add(p + payload - bytes.len()) } else { base.add(p + offset) };
                 let g = GuardedBuf { base, map_len, data, len: bytes.len() };
                 if payload > 0 {
                     if mprotect(base.add(p), payload, PROT_READ | PROT_WRITE) != 0 {
@@ -248,6 +254,7 @@ mod imp {
         fault_addr: u64,     // 664
         iters: u64,          // 672
         bench_fn: u64,       // 680
+        active: u64,         // 688
     }
 
     const O_FN: usize = 0;
@@ -270,11 +277,12 @@ mod imp {
     const O_RET_F: usize = 624;
     const O_ITERS: usize = 672;
     const O_BENCH_FN: usize = 680;
+    const O_ACTIVE: usize = std::mem::offset_of!(Ctx, active);
 
     struct CtxCell(UnsafeCell<Ctx>);
     unsafe impl Sync for CtxCell {}
 
-    static CTX: CtxCell = CtxCell(UnsafeCell::new(Ctx {
+    const EMPTY_CTX: Ctx = Ctx {
         fn_ptr: 0,
         iargs: [0; 8],
         fargs: [0; 8],
@@ -295,7 +303,9 @@ mod imp {
         fault_addr: 0,
         iters: 0,
         bench_fn: 0,
-    }));
+        active: 0,
+    };
+    static CTX: CtxCell = CtxCell(UnsafeCell::new(EMPTY_CTX));
 
     fn ctx() -> *mut Ctx {
         CTX.0.get()
@@ -348,7 +358,7 @@ mod imp {
         for i in 0..8 {
             m += &format!("ldr x{}, [x16, #{}]\n", i, O_IARGS + 8 * i);
         }
-        m += "blr x17\n";
+        m += &format!("str x16, [x16, #{}]\nblr x17\n", O_ACTIVE);
         m += &ld_ctx("x16", c);
         m += &format!("str x0, [x16, #{}]\nstr x1, [x16, #{}]\n", O_RET_I, O_RET_I + 8);
         m += &format!("str d0, [x16, #{}]\nstr d1, [x16, #{}]\n", O_RET_F, O_RET_F + 8);
@@ -360,6 +370,7 @@ mod imp {
             m += &format!("str {}, [x16, #{}]\n", r, O_OBS_D + 8 * i);
         }
         let mut r = ld_ctx("x16", c);
+        r += &format!("str xzr, [x16, #{}]\n", O_ACTIVE);
         r += &format!("ldr x17, [x16, #{}]\nmov sp, x17\n", O_HOST_SP);
         for (i, reg) in SAVED_X.iter().enumerate() {
             r += &format!("ldr {}, [x16, #{}]\n", reg, O_HOST_X + 8 * i);
@@ -402,6 +413,7 @@ mod imp {
         for (i, r) in IREGS.iter().enumerate() {
             m += &format!("mov {}, qword ptr [r11 + {}]\n", r, O_IARGS + 8 * i);
         }
+        m += &format!("mov qword ptr [r11 + {}], r11\n", O_ACTIVE);
         m += &format!("mov r10, qword ptr [r11 + {}]\nsub rsp, 8\ncall r10\n", O_FN);
         m += &format!("movabs r11, {}\n", c);
         m += &format!("mov qword ptr [r11 + {}], rax\nmov qword ptr [r11 + {}], rdx\n", O_RET_I, O_RET_I + 8);
@@ -410,7 +422,7 @@ mod imp {
         for (i, r) in SAVED_X.iter().enumerate() {
             m += &format!("mov qword ptr [r11 + {}], {}\n", O_OBS_X + 8 * i, r);
         }
-        let mut r = format!("movabs r11, {}\nmov rsp, qword ptr [r11 + {}]\n", c, O_HOST_SP);
+        let mut r = format!("movabs r11, {}\nmov qword ptr [r11 + {}], 0\nmov rsp, qword ptr [r11 + {}]\n", c, O_ACTIVE, O_HOST_SP);
         for (i, reg) in SAVED_X.iter().enumerate() {
             r += &format!("mov {}, qword ptr [r11 + {}]\n", reg, O_HOST_X + 8 * i);
         }
@@ -436,6 +448,7 @@ mod imp {
     fn tramps() -> Result<&'static Tramps, String> {
         static T: std::sync::OnceLock<Result<Tramps, String>> = std::sync::OnceLock::new();
         T.get_or_init(|| {
+            let _kept = crate::zone_alloc::kept();
             let (m, r, b) = tramp_text(ctx() as u64);
             let main = super::assemble_plain(&m)?;
             let full = super::assemble_plain(&format!("{}{}", m, r))?;
@@ -454,6 +467,9 @@ mod imp {
     mod sig {
         pub const SIGILL: i32 = 4;
         pub const SIGBUS: i32 = 7;
+        pub const SIGURG: i32 = 23;
+        pub const UNBLOCK: i32 = 1;
+        pub const SETMASK: i32 = 2;
         pub const SIGFPE: i32 = 8;
         pub const SIGSEGV: i32 = 11;
         pub const SA_SIGINFO: i32 = 4;
@@ -485,6 +501,9 @@ mod imp {
     mod sig {
         pub const SIGILL: i32 = 4;
         pub const SIGBUS: i32 = 10;
+        pub const SIGURG: i32 = 16;
+        pub const UNBLOCK: i32 = 2;
+        pub const SETMASK: i32 = 3;
         pub const SIGFPE: i32 = 8;
         pub const SIGSEGV: i32 = 11;
         pub const SA_SIGINFO: i32 = 0x40;
@@ -515,11 +534,37 @@ mod imp {
         fn sigaction(sig: i32, act: *const sig::SigAction, old: *mut sig::SigAction) -> i32;
     }
 
-    const SIGS: [i32; 4] = [sig::SIGSEGV, sig::SIGBUS, sig::SIGILL, sig::SIGFPE];
-    static OLD_HANDLER: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-    static OLD_FLAGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-    /// the thread whose run is armed (0: none)
-    static ARMED: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) const TIMEOUT: i32 = sig::SIGURG;
+    const SIGS: [i32; 5] = [sig::SIGSEGV, sig::SIGBUS, sig::SIGILL, sig::SIGFPE, TIMEOUT];
+    static OLD_HANDLER: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+    static OLD_FLAGS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+    struct Armed {
+        thread: AtomicUsize,
+        // Odd while running, even between cases. The watchdog tags the exact generation.
+        generation: AtomicU64,
+        expired: AtomicU64,
+    }
+    static ARMED: Armed = Armed { thread: AtomicUsize::new(0), generation: AtomicU64::new(0), expired: AtomicU64::new(0) };
+
+    fn watch(thread: usize) {
+        use std::time::{Duration, Instant};
+        let mut generation = ARMED.generation.load(SeqCst);
+        let mut since = Instant::now();
+        let limit = Duration::from_millis(100);
+        while generation != u64::MAX {
+            std::thread::park_timeout(limit.saturating_sub(since.elapsed()));
+            let now = ARMED.generation.load(SeqCst);
+            if now != generation || since.elapsed() >= limit {
+                if now == generation && now & 1 != 0 {
+                    ARMED.expired.store(now, SeqCst);
+                    // SAFETY: this session joins us before its thread or handlers can go away.
+                    unsafe { pthread_kill(thread, TIMEOUT); }
+                }
+                generation = now;
+                since = Instant::now();
+            }
+        }
+    }
     /// the call trampoline's recovery path
     static RECOVER: AtomicU64 = AtomicU64::new(0);
 
@@ -530,7 +575,13 @@ mod imp {
     extern "C" fn on_fault(s: i32, info: *mut u8, uc: *mut u8) {
         unsafe {
             let me = pthread_self();
-            if me != 0 && ARMED.load(SeqCst) == me {
+            if me != 0 && ARMED.thread.load(SeqCst) == me {
+                // SAFETY: only this thread runs the trampoline. It publishes active
+                // after saving the host frame and clears it before returning to Rust.
+                if s == TIMEOUT && (ARMED.expired.load(SeqCst) != ARMED.generation.load(SeqCst)
+                    || std::ptr::read_volatile(&(*ctx()).active) == 0) {
+                    return;
+                }
                 let pc_at = sig::pc_slot(uc);
                 let pc = *pc_at;
                 let addr = sig::addr(info);
@@ -541,12 +592,14 @@ mod imp {
                     std::ptr::write_volatile(&mut (*c).fault_pc, pc);
                     std::ptr::write_volatile(&mut (*c).fault_addr, addr);
                     // (a fault on the recovery path is not caught again)
-                    ARMED.store(0, SeqCst);
+                    ARMED.thread.store(0, SeqCst);
                     *pc_at = RECOVER.load(SeqCst);
                     return;
                 }
             }
-            chain(s, info, uc);
+            if s != TIMEOUT || OLD_HANDLER[SIGS.len() - 1].load(SeqCst) > 1 {
+                chain(s, info, uc);
+            }
         }
     }
 
@@ -574,6 +627,9 @@ mod imp {
     pub(crate) struct Session {
         _lock: std::sync::MutexGuard<'static, ()>,
         t: &'static Tramps,
+        saved: Vec<sig::SigAction>,
+        mask: Option<[u64; 16]>,
+        watchdog: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Session {
@@ -581,8 +637,15 @@ mod imp {
             let lock = SESSION.lock().unwrap_or_else(|e| e.into_inner());
             let t = tramps()?;
             RECOVER.store(t.recover, SeqCst);
+            // Restore earlier handlers even if a later installation fails.
+            let mut session = Session { _lock: lock, t, saved: Vec::new(), mask: None, watchdog: None };
             for (i, &s) in SIGS.iter().enumerate() {
-                let act = sig::empty(handler_addr(), sig::SA_SIGINFO | sig::SA_ONSTACK);
+                let mut act = sig::empty(handler_addr(), sig::SA_SIGINFO | sig::SA_ONSTACK);
+                // Do not interrupt a synchronous fault's recovery with the watchdog.
+                #[cfg(target_vendor = "apple")]
+                { act.mask |= 1 << (TIMEOUT - 1); }
+                #[cfg(not(target_vendor = "apple"))]
+                { act.mask[0] |= 1 << (TIMEOUT - 1); }
                 let mut old = sig::empty(0, 0);
                 unsafe {
                     if sigaction(s, &act, &mut old) != 0 {
@@ -594,16 +657,35 @@ mod imp {
                     OLD_HANDLER[i].store(old.handler, SeqCst);
                     OLD_FLAGS[i].store(old.flags as usize, SeqCst);
                 }
+                session.saved.push(old);
             }
-            Ok(Session { _lock: lock, t })
+            let mut mask = [0; 16];
+            let mut set = [0; 16];
+            set[0] = 1 << (TIMEOUT - 1);
+            // SAFETY: sigset storage covers both supported libc layouts. Only
+            // this thread changes its mask and Drop restores the exact old one.
+            let thread = unsafe {
+                if pthread_sigmask(sig::UNBLOCK, &set, &mut mask) != 0 {
+                    return Err("cannot enable the verification watchdog".into());
+                }
+                pthread_self()
+            };
+            session.mask = Some(mask);
+            ARMED.generation.store(0, SeqCst);
+            ARMED.expired.store(0, SeqCst);
+            session.watchdog = Some(std::thread::Builder::new().name("superopt-watch".into())
+                .spawn(move || watch(thread)).map_err(|e| e.to_string())?);
+            Ok(session)
         }
 
         fn arm(&self) {
-            ARMED.store(unsafe { pthread_self() }, SeqCst);
+            ARMED.generation.fetch_add(1, SeqCst);
+            ARMED.thread.store(unsafe { pthread_self() }, SeqCst);
         }
 
         fn disarm(&self) {
-            ARMED.store(0, SeqCst);
+            ARMED.thread.store(0, SeqCst);
+            ARMED.generation.fetch_add(1, SeqCst);
         }
 
         fn load_args(&self, f: u64, iargs: &[u64; 8], fargs: &[u64; 8]) {
@@ -713,14 +795,24 @@ mod imp {
 
     impl Drop for Session {
         fn drop(&mut self) {
-            self.disarm();
-            for (i, &s) in SIGS.iter().enumerate() {
+            ARMED.thread.store(0, SeqCst);
+            if let Some(watchdog) = self.watchdog.take() {
+                ARMED.generation.store(u64::MAX, SeqCst);
+                watchdog.thread().unpark();
+                let _ = watchdog.join();
+            }
+            if let Some(mask) = self.mask {
+                // SAFETY: begin saved this thread's mask and the sender has exited.
+                unsafe { pthread_sigmask(sig::SETMASK, &mask, std::ptr::null_mut()); }
+            }
+            // SAFETY: this session still owns the context and no trampoline
+            // is armed. Release its transient code and argument addresses.
+            unsafe { std::ptr::write_volatile(ctx(), EMPTY_CTX); }
+            for (&s, old) in SIGS.iter().zip(&self.saved) {
                 let mut cur = sig::empty(0, 0);
                 unsafe {
                     if sigaction(s, std::ptr::null(), &mut cur) == 0 && cur.handler == handler_addr() {
-                        let old = sig::empty(OLD_HANDLER[i].load(SeqCst), OLD_FLAGS[i].load(SeqCst) as i32);
-                        // (the replaced handler's mask is not kept: none of ours blocks signals)
-                        sigaction(s, &old, std::ptr::null_mut());
+                        sigaction(s, old, std::ptr::null_mut());
                     }
                 }
             }

@@ -15,8 +15,11 @@
 # refused with the impl's text, while the impl's one op runs.
 # `statics` and `static-ref` also run cold, warm and in verify mode against one private cache.
 # Run from the workspace root after
-# `cargo build --release -p makepad-run`. TARGET (default target/release).
+# `cargo build --release -p makepad-run`. TARGET (default target/release). The host must provide the
+# fixture (makepad-run's default feature test-host): one built with --no-default-features compiles
+# it as an ordinary crate, where none of this holds, and is refused here.
 T=${TARGET:-${CARGO_TARGET_DIR:-target}/release}
+LC_ALL=C grep -aq relax_provided_fixture "$T/makepad" || { echo "provided_static: FAILED $T/makepad does not provide relax-provided-fixture: build makepad-run with its default features"; exit 2; }
 dir=$(mktemp -d "${TMPDIR:-/tmp}/provided_static.XXXXXX") || exit 1
 mkdir -p "$dir/home" "$dir/chome" "$dir/tmp"
 run() { TMPDIR="$dir/tmp" RELAX_HOME="$dir/home" RELAX_CACHE=off "$T/makepad" run --quiet --unattended relax-provided-fixture --bin relax-provided-static -- "$@"; }

@@ -42,9 +42,9 @@ fn parse(v: &str, up: *mut crate::jit::Unit) -> Result<(Variant, String), String
     for (pre, tok, what) in [("inline:", "+inl@", "inlining every site of"), ("noinline:", "-inl@", "inlining no site of")] {
         if let Some(callee) = v.strip_prefix(pre) {
             let q = callee.to_string();
-            let ids = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || {
-                let u = unsafe { &*up };
-                super::instrument::find_all(u, &q, 16).into_iter().map(|x| x.0).collect::<Vec<u32>>()
+            let ids = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || {
+                let u = unsafe { &mut *up };
+                super::instrument::find_targets(u, &q, 16).into_iter().map(|x| x.0).collect::<Vec<u32>>()
             })
             .ok_or("the owner did not answer in 10 s")?;
             if ids.is_empty() {
@@ -104,7 +104,7 @@ fn code_of(up: *mut crate::jit::Unit, id: u32) -> Option<(u64, u64, String)> {
     crate::owner::call_within(crate::owner::Class::Job, 10_000, move || {
         let u = unsafe { &*(upv as *const crate::jit::Unit) };
         let f = &u.fns[id as usize];
-        (f.compiled && f.code_len > 0).then(|| (f.code, f.code + f.code_len as u64, super::codever::label(super::codever::kind_at(u, f.code))))
+        (f.is_compiled() && f.code_len > 0).then(|| (f.code, f.code + f.code_len as u64, super::codever::label(super::codever::kind_at(u, f.code))))
     })
     .flatten()
 }
@@ -212,7 +212,7 @@ pub fn cmd_ab(req: &Req, out: &mut Out) {
         let u = unsafe { &*(upv as *const crate::jit::Unit) };
         match qq.strip_prefix('@').and_then(|s| s.parse::<u32>().ok()) {
             Some(id) if (id as usize) < u.fns.len() => vec![(id, super::display_name(u, id, 0))],
-            _ => super::instrument::find_all(u, &qq, 4).into_iter().filter(|x| u.fns[x.0 as usize].compiled).map(|x| (x.0, super::display_name(u, x.0, 0))).collect(),
+            _ => super::instrument::find_all(u, &qq, 4).into_iter().filter(|x| u.fns[x.0 as usize].is_compiled()).map(|x| (x.0, super::display_name(u, x.0, 0))).collect(),
         }
     });
     let Some(found) = found else {

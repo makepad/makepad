@@ -210,18 +210,13 @@ fn def_in(u: &Unit, krate: &str, path: &[&str]) -> Option<crate::program::DefId>
 /// the one instance of `d` in the program. None: several (a generic fn's copies are not told
 /// apart by the line table).
 fn instance_of(u: &Unit, id: u32, start: u64, d: crate::program::DefId) -> Result<FnKey, String> {
-    let mut cands: Vec<u32> = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(start).map(|s| s.to_vec()).unwrap_or_default();
-    let mut work = vec![id];
-    let mut seen = std::collections::HashSet::new();
-    while let Some(s) = work.pop() {
-        if !seen.insert(s) || seen.len() > 4096 {
-            continue;
-        }
-        if let Some(dd) = u.body_deps.get(&s) {
-            for &c in dd {
-                cands.push(c);
-                work.push(c);
-            }
+    let mut decoded = Vec::new();
+    let mut keys = Vec::new();
+    for c in super::codever::inline_inputs(u, id, start) {
+        if let Some(slot) = u.resolve_callee(c).as_slot() {
+            keys.push(u.fns[slot as usize].key());
+        } else if let Some(k) = u.callee_key(c) {
+            decoded.push(k);
         }
     }
     let pick = |it: &mut dyn Iterator<Item = &FnKey>| -> Option<Result<FnKey, String>> {
@@ -238,10 +233,10 @@ fn instance_of(u: &Unit, id: u32, start: u64, d: crate::program::DefId) -> Resul
         }
         found.map(Ok)
     };
-    if let Some(r) = pick(&mut cands.iter().map(|&c| &u.fns[c as usize].key)) {
+    if let Some(r) = pick(&mut keys.into_iter().chain(&decoded)) {
         return r;
     }
-    if let Some(r) = pick(&mut u.fns.iter().map(|f| &f.key)) {
+    if let Some(r) = pick(&mut u.fns.iter().map(|f| f.key())) {
         return r;
     }
     // no slot of its own (it only runs inlined, e.g. in code from the disk cache): a fn without
@@ -300,7 +295,7 @@ pub fn levels(u: &Unit, stop: &Stop, only: Option<usize>) -> Vec<(usize, Vec<Lev
             let at = u.pos_str(relax_backend::rir::pos_file(p), p as u32);
             // the level's fn instance
             let key: Result<FnKey, String> = if c == 0 {
-                Ok(u.fns[id as usize].key.clone())
+                Ok(u.fns[id as usize].key().clone())
             } else if c == POS_CTX_LOST {
                 Err("an inline chain deeper than the line table holds".into())
             } else {

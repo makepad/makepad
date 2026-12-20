@@ -13,7 +13,7 @@ mod imp;
 
 pub use imp::*;
 // Relax's VFS (git runs): the unix and windows halves of fs, env and process use it
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 #[path = "fs_vfs.rs"]
 pub(crate) mod vfs;
 
@@ -285,7 +285,7 @@ pub(super) fn create_dir_all_with(path: &Path, mkdir: &dyn Fn(&Path) -> io::Resu
 }
 
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", relax_standalone)))]
     if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
         vfs::note(&abs, b'f');
         return vfs::read(&*abs);
@@ -297,7 +297,7 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 }
 
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", relax_standalone)))]
     if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
         vfs::note(&abs, b'f');
         return String::from_utf8(vfs::read(&*abs)?).map_err(|_| io::Error::INVALID_UTF8);

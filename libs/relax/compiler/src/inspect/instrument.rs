@@ -206,8 +206,8 @@ enum Shape {
 /// twins: the twin is the same fn body, so its item, scope and signature are the base's. (Probes
 /// and line hooks of unverified code -- most of a relaxed app -- refused "not a fn instance".)
 pub fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
-    match &u.fns[id as usize].key {
-        crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Ctfe(b) => &u.fns[*b as usize].key,
+    match u.fns[id as usize].key() {
+        crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Ctfe(b) => u.fns[*b as usize].key(),
         k => k,
     }
 }
@@ -371,8 +371,9 @@ fn park_with(i: u64, site_tag: &str, label: &str, extra: &str, regs: Vec<u64>) {
 /// A slot a probe can target: it has code, or (`find_all`) it only runs as inlined copies in
 /// other slots' code (its instrumented build is its first own code; the inliners are rebuilt to
 /// call it).
-fn targetable(f: &crate::jit::FnEntry, inlined_too: bool) -> bool {
-    f.compiled || inlined_too && (!f.history().inlined_into.is_empty() || f.rir.is_some())
+fn targetable(u: &crate::jit::Unit, id: u32, inlined_too: bool) -> bool {
+    let f = &u.fns[id as usize];
+    f.is_compiled() || inlined_too && (u.has_copies(id) || f.meta().rir.is_some())
 }
 
 /// Slots matching a fn query (exact display name, else a suffix of it, else a substring) that
@@ -388,7 +389,7 @@ pub fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
             return false;
         }
         let f = &u.fns[id as usize];
-        match &f.key {
+        match f.key() {
             crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Sandbox(b) | crate::jit::FnKey::Ctfe(b) if *b != u32::MAX => id = *b,
             crate::jit::FnKey::Closure(file, e, _) => {
                 let Some(pf) = u.prog.files.get(*file as usize) else { return false };
@@ -407,11 +408,74 @@ pub fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Opti
     find_in(u, query, max, true)
 }
 
+/// A probe or a tier pin needs a real slot. Bind only the matching
+/// identities, including each table's copies of the same instance.
+pub fn find_targets(u: &mut crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
+    use crate::program::DefKind;
+    u.fold_linked_copies();
+    if let Some(slot) = query.strip_prefix('S').and_then(|s| s.parse::<u32>().ok()) {
+        if let Some(d) = super::codever::slot_def(u, slot) {
+            for c in u.ident_callees_for(&[d], &[]) {
+                if !u.ident_copies_of(c).is_empty() && u.same_callee(c, crate::jit::Callee::from_slot(slot)) {
+                    let _ = u.materialize_callee(c);
+                }
+            }
+            u.fold_linked_copies();
+        }
+        return find_all(u, query, max);
+    }
+    let line = query.rsplit_once(':').and_then(|(f, l)| Some((f, l.parse::<u32>().ok()?)));
+    let mut defs = Vec::new();
+    if let Some((path, at)) = line {
+        for (f, name) in u.prog.file_paths.iter().enumerate() {
+            if !name.ends_with(path) { continue; }
+            for &id in u.prog.defs_in_file(f as u32) {
+                let d = crate::program::DefId(id);
+                if matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn)
+                    && super::codever::def_lines(u, d).is_some_and(|(_, lo, hi)| lo <= at && at <= hi) {
+                    defs.push(d);
+                }
+            }
+        }
+    } else {
+        let mut best = Match::None;
+        for d in u.ident_copy_defs() {
+            if !matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) { continue; }
+            let hit = name_match(&crate::lower::display_path(&u.prog, d), query);
+            if hit == Match::None || hit < best { continue; }
+            if hit > best {
+                defs.clear();
+                best = hit;
+            }
+            defs.push(d);
+        }
+    }
+    if !defs.is_empty() {
+        let wanted = u.ident_callees_for(&defs, &[]);
+        let defs: crate::fxhash::HashSet<_> = defs.into_iter().collect();
+        let mut instances = crate::fxhash::HashMap::default();
+        for c in wanted {
+            if u.ident_copies_of(c).is_empty() { continue; }
+            let Some(bytes) = u.callee_bytes(c) else { continue };
+            if instances.len() >= max && !instances.contains_key(bytes) { continue; }
+            let Some((d, closure)) = u.callee_item(c) else { continue };
+            if line.is_none() && closure { continue; }
+            // The atom index can also mention an unrelated type argument.
+            if defs.contains(&d) { instances.entry(bytes).or_insert_with(Vec::new).push(c); }
+        }
+        let mut selected: Vec<_> = instances.into_values().flatten().collect();
+        selected.sort_unstable();
+        for c in selected { let _ = u.materialize_callee(c); }
+        u.fold_linked_copies();
+    }
+    find_all(u, query, max)
+}
+
 fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> Vec<(u32, Option<u32>, String)> {
     // `S35`: the fn of slot 35 (the handle answers print next to JIT frames)
     if let Some(id) = query.strip_prefix('S').and_then(|n| n.parse::<u32>().ok()) {
-        if (id as usize) < u.fns.len() && targetable(&u.fns[id as usize], inlined_too) {
-            return vec![(id, None, u.fns[id as usize].name.to_string())];
+        if (id as usize) < u.fns.len() && targetable(u, id, inlined_too) {
+            return vec![(id, None, u.fns[id as usize].name().to_string())];
         }
         return Vec::new();
     }
@@ -420,13 +484,13 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
         let mut out = Vec::new();
         for id in 0..u.fns.len() {
             let f = &u.fns[id];
-            if !targetable(f, inlined_too) || !files.contains(&f.file) {
+            if !targetable(u, id as u32, inlined_too) || !files.contains(&f.file) {
                 continue;
             }
             // the fn whose item spans the line (its RIR, built for the instrumented build when it
             // is gone -- code from the disk cache has none -- places the hook)
             if fn_spans_line(u, id as u32, line) {
-                out.push((id as u32, Some(line), f.name.to_string()));
+                out.push((id as u32, Some(line), f.name().to_string()));
             }
             if out.len() >= max {
                 break;
@@ -439,13 +503,13 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
     let mut loose = Vec::new();
     for id in 0..u.fns.len() {
         let f = &u.fns[id];
-        if !targetable(f, inlined_too) || f.name.is_empty() {
+        if !targetable(u, id as u32, inlined_too) || f.name().is_empty() {
             continue;
         }
-        match name_match(&f.name, query) {
-            Match::Exact => exact.push((id as u32, None, f.name.to_string())),
-            Match::Tail if tail.len() < max => tail.push((id as u32, None, f.name.to_string())),
-            Match::Loose if loose.len() < max => loose.push((id as u32, None, f.name.to_string())),
+        match name_match(&f.name(), query) {
+            Match::Exact => exact.push((id as u32, None, f.name().to_string())),
+            Match::Tail if tail.len() < max => tail.push((id as u32, None, f.name().to_string())),
+            Match::Loose if loose.len() < max => loose.push((id as u32, None, f.name().to_string())),
             _ => {}
         }
         if exact.len() >= max {
@@ -483,21 +547,21 @@ pub fn closest(u: &crate::jit::Unit, query: &str) -> String {
     let Some(q_last) = qs.last().cloned() else { return String::new() };
     let q_ty = if qs.len() >= 2 { qs[qs.len() - 2].clone() } else { String::new() };
     let mut best: Vec<(usize, usize, String, bool)> = Vec::new();
-    for f in u.fns.iter() {
-        if f.name.is_empty() {
+    for (id, f) in u.fns.iter().enumerate() {
+        if f.name().is_empty() {
             continue;
         }
-        let ns = segs(&f.name);
+        let ns = segs(&f.name());
         let Some(n_last) = ns.last() else { continue };
         let d = if *n_last == q_last { 0 } else { edit_distance(n_last, &q_last) };
         if d > 2 || (d > 0 && q_last.len() < 4) {
             continue;
         }
         let ty = if ns.len() >= 2 { edit_distance(&ns[ns.len() - 2], &q_ty).min(9) } else { 9 };
-        if best.iter().any(|b| b.2 == *f.name) {
+        if best.iter().any(|b| b.2 == *f.name()) {
             continue;
         }
-        best.push((d, ty, f.name.to_string(), targetable(f, true)));
+        best.push((d, ty, f.name().to_string(), targetable(u, id as u32, true)));
     }
     // fns never called have no slot: the program's fn definitions by name (display path only for
     // the few whose name is close)
@@ -547,7 +611,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, PartialOrd, Debug)]
 pub enum Match {
     None,
     /// a substring of the name
@@ -724,7 +788,7 @@ pub fn auto_restartable(frames: &[u64]) {
     }
     let u = unsafe { &*up };
     let slot = frames.iter().filter_map(|&pc| u.find_fn(pc)).find(|&id| {
-        let n = &u.fns[id as usize].name;
+        let n = u.fns[id as usize].name();
         !(n.starts_with("core::") || n.starts_with("std::") || n.starts_with("alloc::") || n.is_empty())
     });
     let Some(slot) = slot else { return };
@@ -1002,8 +1066,8 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
         super::patches::with_low_tier(low, || {
         let u = unsafe { &mut *up };
         let found = match target {
-            Target::Query(ref q) => find_all(u, q, if kind == Kind::Break { 4 } else { 32 }),
-            Target::Slot(id) => vec![(id, None, u.fns[id as usize].name.to_string())],
+            Target::Query(ref q) => find_targets(u, q, if kind == Kind::Break { 4 } else { 32 }),
+            Target::Slot(id) => vec![(id, None, u.fns[id as usize].name().to_string())],
         };
         if found.is_empty() {
             return Err(format!("no compiled fn or line matches `{}` (a fn not called yet has no code to patch){}", query, closest(u, &query)));
@@ -1013,13 +1077,13 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
         let mut found = found;
         for k in 0..found.len() {
             let (id, line, _) = found[k].clone();
-            let sib = match u.fns[id as usize].key {
+            let sib = match *u.fns[id as usize].key() {
                 crate::jit::FnKey::Plain(b) => Some(b),
                 crate::jit::FnKey::Inst(..) | crate::jit::FnKey::Closure(..) => u.plain_twin_of(id),
                 _ => None,
             };
-            if let Some(s) = sib.filter(|&s| u.fns[s as usize].compiled && !found.iter().any(|f| f.0 == s)) {
-                found.push((s, line, u.fns[s as usize].name.to_string()));
+            if let Some(s) = sib.filter(|&s| u.fns[s as usize].is_compiled() && !found.iter().any(|f| f.0 == s)) {
+                found.push((s, line, u.fns[s as usize].name().to_string()));
             }
         }
         let mut out = Vec::new();

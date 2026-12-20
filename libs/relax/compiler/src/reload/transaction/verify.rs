@@ -1,5 +1,5 @@
-//! The candidate program's checks, while a refusal can still install nothing: types, the
-//! sandbox's rules and the borrow checker.
+//! The candidate program's checks, while a refusal can still install nothing: types,
+//! contracts, the sandbox's rules and the borrow checker.
 
 use super::*;
 
@@ -26,7 +26,7 @@ pub(super) fn typecheck_candidate(u: &mut Unit, const_defs: &[DefId], body_defs:
         }
         for id in u.slots_of_defs(body_defs.iter().chain(const_defs.iter()).copied()) {
             trace_count("slot_visits", 1);
-            if let FnKey::Inst(d, a) = &u.fns[id as usize].key {
+            if let FnKey::Inst(d, a) = u.fns[id as usize].key() {
                 if !a.is_empty() { todo.push((*d, a.clone())); }
             }
         }
@@ -67,7 +67,78 @@ pub(super) fn typecheck_candidate(u: &mut Unit, const_defs: &[DefId], body_defs:
             }
         }
     }
+    let effects = relax_front::item_hints::has_effects(&u.prog);
+    let contracts = relax_front::item_hints::has_contracts(&u.prog);
+    if errs.is_empty() && !(*as_restart && *types_unapplied) && (effects || contracts) {
+        let mut summaries = crate::fxhash::HashMap::default();
+        for b in &checked_bodies {
+            if !matches!(u.prog.def(b.def).kind, DefKind::Fn | DefKind::AssocFn) { continue; }
+            if !contracts && !b.args.is_empty() { continue; }
+            // Prove the candidate's identity body once, including its closures.
+            // A live instance alone cannot establish a generic contract.
+            summaries.entry(b.def).or_insert_with(|| {
+                let identity = contracts.then(|| u.tcx.typeck(&u.prog, b.def));
+                let (summary, mut proof) = relax_types::effects::summarize_with_contracts(&u.prog, &u.tcx, identity.as_deref().unwrap_or(b));
+                proof.finish(&u.prog, b.def);
+                for diag in proof.diagnostics {
+                    let mut line = format!("{}:{}:{}: {}: {}", diag.file, diag.line, diag.col, diag.code, diag.message);
+                    for note in diag.notes { line.push_str(&format!("\nnote: {note}")); }
+                    if let Some(help) = diag.suggestion { line.push_str(&format!("\nhelp: {}", help.message)); }
+                    real.push(line.clone());
+                    errs.push(line);
+                }
+                std::sync::Arc::new(summary)
+            });
+        }
+        // A changed leaf can invalidate an unchanged callback, even when
+        // neither has been compiled into a slot yet.
+        if effects && errs.is_empty() {
+            let mut scope = vec![false; u.prog.crates.len()];
+            for (k, own) in scope.iter_mut().enumerate() {
+                *own = !crate::check::std_crate(&u.prog, k as u32);
+            }
+            let errors = relax_types::effects::verify(&u.prog, &u.tcx, &scope, summaries);
+            real.extend(errors.iter().cloned());
+            errs.extend(errors);
+        }
+    }
     checked_bodies
+}
+
+#[cfg(test)]
+#[test]
+fn contracts_refuse_an_edit_that_breaks_a_precondition() {
+    isolated_test!(contracts_refuse_an_edit_that_breaks_a_precondition);
+    crate::borrowck::lazy::disable_gandalf();
+    let old = r#"#![no_std]
+        #[relax::requires(i < 8)]
+        fn slot(i: usize) -> usize { i }
+        pub fn caller() -> usize { slot(7) }
+    "#;
+    let (mut unit, _) = crate::jit::tests::unit_of("contract_reload", old, &["caller"], true);
+    let file = unit.prog.defs.iter().find(|d| d.kind == DefKind::Fn).unwrap().file;
+    let path = unit.prog.file_paths[file as usize].clone();
+    let src = old.replace("slot(7)", "slot(8)").into_bytes();
+    // SAFETY: this test is the sole owner of the idle unit.
+    let outcome = unsafe { apply(&mut *unit, vec![Edit { file, path, src }]) };
+    assert_eq!(outcome.rung, Rung::Refuse, "{:?}", outcome.lines);
+    assert!(outcome.lines.iter().any(|l| l.contains("E9003") && l.contains("slot")), "{:?}", outcome.lines);
+}
+
+#[cfg(test)]
+#[test]
+fn effects_refuse_a_leaf_edit_before_patching_its_caller() {
+    isolated_test!(effects_refuse_a_leaf_edit_before_patching_its_caller);
+    crate::borrowck::lazy::disable_gandalf();
+    let old = "#![no_std]\n#[makepad::bounded_loop] pub fn callback() { leaf(); }\nfn leaf() {}\n";
+    let (mut unit, _) = crate::jit::tests::unit_of("effect_reload", old, &["callback"], true);
+    let file = unit.prog.defs.iter().find(|d| d.kind == DefKind::Fn).unwrap().file;
+    let path = unit.prog.file_paths[file as usize].clone();
+    let src = old.replace("fn leaf() {}", "fn leaf() { loop {} }").into_bytes();
+    // SAFETY: this test is the sole owner of the idle unit.
+    let outcome = unsafe { apply(&mut *unit, vec![Edit { file, path, src }]) };
+    assert_eq!(outcome.rung, Rung::Refuse, "{:?}", outcome.lines);
+    assert!(outcome.lines.join("\n").contains("callback -> leaf -> unproven loop"), "{:?}", outcome.lines);
 }
 
 /// The sandbox's and a module's own rules, and what a host-provided crate lacks.
@@ -171,7 +242,7 @@ pub(super) unsafe fn borrow_gate(up: *mut Unit, const_defs: &[DefId], reached: &
         };
         for &d in body_defs.iter().chain(added_defs.iter()).chain(const_defs.iter()) {
             if !admit(&u.prog, u.prog.def(d).krate) { continue; }
-            let insts: Vec<_> = u.slots_of_defs([d]).into_iter().filter_map(|id| match &u.fns[id as usize].key {
+            let insts: Vec<_> = u.slots_of_defs([d]).into_iter().filter_map(|id| match u.fns[id as usize].key() {
                 FnKey::Inst(owner, a) if *owner == d => Some((d, a.clone())),
                 _ => None,
             }).collect();

@@ -56,14 +56,14 @@ mod native {
         appears: std::collections::HashSet<(i32, Vec<u8>)>,
     }
     impl Watch {
-        pub fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Option<Self> {
-            let paths: Vec<_> = paths.collect();
+        pub(super) fn new_with_kinds<'a>(paths: impl Iterator<Item = (&'a str, bool)>) -> Option<Self> {
             // Linux O_NONBLOCK | O_CLOEXEC; no descriptor escapes to app children.
             let fd = unsafe { inotify_init1(0x800 | 0x80000) };
             if fd < 0 { return None; }
             let fd = unsafe { OwnedFd::from_raw_fd(fd) };
             let mut dirs = HashMap::new();
-            let mut names = HashMap::new();
+            let mut directories = HashMap::new();
+            let mut names = HashMap::with_capacity(paths.size_hint().0);
             let mut appears = std::collections::HashSet::new();
             // MODIFY, ATTRIB, CLOSE_WRITE, MOVED_FROM/TO, CREATE, DELETE,
             // DELETE_SELF and MOVE_SELF. Watching directories handles new inodes.
@@ -72,31 +72,34 @@ mod native {
                 let wd = unsafe { inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), 0xfce) };
                 (wd >= 0).then_some(wd)
             };
-            for (i, path) in paths.iter().enumerate() {
-                let path = Path::new(path);
-                let parent = path.parent()?;
-                for dir in std::iter::once(parent).chain(path.is_dir().then_some(path)) {
-                    if dirs.contains_key(dir) { continue; }
-                    match add(dir) {
-                        Some(wd) => { dirs.insert(dir.to_owned(), Some(wd)); }
-                        None if dir.exists() => return None,
-                        None => {
-                            let (above, next) = super::nearest_existing(dir)?;
-                            let wd = match dirs.get(above) { Some(&Some(wd)) => wd, _ => add(above)? };
-                            dirs.insert(above.to_owned(), Some(wd));
-                            appears.insert((wd, next.as_bytes().to_vec()));
-                            dirs.insert(dir.to_owned(), None);
-                        }
-                    }
+            // Borrow each directory spelling for this pass. The kernel
+            // returns the same descriptor for aliases of the same inode.
+            // Some(None) means an ancestor covers a missing directory.
+            let mut watch_dir = |dir: &'a Path| -> Option<Option<i32>> {
+                let key = dir.as_os_str();
+                if let Some(&wd) = dirs.get(key) { return Some(wd); }
+                let wd = add(dir);
+                if wd.is_none() {
+                    if dir.exists() { return None; }
+                    let (above, next) = super::nearest_existing(dir)?;
+                    let parent = match dirs.get(above.as_os_str()) { Some(&Some(wd)) => wd, _ => add(above)? };
+                    dirs.insert(above.as_os_str(), Some(parent));
+                    appears.insert((parent, next.as_bytes().to_vec()));
                 }
-                if let Some(wd) = dirs[parent] {
+                dirs.insert(key, wd);
+                Some(wd)
+            };
+            for (i, (path, directory)) in paths.enumerate() {
+                let path = Path::new(path);
+                if let Some(wd) = watch_dir(path.parent()?)? {
                     names.insert((wd, path.file_name()?.as_bytes().to_vec()), i);
                 }
+                if directory {
+                    if let Some(wd) = watch_dir(path)? {
+                        directories.insert(wd, i);
+                    }
+                }
             }
-            let directories = paths.iter().enumerate().filter_map(|(i, p)| {
-                let p = Path::new(p);
-                p.is_dir().then(|| dirs.get(p).copied().flatten().map(|wd| (wd, i))).flatten()
-            }).collect();
             Some(Self { fd, names, directories, appears })
         }
         /// Sleeps until the inotify fd has events, `kick` is called or `timeout` passes (None: no
@@ -104,6 +107,8 @@ mod native {
         pub fn wait(&mut self, timeout: Option<std::time::Duration>) {
             let k = kick_fd();
             let mut fds = [PollFd { fd: self.fd.as_raw_fd(), events: 1, revents: 0 }, PollFd { fd: k, events: 1, revents: 0 }];
+            // Without the wake descriptor an idle waiter still has to see run shutdown.
+            let timeout = timeout.or_else(|| (k < 0).then_some(super::super::LIVE_QUIET));
             let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
             unsafe { poll(fds.as_mut_ptr(), if k >= 0 { 2 } else { 1 }, ms) };
             if k >= 0 && fds[1].revents != 0 {
@@ -153,7 +158,7 @@ mod native {
 }
 #[cfg(target_os = "macos")]
 mod native {
-    use std::{collections::HashMap, ffi::{c_char, c_void, CStr, CString}, os::unix::ffi::OsStrExt, path::Path};
+    use std::{collections::HashMap, ffi::{c_char, c_void, CStr, CString}, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}};
     use relax_session::sync::Mutex;
     type Stream = *mut c_void;
     type Callback = extern "C" fn(Stream, *mut c_void, usize, *const *const c_char, *const u32, *const u64);
@@ -210,67 +215,112 @@ mod native {
         KICK.1.notify_all();
     }
     extern "C" fn delivered(_: Stream, info: *mut c_void, n: usize, paths: *const *const c_char, flags: *const u32, _: *const u64) {
-        deliver(info, n, paths, flags);
-        kick();
-    }
-    fn deliver(info: *mut c_void, n: usize, paths: *const *const c_char, flags: *const u32) {
         let shared = unsafe { &*(info as *const Shared) };
         let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wake = false;
         for k in 0..n {
-            let (path, flags) = unsafe { (CStr::from_ptr(*paths.add(k)), *flags.add(k)) };
-            // MustScanSubDirs, UserDropped, KernelDropped, or an event on a watched directory
-            // itself (moved or removed): the caller stats everything and rebuilds the watch.
-            pending.1 |= flags & (0x1 | 0x2 | 0x4) != 0 || shared.roots.contains(path.to_bytes()) || shared.appears.contains(path.to_bytes());
-            #[cfg(test)]
-            if let Some(m) = shared.marker.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|m| m.0 == path.to_bytes()) {
-                m.1 = true;
+            let (path, flags) = unsafe { (CStr::from_ptr(*paths.add(k)).to_bytes(), *flags.add(k)) };
+            // Overflow, dropped events, wrapped IDs and root changes always
+            // need reconciliation. A directory can also report an ordinary
+            // content modification alongside the individual file event.
+            const LOSS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x20;
+            const MOUNT_OR_UNMOUNT: u32 = 0x40 | 0x80;
+            const CREATED_REMOVED_RENAMED: u32 = 0x100 | 0x200 | 0x800;
+            let lost = flags & (LOSS | MOUNT_OR_UNMOUNT) != 0 || shared.appears.contains(path)
+                || flags & CREATED_REMOVED_RENAMED != 0 && shared.roots.contains(path);
+            if lost {
+                #[cfg(test)]
+                eprintln!("FSEvents rescan flags={flags:#x} watched_dir={}", shared.roots.contains(path));
+                pending.1 = true;
+                wake = true;
             }
-            if let Some(&i) = shared.names.get(path.to_bytes()) { pending.0.push(i); }
-            if let Some(slash) = path.to_bytes().iter().rposition(|&b| b == b'/') {
-                if let Some(&i) = shared.names.get(&path.to_bytes()[..slash]) { pending.0.push(i); }
+            #[cfg(test)]
+            if let Some(m) = shared.marker.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|m| m.0 == path) {
+                m.1 = true;
+                wake = true;
+            }
+            if let Some(&i) = shared.names.get(path) { pending.0.push(i); wake = true; }
+            if let Some(slash) = path.iter().rposition(|&b| b == b'/') {
+                if let Some(&i) = shared.names.get(&path[..slash]) { pending.0.push(i); wake = true; }
             }
         }
+        drop(pending);
+        if wake { kick(); }
     }
     extern "C" fn barrier(_: *mut c_void) {}
+    // Path ordering compares whole components: every descendant follows
+    // its ancestor before the next sibling, including siblings like src-old.
+    fn stream_roots(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+        dirs.sort_unstable();
+        dirs.dedup_by(|child, ancestor| child.starts_with(&*ancestor));
+        dirs
+    }
+
+    #[test]
+    fn recursive_roots_respect_component_boundaries() {
+        let paths = ["pkg/src/sub", "pkg/src-old", "pkg/src", "pkg/src/sub/more", "pkg/src"];
+        assert_eq!(stream_roots(paths.into_iter().map(PathBuf::from).collect()),
+            [PathBuf::from("pkg/src"), PathBuf::from("pkg/src-old")]);
+    }
+
+    // Only canonicalize outer directories and symlink targets. A symlink
+    // below a resolved root can point outside it, so check each new directory
+    // component once before substituting the canonical prefix.
+    fn resolve<'a>(dir: &'a Path, known: &mut HashMap<&'a Path, PathBuf>) -> Option<PathBuf> {
+        let Some(base) = dir.ancestors().skip(1).find(|p| known.contains_key(p)) else {
+            return std::fs::canonicalize(dir).ok();
+        };
+        let mut path = known[base].clone();
+        let suffix: Vec<_> = dir.ancestors().take_while(|p| *p != base).collect();
+        for prefix in suffix.into_iter().rev() {
+            let Some(name) = prefix.file_name() else { return std::fs::canonicalize(dir).ok() };
+            path.push(name);
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.is_symlink() { path = std::fs::canonicalize(path).ok()?; }
+            else if !meta.is_dir() { return None; }
+            known.insert(prefix, path.clone());
+        }
+        Some(path)
+    }
+
     impl Watch {
-        pub fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Option<Self> {
-            // FSEvents reports resolved paths (/private/var/.. for /var/..): key on those.
-            let mut dirs: HashMap<&Path, Option<Vec<u8>>> = HashMap::new();
-            let mut names = HashMap::new();
+        pub(super) fn new_with_kinds<'a>(paths: impl Iterator<Item = (&'a str, bool)>) -> Option<Self> {
+            let mut watched = std::collections::BTreeSet::new();
+            let mut files = Vec::new();
+            for (p, directory) in paths {
+                let path = Path::new(p);
+                watched.insert(path.parent()?);
+                if directory { watched.insert(path); }
+                files.push((path, directory));
+            }
+            let mut dirs = HashMap::new();
             let mut appears = std::collections::HashSet::new();
-            let canonical = |dir: &Path| std::fs::canonicalize(dir).ok().map(|c| c.as_os_str().as_bytes().to_vec());
-            for (i, path) in paths.enumerate() {
-                let path = Path::new(path);
-                let dir = path.parent()?;
-                for watched in std::iter::once(dir).chain(path.is_dir().then_some(path)) {
-                    if dirs.contains_key(watched) { continue; }
-                    match canonical(watched) {
-                        Some(c) => { dirs.insert(watched, Some(c)); }
-                        None if watched.exists() => return None,
-                        None => {
-                            let (above, next) = super::nearest_existing(watched)?;
-                            let mut at = match dirs.get(above) { Some(Some(c)) => c.clone(), _ => canonical(above)? };
-                            dirs.insert(above, Some(at.clone()));
-                            at.push(b'/');
-                            at.extend_from_slice(next.as_bytes());
-                            appears.insert(at);
-                            dirs.insert(watched, None);
-                        }
-                    }
-                }
-                if let Some(Some(d)) = dirs.get(dir) {
-                    let mut full = d.clone();
-                    full.push(b'/');
-                    full.extend_from_slice(path.file_name()?.as_bytes());
-                    names.insert(full, i);
+            for dir in watched {
+                if dirs.contains_key(dir) { continue; }
+                if let Some(resolved) = resolve(dir, &mut dirs) {
+                    dirs.insert(dir, resolved);
+                } else {
+                    if dir.exists() { return None; }
+                    let (above, next) = super::nearest_existing(dir)?;
+                    if !dirs.contains_key(above) { dirs.insert(above, std::fs::canonicalize(above).ok()?); }
+                    appears.insert(dirs[above].join(next).into_os_string().into_vec());
                 }
             }
-            let mut roots: Vec<Vec<u8>> = dirs.into_values().flatten().collect();
-            roots.sort_unstable();
-            roots.dedup();
-            let root_set = roots.iter().cloned().collect();
+            let mut names = HashMap::new();
+            for (i, (path, directory)) in files.into_iter().enumerate() {
+                if let Some(parent) = dirs.get(path.parent()?) {
+                    names.insert(parent.join(path.file_name()?).into_os_string().into_vec(), i);
+                }
+                if directory {
+                    if let Some(target) = dirs.get(path) { names.insert(target.as_os_str().as_bytes().to_vec(), i); }
+                }
+            }
+            // Keep every resolved directory in the loss filter, even those
+            // covered recursively by another stream root.
+            let root_set = dirs.values().map(|p| p.as_os_str().as_bytes().to_vec()).collect();
+            let roots = stream_roots(dirs.into_values().collect());
             unsafe {
-                let strings: Vec<*const c_void> = roots.iter().filter_map(|r| CString::new(r.clone()).ok()).map(|c| CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), 0x0800_0100)).collect();
+                let strings: Vec<*const c_void> = roots.iter().filter_map(|r| CString::new(r.as_os_str().as_bytes()).ok()).map(|c| CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), 0x0800_0100)).collect();
                 if strings.iter().any(|s| s.is_null()) {
                     for s in strings.into_iter().filter(|s| !s.is_null()) { CFRelease(s); }
                     return None;
@@ -436,10 +486,9 @@ mod native {
     // directory handles may be used and closed from any thread
     unsafe impl Send for Watch {}
     impl Watch {
-        pub fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Option<Self> {
+        pub(super) fn new_with_kinds<'a>(paths: impl Iterator<Item = (&'a str, bool)>) -> Option<Self> {
             let mut index: HashMap<String, usize> = HashMap::new();
             let mut dirs: Vec<Box<Dir>> = Vec::new();
-            let paths: Vec<_> = paths.collect();
             // None: the directory cannot be watched (Err: it is missing)
             let open = |dir: &Path| -> Result<Option<Box<Dir>>, ()> {
                 if !dir.is_dir() { return Err(()); }
@@ -458,10 +507,10 @@ mod native {
                 Ok(entry.arm().then_some(entry))
             };
             // a missing directory's key maps to usize::MAX
-            for (i, path) in paths.iter().enumerate() {
+            for (i, (path, directory)) in paths.enumerate() {
                 let path = Path::new(path);
                 let parent = path.parent()?;
-                for dir in std::iter::once(parent).chain(path.is_dir().then_some(path)) {
+                for dir in std::iter::once(parent).chain(directory.then_some(path)) {
                     let key = dir.to_string_lossy().to_lowercase();
                     if index.contains_key(&key) { continue; }
                     match open(dir) {
@@ -489,10 +538,10 @@ mod native {
                 if d != usize::MAX {
                     dirs[d].names.insert(path.file_name()?.to_string_lossy().to_lowercase(), i);
                 }
-            }
-            for (i, path) in paths.iter().enumerate() {
-                if Path::new(path).is_dir() {
-                    if let Some(&d) = index.get(&path.to_lowercase()).filter(|&&d| d != usize::MAX) { dirs[d].own_index = Some(i); }
+                if directory {
+                    if let Some(&d) = index.get(&path.to_string_lossy().to_lowercase()).filter(|&&d| d != usize::MAX) {
+                        dirs[d].own_index = Some(i);
+                    }
                 }
             }
             Some(Self { dirs })
@@ -564,7 +613,7 @@ mod native {
     pub struct Watch;
     pub fn kick() {}
     impl Watch {
-        pub fn new<'a>(_: impl Iterator<Item = &'a str>) -> Option<Self> { None }
+        pub(super) fn new_with_kinds<'a>(_: impl Iterator<Item = (&'a str, bool)>) -> Option<Self> { None }
         pub fn wait(&mut self, timeout: Option<std::time::Duration>) { std::thread::sleep(timeout.map_or(std::time::Duration::from_millis(5), |t| t.min(std::time::Duration::from_millis(5)))) }
         pub fn changed(&mut self) -> Option<Vec<usize>> { None }
     }
@@ -574,6 +623,283 @@ mod native {
 pub use native::kick;
 pub use native::Watch;
 
+impl Watch {
+    pub fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Option<Self> {
+        Self::new_with_kinds(paths.map(|path| (path, std::path::Path::new(path).is_dir())))
+    }
+}
+
+/// Include the resolve's graph and build inputs in the certificate, even when
+/// they never became program files (including absent candidates).
+pub(crate) fn pool_inputs(inputs: &super::Inputs) -> impl Iterator<Item = &str> {
+    inputs.paths.keys().map(String::as_str)
+}
+
+use crate::cache::pool_runtime::desktop::Witness;
+use crate::codedb::probe::StatStamp;
+use std::sync::Arc;
+
+#[cfg(test)]
+pub(crate) static SAVED: std::sync::OnceLock<std::sync::mpsc::Sender<(super::Rung, Vec<String>)>> = std::sync::OnceLock::new();
+
+struct PoolLive {
+    files: Arc<Vec<Witness>>,
+    gate: Arc<crate::jit::HydrateGate>,
+    addr: usize,
+}
+
+/// The verified stamps belong to preflight, even if the native stream
+/// starts later. A late start reconciles every input after arming.
+pub(crate) struct PoolWatch {
+    paths: Vec<String>,
+    stamps: Vec<super::inputs::Stamp>,
+    events: Option<super::LiveWatch>,
+    dock: Option<super::DockGate>,
+}
+
+impl PoolWatch {
+    pub(crate) fn arm(paths: Vec<String>) -> Result<Self, String> {
+        Self::arm_with_stamps(paths.into_iter().map(|p| (p, None)).collect())
+    }
+
+    pub(crate) fn arm_with_stamps(entries: Vec<(String, Option<StatStamp>)>) -> Result<Self, String> {
+        Self::prepare(entries, false)
+    }
+
+    /// FSEventStreamStart can block on the system daemon. A verified disk
+    /// boot has a complete baseline, so let the live worker start the stream.
+    pub(crate) fn for_startup(files: &[Witness]) -> Result<Self, String> {
+        if files.iter().all(|f| f.stamp.is_none()) {
+            return Self::arm(files.iter().map(|f| f.path.clone()).collect());
+        }
+        Self::prepare(files.iter().map(|f| (f.path.clone(), f.stamp)).collect(), cfg!(target_os = "macos"))
+    }
+
+    fn disk_watch<'a>(kinds: impl ExactSizeIterator<Item = (&'a str, bool)>) -> Option<super::LiveWatch> {
+        let files = 0..kinds.len();
+        Some(super::LiveWatch { watch: Watch::new_with_kinds(kinds)?, files: files.collect() })
+    }
+
+    /// A disk verification includes at least the root source. In such a list
+    /// None means verified absent. An entirely unstamped list is the legacy
+    /// or virtual path and needs a baseline measurement.
+    fn prepare(mut entries: Vec<(String, Option<StatStamp>)>, defer: bool) -> Result<Self, String> {
+        if entries.is_empty() { return Err("empty desktop watch set".into()); }
+        let dock = super::DockGate::from_env();
+        let verified = entries.iter().any(|(_, stamp)| stamp.is_some());
+        let count = entries.len();
+        if let Some(gate) = &dock {
+            entries.push((gate.revision.to_str().ok_or("invalid dock revision path")?.to_owned(), None));
+        }
+        let (paths, known): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        // LiveWatch maps virtual files to edit locations and watches the
+        // edits ledger. Only plain disk inputs have an identity mapping.
+        if !crate::vfs::mounts_text().is_empty() {
+            let events = super::LiveWatch::new(paths.iter().map(String::as_str)).ok_or("cannot watch desktop inputs")?;
+            let stamps = paths.iter().map(|p| super::stamp(p)).collect();
+            return Ok(Self { paths, events: Some(events), dock, stamps });
+        }
+        let mut stamps = Vec::with_capacity(paths.len());
+        let kinds = paths.iter().zip(known).enumerate().map(|(i, (path, stamp))| {
+            let stamp = if verified && i < count { stamp }
+                else { std::fs::metadata(path).ok().map(|m| StatStamp::from_metadata(&m)) };
+            stamps.push(stamp.and_then(|s| Some((s.modified()?, s.len))));
+            (path.as_str(), stamp.is_some_and(|s| s.directory))
+        });
+        let events = if defer && verified && dock.is_none() {
+            kinds.for_each(drop);
+            None
+        } else {
+            Some(Self::disk_watch(kinds).ok_or("cannot watch desktop inputs")?)
+        };
+        Ok(Self { paths, events, dock, stamps })
+    }
+
+    pub(crate) fn source_edits(files: &[Witness], dirty: &[usize]) -> Result<Vec<(String, Arc<[u8]>)>, String> {
+        dirty.iter().map(|&i| {
+            let f = &files[i];
+            if !f.source { return Err(format!("build input changed: {}", f.path)); }
+            crate::vfs::read_unheld(&f.path).map(|src| (f.path.clone(), Arc::<[u8]>::from(src)))
+                .map_err(|e| format!("cannot read {}: {e}", f.path))
+        }).collect()
+    }
+
+    /// The run pins the unit at `addr` until the run threads have joined.
+    pub(crate) unsafe fn start_live(self, files: Arc<Vec<Witness>>, gate: Arc<crate::jit::HydrateGate>, addr: usize) -> Result<(), String> {
+        let live = PoolLive { files: files.clone(), gate, addr };
+        self.start(Some(live), move |indices| {
+            let check = |&i: &usize| !files[i].current();
+            match indices {
+                Some(ids) => ids.iter().copied().filter(check).collect(),
+                None => (0..files.len()).filter(check).collect(),
+            }
+        })
+    }
+
+    fn start(self, live: Option<PoolLive>, changed: impl Fn(Option<&[usize]>) -> Vec<usize> + Send + 'static) -> Result<(), String> {
+        crate::hot_failure::enable();
+        crate::hot_failure::restore();
+        crate::run_threads::on_end(kick);
+        // Wake inspect and stream waiters even on a failed spawn or unwind.
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) { super::watch_gone(); }
+        }
+        let end = End;
+        crate::run_threads::spawn("run-live", move || {
+            let _end = end;
+            makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
+            let Self { paths, mut events, mut dock, stamps } = self;
+            let mut first_check = events.is_none();
+            let mut startup = live.as_ref().filter(|_| first_check && crate::vfs::mounts_text().is_empty())
+                .map(|live| live.files.as_slice());
+            if first_check {
+                let t = std::time::Instant::now();
+                events = match startup {
+                    Some(files) => Self::disk_watch(files.iter().map(|f| (f.path.as_str(), f.stamp.is_some_and(|s| s.directory)))),
+                    None => super::LiveWatch::new(paths.iter().map(String::as_str)),
+                };
+                if events.is_none() { eprintln!("relax live: cannot arm native watch, rechecking desktop inputs"); }
+                if crate::preload::trace() { eprintln!("boot-trace: pool: armed live watch in {:.1} ms", t.elapsed().as_secs_f64() * 1e3); }
+            }
+            let mut inputs = super::Inputs::default();
+            inputs.paths = paths.iter().zip(stamps).enumerate().map(|(i, (p, st))| {
+                let source = live.as_ref().and_then(|l| l.files.get(i)).is_some_and(|f| f.source);
+                let kind = if source { super::inputs::Kind::Source } else { super::inputs::Kind::Build };
+                (p.clone(), (st, kind))
+            }).collect();
+            super::set_watch_inputs(&inputs, &[]);
+            if let Some(ready) = std::env::var_os("RELAX_LIVE_READY") {
+                let _ = std::fs::write(ready, format!("{}\n", paths.len()));
+            }
+            let mut offered: Option<String> = None;
+            let mut pending = Some(Vec::new());
+            // FSEvents can coalesce a save with an operation from before
+            // the stream started. Reconcile after one quiet window, even
+            // if a kick or an early delivery wakes us sooner.
+            let after_quiet = || cfg!(target_os = "macos").then(|| std::time::Instant::now() + super::LIVE_QUIET);
+            let mut reconcile = after_quiet();
+            // An early save can hand off to watch_inner immediately.
+            let mut deferred = reconcile.is_some();
+            const WHY: &str = "source or build inputs changed since this program loaded from the code cache";
+            let ending = || crate::run_threads::ending() || crate::run_threads::run_ending();
+            while !ending() {
+                if std::mem::take(&mut first_check) {
+                    // Include a save between the final probe and stream startup,
+                    // even if the native backend has no event for it.
+                    deferred = true;
+                } else if let Some(w) = &mut events {
+                    w.wait(reconcile.map(|at| at.saturating_duration_since(std::time::Instant::now())));
+                    if reconcile.is_some_and(|at| std::time::Instant::now() >= at) {
+                        reconcile = None;
+                        deferred = true;
+                    }
+                } else if !crate::run_threads::sleep(super::LIVE_QUIET) {
+                    break;
+                }
+                if ending() { break; }
+                crate::hot_failure::pump();
+                let named = events.as_mut().and_then(super::LiveWatch::changed);
+                if named.is_none() {
+                    // Re-arm *before* the full check, including when a missing
+                    // directory comes back. Retry a failed arm on the fallback.
+                    startup = None;
+                    let lost = events.take().is_some();
+                    events = super::LiveWatch::new(paths.iter().map(String::as_str));
+                    reconcile = events.as_ref().and_then(|_| after_quiet());
+                    if lost && events.is_none() { eprintln!("relax live: native watch lost, rechecking desktop inputs"); }
+                }
+                if super::pinned() || crate::hot_failure::recovering() {
+                    startup = None;
+                    deferred = true;
+                    continue;
+                }
+                let forced = std::mem::take(&mut *super::LANDING_FORCED.lock().unwrap_or_else(|e| e.into_inner()));
+                let catch_up = super::CATCH_UP.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let full = std::mem::take(&mut deferred) || catch_up || !forced.is_empty();
+                if !full && named.as_ref().is_some_and(Vec::is_empty) { continue; }
+                if catch_up || !forced.is_empty() { startup = None; }
+                // Only the initial and quiet-window reconciliations may reuse
+                // the verified disk stamps. Keep pending offers independent.
+                let registration = if full {
+                    startup.zip(named.as_deref()).and_then(|(files, ids)| Witness::checks_after_arm(files, ids))
+                } else { None };
+                // A dock revision commits a whole tree. Never offer an edit
+                // outside that sync or pass its marker as an input index.
+                if let Some(gate) = &mut dock {
+                    if !gate.synced() { continue; }
+                    pending = None;
+                } else if full {
+                    pending = None;
+                } else if let Some(ids) = named {
+                    // A second edit cannot clear an earlier offer unless every
+                    // changed input is back at its original content.
+                    if let Some(dirty) = &mut pending {
+                        dirty.extend(ids);
+                        dirty.sort_unstable();
+                        dirty.dedup();
+                    }
+                } else {
+                    pending = None;
+                }
+                let dirty = changed(registration.as_deref().or(pending.as_deref()));
+                if reconcile.is_none() || !dirty.is_empty() { startup = None; }
+                if ending() { break; }
+                if dirty.is_empty() {
+                    pending = Some(Vec::new());
+                    // A moved build fence or a failed hydration cannot be
+                    // undone by restoring the file on disk.
+                    if live.is_none() {
+                        if let Some(why) = offered.take() { super::drop_restart_pending(&why); }
+                    }
+                    continue;
+                }
+                // A save during link can first surface in the reconciliation
+                // itself. If it leaves a restart pending, cover the rest of
+                // that burst once before relying on native events alone.
+                if offered.is_none() { reconcile = after_quiet(); }
+                let Some(live) = &live else {
+                    if offered.is_none() {
+                        super::offer_restart(WHY);
+                        offered = Some(WHY.into());
+                    }
+                    continue;
+                };
+                let edits = match Self::source_edits(&live.files, &dirty) {
+                    Ok(edits) => edits,
+                    Err(why) => {
+                        if offered.is_none() {
+                            super::advance_pool_source(&live.gate);
+                            super::offer_restart(&why);
+                            offered = Some(why);
+                        }
+                        continue;
+                    }
+                };
+                // Force a reconciliation even on editors that preserve mtime.
+                for (path, _) in &edits { inputs.paths.get_mut(path).unwrap().0 = super::DEFERRED_INVALID_STAMP; }
+                live.gate.request_edit(edits);
+                if let Err(why) = live.gate.wait_ready_for_compile(false, ending) {
+                    if !ending() && offered.is_none() {
+                        super::offer_restart(&why);
+                        offered = Some(why);
+                    }
+                    continue;
+                }
+                // The normal all-or-nothing transaction owns the first save too.
+                // Keep the original stamps across the monitor change, including
+                // for a file saved during a simultaneous slot demand.
+                drop(events);
+                let _z = crate::zone_alloc::compiler_thread();
+                // SAFETY: this is the run's watcher thread and the run joins it
+                // before releasing the unit. Program access goes via its owner.
+                unsafe { super::watch_inner(live.addr as *mut super::Unit, inputs, Some(&live.files), dock) };
+                return;
+            }
+        }).map(|_| ()).map_err(|e| format!("start desktop watcher: {e}"))
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     /// On Windows the tests share the process's completion port, on macOS the wake flag: one
@@ -582,6 +908,111 @@ mod tests {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    #[test]
+    fn codedb_pool_watch_keeps_a_save_during_link_and_ends_with_the_run() {
+        isolated_test!(codedb_pool_watch_keeps_a_save_during_link_and_ends_with_the_run);
+        pool_watch_during_link(false);
+    }
+
+    #[test]
+    fn deferred_pool_watch_reconciles_a_save_before_native_arm() {
+        isolated_test!(deferred_pool_watch_reconciles_a_save_before_native_arm);
+        pool_watch_during_link(true);
+    }
+
+    fn pool_watch_during_link(defer: bool) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("relax-pool-watch-{:x}", crate::pack::nonce()));
+        std::fs::create_dir(&dir).unwrap();
+        std::env::set_var("MAKEPAD_HOME", &dir);
+        std::env::set_var("RELAX_LIVE_LOG", dir.join("live.jsonl"));
+        std::env::remove_var("RELAX_DOCK_REVISION");
+        let source = dir.join("source.rs");
+        let added = dir.join("added.rs");
+        std::fs::write(&source, "old").unwrap();
+        let paths: Vec<_> = [&source, &added].iter().map(|p| p.to_str().unwrap().to_string()).collect();
+        let watch = if defer {
+            let stamp = super::StatStamp::from_metadata(&std::fs::metadata(&source).unwrap());
+            let watch = super::PoolWatch::prepare(vec![(paths[0].clone(), Some(stamp)), (paths[1].clone(), None)], true).unwrap();
+            assert!(watch.events.is_none());
+            watch
+        } else { super::PoolWatch::arm(paths.clone()).unwrap() };
+        std::fs::write(&source, "new").unwrap();
+        let (send_first, first) = std::sync::mpsc::channel();
+        let (send_second, second) = std::sync::mpsc::channel();
+        let other = added.clone();
+        watch.start(None, move |ids| {
+            if other.exists() {
+                if ids.is_none_or(|ids| ids.contains(&1)) {
+                    send_second.send((ids.map(<[usize]>::to_vec), crate::reload::restart_pending())).unwrap();
+                }
+            } else {
+                send_first.send(ids.map(<[usize]>::to_vec)).unwrap();
+            }
+            if std::fs::read(&source).unwrap() == b"old" { vec![] } else { vec![0] }
+        }).unwrap();
+        let dirty = first.recv_timeout(Duration::from_secs(3)).expect("save during link");
+        assert!(dirty.is_none_or(|ids| ids.contains(&0)));
+        assert_eq!(crate::reload::watches(&paths), Some(true));
+        std::fs::write(&added, "another save").unwrap();
+        let (dirty, reasons) = second.recv_timeout(Duration::from_secs(3)).expect("save after launch");
+        assert!(dirty.is_none_or(|ids| ids.contains(&0) && ids.contains(&1)));
+        assert_eq!(reasons.len(), 1);
+        assert!(crate::run_threads::end_all(Duration::from_secs(3)).is_empty());
+        assert_eq!(crate::reload::watches(&paths), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stamped_watch_rechecks_a_save_during_arm_and_delivers_nested_edits() {
+        isolated_test!(stamped_watch_rechecks_a_save_during_arm_and_delivers_nested_edits);
+        use crate::codedb::probe::ProbeIndex;
+        use std::{fs, time::Duration};
+        let dir = std::env::temp_dir().join(format!("relax-watch-stamped-{:x}", crate::pack::nonce()));
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        std::env::set_var("MAKEPAD_HOME", &dir);
+        std::env::remove_var("RELAX_DOCK_REVISION");
+        let source = dir.join("src/nested/lib.rs");
+        fs::write(&source, "old").unwrap();
+        let root = crate::codedb::test_root(source.to_str().unwrap(), b"old");
+        let (index, v) = ProbeIndex::from_recipe(root.seal, &root.recipe, root.encode().unwrap().len() as u64,
+            ".", &[], 4, || 4).unwrap();
+        let baseline = v.paths[0].1.unwrap();
+        fs::write(&source, "before arm").unwrap();
+        let mut entries = v.paths;
+        entries.push((dir.join("absent.rs").to_str().unwrap().into(), None));
+        let arm = || super::PoolWatch::arm_with_stamps(entries.clone()).unwrap();
+        let mut watch = arm();
+        assert_eq!(watch.stamps, [Some((baseline.modified().unwrap(), 3)), None]);
+        assert_eq!(index.recheck_stamps_parallel(".", 4, || 4), Err(crate::codedb::Error::Stale));
+        // Drain any events for the initial directory creation.
+        if next(&mut watch.events.as_mut().unwrap().watch).is_none() { watch = arm(); }
+        fs::write(dir.join("src/nested/unrelated.rs"), "ignored").unwrap();
+        assert_eq!(next(&mut watch.events.as_mut().unwrap().watch), Some(vec![]));
+        fs::write(&source, "during link").unwrap();
+        let (first, during) = std::sync::mpsc::channel();
+        let (second, after) = std::sync::mpsc::channel();
+        let watched = source.clone();
+        watch.start(None, move |ids| {
+            if ids.is_none_or(|ids| ids.contains(&0)) {
+                match fs::read(&watched).unwrap().as_slice() {
+                    b"during link" => first.send(()).unwrap(),
+                    b"after launch" => second.send(()).unwrap(),
+                    _ => {}
+                }
+            }
+            vec![]
+        }).unwrap();
+        during.recv_timeout(Duration::from_secs(3)).expect("nested edit during link");
+        let save = dir.join("src/nested/save.tmp");
+        fs::write(&save, "after launch").unwrap();
+        fs::rename(save, source).unwrap();
+        after.recv_timeout(Duration::from_secs(3)).expect("nested atomic save after launch");
+        assert!(crate::run_threads::end_all(Duration::from_secs(3)).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// What the watch reports for the file operations made so far (None: events lost). inotify
     /// and ReadDirectoryChangesW report an operation before it returns (on Windows a read's
     /// completion reaches it once its packet is taken: `settled`); FSEvents a moment later, all
@@ -605,6 +1036,27 @@ mod tests {
             Some(seen)
         }
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_tracks_siblings_and_their_directory_through_aliases() {
+        let _one = one_watcher();
+        let base = std::env::temp_dir().join(format!("relax-watch-alias-{:x}", crate::pack::nonce()));
+        let dir = base.join("src");
+        let alias = base.join("alias");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let paths = [dir.join("a.rs"), alias.join("b.rs"), dir.clone(), dir.join("c.rs")];
+        let mut watch = super::Watch::new(paths.iter().map(|p| p.to_str().unwrap())).unwrap();
+        std::fs::write(alias.join("a.rs"), "first").unwrap();
+        assert_eq!(next(&mut watch), Some(vec![0, 2]));
+        std::fs::write(dir.join("b.rs"), "second").unwrap();
+        assert_eq!(next(&mut watch), Some(vec![1, 2]));
+        std::fs::write(alias.join("c.rs"), "third").unwrap();
+        assert_eq!(next(&mut watch), Some(vec![2, 3]));
+        drop(watch);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn directory_inputs_observe_new_sources() {
         let _one = one_watcher();

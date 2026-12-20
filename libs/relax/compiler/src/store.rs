@@ -33,7 +33,10 @@
 //! slot, or dead bytes outgrow a quarter of the live ones (or the store is stale), the store is
 //! rewritten whole as its next generation. The newest entry of a key wins.
 //!
-//! Generations (one design on every OS): a store is never renamed over or deleted while it may
+//! On MakepadOS the filesystem atomically commits whole values and pins a reader's
+//! snapshot. Replace the current file directly, including numbered stores from earlier boots.
+//!
+//! On ordinary filesystems a store is never renamed over or deleted while it may
 //! be open. A file another process has mapped or open cannot be replaced on Windows, and a
 //! running program keeps its stores open. `<name>` is generation 0, `<name>.<g>` generation g;
 //! a rewrite writes the next generation to a temp file and renames it to its own new name, and
@@ -43,6 +46,7 @@
 //! opened with std's default sharing (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE on
 //! Windows), so a reader never blocks those deletes.
 
+use crate::cache::{ident, KIND_CODE_KEYS, KIND_IDENT, KIND_IDENT_HEAD, KIND_PC};
 use crate::pack::{Bytes, NewEntry};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -85,8 +89,28 @@ unsafe impl crate::image::Pod for Ix {}
 /// describe that frame; callers see the logical kind and uncompressed bytes.
 pub const KIND_LZ4: u32 = 1 << 31;
 
+/// On a whole-file store, a set high bit (outside the file offset range)
+/// names an immutable run. The parent still owns the key, kind, stored length
+/// and checksum. Older readers reject this offset as out of bounds.
+const CODE_RUN: u64 = 1 << 63;
+pub(crate) const CODE_RUN_TARGET: u64 = 8 << 20;
+const CODE_RUN_LIMIT: u64 = CODE_RUN_TARGET - (HEADER + 2 * INDEX_ENTRY * MIN_CAP as usize) as u64;
+const CODE_ROW_OVERHEAD: u64 = (5 * INDEX_ENTRY / 2) as u64;
+/// Leave space for the run's header, both index slots and row alignment.
+pub(crate) const MAX_CODE_PAYLOAD: usize = ((CODE_RUN_LIMIT - CODE_ROW_OVERHEAD) & !7) as usize;
+
+fn code_run_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("code.run-{id:016x}.rcs"))
+}
+
+pub(crate) fn is_code_run(name: &str) -> bool {
+    name.starts_with("code.run-")
+}
+
 impl Ix {
     pub fn logical_kind(&self) -> u32 { self.kind & !KIND_LZ4 }
+
+    fn in_run(&self) -> bool { self.off & CODE_RUN != 0 && crate::cache::code_run_kind(self.logical_kind()) }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +239,9 @@ pub trait Entry {
     fn key(&self) -> u128;
     fn kind(&self) -> u32;
     fn write_payload(&self, out: &mut dyn Write) -> std::io::Result<()>;
+    /// Complete a batch from the locked generation, after any ledger refusal.
+    fn complete_batch(_entries: &mut Vec<Self>, _old: &[Ix], _removed: &mut std::collections::HashSet<u128>,
+        _previous: impl FnMut(u128, u32) -> Option<Vec<u8>>) -> std::io::Result<()> where Self: Sized { Ok(()) }
     /// Contiguous input for compression. Already encoded entries can lend their bytes.
     fn payload_bytes(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
         let mut bytes = Vec::new();
@@ -226,6 +253,12 @@ impl Entry for NewEntry {
     fn key(&self) -> u128 { self.key }
     fn kind(&self) -> u32 { self.kind }
     fn write_payload(&self, out: &mut dyn Write) -> std::io::Result<()> { out.write_all(&self.payload) }
+    fn complete_batch(entries: &mut Vec<Self>, old: &[Ix], removed: &mut std::collections::HashSet<u128>,
+        mut previous: impl FnMut(u128, u32) -> Option<Vec<u8>>) -> std::io::Result<()> {
+        ident::intern_batch(entries, old, removed, &mut previous)?;
+        crate::cache::code_keys::merge_code_keys(entries, |key| previous(key, KIND_CODE_KEYS));
+        Ok(())
+    }
     fn payload_bytes(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> { Ok(self.payload.as_slice().into()) }
 }
 
@@ -259,11 +292,23 @@ fn smaller_frame(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Checksum a cache entry as it will be stored, including the frame when compression wins.
+#[cfg(test)]
 pub(crate) fn stored_sum(kind: u32, raw: &[u8]) -> u64 {
     if crate::cache::compressible_kind(kind) {
         if let Some(frame) = smaller_frame(raw) { return sum64(&frame); }
     }
     sum64(raw)
+}
+
+/// Group the cold maps together on append. On rewrite they follow the surviving maps.
+fn write_entries<T: Entry>(out: &mut dyn Write, off: &mut u64, ix: &mut Vec<Ix>, mut entries: Vec<T>) -> std::io::Result<()> {
+    if !commits_whole() {
+        for e in entries.extract_if(.., |e| e.kind() == KIND_PC) {
+            ix.push(write_entry(out, off, &e)?);
+        }
+    }
+    for e in entries { ix.push(write_entry(out, off, &e)?); }
+    Ok(())
 }
 
 fn write_entry(out: &mut dyn Write, off: &mut u64, e: &impl Entry) -> std::io::Result<Ix> {
@@ -547,31 +592,43 @@ fn fresh_epoch() -> Option<u64> {
     *FRESH.get_or_init(|| std::env::var_os("RELAX_STORE_FRESH_EPOCH").map(|_| crate::pack::nonce() | 1))
 }
 
-/// MakepadOS publishes a whole file in one copy-on-write store commit.
-fn commits_whole() -> bool {
+/// Only the MakepadOS filesystem publishes a whole file in one copy-on-write commit.
+pub(crate) fn commits_whole() -> bool {
+    // Unit tests run on the host filesystem. The isolated whole-file
+    // fixtures switch the process and its workers to the PAL contract.
     #[cfg(test)]
     if tests::COMMITS_WHOLE.load(Ordering::SeqCst) { return true; }
-    cfg!(feature = "makepados")
+    cfg!(all(feature = "makepados", makepad_os))
+}
+
+/// A whole-file commit can replace the pathname between reading the header and
+/// mapping it. Use the same descriptor for both halves of a generation.
+fn map_store(path: &Path, file: &std::fs::File, len: u64) -> Option<Bytes> {
+    if commits_whole() {
+        crate::pack::map_range(file, 0, usize::try_from(len).ok()?)?.0
+    } else {
+        Bytes::map(path)
+    }
 }
 
 fn checksum_workers(len: usize, requested: usize) -> usize {
     if len < 1 << 20 || commits_whole() { 1 } else { requested }
 }
 
-#[cfg(feature = "makepados")]
+#[cfg(all(feature = "makepados", makepad_os))]
 fn boot_identity() -> Option<Vec<u8>> {
     const MAKEPADOS_STORE_EPOCH: &[u8; 32] = b"makepados-cow-atomic-store-epoch";
     Some(MAKEPADOS_STORE_EPOCH.to_vec())
 }
 
 /// The machine's boot: an identity that changes at every kernel start.
-#[cfg(all(not(feature = "makepados"), any(target_os = "linux", target_os = "android")))]
+#[cfg(all(not(all(feature = "makepados", makepad_os)), any(target_os = "linux", target_os = "android")))]
 fn boot_identity() -> Option<Vec<u8>> {
     let b = std::fs::read("/proc/sys/kernel/random/boot_id").ok()?;
     (b.len() >= 32).then_some(b)
 }
 
-#[cfg(all(not(feature = "makepados"), target_vendor = "apple"))]
+#[cfg(all(not(all(feature = "makepados", makepad_os)), target_vendor = "apple"))]
 fn boot_identity() -> Option<Vec<u8>> {
     // not kern.boottime: it moves when the clock is set
     extern "C" {
@@ -583,7 +640,7 @@ fn boot_identity() -> Option<Vec<u8>> {
     (r == 0 && n >= 32).then(|| b[..n].to_vec())
 }
 
-#[cfg(all(not(feature = "makepados"), windows))]
+#[cfg(all(not(all(feature = "makepados", makepad_os)), windows))]
 fn boot_identity() -> Option<Vec<u8>> {
     // SystemTimeOfDayInformation (3): BootTime, CurrentTime, TimeZoneBias (i64 each), TimeZoneId,
     // a reserved u32, BootTimeBias, SleepTimeBias (u64 each). BootTime is the kernel's start in
@@ -599,7 +656,7 @@ fn boot_identity() -> Option<Vec<u8>> {
     (r >= 0 && b[0] != 0).then(|| b[0].to_le_bytes().to_vec())
 }
 
-#[cfg(all(not(feature = "makepados"), not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))))]
+#[cfg(not(any(all(feature = "makepados", makepad_os), target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 fn boot_identity() -> Option<Vec<u8>> {
     None
 }
@@ -769,6 +826,9 @@ fn seal_by_evidence(file: &Path, stop: &dyn Fn() -> bool) -> Option<Option<u64>>
         if stop() {
             return None;
         }
+        // The indexes and identity parts are checked on open. A bad part
+        // leaves rows using the valid prefix readable.
+        if matches!(e.logical_kind(), KIND_CODE_KEYS | KIND_IDENT | KIND_IDENT_HEAD) { continue; }
         bytes += e.len as u64;
         if !payload_matches(&mut f, e, s.end).ok()? {
             if crate::run::VERBOSE.load(Ordering::Relaxed) {
@@ -807,6 +867,10 @@ fn seal_by_evidence(file: &Path, stop: &dyn Fn() -> bool) -> Option<Option<u64>>
 
 /// What a run in this process sets, as a fresh process has it (a run that ends in place).
 pub(crate) unsafe fn reset_statics() {
+    relax_session::reset_static(&DESKTOP_POOLS, std::sync::Mutex::new(Vec::new()));
+    // Only the resident image owns PAL leases. Dropping one calls the kernel.
+    #[cfg(all(feature = "makepados", makepad_os))]
+    relax_session::reset_static(&OS_POOL, std::sync::OnceLock::new());
     relax_session::reset_static(&SUSPECTS, relax_session::sync::Mutex::new(Vec::new()));
     relax_session::reset_static(&EPOCHS, relax_session::sync::Mutex::new(None));
     relax_session::reset_static(&CHECKS, Checks::new());
@@ -1122,6 +1186,8 @@ pub struct Store {
     pub index: crate::arena::Arena<Ix>,
     pub(crate) generation: u64,
     data: Bytes,
+    /// Only direct children are allowed. Each reader owns its pinned generation.
+    runs: std::collections::BTreeMap<u64, std::sync::Arc<Store>>,
     #[cfg(unix)]
     source: Option<ReadSource>,
     data_end: u64,
@@ -1130,6 +1196,7 @@ pub struct Store {
     suspect: (u64, u64),
     /// those checks, per index entry (1: sound, 2: not), made only with a suspect range
     checked: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    identities: std::sync::OnceLock<ident::IdentTable>,
     /// whether this store is counted in OPEN_FILES (mark_used; its drop takes the count off)
     counted: std::sync::atomic::AtomicBool,
     /// Only the active slot's index belongs to the generation in the header.
@@ -1152,9 +1219,58 @@ impl Drop for Store {
 impl Store {
     /// Opens `path` (None: missing, unreadable or not a valid store), as used by this run.
     pub fn open(path: &Path) -> Option<Store> {
-        let st = Self::open_unmarked(path)?;
+        Self::open_reusing(path, None)
+    }
+
+    pub(crate) fn ident_table(&self) -> &ident::IdentTable {
+        self.identities.get_or_init(|| {
+            let _k = crate::zone_alloc::kept();
+            ident::IdentTable::open(self)
+        })
+    }
+
+    /// Only IdentTable retains these row numbers, after checking the entire
+    /// immutable part against its index checksum and validating the offsets.
+    pub(crate) fn ident_part(&self, i: usize) -> Option<&[u8]> {
+        let e = self.index.get(i)?;
+        if e.kind != KIND_IDENT { return None; }
+        Some(self.get_unchecked_at(i, e.key)?.1)
+    }
+
+    pub(crate) fn run_files(&self) -> impl ExactSizeIterator<Item = &Path> {
+        self.runs.values().map(|r| r.file.as_path())
+    }
+
+    /// Keep a borrowed part of a mapped row alive without retaining the other
+    /// runs in this generation. The parent owns inline rows directly.
+    pub(crate) fn mapping_owner(self: &std::sync::Arc<Self>, bytes: &[u8]) -> std::sync::Arc<Self> {
+        let contains = |s: &Self| {
+            let offset = (bytes.as_ptr() as usize).wrapping_sub(s.data.as_ptr() as usize);
+            offset <= s.data.len() && bytes.len() <= s.data.len() - offset
+        };
+        if let Some(run) = self.runs.values().find(|r| contains(r)) {
+            return run.clone();
+        }
+        assert!(contains(self), "row outside its store mapping");
+        self.clone()
+    }
+
+    /// Reuse a still-current immutable run without taking a second device pin.
+    pub(crate) fn open_reusing(path: &Path, previous: Option<&Store>) -> Option<Store> {
+        let st = Self::open_file(path, true, previous)?;
         st.mark_used();
         Some(st)
+    }
+
+    fn still_mapped(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.source.as_ref().is_some_and(|s| std::fs::metadata(&s.path)
+                .is_ok_and(|m| (m.dev(), m.ino()) == s.identity))
+        }
+        #[cfg(not(unix))]
+        { false }
     }
 
     /// Records this store as used by this run (mark_live): the cap and the replaced-variant
@@ -1164,6 +1280,7 @@ impl Store {
         let stamp = (self.build == this_build()).then_some(self.file.as_path());
         let first = !self.counted.swap(true, std::sync::atomic::Ordering::Relaxed);
         mark_live(&self.path, first.then_some(self.file.as_path()), stamp);
+        if first { for run in self.runs.values() { run.mark_used(); } }
     }
 
     /// When the current generation's file was last written or stamped used (mark_live)
@@ -1173,6 +1290,10 @@ impl Store {
 
     /// Opens `path` without marking it used: a scan that may reject it (cache.rs candidate).
     pub fn open_unmarked(path: &Path) -> Option<Store> {
+        Self::open_file(path, true, None)
+    }
+
+    fn open_file(path: &Path, parent: bool, previous: Option<&Store>) -> Option<Store> {
         let base = base_path(path);
         let file = current(&base);
         let mut f = std::fs::File::open(&file).ok()?;
@@ -1182,20 +1303,43 @@ impl Store {
             f.read_exact(&mut hb).ok()?;
             let h = Header::parse(&hb)?;
             let len = f.metadata().ok()?.len();
-            let (k, ix) = usable_slot(&mut f, &h, len)?;
+            let (k, mut ix) = usable_slot(&mut f, &h, len)?;
             let s = h.slots[k as usize];
-            let data = Bytes::map(&file)?;
+            let data = map_store(&file, &f, len)?;
             if (data.len() as u64) < s.end {
                 return None;
             }
             let dir = base.parent()?;
+            let build = u64_at(&hb, BUILD_AT);
+            let mut runs = std::collections::BTreeMap::new();
+            if !parent {
+                // A retained PC map must never pin an unrelated code payload.
+                let pc = ix.first().is_some_and(|e| e.kind == KIND_PC);
+                if ix.iter().any(|e| (e.kind == KIND_PC) != pc || e.off < h.data_start()
+                    || e.off.checked_add(u64::from(e.len)).is_none_or(|end| end > s.end)) { return None; }
+            } else if ix.iter().any(Ix::in_run) {
+                let ids: std::collections::BTreeSet<_> = ix.iter().filter(|e| e.in_run()).map(|e| e.off).collect();
+                for id in ids {
+                    let path = code_run_path(dir, id);
+                    if let Some(run) = previous.and_then(|st| st.runs.get(&id))
+                        .filter(|r| r.path == path && r.build == build && r.still_mapped()) {
+                        runs.insert(id, run.clone());
+                    } else if let Some(run) = Self::open_file(&path, false, None).filter(|r| r.build == build) {
+                        runs.insert(id, std::sync::Arc::new(run));
+                    }
+                }
+                // A missing run is a miss only for its rows. Never advertise
+                // them in the index used to retire a previous live mapping.
+                ix.retain(|e| !e.in_run() || runs.get(&e.off).and_then(|run| run.row_of(e)).is_some());
+            }
             let suspect = (s.tail, if commits_whole() { s.tail } else { s.trusted_from(epoch(dir)) });
             if k == h.active && suspect.0 < suspect.1 {
                 note_suspect(&file);
             }
-            Some(Store { path: base.clone(), file: file.clone(), build: u64_at(&hb, BUILD_AT), index: ix.into(), generation: generation(&hb), data,
+            let active_slot = k == h.active && ix.len() as u64 == s.n;
+            Some(Store { path: base.clone(), file: file.clone(), build, index: ix.into(), generation: generation(&hb), data, runs,
                 #[cfg(unix)] source: ReadSource::new(&file, &f),
-                data_end: s.end, suspect, checked: Default::default(), counted: Default::default(), active_slot: k == h.active })
+                data_end: s.end, suspect, checked: Default::default(), identities: Default::default(), counted: Default::default(), active_slot })
         })();
         let _ = f.unlock();
         r
@@ -1205,12 +1349,14 @@ impl Store {
     /// commit header must still identify that exact generation. Appends can overwrite the
     /// store's two index slots, so those slots themselves must never be borrowed by readers.
     pub(crate) fn open_certified(path: &Path, index: &'static [Ix], generation: u64) -> Option<Self> {
+        // Only front indexes are certified. Do not bypass run validation here.
+        if commits_whole() && index.iter().any(Ix::in_run) { return None; }
         let base = base_path(path);
         let file = current(&base);
         let f = std::fs::File::open(&file).ok()?;
         f.lock_shared().ok()?;
         let result = (|| {
-            let data = Bytes::map(&file)?;
+            let data = if commits_whole() { map_store(&file, &f, f.metadata().ok()?.len())? } else { Bytes::map(&file)? };
             let hb = data.get(..HEADER)?;
             let h = Header::parse(hb)?;
             if self::generation(hb) != generation { return None; }
@@ -1220,9 +1366,9 @@ impl Store {
             let dir = base.parent()?;
             let suspect = (s.tail, if commits_whole() { s.tail } else { s.trusted_from(epoch(dir)) });
             if suspect.0 < suspect.1 { note_suspect(&file); }
-            Some(Self { path: base.clone(), file: file.clone(), build: u64_at(hb, BUILD_AT), index: crate::arena::Arena::Mapped(index), generation, data,
+            Some(Self { path: base.clone(), file: file.clone(), build: u64_at(hb, BUILD_AT), index: crate::arena::Arena::Mapped(index), generation, data, runs: Default::default(),
                 #[cfg(unix)] source: ReadSource::new(&file, &f),
-                data_end: s.end, suspect, checked: Default::default(), counted: Default::default(), active_slot: true })
+                data_end: s.end, suspect, checked: Default::default(), identities: Default::default(), counted: Default::default(), active_slot: true })
         })();
         let _ = f.unlock();
         if let Some(st) = &result { st.mark_used(); }
@@ -1234,7 +1380,7 @@ impl Store {
     /// Reuse an open mapping under the same certificate as open_certified. The generation
     /// binds the active slot's checksum and end, so the snapshot's pages need not be read.
     pub(crate) fn is_certified_match(&self, path: &Path, index: &'static [Ix], generation: u64) -> bool {
-        if !(self.active_slot && self.path == base_path(path) && self.generation == generation
+        if !(self.active_slot && self.runs.is_empty() && self.path == base_path(path) && self.generation == generation
             && self.index.len() == index.len() && self.data_end <= self.data.len() as u64) {
             return false;
         }
@@ -1319,18 +1465,48 @@ impl Store {
         self.stored_at(i, key)
     }
 
+    /// Resolve a raw PC map and its exact backing generation using only the indexes.
+    /// The caller checks the code entry's expected CRC on first use of the bytes.
+    pub(crate) fn pc_mapping(self: &std::sync::Arc<Self>, key: u128, len: usize) -> Option<(std::sync::Arc<Self>, &[u8])> {
+        let i = self.index.binary_search_by_key(&key, |e| e.key).ok()?;
+        let e = &self.index[i];
+        if e.kind != KIND_PC || e.len as usize != len { return None; }
+        let (leaf, row) = if e.in_run() {
+            let run = self.runs.get(&e.off)?;
+            (run, run.row_of(e)?)
+        } else {
+            if commits_whole() || !self.runs.is_empty() { return None; }
+            (self, i)
+        };
+        let (_, bytes) = leaf.get_unchecked_at(row, key)?;
+        Some((leaf.clone(), bytes))
+    }
+
     fn stored_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
         let got = self.get_unchecked_at(i, key)?;
         let off = self.index[i].off;
-        if off >= self.suspect.0 && off < self.suspect.1 && !self.checked_at(i) {
+        if (off & CODE_RUN != 0 || off >= self.suspect.0 && off < self.suspect.1) && !self.checked_at(i) {
             return None;
         }
         Some(got)
     }
 
+    /// Match the exact physical row, including its encoding. A run can contain
+    /// obsolete keys, so its index alone never confers visibility.
+    fn row_of(&self, parent: &Ix) -> Option<usize> {
+        let i = self.index.binary_search_by_key(&{ parent.key }, |e| e.key).ok()?;
+        let e = &self.index[i];
+        (e.kind == parent.kind && e.len == parent.len && e.sum == parent.sum
+            && e.off.checked_add(u64::from(e.len))? <= self.data_end).then_some(i)
+    }
+
     /// `get_at` without the check of a suspect payload.
     fn get_unchecked_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
         let e = self.index.get(i)?;
+        if e.in_run() {
+            let run = self.runs.get(&e.off)?;
+            return run.get_unchecked_at(run.row_of(e)?, key);
+        }
         let end = e.off.checked_add(e.len as u64)?;
         if e.key != key || end > self.data_end {
             return None;
@@ -1398,7 +1574,8 @@ impl Store {
     pub fn has_entry(&self, key: u128, kind: u32) -> bool {
         let Ok(i) = self.index.binary_search_by_key(&key, |e| e.key) else { return false };
         let e = &self.index[i];
-        e.kind == kind && e.off.checked_add(u64::from(e.len)).is_some_and(|end| end <= self.data_end)
+        e.kind == kind && (e.in_run() && self.runs.contains_key(&e.off)
+            || e.off.checked_add(u64::from(e.len)).is_some_and(|end| end <= self.data_end))
     }
 
     /// Whether index entry `i`'s payload matches its checksum.
@@ -1406,6 +1583,9 @@ impl Store {
         #[cfg(test)]
         tests::PAYLOAD_READS.with(|r| r.set(r.get() + 1));
         let Some(e) = self.index.get(i) else { return false };
+        if e.in_run() {
+            return self.get_unchecked_at(i, e.key).is_some_and(|(_, p)| sum64(p) == e.sum);
+        }
         if e.off.checked_add(e.len as u64).is_none_or(|end| end > self.data_end) { return false; }
         #[cfg(unix)]
         if let Some(file) = self.source.as_ref().filter(|_| !commits_whole()).and_then(ReadSource::open) {
@@ -1570,28 +1750,36 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     entries.sort_by_key(|a| a.key());
     entries.dedup_by(|b, a| a.key() == b.key());
     // removals (KIND_REMOVED): their keys leave the index, nothing is written for them
-    let removed: std::collections::HashSet<u128> = entries.iter().filter(|e| e.kind() == KIND_REMOVED).map(|e| e.key()).collect();
+    let mut removed: std::collections::HashSet<u128> = entries.iter().filter(|e| e.kind() == KIND_REMOVED).map(|e| e.key()).collect();
     entries.retain(|e| e.kind() != KIND_REMOVED);
     let dir = base.parent().unwrap_or(Path::new("."));
     let mut trace = WriteTrace::new(base);
     // the current generation, locked; a newer one written meanwhile (another process's
     // rewrite) is taken instead
+    // A writable open on MakepadOS promotes the whole old file into RAM.
+    // Atomic replacements only read it, so prefer a pinned snapshot.
+    let mut writable = !commits_whole();
     let (mut f, _gen_file) = loop {
         let (g, path) = current_gen(base);
-        let f = match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+        let f = match std::fs::OpenOptions::new().read(true).write(writable).open(&path) {
             Ok(f) => f,
+            Err(e) if commits_whole() && e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             Err(_) => {
-                let entries = match with_ledger(entries, &mut merge, None) { Ok(e) => e, Err(e) => return Ok(Some(e)) };
+                let mut entries = match with_ledger(entries, &mut merge, None) { Ok(e) => e, Err(e) => return Ok(Some(e)) };
+                T::complete_batch(&mut entries, &[], &mut removed, |_, _| None)?;
                 trace.how = "new store";
-                return rewrite(base, dir, Vec::new(), None, entries).map(|_| None);
+                return rewrite(base, dir, Vec::new(), None, entries, removed, false).map(|_| None);
             }
         };
         f.lock()?;
-        if !gen_path(base, g + 1).exists() {
+        if !gen_path(base, g + 1).exists() && (!commits_whole() || still_at(&f, &path)) {
             trace.mark("lock");
             break (f, path);
         }
         let _ = f.unlock();
+        // When pin slots are exhausted the shim returns a copied snapshot
+        // without the store identity. Reopen through its shared RAM file.
+        writable = true;
     };
     let path = base;
     let r = (|| -> std::io::Result<Option<(Header, u32, Vec<Ix>)>> {
@@ -1608,7 +1796,7 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     trace.mark("read");
     // a merged ledger: the one on disk now, under the lock (a payload that fails its checksum
     // refuses the batch: the merge would drop what it held)
-    let entries = if merge.is_some() {
+    let mut entries = if merge.is_some() {
         let lk = merge.as_ref().map_or(0, |m| m.0);
         let disk = match &r {
             Some((_, _, old)) => match old.iter().find(|e| { let k = e.key; k == lk }) {
@@ -1627,12 +1815,30 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     } else {
         entries
     };
+    let prior = r.as_ref().filter(|_| !drop_all).map_or(&[][..], |(_, _, old)| old.as_slice());
+    T::complete_batch(&mut entries, prior, &mut removed, |key, kind| {
+        let (h, slot, old) = r.as_ref().filter(|_| !drop_all)?;
+        let e = &old[old.binary_search_by_key(&key, |e| e.key).ok()?];
+        if e.kind != kind || (kind != KIND_IDENT && e.len as usize > MAX_CODE_PAYLOAD) { return None; }
+        if !e.in_run() {
+            if e.off < h.data_start() || e.off.checked_add(u64::from(e.len))? > h.slots[*slot as usize].end { return None; }
+            return read_payload(&mut f, e).ok()?;
+        }
+        let run = Store::open_file(&code_run_path(dir, e.off), false, None)?;
+        Some(run.checked_stored_at(run.row_of(e)?, key)?.1.to_vec())
+    })?;
+    if commits_whole() {
+        let old = r.map(|(_, _, ix)| ix).unwrap_or_default();
+        let res = rewrite(path, dir, old, Some(&f), entries, removed, drop_all);
+        let _ = f.unlock();
+        return res.map(|_| None);
+    }
     let (h, k, mut old) = match r {
         Some(x) if !drop_all => x,
         // unreadable or stale: replaced whole
         _ => {
             trace.how = "rewrite (stale)";
-            let res = rewrite(path, dir, Vec::new(), None, entries);
+            let res = rewrite(path, dir, Vec::new(), None, entries, removed, false);
             let _ = f.unlock();
             return res.map(|_| None);
         }
@@ -1644,7 +1850,7 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     let merged_n = old.iter().filter(|e| !new_keys.contains(&{ e.key })).count() + entries.len();
     if merged_n as u64 > h.cap as u64 {
         trace.how = "rewrite (full)";
-        let res = rewrite(path, dir, old, Some(&f), entries);
+        let res = rewrite(path, dir, old, Some(&f), entries, removed, false);
         let _ = f.unlock();
         return res.map(|_| None);
     }
@@ -1654,7 +1860,7 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     let mut ix: Vec<Ix> = old.into_iter().filter(|e| !new_keys.contains(&{ e.key })).collect();
     {
         let mut out = std::io::BufWriter::with_capacity(64 * 1024, &mut f);
-        for e in entries { ix.push(write_entry(&mut out, &mut off, &e)?); }
+        write_entries(&mut out, &mut off, &mut ix, entries)?;
         out.flush()?;
     }
     trace.mark("payloads");
@@ -1665,7 +1871,7 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     let dead = end.saturating_sub(h.data_start()).saturating_sub(live.min(end));
     if dead * 4 > live && dead > 1 << 20 {
         trace.how = "rewrite (compaction)";
-        let res = rewrite::<T>(path, dir, ix, Some(&f), Vec::new());
+        let res = rewrite_file::<T>(path, dir, ix, Some(&f), Vec::new()).map(drop);
         let _ = f.unlock();
         return res.map(|_| None);
     }
@@ -1695,32 +1901,226 @@ pub fn profiling() -> bool {
     *P.get_or_init(|| std::env::var_os("RELAX_PROFILE").is_some())
 }
 
-/// Writes a fresh store with the live entries of `old` (read from `from`) plus `entries`, to a temp
-/// file, then renames it to the store's next generation (never over an existing file).
-fn rewrite<T: Entry>(base: &Path, dir: &Path, old: Vec<Ix>, from: Option<&std::fs::File>, entries: Vec<T>) -> std::io::Result<()> {
-    let new_keys: std::collections::HashSet<u128> = entries.iter().map(|e| e.key()).collect();
-    let old: Vec<_> = old.into_iter().filter(|e| !new_keys.contains(&{ e.key })).collect();
+/// Only freshly written runs belong here. A failed checkpoint can be retried
+/// before any pruning, so reclaim its unreferenced bytes immediately.
+#[derive(Default)]
+struct PendingRuns(Vec<PathBuf>);
+
+fn release_runs(paths: &[PathBuf]) {
+    if paths.is_empty() { return; }
+    if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for path in paths { live.remove(path); }
+    }
+}
+
+impl Drop for PendingRuns {
+    fn drop(&mut self) {
+        release_runs(&self.0);
+        for path in &self.0 { delete_checked(path); }
+    }
+}
+
+/// Publish ordinary immutable stores first. Only the final parent rename makes
+/// their rows visible. A cut at any earlier point leaves unreferenced runs.
+fn write_code_run<T: Entry>(dir: &Path, old: Vec<Ix>, from: Option<&std::fs::File>, entries: Vec<T>,
+    parent: &mut Vec<Ix>, release: &mut PendingRuns) -> std::io::Result<()> {
+    let mut id = CODE_RUN | crate::pack::nonce();
+    let path = loop {
+        let path = code_run_path(dir, id);
+        if !path.try_exists()? { break path; }
+        id = CODE_RUN | id.wrapping_add(1);
+    };
+    release.0.push(path.clone());
+    mark_live(&path, None, None);
+    let ix = rewrite_file(&path, dir, old, from, entries)?;
+    parent.extend(ix.into_iter().map(|e| Ix { off: id, ..e }));
+    Ok(())
+}
+
+/// Immutable PC runs can be a single map. They never need spare index slots.
+fn index_capacity(n: usize, pc_run: bool) -> usize {
+    if pc_run { n } else { (n + n / 4).max(MIN_CAP as usize) }
+}
+
+/// Repack only when dead bytes outnumber surviving bytes. A partially
+/// superseded run is otherwise copied by reference, without reading its data.
+fn retain_code_run(dir: &Path, id: u64, rows: Vec<Ix>, parent: &mut Vec<Ix>, release: &mut PendingRuns) -> std::io::Result<bool> {
+    if rows.is_empty() { return Ok(false); }
+    let path = code_run_path(dir, id);
+    let len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let cap = index_capacity(rows.len(), rows[0].kind == KIND_PC);
+    let live = (HEADER + 2 * INDEX_ENTRY * cap) as u64 + rows.iter().map(|r| align8(r.len as u64)).sum::<u64>();
+    if live * 2 >= len {
+        mark_live(&path, None, None);
+        parent.extend(rows);
+        return Ok(true);
+    }
+    let mut f = std::fs::File::open(&path)?;
+    let mut hb = [0; HEADER];
+    f.read_exact(&mut hb)?;
+    let Some(h) = Header::parse(&hb) else { return Ok(false) };
+    let Some((k, ix)) = usable_slot(&mut f, &h, len) else { return Ok(false) };
+    let end = h.slots[k as usize].end;
+    let old: Vec<_> = rows.into_iter().filter_map(|row| {
+        let i = ix.binary_search_by_key(&{ row.key }, |e| e.key).ok()?;
+        let e = ix[i];
+        (e.kind == row.kind && e.len == row.len && e.sum == row.sum && e.off >= h.data_start()
+            && e.off.checked_add(u64::from(e.len))? <= end).then_some(e)
+    }).collect();
+    if !old.is_empty() { write_code_run(dir, old, Some(&f), Vec::<NewEntry>::new(), parent, release)?; }
+    Ok(false)
+}
+
+fn rewrite<T: Entry>(base: &Path, dir: &Path, mut old: Vec<Ix>, from: Option<&std::fs::File>, entries: Vec<T>,
+    mut replaced: std::collections::HashSet<u128>, drop_all: bool) -> std::io::Result<()> {
+    replaced.extend(entries.iter().map(|e| e.key()));
+    if !commits_whole() || !(old.iter().any(|e| e.in_run() || crate::cache::identifies_code_store(e.logical_kind()))
+        || entries.iter().any(|e| crate::cache::identifies_code_store(e.kind()))) {
+        old.retain(|e| !drop_all && !replaced.contains(&{ e.key }));
+        return rewrite_file(base, dir, old, from, entries).map(drop);
+    }
+    // Keep an active tail in the parent to avoid a new mapping per small spill.
+    // Account for alignment and both index slots. Compression can only shrink
+    // a new row. An oversized row is published intact in a run of its own.
+    let mut runs = std::collections::BTreeMap::<u64, Vec<Ix>>::new();
+    old.retain(|e| {
+        let keep = !drop_all && !replaced.contains(&{ e.key });
+        if !e.in_run() { return keep; }
+        let rows = runs.entry(e.off).or_default();
+        if keep { rows.push(*e); }
+        false
+    });
+    let mut parent = Vec::new();
+    let mut retired = Vec::new();
+    let mut release = PendingRuns::default();
+    for (id, rows) in runs {
+        if !retain_code_run(dir, id, rows, &mut parent, &mut release)? { retired.push(code_run_path(dir, id)); }
+    }
+    let mut local = Vec::new();
+    // The slot histories keep PC mappings across replacements. Give them runs
+    // of their own, including the final partial run, under the same parent commit.
+    let mut code = (Vec::new(), Vec::new(), 0u64);
+    let mut maps = (Vec::new(), Vec::new(), 0u64);
+    let limit = CODE_RUN_LIMIT;
+    // When splitting a legacy store, walk its data once in file order.
+    // Partitioning its key-sorted index would revisit pages in every run.
+    old.sort_unstable_by_key(|e| e.off);
+    enum Row<T> { Old(Ix), New(T) }
+    for row in old.into_iter().map(Row::Old).chain(entries.into_iter().map(Row::New)) {
+        let (kind, len) = match &row {
+            Row::Old(e) if crate::cache::code_run_kind(e.logical_kind()) => (e.logical_kind(), e.len as u64),
+            Row::New(e) if crate::cache::code_run_kind(e.kind()) => (e.kind(), e.payload_bytes()?.len() as u64),
+            _ => {
+                match row { Row::Old(e) => parent.push(e), Row::New(e) => local.push(e) }
+                continue;
+            }
+        };
+        let cost = align8(len) + CODE_ROW_OVERHEAD;
+        if cost >= limit {
+            // Leave an existing small tail inline when a large image arrives.
+            let (old, entries) = match row { Row::Old(e) => (vec![e], Vec::new()), Row::New(e) => (Vec::new(), vec![e]) };
+            write_code_run(dir, old, from, entries, &mut parent, &mut release)?;
+            continue;
+        }
+        let (copied, added, bytes) = if kind == KIND_PC { &mut maps } else { &mut code };
+        if *bytes != 0 && *bytes + cost > limit {
+            write_code_run(dir, std::mem::take(copied), from, std::mem::take(added), &mut parent, &mut release)?;
+            *bytes = 0;
+        }
+        match row { Row::Old(e) => copied.push(e), Row::New(e) => added.push(e) }
+        *bytes += cost;
+    }
+    let (copied, added, bytes) = maps;
+    if bytes != 0 {
+        write_code_run(dir, copied, from, added, &mut parent, &mut release)?;
+    }
+    let (copied, added, bytes) = code;
+    // The parent also holds the index of every immutable run and the ledger.
+    // A table that fits in its own run may not fit in the remaining tail.
+    let indexed = copied.iter().map(|e| e.kind).chain(added.iter().map(Entry::kind))
+        .any(|k| matches!(k, KIND_CODE_KEYS | KIND_IDENT | KIND_IDENT_HEAD));
+    let mut spill_tail = bytes >= limit;
+    if indexed && !spill_tail {
+        let n = parent.len() + local.len() + copied.len() + added.len();
+        let mut size = (HEADER + 2 * INDEX_ENTRY * index_capacity(n, false)) as u64
+            + bytes - CODE_ROW_OVERHEAD * (copied.len() + added.len()) as u64;
+        size += parent.iter().filter(|e| !e.in_run()).map(|e| align8(e.len as u64)).sum::<u64>();
+        for e in &local { size += align8(e.payload_bytes()?.len() as u64); }
+        spill_tail = size > CODE_RUN_TARGET;
+    }
+    if spill_tail {
+        write_code_run(dir, copied, from, added, &mut parent, &mut release)?;
+    } else {
+        parent.extend(copied);
+        local.extend(added);
+    }
+    if let Err(e) = rewrite_file(base, dir, parent, from, local) {
+        // A rename can fail cleaning up its old name after publishing the
+        // destination. Keep the new runs if publication is ambiguous.
+        let p = current(base);
+        if !from.map_or_else(|| matches!(p.try_exists(), Ok(false)), |f| still_at(f, &p)) { release.0.clear(); }
+        return Err(e);
+    }
+    release.0.clear();
+    // Readers holding the old index still protect their files via OPEN_FILES.
+    release_runs(&retired);
+    Ok(())
+}
+
+/// Publish one physical store. The returned index describes exactly what was
+/// committed, including compression choices and any corrupt old rows dropped.
+fn rewrite_file<T: Entry>(base: &Path, dir: &Path, mut old: Vec<Ix>, from: Option<&std::fs::File>, entries: Vec<T>) -> std::io::Result<Vec<Ix>> {
+    let whole = commits_whole();
+    if whole {
+        old.sort_unstable_by_key(|e| e.off);
+    } else if old.iter().any(|e| e.kind == KIND_PC) {
+        old.sort_by_key(|e| e.kind == KIND_PC);
+    }
     let n = old.len() + entries.len();
-    let cap = (n as u32 + n as u32 / 4).max(MIN_CAP);
+    let pc_run = whole && base.file_name().and_then(|n| n.to_str()).is_some_and(is_code_run)
+        && old.first().map(|e| e.kind).or_else(|| entries.first().map(Entry::kind)) == Some(KIND_PC);
+    let cap = index_capacity(n, pc_run) as u32;
     let mut h = Header { active: 0, cap, slots: [Slot::NONE; 2] };
-    let (g, path) = next_gen(base);
+    let (g, path) = if whole { current_gen(base) } else { next_gen(base) };
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut ix = Vec::with_capacity(n);
     crate::pack::write_atomic_with(dir, &name, |f| {
         let mut off = h.data_start();
         f.seek(SeekFrom::Start(off))?;
         let mut out = std::io::BufWriter::with_capacity(64 * 1024, f);
-        let mut ix = Vec::with_capacity(n);
         if let Some(mut source) = from {
             let mut buf = [0u8; 64 * 1024];
+            // Read surviving rows in file order and skip alignment gaps in
+            // the buffer. A seek per entry would cause a store read per row.
+            let mut ahead = whole.then(|| std::io::BufReader::with_capacity(buf.len(), source));
+            let mut next = None;
             for e in old {
+                if e.in_run() { ix.push(e); continue; }
                 let at = align8(off);
                 out.write_all(&[0; 7][..(at - off) as usize])?;
-                source.seek(SeekFrom::Start(e.off))?;
+                if let Some(reader) = &mut ahead {
+                    let skip = next.and_then(|pos| e.off.checked_sub(pos));
+                    if let Some(gap) = skip.filter(|&n| n <= reader.buffer().len() as u64) {
+                        reader.seek_relative(gap as i64)?;
+                    } else {
+                        reader.seek(SeekFrom::Start(e.off))?;
+                    }
+                    next = e.off.checked_add(u64::from(e.len));
+                } else {
+                    source.seek(SeekFrom::Start(e.off))?;
+                }
                 let mut sum = Sum64::new();
                 let mut left = e.len as usize;
                 while left != 0 {
                     let n = left.min(buf.len());
-                    source.read_exact(&mut buf[..n])?;
+                    match &mut ahead {
+                        Some(reader) => reader.read_exact(&mut buf[..n])?,
+                        None => source.read_exact(&mut buf[..n])?,
+                    }
                     sum.update(&buf[..n]);
                     out.write_all(&buf[..n])?;
                     left -= n;
@@ -1733,8 +2133,10 @@ fn rewrite<T: Entry>(base: &Path, dir: &Path, old: Vec<Ix>, from: Option<&std::f
                     out.seek(SeekFrom::Start(off))?;
                 }
             }
+        } else {
+            ix.extend(old);
         }
-        for e in entries { ix.push(write_entry(&mut out, &mut off, &e)?); }
+        write_entries(&mut out, &mut off, &mut ix, entries)?;
         ix.sort_by_key(|e| e.key);
         crate::memstat::print_tag("cache rewrite", crate::memstat::Tag::CacheStore);
         let ib = encode_index(&ix);
@@ -1752,8 +2154,12 @@ fn rewrite<T: Entry>(base: &Path, dir: &Path, old: Vec<Ix>, from: Option<&std::f
         Ok(())
     })?;
     written_gen(base, g);
-    Ok(())
+    Ok(ix)
 }
+
+/// Keep a typical front-run value inside the small store's 20 MiB copy-on-write
+/// reserve, with room for metadata. A larger image always gets a run of its own.
+const WHOLE_RUN_TARGET: u64 = 16 << 20;
 
 /// A run's image store (cache.rs front_run): an ordinary store file that one process creates
 /// under a fresh name and only appends to. Payloads go past the data end with positioned writes
@@ -1933,8 +2339,11 @@ impl RunStore {
         }
         let off = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.index.len() + s.in_flight >= self.cap as usize { return Appended::Full; }
+            let count = s.index.len() + s.in_flight;
             let off = align8(s.end);
+            if count >= self.cap as usize || (commits_whole() && count != 0 && off + len as u64 > WHOLE_RUN_TARGET) {
+                return Appended::Full;
+            }
             s.end = off + len as u64;
             s.in_flight += 1;
             off
@@ -2585,11 +2994,13 @@ pub fn set_build_for_test(p: &Path, build: u64) {
 }
 
 /// A store file name this cache writes: `<crate name>-<16 hex>.rcs` (crate names: letters,
-/// digits, `_`), with or without a generation suffix (`.<g>`).
+/// digits, `_`), with or without a generation suffix (`.<g>`). The dot in
+/// `code.run` reserves a family that cannot be a Rust crate name.
 pub fn name_ours(n: &str) -> bool {
     let Some(stem) = split_gen(n).0.strip_suffix(".rcs") else { return false };
     let Some((c, h)) = stem.rsplit_once('-') else { return false };
-    !c.is_empty() && c.len() <= 128 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())
+    let family = c == "code.run" || !c.is_empty() && c.len() <= 128 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    family && h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Deletes one store file after checking it is one: a regular file with our name whose header
@@ -2599,12 +3010,19 @@ pub fn delete_checked(p: &Path) -> bool {
     if !p.file_name().is_some_and(|n| name_ours(&n.to_string_lossy())) || !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
         return false;
     }
+    // A concurrent prune can have taken its live set before this writer
+    // reserved an immutable name, then scanned the directory after its put.
+    if p.file_name().and_then(|n| n.to_str()).is_some_and(is_code_run)
+        && (LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(p))
+            || OPEN_FILES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(p))) {
+        return false;
+    }
     let Ok(mut f) = std::fs::File::open(p) else { return false };
     let mut magic = [0; 4];
     f.try_lock().is_ok() && f.read_exact(&mut magic).is_ok() && &magic == MAGIC && still_at(&f, p) && std::fs::remove_file(p).is_ok()
 }
 
-/// Summary returned by [`prune_to_budget`].
+/// Summary returned by [`prune_to_budget`] and [`prune_non_live`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneReport {
     pub bytes_before: u64,
@@ -2613,6 +3031,7 @@ pub struct PruneReport {
     pub stale_generations_removed: usize,
     pub other_build_removed: usize,
     pub lru_removed: usize,
+    pub unit_graphs_removed: usize,
 }
 
 // A generation-zero name may already be unlinked while a newer generation remains live.
@@ -2623,6 +3042,19 @@ fn canonical_store_path(p: &Path) -> Option<PathBuf> {
 /// Prune superseded, other-build, then least-recently-used stores. Keep mapped files and
 /// active runs in every pass, and the newest generation of every store in the live boot set.
 pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
+    prune_dir(dir, max_bytes, false)
+}
+
+/// Prune all non-live stores (`.rcs`, `front_graph-*`, `collected_graph-*`) and superseded
+/// `unit-graph-*` files outside the active boot set, while keeping open/mapped files, active runs,
+/// the newest generation of every live store, and active unit-graph files intact.
+pub fn prune_non_live(dir: &Path) -> PruneReport {
+    prune_dir(dir, 0, true)
+}
+
+fn prune_dir(dir: &Path, max_bytes: u64, evict_all_non_live: bool) -> PruneReport {
+    use relax_base::unit_cache::{is_unit_graph_file, is_unit_graph_tmp, live_unit_graph_files};
+
     struct Entry {
         path: PathBuf,
         base: PathBuf,
@@ -2641,6 +3073,8 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
     }
 
     let mut files: Vec<Entry> = Vec::new();
+    let mut unit_graphs: Vec<(PathBuf, u64)> = Vec::new();
+    let mut unit_graph_tmps: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
     for d in &scan_dirs {
         let Ok(rd) = std::fs::read_dir(d) else { continue };
@@ -2650,23 +3084,34 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
                 continue;
             }
             let Ok(name) = ent.file_name().into_string() else { continue };
-            if !name_ours(&name) {
+            let is_store = name_ours(&name);
+            let is_ug = !is_store && is_unit_graph_file(&name);
+            let is_ug_tmp = !is_store && !is_ug && is_unit_graph_tmp(&name);
+            if !is_store && !is_ug && !is_ug_tmp {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
             if !meta.file_type().is_file() {
                 continue;
             }
-            let (base_name, gen_num) = split_gen(&name);
-            let base = d.join(base_name);
             let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            files.push(Entry { path: p, base, gen_num, len: meta.len(), mtime });
+            if is_store {
+                let (base_name, gen_num) = split_gen(&name);
+                let base = d.join(base_name);
+                files.push(Entry { path: p, base, gen_num, len: meta.len(), mtime });
+            } else if is_ug {
+                unit_graphs.push((p, meta.len()));
+            } else {
+                unit_graph_tmps.push((p, meta.len(), mtime));
+            }
         }
     }
 
-    let bytes_before: u64 = files.iter().map(|e| e.len).sum();
+    let bytes_before: u64 = files.iter().map(|e| e.len).sum::<u64>()
+        + unit_graphs.iter().map(|(_, len)| *len).sum::<u64>()
+        + unit_graph_tmps.iter().map(|(_, len, _)| *len).sum::<u64>();
     let mut report = PruneReport { bytes_before, bytes_after: bytes_before, ..Default::default() };
-    if files.is_empty() {
+    if files.is_empty() && unit_graphs.is_empty() && unit_graph_tmps.is_empty() {
         return report;
     }
 
@@ -2677,6 +3122,7 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
     };
     let open = with_aliases(open_files());
     let live_bases = with_aliases(live());
+    let live_unit_graphs = with_aliases(live_unit_graph_files());
     let mut runs = ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     let bases: Vec<_> = runs.iter().map(|p| base_path(p)).collect();
     runs.extend(bases);
@@ -2707,6 +3153,30 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
         true
     });
 
+    // Pass 1b: remove orphaned unit-graph temps and superseded unit-graph cache files.
+    let now = std::time::SystemTime::now();
+    for (p, len, mtime) in unit_graph_tmps {
+        let stale_tmp = evict_all_non_live
+            || now.duration_since(mtime).unwrap_or_default() >= std::time::Duration::from_secs(3600);
+        if stale_tmp && std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) && std::fs::remove_file(&p).is_ok() {
+            report.bytes_after = report.bytes_after.saturating_sub(len);
+            report.files_removed += 1;
+            report.unit_graphs_removed += 1;
+        }
+    }
+    if evict_all_non_live || !live_unit_graphs.is_empty() {
+        for (p, len) in unit_graphs {
+            if !contains(&live_unit_graphs, &p)
+                && std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
+                && std::fs::remove_file(&p).is_ok()
+            {
+                report.bytes_after = report.bytes_after.saturating_sub(len);
+                report.files_removed += 1;
+                report.unit_graphs_removed += 1;
+            }
+        }
+    }
+
     // Pass 2: remove other-build / older-format `.rcs` files first (oldest first).
     files.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
     let me = this_build();
@@ -2727,10 +3197,10 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
         true
     });
 
-    // Pass 3: LRU-evict oldest non-open current-build `.rcs` files until total <= max_bytes.
-    if report.bytes_after > max_bytes {
+    // Pass 3: remove non-live current-build `.rcs` files (all on commit-change prune, else LRU to budget).
+    if evict_all_non_live || report.bytes_after > max_bytes {
         files.retain(|e| {
-            if report.bytes_after <= max_bytes || protected(e) {
+            if (!evict_all_non_live && report.bytes_after <= max_bytes) || protected(e) {
                 return true;
             }
             if delete_checked(&e.path) {
@@ -2756,7 +3226,7 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
     report
 }
 
-/// Fast, zero-mmap probe for whether store `p` (written by `this_build()`) contains a valid
+/// Probe whether store `p` (written by `this_build()`) contains a valid
 /// uncompressed entry of `expected_kind` whose payload starts with `expected_prefix`.
 pub(crate) fn has_entry_with_header(p: &Path, expected_kind: u32, expected_prefix: &[u8]) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else { return false };
@@ -2773,6 +3243,13 @@ pub(crate) fn has_entry_with_header(p: &Path, expected_kind: u32, expected_prefi
         let end = h.slots[k as usize].end;
         let mut head = vec![0u8; expected_prefix.len()];
         for e in ix {
+            if e.kind == expected_kind && e.in_run() {
+                let path = code_run_path(p.parent()?, e.off);
+                let Some(run) = Store::open_file(&path, false, None).filter(|r| r.build == this_build()) else { continue };
+                if run.row_of(&e).and_then(|i| run.get_unchecked_at(i, e.key))
+                    .is_some_and(|(_, p)| p.starts_with(expected_prefix)) { return Some(true); }
+                continue;
+            }
             if e.kind == expected_kind
                 && (e.len as usize) >= expected_prefix.len()
                 && e.off.checked_add(e.len as u64).is_some_and(|x| x <= end)
@@ -2823,10 +3300,256 @@ pub(crate) mod tests {
     pub(crate) fn first_read_checks() -> u64 { CHECKS.n.load(Ordering::Relaxed) }
 
     #[test]
+    fn whole_file_replacements_preserve_held_readers_and_bound_disk_use() {
+        isolated_test!(whole_file_replacements_preserve_held_readers_and_bound_disk_use);
+        let _whole = whole_file_commits();
+        let dir = tmpdir("whole-replace");
+        let p = dir.join("app-0000000000000001.rcs");
+        let entry = |key, b| NewEntry { key, kind: 1, payload: vec![b; 16384] };
+        append(&p, vec![entry(1, 1), entry(2, 2)], false).unwrap();
+        let numbered = gen_path(&p, 3);
+        std::fs::rename(&p, &numbered).unwrap();
+        let first = Store::open(&p).unwrap();
+        let held = std::fs::File::open(&numbered).unwrap();
+        let old_index = Box::leak(first.index.to_vec().into_boxed_slice());
+        let old_len = first.file_len();
+        for b in 3..12 {
+            append(&p, vec![entry(1, b)], false).unwrap();
+            let next = Store::open(&p).unwrap();
+            assert_eq!(next.get_checked(1).unwrap().1.as_ref(), &[b; 16384]);
+            assert_eq!(next.get_checked(2).unwrap().1.as_ref(), &[2; 16384]);
+            assert_eq!(next.file_len(), old_len, "only live bytes are retained");
+            assert_eq!(current(&p), numbered);
+            assert!(!gen_path(&p, 4).exists());
+        }
+        assert_eq!(first.get_checked(1).unwrap().1.as_ref(), &[1; 16384]);
+        assert!(Store::open_certified(&p, old_index, first.generation).is_none());
+        let old = map_store(&numbered, &held, old_len).unwrap();
+        assert_eq!(&old[..], &first.data[..], "mapping follows the descriptor across rename");
+
+        let before = std::fs::read(&numbered).unwrap();
+        let invalid = NewEntry { key: 1, kind: KIND_LZ4, payload: vec![0] };
+        assert!(append(&p, vec![entry(0, 3), invalid], false).is_err());
+        assert_eq!(std::fs::read(&numbered).unwrap(), before);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whole_file_merge_reads_interleaved_rows_across_buffers() {
+        isolated_test!(whole_file_merge_reads_interleaved_rows_across_buffers);
+        let _whole = whole_file_commits();
+        let dir = tmpdir("whole-buffered");
+        let p = dir.join("app-0000000000000001.rcs");
+        let entry = |key, b| NewEntry { key, kind: 1, payload: vec![b; 3003 + key as usize] };
+        append(&p, (0..64).step_by(2).map(|k| entry(k, k as u8)).collect(), false).unwrap();
+        append(&p, (1..64).step_by(2).map(|k| entry(k, k as u8)).collect(), false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        append(&p, vec![entry(8, 77)], false).unwrap();
+        let merged = Store::open(&p).unwrap();
+        assert_eq!(merged.index.len(), 64);
+        for k in 0..64 {
+            let b = if k == 8 { 77 } else { k as u8 };
+            assert_eq!(merged.get_checked(k).unwrap().1, entry(k, b).payload.as_slice());
+        }
+        drop(merged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whole_file_pc_rows_keep_only_their_immutable_leaf() {
+        isolated_test!(whole_file_pc_rows_keep_only_their_immutable_leaf);
+        use std::sync::Arc;
+        let _whole = whole_file_commits();
+        let dir = tmpdir("pc-leaf");
+        let p = dir.join("app-0000000000000001.rcs");
+        let rows = |byte| vec![
+            NewEntry { key: 1, kind: KIND_PC, payload: vec![byte; 512] },
+            NewEntry { key: 2, kind: crate::cache::KIND_CODE, payload: vec![byte; 64] },
+            NewEntry { key: 3, kind: KIND_PC, payload: vec![byte; 512] },
+        ];
+        append(&p, rows(7), false).unwrap();
+        let parent = Arc::new(Store::open(&p).unwrap());
+        let weak = Arc::downgrade(&parent);
+        assert_eq!(parent.runs.len(), 1);
+        assert!(!parent.index[1].in_run());
+        assert!(parent.pc_mapping(1, 511).is_none());
+        assert!(parent.pc_mapping(2, 64).is_none());
+        payload_reads();
+        let (held, bytes) = parent.pc_mapping(1, 512).unwrap();
+        let old_ptr = bytes.as_ptr();
+        assert_eq!(payload_reads(), 0);
+        assert!(Arc::ptr_eq(&held, &parent.pc_mapping(3, 512).unwrap().0));
+        assert!(held.runs.is_empty() && held.index.iter().all(|e| e.kind == KIND_PC));
+        assert_eq!(held.file_len(), (HEADER + 4 * INDEX_ENTRY + 1024) as u64);
+        drop(parent);
+        assert!(weak.upgrade().is_none());
+
+        append(&p, rows(9), false).unwrap();
+        let current = Arc::new(Store::open(&p).unwrap());
+        prune_non_live(&dir);
+        let (new, bytes) = current.pc_mapping(1, 512).unwrap();
+        assert_ne!(new.path, held.path);
+        assert_eq!(bytes, &[9; 512]);
+        let old = held.get_mapped_checked(1).unwrap().1;
+        assert_eq!(old.as_ptr(), old_ptr);
+        assert_eq!(old, &[7; 512]);
+        let path = held.path.clone();
+        drop(held);
+        prune_non_live(&dir);
+        assert!(!path.exists() && new.path.exists());
+        drop((new, current));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(all(feature = "makepados", makepad_os)))]
+    #[test]
+    fn desktop_pc_rows_group_and_import_into_whole_file_store() {
+        isolated_test!(desktop_pc_rows_group_and_import_into_whole_file_store);
+        use std::sync::Arc;
+        let dir = tmpdir("pc-inline");
+        let p = dir.join("app-0000000000000001.rcs");
+        let row = |key| NewEntry { key, kind: if key % 2 == 0 { KIND_PC } else { crate::cache::KIND_CODE }, payload: vec![key as u8; 32] };
+        append(&p, (0..4).map(row).collect(), false).unwrap();
+        append(&p, (4..8).map(row).collect(), false).unwrap();
+        let desktop = Arc::new(Store::open(&p).unwrap());
+        assert_eq!(desktop.index[6].off - desktop.index[4].off, 32);
+        assert!(Arc::ptr_eq(&desktop, &desktop.pc_mapping(6, 32).unwrap().0));
+        drop(desktop);
+        // Force a rewrite with both retained and new maps.
+        append(&p, (8..=u128::from(MIN_CAP)).map(row).collect(), false).unwrap();
+        let desktop = Store::open(&p).unwrap();
+        let offsets: Vec<_> = desktop.index.iter().filter(|e| e.kind == KIND_PC).map(|e| e.off).collect();
+        assert!(offsets.windows(2).all(|w| w[1] == w[0] + 32));
+        drop(desktop);
+
+        let _whole = whole_file_commits();
+        let imported = Arc::new(Store::open(&p).unwrap());
+        assert!(imported.pc_mapping(6, 32).is_none(), "copy an imported inline map after checking it");
+        assert_eq!(imported.get_mapped_checked(6), Some((KIND_PC, &[6; 32][..])));
+        drop(imported);
+        append(&p, vec![row(1)], false).unwrap();
+        let migrated = Arc::new(Store::open(&p).unwrap());
+        assert_eq!(migrated.pc_mapping(6, 32).unwrap().1, &[6; 32]);
+        drop(migrated);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whole_file_code_runs_compact_without_invalidating_held_readers() {
+        isolated_test!(whole_file_code_runs_compact_without_invalidating_held_readers);
+        let _whole = whole_file_commits();
+        let dir = tmpdir("whole-code-compact");
+        let p = dir.join("app-0000000000000001.rcs");
+        let entry = |key, kind, n| NewEntry { key, kind, payload: vec![key as u8; n] };
+        use crate::cache::{KIND_CODE, KIND_LEDGER, KIND_MANIFEST};
+        append(&p, vec![entry(1, KIND_CODE, 4096), entry(2, KIND_MANIFEST, 6 << 20),
+            entry(3, KIND_MANIFEST, 3 << 20), entry(4, KIND_LEDGER, 24)], false).unwrap();
+        let first = Store::open(&p).unwrap();
+        assert_eq!(first.runs.len(), 1);
+        let run = first.runs.values().next().unwrap();
+        assert!(run.file_len() < CODE_RUN_TARGET && first.file_len() < 4 << 20);
+        assert!(!first.index[3].in_run(), "the ledger stays in the parent");
+        let old_path = run.path.clone();
+        let mut scratch = Vec::new();
+        assert_eq!(first.checked_code_at(0, 1, &mut scratch).unwrap(), &[1; 4096]);
+        append(&p, vec![entry(5, KIND_CODE, 512)], false).unwrap();
+        let second = Store::open_reusing(&p, Some(&first)).unwrap();
+        assert_eq!(second.runs[&first.index[0].off].path, old_path);
+        #[cfg(unix)]
+        assert!(std::sync::Arc::ptr_eq(&second.runs[&first.index[0].off], run));
+        assert_eq!(second.get_payload_checked(5).unwrap().1.as_ref(), &[5; 512]);
+        drop(second);
+
+        // Only a compressed code row remains in the first run. Compact it to
+        // a new name, keeping the old mapping through an aggressive prune.
+        append(&p, vec![entry(2, KIND_REMOVED, 0)], false).unwrap();
+        let compact = Store::open(&p).unwrap();
+        assert!(compact.get(2).is_none());
+        let new_run = compact.runs.values().next().unwrap();
+        assert!(new_run.file_len() < 64 << 10);
+        assert_ne!(new_run.path, old_path);
+        assert_eq!(compact.checked_code_at(0, 1, &mut scratch).unwrap(), &[1; 4096]);
+        prune_non_live(&dir);
+        assert!(old_path.exists());
+        assert_eq!(first.get_mapped_checked(2).unwrap().1.len(), 6 << 20);
+        drop(first);
+        prune_non_live(&dir);
+        assert!(!old_path.exists() && new_run.path.exists());
+        drop(compact);
+
+        append(&p, vec![entry(9, KIND_CODE, 64)], true).unwrap();
+        prune_non_live(&dir);
+        let reset = Store::open(&p).unwrap();
+        assert_eq!(reset.index.len(), 1);
+        assert_eq!(reset.get_payload_checked(9).unwrap().1.as_ref(), &[9; 64]);
+        assert!(stores_with_prefix(&dir, "code.run-").is_empty());
+        drop(reset);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whole_file_code_runs_oversized_missing_and_corrupt_rows() {
+        isolated_test!(whole_file_code_runs_oversized_missing_and_corrupt_rows);
+        let _whole = whole_file_commits();
+        let dir = tmpdir("whole-code-large");
+        let p = dir.join("app-0000000000000002.rcs");
+        let large = CODE_RUN_TARGET as usize + 1;
+        let big = NewEntry { key: 1, kind: crate::cache::KIND_MANIFEST, payload: vec![7; large] };
+        let small = NewEntry { key: 2, kind: crate::cache::KIND_CODE, payload: vec![8; 64] };
+        append(&p, vec![big, small], false).unwrap();
+        let st = Store::open(&p).unwrap();
+        let run = st.runs.values().next().unwrap();
+        assert_eq!(run.index.len(), 1);
+        assert!(run.file_len() > CODE_RUN_TARGET && st.file_len() < 64 << 10);
+        assert_eq!(st.get_mapped_checked(1).unwrap().1.len(), large);
+        let (path, off) = (run.path.clone(), run.index[0].off);
+        drop(st);
+        assert!(has_entry_with_header(&p, crate::cache::KIND_MANIFEST, &[7; 8]));
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(off + large as u64 - 1)).unwrap();
+        f.write_all(&[0]).unwrap();
+        drop(f);
+        let corrupt = Store::open(&p).unwrap();
+        assert!(corrupt.get(1).is_none() && corrupt.get_mapped_checked(1).is_none());
+        drop(corrupt);
+        std::fs::remove_file(&path).unwrap();
+        let missing = Store::open(&p).unwrap();
+        assert!(!missing.has_entry(1, crate::cache::KIND_MANIFEST));
+        assert!(!missing.is_active_slot());
+        assert_eq!(missing.get_checked(2).unwrap().1, &[8; 64]);
+        assert!(!has_entry_with_header(&p, crate::cache::KIND_MANIFEST, &[7; 8]));
+        drop(missing);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn whole_file_run_rolls_over_by_bytes_but_accepts_large_images() {
+        isolated_test!(whole_file_run_rolls_over_by_bytes_but_accepts_large_images);
+        let _whole = whole_file_commits();
+        let dir = tmpdir("whole-roll");
+        let run = RunStore::create(&dir, "front_run", 32).unwrap();
+        let large = WHOLE_RUN_TARGET as usize + 1;
+        // An empty run offers even an oversized record to the writer. Interrupt
+        // before filling it so the test stays small.
+        assert!(matches!(run.append(1, 6, large, &|_| Err(std::io::Error::other("cut"))), Appended::Failed(_)));
+        let run = RunStore::create(&dir, "front_run", 32).unwrap();
+        assert!(matches!(run.append(2, 6, 3, &|out| out.write_all(b"old")), Appended::Done(..)));
+        assert!(matches!(run.append(3, 6, large, &|_| panic!("must roll over first")), Appended::Full));
+        run.commit().unwrap();
+        assert_eq!(Store::open(&run.path).unwrap().index.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn whole_file_checksum_single_worker() {
         isolated_test!(whole_file_checksum_single_worker);
         assert_eq!(checksum_workers((1 << 20) - 1, 4), 1);
-        if !cfg!(feature = "makepados") {
+        if !cfg!(all(feature = "makepados", makepad_os)) {
             assert_eq!(checksum_workers(1 << 20, 4), 4);
         }
         let _whole = whole_file_commits();
@@ -3093,12 +3816,13 @@ pub(crate) mod tests {
         let p = d.join("check-0000000000000001.rcs");
         let check = d.join("check-0000000000000002.rcs");
         // This block saves a few bytes, less than the required 10% including its frame.
-        let barely = (0u8..128).chain([0; 20]).collect::<Vec<_>>();
+        assert_eq!(COMPRESS_MIN_BYTES, if cfg!(feature = "makepados") { 256 } else { 128 });
+        let barely = (0..COMPRESS_MIN_BYTES).map(|i| i as u8).chain([0; 20]).collect::<Vec<_>>();
         let encoded = relax_base::lz4::compress_framed(&barely).len();
         assert!(encoded < barely.len() && encoded * 10 >= barely.len() * 9);
         let entries = || vec![
-            NewEntry { key: 1, kind: crate::cache::KIND_CODE, payload: vec![0x31; 128] },
-            NewEntry { key: 2, kind: crate::cache::KIND_CODE, payload: vec![0x32; 127] },
+            NewEntry { key: 1, kind: crate::cache::KIND_CODE, payload: vec![0x31; COMPRESS_MIN_BYTES] },
+            NewEntry { key: 2, kind: crate::cache::KIND_CODE, payload: vec![0x32; COMPRESS_MIN_BYTES - 1] },
             NewEntry { key: 3, kind: crate::cache::KIND_CODE, payload: (0..=255).collect() },
             NewEntry { key: 4, kind: 6, payload: vec![0x34; 256] },
             NewEntry { key: 5, kind: crate::cache::KIND_LEDGER, payload: barely.clone() },
@@ -3137,17 +3861,17 @@ pub(crate) mod tests {
         let mut changed = originals;
         changed[0].payload[0] ^= 1;
         assert!(!st.holds_exactly(&changed, &[]), "same logical length, different contents");
-        append(&check, vec![NewEntry { key: 1, kind: 1, payload: vec![0x31; 128] }], false).unwrap();
+        append(&check, vec![NewEntry { key: 1, kind: 1, payload: vec![0x31; COMPRESS_MIN_BYTES] }], false).unwrap();
         let check_store = Store::open(&check).unwrap();
-        assert_eq!(check_store.get_mapped_checked(1).unwrap().1, &[0x31; 128]);
+        assert_eq!(check_store.get_mapped_checked(1).unwrap().1, &[0x31; COMPRESS_MIN_BYTES]);
         drop((st, check_store));
-        append(&p, vec![NewEntry { key: 6, kind: crate::cache::KIND_LEDGER, payload: vec![0x31; 128] }], false).unwrap();
+        append(&p, vec![NewEntry { key: 6, kind: crate::cache::KIND_LEDGER, payload: vec![0x31; COMPRESS_MIN_BYTES] }], false).unwrap();
         let mut merge = |disk: Option<&[u8]>| {
-            assert_eq!(disk, Some(&[0x31; 128][..]), "the ledger merge sees logical bytes");
-            Some(NewEntry { key: 6, kind: crate::cache::KIND_LEDGER, payload: vec![0x41; 128] })
+            assert_eq!(disk, Some(&[0x31; COMPRESS_MIN_BYTES][..]), "the ledger merge sees logical bytes");
+            Some(NewEntry { key: 6, kind: crate::cache::KIND_LEDGER, payload: vec![0x41; COMPRESS_MIN_BYTES] })
         };
         assert!(append_ledgered(&p, vec![], 6, &mut merge).unwrap().is_none());
-        assert_eq!(Store::open(&p).unwrap().get_payload_checked(6).unwrap().1.as_ref(), &[0x41; 128]);
+        assert_eq!(Store::open(&p).unwrap().get_payload_checked(6).unwrap().1.as_ref(), &[0x41; COMPRESS_MIN_BYTES]);
         let header = 23u32.to_le_bytes();
         let body = [header.as_slice(), &[0x51; 512]].concat();
         for (key, kind) in [(7, crate::cache::KIND_LEDGER), (8, 6)] {
@@ -3399,6 +4123,10 @@ pub(crate) mod tests {
     #[test]
     fn names() {
         assert!(name_ours("makepad_widgets-0123456789abcdef.rcs"));
+        assert!(name_ours("code.run-8123456789abcdef.rcs"));
+        assert!(name_ours("code_run-8123456789abcdef.rcs"));
+        assert!(!is_code_run("code_run-8123456789abcdef.rcs"));
+        assert!(!name_ours("other.run-8123456789abcdef.rcs"));
         assert!(!name_ours("x.rcs"));
         assert!(!name_ours("a-b-0123456789abcdeg.rcs"));
         assert!(!name_ours("../a-0123456789abcdef.rcs"));
@@ -3832,5 +4560,798 @@ pub(crate) mod tests {
 
         drop((pinned_gen1, pinned_live));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn prune_non_live_cleans_superseded_commit_stores_and_unit_graphs_keeping_live_set() {
+        isolated_test!(prune_non_live_cleans_superseded_commit_stores_and_unit_graphs_keeping_live_set);
+        let d = tmpdir("prune-non-live");
+        let cache = d.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let entry = |key| vec![NewEntry { key, kind: 1, payload: vec![key as u8; 4096] }];
+
+        // Old-commit stores left over on disk from a previous git tree (not in LIVE / OPEN).
+        let dead_crate = d.join("oldcrate-0000000000000001.rcs");
+        let dead_front = d.join("front_graph-0000000000000002.rcs");
+        let dead_collected = d.join("collected_graph-0000000000000003.rcs");
+        for (i, p) in [&dead_crate, &dead_front, &dead_collected].into_iter().enumerate() {
+            append(p, entry(i as u128 + 1), false).unwrap();
+        }
+        // Clear LIVE to simulate files written by an earlier boot/process.
+        if let Some(paths) = LIVE.lock().unwrap().as_mut() {
+            for p in [&dead_crate, &dead_front, &dead_collected] {
+                paths.remove(p);
+            }
+        }
+        // Opening the old front_graph unmarked (like `recipe.base` during incremental rebuild)
+        // must NOT mark it live once closed.
+        let base_handle = Store::open_unmarked(&dead_front).unwrap();
+        drop(base_handle);
+
+        // New-commit live boot set: crate store, front_graph, collected_graph, active run, open store.
+        let live_crate = d.join("livecrate-0000000000000010.rcs");
+        let live_front = d.join("front_graph-0000000000000011.rcs");
+        let live_collected = d.join("collected_graph-0000000000000012.rcs");
+        append(&live_crate, entry(10), false).unwrap();
+        append(&live_front, entry(11), false).unwrap();
+        append(&live_collected, entry(12), false).unwrap();
+        // A store this process maps (OPEN_FILES) stays even once it is no longer live.
+        let open_store = d.join("openonly-0000000000000013.rcs");
+        append(&open_store, entry(13), false).unwrap();
+        let open_guard = Store::open(&open_store).unwrap();
+        if let Some(paths) = LIVE.lock().unwrap().as_mut() {
+            paths.remove(&open_store);
+        }
+        let active_run = RunStore::create(&d, "front_run", 7).unwrap();
+
+        // Unit-graph files under `<dir>/cache`: one active, one superseded from an old commit, one stale `.tmp`.
+        let active_ug = cache.join("unit-graph-aaaaaaaaaaaaaaaa.bin");
+        let dead_ug = cache.join("unit-graph-bbbbbbbbbbbbbbbb.bin");
+        let dead_ug_tmp = cache.join("unit-graph-cccccccccccccccc.1.1.0.tmp");
+        let unrelated = cache.join("keep-me.bin");
+        std::fs::write(&active_ug, b"RLXUG002active").unwrap();
+        std::fs::write(&dead_ug, b"RLXUG002stale-commit").unwrap();
+        std::fs::write(&dead_ug_tmp, b"partial-tmp").unwrap();
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        relax_base::unit_cache::mark_unit_graph_live(&active_ug);
+
+        // First confirm prune_to_budget with a huge budget also prunes superseded unit-graphs
+        // when a live unit-graph is recorded, without touching unrelated files.
+        let huge = prune_to_budget(&d, u64::MAX);
+        assert_eq!(huge.unit_graphs_removed, 1, "superseded unit-graph .bin pruned even under budget");
+        assert!(!dead_ug.exists());
+        assert!(active_ug.is_file());
+        assert!(dead_crate.is_file(), "under budget, non-live .rcs waits for prune_non_live");
+
+        // Re-create dead unit-graph .bin and run commit-change prune_non_live.
+        std::fs::write(&dead_ug, b"RLXUG002stale-commit").unwrap();
+        let report = prune_non_live(&d);
+        assert_eq!(report.lru_removed, 3, "dead crate + front_graph + collected_graph removed");
+        assert_eq!(report.unit_graphs_removed, 2, "dead unit-graph .bin and .tmp removed");
+        assert_eq!(report.files_removed, 5);
+        assert!(!dead_crate.exists() && !dead_front.exists() && !dead_collected.exists());
+        assert!(!dead_ug.exists() && !dead_ug_tmp.exists());
+
+        // Every live/open/active store, active unit-graph, and unrelated file survives intact.
+        assert!(live_crate.is_file());
+        assert!(live_front.is_file());
+        assert!(live_collected.is_file());
+        assert!(open_store.is_file());
+        assert!(active_run.path.is_file());
+        assert!(active_ug.is_file());
+        assert!(unrelated.is_file());
+
+        drop((open_guard, active_run));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+// The code pool owns no front Store, generation list or build pin. Keep the
+// authority per root for the whole run, including across app/domain teardown.
+use crate::cache::pool_desktop::DesktopPool;
+use crate::cache::pool_publish::PoolPublisher;
+use std::sync::Arc;
+
+static DESKTOP_POOLS: std::sync::Mutex<Vec<(PathBuf, Arc<PoolPublisher<DesktopPool>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Prepare the cold reader under the launch lease. Both the desktop and
+/// PAL backends detach open handles with their lengths, so demand never
+/// consults a path or the current selector again.
+pub fn detach_pack<B: crate::cache::pool_runtime::LiveBackend>(
+    pin: &crate::cache::pool_runtime::PoolGenerationLease<PoolPublisher<B>>,
+    pack: relax_pool_wire::page::BlockPack, cancel: &dyn relax_pool_wire::Cancel,
+) -> Result<crate::cache::pool_pack::DetachedPack, crate::cache::pool_pack::PoolOpError> {
+    use relax_pool_wire::{PoolFile, PoolFileKind, WireError};
+    crate::cache::pool_io::check_cancel(cancel)?;
+    let (pool, lease) = pin.backend();
+    let file = PoolFile { kind: PoolFileKind::Pack, id: pack.entry.pack_id };
+    if lease.file_len(file)? != pack.entry.file_len {
+        return Err(WireError::Invalid { field: "detached pack length" }.into());
+    }
+    crate::cache::pool_pack::DetachedPack::open(pack, pool.detach(lease, &[file])?, cancel)
+}
+
+/// Open the writable authority. Read-only and verify readers use DesktopPool directly.
+pub fn desktop_pool(root: &Path) -> Result<Arc<PoolPublisher<DesktopPool>>, String> {
+    let backend = DesktopPool::open(root, crate::cache::Mode::On)?;
+    let path = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut pools = DESKTOP_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, p)) = pools.iter().find(|(k, _)| k == &path) { return Ok(p.clone()) }
+    let pool = Arc::new(PoolPublisher::new(backend));
+    pools.push((path, pool.clone()));
+    Ok(pool)
+}
+
+/// Reopen after an uncertain rename. Keep the old authority frozen for any
+/// outstanding clients. Never hold the registry lock across disk I/O.
+pub fn recover_desktop_pool(root: &Path, cancel: &dyn relax_pool_wire::Cancel) -> Result<Arc<PoolPublisher<DesktopPool>>, String> {
+    let old = desktop_pool(root)?;
+    if !old.is_frozen() { return Ok(old) }
+    let fresh = Arc::new(old.recover(cancel)?);
+    let mut pools = DESKTOP_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, slot)) = pools.iter_mut().find(|(_, p)| Arc::ptr_eq(p, &old)) else {
+        drop(pools);
+        return desktop_pool(root);
+    };
+    *slot = fresh.clone();
+    Ok(fresh)
+}
+
+#[cfg(feature = "makepados")]
+static OS_POOL: std::sync::OnceLock<Arc<PoolPublisher<pool_pal::PoolStore>>> = std::sync::OnceLock::new();
+
+/// One authority for the boot-scoped PAL namespace. A failed Store is writable
+/// again only after remount. The JIT host passes its pinned source_versions pair.
+#[cfg(feature = "makepados")]
+pub fn makepados_pool() -> &'static Arc<PoolPublisher<pool_pal::PoolStore>> {
+    OS_POOL.get_or_init(|| crate::zone_alloc::kept_with(|| Arc::new(pool_pal::publisher())))
+}
+
+// Keep the PAL file path testable without linking the kernel's hold/publish ABI.
+#[cfg(any(feature = "makepados", test))]
+mod pool_pal_files {
+    use crate::cache::pool_io::{pool_error, read_exact_at, PoolLayout};
+    use crate::pack::Bytes;
+    use relax_pool_wire::{checked_range, MappedBytes, PoolError, PoolFile};
+    use relax_session::sync::Mutex;
+    use std::collections::VecDeque;
+    use std::fs::File;
+    use std::sync::{Arc, OnceLock, Weak};
+
+    // Bound only idle descriptor retention. Detached readers and mappings
+    // keep their own references and can outlive eviction or collection.
+    const KEEP_OPEN: usize = 32;
+
+    #[derive(Default)]
+    pub(super) struct OpenFiles(Mutex<VecDeque<Arc<Slot>>>);
+
+    struct Slot {
+        key: PoolFile,
+        opened: OnceLock<Result<Arc<OpenFile>, PoolError>>,
+    }
+
+    pub(super) struct OpenFile {
+        file: File,
+        pub(super) len: u64,
+        map: OnceLock<Mutex<Weak<Bytes>>>,
+    }
+
+    impl OpenFiles {
+        // A PoolFile is the complete path within this pool. Only the thread
+        // opening a new slot formats it, outside the cache lock.
+        pub(super) fn open(&self, layout: &PoolLayout, key: PoolFile) -> Result<Arc<OpenFile>, PoolError> {
+            let _kept = crate::zone_alloc::kept();
+            let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = match files.iter().position(|s| s.key == key) {
+                Some(i) => files.remove(i).unwrap(),
+                None => Arc::new(Slot { key, opened: OnceLock::new() }),
+            };
+            let evicted = if files.len() == KEEP_OPEN { files.pop_back() } else { None };
+            files.push_front(slot.clone());
+            drop(files);
+            drop(evicted);
+
+            let result = slot.opened.get_or_init(|| {
+                let file = File::open(layout.file(key)).map_err(pool_error)?;
+                let len = file.metadata().map_err(pool_error)?.len();
+                Ok(Arc::new(OpenFile { file, len, map: OnceLock::new() }))
+            });
+            if result.is_err() {
+                // Retry a transient failure next time, without removing a
+                // replacement installed after this slot was invalidated.
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !Arc::ptr_eq(s, &slot));
+            }
+            result.clone()
+        }
+
+        pub(super) fn invalidate(&self, key: PoolFile) {
+            let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = files.iter().position(|s| s.key == key).and_then(|i| files.remove(i));
+            drop(files);
+            drop(removed);
+        }
+    }
+
+    impl OpenFile {
+        pub(super) fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), PoolError> {
+            let end = checked_range(offset, out.len() as u64, self.len, "pool read")?;
+            // Share a live view for ranges. Leave whole reads to the PAL
+            // for its record CRC, and never wait for or create a mapping.
+            if out.len() as u64 != self.len {
+                if let Some(bytes) = self.map.get().and_then(|m| m.try_lock().ok()?.upgrade()) {
+                    out.copy_from_slice(&bytes[offset as usize..end as usize]);
+                    return Ok(());
+                }
+            }
+            read_exact_at(&self.file, offset, out).map_err(pool_error)
+        }
+
+        pub(super) fn map(&self) -> Option<Arc<dyn MappedBytes>> {
+            let len = usize::try_from(self.len).ok()?;
+            if len > isize::MAX as usize { return None; }
+            let _kept = crate::zone_alloc::kept();
+            let mut slot = self.map.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = slot.upgrade() { return Some(map); }
+            // PAL snapshots and immutable pool files never shrink. Map the
+            // same handle whose length was checked, and share the owning
+            // view without retaining an unused mapping in the cache.
+            let (Some(bytes), _) = crate::pack::map_range(&self.file, 0, len)? else { return None };
+            let map = Arc::new(bytes);
+            *slot = Arc::downgrade(&map);
+            Some(map)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use relax_pool_wire::{FileId16, PoolFileKind};
+        use std::fs;
+
+        fn layout() -> PoolLayout {
+            let root = std::env::temp_dir().join(format!("relax-pool-pal-{}-{}", std::process::id(), crate::pack::nonce()));
+            let layout = PoolLayout::new(&root);
+            for kind in [PoolFileKind::Pack, PoolFileKind::Index] { fs::create_dir_all(layout.kind_dir(kind)).unwrap(); }
+            layout
+        }
+
+        #[test]
+        fn pool_store_shares_handles_and_maps_until_replaced() {
+            let layout = layout();
+            let files = OpenFiles::default();
+            let key = PoolFile { kind: PoolFileKind::Index, id: FileId16([1; 16]) };
+            let path = layout.file(key);
+            assert!(matches!(files.open(&layout, key), Err(PoolError::NotFound)));
+            let data: Vec<_> = (0..32773).map(|i| (i * 13) as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let opened = files.open(&layout, key).unwrap();
+            let mut prefix = [0; 8];
+            opened.read_at(0, &mut prefix).unwrap();
+            assert_eq!(prefix, data[..8]);
+            assert!(opened.map.get().is_none(), "a range read must not map the whole file");
+            let map = opened.map().unwrap();
+            assert_eq!(map.as_ref().as_ref(), data);
+            let check = |offset: usize| {
+                let f = files.open(&layout, key).unwrap();
+                assert!(Arc::ptr_eq(&f, &opened));
+                assert!(Arc::ptr_eq(&f.map().unwrap(), &map));
+                let mut out = [0; 8];
+                f.read_at(offset as u64, &mut out).unwrap();
+                assert_eq!(out, data[offset..offset + 8]);
+            };
+            std::thread::scope(|s| {
+                for offset in [0, 4093, 8189, 16381, 32765] { s.spawn(move || check(offset)); }
+            });
+            opened.read_at(opened.len, &mut []).unwrap();
+            assert!(opened.read_at(opened.len, &mut [0]).is_err());
+            assert!(opened.read_at(u64::MAX, &mut [0]).is_err());
+
+            // Replace, never truncate a mapped file. A reader of the old
+            // snapshot keeps its bytes even after both descriptors close.
+            let next = layout.root().join("next");
+            fs::write(&next, b"new").unwrap();
+            fs::rename(next, &path).unwrap();
+            files.invalidate(key);
+            drop(opened);
+            let replacement = files.open(&layout, key).unwrap();
+            assert_eq!(replacement.len, 3);
+            let new = replacement.map().unwrap();
+            assert_eq!(new.as_ref().as_ref(), b"new");
+            let weak = Arc::downgrade(&new);
+            drop(new);
+            assert!(weak.upgrade().is_none(), "an idle descriptor must not pin mapped pages");
+            replacement.read_at(1, &mut prefix[..2]).unwrap();
+            assert_eq!(&prefix[..2], b"ew");
+            drop(replacement);
+            fs::remove_file(&path).unwrap();
+            files.invalidate(key);
+            assert!(matches!(files.open(&layout, key), Err(PoolError::NotFound)));
+            drop(files);
+            assert_eq!(map.as_ref().as_ref(), data);
+            drop(map);
+            fs::remove_dir_all(layout.root()).unwrap();
+        }
+
+        #[test]
+        fn pool_store_eviction_preserves_live_readers() {
+            let layout = layout();
+            let files = OpenFiles::default();
+            let pack = |i| PoolFile { kind: PoolFileKind::Pack, id: FileId16([i; 16]) };
+            let index = PoolFile { kind: PoolFileKind::Index, ..pack(0) };
+            fs::write(layout.file(index), []).unwrap();
+            let first = files.open(&layout, index).unwrap();
+            assert!(first.map().is_none());
+            for i in 0..KEEP_OPEN as u8 {
+                fs::write(layout.file(pack(i)), [i]).unwrap();
+                assert_eq!(files.open(&layout, pack(i)).unwrap().len, 1);
+            }
+            assert_eq!(Arc::strong_count(&first), 1);
+            first.read_at(0, &mut []).unwrap();
+            let last = Arc::downgrade(&files.open(&layout, pack(KEEP_OPEN as u8 - 1)).unwrap());
+            assert!(last.upgrade().is_some());
+            drop(files);
+            assert!(last.upgrade().is_none());
+            drop(first);
+            fs::remove_dir_all(layout.root()).unwrap();
+        }
+    }
+}
+
+// The compiler's makepados feature is also checked without the kernel's custom cfg.
+#[cfg(feature = "makepados")]
+pub mod pool_pal {
+    use super::pool_pal_files::OpenFiles;
+    use crate::cache::pool_gc::{self, parse_file_name, CollectBackend, CollectSession, Debris, GcPolicy, GcReport, PoolScan};
+    use crate::cache::pool_desktop::IndexSpan;
+    use crate::cache::pool_io::{check_cancel, compare_stream, pool_error, PoolLayout};
+    use crate::cache::pool_pack::{MutationGate, PoolOpError};
+    use crate::cache::pool_live::ReadFile;
+    use crate::cache::pool_publish::{write_parts, PoolBackend, PoolPublisher, StageFill, StageWriter, STAGE_CHUNK};
+    use crate::cache::pool_runtime::LiveBackend;
+    use relax_pool_wire::{Cancel, MappedBytes, PoolError, PoolFile, PoolFileKind, PoolLease, PoolReader, PoolStager, PublishOutcome,
+        SelectorV2, SourceFence, StageOutcome, WireError, WireReader, SELECTOR_LEN};
+    use relax_session::sync::Mutex;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::{Arc, Weak};
+
+    const POOL: &[u8] = b"/cache/code/selector.bin";
+    const LEASE: u32 = 1;
+    const CLAIM: u32 = 2;
+    const COLLECT: u32 = 3;
+
+    // PAL v20 StoreHold and StorePublishResult (os/abi). The compiler does
+    // not depend on the kernel. Keep the explicit padding and size checks.
+    #[repr(C)]
+    struct HoldResult {
+        handle: u64,
+        len: u32,
+        pad: u32,
+        selector: [u8; SELECTOR_LEN],
+    }
+
+    #[repr(C)]
+    struct PublishResult {
+        generation: u64,
+        store_seq: u64,
+        source_seq: u64,
+        len: u32,
+        pad: u32,
+        observed: [u8; SELECTOR_LEN],
+    }
+
+    const _: () = assert!(std::mem::size_of::<HoldResult>() == 208 && std::mem::size_of::<PublishResult>() == 224);
+
+    #[cfg(test)]
+    mod test_pal;
+    #[cfg(test)]
+    pub(crate) use test_pal::test_publisher;
+    #[cfg(test)]
+    use test_pal::*;
+
+    #[cfg(not(test))]
+    unsafe extern "C" {
+        fn __mkp_store_hold(kind: u32, pool: *const u8, pool_len: usize, key: *const u8, key_len: usize, out: *mut HoldResult) -> i32;
+        fn __mkp_store_release(handle: u64) -> i32;
+        fn __mkp_store_list_holds(pool: *const u8, pool_len: usize, out: *mut u8, cap: usize) -> i64;
+        fn __mkp_store_stage_open(key: *const u8, key_len: usize, total_len: u64, out_handle: *mut u64) -> i32;
+        fn __mkp_store_stage_write(handle: u64, data: *const u8, len: usize) -> i32;
+        fn __mkp_store_stage_close(handle: u64, commit: u32, out_ident: *mut u64) -> i32;
+        fn __mkp_store_collect_delete(handle: u64, key: *const u8, key_len: usize) -> i32;
+        fn __mkp_store_compare_publish(key: *const u8, key_len: usize, expected: *const u8, candidate: *const u8,
+            source_seq: u64, overlay_gen: u64, out: *mut PublishResult) -> i32;
+    }
+
+    fn error(status: i32) -> PoolError {
+        match status {
+            -2 => PoolError::NotFound,
+            -12 | -28 => PoolError::NoSpace,
+            -13 | -30 => PoolError::ReadOnly,
+            -17 => PoolError::Exists,
+            -74 => WireError::Invalid { field: "PAL selector" }.into(),
+            _ => PoolError::Io,
+        }
+    }
+
+    fn selector(len: u32, bytes: &[u8; SELECTOR_LEN]) -> Result<Option<SelectorV2>, PoolError> {
+        if len == 0 { return Ok(None) }
+        if len as usize != SELECTOR_LEN { return Err(PoolError::Io) }
+        Ok(Some(SelectorV2::decode(bytes)?))
+    }
+
+    struct Hold(u64);
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            // SAFETY: this is the unique owner of the handle returned by store_hold.
+            let status = unsafe { __mkp_store_release(self.0) };
+            if status != 0 { eprintln!("pool hold release failed ({status})"); }
+        }
+    }
+
+    fn hold(kind: u32, key: &[u8]) -> Result<(Hold, Option<SelectorV2>), PoolError> {
+        let mut out = HoldResult { handle: 0, len: 0, pad: 0, selector: [0; SELECTOR_LEN] };
+        // SAFETY: both slices and the full output object live across the synchronous call.
+        let status = unsafe { __mkp_store_hold(kind, POOL.as_ptr(), POOL.len(), key.as_ptr(), key.len(), &mut out) };
+        if status != 0 { return Err(error(status)) }
+        let guard = Hold(out.handle);
+        Ok((guard, selector(out.len, &out.selector)?))
+    }
+
+    pub struct PoolStore {
+        layout: PoolLayout,
+        open: Mutex<Weak<OpenFiles>>,
+    }
+
+    impl PoolStore {
+        // The authority lives for the boot. Share immutable snapshots across
+        // active readers but close them when the last lease goes away.
+        fn files(&self) -> Arc<OpenFiles> {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(files) = open.upgrade() { return files; }
+            let files = crate::zone_alloc::kept_with(|| Arc::new(OpenFiles::default()));
+            *open = Arc::downgrade(&files);
+            files
+        }
+    }
+
+    pub(super) fn publisher() -> PoolPublisher<PoolStore> {
+        PoolPublisher::new(PoolStore { layout: PoolLayout::new(Path::new("/cache/code")), open: Mutex::default() })
+    }
+
+    pub struct Lease {
+        files: Arc<OpenFiles>,
+        hold: Arc<Hold>,
+        selector: SelectorV2,
+    }
+
+    impl PoolLease for Lease {
+        fn selector(&self) -> &SelectorV2 { &self.selector }
+    }
+
+    impl PoolReader for PoolStore {
+        type Lease = Lease;
+
+        fn pin_generation(&self) -> Result<Option<Lease>, PoolError> {
+            let _kept = crate::zone_alloc::kept();
+            match hold(LEASE, &[]) {
+                Ok((guard, Some(selector))) => Ok(Some(Lease { files: self.files(), hold: Arc::new(guard), selector })),
+                Ok((_, None)) => Err(PoolError::Io),
+                Err(PoolError::NotFound) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn file_len(&self, lease: &Lease, file: PoolFile) -> Result<u64, PoolError> {
+            Ok(lease.files.open(&self.layout, file)?.len)
+        }
+
+        fn map_file(&self, lease: &Lease, file: PoolFile) -> Result<Option<Arc<dyn MappedBytes>>, PoolError> {
+            Ok(lease.files.open(&self.layout, file)?.map())
+        }
+
+        fn read_at(&self, lease: &Lease, file: PoolFile, offset: u64, out: &mut [u8]) -> Result<(), PoolError> {
+            lease.files.open(&self.layout, file)?.read_at(offset, out)
+        }
+    }
+
+    impl LiveBackend for PoolStore {
+        /// Each file is opened once, and the generation stays leased as long as the reader is kept.
+        fn detach(&self, lease: &Lease, files: &[PoolFile]) -> Result<ReadFile, PoolError> {
+            let _kept = crate::zone_alloc::kept();
+            let mut open = HashMap::with_capacity(files.len());
+            for &file in files {
+                match lease.files.open(&self.layout, file) {
+                    Ok(f) => { open.insert(file, f); }
+                    Err(PoolError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let hold = lease.hold.clone();
+            Ok(Box::new(move |file, offset, out| {
+                let _held = &hold;
+                open.get(&file).ok_or(PoolError::NotFound)?.read_at(offset, out)
+            }))
+        }
+    }
+
+    pub struct Stage(Vec<Hold>);
+
+    impl PoolStager for PoolStore {
+        type Stage = Stage;
+
+        fn paged_index(&self) -> bool { true }
+
+        fn begin_stage(&self) -> Result<Stage, PoolError> { Ok(Stage(Vec::new())) }
+
+        fn stage_immutable(&self, stage: &mut Stage, file: PoolFile, bytes: &[u8], cancel: &dyn Cancel) -> Result<StageOutcome, PoolError> {
+            self.stage_page_stream(stage, file, bytes.len() as u64, &mut write_parts(&[bytes]), cancel)
+        }
+    }
+
+    /// A pool file streamed into the store (PAL v23). Dropped before its commit, it leaves
+    /// nothing behind.
+    struct StoreStream(u64);
+
+    impl StoreStream {
+        /// A stream of `len` bytes for the new `key`; None when the key is present. Waits while
+        /// every kernel stream is in use.
+        fn open(key: &[u8], len: u64, cancel: &dyn Cancel) -> Result<Option<Self>, PoolError> {
+            let mut waited = false;
+            loop {
+                check_cancel(cancel)?;
+                let mut handle = 0;
+                // SAFETY: the key and the handle slot live across the synchronous call.
+                match unsafe { __mkp_store_stage_open(key.as_ptr(), key.len(), len, &mut handle) } {
+                    0 => return Ok(Some(Self(handle))),
+                    -17 => return Ok(None),
+                    -11 => {
+                        if !waited { eprintln!("relax pool: every store stream is in use; waiting for one"); }
+                        waited = true;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    n => return Err(error(n)),
+                }
+            }
+        }
+
+        fn write(&mut self, chunk: &[u8]) -> Result<(), PoolError> {
+            // SAFETY: the chunk lives across the synchronous call.
+            match unsafe { __mkp_store_stage_write(self.0, chunk.as_ptr(), chunk.len()) } {
+                0 => Ok(()),
+                n => Err(error(n)),
+            }
+        }
+
+        /// Creates the key in one store commit: false when it appeared meanwhile.
+        fn commit(self) -> Result<bool, PoolError> {
+            let handle = std::mem::ManuallyDrop::new(self).0;
+            // SAFETY: closing ends the handle; a null identity slot is allowed.
+            match unsafe { __mkp_store_stage_close(handle, 1, std::ptr::null_mut()) } {
+                0 => Ok(true),
+                -17 => Ok(false),
+                n => Err(error(n)),
+            }
+        }
+    }
+
+    impl Drop for StoreStream {
+        fn drop(&mut self) {
+            // SAFETY: the stream's only owner ends it without creating its key.
+            let status = unsafe { __mkp_store_stage_close(self.0, 0, std::ptr::null_mut()) };
+            // -EBADF: a failed write already ended it.
+            if status != 0 && status != -9 { eprintln!("pool stream discard failed ({status})"); }
+        }
+    }
+
+    /// Hands a streamed file to the store in whole `STAGE_CHUNK` writes, the last one shorter.
+    /// Smaller pieces wait in one carry buffer of at most that size.
+    struct StreamWriter<'a> {
+        stream: StoreStream,
+        carry: Vec<u8>,
+        left: u64,
+        cancel: &'a dyn Cancel,
+    }
+
+    impl StreamWriter<'_> {
+        fn send(stream: &mut StoreStream, cancel: &dyn Cancel, chunk: &[u8]) -> Result<(), PoolError> {
+            check_cancel(cancel)?;
+            stream.write(chunk)
+        }
+
+        fn finish(mut self) -> Result<StoreStream, PoolError> {
+            if self.left != 0 { return Err(WireError::Invalid { field: "staged file length" }.into()) }
+            if !self.carry.is_empty() { Self::send(&mut self.stream, self.cancel, &self.carry)?; }
+            Ok(self.stream)
+        }
+    }
+
+    impl StageWriter for StreamWriter<'_> {
+        fn write(&mut self, mut bytes: &[u8]) -> Result<(), PoolError> {
+            if bytes.len() as u64 > self.left { return Err(WireError::Invalid { field: "staged file length" }.into()) }
+            let total = bytes.len() as u64 + self.left;
+            self.left -= bytes.len() as u64;
+            while !bytes.is_empty() {
+                if self.carry.is_empty() && bytes.len() >= STAGE_CHUNK {
+                    let (chunk, rest) = bytes.split_at(STAGE_CHUNK);
+                    Self::send(&mut self.stream, self.cancel, chunk)?;
+                    bytes = rest;
+                    continue;
+                }
+                if self.carry.capacity() == 0 {
+                    self.carry.try_reserve_exact((STAGE_CHUNK as u64).min(total) as usize).map_err(|_| PoolError::NoSpace)?;
+                }
+                let (now, rest) = bytes.split_at((STAGE_CHUNK - self.carry.len()).min(bytes.len()));
+                self.carry.extend_from_slice(now);
+                bytes = rest;
+                if self.carry.len() == STAGE_CHUNK {
+                    Self::send(&mut self.stream, self.cancel, &self.carry)?;
+                    self.carry.clear();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl PoolBackend for PoolStore {
+        fn layout(&self) -> Option<&PoolLayout> { Some(&self.layout) }
+
+        fn stage_page(&self, stage: &mut Stage, file: PoolFile, parts: &[&[u8]], span: Option<IndexSpan<'_>>,
+            cancel: &dyn Cancel) -> Result<StageOutcome, PoolError> {
+            if span.is_some() { return Err(WireError::Invalid { field: "staged index span" }.into()) }
+            let len = parts.iter().try_fold(0u64, |len, part| len.checked_add(part.len() as u64))
+                .ok_or(WireError::Overflow { field: "staged file length" })?;
+            self.stage_page_stream(stage, file, len, &mut write_parts(parts), cancel)
+        }
+
+        /// Streams the file into the store a `STAGE_CHUNK` at a time: neither this process nor the
+        /// kernel holds it whole. A file already there is compared a `CHUNK` at a time instead.
+        fn stage_page_stream(&self, stage: &mut Stage, file: PoolFile, len: u64, fill: &mut StageFill<'_>,
+            cancel: &dyn Cancel) -> Result<StageOutcome, PoolError> {
+            check_cancel(cancel)?;
+            let path = self.layout.file(file);
+            let key = path.as_os_str().as_encoded_bytes();
+            let (claim, _) = hold(CLAIM, key)?;
+            stage.0.try_reserve(1).map_err(|_| PoolError::NoSpace)?;
+            let written = match StoreStream::open(key, len, cancel)? {
+                Some(stream) => {
+                    let mut writer = StreamWriter { stream, carry: Vec::new(), left: len, cancel };
+                    fill(&mut writer)?;
+                    writer.finish()?.commit()?
+                }
+                None => false,
+            };
+            let outcome = if written {
+                // The commit holds exactly the bytes streamed: reading them back proves nothing more.
+                let open = self.open.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+                if let Some(files) = open { files.invalidate(file); }
+                StageOutcome::Written
+            } else {
+                compare_stream(&path, len, fill, cancel)?.ok_or(PoolError::NotFound)?
+            };
+            stage.0.push(claim);
+            Ok(outcome)
+        }
+
+        fn compare(&self, expected: Option<&SelectorV2>, source: &SourceFence, overlay_gen: u64, candidate: &SelectorV2)
+            -> Result<PublishOutcome, PoolError> {
+            // u64::MAX is the PAL's explicit fence bypass, never a proof.
+            if source.sequence == u64::MAX { return Err(PoolError::ReadOnly) }
+            SelectorV2::validate_advance(expected, candidate)?;
+            let old = expected.map(SelectorV2::encode).transpose()?;
+            let next = candidate.encode()?;
+            let mut out = PublishResult { generation: 0, store_seq: 0, source_seq: 0, len: 0, pad: 0, observed: [0; SELECTOR_LEN] };
+            // SAFETY: nullable expected and candidate each point to a complete encoded
+            // selector when present. The shim writes exactly one v20 result.
+            let status = unsafe { __mkp_store_compare_publish(POOL.as_ptr(), POOL.len(), old.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()),
+                next.as_ptr(), source.sequence, overlay_gen, &mut out) };
+            match status {
+                0 if out.generation == candidate.current.generation => Ok(PublishOutcome::Committed { generation: out.generation }),
+                1 => Ok(PublishOutcome::Unchanged { observed: selector(out.len, &out.observed)? }),
+                n if n < 0 => Err(error(n)),
+                // INDETERMINATE (2), or an unrecognizable post-write response.
+                _ => Ok(PublishOutcome::Unknown),
+            }
+        }
+
+        fn collect(&self, gate: &MutationGate, policy: &GcPolicy, cancel: &dyn Cancel) -> Result<GcReport, PoolOpError> {
+            loop {
+                check_cancel(cancel)?;
+                match pool_gc::collect(self, gate, policy, cancel) {
+                    // A competing hold invalidated our mark. The old COLLECT was
+                    // dropped on return. Acquire a new one and rescan from scratch.
+                    Err(PoolOpError::Pool(PoolError::Exists)) => continue,
+                    result => return result,
+                }
+            }
+        }
+    }
+
+    pub struct Collector<'a> {
+        layout: &'a PoolLayout,
+        files: Arc<OpenFiles>,
+        guard: Hold,
+        selector: Option<SelectorV2>,
+    }
+
+    impl CollectBackend for PoolStore {
+        type Session<'a> = Collector<'a>;
+
+        fn begin_collect(&self) -> Result<Collector<'_>, PoolError> {
+            let (guard, selector) = hold(COLLECT, &[])?;
+            Ok(Collector { layout: &self.layout, files: self.files(), guard, selector })
+        }
+    }
+
+    fn list_holds() -> Result<Vec<u8>, PoolError> {
+        let mut bytes = Vec::new();
+        loop {
+            // SAFETY: the shim writes only when the slice is large enough, otherwise
+            // returning the new size (the set may grow between the two calls).
+            let n = unsafe { __mkp_store_list_holds(POOL.as_ptr(), POOL.len(), bytes.as_mut_ptr(), bytes.len()) };
+            if n < 0 { return Err(error(n as i32)) }
+            let n = usize::try_from(n).map_err(|_| PoolError::NoSpace)?;
+            if n <= bytes.len() {
+                bytes.truncate(n);
+                return Ok(bytes);
+            }
+            bytes.try_reserve_exact(n - bytes.len()).map_err(|_| PoolError::NoSpace)?;
+            bytes.resize(n, 0);
+        }
+    }
+
+    impl CollectSession for Collector<'_> {
+        fn scan(&mut self) -> Result<PoolScan, PoolError> {
+            let mut scan = PoolScan { selector: self.selector, ..PoolScan::default() };
+            for kind in [PoolFileKind::Index, PoolFileKind::Pack] {
+                let entries = match fs::read_dir(self.layout.kind_dir(kind)) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(pool_error(e)),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(pool_error)?;
+                    let Some(file) = entry.file_name().to_str().and_then(parse_file_name).filter(|f| f.kind == kind) else { continue };
+                    scan.files.push((file, entry.metadata().map_err(pool_error)?.len()));
+                }
+            }
+            let bytes = list_holds()?;
+            let mut r = WireReader::new(&bytes);
+            while r.remaining() != 0 {
+                let kind = u32::from(r.u8()?);
+                let len = usize::from(r.u8()?);
+                let data = r.take(len)?;
+                match kind {
+                    LEASE => scan.leases.push(SelectorV2::decode(data)?),
+                    CLAIM => {
+                        let path = Path::new(std::str::from_utf8(data).map_err(|_| PoolError::Io)?);
+                        if let Some(file) = path.file_name().and_then(|n| n.to_str()).and_then(parse_file_name) {
+                            if self.layout.file(file) == path { scan.claims.push(file); }
+                        }
+                    }
+                    _ => return Err(PoolError::Io),
+                }
+            }
+            Ok(scan)
+        }
+
+        fn read_at(&mut self, file: PoolFile, offset: u64, out: &mut [u8]) -> Result<(), PoolError> {
+            self.files.open(self.layout, file)?.read_at(offset, out)
+        }
+
+        fn remove(&mut self, file: PoolFile) -> Result<(), PoolError> {
+            let path = self.layout.file(file);
+            let key = path.as_os_str().as_encoded_bytes();
+            // SAFETY: the session owns the collector and the key lives until return.
+            match unsafe { __mkp_store_collect_delete(self.guard.0, key.as_ptr(), key.len()) } {
+                0 => { self.files.invalidate(file); Ok(()) }
+                -11 | -16 => Err(PoolError::Exists), // EAGAIN or EBUSY: new lease or claim
+                status => Err(error(status)),
+            }
+        }
+
+        fn clean_debris(&mut self) -> Result<Debris, PoolError> { Ok(Debris::default()) }
     }
 }

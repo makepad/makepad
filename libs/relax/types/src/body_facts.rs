@@ -5,6 +5,7 @@ use crate::borrowck::{event::BorrowError, field_views::{FvRecordRaw, RelaxedReco
 use crate::fxhash::{FxBuild, HashMap};
 use crate::lint::{AttrKey, Level, Reported};
 use crate::lint_dead::BodyInfo;
+use crate::lexer::TokenOffsets;
 use crate::program::{capture_import_uses, outside_capture, record_import_uses, DefId, DefKind, ImportUses, Program, Sym, NO_DEF};
 use relax_session::sync::Mutex;
 use std::cell::{Cell, RefCell};
@@ -105,7 +106,7 @@ pub struct StoredReport {
     pub lint: &'static str,
     /// The definition whose scope it was reported in (NO_DEF: none).
     pub def: DefId,
-    /// Its position less the owner's item start.
+    /// Its token offset within the owner's item.
     pub rel: u32,
     /// The line after its place: `warning: msg [lint]`.
     pub tail: String,
@@ -127,8 +128,8 @@ pub struct StoredFulfilled {
 }
 
 /// Owner `d`'s item in its file's own text (not in a lazily parsed body's part): (file, start,
-/// end). A stored verdict places its reports and notes relative to the start: the item's text
-/// is its body's key and its crate's interface byte for byte (cache/items.rs).
+/// end). A stored verdict places reports, notes and effect witnesses by token offset:
+/// the item's layout can change without altering its semantic key.
 fn owner_place(prog: &Program, d: DefId) -> Option<(u32, u32, u32)> {
     let def = prog.def(d);
     let pf = prog.files.get(def.file as usize)?;
@@ -210,6 +211,8 @@ fn level_of(x: u8) -> Option<Level> { Some(match x { 0 => Level::Allow, 1 => Lev
 /// One owner's facts in recording order, including its closures and anonymous constants.
 #[derive(Clone, Default)]
 pub struct BodyFacts {
+    pub contracts: Option<std::sync::Arc<crate::contracts::BodyContractSummary>>,
+    pub effects: Option<std::sync::Arc<crate::effects::BodyEffectSummary>>,
     /// Lint reports with their original sequence numbers, for the check's diagnostic ordering.
     pub reported: Vec<Reported>,
     /// Expectations met by this body, for the later unfulfilled-expectations pass.
@@ -248,8 +251,27 @@ impl BodyFacts {
 
     fn stored_in(&self, prog: &Program, krate: u32, owner: Option<DefId>) -> Option<BodyFacts> {
         if !self.fv_only.is_empty() || !self.fv_records.is_empty() || !self.relaxed_records.is_empty() { return None; }
-        let placed = !self.reported.is_empty() || !self.fulfilled.is_empty() || self.refs.iter().any(|(_, i)| i.has_notes());
+        if self.contracts.as_ref().is_some_and(|s| !s.verified()) { return None; }
+        let placed = self.effects.is_some() || !self.reported.is_empty() || !self.fulfilled.is_empty() || self.refs.iter().any(|(_, i)| i.has_notes());
         let place = if placed { Some(owner_place(prog, owner?)?) } else { None };
+        let offsets = std::cell::OnceCell::new();
+        let encode = |file: u32, pos: u32| {
+            let (f, lo, hi) = place?;
+            if f != file { return None; }
+            let pf = &prog.files[f as usize];
+            offsets.get_or_init(|| TokenOffsets::new(pf.bytes(lo, hi), pf.edition))
+                .as_ref()?.encode(pos.checked_sub(lo)?)
+        };
+        let mut effects = self.effects.clone();
+        if let Some(summary) = &mut effects {
+            let (file, lo, hi) = place?;
+            let pf = &prog.files[file as usize];
+            std::sync::Arc::make_mut(summary).map_positions(|rel| {
+                let pos = lo.checked_add(rel)?;
+                let pos = if pos > hi && !pf.token_input { pf.lint_pos(pos) } else { pos };
+                encode(file, pos)
+            })?;
+        }
         let owner = owner.unwrap_or(NO_DEF);
         let mut reported: Vec<&Reported> = self.reported.iter().collect();
         reported.sort_by_key(|r| r.seq);
@@ -257,13 +279,14 @@ impl BodyFacts {
             let (file, lo, hi) = place?;
             if r.lint.is_empty() || r.at.0 != file || r.at.1 < lo || r.at.1 > hi { return None; }
             let tail = crate::lint::line_tail(prog, &r.line, file, r.at.1)?;
-            Some(StoredReport { level: r.level, lint: crate::lint::static_name(r.lint)?, def: r.def, rel: r.at.1 - lo, tail: tail.to_string() })
+            Some(StoredReport { level: r.level, lint: crate::lint::static_name(r.lint)?, def: r.def, rel: encode(file, r.at.1)?, tail: tail.to_string() })
         }).collect::<Option<Vec<_>>>()?;
         let stored_fulfilled = self.fulfilled.iter().map(|&k| stored_fulfilled(prog, owner, place?, k)).collect::<Option<Vec<_>>>()?;
         Some(BodyFacts {
+            effects,
+            contracts: self.contracts.clone(),
             refs: self.refs.iter().map(|(holder, info)| {
-                let at = place.filter(|p| prog.def(*holder).file == p.0).map(|p| (p.1, p.2));
-                Some((*holder, info.stored(prog, krate, at)?))
+                Some((*holder, info.stored(prog, krate, |pos| encode(prog.def(*holder).file, pos))?))
             }).collect::<Option<_>>()?,
             method_traits: self.method_traits.clone(),
             import_uses: self.import_uses.clone(),
@@ -273,14 +296,23 @@ impl BodyFacts {
         })
     }
 
+    /// Resident summaries can be published without replaying the other facts.
+    pub fn placed_effects(&self, prog: &Program, owner: DefId) -> Option<std::sync::Arc<crate::effects::BodyEffectSummary>> {
+        let facts = Self { effects: Some(self.effects.clone()?), ..Self::default() };
+        facts.placed(prog, owner)?.effects
+    }
+
     /// Decoded facts of owner `owner` as its check would leave them here: its stored reports,
     /// expectations and notes at the owner's item's place now, the reports numbered after every
     /// report made so far in their stored order. None: one has no place in this program.
     pub fn placed(mut self, prog: &Program, owner: DefId) -> Option<BodyFacts> {
-        if self.stored_reports.is_empty() && self.stored_fulfilled.is_empty() && !self.refs.iter().any(|(_, i)| i.has_notes()) { return Some(self); }
+        if self.effects.is_none() && self.stored_reports.is_empty() && self.stored_fulfilled.is_empty() && !self.refs.iter().any(|(_, i)| i.has_notes()) { return Some(self); }
         let (file, lo, hi) = owner_place(prog, owner)?;
-        let len = prog.files.get(file as usize)?.src.len() as u32;
-        let at = |rel: u32| lo.checked_add(rel).filter(|&p| p <= hi && p <= len);
+        let pf = &prog.files[file as usize];
+        let offsets = std::cell::OnceCell::new();
+        let decode = |rel: u32| offsets.get_or_init(|| TokenOffsets::new(pf.bytes(lo, hi), pf.edition)).as_ref()?.decode(rel);
+        if let Some(summary) = &mut self.effects { std::sync::Arc::make_mut(summary).map_positions(decode)?; }
+        let at = |rel: u32| lo.checked_add(decode(rel)?);
         let mut reported = Vec::with_capacity(self.stored_reports.len());
         for r in &self.stored_reports {
             let pos = at(r.rel)?;
@@ -354,6 +386,11 @@ impl BodyFacts {
                 out.extend_from_slice(&f.delta.to_le_bytes());
                 out.extend_from_slice(&f.name.to_le_bytes());
             }
+            if self.effects.is_some() || self.contracts.is_some() {
+                out.push(u8::from(self.effects.is_some()) | (u8::from(self.contracts.is_some()) << 1));
+                if let Some(summary) = &self.effects { summary.encode(c, out)?; }
+                if let Some(summary) = &self.contracts { summary.encode(c, out)?; }
+            }
             Some(())
         })().is_some()
     }
@@ -393,6 +430,12 @@ impl BodyFacts {
             let delta = read_u32(&mut bytes)? as i32;
             facts.stored_fulfilled.push(StoredFulfilled { anchor, root, delta, name: read_u32(&mut bytes)? });
         }
+        if !bytes.is_empty() {
+            let sections = read_u8(&mut bytes)?;
+            if !(1..=3).contains(&sections) { return None; }
+            if sections & 1 != 0 { facts.effects = Some(std::sync::Arc::new(crate::effects::BodyEffectSummary::decode(&mut bytes, d)?)); }
+            if sections & 2 != 0 { facts.contracts = Some(std::sync::Arc::new(crate::contracts::BodyContractSummary::decode(&mut bytes, d)?)); }
+        }
         bytes.is_empty().then_some(facts)
     }
 
@@ -410,12 +453,14 @@ impl BodyFacts {
         let mut stored_fulfilled = self.stored_fulfilled.clone();
         stored_fulfilled.sort_unstable();
         stored_fulfilled.dedup();
-        BodyFacts { refs: crate::lint_dead::canonical_refs(&self.refs), method_traits, import_uses, stored_reports: self.stored_reports.clone(), stored_fulfilled, ..Default::default() }
+        BodyFacts { contracts: self.contracts.clone(), effects: self.effects.clone(), refs: crate::lint_dead::canonical_refs(&self.refs), method_traits, import_uses, stored_reports: self.stored_reports.clone(), stored_fulfilled, ..Default::default() }
     }
 
     /// The first fact only one of two canonical verdicts holds (`self` the stored one, `fresh` the
     /// body's check), described; None when they hold the same.
     pub fn first_difference(&self, prog: &Program, fresh: &BodyFacts) -> Option<String> {
+        if self.contracts != fresh.contracts { return Some("body contract summary".into()); }
+        if self.effects != fresh.effects { return Some("body effect summary".into()); }
         let side = |stored: bool| if stored { "only in the stored verdict" } else { "only in the body's check" };
         let module = |m: u32| prog.mods.get(m as usize).map_or(format!("#{m}"), |md| format!("`{}`", prog.def_path(md.def)));
         let krate = |k: u32| prog.crates.get(k as usize).map_or(format!("#{k}"), |c| format!("`{}`", prog.syms.str(c.name)));
@@ -437,7 +482,7 @@ impl BodyFacts {
         if let Some(why) = crate::lint_dead::first_note_difference(&self.refs, &fresh.refs) { return Some(why); }
         if self.stored_reports != fresh.stored_reports {
             let at = self.stored_reports.iter().zip(&fresh.stored_reports).take_while(|(a, b)| a == b).count();
-            let says = |r: Option<&StoredReport>| r.map_or("nothing".to_string(), |r| format!("`{}` {} bytes into the item", r.tail, r.rel));
+            let says = |r: Option<&StoredReport>| r.map_or("nothing".to_string(), |r| format!("`{}` {} token bytes into the item", r.tail, r.rel));
             return Some(format!("report {at}: the stored verdict's {}, the body's check's {}", says(self.stored_reports.get(at)), says(fresh.stored_reports.get(at))));
         }
         if let Some((f, stored)) = first_only(&self.stored_fulfilled, &fresh.stored_fulfilled) {
@@ -448,7 +493,7 @@ impl BodyFacts {
 
     /// Compares the stored parts in recording order without requiring equality on diagnostic state.
     pub fn same_stored(&self, other: &BodyFacts) -> bool {
-        self.refs.len() == other.refs.len()
+        self.contracts == other.contracts && self.effects == other.effects && self.refs.len() == other.refs.len()
             && self.refs.iter().zip(&other.refs).all(|((a, x), (b, y))| a == b && x.same_stored(y))
             && self.method_traits == other.method_traits && self.import_uses == other.import_uses
             && self.stored_reports == other.stored_reports && self.stored_fulfilled == other.stored_fulfilled
@@ -456,6 +501,8 @@ impl BodyFacts {
 
     /// Adds a completed scope without reordering the facts already held for this owner.
     fn append(&mut self, mut other: BodyFacts) {
+        if other.contracts.is_some() { self.contracts = other.contracts.take(); }
+        if other.effects.is_some() { self.effects = other.effects.take(); }
         self.reported.append(&mut other.reported);
         self.fulfilled.append(&mut other.fulfilled);
         self.refs.append(&mut other.refs);

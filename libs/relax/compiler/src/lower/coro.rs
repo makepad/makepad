@@ -245,7 +245,7 @@ pub(super) fn slot_addrs(f: &Func) -> HashMap<u32, (u32, i32)> {
 /// Lays the body's saved slots and values out in the coroutine's state area: its (size, align), the
 /// state's shape (M5), and the coroutines whose layout so far gave a saved slot its size
 /// (`partial`: Lcx::partial_slots).
-pub(super) fn coroutine_transform(f: &mut Func, c: &Coro, ptr_bytes: u32, tys: &(HashMap<u32, Vec<TyId>>, HashMap<u32, TyId>), partial: &HashMap<u32, Vec<TyId>>) -> Result<(u32, u32, u64, Vec<TyId>), String> {
+pub(super) fn coroutine_transform(f: &mut Func, c: &Coro, ptr_bytes: u32, tys: &(HashMap<u32, Vec<TyId>>, HashMap<u32, TyId>), partial: &HashMap<u32, Vec<TyId>>) -> Result<(u32, u32, [u8; 32], Vec<TyId>), String> {
     use relax_backend::regalloc::{term_uses, uses_defs};
     // RELAX_TRACE=coro: the transform's sizes and phase times (coro-transform line)
     let tr = coro_transform_trace();
@@ -1496,23 +1496,40 @@ pub(super) fn coroutine_transform(f: &mut Func, c: &Coro, ptr_bytes: u32, tys: &
             b.pos.push(pos0);
         }
     }
-    // the state's shape (M5): what each suspension point saves where, and the types it saves
-    let shape = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (nk, size, align).hash(&mut h);
-        for s in 0..ns {
-            if !saved_at[s].is_empty() {
-                (&saved_at[s], f.slots[s].size, slot_off[s], tys.0.get(&(s as u32))).hash(&mut h);
+    // Hash the frame in layout order. Non-live targets have no local type
+    // IDs here. Live reload additionally checks types within this session.
+    let mut h = makepad_core_util::sha256::Sha256::new();
+    h.update(b"relax-coroutine-layout-v1");
+    h.update(&(nk as u64).to_le_bytes());
+    h.update(&size.to_le_bytes());
+    h.update(&align.to_le_bytes());
+    h.update(&c.frame_off.to_le_bytes());
+    h.update(&c.up_size.to_le_bytes());
+    for (s, points) in saved_at.iter().enumerate() {
+        if points.is_empty() { continue; }
+        h.update(&(points.len() as u64).to_le_bytes());
+        for &k in points { h.update(&(k as u64).to_le_bytes()); }
+        h.update(&f.slots[s].size.to_le_bytes());
+        h.update(&slot_off[s].unwrap_or(u32::MAX).to_le_bytes());
+        let types = tys.0.get(&(s as u32)).map(Vec::as_slice).unwrap_or_default();
+        h.update(&(types.len() as u64).to_le_bytes());
+        for ty in types { h.update(&ty.0.to_le_bytes()); }
+    }
+    h.update(&0u64.to_le_bytes());
+    for values in &cell {
+        h.update(&(values.len() as u64).to_le_bytes());
+        for &(v, off) in values {
+            h.update(&off.to_le_bytes());
+            h.update(&cell_mem(v).1.to_le_bytes());
+            if let Some(ty) = tys.1.get(&v.0) {
+                h.update(&[1]);
+                h.update(&ty.0.to_le_bytes());
+            } else {
+                h.update(&[0]);
             }
         }
-        for k in 0..nk {
-            for (v, o) in &cell[k] {
-                (k, *o, tys.1.get(&v.0)).hash(&mut h);
-            }
-        }
-        h.finish()
-    };
+    }
+    let shape = h.finish();
     Ok((size, align, shape, deps))
 }
 

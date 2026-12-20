@@ -251,6 +251,7 @@ pub fn lower_legacy_const_generics_in(prog: &mut Program, visible: Option<&[bool
     // not walk the whole program's definition table)
     let visible_defs: Vec<DefId> = if visible.is_some() { prog.defs_in_visible_files(visible) } else { Vec::new() };
     if visible.is_none() {
+        owners.reserve(prog.collected_definitions.len());
         for &owner in &prog.collected_definitions { owners.push(owner); }
     } else {
         for &d in &visible_defs {
@@ -323,16 +324,23 @@ pub fn lower_legacy_const_owners(prog: &mut Program, owners: &[DefId]) -> usize 
     // the module bindings and attributes the names come from may have changed: an opened lazy
     // body lowers its calls again with the names of now
     prog.forget_legacy_names();
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(owners.len());
+    // Empty results contain only a file number. Share their immutable payload
+    // across consecutive owners of one file, within this lowering pass.
+    let mut empty: Option<std::sync::Arc<LegacyOwner>> = None;
     for &owner in owners {
-        if prog.fn_is_lazy(owner) { prog.body_defs.clear(owner); }
+        if !prog.body_defs.is_empty() && prog.fn_is_lazy(owner) { prog.body_defs.clear(owner); }
         let def = prog.def(owner);
         let (file, scope, item) = (def.file, def.scope, def.item);
         // an owner none of whose calls names a legacy callee (legacy_call_names, recorded by its
         // definition collection over the same syntax): every lower_legacy_call returns before
         // resolving, the walk splits nothing and creates nothing -- its result is empty
         if prog.legacy_call_names.get(&owner).is_some_and(|c| !c.iter().any(|s| names.contains(s))) {
-            results.push((owner, std::sync::Arc::new(LegacyOwner { file, ranges: Vec::new(), calls: Default::default(), children: Vec::new(), restricted: Vec::new() })));
+            if empty.as_ref().is_some_and(|r| r.file != file) { empty = None; }
+            let result = empty.get_or_insert_with(|| std::sync::Arc::new(LegacyOwner {
+                file, ranges: Vec::new(), calls: Default::default(), children: Vec::new(), restricted: Vec::new()
+            }));
+            results.push((owner, result.clone()));
             continue;
         }
         let pf = prog.files[file as usize].clone();
@@ -432,7 +440,7 @@ pub(crate) fn restore_legacy_children(prog: &mut Program, result: &LegacyOwner) 
 fn legacy_const_generic_args(prog: &mut Program, owner: DefId) -> Option<Vec<u32>> {
     let def = prog.def(owner);
     let (file, item, kind) = (def.file, def.item, def.kind);
-    let pf = prog.files[file as usize].clone();
+    let pf = &prog.files[file as usize];
     let mut result = None;
     for attr in pf.ast.list(pf.ast.item(item).attrs) {
         if attr.toks.lo == attr.toks.hi || pf.tok_text(attr.toks.lo) != "rustc_legacy_const_generics" { continue; }

@@ -14,7 +14,7 @@
 
 use super::natbin::NativeBin;
 use super::{plain_name, short, Out, Req};
-use relax_backend::asm::dis::{self, Class, Insn};
+use relax_backend::asm::dis::{self, trim_tail_data, Class, Insn};
 use relax_backend::asm::Arch;
 use std::collections::HashMap;
 
@@ -273,10 +273,10 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
             let f = &u.fns[id as usize];
             let bodies = super::codever::bodies(u, id);
             if bodies.is_empty() {
-                let into = &f.history().inlined_into;
+                let into = u.copies_of(id);
                 if !into.is_empty() {
-                    let names: Vec<String> = into.iter().take(4).map(|c| format!("`{}` (@{})", short(&u.fns[*c as usize].name, 80), c)).collect();
-                    notes.push(format!("@{} {} has no code of its own: it runs inlined into {}", id, short(&f.name, 80), names.join(", ")));
+                    let names: Vec<String> = into.iter().take(4).map(|c| format!("`{}` (@{})", short(&u.fns[*c as usize].name(), 80), c)).collect();
+                    notes.push(format!("@{} {} has no code of its own: it runs inlined into {}", id, short(&f.name(), 80), names.join(", ")));
                 }
                 continue;
             }
@@ -430,22 +430,6 @@ fn follow_stub(t: u64) -> Option<u64> {
     }
     let v = unsafe { std::ptr::read_unaligned(lit as *const u64) };
     (v != 0).then_some(v)
-}
-
-/// Drops what follows a body's last instruction that is not code: a run of traps / undecodable
-/// words after the first trap past the last real instruction (padding, constant pools). Returns
-/// the dropped byte count.
-fn trim_tail_data(insns: &mut Vec<Insn>) -> u32 {
-    let real = insns.iter().rposition(|i| !matches!(i.class, Class::Trap | Class::Unknown | Class::Nop));
-    let Some(r) = real else { return 0 };
-    // keep one trap right after it (the end of a noreturn call)
-    let keep = if insns.get(r + 1).is_some_and(|i| i.class == Class::Trap) { r + 2 } else { r + 1 };
-    if keep >= insns.len() {
-        return 0;
-    }
-    let bytes: u32 = insns[keep..].iter().map(|i| i.len as u32).sum();
-    insns.truncate(keep);
-    bytes
 }
 
 // ------------------------------------------------------------------ rustc's side

@@ -462,7 +462,8 @@ fn relative(root: &std::path::Path, path: &std::path::Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-// The starting tree differs for compiled inputs and provided library identities.
+// The starting tree differs for compiled inputs and provided library identities. A `.rs` entry
+// that is no file (a dangling link) is dropped where its read fails (follow_includes).
 fn rust_files(dir: &std::path::Path, package_root: bool, paths: &mut Vec<std::path::PathBuf>) {
     if let Ok(entries) = super::vfs::read_dir(dir) {
         for (name, is_dir) in entries {
@@ -471,13 +472,15 @@ fn rust_files(dir: &std::path::Path, package_root: bool, paths: &mut Vec<std::pa
             if is_dir {
                 if name == "target" || super::vfs::is_file(p.join("Cargo.toml")) || (package_root && matches!(name.as_str(), "tests" | "benches" | "examples")) { continue; }
                 rust_files(&p, false, paths);
-            } else if name.ends_with(".rs") && super::vfs::is_file(&p) { paths.push(p); }
+            } else if name.ends_with(".rs") { paths.push(p); }
         }
     }
 }
 
 // Keep only the caller's value per file, not asset contents. A file first seen as data can
 // later be reached as Rust; scan it then, without adding or hashing it twice.
+// A Rust file is read without a probe first (a probe of a packed tree's file reads its pack
+// entry too); only a failed read asks whether the file is there.
 fn follow_includes<T>(root: &std::path::Path, mut pending: Vec<(std::path::PathBuf, bool)>,
                       mut visit: impl FnMut(&std::path::Path),
                       mut on_unresolved: impl FnMut(&std::path::Path),
@@ -488,10 +491,19 @@ fn follow_includes<T>(root: &std::path::Path, mut pending: Vec<(std::path::PathB
     while let Some((path, rust)) = pending.pop() {
         let path = normalize(&path);
         visit(&path);
-        // A missing literal target is absent in the manifest, so deletion is reported as removed.
-        if !super::vfs::is_file(&path) { continue; }
         if contents.contains_key(&path) && (!rust || scanned.contains(&path)) { continue; }
-        let bytes = rust.then(|| super::vfs::read(&path).unwrap_or_else(|e| panic!("source identity {}: {e}", path.display())));
+        // A missing literal target is absent in the manifest, so deletion is reported as removed.
+        let bytes = if rust {
+            match super::vfs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(_) if !super::vfs::is_file(&path) => continue,
+                Err(e) => panic!("source identity {}: {e}", path.display()),
+            }
+        } else if super::vfs::is_file(&path) {
+            None
+        } else {
+            continue;
+        };
         contents.entry(path.clone()).or_insert_with(|| value(&path, bytes.as_deref()));
         if let Some(bytes) = bytes.filter(|_| scanned.insert(path.clone())) {
             let scan = scan_includes(&String::from_utf8_lossy(&bytes));
@@ -870,6 +882,9 @@ mod tests {
         dir.write("nested.rs", "pub const N: u8 = 1;");
         dir.write("print_vfs.rs", "macro_rules! eprintln { () => {} }");
         std::fs::create_dir(pkg.join("dir_only")).unwrap();
+        // read without a probe first: a `.rs` entry that is no file is still no input
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.0.join("gone.rs"), pkg.join("src/dangling.rs")).unwrap();
 
         let (files, complete) = identity_files_checked(&pkg, |_| {});
         assert!(complete, "the empty inline module has no child module to resolve");

@@ -7,6 +7,8 @@
 #[path = "jit_queue.rs"]
 mod queue;
 
+pub mod cache_target;
+
 include!("rt_abi.rs");
 
 use relax_backend::rir::{SplitUnwindInfo, UnwindInfo};
@@ -15,11 +17,31 @@ use relax_types::next_solver::TraitRef;
 use relax_types::instance::{Instance, InstanceKind, ShimKind};
 use relax_types::consts::GenericArg;
 use crate::lang_items::LangItem;
-use crate::lower::{fn_name, Lcx};
+use crate::lower::fn_name;
 use crate::program::{DefId, DefKind, Program};
 use crate::tcx::Tcx;
 use crate::typeck::{Body, Res};
 use crate::types::{TyId, TyKind};
+
+// JIT lowering includes promoted expressions and retries with folding disabled.
+// Every such context must assemble for the receiver before the first instruction.
+struct Lcx;
+
+impl Lcx {
+    fn new<'a>(u: &'a Unit, body: &'a Body, name: String, slot: u32) -> crate::lower::Lcx<'a> {
+        let mut cx = crate::lower::Lcx::new(u, body, name, slot);
+        if u.cache_target_only {
+            use relax_backend::asm::{Format, TargetArch};
+            use relax_session::options::CheckTarget;
+            cx.asm_target = match u.prog.session.options.check_target {
+                CheckTarget::LinuxArm64 => Some((TargetArch::Arm64, Format::Elf)),
+                CheckTarget::LinuxX64 => Some((TargetArch::X64, Format::Elf)),
+                _ => None,
+            };
+        }
+        cx
+    }
+}
 
 // arch backend dispatch (arm64 lane): both backends expose the same API; the OS services the
 // runtime needs are in crate::os (one module per concern)
@@ -37,19 +59,48 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 /// A slot. Its own heap data lives in the unit-lifetime slot arena, separately from the
 /// front-end state a settle rebuild drops. RIR is disposable compiler state; slot call lists,
 /// identities, maps, history and speculative code never pin its chunks (placement only).
+/// One cache line: what a warm pool slot needs is inline, the compiler's state is boxed (`meta`).
 pub struct FnEntry {
-    pub key: FnKey,
-    /// Fixed after naming; an unnamed startup slot gets its whole name replaced on decode.
-    pub name: Box<str>,
     pub code: u64,
     /// When the slot first had code in this process (Unix ns; 0 = never): installed on its first
     /// call (a lazy compile or cache link, a speculative build taken by that call), from the
     /// startup image, a seeded build ahead, an O3 install or a borrowed twin's code. The fn cannot
     /// run before it has code, so its first call is never earlier (RELAX_LIVE_LOG edit `items`).
     pub first_code_ns: AtomicU64,
-    /// That first code came through the lazy stub, so its time is the first call's; else it came
-    /// ahead of any call (the first call is at or after it, or never was).
-    pub first_by_call: AtomicBool,
+    /// Fixed after naming; an unnamed startup slot gets its whole name replaced on decode.
+    /// None: no name (an unnamed pool slot allocates nothing).
+    pub name: Option<std::sync::Arc<str>>,
+    /// The compiler's state of the slot, allocated in the slot arena on its first write
+    /// (`meta_mut`). None on every warm pool slot until the compiler touches it.
+    pub meta: Option<Box<FnCompilerMeta>>,
+    pub code_len: u32,
+    pub file: u32,
+    /// Referencing Call(Fn) / FnAddr sites in every built O1 body, plus one
+    /// permanent reference for an escaping entry address. Updated on the owner thread.
+    pub refs: u32,
+    /// bumped by every install and rollback: a O3 build of an older version is dropped
+    pub version: u32,
+    /// The `F_*` bits: flags read and written by any thread (`is_o3`, `set_o3`, ...).
+    atomic_flags: AtomicU32,
+    /// The `P_*` bits: flags of the owner thread (`is_compiled`, `set_compiled`, ...).
+    flags: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<FnEntry>() <= 64);
+
+/// A slot's compiler state: what builds, tiering, speculation and live patches keep. Every field
+/// is at its default on a slot the compiler never touched (`FnEntry::meta`).
+pub struct FnCompilerMeta {
+    pub key: FnKey,
+    /// the slots this fn's lowered body calls (before inlining; set by its preparation): a
+    /// callee that calls its caller back is never inlined into it (inline_cycle)
+    pub calls: Box<[u32]>,
+    pub(crate) build: Option<Box<FnBuildState>>,
+}
+
+/// A named slot in the unlinked walk has an identity and callees, but
+/// never installs code. Allocate the live compiler's state on first write.
+pub struct FnBuildState {
     pub pc_map: PcMap,
     /// Allocated in the slot arena only when code history or an inlining caller is recorded.
     pub history: Option<Box<SlotHistory>>,
@@ -68,60 +119,15 @@ pub struct FnEntry {
     pub cg_ns: u64,
     /// code a speculative build made ahead of the first call, installed by that call
     pub spec: Option<Box<SpecCode>>,
-    /// the slots this fn's lowered body calls (before inlining; set by its preparation): a
-    /// callee that calls its caller back is never inlined into it (inline_cycle)
-    pub calls: Box<[u32]>,
-    pub code_len: u32,
-    pub file: u32,
     pub patch_gen: u32,
-    /// Referencing Call(Fn) / FnAddr sites in every built O1 body, plus one
-    /// permanent reference for an escaping entry address. Updated on the owner thread.
-    pub refs: u32,
-    /// bumped by every install and rollback: a O3 build of an older version is dropped
-    pub version: u32,
-    pub compiled: bool,
-    /// entry() is also used by concurrent lowering (vtables), so it publishes the
-    /// extra reference atomically; sync_entry_ref folds it into refs under the lock.
-    entry_ref: AtomicBool,
-    entry_ref_counted: bool,
-    pub building: bool,
-    /// a pipelined build is optimising / generating this slot off the unit (compile_split)
-    pub inflight: AtomicBool,
+    /// SPCS (lower/shape.rs): `Some(phys)` while this slot runs exemplar `phys`'s code (its slot word
+    /// follows `phys`'s: `Unit::propagate_aliases`), with no code or `CodeTables` entry of its own.
+    /// Single hop: `fns[phys].alias_of` is None. Owner thread.
+    pub alias_of: Option<u32>,
     /// speculation: 0 none, 1 built ahead and not called (yet), 2 built ahead and called
     pub spec_state: u8,
     /// speculation depth this slot was queued at (u8::MAX: not queued)
     pub spec_depth: u8,
-    /// Explicit trace/hint seed (spec_seed): use baseline even if its build starts after present;
-    /// its result built ahead never expires (note_spec_built).
-    pub baseline_hint: AtomicBool,
-    /// a Relax core fn called by `// relax: hot` code: compiled like it (marked_hot)
-    pub hot_hint: AtomicBool,
-    /// Cache tier for installs in a fork child, where no O2 queue is consulted.
-    cached_o2: AtomicBool,
-    /// O3 code is installed (built or linked): O2 builds must not replace it
-    pub o3: AtomicBool,
-    /// An installed non-profiled O3 body that may still graduate through PGO.
-    pub(crate) o3_baseline: AtomicBool,
-    /// its installed code is baseline code (note_base) that has not kept running yet (base_running)
-    pub base_code: AtomicBool,
-    /// SPEC-V: the body was built (and may run) without a clean borrow-check verdict: baseline code,
-    /// `noalias` dropped, no promotion and no inlining into verified code until the verdict is clean
-    /// (`Unit::refresh_verified`).
-    pub unverified: AtomicBool,
-    /// Relaxed Rust D3: the slot's RIR was lowered with its verdict's run-time disjoint-index checks.
-    pub d3_lowered: AtomicBool,
-    /// a startup-image slot (or a callee its image code inlined): it ran in an earlier session, so
-    /// before its first install here it is not never-run code (O3's walk builds its RIR, and keeps
-    /// no call to it waiting for a first run that only a lazy install makes)
-    pub ran_before: AtomicBool,
-    /// SPEC-V: its unverified-mode twin got code (a body whose callers ran unverified code)
-    pub twin_ran: AtomicBool,
-    /// A live patch replaced its body (`set_patched`): its patch flag is set, so the copies inlined
-    /// before call the slot, and it is never inlined again (callee_attrs).
-    pub patched: AtomicBool,
-    /// SPEC-V: a body with no code of its own whose slot word holds its twin's code until its own
-    /// build (background) is installed (`Unit::borrow_twin`). Owner thread.
-    pub borrowed: bool,
     /// (instrument) the build that stored its RIR (RIR_OWN / RIR_BESIDE / RIR_TIER_UP): the inline
     /// state counter (INLINE_STATE) tells its callers' candidates apart by it
     pub rir_from: u8,
@@ -132,10 +138,194 @@ pub struct FnEntry {
     /// A baseline RIR's own lowering (its `Func::lowering`, moved here when it is stored): what its
     /// upgrade to normal RIR starts from. Replaced with the RIR, read only while that is baseline.
     pub lowering: Option<std::sync::Arc<relax_backend::rir::Func>>,
-    /// SPCS (lower/shape.rs): `Some(phys)` while this slot runs exemplar `phys`'s code (its slot word
-    /// follows `phys`'s: `Unit::propagate_aliases`), with no code or `CodeTables` entry of its own.
-    /// Single hop: `fns[phys].alias_of` is None. Owner thread.
-    pub alias_of: Option<u32>,
+}
+
+impl Default for FnCompilerMeta {
+    fn default() -> Self {
+        Self { key: unit::unnamed_key(), calls: Box::default(), build: None }
+    }
+}
+
+impl std::ops::Deref for FnCompilerMeta {
+    type Target = FnBuildState;
+    fn deref(&self) -> &FnBuildState {
+        self.build.as_deref().unwrap_or_else(|| &EMPTY_META.1)
+    }
+}
+
+impl std::ops::DerefMut for FnCompilerMeta {
+    fn deref_mut(&mut self) -> &mut FnBuildState {
+        self.build.get_or_insert_with(|| crate::zone_alloc::slots_with(|| Box::new(FnBuildState::default())))
+    }
+}
+
+impl Default for FnBuildState {
+    fn default() -> Self {
+        Self { pc_map: PcMap::default(), history: None, rir: None, rir_refs: Box::default(),
+            build_err: None, build_ns: 0, cg_ns: 0, spec: None, patch_gen: 0, alias_of: None,
+            spec_state: 0, spec_depth: u8::MAX, rir_from: RIR_OWN, normal_rir: None, lowering: None }
+    }
+}
+
+/// What `FnEntry::meta` reads for a slot without compiler state.
+static EMPTY_META: std::sync::LazyLock<(FnCompilerMeta, FnBuildState)> = std::sync::LazyLock::new(Default::default);
+
+impl FnEntry {
+    /// The slot's compiler state (the defaults when it has none).
+    #[inline]
+    pub fn meta(&self) -> &FnCompilerMeta {
+        match &self.meta {
+            Some(m) => m,
+            None => &EMPTY_META.0,
+        }
+    }
+
+    /// The slot's compiler state, allocated in the slot arena on first use.
+    #[inline]
+    pub fn meta_mut(&mut self) -> &mut FnCompilerMeta {
+        self.meta.get_or_insert_with(|| crate::zone_alloc::slots_with(|| Box::new(FnCompilerMeta::default())))
+    }
+
+    /// The slot's identity (`FnKey::Glue(GLUE_UNNAMED, _)` until it is named).
+    #[inline]
+    pub fn key(&self) -> &FnKey {
+        &self.meta().key
+    }
+
+    /// The slot's name ("" when it has none, or while a mapped pool slot's stays unread).
+    /// The fault handler reads it lock-free, so a pending name is never touched.
+    #[inline]
+    pub fn name(&self) -> &str {
+        if self.is_name_pending(Ordering::Acquire) { return ""; }
+        self.name.as_deref().unwrap_or("")
+    }
+
+    #[inline]
+    pub fn patch_gen(&self) -> u32 {
+        self.meta.as_ref().map_or(0, |m| m.patch_gen)
+    }
+
+    #[inline]
+    pub fn alias_of(&self) -> Option<u32> {
+        self.meta.as_ref().and_then(|m| m.alias_of)
+    }
+
+    /// Clearing a slot without compiler state allocates none.
+    #[inline]
+    pub fn set_alias_of(&mut self, phys: Option<u32>) {
+        if phys.is_some() || self.meta.is_some() {
+            self.meta_mut().alias_of = phys;
+        }
+    }
+
+    #[inline]
+    fn set_atomic_flag(&self, bit: u32, on: bool, order: Ordering) -> bool {
+        let old = if on { self.atomic_flags.fetch_or(bit, order) } else { self.atomic_flags.fetch_and(!bit, order) };
+        old & bit != 0
+    }
+
+    #[inline]
+    fn set_plain_flag(&mut self, bit: u16, on: bool) {
+        if on { self.flags |= bit } else { self.flags &= !bit }
+    }
+}
+
+/// `FnEntry`'s atomic flags: per flag its bit, its read (`$get(order)`), its write (`$set(on,
+/// order)`) and, where a caller needs the old value, its swap (`$swap(on, order) -> old`).
+macro_rules! fn_atomic_flags {
+    ($($(#[$doc:meta])* $bit:ident = $n:literal, $get:ident, $set:ident $(, $swap:ident)?;)*) => {
+        impl FnEntry {
+            $(
+                $(#[$doc])*
+                const $bit: u32 = 1 << $n;
+                #[inline]
+                pub fn $get(&self, order: Ordering) -> bool { self.atomic_flags.load(order) & Self::$bit != 0 }
+                #[inline]
+                pub fn $set(&self, on: bool, order: Ordering) { self.set_atomic_flag(Self::$bit, on, order); }
+                $(
+                    #[inline]
+                    pub fn $swap(&self, on: bool, order: Ordering) -> bool { self.set_atomic_flag(Self::$bit, on, order) }
+                )?
+            )*
+        }
+    };
+}
+
+/// `FnEntry`'s owner-thread flags: per flag its bit, its read (`$get()`) and its write (`$set(on)`).
+macro_rules! fn_plain_flags {
+    ($($(#[$doc:meta])* $bit:ident = $n:literal, $get:ident, $set:ident;)*) => {
+        impl FnEntry {
+            $(
+                $(#[$doc])*
+                const $bit: u16 = 1 << $n;
+                #[inline]
+                pub fn $get(&self) -> bool { self.flags & Self::$bit != 0 }
+                #[inline]
+                pub fn $set(&mut self, on: bool) { self.set_plain_flag(Self::$bit, on); }
+            )*
+        }
+    };
+}
+
+fn_atomic_flags! {
+    /// That first code came through the lazy stub, so its time is the first call's; else it came
+    /// ahead of any call (the first call is at or after it, or never was).
+    F_FIRST_BY_CALL = 0, is_first_by_call, set_first_by_call, swap_first_by_call;
+    /// entry() is also used by concurrent lowering (vtables), so it publishes the
+    /// extra reference atomically; sync_entry_ref folds it into refs under the lock.
+    F_ENTRY_REF = 1, is_entry_ref, set_entry_ref;
+    /// a pipelined build is optimising / generating this slot off the unit (compile_split)
+    F_INFLIGHT = 2, is_inflight, set_inflight;
+    /// Explicit trace/hint seed (spec_seed): use baseline even if its build starts after present;
+    /// its result built ahead never expires (note_spec_built).
+    F_BASELINE_HINT = 3, is_baseline_hint, set_baseline_hint;
+    /// a Relax core fn called by `// relax: hot` code: compiled like it (marked_hot)
+    F_HOT_HINT = 4, is_hot_hint, set_hot_hint;
+    /// Cache tier for installs in a fork child, where no O2 queue is consulted.
+    F_CACHED_O2 = 5, is_cached_o2, set_cached_o2;
+    /// O3 code is installed (built or linked): O2 builds must not replace it
+    F_O3 = 6, is_o3, set_o3;
+    /// An installed non-profiled O3 body that may still graduate through PGO.
+    F_O3_BASELINE = 7, is_o3_baseline, set_o3_baseline, swap_o3_baseline;
+    /// its installed code is baseline code (note_base) that has not kept running yet (base_running)
+    F_BASE_CODE = 8, is_base_code, set_base_code, swap_base_code;
+    /// SPEC-V: the body was built (and may run) without a clean borrow-check verdict: baseline code,
+    /// `noalias` dropped, no promotion and no inlining into verified code until the verdict is clean
+    /// (`Unit::refresh_verified`).
+    F_UNVERIFIED = 9, is_unverified, set_unverified, swap_unverified;
+    /// Relaxed Rust D3: the slot's RIR was lowered with its verdict's run-time disjoint-index checks.
+    F_D3_LOWERED = 10, is_d3_lowered, set_d3_lowered;
+    /// a startup-image slot (or a callee its image code inlined): it ran in an earlier session, so
+    /// before its first install here it is not never-run code (O3's walk builds its RIR, and keeps
+    /// no call to it waiting for a first run that only a lazy install makes)
+    F_RAN_BEFORE = 11, is_ran_before, set_ran_before;
+    /// SPEC-V: its unverified-mode twin got code (a body whose callers ran unverified code)
+    F_TWIN_RAN = 12, is_twin_ran, set_twin_ran, swap_twin_ran;
+    /// A live patch replaced its body (`set_patched`): its patch flag is set, so the copies inlined
+    /// before call the slot, and it is never inlined again (callee_attrs).
+    F_PATCHED = 13, is_patched, set_patched, swap_patched;
+    /// A mapped pool slot whose name stays in the page until the slot installs code
+    /// (`Unit::name_pool_slots`). Cleared once, after the name is written.
+    F_NAME_PENDING = 14, is_name_pending, set_name_pending;
+}
+
+fn_plain_flags! {
+    P_COMPILED = 0, is_compiled, set_compiled;
+    P_ENTRY_REF_COUNTED = 1, is_entry_ref_counted, set_entry_ref_counted;
+    P_BUILDING = 2, is_building, set_building;
+    /// SPEC-V: a body with no code of its own whose slot word holds its twin's code until its own
+    /// build (background) is installed (`Unit::borrow_twin`). Owner thread.
+    P_BORROWED = 3, is_borrowed, set_borrowed;
+}
+
+impl FnEntry {
+    /// Clears `P_BORROWED`; true: it was set.
+    #[inline]
+    pub fn take_borrowed(&mut self) -> bool {
+        let was = self.is_borrowed();
+        self.set_borrowed(false);
+        was
+    }
 }
 
 /// Per slot, what its builds took from other slots, each kind on its own list (sorted, each slot
@@ -147,10 +337,10 @@ pub struct FnEntry {
 pub struct DepGraph {
     /// the slots whose body the caller's RIR or code inlined (never an answer alone)
     pub inlined: crate::fxhash::HashMap<u32, Vec<u32>>,
-    /// the callees whose nounwind answer was true when the caller was built, kept as calls
-    pub nounwind: crate::fxhash::HashMap<u32, Vec<u32>>,
-    /// the bodies read for a callee's nocapture answer (every body the answer read)
-    pub nocapture: crate::fxhash::HashMap<u32, Vec<u32>>,
+    // Writers have exclusive access. An immutable reader takes the pending
+    // batch once, publishing the merged maps for all subsequent readers.
+    linked_facts: std::sync::Mutex<LinkedFacts>,
+    summaries: std::sync::OnceLock<SummaryDeps>,
     /// the bodies whose summary (`IpSummary`) the caller's O3 build stood on: the callees it
     /// kept calls to with a fact, and every body those summaries were made from
     pub ip_summary: crate::fxhash::HashMap<u32, Vec<u32>>,
@@ -161,6 +351,51 @@ pub struct DepGraph {
     pub summary_file_hosts: crate::fxhash::HashMap<u64, Vec<u32>>,
 }
 
+#[derive(Default)]
+pub(crate) struct SummaryDeps {
+    /// the callees whose nounwind answer was true when the caller was built, kept as calls
+    pub(crate) nounwind: crate::fxhash::HashMap<u32, Vec<Callee>>,
+    /// the bodies read for a callee's nocapture answer (every body the answer read)
+    pub(crate) nocapture: crate::fxhash::HashMap<u32, Vec<Callee>>,
+}
+
+#[derive(Default)]
+struct LinkedFacts {
+    previous: SummaryDeps,
+    rows: Vec<FactRow>,
+    inputs: Vec<Callee>,
+}
+
+struct FactRow {
+    host: u32,
+    start: usize,
+    nounwind: usize,
+    nocapture: usize,
+}
+
+impl LinkedFacts {
+    fn fold(self, u: &Unit) -> SummaryDeps {
+        let Self { mut previous, mut rows, inputs } = self;
+        rows.sort_unstable_by_key(|r| r.host);
+        let _keep = crate::zone_alloc::kept();
+        for group in rows.chunk_by(|a, b| a.host == b.host) {
+            let host = group[0].host;
+            for (map, unwind) in [(&mut previous.nounwind, true), (&mut previous.nocapture, false)] {
+                let mut deps = group.iter().flat_map(|r| {
+                    let mid = r.start + r.nounwind;
+                    if unwind { &inputs[r.start..mid] } else { &inputs[mid..mid + r.nocapture] }
+                }).map(|&c| u.resolve_callee(c)).filter(|&c| c.as_slot() != Some(host)).peekable();
+                if deps.peek().is_none() { continue; }
+                let row = map.entry(host).or_default();
+                row.extend(deps);
+                row.sort_unstable();
+                row.dedup();
+            }
+        }
+        previous
+    }
+}
+
 impl DepGraph {
     /// A source file's identity in `summary_file_hosts`: the same for every session and process.
     pub fn file_path_hash(path: &str) -> u64 {
@@ -169,8 +404,8 @@ impl DepGraph {
         h.finish128() as u64
     }
 
-    fn record(map: &mut crate::fxhash::HashMap<u32, Vec<u32>>, caller: u32, deps: impl IntoIterator<Item = u32>) {
-        let mut deps = deps.into_iter().filter(|&d| d != caller).peekable();
+    fn record<T: Ord + Copy + From<u32>>(map: &mut crate::fxhash::HashMap<u32, Vec<T>>, caller: u32, deps: impl IntoIterator<Item = T>) {
+        let mut deps = deps.into_iter().filter(|&d| d != T::from(caller)).peekable();
         if deps.peek().is_none() {
             return;
         }
@@ -187,12 +422,17 @@ impl DepGraph {
         Self::record(&mut self.inlined, caller, deps);
     }
 
+    fn summaries_mut(&mut self) -> &mut SummaryDeps {
+        if let Some(deps) = self.summaries.get_mut() { return deps; }
+        &mut self.linked_facts.get_mut().unwrap_or_else(|e| e.into_inner()).previous
+    }
+
     pub fn record_nounwind(&mut self, caller: u32, deps: impl IntoIterator<Item = u32>) {
-        Self::record(&mut self.nounwind, caller, deps);
+        Self::record(&mut self.summaries_mut().nounwind, caller, deps.into_iter().map(Callee::from_slot));
     }
 
     pub fn record_nocapture(&mut self, caller: u32, deps: impl IntoIterator<Item = u32>) {
-        Self::record(&mut self.nocapture, caller, deps);
+        Self::record(&mut self.summaries_mut().nocapture, caller, deps.into_iter().map(Callee::from_slot));
     }
 
     pub fn record_ip_summary(&mut self, caller: u32, deps: impl IntoIterator<Item = u32>) {
@@ -213,14 +453,6 @@ impl DepGraph {
         self.inlined.get(&caller).map_or(&[], |v| &v[..])
     }
 
-    pub fn nounwind_of(&self, caller: u32) -> &[u32] {
-        self.nounwind.get(&caller).map_or(&[], |v| &v[..])
-    }
-
-    pub fn nocapture_of(&self, caller: u32) -> &[u32] {
-        self.nocapture.get(&caller).map_or(&[], |v| &v[..])
-    }
-
     pub fn ip_summary_of(&self, caller: u32) -> &[u32] {
         self.ip_summary.get(&caller).map_or(&[], |v| &v[..])
     }
@@ -231,11 +463,11 @@ impl DepGraph {
 
     /// Heap bytes of (inlined, nounwind, nocapture with ip_summary, summary_file_hosts): a memory
     /// report's.
-    pub fn mem_bytes(&self) -> (usize, usize, usize, usize) {
-        fn of<K>(m: &crate::fxhash::HashMap<K, Vec<u32>>) -> usize {
+    pub(crate) fn mem_bytes(&self, deps: &SummaryDeps) -> (usize, usize, usize, usize) {
+        fn of<K, T>(m: &crate::fxhash::HashMap<K, Vec<T>>) -> usize {
             m.capacity() * (std::mem::size_of::<(K, Vec<u32>)>() + 1) + m.values().map(|v| v.capacity() * 4).sum::<usize>()
         }
-        (of(&self.inlined), of(&self.nounwind), of(&self.nocapture) + of(&self.ip_summary), of(&self.summary_file_hosts))
+        (of(&self.inlined), of(&deps.nounwind), of(&deps.nocapture) + of(&self.ip_summary), of(&self.summary_file_hosts))
     }
 }
 
@@ -247,6 +479,26 @@ const IP_WORD_INLINE_RANGE: u64 = 1 << 11;
 /// `IpSummaryTable` word: the range is in the side map.
 const IP_WORD_WIDE_RANGE: u64 = 1 << 12;
 
+/// A specialization belongs to its Unit and expires together with the
+/// corresponding IP facts. Most units never populate this sparse table.
+#[derive(Default)]
+pub struct ContractSummaryTable {
+    entries: std::sync::OnceLock<std::sync::RwLock<crate::fxhash::HashMap<u32, std::sync::Arc<relax_backend::rir::ContractWitness>>>>,
+}
+
+impl ContractSummaryTable {
+    fn get(&self, slot: u32) -> Option<std::sync::Arc<relax_backend::rir::ContractWitness>> {
+        self.entries.get()?.read().unwrap_or_else(|e| e.into_inner()).get(&slot).cloned()
+    }
+
+    fn set(&self, slot: u32, witness: relax_backend::rir::ContractWitness) -> std::sync::Arc<relax_backend::rir::ContractWitness> {
+        let _keep = crate::zone_alloc::kept();
+        let witness = std::sync::Arc::new(witness);
+        self.entries.get_or_init(Default::default).write().unwrap_or_else(|e| e.into_inner()).insert(slot, witness.clone());
+        witness
+    }
+}
+
 /// The unit's callee summaries (`IpSummary`), one word per function slot: what an O3 build
 /// reads for the calls it keeps (jit/optimize.rs `collect_ip_summaries`), kept until the slot's
 /// RIR is replaced (`invalidate`) or a live patch lands (`clear_all`). A word: bits 0..=7 the
@@ -255,6 +507,7 @@ const IP_WORD_WIDE_RANGE: u64 = 1 << 12;
 /// hi. Untouched segments are not allocated; everything it allocates is on the kept heap (an
 /// O3 job's arena ends with the job, the unit does not).
 pub struct IpSummaryTable {
+    pub contracts: ContractSummaryTable,
     segs: std::sync::RwLock<Vec<Option<Box<[AtomicU64; IP_SEG_LEN]>>>>,
     /// the ranges that do not fit a word (hi above 255)
     wide_ranges: std::sync::RwLock<crate::fxhash::HashMap<u32, (u64, u64)>>,
@@ -275,7 +528,7 @@ impl Default for IpSummaryTable {
 
 impl IpSummaryTable {
     pub fn new() -> Self {
-        IpSummaryTable { segs: Default::default(), wide_ranges: Default::default(), inputs: Default::default(), generation: AtomicU64::new(0) }
+        IpSummaryTable { contracts: Default::default(), segs: Default::default(), wide_ranges: Default::default(), inputs: Default::default(), generation: AtomicU64::new(0) }
     }
 
     /// The summary stored for `slot`, None when there is none. A wide range whose entry is gone
@@ -383,6 +636,9 @@ impl IpSummaryTable {
     /// Removes `slot`'s summary (its RIR was replaced: `Unit::set_rir`): the word first, then
     /// its wide range.
     pub fn invalidate(&self, slot: u32) {
+        if let Some(entries) = self.contracts.entries.get() {
+            entries.write().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        }
         {
             let segs = self.segs.read().unwrap_or_else(|e| e.into_inner());
             let Some(Some(words)) = segs.get(slot as usize >> IP_SEG_SHIFT) else { return };
@@ -397,6 +653,9 @@ impl IpSummaryTable {
     /// stood, through other summaries, on a body that changed). Cost: the allocated segments.
     pub fn clear_all(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(entries) = self.contracts.entries.get() {
+            entries.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         for seg in self.segs.read().unwrap_or_else(|e| e.into_inner()).iter().flatten() {
             for w in seg.iter() {
                 w.store(0, Ordering::Release);
@@ -455,23 +714,30 @@ impl Unit {
         self.fact_deps.inlined_of(id)
     }
 
+    pub(crate) fn summary_deps(&self) -> &SummaryDeps {
+        self.fact_deps.summaries.get_or_init(|| {
+            let log = std::mem::take(&mut *self.fact_deps.linked_facts.lock().unwrap_or_else(|e| e.into_inner()));
+            log.fold(self)
+        })
+    }
+
     /// The callees whose nounwind answer a build of `id` stood on, directly.
     #[allow(dead_code)] // (the disk cache's records read these: lane MEM-2)
-    pub(crate) fn direct_nounwind_deps(&self, id: u32) -> &[u32] {
-        self.fact_deps.nounwind_of(id)
+    pub(crate) fn direct_nounwind_deps(&self, id: u32) -> &[Callee] {
+        self.summary_deps().nounwind.get(&id).map_or(&[], |v| &v[..])
     }
 
     /// The bodies a build of `id` read for a callee's nocapture answer.
     #[allow(dead_code)]
-    pub(crate) fn direct_nocapture_deps(&self, id: u32) -> &[u32] {
-        self.fact_deps.nocapture_of(id)
+    pub(crate) fn direct_nocapture_deps(&self, id: u32) -> &[Callee] {
+        self.summary_deps().nocapture.get(&id).map_or(&[], |v| &v[..])
     }
 
     /// The slots a build of `id` took an answer from without a copy (nounwind, then nocapture,
     /// then the bodies behind the callee summaries it read).
     #[allow(dead_code)]
-    pub(crate) fn direct_summary_deps(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
-        self.fact_deps.nounwind_of(id).iter().copied().chain(self.fact_deps.nocapture_of(id).iter().copied()).chain(self.fact_deps.ip_summary_of(id).iter().copied())
+    pub(crate) fn direct_summary_deps_callees(&self, id: u32) -> impl Iterator<Item = Callee> + '_ {
+        self.direct_nounwind_deps(id).iter().copied().chain(self.direct_nocapture_deps(id).iter().copied()).chain(self.fact_deps.ip_summary_of(id).iter().copied().map(Callee::from_slot))
     }
 
     /// Code of `id` linked from the disk cache or the startup image stands on these answers, as
@@ -479,9 +745,16 @@ impl Unit {
     /// session `summary_file_hashes` (the workspace files its nounwind answers reach) are kept for
     /// the callees not compiled this session (reload::hosts_of).
     #[allow(dead_code)]
-    pub(crate) fn restore_linked_summary_deps(&mut self, id: u32, nounwind: &[u32], nocapture: &[u32], summary_file_hashes: &[u64]) {
-        self.fact_deps.record_nounwind(id, nounwind.iter().copied());
-        self.fact_deps.record_nocapture(id, nocapture.iter().copied());
+    pub(crate) fn restore_linked_summary_deps<T: Copy + Into<Callee>>(&mut self, id: u32, nounwind: &[T], nocapture: &[T], summary_file_hashes: &[u64]) {
+        if !nounwind.is_empty() || !nocapture.is_empty() {
+            let _keep = crate::zone_alloc::kept();
+            let log = self.fact_deps.linked_facts.get_mut().unwrap_or_else(|e| e.into_inner());
+            if log.rows.is_empty() {
+                if let Some(deps) = self.fact_deps.summaries.take() { log.previous = deps; }
+            }
+            log.rows.push(FactRow { host: id, start: log.inputs.len(), nounwind: nounwind.len(), nocapture: nocapture.len() });
+            log.inputs.extend(nounwind.iter().chain(nocapture).map(|&c| -> Callee { c.into() }));
+        }
         if self.prog.session.options.live && !summary_file_hashes.is_empty() {
             self.fact_deps.record_summary_files(id, summary_file_hashes.iter().copied());
         }
@@ -491,8 +764,8 @@ impl Unit {
 impl FnEntry {
     /// Reading an untouched slot's history never allocates.
     pub fn history(&self) -> &SlotHistory {
-        static EMPTY: SlotHistory = SlotHistory { prev: Vec::new(), retired: Vec::new(), inlined_into: Vec::new(), copy_hosts: Vec::new() };
-        self.history.as_deref().unwrap_or(&EMPTY)
+        static EMPTY: SlotHistory = SlotHistory::EMPTY;
+        self.meta.as_ref().and_then(|m| m.history.as_deref()).unwrap_or(&EMPTY)
     }
 }
 
@@ -512,7 +785,14 @@ pub(crate) mod settle_rebuild;
 pub struct Unit {
     /// Private snapshot identity decoder. It has no native code, symbols or runtime registration.
     pub(crate) staging: bool,
+    /// Only domain workers take this, for one crate's environment and preparation.
+    pub(crate) domain_load: std::sync::Arc<std::sync::Mutex<()>>,
     pub hydrate: std::sync::Arc<HydrateGate>,
+    /// The receivers the unmarked pool thunks share (`x64::write_receiver_thunk`), each in the
+    /// code window: one per stretch of thunks a `b` reaches, permanent for the Unit.
+    pub(crate) thunk_receivers: std::sync::Mutex<Vec<std::ops::Range<u64>>>,
+    /// Reverse identities for the append-only CodeDB front. Moved with its Program at attachment.
+    sparse_bindings: Option<Box<crate::cache::pool_bind::SparseBindings>>,
     pub(crate) hydrate_fail_stub: u64,
     /// the run's session: never replaced (a settle rebuild replaces `prog`), so any thread reads it
     /// without a front read (`unit_session`)
@@ -548,6 +828,8 @@ pub struct Unit {
     pub routes_allocator: bool,
     /// Loader static address ranges, built on the first unattributed constant pointer.
     pub(crate) provided_static_index: std::sync::OnceLock<crate::provided::SharedStaticIndex>,
+    /// Path lookup for host drop shims shared by the record and bulk linkers.
+    pub(crate) provided_drops: std::sync::OnceLock<crate::fxhash::HashMap<String, u64>>,
     /// their opaque types: drop shim address (0: no drop)
     pub provided_types: HashMap<DefId, u64>,
     /// their handle structs' field offsets as rustc lays them out, in declaration order (the
@@ -592,7 +874,7 @@ pub struct Unit {
     pub(crate) flights: std::collections::HashMap<u32, Flight>,
     pub(crate) flight_names: crate::fxhash::HashMap<u32, &'static str>,
     /// serialises slot creation (one entry per key, dense ids)
-    fn_create: relax_session::sync::Mutex<()>,
+    fn_create: relax_session::sync::Mutex<unit::LazySlotCode>,
     pub consts: crate::fxhash::HashMap<(DefId, Vec<TyId>), u64>,
     /// hot reload: const -> the slots whose build read its value (folded into their code), so an
     /// edit of the const recompiles them (reload.rs)
@@ -620,6 +902,7 @@ pub struct Unit {
     pub const_certs: crate::fxhash::HashMap<(DefId, Vec<TyId>), ConstCert>,
     /// `#[thread_local]` statics: where each thread's copy lives (thread_local_place)
     pub tls_places: crate::fxhash::HashMap<DefId, TlsPlace>,
+    static_tls_layout: os::tls::StaticTlsLayout,
     /// the link sections laid out so far, by output section (sections.rs)
     pub(crate) sections: crate::fxhash::HashMap<String, crate::sections::Section>,
     pub sites: std::sync::Arc<relax_session::sync::Mutex<Vec<Site>>>,
@@ -640,14 +923,26 @@ pub struct Unit {
     /// the disk cache of compiled code (cache.rs; RELAX_CACHE)
     pub cache: Option<Box<crate::cache::CacheCell>>,
     /// The main thread's installs before the first present, whose cache entries are encoded
-    /// after it (Cache::defer_record), in install order; `pending_cache_cursor` is the next
-    /// one to encode. Whatever reads or replaces the cache's entries, or changes the sources
+    /// after it (Cache::defer_record), in install order. The front is the first
+    /// install still awaiting admission. Whatever reads or replaces the cache's entries, or changes the sources
     /// the keys come from, drains them first (flush_cache_records).
-    pending_cache_records: Vec<Option<crate::cache::PendingRecord>>,
-    pending_cache_cursor: usize,
+    pending_cache_records: std::collections::VecDeque<Option<crate::cache::pool_record::Pending>>,
+    /// Absolute position of the queue front, even across a concurrent flush.
+    pending_cache_base: u64,
+    /// Successful lazy calls, including the first use of a speculative build.
+    /// The cache writer reads this after the per-slot flag is set.
+    pool_calls: AtomicU64,
+    /// Allocated only for a resident with a live writer.
+    pool_writer: std::sync::OnceLock<Box<crate::lockfree::Sleepers>>,
     /// slots installed in the first seconds after main, in order (the disk cache's startup
     /// manifest for the next run)
     pub start_order: Vec<u32>,
+    /// End of the observed boot, including post-present misses repaired before embedded O3 prewarm.
+    pub(crate) observed_startup_len: usize,
+    /// End of the imported recipe (observed prefix plus any static prediction).
+    pub(crate) pool_order_len: usize,
+    /// The last completed primary walk. Child packages have their own manifests.
+    pub(crate) primary_reached: Vec<u32>,
     pub bodies: crate::fxhash::HashMap<u32, std::sync::Arc<Body>>,
     /// hot reload: checked bodies of older file versions, by (slot, file): closures those
     /// versions made are lowered from them (put_body)
@@ -682,7 +977,7 @@ pub struct Unit {
     /// this run lowered, or code linked from the disk cache that names it (note_vtable_maker).
     /// What an impl's removal checks (reload.rs); code placed from the startup image is not here.
     pub vtable_makers: relax_session::sync::Mutex<crate::fxhash::HashMap<u64, Vec<u32>>>,
-    /// static `Location` data per (file, line, col) (#[track_caller] arguments)
+    /// static `Location` data per (file as `file!()` names it, line, col) (#[track_caller] arguments)
     pub locations: relax_session::sync::Mutex<crate::fxhash::HashMap<(String, u32, u32), u64>>,
     /// constants whose evaluation failed (reported once, not re-run per use)
     pub const_failed: std::collections::HashSet<(DefId, Vec<TyId>)>,
@@ -700,6 +995,9 @@ pub struct Unit {
     /// Bare-metal AOT kernel target: strictly target-only CTFE (never executes host JIT
     /// initializers), symbolic foreign symbols, target allocator and panic handler.
     pub(crate) aot_target: bool,
+    /// A target JIT cache is built without running initializers or resolving
+    /// foreign addresses against the machine building it.
+    pub(crate) cache_target_only: bool,
     /// Root crate of an AOT kernel build (for locating `#[global_allocator]` / `#[panic_handler]`).
     pub(crate) aot_root_crate: Option<u32>,
     /// Auto-loaded `#![no_std]` integer-only `compiler_builtins` crate for AOT kernels.
@@ -731,6 +1029,10 @@ pub struct Unit {
     code_next: AtomicU64,
     /// where code_next stops (`code_bump`): the window's end, less CODE_TAIL
     code_end: u64,
+    /// the code window's sealed band, right after the entry glue (`Unit::sealed_window`): where
+    /// its next sealed pool batch goes, up to `sealed_end` (0: no band)
+    sealed_next: AtomicU64,
+    sealed_end: u64,
     /// the code window's bytes by what they are for (`code_bump`, WIN_NAMES)
     window_use: [AtomicU64; WIN_KINDS],
     /// code installed into slots that had none (`install_code_refs`): with the thunks, the glue and
@@ -801,6 +1103,16 @@ pub struct Unit {
     pub(crate) global_asm: std::sync::OnceLock<crate::global_asm::Placed>,
     /// tier-up policy (None: O1 only) and its per-slot records / hot glue
     pub tier1: Option<Tier1Cfg>,
+    /// Walk turns log edges until the first compile, patch or owner idle turn.
+    linked_copies: Vec<(Callee, u32)>,
+    pub(crate) ident_lineages: crate::cache::IdentLineageRegistry,
+    pub(crate) ident_def_index: Option<crate::cache::IdentDefIndex>,
+    linked_guards: Vec<(u32, u32)>,
+    linked_kept: Vec<(u32, u32)>,
+    has_copies: Vec<AtomicBool>,
+    copy_index: CopyIndex,
+    defer_link_edges: bool,
+    patched_slots: usize,
     /// O3 code that kept a call to a callee it could not or would not inline (never ran yet, its
     /// body not there or still building): callee -> those O3 functions, built again once the
     /// callee proves hot itself -- its own O3 build installs (kept_callee_hot). A call the program
@@ -869,29 +1181,6 @@ static TLS_USED: AtomicU32 = AtomicU32::new(TLS_FIRST_FREE);
 /// TLS's (os::tls); the threads that stay meet the next run with a fresh block (`fresh_thread`).
 static TLS_NEXT: AtomicU32 = AtomicU32::new(TLS_FIRST_FREE);
 
-/// A rejected snapshot can return its dynamic TLS suffix only if no other
-/// unit has reserved bytes after it. TLS_USED remains a safe high-water mark.
-#[derive(Default)]
-pub(crate) struct UnpublishedSnapshotTls(Option<std::ops::Range<u32>>);
-
-impl UnpublishedSnapshotTls {
-    pub(crate) fn reserve(&mut self, u: &mut Unit, size: u32, align: u32) -> Option<u32> {
-        let start = u.snapshot_tls_block(size, align)?;
-        self.0 = Some(start..start + size);
-        Some(start)
-    }
-
-    pub(crate) fn publish(mut self) { self.0 = None; }
-}
-
-impl Drop for UnpublishedSnapshotTls {
-    fn drop(&mut self) {
-        if let Some(r) = &self.0 {
-            let _ = TLS_NEXT.compare_exchange(r.end, r.start, Ordering::AcqRel, Ordering::Relaxed);
-        }
-    }
-}
-
 /// Thread-local blocks no thread uses (zeroed), for the next thread's `rt_tls_block`.
 static SPARE_TLS_BLOCKS: crate::stack::Spares<u64> = crate::stack::Spares::new();
 
@@ -907,6 +1196,15 @@ thread_local! {
     /// This thread exits: the program's thread-local destructors run (tls_exit). (const, no
     /// destructor: readable at every point of the thread's exit)
     static THREAD_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Read the domain of an existing JIT thread without creating an OS TLS key
+/// or a block on a native compiler worker.
+pub(crate) fn cached_domain_base() -> u64 {
+    let b = TLS_BLOCK_COPY.try_with(|c| c.get()).unwrap_or(0);
+    // SAFETY: set_tls_block publishes this thread's block and clears it before
+    // release. Its first word is the domain base, including in foreign scopes.
+    if b == 0 { 0 } else { unsafe { *(b as *const u64) } }
 }
 
 /// The OS key holding each thread's block (one per process).
@@ -1024,6 +1322,15 @@ static PRELINKED_AHEAD: relax_session::sync::Mutex<Vec<u32>> = relax_session::sy
 /// not kept in the next image by the union of recent startups (prelinked_ahead): a slot seeded
 /// that no call reached is no startup slot, and never joins an image.
 static SEEDED: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// The slots a walk of the whole program found without code (note_walked) and those the running code
+/// snapshot linked as its margin (note_margin): that they have code says nothing of what runs
+/// (prelinked_not_called).
+static WALKED: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// How many slots the next image of an embedded run takes at most only because its code calls them
+/// (add_called): an image is built in memory, and a call to a slot left out waits for the front.
+pub static MARGIN_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// Those of them and of the seeded ones no call had reached when the startup image's window
 /// closed (taken by the next tick, or by the manifest's first write when no tick took it):
@@ -1364,10 +1671,52 @@ impl Unit {
     }
 }
 
+/// One slot as the global function pool's modules read it: its identity and the code installed
+/// for it when the view was taken (plans/global-fn-cache-and-realtime-linker.md, A0.2).
+#[derive(Clone, Copy, Debug)]
+pub struct SlotView<'a> {
+    pub id: u32,
+    pub key: &'a FnKey,
+    pub name: &'a str,
+    pub file: u32,
+    /// the installed code's start (0: none) and length
+    pub code: u64,
+    pub code_len: u32,
+    /// bumped by every install and rollback
+    pub version: u32,
+    pub patch_gen: u32,
+    pub compiled: bool,
+    /// the installed code's tier and origin (tier::UNKNOWN with no code)
+    pub kind: CodeKind,
+}
+
+impl Unit {
+    /// The code backend this unit's cache serves (legacy v1 with no cache). Owner thread, as every
+    /// cache read.
+    pub fn pool_backend(&self) -> crate::cache::PoolBackendMode {
+        self.cache.as_ref().map_or(crate::cache::PoolBackendMode::LegacyV1, |c| c.pool_backend())
+    }
+
+    /// Slot `id`, read-only (None: no such slot). Takes the code tables' read lock.
+    pub fn slot_view(&self, id: u32) -> Option<SlotView<'_>> {
+        if id as usize >= self.fns.len() {
+            return None;
+        }
+        let f = &self.fns[id as usize];
+        let kind = match f.code {
+            0 => CodeKind::default(),
+            start => self.code.read().unwrap_or_else(|e| e.into_inner()).kind_of(start),
+        };
+        Some(SlotView { id, key: f.key(), name: &f.name(), file: f.file, code: f.code, code_len: f.code_len, version: f.version,
+            patch_gen: f.patch_gen(), compiled: f.is_compiled(), kind })
+    }
+}
+
 impl Unit {
     /// Address of a foreign fn or static (dlsym; loads the program's #[link] libraries
     /// on a miss).
     pub fn foreign_addr(&self, d: DefId) -> Option<u64> {
+        if self.cache_target_only { return None; }
         let link = self.link_name(d);
         // the wasm32 web target imports only what web32.rs gives in the offset ABI; anything
         // else is missing there, as in a browser
@@ -1394,14 +1743,10 @@ impl Unit {
         if let Some(a) = crate::run::native_definition(&link) {
             return Some(a);
         }
-        let name = format!("{}\0", link);
-        let mut p = unsafe { os::proc::find(name.as_ptr()) };
+        if let Some(a) = process_symbol(&link) { return Some(a); }
         // no-codegen mode: only what the host exports (no libraries loaded at run time); a
         // symbol it lacks is reported with its crate, and calling it panics
         if self.prog.session.options.no_codegen {
-            if !p.is_null() {
-                return Some(p as u64);
-            }
             if self.prog.def(d).kind == DefKind::ForeignFn {
                 static SAID: relax_session::sync::Mutex<Vec<String>> = relax_session::sync::Mutex::new(Vec::new());
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1414,12 +1759,18 @@ impl Unit {
             }
             return None;
         }
-        if p.is_null() {
-            // Library initializers and their once-only load stay on the ordinary path.
-            lower_ahead_needs_unit();
-            self.load_link_libs();
-            p = unsafe { os::proc::find(name.as_ptr()) };
+        // A previous owner lookup already emitted the missing-function trampoline.
+        // Only reuse it off-owner: a new file may have added a #[link] library.
+        if lowering_ahead_active() && self.prog.def(d).kind == DefKind::ForeignFn {
+            if let Some(&a) = self.missing_stubs.lock().unwrap_or_else(|e| e.into_inner()).get(&link) {
+                return Some(a);
+            }
         }
+        // Library initializers and their once-only load stay on the ordinary path.
+        lower_ahead_needs_unit();
+        self.load_link_libs();
+        let name = format!("{}\0", link);
+        let mut p = unsafe { os::proc::find(name.as_ptr()) };
         if p.is_null() {
             // an import library's binding (Windows): its DLL, loaded on this first use
             p = unsafe { os::proc::find_imported(name.as_ptr()) };
@@ -1528,12 +1879,12 @@ unsafe fn test_hot_build_error(up: *mut Unit, id: u32) -> Result<(), String> {
     static WANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static WANT_REPLACEMENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(w) = WANT.get_or_init(|| std::env::var("RELAX_TEST_HOT_BUILD_ERROR").ok().filter(|w| !w.is_empty())) {
-        if (&*up).fns[id as usize].name.contains(w.as_str()) && crate::hot_failure::edit_ran() {
+        if (&*up).fns[id as usize].name().contains(w.as_str()) && crate::hot_failure::edit_ran() {
             return Err(format!("internal compiler error: RELAX_TEST_HOT_BUILD_ERROR: forced for `{w}`"));
         }
     }
     if let Some(w) = WANT_REPLACEMENT.get_or_init(|| std::env::var("RELAX_TEST_REPLACEMENT_BUILD_ERROR").ok().filter(|w| !w.is_empty())) {
-        if (&*up).fns[id as usize].name.contains(w.as_str()) && !crate::hot_failure::edit_ran() && crate::hot_failure::replacement() {
+        if (&*up).fns[id as usize].name().contains(w.as_str()) && !crate::hot_failure::edit_ran() && crate::hot_failure::replacement() {
             return Err(format!("internal compiler error: RELAX_TEST_REPLACEMENT_BUILD_ERROR: forced for `{w}`"));
         }
     }
@@ -1547,7 +1898,7 @@ unsafe fn test_hot_build_error(up: *mut Unit, id: u32) -> Result<(), String> {
 unsafe fn test_hot_compile_panic(up: *mut Unit, id: u32) {
     static WANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(w) = WANT.get_or_init(|| std::env::var("RELAX_TEST_HOT_COMPILE_PANIC").ok().filter(|w| !w.is_empty())) {
-        let name = owner::call(owner::Class::Program, || (&*up).fns[id as usize].name.to_string());
+        let name = owner::call(owner::Class::Program, || (&*up).fns[id as usize].name().to_string());
         if name.contains(w.as_str()) && crate::hot_failure::edit_ran() {
             panic!("RELAX_TEST_HOT_COMPILE_PANIC: forced compiler panic in the lazy call of `{name}`");
         }
@@ -1584,7 +1935,7 @@ unsafe fn test_signal_in_compile(up: *mut Unit, id: u32) {
         if FIRED.load(Ordering::Relaxed) || !os::progsig::on_program_thread() {
             return;
         }
-        let name = owner::call(owner::Class::Program, || (&*up).fns[id as usize].name.to_string());
+        let name = owner::call(owner::Class::Program, || (&*up).fns[id as usize].name().to_string());
         if name.contains(part.as_str()) && !FIRED.swap(true, Ordering::AcqRel) {
             os::progsig::test_send(*sig, to, *block, &name);
         }
@@ -1606,7 +1957,7 @@ unsafe fn test_signal_in_compile(up: *mut Unit, id: u32) {
         if FIRED.load(Ordering::Relaxed) || !os::progexc::on_program_thread() {
             return;
         }
-        let name = owner::call(owner::Class::Program, || (&*up).fns[id as usize].name.to_string());
+        let name = owner::call(owner::Class::Program, || (&*up).fns[id as usize].name().to_string());
         if name.contains(part.as_str()) && !FIRED.swap(true, Ordering::AcqRel) {
             os::win32::RaiseException(*code, 0, 0, std::ptr::null());
         }
@@ -1631,7 +1982,7 @@ unsafe fn test_stack_in_compile(up: *mut Unit, id: u32) {
         let page = std::hint::black_box([n as u8; 1024]);
         if n == 0 { page[0] as usize } else { down(n - 1) + std::hint::black_box(page[n % 1024]) as usize }
     }
-    if (&*up).fns[id as usize].name.contains(part.as_str()) {
+    if (&*up).fns[id as usize].name().contains(part.as_str()) {
         std::hint::black_box(down(*kb));
     }
 }
@@ -1639,7 +1990,7 @@ unsafe fn test_stack_in_compile(up: *mut Unit, id: u32) {
 unsafe fn test_compile_panic(up: *mut Unit, id: u32) {
     static WANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(w) = WANT.get_or_init(|| std::env::var("RELAX_TEST_COMPILE_PANIC").ok().filter(|w| !w.is_empty())) {
-        let name = &(&*up).fns[id as usize].name;
+        let name = (&*up).fns[id as usize].name();
         if name.contains(w.as_str()) {
             panic!("RELAX_TEST_COMPILE_PANIC: forced owner panic finishing the compile of `{}`", name);
         }
@@ -1658,7 +2009,7 @@ fn quit_compile_note(u: &Unit, id: u32, w0: u64) {
     let log = LOG.get_or_init(|| std::env::var_os("RELAX_QUIT_LOG").and_then(|p| crate::zone_alloc::kept_with(|| std::fs::OpenOptions::new().create(true).append(true).open(p).ok().map(relax_session::sync::Mutex::new))));
     if let Some(f) = log {
         use std::io::Write;
-        let line = format!("{:.3} {} {}\n", dt as f64 / 1e6, crate::os::thread::name(me()), u.fns[id as usize].name);
+        let line = format!("{:.3} {} {}\n", dt as f64 / 1e6, crate::os::thread::name(me()), u.fns[id as usize].name());
         let _ = f.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes());
     }
 }
@@ -1986,6 +2337,10 @@ thread_local! {
     static TAINTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A fresh build made solely for persistence must respect the same
+/// enclosing-request exclusion as `install_compiled_inner`.
+pub(crate) fn build_request_tainted() -> bool { TAINTED.with(|t| t.get()) }
+
 crate::memo_local! {
     /// (unit, slot) whose RIR such a request stored: dropped when it ends (its code stays)
     static TAINT_BUILT: std::cell::RefCell<Vec<(usize, u32)>>;
@@ -2030,10 +2385,6 @@ static AHEAD_O3_TIDS: relax_session::sync::Mutex<Vec<u64>> = relax_session::sync
 thread_local! {
     /// compile_tier1 on this thread builds a stand-in (ahead_o3_item)
     static STANDIN_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// the speculative code being installed has its cache record already, and is baseline code or
-    /// not whatever the slot's RIR says by now: a stand-in's walk may have lowered it again at a
-    /// higher level (ready_code_locked, install_compiled)
-    static SPEC_RECORDED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Builds of run-ahead O3 in progress (counted among the tier-ups being built).
@@ -2372,11 +2723,11 @@ unsafe fn build_rir_lowered_as(up: *mut Unit, id: u32) -> Result<relax_backend::
 /// [count, cpu ns of check + lowering, nested builds excluded] (the first-present line)
 pub(crate) static OWNER_LOWERS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 
+static INLINE_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// The O3 optimisation of a function (backend lane): `func` is a copy of its O1
 /// RIR, `get` gives the callees' RIR (snapshot). Returns the inlined callees.
 fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::rir::Func, id: u32, name: &str, snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)], get: &dyn Fn(u32) -> Option<(*const relax_backend::rir::Func, u8)>, single: &dyn Fn(u32, u32) -> bool, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, nounwind: &dyn Fn(u32) -> bool, frequencies: &mut dyn FnMut(usize, &relax_backend::rir::Func) -> Option<Vec<f32>>, hot: bool, outline: OutlineRequest<'_>, rule_tally: &mut [u32; relax_codegen::opt::RULE_NAMES.len()]) -> Vec<(u32, usize)> {
-    // The statics are here for their paths (tools/run/fixture/process_statics.tsv).
-    static INLINE_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tier1_optimize_body(options, func, id, name, snap, get, single, ro, cfg, nounwind, frequencies, hot, outline, rule_tally, &INLINE_STATS)
 }
 
@@ -2934,6 +3285,9 @@ pub(crate) static PGO_PARKED: AtomicU64 = AtomicU64::new(0);
 /// (their normal RIR could not be built off the owner)
 pub static PGO_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// of the counted builds installed, those of O3-origin slots (counted at O3, never O1)
+pub static PGO_O3_COUNTED: AtomicU64 = AtomicU64::new(0);
+
 /// final slots (a stored verdict, or settled this run) whose loop turned hot: they count again
 static PGO_LOOP_UNFINALS: AtomicU64 = AtomicU64::new(0);
 
@@ -3090,6 +3444,10 @@ pub(crate) static PATCH_OPEN: AtomicBool = AtomicBool::new(false);
 // at the first present, 1.8k O3 builds dropped behind their own O2 build: 2-4 cores busy for 25 s+.
 
 static AHEAD_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// O3-only (`--o3-only`, RELAX_O3_ONLY: RuntimeOptions::o3_only): every slot's first code is its
+/// O3 build (optimize.rs `o3_always`).
+static O3_ONLY: AtomicBool = AtomicBool::new(false);
 
 static SPEC_UNIT: std::sync::atomic::AtomicPtr<Unit> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
@@ -3445,18 +3803,38 @@ struct LeafLowering {
 /// Code-only fronts publish the complete decoded directory at attachment. Reads of the
 /// empty front (including diagnostics) leave it available for that one publication.
 #[derive(Default)]
-struct FrontSlotKeys(std::sync::OnceLock<crate::conc::SlotKeys<FnKey>>);
+struct FrontSlotKeys(std::sync::OnceLock<SlotDirectory>);
+
+struct SlotDirectory {
+    keys: crate::conc::SlotKeys<FnKey>,
+    /// On-demand slots publish this small column before exposing the key.
+    /// Bulk hydration publishes keys directly and can leave cells unknown.
+    plain: crate::conc::SlotKeys<bool>,
+}
 
 impl FrontSlotKeys {
-    fn for_write(&self) -> &crate::conc::SlotKeys<FnKey> {
-        self.0.get_or_init(crate::conc::SlotKeys::new)
+    fn directory(&self) -> &SlotDirectory {
+        self.0.get_or_init(|| SlotDirectory {
+            keys: crate::conc::SlotKeys::new(),
+            plain: crate::conc::SlotKeys::new(),
+        })
     }
 
-    fn insert(&self, id: u32, key: FnKey) { self.for_write().insert(id, key); }
-    fn get(&self, id: &u32) -> Option<FnKey> { self.0.get()?.get(id) }
+    fn for_write(&self) -> &crate::conc::SlotKeys<FnKey> { &self.directory().keys }
+
+    fn insert(&self, id: u32, key: FnKey) {
+        let dir = self.directory();
+        dir.plain.insert(id, matches!(key, FnKey::Plain(_)));
+        dir.keys.insert(id, key);
+    }
+
+    fn get(&self, id: &u32) -> Option<FnKey> { self.0.get()?.keys.get(id) }
+    fn plain(&self, id: u32) -> Option<bool> { self.0.get()?.plain.get(&id) }
 
     fn mem_stats(&self, deep: impl Fn(&u32, &FnKey) -> usize) -> (usize, usize) {
-        self.0.get().map_or((0, 0), |keys| keys.mem_stats(deep))
+        let Some(dir) = self.0.get() else { return (0, 0) };
+        let (n, bytes) = dir.keys.mem_stats(deep);
+        (n, bytes + dir.plain.mem_stats(|_, _| 0).1)
     }
 }
 
@@ -3488,8 +3866,15 @@ pub struct FrontShared {
     stored_owner: crate::conc::MemoMap<(u64, DefId), Option<crate::borrowck::lazy::StoredVerdict>>,
     /// slot -> key (the fns table moves when it grows)
     slot_keys: FrontSlotKeys,
+    /// Generic instances share their definition's display path until a source edit.
+    instance_names: std::sync::OnceLock<crate::conc::MemoMap<DefId, std::sync::Arc<str>>>,
+    /// Stable type spellings shared by the drop plans of this front.
+    pub(crate) drop_type_names: std::sync::OnceLock<crate::conc::MemoMap<TyId, std::sync::Arc<str>>>,
     /// checked bodies with the collect epoch they were checked at
     ahead: crate::conc::ShardMap<AheadKey, (u64, std::sync::Arc<Body>)>,
+    /// Desktop fronts may lower a closure from this wave's published
+    /// parent. Both take paths verify the epoch and the exact Arc.
+    desktop_parents: std::sync::OnceLock<crate::conc::ShardMap<u32, (u64, std::sync::Arc<Body>)>>,
     /// Claims and the publish/take handoff share one short lock. No type checking under it.
     inprog: relax_session::sync::Mutex<crate::fxhash::HashSet<AheadKey>>,
     /// Instances whose build consumed their body: no new ahead checks.
@@ -3537,7 +3922,10 @@ impl FrontShared {
             owner_verdicts: Default::default(),
             stored_owner: Default::default(),
             slot_keys: FrontSlotKeys::default(),
+            instance_names: Default::default(),
+            drop_type_names: Default::default(),
             ahead: Default::default(),
+            desktop_parents: Default::default(),
             inprog: Default::default(),
             built: crate::conc::MemoMap::with_bits(16),
             lowered: Default::default(),
@@ -3555,7 +3943,7 @@ impl FrontShared {
 }
 
 /// The front state of the last unit set up (diagnostics: RELAX_CODE_SIG_CANON).
-static LAST_FRONT: relax_session::sync::Mutex<Option<std::sync::Arc<FrontShared>>> = relax_session::sync::Mutex::new(None);
+static LAST_FRONT: relax_session::sync::Mutex<std::sync::Weak<FrontShared>> = relax_session::sync::Mutex::new(std::sync::Weak::new());
 
 /// RELAX_CODE_SIG_CANON=1: `Fn(slot)` in a RIR dump becomes the slot's instance (path and
 /// argument types as text), so signatures compare across runs whose slot numbering differs
@@ -3565,12 +3953,9 @@ fn canon_slots(d: String) -> String {
     if !*ON.get_or_init(|| std::env::var("RELAX_CODE_SIG_CANON").is_ok()) {
         return d;
     }
-    let f = match LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        Some(f) => f,
-        None => return d,
-    };
+    let Some(f) = LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else { return d };
     let r = front_read("canon_slots");
-    let (prog, tcx) = r.of(&f);
+    let Some((prog, tcx)) = r.live(&f) else { return d };
     let name_of = |id: u32| -> Option<String> {
         Some(match f.slot_keys.get(&id)? {
             FnKey::Inst(d, a) => {
@@ -3679,13 +4064,13 @@ fn ahead_check_diag(u: &Unit, id: u32, reason: &str, ns: u64) {
     if *ON.get_or_init(|| std::env::var_os("RELAX_AHEAD_MISSES").is_some()) {
         let mut trace = format!("ahead-build\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", reason, ns, id,
             MAIN_TID.load(Ordering::Relaxed) == me(), startup_phase(),
-            u.tcx.collect_epoch.load(Ordering::Relaxed), u.fns[id as usize].name);
+            u.tcx.collect_epoch.load(Ordering::Relaxed), u.fns[id as usize].name());
         if reason != "hit" && reason != "ctfe" {
             BUILD_STACK.with(|s| {
                 let stack = s.borrow();
                 let parent = stack.iter().rev().copied().find(|p| *p != id);
                 if let Some(parent) = parent {
-                    trace.push_str(&format!("ahead-parent\t{}\t{}\t{}\n", id, reason, u.fns[parent as usize].name));
+                    trace.push_str(&format!("ahead-parent\t{}\t{}\t{}\n", id, reason, u.fns[parent as usize].name()));
                 }
             });
         }
@@ -3784,6 +4169,9 @@ mod front_yield_tests;
 
 #[cfg(test)]
 mod allocator_swap_tests;
+
+#[cfg(test)]
+mod sync_model_tests;
 
 static EXEC_CHECK: AtomicBool = AtomicBool::new(false);
 
@@ -3949,9 +4337,8 @@ thread_local! {
     static RT_PH: std::cell::Cell<Option<[u64; 8]>> = const { std::cell::Cell::new(None) };
 }
 
-/// The longest single item of a reach step by kind (wall ns, RT_KIND_NAMES): the earlier runs'
-/// set load, then each kind of step item.
-static RT_KIND_MAX: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// The longest single item of a reach step by kind (wall ns, RT_KIND_NAMES).
+static RT_KIND_MAX: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The longest step item: (wall ns, kind, slot, why).
 static RT_ITEM_TOP: std::sync::Mutex<(u64, usize, u32, u8)> = std::sync::Mutex::new((0, 0, u32::MAX, u8::MAX));
@@ -3973,9 +4360,6 @@ fn rt_wait_ns() -> u64 {
     static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *NS.get_or_init(|| std::env::var("RELAX_RT_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(300) * 1_000_000)
 }
-
-/// Tickets not done and when they are due anyway (wall ns).
-static RT_DUE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// (unit tests) Reach builds held out of the queue (hold_reach_builds): (unit, slot).
 #[cfg(test)]
@@ -4023,6 +4407,7 @@ pub(crate) unsafe fn reset_statics() {
     crate::lower::drop_plan::reset_statics();
     crate::lower::shape::reset_statics();
     busy::reset_statics();
+    compile::reset_statics();
     queue::reset_statics();
     #[cfg(unix)]
     fork_locks::reset_statics();
@@ -4044,6 +4429,8 @@ pub(crate) unsafe fn reset_statics() {
     }
     reset(&PRELINKED_AHEAD, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SEEDED, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&WALKED, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&MARGIN_SLOTS, std::sync::atomic::AtomicUsize::new(usize::MAX));
     reset(&NOT_CALLED_AT_PRESENT, relax_session::sync::Mutex::new(None));
     reset(&NOT_CALLED_IMAGE, std::sync::atomic::AtomicUsize::new(0));
     reset(&NOT_CALLED_TAKEN, AtomicBool::new(false));
@@ -4214,6 +4601,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&PGO_PARKED, AtomicU64::new(0));
     reset(&PROFILED_LEFT, relax_session::sync::Mutex::new((0, None)));
     reset(&PGO_STATS, [const { AtomicU64::new(0) }; 4]);
+    reset(&PGO_O3_COUNTED, AtomicU64::new(0));
     reset(&PGO_LOOP_UNFINALS, AtomicU64::new(0));
     reset(&PROFILED_HEAT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&CHURN, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(Churn { per: std::collections::HashMap::new(), period_builds: 0, period_ns: 0, period_installed: 0, period_dropped: 0, last: None, start: None })));
@@ -4235,6 +4623,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&PIPELINE, AtomicBool::new(false));
     reset(&PATCH_OPEN, AtomicBool::new(false));
     reset(&AHEAD_LEVEL, std::sync::atomic::AtomicU8::new(1));
+    reset(&O3_ONLY, AtomicBool::new(false));
     reset(&SPEC_UNIT, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
     reset(&SPEC_COLD_SKIPPED, AtomicU64::new(0));
     reset(&SPLIT_NS, [const { AtomicU64::new(0) }; 6]);
@@ -4272,7 +4661,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&PREFRONT_SITE, [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 9]);
     reset(&PREFRONTS, [const { AtomicU64::new(0) }; 5]);
     reset(&PREFRONTED, std::sync::Mutex::new(None));
-    reset(&LAST_FRONT, relax_session::sync::Mutex::new(None));
+    reset(&LAST_FRONT, relax_session::sync::Mutex::new(std::sync::Weak::new()));
     reset(&PREFRONT_FAIL, [const { AtomicU64::new(0) }; 15]);
     reset(&LOOK_QUEUED, AtomicU64::new(0));
     reset(&AHEAD_STATS, [const { AtomicU64::new(0) }; 8]);
@@ -4311,13 +4700,12 @@ pub(crate) unsafe fn reset_statics() {
     reset(&RT_MAIN_ASKED, [const { AtomicU64::new(0) }; 2]);
     reset(&RT_GIVE_GAP, [const { AtomicU64::new(0) }; 2]);
     RT_BAILS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    reset(&RT_KIND_MAX, [const { AtomicU64::new(0) }; 11]);
+    reset(&RT_KIND_MAX, [const { AtomicU64::new(0) }; 10]);
     *RT_ITEM_TOP.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, u32::MAX, u8::MAX);
     reset(&RT_TAKE, [const { [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 2] }; 2]);
     reset(&RT_PH_SUM, [const { AtomicU64::new(0) }; 8]);
     *RT_PUB_TOP.lock().unwrap_or_else(|e| e.into_inner()) = RtPubTop { wall: 0, cpu: 0, kind: 0, id: u32::MAX, round: 0, bailed: false, ph: [0; 8] };
     reset(&RT_WAITERS, AtomicU32::new(0));
-    reset(&RT_DUE, std::sync::Mutex::new(Vec::new()));
     reset(&CONSTS_WANTED, relax_session::sync::Mutex::new(Vec::new()));
     reset(&TICK_STATE, relax_session::sync::Mutex::new(([0; 8], 0)));
 }
@@ -4333,9 +4721,81 @@ pub(crate) fn live_tier_queues() -> ([usize; 2], [usize; 2]) {
     let active = queue::running();
     ([queued[1], queued[2]], [active[1], active[2]])
 }
+
+/// The first settle sweep can issue O2 builds long after startup O3
+/// drained. A desktop checkpoint waits for both, including any open PGO
+/// windows. This is a scheduling hint. Later installs remain dirty.
+pub(crate) fn desktop_tiers_drained() -> bool {
+    if TIER_UNIT.load(Ordering::Acquire).is_null() { return true; }
+    if !TIER_INBOX.is_empty() || queue_tier_busy() || pgo_counting() { return false; }
+    let st = SETTLE_TIER.lock().unwrap_or_else(|e| e.into_inner());
+    st.epoch != 0 || st.rounds != 0
+}
+
+/// An observed startup caller's alternative. The cold recorder
+/// drains these on a background worker while the shared queue is serving
+/// hot O2/O3 jobs. Reserve each slot on its owner at the same depth as a
+/// manifest seed. An already queued build or an in-flight call wins.
+pub(crate) struct PoolSeed {
+    unit: usize,
+    slot: u32,
+}
+
+impl PoolSeed {
+    pub(crate) fn reserve(u: &mut Unit, ids: &[u32]) -> Vec<Self> {
+        debug_assert!(owner::is_owner());
+        if !pipelined() || !queue::takes_jobs() || SPEC_STOP.load(Ordering::Acquire) || QUIT_SEEN.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let depth = spec_depth_max(&u.session.options);
+        let mut add = Vec::new();
+        for &id in ids {
+            if skip_initializer_seed(u, id) { continue; }
+            let f = &mut u.fns[id as usize];
+            if f.is_building() || matches!(*f.key(), FnKey::Ctfe(_)) { continue; }
+            f.set_baseline_hint(true, Ordering::Relaxed);
+            if f.is_compiled() || f.meta().spec.is_some() || f.is_inflight(Ordering::Acquire)
+                || f.meta().build_err.is_some() || f.meta().spec_depth != u8::MAX { continue; }
+            f.meta_mut().spec_depth = depth;
+            relax_codegen::fncost::hint(id);
+            add.push(id);
+        }
+        if add.is_empty() { return Vec::new(); }
+        SPEC_UNIT.store(u, Ordering::Release);
+        // An immutable recording never links by the legacy lookup key.
+        if !u.immutable_dispatch() { mark_spec_cached(u, &add); }
+        SEED_QUEUED.fetch_add(add.len() as u64, Ordering::Relaxed);
+        let unit = u as *mut Unit as usize;
+        crate::zone_alloc::kept_with(|| add.into_iter().map(|slot| Self { unit, slot }).collect())
+    }
+
+    /// A run thread, outside an owner request. run_spec pins this job,
+    /// checks SPEC_UNIT and SPEC_STOP, and hands a yielded build back to
+    /// the common queue. Its split front and finish recheck slot state.
+    pub(crate) fn run(&self) -> bool {
+        debug_assert!(!owner::is_owner());
+        if QUIT_SEEN.load(Ordering::Acquire) || SPEC_STOP.load(Ordering::Acquire)
+            || crate::run_threads::ending() || crate::preempt::is_stopped() || owner::exit_tid() != 0 { return false; }
+        let _mem = crate::memstat::tag(crate::memstat::Tag::Codegen);
+        run_spec(self.unit, self.slot);
+        true
+    }
+
+    pub(crate) fn defer(self) {
+        if !QUIT_SEEN.load(Ordering::Acquire) && !SPEC_STOP.load(Ordering::Acquire)
+            && !crate::run_threads::ending() && !crate::preempt::is_stopped() && owner::exit_tid() == 0
+            && SPEC_UNIT.load(Ordering::Acquire) as usize == self.unit {
+            queue::spec(self.unit, self.slot);
+        }
+    }
+}
+
 pub use ahead::*;
 mod code_mem;
 pub use code_mem::*;
+pub mod pool_demand;
+pub mod pool_layout;
+pub mod pool_link;
 mod compile;
 pub use compile::*;
 mod devirt;
@@ -4354,7 +4814,6 @@ mod model;
 pub use model::*;
 mod hydrate;
 pub use hydrate::*;
-pub use crate::cache::code_snap::{LoadedCodeSnap, load_code_snapshot};
 mod o2;
 pub use o2::*;
 mod optimize;
@@ -4367,12 +4826,6 @@ mod sampler;
 pub use sampler::*;
 mod split_front;
 pub use split_front::*;
-#[derive(Debug, PartialEq, Eq)]
-pub enum CodeSnapWriteOutcome {
-    Recorded,
-    Skipped(String),
-}
-
 mod startup;
 pub use startup::*;
 #[cfg(test)]
@@ -4397,14 +4850,20 @@ pub(crate) mod tests {
         unit_of_opt(tag, source, fns, live, &[])
     }
 
-    /// `unit_of` with RELAX_OPT tokens `opt` in its session's options.
+    /// `unit_of` with RELAX_OPT tokens `opt` in its session's options. The tier-up tests drive the
+    /// counted tier: PGO on (RELAX_PGO=1), as a run that opts in.
     pub(crate) fn unit_of_opt(tag: &str, source: &str, fns: &[&str], live: bool, opt: &[&str]) -> (Box<Unit>, Vec<u32>) {
-        let path = std::env::temp_dir().join(format!("relax-{tag}-{}.rs", std::process::id()));
-        std::fs::write(&path, source).unwrap();
         let mut session = crate::Session::default();
         session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.pgo = true;
         session.options.live = live;
         session.options.opt.extend(opt.iter().map(|o| o.to_string()));
+        unit_of_session(tag, source, fns, session)
+    }
+
+    pub(crate) fn unit_of_session(tag: &str, source: &str, fns: &[&str], session: crate::Session) -> (Box<Unit>, Vec<u32>) {
+        let path = std::env::temp_dir().join(format!("relax-{tag}-{}.rs", std::process::id()));
+        std::fs::write(&path, source).unwrap();
         let session = std::sync::Arc::new(session);
         let mut prog = Program::new(&session);
         prog.load_crate(tag, path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
@@ -4419,28 +4878,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lowering_ahead_reuses_a_missing_foreign_function_stub() {
+        isolated_test!(lowering_ahead_reuses_a_missing_foreign_function_stub);
+        crate::borrowck::lazy::disable_gandalf();
+        let source = r#"#![no_std]
+            extern "C" { #[link_name = "relax_absent_post"] fn post(); }
+            pub fn call() { unsafe { post() } }
+        "#;
+        let (u, ids) = unit_of("stub_ahead", source, &["call"], false);
+        let post = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == "post").unwrap();
+        assert!(!prefront_slot(&u.front, ids[0]));
+        assert_eq!(PREFRONT_WHY.with(|w| w.get()), AF_NEEDS_UNIT);
+        let addr = owner::call(owner::Class::Program, || u.foreign_addr(post).unwrap());
+        assert_eq!(u.missing_stubs.lock().unwrap().get("relax_absent_post"), Some(&addr));
+        assert!(prefront_slot(&u.front, ids[0]), "a stubbed call can lower off the owner");
+        assert_eq!(u.missing_stubs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn settle_record_drain_forces_one_under_contention_and_stops_on_exit() {
         isolated_test!(settle_record_drain_forces_one_under_contention_and_stops_on_exit);
         crate::borrowck::lazy::disable_gandalf();
-        let (mut u, ids) = unit_of("record_drain", "#![no_std]\npub fn a() {} pub fn b() {}", &["a", "b"], false);
+        let (mut u, ids) = unit_of("record_drain", "#![no_std]\npub fn a() {} pub fn b() {} pub fn c() {}", &["a", "b", "c"], false);
         let root = std::env::temp_dir().join(format!("relax-record-drain-{}", std::process::id()));
+        let mut tail = None;
         owner::call(owner::Class::Program, || {
             let cache = crate::cache::Cache::open_in(&u, crate::cache::Mode::On, root.clone()).unwrap();
-            for id in ids {
-                let (code, pc, relocs) = unsafe { compile_fn(&mut *u, id) }.unwrap();
-                let record = cache.defer_record(&u, id, code, relocs, pc, None).unwrap();
+            for (i, id) in ids.into_iter().enumerate() {
+                let (code, pc, relocs, used_features) = unsafe { compile_fn_with_features(&mut *u, id) }.unwrap();
+                let record = cache.defer_record(&u, id, code, relocs, pc, used_features, None).unwrap();
                 u.defer_cache_record(record);
+                if i == 1 { assert_eq!(u.queued_record_end(&mut tail), 2); }
             }
+            assert_eq!(u.queued_record_end(&mut tail), 2, "an install cannot extend an in-flight delta");
             u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
             owner::post_queued(owner::Class::Program, || {});
             assert!(owner::program_waiting());
             // A large finite budget makes the queued request the only reason to yield.
             let budget = u64::MAX - 1;
-            assert!(u.record_cache_batch(budget, false));
-            assert_eq!(u.pending_cache_cursor, 0, "an ordinary batch must yield before encoding");
-            assert!(u.record_cache_batch(budget, true));
-            assert_eq!(u.pending_cache_cursor, 1, "the forced batch must leave the next record queued");
+            assert!(u.record_cache_batch(budget, false, None));
+            assert_eq!(u.pending_cache_base, 0, "an ordinary batch must yield before encoding");
+            assert!(u.record_cache_batch(budget, true, None));
+            assert_eq!(u.pending_cache_base, 1, "the forced batch must leave the next record queued");
+            assert_eq!(u.pending_cache_records.len(), 2, "a completed prefix must leave the queue");
+            assert_eq!(u.queued_record_end(&mut tail), 1, "same length, only one original record remains");
             assert_eq!(u.cache.as_ref().unwrap().stats.recorded, 1);
+            assert!(!u.record_cache_through(u.queued_record_end(&mut tail), u64::MAX, true, None));
+            assert_eq!(u.queued_record_end(&mut tail), 0);
+            assert!(!u.record_cache_through(u.queued_record_end(&mut tail), u64::MAX, true, None));
+            assert_eq!(u.pending_cache_records.len(), 1);
+            assert_eq!(u.cache.as_ref().unwrap().stats.recorded, 2);
         });
 
         SPEC_UNIT.store(&mut *u, Ordering::Release);
@@ -4448,14 +4935,55 @@ pub(crate) mod tests {
         owner::begin_exit();
         drain_records_bounded();
         owner::end_exit();
-        assert_eq!(u.pending_cache_cursor, 1, "exit must leave the remaining record queued");
+        assert_eq!(u.pending_cache_records.len(), 1, "exit must leave the remaining record queued");
         drain_records_bounded();
         SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
         DRAIN_ANYWAY.store(false, Ordering::SeqCst);
         assert!(u.pending_cache_records.is_empty());
-        assert_eq!(u.cache.as_ref().unwrap().stats.recorded, 2);
+        assert_eq!(u.pending_cache_base, 3);
+        assert_eq!(u.cache.as_ref().unwrap().stats.recorded, 3);
+        assert_eq!(u.queued_record_end(&mut tail), 0, "another flush completed the captured prefix");
         drop(u);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stored_slots_share_canonical_names_without_queuing_ahead() {
+        isolated_test!(stored_slots_share_canonical_names_without_queuing_ahead);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, _) = unit_of("stored_slots", "#![no_std] pub fn echo<T>(x: T) -> T { x } pub struct Pair(pub u32, pub u32);", &[], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        STARTUP_PHASE.store(1, Ordering::Release);
+        assert!(!u.front.linked_start.load(Ordering::Relaxed));
+        owner::call(owner::Class::Program, || {
+            let named = |name| (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+            let echo = named("echo");
+            let pair = FnKey::Inst(named("Pair"), Vec::new());
+            let tys = &u.tcx.tys;
+            let region = tys.intern_region(crate::types::RegionKind::ReEarlyParam(0));
+            let ty = tys.intern(TyKind::Ref(false, tys.i32_, region));
+            let erased = tys.erase_regions(ty);
+            assert_ne!(ty, erased);
+            let key = FnKey::Inst(echo, vec![erased]);
+            let id = u.fn_id_for_stored_link(FnKey::Inst(echo, vec![ty]));
+            let ctor = u.fn_id_for_stored_link(pair.clone());
+            assert!(matches!(*u.fns[ctor as usize].key(), FnKey::Glue(GLUE_CTOR, _)));
+            assert_eq!(u.fn_id(pair), ctor);
+            assert_eq!(u.published_slot_key(id).as_ref(), Some(&key));
+            assert_eq!(u.fn_id(key.clone()), id);
+            let expected = fn_name(&u, &key);
+            assert_eq!(&*u.fns[id as usize].name(), expected);
+            queue::retain(|_| true);
+            assert_eq!(queue::counts()[0], 0);
+            let other = u.fn_id(FnKey::Inst(echo, vec![tys.u32_]));
+            queue::retain(|_| true);
+            assert_eq!(queue::counts()[0], 1, "an ordinary startup slot queues ahead");
+            assert!(std::sync::Arc::ptr_eq(u.fns[id as usize].name.as_ref().unwrap(), u.fns[other as usize].name.as_ref().unwrap()));
+            let (code, pc, relocs) = unsafe { compile_fn(&mut *u, id) }.unwrap();
+            u.install(id, &code, &relocs, pc, 0).unwrap();
+            assert!(u.fns[id as usize].is_compiled());
+            assert_eq!(&*u.fns[id as usize].name(), expected);
+        });
     }
 
     #[test]
@@ -4473,12 +5001,12 @@ pub(crate) mod tests {
             assert_ne!(base, patch);
             assert_eq!(slot_ready_fast(&u, a), Some(patch));
             assert!(u.rollback_gen(1).contains(&a));
-            assert!(u.fns[a as usize].compiled);
+            assert!(u.fns[a as usize].is_compiled());
             assert_eq!(slot_ready_fast(&u, a), Some(base), "rollback publishes the previous body");
             let first = u.install(b, &code, &relocs, pc, 1).unwrap();
             assert_eq!(slot_ready_fast(&u, b), Some(first));
             u.restore_before(b, 1);
-            assert!(!u.fns[b as usize].compiled);
+            assert!(!u.fns[b as usize].is_compiled());
             assert_eq!(slot_ready_fast(&u, b), None, "restoring an unbuilt slot publishes its stub");
         });
     }
@@ -4520,8 +5048,68 @@ pub(crate) mod tests {
         assert_eq!(message, Some("test panic in the held back end"));
         rx.recv_timeout(timeout).expect("the panic must wake the flight waiter");
         waiter.join().unwrap();
-        assert!(!u.fns[id as usize].inflight.load(Ordering::Acquire));
+        assert!(!u.fns[id as usize].is_inflight(Ordering::Acquire));
         assert!(!u.flights.contains_key(&id));
+    }
+
+    #[test]
+    fn desktop_worker_uses_the_current_lowering_and_the_owner_gate_identity() {
+        isolated_test!(desktop_worker_uses_the_current_lowering_and_the_owner_gate_identity);
+        crate::borrowck::lazy::disable_gandalf();
+        let source = "#![no_std]\npub fn caller(x: u32) -> u32 { callee(x) } fn callee(x: u32) -> u32 { x }";
+        let (mut u, ids) = unit_of("desktop_front", source, &["caller", "callee"], true);
+        u.cache_target_only = true;
+        unsafe { UNIT = &mut *u; }
+        let front = &u.front;
+        let (caller, callee) = (ids[0], ids[1]);
+        assert!(prefront_slot(front, caller));
+        let raw = {
+            let read = front_read("test desktop front");
+            take_desktop_lowered(read.unit_of(front), caller, true, None).unwrap()
+        };
+        let mut digest = crate::gate::of_func(&raw);
+        assert!(matches!(&digest.own, crate::gate::Dg::Taken(b) if b.slots.contains(&callee)));
+        let root = std::env::temp_dir().join(format!("relax-desktop-gate-{}", std::process::id()));
+        let mut cache = crate::cache::tests::open_test_cache(&u, &root);
+        let expected = crate::gate::Resolver::new(&u, &mut cache).resolve(&digest.own).unwrap();
+        let gate = crate::cache::tests::open_test_cache(&u, &root).target_gate(&u);
+        gate.prepare(&u, std::sync::Arc::get_mut(&mut digest).unwrap(), &mut Default::default());
+        assert!(matches!(digest.own, crate::gate::Dg::Resolved(x) if x == expected));
+        assert!(prefront_slot(front, callee));
+        u.tcx.collect_epoch.fetch_add(1, Ordering::SeqCst);
+        let read = front_read("test retired desktop front");
+        assert!(take_desktop_lowered(read.unit_of(front), callee, false, Some(&gate)).is_none());
+        drop(read);
+        drop(cache);
+        if root.exists() { std::fs::remove_dir_all(root).unwrap(); }
+    }
+
+    #[test]
+    fn desktop_worker_requires_the_published_closure_parent() {
+        isolated_test!(desktop_worker_requires_the_published_closure_parent);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = unit_of("desktop_closure", "#![no_std] pub fn body() { let _ = || 7; }", &["body"], false);
+        u.cache_target_only = true;
+        let parent = ids[0];
+        let FnKey::Inst(def, _) = *u.fns[parent as usize].key() else { unreachable!() };
+        let file = u.prog.def(def).file;
+        let expr = crate::program::closure_exprs(&u.prog, def)[0];
+        let slot = u.fn_id(FnKey::Closure(file, expr, parent));
+        let root = std::env::temp_dir().join(format!("relax-desktop-parent-{}", std::process::id()));
+        let gate = crate::cache::tests::open_test_cache(&u, &root).target_gate(&u);
+        let front = u.front.clone();
+        let parents = front.desktop_parents.get_or_init(Default::default);
+        assert!(prefront_slot(&front, slot));
+        let (_, checked) = parents.get(&parent).unwrap();
+        owner::call(owner::Class::Program, || u.put_body(parent, std::sync::Arc::new((*checked).clone())));
+        let take = || {
+            let read = front_read("test desktop closure");
+            take_desktop_lowered(read.unit_of(&front), slot, false, Some(&gate))
+        };
+        assert!(take().is_none());
+        assert!(prefront_slot(&front, slot));
+        assert!(take().is_some());
+        if root.exists() { std::fs::remove_dir_all(root).unwrap(); }
     }
 
     #[test]
@@ -4594,13 +5182,13 @@ pub(crate) mod tests {
             let (code, pc, relocs) = compile_fn(up, id).unwrap();
             let at = u.install(id, &code, &relocs, pc, 0).unwrap();
             let f = &u.fns[id as usize];
-            assert!(f.rir.as_ref().unwrap().baseline);
-            assert!(f.lowering.is_none(), "cold baseline retained its lowering");
+            assert!(f.meta().rir.as_ref().unwrap().baseline);
+            assert!(f.meta().lowering.is_none(), "cold baseline retained its lowering");
             at
         });
         assert!(unsafe { compile_tier1(up, id) }, "O3 must rebuild a large baseline with no saved lowering");
         let f = &u.fns[id as usize];
-        assert!(f.o3.load(Ordering::Acquire));
+        assert!(f.is_o3(Ordering::Acquire));
         assert_ne!(baseline, f.code);
         for at in [baseline, f.code] {
             let mut out = 42u32;
@@ -4625,13 +5213,13 @@ pub(crate) mod tests {
             owner::call(owner::Class::Program, || unsafe {
                 assert!(base_leaf_wanted(&u, callee));
                 build_rir_mode(up, caller, RirMode::Baseline).unwrap();
-                assert!(u.fns[caller as usize].rir.as_ref().unwrap().baseline);
+                assert!(u.fns[caller as usize].meta().rir.as_ref().unwrap().baseline);
                 assert_eq!(u.direct_inlined_deps(caller), [callee]);
                 let e = &u.fns[callee as usize];
                 if normal {
-                    assert!(e.rir.as_ref().is_some_and(|r| !r.baseline), "legacy baseline uses normal RIR");
+                    assert!(e.meta().rir.as_ref().is_some_and(|r| !r.baseline), "legacy baseline uses normal RIR");
                 } else {
-                    assert!(e.rir.is_none() && e.lowering.is_none(), "a raw leaf must not publish a slot build");
+                    assert!(e.meta().rir.is_none() && e.meta().lowering.is_none(), "a raw leaf must not publish a slot build");
                     let prepare = || prepare_rir_from(up, caller, false, None, RirMode::Baseline).unwrap().0.callees.remove(0).1;
                     let raw = prepare();
                     assert!(std::sync::Arc::ptr_eq(&raw, &prepare()), "same revision reuses the lowering");
@@ -4673,11 +5261,11 @@ pub(crate) mod tests {
                 let def = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.def(d).krate == krate && u.prog.name(d) == caller).unwrap();
                 let id = u.fn_id(FnKey::Inst(def, Vec::new()));
                 build_rir_mode(up, id, RirMode::Baseline).unwrap();
-                let f = u.fns[id as usize].rir.as_ref().unwrap();
+                let f = u.fns[id as usize].meta().rir.as_ref().unwrap();
                 let names: Vec<_> = f.inl_slots.iter().map(|&c| {
-                    let FnKey::Inst(d, _) = u.fns[c as usize].key else { panic!("unexpected inline slot {c}") };
+                    let FnKey::Inst(d, _) = *u.fns[c as usize].key() else { panic!("unexpected inline slot {c}") };
                     assert_eq!(u.prog.def(d).krate, core);
-                    assert!(u.fns[c as usize].rir.is_none(), "raw accessor acquired tier RIR");
+                    assert!(u.fns[c as usize].meta().rir.is_none(), "raw accessor acquired tier RIR");
                     u.prog.name(d)
                 }).collect();
                 if names != expected {
@@ -4687,7 +5275,7 @@ pub(crate) mod tests {
                     }).collect();
                     for c in calls {
                         let raw = source_rir(up, c).unwrap();
-                        eprintln!("{}: {} source tokens, {} raw blocks, {} instructions, clean {}: {}", u.fns[c as usize].name,
+                        eprintln!("{}: {} source tokens, {} raw blocks, {} instructions, clean {}: {}", u.fns[c as usize].name(),
                             src_size(&u, c), raw.blocks.len(), raw.blocks.iter().map(|b| b.insts.len()).sum::<usize>(), u.verdict_clean(c), raw.dump());
                     }
                     panic!("{caller}: expected {expected:?}, inlined {names:?}");
@@ -4710,9 +5298,9 @@ pub(crate) mod tests {
             if tier != "cold" {
                 owner::call(owner::Class::Program, || unsafe {
                     let _o2 = O2Scope::set(tier == "O2");
-                    u.fns[callee as usize].hot_hint.store(tier == "O2", Ordering::Relaxed);
+                    u.fns[callee as usize].set_hot_hint(tier == "O2", Ordering::Relaxed);
                     build_rir_mode(up, callee, if tier == "baseline" { RirMode::Baseline } else { RirMode::Normal }).unwrap();
-                    let rir = u.fns[callee as usize].rir.as_ref().unwrap();
+                    let rir = u.fns[callee as usize].meta().rir.as_ref().unwrap();
                     assert_eq!(rir.baseline, tier == "baseline");
                     assert_eq!(rir.full, tier == "O2");
                     let (code, pc, relocs) = compile_fn(up, callee).unwrap();
@@ -4720,13 +5308,13 @@ pub(crate) mod tests {
                 });
                 if tier == "O3" {
                     assert!(unsafe { compile_tier1(up, callee) });
-                    assert!(u.fns[callee as usize].o3.load(Ordering::Acquire));
+                    assert!(u.fns[callee as usize].is_o3(Ordering::Acquire));
                 }
             }
             let result = owner::call(owner::Class::Program, || unsafe {
                 build_rir_mode(up, caller, RirMode::Baseline).unwrap();
                 assert_eq!(u.direct_inlined_deps(caller), [callee], "{tier} must inline len");
-                let rir = u.fns[caller as usize].rir.as_ref().unwrap().dump();
+                let rir = u.fns[caller as usize].meta().rir.as_ref().unwrap().dump();
                 let (code, _, _) = compile_fn(up, caller).unwrap();
                 (rir, code)
             });
@@ -4745,7 +5333,7 @@ pub(crate) mod tests {
         unsafe { UNIT = up };
         owner::call(owner::Class::Program, || unsafe {
             let _o2 = O2Scope::set(true);
-            let hinted = |i: usize| (&*up).fns[ids[i] as usize].hot_hint.load(Ordering::Relaxed);
+            let hinted = |i: usize| (&*up).fns[ids[i] as usize].is_hot_hint(Ordering::Relaxed);
             let (root, _) = prepare_rir_from(up, ids[0], false, None, RirMode::Normal).unwrap();
             assert!(root.func.full && hinted(2), "the explicit mark hints its warm callee");
             assert!(!hinted(1), "the cold branch must not receive a hint");
@@ -4782,7 +5370,7 @@ pub(crate) mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(5), "cold callers did not join the claim");
             std::thread::yield_now();
         }
-        assert!(!u.fns[id as usize].inflight.load(Ordering::Acquire));
+        assert!(!u.fns[id as usize].is_inflight(Ordering::Acquire));
         release.send(()).unwrap();
         let codes: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
         let installed = u.fns[id as usize].code;
@@ -4808,16 +5396,16 @@ pub(crate) mod tests {
             let out = owner::call(owner::Class::Program, || unsafe {
                 if callee_first {
                     build_rir_mode(up, callee, RirMode::Normal).unwrap();
-                    assert!((&*up).fns[callee as usize].rir.as_ref().is_some_and(|r| !r.baseline), "the callee must have normal RIR first");
+                    assert!((&*up).fns[callee as usize].meta().rir.as_ref().is_some_and(|r| !r.baseline), "the callee must have normal RIR first");
                 } else {
-                    assert!((&*up).fns[callee as usize].rir.is_none());
+                    assert!((&*up).fns[callee as usize].meta().rir.is_none());
                 }
                 let (prep, _) = prepare_rir_from(up, caller, false, None, RirMode::Baseline).unwrap();
                 assert!(prep.func.baseline && !prep.cfg.inline, "callee_first={callee_first}: a baseline preparation with inlining on");
                 assert!(prep.callees.is_empty() && prep.deferred.is_empty(), "callee_first={callee_first}: a baseline preparation took inline candidates");
                 build_rir_mode(up, caller, RirMode::Baseline).unwrap();
                 let u = &*up;
-                let rir = u.fns[caller as usize].rir.as_ref().unwrap();
+                let rir = u.fns[caller as usize].meta().rir.as_ref().unwrap();
                 assert!(rir.baseline);
                 assert!(u.direct_inlined_deps(caller).is_empty(), "callee_first={callee_first}: a baseline build inlined a callee");
                 let rir = rir.dump();
@@ -4852,6 +5440,30 @@ pub(crate) mod tests {
         (u, ids)
     }
 
+    #[test]
+    fn deferred_copy_queries_and_mutations_see_raw_edges() {
+        isolated_test!(deferred_copy_queries_and_mutations_see_raw_edges);
+        let (mut u, [a, _, c, d, _, mid, host]) = dep_fixture();
+        owner::call(owner::Class::Program, || {
+            let _slots = crate::zone_alloc::slots();
+            u.defer_copy(c.into(), c);
+            assert!(!u.has_copies(c));
+            u.defer_copy(c.into(), host);
+            u.defer_copy(c.into(), mid);
+            u.defer_copy(c.into(), host);
+            assert!(u.has_copies(c) && !u.has_copies(d));
+            u.retain_copies(c, |&h| h != host);
+            assert_eq!(u.copies_of(c).as_ref(), [mid]);
+            u.defer_copy(c.into(), a);
+            u.defer_copy(d.into(), host);
+            assert!(u.has_copies(d));
+            assert_eq!(u.take_copies(c), [a, mid]);
+            assert!(!u.has_copies(c));
+            u.retain_copies(d, |_| false);
+            assert!(!u.has_copies(d) && u.take_copies(d).is_empty());
+        });
+    }
+
     /// A body inlined is a copy and is on the callee's copy record; an answer read from a callee
     /// (it cannot unwind; it keeps no pointer) is on its own list and on no copy record. A
     /// caller of thousands of callees that cannot unwind had been on every one's copy record and
@@ -4862,15 +5474,14 @@ pub(crate) mod tests {
         isolated_test!(dep_graph_separates_inlined_from_nounwind_and_nocapture);
         let (mut u, [a, b, c, d, e, mid, host]) = dep_fixture();
         assert_eq!(u.direct_inlined_deps(a), [b], "only the body it inlined");
-        assert_eq!(u.direct_nounwind_deps(a), [c], "only the callee that answered it cannot unwind");
-        assert_eq!(u.fact_deps.nounwind_of(a), [c]);
-        assert_eq!(u.direct_nocapture_deps(a), [d]);
-        assert_eq!(u.fact_deps.nocapture_of(a), [d]);
-        assert_eq!(u.direct_summary_deps(a).collect::<Vec<_>>(), [c, d]);
-        assert_eq!(u.fns[b as usize].history().inlined_into, [a], "the inlined body's copy record names its host");
+        assert_eq!(u.direct_nounwind_deps(a), [Callee::from_slot(c)], "only the callee that answered it cannot unwind");
+        assert_eq!(u.summary_deps().nounwind[&a], [Callee::from_slot(c)]);
+        assert_eq!(u.direct_nocapture_deps(a), [Callee::from_slot(d)]);
+        assert_eq!(u.summary_deps().nocapture[&a], [Callee::from_slot(d)]);
+        assert_eq!(u.direct_summary_deps_callees(a).collect::<Vec<_>>(), [c, d].map(Callee::from_slot));
+        assert_eq!(u.copies_of(b).as_ref(), [a], "the inlined body's copy record names its host");
         for (x, what) in [(c, "a nounwind callee"), (d, "a nocapture callee"), (e, "a callee that may unwind")] {
-            let h = u.fns[x as usize].history();
-            assert!(!h.inlined_into.contains(&a) && !h.copy_hosts.contains(&a), "{what} holds no copy record of its caller");
+            assert!(!u.copies_of(x).contains(&a) && !u.copy_hosts_of(x).contains(&a), "{what} holds no copy record of its caller");
         }
         // (the disk cache's certificate still reads every kind from body_deps)
         let deps = u.body_deps.get(&a).cloned().unwrap_or_default();
@@ -4879,7 +5490,7 @@ pub(crate) mod tests {
         u.fact_deps.record_inlined(host, [e, b, host, e, a]);
         u.fact_deps.record_inlined(host, [c, b]);
         assert_eq!(u.fact_deps.inlined_of(host), [a, b, c, e]);
-        assert!(u.fact_deps.inlined_of(mid).is_empty() && u.fact_deps.nounwind_of(mid).is_empty() && u.fact_deps.nocapture_of(mid).is_empty());
+        assert!(u.fact_deps.inlined_of(mid).is_empty() && u.direct_nounwind_deps(mid).is_empty() && u.direct_nocapture_deps(mid).is_empty());
         // a copy record stays sorted whatever order its hosts come in, each once
         crate::owner::call(crate::owner::Class::Program, || {
             for h in [host, mid, a, host, e] {
@@ -4888,23 +5499,23 @@ pub(crate) mod tests {
         });
         let mut sorted = vec![a, e, mid, host];
         sorted.sort_unstable();
-        assert_eq!(u.fns[b as usize].history().inlined_into, sorted);
+        assert_eq!(u.copies_of(b).as_ref(), sorted);
         // linked code's answers come back without a copy record; its files only in a live session
         let file = DepGraph::file_path_hash("src/lib.rs");
         assert_eq!(file, DepGraph::file_path_hash("src/lib.rs"));
         assert_ne!(file, DepGraph::file_path_hash("src/main.rs"));
         u.restore_linked_summary_deps(host, &[mid, c], &[d], &[file]);
-        assert_eq!((u.direct_nounwind_deps(host), u.direct_nocapture_deps(host)), (&[c, mid][..], &[d][..]));
+        assert_eq!((u.direct_nounwind_deps(host), u.direct_nocapture_deps(host)), (&[c, mid].map(Callee::from_slot)[..], &[Callee::from_slot(d)][..]));
         assert_eq!(u.fact_deps.summary_hosts_for_file(file), [host]);
-        assert!(u.fns[mid as usize].history().inlined_into.is_empty() && u.fns[c as usize].history().inlined_into.is_empty(), "a restore touches no copy record");
-        let (i, n, k, f) = u.fact_deps.mem_bytes();
+        assert!(u.copies_of(mid).is_empty() && u.copies_of(c).is_empty(), "a restore touches no copy record");
+        let (i, n, k, f) = u.fact_deps.mem_bytes(u.summary_deps());
         assert!(i > 0 && n > 0 && k > 0 && f > 0);
         // the bodies behind a callee summary are a list of their own, counted with nocapture's
         u.fact_deps.record_ip_summary(mid, [e, c, mid, e]);
         assert_eq!(u.fact_deps.ip_summary_of(mid), [c, e]);
         assert!(u.fact_deps.ip_summary_of(host).is_empty());
-        assert_eq!(u.direct_summary_deps(mid).collect::<Vec<_>>(), [c, e]);
-        assert!(u.fact_deps.mem_bytes().2 > k);
+        assert_eq!(u.direct_summary_deps_callees(mid).collect::<Vec<_>>(), [c, e].map(Callee::from_slot));
+        assert!(u.fact_deps.mem_bytes(u.summary_deps()).2 > k);
         drop(u);
     }
 

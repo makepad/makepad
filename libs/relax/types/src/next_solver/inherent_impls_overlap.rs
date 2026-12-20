@@ -80,16 +80,21 @@ impl InherentOverlapChecker<'_> {
 }
 
 pub fn crate_inherent_impls_overlap_check(tcx:&Tcx,prog:&Program,krate:u32)->bool {
+    let impls = prog.impls.iter().map(|im| im.def)
+        .filter(|&d| prog.def(d).krate == krate && tcx.impl_trait(prog, d).is_none());
+    check_impls(tcx, prog, krate, impls)
+}
+
+pub(crate) fn check_impls(tcx: &Tcx, prog: &Program, krate: u32, impls: impl Iterator<Item = DefId>) -> bool {
     let mut buckets:HashMap<SimplifiedType,Vec<DefId>>=HashMap::default(); let mut order=Vec::new();
-    for im in &prog.impls {
-        if prog.def(im.def).krate!=krate || tcx.impl_trait(prog, im.def).is_some() { continue; }
-        let Some(ty)=tcx.impl_self(prog, im.def) else { continue; };
+    for def in impls {
+        let Some(ty)=tcx.impl_self(prog, def) else { continue; };
         let Some(key)=simplify_type(&tcx.tys,ty) else { continue; };
         // check_item visits nominal type declarations; invalid inherent headers
         // are diagnosed by orphan checking. Primitive impls live in skipped std.
         if !matches!(key,SimplifiedType::Adt(_)|SimplifiedType::Trait(_)) { continue; }
         if !buckets.contains_key(&key) { order.push(key); }
-        buckets.entry(key).or_default().push(im.def);
+        buckets.entry(key).or_default().push(def);
     }
     let mut checker=InherentOverlapChecker { tcx,prog,krate,ok:true };
     for key in order { checker.check_item(&buckets[&key]); }

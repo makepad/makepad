@@ -232,6 +232,7 @@ impl Tcx {
     }
 
     pub fn clauses_of(&self, prog: &Program, def_id: DefId) -> Vec<Predicate> {
+        if let Some(facts) = self.codedb.as_ref().and_then(|db| db.facts(def_id)) { return facts.header.predicates.to_vec(); }
         let def = prog.def(def_id);
         let mut out = if matches!(def.kind, DefKind::AssocFn | DefKind::AssocTy | DefKind::AssocConst) {
             self.clauses_of(prog, def.parent)

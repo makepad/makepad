@@ -1,7 +1,17 @@
 //! std::sync: locks, once-cells, channels, plus re-exports of Arc and the atomics.
 
 mod barrier;
+#[cfg(not(any(relax_standalone, relax_web)))]
 pub(crate) mod held_lock;
+// Lock guards need no acquisition token outside the loader's TLS registry (std::relax reads
+// it; the web layer has neither).
+#[cfg(any(relax_standalone, relax_web))]
+mod held_lock {
+    pub(crate) struct HeldLock;
+    impl HeldLock {
+        pub(crate) fn new() -> Self { Self }
+    }
+}
 pub mod mpsc;
 mod mpmc;
 mod mutex;

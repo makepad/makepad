@@ -1092,7 +1092,7 @@ pub(crate) fn fault_note(u: &Unit, info: &crate::jit::PanicInfo) -> Option<(bool
     let in_window = info.fault_addr.wrapping_sub(base - GUARD) < WINDOW + 2 * GUARD;
     let twin_pc = info.frames.first().is_some_and(|pc| {
         let slot = u.code.read().unwrap_or_else(|e| e.into_inner()).slot_at(*pc);
-        slot.is_some_and(|s| (s as usize) < u.fns.len() && matches!(u.fns[s as usize].key, FnKey::Sandbox(_)))
+        slot.is_some_and(|s| (s as usize) < u.fns.len() && matches!(*u.fns[s as usize].key(), FnKey::Sandbox(_)))
     });
     Some(if in_window && twin_pc {
         let off = info.fault_addr.wrapping_sub(base);

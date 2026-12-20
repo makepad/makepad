@@ -590,8 +590,44 @@ struct Owned {
     /// How far the bump may go without committing more (`State::committed`)
     limit: usize,
 }
+/// The atomic head is zero while detached, 1 while open and empty, or the
+/// first block address + 1. Links inside freed blocks stay plain nullable pointers.
+#[repr(transparent)]
+struct Remote(AtomicUsize);
+impl Remote {
+    fn open(&self) {
+        self.0.store(1, Ordering::Release);
+    }
+    #[inline(always)]
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 1
+    }
+    fn head(&self) -> usize {
+        self.0.load(Ordering::Acquire).saturating_sub(1)
+    }
+    fn take(&self) -> usize {
+        self.0.swap(1, Ordering::Acquire) - 1
+    }
+    fn close(&self) -> usize {
+        self.0.swap(0, Ordering::AcqRel) - 1
+    }
+    /// The caller owns this freed block until the CAS publishes it to the owner.
+    unsafe fn push(&self, p: *mut u8, load: Ordering) -> bool {
+        let mut head = self.0.load(load);
+        while head != 0 {
+            // SAFETY: every slot fits a usize link and stays live until publication.
+            *(p as *mut usize) = head - 1;
+            match self.0.compare_exchange_weak(head, p as usize + 1, Ordering::Release, load) {
+                Ok(_) => return true,
+                Err(next) => head = next,
+            }
+        }
+        false
+    }
+}
+
 /// Compiler arena: a chunk is attached to at most one thread, the one that has it as its current
-/// chunk for the class (`remote != NONE` while attached). That thread allocates and frees its own
+/// chunk for the class (remote list open while attached). That thread allocates and frees its own
 /// blocks lock-free through `owned`; frees from other threads are pushed onto `remote`, and the
 /// chunk lock is taken only to attach, hand off or free into a detached chunk.
 /// Remote frees publish into a different cache line from the owner's bump pointer and accounting.
@@ -614,7 +650,7 @@ struct ChunkShared {
     /// lock may read it: the owner's thread-local record outlives its attached chunks (a thread
     /// hands every chunk back before its thread-locals go, DomainExitGuard).
     owner_quiet: AtomicUsize,
-    remote: AtomicUsize, // NONE: detached (and closes publication during handoff)
+    remote: Remote,
     remote_bytes: AtomicUsize,
     live: AtomicUsize,
     /// Mirrors membership of the PARTIAL list (compiler arena); written under the PARTIAL lock.
@@ -632,7 +668,7 @@ struct ChunkShared {
 }
 unsafe impl Sync for Chunk {}
 struct State {
-    released: bool,
+    in_use: bool,
     generation: u64,
     free: usize, // detached list; an attached chunk uses Owned instead
     bump: usize,
@@ -662,38 +698,51 @@ struct State {
 // Links and order markers stay outside mappings; splitting/merging never touches pages.
 // A run of any whole number of chunks is cut from the buddy block it rounds up to, and the rest
 // goes back at once: rounded up to a power of two, a 33-chunk Vec held 64 chunks of address.
+// List links and free orders are one-based so untouched entries are all zero.
+#[repr(C)]
 struct Pool {
     heads: [usize; MAX_ORDER + 1],
+    // The head's next link lives here. Splitting a fresh run leaves a
+    // singleton at each order without touching the large link tables.
+    second: [usize; MAX_ORDER + 1],
+    order_plus1: [u8; N],
     next: [usize; N],
     prev: [usize; N],
-    order: [u8; N],
 }
 impl Pool {
     fn remove(&mut self, i: usize, order: usize) {
-        let (prev, next) = (self.prev[i], self.next[i]);
-        if prev == NONE {
+        if self.heads[order] == i + 1 {
+            let next = self.second[order];
             self.heads[order] = next;
+            if next != 0 {
+                self.second[order] = self.next[next - 1];
+            }
         } else {
-            self.next[prev] = next;
+            let (prev, next) = (self.prev[i], self.next[i]);
+            if self.heads[order] == prev {
+                self.second[order] = next;
+            } else {
+                self.next[prev - 1] = next;
+            }
+            if next != 0 {
+                self.prev[next - 1] = prev;
+            }
         }
-        if next != NONE {
-            self.prev[next] = prev;
-        }
-        self.order[i] = u8::MAX;
+        self.order_plus1[i] = 0;
     }
     fn push(&mut self, i: usize, order: usize) {
         let next = self.heads[order];
-        self.next[i] = next;
-        self.prev[i] = NONE;
-        if next != NONE {
-            self.prev[next] = i;
+        if next != 0 {
+            self.next[next - 1] = self.second[order];
+            self.prev[next - 1] = i + 1;
+            self.second[order] = next;
         }
-        self.heads[order] = i;
-        self.order[i] = order as u8;
+        self.heads[order] = i + 1;
+        self.order_plus1[i] = (order + 1) as u8;
     }
     fn take(&mut self, order: usize) -> Option<usize> {
-        let found = (order..=MAX_ORDER).find(|&o| self.heads[o] != NONE)?;
-        let i = self.heads[found];
+        let found = (order..=MAX_ORDER).find(|&o| self.heads[o] != 0)?;
+        let i = self.heads[found] - 1;
         self.remove(i, found);
         for o in (order..found).rev() {
             self.push(i + (1 << o), o);
@@ -727,7 +776,7 @@ impl Pool {
     fn release(&mut self, mut i: usize, mut order: usize) {
         while order < MAX_ORDER {
             let buddy = i ^ (1 << order);
-            if self.order[buddy] != order as u8 {
+            if self.order_plus1[buddy] != (order + 1) as u8 {
                 break;
             }
             self.remove(buddy, order);
@@ -744,33 +793,36 @@ impl Pool {
 // the class live under the PARTIAL lock (a chunk lock may be held when taking it, never the
 // other way round); `ChunkShared::in_part` is a lock-free filter for the common "already listed" case.
 // Entries are index + 1 (0 = none) so the tables are zero-initialised.
+#[repr(C)]
 struct Partial {
-    heads: [u32; CLASSES],
-    next: [u32; N],
-    prev: [u32; N],
-    class: [u8; N], // class + 1 while listed
+    heads: [u16; CLASSES],
     /// Sub-chunks with free slots, per small class: index + 1 into the sub-chunk table (0 = none).
     /// Their links are in `SubShared` (`part_next`, `part_prev`, `part_class`), under this lock.
     sub_heads: [u32; SUB_CLASSES],
+    entries: [PartialEntry; N],
+}
+// Keep the three fields touched together on the same page.
+const _: () = assert!(N <= u16::MAX as usize);
+#[derive(Default)]
+struct PartialEntry {
+    next: u16,
+    prev: u16,
+    class: u8, // class + 1 while listed
 }
 impl Partial {
     fn unlink(&mut self, i: usize, headers: &[Chunk; N]) {
-        let c = self.class[i];
-        if c == 0 {
+        if self.entries[i].class == 0 {
             return;
         }
-        let (p, n) = (self.prev[i], self.next[i]);
-        if p == 0 {
-            self.heads[c as usize - 1] = n;
+        let PartialEntry { prev, next, class } = std::mem::take(&mut self.entries[i]);
+        if prev == 0 {
+            self.heads[class as usize - 1] = next;
         } else {
-            self.next[p as usize - 1] = n;
+            self.entries[prev as usize - 1].next = next;
         }
-        if n != 0 {
-            self.prev[n as usize - 1] = p;
+        if next != 0 {
+            self.entries[next as usize - 1].prev = prev;
         }
-        self.next[i] = 0;
-        self.prev[i] = 0;
-        self.class[i] = 0;
         headers[i].shared.in_part.store(false, Ordering::Relaxed);
     }
 }
@@ -895,7 +947,7 @@ struct SubState {
     trim_live: u32,
     stride: u16,
     class: u8,
-    released: bool,
+    in_use: bool,
     attached: bool,
     active_mask: u8,
     unlinked_mask: u8,
@@ -905,7 +957,7 @@ struct SubState {
 #[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
 #[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 struct SubShared {
-    remote: AtomicUsize, // NONE: detached (and closes publication during handoff)
+    remote: Remote,
     remote_bytes: AtomicUsize,
     live: AtomicU32,
     // the partial list's links (index + 1) and class + 1 while listed, under the `partial` lock
@@ -1236,51 +1288,61 @@ mod os {
     pub unsafe fn unreserve(base: usize, size: usize) {
         munmap(base as *mut c_void, size);
     }
+    // The host page size can differ even within one OS (including Intel and
+    // Apple silicon Macs). Use it for both the query buffer and the byte count.
+    unsafe fn query_page_size(at: usize, size: usize) -> Option<usize> {
+        extern "C" { fn getpagesize() -> i32; }
+        let page = usize::try_from(getpagesize()).ok()?;
+        // A rounded-down start could count a neighbouring page or truncate
+        // the dispositions. Reject an unrepresentable end before batching.
+        (page.is_power_of_two() && at % page == 0 && at.checked_add(size).is_some()).then_some(page)
+    }
     /// Resident bytes of `[at, at + size)` (diagnostics only). macOS: the pages the task's footprint
     /// counts, present and not reusable: a page given back with MADV_FREE_REUSABLE (`release`) stays
     /// present until the kernel takes it, and mincore counted it (the devhub panel's old chunks:
     /// 319 MB "resident" for 2 MB live).
     #[cfg(target_vendor = "apple")]
-    pub unsafe fn resident(at: usize, size: usize) -> usize {
+    pub unsafe fn resident(at: usize, size: usize) -> Option<usize> {
         extern "C" {
             static mach_task_self_: u32;
             fn mach_vm_page_range_query(task: u32, address: u64, size: u64, dispositions: u64, count: *mut u64) -> i32;
         }
-        const P: usize = 16 << 10;
+        let page = query_page_size(at, size)?;
         // VM_PAGE_QUERY_PAGE_PRESENT, VM_PAGE_QUERY_PAGE_REUSABLE
         const PRESENT: i32 = 0x1;
         const REUSABLE: i32 = 0x800;
         let mut v = [0i32; 512];
         let (mut n, mut off) = (0, 0);
         while off < size {
-            let len = (size - off).min(512 * P);
-            let mut count = ((len + P - 1) / P) as u64;
-            if mach_vm_page_range_query(mach_task_self_, (at + off) as u64, len as u64, v.as_mut_ptr() as u64, &mut count) != 0 {
-                return n;
+            let len = (size - off).min(512 * page);
+            let pages = len.div_ceil(page);
+            let mut count = pages as u64;
+            if mach_vm_page_range_query(mach_task_self_, (at + off) as u64, len as u64, v.as_mut_ptr() as u64, &mut count) != 0 || count != pages as u64 {
+                return None;
             }
-            n += v[..(count as usize).min(512)].iter().filter(|&&d| d & PRESENT != 0 && d & REUSABLE == 0).count() * P;
+            n += v[..pages].iter().filter(|&&d| d & PRESENT != 0 && d & REUSABLE == 0).count() * page;
             off += len;
         }
-        n
+        Some(n)
     }
     /// Resident bytes of `[at, at + size)` (mincore; diagnostics only).
     #[cfg(not(target_vendor = "apple"))]
-    pub unsafe fn resident(at: usize, size: usize) -> usize {
+    pub unsafe fn resident(at: usize, size: usize) -> Option<usize> {
         extern "C" {
             fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
         }
-        const P: usize = 4096;
+        let page = query_page_size(at, size)?;
         let mut v = [0u8; 512];
         let (mut n, mut off) = (0, 0);
         while off < size {
-            let len = (size - off).min(512 * P);
+            let len = (size - off).min(512 * page);
             if mincore((at + off) as *mut c_void, len, v.as_mut_ptr()) != 0 {
-                return n;
+                return None;
             }
-            n += v[..(len + P - 1) / P].iter().filter(|&&b| b & 1 != 0).count() * P;
+            n += v[..len.div_ceil(page)].iter().filter(|&&b| b & 1 != 0).count() * page;
             off += len;
         }
-        n
+        Some(n)
     }
     pub unsafe fn commit(p: *mut u8, size: usize) -> bool {
         if mprotect(p.cast(), size, 1 | 2) != 0 {
@@ -1292,9 +1354,6 @@ mod os {
         } // MADV_FREE_REUSE, balances FREE_REUSABLE
         true
     }
-    /// `zero`: the next commit of this range must read as zeros (macOS only needs work for it:
-    /// MADV_FREE_REUSABLE keeps the old bytes until the kernel reclaims them, so the range is
-    /// replaced by a fresh PROT_NONE mapping, which also drops its pages at once).
     /// Returns the pages to the OS and keeps the mapping readable and writable.
     pub unsafe fn release(p: *mut u8, size: usize) -> bool {
         #[cfg(target_vendor = "apple")]
@@ -1313,23 +1372,23 @@ mod os {
         #[cfg(not(target_vendor = "apple"))]
         let _ = (p, size);
     }
-    pub unsafe fn decommit(p: *mut u8, size: usize, zero: bool) -> bool {
+    /// Drops the pages and keeps the address reservation; stale payload access faults. The next
+    /// commit of the range reads as zeros. On macOS MADV_FREE_REUSABLE would keep the old bytes
+    /// until the kernel reclaims them, so the range becomes a fresh PROT_NONE mapping instead.
+    pub unsafe fn decommit(p: *mut u8, size: usize) -> bool {
         #[cfg(target_vendor = "apple")]
-        const ADVICE: i32 = 7; // MADV_FREE_REUSABLE: removed from task footprint now
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const ADVICE: i32 = 4; // MADV_DONTNEED
-        #[cfg(target_vendor = "apple")]
-        if zero {
+        {
             // MAP_PRIVATE | MAP_ANON | MAP_FIXED
-            return mmap(p.cast(), size, 0, 2 | ANON | 0x10, -1, 0) as usize == p as usize;
+            mmap(p.cast(), size, 0, 2 | ANON | 0x10, -1, 0) as usize == p as usize
         }
-        let _ = zero;
-        if madvise(p.cast(), size, ADVICE) != 0 {
-            return false;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if madvise(p.cast(), size, 4) != 0 { // MADV_DONTNEED
+                return false;
+            }
+            mprotect(p.cast(), size, 0);
+            true
         }
-        // Keep the address reservation, and make stale payload access fault.
-        mprotect(p.cast(), size, 0);
-        true
     }
 }
 
@@ -1340,7 +1399,7 @@ mod os {
     pub const THP: bool = false;
     pub unsafe fn huge_pages(_base: usize, _size: usize, _on: bool) {}
     /// Resident bytes of `[at, at + size)`: the pages in the working set (diagnostics only).
-    pub unsafe fn resident(at: usize, size: usize) -> usize {
+    pub unsafe fn resident(at: usize, size: usize) -> Option<usize> {
         const P: usize = 4096;
         let mut v = [WorkingSetExInformation { addr: std::ptr::null_mut(), attributes: 0 }; 512];
         let (mut n, mut off) = (0, 0);
@@ -1350,12 +1409,12 @@ mod os {
                 e.addr = (at + off + i * P) as *mut u8;
             }
             if K32QueryWorkingSetEx(GetCurrentProcess(), v.as_mut_ptr(), (pages * std::mem::size_of::<WorkingSetExInformation>()) as u32) == 0 {
-                return n;
+                return None;
             }
             n += v[..pages].iter().filter(|e| e.attributes & 1 != 0).count() * P;
             off += pages * P;
         }
-        n
+        Some(n)
     }
     pub unsafe fn reserve(size: usize, align: usize, _label: &'static std::ffi::CStr) -> usize {
         let raw = VirtualAlloc(std::ptr::null_mut(), size + align, 0x2000, 1) as usize;
@@ -1384,7 +1443,7 @@ mod os {
     }
     /// Pages given back with `release` are in use again: the first touch brings them back.
     pub unsafe fn reacquire(_p: *mut u8, _size: usize) {}
-    pub unsafe fn decommit(p: *mut u8, size: usize, _zero: bool) -> bool {
+    pub unsafe fn decommit(p: *mut u8, size: usize) -> bool {
         VirtualFree(p.cast(), size, 0x4000) != 0
     }
 }
@@ -1394,16 +1453,18 @@ mod os {
 /// Ids of domain arenas: never reused, so a thread's stale `DOMAIN_ARENA` cannot match a new arena
 /// allocated at the address of a dropped one.
 static NEXT_ARENA_ID: AtomicUsize = AtomicUsize::new(1);
-/// The mapping of a region's tables (`add_region`).
-const REGION_TABLES: usize = (std::mem::size_of::<Arena>() + PAGE - 1) & !(PAGE - 1);
+/// An extra region keeps its Arena just after its tables in the same mapping.
+const TABLE_BYTES: usize = std::mem::size_of::<ArenaTables>();
+const REGION_TABLES: usize = (TABLE_BYTES + std::mem::size_of::<Arena>() + PAGE - 1) & !(PAGE - 1);
 /// Every domain heap region's addresses lie in [HEAPS_LOW, HEAPS_HIGH): conservative bounds that
 /// only widen, so a native free of any other block skips the heap lookup (domain.rs).
 pub static HEAPS_LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
 pub static HEAPS_HIGH: AtomicUsize = AtomicUsize::new(0);
 /// Unmaps a region `add_region` made (its range and tables).
 unsafe fn drop_region(r: *mut Arena) {
+    let tables = (&*r).tables;
     std::ptr::drop_in_place(r);
-    os::unreserve(r as usize, REGION_TABLES);
+    os::unreserve(tables, REGION_TABLES);
 }
 
 
@@ -1412,8 +1473,8 @@ unsafe fn drop_region(r: *mut Arena) {
 #[repr(C)]
 pub struct ArenaRo {
     base: AtomicUsize,
-    /// Static arenas: the sub-chunk header table, one entry per 128 KB of the reservation.
-    sub_meta: AtomicUsize,
+    /// Domain regions own a mapping. The static arena embeds its tables.
+    tables: usize,
     /// The owning heap's allocator entries, installed before publication and cleared at teardown.
     pub(super) program: AtomicPtr<super::domain::ProgramAllocator>,
     dynamic: bool,
@@ -1433,6 +1494,8 @@ struct ArenaCounts {
     committed: AtomicUsize,
     chunks: AtomicUsize,
     sub_chunks: AtomicUsize,
+    decommit_calls: AtomicU64,
+    decommitted_bytes: AtomicU64,
 }
 
 #[repr(C)]
@@ -1445,6 +1508,15 @@ pub struct Arena {
     /// The next region, published while the first region's growing lock is held.
     next: CachePadded<AtomicPtr<Arena>>,
     growing: CachePadded<Mutex<()>>,
+}
+
+#[repr(C)]
+pub struct ArenaTables {
+    /// Static arenas: one sub-chunk header per 128 KB of the reservation.
+    sub_meta: AtomicUsize,
+    /// One bit per header ever used, including chunks split into sub-chunks.
+    /// Scans must not fault in the rest of the table by taking their locks.
+    visited: [AtomicU64; N / 64],
     warm: CachePadded<Mutex<Warm>>,
     /// Warm large runs (program heaps): (chunk index, committed bytes); see WARM_LARGE_MAX.
     warm_large: CachePadded<Mutex<WarmLarge>>,
@@ -1460,10 +1532,28 @@ impl std::ops::Deref for Arena {
     type Target = ArenaRo;
     fn deref(&self) -> &ArenaRo { &self.ro }
 }
-// all zero: in the binary's zero-fill section, not 7 MB of initialised data in it (iOS); `init`
-// sets what is not zero at the first use (`init_zeroed`), as `create` does for a domain arena.
-// SAFETY: every field has a valid all-zero representation (create relies on it too).
-static DEFAULT: Arena = unsafe { std::mem::zeroed() };
+impl std::ops::Deref for ArenaRo {
+    type Target = ArenaTables;
+    #[inline(always)]
+    fn deref(&self) -> &ArenaTables {
+        if self.tables == 0 {
+            return &DEFAULT.storage;
+        }
+        // SAFETY: the aligned mapping lives as long as this region and its
+        // address is immutable after publication.
+        unsafe { &*(self.tables as *const ArenaTables) }
+    }
+}
+struct StaticArena {
+    arena: Arena,
+    storage: ArenaTables,
+}
+impl std::ops::Deref for StaticArena {
+    type Target = Arena;
+    fn deref(&self) -> &Arena { &self.arena }
+}
+// SAFETY: every field has a valid zero representation. Keep the tables in zero-fill.
+static DEFAULT: StaticArena = unsafe { std::mem::zeroed() };
 /// The heaps' true bounds in the child of a plain fork, which opened HEAPS_LOW/HIGH to every
 /// address (`close_for_fork_child`): the parent's, and those of regions reserved since.
 static PARENT_LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -1528,20 +1618,12 @@ pub(super) fn reopen_after_test() {
 pub(super) fn hold_partial() -> impl Drop { lock(&DEFAULT.partial) }
 
 impl Arena {
-    /// The fields of an all-zero arena that are not zero: free-list and pool links (NONE), the
-    /// chunks released, the pool's one whole-reservation run, the locks' event labels.
+    /// Before publication, seed the one free run and label the locks. Untouched
+    /// chunks are already detached and released, including their remote lists.
     unsafe fn init_zeroed(&self) {
-        for h in &self.headers {
-            h.shared.remote.store(NONE, Ordering::Relaxed);
-            (*h.shared.state.value.get()).released = true;
-        }
         let pool = &mut *self.pool.value.get();
-        pool.heads.fill(NONE);
-        pool.heads[MAX_ORDER] = 0;
-        pool.next.fill(NONE);
-        pool.prev.fill(NONE);
-        pool.order.fill(u8::MAX);
-        pool.order[0] = MAX_ORDER as u8;
+        pool.heads[MAX_ORDER] = 1;
+        pool.order_plus1[0] = (MAX_ORDER + 1) as u8;
         self.pool.id.store(1, Ordering::Relaxed);
         self.warm.id.store(2, Ordering::Relaxed);
         self.warm_large.id.store(2, Ordering::Relaxed);
@@ -1550,22 +1632,34 @@ impl Arena {
         self.sub_pool.id.store(1, Ordering::Relaxed);
     }
 
+    /// The system allocator may eagerly clear over-aligned allocations. Map
+    /// the cache-aligned tables directly so their untouched pages stay absent.
+    unsafe fn map_tables() -> Option<usize> {
+        let at = os::reserve(REGION_TABLES, PAGE, c"relax-domain tables");
+        if at == 0 {
+            return None;
+        }
+        os::no_huge_pages(at, REGION_TABLES);
+        if !os::commit(at as *mut u8, REGION_TABLES) {
+            os::unreserve(at, REGION_TABLES);
+            return None;
+        }
+        Some(at)
+    }
+
     pub fn create() -> Option<Box<Self>> {
-        // Initialise the large tables in place: a domain must not require a multi-MB native
-        // stack just to construct its allocator. Every field has a valid all-zero representation.
+        // SAFETY: every field has a valid all-zero representation. Install the
+        // fresh mapping before any table access and before publishing the box.
         unsafe {
-            let p = std::alloc::alloc_zeroed(Layout::new::<Self>()) as *mut Self;
-            if p.is_null() {
-                std::alloc::handle_alloc_error(Layout::new::<Self>());
-            }
-            let a = &mut *p;
+            let tables = Self::map_tables()?;
+            let mut a = Box::<Self>::new_zeroed().assume_init();
+            a.ro.tables = tables;
             a.ro.dynamic = true;
             a.ro.id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
             a.init_zeroed();
             if heap_check_on() {
                 a.live_bits.store(os_bits_map(), Ordering::Relaxed);
             }
-            let a = Box::from_raw(p);
             // Private until DomainHeap publishes it. A child may create a domain,
             // but takes no arena lock and serves its allocations from the system heap.
             a.reserve_region();
@@ -1587,6 +1681,17 @@ impl Arena {
     /// The regions of this one's heap, first to last (a domain heap; any other arena is one region).
     pub fn regions(&self) -> impl Iterator<Item = &Arena> {
         std::iter::successors(Some(self.first()), |r| unsafe { r.next.load(Ordering::Acquire).as_ref() })
+    }
+    /// The resident bytes of this region's bookkeeping: its `Arena` and the touched pages of its
+    /// tables, sub-chunk headers and RELAX_HEAP_CHECK bits (each mapping is reserved whole and
+    /// faults in as it is used).
+    pub fn metadata_resident_bytes(&self) -> usize {
+        // SAFETY: each nonzero address is a mapping this region owns until it drops.
+        let resident = |at: usize, size: usize| if at == 0 { 0 } else { unsafe { os::resident(at, size) }.unwrap_or(size) };
+        // A domain heap's first region is boxed; an extra region's Arena sits in its tables mapping.
+        let own = if self.dynamic && self.first.load(Ordering::Relaxed).is_null() { std::mem::size_of::<Self>() } else { 0 };
+        own + resident(self.tables, REGION_TABLES) + resident(self.sub_meta.load(Ordering::Relaxed), SUB_META_RESERVE)
+            + resident(self.live_bits.load(Ordering::Relaxed), RESERVE / 128)
     }
     /// The bytes this region reserved.
     fn reach(&self) -> usize {
@@ -1617,16 +1722,10 @@ impl Arena {
     /// thread's native allocations come from its own heap (memstat `run_alloc`), the full one.
     unsafe fn add_region(&self, single: usize) -> Option<&Arena> {
         let first = self.first();
-        let at = os::reserve(REGION_TABLES, PAGE, c"relax-domain tables");
-        if at == 0 {
-            return None;
-        }
-        if !os::commit(at as *mut u8, REGION_TABLES) {
-            os::unreserve(at, REGION_TABLES);
-            return None;
-        }
-        // fresh pages read as zero: every field's valid all-zero state, as `create` has it
-        let r = &mut *(at as *mut Arena);
+        let tables = Self::map_tables()?;
+        // SAFETY: the mapping includes an aligned zeroed Arena after the tables.
+        let r = &mut *((tables + TABLE_BYTES) as *mut Arena);
+        r.ro.tables = tables;
         *r.ro.program.get_mut() = first.program.load(Ordering::Relaxed);
         r.ro.dynamic = true;
         r.ro.id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
@@ -1636,8 +1735,8 @@ impl Arena {
         if single != 0 {
             // the one block takes chunk 0 (`take_run`): nothing for the pool
             let pool = &mut *r.pool.value.get();
-            pool.heads[MAX_ORDER] = NONE;
-            pool.order[0] = u8::MAX;
+            pool.heads[MAX_ORDER] = 0;
+            pool.order_plus1[0] = 0;
         } else if heap_check_on() {
             r.live_bits.store(os_bits_map(), Ordering::Relaxed);
         }
@@ -1706,10 +1805,10 @@ impl Arena {
             return lock(&self.pool).take_units(units);
         }
         let mut s = lock(&self.headers[0].shared.state);
-        if units * CHUNK > self.reach() || !s.released || s.committed != 0 {
+        if units * CHUNK > self.reach() || s.in_use || s.committed != 0 {
             return None;
         }
-        s.released = false;
+        s.in_use = true;
         Some(0)
     }
     /// A run `take_run` gave that was never used.
@@ -1717,7 +1816,7 @@ impl Arena {
         if self.single.load(Ordering::Relaxed) == 0 {
             lock(&self.pool).release_units(run, units);
         } else {
-            lock(&self.headers[0].shared.state).released = true;
+            lock(&self.headers[0].shared.state).in_use = false;
         }
     }
     /// A run whose chunk state is released and decommitted (its lock held) goes back: to the pool,
@@ -1815,11 +1914,33 @@ impl Arena {
         }
         None
     }
+    fn visit(&self, index: usize) {
+        let word = &self.visited[index / 64];
+        let bit = 1 << (index % 64);
+        if word.load(Ordering::Relaxed) & bit == 0 {
+            word.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+    /// The bits only grow. The state lock or subdivided flag still guards the
+    /// contents, so a concurrent first use can be seen on the next pass.
+    fn chunks(&self) -> impl Iterator<Item = (usize, &Chunk)> {
+        self.visited.iter().enumerate().flat_map(move |(word, bits)| {
+            let mut bits = bits.load(Ordering::Relaxed);
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some((index, &self.headers[index]))
+            })
+        })
+    }
     pub fn requested_bytes(&self) -> usize {
         // Owner stores and remote additions avoid an RMW on the owner's path. Counters are
         // cumulative across handoffs, so a delayed remote free cannot hit a reset counter. Like
         // other allocator stats, concurrent inspection is approximate.
-        let chunks = self.headers.iter().fold(0usize, |n, h| n.wrapping_add(
+        let chunks = self.chunks().fold(0usize, |n, (_, h)| n.wrapping_add(
             h.owner.account.load(Ordering::Relaxed).wrapping_sub(h.shared.remote_bytes.load(Ordering::Relaxed))
         ));
         // (a free sub-chunk's two counters are equal)
@@ -1837,7 +1958,7 @@ impl Arena {
             let q = DOMAIN.try_with(|t| &t.quiet as *const AtomicU8 as usize).unwrap_or(0);
             h.shared.owner_quiet.store(q, Ordering::Relaxed);
         }
-        h.shared.remote.store(0, Ordering::Release);
+        h.shared.remote.open();
     }
     /// Takes the blocks other threads freed into the owner's free list.
     unsafe fn drain(&self, h: &Chunk, mut p: usize) {
@@ -1853,7 +1974,7 @@ impl Arena {
     /// Gives the owner's chunk back to the shared state (the owner thread only; its lock is held).
     unsafe fn handoff(&self, index: usize, s: &mut State) {
         let h = &self.headers[index];
-        self.drain(h, h.shared.remote.swap(NONE, Ordering::AcqRel));
+        self.drain(h, h.shared.remote.close());
         h.shared.owner_quiet.store(0, Ordering::Relaxed);
         let o = &*h.owner.owned.get();
         s.free = o.free;
@@ -1979,8 +2100,8 @@ impl Arena {
         if q.compare_exchange(QUIET_WAITING, QUIET_SETTLING, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return;
         }
-        if h.shared.remote.load(Ordering::Relaxed) != 0 {
-            self.drain(h, h.shared.remote.swap(0, Ordering::Acquire));
+        if h.shared.remote.pending() {
+            self.drain(h, h.shared.remote.take());
         }
         let o = &mut *h.owner.owned.get();
         let (live, bump) = (o.live.load(Ordering::Relaxed), o.bump.load(Ordering::Relaxed));
@@ -2015,8 +2136,8 @@ impl Arena {
                 continue;
             }
             let h = self.headers.get_unchecked(c.index);
-            if h.shared.remote.load(Ordering::Relaxed) != 0 {
-                self.drain(h, h.shared.remote.swap(0, Ordering::Acquire));
+            if h.shared.remote.pending() {
+                self.drain(h, h.shared.remote.take());
             }
             let (live, bump) = {
                 let o = &*h.owner.owned.get();
@@ -2041,8 +2162,8 @@ impl Arena {
                 continue;
             }
             let h = self.headers.get_unchecked(c.index);
-            if h.shared.remote.load(Ordering::Relaxed) != 0 {
-                self.drain(h, h.shared.remote.swap(0, Ordering::Acquire));
+            if h.shared.remote.pending() {
+                self.drain(h, h.shared.remote.take());
             }
             let o = &mut *h.owner.owned.get();
             let (live, bump) = (o.live.load(Ordering::Relaxed), o.bump.load(Ordering::Relaxed));
@@ -2079,7 +2200,7 @@ impl Arena {
         if let Some(p) = self.live_in(index, s.committed) {
             heap_check_fail(b"a chunk with no live block by its count still holds the block at", p, index, s.stride);
         }
-        s.released = true;
+        s.in_use = false;
         if h.shared.in_part.load(Ordering::Relaxed) {
             lock(&self.partial).unlink(index, &self.headers);
         }
@@ -2092,12 +2213,22 @@ impl Arena {
         event(E_DECOMMIT);
         let address = self.base.load(Ordering::Relaxed) + index * CHUNK;
         self.unhuge(index, address, s.committed);
-        if os::decommit(address as *mut u8, s.committed, COMPILER) {
+        if self.decommit(address as *mut u8, s.committed) {
             self.counts.committed.fetch_sub(s.committed, Ordering::Relaxed);
             self.counts.chunks.fetch_sub((s.committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
             s.committed = 0;
             self.give_back(s.run, s.units);
         }
+    }
+    unsafe fn decommit(&self, address: *mut u8, size: usize) -> bool {
+        if !os::decommit(address, size) {
+            return false;
+        }
+        if !self.dynamic {
+            self.counts.decommit_calls.fetch_add(1, Ordering::Relaxed);
+            self.counts.decommitted_bytes.fetch_add(size as u64, Ordering::Relaxed);
+        }
+        true
     }
     pub fn committed(&self) -> usize {
         self.counts.committed.load(Ordering::Relaxed)
@@ -2182,7 +2313,7 @@ impl Arena {
             if COMPILER {
                 self.requested_bytes()
             } else {
-                self.headers.iter().map(|h| lock(&h.shared.state).bytes).sum::<usize>() + self.subs().map(|(_, h)| lock(&h.shared.state).bytes as usize).sum::<usize>()
+                self.chunks().map(|(_, h)| lock(&h.shared.state).bytes).sum::<usize>() + self.subs().map(|(_, h)| lock(&h.shared.state).bytes as usize).sum::<usize>()
             },
             self.counts.chunks.load(Ordering::Relaxed) + self.counts.sub_chunks.load(Ordering::Relaxed).div_ceil(SUBS_PER_CHUNK),
         )
@@ -2192,7 +2323,7 @@ impl Arena {
     pub fn detail(&self) -> (usize, usize, usize, usize) {
         if arenas_closed() { return (0, 0, 0, 0); }
         let (mut touched, mut slots, mut large, mut listed) = (0, 0, 0, 0);
-        for h in self.headers.iter() {
+        for (_, h) in self.chunks() {
             let s = lock(&h.shared.state);
             if s.committed == 0 {
                 continue;
@@ -2234,7 +2365,7 @@ impl Arena {
     pub fn census(&self) -> [usize; 11] {
         if arenas_closed() { return [0; 11]; }
         let mut c = [0usize; 11];
-        for h in self.headers.iter() {
+        for (_, h) in self.chunks() {
             let s = lock(&h.shared.state);
             if s.committed == 0 {
                 continue;
@@ -2283,7 +2414,7 @@ impl Arena {
     }
     /// (carved bytes, live blocks) of a committed sub-chunk whose lock is held (`s`).
     fn sub_carved_live(h: &SubChunk, s: &SubState) -> (usize, usize) {
-        if s.released {
+        if !s.in_use {
             (s.bump as usize, 0)
         } else if COMPILER && s.attached {
             // the owner thread updates these without the lock: a racy, approximate read
@@ -2321,9 +2452,9 @@ impl Arena {
         // (the pass is the monitor's second: the threads' current chunks may trim again)
         let epoch = self.trim_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let mut done = 0;
-        for (index, h) in self.headers.iter().enumerate() {
+        for (index, h) in self.chunks() {
             let mut s = lock(&h.shared.state);
-            if s.committed == 0 || s.released {
+            if s.committed == 0 || !s.in_use {
                 continue;
             }
             if s.attached && s.stride != 0 {
@@ -2399,7 +2530,7 @@ impl Arena {
     /// slow path, so those drain too.
     pub fn mark_old(&self) {
         if arenas_closed() { return; }
-        for (index, h) in self.headers.iter().enumerate() {
+        for (index, h) in self.chunks() {
             let s = lock(&h.shared.state);
             h.shared.old.store(s.committed != 0, Ordering::Relaxed);
             if s.committed != 0 && h.shared.in_part.load(Ordering::Relaxed) {
@@ -2425,23 +2556,23 @@ impl Arena {
         if base == 0 {
             return c;
         }
-        for (index, h) in self.headers.iter().enumerate() {
+        for (index, h) in self.chunks() {
             let s = lock(&h.shared.state);
             if s.committed == 0 {
                 continue;
             }
-            let res = unsafe { os::resident(base + index * CHUNK, s.committed) };
+            let res = unsafe { os::resident(base + index * CHUNK, s.committed) }.unwrap_or(s.committed);
             if s.stride == 0 {
                 c[16] += 1;
                 c[17] += s.committed;
                 c[18] += res;
                 // the requested bytes of the live large block (a warm run: none)
-                if !s.released {
+                if s.in_use {
                     c[28] += h.owner.account.load(Ordering::Relaxed).wrapping_sub(h.shared.remote_bytes.load(Ordering::Relaxed)) as isize as usize;
                 }
                 continue;
             }
-            let (row, bump, live) = if s.released {
+            let (row, bump, live) = if !s.in_use {
                 (2, s.bump.min(CHUNK), 0)
             } else if s.attached {
                 // the owner thread updates these without the lock: a racy, approximate read
@@ -2476,9 +2607,9 @@ impl Arena {
             if row == 0 && COMPILER {
                 c[26] += h.owner.account.load(Ordering::Relaxed).wrapping_sub(h.shared.remote_bytes.load(Ordering::Relaxed)) as isize as usize;
                 let (chunk, end) = (base + index * CHUNK, base + index * CHUNK + bump);
-                let mut p = h.shared.remote.load(Ordering::Acquire);
+                let mut p = h.shared.remote.head();
                 let mut n = 0;
-                while p != 0 && p != NONE && p >= chunk && p < end && n < CHUNK / 16 {
+                while p != 0 && p >= chunk && p < end && n < CHUNK / 16 {
                     n += 1;
                     p = unsafe { std::ptr::read_volatile(p as *const usize) };
                 }
@@ -2492,11 +2623,11 @@ impl Arena {
                 continue;
             }
             let at = base + (idx << SUB_SHIFT);
-            let res = unsafe { os::resident(at, SUB_CHUNK) };
+            let res = unsafe { os::resident(at, SUB_CHUNK) }.unwrap_or(SUB_CHUNK);
             let stride = s.stride as usize;
             let (bump, live) = Self::sub_carved_live(h, &s);
-            let owned = COMPILER && s.attached && !s.released;
-            let row = if s.released {
+            let owned = COMPILER && s.attached && s.in_use;
+            let row = if !s.in_use {
                 2
             } else if s.attached {
                 0
@@ -2531,9 +2662,9 @@ impl Arena {
             }
             if owned {
                 c[26] += h.owner.account.load(Ordering::Relaxed).wrapping_sub(h.shared.remote_bytes.load(Ordering::Relaxed)) as isize as usize;
-                let mut p = h.shared.remote.load(Ordering::Acquire);
+                let mut p = h.shared.remote.head();
                 let mut n = 0;
-                while p != 0 && p != NONE && p >= at && p < at + bump && n < SUB_CHUNK / 16 {
+                while p != 0 && p >= at && p < at + bump && n < SUB_CHUNK / 16 {
                     n += 1;
                     p = unsafe { std::ptr::read_volatile(p as *const usize) };
                 }
@@ -2556,12 +2687,12 @@ impl Arena {
             return total;
         }
         const GRANULES: usize = CHUNK / GRANULE;
-        for (index, h) in self.headers.iter().enumerate() {
+        for (index, h) in self.chunks() {
             if !h.shared.old.load(Ordering::Relaxed) {
                 continue;
             }
             let s = lock(&h.shared.state);
-            if s.committed == 0 || s.stride == 0 || s.released {
+            if s.committed == 0 || s.stride == 0 || !s.in_use {
                 continue;
             }
             if s.attached {
@@ -2585,7 +2716,7 @@ impl Arena {
             }
             let mut resident = [0u64; GRANULES.div_ceil(64)];
             for g in 0..carved.div_ceil(GRANULE) {
-                if unsafe { os::resident(chunk + g * GRANULE, GRANULE) } != 0 {
+                if unsafe { os::resident(chunk + g * GRANULE, GRANULE) }.is_some_and(|n| n != 0) {
                     resident[g / 64] |= 1 << (g % 64);
                 }
             }
@@ -2620,7 +2751,7 @@ impl Arena {
                 continue;
             }
             let s = lock(&h.shared.state);
-            if s.committed == 0 || s.released {
+            if s.committed == 0 || !s.in_use {
                 continue;
             }
             if s.attached {
@@ -2713,18 +2844,16 @@ impl Arena {
         }
         let mut p = lock(&self.partial);
         // a chunk that emptied meanwhile is on its way to the pool: never list it
-        if p.class[i] != 0 || self.headers[i].shared.live.load(Ordering::Relaxed) == 0 {
+        if p.entries[i].class != 0 || self.headers[i].shared.live.load(Ordering::Relaxed) == 0 {
             return;
         }
         event(E_PUSH);
         let h = p.heads[class];
-        p.next[i] = h;
-        p.prev[i] = 0;
+        p.entries[i] = PartialEntry { next: h, prev: 0, class: class as u8 + 1 };
         if h != 0 {
-            p.prev[h as usize - 1] = i as u32 + 1;
+            p.entries[h as usize - 1].prev = i as u16 + 1;
         }
-        p.heads[class] = i as u32 + 1;
-        p.class[i] = class as u8 + 1;
+        p.heads[class] = i as u16 + 1;
         self.headers[i].shared.in_part.store(true, Ordering::Relaxed);
     }
     fn partial_pop(&self, class: usize) -> Option<usize> {
@@ -2743,7 +2872,7 @@ impl Arena {
     unsafe fn from_partial(&self, i: usize, stride: usize, class: usize, accounted: usize, attach: bool) -> *mut u8 {
         let h = &self.headers[i];
         let mut s = lock(&h.shared.state);
-        if s.stride != stride || s.committed == 0 || s.released || s.attached {
+        if s.stride != stride || s.committed == 0 || !s.in_use || s.attached {
             return null_mut(); // reused for something else since it was listed
         }
         let p = if s.free != 0 {
@@ -2797,7 +2926,7 @@ impl Arena {
         let h = &self.headers[c.index];
         let mut s = lock(&h.shared.state);
         // Even if the address was freed/reassigned, this permanent header is safe to read.
-        if s.generation != c.stamp || s.released {
+        if s.generation != c.stamp || !s.in_use {
             return null_mut();
         }
         let p = if s.free != 0 {
@@ -2832,7 +2961,7 @@ impl Arena {
             p
         } else {
             let b = o.bump.load(Ordering::Relaxed);
-            if b + o.stride > o.limit || h.shared.remote.load(Ordering::Relaxed) != 0 {
+            if b + o.stride > o.limit || h.shared.remote.pending() {
                 return self.pop_owned_slow(index, class, accounted);
             }
             o.bump.store(b + o.stride, Ordering::Relaxed);
@@ -2877,8 +3006,8 @@ impl Arena {
         }
         let h = self.headers.get_unchecked(index);
         let o = &mut *h.owner.owned.get();
-        if h.shared.remote.load(Ordering::Relaxed) != 0 {
-            self.drain(h, h.shared.remote.swap(0, Ordering::Acquire));
+        if h.shared.remote.pending() {
+            self.drain(h, h.shared.remote.take());
         }
         let p = o.free;
         let p = if p != 0 {
@@ -2909,7 +3038,10 @@ impl Arena {
         let live = o.live.load(Ordering::Relaxed) - 1;
         o.live.store(live, Ordering::Relaxed);
         h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(requested), Ordering::Relaxed);
-        if tick_at(live) && o.bump.load(Ordering::Relaxed) > OWNED_KEEP_MAX {
+        // A compiler worker hands its chunks back in batches. Until then
+        // reuse the pages the shared warm list would keep anyway.
+        let keep = if self.dynamic { OWNED_KEEP_MAX } else { WARM_TOUCHED_MAX };
+        if tick_at(live) && o.bump.load(Ordering::Relaxed) > keep {
             self.owned_tick(index, class, live);
         }
     }
@@ -2933,7 +3065,7 @@ impl Arena {
                     o.free = *(p as *const usize);
                 } else {
                     let b = o.bump.load(Ordering::Relaxed);
-                    if b + o.stride > o.limit || h.shared.remote.load(Ordering::Relaxed) != 0 {
+                    if b + o.stride > o.limit || h.shared.remote.pending() {
                         return alloc_in_slow(size, l.align(), self);
                     }
                     o.bump.store(b + o.stride, Ordering::Relaxed);
@@ -3058,12 +3190,12 @@ impl Arena {
         if !SAID.swap(true, Ordering::Relaxed) {
             let (mut small, mut large, mut large_units, mut large_bytes, mut released, mut warmish) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
             let (mut attached, mut touched, mut live_slots, mut empty, mut listed) = (0usize, 0usize, 0usize, 0usize, 0usize);
-            for h in self.headers.iter() {
+            for (_, h) in self.chunks() {
                 let st = lock(&h.shared.state);
                 if st.committed == 0 {
                     continue;
                 }
-                if st.released {
+                if !st.in_use {
                     released += 1;
                 }
                 if st.stride == 0 {
@@ -3190,7 +3322,7 @@ impl Arena {
         if warm_large.is_some() && committed > kept && !os::commit((address + kept) as *mut u8, committed - kept) {
             // the run cannot grow: it goes back to the pool decommitted (zero), and this alloc fails over
             let mut s = lock(&self.headers[index].shared.state);
-            if os::decommit(p, kept, COMPILER) {
+            if self.decommit(p, kept) {
                 self.counts.committed.fetch_sub(kept, Ordering::Relaxed);
                 self.counts.chunks.fetch_sub((kept + CHUNK - 1) / CHUNK, Ordering::Relaxed);
                 s.committed = 0;
@@ -3202,13 +3334,14 @@ impl Arena {
         // A warm large run gives back what it had committed beyond this block. Kept, it stayed
         // with a block that is never resized (an `Arc<[T]>` made from a Vec) for the block's whole
         // life: a large app's program heap held 5.1 GB committed for 4.3 GB of large blocks.
-        let committed = if kept > committed && os::decommit((address + committed) as *mut u8, kept - committed, COMPILER) {
+        let committed = if kept > committed && self.decommit((address + committed) as *mut u8, kept - committed) {
             self.counts.committed.fetch_sub(kept - committed, Ordering::Relaxed);
             self.counts.chunks.fetch_sub((kept + CHUNK - 1) / CHUNK - (committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
             committed
         } else {
             committed.max(kept)
         };
+        self.visit(index);
         let h = &self.headers[index];
         let generation;
         {
@@ -3217,7 +3350,7 @@ impl Arena {
             let committed = if small && warm.is_some() { s.committed } else { committed };
             generation = s.generation.wrapping_add(1);
             *s = State {
-                released: false,
+                in_use: true,
                 generation,
                 free: 0,
                 bump: stride,
@@ -3292,8 +3425,9 @@ impl Arena {
             }
         }
     }
-    /// Like `alloc`, zeroed. A large block of the compiler arena is zero when it comes out of the
-    /// pool (never committed, or decommitted with `zero`), so its pages stay untouched until used.
+    /// Like `alloc`, zeroed. A large block is zero when it comes out of the pool (never committed,
+    /// or decommitted), so its pages stay untouched until used: a 128 MB zeroed scratch block
+    /// costs no memory until it is written.
     pub unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         self.alloc_zeroed_counted(l, l.size())
     }
@@ -3302,7 +3436,7 @@ impl Arena {
         if p.is_null() {
             return p;
         }
-        if !(COMPILER && l.size().max(l.align()).max(16) > 1 << MAX_SHIFT) {
+        if l.size().max(l.align()).max(16) <= 1 << MAX_SHIFT {
             std::ptr::write_bytes(p, 0, l.size());
         } else if self.dynamic {
             // (a fork child's block is the system heap's, `alloc_slow`: no region's)
@@ -3367,7 +3501,7 @@ impl Arena {
                     let ok = if nc > s.committed {
                         os::commit((p as usize + s.committed) as *mut u8, nc - s.committed)
                     } else {
-                        os::decommit((p as usize + nc) as *mut u8, s.committed - nc, true)
+                        self.decommit((p as usize + nc) as *mut u8, s.committed - nc)
                     };
                     if ok {
                         if nc > s.committed {
@@ -3440,26 +3574,16 @@ impl Arena {
             // Publish accounting before the block: after publication the owner may recycle
             // the slot or even release its mapping, so this producer never touches it again.
             h.shared.remote_bytes.fetch_add(requested, Ordering::Relaxed);
-            let mut head = h.shared.remote.load(Ordering::Acquire);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Acquire) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+            if h.shared.remote.push(p, Ordering::Acquire) {
+                return;
             }
         }
         let mut s = lock(&h.shared.state);
         if COMPILER {
             // The owner may have attached while this free was waiting for the lock. Attach and
             // handoff happen under the lock, so the chunk stays as it is found now.
-            let mut head = h.shared.remote.load(Ordering::Relaxed);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Relaxed) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+            if h.shared.remote.push(p, Ordering::Relaxed) {
+                return;
             }
         } else {
             s.bytes -= l.size();
@@ -3484,14 +3608,14 @@ impl Arena {
             self.release_empty(index, &mut s);
             return;
         }
-        s.released = true;
+        s.in_use = false;
         // Released chunks cannot be reached through an old current slot, even while their
         // pages stay warm; only a new generation may allocate from them.
         if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= BURST_WARM_TOUCHED_MAX
             && s.dropped == 0 && lock(burst_warm_slot()).put_chunk(index, s.committed) {
             return;
         }
-        if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= WARM_TOUCHED_MAX {
+        if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= WARM_TOUCHED_MAX && !super::transient_active() {
             let touched = s.bump;
             drop(s);
             if self.warm_put(index, touched) {
@@ -3500,11 +3624,11 @@ impl Arena {
             s = lock(&h.shared.state);
         }
         // A chunk of any kind goes back to the shared pool, where a later large block expects zeros
-        // (alloc_zeroed skips the write): on macOS only the `zero` form guarantees that.
+        // (alloc_zeroed skips the write): `decommit` guarantees them.
         // No live blocks and no allocation can pass this lock while decommitting. An old
         // TLS cache subsequently sees released or a different generation after reuse.
         event(E_DECOMMIT);
-        if !os::decommit(address as *mut u8, s.committed, COMPILER) {
+        if !self.decommit(address as *mut u8, s.committed) {
             // Quarantine an OS failure: do not claim reclaimed bytes or reuse this mapping.
             return;
         }
@@ -3600,7 +3724,7 @@ impl Arena {
             let address = self.base.load(Ordering::Relaxed) + e.0 * CHUNK;
             event(E_DECOMMIT);
             unsafe { self.unhuge(e.0, address, s.committed) };
-            if !unsafe { os::decommit(address as *mut u8, s.committed, COMPILER) } {
+            if !unsafe { self.decommit(address as *mut u8, s.committed) } {
                 continue;
             }
             self.counts.committed.fetch_sub(s.committed, Ordering::Relaxed);
@@ -3624,13 +3748,17 @@ impl Arena {
     fn reset_statics(&self) {
         BURST_NEXT_SLOT.store(0, Ordering::Relaxed);
         for slot in &BURST_WARM {
-            let mut parked = std::mem::replace(&mut *lock(slot), BurstWarm::EMPTY);
-            while let Some(index) = parked.take_chunk() {
-                self.decommit_warm_chunk(index);
-            }
-            while let Some(index) = parked.take_sub() {
-                self.decommit_warm_sub(index);
-            }
+            self.drain_burst_slot(slot);
+        }
+    }
+
+    fn drain_burst_slot(&self, slot: &Mutex<BurstWarm>) {
+        let mut parked = std::mem::replace(&mut *lock(slot), BurstWarm::EMPTY);
+        while let Some(index) = parked.take_chunk() {
+            self.decommit_warm_chunk(index);
+        }
+        while let Some(index) = parked.take_sub() {
+            self.decommit_warm_sub(index);
         }
     }
 
@@ -3641,7 +3769,7 @@ impl Arena {
         // Released, and not reachable from an owner cache: safe to drop pages.
         event(E_DECOMMIT);
         unsafe { self.unhuge(index, address, s.committed) };
-        if !unsafe { os::decommit(address as *mut u8, s.committed, COMPILER) } {
+        if !unsafe { self.decommit(address as *mut u8, s.committed) } {
             return; // quarantined, as in dealloc
         }
         self.counts.committed.fetch_sub(s.committed, Ordering::Relaxed);
@@ -3662,11 +3790,10 @@ impl Arena {
             return;
         }
         let epoch = self.trim_epoch.load(Ordering::Relaxed);
-        for index in 0..N {
-            let h = &self.headers[index];
+        for (index, h) in self.chunks() {
             let mut s = lock(&h.shared.state);
             if COMPILER && s.attached {
-                if self.dynamic && s.stride != 0 && s.committed != 0 && !s.released {
+                if self.dynamic && s.stride != 0 && s.committed != 0 && s.in_use {
                     unsafe { self.settle_for_waiting_owner(index, h, &mut s, epoch, true) };
                 }
                 continue;
@@ -3771,9 +3898,7 @@ impl Arena {
     /// Every sub-chunk of the chunks cut at this moment, with its index.
     fn subs(&self) -> impl Iterator<Item = (usize, &SubChunk)> + '_ {
         let on = !self.dynamic && self.sub_meta.load(Ordering::Acquire) != 0;
-        self.headers
-            .iter()
-            .enumerate()
+        self.chunks()
             .filter(move |(_, h)| on && h.shared.subdivided.load(Ordering::Acquire))
             .flat_map(move |(sup, _)| (0..SUBS_PER_CHUNK).map(move |j| (sup * SUBS_PER_CHUNK + j, self.sub_hdr(sup * SUBS_PER_CHUNK + j))))
     }
@@ -3798,18 +3923,13 @@ impl Arena {
                 lock(&self.pool).release_units(sup, 1);
                 return None;
             }
-            // fresh pages read as zero: every field's all-zero state, but for these two
-            for k in 0..META_COMMIT_BYTES / SUB_HDR_SIZE {
-                let h = unsafe { &*((at + k * SUB_HDR_SIZE) as *const SubChunk) };
-                h.shared.remote.store(NONE, Ordering::Relaxed);
-                unsafe { (*h.shared.state.value.get()).released = true };
-            }
             sp.meta_committed[group] = 1;
         }
         sp.free_mask[sup] = SUB_ALL & !1;
         if sp.free_mask[sup] != 0 {
             sp.link(sup);
         }
+        self.visit(sup);
         self.headers[sup].shared.subdivided.store(true, Ordering::Release);
         Some(sup * SUBS_PER_CHUNK)
     }
@@ -3860,7 +3980,7 @@ impl Arena {
     fn decommit_warm_sub(&self, idx: usize) {
         let mut s = lock(&self.sub_hdr(idx).shared.state);
         event(E_DECOMMIT);
-        if !unsafe { os::decommit(self.sub_addr(idx) as *mut u8, SUB_CHUNK, COMPILER) } {
+        if !unsafe { self.decommit(self.sub_addr(idx) as *mut u8, SUB_CHUNK) } {
             return; // quarantined, as in dealloc
         }
         self.counts.committed.fetch_sub(SUB_CHUNK, Ordering::Relaxed);
@@ -3929,7 +4049,7 @@ impl Arena {
     unsafe fn from_partial_sub(&self, i: usize, stride: usize, class: usize, accounted: usize, attach: bool) -> *mut u8 {
         let h = self.sub_hdr(i);
         let mut s = lock(&h.shared.state);
-        if s.stride as usize != stride || s.committed == 0 || s.released || s.attached {
+        if s.stride as usize != stride || s.committed == 0 || !s.in_use || s.attached {
             return null_mut(); // reused for something else since it was listed
         }
         let base = self.sub_addr(i);
@@ -3965,7 +4085,7 @@ impl Arena {
             _pad: [0; 3],
         };
         h.owner.trim_seen.store(self.trim_epoch.load(Ordering::Relaxed) as u32, Ordering::Relaxed);
-        h.shared.remote.store(0, Ordering::Release);
+        h.shared.remote.open();
     }
     /// Takes the blocks other threads freed (the chain from `p`) into the owner's lists. A block's
     /// remote link is read before the list's link overwrites its first bytes.
@@ -3984,7 +4104,7 @@ impl Arena {
     /// Gives the owner's sub-chunk back to the shared state (the owner thread only; lock held).
     unsafe fn handoff_sub(&self, idx: usize, s: &mut SubState) {
         let h = self.sub_hdr(idx);
-        self.drain_sub(h, h.shared.remote.swap(NONE, Ordering::AcqRel));
+        self.drain_sub(h, h.shared.remote.close());
         let o = &*h.owner.owned.get();
         s.free_head = o.free_head;
         s.granule_live = o.granule_live;
@@ -4006,7 +4126,7 @@ impl Arena {
     /// page still its own it waits warm; otherwise it is decommitted and free again.
     unsafe fn release_empty_sub(&self, idx: usize, s: &mut SubState) {
         let h = self.sub_hdr(idx);
-        s.released = true;
+        s.in_use = false;
         s.attached = false;
         if h.shared.in_part.load(Ordering::Relaxed) {
             let mut p = lock(&self.partial);
@@ -4016,12 +4136,13 @@ impl Arena {
             && lock(burst_warm_slot()).put_sub(idx) {
             return;
         }
-        if s.released_mask == 0 && s.bump as usize <= WARM_SUB_TOUCHED_MAX && self.warm_sub_put(idx, s.bump as usize) {
+        if s.released_mask == 0 && s.bump as usize <= WARM_SUB_TOUCHED_MAX
+            && (COMPILER || !super::transient_active()) && self.warm_sub_put(idx, s.bump as usize) {
             return;
         }
         event(E_DECOMMIT);
         // (an OS failure quarantines it: released and committed, never reused)
-        if os::decommit(self.sub_addr(idx) as *mut u8, SUB_CHUNK, COMPILER) {
+        if self.decommit(self.sub_addr(idx) as *mut u8, SUB_CHUNK) {
             self.counts.committed.fetch_sub(SUB_CHUNK, Ordering::Relaxed);
             self.counts.sub_chunks.fetch_sub(1, Ordering::Relaxed);
             s.committed = 0;
@@ -4035,7 +4156,7 @@ impl Arena {
         let h = self.sub_hdr(c.index);
         let mut s = lock(&h.shared.state);
         // Even if the sub-chunk was freed or reassigned, its permanent header is safe to read.
-        if s.generation != c.stamp || s.released {
+        if s.generation != c.stamp || !s.in_use {
             return null_mut();
         }
         let base = self.sub_addr(c.index);
@@ -4079,7 +4200,7 @@ impl Arena {
         } else {
             let b = o.bump.load(Ordering::Relaxed) as usize;
             let (g, e) = (b >> SUB_GRANULE_SHIFT, (b + stride - 1) >> SUB_GRANULE_SHIFT);
-            if b + stride > SUB_CHUNK || h.shared.remote.load(Ordering::Relaxed) != 0 || o.released_mask & (1 << g | 1 << e) != 0 {
+            if b + stride > SUB_CHUNK || h.shared.remote.pending() || o.released_mask & (1 << g | 1 << e) != 0 {
                 return self.pop_sub_owned_slow(idx, class, accounted);
             }
             o.bump.store((b + stride) as u32, Ordering::Relaxed);
@@ -4104,8 +4225,8 @@ impl Arena {
             return null_mut();
         }
         let h = self.sub_hdr(idx);
-        if h.shared.remote.load(Ordering::Relaxed) != 0 {
-            self.drain_sub(h, h.shared.remote.swap(0, Ordering::Acquire));
+        if h.shared.remote.pending() {
+            self.drain_sub(h, h.shared.remote.take());
         }
         let o = &mut *h.owner.owned.get();
         let base = self.sub_addr(idx);
@@ -4220,7 +4341,7 @@ impl Arena {
                 trim_live: u32::MAX,
                 stride: stride as u16,
                 class: class as u8,
-                released: false,
+                in_use: true,
                 attached: cache,
                 active_mask: 0,
                 unlinked_mask: 0,
@@ -4255,26 +4376,16 @@ impl Arena {
             // Publish accounting before the block: after publication the owner may recycle
             // the slot or even release its mapping, so this producer never touches it again.
             h.shared.remote_bytes.fetch_add(requested, Ordering::Relaxed);
-            let mut head = h.shared.remote.load(Ordering::Acquire);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Acquire) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+            if h.shared.remote.push(p, Ordering::Acquire) {
+                return;
             }
         }
         let mut s = lock(&h.shared.state);
         if COMPILER {
             // The owner may have attached while this free was waiting for the lock. Attach and
             // handoff happen under the lock, so the sub-chunk stays as it is found now.
-            let mut head = h.shared.remote.load(Ordering::Relaxed);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Relaxed) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+            if h.shared.remote.push(p, Ordering::Relaxed) {
+                return;
             }
         } else {
             s.bytes -= l.size() as u32;
@@ -4327,7 +4438,7 @@ impl Arena {
     fn release_free_pages_sub(&self) {
         for (idx, h) in self.subs() {
             let mut s = lock(&h.shared.state);
-            if s.committed == 0 || s.released || COMPILER && s.attached || h.shared.live.load(Ordering::Relaxed) == 0 {
+            if s.committed == 0 || !s.in_use || COMPILER && s.attached || h.shared.live.load(Ordering::Relaxed) == 0 {
                 continue;
             }
             unsafe { s.drop_empty(self.sub_addr(idx)) };
@@ -4356,7 +4467,7 @@ impl Arena {
                 let h = self.sub_hdr(c.index);
                 let mut s = lock(&h.shared.state);
                 let live = h.shared.live.load(Ordering::Relaxed) as usize;
-                if s.generation != c.stamp || s.released || live == 0 {
+                if s.generation != c.stamp || !s.in_use || live == 0 {
                     continue;
                 }
                 s.attached = false;
@@ -4368,7 +4479,7 @@ impl Arena {
                 let h = &self.headers[c.index];
                 let mut s = lock(&h.shared.state);
                 let live = h.shared.live.load(Ordering::Relaxed);
-                if s.generation != c.stamp || s.released || s.stride == 0 || s.committed == 0 || live == 0 {
+                if s.generation != c.stamp || !s.in_use || s.stride == 0 || s.committed == 0 || live == 0 {
                     continue;
                 }
                 s.attached = false;
@@ -4413,6 +4524,10 @@ impl Drop for Arena {
         let meta = self.sub_meta.load(Ordering::Relaxed);
         if meta != 0 {
             unsafe { os::unreserve(meta, SUB_META_RESERVE) };
+        }
+        // Extra regions share the mapping with their Arena (drop_region).
+        if self.dynamic && self.first.load(Ordering::Relaxed).is_null() {
+            unsafe { os::unreserve(self.tables, REGION_TABLES) };
         }
     }
 }
@@ -4731,6 +4846,108 @@ pub fn owns(p: *mut u8) -> bool {
 pub fn stats() -> (usize, usize, usize) {
     DEFAULT.stats()
 }
+
+/// Read each committed payload under its state lock, without following an
+/// owner's mutable free lists. Remote frees can race the two accounting loads.
+pub(super) fn memory_stats() -> super::ArenaStats {
+    // SAFETY: the scan supplies an aligned static page or a committed payload
+    // under the lock guarding its mapping.
+    scan_memory(|at, size| unsafe { os::resident(at, size) })
+}
+
+fn scan_memory(mut resident: impl FnMut(usize, usize) -> Option<usize>) -> super::ArenaStats {
+    let mut stats = super::ArenaStats::default();
+    if arenas_closed() { return stats; }
+    let a = &DEFAULT;
+    let base = a.base.load(Ordering::Acquire);
+    if base != 0 {
+        stats.reserved_bytes = RESERVE;
+        stats.resident_bytes = Some(0);
+        let mut add = |at, committed: usize, bytes, account: &AtomicUsize, remote: &AtomicUsize| {
+            let live = if COMPILER {
+                let net = account.load(Ordering::Relaxed).wrapping_sub(remote.load(Ordering::Relaxed));
+                (net as isize).max(0) as usize
+            } else {
+                bytes
+            };
+            let chunks = committed.div_ceil(CHUNK);
+            stats.chunks_total += chunks;
+            if live == 0 { stats.chunks_idle += chunks; } else { stats.chunks_active += chunks; }
+            stats.live_bytes += live;
+            stats.committed_bytes += committed;
+            stats.resident_bytes = stats.resident_bytes.and_then(|n| resident(at, committed).map(|r| n + r));
+        };
+        for (index, h) in a.chunks() {
+            let s = lock(&h.shared.state);
+            if s.committed != 0 {
+                add(base + index * CHUNK, s.committed, s.bytes, &h.owner.account, &h.shared.remote_bytes);
+            }
+        }
+        for (index, h) in a.subs() {
+            let s = lock(&h.shared.state);
+            if s.committed != 0 {
+                add(a.sub_addr(index), s.committed as usize, s.bytes as usize, &h.owner.account, &h.shared.remote_bytes);
+            }
+        }
+    }
+    if stats.committed_bytes == 0 {
+        // Even for an empty arena verify the hook exists (e.g. mincore may
+        // return ENOSYS). Probe inside the static table without opening an arena.
+        let at = (&DEFAULT.storage as *const ArenaTables as usize + PAGE - 1) & !(PAGE - 1);
+        stats.resident_bytes = resident(at, PAGE).map(|_| 0);
+    }
+    stats.mem_valid = stats.resident_bytes.is_some();
+    stats.decommit_calls = a.counts.decommit_calls.load(Ordering::Relaxed);
+    stats.decommitted_bytes = a.counts.decommitted_bytes.load(Ordering::Relaxed);
+    stats
+}
+
+// Included once per static arena. Use an exclusive large run so no allocator
+// metadata or other block shares the pages we discard.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn snapshot_tracks_touch_and_release() {
+    use super::{memory_snapshot, RelaxAlloc};
+    use std::alloc::GlobalAlloc;
+    let _serial = super::test_serial();
+    assert!(init());
+    let layout = Layout::from_size_align(CHUNK - 1, PAGE).unwrap();
+    let before = memory_stats();
+    // SAFETY: this test owns both allocations until the matching frees. The
+    // arena rounds the large run up to PAGE and holds it through release.
+    unsafe {
+        let p = alloc(layout);
+        assert!(!p.is_null());
+        let kept = { let _phase = super::kept(); RelaxAlloc.alloc(layout) };
+        assert!(!kept.is_null());
+        assert!(!super::compiler::owns(kept) && !super::burst::owns(kept) && !super::slots::owns(kept));
+        let run = memory_stats();
+        assert_eq!(run.live_bytes, before.live_bytes + layout.size());
+        assert_eq!(run.committed_bytes, before.committed_bytes + CHUNK);
+        assert!(os::release(p, CHUNK));
+        let cold = memory_snapshot();
+        assert!(cold.mem_valid && cold.compiler.mem_valid && cold.burst.mem_valid && cold.slots.mem_valid);
+        assert_eq!(os::resident(p as usize, CHUNK), Some(0));
+        os::reacquire(p, CHUNK);
+        p.write_bytes(0x5a, layout.size());
+        let hot = memory_snapshot();
+        assert!(hot.mem_valid);
+        assert_eq!(hot.total.resident_bytes.unwrap(), cold.total.resident_bytes.unwrap() + CHUNK);
+        assert_eq!(hot.total.live_bytes, cold.total.live_bytes);
+        assert_eq!(hot.total.committed_bytes, cold.total.committed_bytes);
+        assert!(os::release(p, CHUNK));
+        let released = memory_snapshot();
+        assert_eq!(released, cold);
+        let failed = scan_memory(|at, len| os::resident(at + 1, len));
+        assert!(!failed.mem_valid && failed.resident_bytes.is_none());
+        assert_eq!(failed.committed_bytes, run.committed_bytes);
+        assert_eq!(failed.live_bytes, run.live_bytes);
+        os::reacquire(p, CHUNK);
+        dealloc(p, layout);
+        RelaxAlloc.dealloc(kept, layout);
+    }
+}
+
 pub fn detail() -> (usize, usize, usize, usize) {
     DEFAULT.detail()
 }
@@ -4756,6 +4973,16 @@ pub unsafe fn alloc(l: Layout) -> *mut u8 {
 }
 pub fn detach_thread() {
     DEFAULT.detach_thread()
+}
+/// Return only this worker's warm shard. Its entries were published by last
+/// frees. A transient job need not scan other workers or trim the whole arena.
+pub(super) fn hand_back_burst() {
+    if arenas_closed() { return; }
+    if let Ok(i) = BURST_SLOT.try_with(Cell::get) {
+        if i != NONE {
+            DEFAULT.drain_burst_slot(&BURST_WARM[i]);
+        }
+    }
 }
 pub unsafe fn alloc_zeroed(l: Layout) -> *mut u8 {
     DEFAULT.alloc_zeroed(l)
@@ -4793,7 +5020,7 @@ pub(super) struct SubProbe {
     pub unlinked_mask: u8,
     pub released_mask: u8,
     pub attached: bool,
-    pub released: bool,
+    pub in_use: bool,
     pub committed: usize,
     pub generation: u64,
     pub listed: bool,
@@ -4825,14 +5052,14 @@ pub(super) fn sub_probe(p: *const u8) -> SubProbe {
         unlinked_mask: s.unlinked_mask,
         released_mask: s.released_mask,
         attached: s.attached,
-        released: s.released,
+        in_use: s.in_use,
         committed: s.committed as usize,
         generation: s.generation,
         listed: h.shared.in_part.load(Ordering::Relaxed),
         subdivided,
         free_mask,
     };
-    if COMPILER && s.attached && !s.released {
+    if COMPILER && s.attached && s.in_use {
         let o = unsafe { &*h.owner.owned.get() };
         probe.free_head = o.free_head;
         probe.granule_live = o.granule_live;
@@ -4849,7 +5076,7 @@ pub(super) fn sub_probe(p: *const u8) -> SubProbe {
 #[cfg(test)]
 pub(super) fn sub_check(p: *const u8) -> Vec<usize> {
     let s = sub_probe(p);
-    assert!(!s.released && s.committed == SUB_CHUNK, "sub-chunk at {:#x} is not in use", s.base);
+    assert!(s.in_use && s.committed == SUB_CHUNK, "sub-chunk at {:#x} is not in use", s.base);
     let stride = s.stride;
     assert!(s.bump % stride == 0 && s.bump <= SUB_CHUNK, "bump {} stride {stride}", s.bump);
     let nslots = s.bump / stride;
@@ -4903,5 +5130,5 @@ pub(super) fn sub_check(p: *const u8) -> Vec<usize> {
 /// Resident bytes of `[at, at + len)` as the arena's census counts them.
 #[cfg(test)]
 pub(super) fn resident(at: usize, len: usize) -> usize {
-    unsafe { os::resident(at, len) }
+    unsafe { os::resident(at, len) }.expect("residency query failed")
 }

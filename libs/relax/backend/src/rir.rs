@@ -4,6 +4,9 @@
 
 use relax_base::hints::RelaxHints;
 
+mod features;
+pub use features::{emitted_isa, isa_features, IrFeature, IrFeatureMask};
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cls {
     /// 64-bit integer / pointer register
@@ -12,21 +15,29 @@ pub enum Cls {
     F64,
     /// 128-bit vector of four 32-bit lanes (f32 or i32 by op); lives in float registers
     V128,
-    /// 256-bit vector (x64 AVX ymm): made only by `pair256` after optimisation, from V128
-    /// pairs that are the two halves of one value; every op on it is the V128 op on both halves
+    /// 256-bit vector (x64 AVX ymm): every op on it is the V128 op on both 128-bit halves (AVX2's
+    /// in-lane forms). Made for x64 only: by the loop vectoriser with AVX2, and by `pair256` after
+    /// optimisation from V128 pairs that are the two halves of one value. `legal::split_v256`
+    /// turns it back into those halves for a back end or evaluator without ymm registers
     V256,
+    /// 512-bit vector (x64 AVX-512 zmm): every op on it is the V256 op on both 256-bit halves
+    /// (so the V128 op on each 128-bit quarter, AVX-512's in-lane forms). Made for x64 only, by
+    /// the loop vectoriser with AVX-512 for long runs; `legal::split_v512` turns it back into
+    /// its V256 halves for a back end or evaluator without zmm registers
+    V512,
 }
 
 impl Cls {
     /// a vector class (lives in a float register, saved and spilled whole)
     pub fn is_vec(self) -> bool {
-        matches!(self, Cls::V128 | Cls::V256)
+        matches!(self, Cls::V128 | Cls::V256 | Cls::V512)
     }
-    /// bytes of a spill slot of this class (vector slots 16-aligned)
+    /// bytes of a spill slot of this class (vector slots 16-aligned, 512-bit ones 64-aligned)
     pub fn spill_bytes(self) -> u32 {
         match self {
             Cls::V128 => 16,
             Cls::V256 => 32,
+            Cls::V512 => 64,
             _ => 8,
         }
     }
@@ -179,6 +190,13 @@ pub enum VX {
     ArmSha256H,
     ArmSha256H2,
     ArmSha256Su1,
+    /// `Inst::VX3(op, d, acc, a, b)`: per 32-bit lane i, acc.s[i] plus the dot product of a's and
+    /// b's bytes 4i..4i+4, every product and the sum wrapping in 32 bits, the bytes sign-extended
+    /// (SDot) or zero-extended (UDot): Arm's `vdotq_s32` / `vdotq_u32` (`sdot` / `udot v.4s,
+    /// v.16b, v.16b`, FEAT_DotProd). Native only where arm64::target_dotprod says so; legal.rs
+    /// expands it everywhere else
+    SDot,
+    UDot,
     /// shift by the signed amount in each lane (NEON USHL / SSHL): left by n >= 0, right by -n
     /// (logical / arithmetic) for n < 0, |n| below the lane bits. Made by the arm64 back end only
     /// (a right shift by `y + c` is `ushl` by `-c - y`: one `sub`, no `neg`).
@@ -230,10 +248,10 @@ pub enum VX {
     MaxAcrossU(VW),
     /// I -> V128: the scalar in the low 64 bits, upper bits zero
     FromLo64,
-    // ---- 256-bit halves (made only by `pair256`)
-    /// (V128 lo, V128 hi) -> V256
+    // ---- 256-bit halves (`pair256`, the vectoriser's reductions), 512-bit halves alike
+    /// (V128 lo, V128 hi) -> V256, or (V256 lo, V256 hi) -> V512
     Join,
-    /// V256 -> V128: the low (false) or high (true) half
+    /// V256 -> V128, or V512 -> V256: the low (false) or high (true) half
     Half(bool),
 }
 
@@ -243,7 +261,7 @@ impl VX {
         match self {
             VX::ArmSha1H | VX::FCvtLo | VX::MoveMask(_) | VX::FNeg(_) | VX::FAbs(_) | VX::FSqrt(..) | VX::FRound(..) | VX::FToI(_) | VX::IToF(_) | VX::Neg(_) | VX::Abs(_) | VX::ShlI(..) | VX::ShrUI(..) | VX::ShrSI(..) | VX::ShufS(_) | VX::BytesShrI(_) | VX::BytesShlI(_) | VX::WidenLoU(_) | VX::WidenHiU(_) | VX::WidenLoS(_) | VX::WidenHiS(_) | VX::PairAddLongU(_) | VX::Splat(_) | VX::Extract(..) | VX::MoveMaskB | VX::AddAcross(_) | VX::MaxAcrossU(_) | VX::FromLo64 | VX::Half(_) => 1,
             VX::X86Sha256Rnds2 | VX::ArmSha1C | VX::ArmSha1P | VX::ArmSha1M
-            | VX::ArmSha1Su0 | VX::ArmSha256H | VX::ArmSha256H2 | VX::ArmSha256Su1 => 3,
+            | VX::ArmSha1Su0 | VX::ArmSha256H | VX::ArmSha256H2 | VX::ArmSha256Su1 | VX::SDot | VX::UDot => 3,
             _ => 2,
         }
     }
@@ -733,6 +751,17 @@ pub struct RelocAt {
     pub target: Reloc,
 }
 
+/// Start of the x64 backend's LEA r64, [base + disp32] for a domain or
+/// fixed TLS offset. The rsp/r12 base needs a SIB with no index.
+pub fn x64_lea_disp32_start(code: &[u8], at: usize) -> Option<usize> {
+    if code.len().checked_sub(at)? < 4 { return None; }
+    match code.get(..at)? {
+        [.., 0x48..=0x4f, 0x8d, m] if m & 0xc0 == 0x80 && m & 7 != 4 => Some(at - 3),
+        [.., 0x48 | 0x49 | 0x4c | 0x4d, 0x8d, m, 0x24] if m & 0xc7 == 0x84 => Some(at - 4),
+        _ => None,
+    }
+}
+
 /// Where the function slots live. A slot (u32 id) owns a thunk (its permanent callable
 /// address), a lazy stub, a table word (two when an entry wraps its body) and a tier record; they sit in segments that are
 /// reserved when the ids first reach them, so the number of functions has no fixed bound
@@ -923,7 +952,12 @@ pub fn link_with(code: &mut [u8], base: u64, relocs: &[RelocAt], value: &dyn Fn(
 
 /// Writes fields whose final values (including in-range branch veneers) the linker has resolved.
 pub fn patch_resolved(code: &mut [u8], base: u64, relocs: &[(u32, RelocKind, u64)]) -> Result<(), String> {
-    for &(off, kind, v) in relocs {
+    patch_resolved_iter(code, base, relocs.iter().copied())
+}
+
+/// Let packed linkers resolve and write each field without an expanded relocation buffer.
+pub fn patch_resolved_iter(code: &mut [u8], base: u64, relocs: impl IntoIterator<Item = (u32, RelocKind, u64)>) -> Result<(), String> {
+    for (off, kind, v) in relocs {
         let at = off as usize;
         let rd32 = |c: &[u8], o: usize| -> Result<u32, String> {
             c.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| format!("relocation at {} past the code", o))
@@ -1049,9 +1083,10 @@ pub enum Callee {
     /// direct call of a Relax `extern "C" fn` (function table slot)
     CFn(u32, Box<CSig>),
     /// an inline assembly block (`asm!`; `--no-asm` blocks it): the call's arguments are its
-    /// inputs and its results its outputs, each in the block's register. Every pass sees it as a
-    /// call (side effects, memory, no motion); the register allocator keeps all other values out
-    /// of its registers over it (`AsmBlock::regs`); the backend emits the bytes in place.
+    /// inputs and its results its outputs, each in the block's register. The passes see a call
+    /// that may read and write any memory, less what its options and audited contract rule out
+    /// (`passes::site_summary`); the register allocator keeps all other values out of its
+    /// registers over it (`AsmBlock::regs`); the backend emits the bytes in place.
     Asm(Box<AsmBlock>),
     /// Direct call to this native build's outlined part, with the Relax calling convention.
     /// The joiner resolves it within the body. It may capture arguments, access memory and unwind.
@@ -1068,6 +1103,24 @@ pub const ASM_NOMEM: u32 = 4;
 pub const ASM_READONLY: u32 = 8;
 pub const ASM_PURE: u32 = 16;
 pub const ASM_PRESERVES_FLAGS: u32 = 32;
+/// Not a source option: lowering decoded a `pure, nomem` block and found register arithmetic
+/// only (`asm::policy::is_speculatable`), so it may run where the program would not run it.
+pub const ASM_REGISTER_ONLY: u32 = 64;
+
+/// The operand regions an audited `asm!` leaf (`allow_effect(inline_asm, ..)`) may reach,
+/// checked against its bytes at lowering (`asm::policy::check_contract`). Bit `k` of a mask is
+/// input `k` of the block's call: the asm reads or writes memory only through the inputs named
+/// in `reads_mask` / `writes_mask`, never stores, returns or keeps those in `nocapture_mask`,
+/// and never touches the stack, the frame or a symbol. Without `present` nothing is known.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct AsmMemContract {
+    pub present: bool,
+    pub reads_mask: u32,
+    pub writes_mask: u32,
+    pub nocapture_mask: u32,
+    /// the block has no backward branch, so it returns (`asm::policy::is_loop_free`)
+    pub bounded: bool,
+}
 
 /// An `asm!` block assembled at lowering (`asm` module): its machine code, with its operands
 /// in fixed registers.
@@ -1087,6 +1140,8 @@ pub struct AsmBlock {
     pub writes: u64,
     /// ASM_* bits
     pub opts: u32,
+    /// the audited memory footprint (`AsmMemContract`)
+    pub mem: AsmMemContract,
 }
 
 impl AsmBlock {
@@ -1096,7 +1151,7 @@ impl AsmBlock {
     /// memory, the input's included, so none sees through it.
     pub fn opaque(ins: Vec<crate::asm::PReg>) -> AsmBlock {
         let regs = ins.iter().fold(0u64, |m, r| m | 1 << r.bit());
-        AsmBlock { code: Vec::new(), fixups: Vec::new(), ins, outs: Vec::new(), regs, writes: 0, opts: ASM_NOSTACK | ASM_PRESERVES_FLAGS }
+        AsmBlock { code: Vec::new(), fixups: Vec::new(), ins, outs: Vec::new(), regs, writes: 0, opts: ASM_NOSTACK | ASM_PRESERVES_FLAGS, mem: AsmMemContract::default() }
     }
 
     /// A block of no instructions (`opaque`): code that cannot run inline assembly (wasm,
@@ -1127,7 +1182,7 @@ pub enum CArg {
 /// C-family calling convention, separate from ABI identity and unwinding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub enum CConv { Host, SysV64, Win64, Aapcs64 }
+pub enum CConv { Host, SysV64, Win64, Aapcs64, Darwin64 }
 
 impl CConv {
     pub fn target(self) -> crate::cabi::Target {
@@ -1136,6 +1191,7 @@ impl CConv {
             Self::SysV64 => crate::cabi::Target::SysV,
             Self::Win64 => crate::cabi::Target::Win64,
             Self::Aapcs64 => crate::cabi::Target::Aapcs64,
+            Self::Darwin64 => crate::cabi::Target::Darwin64,
         }
     }
 }
@@ -1289,12 +1345,24 @@ pub enum Inst {
     VExtract(VReg, VReg, u8),
     /// d = v with lane `lane` replaced by the low 32 bits of s (I or F32)
     VInsert(VReg, VReg, u8, VReg), // d, v, lane, s
-    /// 16 bytes at [base + off] (no alignment needed)
+    /// 16 bytes at [base + off] (32 / 64 for a V256 / V512; no alignment needed)
     VLoad(VReg, VReg, i32),
     VStore(VReg, i32, VReg), // base, off, src
-    /// 16 bytes at [base + (idx << sh) + off] (made by `passes::addr_modes`; sh <= 3, arm64 <= 4)
+    /// `VLoad` / `VStore` at [base + (idx << sh) + off] (made by `passes::addr_modes`; sh <= 3,
+    /// arm64 <= 4)
     VLoadX(VReg, VReg, VReg, u8, i32), // d, base, idx, sh, off
     VStoreX(VReg, VReg, u8, i32, VReg), // base, idx, sh, off, src
+    /// Masked load (AVX-512 `{k1}{z}`): lane `i` (of `lane_w`, as many as `d`'s class holds) is
+    /// `[base + off + i * lane_w bytes]` when bit `i` of `mask` (an I vreg) is set, else 0. A
+    /// lane whose bit is clear reads nothing and never faults (a tail against a guard page), so
+    /// passes treat it as a read of unknown extent within `[base + off, + d's bytes)`: an effect
+    /// that is never moved, merged, forwarded into or taken as a full-width access.
+    /// `legal::lower_vmask` expands it into per-lane conditional loads.
+    VMaskLoad(VReg, VReg, i32, VW, VReg), // d, base, off, lane_w, mask
+    /// Masked store: lane `i` of `src` goes to `[base + off + i * lane_w bytes]` when bit `i` of
+    /// `mask` is set; a lane whose bit is clear writes nothing and never faults. A may-write of
+    /// `[base + off, + src's bytes)`: it overwrites no earlier store and forwards nothing.
+    VMaskStore(VReg, i32, VReg, VW, VReg), // base, off, src, lane_w, mask
     /// d (I) = 1 if any lane of v is nonzero, else 0
     VAny(VReg, VReg),
     /// lane l = the 32-bit word at [base + 4 * idx.lane(l)] (idx lanes as u32, in range)
@@ -1393,7 +1461,7 @@ impl Iterator for Succs {
     }
 }
 
-/// Single source of truth for the 48 standard `Inst` operand shapes.
+/// Single source of truth for the 50 standard `Inst` operand shapes.
 /// Adding a new `Inst` variant is one edit here (or in the 6 special arms below);
 /// rustc exhaustiveness checks every generated walker (`for_uses`, `for_defs`,
 /// `for_uses_defs`, `defs`, `vregs_mut`).
@@ -1441,7 +1509,7 @@ macro_rules! walk_inst_vregs {
                 walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: []; use: [a, b]);
             }
 
-            // 1 def, 2 uses (11 variants)
+            // 1 def, 2 uses (12 variants)
             Inst::IBin(_, _, d, a, b)
             | Inst::ICmp(_, _, d, a, b)
             | Inst::FBin(_, _, d, a, b)
@@ -1452,12 +1520,13 @@ macro_rules! walk_inst_vregs {
             | Inst::VTbl(d, a, b, _)
             | Inst::VShuffle(d, a, b, _)
             | Inst::VInsert(d, a, _, b)
+            | Inst::VMaskLoad(d, a, _, _, b)
             | Inst::AtomicRmw(_, _, _, d, a, b) => {
                 walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: [d]; use: [a, b]);
             }
 
-            // 0 defs, 3 uses (2 variants)
-            Inst::StoreX(_, a, b, _, _, c) | Inst::VStoreX(a, b, _, _, c) => {
+            // 0 defs, 3 uses (3 variants)
+            Inst::StoreX(_, a, b, _, _, c) | Inst::VStoreX(a, b, _, _, c) | Inst::VMaskStore(a, _, b, _, c) => {
                 walk_inst_vregs!(@emit $mode, $on_use, $on_def; def: []; use: [a, b, c]);
             }
 
@@ -1791,8 +1860,57 @@ impl IpSummary {
     }
 }
 
+/// A proven fact about unsigned ABI leaves. Entry coordinates are actual VRegs.
+/// For a call, operands index arguments followed by results.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RirPredicate {
+    Interval { vreg: u32, lo: i128, hi: i128 },
+    DiffLe { a: u32, b: u32, c: i128 },
+    Congruence { vreg: u32, modulus: u64, rem: u64 },
+    NonZero { vreg: u32 },
+    ProdLe { a: u32, b: u32, limit: u32 },
+    OnDiscriminant { tag_vreg: u32, tag_val: u64, inner: Box<RirPredicate> },
+}
+
+/// Evidence attached to exactly one pre-optimization snapshot. Direct calls
+/// are numbered in block/instruction order, including calls with no proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractWitness {
+    pub rir_digest: [u8; 32],
+    pub contract_digest: [u8; 32],
+    pub deps_digest: [u8; 32],
+    pub verified_preconds: Vec<RirPredicate>,
+    pub verified_postconds: Vec<RirPredicate>,
+    pub verified_call_sites: Vec<(u32, [u8; 32])>,
+}
+
+/// Pass-local inputs for a single Func. Never copied by merging, remapping,
+/// ordinary inlining or cloning a body for a checked entry.
+#[derive(Default)]
+pub struct ContractInputs {
+    pub verified_preconds: Vec<RirPredicate>,
+    pub call_contracts: Vec<(u32, std::sync::Arc<[RirPredicate]>)>,
+}
+
+/// Process-local, so slot identities and source positions are significant.
+/// Hash the full structural stream, including the ABI and guard exclusions.
+pub fn compute_rir_witness_digest(f: &Func) -> [u8; 32] {
+    use std::hash::Hash;
+    struct Bytes(Vec<u8>);
+    impl std::hash::Hasher for Bytes {
+        fn write(&mut self, data: &[u8]) { self.0.extend_from_slice(data); }
+        fn finish(&self) -> u64 { u64::from_le_bytes(relax_base::sha256::sha256(&self.0)[..8].try_into().unwrap()) }
+    }
+    let mut bytes = Bytes(b"relax-rir-witness-v1".to_vec());
+    f.hash_body_mapped(&mut bytes, &mut |slot| slot);
+    f.guard_calls.hash(&mut bytes);
+    relax_base::sha256::sha256(&bytes.0)
+}
+
 #[derive(Clone)]
 pub struct Func {
+    /// Lowering and pass dependencies, including those of inlined bodies.
+    pub used_features: IrFeatureMask,
     pub name: String,
     pub blocks: Vec<Block>,
     pub vregs: Vec<Cls>,
@@ -1996,6 +2114,17 @@ impl std::hash::Hasher for IdHash {
 impl FirstSeen {
     fn get(&mut self, x: u32) -> u32 {
         let n = self.order.len() as u32;
+        // Most bodies have only a handful of distinct references. The
+        // digest already needs the ordered vector, so index it only once
+        // a linear lookup would outgrow a small contiguous prefix.
+        if self.ix.is_empty() {
+            if let Some(i) = self.order.iter().position(|&id| id == x) { return i as u32; }
+            if n < 8 {
+                self.order.push(x);
+                return n;
+            }
+            self.ix.extend(self.order.iter().enumerate().map(|(i, &id)| (id, i as u32)));
+        }
         *self.ix.entry(x).or_insert_with(|| {
             self.order.push(x);
             n
@@ -2117,7 +2246,7 @@ impl Func {
     /// equal when `sym_eq(self's, o's)` says so (two data objects of equal contents: a promoted
     /// constant is one object per body that promotes it).
     pub fn same_body_mapped_syms(&self, ma: &mut dyn FnMut(u32) -> u32, o: &Func, mb: &mut dyn FnMut(u32) -> u32, sym_eq: &mut dyn FnMut(Sym, Sym) -> bool) -> bool {
-        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        let Func { name: _, used_features, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         let callee_eq = |a: &Callee, ma: &mut dyn FnMut(u32) -> u32, b: &Callee, mb: &mut dyn FnMut(u32) -> u32| match (a, b) {
             (Callee::Fn(x), Callee::Fn(y)) => ma(*x) == mb(*y),
             (Callee::CFn(x, xs), Callee::CFn(y, ys)) => ma(*x) == mb(*y) && xs == ys,
@@ -2131,7 +2260,7 @@ impl Func {
             (Inst::FnAddr(..), _) | (_, Inst::FnAddr(..)) => false,
             _ => a == b,
         };
-        blocks.len() == o.blocks.len()
+        *used_features == o.used_features && blocks.len() == o.blocks.len()
             && blocks.iter().zip(&o.blocks).all(|(a, b)| {
                 let Block { insts, pos, term, term_pos, count } = a;
                 insts.len() == b.insts.len()
@@ -2191,7 +2320,7 @@ impl Func {
     /// noalias facts count as one set, withheld or not (SPEC-V moves them by verdict, not text).
     pub fn lowering_digest(&self) -> BodyDigest {
         use std::hash::Hash;
-        let Func { name: _, blocks, vregs, slots, params, rets, file: _, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline: _, lowering: _, pending: _, full: _, owned, nonnull, param_ints, ranged, naked, inl: _, inl_slots: _, dbg: _, halves, patch_flag: _, guard_calls: _, unguarded_flags: _, copy_ver: _, guard_size: _, patched_path: _, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        let Func { name: _, used_features: _, blocks, vregs, slots, params, rets, file: _, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline: _, lowering: _, pending: _, full: _, owned, nonnull, param_ints, ranged, naked, inl: _, inl_slots: _, dbg: _, halves, patch_flag: _, guard_calls: _, unguarded_flags: _, copy_ver: _, guard_size: _, patched_path: _, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         fn sym(s: &Sym, h: &mut relax_session::sip::Sip128, sy: &mut FirstSeen) {
             sy.get(s.id).hash(h);
             s.off.hash(h);
@@ -2211,8 +2340,8 @@ impl Func {
                     g.hash(h);
                 }
                 Callee::Asm(a) => {
-                    let AsmBlock { code, fixups, ins, outs, regs, writes, opts } = &**a;
-                    (code, ins, outs, regs, writes, opts).hash(h);
+                    let AsmBlock { code, fixups, ins, outs, regs, writes, opts, mem } = &**a;
+                    (code, ins, outs, regs, writes, opts, mem).hash(h);
                     fixups.len().hash(h);
                     for (o, k, s) in fixups {
                         (o, k).hash(h);
@@ -2292,7 +2421,7 @@ impl Func {
     /// A hash of what `same_body_mapped` compares, the function slots replaced by `m(slot)`.
     pub fn hash_body_mapped<H: std::hash::Hasher>(&self, h: &mut H, m: &mut dyn FnMut(u32) -> u32) {
         use std::hash::Hash;
-        let Func { name: _, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
+        let Func { name: _, used_features, blocks, vregs, slots, params, rets, file, noalias, withheld_noalias, plain_calls, deref, cabi, sret, sret_callees, notes, nocapture, nounwind_inputs, call_summaries, baseline, lowering: _, pending, full, owned, nonnull, param_ints, ranged, naked, inl, inl_slots, dbg, halves, patch_flag: _, guard_calls, unguarded_flags: _, copy_ver: _, guard_size, patched_path, keep_frames, digest: _, inl_digest: _, inl_waits: _, hints } = self;
         fn callee<H: std::hash::Hasher>(c: &Callee, h: &mut H, m: &mut dyn FnMut(u32) -> u32) {
             match c {
                 Callee::Fn(x) => {
@@ -2307,6 +2436,7 @@ impl Func {
                 _ => c.hash(h),
             }
         }
+        used_features.hash(h);
         blocks.len().hash(h);
         for Block { insts, pos, term, term_pos, count } in blocks {
             insts.len().hash(h);
@@ -2615,9 +2745,10 @@ fn join_part_pc_maps(host: &mut Vec<(u32, u64)>, part: &[(u32, u64)], p_off: u32
 
 impl Func {
     pub fn new(name: String, file: u32) -> Func {
-        Func { name, blocks: Vec::new(), vregs: Vec::new(), slots: Vec::new(), params: Vec::new(), rets: Vec::new(), file, noalias: Vec::new(), withheld_noalias: Vec::new(), plain_calls: false, deref: Vec::new(), cabi: None, sret: None, sret_callees: Vec::new(), notes: Vec::new(), nocapture: Vec::new(), nounwind_inputs: Vec::new(), call_summaries: Vec::new(), baseline: false, lowering: None, pending: Vec::new(), full: false, owned: Vec::new(), nonnull: Vec::new(), param_ints: Vec::new(), ranged: Vec::new(), naked: false, inl: Vec::new(), inl_slots: Vec::new(), dbg: Vec::new(), halves: Vec::new(), patch_flag: None, guard_calls: Vec::new(), unguarded_flags: Vec::new(), copy_ver: None, guard_size: GuardSize::default(), patched_path: false, keep_frames: false, digest: None, inl_digest: Vec::new(), inl_waits: Vec::new(), hints: RelaxHints::NONE }
+        Func { name, used_features: IrFeature::CoreAbi.bit(), blocks: Vec::new(), vregs: Vec::new(), slots: Vec::new(), params: Vec::new(), rets: Vec::new(), file, noalias: Vec::new(), withheld_noalias: Vec::new(), plain_calls: false, deref: Vec::new(), cabi: None, sret: None, sret_callees: Vec::new(), notes: Vec::new(), nocapture: Vec::new(), nounwind_inputs: Vec::new(), call_summaries: Vec::new(), baseline: false, lowering: None, pending: Vec::new(), full: false, owned: Vec::new(), nonnull: Vec::new(), param_ints: Vec::new(), ranged: Vec::new(), naked: false, inl: Vec::new(), inl_slots: Vec::new(), dbg: Vec::new(), halves: Vec::new(), patch_flag: None, guard_calls: Vec::new(), unguarded_flags: Vec::new(), copy_ver: None, guard_size: GuardSize::default(), patched_path: false, keep_frames: false, digest: None, inl_digest: Vec::new(), inl_waits: Vec::new(), hints: RelaxHints::NONE }
     }
     pub fn vreg(&mut self, c: Cls) -> VReg {
+        self.used_features |= c.ir_features();
         self.vregs.push(c);
         VReg(self.vregs.len() as u32 - 1)
     }
@@ -2707,7 +2838,7 @@ impl Func {
     }
 
     /// C ABI vregs (call arguments or body params) against their CSig.
-    fn check_csig(&self, sig: &CSig, vs: &[VReg], what: &str) -> Result<(), String> {
+    fn check_csig(&self, sig: &CSig, vs: &[VReg], what: std::fmt::Arguments<'_>) -> Result<(), String> {
         let skip = sig.ret.is_some() as usize;
         if vs.len() != sig.args.len() + skip {
             return Err(format!("{}: {} ABI values for a C signature of {} (+{} result address)", what, vs.len(), sig.args.len(), skip));
@@ -2748,7 +2879,7 @@ impl Func {
                     return Err(format!("{}: param vreg out of range", self.name));
                 }
             }
-            self.check_csig(sig, &self.params, &format!("{}: extern \"C\" params", self.name))?;
+            self.check_csig(sig, &self.params, format_args!("{}: extern \"C\" params", self.name))?;
             if sig.ret.is_some() && !self.rets.is_empty() {
                 return Err(format!("{}: aggregate C result and result registers", self.name));
             }
@@ -2763,119 +2894,21 @@ impl Func {
         };
         for (bi, b) in self.blocks.iter().enumerate() {
             for x in &b.insts {
-                let mut regs: Vec<VReg> = Vec::new();
-                match x {
-                    Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::VConst(d, _) => regs.push(*d),
-                    Inst::Mov(d, a) | Inst::INeg(_, d, a) | Inst::INot(_, d, a) | Inst::IBit(_, d, a) | Inst::FUnary(_, _, d, a) | Inst::Conv(_, d, a) | Inst::IBinI(_, _, d, a, _) | Inst::ICmpI(_, _, d, a, _) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                    }
-                    Inst::IBin(_, _, d, a, b) | Inst::ICmp(_, _, d, a, b) | Inst::FBin(_, _, d, a, b) | Inst::FCmp(_, _, d, a, b) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::Load(_, d, b, _) => {
-                        regs.push(*d);
-                        regs.push(*b);
-                    }
-                    Inst::Store(_, b, _, s) => {
-                        regs.push(*b);
-                        regs.push(*s);
-                    }
-                    Inst::LoadX(_, d, b, x, _, _) | Inst::VLoadX(d, b, x, _, _) => {
-                        regs.push(*d);
-                        regs.push(*b);
-                        regs.push(*x);
-                    }
-                    Inst::StoreX(_, b, x, _, _, s) | Inst::VStoreX(b, x, _, _, s) => {
-                        regs.push(*b);
-                        regs.push(*x);
-                        regs.push(*s);
-                    }
-                    Inst::Call(c, a, r) => {
-                        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
-                            regs.push(*v);
-                        }
-                        regs.extend_from_slice(a);
-                        regs.extend_from_slice(r);
-                    }
-                    Inst::Copy(a, b, _) => {
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
-                    Inst::FpEnv(_, v) => regs.push(*v),
-                    Inst::Cpuid(ds, a, b) => { regs.extend_from_slice(ds); regs.push(*a); regs.push(*b); }
-                    Inst::Xgetbv(d, a) => { regs.push(*d); regs.push(*a); }
-                    Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) => regs.push(*d),
-                    Inst::VSplat(d, a) | Inst::VExtract(d, a, _) | Inst::VLoad(d, a, _) | Inst::VStore(d, _, a) | Inst::VAny(d, a) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                    }
-                    Inst::VGather(d, a, b) | Inst::VTbl(d, a, b, _) | Inst::VShuffle(d, a, b, _) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::VX(_, d, a, b) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::VX3(_, d, a, b, c) | Inst::VSel(d, a, b, c) | Inst::VFma(_, _, _, _, d, a, b, c) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                        regs.push(*c);
-                    }
-                    Inst::VInsert(d, v, _, s2) => {
-                        regs.push(*d);
-                        regs.push(*v);
-                        regs.push(*s2);
-                    }
-                    Inst::Sel(d, c, a, b) => {
-                        regs.push(*d);
-                        regs.push(*c);
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::SelCmp(d, c, a, b) => {
-                        regs.push(*d);
-                        c.uses(|u| regs.push(u));
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::FMulAdd(_, _, _, d, a, b, c) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                        regs.push(*c);
-                    }
-                    Inst::AtomicLoad(_, _, d, a) | Inst::AtomicStore(_, _, d, a) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                    }
-                    Inst::AtomicRmw(_, _, _, d, a, b) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                    }
-                    Inst::AtomicCas(_, _, _, d, a, b, c) => {
-                        regs.push(*d);
-                        regs.push(*a);
-                        regs.push(*b);
-                        regs.push(*c);
-                    }
+                // Bounds cover every encoded operand, including VX's spare
+                // register which a unary operation does not read.
+                let mut invalid = None;
+                let mut check = |v: VReg| {
+                    if v.0 >= nv && invalid.is_none() { invalid = Some(v); }
+                };
+                walk_inst_vregs!(x, uses_defs, check, check);
+                if let Inst::VX(op, _, _, b) = x {
+                    if op.arity() != 2 { check(*b); }
                 }
-                for r in regs {
-                    chk(r)?;
-                }
+                if let Some(v) = invalid { chk(v)?; }
                 if let Inst::Call(Callee::CHost(_, sig) | Callee::CIndirect(_, sig) | Callee::CFn(_, sig), a, r) = x {
-                    let what = format!("{}: b{} C call", self.name, bi);
-                    self.check_csig(sig, a, &what)?;
+                    self.check_csig(sig, a, format_args!("{}: b{} C call", self.name, bi))?;
                     if sig.ret.is_some() && !r.is_empty() {
-                        return Err(format!("{}: aggregate result and result vregs", what));
+                        return Err(format!("{}: b{} C call: aggregate result and result vregs", self.name, bi));
                     }
                 }
                 match x {
@@ -2902,6 +2935,16 @@ impl Func {
                             return Err(format!("{}: b{} select class mismatch: {:?}", self.name, bi, x));
                         }
                         self.check_cmp(c, &format!("b{} select", bi))?;
+                    }
+                    Inst::VX3(VX::SDot | VX::UDot, d, acc, a, b2) => {
+                        if [d, acc, a, b2].iter().any(|v| self.vregs[v.0 as usize] != Cls::V128) {
+                            return Err(format!("{}: b{} dot product on a non-V128 vreg: {:?}", self.name, bi, x));
+                        }
+                    }
+                    Inst::VMaskLoad(v, b2, _, _, m) | Inst::VMaskStore(b2, _, v, _, m) => {
+                        if !self.vregs[v.0 as usize].is_vec() || self.vregs[b2.0 as usize] != Cls::I || self.vregs[m.0 as usize] != Cls::I {
+                            return Err(format!("{}: b{} masked vector access class mismatch: {:?}", self.name, bi, x));
+                        }
                     }
                     _ => {}
                 }
@@ -3278,6 +3321,8 @@ pub fn split_unwind_info(code: &[u8]) -> SplitUnwindInfo {
 
 /// Machine code, relocations and debug information from either native emitter.
 pub struct Compiled {
+    /// All correctness dependencies, including final backend decisions.
+    pub used_features: IrFeatureMask,
     pub code: Vec<u8>,
     /// (code offset, source position) in ascending offset order
     pub pc_map: Vec<(u32, u64)>,
@@ -3297,6 +3342,14 @@ pub struct Compiled {
     pub rir_map: Vec<(u32, u32, u32)>,
     /// the emitted function's RIR (after the back end's own splits and rewrites), with rir_map
     pub rir_emitted: String,
+}
+
+impl Compiled {
+    /// The instruction-set extensions this body's code needs (`features::emitted_isa`): None when
+    /// its back end did not record them, or it holds inline assembly.
+    pub fn emitted_isa(&self) -> Option<relax_session::options::CpuFeatures> {
+        emitted_isa(self.used_features)
+    }
 }
 
 /// Both backends install the same layout. Only the four-byte private call field differs.
@@ -3334,6 +3387,9 @@ pub(crate) fn join_native_part(mut host: Compiled, part: Compiled, call_word: fn
         r.at = p_off.checked_add(r.at).ok_or("part relocation offset overflow")?;
         host.relocs.push(r);
     }
+    // (what the joined code needs is known only when it is of both halves)
+    let exact = host.used_features & part.used_features & IrFeature::IsaExact.bit();
+    host.used_features = ((host.used_features | part.used_features) & !IrFeature::IsaExact.bit()) | exact | IrFeature::ColdSplit.bit();
     host.text_len = p_off + part.text_len;
     join_part_pc_maps(&mut host.pc_map, &part.pc_map, p_off, host.text_len)?;
 
@@ -3444,7 +3500,18 @@ mod join_part_tests {
             p.rir_map = vec![(4, 0, u32::MAX)];
             h.rir_emitted = "fn host\nb0:\n".into();
             p.rir_emitted = if relocated { "fn part\nb0:\n".into() } else { String::new() };
+            assert_ne!(p.used_features & IrFeature::IntArith.bit(), 0);
+            assert_eq!(h.used_features & IrFeature::UnwindEh.bit() != 0, relocated);
+            p.used_features |= IrFeature::Int128.bit();
+            // both halves record the extensions they use; a half that does not (here the relocated
+            // one's part) leaves the joined body's unknown
+            assert!(h.emitted_isa().is_some() && p.emitted_isa().is_some());
+            if relocated { p.used_features &= !IrFeature::IsaExact.bit(); }
+            let features = h.used_features | p.used_features | IrFeature::ColdSplit.bit();
+            let exact = if relocated { 0 } else { IrFeature::IsaExact.bit() };
             let mut joined = native::join_part(h, p).unwrap();
+            assert_eq!(joined.used_features, (features & !IrFeature::IsaExact.bit()) | exact);
+            assert_eq!(joined.emitted_isa().is_some(), !relocated);
             assert_eq!(joined.rir_map, [(0, 0, 0), (p_off + 4, u32::from(relocated), u32::MAX)]);
             if relocated { assert!(joined.rir_emitted.contains("b1:  (part b0)")); }
             assert!(joined.part_calls.is_empty());
@@ -3691,6 +3758,20 @@ pub(crate) unsafe fn reset_statics() {
 mod operand_walker_tests {
     use super::*;
 
+    #[test]
+    fn lowering_ordinals_survive_index_growth() {
+        let mut names = FirstSeen::default();
+        let mut order = Vec::new();
+        for id in (0..32).map(|i| u32::MAX - i * 31) {
+            assert_eq!(names.get(id), order.len() as u32);
+            order.push(id);
+            for (i, &seen) in order.iter().enumerate().rev() {
+                assert_eq!(names.get(seen), i as u32);
+            }
+        }
+        assert_eq!(names.order, order);
+    }
+
     /// One instruction of every variant: each walker visits exactly the operands its row of the
     /// operand table names, in order, and `map_inst` renames them all and moves a slot.
     #[test]
@@ -3740,9 +3821,11 @@ mod operand_walker_tests {
             (Inst::VTbl(v(1), v(2), v(3), 4), &[2, 3], &[1]),
             (Inst::VShuffle(v(1), v(2), v(3), [0; 16]), &[2, 3], &[1]),
             (Inst::VInsert(v(1), v(2), 3, v(3)), &[2, 3], &[1]),
+            (Inst::VMaskLoad(v(1), v(2), 16, VW::S, v(3)), &[2, 3], &[1]),
             (Inst::AtomicRmw(RmwOp::Add, m8, so, v(1), v(2), v(3)), &[2, 3], &[1]),
             (Inst::StoreX(m8, v(2), v(3), 3, 16, v(4)), &[2, 3, 4], &[]),
             (Inst::VStoreX(v(2), v(3), 2, 16, v(4)), &[2, 3, 4], &[]),
+            (Inst::VMaskStore(v(2), 16, v(3), VW::B, v(4)), &[2, 3, 4], &[]),
             (Inst::Sel(v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
             (Inst::VSel(v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
             (Inst::VFma(false, true, false, true, v(1), v(2), v(3), v(4)), &[2, 3, 4], &[1]),
@@ -3791,6 +3874,21 @@ mod operand_walker_tests {
             assert_eq!(&c, cons, "defs {:?}", i);
             i.clone().vregs_mut(|x| a.push(*x));
             assert_eq!(&a, all, "vregs_mut {:?}", i);
+            // Every operand, even an unused field, must be checked before
+            // the verifier indexes the register classes.
+            for bad in 0..all.len() {
+                let mut test = i.clone();
+                let mut k = 0;
+                test.vregs_mut(|r| {
+                    if k == bad { *r = VReg(u32::MAX); }
+                    k += 1;
+                });
+                let mut f = Func::new("bounds".into(), 0);
+                f.vregs.resize(16, Cls::I);
+                let block = f.block() as usize;
+                f.blocks[block].insts.push(test);
+                assert_eq!(f.verify().unwrap_err(), "bounds: vreg v4294967295 out of range", "{i:?} operand {bad}");
+            }
             // map_inst: every vreg renamed (a unary VX's b with its a), nothing else touched
             // except a slot, which moves by slot_base
             let mut mapped = crate::passes::map_inst(i, &|x| VReg(x.0 + 100), 7);
@@ -3807,6 +3905,6 @@ mod operand_walker_tests {
             assert_eq!(crate::passes::map_inst(i, &|x| x, 0), *i, "map_inst identity {:?}", i);
             assert!(n >= plain_n || cons == defs, "{:?}", i);
         }
-        assert_eq!(kinds.len(), 54, "one case per Inst variant");
+        assert_eq!(kinds.len(), 56, "one case per Inst variant");
     }
 }

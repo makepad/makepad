@@ -765,8 +765,10 @@ impl DomainHeap {
             }
         }
     }
+    /// The resident bytes of the heap's bookkeeping: its own structs and each region's touched
+    /// metadata (`Arena::metadata_resident_bytes`).
     pub fn metadata_bytes(&self) -> usize {
-        self.inner.arena.regions().count() * std::mem::size_of::<Arena>() + std::mem::size_of::<Heap>() + std::mem::size_of::<Self>()
+        self.inner.arena.regions().map(Arena::metadata_resident_bytes).sum::<usize>() + std::mem::size_of::<Heap>() + std::mem::size_of::<Self>()
     }
 }
 impl Drop for DomainHeap {
@@ -1612,6 +1614,24 @@ mod tests {
             }
             assert_eq!(heap.stats().0, 0);
         }
+    }
+
+    /// A heap's bookkeeping counts its touched tables, not their reservation (13+ MB per region).
+    #[test]
+    fn metadata_bytes_counts_resident_tables() {
+        symbol(b"relax_alloc");
+        let heap = unsafe { DomainHeap::new(None, (0, 0)) }.unwrap();
+        let fresh = heap.metadata_bytes();
+        let used = unsafe {
+            enter(&*heap);
+            let blocks: Vec<*mut u8> = (0..4096).map(|_| program_alloc(256, 8)).collect();
+            let used = heap.metadata_bytes();
+            for p in blocks { program_dealloc(p, 256, 8); }
+            enter(std::ptr::null());
+            used
+        };
+        assert!(fresh > std::mem::size_of::<Arena>());
+        assert!(fresh.max(used) < 256 << 10, "metadata {fresh} -> {used} bytes");
     }
 
     #[test]

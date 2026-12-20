@@ -131,6 +131,7 @@ impl<'a, H: Hasher + ?Sized> Hasher for &'a mut H {
 pub trait BuildHasher {
     type Hasher: Hasher;
     fn build_hasher(&self) -> Self::Hasher;
+    #[inline]
     fn hash_one<T: Hash>(&self, x: T) -> u64
     where
         Self: Sized,
@@ -154,6 +155,7 @@ impl<H> BuildHasherDefault<H> {
 
 impl<H: Default + Hasher> BuildHasher for BuildHasherDefault<H> {
     type Hasher = H;
+    #[inline]
     fn build_hasher(&self) -> H {
         H::default()
     }
@@ -188,6 +190,7 @@ impl<H> crate::fmt::Debug for BuildHasherDefault<H> {
 // ---------------------------------------------------------------- primitives
 
 impl Hash for u8 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u8(*self)
     }
@@ -199,6 +202,7 @@ impl Hash for u8 {
 }
 
 impl Hash for u16 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u16(*self)
     }
@@ -210,6 +214,7 @@ impl Hash for u16 {
 }
 
 impl Hash for u32 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u32(*self)
     }
@@ -221,6 +226,7 @@ impl Hash for u32 {
 }
 
 impl Hash for u64 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(*self)
     }
@@ -232,6 +238,7 @@ impl Hash for u64 {
 }
 
 impl Hash for u128 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u128(*self)
     }
@@ -243,6 +250,7 @@ impl Hash for u128 {
 }
 
 impl Hash for usize {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_usize(*self)
     }
@@ -254,6 +262,7 @@ impl Hash for usize {
 }
 
 impl Hash for i8 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_i8(*self)
     }
@@ -265,6 +274,7 @@ impl Hash for i8 {
 }
 
 impl Hash for i16 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_i16(*self)
     }
@@ -276,6 +286,7 @@ impl Hash for i16 {
 }
 
 impl Hash for i32 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_i32(*self)
     }
@@ -287,6 +298,7 @@ impl Hash for i32 {
 }
 
 impl Hash for i64 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_i64(*self)
     }
@@ -298,6 +310,7 @@ impl Hash for i64 {
 }
 
 impl Hash for i128 {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_i128(*self)
     }
@@ -309,6 +322,7 @@ impl Hash for i128 {
 }
 
 impl Hash for isize {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_isize(*self)
     }
@@ -320,34 +334,40 @@ impl Hash for isize {
 }
 
 impl Hash for bool {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u8(*self as u8)
     }
 }
 
 impl Hash for char {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u32(*self as u32)
     }
 }
 
 impl Hash for str {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_str(self);
     }
 }
 
 impl Hash for ! {
+    #[inline]
     fn hash<H: Hasher>(&self, _: &mut H) {
         *self
     }
 }
 
 impl Hash for () {
+    #[inline]
     fn hash<H: Hasher>(&self, _state: &mut H) {}
 }
 
 impl<T: Hash> Hash for [T] {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_length_prefix(self.len());
         Hash::hash_slice(self, state)
@@ -355,12 +375,14 @@ impl<T: Hash> Hash for [T] {
 }
 
 impl<'a, T: ?Sized + crate::marker::PointeeSized + Hash> Hash for &'a T {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state);
     }
 }
 
 impl<'a, T: ?Sized + crate::marker::PointeeSized + Hash> Hash for &'a mut T {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state);
     }
@@ -369,12 +391,14 @@ impl<'a, T: ?Sized + crate::marker::PointeeSized + Hash> Hash for &'a mut T {
 /// Pointers hash their address (fat pointers: address only; real core also hashes the
 /// metadata, which no client code observes).
 impl<T: ?Sized + crate::marker::PointeeSized> Hash for *const T {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_usize(*self as *const u8 as usize)
     }
 }
 
 impl<T: ?Sized + crate::marker::PointeeSized> Hash for *mut T {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_usize(*self as *const u8 as usize)
     }

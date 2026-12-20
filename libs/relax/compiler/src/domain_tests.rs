@@ -70,6 +70,124 @@ fn fixture_in(file_name: &str, source: &str, entry_name: &str) -> (Box<Unit>, u6
     (u, entry, root)
 }
 
+fn resident_fixture() -> std::path::PathBuf {
+    let (unit, _, dir) = fixture_of("fn host_entry() {}", "host_entry");
+    crate::dirs::set_workspace_dir(dir.to_str().unwrap().into());
+    crate::dirs::set_relax_dir(dir.join("run"));
+    std::fs::write(dir.join("Cargo.toml"), r#"
+[package]
+name = "resident"
+version = "0.1.0"
+edition = "2021"
+[lib]
+path = "lib.rs"
+[features]
+extra = []
+[workspace]
+"#).unwrap();
+    // SAFETY: this isolated process keeps the host unit live until exit.
+    let up = Box::leak(unit) as *mut Unit;
+    unsafe {
+        crate::jit::set_runtime_unit(up);
+        crate::run::set_running_unit(up);
+    }
+    dir
+}
+
+#[test]
+fn resident_check_includes_unused_bodies_in_workspace_dependencies() {
+    isolated_test!(resident_check_includes_unused_bodies_in_workspace_dependencies);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = resident_fixture();
+    let dep = dir.join("dep");
+    std::fs::create_dir_all(dep.join("src")).unwrap();
+    std::fs::write(dep.join("Cargo.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let mut package = std::fs::read_to_string(&manifest).unwrap();
+    package.push_str("[dependencies]\ndep = { path = \"dep\" }\n");
+    std::fs::write(manifest, package).unwrap();
+    std::fs::write(dir.join("lib.rs"), "pub fn value() -> u32 { dep::value() }").unwrap();
+    let source = dep.join("src/lib.rs");
+    std::fs::write(&source, r#"
+pub fn value() -> u32 { 42 }
+pub fn moved(s: String) { drop(s); drop(s); }
+pub fn deref(p: *const u32) -> u32 { *p }
+"#).unwrap();
+    let check = || crate::check::check_crates_beside(&load_package_in_run("resident", &[]).unwrap());
+    let errors = check();
+    for code in ["E0382", "E0133"] {
+        assert!(errors.iter().any(|e| e.contains(code)), "{errors:?}");
+    }
+    std::fs::write(source, "pub fn value() -> u32 { 42 }").unwrap();
+    assert_eq!(check(), Vec::<String>::new());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn resident_checks_and_lib_tests_leave_app_profile_alone() {
+    isolated_test!(resident_checks_and_lib_tests_leave_app_profile_alone);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = resident_fixture();
+    let source = dir.join("lib.rs");
+    let check = || crate::check::check_crates_beside(&load_package_in_run("resident", &[]).unwrap());
+    std::fs::write(&source, "use missing::Thing; pub fn wrong() -> u32 { false }").unwrap();
+    for _ in 0..2 {
+        let errors = check();
+        assert!(errors.iter().any(|e| e.contains("unresolved import")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("mismatched types") || e.contains("E0308")), "{errors:?}");
+    }
+    std::fs::write(&source, r#"
+#[cfg(test)]
+#[test]
+fn profile() {
+    assert!(cfg!(debug_assertions));
+    assert!(cfg!(overflow_checks));
+    assert!(cfg!(feature = "extra"));
+}
+#[test]
+fn failure() { panic!("deliberate test failure"); }
+"#).unwrap();
+    assert_eq!(check(), Vec::<String>::new());
+    for (name, code) in [("profile", 0), ("failure", 101)] {
+        let id = start_in_run(AppSpec {
+            package: "resident".into(), test: Some(TestTarget::Lib),
+            cargo_flags: vec!["--features".into(), "extra".into()],
+            args: vec![name.into(), "--exact".into()],
+            ..Default::default()
+        }).unwrap();
+        wait_thread_done(id);
+        assert_eq!(state(id), Some(DomainState::Exited(code)));
+        assert_eq!(crate::unitgraph::test_profile(), None);
+    }
+    verify_release_child(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn verify_release_child(dir: &std::path::Path) {
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), "fn main() { assert!(!cfg!(debug_assertions)); assert!(!cfg!(overflow_checks)); }").unwrap();
+    let app = start_in_run(AppSpec { package: "resident".into(), ..Default::default() }).unwrap();
+    wait_thread_done(app);
+    assert_eq!(state(app), Some(DomainState::Exited(0)));
+}
+
+#[test]
+fn resident_libtest_failure_is_local_to_its_domain() {
+    isolated_test!(resident_libtest_failure_is_local_to_its_domain);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = resident_fixture();
+    std::fs::write(dir.join("lib.rs"), "#[test] fn fail() -> Result<(), String> { Err(String::from(\"expected failure\")) }").unwrap();
+    let test = start_in_run(AppSpec {
+        package: "resident".into(), test: Some(TestTarget::Lib), ..Default::default()
+    }).unwrap();
+    wait_thread_done(test);
+    assert_eq!(state(test), Some(DomainState::Exited(101)));
+    assert_eq!(crate::unitgraph::test_profile(), None);
+    assert!(crate::check::check_crates_beside(&load_package_in_run("resident", &[]).unwrap()).is_empty());
+    verify_release_child(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn launch(u: &mut Unit, entry: u64, id: Option<DomainId>, flags: &[AtomicU64; 4]) -> (DomainId, u64, std::thread::JoinHandle<()>) {
     launch_with(u, entry, id, flags.as_ptr() as u64)
 }
@@ -123,8 +241,7 @@ fn launch_with_routing(u: &mut Unit, entry: u64, id: Option<DomainId>, arg: u64,
         u as *mut Unit as usize,
         id,
         base,
-        entry,
-        arg,
+        MainEntry::App(entry, arg, None),
         None,
         "teardown-fixture",
         None,
@@ -389,13 +506,15 @@ fn cancel_during_compile_never_enters_main() {
         })
         .unwrap();
         let loading = Loading(id);
+        assert!(crate::domain::loading(), "a prepared domain loads until its load ends (the O3 prewarm waits)");
         compile_phase(id, phase).unwrap();
         retire(id).unwrap();
         assert!(compile_phase(id, "next").is_err());
         // Exercise the production loader entry: cancellation must return before it even
         // dereferences the unit, and therefore before resolve, linking or main can run.
-        assert_eq!(start_prepared(std::ptr::null_mut(), AppSpec::default(), id).unwrap(), id);
+        assert_eq!(start_prepared(std::ptr::null_mut(), AppSpec::default(), id, None).unwrap(), id);
         drop(loading);
+        assert!(!crate::domain::loading(), "a cancelled load ends");
         let dead = info(id).unwrap();
         assert_eq!(dead.state, DomainState::Stopped);
         assert_eq!(dead.base, 0);
@@ -412,7 +531,9 @@ struct LoadFixture {
 }
 
 impl LoadFixture {
-    fn new() -> Self {
+    fn new() -> Self { Self::with_front(false) }
+
+    fn with_front(record_front: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("relax-domain-load-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::dirs::set_relax_dir(dir.join("run"));
@@ -421,6 +542,7 @@ impl LoadFixture {
         let session = std::sync::Arc::new(session);
         let cfg = crate::cfg::CfgSet::host(&session, &[]);
         let mut prog = crate::program::Program::new(&session);
+        prog.record_front = record_front;
         // Domain graphs start after the boot's std crates. Empty one-file versions suffice
         // for these no_std libraries, whose only function takes and returns a primitive.
         let std = crate::std_pre_crates(&session, prog.std_simd, prog.std_overflow_checks);
@@ -443,36 +565,47 @@ impl LoadFixture {
 
     /// `chain`, with `first` added to the first crate's source.
     fn chain_with(&self, names: &[&str], first: &str) -> TestLoad {
+        let units: Vec<_> = names.iter().enumerate().map(|(i, &name)| (name, if i == 0 { vec![] } else { vec![i - 1] })).collect();
+        self.graph(&units, first)
+    }
+
+    /// Independent `leaves` and a root crate that adds up their values.
+    fn fan(&self, leaves: &[&str], root: &str) -> TestLoad {
+        let mut units: Vec<_> = leaves.iter().map(|&name| (name, vec![])).collect();
+        units.push((root, (0..leaves.len()).collect()));
+        self.graph(&units, "")
+    }
+
+    /// Crates with their dependencies (earlier crates, by position), the last the package root.
+    /// Each adds up its dependencies' values; `first` goes into the first crate's source.
+    fn graph(&self, units: &[(&str, Vec<usize>)], first: &str) -> TestLoad {
         let mut crates = Vec::new();
         let mut pkg = Vec::new();
-        for (i, &name) in names.iter().enumerate() {
+        for (i, &(name, ref deps)) in units.iter().enumerate() {
             let path = self.dir.join(format!("{name}.rs"));
-            let mut deps = Vec::new();
-            let value = if i == 0 {
+            let value = if deps.is_empty() {
                 "x".to_owned()
             } else {
-                let dep = names[i - 1];
-                deps.push((i - 1, dep.to_owned()));
-                format!("{dep}::value(x)")
+                deps.iter().map(|&d| format!("{}::value(x)", units[d].0)).collect::<Vec<_>>().join(" + ")
             };
             let extra = if i == 0 { first } else { "" };
             std::fs::write(&path, format!("#![no_std]\n{extra}pub fn value(x: u32) -> u32 {{ {value} }}\n")).unwrap();
             crates.push(crate::crates::CrateUnit {
                 name: name.into(), src_path: path.to_str().unwrap().into(), edition: 2021,
-                deps, features: vec![], host: None, proc_macro: false, bin: false, harness: false,
+                deps: deps.iter().map(|&d| (d, units[d].0.to_owned())).collect(), features: vec![], host: None, proc_macro: false, bin: false, harness: false,
                 build_script: false, version: "0.1.0".into(), registry: false, host_only: false,
             });
             pkg.push((self.dir.to_str().unwrap().into(), name.into(), "0.1.0".into()));
         }
-        let n = names.len();
+        let n = units.len();
         let graph = crate::unitgraph::Graph {
-            crates, root: n - 1, build_scripts: vec![], build_units: None, pkg, cfgs: vec![vec![]; n],
+            crates, root: n - 1, build_scripts: vec![], build_units: None, script_inputs: Default::default(), pkg, cfgs: vec![vec![]; n],
             env: vec![vec![]; n], link_libs: vec![], link_search: Vec::new(), workspace_root: String::new(), native: None, raw: vec![], bins: vec![],
         };
         let order = crate::crates::topo_order(&graph.crates);
         let cfgs = vec![self.cfg.clone(); n];
         let idents = identities(&graph, &cfgs, &order);
-        let id = prepare(&AppSpec { package: names[n - 1].into(), ..Default::default() }).unwrap();
+        let id = prepare(&AppSpec { package: units[n - 1].0.into(), ..Default::default() }).unwrap();
         TestLoad { graph, order, cfgs, idents, id }
     }
 
@@ -481,7 +614,7 @@ impl LoadFixture {
 
 impl Drop for LoadFixture {
     fn drop(&mut self) {
-        LOADED.lock().unwrap().retain(|r| !std::path::Path::new(&r.4).starts_with(&self.dir));
+        LOADED.lock().unwrap().retain(|r| !std::path::Path::new(&r.path).starts_with(&self.dir));
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
 }
@@ -496,7 +629,9 @@ struct TestLoad {
 
 impl TestLoad {
     fn run(&self, up: usize) -> Result<(u32, usize, Vec<String>), Vec<String>> {
-        unsafe { load_graph(up as *mut Unit, &self.graph, &self.order, &self.cfgs, &self.idents, self.id, true) }
+        let mut loader = Loader { purpose: LoadFor::Domain(self.id), background: true, served: None };
+        unsafe { load_graph(up as *mut Unit, &self.graph, &self.order, &self.cfgs, &self.idents, &mut loader, true) }
+            .map(|p| (p.root_crate, p.reused, p.new_crates))
     }
 }
 
@@ -533,7 +668,261 @@ fn shared_dependency(u: &Unit, root: u32) -> u32 {
 }
 
 fn records_for(ident: u64) -> usize {
-    LOADED.lock().unwrap().iter().filter(|r| r.0 == ident).count()
+    LOADED.lock().unwrap().iter().filter(|r| r.ident == ident).count()
+}
+
+/// The O3 prewarm's package load leaves the program to a launching domain: it parses its
+/// first crate once no domain loads.
+#[test]
+fn prewarm_load_waits_for_loading_domains() {
+    isolated_test!(prewarm_load_waits_for_loading_domains);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let launching = f.chain(&["app"]);
+    let warm = f.chain(&["warm_a", "warm_b"]);
+    {
+        // the prewarm's graph is no domain's: only `launching` loads
+        let mut ds = domains();
+        ds.iter_mut().find(|d| d.info.id == warm.id).unwrap().compiling = false;
+        count_loading(&ds);
+    }
+    assert!(loading());
+    let up = f.address();
+    let (at, parsed) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let prewarm = s.spawn(move || {
+            load_step_gate::HOLD.set(Some(Box::new(move |work| {
+                if work == load_step_gate::Work::Parse { at.send(loading()).unwrap(); }
+            })));
+            let mut loader = Loader { purpose: LoadFor::Prewarm, background: false, served: None };
+            // SAFETY: the fixture owns the unit until the loader returns. Only its owner mutates it.
+            let loaded = unsafe { load_graph(up as *mut Unit, &warm.graph, &warm.order, &warm.cfgs, &warm.idents, &mut loader, true) };
+            load_step_gate::HOLD.set(None);
+            loaded.map(|p| p.new_crates.len())
+        });
+        assert!(parsed.recv_timeout(Duration::from_millis(200)).is_err(), "the prewarm parsed while a domain loads");
+        drop(launching);
+        assert_eq!(prewarm.join().unwrap().unwrap(), 2);
+    });
+    assert!(parsed.iter().all(|during_load| !during_load), "the prewarm parsed while a domain loads");
+}
+
+#[test]
+fn first_domain_reuses_only_published_boot_crates() {
+    isolated_test!(first_domain_reuses_only_published_boot_crates);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let graph = f.chain(&["a", "b"]);
+    let up = f.address();
+    let c = &graph.graph.crates[0];
+    let boot = crate::modules::NewCrate { name: c.name.clone(), path: c.src_path.clone(), edition: c.edition,
+        cfg: f.cfg.clone(), deps: vec![], proc_macro: false };
+    // SAFETY: the fixture owns the unit until the loader returns. Only its owner mutates it.
+    let a = crate::owner::call(crate::owner::Class::Program, || unsafe {
+        crate::modules::add_crates(up as *mut Unit, &[boot], false, None).unwrap().crates[0]
+    });
+    let records = BootCrates::new(&graph.graph, &graph.cfgs, &graph.order, &[a, u32::MAX]);
+    assert_eq!(lookup_loaded(graph.idents[0]), None);
+    records.publish();
+    assert_eq!(lookup_loaded(graph.idents[1]), None);
+    let (root, reused, new) = std::thread::scope(|s| s.spawn(|| graph.run(up)).join().unwrap().unwrap());
+    assert_eq!((reused, new.len()), (1, 1));
+    assert_eq!(shared_dependency(&f.unit, root), a);
+}
+
+#[test]
+fn background_load_rereads_changed_dependencies_and_reuses_the_new_revision() {
+    isolated_test!(background_load_rereads_changed_dependencies_and_reuses_the_new_revision);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let graph = f.chain(&["a", "b"]);
+    let up = f.address();
+    let load = || std::thread::scope(|s| s.spawn(|| graph.run(up)).join().unwrap().unwrap());
+    let (old, _, _) = load();
+    let old_dep = shared_dependency(&f.unit, old);
+    let path = &graph.graph.crates[0].src_path;
+    std::fs::write(path, "#![no_std]\npub fn value(x: u32) -> u32 { x + 7 }\n").unwrap();
+    let (new, reused, added) = load();
+    assert_eq!((reused, added.len()), (0, 2));
+    assert_ne!(old, new);
+    assert_ne!(old_dep, shared_dependency(&f.unit, new));
+    let (again, reused, added) = load();
+    assert_eq!((again, reused, added.len()), (new, 2, 0));
+}
+
+/// A loaded crate is shared until something it read changes, not when it only read more since:
+/// its bodies expand on demand.
+#[test]
+fn a_crate_that_read_more_since_its_load_is_reused() {
+    isolated_test!(a_crate_that_read_more_since_its_load_is_reused);
+    use crate::sip::{note_node_late_input, LATE_ENV, LATE_FILE};
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let graph = f.chain(&["a", "b"]);
+    let up = f.address();
+    let load = || std::thread::scope(|s| s.spawn(|| graph.run(up)).join().unwrap().unwrap());
+    let (first, ..) = load();
+    assert_eq!(load().1, 2);
+    let node = f.unit.prog.crates[shared_dependency(&f.unit, first) as usize].node().unwrap();
+    let file = f.dir.join("read.txt");
+    std::fs::write(&file, "one").unwrap();
+    note_node_late_input(node, "a", LATE_FILE, file.to_str().unwrap(), Some(b"one"));
+    note_node_late_input(node, "a", LATE_ENV, "RELAX_DOMAIN_TEST_UNSET", None);
+    note_node_late_input(node, "a", 0, crate::pmhost::UNTRACKED_CALL, Some(crate::pmhost::UNTRACKED_MARK));
+    assert_eq!(load(), (first, 2, vec![]));
+    std::fs::write(&file, "two").unwrap();
+    let (again, reused, _) = load();
+    assert!(again != first && reused == 0, "a file a macro read has changed");
+    assert_eq!(load(), (again, 2, vec![]));
+}
+
+#[test]
+fn prepared_modules_record_their_published_file_indices() {
+    isolated_test!(prepared_modules_record_their_published_file_indices);
+    let mut f = LoadFixture::with_front(true);
+    let graph = f.chain_with(&["a", "b"], "#[path = \"inner.rs\"] mod inner;\n");
+    std::fs::write(f.dir.join("inner.rs"), "macro_rules! def { () => { pub fn from_macro() {} } } def!();").unwrap();
+    let up = f.address();
+    let (_, reused, _) = graph.run(up).unwrap();
+    assert_eq!(reused, 0);
+    let prog = &f.unit.prog;
+    let a = lookup_loaded(graph.idents[0]).unwrap();
+    assert!(prog.defs.iter().any(|d| d.krate == a && prog.syms.str(d.name) == "from_macro"));
+    assert!(!prog.front_restored[a as usize], "a fresh parse is not a disk hit");
+    assert!(!prog.front_ahead[a as usize].is_empty());
+    let mut files = 0;
+    for (k, file, bytes) in &prog.front_files {
+        if *k != a { continue; }
+        let meta: crate::crate_image::FileMeta = crate::crate_image::decode(bytes).unwrap();
+        assert_eq!(prog.file_paths[*file], meta.path);
+        assert_eq!(prog.file_crate[*file], a);
+        files += 1;
+    }
+    assert_eq!(files, 2);
+    assert_eq!(graph.run(up).unwrap().1, 2);
+}
+
+#[test]
+fn domain_program_holds() {
+    isolated_test!(domain_program_holds);
+    use crate::owner::{self, Class, SITE_MAX_NS};
+    use std::io::Write;
+    let mut f = LoadFixture::new();
+    let graph = f.chain(&["a", "b", "c"]);
+    let mut file = std::fs::OpenOptions::new().append(true).open(&graph.graph.crates[1].src_path).unwrap();
+    for i in 0..256 {
+        writeln!(file, "// {}\npub fn f{i}(x: u32) -> u32 {{ x + {i} }}", "x".repeat(8192)).unwrap();
+    }
+    drop(file);
+    let cache = crate::cache::Cache::open_in(&f.unit, crate::cache::Mode::On, f.dir.join("cache")).unwrap();
+    f.unit.set_cache(cache);
+    let up = f.address();
+    let (root, reused, _) = graph.run(up).unwrap();
+    assert_eq!(reused, 0);
+    // SAFETY: the fixture keeps the unit alive until registration returns.
+    let stats = unsafe { crate::cache::register_dynamic_crate(up as *mut Unit, root) }.unwrap();
+    assert_eq!(stats.crates, root as usize + 1);
+    assert_eq!(graph.run(up).unwrap().1, 3);
+    let mut max = 0;
+    for (site, class, acc) in owner::site_rows() {
+        if class != Class::Program as u8 { continue; }
+        // SAFETY: each site is the static caller location of an owner request.
+        let Some(site) = (unsafe { site.as_ref() }) else { continue };
+        eprintln!("{} held Program for at most {} us", site, acc[SITE_MAX_NS] / 1000);
+        max = max.max(acc[SITE_MAX_NS]);
+    }
+    assert!(max > 0);
+    // Keep the wall maximum for traces. Scheduling another job on this CPU
+    // must not fail the release budget for work done by the owner itself.
+    let cpu = owner::call(Class::Program, || owner::LOAD_MAX_CPU.get());
+    eprintln!("maximum loader owner CPU {} us", cpu / 1000);
+    if !cfg!(debug_assertions) && cfg!(unix) {
+        assert!(cpu > 0 && cpu < 5_000_000, "one loader turn took {cpu} ns of owner CPU");
+    }
+}
+
+#[test]
+fn demand_compile_during_domain_preparation() {
+    isolated_test!(demand_compile_during_domain_preparation);
+    use crate::owner::{self, Class};
+    use load_step_gate::Work;
+    let mut f = LoadFixture::new();
+    let graph = f.chain(&["a", "b", "c"]);
+    let cache = crate::cache::Cache::open_in(&f.unit, crate::cache::Mode::On, f.dir.join("cache")).unwrap();
+    f.unit.set_cache(cache);
+    let up = f.address();
+    let (at, parked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let loader = s.spawn(move || {
+            load_step_gate::HOLD.set(Some(Box::new(move |work| {
+                at.send(work).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).expect("owner blocked behind domain preparation");
+            })));
+            let root = graph.run(up).unwrap().0;
+            // SAFETY: the fixture owns this unit until both threads finish.
+            let stats = unsafe { crate::cache::register_dynamic_crate(up as *mut Unit, root) }.unwrap();
+            assert_eq!(stats.crates, root as usize + 1);
+            assert_eq!(graph.run(up).unwrap().1, 3);
+            load_step_gate::HOLD.set(None);
+        });
+        let mut seen = Vec::new();
+        for work in parked {
+            let start = std::time::Instant::now();
+            let step = seen.len();
+            // The loader cannot advance until the interactive call returns.
+            // SAFETY: the fixture keeps the unit alive, structural access is
+            // serialized on the owner and the demand path runs on this thread.
+            let slot = owner::call(Class::Program, || unsafe {
+                let up = up as *mut Unit;
+                if step == 1 {
+                    let k = (*up).prog.crates.len() as u32 - 1;
+                    let def = value_def(&*up, k).unwrap();
+                    return Some((*up).fn_id(crate::jit::FnKey::Inst(def, vec![])));
+                }
+                if work == Work::Open {
+                    assert!((*up).cache.is_some(), "cache detached during store I/O");
+                    if step == 3 { crate::jit::bump_patch_epoch(); }
+                }
+                None
+            });
+            if let Some(slot) = slot {
+                assert_ne!(unsafe { crate::jit::compile_slot(up as *mut Unit, slot) }, 0);
+            }
+            eprintln!("interactive call during {work:?} took {} us", start.elapsed().as_micros());
+            seen.push(work);
+            release.send(()).unwrap();
+        }
+        loader.join().unwrap();
+        use Work::*;
+        assert_eq!(seen, [Parse, Parse, Parse, Open, Open, Read, Read, Read], "stale cache preparation must retry");
+    });
+}
+
+#[test]
+fn interactive_requests_pass_a_queued_loader() {
+    isolated_test!(interactive_requests_pass_a_queued_loader);
+    use crate::owner::{self, Class};
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    owner::post(Class::Program, move || {
+        started.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    ready.recv().unwrap();
+    let order = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        s.spawn(|| owner::load(|| order.lock().unwrap().push("loader")));
+        wait(|| owner::queued_in(Class::Program) == 1);
+        s.spawn(|| owner::call_or_yield(Class::Program, || {
+            assert!(!owner::may_yield(), "a demand front yielded to a loader");
+            order.lock().unwrap().push("demand");
+        }).unwrap());
+        s.spawn(|| owner::publish(|| order.lock().unwrap().push("install")));
+        wait(|| owner::queued_in(Class::Program) == 2 && owner::queued_in(Class::Publish) == 1);
+        release.send(()).unwrap();
+    });
+    assert_eq!(*order.lock().unwrap(), ["demand", "install", "loader"]);
 }
 
 #[test]
@@ -714,6 +1103,226 @@ fn a_crate_loaded_by_an_earlier_step_compiles_before_the_load_ends() {
         let (_, _, new) = loader.join().unwrap().unwrap();
         assert_eq!(new.len(), 3);
     });
+}
+
+/// A load's preparations as the preparation hook sees them: each crate and its thread, in
+/// arrival order. The first `hold` of them wait in the hook until the test releases them.
+struct WatchPreparations(std::sync::Arc<Watched>);
+
+#[derive(Default)]
+struct Watched {
+    /// the preparations so far, and whether the held ones may go on
+    seen: std::sync::Mutex<(Vec<(String, std::thread::ThreadId)>, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl WatchPreparations {
+    fn new(hold: usize, check: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        let watched = std::sync::Arc::new(Watched::default());
+        let w = watched.clone();
+        *load_step_gate::PREPARE.lock().unwrap() = Some(std::sync::Arc::new(move |name: &str| {
+            check(name);
+            let mut seen = w.seen.lock().unwrap();
+            seen.0.push((name.to_owned(), std::thread::current().id()));
+            w.changed.notify_all();
+            if seen.0.len() <= hold {
+                let (seen, wait) = w.changed.wait_timeout_while(seen, Duration::from_secs(20), |s| !s.1).unwrap();
+                drop(seen);
+                assert!(!wait.timed_out(), "a held preparation was never released");
+            }
+        }));
+        Self(watched)
+    }
+
+    /// The first `n` preparations, once they all wait in the hook at the same time.
+    fn wait_for(&self, n: usize) -> Vec<(String, std::thread::ThreadId)> {
+        let seen = self.0.seen.lock().unwrap();
+        let (seen, wait) = self.0.changed.wait_timeout_while(seen, Duration::from_secs(20), |s| s.0.len() < n).unwrap();
+        assert!(!wait.timed_out(), "{} of {n} preparations arrived: {:?}", seen.0.len(), seen.0);
+        seen.0[..n].to_vec()
+    }
+
+    fn release(&self) {
+        self.0.seen.lock().unwrap().1 = true;
+        self.0.changed.notify_all();
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.0.seen.lock().unwrap().0.iter().map(|(name, _)| name.clone()).collect()
+    }
+}
+
+impl Drop for WatchPreparations {
+    fn drop(&mut self) {
+        *load_step_gate::PREPARE.lock().unwrap() = None;
+        self.release();
+    }
+}
+
+/// Crates whose dependencies are in prepare at once, one on each helper's thread; a crate
+/// prepares only once all its dependencies are published, and the load reports its crates in
+/// load order.
+#[test]
+fn independent_crates_prepare_at_once() {
+    isolated_test!(independent_crates_prepare_at_once, cores = 4);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let fan = f.fan(&["l0", "l1", "l2", "l3", "l4", "l5"], "root");
+    let at_once = prepare_helpers(LoadFor::Domain(fan.id));
+    assert_eq!(at_once, 3, "a helper for each core but the loader's");
+    let root_at = fan.order.iter().position(|&ci| ci == fan.graph.root).unwrap();
+    let leaves: Vec<u64> = fan.idents.iter().enumerate().filter(|&(p, _)| p != root_at).map(|(_, &i)| i).collect();
+    let watch = WatchPreparations::new(at_once, move |name| {
+        if name == "root" {
+            assert!(leaves.iter().all(|&l| lookup_loaded(l).is_some()), "root prepared before all its dependencies were in");
+        }
+    });
+    let up = f.address();
+    let (root, reused, new) = std::thread::scope(|s| {
+        let loader = s.spawn(|| fan.run(up));
+        let first = watch.wait_for(at_once);
+        assert!(first.iter().all(|(name, _)| name != "root"), "{first:?}");
+        let threads: HashSet<_> = first.iter().map(|&(_, thread)| thread).collect();
+        assert_eq!(threads.len(), at_once, "each preparation at once on a thread of its own: {first:?}");
+        watch.release();
+        loader.join().unwrap().unwrap()
+    });
+    assert_eq!(reused, 0);
+    let names: Vec<_> = fan.order.iter().map(|&ci| fan.graph.crates[ci].name.clone()).collect();
+    assert_eq!(new, names, "the load reports its crates in load order");
+    assert_eq!(watch.seen().len(), names.len(), "each crate prepared once: {:?}", watch.seen());
+    assert!(value_def(&f.unit, root).is_some());
+}
+
+/// A load cancelled while its crates prepare at once publishes none of them: whatever it
+/// recorded is a whole crate.
+#[test]
+fn a_load_cancelled_during_parallel_preparation_keeps_only_whole_crates() {
+    isolated_test!(a_load_cancelled_during_parallel_preparation_keeps_only_whole_crates, cores = 4);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let fan = f.fan(&["l0", "l1", "l2", "l3", "l4", "l5"], "root");
+    let at_once = prepare_helpers(LoadFor::Domain(fan.id));
+    let watch = WatchPreparations::new(at_once, |_| {});
+    let up = f.address();
+    let err = std::thread::scope(|s| {
+        let loader = s.spawn(|| fan.run(up));
+        watch.wait_for(at_once);
+        retire(fan.id).unwrap();
+        watch.release();
+        loader.join().unwrap().unwrap_err()
+    });
+    assert_eq!(err, ["domain compilation cancelled"]);
+    for (&ci, &ident) in fan.order.iter().zip(&fan.idents) {
+        let name = &fan.graph.crates[ci].name;
+        if let Some(k) = lookup_loaded(ident) {
+            assert!(value_def(&f.unit, k).is_some(), "{name} was recorded without its definitions");
+        }
+    }
+    assert_eq!(lookup_loaded(fan.idents[fan.order.iter().position(|&ci| ci == fan.graph.root).unwrap()]), None);
+}
+
+/// A front write from elsewhere while crates prepare at once begins the load again: what was
+/// prepared before it is never published, and every crate is in once.
+#[test]
+fn a_front_write_during_parallel_preparation_restarts_the_load() {
+    isolated_test!(a_front_write_during_parallel_preparation_restarts_the_load, cores = 4);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    let fan = f.fan(&["l0", "l1", "l2", "l3", "l4", "l5"], "root");
+    let at_once = prepare_helpers(LoadFor::Domain(fan.id));
+    let watch = WatchPreparations::new(at_once, |_| {});
+    let up = f.address();
+    let (root, reused, new) = std::thread::scope(|s| {
+        let loader = s.spawn(|| fan.run(up));
+        watch.wait_for(at_once);
+        drop(crate::jit::front_write());
+        watch.release();
+        loader.join().unwrap().unwrap()
+    });
+    assert_eq!((reused, new.len()), (0, fan.order.len()));
+    assert!(watch.seen().len() >= fan.order.len() + at_once, "the crates prepared before the write were published: {:?}", watch.seen());
+    for &ident in &fan.idents { assert_eq!(records_for(ident), 1); }
+    assert!(value_def(&f.unit, root).is_some());
+}
+
+/// Crates of one graph that share a name prepare one after the other in load order, as a load
+/// of one crate at a time would: the later one sees the earlier one published.
+#[test]
+fn namesakes_in_one_graph_prepare_in_load_order() {
+    isolated_test!(namesakes_in_one_graph_prepare_in_load_order, cores = 4);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::new();
+    // two versions of one crate, under the dependency names the root uses
+    let mut fan = f.fan(&["dup_a", "dup_b", "other"], "root");
+    for ci in 0..2 { fan.graph.crates[ci].name = "dup".into(); }
+    fan.graph.crates[1].version = "0.2.0".into();
+    fan.graph.crates[1].src_path = fan.graph.crates[0].src_path.clone();
+    for ci in 0..2 { fan.graph.env[ci].push(("DOMAIN_VALUE".into(), ci.to_string())); }
+    fan.idents = identities(&fan.graph, &fan.cfgs, &fan.order);
+    let earlier = fan.idents[fan.order.iter().position(|&ci| ci < 2).unwrap()];
+    let dups = std::sync::atomic::AtomicUsize::new(0);
+    let watch = WatchPreparations::new(0, move |name| {
+        if name == "dup" && dups.fetch_add(1, Ordering::SeqCst) == 1 {
+            assert!(lookup_loaded(earlier).is_some(), "the later namesake prepared before the earlier one was in");
+        }
+    });
+    let up = f.address();
+    let (root, reused, new) = std::thread::scope(|s| s.spawn(|| fan.run(up)).join().unwrap().unwrap());
+    assert_eq!((reused, new.len()), (0, 4));
+    assert_eq!(watch.seen().iter().filter(|name| *name == "dup").count(), 2);
+    for ci in 0..2 {
+        let k = lookup_loaded(fan.idents[ci]).unwrap();
+        let env = f.unit.prog.crates[k as usize].env().unwrap();
+        assert_eq!(env.get("DOMAIN_VALUE"), Some(ci.to_string().as_str()));
+    }
+    assert!(value_def(&f.unit, root).is_some());
+}
+
+/// A new graph reaches several resident keys. The new incarnations are
+/// independent of each other and keep the earlier nodes' inputs intact.
+#[test]
+fn shared_keys_prepare_together_without_rebinding_resident_nodes() {
+    isolated_test!(shared_keys_prepare_together_without_rebinding_resident_nodes, cores = 4);
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = LoadFixture::with_front(true);
+    let mut fan = f.fan(&["left", "middle", "right"], "root");
+    for ci in 0..3 {
+        fan.graph.env[ci].push(("DOMAIN_VALUE".into(), "old".into()));
+        std::fs::write(&fan.graph.crates[ci].src_path, r#"#![no_std]
+            pub const TAG: &str = env!("DOMAIN_VALUE");
+            pub fn value(x: u32) -> u32 { x }
+        "#).unwrap();
+    }
+    fan.idents = identities(&fan.graph, &fan.cfgs, &fan.order);
+    let up = f.address();
+    assert_eq!(fan.run(up).unwrap().1, 0);
+    let before = fan.idents.clone();
+    let keys = |u: &Unit| u.prog.load_recipe.iter().map(|r| r.key()).collect::<Vec<_>>();
+    let original = keys(&f.unit);
+    for ci in 0..3 { fan.graph.env[ci][0].1 = "new".into(); }
+    fan.idents = identities(&fan.graph, &fan.cfgs, &fan.order);
+    let watch = WatchPreparations::new(3, |_| {});
+    let (root, reused, new) = std::thread::scope(|s| {
+        let job = s.spawn(|| fan.run(up));
+        let workers = watch.wait_for(3);
+        watch.release();
+        assert_eq!(workers.iter().map(|(_, t)| t).collect::<HashSet<_>>().len(), 3);
+        job.join().unwrap().unwrap()
+    });
+    assert_eq!((reused, new.len()), (0, 4));
+    assert_eq!(keys(&f.unit), original);
+    for (ids, expected) in [(&before, "old"), (&fan.idents, "new")] {
+        for &id in &ids[..3] {
+            let k = lookup_loaded(id).unwrap() as usize;
+            let env = f.unit.prog.crates[k].env().unwrap();
+            assert_eq!(env.get("DOMAIN_VALUE"), Some(expected));
+            let hash = crate::sip::late_hash(Some(expected.as_bytes()));
+            assert!(crate::sip::late_inputs_of_node(env.node()).contains(&(crate::sip::LATE_ENV, "DOMAIN_VALUE".into(), hash)));
+            assert!(!f.unit.prog.front_restored[k] && !f.unit.prog.front_ahead[k].is_empty());
+        }
+    }
+    assert_eq!(fan.run(up).unwrap(), (root, 4, vec![]));
 }
 
 /// A domain loader holds its compile job for the whole load, build scripts included: it waits
@@ -1582,7 +2191,7 @@ fn a_run_ends_in_the_program_allocator_of_a_locked_op() {
     let (mut u, entry, root) = fixture();
     let alloc = u.core_path(&["heap", "__relax_program_alloc"]).unwrap();
     let slot = u.fn_id(crate::jit::FnKey::Inst(alloc, Vec::new()));
-    assert!(!u.fns[slot as usize].compiled, "the first op call must compile the allocator entry");
+    assert!(!u.fns[slot as usize].is_compiled(), "the first op call must compile the allocator entry");
     let flags: [AtomicU64; 4] = Default::default();
     flags[0].store(op as *const () as u64, Ordering::SeqCst);
     flags[3].store(1, Ordering::SeqCst);
@@ -1882,13 +2491,13 @@ fn host_op_callback_sink_safe_across_all_classes_and_memstat() {
             if let Some((realloc, dealloc, checked_dealloc)) = unrouted_shims {
                 let id = u.fn_map.get(&realloc).expect("the unrouted launch instantiates __rg_realloc");
                 let f = &u.fns[id as usize];
-                assert!(f.compiled || f.rir.is_some(), "the unrouted launch must build __rg_realloc");
+                assert!(f.is_compiled() || f.meta().rir.is_some(), "the unrouted launch must build __rg_realloc");
                 let entry = FnKey::Inst(u.core_path(&["heap", "dealloc"]).unwrap(), Vec::new());
                 let slot = u.fn_map.get(&entry).expect("the fixture uses core::heap::dealloc");
                 // `calls` holds the lowered body's callees before inlining: the shim itself is inlined
                 // into core::heap::dealloc, which then calls the PA's dealloc directly.
-                let calls = &u.fns[slot as usize].calls;
-                let calls_shim = |key: &FnKey| calls.iter().any(|&id| &u.fns[id as usize].key == key);
+                let calls = &u.fns[slot as usize].meta().calls;
+                let calls_shim = |key: &FnKey| calls.iter().any(|&id| u.fns[id as usize].key() == key);
                 assert!(calls_shim(&dealloc), "unrouted core::heap::dealloc must call __rg_dealloc");
                 assert!(!calls_shim(&checked_dealloc), "unrouted core::heap::dealloc still calls __rg_checked_dealloc");
             }

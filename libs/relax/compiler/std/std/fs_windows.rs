@@ -1418,6 +1418,7 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// Removes a directory tree without following links. The path must be a directory or a
 /// directory link (else ERROR_DIRECTORY, as real std); a directory link is removed itself.
 /// Real std walks the tree through handles (remove_dir_all_iterative); this walks it by path.
+#[relax(keep_reachable)]
 pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let path = path.as_ref();
     let p = maybe_verbatim(path)?;

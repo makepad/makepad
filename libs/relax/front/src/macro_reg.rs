@@ -8,6 +8,7 @@
 use crate::crates::CrateUnit;
 use crate::pm::{Span, TokenStream};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// Runs proc macros (an embedder's macro host).
 pub trait MacroRunner: Send + Sync {
@@ -61,6 +62,15 @@ pub struct UnitInfo {
     pub registry: bool,
     pub cfgs: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+impl UnitInfo {
+    /// The unit as a node of the macro world's graph (the host side), with its effective cfg set;
+    /// its `deps` index the registered units (crates::crate_envs over all of them).
+    pub fn host_node<'a>(&'a self, cfg: &'a [String]) -> crate::crates::CrateNode<'a> {
+        crate::crates::CrateNode { name: &self.name, version: "", registry: self.registry, root: &self.src_path, edition: self.edition,
+            proc_macro: self.proc_macro, bin: false, harness: self.harness, host: true, features: &self.features, cfg, env: &self.env, deps: &self.deps }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -442,9 +452,10 @@ thread_local! {
     static CALL_KRATE: Cell<u32> = const { Cell::new(0) };
 }
 
-/// The crate names CALL_KRATE indexes: one entry per name, for the process's life (an index a
-/// thread holds stays valid).
-static CALL_KRATES: relax_session::sync::Mutex<Vec<String>> = relax_session::sync::Mutex::new(Vec::new());
+/// The calling crates CALL_KRATE indexes: one entry per name and graph node (crates::CrateEnv;
+/// None: a crate known by its name alone), for the process's life (an index a thread holds stays
+/// valid). An entry's environment is fixed by its node, so a later run finds it as it was.
+static CALL_KRATES: relax_session::sync::Mutex<Vec<(String, Option<Arc<crate::crates::CrateEnv>>)>> = relax_session::sync::Mutex::new(Vec::new());
 
 pub struct CallKrateGuard(u32);
 
@@ -454,33 +465,57 @@ impl Drop for CallKrateGuard {
     }
 }
 
+/// Makes `krate`, known by its name alone, the calling crate of the proc macros this thread runs
+/// until the guard drops (with_call_node).
 pub fn with_call_krate(krate: &str) -> CallKrateGuard {
+    with_call_node(krate, None)
+}
+
+/// with_call_krate for a crate with its graph node: `env`, whose environment the macros read
+/// (call_krate_env). Another thread that takes over the call takes both (current_call_env).
+pub fn with_call_node(krate: &str, env: Option<&Arc<crate::crates::CrateEnv>>) -> CallKrateGuard {
     let index = if krate.is_empty() {
         0
     } else {
-        let mut names = CALL_KRATES.lock().unwrap_or_else(|e| e.into_inner());
-        match names.iter().position(|n| n == krate) {
+        let node = env.map(|e| e.node());
+        let mut callers = CALL_KRATES.lock().unwrap_or_else(|e| e.into_inner());
+        match callers.iter().position(|(n, e)| n == krate && e.as_ref().map(|e| e.node()) == node) {
             Some(i) => i as u32 + 1,
             None => {
-                names.push(krate.to_string());
-                names.len() as u32
+                callers.push((krate.to_string(), env.cloned()));
+                callers.len() as u32
             }
         }
     };
     CallKrateGuard(CALL_KRATE.with(|c| c.replace(index)))
 }
 
-pub fn current_call_krate() -> String {
+/// The calling crate's name and, when it has one, its graph node environment.
+fn current_call() -> Option<(String, Option<Arc<crate::crates::CrateEnv>>)> {
     match CALL_KRATE.with(|c| c.get()) {
-        0 => String::new(),
-        i => CALL_KRATES.lock().unwrap_or_else(|e| e.into_inner())[i as usize - 1].clone(),
+        0 => None,
+        i => Some(CALL_KRATES.lock().unwrap_or_else(|e| e.into_inner())[i as usize - 1].clone()),
     }
 }
 
+pub fn current_call_krate() -> String {
+    current_call().map(|(krate, _)| krate).unwrap_or_default()
+}
+
+/// The calling crate's graph node environment (None: none, or a crate known by its name alone).
+pub fn current_call_env() -> Option<Arc<crate::crates::CrateEnv>> {
+    current_call().and_then(|(_, env)| env)
+}
+
 pub fn call_krate_env(key: &str) -> Option<String> {
-    let krate = current_call_krate();
+    let Some((krate, env)) = current_call() else { return None };
     if krate.is_empty() {
         return None;
+    }
+    // a graph node's environment answers alone: its own variables and cargo's `[env]`, both part
+    // of its identity (no late input to note); the caller falls back to the process environment
+    if let Some(env) = env {
+        return env.get(key).map(str::to_string);
     }
     if let Some(v) = crate::crates::crate_env_registered(&krate, key) {
         return Some(v);
@@ -653,6 +688,14 @@ fn pure_crate(name: &str) -> bool {
     relax_base::host::init();
     PURE_CRATES.get().is_some_and(|c| c.contains(&name))
 }
+
+/// The runner explicitly vouches for this resolved workspace producer.
+/// A matching exported derive name alone says nothing about its inputs.
+pub fn pure_producer(entry: &Entry) -> bool {
+    REG.with(|r| r.borrow().as_ref().and_then(|r| r.units.get(entry.unit))
+        .is_some_and(|u| u.proc_macro && !u.registry && pure_crate(&u.name)))
+}
+
 pub fn reusable_bang(i: usize) -> bool {
     let entry = REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.get(i).map(|(_, e)| e.clone())));
     entry.as_ref().is_some_and(|e| RUNNER.get().is_some_and(|r| r.reusable(e)))
@@ -670,12 +713,13 @@ pub fn reusable_attr(entry: &Entry) -> bool {
 }
 
 /// Runs function-like proc macro `i` (bang_index) on `input` in crate `krate`.
-pub fn run_bang_in(sess: &std::sync::Arc<crate::Session>, krate: &str, i: usize, input: TokenStream, call_span: Span) -> Result<TokenStream, String> {
+/// `env`: the calling crate's graph node (with_call_node).
+pub fn run_bang_in(sess: &std::sync::Arc<crate::Session>, krate: &str, env: Option<&Arc<crate::crates::CrateEnv>>, i: usize, input: TokenStream, call_span: Span) -> Result<TokenStream, String> {
     let e = REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.get(i).map(|x| x.1.clone()))).ok_or("unknown proc macro")?;
     if in_world() {
         return Err("a proc macro used while the macro world itself is being built".to_string());
     }
-    let _krate = with_call_krate(krate);
+    let _krate = with_call_node(krate, env);
     let _outside = crate::parse_work::outside();
     let _capture = CaptureGuard::replace(None);
     match RUNNER.get() {
@@ -1115,7 +1159,17 @@ pub(crate) fn has_derive_collision(name: &str) -> bool {
 /// Whether `entry` is one of relax-api-macro's, whose hint attributes Relax reads itself
 /// (item_hints).
 pub(crate) fn relax_api_entry(entry: &Entry) -> bool {
-    REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.units.get(entry.unit).is_some_and(|u| u.name == "relax_api_macro")))
+    unit_named(entry, "relax_api_macro")
+}
+
+/// Whether `entry` is one of relax-attr's, whose contracts (`relax::no_panic`,
+/// `relax::requires(..)`) Relax reads itself (item_hints): the macro never runs under Relax.
+pub(crate) fn relax_attr_entry(entry: &Entry) -> bool {
+    unit_named(entry, "relax_attr")
+}
+
+fn unit_named(entry: &Entry, name: &str) -> bool {
+    REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.units.get(entry.unit).is_some_and(|u| u.name == name)))
 }
 
 pub fn has_attr(name: &str) -> bool {
@@ -1175,11 +1229,11 @@ pub fn is_derive_helper(name: &str, derives: &[String]) -> bool {
 
 /// Runs the resolved attribute macro, with `krate` as the calling crate, on its arguments
 /// and item (any thread but the world's).
-pub fn run_attr(sess: &std::sync::Arc<crate::Session>, krate: &str, e: &Entry, attr: &TokenStream, item: &TokenStream, call_span: Span) -> Result<TokenStream, String> {
+pub fn run_attr(sess: &std::sync::Arc<crate::Session>, krate: &str, env: Option<&Arc<crate::crates::CrateEnv>>, e: &Entry, attr: &TokenStream, item: &TokenStream, call_span: Span) -> Result<TokenStream, String> {
     if in_world() {
         return Err("an attribute macro used while the macro world itself is being built".to_string());
     }
-    let _krate = with_call_krate(krate);
+    let _krate = with_call_node(krate, env);
     let _outside = crate::parse_work::outside();
     let _capture = CaptureGuard::replace(None);
     match RUNNER.get() {
@@ -1506,10 +1560,10 @@ pub fn bang_edition(i: usize) -> u16 {
     REG.with(|r| r.borrow().as_ref().and_then(|r| r.units.get(r.macros.get(i)?.1.unit)).map_or(0, |u| u.edition))
 }
 
-pub(crate) fn run_derive_entry(sess: &std::sync::Arc<crate::Session>, krate: &str, name: &str, e: &Entry, item: &TokenStream, call_span: Span) -> Result<TokenStream, String> {
+pub(crate) fn run_derive_entry(sess: &std::sync::Arc<crate::Session>, krate: &str, env: Option<&Arc<crate::crates::CrateEnv>>, name: &str, e: &Entry, item: &TokenStream, call_span: Span) -> Result<TokenStream, String> {
     let native = RUNNER.get().map_or(false, |r| r.native(e));
     let _profile = crate::load_profile::span(sess.runtime.profile, if native { "derive-native" } else { "derive-jit" }, name);
-    let _krate = with_call_krate(krate);
+    let _krate = with_call_node(krate, env);
     let _outside = crate::parse_work::outside();
     let _capture = CaptureGuard::replace(None);
     match RUNNER.get() {
@@ -1525,4 +1579,45 @@ pub(crate) unsafe fn reset_statics() {
     reset(&DERIVE_FAILED, relax_session::sync::Mutex::new(None));
     reset(&REG, Shared(relax_session::sync::Mutex::new(RefCell::new(None))));
     reset(&STATS_CELL, Shared(relax_session::sync::Mutex::new(RefCell::new(None))));
+}
+
+#[cfg(test)]
+mod call_env_tests {
+    use super::*;
+    use crate::crates::{CrateEnv, CrateNode};
+
+    fn vars(v: &[(&str, &str)]) -> Vec<(String, String)> { v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect() }
+
+    fn caller(env: &[(String, String)], host: bool) -> Arc<CrateEnv> {
+        let n = CrateNode { name: "a13_caller", version: "", registry: false, root: "/g/caller/lib.rs", edition: 2021, proc_macro: false,
+            bin: false, harness: false, host, features: &[], cfg: &[], env, deps: &[] };
+        Arc::new(CrateEnv::new(&n, &[], &[]).unwrap())
+    }
+
+    /// A proc macro reads the calling crate's node environment (unset and empty apart), nested
+    /// callers restore the outer one, and a caller with no node reads the name-keyed table.
+    #[test]
+    fn a_proc_macro_reads_its_calling_nodes_environment() {
+        let (a, b) = (caller(&vars(&[("A13_PM", "")]), false), caller(&vars(&[("A13_PM", "set")]), false));
+        crate::crates::set_crate_env("a13_caller", vars(&[("A13_PM", "legacy")]));
+        {
+            let _a = with_call_node("a13_caller", Some(&a));
+            assert_eq!((call_krate_env("A13_PM").as_deref(), call_krate_env("A1_3_PM_UNSET")), (Some(""), None));
+            assert_eq!(current_call_env().map(|e| e.node()), Some(a.node()));
+            {
+                let _b = with_call_node("a13_caller", Some(&b));
+                assert_eq!(call_krate_env("A13_PM").as_deref(), Some("set"));
+            }
+            assert_eq!(call_krate_env("A13_PM").as_deref(), Some(""), "the inner caller's guard restores the outer one");
+        }
+        let _legacy = with_call_krate("a13_caller");
+        assert_eq!((call_krate_env("A13_PM").as_deref(), current_call_krate().as_str()), (Some("legacy"), "a13_caller"));
+        assert!(current_call_env().is_none());
+        // the macro world's copy of a crate is another node than the program's
+        let unit = UnitInfo { name: "a13_caller".into(), src_path: "/g/caller/lib.rs".into(), edition: 2021, features: Vec::new(), deps: Vec::new(),
+            proc_macro: false, harness: false, registry: false, cfgs: Vec::new(), env: vars(&[("A13_PM", "")]) };
+        let host = CrateEnv::new(&unit.host_node(&[]), &[], &[]).unwrap();
+        assert_eq!(host.node(), caller(&unit.env, true).node());
+        assert_ne!(host.node(), a.node());
+    }
 }

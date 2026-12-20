@@ -9,11 +9,13 @@
 //! both directions), explicit ones first; class operands take the first free register of the
 //! class, caller-saved before callee-saved, the backend's scratch registers last. The register
 //! allocator keeps all other values out of the block's registers (AsmBlock::regs), so the
-//! backend only moves inputs in and outputs out.
+//! backend only moves inputs in and outputs out. An opmask operand (`kreg`, AVX-512 k1..k7) takes
+//! its value through a general register of its own: the block starts with `kmov k, r` for its
+//! input and ends with `kmov r, k` for its output, so k registers stay out of the allocator.
 
 use super::*;
 use relax_backend::asm::{self as rasm, TargetArch as Arch, Arg, PReg, Piece};
-use relax_backend::rir::{AsmBlock, ASM_NORETURN as R_NORETURN, ASM_NOMEM as R_NOMEM, ASM_NOSTACK as R_NOSTACK, ASM_PRESERVES_FLAGS as R_PF, ASM_PURE as R_PURE, ASM_READONLY as R_READONLY};
+use relax_backend::rir::{AsmBlock, AsmMemContract, ASM_NORETURN as R_NORETURN, ASM_NOMEM as R_NOMEM, ASM_NOSTACK as R_NOSTACK, ASM_PRESERVES_FLAGS as R_PF, ASM_PURE as R_PURE, ASM_READONLY as R_READONLY, ASM_REGISTER_ONLY as R_REGISTER_ONLY};
 
 /// A register class of the host's architecture (rustc_target asm/{x86,aarch64}.rs `def_reg_class!`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +25,9 @@ enum Class {
     X86RegByte,
     X86Xmm,
     X86Ymm,
+    X86Zmm,
+    /// k1..k7; the value passes through a general register (module doc)
+    X86Kreg,
     A64Reg,
     A64Vreg,
     A64VregLow16,
@@ -36,7 +41,10 @@ impl Class {
             (Arch::X64, "reg_byte") => Class::X86RegByte,
             (Arch::X64, "xmm_reg") => Class::X86Xmm,
             (Arch::X64, "ymm_reg") => Class::X86Ymm,
-            (Arch::X64, "zmm_reg" | "kreg" | "kreg0" | "mmx_reg" | "x87_reg" | "tmm_reg") => return Err(format!("register class `{}` is not supported by Relax's assembler yet", name)),
+            (Arch::X64, "zmm_reg") => Class::X86Zmm,
+            (Arch::X64, "kreg") => Class::X86Kreg,
+            (Arch::X64, "kreg0") => return Err("register class `kreg0` can only be used as a clobber, not as an input or output".to_string()),
+            (Arch::X64, "mmx_reg" | "x87_reg" | "tmm_reg") => return Err(format!("register class `{}` is not supported by Relax's assembler yet", name)),
             (Arch::Arm64, "reg") => Class::A64Reg,
             (Arch::Arm64, "vreg") => Class::A64Vreg,
             (Arch::Arm64, "vreg_low16") => Class::A64VregLow16,
@@ -47,13 +55,14 @@ impl Class {
     /// The template modifier a placeholder of this class prints with when it names none
     /// (rustc_target asm `default_modifier` / the AsmPrinter's default): x86-64 `reg` the 64-bit
     /// name, `reg_byte` the low byte, `xmm_reg` / `ymm_reg` their own width; arm64 `reg` the x
-    /// name, `vreg` the v name.
+    /// name, `vreg` the v name. (A `kreg` placeholder names its opmask register.)
     fn default_modifier(self) -> char {
         match self {
-            Class::X86Reg | Class::X86RegAbcd => 'r',
+            Class::X86Reg | Class::X86RegAbcd | Class::X86Kreg => 'r',
             Class::X86RegByte => 'l',
             Class::X86Xmm => 'x',
             Class::X86Ymm => 'y',
+            Class::X86Zmm => 'z',
             Class::A64Reg => 'x',
             Class::A64Vreg | Class::A64VregLow16 => 'v',
         }
@@ -63,22 +72,25 @@ impl Class {
         match self {
             Class::X86Reg => &['l', 'x', 'e', 'r'],
             Class::X86RegAbcd => &['l', 'h', 'x', 'e', 'r'],
-            Class::X86RegByte => &[],
-            Class::X86Xmm | Class::X86Ymm => &['x', 'y', 'z'],
+            Class::X86RegByte | Class::X86Kreg => &[],
+            Class::X86Xmm | Class::X86Ymm | Class::X86Zmm => &['x', 'y', 'z'],
             Class::A64Reg => &['w', 'x'],
             Class::A64Vreg | Class::A64VregLow16 => &['b', 'h', 's', 'd', 'q', 'v'],
         }
     }
-    /// The registers the class allocates from, in the order they are taken (see the module doc).
+    /// The registers the class allocates from, in the order they are taken (see the module doc;
+    /// `kreg`: the general register its value passes through).
     fn candidates(self) -> Vec<PReg> {
         let ints = |v: &[u8]| v.iter().map(|&n| PReg::int(n)).collect::<Vec<_>>();
         let vecs = |v: &[u8]| v.iter().map(|&n| PReg::vec(n)).collect::<Vec<_>>();
         match self {
             // rax rcx rdx rsi rdi r8 r9, r10 r11 (backend scratch), r12..r15 (callee-saved);
             // rbx, rbp, rsp are not operands
-            Class::X86Reg | Class::X86RegByte => ints(&[0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            Class::X86Reg | Class::X86RegByte | Class::X86Kreg => ints(&[0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
             Class::X86RegAbcd => ints(&[0, 1, 2]),
             Class::X86Xmm | Class::X86Ymm => vecs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            // zmm16..31 (EVEX-only, as their moves are) after the 16 every vector code has
+            Class::X86Zmm => vecs(&(0..32).collect::<Vec<u8>>()),
             // x0..x13 x15 (caller-saved; x14 / x15 / x16 / x17 are backend scratch, last), x20..x28
             // (callee-saved); x18 (platform), x19 (LLVM), x29 (fp), x30 (lr) are not taken
             Class::A64Reg => ints(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
@@ -90,9 +102,10 @@ impl Class {
 
 /// An explicit register operand (`in("rdi")`): the register, or rustc's error for the names no
 /// operand may use.
-fn explicit_reg(arch: Arch, name: &str, reserved_x18: bool) -> Result<PReg, String> {
+fn explicit_reg(arch: Arch, name: &str, _reserved_x18: bool) -> Result<PReg, String> {
     let l = name.to_ascii_lowercase();
     match arch {
+        #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
         Arch::X64 => {
             match l.as_str() {
                 "bp" | "bpl" | "ebp" | "rbp" => return Err("invalid register `rbp`: the frame pointer cannot be used as an operand for inline asm".to_string()),
@@ -106,13 +119,14 @@ fn explicit_reg(arch: Arch, name: &str, reserved_x18: bool) -> Result<PReg, Stri
                 None => Err(format!("invalid register `{}`: unknown register", name)),
             }
         }
+        #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
         Arch::Arm64 => {
             match l.as_str() {
                 "x19" | "w19" => return Err(format!("invalid register `{}`: x19 is used internally by LLVM and cannot be used as an operand for inline asm", name)),
                 "x29" | "w29" | "fp" | "wfp" => return Err(format!("invalid register `{}`: the frame pointer cannot be used as an operand for inline asm", name)),
                 "sp" | "wsp" => return Err(format!("invalid register `{}`: the stack pointer cannot be used as an operand for inline asm", name)),
                 "xzr" | "wzr" => return Err(format!("invalid register `{}`: the zero register cannot be used as an operand for inline asm", name)),
-                "x18" | "w18" if reserved_x18 => return Err(format!("invalid register `{}`: x18 is a reserved register on this target", name)),
+                "x18" | "w18" if _reserved_x18 => return Err(format!("invalid register `{}`: x18 is a reserved register on this target", name)),
                 _ => {}
             }
             match rasm::arm64::parse_reg(&l) {
@@ -120,7 +134,15 @@ fn explicit_reg(arch: Arch, name: &str, reserved_x18: bool) -> Result<PReg, Stri
                 None => Err(format!("invalid register `{}`: unknown register", name)),
             }
         }
+        #[cfg(not(feature = "cross-backends"))]
+        _ => Err(format!("no assembler for {arch:?} in this build")),
     }
+}
+
+/// An x86-64 opmask register's number (`k0`..`k7`).
+fn opmask_reg(arch: Arch, name: &str) -> Option<u8> {
+    let n = name.to_ascii_lowercase().strip_prefix('k')?.parse::<u8>().ok()?;
+    (arch == Arch::X64 && n < 8 && name.len() == 2).then_some(n)
 }
 
 /// The registers `clobber_abi(abi)` clobbers (rustc_target asm/mod.rs InlineAsmClobberAbi
@@ -207,6 +229,10 @@ impl<'a> Lcx<'a> {
                 match (self.simd_lanes(t), size) {
                     (true, 16) => Rep::V128,
                     (true, 8) => Rep::V64,
+                    (true, 32 | 64) => {
+                        let s = crate::typeck::ty_to_string(false, &self.u.prog, &self.u.tcx, t);
+                        return Err(format!("cannot use value of type `{}` for inline assembly: Relax passes vectors of at most 16 bytes in registers", s));
+                    }
                     _ => {
                         let s = crate::typeck::ty_to_string(false, &self.u.prog, &self.u.tcx, t);
                         return Err(format!("cannot use value of type `{}` for inline assembly: only integers, floats, SIMD vectors, pointers and function pointers can be used as arguments for inline assembly", s));
@@ -232,9 +258,11 @@ impl<'a> Lcx<'a> {
             (Class::X86Xmm, Rep::Int(b, _)) => b >= 32,
             (Class::X86Xmm, Rep::Float(_) | Rep::V128) => true,
             (Class::X86Xmm, Rep::V64) => false,
-            (Class::X86Ymm, Rep::Int(b, _)) => b >= 32,
-            (Class::X86Ymm, Rep::Float(_) | Rep::V128) => true,
-            (Class::X86Ymm, _) => false,
+            (Class::X86Ymm | Class::X86Zmm, Rep::Int(b, _)) => b >= 32,
+            (Class::X86Ymm | Class::X86Zmm, Rep::Float(_) | Rep::V128) => true,
+            (Class::X86Ymm | Class::X86Zmm, _) => false,
+            (Class::X86Kreg, Rep::Int(..)) => true,
+            (Class::X86Kreg, _) => false,
             (Class::A64Reg, Rep::Int(..) | Rep::Float(_)) => true,
             (Class::A64Reg, _) => false,
             (Class::A64Vreg | Class::A64VregLow16, _) => true,
@@ -469,11 +497,25 @@ impl<'a> Lcx<'a> {
         // registers: explicit ones first, then classes in operand order
         let mut used: u64 = 0;
         let mut regs: Vec<Option<(PReg, Option<Class>)>> = vec![None; ops.len()];
+        // the opmask register of each `kreg` operand (its value: through `regs`, a general one)
+        let mut kregs: Vec<Option<u8>> = vec![None; ops.len()];
+        let mut kused: u8 = 0;
         for (k, op) in ops.iter().enumerate() {
             if !op.explicit || matches!(op.dir, AsmDir::Const | AsmDir::Sym | AsmDir::Label) {
                 continue;
             }
             let name = crate::lit::unescape_str(&self.src_text(op.reg.lo, op.reg.hi));
+            if let Some(n) = opmask_reg(arch, &name) {
+                if n == 0 && (op.input.get().is_some() || op.output.get().is_some()) {
+                    return Err("invalid register `k0`: the k0 AVX mask register cannot be used as an operand for inline asm".to_string());
+                }
+                if kused & (1 << n) != 0 {
+                    return Err(format!("register `{}` conflicts with another operand's register", name));
+                }
+                kused |= 1 << n;
+                kregs[k] = Some(n);
+                continue;
+            }
             let r = explicit_reg(arch, &name, reserved_x18)?;
             if used & (1 << r.bit()) != 0 {
                 return Err(format!("register `{}` conflicts with another operand's register", name));
@@ -482,22 +524,38 @@ impl<'a> Lcx<'a> {
             regs[k] = Some((r, None));
         }
         for (k, op) in ops.iter().enumerate() {
-            if op.explicit || matches!(op.dir, AsmDir::Const | AsmDir::Sym | AsmDir::Label) {
+            if (op.explicit && kregs[k].is_none()) || matches!(op.dir, AsmDir::Const | AsmDir::Sym | AsmDir::Label) {
                 continue;
             }
-            let c = Class::parse(arch, &self.src_text(op.reg.lo, op.reg.hi))?;
+            let c = if op.explicit { Class::X86Kreg } else { Class::parse(arch, &self.src_text(op.reg.lo, op.reg.hi))? };
+            if c == Class::X86Kreg {
+                if kregs[k].is_none() {
+                    let n = (1..8).find(|n| kused & (1 << n) == 0).ok_or("inline assembly requires more registers than available")?;
+                    kused |= 1 << n;
+                    kregs[k] = Some(n);
+                }
+                // a clobber passes no value
+                if op.input.get().is_none() && op.output.get().is_none() {
+                    continue;
+                }
+            }
             let r = c.candidates().into_iter().find(|r| used & (1 << r.bit()) == 0).ok_or("inline assembly requires more registers than available")?;
             used |= 1 << r.bit();
             regs[k] = Some((r, Some(c)));
         }
         // operand values: inputs before the block, output places
         let mut ins: Vec<VReg> = Vec::new();
+        let mut in_ops: Vec<usize> = Vec::new();
         let mut in_regs: Vec<PReg> = Vec::new();
         let mut outs: Vec<(VReg, (Place, TyId), Rep, bool)> = Vec::new();
         let no_vec = arch == Arch::X64 && self.u.prog.session.options.target == "x86_64-unknown-none";
         let mut writes: u64 = clobber_abi_mask(arch, spec.options, format, reserved_x18, no_vec);
         let mut args: Vec<Arg> = Vec::with_capacity(ops.len());
         let mut labels: Vec<(String, ExprId)> = Vec::new();
+        // `kmov`s around the block: (opmask register, the operand, the value's bits) of each
+        // `kreg` input and output
+        let mut kmov_in: Vec<(u8, u32, u8)> = Vec::new();
+        let mut kmov_out: Vec<(u8, u32, u8)> = Vec::new();
         for (k, op) in ops.iter().enumerate() {
             match op.dir {
                 AsmDir::Label => {
@@ -525,7 +583,12 @@ impl<'a> Lcx<'a> {
             if naked {
                 return Err("naked_asm! takes only `const` and `sym` operands".to_string());
             }
-            let (r, class) = regs[k].unwrap();
+            let Some((r, class)) = regs[k] else {
+                // an opmask clobber: the template names the register itself, and no code keeps a
+                // value in one
+                args.push(Arg::Const(0));
+                continue;
+            };
             args.push(Arg::Reg(r));
             let vec = r.vec;
             let reads = matches!(op.dir, AsmDir::In | AsmDir::InOut | AsmDir::InLateOut);
@@ -542,8 +605,18 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 let v = self.lower_expr(x);
-                let vr = self.asm_in(v, t, rep, vec);
+                let mut vr = self.asm_in(v, t, rep, vec);
+                if let (Some(n), Rep::Int(bits, signed)) = (kregs[k], rep) {
+                    // kmovw reads 16 bits: a signed byte (kept sign-extended) goes in zero-extended
+                    if bits == 8 && signed {
+                        let d = self.f.vreg(Cls::I);
+                        self.emit(Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: false }), d, vr));
+                        vr = d;
+                    }
+                    kmov_in.push((n, k as u32, bits));
+                }
                 ins.push(vr);
+                in_ops.push(k);
                 in_regs.push(r);
                 in_ty = Some(rep);
             }
@@ -562,6 +635,9 @@ impl<'a> Lcx<'a> {
                     let place = self.lower_place(y);
                     let d = self.f.vreg(Self::asm_out_cls(rep, vec));
                     outs.push((d, place, rep, vec));
+                    if let (Some(n), Rep::Int(bits, _)) = (kregs[k], rep) {
+                        kmov_out.push((n, k as u32, bits));
+                    }
                 }
             }
         }
@@ -571,6 +647,21 @@ impl<'a> Lcx<'a> {
         let positional = ops.iter().take_while(|op| op.name.is_none() && !op.explicit).count() as u32;
         let tpl: Vec<&str> = templates.iter().map(String::as_str).collect();
         let mut pieces = rasm::parse_template(&tpl, &names, positional, ops.len() as u32, spec.options & ASM_RAW != 0)?;
+        let att = spec.options & ASM_ATT_SYNTAX != 0;
+        let kname = |n: u8| if att { format!("%k{n}") } else { format!("k{n}") };
+        // a `kreg` placeholder is its opmask register (the class takes no modifier)
+        for p in &mut pieces {
+            if let Piece::Op(k, m) = p {
+                let Some(n) = kregs[*k as usize] else { continue };
+                if ops[*k as usize].explicit {
+                    return Err("invalid asm template string: explicit register arguments cannot be used in the asm template".to_string());
+                }
+                if let Some(x) = m {
+                    return Err(format!("invalid asm template modifier `{}` for this register class", x));
+                }
+                *p = Piece::Text(kname(n));
+            }
+        }
         for p in &mut pieces {
             if let Piece::Op(k, m) = p {
                 let op = &ops[*k as usize];
@@ -591,6 +682,19 @@ impl<'a> Lcx<'a> {
                 if ops[*k as usize].dir == AsmDir::Label { *p = Piece::Text(format!(".Lrelax_asm_goto_{k}")); }
             }
         }
+        // the opmask values in from their general registers before the template, out after it
+        // (kmovw for 8 and 16 bits, AVX-512F; kmovd / kmovq, AVX-512BW)
+        let kmov = |n: u8, k: u32, bits: u8, into_k: bool| {
+            let (w, m) = match bits { 8 | 16 => ('w', 'e'), 32 => ('d', 'e'), _ => ('q', 'r') };
+            let (kr, gr) = (Piece::Text(kname(n)), Piece::Op(k, Some(m)));
+            let (dst, src) = if into_k { (kr, gr) } else { (gr, kr) };
+            let (first, second) = if att { (src, dst) } else { (dst, src) };
+            [Piece::Text(format!("\nkmov{w} ")), first, Piece::Text(", ".to_string()), second, Piece::Text("\n".to_string())]
+        };
+        if !kmov_in.is_empty() {
+            pieces = kmov_in.iter().flat_map(|&(n, k, bits)| kmov(n, k, bits, true)).chain(pieces).collect();
+        }
+        pieces.extend(kmov_out.iter().flat_map(|&(n, k, bits)| kmov(n, k, bits, false)));
         // `label` operands: RIR has no multi-successor asm, so the block ends in a stub that says how it
         // was left. Falling through sets a free register to 0, the stub of label k sets it to k + 1, and
         // a plain branch on that output reaches the label's block.
@@ -601,7 +705,6 @@ impl<'a> Lcx<'a> {
             writes |= 1 << r.bit();
             let at = args.len() as u32;
             args.push(Arg::Reg(r));
-            let att = spec.options & ASM_ATT_SYNTAX != 0;
             let set = |pieces: &mut Vec<Piece>, value: usize| {
                 match arch {
                     Arch::X64 if att => { pieces.push(Piece::Text(format!("\nmov ${value}, "))); pieces.push(Piece::Op(at, Some(c.default_modifier()))); }
@@ -619,7 +722,7 @@ impl<'a> Lcx<'a> {
             pieces.push(Piece::Text(".Lrelax_asm_goto_end:\n".to_string()));
             Some((r, self.f.vreg(Cls::I)))
         };
-        let out = rasm::assemble(arch, format, rasm::Kind::Inline, &pieces, &args, spec.options & ASM_ATT_SYNTAX != 0).map_err(|e| format!("asm!: {}", e))?;
+        let out = rasm::assemble(arch, format, rasm::Kind::Inline, &pieces, &args, att).map_err(|e| format!("asm!: {}", e))?;
         if out.sections.len() != 1 {
             return Err("asm!: an inline block has one section".to_string());
         }
@@ -665,7 +768,13 @@ impl<'a> Lcx<'a> {
             out_regs.push(r);
             rets.push(d);
         }
-        let block = AsmBlock { code, fixups, ins: in_regs, outs: out_regs, regs: used | writes, writes, opts };
+        // the disassembler reads only the host's instruction set
+        let host = arch == Arch::from(rasm::Arch::host());
+        if host && opts & R_PURE != 0 && opts & R_NOMEM != 0 && fixups.is_empty() && rasm::policy::is_speculatable(rasm::Arch::host(), &code) {
+            opts |= R_REGISTER_ONLY;
+        }
+        let mem = if host && !naked && self.closure_of.is_none() { self.asm_contract(&ops, &in_ops, &code, &fixups)? } else { AsmMemContract::default() };
+        let block = AsmBlock { code, fixups, ins: in_regs, outs: out_regs, regs: used | writes, writes, opts, mem };
         self.emit(Inst::Call(Callee::Asm(Box::new(block)), ins, rets));
         if naked {
             self.f.naked = true;
@@ -702,6 +811,62 @@ impl<'a> Lcx<'a> {
         }
         Ok(self.unit())
     }
+
+    /// The operand-region contract of a block in a fn that audits `allow_effect(inline_asm, ..)`:
+    /// its `reads`/`writes`/`nocapture` names become masks over the block's inputs, and the
+    /// block must keep to them.
+    fn asm_contract(&self, ops: &[AsmOp], in_ops: &[usize], code: &[u8], fixups: &[(u32, rasm::FixKind, relax_backend::rir::Sym)]) -> Result<AsmMemContract, String> {
+        use relax_types::effects::EffectBits;
+        let c = relax_types::effects::contract(&self.u.prog, self.b.def);
+        if !c.allow.contains(EffectBits::INLINE_ASM) {
+            return Ok(AsmMemContract::default());
+        }
+        let claim = c.asm.unwrap_or_default();
+        if in_ops.len() > 32 {
+            return Err("asm!: an audited `inline_asm` block takes at most 32 inputs".to_string());
+        }
+        let mask = |names: &[Box<str>]| -> Result<u32, String> {
+            let mut m = 0;
+            for n in names {
+                let mut known = self.b.locals.iter().any(|l| self.u.prog.syms.str(l.name) == &**n);
+                for (j, &k) in in_ops.iter().enumerate() {
+                    let named = ops[k].name.get().is_some_and(|id| self.ident_text(id) == &**n);
+                    let root = ops[k].input.get().and_then(|x| self.asm_root_local(x)).is_some_and(|li| self.u.prog.syms.str(self.b.locals[li as usize].name) == &**n);
+                    if named || root {
+                        m |= 1 << j;
+                        known = true;
+                    }
+                }
+                if !known {
+                    return Err(format!("asm!: `allow_effect(inline_asm, ..)` names `{n}`, which is neither an operand nor a local"));
+                }
+            }
+            Ok(m)
+        };
+        let mem = AsmMemContract {
+            present: true,
+            reads_mask: mask(&claim.reads)?,
+            writes_mask: mask(&claim.writes)?,
+            nocapture_mask: mask(&claim.nocapture)?,
+            bounded: !c.allow.contains(EffectBits::UNBOUNDED_LOOP),
+        };
+        let fixups: Vec<rasm::policy::Fixup> = fixups.iter().map(|&(at, kind, _)| rasm::policy::Fixup { at, kind, addend: 0, call: false }).collect();
+        rasm::policy::check_contract(rasm::Arch::host(), code, &fixups, &mem).map_err(|e| format!("asm!: this block breaks its audited `inline_asm` contract: {e}"))?;
+        Ok(mem)
+    }
+
+    /// The local an operand's value is taken from (`p`, `p.as_ptr()`, `&self.x`, `*q as usize`).
+    fn asm_root_local(&self, x: ExprId) -> Option<u32> {
+        match &self.ast().expr(x).kind() {
+            ExprKind::Path(_) => match self.b.res.get(&x.0) {
+                Some(Res::Local(li)) => Some(*li),
+                _ => None,
+            },
+            ExprKind::Paren(y) | ExprKind::Field(y, _) | ExprKind::TupleField(y, _) | ExprKind::Cast(y, _) | ExprKind::AddrOf(_, _, y)
+            | ExprKind::Unary(_, y) | ExprKind::Index(y, _) | ExprKind::MethodCall(y, _) => self.asm_root_local(*y),
+            _ => None,
+        }
+    }
 }
 
 /// The register of output `d` (outputs are pushed in operand order with their register).
@@ -717,4 +882,181 @@ fn regs_of(ops: &[AsmOp], regs: &[Option<(PReg, Option<Class>)>], d: VReg, outs:
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use relax_backend::rir::{AsmBlock, AsmMemContract, Callee, Inst, ASM_REGISTER_ONLY};
+
+    /// The RIR of `name` in `source` (one unit each, so one fn's error stays its own).
+    fn rir(source: &str, name: &str) -> Result<relax_backend::rir::Func, String> {
+        let (mut u, ids) = crate::jit::tests::unit_of("asm_contract", source, &[name], false);
+        let raw = crate::owner::call(crate::owner::Class::Program, || {
+            // SAFETY: the owner exclusively holds the uninstalled test unit.
+            unsafe { crate::jit::source_rir(&mut *u, ids[0]) }
+        });
+        std::mem::forget(u);
+        raw
+    }
+
+    /// The `asm!` blocks of `name` in `source`.
+    fn blocks(source: &str, name: &str) -> Result<Vec<AsmBlock>, String> {
+        Ok(rir(source, name)?.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+            Inst::Call(Callee::Asm(a), ..) => Some((**a).clone()),
+            _ => None,
+        }).collect())
+    }
+
+    #[test]
+    fn audited_blocks_carry_their_checked_contract() {
+        isolated_test!(audited_blocks_carry_their_checked_contract);
+        #[cfg(not(target_arch = "aarch64"))]
+        let (copy, store, twice, spin) = (
+            r#""mov {t}, qword ptr [{s}]", "mov qword ptr [{d}], {t}""#,
+            r#""mov qword ptr [{d}], {v}""#,
+            r#""mov {y}, {x}", "add {y}, {y}""#,
+            r#""2:", "dec {n}", "jnz 2b""#,
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (copy, store, twice, spin) = (
+            r#""ldr {t}, [{s}]", "str {t}, [{d}]""#,
+            r#""str {v}, [{d}]""#,
+            r#""add {y}, {x}, {x}""#,
+            r#""2:", "subs {n}, {n}, #1", "b.ne 2b""#,
+        );
+        let source = format!(r#"#![no_std]
+            #[makepad::allow_effect(inline_asm, reads(src), writes(dst), reason = "copies a word")]
+            pub unsafe fn copy(src: *const u64, dst: *mut u64) {{
+                asm!({copy}, s = in(reg) src, d = in(reg) dst, t = out(reg) _, options(nostack));
+            }}
+            #[makepad::allow_effect(inline_asm, reads(dst), reason = "claims no write")]
+            pub unsafe fn sneaky(dst: *mut u64, v: u64) {{
+                asm!({store}, d = in(reg) dst, v = in(reg) v, options(nostack));
+            }}
+            #[makepad::allow_effect(inline_asm, writes(nothing), reason = "names no operand")]
+            pub unsafe fn typo(dst: *mut u64, v: u64) {{
+                asm!({store}, d = in(reg) dst, v = in(reg) v, options(nostack));
+            }}
+            pub unsafe fn plain(dst: *mut u64, v: u64) {{
+                asm!({store}, d = in(reg) dst, v = in(reg) v, options(nostack));
+            }}
+            pub fn twice(x: u64) -> u64 {{
+                let y: u64;
+                unsafe {{ asm!({twice}, x = in(reg) x, y = lateout(reg) y, options(pure, nomem, nostack)); }}
+                y
+            }}
+            #[makepad::allow_effect(inline_asm, reason = "counts down")]
+            pub unsafe fn spin(n: u64) {{
+                asm!({spin}, n = inout(reg) n => _, options(nomem, nostack));
+            }}
+            #[makepad::allow_effect(inline_asm, unbounded_loop, reason = "counts down")]
+            pub unsafe fn spin_audited(n: u64) {{
+                asm!({spin}, n = inout(reg) n => _, options(nomem, nostack));
+            }}
+        "#);
+        let one = |name| blocks(&source, name).map(|b| { assert_eq!(b.len(), 1, "{name}"); b[0].clone() });
+        assert_eq!(one("copy").unwrap().mem, AsmMemContract { present: true, reads_mask: 0b01, writes_mask: 0b10, nocapture_mask: 0, bounded: true });
+        let refused = |name, why: &str| {
+            let e = one(name).unwrap_err();
+            assert!(e.contains(why), "{name}: {e}");
+        };
+        refused("sneaky", "contract names no `writes(..)` operand");
+        refused("typo", "`nothing`");
+        refused("spin", "branches backwards");
+        assert_eq!(one("plain").unwrap().mem, AsmMemContract::default(), "unaudited asm knows nothing");
+        let twice = one("twice").unwrap();
+        assert!(twice.opts & ASM_REGISTER_ONLY != 0 && !twice.mem.present);
+        let looped = one("spin_audited").unwrap().mem;
+        assert!(looped.present && !looped.bounded);
+    }
+
+    /// Why: AVX-512 kernels name zmm registers and pass masks in k registers. A `zmm_reg` operand
+    /// prints as its zmm register; a `kreg` operand as its opmask register, its value moved in
+    /// from its own general register before the template (kmov) and out to it after, so the
+    /// allocator never sees a k register. k0 is no operand; `kreg0` only clobbers.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn zmm_and_kreg_operands() {
+        isolated_test!(zmm_and_kreg_operands);
+        use relax_backend::asm::{dis, Arch};
+        use relax_backend::rir::{Conv, IntTy};
+        let source = r#"#![no_std]
+            pub fn not_mask(m: u16) -> u16 {
+                let r: u16;
+                unsafe { asm!("knotw {o}, {i}", i = in(kreg) m, o = out(kreg) r, options(pure, nomem, nostack)); }
+                r
+            }
+            pub fn wide_mask(m: u64) -> u64 {
+                let r: u64;
+                unsafe { asm!("kaddq {m}, {m}, {m}", m = inout(kreg) m => r, out("k7") _, options(pure, nomem, nostack)); }
+                r
+            }
+            pub fn explicit_mask(m: u32) {
+                unsafe { asm!("kortestd k3, k3", in("k3") m, options(nomem, nostack)); }
+            }
+            pub fn twice(x: u64) -> u64 {
+                let y: u64;
+                unsafe { asm!("vmovq {t:x}, {x}", "vpaddq {t}, {t}, {t}", "vmovq {y}, {t:x}", x = in(reg) x, y = out(reg) y, t = out(zmm_reg) _, options(pure, nomem, nostack)); }
+                y
+            }
+            pub fn half(v: f64) -> f64 {
+                let r: f64;
+                unsafe { asm!("vaddpd {r}, {v}, {v}", v = in(zmm_reg) v, r = lateout(zmm_reg) r, options(pure, nomem, nostack)); }
+                r
+            }
+            pub fn att_mask(m: u16) -> u16 {
+                let r: u16;
+                unsafe { asm!("knotw {i}, {o}", i = in(kreg) m, o = out(kreg) r, options(att_syntax, pure, nomem, nostack)); }
+                r
+            }
+            pub fn byte_mask(m: i8) -> i8 {
+                let r: i8;
+                unsafe { asm!("knotw {o}, {i}", i = in(kreg) m, o = out(kreg) r, options(pure, nomem, nostack)); }
+                r
+            }
+            pub fn k0(m: u16) { unsafe { asm!("", in("k0") m); } }
+            pub fn k0_class(m: u16) { unsafe { asm!("", in(kreg0) m); } }
+            pub fn modifier(m: u16) { unsafe { asm!("knotw {m:e}, {m}", m = in(kreg) m); } }
+            pub fn float_mask(m: f32) { unsafe { asm!("", in(kreg) m); } }
+        "#;
+        let text = |name| {
+            let b = blocks(source, name).unwrap();
+            assert_eq!(b.len(), 1, "{name}");
+            let lines: Vec<String> = dis::decode(Arch::X64, &b[0].code, 0).iter().map(|i| format!("{} {}", i.mnem, i.ops)).collect();
+            (b[0].clone(), lines)
+        };
+        let gpr = |r: relax_backend::asm::PReg, bits| {
+            let n = r.n as usize;
+            assert!(!r.vec && n < 16);
+            if bits == 32 { ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"][n] } else { ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"][n] }
+        };
+        let (b, lines) = text("not_mask");
+        assert_eq!(lines, [format!("kmovw k1, {}", gpr(b.ins[0], 32)), "knotw k2, k1".to_string(), format!("kmovw {}, k2", gpr(b.outs[0], 32))]);
+        assert_ne!(b.ins[0], b.outs[0]);
+        // 64 bits: kmovq; one general register for both directions; an explicit clobber of k7
+        let (b, lines) = text("wide_mask");
+        assert_eq!(b.ins, b.outs);
+        let r = gpr(b.ins[0], 64);
+        assert_eq!(lines, [format!("kmovq k1, {r}"), "kaddq k1, k1, k1".to_string(), format!("kmovq {r}, k1")]);
+        let (b, lines) = text("explicit_mask");
+        assert_eq!(lines, [format!("kmovd k3, {}", gpr(b.ins[0], 32)), "kortestd k3, k3".to_string()]);
+        // zmm_reg: the zmm name by default, `x` its xmm
+        let (_, lines) = text("twice");
+        assert!(lines[1].starts_with("vpaddq zmm0, zmm0, zmm0"), "{lines:?}");
+        let (b, lines) = text("half");
+        assert!(b.ins[0].vec && b.outs[0].vec && b.ins[0] != b.outs[0]);
+        assert_eq!(lines, [format!("vaddpd zmm{}, zmm{}, zmm{}", b.outs[0].n, b.ins[0].n, b.ins[0].n)]);
+        let (b, lines) = text("att_mask");
+        assert_eq!(lines, [format!("kmovw k1, {}", gpr(b.ins[0], 32)), "knotw k2, k1".to_string(), format!("kmovw {}, k2", gpr(b.outs[0], 32))]);
+        // kmovw reads 16 bits: a signed byte goes in zero-extended (-1i8 is k = 0x00ff, not 0xffff)
+        let f = rir(source, "byte_mask").unwrap();
+        let insts: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+        let Some(Inst::Call(Callee::Asm(_), ins, _)) = insts.iter().find(|i| matches!(i, Inst::Call(Callee::Asm(_), ..))) else { panic!("{insts:?}") };
+        assert!(insts.iter().any(|i| matches!(i, Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: false }), d, _) if *d == ins[0])), "{insts:?}");
+        for (name, why) in [("k0", "the k0 AVX mask register cannot be used as an operand"), ("k0_class", "`kreg0` can only be used as a clobber"),
+            ("modifier", "invalid asm template modifier `e`"), ("float_mask", "cannot be used with this register class")] {
+            let e = blocks(source, name).unwrap_err();
+            assert!(e.contains(why), "{name}: {e}");
+        }
+    }
 }

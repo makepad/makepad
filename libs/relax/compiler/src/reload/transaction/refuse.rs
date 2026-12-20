@@ -27,7 +27,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     if !staged_keeps.is_empty() {
         u.kept_old.retain(|s, _| !staged_keeps.contains(s));
         let fns = &u.fns;
-        crate::zone_alloc::kept_with(|| u.kept_at = u.kept_old.keys().filter_map(|&s| match fns[s as usize].key { FnKey::Closure(f, e, _) => Some((f, e)), _ => None }).collect());
+        crate::zone_alloc::kept_with(|| u.kept_at = u.kept_old.keys().filter_map(|&s| match *fns[s as usize].key() { FnKey::Closure(f, e, _) => Some((f, e)), _ => None }).collect());
     }
     // nothing installs: the running versions come back, and everything built from the
     // refused text is dropped (built again from the running text when needed)
@@ -44,6 +44,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     }
     recollect_impls(u, &removed_defs, scope.as_deref());
     restore_traits(u, &saved_traits, scope.as_deref());
+    if !added_defs.is_empty() || !removed_defs.is_empty() { u.advance_pool_types(); }
     let _ = redeclare(u, &redeclared, scope.as_deref());
     publish_reload(u, &news, full_inputs, scope.as_deref());
     if carry && !ctfe_relevant {
@@ -80,7 +81,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     trace_count("spcs_exemplars_evicted", evicted_exemplars.len());
     for &(l, p) in aliases_before.iter() {
         let (lf, pf) = (&u.fns[l as usize], &u.fns[p as usize]);
-        if lf.alias_of.is_none() && !lf.compiled && pf.compiled && pf.alias_of.is_none() && pf.build_err.is_none() && crate::stale::lookup(pf.code).is_none() {
+        if lf.alias_of().is_none() && !lf.is_compiled() && pf.is_compiled() && pf.alias_of().is_none() && pf.meta().build_err.is_none() && crate::stale::lookup(pf.code).is_none() {
             u.attach_alias(l, p);
         }
     }
@@ -89,9 +90,9 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     invalidated.extend((journal_start..u.fns.len()).map(|i| i as u32));
     for id in invalidated {
         let f = &mut u.fns[id as usize];
-        f.rir = None;
-        f.build_err = None;
-        f.spec = None;
+        f.meta_mut().rir = None;
+        f.meta_mut().build_err = None;
+        f.meta_mut().spec = None;
         u.reload_errors.remove(&id);
         u.reload_specs.remove(&id);
         // (a body of the refused text; one of an older version stays: that version's closures

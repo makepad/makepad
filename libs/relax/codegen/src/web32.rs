@@ -261,6 +261,16 @@ pub fn transform(f: &mut Func, c: &Cfg, sym_class: u64) -> Result<(), String> {
                     insts.push(Inst::VStoreX(a, x, sh, o, s));
                     pos.push(p);
                 }
+                Inst::VMaskLoad(d, a, o, w, m) => {
+                    let a = mask(f, &mut insts, &mut pos, a);
+                    insts.push(Inst::VMaskLoad(d, a, o, w, m));
+                    pos.push(p);
+                }
+                Inst::VMaskStore(a, o, s, w, m) => {
+                    let a = mask(f, &mut insts, &mut pos, a);
+                    insts.push(Inst::VMaskStore(a, o, s, w, m));
+                    pos.push(p);
+                }
                 Inst::VGather(d, a, x) => {
                     let a = mask(f, &mut insts, &mut pos, a);
                     insts.push(Inst::VGather(d, a, x));

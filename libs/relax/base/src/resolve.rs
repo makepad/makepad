@@ -396,13 +396,13 @@ struct GitDeps {
 }
 
 pub struct Resolver {
-    ws: std::rc::Rc<Workspace>,
+    ws: std::sync::Arc<Workspace>,
     git: std::cell::RefCell<GitDeps>,
     offline: bool,
     /// the workspaces that path packages outside `ws` (or excluded from it) inherit from: cargo
     /// resolves `workspace = true` against the package's OWN workspace root (find_root), not the
     /// root of the graph being built; by root dir
-    owners: HashMap<String, std::rc::Rc<Workspace>>,
+    owners: HashMap<String, std::sync::Arc<Workspace>>,
     /// crates-io's replacement (a vendored directory or a git repository) and the config file
     /// that names it
     vendor: Option<(Vendor, String)>,
@@ -422,16 +422,208 @@ pub struct Resolver {
     metadata: bool,
 }
 
-fn read_toml(path: &str) -> Result<TomlTable, String> {
-    let text = inputs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
-    parse_toml(&text).map(|d| d.root).map_err(|e| e.in_file(path))
+// ---- the manifests a resolve read, kept for the next one in this process
+//
+// A resident host resolves again at every launch (MakepadOS's JIT starts each app as a child
+// domain, a live session restarts in place), and one resolve reads the workspace's manifests more
+// than once (find_root's membership walk, find_member, the graph, the profile). Each manifest and
+// Cargo.lock is kept by path with its text and its parse (made when first asked for). Nothing
+// derived from more than a file's bytes is kept: target discovery and inheritance are worked out
+// again each time. A kept file is used:
+// - after a read that gives the same bytes: the parse is saved;
+// - without a read while what it was read under holds: the host's source fence over it
+//   ([`set_source_fence`]) has not moved, or (unix) its stamp is unchanged where that stamp tells
+//   every later write apart (see `DiskStamp::witnesses`). Either only for bytes a read of the disk
+//   file gives too (not a held landing's), never while reads are logged or traced (every read is
+//   noted there), never under a VFS mount.
+
+/// A host's revision of its source folders (MakepadOS: the store's source generation and the
+/// overlay's write counter), None while it cannot say.
+pub type SourceVersions = fn() -> Option<(u64, u64)>;
+
+/// The fence over the host's source folders: (install number, roots, revision).
+static SOURCE_FENCE: std::sync::RwLock<Option<(u64, Vec<String>, SourceVersions)>> = std::sync::RwLock::new(None);
+
+/// A host whose source folders change only through a revision it can read installs it before it
+/// resolves: a file under `roots` that one revision read is the same file while the revision holds
+/// (the folders' stamps alone cannot say so where an image gives every file one fixed time).
+/// Without a fence every kept file is checked by its stamp, or read again.
+pub fn set_source_fence(roots: &[&str], read: SourceVersions) {
+    let _k = crate::zone_alloc::kept();
+    let mut fence = SOURCE_FENCE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let install = fence.as_ref().map_or(0, |f| f.0 + 1);
+    *fence = Some((install, roots.iter().map(|r| normalize(r)).collect(), read));
+}
+
+/// The fence's revision over `path` (with its install number), None when no fence covers it.
+pub fn source_fence(path: &str) -> Option<(u64, (u64, u64))> {
+    let (install, read) = {
+        let fence = SOURCE_FENCE.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (install, roots, read) = fence.as_ref()?;
+        // A relative disk path may be rooted outside the source trees.
+        let path = crate::vfs::normalize_path(path);
+        roots.iter().any(|r| crate::vfs::is_under_normalized(&path, r)).then_some((*install, *read))?
+    };
+    read().map(|v| (install, v))
+}
+
+/// A regular file's disk identity and times: (seconds, nanoseconds) since the epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DiskStamp {
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    file: (u64, u64),
+}
+
+impl DiskStamp {
+    fn of(path: &str) -> Option<DiskStamp> {
+        let m = std::fs::metadata(path).ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (changed, file) = {
+            use std::os::unix::fs::MetadataExt;
+            ((m.ctime(), m.ctime_nsec()), (m.dev(), m.ino()))
+        };
+        // no change time or inode to tell a rewritten or replaced file apart: a zero change time
+        // is never settled, so no stamp witnesses a file here
+        #[cfg(not(unix))]
+        let (changed, file) = ((0, 0), (0, 0));
+        Some(DiskStamp { len: m.len(), modified: since_epoch(m.modified().ok()?), changed, file })
+    }
+
+    /// Whether every later write of the file changes this stamp: both times have a sub-second part
+    /// (a clock that tells writes apart; an image's fixed time and a second-granular one have none)
+    /// and lie at least 2 s before `now` (a rewrite of equal size within one clock tick keeps them).
+    fn witnesses(&self, now: (i64, i64)) -> bool {
+        let settled = |(s, ns): (i64, i64)| ns != 0 && (s.saturating_add(2), ns) <= now;
+        settled(self.modified) && settled(self.changed)
+    }
+}
+
+/// (seconds, nanoseconds) since the epoch; (0, 0) before it (never settled).
+fn since_epoch(t: std::time::SystemTime) -> (i64, i64) {
+    t.duration_since(std::time::UNIX_EPOCH).map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+}
+
+fn now() -> (i64, i64) {
+    since_epoch(std::time::SystemTime::now())
+}
+
+/// Why a kept file is the file without reading it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Witness {
+    Fence(u64, (u64, u64)),
+    Disk(DiskStamp),
+}
+
+impl Witness {
+    fn holds(&self, path: &str) -> bool {
+        match *self {
+            Witness::Fence(install, revision) => source_fence(path) == Some((install, revision)),
+            Witness::Disk(stamp) => DiskStamp::of(path) == Some(stamp),
+        }
+    }
+}
+
+/// A file as a resolve read it: its text, its parse when one was asked for, and what witnesses it.
+struct Known {
+    text: std::sync::Arc<str>,
+    parsed: std::sync::OnceLock<Result<std::sync::Arc<TomlTable>, String>>,
+    witness: Option<Witness>,
+}
+
+impl Known {
+    fn toml(&self, path: &str) -> Result<std::sync::Arc<TomlTable>, String> {
+        self.parsed.get_or_init(|| {
+            let _k = crate::zone_alloc::kept();
+            parse_toml(&self.text).map(|d| std::sync::Arc::new(d.root)).map_err(|e| e.in_file(path))
+        }).clone()
+    }
+}
+
+/// The files resolves read, by path.
+static KNOWN: std::sync::RwLock<BTreeMap<String, std::sync::Arc<Known>>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// A workspace with the parses of the Cargo.toml and Cargo.lock it was made from.
+type MadeWorkspace = (std::sync::Arc<TomlTable>, Option<std::sync::Arc<TomlTable>>, std::sync::Arc<Workspace>);
+
+/// Workspaces by root.
+static WORKSPACES: std::sync::Mutex<BTreeMap<String, MadeWorkspace>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The file at `path` as a read gives it now: the kept one when a witness says it is unchanged,
+/// else read (through the VFS and the unit-graph recorder, as every resolve read goes).
+fn known(path: &str) -> std::io::Result<std::sync::Arc<Known>> {
+    known_with(path, now)
+}
+
+/// `known` with the clock that tells a stamp settled.
+fn known_with(path: &str, clock: fn() -> (i64, i64)) -> std::io::Result<std::sync::Arc<Known>> {
+    let kept = KNOWN.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(path).cloned();
+    let unread = !crate::vfs::recording() && !crate::why::enabled() && !crate::vfs::is_virtual(path);
+    if let Some(k) = kept.as_ref().filter(|k| unread && k.witness.is_some_and(|w| w.holds(path))) {
+        // the stamp the unit-graph recorder takes of a read (a witnessed file is settled: it
+        // needs no content witness there)
+        inputs::is_file(path);
+        return Ok(k.clone());
+    }
+    // Taking a stamp on the host's packed sources can inflate the object.
+    // A revision change during the read also retires the witness outright.
+    let fence = if unread { source_fence(path) } else { None };
+    let stamp = if unread && fence.is_none() { DiskStamp::of(path) } else { None };
+    let text = match inputs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            KNOWN.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path);
+            return Err(e);
+        }
+    };
+    // unchanged across the read, and the disk file's bytes (no held or redirected read)
+    let fence = fence.filter(|&f| source_fence(path) == Some(f));
+    let stamp = stamp.filter(|s| s.witnesses(clock()) && DiskStamp::of(path) == Some(*s));
+    let witness = if (fence.is_some() || stamp.is_some()) && std::fs::read(path).is_ok_and(|b| b == text.as_bytes()) {
+        fence.map(|(install, revision)| Witness::Fence(install, revision)).or(stamp.map(Witness::Disk))
+    } else {
+        None
+    };
+    let _k = crate::zone_alloc::kept();
+    let k = std::sync::Arc::new(match kept.filter(|k| *k.text == *text) {
+        Some(same) => Known { text: same.text.clone(), parsed: same.parsed.clone(), witness },
+        None => Known { text: text.into(), parsed: std::sync::OnceLock::new(), witness },
+    });
+    KNOWN.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_string(), k.clone());
+    Ok(k)
+}
+
+fn read_toml(path: &str) -> Result<std::sync::Arc<TomlTable>, String> {
+    known(path).map_err(|e| format!("{}: {}", path, e))?.toml(path)
+}
+
+/// A manifest's text (`read_toml`'s file, kept alike).
+fn read_text(path: &str) -> std::io::Result<std::sync::Arc<str>> {
+    known(path).map(|k| k.text.clone())
 }
 
 impl Workspace {
-    fn load(root: &str) -> Result<Workspace, String> {
+    /// The workspace at `root`: the one made from the same parses of its Cargo.toml and Cargo.lock
+    /// when a resolve made it before (`known`: the same bytes give the same parse).
+    fn load(root: &str) -> Result<std::sync::Arc<Workspace>, String> {
         let root = normalize(root);
         inputs::record_toolchain(&root);
         let t = read_toml(&format!("{}/Cargo.toml", root))?;
+        let l = read_toml(&format!("{}/Cargo.lock", root)).ok();
+        let same = |(mt, ml, _): &MadeWorkspace| {
+            std::sync::Arc::ptr_eq(mt, &t) && match (ml, &l) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+        };
+        if let Some(ws) = WORKSPACES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&root).filter(|e| same(e)) {
+            return Ok(ws.2.clone());
+        }
+        let _k = crate::zone_alloc::kept();
         let w = table(&t, "workspace").cloned().unwrap_or_default();
         let mut patches = HashMap::new();
         if let Some(p) = table(&t, "patch") {
@@ -460,7 +652,7 @@ impl Workspace {
         let mut lock_git = Vec::new();
         let mut lock_pkgs = Vec::new();
         let mut lock_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-        if let Ok(l) = read_toml(&format!("{}/Cargo.lock", root)) {
+        if let Some(l) = &l {
             if let Some(pkgs) = l.get("package").and_then(|p| p.as_array_of_tables()) {
                 for p in pkgs {
                     let src = s(p, "source");
@@ -481,19 +673,21 @@ impl Workspace {
                 }
             }
         }
-        Ok(Workspace {
+        let ws = std::sync::Arc::new(Workspace {
             root_package: table(&t, "package").is_some(),
             members: strs(&w, "members"),
             excludes: strs(&w, "exclude").iter().map(|e| join(&root, e)).collect(),
             ws_deps: table(&w, "dependencies").cloned().unwrap_or_default(),
             ws_package: table(&w, "package").cloned().unwrap_or_default(),
-            root,
+            root: root.clone(),
             patches,
             lock,
             lock_git,
             lock_pkgs,
             lock_by_name,
-        })
+        });
+        WORKSPACES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root, (t, l, ws.clone()));
+        Ok(ws)
     }
 
     /// Member directories: the `members` entries with `*` segments expanded (folders only).
@@ -599,7 +793,7 @@ impl Resolver {
         let git = std::cell::RefCell::new(GitDeps { places: git, pins: None, mounts: Vec::new(), found: HashMap::new() });
         let home = std::env::var("CARGO_HOME").ok().or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.cargo", h))).unwrap_or_default();
         let registry_src = format!("{}/registry/src", home);
-        Ok(Resolver { ws: std::rc::Rc::new(Workspace::load(&find_root(dir)?)?), git, offline, owners: HashMap::new(), vendor: vendor_dir(dir)?, registry_src, fetched: Default::default(), manifests: Vec::new(), by_dir: HashMap::new(), cfg: crate::cfg::CfgSet::host(sess, &[]), // a check resolves C-compiling packages too: their scripts are not run without --allow-c
+        Ok(Resolver { ws: Workspace::load(&find_root(dir)?)?, git, offline, owners: HashMap::new(), vendor: vendor_dir(dir)?, registry_src, fetched: Default::default(), manifests: Vec::new(), by_dir: HashMap::new(), cfg: crate::cfg::CfgSet::host(sess, &[]), // a check resolves C-compiling packages too: their scripts are not run without --allow-c
             // (unitgraph::run_build_scripts) and a check links nothing (`const_fuel` is check-only)
             allow_c: sess.options.allow_c || sess.options.const_fuel, metadata: false })
     }
@@ -755,14 +949,14 @@ impl Resolver {
     /// (a fixture workspace's path dependency on an in-tree makepad crate). Registry packages are
     /// published normalized (nothing left to inherit); a git package inherits from the workspace
     /// of its own repository (found as cargo finds it, not above the repository's root).
-    fn inherits_from(&mut self, dir: &str, source: &Source) -> Result<std::rc::Rc<Workspace>, String> {
+    fn inherits_from(&mut self, dir: &str, source: &Source) -> Result<std::sync::Arc<Workspace>, String> {
         if let Source::Git(_) = source {
             let ceiling = self.git.borrow().mounts.iter().find(|m| dir == m.1 || dir.starts_with(&format!("{}/", m.1))).map(|m| m.1.clone());
             let root = find_root_in(dir, ceiling.as_deref())?;
             if let Some(w) = self.owners.get(&root) {
                 return Ok(w.clone());
             }
-            let w = std::rc::Rc::new(Workspace::load(&root)?);
+            let w = Workspace::load(&root)?;
             self.owners.insert(root, w.clone());
             return Ok(w);
         }
@@ -774,7 +968,7 @@ impl Resolver {
         let root = find_root(dir)?;
         if root == self.ws.root { return Ok(self.ws.clone()); }
         if let Some(w) = self.owners.get(&root) { return Ok(w.clone()); }
-        let w = std::rc::Rc::new(Workspace::load(&root)?);
+        let w = Workspace::load(&root)?;
         self.owners.insert(root, w.clone());
         Ok(w)
     }
@@ -1120,11 +1314,11 @@ impl Resolver {
             let dir = if rel.is_empty() { root.clone() } else { format!("{}/{}", root, rel) };
             let path = format!("{}/Cargo.toml", dir);
             // parsed only when the text names the package
-            let Ok(text) = inputs::read_to_string(&path) else { continue };
-            if !text.contains(package) {
+            let Ok(k) = known(&path) else { continue };
+            if !k.text.contains(package) {
                 continue;
             }
-            let Ok(t) = parse_toml(&text).map(|d| d.root) else { continue };
+            let Ok(t) = k.toml(&path) else { continue };
             let Some(pkg) = table(&t, "package") else { continue };
             if s(pkg, "name").as_deref() == Some(package) {
                 found = Some(dir);
@@ -1239,7 +1433,7 @@ impl Resolver {
         let needle = format!("\"{}\"", package);
         for d in &queue {
             let path = format!("{}/Cargo.toml", d);
-            if inputs::read_to_string(&path).is_ok_and(|t| t.contains(&needle)) {
+            if read_text(&path).is_ok_and(|t| t.contains(&needle)) {
                 match self.load(d, Source::Path) {
                     Ok(i) if self.manifests[i].name == package => return Ok(i),
                     Ok(_) => {}
@@ -1505,7 +1699,7 @@ fn checkout_manifests(root: &str) -> Result<Vec<String>, String> {
 /// and mounted as git dependencies are (their package ids stay crates-io's, as cargo keeps the
 /// replaced source's ids). Another replacement kind (a registry) is an error.
 fn vendor_dir(dir: &str) -> Result<Option<(Vendor, String)>, String> {
-    let mut configs: Vec<(String, TomlTable)> = Vec::new();
+    let mut configs: Vec<(String, std::sync::Arc<TomlTable>)> = Vec::new();
     let mut cur = Some(normalize(dir));
     while let Some(d) = cur {
         for f in ["config.toml", "config"] {
@@ -1551,7 +1745,8 @@ pub fn target_dir(dir: &str) -> Result<String, String> {
         }
     }
     for (d, path) in cargo_config_files(dir) {
-        if let Some(t) = table(&read_toml(&path)?, "build").and_then(|b| s(b, "target-dir")) {
+        let config = read_toml(&path)?;
+        if let Some(t) = table(&config, "build").and_then(|b| s(b, "target-dir")) {
             return Ok(join(&d, &t));
         }
     }
@@ -1589,11 +1784,16 @@ pub fn cargo_config_files(dir: &str) -> Vec<(String, String)> {
 /// config: the nearest file's value wins, a `{ value, force, relative }` entry merges field by
 /// field, and a string in one file against a table in another is an error. A `relative` value is
 /// joined to the folder of the file its `value` comes from (Path::join: unnormalized, an absolute
-/// value stands). An entry applies when it is `force`d or the process environment lacks the
-/// variable. CARGO_HOME, RUSTUP_HOME and RUSTUP_TOOLCHAIN may not be set there. Nor are Relax's
-/// own names (`RELAX_*`, progenv `reserved`): a repository's configuration does not set what a
-/// Relax host or a build script's host reads, such as its trust settings; each is left out and
-/// named in the second list (`<file>: [env] `<name>``), for the run to say so.
+/// value stands). Each name comes with the value a crate and a build script read: a `force`d
+/// entry's, else the process environment's when it sets the variable (cargo leaves such an entry
+/// to the inherited environment), else the entry's. One environment is one list, whether a
+/// variable came from the configuration or from a parent process that applied it (a launcher
+/// running under Relax hands its program's `[env]` on). A process value that is not Unicode is no
+/// entry: a read finds it in the process environment. CARGO_HOME, RUSTUP_HOME and
+/// RUSTUP_TOOLCHAIN may not be set there. Nor are Relax's own names (`RELAX_*`, progenv
+/// `reserved`): a repository's configuration does not set what a Relax host or a build script's
+/// host reads, such as its trust settings; each is left out and named in the second list
+/// (`<file>: [env] `<name>``), for the run to say so.
 pub fn cargo_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<String>), String> {
     // a plain string, or the table's (value and its file's folder, force, relative)
     enum Entry { Plain(String), Options(Option<(String, String)>, Option<bool>, Option<bool>) }
@@ -1650,7 +1850,14 @@ pub fn cargo_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<String>), Stri
                 (value, force == Some(true))
             }
         };
-        if force || std::env::var_os(&k).is_none() { out.push((k, value)); }
+        let value = match std::env::var_os(&k) {
+            Some(own) if !force => match own.into_string() {
+                Ok(own) => own,
+                Err(_) => continue,
+            },
+            _ => value,
+        };
+        out.push((k, value));
     }
     Ok((out, ignored))
 }
@@ -1782,7 +1989,7 @@ pub struct Profile {
     /// (package name, version or any, overrides)
     named: Vec<(String, Option<String>, ChecksSet)>,
     /// the workspace, for whether a package is a member (`package."*"`): read when first asked
-    ws: std::cell::OnceCell<Option<Workspace>>,
+    ws: std::cell::OnceCell<Option<std::sync::Arc<Workspace>>>,
 }
 
 /// The profile `name` of the workspace that the start folder `dir` belongs to (find_root).
@@ -1796,12 +2003,14 @@ pub fn profile(dir: &str, name: &str) -> Result<Profile, String> {
     // the `[profile]` tables, the highest precedence first: the config files', then the manifest's
     let mut files: Vec<(String, TomlTable)> = Vec::new();
     for (_, path) in cargo_config_files(dir) {
-        if let Some(p) = table(&read_toml(&path)?, "profile") {
+        let config = read_toml(&path)?;
+        if let Some(p) = table(&config, "profile") {
             files.push((path, p.clone()));
         }
     }
     if manifest_above {
-        if let Some(p) = table(&read_toml(&manifest)?, "profile") {
+        let t = read_toml(&manifest)?;
+        if let Some(p) = table(&t, "profile") {
             files.push((manifest, p.clone()));
         }
     }
@@ -2764,6 +2973,7 @@ pub fn cargo_metadata(sess: &std::sync::Arc<crate::Session>, dir: &str, flags: &
     use crate::diag::quote as q;
     let (mut manifest, mut platform) = (None, None);
     let (mut offline, mut no_deps) = (false, false);
+    let mut features = parse_flags(&[])?;
     let mut i = 0;
     while i < flags.len() {
         let arg = flags[i].as_str();
@@ -2785,6 +2995,7 @@ pub fn cargo_metadata(sess: &std::sync::Arc<crate::Session>, dir: &str, flags: &
             "--offline" | "--frozen" if inline.is_none() => offline = true,
             "--locked" if inline.is_none() => {}
             "--no-deps" if inline.is_none() => no_deps = true,
+            "--all-features" if inline.is_none() => features.all_features = true,
             _ => return Err(format!("metadata: unsupported argument {arg:?}")),
         }
         i += 1;
@@ -2811,15 +3022,7 @@ pub fn cargo_metadata(sess: &std::sync::Arc<crate::Session>, dir: &str, flags: &
     r.allow_c = true;
     if let Some(t) = &platform {
         use crate::options::CheckTarget as C;
-        r.cfg = match C::from_triple(t).ok_or_else(|| format!("metadata: unsupported --filter-platform {t:?}"))? {
-            C::MacosArm64 => crate::cfg::CfgSet::macos_arm64(sess, &[]),
-            C::LinuxX64 => crate::cfg::CfgSet::linux_x64(sess, &[]),
-            C::WindowsX64 => crate::cfg::CfgSet::windows_x64(sess, &[]),
-            C::AndroidArm64 => crate::cfg::CfgSet::android_arm64(sess, &[]),
-            C::IosArm64 => crate::cfg::CfgSet::ios_arm64(sess, &[]),
-            C::Web(w) => crate::cfg::CfgSet::web(sess, w, &[]),
-            C::Host => unreachable!("from_triple names a target"),
-        };
+        r.cfg = crate::cfg::CfgSet::for_target(sess, C::from_triple(t).ok_or_else(|| format!("metadata: unsupported --filter-platform {t:?}"))?, &[]);
     }
     let root = if current.contains_key("package") { Some(r.load(&start, Source::Path)?) } else { None };
     // As in Workspace::has_member, membership follows every in-workspace path dependency,
@@ -2845,7 +3048,8 @@ pub fn cargo_metadata(sess: &std::sync::Arc<crate::Session>, dir: &str, flags: &
         for &p in &members {
             let k = (p, false);
             f.activate(k)?;
-            f.work.push((k, Req::Feature("default".to_string())));
+            let m = &f.r.manifests[p];
+            f.work.extend(feature_requests(&m.features, &m.implicit_features(), &features).into_iter().map(|req| (k, req)));
         }
         f.run()?;
         f.nodes
@@ -3485,6 +3689,33 @@ extra = []
         let _ = std::fs::remove_dir_all(&bad);
     }
 
+    /// `cargo metadata` lists the packages its features reach: an optional dependency only with
+    /// `--all-features`, which turns on every member's explicit and implicit features.
+    #[test]
+    fn metadata_all_features_reaches_optional_dependencies() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let package = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}");
+        let root = tree("metadata-all-features", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\nexclude = [\"deps\"]\n"),
+            ("app/Cargo.toml", &package("app", "[features]\ntools = [\"dep:named\"]\n[dependencies]\nnamed = { path = \"../deps/named\", optional = true }\nimplicit = { path = \"../deps/implicit\", optional = true }\n")),
+            ("app/src/lib.rs", ""),
+            ("deps/named/Cargo.toml", &package("named", "")),
+            ("deps/named/src/lib.rs", ""),
+            ("deps/implicit/Cargo.toml", &package("implicit", "")),
+            ("deps/implicit/src/lib.rs", ""),
+        ]);
+        let listed = |flags: &[&str]| {
+            let flags: Vec<String> = ["--format-version", "1", "--offline"].iter().chain(flags).map(|f| f.to_string()).collect();
+            let m = crate::json::parse(cargo_metadata(sess, &format!("{root}/app"), &flags).unwrap().as_bytes()).unwrap();
+            m.get("packages").unwrap().arr().iter().map(|p| p.get("name").unwrap().str().to_string()).collect::<BTreeSet<_>>()
+        };
+        assert_eq!(listed(&[]), BTreeSet::from(["app".into()]), "the default features reach no optional dependency");
+        assert_eq!(listed(&["--all-features"]), BTreeSet::from(["app".into(), "implicit".into(), "named".into()]));
+        let refused = cargo_metadata(sess, &root, &["--all-features=yes".into()]).unwrap_err();
+        assert!(refused.contains("--all-features=yes"), "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn tree(name: &str, files: &[(&str, &str)]) -> String {
         let root = std::env::temp_dir().join(format!("relax-resolve-{}-{}", name, std::process::id()));
         for (p, text) in files {
@@ -3972,6 +4203,97 @@ extra = []
         // a package without a workspace table that no workspace above holds
         assert_eq!(find_root(&format!("{root}/solo")).unwrap(), normalize(&format!("{root}/solo")));
         assert!(units(sess, &format!("{root}/solo"), "solo").iter().any(|n| n == "solo"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// The next resolve in a process uses what the last one read: the same unit graph while nothing
+    /// changed, unread under an unmoved source fence; and at once the graph of the edited files
+    /// after an edit of the workspace's Cargo.toml, its Cargo.lock or a member's Cargo.toml (each
+    /// of equal length), the graph a first resolve of the edited tree gives.
+    #[test]
+    fn kept_manifests_give_the_same_graph_until_an_edit() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let lib = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\none = []\ntwo = []\n";
+        let dep = |v: &str| format!("[package]\nname = \"dep\"\nversion = \"{v}\"\nedition = \"2021\"\n");
+        let lock = |v: &str| format!("version = 3\n\n[[package]]\nname = \"dep\"\nversion = \"{v}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+        let files = |ws: &str, lock: &str, lib: &str| vec![
+            ("Cargo.toml".to_string(), ws.to_string()),
+            ("Cargo.lock".to_string(), lock.to_string()),
+            (".cargo/config.toml".to_string(), "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"vendor\"\n".to_string()),
+            ("app/Cargo.toml".to_string(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nlib = { workspace = true }\ndep = \">=1, <3\"\n".to_string()),
+            ("app/src/main.rs".to_string(), "fn main() {}\n".to_string()),
+            ("lib/Cargo.toml".to_string(), lib.to_string()),
+            ("lib/src/lib.rs".to_string(), String::new()),
+            ("vendor/dep-1.0.0/Cargo.toml".to_string(), dep("1.0.0")),
+            ("vendor/dep-1.0.0/src/lib.rs".to_string(), String::new()),
+            ("vendor/dep-2.0.0/Cargo.toml".to_string(), dep("2.0.0")),
+            ("vendor/dep-2.0.0/src/lib.rs".to_string(), String::new()),
+        ];
+        let ws = "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"lib\"]\n[workspace.dependencies]\nlib = { path = \"lib\", features = [\"one\"] }\n";
+        let make = |name: &str, files: &[(String, String)]| tree(name, &files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+        let root = make("kept", &files(ws, &lock("1.0.0"), lib));
+        let graph = |root: &str| unit_graph(sess, root, "app", &[]).unwrap_or_else(|e| panic!("{root}: {e}")).to_json().replace(&normalize(root), "<root>");
+        let under = format!("{}/", normalize(&root));
+        let kept = || KNOWN.read().unwrap().iter().filter(|(p, _)| p.starts_with(&under)).map(|(p, k)| (p.clone(), k.clone())).collect::<Vec<_>>();
+        let same = |a: &[(String, std::sync::Arc<Known>)], b: &[(String, std::sync::Arc<Known>)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0 && std::sync::Arc::ptr_eq(&x.1, &y.1))
+        };
+        // read under a source fence, then unread while it holds
+        set_source_fence(&[&root], || Some((1, FENCE.load(std::sync::atomic::Ordering::SeqCst))));
+        assert!(source_fence(&format!("{root}/app/Cargo.toml")).is_some());
+        assert!(source_fence(&format!("{root}-other/Cargo.toml")).is_none());
+        assert!(source_fence(&format!("{root}/../outside/Cargo.toml")).is_none());
+        if let Some(relative) = root.strip_prefix('/') { assert!(source_fence(relative).is_none()); }
+        let first = graph(&root);
+        assert!(first.contains(r#""features":["one"]"#) && first.contains("dep-1.0.0/src/lib.rs") && first.contains("/lib#0.1.0\""), "{first}");
+        let before = kept();
+        assert!(before.len() >= 6 && before.iter().all(|(_, k)| matches!(k.witness, Some(Witness::Fence(..)))), "every manifest is witnessed by the fence");
+        assert_eq!(graph(&root), first, "the fence holds: the same graph");
+        assert!(same(&before, &kept()), "the fence holds: no manifest read again");
+        // each edit, with the fence moved by it and then without a fence (read and compared),
+        // against a first resolve of the edited tree
+        let edits = [
+            files(&ws.replace("[\"one\"]", "[\"two\"]"), &lock("1.0.0"), lib),
+            files(&ws.replace("[\"one\"]", "[\"two\"]"), &lock("2.0.0"), lib),
+            files(&ws.replace("[\"one\"]", "[\"two\"]"), &lock("2.0.0"), &lib.replace("0.1.0", "0.2.0")),
+        ];
+        for (i, edited) in edits.iter().enumerate() {
+            let fenced = i < 2;
+            if !fenced { set_source_fence(&[], || None); }
+            let changed = edited.iter().find(|(p, t)| std::fs::read_to_string(format!("{root}/{p}")).unwrap() != *t).unwrap();
+            std::fs::write(format!("{root}/{}", changed.0), &changed.1).unwrap();
+            if fenced { FENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+            let fresh = make(&format!("kept-fresh-{i}"), edited);
+            assert_eq!(graph(&root), graph(&fresh), "after the edit of {} (fence: {fenced}): the edited tree's graph", changed.0);
+            let _ = std::fs::remove_dir_all(&fresh);
+        }
+        let last = graph(&root);
+        assert!(last.contains(r#""features":["two"]"#) && last.contains("dep-2.0.0/src/lib.rs") && last.contains("/lib#0.2.0\""), "{last}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A kept file whose stamp is settled and fine-grained is used unread while the stamp holds; a
+    /// rewrite of equal length under its old modification time still shows (its change time).
+    #[cfg(unix)]
+    #[test]
+    fn a_settled_stamp_witnesses_a_kept_file() {
+        let root = tree("stamp-witness", &[("Cargo.toml", "[package]\nname = \"a\"\n")]);
+        let path = format!("{}/Cargo.toml", normalize(&root));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600) + std::time::Duration::from_nanos(123_456_789);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        // with the real clock its change time is too new: read and compared
+        assert!(known(&path).unwrap().witness.is_none(), "a just-changed file is no witness of itself");
+        let later = || (i64::MAX >> 1, 1);
+        let first = known_with(&path, later).unwrap();
+        assert!(matches!(first.witness, Some(Witness::Disk(_))), "a settled, fine-grained stamp witnesses the file");
+        assert!(std::sync::Arc::ptr_eq(&first, &known_with(&path, later).unwrap()), "an unchanged stamp: the kept file, unread");
+        // past the filesystem's change-time tick, an equal-length rewrite under the old modification time
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "[package]\nname = \"b\"\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert_eq!(&*known_with(&path, later).unwrap().text, "[package]\nname = \"b\"\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -548,6 +548,17 @@ pub(crate) fn is_active(owner: u64) -> bool {
     STACK.with(|s| s.borrow().top_for(owner).is_some())
 }
 
+/// Decoding declarations must not capture the calling body's scratch frame.
+/// Leave the stack in place so already borrowed entries keep their addresses.
+pub(crate) fn permanent<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) { ACTIVE_OWNER.with(|c| c.set(self.0)); }
+    }
+    let _restore = Restore(ACTIVE_OWNER.with(|c| c.replace(0)));
+    f()
+}
+
 /// Drops the warm pooled frame on the calling thread (if any).
 pub(crate) fn trim_thread_pool() {
     let _ = STACK.try_with(|s| {

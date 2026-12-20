@@ -786,7 +786,7 @@ fn gen_default(g: &mut Gen, ty: &str, is_enum: bool, shapes: &[Shape]) -> bool {
 }
 
 fn gen_hash(g: &mut Gen, _ty: &str, is_enum: bool, shapes: &[Shape], h: &str, disc_ty: &str, packed: bool) {
-    tg!(g; fn hash < #word(h) : #core() :: hash :: Hasher > (& self , state : & mut #word(h)));
+    tg!(g; #[inline] fn hash < #word(h) : #core() :: hash :: Hasher > (& self , state : & mut #word(h)));
     g.open_brace();
     if is_enum && shapes.is_empty() {
         tg!(g; match * self { });
@@ -1341,6 +1341,15 @@ mod tests {
         assert!(!clone_bodies[0].contains("AssertParamIsCopy"));
         assert!(clone_bodies[1].contains("Clone::clone(&self.0)"));
         assert!(clone_bodies[2].contains("AssertParamIsCopy<Self>"));
+    }
+
+    #[test]
+    fn derive_hash_marks_method_inline() {
+        let p = program("#[derive(Hash)] struct Key(u32);", "hash_inline");
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let hash = p.defs.iter().find(|d| d.kind == DefKind::AssocFn && p.syms.str(d.name) == "hash").unwrap();
+        let ast = &p.files[hash.file as usize].ast;
+        assert!(crate::lang_items::has_attr(&p, hash.file, ast.list(ast.item(hash.item).attrs), "inline"));
     }
 
     #[test]

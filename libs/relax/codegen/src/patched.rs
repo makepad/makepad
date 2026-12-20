@@ -193,7 +193,7 @@ fn record_mem(c: Cls) -> Option<Mem> {
         Cls::F32 => Some(Mem::F32),
         Cls::F64 => Some(Mem::F64),
         Cls::V128 => None,
-        Cls::V256 => unreachable!("unsupported record field"),
+        Cls::V256 | Cls::V512 => unreachable!("unsupported record field"),
     }
 }
 
@@ -979,7 +979,7 @@ impl ByteMap<'_> {
     /// elsewhere is read by the call as before: the cost is fill bytes, not correctness.
     fn access(&self, i: &Inst, at: &mut dyn FnMut(Acc, usize, usize)) {
         let size = |m: Mem| relax_backend::passes::mem_size(m) as i64;
-        let vector_size = |v: VReg| if self.f.vregs[v.0 as usize] == Cls::V256 { 32 } else { 16 };
+        let vector_size = |v: VReg| relax_backend::passes::vec_bytes(&self.f.vregs, v);
         if let Some((r, rest)) = result_buffer(self.f, self.tp, i).filter(|(r, _)| !self.tp.kept[self.tp.slot[r.0 as usize] as usize]) {
             for &u in rest {
                 self.put(at, Acc::Read, u, 0, 0);
@@ -2614,7 +2614,7 @@ fn clone_private_slots(f: &mut Func, fast: &[bool], pat: &[bool], exit_heads: &[
         let written = may_written(f, &forder, &fpreds, &ByteMap { f, tp: t, cof: &fof, bit0: &bit0 }, words);
         drop((fsucc, forder, fpreds, fof));
         // the fast half's cells of each copied slot (its typed accesses at known offsets), whether
-        // it has others (an indexed or atomic access: it stays in memory, copied whole) and
+        // it has others (an indexed, masked or atomic access: it stays in memory, copied whole) and
         // whether a copy fills it
         let mut cells: Vec<Vec<(i64, Option<Mem>)>> = vec![Vec::new(); nc];
         let mut untyped = vec![false; nc];
@@ -2629,7 +2629,7 @@ fn clone_private_slots(f: &mut Func, fast: &[bool], pat: &[bool], exit_heads: &[
                     let (a, off, m) = match *i {
                         Inst::Load(m, _, a, off) | Inst::Store(m, a, off, _) => (a, off, Some(m)),
                         // Outline records have 128-bit vector cells. Transfer wider values by byte runs.
-                        Inst::VLoad(v, a, _) | Inst::VStore(a, _, v) if f.vregs[v.0 as usize] == Cls::V256 => {
+                        Inst::VLoad(v, a, _) | Inst::VStore(a, _, v) if f.vregs[v.0 as usize] != Cls::V128 => {
                             if let Some(c) = ci(a) { untyped[c] = true; }
                             continue;
                         }
@@ -2640,7 +2640,7 @@ fn clone_private_slots(f: &mut Func, fast: &[bool], pat: &[bool], exit_heads: &[
                             }
                             continue;
                         }
-                        Inst::LoadX(_, _, a, ..) | Inst::StoreX(_, a, ..) | Inst::VLoadX(_, a, ..) | Inst::VStoreX(a, ..) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicStore(_, _, a, _) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) => {
+                        Inst::LoadX(_, _, a, ..) | Inst::StoreX(_, a, ..) | Inst::VLoadX(_, a, ..) | Inst::VStoreX(a, ..) | Inst::VMaskLoad(_, a, ..) | Inst::VMaskStore(a, ..) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicStore(_, _, a, _) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) => {
                             if let Some(c) = ci(a) {
                                 untyped[c] = true;
                             }

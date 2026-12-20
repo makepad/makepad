@@ -161,5 +161,5 @@ pub mod thread;
 pub mod time;
 // ---- end std-os modules ----
 /// Relax-only: run-time modules (hot-reload lane)
-#[cfg(not(relax_web))]
+#[cfg(not(any(relax_web, relax_standalone)))]
 pub mod relax;

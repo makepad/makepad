@@ -104,6 +104,7 @@ pub(super) fn ic_instrument(f: &mut relax_backend::rir::Func, keys: &[IcKey], si
         let Some(k) = keys.iter().position(|x| *x == key).or_else(|| keys.iter().position(|x| x.0 == key.0)) else { continue };
         let Some(site) = sites.get(k) else { continue };
         let Inst::Call(Callee::Indirect(target), _, _) = f.blocks[b].insts[i] else { continue };
+        f.used_features |= relax_backend::rir::IrFeature::DevirtIc.bit();
         let (at, full, a) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
         let (pos, count, term_pos) = (key.0, f.blocks[b].count, f.blocks[b].term_pos);
         let (call, record) = (f.blocks.len() as u32, f.blocks.len() as u32 + 1);
@@ -172,8 +173,8 @@ impl Unit {
     /// slot (not a SPEC-V twin, whose code stays: nothing would read them).
     pub(super) fn devirt_record_unverified(&mut self, id: u32, rir: &relax_backend::rir::Func) -> Option<(Vec<IcKey>, &'static [IndirectSiteIc], relax_backend::rir::Sym)> {
         let f = &self.fns[id as usize];
-        if relax_backend::stats::opt_off(&self.prog.session.options, "-o3devirt") || !f.unverified.load(Ordering::Relaxed)
-            || matches!(f.key, FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || rir.naked || relax_codegen::web32::cfg().is_some() || export_o3_mode() {
+        if relax_backend::stats::opt_off(&self.prog.session.options, "-o3devirt") || !f.is_unverified(Ordering::Relaxed)
+            || matches!(*f.key(), FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || rir.naked || relax_codegen::web32::cfg().is_some() || export_o3_mode() {
             return None;
         }
         let keys: Vec<IcKey> = indirect_sites(rir).into_iter().map(|x| x.2).collect();
@@ -209,7 +210,7 @@ impl Unit {
                     for (addr, n) in targets {
                         // (unverified code calls a target's twin, relax_alias_entry; verified
                         // code holds the target itself)
-                        let slot = self.thunk_slot(addr).map(|c| match self.fns[c as usize].key { FnKey::Plain(base) => base, _ => c });
+                        let slot = self.thunk_slot(addr).map(|c| match *self.fns[c as usize].key() { FnKey::Plain(base) => base, _ => c });
                         match slot.filter(|&c| c != id) {
                             Some(c) => site.arms.push((c, n)),
                             None => site.unnamed += 1,
@@ -233,6 +234,41 @@ pub(super) fn devirt_signature(f: &relax_backend::rir::Func, args: &[relax_backe
         && callee.rets.iter().zip(rets).all(|(&c, &r)| Some(c) == class(f, r))
 }
 
+/// Whether a guard arm may call `callee` at the call `args` -> `rets` of `f`: its body is at most
+/// `cap` instructions and it takes and returns what the call passes.
+fn arm_fits(f: &relax_backend::rir::Func, args: &[relax_backend::rir::VReg], rets: &[relax_backend::rir::VReg], callee: &relax_backend::rir::Func, cap: usize) -> bool {
+    relax_codegen::opt::inst_count(callee) <= cap && devirt_signature(f, args, rets, callee)
+}
+
+/// A guarded target's signature, all `devirt_signature` reads of it: its convention (C ABI, naked)
+/// and its parameter and result classes, in order.
+fn devirt_signature_digest(callee: &relax_backend::rir::Func) -> u128 {
+    let mut h = relax_session::sip::Sip128::new();
+    h.str("relax devirt signature");
+    h.u8(callee.cabi.is_some() as u8 | (callee.naked as u8) << 1);
+    h.u32(callee.params.len() as u32);
+    for p in &callee.params {
+        h.u8(callee.vregs.get(p.0 as usize).map_or(u8::MAX, |&c| c as u8));
+    }
+    h.u32(callee.rets.len() as u32);
+    for &c in &callee.rets {
+        h.u8(c as u8);
+    }
+    h.finish128()
+}
+
+/// The targets `devirt_rewrite` guarded (its result), as a pool certificate reads them
+/// (cache/pool_cert.rs): each target slot once, ascending, with its signature digest (None when
+/// `body` no longer gives its body). Every guard keeps the original indirect call as its fallback.
+/// Profile addresses never reach here: a target is the slot `devirt_plan` named by its thunk, and
+/// an address no slot's thunk names was dropped there.
+pub(crate) fn devirt_guard_reads<'a>(guarded: &[u32], body: &dyn Fn(u32) -> Option<&'a relax_backend::rir::Func>) -> Vec<(u32, Option<u128>)> {
+    let mut slots = guarded.to_vec();
+    slots.sort_unstable();
+    slots.dedup();
+    slots.into_iter().map(|c| (c, body(c).map(devirt_signature_digest))).collect()
+}
+
 /// Puts `plan`'s guards into `f` (slot `id`'s O3 input, before inlining): each planned call becomes
 /// `if p == thunk(k0) { call k0 } else if p == thunk(k1) { .. } else { call p }`, every call with
 /// the original's results and unwind edge. `body` gives the snapshot's inline candidate of a slot;
@@ -252,7 +288,7 @@ pub(super) fn devirt_rewrite<'a>(f: &mut relax_backend::rir::Func, plan: &[Devir
         stat(4, site.spread as u64);
         let Inst::Call(Callee::Indirect(target), args, rets) = f.blocks[b].insts[i].clone() else { continue };
         let arms: Vec<(u32, u32)> = site.arms.iter().copied().filter(|&(c, _)| {
-            let ok = body(c).is_some_and(|g| relax_codegen::opt::inst_count(g) <= cap && devirt_signature(f, &args, &rets, g));
+            let ok = body(c).is_some_and(|g| arm_fits(f, &args, &rets, g, cap));
             if !ok {
                 stat(3, 1);
             }
@@ -261,6 +297,7 @@ pub(super) fn devirt_rewrite<'a>(f: &mut relax_backend::rir::Func, plan: &[Devir
         if arms.is_empty() {
             continue;
         }
+        f.used_features |= relax_backend::rir::IrFeature::DevirtIc.bit();
         let count = f.blocks[b].count;
         // the block's count split as the site's calls were
         let share = |n: u64| if count < 0.0 { -1.0 } else { count * (n as f32 / site.total.max(1) as f32) };

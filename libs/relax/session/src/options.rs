@@ -84,7 +84,7 @@ pub enum Borrowck { Off, Moves, Full }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BorrowckAll { Default, Nongeneric, Std, All }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckTarget { Host, MacosArm64, LinuxX64, WindowsX64, AndroidArm64, IosArm64, Web(PtrWidth) }
+pub enum CheckTarget { Host, MacosArm64, LinuxX64, WindowsX64, AndroidArm64, IosArm64, Web(PtrWidth), LinuxArm64 }
 /// The web target's pointer width, a parameter of the target (`wasm32-unknown-unknown` /
 /// `wasm64-unknown-unknown`): usize, isize and pointers are 4 or 8 bytes, every layout is rustc's
 /// for that triple, and the trace host runs the program in that mode (32: pointers are offsets into
@@ -106,9 +106,10 @@ impl PtrWidth {
 }
 impl CheckTarget {
     /// The targets Relax runs on (and checks for), by triple: `RELAX_CHECK_TARGET` and `makepad host-gen`.
-    pub const TRIPLES: [(&'static str, CheckTarget); 5] = [
+    pub const TRIPLES: [(&'static str, CheckTarget); 6] = [
         ("aarch64-apple-darwin", CheckTarget::MacosArm64),
         ("x86_64-unknown-linux-gnu", CheckTarget::LinuxX64),
+        ("aarch64-unknown-linux-gnu", CheckTarget::LinuxArm64),
         ("x86_64-pc-windows-gnu", CheckTarget::WindowsX64),
         ("aarch64-linux-android", CheckTarget::AndroidArm64),
         ("aarch64-apple-ios", CheckTarget::IosArm64),
@@ -133,6 +134,7 @@ impl CheckTarget {
     pub fn triple(self) -> &'static str {
         match self {
             CheckTarget::Web(w) => Self::web_triple(w),
+            CheckTarget::Host if cfg!(all(target_os = "linux", target_arch = "aarch64")) => "aarch64-unknown-linux-gnu",
             CheckTarget::Host if cfg!(target_os = "android") => "aarch64-linux-android",
             CheckTarget::Host if cfg!(all(target_os = "macos", target_arch = "aarch64")) => "aarch64-apple-darwin",
             CheckTarget::Host if cfg!(target_os = "ios") => "aarch64-apple-ios",
@@ -219,8 +221,19 @@ pub struct CpuFeatures {
     /// AVX-512F + AVX-512VL (OS-enabled): EVEX encodings reach xmm16..xmm31, so the register
     /// allocator gets 16 more float/vector registers (x64 reg_config)
     pub avx512: bool,
+    /// AVX-512BW next to `avx512`: the byte and word EVEX forms (vmovdqu8 / vmovdqu16, the byte
+    /// and word lane ops) and the 32- and 64-bit opmask moves (kmovd / kmovq)
+    pub avx512bw: bool,
+    /// AVX-512DQ next to `avx512`: the quadword multiply and conversions (vpmullq, vcvtqq2pd) and
+    /// the byte opmask moves (kmovb)
+    pub avx512dq: bool,
     /// MOVBE: a load that reverses the bytes (x64 `movbe`)
     pub movbe: bool,
+    /// ARM64 target LSE support for a cross-target JIT cache. None uses the native probe.
+    pub arm_lse: Option<bool>,
+    /// ARM64 target FEAT_DotProd (sdot / udot). None uses the native probe unless `arm_lse` is
+    /// set (a cross-target or AOT image: then none).
+    pub arm_dotprod: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +258,9 @@ pub struct Options {
     pub no_bitops: bool,
     /// `RELAX_NO_BLOCK_FREQ`; default `false`.
     pub no_block_freq: bool,
+    /// `RELAX_PGO=1`; default `false`: the counted tier (block counts from running code, then an
+    /// O3 build from them) is opt-in. Without it hot code goes to O3 on static frequencies.
+    pub pgo: bool,
     /// `RELAX_NO_BMI2`; default `false`.
     pub no_bmi2: bool,
     /// `RELAX_NO_COALESCE`; default `false`.
@@ -438,6 +454,7 @@ impl Default for Options {
             no_avx512: false,
             no_bitops: false,
             no_block_freq: false,
+            pgo: false,
             no_bmi2: false,
             no_coalesce: false,
             no_full_unroll: false,
@@ -554,6 +571,7 @@ impl Options {
             no_avx512: { let os = get("RELAX_NO_AVX512"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_bitops: { let os = get("RELAX_NO_BITOPS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_block_freq: { let os = get("RELAX_NO_BLOCK_FREQ"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            pgo: get("RELAX_PGO").is_some_and(|v| v == "1"),
             no_bmi2: { let os = get("RELAX_NO_BMI2"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_coalesce: { let os = get("RELAX_NO_COALESCE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             no_full_unroll: { let os = get("RELAX_NO_FULL_UNROLL"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
@@ -658,6 +676,9 @@ impl Options {
             no_avx512,
             no_bitops,
             no_block_freq,
+            // which slots are profiled is scheduling: a profiled O3 body carries its rank
+            // (TierRank::O3Pgo), so opting in or out shares the warm caches
+            pgo: _,
             no_bmi2,
             no_coalesce,
             no_full_unroll,
@@ -882,6 +903,7 @@ impl Options {
             CheckTarget::Web(PtrWidth::W32) => 5,
             CheckTarget::Web(PtrWidth::W64) => 6,
             CheckTarget::IosArm64 => 7,
+            CheckTarget::LinuxArm64 => 8,
         });
         h.str("ctfe");
         h.u8(*ctfe as u8);
@@ -903,17 +925,36 @@ impl Options {
             h.u64(*m as u64);
         }
         h.str(target);
-        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe } = cpu;
+        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, avx512bw, avx512dq, movbe, arm_lse, arm_dotprod } = cpu;
         for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe] { h.u8(*b as u8); }
+        // (only when set: a CPU without them keeps the key it had before they were probed)
+        for (on, name) in [(avx512bw, "avx512bw"), (avx512dq, "avx512dq")] {
+            if *on {
+                h.str(name);
+                h.u8(1);
+            }
+        }
+        if let Some(lse) = arm_lse {
+            h.str("arm_lse");
+            h.u8(*lse as u8);
+        }
+        if let Some(dot) = arm_dotprod {
+            h.str("arm_dotprod");
+            h.u8(*dot as u8);
+        }
         h.finish128()
     }
 }
 
-/// The cold Rust load+parse sweep favors eight workers on a 16-CPU Mac.
-/// Keep the front-end pool and the core's module index on the same default;
-/// explicit RELAX_JOBS values continue to override both.
+/// The parser and the module index share the run's CPU grant.
 pub fn default_parse_jobs() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
+    makepad_cpu_budget::cores() as usize
+}
+
+/// Only a user-supplied override is subject to the RELAX_JOBS range.
+pub fn parse_jobs(jobs: Option<std::ffi::OsString>) -> usize {
+    jobs.and_then(|v| v.into_string().ok()).and_then(|v| v.parse::<usize>().ok())
+        .map_or_else(default_parse_jobs, |n| n.clamp(1, 32))
 }
 
 #[derive(Clone, Debug)]
@@ -958,6 +999,10 @@ pub struct RuntimeOptions {
     /// cores build the code the program can reach at O3 before it is called (jit.rs run-ahead
     /// O3). Not part of the code identity: it makes the same code a hot slot gets.
     pub ahead_o3: bool,
+    /// `RELAX_O3_ONLY=1` (`--o3-only` sets it). Start at O3 on first calls and
+    /// live edits. Statically cold bodies may use fast emission unless they
+    /// request O3 explicitly. This scheduling choice leaves code identity intact.
+    pub o3_only: bool,
     /// `RELAX_AHEAD_THREADS`: how many threads run-ahead O3 uses; 0 (unset): half the cores, two
     /// to six.
     pub ahead_threads: usize,
@@ -983,6 +1028,7 @@ impl Default for RuntimeOptions {
             restore: None,
             ahead: AheadLevel::Balanced,
             ahead_o3: false,
+            o3_only: false,
             ahead_threads: 0,
         }
     }
@@ -997,7 +1043,7 @@ impl RuntimeOptions {
         Self {
             parse_verify: get("RELAX_PARSE_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
             profile: get("RELAX_PROFILE").is_some(),
-            parse_jobs: get("RELAX_JOBS").and_then(|v| v.into_string().ok()).and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(default_parse_jobs).clamp(1, 32),
+            parse_jobs: parse_jobs(get("RELAX_JOBS")),
             lazy_verify: get("RELAX_LAZY_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
             boot_only: { let os = get("RELAX_BOOT_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             mem_at_trim: { let os = get("RELAX_MEM_AT_TRIM"); os.is_some() },
@@ -1012,6 +1058,7 @@ impl RuntimeOptions {
             restore: { let os = get("RELAX_RESTORE"); let v = os.and_then(|v| v.into_string().ok()); v },
             ahead: { let os = get("RELAX_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref().and_then(AheadLevel::parse).unwrap_or(AheadLevel::Balanced) },
             ahead_o3: get("RELAX_AHEAD_O3").as_deref() == Some(std::ffi::OsStr::new("1")),
+            o3_only: get("RELAX_O3_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")),
             ahead_threads: { let os = get("RELAX_AHEAD_THREADS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(0) },
         }
     }
@@ -1044,6 +1091,57 @@ mod tests {
     }
 
     #[test]
+    fn arm_lse_only_explicit_overrides_change_the_options_key() {
+        let mut o = Options::default();
+        assert_eq!(o.cpu.arm_lse, None);
+        let native = o.fingerprint();
+        o.cpu.arm_lse = Some(false);
+        let llsc = o.fingerprint();
+        o.cpu.arm_lse = Some(true);
+        let lse = o.fingerprint();
+        assert_ne!(llsc, lse);
+        assert_ne!(native, llsc);
+        assert_ne!(native, lse);
+        o.cpu.arm_lse = None;
+        assert_eq!(o.fingerprint(), native);
+    }
+
+    #[test]
+    fn arm_dotprod_only_explicit_overrides_change_the_options_key() {
+        let mut o = Options::default();
+        assert_eq!(o.cpu.arm_dotprod, None);
+        let native = o.fingerprint();
+        o.cpu.arm_dotprod = Some(false);
+        let without = o.fingerprint();
+        o.cpu.arm_dotprod = Some(true);
+        let with = o.fingerprint();
+        assert_ne!(without, with);
+        assert_ne!(native, without);
+        assert_ne!(native, with);
+        o.cpu.arm_lse = Some(true);
+        assert_ne!(o.fingerprint(), with, "arm_lse and arm_dotprod hash apart");
+        o.cpu = Default::default();
+        assert_eq!(o.fingerprint(), native);
+    }
+
+    /// Why: code built with AVX-512BW / DQ byte, word and quadword forms faults on a CPU without
+    /// them, so the key names each; a CPU without them keeps its key (they hash only when set).
+    #[test]
+    fn avx512_bw_and_dq_change_the_options_key_only_when_set() {
+        let mut o = Options::default();
+        o.cpu.avx512 = true;
+        let f = o.fingerprint();
+        o.cpu.avx512bw = true;
+        let bw = o.fingerprint();
+        o.cpu.avx512bw = false;
+        o.cpu.avx512dq = true;
+        let dq = o.fingerprint();
+        assert!(f != bw && f != dq && bw != dq);
+        o.cpu.avx512dq = false;
+        assert_eq!(o.fingerprint(), f);
+    }
+
+    #[test]
     fn check_target_env_unset_or_empty_is_host() {
         for value in [None, Some("")] {
             let options = Options::read(&|name| if name == "RELAX_CHECK_TARGET" { value.map(OsString::from) } else { None }).unwrap();
@@ -1064,7 +1162,7 @@ mod tests {
 
     #[test]
     fn check_target_env_rejects_unknown_triple_and_lists_supported() {
-        for value in ["aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
+        for value in ["aarch64-unknown-linux-musl", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
             let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into())).unwrap_err();
             assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{value}`")), "{error}");
             assert_lists_supported(&error);
@@ -1082,7 +1180,7 @@ mod tests {
 
     #[test]
     fn check_target_parse_triple_rejects_empty_and_unknown() {
-        for value in ["", "aarch64-unknown-linux-gnu"] {
+        for value in ["", "aarch64-unknown-linux-musl"] {
             let error = CheckTarget::parse_triple(value).unwrap_err();
             assert!(error.contains(&format!("unknown target `{value}`")), "{error}");
             assert_lists_supported(&error);
@@ -1094,7 +1192,7 @@ mod tests {
 
     #[test]
     fn host_only_options_read_ignores_check_target() {
-        for value in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        for value in ["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
             let options = Options::read_with(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into()), false).unwrap();
             assert_eq!(options.check_target, CheckTarget::Host, "{value}");
         }
@@ -1166,6 +1264,16 @@ mod tests {
     }
 
     #[test]
+    fn pgo_is_opt_in_and_shares_the_code_identity() {
+        let read = |v: Option<&str>| Options::read(&|name| (name == "RELAX_PGO").then(|| v.map(OsString::from)).flatten()).unwrap();
+        assert!(!Options::default().pgo, "PGO is off by default");
+        assert!(!read(None).pgo && !read(Some("0")).pgo && !read(Some("yes")).pgo);
+        let on = read(Some("1"));
+        assert!(on.pgo, "RELAX_PGO=1 opts in");
+        assert_eq!(on.fingerprint(), read(None).fingerprint(), "warm caches are shared");
+    }
+
+    #[test]
     fn q2_options_hash_effective_cpu_and_target() {
         let base = Options::default();
         let fingerprint = base.fingerprint();
@@ -1225,7 +1333,8 @@ mod tests {
         }).parse_jobs;
         assert_eq!(read(None), default_parse_jobs());
         assert_eq!(read(None), RuntimeOptions::default().parse_jobs);
-        assert!((1..=8).contains(&read(None)));
+        assert_eq!(read(None), makepad_cpu_budget::cores() as usize);
+        assert_eq!(read(Some("1")), 1);
         assert_eq!(read(Some("16")), 16);
         assert_eq!(read(Some("0")), 1);
         assert_eq!(read(Some("99")), 32);

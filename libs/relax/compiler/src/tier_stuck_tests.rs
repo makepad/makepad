@@ -108,16 +108,16 @@ fn hot_fns_reach_o3() {
     let expected: Vec<u32> = ids.iter().map(|&id| run(id)).collect();
     crate::owner::call(crate::owner::Class::Program, || {
         for &id in &ids {
-            u.fns[id as usize].rir = None;
-            u.fns[id as usize].o3.store(false, Ordering::Relaxed);
+            u.fns[id as usize].meta_mut().rir = None;
+            u.fns[id as usize].set_o3(false, Ordering::Relaxed);
             unsafe { (*tier_rec(&u.slots, id).add(3)).store(T_QUEUED, Ordering::Release) };
-            let FnKey::Inst(d, args) = u.fns[id as usize].key.clone() else { unreachable!() };
+            let FnKey::Inst(d, args) = u.fns[id as usize].key().clone() else { unreachable!() };
             u.front.unbuild(&(d, args));
         }
         // the census sees them: built by nothing, below O3
         let stuck = tier_stuck(&u);
         for &id in &ids {
-            assert!(stuck.iter().any(|s| s.0 == id), "slot {} is below O3 with nothing pending: {:?}", u.fns[id as usize].name, tier_explain(&u, id).0);
+            assert!(stuck.iter().any(|s| s.0 == id), "slot {} is below O3 with nothing pending: {:?}", u.fns[id as usize].name(), tier_explain(&u, id).0);
         }
     });
     // a front whose body makes a new vtable, each method a slot nobody made yet (code from the disk
@@ -128,18 +128,18 @@ fn hot_fns_reach_o3() {
     // their O3 builds, off the owner as a tier worker runs them (rule I-PURE: the owner evaluates
     // the promoted constants between requests, the front lowers the body with their values)
     for &id in &ids {
-        let name = crate::owner::call(crate::owner::Class::Program, || u.fns[id as usize].name.to_string());
+        let name = crate::owner::call(crate::owner::Class::Program, || u.fns[id as usize].name().to_string());
         assert!(unsafe { compile_tier1(up, id) }, "the O3 build of {} gave up", name);
     }
     crate::owner::call(crate::owner::Class::Program, || {
         for &id in &ids {
             let k = crate::inspect::codever::kind_at(&u, u.fns[id as usize].code);
-            assert_eq!(k.tier_name(), "O3", "{}", u.fns[id as usize].name);
+            assert_eq!(k.tier_name(), "O3", "{}", u.fns[id as usize].name());
             let note = O3_BUILD_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&(&*u as *const Unit as usize, id)).cloned().unwrap_or_default();
-            assert!(!note.contains("incomplete"), "{}: {}", u.fns[id as usize].name, note);
+            assert!(!note.contains("incomplete"), "{}: {}", u.fns[id as usize].name(), note);
         }
         let stuck = tier_stuck(&u);
-        assert!(stuck.is_empty(), "stuck below O3: {:?}", stuck.iter().map(|s| (u.fns[s.0 as usize].name.to_string(), s.1.clone())).collect::<Vec<_>>());
+        assert!(stuck.is_empty(), "stuck below O3: {:?}", stuck.iter().map(|s| (u.fns[s.0 as usize].name().to_string(), s.1.clone())).collect::<Vec<_>>());
     });
     assert_eq!(ids.iter().map(|&id| run(id)).collect::<Vec<u32>>(), expected, "O3 code must compute what baseline code did");
     // an instance's promoted constants are one object, evaluated once by the owner for the slot's
@@ -147,7 +147,7 @@ fn hot_fns_reach_o3() {
     // builds took
     crate::owner::call(crate::owner::Class::Program, || {
         let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
-        let named: Vec<String> = u.front.body_consts.snapshot().keys().filter(|k| k.0 == epoch && !k.3).map(|k| u.fns[k.1 as usize].name.to_string()).collect();
+        let named: Vec<String> = u.front.body_consts.snapshot().keys().filter(|k| k.0 == epoch && !k.3).map(|k| u.fns[k.1 as usize].name().to_string()).collect();
         for want in ["tier_stuck::table", "tier_stuck::pieces", "f32::clamp", "char::methods::to_digit"] {
             assert!(named.iter().any(|n| n.ends_with(want)), "no promoted value evaluated for {}: {:?}", want, named);
         }
@@ -169,17 +169,17 @@ fn hot_fns_reach_o3() {
     let roots: Vec<u32> = crate::owner::call(crate::owner::Class::Program, || {
         // every slot as a warm launch links it: its code kept, no RIR, no front made
         for id in 0..u.fns.len() as u32 {
-            if u.fns[id as usize].rir.take().is_some() {
-                if let FnKey::Inst(d, args) = u.fns[id as usize].key.clone() {
+            if u.fns[id as usize].meta_mut().rir.take().is_some() {
+                if let FnKey::Inst(d, args) = u.fns[id as usize].key().clone() {
                     u.front.unbuild(&(d, args));
                 }
             }
         }
-        let quicksort = (0..u.fns.len() as u32).find(|&id| u.fns[id as usize].compiled && u.fns[id as usize].name.ends_with("quicksort::quicksort"))
+        let quicksort = (0..u.fns.len() as u32).find(|&id| u.fns[id as usize].is_compiled() && u.fns[id as usize].name().ends_with("quicksort::quicksort"))
             .expect("sorting 200 keys runs the stable quicksort");
         let roots = vec![warm[0], quicksort];
         for &id in &roots {
-            u.fns[id as usize].o3.store(false, Ordering::Relaxed);
+            u.fns[id as usize].set_o3(false, Ordering::Relaxed);
             unsafe { (*tier_rec(&u.slots, id).add(3)).store(T_QUEUED, Ordering::Release) };
         }
         roots
@@ -190,10 +190,10 @@ fn hot_fns_reach_o3() {
     crate::owner::call(crate::owner::Class::Program, || {
         for &id in &roots {
             let k = crate::inspect::codever::kind_at(&u, u.fns[id as usize].code);
-            assert_eq!(k.tier_name(), "O3", "{}", u.fns[id as usize].name);
+            assert_eq!(k.tier_name(), "O3", "{}", u.fns[id as usize].name());
             // (a candidate left out for want of a front: "compiled, no RIR, not building")
             let note = O3_BUILD_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&(&*u as *const Unit as usize, id)).cloned().unwrap_or_default();
-            assert!(!note.contains("NOT built again"), "{} left a callee from the cache a call: {}", u.fns[id as usize].name, note);
+            assert!(!note.contains("NOT built again"), "{} left a callee from the cache a call: {}", u.fns[id as usize].name(), note);
         }
     });
     assert_eq!(warm.iter().map(|&id| run(id)).collect::<Vec<u32>>(), warm_expected, "O3 code must compute what the cached code did");
@@ -223,6 +223,7 @@ pub fn native_cores() -> usize { *NATIVE.get_or_init(native_only) }
 static UNUSED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 fn native_only() -> usize { *UNUSED.get_or_init(|| 2) }
 pub static LIMIT: usize = 8;
+pub fn limit() -> usize { LIMIT }
 // a pub fn of a private module is no way in; a `pub use` of one is, and so is the drop of a type
 // a pub fn gives out (unnameable, in that module)
 mod inner {
@@ -276,6 +277,10 @@ fn an_opaque_types_own_methods_are_made_off_the_owner() {
     unsafe extern "C" fn no_panic_text(_: *mut *const u8, _: *mut usize) {}
     let fixture = crate::provided::ProvidedCrate { name: "opaque_front".into(), shims: Default::default(), op_tails: Default::default(), types: Default::default(), layouts: Default::default(), per_side: Default::default(), shared: Default::default(), loader: Default::default(), last_panic: no_panic_text, source: 0, binding: 0, manifest: &[], table: Vec::new() };
     u.provided.push((krate, fixture));
+    static SHARED_LIMIT: usize = 13;
+    let limit_addr = std::ptr::addr_of!(SHARED_LIMIT) as usize;
+    u.provided[0].1.shared.insert(crate::provided::norm("opaque_front::LIMIT"),
+        (limit_addr, std::mem::size_of::<usize>() as u64, std::mem::align_of::<usize>() as u64));
     u.provided_types.insert(handle_d, 0);
     assert!(u.provided_rustc_layout(handle_d));
     // the owner's build lowers both from source (no bridge, no forward), so the front may as well
@@ -289,6 +294,18 @@ fn an_opaque_types_own_methods_are_made_off_the_owner() {
     let get = crate::owner::call(crate::owner::Class::Program, || u.fn_id(FnKey::Inst(get_d, Vec::new())));
     let front = crate::owner::call(crate::owner::Class::Program, || u.front.clone());
     assert!(prefront_slot(&front, get), "the front of Handle::get was not made off the owner");
+
+    // A loader-owned static has no initializer to drain into the JIT's static table.
+    let reader = def(&u.prog, "limit", DefKind::Fn);
+    let shared = def(&u.prog, "LIMIT", DefKind::Static);
+    let slot = crate::owner::call(crate::owner::Class::Program, || u.fn_id(FnKey::Inst(reader, Vec::new())));
+    let notes = want_notes();
+    assert!(prefront_slot_once(&front, slot));
+    assert_eq!(want_notes(), notes);
+    let func = crate::owner::call(crate::owner::Class::Program, || take_lowered_ahead(&mut u, slot)).unwrap();
+    assert!(func.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+        relax_backend::rir::Inst::Addr(_, sym) if u.syms.addr(*sym) == limit_addr as u64)));
+    assert!(!u.statics.contains_key(&shared) && !front.consts.contains_key(&(shared, Vec::new())));
 
     // the loader build's statics check over the same crate: native_cores is an op (its body rustc's)
     unsafe extern "C" fn no_op(_: *const *mut u8, _: *mut u8) -> u32 { 0 }
@@ -390,8 +407,8 @@ fn linked_incomplete_o3_is_built_again() {
     // the stable quicksort and the closure it calls (through sort_by_key's comparator); (the
     // checks read on the owner, asserted here: a panic on the owner prints nothing)
     let (quicksort, key_fn) = crate::owner::call(crate::owner::Class::Program, || {
-        let q = (0..u.fns.len() as u32).find(|&id| u.fns[id as usize].compiled && u.fns[id as usize].name.ends_with("quicksort::quicksort"));
-        let k = (0..u.fns.len() as u32).find(|&id| matches!(u.fns[id as usize].key, FnKey::Closure(_, _, p) if p == sorted));
+        let q = (0..u.fns.len() as u32).find(|&id| u.fns[id as usize].is_compiled() && u.fns[id as usize].name().ends_with("quicksort::quicksort"));
+        let k = (0..u.fns.len() as u32).find(|&id| matches!(*u.fns[id as usize].key(), FnKey::Closure(_, _, p) if p == sorted));
         (q, k)
     });
     let (quicksort, key_fn) = (quicksort.expect("sorting 200 keys runs the stable quicksort"), key_fn.expect("the key closure has a slot"));
@@ -400,8 +417,8 @@ fn linked_incomplete_o3_is_built_again() {
         // (every RIR dropped: the O3 build makes its candidates' fronts as a warm launch's does)
         crate::owner::call(crate::owner::Class::Program, || {
             for id in 0..u.fns.len() as u32 {
-                if u.fns[id as usize].rir.take().is_some() {
-                    if let FnKey::Inst(d, args) = u.fns[id as usize].key.clone() {
+                if u.fns[id as usize].meta_mut().rir.take().is_some() {
+                    if let FnKey::Inst(d, args) = u.fns[id as usize].key().clone() {
                         u.front.unbuild(&(d, args));
                     }
                 }
@@ -426,9 +443,9 @@ fn linked_incomplete_o3_is_built_again() {
         assert_eq!(result.to_string(), std::fs::read_to_string(dir.join("result")).unwrap(), "the linked code computes what the cold run's did");
         let (linked, waits, why) = crate::owner::call(crate::owner::Class::Program, || {
             let why = format!("closure #{key_fn} at O3 {}, compiled {}, quicksort #{quicksort} retiers {:?}; kept users {:?}; unverified left {:?}",
-                u.fns[key_fn as usize].o3.load(Ordering::Relaxed), u.fns[key_fn as usize].compiled, u.retiers.get(&quicksort), u.kept_users,
+                u.fns[key_fn as usize].is_o3(Ordering::Relaxed), u.fns[key_fn as usize].is_compiled(), u.retiers.get(&quicksort), u.kept_users,
                 UNVERIFIED_LEFT.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| (x.1, x.2)).collect::<Vec<_>>());
-            (u.fns[quicksort as usize].o3.load(Ordering::Relaxed) && u.fns[quicksort as usize].rir.is_none(), u.kept_users.get(&key_fn).is_some_and(|v| v.contains(&quicksort)), why)
+            (u.fns[quicksort as usize].is_o3(Ordering::Relaxed) && u.fns[quicksort as usize].meta().rir.is_none(), u.kept_users.get(&key_fn).is_some_and(|v| v.contains(&quicksort)), why)
         });
         assert!(linked, "the quicksort links its O3 code from the cache");
         assert!(waits, "the linked quicksort waits for the closure it kept a call: {why}");
@@ -441,7 +458,7 @@ fn linked_incomplete_o3_is_built_again() {
         assert!(unsafe { compile_tier1(up, quicksort) }, "the quicksort's O3 build gave up");
         let (tier, inlined, n) = crate::owner::call(crate::owner::Class::Program, || {
             let k = crate::inspect::codever::kind_at(&u, u.fns[quicksort as usize].code);
-            (k.tier_name(), u.fns[key_fn as usize].history().inlined_into.contains(&quicksort), note(&u, quicksort))
+            (k.tier_name(), u.copies_of(key_fn).contains(&quicksort), note(&u, quicksort))
         });
         assert_eq!(tier, "O3");
         assert!(inlined, "the quicksort's build again inlines the closure: {n}");
@@ -511,7 +528,7 @@ fn a_closure_of_a_hinted_fn_is_linked_by_the_next_launch() {
         u.cache = Some(Box::new(crate::cache::CacheCell::new(cache)));
         let fit = u.fn_id(FnKey::Inst(fit_d, Vec::new()));
         unsafe { compile_fn(up, fit) }.unwrap();
-        (fit, (0..u.fns.len() as u32).find(|&id| matches!(u.fns[id as usize].key, FnKey::Closure(_, _, p) if p == fit)))
+        (fit, (0..u.fns.len() as u32).find(|&id| matches!(*u.fns[id as usize].key(), FnKey::Closure(_, _, p) if p == fit)))
     });
     let closure = closure.expect("fit's closure has a slot");
     if phase == "cold" {
@@ -590,7 +607,7 @@ fn a_thread_local_readers_front_is_made_after_the_settle_rebuild() {
         assert!(u.thread_local_place(keys).is_some(), "KEYS is placed on the owner");
         let front = FrontShared::new(&u.prog.session);
         for (i, f) in u.fns.iter().enumerate() {
-            front.slot_keys.insert(i as u32, f.key.clone());
+            front.slot_keys.insert(i as u32, f.key().clone());
         }
         u.front.retire_memos();
         queue::retire_front(&u.front);
@@ -645,7 +662,7 @@ fn a_bailed_take_gives_back_a_full_bodys_normal_lowering() {
         // an O2 build's full body, no normal body beside it, and the lowering made ahead for that
         let mut full = relax_backend::rir::Func::new("twice".into(), file);
         full.full = true;
-        u.fns[id as usize].rir = Some(std::sync::Arc::new(full));
+        u.fns[id as usize].meta_mut().rir = Some(std::sync::Arc::new(full));
         assert!(needs_normal(&u.fns[id as usize]));
         give_back_lowered(u, id, relax_backend::rir::Func::new("twice".into(), file));
         {
@@ -789,7 +806,7 @@ fn a_closure_front_from_its_parents_old_body_is_made_again() {
         let u = unsafe { &mut *up };
         let fit = u.fn_id(FnKey::Inst(fit_d, Vec::new()));
         unsafe { compile_fn(up, fit) }.unwrap();
-        (fit, (0..u.fns.len() as u32).find(|&id| matches!(u.fns[id as usize].key, FnKey::Closure(_, _, p) if p == fit)))
+        (fit, (0..u.fns.len() as u32).find(|&id| matches!(*u.fns[id as usize].key(), FnKey::Closure(_, _, p) if p == fit)))
     });
     let closure = closure.expect("fit's closure has a slot");
     let front = crate::owner::call(crate::owner::Class::Program, || unsafe { (*up).front.clone() });
@@ -797,7 +814,7 @@ fn a_closure_front_from_its_parents_old_body_is_made_again() {
     // fit's lowering made ahead is taken: the parent's body is the new one that lowering came from
     crate::owner::call(crate::owner::Class::Program, || {
         let u = unsafe { &mut *up };
-        let FnKey::Closure(cfile, _, _) = u.fns[closure as usize].key else { unreachable!() };
+        let FnKey::Closure(cfile, _, _) = *u.fns[closure as usize].key() else { unreachable!() };
         let checked = crate::typeck::try_codegen_body(&u.prog, &u.tcx, fit_d, &[]).expect("fit's body is checked");
         assert_eq!(checked.file, cfile, "the fixture: the closure is in fit's body");
         let again = std::sync::Arc::new((*checked).clone());
@@ -967,7 +984,10 @@ fn a_hot_fn_edited_mid_run_returns_to_o3() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("input.rs");
     std::fs::write(&path, EDIT_SOURCE).unwrap();
-    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "edited_hot", false).unwrap();
+    let mut session = crate::Session::default();
+    // (the counted tier is opt-in: RELAX_PGO=1)
+    session.options.pgo = true;
+    let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "edited_hot", false).unwrap();
     let def = |prog: &Program, n: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
         let id = DefId(i as u32);
         (d.krate == krate && d.kind == DefKind::Fn && prog.name(id) == n).then_some(id)
@@ -999,7 +1019,7 @@ fn a_hot_fn_edited_mid_run_returns_to_o3() {
         assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_COUNTING, "{what}: hot counts its calls");
         assert!(stub != 0 && SlotWord::of(&u.slots, id).load(Ordering::SeqCst) == stub, "{what}: hot's count stub is in its slot");
         assert_eq!(code, u.fns[id as usize].code, "{what}: the count stub runs hot's newest code");
-        assert!(!u.fns[id as usize].o3.load(Ordering::Relaxed), "{what}: hot's code is not O3");
+        assert!(!u.fns[id as usize].is_o3(Ordering::Relaxed), "{what}: hot's code is not O3");
         let (now, _) = tier_clocks();
         tier_cost_now(rec, threshold, now).0
     });
@@ -1029,20 +1049,20 @@ fn a_hot_fn_edited_mid_run_returns_to_o3() {
     // edited at O3: it counts again from nothing, and its next take builds the edit at O3
     queue_again();
     assert!(unsafe { compile_tier1(up, id) }, "hot gets O3 code");
-    assert!(u.fns[id as usize].o3.load(Ordering::Relaxed));
+    assert!(u.fns[id as usize].is_o3(Ordering::Relaxed));
     edit("= 7;", "= 8;");
     let cost = counting("at O3, then edited");
     assert!(cost < threshold, "an edited O3 fn counts from nothing: cost {cost} of {threshold}");
     assert_eq!(run(), 8);
     queue_again();
     assert!(unsafe { compile_tier1(up, id) }, "the edited hot gets O3 code again");
-    assert!(u.fns[id as usize].o3.load(Ordering::Relaxed));
+    assert!(u.fns[id as usize].is_o3(Ordering::Relaxed));
     assert_eq!(run(), 8);
     // edited in its counted (PGO) window: the window of the old body closes, it counts again
     edit("= 8;", "= 9;");
     counting("at O3 again, then edited");
     queue_again();
-    assert!(u.fns[id as usize].rir.is_some(), "hot's patch left its RIR for the counted build");
+    assert!(u.fns[id as usize].meta().rir.is_some(), "hot's patch left its RIR for the counted build");
     assert!(unsafe { counted_build(up, id, false) }, "hot gets its counted build");
     assert!(COUNTING.lock().unwrap().iter().any(|e| e.id == id), "hot's counted window is open");
     assert_eq!(crate::inspect::codever::kind_at(&u, u.fns[id as usize].code).tier_name(), "counted", "its counted code says so (a profile's tier, versions), not O1");
@@ -1147,7 +1167,7 @@ fn a_hot_fn_edited_mid_run_returns_to_o3() {
     };
     let inlined = |f: DefId| crate::owner::call(crate::owner::Class::Program, || {
         let c = u.fn_id(FnKey::Inst(f, Vec::new()));
-        u.fns[c as usize].history().inlined_into.contains(&k)
+        u.copies_of(c).contains(&k)
     });
     assert_eq!(run_keyed(), 1);
     keyed_o3("first");
@@ -1446,7 +1466,7 @@ fn a_closures_twin_gets_its_front_off_the_owner() {
     let (closure, twin) = crate::owner::call(crate::owner::Class::Program, || {
         let outer = u.fn_id(FnKey::Inst(outer_d, Vec::new()));
         unsafe { compile_fn(up, outer) }.unwrap();
-        let closure = (0..u.fns.len() as u32).find(|&id| matches!(u.fns[id as usize].key, FnKey::Closure(_, _, p) if p == outer));
+        let closure = (0..u.fns.len() as u32).find(|&id| matches!(*u.fns[id as usize].key(), FnKey::Closure(_, _, p) if p == outer));
         (closure, closure.map(|c| u.fn_id(FnKey::Plain(c))))
     });
     let (closure, twin) = (closure.expect("outer's closure has a slot"), twin.unwrap());
@@ -1457,7 +1477,7 @@ fn a_closures_twin_gets_its_front_off_the_owner() {
     let twins: Vec<u32> = func.blocks.iter().flat_map(|b| b.insts.iter()).filter_map(|i| match i {
         relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), _, _) => Some(*c),
         _ => None,
-    }).filter(|&c| matches!(u.fns[c as usize].key, FnKey::Plain(_))).collect();
+    }).filter(|&c| matches!(*u.fns[c as usize].key(), FnKey::Plain(_))).collect();
     assert!(!twins.is_empty(), "the closure's twin was lowered as verified code: no call goes to a twin (closure #{closure}, twin #{twin})");
     // (process exit owns the runtime's teardown)
     std::mem::forget(u);

@@ -33,12 +33,12 @@ pub(crate) fn send(req: &Request, url: &Url, out: &mut dyn Write, progress: &mut
     let deadline = Instant::now() + req.timeout;
     let tcp = connect(url, deadline)?;
     if url.https {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(feature = "makepados")))]
         {
             let tls = crate::openssl::Tls::connect(tcp, url.host, deadline)?;
             return exchange(tls, req, url, deadline, out, progress);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", not(feature = "makepados"))))]
         return Err("https goes through the system client here".into());
     }
     exchange(Plain(tcp), req, url, deadline, out, progress)

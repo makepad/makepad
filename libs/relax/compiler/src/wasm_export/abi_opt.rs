@@ -1,0 +1,302 @@
+//! Scalarize private by-value parameters and return buffers while the full
+//! set of call sites is available. The external ABI and table stay fixed.
+#![forbid(unsafe_code)]
+
+use relax_backend::{passes::{self, mem_size, SlotScan}, regalloc::term_uses, rir::*};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone, Copy)]
+struct Cell {
+    off: i32,
+    mem: Mem,
+}
+
+impl Cell {
+    fn cls(self) -> Cls {
+        match self.mem { Mem::Int(..) => Cls::I, Mem::F32 => Cls::F32, Mem::F64 => Cls::F64 }
+    }
+}
+
+struct Plan {
+    index: usize,
+    output: bool,
+    partial: bool,
+    cells: Vec<Cell>,
+    // Original instruction coordinates. None denotes a derived address.
+    uses: Vec<(usize, usize, Option<usize>)>,
+}
+
+// Can a path reach a return without defining all result fields? Each bit
+// travels along an edge at most once and is killed by the first write.
+fn partial(f: &Func, fields: usize, uses: &[(usize, usize, Option<usize>)]) -> bool {
+    let mut written = vec![0u16; f.blocks.len()];
+    for &(b, _, field) in uses {
+        if let Some(i) = field { written[b] |= 1 << i; }
+    }
+    let mut missing = vec![0u16; f.blocks.len()];
+    missing[0] = ((1u32 << fields) - 1) as u16;
+    let mut todo = vec![0];
+    while let Some(b) = todo.pop() {
+        let rest = missing[b] & !written[b];
+        if rest == 0 { continue; }
+        if matches!(f.blocks[b].term, Term::Ret(_)) { return true; }
+        for next in f.blocks[b].term.succs() {
+            let n = next as usize;
+            if rest & !missing[n] != 0 {
+                missing[n] |= rest;
+                todo.push(n);
+            }
+        }
+    }
+    false
+}
+
+fn analyze(f: &Func, index: usize, output: bool, limit: usize) -> Option<Plan> {
+    let p = f.params[index];
+    let mut defined = vec![false; f.vregs.len()];
+    let mut multiple = vec![false; f.vregs.len()];
+    let mut def = |v: VReg| {
+        let j = v.0 as usize;
+        multiple[j] |= defined[j];
+        defined[j] = true;
+    };
+    f.params.iter().copied().for_each(&mut def);
+    for i in f.blocks.iter().flat_map(|b| &b.insts) { i.defs(&mut def); }
+    if multiple[p.0 as usize] { return None; }
+
+    let bytes = if output { 16 } else { 12 };
+    let mut addr = vec![None; f.vregs.len()];
+    addr[p.0 as usize] = Some(0i32);
+    // Bodies are in layout order. A derived address we miss here will
+    // disqualify the parameter on the separate use check below.
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        let (d, a, k) = match *i {
+            Inst::Mov(d, a) => (d, a, 0),
+            Inst::IBinI(IOp::Add, ty, d, a, k) if ty.bits >= 32 && (0..bytes as i64).contains(&k) => (d, a, k as i32),
+            _ => continue,
+        };
+        if let Some(base) = addr[a.0 as usize] {
+            if multiple[d.0 as usize] || base + k >= bytes { return None; }
+            addr[d.0 as usize] = Some(base + k);
+        }
+    }
+    let at = |v: VReg| addr[v.0 as usize];
+    let mut cells: Vec<Cell> = Vec::new();
+    let mut uses = Vec::new();
+    let mut term = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        term_uses(&b.term, &mut term);
+        if term.iter().any(|&v| at(v).is_some()) { return None; }
+        for (ii, i) in b.insts.iter().enumerate() {
+            let (mem, base, off) = match *i {
+                Inst::Mov(d, _) | Inst::IBinI(IOp::Add, _, d, ..) if at(d).is_some() => {
+                    uses.push((bi, ii, None));
+                    continue;
+                }
+                Inst::Store(m, a, off, v) if output && at(a).is_some() && at(v).is_none() => (m, a, off),
+                Inst::Load(m, _, a, off) if !output && at(a).is_some() => (m, a, off),
+                _ => {
+                    let mut escapes = false;
+                    i.for_uses(|v| escapes |= at(v).is_some());
+                    if escapes { return None; }
+                    continue;
+                }
+            };
+            let off = at(base)?.checked_add(off)?;
+            if !matches!(mem, Mem::Int(1 | 2 | 4 | 8, _) | Mem::F32 | Mem::F64)
+                || off < 0 || off > bytes - mem_size(mem) { return None; }
+            let j = if let Some(j) = cells.iter().position(|c| c.off == off && c.mem == mem) {
+                j
+            } else {
+                if cells.len() >= limit || cells.iter().any(|c| c.off < off + mem_size(mem) && off < c.off + mem_size(c.mem)) {
+                    return None;
+                }
+                cells.push(Cell { off, mem });
+                cells.len() - 1
+            };
+            uses.push((bi, ii, Some(j)));
+        }
+    }
+    if cells.is_empty() { return None; }
+    let partial = output && partial(f, cells.len(), &uses);
+    Some(Plan { index, output, partial, cells, uses })
+}
+
+impl Plan {
+    fn accepts(&self, f: &Func, bi: usize, ii: usize, args: &[VReg], results: &[VReg],
+               scan: &mut Option<SlotScan>, dom: &mut Option<passes::DomTree>) -> bool {
+        let Some(&v) = args.get(self.index) else { return false };
+        if self.output {
+            if !results.is_empty() { return false; }
+            if !self.partial { return true; }
+        }
+        let sc = scan.get_or_insert_with(|| passes::slot_scan(f));
+        let (s, offset) = sc.vs[v.0 as usize];
+        let s = s as usize;
+        let Some(slot) = f.slots.get(s) else { return false };
+        if offset != 0 || sc.esc_other[s] || sc.call_args[s] != [(bi, ii, self.index as u32)]
+            || self.cells.iter().any(|c| (c.off + mem_size(c.mem)) as u32 > slot.size) {
+            return false;
+        }
+        if !self.output { return slot.arg; }
+        // Zeroing the absent payload is valid only for a fresh result.
+        // Slot coalescing can leave the ret flag on a reused buffer.
+        if sc.ret_call[s] != Some((bi, ii)) || sc.writes[s] != 0 { return false; }
+        let tree = dom.get_or_insert_with(|| passes::DomTree::build(f));
+        for (b, block) in f.blocks.iter().enumerate() {
+            if b != bi && tree.pre[bi] <= tree.pre[b] && tree.post[bi] >= tree.post[b] { continue; }
+            for i in block.insts.iter().take(if b == bi { ii } else { block.insts.len() }) {
+                match *i {
+                    Inst::Load(_, _, a, _) | Inst::LoadX(_, _, a, ..) | Inst::VLoad(_, a, _)
+                    | Inst::VLoadX(_, a, ..) | Inst::Copy(_, a, _) if sc.vs[a.0 as usize].0 as usize == s => return false,
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn rewrite(&self, f: &mut Func) {
+        let p = f.params.remove(self.index);
+        f.noalias.retain(|&v| v != p);
+        f.withheld_noalias.retain(|&v| v != p);
+        f.nonnull.retain(|&v| v != p);
+        f.owned.retain(|&v| v != p);
+        f.param_ints.retain(|x| x.0 != p);
+        f.deref.retain(|x| x.0 != p);
+        f.ranged.retain(|x| x.0 != p);
+        let regs: Vec<_> = self.cells.iter().map(|c| f.vreg(c.cls())).collect();
+        for &(bi, ii, field) in &self.uses {
+            let i = &mut f.blocks[bi].insts[ii];
+            // Derived addresses now have no users. Remove their references
+            // to the old parameter before feeding the body back to DCE.
+            *i = match (field, &*i) {
+                (None, Inst::Mov(d, _) | Inst::IBinI(_, _, d, ..)) => Inst::Iconst(*d, 0),
+                (Some(j), Inst::Load(_, d, ..)) => Inst::Mov(*d, regs[j]),
+                (Some(j), Inst::Store(Mem::Int(n, signed), _, _, v)) if *n < 8 =>
+                    Inst::Conv(Conv::IntToInt(IntTy { bits: 8 * *n, signed: *signed }), regs[j], *v),
+                (Some(j), Inst::Store(_, _, _, v)) => Inst::Mov(regs[j], *v),
+                _ => unreachable!(),
+            };
+        }
+        if self.output {
+            f.sret = None;
+            f.rets = self.cells.iter().map(|c| c.cls()).collect();
+            for b in &mut f.blocks {
+                if let Term::Ret(v) = &mut b.term { *v = regs.clone(); }
+            }
+            if self.partial {
+                let b = &mut f.blocks[0];
+                b.insts.splice(..0, regs.iter().zip(&f.rets).map(|(&r, c)| match c {
+                    Cls::I => Inst::Iconst(r, 0),
+                    _ => Inst::Fconst(r, 0, *c == Cls::F64),
+                }));
+                b.pos.splice(..0, std::iter::repeat(0).take(regs.len()));
+            }
+        } else {
+            for (&r, c) in regs.iter().zip(&self.cells) {
+                if let Mem::Int(n, signed) = c.mem { f.param_ints.push((r, n, signed)); }
+            }
+            f.params.splice(self.index..self.index, regs);
+        }
+    }
+}
+
+fn rewrite_calls(f: &mut Func, plans: &BTreeMap<u32, Vec<Plan>>) -> bool {
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(id), ..) if plans.contains_key(id))) {
+            continue;
+        }
+        changed = true;
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let pos = std::mem::take(&mut f.blocks[bi].pos);
+        for (ii, mut i) in old.into_iter().enumerate() {
+            let at = pos.get(ii).copied().unwrap_or(0);
+            let mut stores = Vec::new();
+            if let Inst::Call(Callee::Fn(id), args, results) = &mut i {
+                if let Some(changes) = plans.get(id) {
+                    for plan in changes.iter().rev() {
+                        let p = args.remove(plan.index);
+                        let regs: Vec<_> = plan.cells.iter().map(|c| f.vreg(c.cls())).collect();
+                        if plan.output {
+                            for (c, &r) in plan.cells.iter().zip(&regs) {
+                                stores.push(Inst::Store(c.mem, p, c.off, r));
+                            }
+                            *results = regs;
+                        } else {
+                            for (c, &r) in plan.cells.iter().zip(&regs) {
+                                f.blocks[bi].insts.push(Inst::Load(c.mem, r, p, c.off));
+                            }
+                            args.splice(plan.index..plan.index, regs);
+                        }
+                    }
+                }
+            }
+            let b = &mut f.blocks[bi];
+            b.insts.push(i);
+            b.insts.extend(stores);
+            b.pos.resize(b.insts.len(), at);
+        }
+    }
+    if changed {
+        f.sret_callees.retain(|id| !plans.get(id).is_some_and(|p| p[0].output));
+        f.nocapture.retain(|(c, ..)| !matches!(c, Callee::Fn(id) if plans.contains_key(id)));
+        f.call_summaries.retain(|(id, _)| !plans.contains_key(id));
+    }
+    changed
+}
+
+// Analyze the whole module before mutating it. Any incompatible call
+// vetoes the change at every other site, including recursion.
+pub(super) fn promote(funcs: &mut BTreeMap<u32, Box<Func>>, keep: &HashSet<u32>, max_results: usize,
+                      max_args: usize, optimize: impl Fn(&mut Func) + Sync) {
+    let workers = relax_backend::wasm::jobs();
+    for _ in 0..3 {
+        let mut candidates: Vec<_> = funcs.iter().filter_map(|(&id, f)| {
+            (!keep.contains(&id) && !f.naked && f.cabi.is_none() && !f.blocks.is_empty())
+                .then_some((id, f, Vec::new()))
+        }).collect();
+        relax_backend::wasm::parallel_mut(&mut candidates, workers, |_, (_, f, changes)| {
+            for (j, &p) in f.params.iter().enumerate() {
+                let output = j == 0 && f.sret == Some(p) && f.rets.is_empty();
+                let limit = if output { max_results } else if f.owned.contains(&p) { max_args } else { continue };
+                if limit == 0 { continue; }
+                if let Some(plan) = analyze(f, j, output, limit) { changes.push(plan); }
+            }
+        });
+        let mut plans: BTreeMap<_, _> = candidates.into_iter().filter_map(|(id, _, changes)|
+            (!changes.is_empty()).then_some((id, changes))).collect();
+        for f in funcs.values() {
+            let (mut scan, mut dom) = (None, None);
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for (ii, i) in b.insts.iter().enumerate() {
+                    let Inst::Call(c, args, results) = i else { continue };
+                    let id = match c {
+                        Callee::CFn(id, _) => { plans.remove(id); continue; }
+                        Callee::Fn(id) => id,
+                        _ => continue,
+                    };
+                    let Some(changes) = plans.get_mut(id) else { continue };
+                    if matches!(b.term, Term::Invoke(..)) && ii + 1 == b.insts.len() || f.guard_call(bi, ii) {
+                        changes.clear();
+                    } else {
+                        changes.retain(|p| p.accepts(f, bi, ii, args, results, &mut scan, &mut dom));
+                    }
+                }
+            }
+        }
+        plans.retain(|_, changes| !changes.is_empty());
+        if plans.is_empty() { break; }
+        let mut bodies: Vec<_> = funcs.iter_mut().collect();
+        relax_backend::wasm::parallel_mut(&mut bodies, workers, |_, (id, f)| {
+            let changes = plans.get(*id);
+            if let Some(changes) = changes {
+                // In descending order, entry zeroes for a partial return go
+                // in last and cannot shift the other fields' coordinates.
+                for p in changes.iter().rev() { p.rewrite(f); }
+            }
+            if rewrite_calls(f, &plans) || changes.is_some() { optimize(f); }
+        });
+    }
+}

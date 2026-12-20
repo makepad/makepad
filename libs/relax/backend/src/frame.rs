@@ -3,7 +3,21 @@
 use crate::regalloc::{for_defs, for_uses, term_uses};
 use crate::rir::*;
 
-pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u32>> {
+/// Minimum size of a candidate and total bytes worth colouring.
+pub struct SlotThresholds {
+    slot: u32,
+    total: u64,
+}
+
+impl From<u32> for SlotThresholds {
+    fn from(slot: u32) -> Self {
+        Self { slot, total: SLOT_SHARE_MIN_BYTES }
+    }
+}
+
+pub fn slot_colors_used(f: &Func, thresholds: impl Into<SlotThresholds>, addressed: &[bool]) -> Option<Vec<u32>> {
+    static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let SlotThresholds { slot: min, total: min_share_bytes } = thresholds.into();
     let ns = f.slots.len();
     let nb = f.blocks.len();
     if ns < 2 || nb == 0 {
@@ -15,9 +29,70 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
     // for the 768-byte temporaries that shared a colour with the dead 108 KB slot
     // nothing much to share: not worth the analysis
     let (n, bytes) = (0..ns).filter(|&s| addressed[s] && f.slots[s].size >= min).fold((0, 0u64), |(n, b), s| (n + 1, b + f.slots[s].size as u64));
-    if n < 2 || bytes < SLOT_SHARE_MIN_BYTES {
+    if n < 2 || bytes < min_share_bytes {
         return None;
     }
+    let colors = color_slots(f, min, addressed, &TRACE);
+    if nb == 1 || bytes < 2 * BASELINE_SLOT_SHARE_MIN_BYTES { return colors; }
+    share_disjoint_slots(f, min.max(BASELINE_SLOT_SHARE_MIN_BYTES as u32), addressed, colors)
+}
+
+/// Even an escaped address cannot alias storage used exclusively on another branch.
+/// Check every SlotAddr of every member of an existing colour. Keep forward and
+/// backward searches separate so a common successor does not connect two addresses.
+fn share_disjoint_slots(f: &Func, min: u32, addressed: &[bool], colors: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    let ns = f.slots.len();
+    let mut large: Vec<_> = (0..ns).filter(|&s| addressed[s] && f.slots[s].size >= min
+        && colors.as_ref().is_none_or(|to| to[s] as usize == s)).collect();
+    if large.len() < 2 { return colors; }
+    let mut shared = colors.is_some();
+    let mut to = colors.unwrap_or_else(|| (0..ns as u32).collect());
+    let mut sites = vec![Vec::new(); ns];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for i in &block.insts {
+            if let Inst::SlotAddr(_, s) = i {
+                let root = to[*s as usize] as usize;
+                if f.slots[root].size >= min { sites[root].push(b as u32); }
+            }
+        }
+    }
+    // Sites are in block order. The entry reaches every executable block,
+    // so a colour with any address there can never share by this proof.
+    large.retain(|&s| sites[s].first().is_some_and(|&b| b != 0));
+    if large.len() < 2 { return shared.then_some(to); }
+    large.sort_unstable_by_key(|&s| (std::cmp::Reverse(f.slots[s].size), s));
+    let nb = f.blocks.len();
+    let preds = crate::regalloc::preds_of(f, &vec![true; nb]);
+    let mut before = vec![usize::MAX; nb];
+    let mut after = vec![usize::MAX; nb];
+    let mut stack = Vec::new();
+    for k in 0..large.len() - 1 {
+        let root = large[k];
+        if to[root] as usize != root { continue; }
+        for &s in &large[k..] {
+            if to[s] as usize != s || sites[s].iter().any(|&b| before[b as usize] == root || after[b as usize] == root) { continue; }
+            to[s] = root as u32;
+            shared |= s != root;
+            // Each block is visited at most once in each direction per colour.
+            for (marks, reverse) in [(&mut before, true), (&mut after, false)] {
+                stack.extend_from_slice(&sites[s]);
+                while let Some(b) = stack.pop() {
+                    let b = b as usize;
+                    if marks[b] == root { continue; }
+                    marks[b] = root;
+                    if reverse { stack.extend_from_slice(&preds[b]); }
+                    else { stack.extend(f.blocks[b].term.succs()); }
+                }
+            }
+        }
+    }
+    for s in 0..ns { to[s] = to[to[s] as usize]; }
+    shared.then_some(to)
+}
+
+fn color_slots(f: &Func, min: u32, addressed: &[bool], trace: &'static std::sync::OnceLock<String>) -> Option<Vec<u32>> {
+    let ns = f.slots.len();
+    let nb = f.blocks.len();
     let (der, esc, arg_ok) = slot_sets(f)?;
     // candidate slots: big, not escaping; the largest COLOR_MAX of them (colouring is
     // candidates x colours x block words: a big inlined function has thousands of slots)
@@ -123,10 +198,11 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
                         note(k, if split { p + 1 } else { p }, p + 1, kind, &mut acc, &mut ent, &mut ext)
                     });
                 }
-                Inst::Store(_, a, _, v) | Inst::StoreX(_, a, _, _, _, v) | Inst::VStore(a, _, v) | Inst::VStoreX(a, _, _, _, v) | Inst::AtomicStore(_, _, a, v) => {
+                // (a masked store may write any of its bytes: a WRITE, never a KILL; its mask is read)
+                Inst::Store(_, a, _, v) | Inst::StoreX(_, a, _, _, _, v) | Inst::VStore(a, _, v) | Inst::VStoreX(a, _, _, _, v) | Inst::VMaskStore(a, _, v, _, _) | Inst::AtomicStore(_, _, a, v) => {
                     each(*a, &mut |k| note(k, p, p + 1, WRITE, &mut acc, &mut ent, &mut ext));
                     each(*v, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext));
-                    if let Inst::StoreX(_, _, x, ..) | Inst::VStoreX(_, x, ..) = i {
+                    if let Inst::StoreX(_, _, x, ..) | Inst::VStoreX(_, x, ..) | Inst::VMaskStore(.., x) = i {
                         each(*x, &mut |k| note(k, p, p + 1, READ, &mut acc, &mut ent, &mut ext));
                     }
                 }
@@ -176,8 +252,7 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
         slot_live_intervals(f, &cand, &der, &acc, &ent, &ext)
     };
     // RELAX_COLOR_TRACE=<name substring>: each slot of the matching fns, escaping or not
-    static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(w) = relax_session::phase::env_once(&TRACE, "RELAX_COLOR_TRACE") {
+    if let Some(w) = relax_session::phase::env_once(trace, "RELAX_COLOR_TRACE") {
         if f.name.contains(w) {
             for s in 0..ns {
                 if f.slots[s].size >= min && addressed[s] {
@@ -524,6 +599,13 @@ pub fn copy_pieces(n: u32, wide: u32, dst_above: bool) -> Vec<(i32, u8)> {
 /// index order (dataflow sweeps in this order settle in about loop depth + 2 passes; lowering's
 /// block numbers are not in flow order -- a join is made before the blocks that reach it).
 pub fn block_rpo(f: &Func) -> Vec<u32> {
+    let (mut order, seen) = reachable_rpo(f);
+    order.extend((0..f.blocks.len() as u32).filter(|&b| !seen[b as usize]));
+    order
+}
+
+/// Reverse postorder and the reachable set from the same traversal.
+pub fn reachable_rpo(f: &Func) -> (Vec<u32>, Vec<bool>) {
     let nb = f.blocks.len();
     let mut seen = vec![false; nb];
     let mut post: Vec<u32> = Vec::with_capacity(nb);
@@ -546,8 +628,7 @@ pub fn block_rpo(f: &Func) -> Vec<u32> {
         }
     }
     post.reverse();
-    post.extend((0..nb as u32).filter(|&b| !seen[b as usize]));
-    post
+    (post, seen)
 }
 
 /// Whether some edge goes to a block no later in `order` (`block_rpo`'s): without one every
@@ -773,7 +854,11 @@ pub const FRAME_BASE_ALIGN: u32 = 16;
 /// the native backends keep its aligned address in a frame cell); without it its offset is
 /// aligned, and the frame's base must be (wasm aligns its frame pointer).
 pub fn slot_layout(f: &Func, off: i64, share: bool, pad_over: bool) -> (Vec<i64>, i64, Vec<u32>) {
-    slot_layout_aligned(f, off, share, |_| 1, pad_over)
+    slot_layout_min(f, off, share, pad_over, SLOT_SHARE_MIN_BYTES)
+}
+
+pub fn slot_layout_min(f: &Func, off: i64, share: bool, pad_over: bool, min_share_bytes: u64) -> (Vec<i64>, i64, Vec<u32>) {
+    layout(f, off, share, |_| 1, pad_over, min_share_bytes)
 }
 
 /// One storage of `size` bytes aligned to `al` below `off` (slot_layout): its offset, and its
@@ -788,7 +873,11 @@ fn place_storage(off: &mut i64, size: u32, al: u32, pad_over: bool) -> (i64, u32
 /// `slot_layout` with each storage aligned to at least `min_align(size)` (arm64: 8-byte and
 /// 16-byte aggregates on 8 / 16, so their 8-byte fields and q pairs take scaled immediate
 /// offsets instead of an offset register)
-pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32, pad_over: bool) -> (Vec<i64>, i64, Vec<u32>) {
+pub fn slot_layout_aligned(f: &Func, off: i64, share: bool, min_align: fn(u32) -> u32, pad_over: bool) -> (Vec<i64>, i64, Vec<u32>) {
+    layout(f, off, share, min_align, pad_over, SLOT_SHARE_MIN_BYTES)
+}
+
+fn layout(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32, pad_over: bool, min_share_bytes: u64) -> (Vec<i64>, i64, Vec<u32>) {
     let ns = f.slots.len();
     if ns == 0 {
         return (Vec::new(), off, Vec::new());
@@ -797,7 +886,8 @@ pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u3
     // Small baseline frames do not repay the address/lifetime analysis. Keep
     // colouring sizeable frames: recursive parsers rely on their stack savings.
     let share = share && (!f.baseline || ns >= 8 && f.slots.iter().map(|s| s.size as u64).sum::<u64>() >= BASELINE_SLOT_SHARE_MIN_BYTES);
-    let to = if share { slot_colors_used(f, SLOT_SHARE_MIN, &used) } else { None };
+    let thresholds = SlotThresholds { slot: SLOT_SHARE_MIN, total: min_share_bytes };
+    let to = if share { slot_colors_used(f, thresholds, &used) } else { None };
     let mut at = vec![off; ns];
     let mut over = vec![0u32; ns];
     let Some(to) = to else {
@@ -866,7 +956,7 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                 src.clear();
                 match i {
                     Inst::SlotAddr(_, s) => src.push(*s),
-                    Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::AtomicLoad(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::VConst(..) => continue,
+                    Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VMaskLoad(..) | Inst::AtomicLoad(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::VConst(..) => continue,
                     // a call's results do not point into its own memory (a result buffer, an
                     // argument copy: see below; a copy that turns out not to be one escapes)
                     Inst::Call(c, args, rets) => {
@@ -964,12 +1054,17 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                     mark(*e, &mut esc);
                     mark(*n, &mut esc);
                 }
+                // (the mask as well as the stored lanes: conservatively)
+                Inst::VMaskStore(_, _, v, _, m) => {
+                    mark(*v, &mut esc);
+                    mark(*m, &mut esc);
+                }
                 Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::FnAddr(d, _) => konst[d.0 as usize] = true,
                 Inst::Call(..) => calls.push(i),
                 _ => {}
             }
             if any_arg {
-                if let Inst::Load(_, _, a, _) | Inst::LoadX(_, _, a, ..) | Inst::VLoad(_, a, _) | Inst::VLoadX(_, a, ..) | Inst::VGather(_, a, _) | Inst::VTbl(_, a, _, _) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) | Inst::Copy(_, a, _) = i {
+                if let Inst::Load(_, _, a, _) | Inst::LoadX(_, _, a, ..) | Inst::VLoad(_, a, _) | Inst::VLoadX(_, a, ..) | Inst::VMaskLoad(_, a, ..) | Inst::VGather(_, a, _) | Inst::VTbl(_, a, _, _) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) | Inst::Copy(_, a, _) = i {
                     for &d in &der[a.0 as usize] {
                         arg_ok[d as usize] = false;
                     }

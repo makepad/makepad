@@ -72,7 +72,13 @@ impl BorrowError {
 
 /// Compiled default: only the application's crates refuse live edits and publish events.
 pub const APP_CRATES_ONLY: bool = true;
-static APP_SCOPE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct AppScope {
+    roots: Vec<String>,
+    // The proc-macro world numbers its crates independently. Check the original
+    // spelling on a hit so that its crate N cannot decide the app's crate N.
+    by_crate: Vec<Option<(Box<str>, bool)>>,
+}
+static APP_SCOPE: Mutex<AppScope> = Mutex::new(AppScope { roots: Vec::new(), by_crate: Vec::new() });
 
 /// The application's crates, as their normalized root source paths. The compiler computes
 /// them with `reload::gandalf_app_roots` from the unit graph (or the root crate alone when
@@ -80,7 +86,7 @@ static APP_SCOPE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn set_app_scope(roots: Vec<String>) {
     let _k = crate::zone_alloc::kept();
     let roots = roots.iter().map(|r| crate::vfs::normalize_path(r)).collect();
-    *APP_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) = roots;
+    *APP_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) = AppScope { roots, by_crate: Vec::new() };
     rescope_user_types();
 }
 
@@ -135,8 +141,17 @@ fn rescope_user_types() {
 pub fn user_types_stale() -> bool { USER_TYPES_STALE.load(std::sync::atomic::Ordering::SeqCst) }
 
 pub fn app_crate(prog: &Program, krate: u32) -> bool {
-    let root = crate::vfs::normalize_path(prog.crates[krate as usize].root_path());
-    APP_SCOPE.lock().unwrap_or_else(|e| e.into_inner()).contains(&root)
+    let i = krate as usize;
+    let root = prog.crates[i].root_path();
+    let mut scope = APP_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some((path, admitted))) = scope.by_crate.get(i) {
+        if path.as_ref() == root { return *admitted; }
+    }
+    let _k = crate::zone_alloc::kept();
+    let admitted = scope.roots.contains(&crate::vfs::normalize_path(root));
+    if i >= scope.by_crate.len() { scope.by_crate.resize_with(i + 1, || None); }
+    scope.by_crate[i] = Some((root.into(), admitted));
+    admitted
 }
 
 /// RELAX_GANDALF_ALL as read once this run (all_crates): 0 not read yet, 1 off, 2 on
@@ -166,7 +181,7 @@ pub fn admit(prog: &Program, krate: u32) -> bool { all_crates() || app_crate(pro
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
-    reset(&APP_SCOPE, Mutex::new(Vec::new()));
+    reset(&APP_SCOPE, Mutex::new(AppScope { roots: Vec::new(), by_crate: Vec::new() }));
     reset(&USER_TYPES, Mutex::new(None));
     reset(&USER_TYPES_STALE, std::sync::atomic::AtomicBool::new(false));
     reset(&ALL_CRATES, std::sync::atomic::AtomicU8::new(0));

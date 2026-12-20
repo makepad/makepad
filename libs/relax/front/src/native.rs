@@ -2083,7 +2083,7 @@ fn native_key_follows_the_resolved_closure_and_its_path_sources() {
         root: 0,
         build_scripts: vec![BuildScript { krate: 0, also: Vec::new(), src_path: at("n/build.rs"), edition: 2021,
             features: n_features.iter().map(|f| f.to_string()).collect(), build_deps: vec![(3, "h".into()), (4, "cc".into())], links_deps: Vec::new(), kept: false, wants_units: false, profile: crate::resolve::ScriptProfile::RUN, host: false }],
-        build_units: None,
+        build_units: None, script_inputs: Default::default(),
         pkg: vec![(at("n"), "n".into(), "1.0.0".into())],
         cfgs: vec![Vec::new()],
         env: vec![Vec::new()],

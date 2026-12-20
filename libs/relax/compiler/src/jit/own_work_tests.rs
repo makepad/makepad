@@ -63,7 +63,7 @@ fn a_job_served_inside_the_drains_build_of_its_fn_is_cancelled_not_failed() {
     }
     assert!(!WORK_NESTED.load(Ordering::SeqCst), "the owner's own work is not nested");
     assert!(!u.const_failed.contains(&(b, Vec::new())), "the cancelled constant was marked failed");
-    assert!(u.fns[f as usize].build_err.is_none(), "{:?}", u.fns[f as usize].build_err);
+    assert!(u.fns[f as usize].meta().build_err.is_none(), "{:?}", u.fns[f as usize].meta().build_err);
     // asked again, it evaluates
     let a = crate::owner::call(crate::owner::Class::Job, || unsafe { (&mut *(up as *mut Unit)).const_addr(b, Vec::new()) }).expect("B has a value");
     assert_eq!(unsafe { *(a as *const u32) }, 6);

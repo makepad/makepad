@@ -124,8 +124,8 @@ pub(crate) fn running_old_code(u: &Unit, gen: u32) -> Result<Option<String>, Str
         // stays in the code it entered). Code found in neither is old: a stale word costs a
         // restart, a missed frame a loop that never runs the edit
         let h = f.history();
-        let made = if start == f.code { Some(f.patch_gen) } else { h.prev.iter().find(|p| p.0 == start).map(|p| p.3).or_else(|| h.retired.iter().find(|r| r.0 == start).map(|r| r.3)) };
-        made.is_none_or(|m| m < gen).then(|| f.name.to_string())
+        let made = if start == f.code { Some(f.patch_gen()) } else { h.prev.iter().find(|p| p.0 == start).map(|p| p.3).or_else(|| h.retired.iter().find(|r| r.0 == start).map(|r| r.3)) };
+        made.is_none_or(|m| m < gen).then(|| f.name().to_string())
     };
     for c in caps {
         for (k, &a) in c.frames.iter().enumerate() {

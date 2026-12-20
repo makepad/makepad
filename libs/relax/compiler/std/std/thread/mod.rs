@@ -22,7 +22,7 @@ use crate::sys;
 mod local;
 
 pub use self::local::{AccessError, KeyCache, LazyKey, LocalKey};
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+#[cfg(target_family = "wasm")]
 pub use self::local::EagerStorage;
 
 pub type Result<T> = core::result::Result<T, Box<dyn Any + Send + 'static>>;
@@ -386,18 +386,8 @@ fn spawn_native<F: FnOnce() -> T + Send, T: Send>(stack_size: usize, start: Box<
     }
 }
 
-/// The program's closure, under the thread's recovery point: its value goes to the packet.
-fn run_main<F: FnOnce() -> T, T>(p: *mut u8) {
-    let start = unsafe { &mut *(p as *mut ThreadStart<F, T>) };
-    set_current(start.thread.clone());
-    crate::panic::prepare_payload();
-    if let Some(f) = start.main.take() {
-        let r = f();
-        unsafe { *start.packet.result.get() = Some(Ok(r)) };
-    }
-}
-
 fn thread_start<F: FnOnce() -> T, T>(arg: *mut u8) {
+    // SAFETY: spawn_native handed this thread its unique start allocation.
     let mut start = unsafe { Box::from_raw(arg as *mut ThreadStart<F, T>) };
     #[cfg(not(relax_web))]
     unsafe { __relax_test_adopt(crate::mem::replace(&mut start.test, 0)); }
@@ -409,11 +399,14 @@ fn thread_start<F: FnOnce() -> T, T>(arg: *mut u8) {
             unsafe { __relax_domain_name(name.as_ptr() as *const u8); }
         }
     }
-    let panicked = sys::rt::catch_panic(run_main::<F, T>, &mut *start as *mut ThreadStart<F, T> as *mut u8, false);
-    if panicked {
-        let payload: Box<dyn Any + Send> = crate::panic::take_payload();
-        unsafe { *start.packet.result.get() = Some(Err(payload)) };
-    }
+    let result = crate::panic::catch_boundary(crate::panic::AssertUnwindSafe(|| {
+        set_current(start.thread.clone());
+        let main = start.main.take().unwrap();
+        main()
+    }));
+    // SAFETY: only this thread writes, and the joiner must acquire sole ownership
+    // of the packet after we release it. Publish both outcomes outside the recovery point.
+    unsafe { *start.packet.result.get() = Some(result) };
     drop(start);
 }
 
@@ -447,12 +440,25 @@ struct JoinInner<'scope, T> {
 }
 
 impl<'scope, T> JoinInner<'scope, T> {
-    fn join(self) -> Result<T> {
+    fn join(mut self) -> Result<T> {
+        // A self-join can fail immediately or block forever. Dropping the native
+        // handle detaches it and leaves the worker responsible for its packet.
+        let me = CURRENT.try_with(|c| {
+            // SAFETY: the calling thread alone accesses its CURRENT slot.
+            unsafe { &*c.get() }.as_ref().is_some_and(|t| t.id() == self.thread.id())
+        });
+        if me == Ok(true) {
+            return Err(Box::new("thread cannot join itself"));
+        }
         sys::join_thread(self.native);
-        let packet = &self.packet;
-        match unsafe { (*packet.result.get()).take() } {
+        // The native wait can return without a completed worker. Acquire its
+        // final release before touching the result, including on an error path.
+        let Some(packet) = Arc::get_mut(&mut self.packet) else {
+            return Err(Box::new("thread did not finish before join returned"));
+        };
+        match packet.result.get_mut().take() {
             Some(r) => r,
-            None => panic!("thread result missing after join"),
+            None => Err(Box::new("thread exited without a result")),
         }
     }
     fn is_finished(&self) -> bool {

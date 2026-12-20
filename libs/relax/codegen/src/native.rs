@@ -33,6 +33,9 @@ impl relax_backend::probe::Probe for RelaxProbe {
     // A function compiled while its thread's locals are being destroyed (a lazily compiled TLS
     // destructor) finds the stacks gone: its guards are then not kept (profiling only).
     fn phase_enter(&self, phase: usize) {
+        // Both native targets enter codegen, register allocation and emission here.
+        // Check before pushing: an unwind here has no phase guard to pop the stack.
+        relax_base::zone_alloc::pass_checkpoint();
         let mut p = Some(crate::fncost::phase(phase));
         let _ = PHASES.try_with(|s| push_kept(&mut s.borrow_mut(), p.take().unwrap()));
         std::mem::forget(p);
@@ -147,7 +150,7 @@ fn compile_native(options: &relax_session::Options, f: &Func, env: &target::Env,
         // RELAX_NO_CODEGEN): its "code" is the interpreter's relocatable form (interp/blob.rs)
         if let Some((code, relocs)) = crate::interp::maybe_compile(options, f, env.slots, env.syms, env.sym_class, env.tls_slow, env.resume) {
             let n = code.len() as u32;
-            return Ok(target::Compiled { code, pc_map: Vec::new(), frame_size: 0, text_len: n, alloc_sig: 0, relocs, part_calls: Vec::new(), rir_map: Vec::new(), rir_emitted: String::new() });
+            return Ok(target::Compiled { used_features: f.used_features, code, pc_map: Vec::new(), frame_size: 0, text_len: n, alloc_sig: 0, relocs, part_calls: Vec::new(), rir_map: Vec::new(), rir_emitted: String::new() });
         }
         // research (ios-interp): RELAX_INTERP_STATS=1 also sums the machine-code backend's
         // time and output for functions compiled natively, to compare with the interpreter's lowering

@@ -249,7 +249,7 @@ fn spawned(u: &Unit, defs: &HashSet<DefId>) -> bool {
 fn definition(u: &Unit, mut id: u32) -> Option<DefId> {
     loop {
         if id as usize >= u.fns.len() { return None; }
-        let mut d = match &u.fns[id as usize].key {
+        let mut d = match u.fns[id as usize].key() {
             FnKey::Inst(d, _) => *d,
             FnKey::Closure(_, _, parent) | FnKey::Sandbox(parent) | FnKey::Plain(parent) | FnKey::Ctfe(parent) => { id = *parent; continue; }
             FnKey::Shim(s) => match s.kind {
@@ -267,10 +267,24 @@ fn expand(u: &Unit, s: &State, slots: &HashSet<u32>) -> HashSet<DefId> {
     let mut seen = HashSet::new();
     let mut defs = HashSet::new();
     let mut todo: Vec<u32> = slots.iter().copied().collect();
+    let bridge = u.hydrate.pool_bridge();
     while let Some(id) = todo.pop() {
         if !seen.insert(id) { continue; }
         if let Some(d) = definition(u, id) { defs.insert(d); }
         if let Some(deps) = s.inlined.get(&id) { todo.extend(deps); }
+        // The private linker installs before the harness records any calls. Keep its
+        // original copies and forwards in the union even after an edit detaches an
+        // alias. A body call reaches its callee past the entry that marks it.
+        // Ordinary references and address-taken edges are not execution marks.
+        if let Some(b) = bridge {
+            if let Some(hit) = b.installed(id) {
+                todo.extend(&hit.object.links.inlined);
+                todo.extend(&hit.object.links.body_calls);
+                if let Some(target) = b.symbol(id).and_then(|sym| b.binding(sym)).and_then(|row| row.forward) {
+                    if let Some(phys) = b.slot(target) { todo.push(phys); }
+                }
+            }
+        }
     }
     defs
 }
@@ -296,4 +310,181 @@ pub(super) fn snapshot(u: &Unit) -> (Vec<Reach>, HashSet<DefId>) {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&STATE, OnceLock::new());
+}
+
+#[cfg(all(test, unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod tests {
+    use super::*;
+    use crate::cache::{pool_bind, pool_cert as cert, pool_identity as ident, pool_pack as pack,
+        pool_publish::{PublishRequest, PublishOutcome}, pool_symbols::{DefBytes, Node, SymArena}, PoolBackendMode};
+    use crate::jit::{self, pool_link::{dictionary, PoolHost, PoolLinkError, PoolLinkRequest}};
+    use pack::tests::{d, family, fn_record, install, seal, verdict};
+    use relax_pool_wire::{Digest32, LoweringMode, NeverCancel, SourceFence, TierRank, index::Identity};
+
+    struct Facts;
+    impl cert::FactEnv for Facts {
+        fn answer(&self, _: cert::ReadKind, _: &cert::Subject, context: &Digest32) -> Option<cert::Fact> {
+            Some(cert::Fact::Digest(*context))
+        }
+        fn graph_env(&self) -> Option<Digest32> { None }
+    }
+
+    #[test]
+    fn desktop_pool_wrapper_reach_and_first_edit() {
+        isolated_test!(desktop_pool_wrapper_reach_and_first_edit);
+        crate::borrowck::lazy::disable_gandalf();
+        super::super::live::start(None).unwrap();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let mut session = crate::Session::default();
+        session.options.live = true;
+        session.options.tier1 = false;
+        session.options.tyck_ahead = false;
+        let session = Arc::new(session);
+        let src = "#![no_std]\npub fn host() -> u64 { leaf() } pub fn leaf() -> u64 { 42 }";
+        let mut prog = crate::program::Program::new(&session);
+        prog.sources = Arc::new(prog.sources.overlay("src/lib.rs", Arc::from(src.as_bytes())));
+        prog.load_crate("linked", "src/lib.rs", 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        let anchors = crate::dirs::Anchors::current("");
+        let root = ident::CrateLogicalId(d(1));
+        let defs: Vec<_> = (0..prog.defs.len() as u32).map(DefId).collect();
+        let mut arena = SymArena::new();
+        let mut bindings = Vec::new();
+        let [(host, host_def), (leaf, leaf_def)] = ["host", "leaf"].map(|name| {
+            let def = *defs.iter().find(|&&id| prog.name(id) == name).unwrap();
+            let path = ident::DefPathId::of(&prog, root, def, &anchors).unwrap();
+            let key = arena.intern(root.0, Node::Instance { def: DefBytes(path.bytes().into()), args: vec![] }).unwrap();
+            let mut identity = Vec::new();
+            arena.identity(root.0, key, &mut Vec::new()).encode(&mut identity).unwrap();
+            bindings.push(pack::BindingSpec { identity: identity.into(), fn_code_key: family(def.0), mode: LoweringMode::Normal });
+            (arena.sym(key), def)
+        });
+        let file = prog.def(leaf_def).file;
+        // The host has inlined the leaf. Its entry wrapper is the only mark.
+        #[cfg(target_arch = "aarch64")]
+        let code = [0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+        #[cfg(target_arch = "x86_64")]
+        let code = [0xb8, 42, 0, 0, 0, 0xc3, 0x90, 0x90];
+        let unwind: Vec<u8> = relax_backend::rir::unwind_info_words(&[], &[], &[], 0).into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut functions = Vec::new();
+        for def in [host_def, leaf_def] {
+            let mut proof = cert::CertBuilder::new();
+            proof.read(cert::ReadKind::OwnLowering, cert::Subject::SelfRef, d(def.0), cert::Fact::Digest(d(def.0)));
+            if def == host_def {
+                let cx = cert::inline_context(false);
+                proof.read(cert::ReadKind::InlineCopy, cert::Subject::Code(leaf), cx, cert::Fact::Digest(cx));
+            }
+            let proof = proof.seal(None).unwrap();
+            let mut identity = Vec::new();
+            Identity { tag: dictionary::CERT, namespace: proof.digest(), payload: &proof.encode() }.encode(&mut identity).unwrap();
+            bindings.push(pack::BindingSpec { identity: identity.into(), fn_code_key: Digest32::ZERO, mode: LoweringMode::Normal });
+            let mut record = fn_record(&code, family(def.0), proof.digest(), verdict(TierRank::O1));
+            if cfg!(target_arch = "aarch64") { record.target_arch = relax_pool_wire::record::TargetArch::Aarch64; }
+            record.unwind = &unwind;
+            record.object_id = record.digest(&pack::WireSha).unwrap();
+            functions.push(pack::FnCandidate { record, dep_summary_digest: proof.summary_digest() });
+        }
+        let checkout = crate::run::desktop_pool_tests::Checkout::new();
+        let path = crate::run::desktop_pool_root(checkout.path(), true).unwrap();
+        let pool = crate::store::desktop_pool(&path).unwrap();
+        let pack::AppChange::Install { recipe, .. } = install(1, &[0, 1], 1, &[]) else { unreachable!() };
+        let batch = pack::MergeBatch { functions, data: vec![], apps: vec![pack::AppChange::Install { recipe, bindings }] };
+        let source = SourceFence { sequence: pool.source_sequence(), seal: seal(1).source_seal };
+        let write = PublishRequest { source, overlay_gen: 0, attempts: 1, cancel: &NeverCancel };
+        let publication = pool.publish_promotion(write, &batch, &mut |_, row| Ok(batch.functions.iter().any(|f| f.record.object_id == row.object_id)), &Default::default());
+        let PublishOutcome::Committed(published) = publication else { panic!("{publication:?}") };
+        let stop = Arc::new(AtomicBool::new(true));
+        let request = PoolLinkRequest { session: &session, seal: seal(1), source, current: Arc::new(std::sync::RwLock::new(source)),
+            dispatch_abi: d(3), routes_allocator: false, host: &PoolHost::default(),
+            facts: &Facts, callbacks: &[host], workers: 1, cancel: &*stop };
+        let link = || jit::pool_startup(PoolBackendMode::selected(), &*pool, &request);
+        assert!(matches!(link(), Err(PoolLinkError::Cancelled)));
+        stop.store(false, Release);
+        let launch = pool_bind::Launch { index: published.selector.current, seal: request.seal, source, root,
+            revision: ident::CrateRevId(source.seal), dispatch_abi: request.dispatch_abi, routes_allocator: false, ctors: vec![], main: host, lang: None };
+        // A cancelled startup must leave the next session able to take its
+        // first cold call, including through a live entry wrapper.
+        {
+            use relax_pool_wire::PoolReader;
+            let bindings = [(host, host_def, "host"), (leaf, leaf_def, "leaf")].map(|(sym, def, name)| {
+                pool_bind::Binding { sym, family: family(def.0), name: name.into(), prepared: true, forward: None }
+            });
+            let boot = pool_bind::Boot { launch: launch.clone(), current: request.current.clone(), arena,
+                lease: Arc::new(pool.pin_generation().unwrap().unwrap()), bindings: bindings.into(),
+                sharing: Default::default(), storage: Default::default() };
+            let mut cold = Unit::new_code_only(&session, false);
+            cold.retired = true;
+            jit::pool_demand::freeze(&mut cold, boot, &NeverCancel).unwrap();
+            jit::pool_demand::enable(&mut cold, pool.clone(), Arc::new(Facts), 0, Default::default(), stop.clone()).unwrap();
+            let entry = cold.entry(1);
+            let up = &mut *cold as *mut Unit;
+            let addr = up as usize;
+            reset(1);
+            std::thread::spawn(move || {
+                test(0, 0);
+                // SAFETY: this test pins the frozen Unit through the join.
+                unsafe { jit::call_jit(addr as *mut Unit, entry, 0) }.unwrap_or_else(|e| panic!("{}", e.message));
+                // SAFETY: this prepared leaf returns a u64 and has no parameters.
+                let callback: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry as usize) };
+                assert_eq!(unsafe { callback() }, 42);
+                test(0, 1);
+            }).join().unwrap();
+            assert_eq!(jit::pool_demand::stats(&cold.hydrate).unwrap().installs, 1);
+            assert!(!cold.hydrate.is_urgent());
+            // SAFETY: the cold session has no workers or outstanding calls.
+            unsafe { jit::clear_runtime_unit_for_test(up); }
+        }
+        let leases = crate::cache::pool_io::PoolLayout::new(&path).leases();
+        assert_eq!(std::fs::read_dir(&leases).unwrap().count(), 0);
+        let linked = link().unwrap().unwrap();
+        assert_eq!(linked.callbacks, [linked.main]);
+        let mut u = linked.unit;
+        jit::pool_demand::enable(&mut u, pool.clone(), Arc::new(Facts), 0, Default::default(), stop.clone()).unwrap();
+        let ids = pool_bind::FrontIds { launch, crates: vec![root], defs, anchors, files: Default::default(), frames: Default::default() };
+        let entry = u.entry(linked.main);
+        use jit::settle_rebuild::{run, Outcome};
+        // A pool session only trims idle memory, even before frontend attach.
+        assert!(matches!(run(&mut *u, false), Outcome::Done));
+        assert!(!u.hydrate.is_ready());
+        let stage = Unit::stage_pool_front(&u.hydrate, prog, tcx, 0, vec![], ids).unwrap();
+        // SAFETY: this isolated test owns the pinned Unit and its only front.
+        unsafe { Unit::attach_pool_front(&mut *u, stage, |_| {}).unwrap(); }
+        assert_eq!(u.entry(linked.main), entry);
+        reset(1);
+        let up = &mut *u as *mut Unit;
+        // SAFETY: the Unit stays pinned through the joined worker and edit.
+        unsafe { jit::set_runtime_unit(up); }
+        // SAFETY: the published entry has this signature in both versions.
+        let callback: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry as usize) };
+        std::thread::spawn(move || {
+            test(0, 0);
+            let token = inherit();
+            assert_ne!(token, 0);
+            cancel(token);
+            // SAFETY: the host is a synchronized native leaf returning a u64.
+            assert_eq!(unsafe { callback() }, 42);
+            test(0, 1);
+        }).join().unwrap();
+        let (reach, unattributed) = snapshot(&u);
+        assert!(unattributed.is_empty());
+        assert!(!reach[0].unknown && reach[0].reaches(host_def) && reach[0].reaches(leaf_def));
+        let edit = crate::reload::Edit { file, path: u.prog.file_paths[file as usize].clone(), src: src.replace("42", "43").into_bytes() };
+        // SAFETY: the only worker has finished and the runtime is still pinned.
+        let out = unsafe { crate::reload::apply(up, vec![edit]) };
+        assert_eq!(out.rung, crate::reload::Rung::Patch, "{:?}", out.lines);
+        jit::tls_block();
+        // SAFETY: same permanent entry and signature after the patch.
+        assert_eq!(unsafe { callback() }, 43);
+        let mut changed = request.current.write().unwrap();
+        assert!(matches!(run(up, false), Outcome::Done));
+        changed.sequence += 1;
+        drop(changed);
+        assert!(matches!(run(up, false), Outcome::Done));
+        assert_eq!(u.entry(linked.main), entry);
+        // SAFETY: there are no further calls into the Unit.
+        unsafe { jit::clear_runtime_unit_for_test(up); }
+        drop(u);
+        assert_eq!(std::fs::read_dir(leases).unwrap().count(), 0);
+    }
 }

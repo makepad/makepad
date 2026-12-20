@@ -39,14 +39,83 @@ impl Bytes {
     /// The file mapped read-only, shared: the page cache's pages (packs are immutable: written whole,
     /// then renamed; a store's committed payloads never change).
     pub fn map(path: &Path) -> Option<Bytes> {
-        let f = std::fs::File::open(path).ok()?;
-        let len = f.metadata().ok()?.len() as usize;
+        Self::map_file(std::fs::File::open(path).ok()?)
+    }
+
+    fn map_file(f: std::fs::File) -> Option<Bytes> {
+        let len = usize::try_from(f.metadata().ok()?.len()).ok()?;
         if len == 0 {
             return None;
         }
         let ptr = map_view(&f, 0, len)?;
         note_mapping(ptr as usize, len, &f, 0);
         Some(Bytes { ptr, len })
+    }
+}
+
+/// Append-only private storage for a compiler pass. A read-only mapping
+/// owns each completed range. Interrupted writes cannot change older ones.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    // Windows cannot extend a mapped file. Give each wave its own
+    // delete-on-close file there, sharing a single descriptor on Unix.
+    #[cfg(unix)]
+    file: Option<std::sync::Arc<std::fs::File>>,
+}
+
+impl Scratch {
+    #[cfg(all(unix, test))]
+    pub(crate) fn is_open(&self) -> bool { self.file.is_some() }
+
+    fn open(dir: &Path) -> std::io::Result<std::fs::File> {
+        ensure_private_dir(dir).map_err(std::io::Error::other)?;
+        let path = dir.join(format!(".spill-{}-{}", std::process::id(), nonce()));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let file = options.open(&path)?;
+        #[cfg(unix)]
+        std::fs::remove_file(path)?;
+        Ok(file)
+    }
+
+    pub(crate) fn append(&mut self, dir: &Path, write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> std::io::Result<Bytes> {
+        use std::io::{Error, Seek, SeekFrom};
+        #[cfg(unix)]
+        let file = {
+            if self.file.is_none() { self.file = Some(std::sync::Arc::new(Self::open(dir)?)); }
+            self.file.as_ref().unwrap()
+        };
+        #[cfg(windows)]
+        let file = &std::sync::Arc::new(Self::open(dir)?);
+        let mut f = file.as_ref();
+        let base = f.seek(SeekFrom::End(0))?.checked_next_multiple_of(view_align()).ok_or_else(|| Error::other("spill offset"))?;
+        f.seek(SeekFrom::Start(base))?;
+        let mut out = std::io::BufWriter::new(f);
+        write(&mut out)?;
+        let len = usize::try_from(out.into_inner()?.stream_position()? - base).map_err(Error::other)?;
+        let ptr = map_view(f, base, len).ok_or_else(|| Error::other("cannot map spill file"))?;
+        // SAFETY: this file has no name or external handles. The only
+        // writer is serialized by &mut self and always appends past EOF.
+        let _k = crate::zone_alloc::kept();
+        MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(Mapping {
+            start: ptr as usize,
+            len,
+            scratch: true,
+            #[cfg(target_vendor = "apple")]
+            again: Some(Remap::Scratch(file.clone(), base)),
+        });
+        Ok(Bytes { ptr, len })
     }
 }
 
@@ -129,8 +198,15 @@ static MAPPINGS: relax_session::sync::Mutex<Vec<Mapping>> = relax_session::sync:
 struct Mapping {
     start: usize,
     len: usize,
+    scratch: bool,
     #[cfg(target_vendor = "apple")]
-    again: Option<(std::path::PathBuf, u64, u64, u64)>,
+    again: Option<Remap>,
+}
+
+#[cfg(target_vendor = "apple")]
+enum Remap {
+    Named(std::path::PathBuf, u64, u64, u64),
+    Scratch(std::sync::Arc<std::fs::File>, u64),
 }
 
 fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
@@ -148,7 +224,7 @@ fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
         let ok = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) } == 0;
         let n = buf.iter().position(|b| *b == 0).unwrap_or(0);
         match (ok, file.metadata()) {
-            (true, Ok(m)) if n > 0 => Some((std::path::PathBuf::from(String::from_utf8_lossy(&buf[..n]).into_owned()), m.dev(), m.ino(), off)),
+            (true, Ok(m)) if n > 0 => Some(Remap::Named(std::path::PathBuf::from(String::from_utf8_lossy(&buf[..n]).into_owned()), m.dev(), m.ino(), off)),
             _ => None,
         }
     };
@@ -157,6 +233,7 @@ fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
     MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(Mapping {
         start,
         len,
+        scratch: false,
         #[cfg(target_vendor = "apple")]
         again,
     });
@@ -177,7 +254,19 @@ fn forget_mapping(start: usize) {
 /// Linux/Android: madvise(DONTNEED). macOS: that only deactivates the pages, so the same file is
 /// mapped again over the range (MAP_FIXED replaces the mapping atomically; the file is the one
 /// mapped before, checked by device and inode). Windows: release_pages. Returns bytes released.
-pub fn release_resident() -> usize {
+pub fn release_resident() -> usize { release_mappings(|_| true) }
+
+/// Drop just the unlinked compilation waves. Live readers can continue
+/// to use their launch mappings without incurring another round of faults.
+pub(crate) fn release_scratch() -> usize { release_mappings(|x| x.scratch) }
+
+impl Bytes {
+    pub(crate) fn release_wave(&self) {
+        release_mappings(|x| x.scratch && x.start == self.ptr as usize);
+    }
+}
+
+fn release_mappings(select: impl Fn(&Mapping) -> bool) -> usize {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         extern "C" {
@@ -187,7 +276,7 @@ pub fn release_resident() -> usize {
         // the lock is held across the calls: a mapping cannot be unmapped (and its range reused) meanwhile
         let m = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
-        for x in m.iter() {
+        for x in m.iter().filter(|x| select(x)) {
             if unsafe { madvise(x.start as *mut u8, x.len, MADV_DONTNEED) } == 0 {
                 n += x.len;
             }
@@ -206,13 +295,19 @@ pub fn release_resident() -> usize {
         const MAP_FIXED: i32 = 0x10;
         let m = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
-        for x in m.iter() {
-            let Some((path, dev, ino, off)) = &x.again else { continue };
-            let Ok(f) = std::fs::File::open(path) else { continue };
-            let Ok(md) = f.metadata() else { continue };
-            if md.dev() != *dev || md.ino() != *ino || md.len() < *off + x.len as u64 {
-                continue;
-            }
+        for x in m.iter().filter(|x| select(x)) {
+            let opened;
+            let (f, off) = match &x.again {
+                Some(Remap::Scratch(file, off)) => (file.as_ref(), off),
+                Some(Remap::Named(path, dev, ino, off)) => {
+                    let Ok(file) = std::fs::File::open(path) else { continue };
+                    let Ok(md) = file.metadata() else { continue };
+                    if md.dev() != *dev || md.ino() != *ino || md.len() < *off + x.len as u64 { continue; }
+                    opened = file;
+                    (&opened, off)
+                }
+                None => continue,
+            };
             let p = unsafe { mmap(x.start as *mut u8, x.len, PROT_READ, MAP_SHARED | MAP_FIXED, f.as_raw_fd(), *off as i64) };
             if p as usize == x.start {
                 n += x.len;
@@ -224,7 +319,7 @@ pub fn release_resident() -> usize {
     {
         let m = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
-        for x in m.iter() {
+        for x in m.iter().filter(|x| select(x)) {
             release_pages(unsafe { std::slice::from_raw_parts(x.start as *const u8, x.len) });
             n += x.len;
         }
@@ -280,6 +375,8 @@ pub(crate) fn nonce() -> u64 {
     h.u64(t);
     h.u64(std::process::id() as u64);
     h.u64(&t as *const u64 as u64);
+    // (two calls can come within one tick of the clock; each state made hashes differently)
+    h.u64(std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), t));
     h.finish128() as u64
 }
 
@@ -310,6 +407,31 @@ fn unit_graph_cache_with(
     Some(crate::unit_cache::UnitGraphCache::from_private_dir_with(cache_dir, var))
 }
 
+/// The recipe selected by an executable image. Its segments live beside the
+/// pool in the same private cache. A failed replacement leaves the old image
+/// and its exact CodeDB generation readable.
+pub(crate) fn desktop_codedb(partition: &Path, seal: &relax_pool_wire::recipe::AppSeal, create: bool) -> Result<PathBuf, String> {
+    let id = crate::cache::pool_index::seal_id(seal).map_err(|e| e.to_string())?;
+    desktop_codedb_by_id(partition, id, create)
+}
+
+pub(crate) fn desktop_codedb_by_id(partition: &Path, seal_id: relax_pool_wire::Digest32, create: bool) -> Result<PathBuf, String> {
+    use std::fmt::Write;
+    let cache = partition.ancestors().nth(3).ok_or("missing pool cache")?;
+    let mut name = String::new();
+    for b in seal_id.0 {
+        write!(name, "{b:02x}").unwrap();
+    }
+    let base = cache.join("codedb");
+    let dir = base.join(name);
+    for path in [&base, &dir] {
+        if create { ensure_private_dir(path)?; }
+        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) { return Err("missing or redirected CodeDB".into()); }
+        if !create { ensure_private_dir(path)?; }
+    }
+    Ok(dir)
+}
+
 /// A run's run dir made private before the run writes into it: created owner-only when missing
 /// (with the mode at its mkdir; on Windows with the owner-only DACL at its creation), checked when
 /// present. Err for one that belongs to another user, which a run never uses: its `exe/`,
@@ -325,6 +447,31 @@ pub fn own_run_dir(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scratch_mapping_owns_its_anonymous_file() {
+        let dir = std::env::temp_dir().join(format!("relax-spill-{}-{}", std::process::id(), super::nonce()));
+        let mut store = super::Scratch::default();
+        let map = store.append(&dir, |out| {
+            out.write_all(b"first")?;
+            out.write_all(b"second")
+        }).unwrap();
+        #[cfg(unix)]
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert_eq!(&*map, b"firstsecond");
+        assert!(store.append(&dir, |out| {
+            out.write_all(b"partial")?;
+            out.flush()?;
+            Err(std::io::ErrorKind::Interrupted.into())
+        }).is_err());
+        let next = store.append(&dir, |out| out.write_all(b"third")).unwrap();
+        drop(store);
+        super::release_scratch();
+        assert_eq!(&*map, b"firstsecond");
+        assert_eq!(&*next, b"third");
+        drop((map, next));
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn unit_graph_cache_creates_private_dirs_and_rejects_writable() {

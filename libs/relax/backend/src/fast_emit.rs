@@ -1,7 +1,7 @@
 //! Tier-1.5 baseline emission (W2.1): a baseline body (`Func::baseline`) the streaming emitters
-//! take whole is planned here in linear passes -- no RIR clone, no register allocator, no slot
-//! colouring -- and emitted by the host's streaming emitter (`arm64::fast_emit`,
-//! `x64::fast_emit`). Anything this plan does not take returns `None` and the function goes to
+//! take whole is planned here without a RIR clone or register allocation. Large frames retain
+//! the baseline slot coloring. The host's streaming emitter (`arm64::fast_emit`,
+//! `x64::fast_emit`) emits the planned body. Anything this plan does not take returns `None` and the function goes to
 //! the regular baseline path unchanged.
 //!
 //! The plan (`prepare_fast`):
@@ -25,6 +25,7 @@
 //! Its per-function tables live in a per-thread memo (`FAST_PLAN_SCRATCH`, retired by a settle
 //! rebuild), kept between functions through `regalloc::scratch_ready` / `scratch_keep`.
 
+use crate::regalloc::MLoc;
 use crate::rir::*;
 
 /// What a host's streaming emitter offers the plan.
@@ -40,6 +41,8 @@ pub(crate) struct FastArchCfg {
     pub caller_flt: &'static [u8],
     pub int_arg_regs: u8,
     pub flt_arg_regs: u8,
+    /// C ABI with the same scalar argument registers as a slot call.
+    pub c_abi: crate::cabi::Target,
     /// `Inst::Coverage` is emitted inline
     pub supports_coverage: bool,
     /// `BitOp::Rev` has an instruction
@@ -51,19 +54,16 @@ pub(crate) struct FastArchCfg {
 pub(crate) const MAX_FAST_INSTS: usize = 32_768;
 pub(crate) const MAX_FAST_VREGS: usize = 65_535;
 pub(crate) const MAX_FAST_SLOTS: usize = 8_192;
-/// Matches frame::BASELINE_SLOT_SHARE_MIN_BYTES so giant-frame functions keep slot coloring.
-pub(crate) const MAX_NON_SROA_SLOT_BYTES: u32 = 4096;
+/// Below the baseline sharing threshold, lay out the unpromoted slots inline.
+const SHARE_SLOT_BYTES: u64 = 4096;
 /// The frame words every value without a register takes (canonical homes and block-local
 /// spills, never shared): past this the regular path, whose allocator shares them, keeps deep
 /// recursion's frames small.
 pub(crate) const MAX_FAST_HOME_BYTES: u32 = 8192;
 
-pub(crate) const UNSEEN_BLK: u32 = u32::MAX;
-pub(crate) const CROSS_BLK: u32 = u32::MAX - 1;
+const CROSS_BLK: u32 = u32::MAX;
 pub(crate) const NO_HOME: i32 = i32::MIN;
 pub(crate) const NO_SLOT: u32 = u32::MAX;
-/// no position (a value never used / never defined)
-pub(crate) const NO_POS: u32 = u32::MAX;
 /// a free register in `RegCache`
 pub(crate) const FREE: u32 = u32::MAX;
 
@@ -90,7 +90,9 @@ pub(crate) enum FastHome {
 /// Per-slot Micro-SROA disposition (0 RIR mutation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FastSlot {
-    /// In the frame at `[sp + off]` (or never addressed: off 0, no bytes).
+    /// No storage. Even SP+0 may belong to another, live slot.
+    Unused,
+    /// In the frame at `[sp + off]`.
     Stack(i32),
     /// 1..=8 byte non-escaping uniform-access scalar slot promoted to the value `cell`.
     Scalar { cell: u32, cls: Cls, bytes: u8 },
@@ -317,7 +319,7 @@ impl RegCache {
                 continue;
             }
             let o = self.owner(flt, r);
-            if (o as usize) < plan.v_block.len() && plan.homes[o as usize] == FastHome::Local && plan.v_last_pos[o as usize] < pos {
+            if (o as usize) < plan.homes.len() && plan.homes[o as usize] == FastHome::Local && plan.life[o as usize].last_use < pos {
                 self.release(flt, r);
                 return (r, None);
             }
@@ -354,7 +356,7 @@ impl RegCache {
         self.release(flt, r);
         match plan.homes[o as usize] {
             FastHome::Stack(off) if dirty => Some(Evict { reg: r, off }),
-            FastHome::Local if plan.v_last_pos[o as usize] >= pos => {
+            FastHome::Local if plan.life[o as usize].last_use >= pos => {
                 // a single-def value: once in its spill word it stays valid there
                 let off = match self.local_spill[o as usize] {
                     NO_HOME => {
@@ -391,22 +393,28 @@ impl RegCache {
     }
 }
 
+/// Facts touched together on every definition and use. Zero is the empty state.
+/// Only zero, one and many are distinguished for the two counts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ValueLife {
+    /// Block number plus one, or CROSS_BLK when a local home cannot hold it.
+    block: u32,
+    /// Last block plus one that counted this value as a cache occupant.
+    mark: u32,
+    pub last_use: u32,
+    call_epoch: u32,
+    score: u32,
+    pub defs: u8,
+    pub uses: u8,
+    crosses_call: bool,
+}
+
 /// The plan's per-function tables, kept per thread (capacity only).
 #[derive(Default)]
 pub(crate) struct FastPlanScratch {
     // per vreg (len = n_vregs)
-    pub v_block: Vec<u32>,
-    pub v_def_count: Vec<u16>,
-    pub v_uses: Vec<u32>,
-    pub v_last_pos: Vec<u32>,
-    pub v_first_def: Vec<u32>,
-    pub v_first_use: Vec<u32>,
-    pub v_call_epoch: Vec<u32>,
-    pub v_crosses_call: Vec<u8>,
     pub v_slot_ptr: Vec<SlotPtr>,
     pub v_remat: Vec<FastRemat>,
-    /// last block (+ 1) that counted the vreg as one of its occupants
-    pub v_mark: Vec<u32>,
     // per block (len = n_blocks)
     /// bit 0: in a loop (between a back edge's target and its source); bit 1: a self-loop
     pub is_loop_block: Vec<u8>,
@@ -424,7 +432,7 @@ pub(crate) struct FastPlanScratch {
     pub ptr_chain: Vec<(u32, u32, i32)>,
     // outputs (values: vregs 0..n_vregs, then cells)
     pub val_cls: Vec<Cls>,
-    pub val_score: Vec<u32>,
+    pub life: Vec<ValueLife>,
     pub homes: Vec<FastHome>,
     pub slots: Vec<FastSlot>,
     pub used_callee_int: Vec<u8>,
@@ -440,6 +448,7 @@ pub(crate) struct FastPlanScratch {
     pub flush_buf: Vec<(bool, u8, i32)>,
     /// block-local parameters: where block 0 finds them (value, float, register / sp offset, in a register)
     pub seeds: Vec<(u32, bool, i32, bool)>,
+    pub vars: FastVars,
 }
 
 relax_session::memo_local! {
@@ -456,17 +465,9 @@ impl FastPlanScratch {
     /// are not kept as they are: regalloc::scratch_keep).
     pub fn give(mut self) {
         use crate::regalloc::scratch_keep as keep;
-        keep(&mut self.v_block);
-        keep(&mut self.v_def_count);
-        keep(&mut self.v_uses);
-        keep(&mut self.v_last_pos);
-        keep(&mut self.v_first_def);
-        keep(&mut self.v_first_use);
-        keep(&mut self.v_call_epoch);
-        keep(&mut self.v_crosses_call);
+        keep(&mut self.life);
         keep(&mut self.v_slot_ptr);
         keep(&mut self.v_remat);
-        keep(&mut self.v_mark);
         keep(&mut self.is_loop_block);
         keep(&mut self.block_start);
         keep(&mut self.blk_local_i);
@@ -477,7 +478,6 @@ impl FastPlanScratch {
         keep(&mut self.slot_state);
         keep(&mut self.ptr_chain);
         keep(&mut self.val_cls);
-        keep(&mut self.val_score);
         keep(&mut self.homes);
         keep(&mut self.slots);
         keep(&mut self.used_callee_int);
@@ -489,6 +489,10 @@ impl FastPlanScratch {
         keep(&mut self.stack);
         keep(&mut self.flush_buf);
         keep(&mut self.seeds);
+        keep(&mut self.vars.calls);
+        keep(&mut self.vars.loc);
+        keep(&mut self.vars.remat);
+        keep(&mut self.vars.block_start);
         let _ = FAST_PLAN_SCRATCH.try_with(|c| c.set(self));
     }
 
@@ -505,6 +509,11 @@ impl FastPlanScratch {
         }
     }
 
+    /// Slot coloring can coalesce a copy's source and destination.
+    pub fn same_frame_addr(&self, dst: VReg, src: VReg) -> bool {
+        self.frame_addr(dst.0).is_some_and(|off| self.frame_addr(src.0) == Some(off))
+    }
+
     /// The cell a scalar access `[base + off]` (`m` wide) reads or writes, when `base` points
     /// into a promoted slot.
     pub fn cell_of(&self, base: VReg, off: i32) -> Option<u32> {
@@ -512,14 +521,14 @@ impl FastPlanScratch {
         if p.slot == NO_SLOT {
             return None;
         }
-        let eff = p.off + off;
+        let eff = p.off.checked_add(off)?;
         match self.slots[p.slot as usize] {
             FastSlot::Scalar { cell, .. } => {
                 debug_assert_eq!(eff, 0);
                 Some(cell)
             }
             FastSlot::Pair { split_off, cell0, cell1, .. } => Some(if eff == 0 { cell0 } else { debug_assert_eq!(eff, split_off as i32); cell1 }),
-            FastSlot::Stack(_) => None,
+            FastSlot::Unused | FastSlot::Stack(_) => None,
         }
     }
 }
@@ -527,6 +536,7 @@ impl FastPlanScratch {
 /// The plan's summary of a function (`prepare_fast`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FastPlanMeta {
+    pub used_features: IrFeatureMask,
     pub n_vregs: u32,
     pub n_cells: u32,
     /// 16-aligned, the callee-saved words included (arm64: sp = fp - frame_bytes)
@@ -539,47 +549,111 @@ pub(crate) struct FastPlanMeta {
     pub total_insts: u32,
 }
 
+/// PC lookup takes the last position at or before an offset. Repeated positions
+/// therefore extend the same range, including across a block boundary. Keep
+/// distinct positions even at the same PC for source and inline lookups.
 #[inline]
-fn note_use(s: &mut FastPlanScratch, u: u32, bi: u32, pos: u32, epoch: u32, w: u32) {
-    let k = u as usize;
-    s.v_uses[k] += 1;
-    s.val_score[k] = s.val_score[k].saturating_add(w);
-    if s.v_first_use[k] == NO_POS {
-        s.v_first_use[k] = pos;
-    }
-    s.v_last_pos[k] = pos;
-    match s.v_block[k] {
-        UNSEEN_BLK => s.v_block[k] = bi,
-        b if b == bi => {}
-        _ => s.v_block[k] = CROSS_BLK,
-    }
-    if s.v_block[k] == bi && s.v_call_epoch[k] != epoch {
-        s.v_crosses_call[k] = 1;
-    }
-    if s.v_mark[k] != bi + 1 {
-        s.v_mark[k] = bi + 1;
-        if s.val_cls[k] == Cls::I { s.blk_canon_i[bi as usize] += 1 } else { s.blk_canon_f[bi as usize] += 1 }
+pub(crate) fn note_pos(map: &mut Vec<(u32, u64)>, pc: u32, pos: u64) {
+    if map.last().is_none_or(|&(_, prev)| prev != pos) { map.push((pc, pos)); }
+}
+
+/// The debugger reads canonical homes at call sites. Cache registers do not survive
+/// calls, so only pinned registers, frame words and constants belong in this view.
+#[derive(Default)]
+pub(crate) struct FastVars {
+    pub calls: Vec<(u32, u32)>,
+    loc: Vec<crate::regalloc::Loc>,
+    remat: Vec<crate::regalloc::Remat>,
+    block_start: Vec<u32>,
+}
+
+impl FastVars {
+    pub fn append(&mut self, f: &Func, p: &FastPlanScratch, m: &FastPlanMeta, arg_regs: &[u8], pc_map: &mut Vec<(u32, u64)>) {
+        use crate::regalloc::{scratch_ready, Alloc, Loc, Remat};
+        if m.frameless || f.dbg.is_empty() || !crate::dbgloc::on()
+            || self.calls.is_empty() && f.dbg.iter().all(|d| d.k.is_empty() && !matches!(d.loc, DbgLoc::Slot(..))) {
+            crate::dbgloc::note_stats(pc_map, &[], 0);
+            return;
+        }
+        let nv = f.vregs.len();
+        scratch_ready(&mut self.loc, nv);
+        scratch_ready(&mut self.remat, nv);
+        for (&home, &value) in p.homes.iter().zip(&p.v_remat) {
+            let (loc, remat) = match (home, value) {
+                (FastHome::PinnedInt(r), _) => (Loc::Reg(r), Remat::No),
+                (FastHome::PinnedFlt(r), _) => (Loc::Flt(r), Remat::No),
+                (FastHome::Stack(off), _) => (Loc::Stack(off), Remat::No),
+                (FastHome::Remat, FastRemat::Const(k)) => (Loc::None, Remat::Const(k)),
+                (FastHome::Remat, FastRemat::FConst(bits, w)) => (Loc::None, Remat::FConst(bits, w)),
+                _ => (Loc::None, Remat::No),
+            };
+            self.loc.push(loc);
+            self.remat.push(remat);
+        }
+        // Alloc::inst_pos(b, i) = block_start[b] + 2*i + 1 = twice our position.
+        scratch_ready(&mut self.block_start, p.block_start.len());
+        self.block_start.extend(p.block_start.iter().map(|pos| 2 * pos - 1));
+        let al = Alloc {
+            loc: std::mem::take(&mut self.loc), remat: std::mem::take(&mut self.remat),
+            block_start: std::mem::take(&mut self.block_start), block_end: Vec::new(),
+            used_callee_int: Vec::new(), used_callee_flt: Vec::new(), spill_bytes: 0,
+            saves: Default::default(), start: Vec::new(), end: Vec::new(), uses: Vec::new(),
+            windows: Vec::new(), chained: Vec::new(), save_skip: Default::default(),
+            restore_skip: Default::default(), store_skip: Default::default(), exit_stores: Default::default(),
+            entry_saves: Default::default(), copy_reg: Default::default(),
+        };
+        let spill = |off: i32| off - m.frame_bytes;
+        let slot = |s: u32| match p.slots[s as usize] {
+            FastSlot::Stack(off) => Some(spill(off)),
+            _ => None,
+        };
+        let frame = crate::dbgloc::Frame {
+            callee_int: &p.used_callee_int, callee_flt: &p.used_callee_flt, arg_regs,
+            captured: &[], call_writes: &[], spill_fp: &spill, slot_fp: &slot,
+        };
+        let vars = crate::dbgloc::build(f, &al, &frame, &self.calls);
+        let entries = crate::dbgloc::pc_entries(&vars, f.file);
+        crate::dbgloc::note_stats(pc_map, &entries, vars.len());
+        pc_map.extend(entries);
+        self.loc = al.loc;
+        self.remat = al.remat;
+        self.block_start = al.block_start;
     }
 }
 
 #[inline]
-fn note_def(s: &mut FastPlanScratch, d: u32, bi: u32, pos: u32, epoch: u32, w: u32) {
-    let k = d as usize;
-    s.v_def_count[k] = s.v_def_count[k].saturating_add(1);
-    s.val_score[k] = s.val_score[k].saturating_add(w);
-    if s.v_first_def[k] == NO_POS {
-        s.v_first_def[k] = pos;
-        s.v_call_epoch[k] = epoch;
-    }
-    match s.v_block[k] {
-        UNSEEN_BLK => s.v_block[k] = bi,
-        b if b == bi => {}
-        _ => s.v_block[k] = CROSS_BLK,
-    }
-    if s.v_mark[k] != bi + 1 {
-        s.v_mark[k] = bi + 1;
+fn touch(s: &mut FastPlanScratch, k: usize, bi: u32, w: u32) -> &mut ValueLife {
+    let v = &mut s.life[k];
+    v.score = v.score.saturating_add(w);
+    if v.mark != bi + 1 {
+        v.mark = bi + 1;
+        if v.block == 0 { v.block = v.mark; }
+        else if v.block != v.mark { v.block = CROSS_BLK; }
         if s.val_cls[k] == Cls::I { s.blk_canon_i[bi as usize] += 1 } else { s.blk_canon_f[bi as usize] += 1 }
     }
+    v
+}
+
+#[inline]
+fn note_use(s: &mut FastPlanScratch, u: u32, bi: u32, pos: u32, epoch: u32, w: u32) {
+    let v = touch(s, u as usize, bi, w);
+    v.uses = v.uses.saturating_add(1);
+    v.last_use = pos;
+    // Uses precede definitions within an instruction. Reading a value before
+    // its first definition means it can be live on entry, even in a self-loop.
+    if v.defs == 0 {
+        v.block = CROSS_BLK;
+        v.crosses_call = true;
+    } else if v.block == bi + 1 && v.call_epoch != epoch {
+        v.crosses_call = true;
+    }
+}
+
+#[inline]
+fn note_def(s: &mut FastPlanScratch, d: u32, bi: u32, epoch: u32, w: u32) {
+    let v = touch(s, d as usize, bi, w);
+    if v.defs == 0 { v.call_epoch = epoch; }
+    v.defs = v.defs.saturating_add(1);
 }
 
 fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
@@ -587,286 +661,68 @@ fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
     v.resize(n, x);
 }
 
-/// Whether the instruction is one the streaming emitters take (`None`: the function is not).
+/// One outcome per attempted baseline body. The startup trace separates pre-present
+/// attempts from later work, and the instruction count weights large fallbacks.
+pub(crate) fn emit_stat(f: &Func, outcome: &str) {
+    thread_local! {
+        static ON: bool = std::env::var("RELAX_FAST_EMIT_STATS").as_deref() == Ok("1");
+    }
+    if ON.try_with(|enabled| *enabled).unwrap_or(false) {
+        let n: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+        eprintln!("relax fast-emit: {outcome} {n} {}", f.name);
+    }
+}
+
+#[cold]
+fn reject(f: &Func, reason: &str) -> Option<FastPlanMeta> {
+    emit_stat(f, reason);
+    None
+}
+
+/// Only fixed scalar calls share the slot argument layout. Aggregate staging,
+/// variadic rules and other conventions belong to the full ABI planner.
+pub(crate) fn c_signature(c: &Callee) -> Option<&CSig> {
+    match c {
+        Callee::CFn(_, sig) | Callee::CHost(_, sig) | Callee::CIndirect(_, sig) => Some(sig),
+        _ => None,
+    }
+}
+
+/// Call and return moves usually arrive in a valid order. Only allocate a
+/// parallel-move schedule if a write would clobber a later source.
+pub(crate) fn ordered_moves(moves: &[(MLoc, MLoc)], int: u8, flt: u8) -> std::borrow::Cow<'_, [(MLoc, MLoc)]> {
+    for (i, &(dst, src)) in moves.iter().enumerate() {
+        if dst != src && moves[i + 1..].iter().any(|&(_, r)| r == dst) {
+            return std::borrow::Cow::Owned(crate::regalloc::seq_moves(moves, int, flt));
+        }
+    }
+    std::borrow::Cow::Borrowed(moves)
+}
+
+/// Whether the instruction is one the streaming emitters take.
 fn inst_ok(i: &Inst, cfg: &FastArchCfg) -> bool {
     match i {
         Inst::Iconst(..) | Inst::Fconst(..) | Inst::Mov(..) | Inst::INeg(..) | Inst::INot(..) => true,
-        Inst::IBin(op, ..) => op.crc32().is_none() && *op != IOp::Bzhi,
-        Inst::IBinI(op, ..) => op.crc32().is_none() && !matches!(op, IOp::Bzhi | IOp::Div | IOp::Rem | IOp::MulHi),
+        Inst::IBin(op, ..) | Inst::IBinI(op, ..) => op.crc32().is_none() && *op != IOp::Bzhi,
         Inst::IBit(op, ..) => cfg.supports_ibit_native && (*op != BitOp::Rev || cfg.supports_ibit_rev),
         Inst::ICmp(..) | Inst::ICmpI(..) | Inst::FCmp(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::Conv(..) | Inst::Sel(..) => true,
         Inst::Load(..) | Inst::Store(..) | Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::Copy(..) | Inst::TlsAddr(..) => true,
+        Inst::LoadX(_, _, _, _, sh, _) | Inst::StoreX(_, _, _, sh, _, _) => *sh <= 3,
+        Inst::AtomicLoad(Mem::Int(1 | 2 | 4 | 8, _), ..)
+        | Inst::AtomicStore(Mem::Int(1 | 2 | 4 | 8, _), ..) | Inst::Fence(..) => true,
         Inst::Coverage { .. } => cfg.supports_coverage,
-        Inst::Call(c, ..) => matches!(c, Callee::Fn(_) | Callee::Indirect(_) | Callee::Host(_)),
+        Inst::Call(Callee::Fn(_) | Callee::Indirect(_) | Callee::Host(_), ..) => true,
+        Inst::Call(c, args, ..) => c_signature(c).is_some_and(|sig| {
+            sig.conv.target() == cfg.c_abi && sig.n_fixed == u32::MAX && sig.ret.is_none() && sig.args.len() == args.len()
+                && sig.args.iter().all(|arg| matches!(arg, CArg::Scalar(_)))
+        }),
         _ => false,
     }
 }
 
-/// The plan of `f` for a streaming emitter, or None (the function goes to the regular path).
-/// Eligibility, the pre-scan, Micro-SROA, homes and the frame layout in linear passes; an
-/// ineligible construct returns as soon as the scan meets it.
-pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class: u64, cfg: &FastArchCfg, s: &mut FastPlanScratch) -> Option<FastPlanMeta> {
-    // ---- phase 1: header, classes, loops, the scan
-    if f.naked || f.cabi.is_some() || !f.dbg.is_empty() || f.blocks.is_empty() || f.vregs.len() > MAX_FAST_VREGS || f.slots.len() > MAX_FAST_SLOTS || crate::regalloc::check_on(options) {
-        return None;
-    }
-    if f.vregs.iter().any(|c| c.is_vec()) {
-        return None;
-    }
-    let nv = f.vregs.len();
-    let nb = f.blocks.len();
-    let ns = f.slots.len();
-    reset_vec(&mut s.val_cls, nv, Cls::I);
-    s.val_cls.copy_from_slice(&f.vregs);
-    reset_vec(&mut s.v_block, nv, UNSEEN_BLK);
-    reset_vec(&mut s.v_def_count, nv, 0);
-    reset_vec(&mut s.v_uses, nv, 0);
-    reset_vec(&mut s.v_last_pos, nv, 0);
-    reset_vec(&mut s.v_first_def, nv, NO_POS);
-    reset_vec(&mut s.v_first_use, nv, NO_POS);
-    reset_vec(&mut s.v_call_epoch, nv, NO_POS);
-    reset_vec(&mut s.v_crosses_call, nv, 0);
-    reset_vec(&mut s.v_slot_ptr, nv, SlotPtr::NONE);
-    reset_vec(&mut s.v_remat, nv, FastRemat::No);
-    reset_vec(&mut s.v_mark, nv, 0);
-    reset_vec(&mut s.val_score, nv, 0);
-    reset_vec(&mut s.is_loop_block, nb, 0);
-    reset_vec(&mut s.block_start, nb, 0);
-    reset_vec(&mut s.blk_canon_i, nb, 0);
-    reset_vec(&mut s.blk_canon_f, nb, 0);
-    reset_vec(&mut s.loop_diff, nb + 1, 0);
-    reset_vec(&mut s.slot_state, ns, SlotScan::default());
-    crate::regalloc::scratch_ready(&mut s.ptr_chain, 16);
-
-    // back edges (a successor at or before its block: lowering lays loops out in order): every
-    // block from the target to the source is in the loop (prefix sums, O(B))
-    let mut entry_target = false;
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for t in b.term.succs() {
-            let t = t as usize;
-            if t == 0 {
-                entry_target = true;
-            }
-            if t == bi {
-                s.is_loop_block[bi] |= 2;
-            }
-            if t <= bi {
-                s.loop_diff[t] += 1;
-                s.loop_diff[bi + 1] -= 1;
-            }
-        }
-    }
-    let mut depth = 0i32;
-    let mut has_loops = false;
-    for bi in 0..nb {
-        depth += s.loop_diff[bi];
-        if depth > 0 {
-            s.is_loop_block[bi] |= 1;
-            has_loops = true;
-        }
-    }
-
-    // parameters: defined before block 0 (in a loop when anything branches back to the entry)
-    let (mut np_i, mut np_f) = (0u32, 0u32);
-    for p in &f.params {
-        let k = p.0 as usize;
-        s.v_def_count[k] = s.v_def_count[k].saturating_add(1);
-        s.v_first_def[k] = 0;
-        s.v_call_epoch[k] = 0;
-        s.v_block[k] = if entry_target { CROSS_BLK } else { 0 };
-        if s.val_cls[k] == Cls::I { np_i += 1 } else { np_f += 1 }
-    }
-    let stack_params = np_i > cfg.int_arg_regs as u32 || np_f > cfg.flt_arg_regs as u32;
-
-    let mut pos = 1u32;
-    let mut total = 0usize;
-    let mut max_over = 0u32;
-    let mut has_calls = false;
-    let mut has_domain = false;
-    let mut has_tls = false;
-    let pool_i = cfg.caller_int.len() as u32;
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let bu = bi as u32;
-        s.block_start[bi] = pos;
-        let w = if s.is_loop_block[bi] & 1 != 0 { 8 } else { 1 };
-        let mut epoch = 0u32;
-        total += b.insts.len();
-        if total > MAX_FAST_INSTS {
-            return None;
-        }
-        for i in &b.insts {
-            if !inst_ok(i, cfg) {
-                return None;
-            }
-            i.for_uses(|u| note_use(s, u.0, bu, pos, epoch, w));
-            match i {
-                Inst::Call(_, args, rets) => {
-                    let (mut ni, mut nf, mut ov) = (0u8, 0u8, 0u32);
-                    for a in args {
-                        if f.vregs[a.0 as usize] == Cls::I {
-                            if ni < cfg.int_arg_regs { ni += 1 } else { ov += 1 }
-                        } else if nf < cfg.flt_arg_regs {
-                            nf += 1
-                        } else {
-                            ov += 1
-                        }
-                    }
-                    let ri = rets.iter().filter(|r| f.vregs[r.0 as usize] == Cls::I).count();
-                    if ri > 2 || rets.len() - ri > 2 {
-                        return None;
-                    }
-                    max_over = max_over.max(ov);
-                    has_calls = true;
-                    // the arguments are read before the call, the results written after it
-                    epoch += 1;
-                }
-                Inst::Iconst(d, k) => s.v_remat[d.0 as usize] = FastRemat::Const(*k),
-                Inst::Fconst(d, bits, w64) => s.v_remat[d.0 as usize] = FastRemat::FConst(*bits, *w64),
-                Inst::FnAddr(d, id) => s.v_remat[d.0 as usize] = FastRemat::Thunk(*id),
-                Inst::Addr(d, sym) => {
-                    if SymClass::of(sym_class, sym.id) == SymClass::Domain {
-                        has_domain = true;
-                    } else {
-                        s.v_remat[d.0 as usize] = FastRemat::Sym(*sym);
-                    }
-                }
-                Inst::SlotAddr(d, sl) => {
-                    let (dk, sk) = (d.0 as usize, *sl as usize);
-                    s.slot_state[sk].flags |= SS_REF;
-                    let old = s.v_slot_ptr[dk].slot;
-                    if old != NO_SLOT {
-                        s.slot_state[old as usize].flags |= SS_ESC;
-                        s.slot_state[sk].flags |= SS_ESC;
-                    }
-                    s.v_slot_ptr[dk] = SlotPtr { slot: *sl, off: 0 };
-                }
-                Inst::Mov(d, a) => s.ptr_chain.push((d.0, a.0, 0)),
-                Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, d, a, k) => {
-                    if let Ok(k) = i32::try_from(*k) {
-                        s.ptr_chain.push((d.0, a.0, k));
-                    }
-                }
-                Inst::IBinI(IOp::Sub, IntTy { bits: 64, .. }, d, a, k) => {
-                    if let Some(k) = k.checked_neg().and_then(|n| i32::try_from(n).ok()) {
-                        s.ptr_chain.push((d.0, a.0, k));
-                    }
-                }
-                Inst::Load(m, ..) | Inst::Store(m, ..) => {
-                    // a possible cell occupant
-                    if mem_cls_bytes(*m).0 == Cls::I { s.blk_canon_i[bi] += 1 } else { s.blk_canon_f[bi] += 1 }
-                }
-                // x8 (arm64) / rdi, rsi, rcx (x64): a fixed-register need may displace a live value
-                Inst::Copy(_, _, n) if *n > 256 => s.blk_canon_i[bi] += pool_i,
-                Inst::TlsAddr(..) | Inst::Coverage { .. } => has_tls = true,
-                _ => {}
-            }
-            i.for_defs(|d| note_def(s, d.0, bu, pos, epoch, w));
-            pos += 1;
-        }
-        match &b.term {
-            Term::Jump(_) | Term::Unreachable => {}
-            Term::Branch(c, ..) | Term::Switch(c, _) => note_use(s, c.0, bu, pos, epoch, w),
-            Term::Ret(vals) => {
-                let ri = vals.iter().filter(|r| f.vregs[r.0 as usize] == Cls::I).count();
-                if ri > 2 || vals.len() - ri > 2 {
-                    return None;
-                }
-                for v in vals {
-                    note_use(s, v.0, bu, pos, epoch, w);
-                }
-            }
-            Term::Invoke(..) => {
-                if !matches!(b.insts.last(), Some(Inst::Call(..))) {
-                    return None;
-                }
-                has_calls = true;
-            }
-            Term::Resume => has_calls = true,
-            Term::BranchCmp(..) => return None,
-        }
-        pos += 1;
-    }
-
-    // a value read in its block before its first definition there is live into the block (a
-    // loop around it, or a read of an undefined value); several definitions join at their uses:
-    // both need a canonical home
-    for k in 0..nv {
-        if s.v_block[k] < CROSS_BLK && (s.v_def_count[k] > 1 || (s.v_first_use[k] != NO_POS && (s.v_first_def[k] == NO_POS || s.v_first_use[k] <= s.v_first_def[k]))) {
-            s.v_block[k] = CROSS_BLK;
-        }
-        if s.v_def_count[k] != 1 {
-            s.v_remat[k] = FastRemat::No;
-        }
-    }
-
-    // ---- phase 2: Micro-SROA (no RIR mutation)
-    for sl in 0..ns {
-        let st = &mut s.slot_state[sl];
-        if st.flags & SS_REF == 0 {
-            continue;
-        }
-        let slot = &f.slots[sl];
-        if slot.align > 16 {
-            return None;
-        }
-        if slot.size == 0 || slot.size > 16 {
-            st.flags |= SS_ESC;
-        }
-    }
-    // a pointer defined more than once is no static address
-    for k in 0..nv {
-        let p = s.v_slot_ptr[k];
-        if p.slot != NO_SLOT && s.v_def_count[k] != 1 {
-            s.slot_state[p.slot as usize].flags |= SS_ESC;
-            s.v_slot_ptr[k] = SlotPtr::NONE;
-        }
-    }
-    // single-step moves and `+ k`: the destination is the source's address (or constant) too.
-    // Chains run in instruction order, so one pass settles nearly all; a few more settle the
-    // rest, and what is left unsettled is an ordinary value (its source's slot escapes below).
-    for _ in 0..4 {
-        let mut changed = false;
-        for &(d, src, delta) in &s.ptr_chain {
-            let (dk, sk) = (d as usize, src as usize);
-            let sp = s.v_slot_ptr[sk];
-            if s.v_def_count[dk] != 1 {
-                if sp.slot != NO_SLOT {
-                    s.slot_state[sp.slot as usize].flags |= SS_ESC;
-                }
-                continue;
-            }
-            if sp.slot != NO_SLOT {
-                if s.v_slot_ptr[dk].slot == NO_SLOT {
-                    match sp.off.checked_add(delta).filter(|&o| o.unsigned_abs() <= (1 << 30)) {
-                        Some(off) => {
-                            s.v_slot_ptr[dk] = SlotPtr { slot: sp.slot, off };
-                            changed = true;
-                        }
-                        None => s.slot_state[sp.slot as usize].flags |= SS_ESC,
-                    }
-                }
-                continue;
-            }
-            if s.v_remat[dk] == FastRemat::No {
-                let r = match (s.v_remat[sk], delta) {
-                    (FastRemat::No, _) => FastRemat::No,
-                    (r, 0) => r,
-                    (FastRemat::Const(k), _) => FastRemat::Const(k.wrapping_add(delta as i64)),
-                    (FastRemat::Sym(y), _) => FastRemat::Sym(y.plus(delta as i64)),
-                    _ => FastRemat::No,
-                };
-                if r != FastRemat::No {
-                    s.v_remat[dk] = r;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    // every use of a slot pointer: a scalar access's base, or the source of a move the chain
-    // follows; anything else lets the slot escape
+/// A referenced slot can be promoted only if all its uses are scalar accesses
+/// or pointer moves tracked by the plan. Skip this pass when none can be promoted.
+fn scan_slot_uses(f: &Func, s: &mut FastPlanScratch) {
     let escape = |s: &mut FastPlanScratch, u: VReg| {
         let p = s.v_slot_ptr[u.0 as usize];
         if p.slot != NO_SLOT {
@@ -931,11 +787,321 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
             _ => {}
         }
     }
+}
+
+/// The plan of `f` for a streaming emitter, or None (the function goes to the regular path).
+/// Eligibility, the pre-scan, Micro-SROA, homes and the frame layout in linear passes; an
+/// ineligible construct returns as soon as the scan meets it.
+pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class: u64, cfg: &FastArchCfg, s: &mut FastPlanScratch) -> Option<FastPlanMeta> {
+    // ---- phase 1: header, classes, loops, the scan
+    if f.naked || f.cabi.is_some() || f.blocks.is_empty() || f.vregs.len() > MAX_FAST_VREGS || f.slots.len() > MAX_FAST_SLOTS || crate::regalloc::check_on(options) {
+        return reject(f, if f.cabi.is_some() { "cabi" } else { "header" });
+    }
+    if f.vregs.iter().any(|c| c.is_vec()) {
+        return reject(f, "simd");
+    }
+    let nv = f.vregs.len();
+    let nb = f.blocks.len();
+    let ns = f.slots.len();
+    // A promoted slot contributes at most two values. Keep those pushes
+    // inside the retained scratch allocation even on the first such body.
+    crate::regalloc::scratch_ready(&mut s.val_cls, nv + 2 * ns);
+    s.val_cls.extend_from_slice(&f.vregs);
+    crate::regalloc::scratch_ready(&mut s.life, nv + 2 * ns);
+    s.life.resize(nv, ValueLife::default());
+    reset_vec(&mut s.v_slot_ptr, nv, SlotPtr::NONE);
+    reset_vec(&mut s.v_remat, nv, FastRemat::No);
+    reset_vec(&mut s.is_loop_block, nb, 0);
+    reset_vec(&mut s.block_start, nb, 0);
+    reset_vec(&mut s.blk_canon_i, nb, 0);
+    reset_vec(&mut s.blk_canon_f, nb, 0);
+    reset_vec(&mut s.loop_diff, nb + 1, 0);
+    reset_vec(&mut s.slot_state, ns, SlotScan::default());
+    crate::regalloc::scratch_ready(&mut s.ptr_chain, 16);
+
+    // back edges (a successor at or before its block: lowering lays loops out in order): every
+    // block from the target to the source is in the loop (prefix sums, O(B))
+    // Propagate reachability in the same scan. Only a newly reachable earlier
+    // block has missed its turn and needs a worklist visit.
+    reset_vec(&mut s.reach, nb, false);
+    s.reach[0] = true;
+    s.stack.clear();
+    let mut entry_target = false;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for t in b.term.succs() {
+            let t = t as usize;
+            if s.reach[bi] && !s.reach[t] {
+                s.reach[t] = true;
+                if t < bi { s.stack.push(t as u32); }
+            }
+            if t == 0 {
+                entry_target = true;
+            }
+            if t == bi {
+                s.is_loop_block[bi] |= 2;
+            }
+            if t <= bi {
+                s.loop_diff[t] += 1;
+                s.loop_diff[bi + 1] -= 1;
+            }
+        }
+    }
+    while let Some(b) = s.stack.pop() {
+        for t in f.blocks[b as usize].term.succs() {
+            if !s.reach[t as usize] {
+                s.reach[t as usize] = true;
+                s.stack.push(t);
+            }
+        }
+    }
+    let mut depth = 0i32;
+    let mut has_loops = false;
+    for bi in 0..nb {
+        depth += s.loop_diff[bi];
+        if depth > 0 {
+            s.is_loop_block[bi] |= 1;
+            has_loops = true;
+        }
+    }
+
+    // parameters: defined before block 0 (in a loop when anything branches back to the entry)
+    let (mut np_i, mut np_f) = (0u32, 0u32);
+    for p in &f.params {
+        let k = p.0 as usize;
+        let v = &mut s.life[k];
+        v.defs = v.defs.saturating_add(1);
+        v.block = if entry_target { CROSS_BLK } else { 1 };
+        if s.val_cls[k] == Cls::I { np_i += 1 } else { np_f += 1 }
+    }
+    let stack_params = np_i > cfg.int_arg_regs as u32 || np_f > cfg.flt_arg_regs as u32;
+
+    let mut pos = 1u32;
+    let mut total = 0usize;
+    let mut max_over = 0u32;
+    let mut has_calls = false;
+    let mut epoch = 0u32;
+    let mut has_copy = false;
+    let mut used_features = f.used_features;
+    let mut has_domain = false;
+    let mut has_tls = false;
+    let pool_i = cfg.caller_int.len() as u32;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bu = bi as u32;
+        s.block_start[bi] = pos;
+        let w = if s.is_loop_block[bi] & 1 != 0 { 8 } else { 1 };
+        used_features |= b.term.ir_features();
+        total += b.insts.len();
+        if total > MAX_FAST_INSTS {
+            return reject(f, "size");
+        }
+        for i in &b.insts {
+            used_features |= i.ir_features();
+            if !inst_ok(i, cfg) {
+                return reject(f, match i {
+                    Inst::Call(Callee::CFn(..), ..) => "CFn",
+                    Inst::Call(Callee::CIndirect(..), ..) => "CIndirect",
+                    Inst::Call(Callee::CHost(..), ..) => "CHost",
+                    Inst::Call(Callee::Asm(..), ..) => "asm",
+                    Inst::AtomicLoad(..) => "AtomicLoad",
+                    Inst::AtomicStore(..) => "AtomicStore",
+                    Inst::AtomicRmw(..) => "AtomicRmw",
+                    Inst::AtomicCas(..) => "AtomicCas",
+                    Inst::LoadX(..) | Inst::StoreX(..) => "indexed",
+                    Inst::IBinI(..) => "IBinI",
+                    Inst::IBit(..) => "IBit",
+                    Inst::FMulAdd(..) => "FMulAdd",
+                    _ => "other",
+                });
+            }
+            i.for_uses(|u| note_use(s, u.0, bu, pos, epoch, w));
+            match i {
+                Inst::Call(c, args, rets) => {
+                    let (mut ni, mut nf, mut ov) = (0u8, 0u8, 0u32);
+                    for (k, a) in args.iter().enumerate() {
+                        let (used, regs) = if f.vregs[a.0 as usize] == Cls::I {
+                            (&mut ni, cfg.int_arg_regs)
+                        } else {
+                            (&mut nf, cfg.flt_arg_regs)
+                        };
+                        if *used < regs {
+                            *used += 1;
+                            continue;
+                        }
+                        // Darwin packs narrow arguments. AAPCS also needs special handling
+                        // for spilled floats. Keep only the shared whole-word layout here.
+                        if cfg.c_abi != crate::cabi::Target::SysV && c_signature(c).is_some_and(|sig| {
+                            !matches!(sig.args.get(k), Some(CArg::Scalar(Mem::Int(8, _) | Mem::F64)))
+                        }) {
+                            return reject(f, "packed_args");
+                        }
+                        ov += 1;
+                    }
+                    let ri = rets.iter().filter(|r| f.vregs[r.0 as usize] == Cls::I).count();
+                    if ri > 2 || rets.len() - ri > 2 {
+                        return reject(f, "results");
+                    }
+                    max_over = max_over.max(ov);
+                    has_calls = true;
+                    // the arguments are read before the call, the results written after it
+                    epoch += 1;
+                }
+                Inst::Iconst(d, k) => s.v_remat[d.0 as usize] = FastRemat::Const(*k),
+                Inst::Fconst(d, bits, w64) => s.v_remat[d.0 as usize] = FastRemat::FConst(*bits, *w64),
+                Inst::FnAddr(d, id) => s.v_remat[d.0 as usize] = FastRemat::Thunk(*id),
+                Inst::Addr(d, sym) => {
+                    if SymClass::of(sym_class, sym.id) == SymClass::Domain {
+                        has_domain = true;
+                    } else {
+                        s.v_remat[d.0 as usize] = FastRemat::Sym(*sym);
+                    }
+                }
+                Inst::SlotAddr(d, sl) => {
+                    let (dk, sk) = (d.0 as usize, *sl as usize);
+                    s.slot_state[sk].flags |= SS_REF;
+                    let old = s.v_slot_ptr[dk].slot;
+                    if old != NO_SLOT {
+                        s.slot_state[old as usize].flags |= SS_ESC;
+                        s.slot_state[sk].flags |= SS_ESC;
+                    }
+                    s.v_slot_ptr[dk] = SlotPtr { slot: *sl, off: 0 };
+                }
+                Inst::Mov(d, a) => s.ptr_chain.push((d.0, a.0, 0)),
+                Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, d, a, k) => {
+                    if let Ok(k) = i32::try_from(*k) {
+                        s.ptr_chain.push((d.0, a.0, k));
+                    }
+                }
+                Inst::IBinI(IOp::Sub, IntTy { bits: 64, .. }, d, a, k) => {
+                    if let Some(k) = k.checked_neg().and_then(|n| i32::try_from(n).ok()) {
+                        s.ptr_chain.push((d.0, a.0, k));
+                    }
+                }
+                Inst::Load(m, ..) | Inst::Store(m, ..) => {
+                    // a possible cell occupant
+                    if mem_cls_bytes(*m).0 == Cls::I { s.blk_canon_i[bi] += 1 } else { s.blk_canon_f[bi] += 1 }
+                }
+                // x8 (arm64) / rdi, rsi, rcx (x64): a fixed-register need may displace a live value
+                Inst::Copy(_, _, n) => {
+                    has_copy = true;
+                    if *n > 256 { s.blk_canon_i[bi] += pool_i; }
+                }
+                Inst::TlsAddr(..) | Inst::Coverage { .. } => has_tls = true,
+                _ => {}
+            }
+            i.for_defs(|d| note_def(s, d.0, bu, epoch, w));
+            pos += 1;
+        }
+        match &b.term {
+            Term::Jump(_) | Term::Unreachable => {}
+            Term::Branch(c, ..) | Term::Switch(c, _) => note_use(s, c.0, bu, pos, epoch, w),
+            Term::Ret(vals) => {
+                let ri = vals.iter().filter(|r| f.vregs[r.0 as usize] == Cls::I).count();
+                if ri > 2 || vals.len() - ri > 2 {
+                    return reject(f, "returns");
+                }
+                for v in vals {
+                    note_use(s, v.0, bu, pos, epoch, w);
+                }
+            }
+            Term::Invoke(..) => {
+                if !matches!(b.insts.last(), Some(Inst::Call(..))) {
+                    return reject(f, "invoke");
+                }
+                has_calls = true;
+            }
+            Term::Resume => has_calls = true,
+            Term::BranchCmp(..) => return reject(f, "BranchCmp"),
+        }
+        pos += 1;
+    }
+
+    // Multiple definitions join at their uses and need a canonical home.
+    for (k, v) in s.life.iter_mut().enumerate() {
+        if v.defs != 1 {
+            if v.defs > 1 { v.block = CROSS_BLK; }
+            s.v_remat[k] = FastRemat::No;
+            let p = &mut s.v_slot_ptr[k];
+            if p.slot != NO_SLOT {
+                s.slot_state[p.slot as usize].flags |= SS_ESC;
+                *p = SlotPtr::NONE;
+            }
+        }
+    }
+
+    // ---- phase 2: Micro-SROA (no RIR mutation)
+    // A named slot needs its own stable frame address at every stop.
+    for d in &f.dbg {
+        if let DbgLoc::Slot(slot, _) = d.loc {
+            if let Some(st) = s.slot_state.get_mut(slot as usize) {
+                st.flags |= SS_ESC;
+            }
+        }
+    }
+    for sl in 0..ns {
+        let st = &mut s.slot_state[sl];
+        if st.flags & SS_REF == 0 {
+            continue;
+        }
+        let slot = &f.slots[sl];
+        if slot.align > 16 {
+            return reject(f, "alignment");
+        }
+        if slot.size == 0 || slot.size > 16 {
+            st.flags |= SS_ESC;
+        }
+    }
+    // single-step moves and `+ k`: the destination is the source's address (or constant) too.
+    // Chains run in instruction order, so one pass settles nearly all; a few more settle the
+    // rest, and what is left unsettled is an ordinary value (its source's slot escapes below).
+    for _ in 0..4 {
+        let mut changed = false;
+        for &(d, src, delta) in &s.ptr_chain {
+            let (dk, sk) = (d as usize, src as usize);
+            let sp = s.v_slot_ptr[sk];
+            if s.life[dk].defs != 1 {
+                if sp.slot != NO_SLOT {
+                    s.slot_state[sp.slot as usize].flags |= SS_ESC;
+                }
+                continue;
+            }
+            if sp.slot != NO_SLOT {
+                if s.v_slot_ptr[dk].slot == NO_SLOT {
+                    match sp.off.checked_add(delta).filter(|&o| o.unsigned_abs() <= (1 << 30)) {
+                        Some(off) => {
+                            s.v_slot_ptr[dk] = SlotPtr { slot: sp.slot, off };
+                            changed = true;
+                        }
+                        None => s.slot_state[sp.slot as usize].flags |= SS_ESC,
+                    }
+                }
+                continue;
+            }
+            if s.v_remat[dk] == FastRemat::No {
+                let r = match (s.v_remat[sk], delta) {
+                    (FastRemat::No, _) => FastRemat::No,
+                    (r, 0) => r,
+                    (FastRemat::Const(k), _) => FastRemat::Const(k.wrapping_add(delta as i64)),
+                    (FastRemat::Sym(y), _) => FastRemat::Sym(y.plus(delta as i64)),
+                    _ => FastRemat::No,
+                };
+                if r != FastRemat::No {
+                    s.v_remat[dk] = r;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if s.slot_state.iter().any(|st| st.flags & (SS_REF | SS_ESC) == SS_REF) {
+        scan_slot_uses(f, s);
+    }
 
     // the slots: promoted to cells, elided (never accessed), or in the frame
     crate::regalloc::scratch_ready(&mut s.slots, ns);
     let mut n_cells = 0u32;
-    let mut non_sroa = 0u32;
+    let mut non_sroa = 0u64;
     for sl in 0..ns {
         let st = s.slot_state[sl];
         let size = f.slots[sl].size;
@@ -944,10 +1110,10 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
             esc = true;
         }
         let d = if st.flags & SS_REF == 0 || (!esc && st.flags & (SS_HAS0 | SS_HAS1) == 0) {
-            FastSlot::Stack(0)
+            FastSlot::Unused
         } else if esc {
-            let a = f.slots[sl].align.max(1);
-            non_sroa = (non_sroa + a - 1) / a * a + size;
+            let a = f.slots[sl].align.max(1) as u64;
+            non_sroa = (non_sroa + a - 1) / a * a + size as u64;
             FastSlot::Stack(-1)
         } else if st.flags & SS_HAS1 == 0 {
             n_cells += 1;
@@ -958,28 +1124,25 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
         };
         s.slots.push(d);
     }
-    if non_sroa >= MAX_NON_SROA_SLOT_BYTES {
-        return None;
-    }
 
     // ---- phase 3: homes, pinned registers, frame
     let n_vals = nv + n_cells as usize;
     s.val_cls.resize(n_vals, Cls::I);
-    s.val_score.resize(n_vals, 0);
+    s.life.resize(n_vals, ValueLife::default());
     for sl in 0..ns {
         let st = s.slot_state[sl];
         match s.slots[sl] {
             FastSlot::Scalar { cell, cls, .. } => {
                 s.val_cls[cell as usize] = cls;
-                s.val_score[cell as usize] = st.w0.saturating_add(4);
+                s.life[cell as usize].score = st.w0.saturating_add(4);
             }
             FastSlot::Pair { cell0, cls0, cell1, cls1, .. } => {
                 s.val_cls[cell0 as usize] = cls0;
-                s.val_score[cell0 as usize] = st.w0.saturating_add(4);
+                s.life[cell0 as usize].score = st.w0.saturating_add(4);
                 s.val_cls[cell1 as usize] = cls1;
-                s.val_score[cell1 as usize] = st.w1.saturating_add(4);
+                s.life[cell1 as usize].score = st.w1.saturating_add(4);
             }
-            FastSlot::Stack(_) => {}
+            FastSlot::Unused | FastSlot::Stack(_) => {}
         }
     }
     reset_vec(&mut s.homes, n_vals, FastHome::Local);
@@ -997,10 +1160,12 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
         }
         top[j] = (score, v);
     };
+    reset_vec(&mut s.blk_local_i, nb, 0);
+    reset_vec(&mut s.blk_local_f, nb, 0);
     for v in 0..n_vals {
         let canonical = if v < nv {
             let p = s.v_slot_ptr[v];
-            let home = if s.v_uses[v] == 0 {
+            let home = if s.life[v].uses == 0 {
                 Some(FastHome::Dead)
             } else if p.slot != NO_SLOT {
                 // an address into the frame is rebuilt at each use; one into a promoted (or never
@@ -1015,16 +1180,18 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
                 s.homes[v] = h;
                 continue;
             }
-            s.v_block[v] == CROSS_BLK || s.v_crosses_call[v] != 0
+            s.life[v].block == CROSS_BLK || s.life[v].crosses_call
         } else {
             true
         };
         if !canonical {
+            let b = (s.life[v].block - 1) as usize;
+            if s.val_cls[v] == Cls::I { s.blk_local_i[b] += 1 } else { s.blk_local_f[b] += 1 }
             continue;
         }
         s.homes[v] = FastHome::Stack(NO_HOME);
-        let crosses = if v < nv { s.v_crosses_call[v] != 0 } else { has_calls };
-        let score = s.val_score[v];
+        let crosses = if v < nv { s.life[v].crosses_call } else { has_calls };
+        let score = s.life[v].score;
         if score >= 2 || (score >= 1 && crosses && has_calls) {
             if s.val_cls[v] == Cls::I { offer(&mut top_i, ki, score, v as u32) } else { offer(&mut top_f, kf, score, v as u32) }
         }
@@ -1057,16 +1224,6 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
     // block-local values per block, and the block spill area: a block whose occupants can
     // outnumber its pool spills each of its block-local values at most once (one definition:
     // a value spilled stays valid in its word)
-    reset_vec(&mut s.blk_local_i, nb, 0);
-    reset_vec(&mut s.blk_local_f, nb, 0);
-    for v in 0..nv {
-        if s.homes[v] == FastHome::Local {
-            let b = s.v_block[v] as usize;
-            if b < nb {
-                if s.val_cls[v] == Cls::I { s.blk_local_i[b] += 1 } else { s.blk_local_f[b] += 1 }
-            }
-        }
-    }
     let mut max_local_spills = 0u32;
     for bi in 0..nb {
         let sp_i = if s.blk_canon_i[bi] > cfg.caller_int.len() as u32 { s.blk_local_i[bi] } else { 0 };
@@ -1089,7 +1246,7 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
         }
     }
     if (off - home_start) as u32 + 8 * max_local_spills > MAX_FAST_HOME_BYTES {
-        return None;
+        return reject(f, "homes");
     }
     let dom_slot = if has_domain {
         let d = off;
@@ -1101,14 +1258,45 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
     // a slot in the frame needs a frame base: a frameless x86-64 body's rsp is 8 mod 16, so
     // even a zero-sized slot (an over-aligned one taken by address) gets the frame record
     let mut has_stack_slot = false;
-    for sl in 0..ns {
-        if s.slots[sl] == FastSlot::Stack(-1) {
-            has_stack_slot = true;
-            let slot = &f.slots[sl];
-            let a = slot.align.max(if slot.size >= 16 { 16 } else if slot.size >= 8 { 8 } else { 1 }) as i32;
-            off = (off + a - 1) / a * a;
-            s.slots[sl] = FastSlot::Stack(off);
-            off += slot.size as i32;
+    let slot_align = |size| if size >= 16 { 16 } else if size >= 8 { 8 } else { 1 };
+    if non_sroa >= SHARE_SLOT_BYTES {
+        // Keep the baseline allocator's lifetime-based slot sharing for large frames.
+        // Its offsets grow down from the top of the slot area, ours grow up from SP.
+        let share = !crate::stats::opt_off(options, "-slotcolor");
+        let (at, size, _) = crate::frame::slot_layout_aligned(f, 0, share, slot_align, true);
+        let top = (off as i64 + size + 15) & !15;
+        // A derived pointer can add another signed GiB to a frame displacement.
+        let saved = 8 * (s.used_callee_int.len() + s.used_callee_flt.len()) as i64;
+        if top + saved + 15 >= 1 << 30 {
+            return reject(f, "displacement");
+        }
+        for (slot, distance) in s.slots.iter_mut().zip(at) {
+            if *slot == FastSlot::Stack(-1) {
+                *slot = FastSlot::Stack((top - distance) as i32);
+            }
+        }
+        // Reuse the addresses from the plan. A coalesced whole-slot copy is a no-op,
+        // but the regular path must handle a partial overlap in the final layout.
+        if share && has_copy {
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                let Inst::Copy(d, src, n) = i else { continue };
+                if let (Some(a), Some(b)) = (s.frame_addr(d.0), s.frame_addr(src.0)) {
+                    if a != b && a.abs_diff(b) < *n as u64 { return reject(f, "overlap"); }
+                }
+            }
+        }
+        has_stack_slot = true;
+        off = top as i32;
+    } else {
+        for sl in 0..ns {
+            if s.slots[sl] == FastSlot::Stack(-1) {
+                has_stack_slot = true;
+                let slot = &f.slots[sl];
+                let a = slot.align.max(slot_align(slot.size)) as i32;
+                off = (off + a - 1) / a * a;
+                s.slots[sl] = FastSlot::Stack(off);
+                off += slot.size as i32;
+            }
         }
     }
     off = (off + 7) / 8 * 8;
@@ -1116,7 +1304,15 @@ pub(crate) fn prepare_fast(options: &relax_session::Options, f: &Func, sym_class
     let frame_bytes = (off + saved_bytes + 15) / 16 * 16;
     let frame_bytes = if off == 0 && saved_bytes == 0 { 0 } else { frame_bytes };
     let frameless = !has_calls && !has_loops && frame_bytes == 0 && !has_stack_slot && !stack_params && dom_slot.is_none() && !has_tls && !crate::stats::opt_off(options, "-frameless");
+    if has_domain { used_features |= IrFeature::TlsAccess.bit(); }
+    // Reserve on the kept heap before push can place a first allocation in the arena.
+    crate::regalloc::scratch_ready(&mut s.seeds, f.params.len());
+    crate::regalloc::scratch_ready(&mut s.flush_buf, cfg.caller_int.len() + cfg.caller_flt.len());
+    if !f.dbg.is_empty() {
+        crate::regalloc::scratch_ready(&mut s.vars.calls, epoch as usize);
+    }
     Some(FastPlanMeta {
+        used_features,
         n_vregs: nv as u32,
         n_cells,
         frame_bytes,
@@ -1139,6 +1335,7 @@ pub(crate) mod tests {
         caller_flt: &[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7],
         int_arg_regs: 8,
         flt_arg_regs: 8,
+        c_abi: crate::cabi::Target::Darwin64,
         supports_coverage: true,
         supports_ibit_rev: true,
         supports_ibit_native: true,
@@ -1175,24 +1372,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fast_emit_eligibility_rejects_simd_cabi_atomic_dbg_big_frame() {
+    fn fast_emit_reaches_a_cycle_in_reverse_layout_order() {
+        let (mut f, p) = leaf();
+        fill(&mut f, vec![], Term::Jump(4));
+        fill(&mut f, vec![], Term::Branch(p, 2, 4));
+        fill(&mut f, vec![], Term::Ret(vec![p]));
+        fill(&mut f, vec![], Term::Jump(0));
+        fill(&mut f, vec![], Term::Jump(1));
+        let (_, s) = plan(&f).unwrap();
+        assert_eq!(s.reach, [true, true, true, false, true]);
+    }
+
+    #[test]
+    fn fast_emit_accepts_only_matching_scalar_c_layouts() {
+        let takes = |conv, arg, n| {
+            let (mut f, p) = leaf();
+            let sig = CSig { conv, args: vec![arg; n], ret: None, n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false };
+            fill(&mut f, vec![Inst::Call(Callee::CFn(1, Box::new(sig)), vec![p; n], vec![])], Term::Ret(vec![p]));
+            plan(&f).is_some()
+        };
+        let narrow = CArg::Scalar(Mem::Int(4, false));
+        let word = CArg::Scalar(Mem::Int(8, false));
+        let pair = CArg::Agg(CAgg { size: 16, align: 8, fields: vec![(0, Mem::Int(8, false)), (8, Mem::Int(8, false))] });
+        assert!(takes(CConv::Darwin64, narrow.clone(), 8));
+        assert!(takes(CConv::Darwin64, word.clone(), 9));
+        assert!(!takes(CConv::Darwin64, narrow, 9));
+        assert!(!takes(CConv::Darwin64, pair, 1));
+        assert!(!takes(CConv::Win64, word, 1));
+    }
+
+    #[test]
+    fn fast_emit_eligibility_rejects_simd_cabi_atomic_big_frame() {
         let (ok, p) = leaf();
         let mut ok = ok;
         fill(&mut ok, vec![], Term::Ret(vec![p]));
         assert!(plan(&ok).is_some(), "the plain leaf is taken");
+        ok.dbg.push(DbgVar { ctx: 0, local: 0, loc: DbgLoc::Regs(vec![p]), k: vec![] });
+        assert!(plan(&ok).is_some(), "a debug variable can use the streaming plan");
         let cases: Vec<(&str, Box<dyn Fn(&mut Func, VReg)>)> = vec![
             ("V128 vreg", Box::new(|f: &mut Func, _| { f.vreg(Cls::V128); })),
             ("V256 vreg", Box::new(|f: &mut Func, _| { f.vreg(Cls::V256); })),
+            ("V512 vreg", Box::new(|f: &mut Func, _| { f.vreg(Cls::V512); })),
             ("C ABI", Box::new(|f: &mut Func, _| f.cabi = Some(Box::new(CSig { conv: CConv::Host, args: vec![], ret: None, n_fixed: 0, ret_narrow: None, unwinds: false, math: false })))),
             ("naked", Box::new(|f: &mut Func, _| f.naked = true)),
-            ("debug locals", Box::new(|f: &mut Func, p| f.dbg.push(DbgVar { ctx: 0, local: 0, loc: DbgLoc::Regs(vec![p]), k: vec![] }))),
-            ("atomic load", Box::new(|f: &mut Func, p| { let d = f.vreg(Cls::I); f.blocks[0].insts.insert(0, Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::SeqCst, d, p)); f.blocks[0].pos.push(0); })),
-            ("C call", Box::new(|f: &mut Func, _| { f.blocks[0].insts.insert(0, Inst::Call(Callee::CFn(1, Box::new(CSig { conv: CConv::Host, args: vec![], ret: None, n_fixed: 0, ret_narrow: None, unwinds: false, math: false })), vec![], vec![])); f.blocks[0].pos.push(0); })),
+            ("atomic RMW", Box::new(|f: &mut Func, p| { let d = f.vreg(Cls::I); f.blocks[0].insts.insert(0, Inst::AtomicRmw(RmwOp::Add, Mem::Int(8, false), AtomOrd::SeqCst, d, p, p)); f.blocks[0].pos.push(0); })),
+            ("variadic C call", Box::new(|f: &mut Func, _| { f.blocks[0].insts.insert(0, Inst::Call(Callee::CFn(1, Box::new(CSig { conv: CConv::Host, args: vec![], ret: None, n_fixed: 0, ret_narrow: None, unwinds: false, math: false })), vec![], vec![])); f.blocks[0].pos.push(0); })),
             ("asm block", Box::new(|f: &mut Func, _| { f.blocks[0].insts.insert(0, Inst::Call(Callee::Asm(Box::new(AsmBlock::opaque(vec![]))), vec![], vec![])); f.blocks[0].pos.push(0); })),
             ("compare-branch terminator", Box::new(|f: &mut Func, p| { let b2 = f.block(); f.blocks[b2 as usize].term = Term::Ret(vec![p]); f.blocks[0].term = Term::BranchCmp(Cmp::K(Cond::Eq, false, p, 0), b2, b2); })),
             ("over-aligned slot", Box::new(|f: &mut Func, _| { let s = f.slot(8, 32); let a = f.vreg(Cls::I); f.blocks[0].insts.insert(0, Inst::SlotAddr(a, s)); f.blocks[0].pos.push(0); })),
-            ("4096 frame bytes", Box::new(|f: &mut Func, _| {
-                let s = f.slot(4096, 8);
+            ("frame outside signed displacement budget", Box::new(|f: &mut Func, _| {
+                let s = f.slot(1 << 30, 8);
                 let a = f.vreg(Cls::I);
                 f.blocks[0].insts.insert(0, Inst::SlotAddr(a, s));
                 f.blocks[0].insts.insert(1, Inst::Call(Callee::Host(Sym::new(0)), vec![a], vec![]));
@@ -1204,6 +1433,43 @@ pub(crate) mod tests {
             change(&mut f, p);
             assert!(plan(&f).is_none(), "{what}: falls back to the regular baseline path");
         }
+    }
+
+    #[test]
+    fn large_frame_slots_use_the_baseline_layout() {
+        let (mut f, x) = leaf();
+        let mut insts = Vec::new();
+        for size in [4096, 64, 256, 512, 96, 32, 16, 64] {
+            let sl = f.slot(size, 16);
+            let p = f.vreg(Cls::I);
+            insts.push(Inst::SlotAddr(p, sl));
+            insts.push(Inst::Call(Callee::Host(Sym::new(0)), vec![p], vec![]));
+        }
+        fill(&mut f, insts, Term::Ret(vec![x]));
+        let (m, s) = plan(&f).unwrap();
+        let (at, bytes, _) = crate::frame::slot_layout(&f, 0, true, true);
+        assert!(m.frame_bytes as i64 >= bytes);
+        let mut tops = s.slots.iter().zip(at).map(|(slot, d)| {
+            let FastSlot::Stack(off) = slot else { panic!("escaped slot lost its home") };
+            assert!(*off >= 0 && *off % 16 == 0);
+            *off as i64 + d
+        });
+        let top = tops.next().unwrap();
+        assert!(top <= m.frame_bytes as i64 && tops.all(|t| t == top));
+    }
+
+    #[test]
+    fn large_frame_only_checks_the_copies_own_addresses() {
+        let (mut f, x) = leaf();
+        let slot = f.slot(4096, 16);
+        let [p, q, addr] = std::array::from_fn(|_| f.vreg(Cls::I));
+        fill(&mut f, vec![
+            Inst::SlotAddr(p, slot), Inst::IBinI(IOp::Add, U64, q, p, 8),
+            Inst::IBinI(IOp::Add, U64, addr, p, i64::MIN + 4096), Inst::Copy(q, x, 16),
+        ], Term::Ret(vec![addr]));
+        assert!(plan(&f).is_some());
+        *f.blocks[0].insts.last_mut().unwrap() = Inst::Copy(q, p, 16);
+        assert!(plan(&f).is_none());
     }
 
     /// A loop over a 4-byte counter, a 16-byte fat pointer and an 8-byte (u32, u32), all in

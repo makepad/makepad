@@ -45,14 +45,15 @@ pub const LAZY_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Built-in expression macros a body may call and still be parsed alone later: the parser
 /// expands them in place (parser.rs `body_outline` accepts them unless a definition or an
-/// import shadows the name, `MacroScope::shadows_pure_builtins`). `include*`, `compile_error`,
-/// `thread_local`, `asm` and friends, `macro_rules`, `cfg_select`, `dbg` (a std macro the load
-/// expands: not in `program::BUILTIN_MACROS`) and every other name are not.
+/// import shadows the name, `MacroScope::shadows_pure_builtins`). `include*`, `env`,
+/// `option_env` (late inputs a cold boot's CodeDB recipe states only if its load reads them),
+/// `compile_error`, `thread_local`, `asm` and friends, `macro_rules`, `cfg_select`, `dbg` (a std
+/// macro the load expands: not in `program::BUILTIN_MACROS`) and every other name are not.
 pub const PURE_EXPR_BUILTINS: &[&str] = &[
     "format_args", "format", "print", "println", "eprint", "eprintln", "write", "writeln", "vec",
     "panic", "todo", "unimplemented", "unreachable", "assert", "assert_eq", "assert_ne", "debug_assert",
     "debug_assert_eq", "debug_assert_ne", "matches", "concat", "stringify", "line", "column", "file",
-    "module_path", "env", "option_env", "cfg",
+    "module_path", "cfg",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

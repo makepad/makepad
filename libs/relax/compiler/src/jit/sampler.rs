@@ -83,8 +83,9 @@ pub(super) fn sampler_unregister() {
 /// A back-end job's result leaves its job arena (zone_alloc::copy_out): code, pc map and relocations
 /// are copied into the heap of the thread's phase; the job's own copies die with the job.
 pub(super) fn copied_out(c: x64::Compiled) -> x64::Compiled {
-    let x64::Compiled { code, pc_map, frame_size, text_len, alloc_sig, relocs, part_calls, rir_map, rir_emitted } = c;
+    let x64::Compiled { used_features, code, pc_map, frame_size, text_len, alloc_sig, relocs, part_calls, rir_map, rir_emitted } = c;
     crate::zone_alloc::copy_out(|| x64::Compiled {
+        used_features,
         code: code.clone(),
         pc_map: pc_map.clone(),
         frame_size,
@@ -150,7 +151,7 @@ impl Unit {
     /// body, which ran in the base's place while its verdict was out (counts_for maps it by
     /// source position).
     pub(super) fn profile_of(&self, id: u32) -> Option<&FrequencyProfile> {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return None; }
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return None; }
         self.frequency_profiles.get(&id).or_else(|| self.plain_twin_of(id).and_then(|t| self.frequency_profiles.get(&t)))
     }
 
@@ -176,7 +177,7 @@ impl Unit {
     /// for makepad inspect `asm` (None: the slot has no counted build). The positions are the
     /// counted (pre-O3) RIR's: the fn's own code, not what O3 inlines into it later.
     pub(crate) fn pgo_counts(&self, id: u32) -> Option<Vec<(u64, u64)>> {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return None; }
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return None; }
         let p = self.frequency_profiles.get(&id)?;
         Some(p.pos_blocks.iter().filter(|(_, b)| p.counted.get(*b as usize).copied().unwrap_or(false)).map(|&(pos, b)| (pos, p.counters[b as usize].load(Ordering::Relaxed))).collect())
     }
@@ -214,14 +215,12 @@ impl FrequencyProfile {
 pub(super) fn inline_structural_freqs(f: &relax_backend::rir::Func) -> Vec<f32> {
     let nb = f.blocks.len();
     if nb == 0 { return Vec::new(); }
-    let reach = relax_backend::regalloc::reachable(f);
-    let depth = relax_backend::regalloc::loop_depths(f, &reach);
-    let cold = relax_backend::dom::cold_blocks(f, &reach);
     // Propagate path probability over the forward CFG. Reverse postorder
     // cuts feedback edges; loop depth supplies their repeat weight instead.
     let mut seen = vec![false; nb];
-    let mut order = Vec::new();
-    let mut stack = vec![(0usize, false)];
+    let mut order = Vec::with_capacity(nb);
+    let mut stack = Vec::with_capacity(nb);
+    stack.push((0usize, false));
     while let Some((b, exit)) = stack.pop() {
         if exit { order.push(b); continue; }
         if seen[b] { continue; }
@@ -231,9 +230,13 @@ pub(super) fn inline_structural_freqs(f: &relax_backend::rir::Func) -> Vec<f32> 
             if !seen[to as usize] { stack.push((to as usize, false)); }
         }
     }
+    let reach = seen;
+    let depth = relax_backend::regalloc::loop_depths(f, &reach);
+    let cold = relax_backend::dom::cold_blocks(f, &reach);
     order.reverse();
     let mut rank = vec![usize::MAX; nb];
     for (i, &b) in order.iter().enumerate() { rank[b] = i; }
+    let exits = depth.iter().any(|&d| d != 0).then(|| LoopExits::new(f, &reach, &order, &rank, &cold));
     let mut mass = vec![0.0f32; nb];
     mass[0] = 1.0;
     for &b in &order {
@@ -241,12 +244,135 @@ pub(super) fn inline_structural_freqs(f: &relax_backend::rir::Func) -> Vec<f32> 
         let n = f.blocks[b].term.succs().filter(forward).count();
         if n > 0 {
             let share = mass[b] / n as f32;
-            for to in f.blocks[b].term.succs().filter(forward) { mass[to as usize] += share; }
+            for to in f.blocks[b].term.succs().filter(forward) { mass[to as usize] += share * exits.as_ref().map_or(1.0, |e| e.scale(b, to as usize, None)); }
         }
     }
-    let raw: Vec<_> = depth.iter().enumerate().map(|(b, d)| if *d == 0 { 0.0 } else { mass[b] * 8f32.powi((*d).min(4) as i32) }).collect();
-    let reference = raw.iter().copied().fold(0.0f32, f32::max).max(0.01);
-    raw.iter().map(|v| (v / reference).max(0.01)).collect()
+    let legacy = relax_backend::stats::opt_env_off("-coldzero");
+    // One full trip through a depth-one loop is the reference even in
+    // a straight-line wrapper. A wrapper alone does not imply a hot site.
+    let mut reference = if legacy { 0.01f32 } else { 8.0 };
+    for (b, d) in depth.iter().enumerate() {
+        let zero = if legacy { *d == 0 } else { !reach[b] || cold[b] };
+        if zero {
+            mass[b] = 0.0;
+        } else {
+            mass[b] *= 8f32.powi((*d).min(4) as i32);
+            reference = reference.max(mass[b]);
+        }
+    }
+    for v in &mut mass {
+        *v /= reference;
+        if legacy { *v = v.max(0.01); }
+    }
+    mass
+}
+
+/// A loop is left once per entry. Splitting the mass evenly at its tests
+/// sends only part of it out through its exits, and the rest returns over a
+/// back edge that the forward walk never follows. Each loop passed would then
+/// halve what comes after it (a later loop's body fell under HOT_FREQ). So the
+/// exits of a loop share its entry mass in the proportions the split gives
+/// them, with inner loops solved first.
+struct LoopExits {
+    /// per loop (innermost first): its blocks, the next loop out, and the
+    /// factor that brings its exits' share of one entry up to the whole entry
+    loops: Vec<(Vec<bool>, usize, f32)>,
+    /// per block: the innermost loop holding it
+    inner: Vec<usize>,
+}
+
+impl LoopExits {
+    fn new(f: &relax_backend::rir::Func, reach: &[bool], order: &[usize], rank: &[usize], cold: &[bool]) -> Self {
+        let nb = f.blocks.len();
+        let mut inner = vec![usize::MAX; nb];
+        let preds = relax_backend::regalloc::preds_of(f, reach);
+        let found = relax_backend::regalloc::natural_loops(f, reach, &preds, true);
+        let headers: Vec<usize> = found.iter().map(|(h, _)| *h as usize).collect();
+        let parents: Vec<usize> = (0..found.len()).map(|k| {
+            found[k + 1..].iter().position(|(_, m)| m[headers[k]]).map_or(usize::MAX, |j| k + 1 + j)
+        }).collect();
+        for (k, (_, blocks)) in found.iter().enumerate() {
+            for (b, &held) in blocks.iter().enumerate() {
+                if held && inner[b] == usize::MAX { inner[b] = k; }
+            }
+        }
+        let loops = found.into_iter().zip(parents).map(|((_, blocks), parent)| (blocks, parent, 1.0)).collect();
+        let mut exits = Self { loops, inner };
+        let mut local = vec![0.0f32; nb];
+        for (k, &h) in headers.iter().enumerate() {
+            local[h] = 1.0;
+            let mut out = 0.0f32;
+            for &b in order.iter().filter(|&&b| exits.loops[k].0[b]) {
+                let forward = |to: &u32| rank[*to as usize] > rank[b] && !cold[*to as usize];
+                let n = f.blocks[b].term.succs().filter(forward).count();
+                if n == 0 { continue; }
+                let share = local[b] / n as f32;
+                for to in f.blocks[b].term.succs().filter(forward) {
+                    let to = to as usize;
+                    let s = share * exits.scale(b, to, Some(k));
+                    if exits.loops[k].0[to] { local[to] += s; } else { out += s; }
+                }
+            }
+            for (b, &held) in exits.loops[k].0.iter().enumerate() {
+                if held { local[b] = 0.0; }
+            }
+            if out > 0.0 { exits.loops[k].2 = 1.0 / out; }
+        }
+        exits
+    }
+
+    /// The factor on the edge `b -> to`: the product of the loops it leaves,
+    /// up to (not including) `upto`.
+    fn scale(&self, b: usize, to: usize, upto: Option<usize>) -> f32 {
+        let mut k = self.inner[b];
+        let mut scale = 1.0;
+        while k != usize::MAX && Some(k) != upto && !self.loops[k].0[to] {
+            scale *= self.loops[k].2;
+            k = self.loops[k].1;
+        }
+        scale
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tier_up_structural_frequency_excludes_cold_and_unreachable_paths() {
+    use relax_backend::rir::{Cls, Func, Term};
+    let mut f = Func::new("paths".into(), 0);
+    let cond = f.vreg(Cls::I);
+    f.params.push(cond);
+    for _ in 0..5 { f.block(); }
+    f.blocks[0].term = Term::Branch(cond, 1, 2);
+    f.blocks[1].term = Term::Ret(vec![]);
+    f.blocks[2].term = Term::Jump(3);
+    f.blocks[4].term = Term::Ret(vec![]);
+    assert_eq!(inline_structural_freqs(&f), [0.125, 0.125, 0.0, 0.0, 0.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn tier_up_structural_frequency_keeps_mass_after_each_loop() {
+    use relax_backend::rir::{Cls, Func, Term};
+    let shape = |terms: &[Term]| {
+        let mut f = Func::new("loops".into(), 0);
+        let cond = f.vreg(Cls::I);
+        f.params.push(cond);
+        for t in terms {
+            f.block();
+            f.blocks.last_mut().unwrap().term = match t { Term::Branch(_, a, b) => Term::Branch(cond, *a, *b), t => t.clone() };
+        }
+        inline_structural_freqs(&f)
+    };
+    let c = relax_backend::rir::VReg(0);
+    // Three loops in a row: each body as hot as the first, the tail as the entry.
+    let seq = shape(&[Term::Jump(1), Term::Branch(c, 2, 3), Term::Jump(1), Term::Branch(c, 4, 5), Term::Jump(3),
+        Term::Branch(c, 6, 7), Term::Jump(5), Term::Ret(vec![])]);
+    assert_eq!([seq[2], seq[4], seq[6]], [0.5; 3], "{seq:?}");
+    assert_eq!(seq[7], seq[0]);
+    // An inner loop leaves the rest of its outer body as hot as the part before it.
+    let nest = shape(&[Term::Jump(1), Term::Branch(c, 2, 6), Term::Jump(3), Term::Branch(c, 4, 5), Term::Jump(3),
+        Term::Jump(1), Term::Ret(vec![])]);
+    assert_eq!(nest, [0.03125, 0.25, 0.125, 1.0, 0.5, 0.125, 0.03125]);
 }
 
 /// The source position of the instruction a JIT pc is in (current or retired code of its slot).
@@ -254,7 +380,7 @@ pub(super) fn pc_source_pos(u: &Unit, pc: u64) -> Option<u64> {
     let (start, _, id) = u.code.read().unwrap_or_else(|e| e.into_inner()).entry_at(pc)?;
     let f = &u.fns[id as usize];
     let map = if pc >= f.code && pc < f.code + f.code_len as u64 {
-        &f.pc_map
+        &f.meta().pc_map
     } else {
         &f.history().retired.iter().find(|r| pc >= r.0 && pc < r.0 + r.1 as u64)?.2
     };
@@ -529,14 +655,14 @@ pub(super) fn sampler_thread_body(started: &'static std::sync::OnceLock<std::tim
                             if let Some(id) = u.find_fn(pc) {
                                 let f = &u.fns[id as usize];
                                 let t1 = !f.history().retired.is_empty();
-                                let e = m.entry(f.name.to_string()).or_insert((0, t1, f.code_len));
+                                let e = m.entry(f.name().to_string()).or_insert((0, t1, f.code_len));
                                 e.0 += weight as u64;
                                 e.1 = t1;
                                 e.2 = f.code_len;
                                 // per-instruction counts of the dumped fns' current code
-                                if pc >= f.code && pc < f.code + f.code_len as u64 && dump_base(&f.name).is_some() {
-                                    *pm.entry((f.name.to_string(), f.code, (pc - f.code) as u32)).or_insert(0) += weight as u64;
-                                    pcm.insert(f.name.to_string(), (f.code, t1));
+                                if pc >= f.code && pc < f.code + f.code_len as u64 && dump_base(&f.name()).is_some() {
+                                    *pm.entry((f.name().to_string(), f.code, (pc - f.code) as u32)).or_insert(0) += weight as u64;
+                                    pcm.insert(f.name().to_string(), (f.code, t1));
                                 }
                             }
                         }
@@ -620,12 +746,13 @@ impl Drop for Unit {
                 while !TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                     std::thread::yield_now();
                 }
-                owner::call(owner::Class::Program, || {
-                    if unsafe { UNIT } == me {
-                        unsafe { UNIT = std::ptr::null_mut() };
-                    }
-                });
             }
+            // A pending owner fold must also see retirement on owner-thread drop.
+            owner::call(owner::Class::Program, || {
+                if unsafe { UNIT } == me {
+                    unsafe { UNIT = std::ptr::null_mut() };
+                }
+            });
         }
         // A unit that never tiered has no tier thread or sampler on it, and may still be the
         // runtime's: a thread that starts later must not read a freed one.
@@ -796,7 +923,7 @@ pub(crate) fn tier_uncounted(u: &Unit) -> Vec<(u32, bool)> {
     let mut v = Vec::new();
     for id in 0..u.fns.len() as u32 {
         let f = &u.fns[id as usize];
-        if !f.compiled {
+        if !f.is_compiled() {
             continue;
         }
         let (state, stub) = unsafe {
@@ -805,7 +932,7 @@ pub(crate) fn tier_uncounted(u: &Unit) -> Vec<(u32, bool)> {
         };
         if state == T_COUNTING && stub != 0 && slot_word(u, id) != stub {
             v.push((id, false));
-        } else if state == 0 && stub == 0 && f.code_len > 0 && counted_key(u, &f.key) && u.forward_of(id).is_none()
+        } else if state == 0 && stub == 0 && f.code_len > 0 && counted_key(u, f.key()) && u.forward_of(id).is_none()
             && !matches!(crate::inspect::codever::kind_at(u, f.code).tier, tier::O3 | tier::INSTRUMENTED_O3)
         {
             v.push((id, true));
@@ -826,7 +953,7 @@ pub(crate) fn tier_stuck(u: &Unit) -> Vec<(u32, String)> {
     let queued = queue::tier_queued();
     for id in 0..u.fns.len() as u32 {
         let f = &u.fns[id as usize];
-        if !f.compiled || f.code_len == 0 || unsafe { (*tier_rec(&u.slots, id).add(3)).load(Ordering::Relaxed) } != T_QUEUED {
+        if !f.is_compiled() || f.code_len == 0 || unsafe { (*tier_rec(&u.slots, id).add(3)).load(Ordering::Relaxed) } != T_QUEUED {
             continue;
         }
         if queued.contains(&id) || matches!(crate::inspect::codever::kind_at(u, f.code).tier, tier::O3 | tier::INSTRUMENTED_O3) {
@@ -875,7 +1002,7 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
     let now = wall_ns();
     let ms = |ns: u64| format!("{:.0} ms", ns as f64 / 1e6);
     let kind = |a: u64| crate::inspect::codever::label(crate::inspect::codever::kind_at(u, a));
-    let installed = if f.compiled && f.code_len > 0 { Some(crate::inspect::codever::kind_at(u, f.code)) } else { None };
+    let installed = if f.is_compiled() && f.code_len > 0 { Some(crate::inspect::codever::kind_at(u, f.code)) } else { None };
     let (hist, _, _) = tl::history(id);
     let n = |k: u8| hist.as_ref().map_or(0, |h| h.n[k as usize]);
     let last_s = |k: u8| hist.as_ref().filter(|h| h.n[k as usize] > 0).map(|h| format!("{:.1} s", h.last_ms[k as usize] as f64 / 1e3));
@@ -940,28 +1067,35 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
     {
         let key = u as *const Unit as usize;
         let left: Vec<u32> = UNVERIFIED_LEFT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.0 == key && x.2 == id).map(|x| x.1).collect();
-        let kept = u.kept_users.values().filter(|v| v.contains(&id)).count();
+        let kept = if u.linked_kept.is_empty() {
+            u.kept_users.values().filter(|v| v.contains(&id)).count()
+        } else {
+            eprintln!("relax: kept users read before fold at {}:{}", file!(), line!());
+            let mut keys: crate::fxhash::HashSet<_> = u.kept_users.iter().filter_map(|(&k, v)| v.contains(&id).then_some(k)).collect();
+            keys.extend(u.linked_kept.iter().filter_map(|&(c, h)| (h == id && !u.fns[c as usize].is_o3(Ordering::Relaxed)).then_some(c)));
+            keys.len()
+        };
         // (a twin's state: unverified code for good, whatever its base's verdict, unless that failed)
         let vstate = |c: u32| match u.verdict_state(c) {
             Verdict::Clean => "clean", Verdict::Failed(_) => "failed", Verdict::Pending => "pending",
-            Verdict::Unverifiable(_) if matches!(u.fns[c as usize].key, FnKey::Plain(_)) => "twin",
+            Verdict::Unverifiable(_) if matches!(*u.fns[c as usize].key(), FnKey::Plain(_)) => "twin",
             Verdict::Unverifiable(_) => "unverifiable",
         };
         rows.push(("SPEC-V".into(), format!("flagged unverified {}; verdict {}; waits to be built again for: {} unverified callee(s) [{}], {} kept callee(s) turning hot",
-            f.unverified.load(Ordering::Relaxed), match (u.verdict_state(id), &f.key) {
+            f.is_unverified(Ordering::Relaxed), match (u.verdict_state(id), f.key()) {
                 (Verdict::Unverifiable(_), FnKey::Plain(b)) => format!("twin of #{b} (its code stays unverified)"),
                 (Verdict::Unverifiable(w), _) => format!("unverifiable ({})", w),
                 _ => vstate(id).to_string(),
             }, left.len(),
-            left.iter().take(6).map(|&c| format!("#{} {} {}{}", c, short_name(&u.fns[c as usize].name), vstate(c), if u.fns[c as usize].unverified.load(Ordering::Relaxed) { " flagged" } else { "" })).collect::<Vec<_>>().join(", "), kept)));
+            left.iter().take(6).map(|&c| format!("#{} {} {}{}", c, short_name(&u.fns[c as usize].name()), vstate(c), if u.fns[c as usize].is_unverified(Ordering::Relaxed) { " flagged" } else { "" })).collect::<Vec<_>>().join(", "), kept)));
     }
-    if let FnKey::Plain(_) = f.key {
+    if let FnKey::Plain(_) = *f.key() {
         // the linked code that kept its call to this twin, the clause at its link and its verdict now
         let key = u as *const Unit as usize;
         let mut kept: Vec<(u32, TwinKept)> = TWIN_KEPT_AT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.0.0 == key && x.0.2 == id).map(|x| (x.0.1, *x.1)).collect();
         kept.sort_unstable_by_key(|x| x.0);
         if !kept.is_empty() {
-            rows.push(("twin calls kept".into(), format!("{} linked caller(s): {}", kept.len(), kept.iter().take(12).map(|&(c, why)| format!("#{} {} ({}; now {})", c, short_name(&u.fns[c as usize].name), TWIN_KEPT_NAMES[why as usize], u.twin_caller_kept(c).map_or("clean, no checks", |w| TWIN_KEPT_NAMES[w as usize]))).collect::<Vec<_>>().join(", "))));
+            rows.push(("twin calls kept".into(), format!("{} linked caller(s): {}", kept.len(), kept.iter().take(12).map(|&(c, why)| format!("#{} {} ({}; now {})", c, short_name(&u.fns[c as usize].name()), TWIN_KEPT_NAMES[why as usize], u.twin_caller_kept(c).map_or("clean, no checks", |w| TWIN_KEPT_NAMES[w as usize]))).collect::<Vec<_>>().join(", "))));
         }
     }
     if !allowed || awaiting {
@@ -982,7 +1116,7 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
         format!("runs {} code", crate::inspect::codever::label(installed.unwrap()))
     } else if let Some(p) = pin.filter(|p| p.contains("o1")) {
         format!("pinned by inspect: {}", p)
-    } else if !f.compiled {
+    } else if !f.is_compiled() {
         "not compiled yet (a lazy stub)".into()
     } else if active {
         "its O3 build runs now".into()
@@ -1169,7 +1303,7 @@ pub(crate) fn tier1_stats_report() {
     for ((event, reason), (n, cpu)) in &s.outline {
         eprintln!("relax o3-stats: outline {event} ({reason}) n={n} part_cpu_ms={:.3} mean_ms={:.3} total_gap_bytes={}", ms(*cpu), ms(*cpu) / *n as f64, relax_backend::passes::OUTLINE_GAP_BYTES.load(Ordering::Relaxed));
     }
-    eprintln!("relax o3-stats: pgo counted_builds={} parked={} counted_cpu_ms={:.3} counted_dropped={} not_counted_no_rir_off_owner={} final_loop_unfinals={}", PGO_STATS[0].load(Ordering::Relaxed), PGO_PARKED.load(Ordering::Relaxed), ms(PGO_STATS[1].load(Ordering::Relaxed)), PGO_STATS[2].load(Ordering::Relaxed), PGO_STATS[3].load(Ordering::Relaxed), PGO_LOOP_UNFINALS.load(Ordering::Relaxed));
+    eprintln!("relax o3-stats: pgo counted_builds={} (o3_origin={}) parked={} counted_cpu_ms={:.3} counted_dropped={} not_counted_no_rir_off_owner={} final_loop_unfinals={}", PGO_STATS[0].load(Ordering::Relaxed), PGO_O3_COUNTED.load(Ordering::Relaxed), PGO_PARKED.load(Ordering::Relaxed), ms(PGO_STATS[1].load(Ordering::Relaxed)), PGO_STATS[2].load(Ordering::Relaxed), PGO_STATS[3].load(Ordering::Relaxed), PGO_LOOP_UNFINALS.load(Ordering::Relaxed));
     let by = |k: usize| TIER_LEFT_BY[k].load(Ordering::Relaxed);
     eprintln!("relax o3-stats: left at pick recount={} loop_cold={} profiled_cold={} retiers_merged={} o2_superseded={}", by(0), by(1), by(2), RETIERS_MERGED.load(Ordering::Relaxed), O2_SUPERSEDED.load(Ordering::Relaxed));
     let p = |k: usize| TIER1_PREP[k].load(Ordering::Relaxed);
@@ -1208,6 +1342,11 @@ pub(super) fn tier_clocks() -> (u64, u64) {
     let now = wall_ns();
     let open = if DEMAND_COMPILES.load(Ordering::Relaxed) > 0 { now.saturating_sub(DEMAND_SINCE.load(Ordering::Relaxed)) } else { 0 };
     (now.saturating_sub(DEMAND_BUSY_NS.load(Ordering::Relaxed).saturating_add(open)), now)
+}
+
+/// The calls that waited for their code so far, and the wall ms in which at least one did.
+pub fn demand_waits() -> (u64, u64) {
+    (DEMAND_TOTAL.load(Ordering::Relaxed), DEMAND_BUSY_NS.load(Ordering::Relaxed) / 1_000_000)
 }
 
 pub(super) struct StartupCompile { pub(super) foreground: bool }

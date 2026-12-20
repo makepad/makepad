@@ -101,7 +101,7 @@ impl EvalCtxt<'_, '_> {
             }
             if matches!(from, AssembleCandidatesFrom::All) {
                 // assembly/mod.rs:1210-1245: only blanket impls, with forced ambiguity.
-                for imp in tcx.trait_dispatch.blanket_param_impls(tcx, self.solver.prog, goal.trait_ref(self).def_id) {
+                for imp in tcx.trait_dispatch.try_blanket_param_impls(tcx, self.solver.prog, goal.trait_ref(self).def_id).map_err(|e| self.solver.read_failed(e))? {
                     if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| {
                         if !matches!(tcx.tys.kind(ecx.delegate.shallow_resolve(self_ty)), TyKind::Infer(_)) { return Err(NoSolution.into()); }
                         ecx.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)

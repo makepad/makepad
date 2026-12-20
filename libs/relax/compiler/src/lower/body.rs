@@ -444,6 +444,7 @@ impl<'a> Lcx<'a> {
     /// The value of coroutine `ce` of type `t`: its captures (moved in, or pointers), their
     /// drop flags set, the frame word 0 (not started); in memory.
     pub(super) fn build_coroutine(&mut self, ce: u32, t: TyId) -> Val {
+        self.f.used_features |= IrFeature::AsyncCoro.bit();
         let up = match self.kind(t) {
             TyKind::Closure(..) => t,
             _ => return self.unit(),
@@ -493,6 +494,7 @@ impl<'a> Lcx<'a> {
     /// straight-line code with suspension points (`.await`), then made a state machine by
     /// coroutine_transform (Lcx::finish).
     pub(super) fn lower_coroutine_body(&mut self, ce: u32) {
+        self.f.used_features |= IrFeature::AsyncCoro.bit();
         let ast = self.ast();
         let body = if ce & crate::tcx::ASYNC_FN_BODY != 0 {
             BlockId(ce & !crate::tcx::ASYNC_FN_BODY)

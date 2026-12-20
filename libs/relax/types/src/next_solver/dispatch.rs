@@ -12,9 +12,10 @@
 //! one deep rejection would have rejected.
 use crate::ast::GenericParamKind;
 use crate::consts::GenericArg;
+use crate::codedb_types::{CandidateQuery, ImplCandidate, ImplIndex, ReadError};
 use crate::fxhash::HashMap;
 use crate::next_solver::fast_reject::{simplify_type, SimplifiedType};
-use crate::next_solver::TraitRef;
+use crate::next_solver::{ClausePolarity, TraitRef};
 use crate::program::{DefId, DefKind, Program};
 use crate::tcx::Tcx;
 use crate::types::{TyId, TyKind, Types};
@@ -103,7 +104,7 @@ pub(crate) struct ImplEntry {
 const _: () = assert!(std::mem::size_of::<ImplEntry>() == 16);
 
 impl ImplEntry {
-    const KRATE_MASK: u32 = 0x0FFF_FFFF;
+    pub(crate) const KRATE_MASK: u32 = 0x0FFF_FFFF;
     const FLAG_NEGATIVE: u32 = 1 << 28;
     const FLAG_SELF_PARAM: u32 = 1 << 29;
     const FLAG_ARG1_INT: u32 = 1 << 30;
@@ -298,6 +299,31 @@ impl TraitDispatchEntry {
             let entry = ImplEntry::new(imp, d.krate, negative, matches!(tys.kind(self_ty), TyKind::Param(_)), packed);
             items.push((simplify_type(tys, self_ty), entry));
         }
+        Self::from_items(items, arg1)
+    }
+
+    fn from_headers(tcx: &Tcx, prog: &Program, td: DefId, rows: &[ImplCandidate]) -> Result<TraitDispatchEntry, ReadError> {
+        if rows.is_empty() { return Ok(Self::empty()); }
+        let arg1 = if prog.has_def(td) {
+            trait_header(prog, td).1
+        } else {
+            let (_, indices) = tcx.codedb.as_ref().ok_or(ReadError::Unavailable)?.trait_header(td)?;
+            indices.types_consts.iter().skip(1).enumerate()
+                .find(|(_, slot)| !indices.consts.contains(slot))
+                .and_then(|(compact, &slot)| u16::try_from(slot).ok().filter(|&i| i != u16::MAX).map(|i| (compact, i)))
+        };
+        let tys = &tcx.tys;
+        let mut items = Vec::with_capacity(rows.len());
+        for h in rows {
+            let packed = arg1.and_then(|(compact, _)| tys.list(h.row.trait_args).get(compact))
+                .map_or((ARG1_NONE, false, false), |&t| pack_arg1(tys, t, false));
+            let entry = ImplEntry::new(h.def, h.krate, h.polarity == ClausePolarity::Negative, h.is_blanket(tys), packed);
+            items.push((simplify_type(tys, h.row.self_ty), entry));
+        }
+        Ok(Self::from_items(items, arg1))
+    }
+
+    fn from_items(items: Vec<(Option<SimplifiedType>, ImplEntry)>, arg1: Option<(usize, u16)>) -> TraitDispatchEntry {
         let g = group(items, |k| match k {
             None => Class::Wildcard,
             Some(SimplifiedType::Int(_)) => Class::Int,
@@ -408,19 +434,49 @@ impl TraitDispatchTable {
     /// The entry of trait `td`, cached when the table holds its slot. A non-trait has no impls;
     /// a trait recorded after the table was sized is built uncached.
     fn with_entry<R>(&self, tcx: &Tcx, prog: &Program, td: DefId, f: impl FnOnce(&TraitDispatchEntry) -> R) -> R {
+        self.try_with_entry(tcx, prog, td, None, f).expect("complete trait dispatch metadata")
+    }
+
+    fn try_with_entry<R>(&self, tcx: &Tcx, prog: &Program, td: DefId, view: Option<u32>,
+        f: impl FnOnce(&TraitDispatchEntry) -> R) -> Result<R, ReadError> {
+        if let Some(db) = &tcx.codedb {
+            let query = CandidateQuery { index: ImplIndex::Trait(td), view };
+            let answer = db.candidates(tcx, prog, query)?;
+            // Read trait metadata before publishing. Failed or racing reads leave
+            // this entry uninitialized and retryable.
+            if answer.dispatch.get().is_none() {
+                let entry = TraitDispatchEntry::from_headers(tcx, prog, td, answer.set.headers())?;
+                if answer.set.get(db.universe(), query).is_none() { return Err(ReadError::Stale); }
+                let _ = answer.dispatch.set(entry);
+            }
+            if answer.set.get(db.universe(), query).is_none() { return Err(ReadError::Stale); }
+            let result = f(answer.dispatch.get().unwrap());
+            if answer.set.get(db.universe(), query).is_none() { return Err(ReadError::Stale); }
+            return Ok(result);
+        }
         let def = prog.def(td);
-        if def.kind != DefKind::Trait { return f(&TraitDispatchEntry::empty()); }
+        if def.kind != DefKind::Trait { return Ok(f(&TraitDispatchEntry::empty())); }
         let slots = self.entries.get_or_init(|| (0..prog.traits.len()).map(|_| OnceLock::new()).collect());
-        match slots.get(def.sub as usize) {
+        Ok(match slots.get(def.sub as usize) {
             Some(slot) => f(slot.get_or_init(|| Box::new(TraitDispatchEntry::build(tcx, prog, td)))),
             None => f(&TraitDispatchEntry::build(tcx, prog, td)),
-        }
+        })
     }
 
     /// The full `TraitRef::args` index of `td`'s first non-Self type parameter (tests).
     #[cfg(test)]
     pub(crate) fn arg1_full_idx(&self, tcx: &Tcx, prog: &Program, td: DefId) -> u16 {
         self.with_entry(tcx, prog, td, |entry| entry.arg1_full_idx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_explicit_impl_for_auto(&self, tcx: &Tcx, prog: &Program, td: DefId, self_ty: TyId) -> bool {
+        self.try_has_explicit_impl_for_auto(tcx, prog, td, self_ty).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blanket_param_impls(&self, tcx: &Tcx, prog: &Program, td: DefId) -> Vec<ImplEntry> {
+        self.try_blanket_param_impls(tcx, prog, td).unwrap()
     }
 
     /// Whether any trait's entry is built (tests).
@@ -431,8 +487,13 @@ impl TraitDispatchTable {
     /// (and visible from `impl_view`) whose self type and first non-Self type argument may unify
     /// with the goal's. Order: the self type's own impls, then the blanket impls.
     pub(crate) fn for_each_relevant_impl<E>(&self, tcx: &Tcx, prog: &Program, tr: &TraitRef, wanted_negative: bool,
-        impl_view: Option<u32>, mut f: impl FnMut(ImplEntry) -> Result<(), E>) -> Result<(), E> {
-        self.with_entry(tcx, prog, tr.def_id, |entry| {
+        impl_view: Option<u32>, f: impl FnMut(ImplEntry) -> Result<(), E>) -> Result<(), E> {
+        self.try_for_each(tcx, prog, tr, wanted_negative, impl_view, f).expect("complete trait dispatch metadata")
+    }
+
+    pub(super) fn try_for_each<E>(&self, tcx: &Tcx, prog: &Program, tr: &TraitRef, wanted_negative: bool,
+        impl_view: Option<u32>, mut f: impl FnMut(ImplEntry) -> Result<(), E>) -> Result<Result<(), E>, ReadError> {
+        self.try_with_entry(tcx, prog, tr.def_id, impl_view, |entry| {
             if wanted_negative && !entry.has_negative_impls { return Ok(()); }
             if !wanted_negative && !entry.has_positive_impls { return Ok(()); }
             let tys = &tcx.tys;
@@ -456,8 +517,8 @@ impl TraitDispatchTable {
 
     /// An explicit impl (either polarity) suppresses an auto trait's structural impl: a blanket
     /// impl or one under the type's own head (trait_goals.rs).
-    pub(crate) fn has_explicit_impl_for_auto(&self, tcx: &Tcx, prog: &Program, td: DefId, self_ty: TyId) -> bool {
-        self.with_entry(tcx, prog, td, |entry| entry.has_blanket_impls
+    pub(super) fn try_has_explicit_impl_for_auto(&self, tcx: &Tcx, prog: &Program, td: DefId, self_ty: TyId) -> Result<bool, ReadError> {
+        self.try_with_entry(tcx, prog, td, None, |entry| entry.has_blanket_impls
             || goal_head(&tcx.tys, self_ty).is_some_and(|s| entry.by_self.contains_key(&s)))
     }
 
@@ -476,8 +537,8 @@ impl TraitDispatchTable {
     }
 
     /// The blanket impls of `td` whose self type is a parameter (`impl<T> Tr for T`), in impl order.
-    pub(crate) fn blanket_param_impls(&self, tcx: &Tcx, prog: &Program, td: DefId) -> Vec<ImplEntry> {
-        self.with_entry(tcx, prog, td, |entry| entry.blanket.slice(&entry.entries).iter().copied().filter(|e| e.is_self_param()).collect())
+    pub(super) fn try_blanket_param_impls(&self, tcx: &Tcx, prog: &Program, td: DefId) -> Result<Vec<ImplEntry>, ReadError> {
+        self.try_with_entry(tcx, prog, td, None, |entry| entry.blanket.slice(&entry.entries).iter().copied().filter(|e| e.is_self_param()).collect())
     }
 
     /// Whether a positive impl could prove `self_ty: td`: a positive blanket impl or one under
@@ -485,5 +546,17 @@ impl TraitDispatchTable {
     pub(crate) fn has_any_positive_impl_for(&self, tcx: &Tcx, prog: &Program, td: DefId, self_ty: TyId) -> bool {
         self.with_entry(tcx, prog, td, |entry| entry.has_positive_blanket_impls
             || goal_head(&tcx.tys, self_ty).is_some_and(|s| entry.head(s).iter().any(|e| !e.is_negative())))
+    }
+}
+
+impl Tcx {
+    /// Solver order, before deep rejection and predicate evaluation. Read failures
+    /// are distinct from a successful traversal with no relevant implementations.
+    pub fn relevant_impls(&self, prog: &Program, tr: &TraitRef, polarity: ClausePolarity,
+        view: Option<u32>) -> Result<Vec<DefId>, ReadError> {
+        let mut ids = Vec::new();
+        self.trait_dispatch.try_for_each(self, prog, tr, polarity == ClausePolarity::Negative, view,
+            |e| { ids.push(e.def); Ok::<_, ReadError>(()) })??;
+        Ok(ids)
     }
 }

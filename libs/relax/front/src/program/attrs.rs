@@ -86,6 +86,9 @@ impl Program {
                 let mut helpers_known = true;
                 for a in f.ast.list(it.attrs) {
                     let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
+                    if hi > lo && text(lo as u32) == crate::item_hints::CONTRACT_MARKER && !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) {
+                        out.push(self.record_error(fi as u32, f.diagnostic_pos(f.tok(lo as u32).lo), "parse", "E9005: value contracts apply only to functions and methods".into()));
+                    }
                     if hi <= lo || text(lo as u32) != "derive" { continue; }
                     let mname = mname.get_or_insert_with(|| self.def_path(self.mods[self.mods[def.scope as usize].normal as usize].def));
                     let in_block = self.mods[def.scope as usize].normal != def.scope;
@@ -290,6 +293,16 @@ impl Program {
                     continue;
                 }
                 let mut pos = f.tok(first_i).lo;
+                // Inner attributes and field/parameter attributes bypass the item macro
+                // pass. An effect written there must not become an inert tool attribute.
+                if (a.inner || targets.get(ai) == Some(&3))
+                    && matches!(segs.as_slice(), ["makepad", _] | ["relax", _] | ["relax_api", "effect", _]) {
+                    let message = if matches!(segs.last(), Some(&"requires" | &"ensures")) {
+                        "E9005: use an outer value contract on a function or method"
+                    } else { "use an outer effect attribute on the function, module or impl" };
+                    out.push(self.record_error(fi as u32, pos, "parse", message.into()));
+                    continue;
+                }
                 if segs.len() == 1 && !global {
                     let target = targets.get(ai).copied().unwrap_or(3);
                     match (segs[0], target) {
@@ -342,8 +355,8 @@ impl Program {
                 let msg = if segs.len() == 1 && !global {
                     let n = segs[0];
                     if is_builtin_attr(n) || std_helpers.contains(&n) || retained_helpers.contains(&a.toks.lo) || crate::macro_reg::has_attr(n)
-                        // the parser's own rewrite of a hint attribute (item_hints::mark), never written code
-                        || n == crate::item_hints::MARKER && pos >= f.src_len {
+                        // The parser's rewrites of hints and contracts, never written code.
+                        || matches!(n, crate::item_hints::MARKER | crate::item_hints::EFFECT_MARKER | crate::item_hints::CONTRACT_MARKER) && pos >= f.src_len {
                         continue;
                     }
                     // rustc_resolve smart_resolve_macro_path: an unresolved `rustc*` attribute is also reserved

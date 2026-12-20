@@ -12,6 +12,7 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 mod collected;
+mod metadata;
 mod privacy;
 pub use privacy::PrivacyError;
 mod rsim;
@@ -33,12 +34,14 @@ pub const BUILTIN_MACROS: &[&str] = &[
     "alloc_error_handler", "assert_matches", "const_format_args",
 ];
 
-#[derive(Default)]
+/// Clones share one symbol space. While a reader holds a clone, the load-time
+/// prefix stays fixed and both sides publish new names through the late table.
+#[derive(Clone, Default)]
 pub struct Interner {
     /// load-time names restored from a collected image, read in place (ids 0..image.len())
     image: Option<MappedSyms<'static>>,
-    flat: FlatSyms,
-    late: LateSyms,
+    flat: std::sync::Arc<FlatSyms>,
+    late: std::sync::Arc<LateSyms>,
 }
 
 /// Above this symbol count, `MappedSyms` falls back from 1-word (24-bit id + 8-bit hash tag)
@@ -48,6 +51,7 @@ const COMPACT_SYM_LIMIT: usize = (1 << 24) - 1;
 /// An interner's names in a collected image: offsets into one string section, and an
 /// open-addressed lookup table (FxHash of the bytes, linear probing) storing id + 1 with an
 /// inline hash tag so a probe compares strings only on a likely match.
+#[derive(Clone)]
 struct MappedSyms<'a> {
     offsets: &'a [u32],
     bytes: &'a [u8],
@@ -294,7 +298,11 @@ impl Drop for LateSyms {
 }
 
 impl Interner {
-    /// Interns `s` through a shared reference (rare: names no loaded file's tokens hold).
+    pub fn shares_symbols_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.late, &other.late)
+    }
+
+    /// Interns `s` through a shared reference.
     pub fn intern_late(&self, s: &str) -> Sym {
         let h = sym_hash(s);
         self.get_with_hash(s, h).unwrap_or_else(|| self.late.intern(s, h))
@@ -302,25 +310,34 @@ impl Interner {
 
     pub fn intern(&mut self, s: &str) -> Sym {
         let h = sym_hash(s);
-        if let Some(id) = self.get_with_hash(s, h) { return id; }
+        if let Some(id) = self.loaded(s, h) { return id; }
+        let base = self.base();
+        // Check the late table after testing exclusivity. The last reader
+        // could have published this name just before dropping its clone.
+        let flat = std::sync::Arc::get_mut(&mut self.flat);
+        if let Some(id) = self.late.get(s, h) { return id; }
         let _mem = crate::memstat::tag(crate::memstat::Tag::Syms);
-        assert!(self.len() < LATE_SYM as usize, "load-time symbol range");
-        self.base() as Sym + self.flat.insert(s, h)
+        let Some(flat) = flat else { return self.late.intern(s, h); };
+        assert!(base + flat.len() < LATE_SYM as usize, "load-time symbol range");
+        base as Sym + flat.insert(s, h)
     }
 
     fn base(&self) -> usize { self.image.as_ref().map_or(0, MappedSyms::len) }
-    fn get_with_hash(&self, s: &str, h: u64) -> Option<Sym> {
+    fn loaded(&self, s: &str, h: u64) -> Option<Sym> {
         self.image.as_ref().and_then(|m| m.get_with_hash(s, h))
             .or_else(|| self.flat.get_with_hash(s, h).map(|local| self.base() as Sym + local))
-            .or_else(|| self.late.get(s, h))
+    }
+    fn get_with_hash(&self, s: &str, h: u64) -> Option<Sym> {
+        self.loaded(s, h).or_else(|| self.late.get(s, h))
     }
     pub fn get(&self, s: &str) -> Option<Sym> { self.get_with_hash(s, sym_hash(s)) }
-    pub fn str(&self, s: Sym) -> &str {
-        if s >= LATE_SYM { return self.late.str((s - LATE_SYM) as usize).unwrap_or("?"); }
+    pub fn str(&self, s: Sym) -> &str { self.try_str(s).unwrap_or("?") }
+    pub fn try_str(&self, s: Sym) -> Option<&str> {
+        if s >= LATE_SYM { return self.late.str((s - LATE_SYM) as usize); }
         let base = self.base();
-        if (s as usize) < base { return self.image.as_ref().unwrap().str(s as usize); }
+        if (s as usize) < base { return Some(self.image.as_ref()?.str(s as usize)); }
         let local = s as usize - base;
-        if local < self.flat.len() { self.flat.str(local) } else { "?" }
+        (local < self.flat.len()).then(|| self.flat.str(local))
     }
     /// Load-time names (not the late ones).
     pub fn len(&self) -> usize { self.base() + self.flat.len() }
@@ -1007,6 +1024,10 @@ pub struct CrateInfo {
     /// the crate's root source file (for its manifest)
     root_path: String,
     pub context: std::sync::Arc<crate::source_context::Context>,
+    /// the crate's graph node environment (crates::CrateEnv), which its files' parses read
+    /// (FileCtx::env); None: the crate is known by its name alone. Always the live graph's: a
+    /// restored crate takes its own from Program::set_crate_env, never from an image.
+    env: Option<std::sync::Arc<crate::crates::CrateEnv>>,
 }
 
 fn recursion_limit(file: &ParsedFile) -> usize {
@@ -1044,6 +1065,14 @@ impl CrateInfo {
     /// the crate's root source file
     pub fn root_path(&self) -> &str {
         &self.root_path
+    }
+    /// The crate's graph node environment (None: the crate is known by its name alone).
+    pub fn env(&self) -> Option<&std::sync::Arc<crate::crates::CrateEnv>> {
+        self.env.as_ref()
+    }
+    /// The crate's graph node identity (crates::CrateEnv::node).
+    pub fn node(&self) -> Option<u128> {
+        self.env.as_ref().map(|e| e.node())
     }
     /// The opt-level its package's manifest gives its code in a web export
     /// (`[package.metadata.relax] export-opt-level`; None: the export's default).
@@ -1132,12 +1161,16 @@ fn retain_load_memos<K: Clone + std::hash::Hash + Eq, V: Clone>(
 const NAME_MEMO_BITS: u32 = 20;
 
 pub struct Program {
+    codedb: Option<std::sync::Arc<dyn crate::codedb_front::FrontCodeDbReader>>,
     collected_starts: Vec<collected::Start>,
     pub session: std::sync::Arc<crate::Session>,
     /// Stable authored source IDs, shared with preload/lowering workers for this load.
     pub sources: std::sync::Arc<crate::source::SourceRegistry>,
     pub demand_plan: Option<std::sync::Arc<crate::preload::DemandPlan>>,
     pub load_recipe: Vec<crate::preload::PreCrate>,
+    /// the crates' graph node environments by preload key (set_crate_env): each preload hands
+    /// its crates theirs
+    crate_envs: crate::fxhash::HashMap<crate::preload::CrateKey, std::sync::Arc<crate::crates::CrateEnv>>,
     pub module_probes: Vec<(String, bool)>,
     /// `mod name;` without `#[path]` that found `name.rs`: (file, item position, krate, the `name/mod.rs` alternative)
     /// -- a check reports E0761 when that exists too (rustc default_submod_path)
@@ -1497,12 +1530,14 @@ impl Program {
 
     pub fn new(sess: &std::sync::Arc<crate::Session>) -> Program {
         let mut p = Program {
+            codedb: None,
             section_statics: std::sync::OnceLock::new(),
             collected_starts: Vec::new(),
             session: sess.clone(),
             sources: Default::default(),
             demand_plan: None,
             load_recipe: Vec::new(),
+            crate_envs: Default::default(),
             module_probes: Vec::new(),
             mod_dirs: Default::default(),
             source_versions: Default::default(),
@@ -2163,7 +2198,7 @@ impl Program {
         let root_mod = self.new_module(root_def, None, None, krate, 0);
         self.defs[root_def.0 as usize].sub = root_mod;
         self.defs[root_def.0 as usize].scope = root_mod;
-        self.crates.push(CrateInfo { name: cname, root_mod, edition, recursion_limit: 128, deps, cfg, proc_macro: false, is_bin: false, harness: false, validate: false, rustc_laid: false, relaxed: Default::default(), export_opt_level: Default::default(), features: Default::default(), impl_view: Default::default(), root_path: root.to_string(), context: crate::source_context::Context::new(root, self.sources.clone(), &self.session) });
+        self.crates.push(CrateInfo { name: cname, root_mod, edition, recursion_limit: 128, deps, cfg, proc_macro: false, is_bin: false, harness: false, validate: false, rustc_laid: false, relaxed: Default::default(), export_opt_level: Default::default(), features: Default::default(), impl_view: Default::default(), root_path: root.to_string(), context: crate::source_context::Context::new(root, self.sources.clone(), &self.session), env: None });
         let kname = self.syms.str(cname).to_string();
         let akey = crate::preload::crate_key(&kname, root, &self.crates[krate as usize].cfg);
         if !self.ahead.contains_key(&akey) {
@@ -2188,6 +2223,7 @@ impl Program {
         let ci = self.ahead.remove(&akey).unwrap();
         let _reads = self.pool.as_ref().unwrap().bind_reads();
         self.crates[krate as usize].context = self.pool.as_ref().unwrap().context(ci);
+        self.crates[krate as usize].env = self.pool.as_ref().unwrap().crate_env(ci as usize);
         let ahead = self.pool.as_ref().unwrap().try_take_ahead(ci)?;
         self.module_probes.extend(ahead.probes.iter().cloned());
         if self.record_front {
@@ -2224,7 +2260,7 @@ impl Program {
             // This raw-source optimization has no token-origin context. Lowered files
             // expand derives inside their normal token-input parse instead.
             let files: Vec<(&str, &[u8], &[crate::lexer::Tok])> = ahead.prelexed.iter().map(|(p, s, t, _)| (p.as_str(), &s[..], &t[..])).collect();
-            Some(crate::builtins::pre_expand_derives(&kname, &files, &self.crates[krate as usize].cfg, edition))
+            Some(crate::builtins::pre_expand_derives(&kname, self.crates[krate as usize].env.as_ref(), &files, &self.crates[krate as usize].cfg, edition))
         } else { None };
         for (p, s, t, m) in ahead.prelexed {
             self.prelexed.insert(p, (s, t, m));
@@ -2293,7 +2329,7 @@ impl Program {
     /// retires completed crates to disk. Other loaders retain the original scheduling.
     /// A collected suffix may supply the completed plan for its entire graph.
     pub fn preload_images_bounded(&mut self, crates: Vec<crate::preload::PreCrate>, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, plan: Option<std::sync::Arc<crate::preload::DemandPlan>>) {
-        self.start_preload_plan(crates, images, bounded, false, plan, None);
+        self.start_preload_plan(crates, images, bounded, false, plan, None, None);
     }
 
     /// preload_images for a caller that has not named the crates' consumers (the proc-macro world's
@@ -2303,12 +2339,63 @@ impl Program {
     }
 
     fn start_preload(&mut self, crates: Vec<crate::preload::PreCrate>, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, eager_fallback: bool) {
-        self.start_preload_plan(crates, images, bounded, eager_fallback, None, None);
+        self.start_preload_plan(crates, images, bounded, eager_fallback, None, None, None);
     }
 
     pub fn preload_images_streaming(&mut self, crates: Vec<crate::preload::PreCrate>, pending_cfg: Vec<bool>, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool) -> std::sync::Arc<crate::preload::Pool> {
-        self.start_preload_plan(crates, images, bounded, false, None, Some(pending_cfg));
+        self.start_preload_plan(crates, images, bounded, false, None, Some(pending_cfg), None);
         self.pool.as_ref().unwrap().clone()
+    }
+
+    /// Replay one prepared incarnation with the environment and selection it
+    /// was parsed under. An earlier crate of the same key keeps its bindings.
+    pub fn preload_namesake_image(&mut self, recipe: crate::preload::PreCrate, env: std::sync::Arc<crate::crates::CrateEnv>,
+        image: &dyn crate::crate_image::CrateImages, plan: Option<std::sync::Arc<crate::preload::DemandPlan>>) {
+        self.start_preload_plan(vec![recipe], Some(image), false, plan.is_none(), plan, None, Some(env));
+    }
+
+    /// Gives the crate of preload key `key` (preload::crate_key) its graph node environment: the
+    /// preloads after this hand it to the crate's parses (FileCtx::env), and a crate of that key
+    /// already loaded or restored takes it now.
+    pub fn set_crate_env(&mut self, key: crate::preload::CrateKey, env: std::sync::Arc<crate::crates::CrateEnv>) {
+        for c in &mut self.crates {
+            if self.syms.str(c.name) == key.0 && c.root_path == key.1 && c.cfg.holds("test") == key.2 { c.env = Some(env.clone()); }
+        }
+        self.crate_envs.insert(key, env);
+    }
+
+    /// Gives this program `from`'s graph node environments (set_crate_env), those a streaming
+    /// preload gave its crates too: a program built again from `from`'s crates (a replay, a
+    /// restored collected image, which holds none) keeps each crate's node, and with it every
+    /// definition's stable identity (stable::crate_ident: TypeId, cache keys). When both
+    /// programs have matching crate indices, copy index-for-index so distinct nodes sharing a
+    /// preload key keep their individual environments.
+    pub fn inherit_crate_envs(&mut self, from: &Program) {
+        let same_indices = self.crates.len() == from.crates.len()
+            && self.crates.iter().zip(&from.crates).all(|(a, b)| {
+                self.syms.str(a.name) == from.syms.str(b.name)
+                    && a.root_path == b.root_path
+                    && a.cfg.holds("test") == b.cfg.holds("test")
+            });
+        if same_indices {
+            for (c, live) in self.crates.iter_mut().zip(&from.crates) {
+                c.env.clone_from(&live.env);
+            }
+            self.crate_envs.clone_from(&from.crate_envs);
+            return;
+        }
+        for (key, env) in &from.crate_envs {
+            self.set_crate_env(key.clone(), env.clone());
+        }
+        for c in &from.crates {
+            if let Some(env) = &c.env { self.set_crate_env(crate::preload::crate_key(from.syms.str(c.name), &c.root_path, &c.cfg), env.clone()); }
+        }
+    }
+
+    /// The graph node environments set_crate_env gave `crates`, index for index (empty: none).
+    fn preload_envs(&self, crates: &[crate::preload::PreCrate]) -> crate::preload::CrateEnvs {
+        if self.crate_envs.is_empty() { return Vec::new(); }
+        crates.iter().map(|c| self.crate_envs.get(&c.key()).cloned()).collect()
     }
 
     /// A script may explicitly emit cfg(test), which is part of the loader's crate key.
@@ -2322,7 +2409,7 @@ impl Program {
         self.load_recipe = crates;
     }
 
-    fn start_preload_plan(&mut self, crates: Vec<crate::preload::PreCrate>, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, eager_fallback: bool, plan: Option<std::sync::Arc<crate::preload::DemandPlan>>, pending: Option<Vec<bool>>) {
+    fn start_preload_plan(&mut self, crates: Vec<crate::preload::PreCrate>, images: Option<&dyn crate::crate_image::CrateImages>, bounded: bool, eager_fallback: bool, plan: Option<std::sync::Arc<crate::preload::DemandPlan>>, pending: Option<Vec<bool>>, instance: Option<std::sync::Arc<crate::crates::CrateEnv>>) {
         let plan = plan.or_else(|| (pending.is_none() && !eager_fallback && !self.session.options.source_eager && self.sources.overridden_paths().is_empty())
             .then(|| images.and_then(|i| i.take_demand_plan(&crates))).flatten());
         if let Some(plan) = &plan {
@@ -2342,17 +2429,23 @@ impl Program {
             let _ = h.join();
         }
         self.ahead = crates.iter().enumerate().map(|(i, c)| (c.key(), i as u32)).collect();
-        if let Some(plan) = &plan {
-            // A suffix retains the full recipe and dependency indices used by
-            // the plan that certified its collected prefix.
-            self.load_recipe = plan.crates().to_vec();
-        } else if pending.is_none() { for c in &crates {
-            if let Some(saved) = self.load_recipe.iter_mut().find(|old| old.name == c.name && old.root == c.root && old.cfg.holds("test") == c.cfg.holds("test")) { *saved = c.clone(); }
-            else { self.load_recipe.push(c.clone()); }
-        } }
+        let envs = if let Some(env) = instance {
+            // A one-shot slot is independent of the graph's keyed recipe.
+            vec![Some(env)]
+        } else {
+            if let Some(plan) = &plan {
+                // A suffix retains the full recipe and dependency indices used by
+                // the plan that certified its collected prefix.
+                self.load_recipe = plan.crates().to_vec();
+            } else if pending.is_none() { for c in &crates {
+                if let Some(saved) = self.load_recipe.iter_mut().find(|old| old.name == c.name && old.root == c.root && old.cfg.holds("test") == c.cfg.holds("test")) { *saved = c.clone(); }
+                else { self.load_recipe.push(c.clone()); }
+            } }
+            self.preload_envs(&crates)
+        };
         let (pool, workers) = match pending {
-            Some(pending) => crate::preload::start_preload_streaming(sess, crates, &self.macros, images, bounded, self.sources.clone(), pending),
-            None => crate::preload::start_with_plan(sess, crates, &self.macros, images, bounded, self.sources.clone(), plan),
+            Some(pending) => crate::preload::start_preload_streaming(sess, crates, envs, &self.macros, images, bounded, self.sources.clone(), pending),
+            None => crate::preload::start_with_plan(sess, crates, envs, &self.macros, images, bounded, self.sources.clone(), plan),
         };
         if let Some(sink) = &self.front_sink { pool.set_sink(sink.clone()); }
         self.demand_plan = pool.demand_plan.clone();
@@ -2382,7 +2475,9 @@ impl Program {
         next.sources = sources;
         next.load_recipe = recipe.clone();
         next.ahead = recipe.iter().enumerate().map(|(i, c)| (c.key(), i as u32)).collect();
-        let (pool, workers) = crate::preload::start_with_contexts(&session, recipe, &next.macros, None, false, next.sources.clone(), contexts);
+        next.inherit_crate_envs(self);
+        let envs = next.preload_envs(&recipe);
+        let (pool, workers) = crate::preload::start_with_contexts(&session, recipe, envs, &next.macros, None, false, next.sources.clone(), contexts);
         next.demand_plan = pool.demand_plan.clone();
         next.pool = Some(pool);
         next.pool_workers = workers;
@@ -2575,6 +2670,11 @@ impl Program {
             let _profile = crate::load_profile::span(self.session.runtime.profile, "front-image-write", path);
             if write_image(sink, path, pf) == 0 { return; }
         }
+        self.share_mapped_source(path, krate, pf);
+    }
+
+    /// Once the registry accepts the immutable prefix, no read snapshot needs a second copy.
+    pub fn share_mapped_source(&self, path: &str, krate: u32, pf: &ParsedFile) {
         if let (Some(src), Some(c)) = (pf.src.to_source_bytes(pf.src_len as usize), self.crates.get(krate as usize)) {
             if c.context.sources().map_authored_bytes(path, src) {
                 let key = crate::vfs::ReadSnapshot::key(path);
@@ -2602,12 +2702,14 @@ impl Program {
             if let Some(sp) = shared_std_wait(path) {
                 let cfg = &self.crates[krate as usize].cfg.set;
                 if sp.edition == edition && &sp.cfg == cfg && sp.mod_path == self.cur_mod_path && sp.used.replays(&self.macros, &kname, path) {
-                    let table = std::sync::Arc::make_mut(&mut self.macros);
-                    for d in &sp.used.local {
-                        table.push(d.clone());
-                    }
-                    if !sp.used.uses.is_empty() {
-                        table.add_exp_uses(&kname, sp.used.uses.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    if !sp.used.local.is_empty() || !sp.used.uses.is_empty() {
+                        let table = std::sync::Arc::make_mut(&mut self.macros);
+                        for d in &sp.used.local {
+                            table.push(d.clone());
+                        }
+                        if !sp.used.uses.is_empty() {
+                            table.add_exp_uses(&kname, sp.used.uses.iter().map(|(k, v)| (k.clone(), v.clone())));
+                        }
                     }
                     for &(lo, hi) in &sp.idents {
                         let s = std::str::from_utf8(sp.pf.bytes(lo, hi)).unwrap_or("?");
@@ -2694,7 +2796,7 @@ impl Program {
                         self.import_versions.entry(version).or_default().push(e);
                     }
                 }
-                let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
+                let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg).with_env(self.crates[krate as usize].env.clone()));
                 let (parsed, failures) = crate::macro_reg::capture_derive_failures(|| {
                     self.crates[krate as usize].context.parse_input(src, pre, edition,
                         Some(crate::macros::MacroScope::new(self.macros.clone())), bctx, crate::parser::lazy_auto())
@@ -2731,12 +2833,12 @@ impl Program {
             let defs = outline.get_or_insert_with(|| self.pool.as_ref().and_then(|p| p.outline_macros(self.cur_ahead)));
             if tr { eprintln!("boot-trace-outline: {path} unresolved {missing:?}, outline {:?}", defs.as_ref().map(|d| d.iter().filter(|d| missing.contains(&d.name)).map(|d| format!("{}@{}:{}", d.name, d.def_file, d.def_pos)).collect::<Vec<_>>())); }
             let Some(defs) = defs else { break };
+            // Share the incoming table until an outline actually changes it.
             let mut table = parse_table.clone();
-            let next = std::sync::Arc::make_mut(&mut table);
             let mut added = false;
             for d in defs.iter().filter(|d| missing.contains(&d.name) && d.def_file != path) {
-                if !next.defs.get(&d.name).is_some_and(|known| known.iter().any(|k| k.krate == d.krate && k.def_file == d.def_file && k.def_pos == d.def_pos)) {
-                    next.push(d.clone());
+                if !table.defs.get(&d.name).is_some_and(|known| known.iter().any(|k| k.krate == d.krate && k.def_file == d.def_file && k.def_pos == d.def_pos)) {
+                    std::sync::Arc::make_mut(&mut table).push(d.clone());
                     added = true;
                 }
             }
@@ -2746,7 +2848,7 @@ impl Program {
             // outline has those imports as well: take the ones of the missing names, and the
             // definitions they name.
             if let Some(uses) = self.pool.as_ref().and_then(|p| p.outline_expansions(self.cur_ahead)) {
-                let known = next.exp_uses.get(&kname).cloned().unwrap_or_default();
+                let known = table.exp_uses.get(&kname).cloned().unwrap_or_default();
                 let renames: Vec<_> = uses.iter()
                     .filter(|(key, to)| missing.contains(&key.1) && known.get(*key).is_none_or(|have| to.iter().any(|u| !have.contains(u))))
                     .map(|(key, to)| (key.clone(), to.clone())).collect();
@@ -2754,19 +2856,19 @@ impl Program {
                     for u in to {
                         let Some(target) = u.path.last() else { continue };
                         for d in defs.iter().filter(|d| &d.name == target && d.def_file != path) {
-                            if !next.defs.get(&d.name).is_some_and(|known| known.iter().any(|k| k.krate == d.krate && k.def_file == d.def_file && k.def_pos == d.def_pos)) {
-                                next.push(d.clone());
+                            if !table.defs.get(&d.name).is_some_and(|known| known.iter().any(|k| k.krate == d.krate && k.def_file == d.def_file && k.def_pos == d.def_pos)) {
+                                std::sync::Arc::make_mut(&mut table).push(d.clone());
                             }
                         }
                     }
                 }
                 if !renames.is_empty() {
-                    next.add_exp_uses(&kname, renames);
+                    std::sync::Arc::make_mut(&mut table).add_exp_uses(&kname, renames);
                     added = true;
                 }
             }
             if !added || used.replays(&table, &kname, path) { break; }
-            let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
+            let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg).with_env(self.crates[krate as usize].env.clone()));
             let (parsed, failures) = crate::macro_reg::capture_derive_failures(|| {
                 self.crates[krate as usize].context.parse_input(pf.src[..pf.src_len as usize].to_vec(), None, edition,
                     Some(crate::macros::MacroScope::new(table.clone())), bctx, crate::parser::lazy_auto())
@@ -2788,15 +2890,14 @@ impl Program {
         let incoming = parse_table.clone();
         while pf.ast.tys.iter().any(|t| matches!(t, Ty::Mac(_))) {
             let mut table = incoming.clone();
-            let next = std::sync::Arc::make_mut(&mut table);
             for d in &used.local {
-                if !next.defs.get(&d.name).is_some_and(|defs| defs.iter().any(|known| std::sync::Arc::ptr_eq(known, d))) {
-                    next.push(d.clone());
+                if !table.defs.get(&d.name).is_some_and(|defs| defs.iter().any(|known| std::sync::Arc::ptr_eq(known, d))) {
+                    std::sync::Arc::make_mut(&mut table).push(d.clone());
                 }
             }
-            if !used.uses.is_empty() { next.add_exp_uses(&kname, used.uses.clone()); }
+            if !used.uses.is_empty() { std::sync::Arc::make_mut(&mut table).add_exp_uses(&kname, used.uses.clone()); }
             if used.replays(&table, &kname, path) { break; }
-            let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
+            let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg).with_env(self.crates[krate as usize].env.clone()));
             let (parsed, failures) = crate::macro_reg::capture_derive_failures(|| {
                 self.crates[krate as usize].context.parse_input(pf.src[..pf.src_len as usize].to_vec(), None, edition,
                     Some(crate::macros::MacroScope::new(table.clone())), bctx, crate::parser::lazy_auto())
@@ -2822,7 +2923,7 @@ impl Program {
             None => prepare_file(&mut pf, &self.crates[krate as usize].cfg),
         };
         if let Some(verify) = verify_image {
-            let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg));
+            let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, path, &self.cur_mod_path, &self.crates[krate as usize].cfg).with_env(self.crates[krate as usize].env.clone()));
             let (parsed, _) = crate::macro_reg::capture_derive_failures(|| {
                 self.crates[krate as usize].context.parse_input(pf.src[..pf.src_len as usize].to_vec(), None, edition,
                     Some(crate::macros::MacroScope::new(parse_table.clone())), bctx, crate::parser::lazy_auto())
@@ -2855,13 +2956,18 @@ impl Program {
         if std_file && !self.std_from_shared && SHARING.load(std::sync::atomic::Ordering::Acquire) {
             shared_std_put(path, SharedParse { pf: pf.clone(), used: used.clone(), idents: prep.idents.clone(), blocks: prep.blocks.clone(), lines: prep.lines, edition, cfg: self.crates[krate as usize].cfg.set.clone(), mod_path: self.cur_mod_path.clone() });
         }
-        // the file's definitions, in load order: what later files and crates see
-        let table = std::sync::Arc::make_mut(&mut self.macros);
-        for d in used.local {
-            table.push(d);
-        }
-        if !used.uses.is_empty() {
-            table.add_exp_uses(&kname, used.uses);
+        // the file's definitions, in load order: what later files and crates see (the parse's
+        // tables go first: a table still shared is copied whole by make_mut)
+        drop(incoming);
+        drop(parse_table);
+        if !used.local.is_empty() || !used.uses.is_empty() {
+            let table = std::sync::Arc::make_mut(&mut self.macros);
+            for d in used.local {
+                table.push(d);
+            }
+            if !used.uses.is_empty() {
+                table.add_exp_uses(&kname, used.uses);
+            }
         }
         crate::macro_reg::commit_derive_failures(derive_failures);
         self.files.push(pf);
@@ -3014,7 +3120,7 @@ impl Program {
                 };
                 let mod_path = self.def_path(self.mods[module as usize].def);
                 let cfg = self.crates[krate as usize].cfg.clone();
-                let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, &path, &mod_path, &cfg));
+                let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&kname, &path, &mod_path, &cfg).with_env(self.crates[krate as usize].env.clone()));
                 let parsed = crate::parser::parse_owned_ctx(sess, text, None, edition, Some(crate::macros::MacroScope::new(self.macros.clone())), &kname, Some(bctx), false);
                 let Ok((mut pf, used)) = parsed else {
                     still.push((file, iid, module, dir, mod_rs));
@@ -4657,6 +4763,9 @@ impl Program {
 
     /// Resolves all imports to a fixpoint. Unresolved imports are reported.
     pub fn resolve_imports(&mut self) {
+        // A sparse collection can now have new edges on existing crates.
+        // Their transitive visibility was computed against the old graph.
+        for info in &mut self.crates { info.impl_view.take(); }
         self.resolve_imports_in(None);
     }
 
@@ -4781,12 +4890,14 @@ impl Program {
         let mut settle = false;
         // the imports of the last pass that failed without waiting on an open import
         let mut failing = Vec::new();
+        // the open imports of `set`, in its order (a try only ever completes imports)
+        let mut open: Vec<usize> = set.iter().copied().filter(|&i| !self.imports[i].done).collect();
         loop {
             self.import_settle = settle;
             let t0 = std::time::Instant::now();
             let (mut tried, mut ok) = (0, 0);
             failing.clear();
-            for &i in set {
+            for &i in &open {
                 if self.imports[i].done {
                     continue;
                 }
@@ -4804,6 +4915,7 @@ impl Program {
                 run.passes.push(format!("{}/{} {:.1}ms{}", ok, tried, t0.elapsed().as_secs_f64() * 1e3, if settle { " (settle)" } else { "" }));
             }
             if ok > 0 {
+                open.retain(|&i| !self.imports[i].done);
                 settle = false;
                 continue;
             }
@@ -4832,7 +4944,7 @@ impl Program {
             // the forced step: the lowest open import that resolves without the wait
             let t0 = std::time::Instant::now();
             let mut got = None;
-            for &i in set {
+            for &i in &open {
                 if self.imports[i].done {
                     continue;
                 }
@@ -4872,25 +4984,17 @@ impl Program {
             return false;
         }
         let bit = if ns_type { BOUND_TYPES } else { BOUND_VALUES };
-        let open: Vec<u32> = RUN_TABLES.with(|t| {
+        // (no list without an open import binding the name; the visibility filter keeps it)
+        let mut waits: Vec<u32> = RUN_TABLES.with(|t| {
             let mut t = t.borrow_mut();
-            let names = t.open.entry(m).or_insert_with(|| {
-                let mut names: HashMap<Sym, Vec<u32>> = HashMap::default();
-                for &j in self.imports_of_module.get(&m).map_or(&[][..], |v| &v[..]) {
-                    let im = &self.imports[j as usize];
-                    if let (false, false, Some(b)) = (im.done, im.glob, im.bind) {
-                        names.entry(b).or_default().push(j);
-                    }
-                }
-                names
-            });
-            names.get(&name).map_or(Vec::new(), |v| v.iter().copied().filter(|&j| {
+            let open = t.open.entry(m).or_insert_with(|| OpenImports::new(self, m));
+            open.names.get(&name).map_or(Vec::new(), |v| v.iter().copied().filter(|&j| {
                 let im = &self.imports[j as usize];
                 j as usize != r.current && !im.done && im.bound & bit == 0 && (ns_type || im.bound & BOUND_SELF_ONLY == 0)
                     && !self.import_failed.contains(&j)
             }).collect())
         });
-        if open.is_empty() {
+        if waits.is_empty() {
             return false;
         }
         let from = self.imports.get(r.current).map(|im| im.module);
@@ -4898,8 +5002,8 @@ impl Program {
             if !self.globs_visible(via, m, from) {
                 return false;
             }
+            waits.retain(|&j| self.vis_visible(self.open_import_vis(j), from));
         }
-        let waits: Vec<u32> = open.into_iter().filter(|&j| from.map_or(true, |from| self.vis_visible(self.open_import_vis(j), from))).collect();
         if waits.is_empty() {
             return false;
         }
@@ -5560,7 +5664,8 @@ impl Program {
         let module = self.imports[i].module;
         let global = self.imports[i].global;
         let glob = self.imports[i].glob;
-        let segs = self.imports[i].segs.clone();
+        let segs = &self.imports[i].segs;
+        let qualified = segs.len() > 1;
         let edition = self.crates[self.mods[module as usize].krate as usize].edition;
         let my_crate = self.mods[module as usize].krate;
         if glob {
@@ -5569,7 +5674,7 @@ impl Program {
             let target = if segs.is_empty() && edition < 2018 {
                 self.mods[self.crates[my_crate as usize].root_mod as usize].def
             } else {
-                match self.resolve_mod_path(module, global, &segs, edition < 2018, true) {
+                match self.resolve_mod_path(module, global, segs, edition < 2018, true) {
                     Some(t) => t,
                     None => return false,
                 }
@@ -5619,7 +5724,7 @@ impl Program {
         } else if last_kind != SegKind::Ident {
             // a path that ends in a keyword names a module: `use super as p;`, `use crate as c;`,
             // `use super::super as a;`, `use self::super::{self as b};`
-            let m = match self.resolve_mod_path(module, global, &segs, edition < 2018, true) {
+            let m = match self.resolve_mod_path(module, global, segs, edition < 2018, true) {
                 Some(m) => m,
                 None => return false,
             };
@@ -5761,7 +5866,7 @@ impl Program {
         // `makepad_draw::*` -> .. -> `makepad_math::*` waits on an open glob): rustc's lookup
         // through a module with an unresolved glob is undetermined, not "not found"
         // (rustc_resolve ident.rs resolve_ident_in_module_unadjusted: Undetermined).
-        if tdef.is_none() != vdef.is_none() && segs.len() > 1 && !self.import_settle {
+        if tdef.is_none() != vdef.is_none() && qualified && !self.import_settle {
             if let Some(src) = src_mod {
                 if self.open_binding_through_globs(src, last, i) {
                     return false;
@@ -5832,20 +5937,20 @@ impl Program {
     /// Whether module `src` or a module its resolved globs reach (transitively) has an open
     /// import other than `except` that may bind `name`: one naming it, or a glob.
     fn open_binding_through_globs(&self, src: u32, name: Sym, except: usize) -> bool {
+        let open = |m| RUN_TABLES.with(|t| {
+            let mut t = t.borrow_mut();
+            let imports = t.open.entry(m).or_insert_with(|| OpenImports::new(self, m));
+            let pending = |&j: &u32| j as usize != except && !self.imports[j as usize].done;
+            imports.globs.iter().any(pending) || imports.names.get(&name).is_some_and(|ids| ids.iter().any(pending))
+        });
+        if self.mods[src as usize].globs().is_empty() { return open(src); }
         let mut seen = crate::fxhash::HashSet::default();
         let mut stack = vec![src];
         while let Some(m) = stack.pop() {
             if !seen.insert(m) {
                 continue;
             }
-            // (an index by module, built per fixpoint run)
-            let open = self.imports_of_module.get(&m).map_or(false, |v| {
-                v.iter().any(|&j| {
-                    let im = &self.imports[j as usize];
-                    j as usize != except && !im.done && (im.bind == Some(name) || im.glob)
-                })
-            });
-            if open {
+            if open(m) {
                 return true;
             }
             for &(g, _) in self.mods[m as usize].globs() {
@@ -5989,7 +6094,23 @@ impl Program {
     /// not depending on winnow must not see winnow's `impl AsRef<Bytes> for [u8]`: with it,
     /// `[u8]: AsRef<?T>` turns ambiguous in chacha20.) The std family is always loaded.
     pub fn crate_sees(&self, view: u32, krate: u32) -> bool {
+        if self.codedb.is_some() && self.crates.get(view as usize).is_none() {
+            return self.try_crate_sees(view, krate).expect("crate visibility metadata");
+        }
+        self.local_crate_sees(view, krate)
+    }
+
+    /// A sparse collection can omit the launch root or renumber its dependencies.
+    pub fn root_sees(&self, root: u32, krate: u32) -> bool {
+        if let Some(reader) = &self.codedb {
+            return reader.root_sees(root, krate).expect("root visibility metadata");
+        }
+        self.local_crate_sees(root, krate)
+    }
+
+    fn local_crate_sees(&self, view: u32, krate: u32) -> bool {
         if view == krate { return true; }
+        if let Some(sees) = self.codedb.as_ref().and_then(|db| db.projected_crate_sees(view, krate)) { return sees; }
         let Some(info) = self.crates.get(view as usize) else { return true };
         let bits = info.impl_view.get_or_init(|| {
             let n = self.crates.len();
@@ -6351,6 +6472,11 @@ impl Program {
     /// Items + imports of a module, then its globs.
     pub fn lookup_in_module(&self, m: u32, name: Sym, ns_type: bool, visiting: &mut Vec<u32>) -> Option<DefId> {
         let _ = visiting;
+        if self.codedb.is_some() && self.mods.get(m as usize).is_none() {
+            use crate::codedb_front::Namespace;
+            let ns = if ns_type { Namespace::Type } else { Namespace::Value };
+            return self.lookup_binding(m, name, ns).expect("module binding metadata").map(|x| x.0);
+        }
         self.lookup_in_module_vis(m, name, ns_type, &mut GlobQuery::default()).map(|x| x.0)
     }
 
@@ -6378,21 +6504,7 @@ impl Program {
         // first found wins between globs, so an answer can change once more after it is
         // found; the passes are bounded by the cycle (each pass settles at least one more
         // module of it) -- the bound only guards against a non-converging glob graph
-        let (r, uses) = self.memo_lookup(|| {
-            for pass in 0.. {
-                q.memo.clear();
-                q.uses.clear();
-                q.hits.clear();
-                q.tainted.clear();
-                let r = self.lookup_in_module_pass(m, name, ns_type, q);
-                let stale = q.hits.iter().any(|(x, given)| q.memo.get(x).map_or(false, |fin| fin != given));
-                if !stale || pass > q.prev.len() + 1 {
-                    return r;
-                }
-                q.prev = std::mem::take(&mut q.memo);
-            }
-            unreachable!()
-        });
+        let (r, uses) = self.memo_lookup(|| q.resolve(|q| self.lookup_in_module_pass(m, name, ns_type, q)));
         if cacheable && !quiet_lookups() {
             // (a final answer of the pass is there already)
             memo_put(&self.glob_cache, (m, name, ns_type), (r, uses));
@@ -6682,7 +6794,15 @@ impl Program {
         if self.imports_done && !self.deferred_waits.is_empty() {
             // a deferred import of this very name: its stop modules, unconditionally ("")
             if let Some(stops) = self.deferred_binds.get(&(m, name)) { note_missing(stops, ""); }
-            if let Some(waits) = self.deferred_waits.get(&m) { note_missing(waits, self.syms.str(name)); }
+            if let Some(waits) = self.deferred_waits.get(&m) {
+                // A named import can only supply its binding above. A skipped
+                // module or a glob (even one with an unresolved prefix) can
+                // supply a name we have not seen yet.
+                if self.skipped_files.contains_key(&m) || !self.mods[m as usize].globs().is_empty()
+                    || self.imports_of_module.get(&m).is_some_and(|ids| ids.iter().any(|&i| self.imports[i as usize].glob)) {
+                    note_missing(waits, self.syms.str(name));
+                }
+            }
         }
     }
 
@@ -7375,13 +7495,31 @@ struct ImportRun {
     blocked: bool,
 }
 
-/// This thread's import fixpoint run's tables (`Program::import_waits`): each module's open single
-/// imports by the name they bind, indexed at the module's first lookup (an import never opens again
-/// within a run: a list only goes stale by closing); the visibilities of the `pub` imports asked
-/// about.
+/// A module's imports still open on its first lookup. Within a fixpoint run
+/// imports can only close, so both wait checks just recheck the candidates.
+#[derive(Default)]
+struct OpenImports {
+    names: HashMap<Sym, Vec<u32>>,
+    globs: Vec<u32>,
+}
+
+impl OpenImports {
+    fn new(p: &Program, m: u32) -> Self {
+        let mut open = Self::default();
+        for &j in p.imports_of_module.get(&m).map_or(&[][..], |v| &v[..]) {
+            let im = &p.imports[j as usize];
+            if im.done { continue; }
+            if im.glob { open.globs.push(j); }
+            else if let Some(b) = im.bind { open.names.entry(b).or_default().push(j); }
+        }
+        open
+    }
+}
+
+/// This thread's import fixpoint run's tables.
 #[derive(Default)]
 struct RunTables {
-    open: HashMap<u32, HashMap<Sym, Vec<u32>>>,
+    open: HashMap<u32, OpenImports>,
     vis: HashMap<u32, BindVis>,
     /// the open imports a lookup of the run waited on (FixRun::waited_on)
     waited_on: crate::fxhash::HashSet<u32>,
@@ -8082,6 +8220,22 @@ pub fn path_segs(prog: &Program, file: u32, p: &Path) -> PathSegs {
 }
 
 /// One lookup through glob imports (a fixpoint over glob cycles, see lookup_in_module_vis).
+impl GlobQuery {
+    fn resolve<T>(&mut self, mut lookup: impl FnMut(&mut Self) -> T) -> T {
+        for pass in 0.. {
+            self.memo.clear();
+            self.uses.clear();
+            self.hits.clear();
+            self.tainted.clear();
+            let r = lookup(self);
+            let stale = self.hits.iter().any(|(x, given)| self.memo.get(x).is_some_and(|fin| fin != given));
+            if !stale || pass > self.prev.len() + 1 { return r; }
+            self.prev = std::mem::take(&mut self.memo);
+        }
+        unreachable!()
+    }
+}
+
 #[derive(Default)]
 struct GlobQuery {
     /// bindings carry their written visibility (`pub(crate)`, `pub(super)`, ..) -- privacy checks
@@ -8511,7 +8665,7 @@ mod deferred_load_tests {
             deps: Vec::new(), cfg, proc_macro: false, is_bin: false, harness: false, validate: false,
             rustc_laid: false, relaxed: Default::default(), export_opt_level: Default::default(),
             features: Default::default(), impl_view: Default::default(), root_path: retry.0.into(),
-            context: crate::source_context::Context::new(retry.0, prog.sources.clone(), &sess),
+            context: crate::source_context::Context::new(retry.0, prog.sources.clone(), &sess), env: None,
         });
         Arc::make_mut(&mut prog.macros).add_crate("test".into(), Arc::new(crate::macros::CrateMods {
             root: "test".into(), src: retry.0.into(), ..Default::default()
@@ -8618,6 +8772,7 @@ mod deferred_load_tests {
             pub mod renamed { pub use crate::late::Missing as Alias; pub use crate::exporter::Pick; }
             pub mod chain { pub use crate::renamed::{Alias, Pick}; }
             pub mod prefix { pub use crate::late::inner::Thing; }
+            pub mod pending_glob { pub use crate::late::inner::*; }
             pub mod new_glob { pub use crate::late::inner::*; pub use crate::fallback::*; }
             pub mod isolated { pub use crate::fallback::*; }
             pub mod waiting { pub use crate::unrelated::Unrelated; }
@@ -8679,6 +8834,16 @@ mod deferred_load_tests {
             let mut incremental = load(true);
             let mut full = load(true);
             let mut eager = load(false);
+            let late = module(&incremental, "load_test::late");
+            let misses = |scope, name| {
+                let m = module(&incremental, scope);
+                let mark = missing_mark();
+                assert!(incremental.lookup_in_scope(m, incremental.syms.get(name).unwrap(), true).is_none());
+                missing_since(mark)
+            };
+            assert!(misses("load_test::renamed", "Hit").is_empty());
+            assert!(misses("load_test::renamed", "Alias").contains(&(late, String::new())));
+            assert!(misses("load_test::pending_glob", "Thing").contains(&(late, "Thing".into())));
             // Restored collected images have waits/import indexes, but no derived
             // reverse graph. Exercise that one-time reconstruction as well.
             if prelude {

@@ -9,7 +9,7 @@ use std::process::Command;
 fn the_module_fixtures_pass_under_the_runner() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let script = root.join("libs/relax/compiler/tests/modules/run.sh");
-    let output = Command::new("bash").arg(&script).arg(runner()).current_dir(&root).output().unwrap();
+    let output = Command::new("bash").arg(&script).arg(runner()).current_dir(&root).env_remove("MAKEPAD_JIT_CACHE_DIR").output().unwrap();
     let all = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "libs/relax/compiler/tests/modules/run.sh failed:\n{all}");
 }
@@ -30,7 +30,8 @@ fn the_fixture_scripts_pass_under_the_runner() {
                 let root = &root;
                 s.spawn(move || {
                     let script = root.join("libs/relax/compiler/tests").join(name).join("run.sh");
-                    let output = Command::new("bash").arg(&script).arg(runner()).current_dir(root).env_remove("CARGO").output().unwrap();
+                    let output = Command::new("bash").arg(&script).arg(runner()).current_dir(root)
+                        .env_remove("MAKEPAD_JIT_CACHE_DIR").env_remove("CARGO").output().unwrap();
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     (!stdout.contains(&format!("{name}: ok"))).then(|| format!("{name}:\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr)))
                 })
@@ -68,6 +69,7 @@ fn the_provided_crates_have_every_tagged_option_entry() {
                     .current_dir(root)
                     .env("RELAX_STD", root.join("libs/relax/compiler/std"))
                     .env("RELAX_CACHE_DIR", scratch.join("cache"))
+                    .env_remove("MAKEPAD_JIT_CACHE_DIR")
                     .env("RELAX_TARGET_DIR", scratch.join("target"))
                     .env("CARGO_NET_OFFLINE", "true")
                     .env_remove("CARGO")
@@ -104,6 +106,7 @@ fn a_run_refuses_what_rustc_refuses_in_the_apps_crates() {
             .current_dir(dir)
             .env("RELAX_STD", root.join("libs/relax/compiler/std"))
             .env("RELAX_CACHE_DIR", scratch.join("cache"))
+            .env_remove("MAKEPAD_JIT_CACHE_DIR")
             .env("RELAX_TARGET_DIR", scratch.join("target"))
             .output()
             .unwrap();
@@ -274,6 +277,9 @@ fn loader_in(loader: &std::path::Path, dir: &std::path::Path) -> (Command, std::
         .current_dir(dir)
         .env("RELAX_STD", root.join("libs/relax/compiler/std"))
         .env("RELAX_CACHE_DIR", scratch.join("cache"))
+        // Follow each fixture's own RELAX_CACHE_DIR, including overrides by
+        // sessions that deliberately share a cache across restarts.
+        .env_remove("MAKEPAD_JIT_CACHE_DIR")
         .env("RELAX_TARGET_DIR", scratch.join("target"))
         // as from a shell: CARGO is cargo's, which a run gives its build scripts and proc macros itself
         .env_remove("CARGO")
@@ -1258,7 +1264,7 @@ fn a_global_asm_crate_that_does_not_assemble_is_left_out_alone() {
     let (status, stdout, stderr) = run_in(&dir, &["run", "--quiet", "--unattended", "gal-app"]);
     assert!(status.success(), "{stdout}\n{stderr}");
     let out: Vec<&str> = stdout.lines().collect();
-    let evex = "wide/src/lib.rs:5:1: zmm registers need EVEX, which is not supported (template line 5)";
+    let evex = "wide/src/lib.rs:5:1: zmm registers need EVEX, which this instruction has no form for (template line 5)";
     let wide = "wide: panicked: `gal_wide_probe` is not defined: crate `gal_wide`'s global_asm! that defines it is left out (";
     let user = "user: panicked: `gal_user_call` is not defined: crate `gal_user`'s global_asm! that defines it is left out (it uses `gal_wide_probe`, which crate `gal_wide`'s left-out global_asm! defines)";
     assert_eq!(out.len(), 3, "app, wide and user lines\n{stdout}\n{stderr}");

@@ -41,17 +41,18 @@ mod boot_input;
 mod boot_probe;
 mod build_flags;
 mod change_report;
+mod code_cmd;
 mod devhub_cmd;
 mod open_cmd;
+mod superopt_cmd;
 mod script_answers;
 
 pub use relax_boot::Environment as BootEnvironment;
 
 /// The `makepad` binary's additions to the runner.
-/// Before anything else runs: the kernel store, and the host providers `makepad inspect
-/// file=<x.mkcap>` needs in this process too (frame captures replay here).
+/// Before anything else runs: the host providers `makepad inspect file=<x.mkcap>` needs in
+/// this process too (frame captures replay here).
 fn init() {
-    install_kernel_store();
     #[cfg(not(target_arch = "wasm32"))]
     {
         relax_compiler::inspect::register_host_inspect("cap", makepad_hal::inspect::dispatch);
@@ -139,16 +140,16 @@ pub static HOST: relax_runner::Host = relax_runner::Host {
     default_launch: Some(checkout_runner),
     package: env!("CARGO_PKG_NAME"),
     manifest: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
-    commands: &[change_report::COMMAND, open_cmd::COMMAND, devhub_cmd::DEVHUB, devhub_cmd::OBSERVE, devhub_cmd::CI],
+    commands: &[code_cmd::COMMAND, change_report::COMMAND, open_cmd::COMMAND, superopt_cmd::COMMAND, devhub_cmd::DEVHUB, devhub_cmd::OBSERVE, devhub_cmd::CI],
     // Makepad's script and widget derives run natively (tools/run/native_macros)
     native_sets: &[&makepad_run_native_macros::SET],
     // Splash bodies: lexed by the Splash tokenizer, never as Rust
     raw_body_macros: &["script_mod"],
-    // makepad-platform's build script, answered from the code it shares (no process)
-    script_answers: &[&script_answers::PLATFORM],
-    // makepad's shader derives: makepad_shader_derive, its derive_impl and micro_proc_macro read no
-    // filesystem, environment, clock or process state (audited 2026-10-09)
-    pure_macro_crates: &["makepad_shader_derive"],
+    // Source-matched answers for Makepad's own build scripts.
+    script_answers: script_answers::ALL,
+    // These derives and their micro_proc_macro helpers transform only tokens
+    // and spans. They read no filesystem, environment, clock or process state.
+    pure_macro_crates: &["makepad_shader_derive", "makepad_solidsync_serde", "makepad_solidsync_thiserror"],
     env: relax_compiler::progenv::HostEnv {
         // a Makepad app nobody sees or hears: no window shown (the first: a run with it is not
         // seen), no sound
@@ -189,18 +190,10 @@ pub fn set_boot_environment(environment: BootEnvironment) {
     hal_run::set_environment(environment);
 }
 
-/// The compute crate's compiled kernels go to the Relax disk store (relax_compiler::kernel_store).
-fn install_kernel_store() {
-    relax_compiler::kernel_store::set_kernel_compiler(src("makepad_script_compute"));
-    makepad_script_compute::kcache::install(makepad_script_compute::kcache::Hook {
-        get: relax_compiler::kernel_store::get,
-        put: relax_compiler::kernel_store::put,
-    });
-}
-
 /// Per-file identity data emitted by build.rs, parsed only on a mismatch.
 fn source_manifest(name: &str) -> &'static [u8] {
     match name {
+        #[cfg(feature = "test-host")]
         "relax_provided_fixture" => include_bytes!(concat!(env!("OUT_DIR"), "/relax-provided-fixture.src.bin")),
         "makepad_live_id" => include_bytes!(concat!(env!("OUT_DIR"), "/makepad-live-id.src.bin")),
         "makepad_script" => include_bytes!(concat!(env!("OUT_DIR"), "/makepad-script.src.bin")),
@@ -219,6 +212,7 @@ fn source_manifest(name: &str) -> &'static [u8] {
 /// The source identity build.rs computed for a provided crate (srchash.rs).
 fn src(name: &str) -> u64 {
     let v = match name {
+        #[cfg(feature = "test-host")]
         "relax_provided_fixture" => env!("RELAX_SRC_relax_provided_fixture"),
         "makepad_live_id" => env!("RELAX_SRC_makepad_live_id"),
         "makepad_script" => env!("RELAX_SRC_makepad_script"),
@@ -251,15 +245,16 @@ extern crate makepad_script_std;
 extern crate makepad_shader;
 extern crate makepad_tween_script;
 extern crate makepad_cpu_budget;
+#[cfg(feature = "test-host")]
 extern crate relax_provided_fixture;
 
 fn provided() {
     use std::collections::HashMap;
-    run_host();
     // the registry, its keys and the lazily built `type_name` strings of the entries (statics of
     // the provided crates) live for the process: the program's heap, not the compiler's
     let _kept = relax_compiler::zone_alloc::kept();
-    const CRATES: [&str; 11] = [
+    const CRATES: &[&str] = &[
+        #[cfg(feature = "test-host")]
         "relax_provided_fixture",
         "makepad_live_id",
         "makepad_script",
@@ -312,7 +307,7 @@ fn provided() {
         }
     }
     relax_compiler::provided::register_option_layouts(options);
-    for (krate, b) in CRATES.into_iter().zip(buckets) {
+    for (&krate, b) in CRATES.iter().zip(buckets) {
         relax_compiler::provided::register(krate, b.0, b.1, b.2, b.3, b.4, relax_api::last_panic, src(krate), source_manifest(krate), b.5);
     }
 
@@ -334,8 +329,7 @@ fn provided() {
 }
 
 /// The HAL's host, the main-thread run host (the window, the boot screen) and the run's native
-/// end, once: with the provided crates, or before them for an app's start, whose window opens
-/// before its source is had (`relax_runner::Host::run_host`).
+/// end, once before an app's start (`relax_runner::Host::run_host`).
 fn run_host() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -389,6 +383,7 @@ fn script_query(req: &relax_compiler::inspect::Req, out: &mut relax_compiler::in
 #[cfg(test)]
 mod provided_closure_tests {
     const ALL_PROVIDED: &[&str] = &[
+        #[cfg(feature = "test-host")]
         "relax_provided_fixture",
         "makepad_live_id",
         "makepad_script",

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Regression test: a command-line program under `makepad run` ends with its own code, as a rustc
-# build's does. relax-cli-exit links the HAL (so it runs hosted: the run window opens beside the
-# load) and opens no window. It runs exactly as `makepad test` runs a test's CARGO_BIN_EXE_<bin>
+# build's does. relax-cli-exit links the HAL and runs hosted without a load screen.
+# It runs exactly as `makepad test` runs a test's CARGO_BIN_EXE_<bin>
 # (`run --quiet --silent --no-live --unattended ... --bin <bin> -- <args>`, relax-front unitgraph.rs):
 # main returning ends the process with 0, std::process::exit(<code>) with <code> and a panic with
 # 101, however the run is watched (a devhub-observed run parked the panic 600 s); none leaves the
@@ -18,8 +18,10 @@ mkdir -p "$dir/home" "$dir/tmp"
 # shellcheck disable=SC2086
 run() { TMPDIR="$dir/tmp" RELAX_HOME="$dir/home" MAKEPAD_HIDE_WINDOWS=1 perl -e 'alarm 600; exec @ARGV' $J run --quiet --silent --no-live --unattended --workspace-dir "$ROOT" relax-cli-exit --bin relax-cli-exit -- "$@"; }
 fail=""
-out=$(run 2>&1); rc=$?
+# The probe reports the window at pump startup, before main can return and close it.
+out=$(RELAX_BOOT_PROBE=1 run 2>&1); rc=$?
 [ $rc = 0 ] && echo "$out" | grep -q "relax-cli-exit: main returns" || fail="$fail main-returns:$rc"
+echo "$out" | grep -q "relax boot-probe: no run window" || fail="$fail cli-load-screen"
 for code in 1 3; do
     out=$(run $code 2>&1); rc=$?
     [ $rc = $code ] || fail="$fail exit-$code:$rc"

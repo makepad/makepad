@@ -65,7 +65,8 @@ EOF
  "cuda":false,
  "repositories":[
   {"name":"makepad","path":"makepad","url":"$mk"},
-  {"name":"commercial","path":"makepad/apps/commercial","url":"$cm","roots":["makepad-scope"]}]}
+  {"name":"commercial","path":"makepad/apps/commercial","url":"$cm","roots":["makepad-scope"]},
+  {"name":"apps","path":"makepad/apps/apps","url":"$ap"}]}
 EOF
     mv "$data/apps/runner/source.json.new" "$data/apps/runner/source.json"
     mv "$data/apps/scope/source.json.new" "$data/apps/scope/source.json"

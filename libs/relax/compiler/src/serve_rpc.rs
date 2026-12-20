@@ -240,16 +240,22 @@ fn authorized(r: &Json, token: &str) -> bool {
     let supplied = r.get("token").map_or("", Json::str);
     supplied.len() == token.len() && supplied.bytes().zip(token.bytes()).fold(0u8, |v,(a,b)|v | (a ^ b)) == 0
 }
-const LIMIT: usize = 8 * 1024 * 1024;
+/// One request or reply line. A real workspace's `code.tree` reply passes 10 MiB, so a line this
+/// long (`LARGE`) is only said; the limit keeps a broken peer from growing memory without end.
+const LIMIT: usize = 64 * 1024 * 1024;
+const LARGE: usize = 8 * 1024 * 1024;
 fn line(r: &mut impl BufRead) -> std::io::Result<Option<String>> {
     let mut out = Vec::new();
     loop {
         let buf = r.fill_buf()?;
         if buf.is_empty() { return if out.is_empty() { Ok(None) } else { Err(std::io::Error::other("incomplete JSON line")) }; }
         let n = buf.iter().position(|b| *b == b'\n').map(|n|n+1).unwrap_or(buf.len());
-        if out.len() + n > LIMIT { return Err(std::io::Error::other("JSON line too large")); }
+        if out.len() + n > LIMIT { return Err(std::io::Error::other("JSON line over 64 MiB: narrow the query (a smaller scope, --depth or --budget)")); }
         let done = buf[n-1] == b'\n'; out.extend_from_slice(&buf[..n]); r.consume(n);
-        if done { return String::from_utf8(out).map(Some).map_err(std::io::Error::other); }
+        if done {
+            if out.len() > LARGE { eprintln!("relax serve: large JSON line ({} MiB)", out.len() >> 20); }
+            return String::from_utf8(out).map(Some).map_err(std::io::Error::other);
+        }
     }
 }
 enum Event { Accepted(Conn), Request(u64, String), Closed(u64) }
@@ -308,11 +314,10 @@ impl ServeWatch {
 /// The stamps of `paths`, on a few threads when there are many.
 fn stamps(paths: &[&String]) -> Vec<Stamp> {
     if paths.len() < 512 { return paths.iter().map(|p| crate::reload::stamp(p)).collect(); }
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    let chunk = paths.len().div_ceil(jobs);
-    std::thread::scope(|sc| {
+    let chunk = paths.len().div_ceil(crate::cache::pass_threads(paths.len()));
+    crate::pool::scope(|sc| {
         let parts: Vec<_> = paths.chunks(chunk).map(|part| sc.spawn(move || part.iter().map(|p| crate::reload::stamp(p)).collect::<Vec<_>>())).collect();
-        parts.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        parts.into_iter().flat_map(|h| h.join().unwrap()).collect()
     })
 }
 /// The files a package's resolution reads besides its sources: the workspace's manifest, lock file
@@ -337,6 +342,8 @@ fn manifests(root: &Path, crate_roots: impl Iterator<Item = String>) -> HashSet<
 struct Package {
     session: Session,
     loaded_ms: f64,
+    /// the last request that named it (`evict`)
+    used: Instant,
     /// the session's `paths_gen` at the last refresh: a body edit leaves it, and the scan
     paths_gen: u64,
     /// every path spelling already looked at (each is canonicalized once)
@@ -381,9 +388,26 @@ fn sync(watch: &mut ServeWatch, packages: &mut BTreeMap<String, Package>, explic
     for p in packages.values_mut() { p.dirty.extend(dirty.iter().filter(|d| p.paths.contains(*d)).cloned()); }
     dropped
 }
-fn package<'a>(sess: &std::sync::Arc<crate::Session>, root: &Path, packages: &'a mut BTreeMap<String, Package>, watch: &mut ServeWatch, pkg: &str, overlays: &BTreeMap<String, String>) -> Result<&'a mut Package, String> {
+/// The packages a server keeps loaded besides those a client subscribed to: a workspace's few
+/// packages in use stay warm, and the server's memory stays that of a few sessions.
+const RESIDENT: usize = 4;
+/// Makes room for a package to load: the least recently used packages no client subscribed to go
+/// while `RESIDENT` or more are loaded (subscribed ones stay: their subscribers follow them).
+/// The evicted, by name.
+fn evict(packages: &mut BTreeMap<String, Package>, subscribed: &HashSet<String>) -> Vec<String> {
+    let mut gone = Vec::new();
+    while packages.len() >= RESIDENT {
+        let Some(name) = packages.iter().filter(|(n, _)| !subscribed.contains(*n)).min_by_key(|(_, p)| p.used).map(|(n, _)| n.clone()) else { break };
+        packages.remove(&name);
+        gone.push(name);
+    }
+    if !gone.is_empty() { crate::memstat::trim(); }
+    gone
+}
+fn package<'a>(sess: &std::sync::Arc<crate::Session>, root: &Path, packages: &'a mut BTreeMap<String, Package>, watch: &mut ServeWatch, pkg: &str, overlays: &BTreeMap<String, String>, subscribed: &HashSet<String>) -> Result<&'a mut Package, String> {
     if !packages.contains_key(pkg) {
         if pkg.starts_with('-') { return Err("invalid package name".into()); }
+        for name in evict(packages, subscribed) { eprintln!("relax serve: {name} unloaded (the least recently used of {RESIDENT}): it loads again at its next use"); }
         let start = Instant::now();
         crate::diag::enable();
         let mut args = vec!["--json".into()];
@@ -393,10 +417,12 @@ fn package<'a>(sess: &std::sync::Arc<crate::Session>, root: &Path, packages: &'a
         for (path, text) in overlays { if session.contains(path) { session.did_change(path.clone(), text.clone()); } }
         let manifests = manifests(root, session.unit.prog.crates.iter().map(|c| c.root_path().to_string()));
         watch.track(manifests.iter().cloned());
-        let mut p = Package { session, loaded_ms: start.elapsed().as_secs_f64()*1000.0, paths_gen: 0, raw_paths: HashSet::new(), paths: HashSet::new(), manifests, dirty: HashSet::new() };
+        let mut p = Package { session, loaded_ms: start.elapsed().as_secs_f64()*1000.0, used: Instant::now(), paths_gen: 0, raw_paths: HashSet::new(), paths: HashSet::new(), manifests, dirty: HashSet::new() };
         p.refresh(watch); packages.insert(pkg.into(), p);
     }
-    Ok(packages.get_mut(pkg).unwrap())
+    let p = packages.get_mut(pkg).unwrap();
+    p.used = Instant::now();
+    Ok(p)
 }
 fn result(s: &Session, paths: Option<&Json>) -> String {
     let ds = s.diagnostics().into_iter().filter(|d| paths.map_or(true, |p|p.arr().iter().any(|p| canonical(p.str()) == canonical(&d.file)))).collect::<Vec<_>>();
@@ -441,38 +467,56 @@ fn stop(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), St
     }
     let dir = directory(&workspace(&cwd)?, target(sess), PROFILE)?;
     let Ok(ep) = endpoint(&dir) else { eprintln!("relax: no check server runs for this workspace"); return Ok(()); };
-    if !stop_server(&ep) { return Err(format!("the check server (pid {}) did not stop", ep.pid)); }
+    if !stop_server(&ep, true) { return Err(format!("the check server (pid {}) did not stop", ep.pid)); }
     eprintln!("relax: stopped the check server (pid {})", ep.pid);
     Ok(())
 }
+/// The minutes a server waits with no client before it exits: `--idle-min`, else
+/// RELAX_SERVE_IDLE_MIN, else 10 (an idle worktree's server gives its memory back soon).
+fn idle_minutes(arg: Option<&str>, env: Option<String>) -> Result<Duration, String> {
+    let idle = match arg.map(str::to_string).or(env) {
+        Some(v) => v.trim().parse::<f64>().map_err(|_|"invalid idle minutes")?,
+        None => 10.0,
+    };
+    if !idle.is_finite() || idle <= 0.0 || idle > 525600.0 { return Err("idle minutes must be positive and at most one year".into()); }
+    Ok(Duration::from_secs_f64(idle * 60.0))
+}
 fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), String> {
     let mut cwd = std::env::current_dir().map_err(|e|e.to_string())?;
-    let mut idle = 30.0;
+    let mut idle = None;
     let mut i = 0;
     while i < args.len() {
         if workspace_arg(args, &mut i, &mut cwd)? { i += 1; continue; }
         match args[i].as_str() {
-            "--idle-min" => { i += 1; idle = args.get(i).ok_or("--idle-min needs minutes")?.parse::<f64>().map_err(|_|"invalid idle minutes")?; }
+            "--idle-min" => { i += 1; idle = Some(args.get(i).ok_or("--idle-min needs minutes")?.clone()); }
             _ => return Err(format!("unknown serve argument {}", args[i])),
         }
         i += 1;
     }
-    if !idle.is_finite() || idle <= 0.0 || idle > 525600.0 { return Err("idle minutes must be positive and at most one year".into()); }
-    let idle = Duration::from_secs_f64(idle * 60.0);
+    let idle = idle_minutes(idle.as_deref(), std::env::var("RELAX_SERVE_IDLE_MIN").ok())?;
     let root = workspace(&cwd)?;
     let dir = directory(&root, target(sess), PROFILE)?;
-    let Some(mut lease) = lock(&dir)? else {
-        let start = Instant::now();
-        loop {
-            if endpoint(&dir).is_ok() { print!("{}", std::fs::read_to_string(dir.join("endpoint")).map_err(|e|e.to_string())?); return Ok(()); }
-            if start.elapsed() > Duration::from_secs(30) { return Err("existing server did not publish an endpoint".into()); }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    // (one started beside the server that took the lease says that one's endpoint)
+    let Some(claim) = claim(&dir)? else {
+        print!("{}", published(&dir, Duration::from_secs(30))?);
+        return Ok(());
     };
     std::env::set_current_dir(&root).map_err(|e|e.to_string())?;
     serve_os::signals();
     crate::diag::enable();
-    let (listener, address) = listen(&dir)?;
+    print!("{}", claim.announcement); let _ = std::io::stdout().flush();
+    // what a client compares (`serves`): the environment this server checks under
+    let env_key = format!("{:032x}", crate::check_reuse::session_env_key(sess));
+    serve_until_idle(sess, &root, claim, idle, &env_key)
+}
+/// A server's claim of its serve folder: the folder's lease, its listener and the endpoint it
+/// published (`announcement`: the endpoint file's line).
+struct Claim { lease: Lease, listener: Listener, address: Address, token: String, announcement: String }
+/// Takes the folder's lease, listens and publishes the owner-only endpoint; None: another server
+/// holds the lease. Of servers started together, exactly one claims the folder (`lock`).
+fn claim(dir: &Path) -> Result<Option<Claim>, String> {
+    let Some(mut lease) = lock(dir)? else { return Ok(None) };
+    let (listener, address) = listen(dir)?;
     if let Address::Unix(path) = &address { lease.socket = Some(path.clone()); }
     let token = serve_os::token().map_err(|e|e.to_string())?;
     let announcement = announce(&address, &token, std::process::id());
@@ -480,7 +524,21 @@ fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), Str
     match std::fs::remove_file(&ep) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.to_string()) }
     let mut f = crate::os::proc::create_private(&ep).map_err(|e|e.to_string())?;
     f.write_all(announcement.as_bytes()).map_err(|e|e.to_string())?; f.sync_all().map_err(|e|e.to_string())?;
-    print!("{announcement}"); let _ = std::io::stdout().flush();
+    Ok(Some(Claim { lease, listener, address, token, announcement }))
+}
+/// The endpoint line of the server that holds `dir`'s lease, once published within `wait`.
+fn published(dir: &Path, wait: Duration) -> Result<String, String> {
+    let start = Instant::now();
+    loop {
+        if endpoint(dir).is_ok() { return std::fs::read_to_string(dir.join("endpoint")).map_err(|e|e.to_string()); }
+        if start.elapsed() > wait { return Err("existing server did not publish an endpoint".into()); }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// Serves the claimed folder's clients until none came for `idle`, a stop signal or `shutdown`.
+/// The lease's end removes the endpoint, the socket and the lock.
+fn serve_until_idle(sess: &std::sync::Arc<crate::Session>, root: &Path, claim: Claim, idle: Duration, env_key: &str) -> Result<(), String> {
+    let Claim { lease, listener, address, token, .. } = claim;
     let start = Instant::now(); let mut empty_since = Instant::now();
     let (tx, context) = mpsc::sync_channel(128);
     // connections arrive as events: the loop below sleeps until something happens, never polls
@@ -531,6 +589,8 @@ fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), Str
             }
             Ok(Event::Closed(c)) => { clients.remove(&c); }
             Ok(Event::Request(c, text)) => {
+                // (the packages a client follows: never unloaded to make room, `evict`)
+                let held: HashSet<String> = clients.values().flat_map(|k| k.subscriptions.iter().cloned()).collect();
                 let Some(client) = clients.get_mut(&c) else { continue; };
                 let r = match crate::json::parse(text.as_bytes()) {
                     Ok(r) => r, Err(e) => { send(client, error("null", -32700, &e)); clients.remove(&c); continue; }
@@ -546,11 +606,11 @@ fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), Str
                 }
                 let answer = (|| -> Result<String, String> {
                     match method {
-                        "status" => Ok(format!("{{\"workspace\":{},\"compiler\":{},\"packages\":[{}],\"uptime_s\":{:.3}}}", quote(&root.to_string_lossy()), quote(crate::jit::PROVENANCE), packages.iter().map(|(name,p)|format!("{{\"pkg\":{},\"loaded_ms\":{:.3},\"last_check_ms\":{:.3},\"items\":{},\"rss_mb\":{:.3}}}",quote(name),p.loaded_ms,p.session.ms,p.session.item_count(),p.session.rss_mb)).collect::<Vec<_>>().join(","),start.elapsed().as_secs_f64())),
+                        "status" => Ok(format!("{{\"workspace\":{},\"compiler\":{},\"env_key\":{},\"packages\":[{}],\"uptime_s\":{:.3}}}", quote(&root.to_string_lossy()), quote(crate::jit::PROVENANCE), quote(env_key), packages.iter().map(|(name,p)|format!("{{\"pkg\":{},\"loaded_ms\":{:.3},\"last_check_ms\":{:.3},\"items\":{},\"rss_mb\":{:.3}}}",quote(name),p.loaded_ms,p.session.ms,p.session.item_count(),p.session.rss_mb)).collect::<Vec<_>>().join(","),start.elapsed().as_secs_f64())),
                         "shutdown" => { serve_os::STOP.store(true, Ordering::Relaxed); Ok("null".into()) }
                         "check" | "subscribe" | "schema" => {
                             let pkg = string(params,"pkg")?;
-                            let p = package(sess, &root, &mut packages, &mut watch, pkg, &overlays)?;
+                            let p = package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held)?;
                             if p.flush(&overlays, &mut watch) { pending.push((pkg.into(), result(&p.session,None))); }
                             if method == "subscribe" { client.subscriptions.insert(pkg.into()); return Ok("null".into()); }
                             if method == "schema" {
@@ -580,11 +640,12 @@ fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), Str
                         }
                         "hover" | "definition" => {
                             let path = canonical(string(params,"path")?);
-                            if let Some(Json::Str(pkg)) = params.get("pkg") { package(sess, &root, &mut packages, &mut watch, pkg, &overlays)?; }
+                            if let Some(Json::Str(pkg)) = params.get("pkg") { package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held)?; }
                             if !packages.values().any(|p|p.session.contains(&path)) {
-                                let pkg = owner_package(&path,&root)?; package(sess, &root, &mut packages, &mut watch, &pkg, &overlays)?;
+                                let pkg = owner_package(&path,root)?; package(sess, root, &mut packages, &mut watch, &pkg, &overlays, &held)?;
                             }
                             let (pkg,p) = packages.iter_mut().find(|(_,p)|p.session.contains(&path)).ok_or("file has no loaded package; supply pkg or check it first")?;
+                            p.used = Instant::now();
                             if p.flush(&overlays, &mut watch) { pending.push((pkg.clone(), result(&p.session,None))); }
                             crate::serve_query::position(&mut p.session, &path, params, method == "definition")
                         }
@@ -598,15 +659,15 @@ fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), Str
         // the subscribed packages follow the disk as it changes (a dropped one loads again)
         if clients.values().any(|c| !c.subscriptions.is_empty()) {
             let dropped = sync(&mut watch, &mut packages, false);
-            let subscribed: Vec<String> = clients.values().flat_map(|c| c.subscriptions.iter().cloned()).collect::<HashSet<_>>().into_iter().collect();
-            for pkg in subscribed {
-                if dropped.contains(&pkg) {
-                    match package(sess, &root, &mut packages, &mut watch, &pkg, &overlays) {
-                        Ok(p) => pending.push((pkg, result(&p.session, None))),
+            let held: HashSet<String> = clients.values().flat_map(|c| c.subscriptions.iter().cloned()).collect();
+            for pkg in &held {
+                if dropped.contains(pkg) {
+                    match package(sess, root, &mut packages, &mut watch, pkg, &overlays, &held) {
+                        Ok(p) => pending.push((pkg.clone(), result(&p.session, None))),
                         Err(e) => eprintln!("relax serve: {pkg} did not load again: {e}"),
                     }
-                } else if let Some(p) = packages.get_mut(&pkg) {
-                    if p.flush(&overlays, &mut watch) { pending.push((pkg, result(&p.session, None))); }
+                } else if let Some(p) = packages.get_mut(pkg) {
+                    if p.flush(&overlays, &mut watch) { pending.push((pkg.clone(), result(&p.session, None))); }
                 }
             }
         }
@@ -622,6 +683,10 @@ fn run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<(), Str
     // Dropping senders lets writers drain the shutdown response before closing sockets.
     drop(clients);
     for writer in writers { let _ = writer.join(); }
+    // the accept thread takes one more connection, finds no loop to hand it to and ends
+    drop(context);
+    let _ = open(&address, Duration::from_millis(200));
+    drop(lease);
     Ok(())
 }
 
@@ -638,12 +703,12 @@ fn request_to(ep: &Endpoint, method: &str, params: &str, answer: Duration) -> Re
     if let Some(e) = response.get("error") { return Err(e.get("message").map_or("server error",Json::str).into()); }
     match response { Json::Obj(v) => v.into_iter().find(|(k,_)|k=="result").map(|(_,v)|v).ok_or("missing result".into()), _ => Err("invalid response".into()) }
 }
-/// Stops the check server at `ep` within seconds, each step said in one line: asked (`shutdown`),
-/// then SIGTERM, then SIGKILL. A busy server takes neither the ask nor SIGTERM before its current
-/// request ends, which can be minutes. It is gone once its pid is or its endpoint no longer takes
-/// connections: a server whose parent is still running stays a zombie, alive by its pid. Whether
-/// it is gone.
-fn stop_server(ep: &Endpoint) -> bool {
+/// Stops the check server at `ep` within seconds, each step said in one line when `loud`: asked
+/// (`shutdown`), then SIGTERM, then SIGKILL. A busy server takes neither the ask nor SIGTERM before
+/// its current request ends, which can be minutes. It is gone once its pid is or its endpoint no
+/// longer takes connections: a server whose parent is still running stays a zombie, alive by its
+/// pid. Whether it is gone.
+fn stop_server(ep: &Endpoint, loud: bool) -> bool {
     let pid = ep.pid;
     let gone = |within: Duration| {
         let since = Instant::now();
@@ -655,36 +720,78 @@ fn stop_server(ep: &Endpoint) -> bool {
     };
     let answered = request_to(ep, "shutdown", "{}", Duration::from_secs(1)).is_ok();
     if gone(Duration::from_secs(2)) { return true; }
-    eprintln!("relax: the check server (pid {pid}) still runs 2 s after it was asked to stop{}: sending SIGTERM", if answered { "" } else { " (no answer)" });
+    if loud { eprintln!("relax: the check server (pid {pid}) still runs 2 s after it was asked to stop{}: sending SIGTERM", if answered { "" } else { " (no answer)" }); }
     serve_os::stop(pid);
     if gone(Duration::from_secs(3)) { return true; }
-    eprintln!("relax: the check server (pid {pid}) still runs 3 s after SIGTERM: sending SIGKILL");
+    if loud { eprintln!("relax: the check server (pid {pid}) still runs 3 s after SIGTERM: sending SIGKILL"); }
     serve_os::stop_now(pid);
     if gone(Duration::from_secs(2)) { return true; }
-    eprintln!("relax: the check server (pid {pid}) still runs 2 s after SIGKILL: going on without it");
+    if loud { eprintln!("relax: the check server (pid {pid}) still runs 2 s after SIGKILL: going on without it"); }
     false
 }
-fn connect(sess: &std::sync::Arc<crate::Session>, start: bool) -> Result<PathBuf, String> {
+/// How a command reaches the workspace's check server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reach {
+    /// one that runs and serves this client, else none (`schema`, `hover`, `definition`)
+    Running,
+    /// a plain check (`auto_serve`): one that runs, else one started; quiet, and the one-shot
+    /// check when none answers within 10 s
+    Auto,
+    /// `--serve`: one that runs, else one started (one of another compiler, workspace or
+    /// environment replaced); each step said, 30 s to answer
+    Explicit,
+}
+/// Why a running server does not serve a client (`serves`).
+#[derive(Debug, PartialEq)]
+enum Mismatch {
+    /// another compiler's (named): its verdicts are stale after the upgrade
+    Compiler(String),
+    /// another workspace's or environment's (which)
+    Setting(&'static str),
+}
+/// Whether the server whose `status` this is serves a client of this compiler in workspace `root`
+/// whose environment is `env_key` (check_reuse.rs `session_env_key`: the options and the variables
+/// a check rests on).
+fn serves(status: &Json, root: &Path, env_key: &str) -> Result<(), Mismatch> {
+    let theirs = status.get("compiler").map_or("", Json::str);
+    if theirs != crate::jit::PROVENANCE { return Err(Mismatch::Compiler(if theirs.is_empty() { "unnamed".into() } else { theirs.into() })); }
+    let root = root.to_string_lossy();
+    if status.get("workspace").map_or("", Json::str) != &*root { return Err(Mismatch::Setting("workspace")); }
+    if status.get("env_key").map_or("", Json::str) != env_key { return Err(Mismatch::Setting("environment")); }
+    Ok(())
+}
+fn connect(sess: &std::sync::Arc<crate::Session>, reach: Reach) -> Result<PathBuf, String> {
     let root = workspace(&std::env::current_dir().map_err(|e|e.to_string())?)?;
     let dir = directory(&root, target(sess), PROFILE)?;
+    let loud = reach == Reach::Explicit || sess.options.verbose;
+    // (a busy server answers after its current request)
+    let wait = Duration::from_secs(if reach == Reach::Explicit { 30 } else { 10 });
+    let env_key = format!("{:032x}", crate::check_reuse::session_env_key(sess));
     if let Ok(ep) = endpoint(&dir) {
-        if let Ok(status) = request_to(&ep, "status", "{}", Duration::from_secs(1800)) {
+        let pid = ep.pid;
+        match request_to(&ep, "status", "{}", wait).map(|status| serves(&status, &root, &env_key)) {
+            Ok(Ok(())) => return Ok(dir),
             // A server built from another compiler answers with that compiler's verdicts, stale after
-            // any upgrade: it is stopped by the pid it recorded, and this compiler checks.
-            let theirs = status.get("compiler").map_or("", Json::str);
-            if theirs == crate::jit::PROVENANCE { return Ok(dir); }
-            let pid = ep.pid;
-            let name = if theirs.is_empty() { "unnamed" } else { theirs };
-            eprintln!("relax: the check server (pid {pid}) runs another compiler ({name}): asking it to stop");
-            if !stop_server(&ep) {
-                return Err(format!("the check server (pid {pid}) of another compiler did not stop"));
+            // any upgrade: it is stopped by the pid it recorded.
+            Ok(Err(Mismatch::Compiler(name))) => {
+                if loud { eprintln!("relax: the check server (pid {pid}) runs another compiler ({name}): asking it to stop"); }
+                if !stop_server(&ep, loud) { return Err(format!("the check server (pid {pid}) of another compiler did not stop")); }
+                if loud { eprintln!("relax: the check server (pid {pid}) runs another compiler ({name}): stopped it{}", if reach == Reach::Running { "; checking in-process" } else { "" }); }
+                if reach == Reach::Running { return Err("the check server ran another compiler".into()); }
             }
-            eprintln!("relax: the check server (pid {pid}) runs another compiler ({name}): stopped it{}", if start { "" } else { "; checking in-process" });
-            if !start { return Err("the check server ran another compiler".into()); }
+            // One of another environment can be another terminal's: only `--serve` replaces it.
+            Ok(Err(Mismatch::Setting(what))) if reach == Reach::Explicit => {
+                eprintln!("relax: the check server (pid {pid}) was started in another {what}: asking it to stop");
+                if !stop_server(&ep, true) { return Err(format!("the check server (pid {pid}) of another {what} did not stop")); }
+            }
+            Ok(Err(Mismatch::Setting(what))) => return Err(format!("the check server (pid {pid}) was started in another {what}")),
+            // (one that runs but did not answer is busy: a second would only wait on its lease)
+            Err(e) if reach != Reach::Explicit => return Err(format!("the check server (pid {pid}) did not answer: {e}")),
+            Err(_) => {}
         }
     }
-    if !start { return Err("no check server".into()); }
-    eprintln!("relax: starting the check server...");
+    if reach == Reach::Running { return Err("no check server".into()); }
+    if loud { eprintln!("relax: starting the check server..."); }
     let log_path = dir.join("serve.log");
     let log = if log_path.exists() { std::fs::OpenOptions::new().append(true).open(&log_path) } else { crate::os::proc::create_private(&log_path) }.map_err(|e|e.to_string())?;
     let mut cmd = std::process::Command::new(crate::dirs::loader_exe().map_err(|e|e.to_string())?);
@@ -695,18 +802,46 @@ fn connect(sess: &std::sync::Arc<crate::Session>, start: bool) -> Result<PathBuf
     cmd.env_remove("RELAX_RUN_OWNER");
     for (_, name) in crate::options::GRANTS { cmd.env_remove(name); }
     for k in crate::progenv::host_env().detached_remove { cmd.env_remove(k); }
+    // (servers started together: one takes the lease, the others print its endpoint and end)
     let mut child = cmd.spawn().map_err(|e|e.to_string())?; let started = Instant::now();
     loop {
-        if request(&dir,"status","{}").is_ok() { return Ok(dir); }
+        if let Ok(ep) = endpoint(&dir) {
+            let left = wait.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+            if let Ok(status) = request_to(&ep, "status", "{}", left) {
+                return match serves(&status, &root, &env_key) {
+                    Ok(()) => Ok(dir),
+                    Err(Mismatch::Compiler(name)) => Err(format!("the started check server runs another compiler ({name})")),
+                    Err(Mismatch::Setting(what)) => Err(format!("the started check server sees another {what}")),
+                };
+            }
+        }
         if let Some(status) = child.try_wait().map_err(|e|e.to_string())? { if !status.success() { return Err(format!("check server exited {status}; see {}",log_path.display())); } }
-        if started.elapsed() > Duration::from_secs(1800) { return Err("timed out starting check server".into()); }
+        if started.elapsed() > wait { return Err(format!("the check server did not answer within {} s; see {}", wait.as_secs(), log_path.display())); }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
-/// Only the ordinary package invocation auto-connects: flags changing compilation retain
-/// their one-shot meaning. An explicit --serve with such flags is rejected, never ignored.
-/// `RELAX_AUTO_SERVE=1` starts a server for such a check as `--serve` does (falling back to the
-/// one-shot check when it cannot); `--no-serve` always checks in-process.
+/// Whether a check without `--serve` goes to the workspace's check server, starting one when none
+/// runs: a plain `[--json] <package>` check (`rest`: its arguments but `--json`) of this machine's
+/// target without grants, in no CI, devhub job or lease, nor a `check -p` child (an idle server
+/// would outlive them on a shared box), and with no variable that changes what is compiled or how
+/// the store is used, nor one a server cannot carry (`detached`: progenv detached_remove; a grant's).
+/// `--no-serve`, RELAX_AUTO_SERVE=0 or RELAX_NO_SERVE=1 always check in-process.
+fn auto_serve(rest: &[&String], no_serve: bool, cross: bool, grants: bool, detached: &[&str], env: impl Fn(&str) -> Option<String>) -> bool {
+    let set = |k: &str| env(k).is_some();
+    let filled = |k: &str| env(k).is_some_and(|v| !v.is_empty());
+    rest.len() == 1 && !rest[0].starts_with('-') && !no_serve && !cross && !grants
+        && env("RELAX_AUTO_SERVE").as_deref() != Some("0") && env("RELAX_NO_SERVE").as_deref() != Some("1")
+        && env("CI").is_none_or(|v| v.is_empty() || v == "0")
+        && !set("DEVHUB_JOB") && !set("MAKEPAD_DEVHUB_WORKER") && !set("RELAX_CHECK_GROUP")
+        && !filled("RUSTFLAGS") && !filled("CARGO_ENCODED_RUSTFLAGS")
+        && !matches!(env("RELAX_CACHE").as_deref(), Some("off" | "0" | "readonly" | "verify"))
+        && !set("RELAX_OPT") && !set("RELAX_REMARKS")
+        && !detached.iter().chain(crate::options::GRANTS.iter().map(|(_, name)| name)).any(|k| set(*k))
+}
+/// A plain `check [--json] <package>` goes to the workspace's check server (`auto_serve`), started
+/// when none runs, and falls back quietly to the one-shot check when none answers. Flags changing
+/// compilation retain their one-shot meaning. `--serve` insists (an explicit --serve with such
+/// flags is rejected, never ignored); `--no-serve` always checks in-process.
 pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     let grants = crate::options::grant_words(&sess.options, &sess.runtime);
     let args = match crate::check_packages::check_packages(args, &grants) {
@@ -715,6 +850,13 @@ pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     };
     let args = &args[..];
     let start = args.iter().any(|a|a=="--serve");
+    // --remarks[=<fn filter>]: always checked here, one schema 1 object on stdout (check.rs)
+    if let Some(filter) = args.iter().find_map(|a| if a == "--remarks" { Some(None) } else { a.strip_prefix("--remarks=").map(Some) }) {
+        if start { eprintln!("relax: --remarks checks in-process; drop --serve"); return 2; }
+        if filter == Some("") { eprintln!("relax: --remarks=<fn filter> names the fns built at O3 for their remarks (--remarks alone: effects only)"); return 2; }
+        let rest: Vec<String> = args.iter().filter(|a| !matches!(a.as_str(), "--remarks" | "--no-serve") && !a.starts_with("--remarks=")).cloned().collect();
+        return crate::check::remarks(sess, &rest, filter);
+    }
     let never = args.iter().any(|a|a=="--no-serve");
     let json = args.iter().any(|a|a=="--json");
     let rest: Vec<_> = args.iter().filter(|a| !matches!(a.as_str(),"--serve"|"--no-serve"|"--json")).collect();
@@ -726,10 +868,12 @@ pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     // nor does it hold a grant (it is started with none, whoever starts it): a check with one
     // runs here, as one without never takes a server's
     if start && !grants.is_empty() { eprintln!("relax: --serve checks without grants; a check with {} runs in-process (--no-serve)", grants.join(" ")); return 2; }
-    let never = never || cross || !grants.is_empty();
-    let auto = std::env::var("RELAX_AUTO_SERVE").is_ok_and(|v| v == "1");
-    if !never && rest.len() == 1 && !rest[0].starts_with('-') {
-        let response = connect(sess, start || auto).and_then(|dir|request(&dir,"check",&format!("{{\"pkg\":{}}}",quote(rest[0]))));
+    if start && (rest.len() != 1 || rest[0].starts_with('-')) { eprintln!("relax: --serve supports check [--json] <package>; use --no-serve for other check options"); return 2; }
+    let auto = !start && auto_serve(&rest, never, cross, !grants.is_empty(), crate::progenv::host_env().detached_remove,
+        |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()));
+    if start || auto {
+        let reach = if start { Reach::Explicit } else { Reach::Auto };
+        let response = connect(sess, reach).and_then(|dir|request(&dir,"check",&format!("{{\"pkg\":{}}}",quote(rest[0]))));
         match response {
             Ok(v) => {
                 for d in v.get("diagnostics").map_or(&[][..],Json::arr) {
@@ -745,10 +889,9 @@ pub fn check(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
                 return if errors == 0 { 0 } else { 1 };
             }
             Err(e) if start => { eprintln!("relax: {e}"); return 2; }
-            Err(e) if auto => { eprintln!("relax: the check server is not available ({e}): checking in-process"); }
-            Err(_) => {},
+            Err(e) => if sess.options.verbose { eprintln!("relax: the check server is not available ({e}): checking in-process"); },
         }
-    } else if start { eprintln!("relax: --serve supports check [--json] <package>; use --no-serve for other check options"); return 2; }
+    }
     let mut a = vec!["--check".into()]; a.extend(args.iter().filter(|a| !matches!(a.as_str(),"--serve"|"--no-serve")).cloned());
     crate::run::cmd_run(sess, &a)
 }
@@ -760,7 +903,7 @@ pub fn query(sess: &std::sync::Arc<crate::Session>, method: &str, args: &[String
         _ => { eprintln!("usage: {tool} schema [--serve] <pkg> <item> | {tool} hover|definition [--serve] <pkg> <file> <line> <col>", tool = crate::tool_name()); return 2; }
     };
     let start = args.iter().any(|a|a=="--serve");
-    let response = match connect(sess, start) {
+    let response = match connect(sess, if start { Reach::Explicit } else { Reach::Running }) {
         Ok(dir) => request(&dir,method,&params).map(|v|encode(&v)),
         Err(_) if !start => (|| -> Result<String,String> {
             crate::diag::enable();
@@ -853,6 +996,19 @@ mod tests {
         assert!(socket.is_none_or(|s| !s.exists()), "the socket is removed");
     }
 
+    /// A `code.tree` reply of a large workspace crate is over 8 MiB.
+    #[test]
+    fn serve_line_takes_large_replies_and_names_the_limit() {
+        let mut wire = format!("{{\"id\":1,\"result\":{}}}\n", quote(&"x".repeat(11 << 20))).into_bytes();
+        let got = line(&mut BufReader::new(&wire[..])).unwrap().unwrap();
+        assert_eq!(got.len(), wire.len());
+        assert_eq!(crate::json::parse(got.as_bytes()).unwrap().get("result").unwrap().str().len(), 11 << 20);
+        wire.clear();
+        wire.resize(LIMIT + 1, b'x');
+        let error = line(&mut BufReader::new(&wire[..])).unwrap_err().to_string();
+        assert!(error.contains("narrow the query"), "{error}");
+    }
+
     #[test]
     fn serve_watch_tracks_source_and_manifest_edits_via_reload_watch() {
         let ws = Scratch::new("watch");
@@ -896,5 +1052,80 @@ mod tests {
         session.check();
         assert!(session.diagnostics().iter().any(|d| d.message.contains("Missing")), "the session reports the own crate's errors: {:?}", session.diagnostics());
         std::mem::forget(session);
+    }
+
+    /// `auto_serve` with `rest` and only the variables `vars` set (no process variable is read).
+    fn auto(rest: &[&String], vars: &[(&str, &str)]) -> bool {
+        auto_serve(rest, false, false, false, &["MAKEPAD_DEVHUB_LEASE"], |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn serve_auto_spawn_is_default_and_opts_out_for_ci_env_flags_and_args() {
+        let (pkg, other, flag) = ("app".to_string(), "lib".to_string(), "--tests".to_string());
+        // (`--json` is no part of `rest`: `check --json app` is as plain as `check app`)
+        assert!(auto(&[&pkg], &[]), "a plain check in a clean environment goes to the check server");
+        for keep in [("CI", "0"), ("CI", ""), ("RUSTFLAGS", ""), ("RELAX_CACHE", "on"), ("RELAX_AUTO_SERVE", "1"), ("RELAX_NO_SERVE", "0")] {
+            assert!(auto(&[&pkg], &[keep]), "{keep:?} keeps the default");
+        }
+        for off in [("CI", "1"), ("CI", "true"), ("RELAX_AUTO_SERVE", "0"), ("RELAX_NO_SERVE", "1"), ("DEVHUB_JOB", "J7"), ("MAKEPAD_DEVHUB_WORKER", "1"),
+            ("MAKEPAD_DEVHUB_LEASE", "lease"), ("RELAX_CHECK_GROUP", "41"), ("RUSTFLAGS", "-D warnings"), ("CARGO_ENCODED_RUSTFLAGS", "-Dwarnings"),
+            ("RELAX_CACHE", "verify"), ("RELAX_CACHE", "off"), ("RELAX_CACHE", "0"), ("RELAX_CACHE", "readonly"), ("RELAX_OPT", "-o3skipcold"),
+            ("RELAX_REMARKS", "1"), ("RELAX_ALLOW_C", "1")] {
+            assert!(!auto(&[&pkg], &[off]), "{off:?} checks in-process");
+        }
+        assert!(!auto(&[], &[]) && !auto(&[&pkg, &other], &[]) && !auto(&[&flag, &pkg], &[]) && !auto(&[&flag], &[]), "anything but one package checks in-process");
+        let clean = |_: &str| None;
+        assert!(!auto_serve(&[&pkg], true, false, false, &[], clean), "--no-serve checks in-process");
+        assert!(!auto_serve(&[&pkg], false, true, false, &[], clean), "another target checks in-process");
+        assert!(!auto_serve(&[&pkg], false, false, true, &[], clean), "a check with a grant checks in-process");
+    }
+
+    #[test]
+    fn serve_status_names_compiler_workspace_and_environment_a_client_checks_against() {
+        let root = Path::new("/work/lane");
+        let key = format!("{:032x}", 7u128);
+        let status = |compiler: &str, workspace: &str, env: &str| crate::json::parse(format!("{{\"workspace\":{},\"compiler\":{},\"env_key\":{},\"packages\":[],\"uptime_s\":1.0}}",
+            quote(workspace), quote(compiler), quote(env)).as_bytes()).unwrap();
+        let mine = crate::jit::PROVENANCE;
+        assert_eq!(serves(&status(mine, "/work/lane", &key), root, &key), Ok(()), "this compiler's server of this workspace and environment serves");
+        assert_eq!(serves(&status(mine, "/work/lane-b", &key), root, &key), Err(Mismatch::Setting("workspace")));
+        assert_eq!(serves(&status(mine, "/work/lane", &format!("{:032x}", 8u128)), root, &key), Err(Mismatch::Setting("environment")));
+        assert_eq!(serves(&status("another build", "/work/lane", &key), root, &key), Err(Mismatch::Compiler("another build".into())));
+        let unnamed = crate::json::parse(b"{\"workspace\":\"/work/lane\"}").unwrap();
+        assert_eq!(serves(&unnamed, root, &key), Err(Mismatch::Compiler("unnamed".into())), "a server that names no compiler is another's");
+    }
+
+    #[test]
+    fn serve_idle_defaults_to_ten_minutes_then_env_then_flag() {
+        assert_eq!(idle_minutes(None, None), Ok(Duration::from_secs(600)), "an idle server exits after 10 minutes");
+        assert_eq!(idle_minutes(None, Some("2".into())), Ok(Duration::from_secs(120)), "RELAX_SERVE_IDLE_MIN sets it");
+        assert_eq!(idle_minutes(Some("1"), Some("2".into())), Ok(Duration::from_secs(60)), "--idle-min wins over the variable");
+        assert!(idle_minutes(None, Some("soon".into())).is_err() && idle_minutes(Some("0"), None).is_err(), "no idle time but a positive number of minutes");
+    }
+
+    /// Servers started together: exactly one claims the folder and the others read its endpoint;
+    /// the one that claimed it exits once idle and leaves no endpoint, socket or lock behind.
+    #[test]
+    fn serve_concurrent_start_elects_one_server_and_idle_exit_cleans_up() {
+        let cache = Scratch::new("elect");
+        let root = Path::new("/work/elect");
+        let dir = directory_in(&cache.0, root, "aarch64-apple-darwin", "dev").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let race = || { barrier.wait(); claim(&dir).unwrap() };
+        let claims: Vec<Claim> = std::thread::scope(|s| {
+            let (a, b) = (s.spawn(race), s.spawn(race));
+            [a.join().unwrap(), b.join().unwrap()].into_iter().flatten().collect()
+        });
+        assert_eq!(claims.len(), 1, "exactly one of two servers started together claims the folder");
+        let won = claims.into_iter().next().unwrap();
+        assert_eq!(published(&dir, Duration::from_secs(2)).unwrap(), won.announcement, "the other reads the endpoint of the one that claimed");
+        assert!(lock(&dir).unwrap().is_none(), "a third finds the lease taken");
+        let socket = won.lease.socket.clone();
+        let started = Instant::now();
+        serve_until_idle(&std::sync::Arc::new(crate::Session::default()), root, won, Duration::from_millis(30), &format!("{:032x}", 1u128)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "an idle server exits at its idle limit: {:?}", started.elapsed());
+        assert!(!dir.join("endpoint").exists() && !dir.join("lock").exists(), "the idle exit removes the endpoint and the lock");
+        assert!(socket.is_none_or(|s| !s.exists()), "the idle exit removes the socket");
+        assert!(lock(&dir).unwrap().is_some(), "the next server claims the folder");
     }
 }

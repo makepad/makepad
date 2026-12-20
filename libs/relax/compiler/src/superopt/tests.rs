@@ -6,10 +6,11 @@ use super::jit_link::{link_slot, on_o3_installed, rollback_slot, slot_dossier, s
 use super::key::{source_hash, SYM_CALL};
 use super::*;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------- helpers
 
-fn scratch(name: &str) -> PathBuf {
+pub(super) fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("relax-superopt-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -57,8 +58,13 @@ fn dossier_for(name: &str, src: &str, abi: AbiContract) -> OptDossier {
         remarks: Vec::new(),
         abi,
         cpu: CpuFeatures::host(),
+        microarch: microarch::MicroarchCard::host(&CpuFeatures::host()),
+        baseline: None,
+        attempts: Vec::new(),
+        best_asm: None,
         hot_calls: 1_000_000,
         float_policy: FloatPolicy::ExactIeee,
+        baseline_rir: None,
     }
 }
 
@@ -120,7 +126,7 @@ const RET42: &str = "mov x0, #42\nret\n";
 #[cfg(not(target_arch = "aarch64"))]
 const RET42: &str = "mov eax, 42\nret\n";
 
-fn entry_for(fn_name: &str, src: &str, asm: &str) -> HardCacheEntry {
+pub(super) fn entry_for(fn_name: &str, src: &str, asm: &str) -> HardCacheEntry {
     let abi = AbiContract::host(&[], Some(("u64", AbiClass::Int { bits: 64, signed: false })), Vec::new()).unwrap();
     let cpu = CpuFeatures::host();
     let key = compute_superopt_key(fn_name, source_hash(src), abi.sig_hash(), &cpu.arch, &cpu.canonical(), FloatPolicy::ExactIeee);
@@ -145,13 +151,15 @@ fn entry_for(fn_name: &str, src: &str, asm: &str) -> HardCacheEntry {
             verify_seed: 7,
             pgo_calls: 123_456,
             float_policy: FloatPolicy::ExactIeee,
+            verify_level: VerifyLevel::FuzzOnly,
         },
     }
 }
 
 // ---------------------------------------------------------------- kernels
 
-/// sum of `n` u32 into a u64, 16 per iteration; `bug` drops the last tail element whenever the
+/// sum of `n` u32 into a u64, 16 per iteration, ending the vector loop as compilers do (a scalar
+/// `addp d0, v0.2d`; `pshufd xmm1, xmm0, 0xee`); `bug` drops the last tail element whenever the
 /// vector loop ran (first wrong at n = 17).
 #[cfg(target_arch = "aarch64")]
 fn sum_u32_fast(bug: bool) -> String {
@@ -289,14 +297,34 @@ fn superopt_key_survives_codegen_id_change_and_invalidates_on_source_edit() {
     syms.allowed_syms.push(StableSymRef::new(0, "keyed::helper", SYM_CALL));
     assert_ne!(syms.sig_hash(), fa.abi.sig_hash(), "the symbols it may name are part of the contract");
 
-    assert_eq!(SuperoptMode::parse(None), SuperoptMode::Lookup, "unset: lookup");
-    assert_eq!(SuperoptMode::parse(Some("lookup")), SuperoptMode::Lookup);
-    assert_eq!(SuperoptMode::parse(Some("bg")), SuperoptMode::Background);
+    assert_eq!(SuperoptMode::parse(None), SuperoptMode::Off, "unset: O4 is opt-in");
+    assert_eq!(SuperoptMode::parse(Some("")), SuperoptMode::Off);
     assert_eq!(SuperoptMode::parse(Some("off")), SuperoptMode::Off);
+    assert_eq!(SuperoptMode::parse(Some("lookup")), SuperoptMode::Lookup);
+    assert_eq!(SuperoptMode::parse(Some(" On ")), SuperoptMode::Lookup);
+    assert_eq!(SuperoptMode::parse(Some("1")), SuperoptMode::Lookup);
+    assert_eq!(SuperoptMode::parse(Some("bg")), SuperoptMode::Background);
+    assert_eq!(SuperoptMode::parse(Some("verified")), SuperoptMode::VerifiedLookup);
     let _ = std::fs::remove_dir_all(&root);
 }
 
 const GOLDEN_KEY: &str = "e93437b11b24d990195b3ae1d16711f8";
+
+#[test]
+fn default_mode_is_off_and_reads_no_hard_cache_entry() {
+    let root = scratch("off");
+    let dir = root.join("home/.makepad/relax/superopt");
+    let cache = HardCache::open(&dir, None);
+    cache.put(&entry_for("demo::answer", "{ 42 }", RET42)).unwrap();
+    let cfg = |mode| SuperoptConfig { dir: Some(dir.clone()), mode, ..SuperoptConfig::from_env() };
+    let off = Manager::new(cfg(SuperoptMode::parse(None)));
+    assert_eq!(off.cfg.mode, SuperoptMode::Off);
+    assert!(off.cache.is_none(), "off opens no cache");
+    assert!(!off.maybe_entries.load(std::sync::atomic::Ordering::Relaxed), "the O3 hook's fast exit");
+    let lookup = Manager::new(cfg(SuperoptMode::parse(Some("lookup"))));
+    assert!(lookup.cache.is_some() && lookup.maybe_entries.load(std::sync::atomic::Ordering::Relaxed), "opted in, the entry is seen");
+    let _ = std::fs::remove_dir_all(&root);
+}
 
 // ---------------------------------------------------------------- 2. the hard cache
 
@@ -447,7 +475,7 @@ fn verify_catches_wrong_output_and_repairs_in_round_2() {
     let fixed = sum_u32_fast(false);
     let oracle = ScriptOracle::new(&[&sum_u32_fast(true), &fixed]);
     let dossier = dossier_for("sum_u32", "pub fn sum_u32(xs: &[u32]) -> u64 { xs.iter().map(|&x| x as u64).sum() }", abi.clone());
-    let rc = RepairConfig { verify: cfg.clone(), max_repair_rounds: 3 };
+    let rc = RepairConfig { verify: cfg.clone(), max_repair_rounds: 3, refine_rounds: 0, dir: None };
     let entry = superopt_with_repair(&oracle, &dossier, baseline, &cases, &[], &rc).unwrap_or_else(|f| panic!("refused: {:?}", f));
     let told = oracle.told.lock().unwrap();
     assert_eq!(told.len(), 2, "admitted in round 2");
@@ -465,6 +493,158 @@ fn verify_catches_wrong_output_and_repairs_in_round_2() {
     cache.put(&entry).unwrap();
     assert_eq!(cache.get(entry.key).as_ref(), Some(&entry), "admitted to the hard cache");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------- 4b. gate 2.5
+
+/// `sum_u32`'s RIR as a slice iterator lowers: a pointer stepped up to an end
+fn sum_u32_rir() -> relax_backend::rir::Func {
+    use relax_backend::rir::{Cls, Cmp, Cond, Func, IOp, Inst, Mem, Term, I64};
+    let mut f = Func::new("sum_u32".to_string(), 0);
+    let (p, n) = (f.vreg(Cls::I), f.vreg(Cls::I));
+    f.params = vec![p, n];
+    f.rets = vec![Cls::I];
+    let (acc, bytes, end, x) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    let blocks = [
+        (vec![Inst::Iconst(acc, 0), Inst::IBinI(IOp::Shl, I64, bytes, n, 2), Inst::IBin(IOp::Add, I64, end, p, bytes)], Term::Jump(1)),
+        (Vec::new(), Term::BranchCmp(Cmp::R(Cond::Eq, false, p, end), 3, 2)),
+        (vec![Inst::Load(Mem::Int(4, false), x, p, 0), Inst::IBin(IOp::Add, I64, acc, acc, x), Inst::IBinI(IOp::Add, I64, p, p, 4)], Term::Jump(1)),
+        (Vec::new(), Term::Ret(vec![acc])),
+    ];
+    for (insts, term) in blocks {
+        let b = f.block() as usize;
+        f.blocks[b].pos = vec![0; insts.len()];
+        f.blocks[b].insts = insts;
+        f.blocks[b].term = term;
+    }
+    f
+}
+
+/// Cases short of the vector loop: what Gate 2.5 finds there, fuzzing never showed
+fn short_cases(abi: &AbiContract, seed: u64) -> Vec<TestCase> {
+    let cases: Vec<TestCase> = generate_cases(abi, &[], 0, seed).into_iter().filter(|c| matches!(c.args[1], VerifyArg::Int(n) if n < 16)).collect();
+    assert!(!cases.is_empty());
+    cases
+}
+
+/// One byte past each 64-byte block, at the vector loop's start
+fn sum_u32_over_read() -> String {
+    let over = if cfg!(target_arch = "aarch64") { "ldur q6, [x2, #49]\n" } else { "movdqu xmm6, xmmword ptr [rdx + 49]\n" };
+    sum_u32_fast(false).replacen("1:\n", &format!("1:\n{}", over), 1)
+}
+
+fn gate25_cfg() -> VerifyConfig {
+    VerifyConfig { fuzz_cases: 0, min_speedup: 0.0, bench_rounds: 3, bench_target_ns: 100_000, ..VerifyConfig::default() }
+}
+
+#[cfg(unix)]
+#[test]
+fn gate25_proves_vector_sum_and_refutes_what_fuzzing_missed() {
+    isolated_test!(gate25_proves_vector_sum_and_refutes_what_fuzzing_missed);
+    let abi = sum_u32_abi();
+    let baseline = base_sum_u32 as extern "C" fn(*const u32, usize) -> u64 as usize as u64;
+    let rir = sum_u32_rir();
+    let cfg = gate25_cfg();
+    let cases = short_cases(&abi, cfg.seed);
+    // proved for every length within the gate's 50 ms
+    let v = verify_and_bench_with_rir(&sum_u32_fast(false), &abi, baseline, Some(&rir), &cases, &[], &cfg).unwrap_or_else(|f| panic!("refused: {}", f));
+    assert_eq!(v.verify_level, VerifyLevel::FullSymbolic);
+    // the dropped tail element: no case reaches it, the proof names its first length
+    match verify_and_bench_with_rir(&sum_u32_fast(true), &abi, baseline, Some(&rir), &cases, &[], &cfg) {
+        Err(VerifyFailure::SymbolicCounterexample { input_desc, expected_hex, actual_hex, oob_detail }) => {
+            assert!(input_desc.starts_with("n = 17, xs = ["), "{}", input_desc);
+            assert_ne!(expected_hex, actual_hex);
+            assert!(oob_detail.is_none());
+        }
+        other => panic!("expected a symbolic counterexample, got {:?}", other.map(|v| v.verify_level)),
+    }
+    // a one-byte over-read past the vector block
+    match verify_and_bench_with_rir(&sum_u32_over_read(), &abi, baseline, Some(&rir), &cases, &[], &cfg) {
+        Err(f @ VerifyFailure::SymbolicCounterexample { .. }) => {
+            let VerifyFailure::SymbolicCounterexample { input_desc, oob_detail, .. } = &f else { unreachable!() };
+            assert!(input_desc.starts_with("n = 16,") && oob_detail.is_some(), "{}", f);
+            assert!(f.to_string().contains("out of bounds"), "{}", f);
+        }
+        other => panic!("expected an out-of-bounds counterexample, got {:?}", other.map(|v| v.verify_level)),
+    }
+    // the repair loop tells the oracle the counterexample and files the proof's level
+    let mut dossier = dossier_for("sum_u32", "pub fn sum_u32(xs: &[u32]) -> u64 { xs.iter().map(|&x| x as u64).sum() }", abi.clone());
+    dossier.baseline_rir = Some(Arc::new(rir.clone()));
+    let oracle = ScriptOracle::new(&[&sum_u32_fast(true), &sum_u32_fast(false)]);
+    let rc = RepairConfig { verify: cfg.clone(), max_repair_rounds: 3, refine_rounds: 0, dir: None };
+    let entry = superopt_with_repair(&oracle, &dossier, baseline, &cases, &[], &rc).unwrap_or_else(|f| panic!("refused: {:?}", f));
+    let told = oracle.told.lock().unwrap();
+    let fb = told[1].0.as_deref().unwrap();
+    assert!(fb.starts_with("proved wrong against the baseline's RIR on n = 17, xs = ["), "{}", fb);
+    assert_eq!(entry.provenance.verify_level, VerifyLevel::FullSymbolic);
+}
+
+#[cfg(unix)]
+#[test]
+fn gate25_without_a_proof_is_fuzz_only_unless_one_is_required() {
+    isolated_test!(gate25_without_a_proof_is_fuzz_only_unless_one_is_required);
+    let abi = sum_u32_abi();
+    let baseline = base_sum_u32 as extern "C" fn(*const u32, usize) -> u64 as usize as u64;
+    let rir = sum_u32_rir();
+    let cases = short_cases(&abi, gate25_cfg().seed);
+    let conversion = if cfg!(target_arch = "aarch64") { "scvtf d6, x1\n" } else { "cvtsi2sd xmm6, rsi\n" };
+    let unmodelled = format!("{}{}", conversion, sum_u32_fast(false));
+    let fast_math = VerifyConfig { float_policy: FloatPolicy::FastMath { max_ulp: 2 }, ..gate25_cfg() };
+    let no_time = VerifyConfig { symbolic_budget: relax_backend::bv::ProofBudget { deadline: std::time::Duration::ZERO, ..Default::default() }, ..gate25_cfg() };
+    let runs: [(&str, String, Option<&relax_backend::rir::Func>, VerifyConfig); 4] = [
+        ("no RIR", sum_u32_fast(false), None, gate25_cfg()),
+        ("fast math", sum_u32_fast(false), Some(&rir), fast_math),
+        ("an unmodelled instruction", unmodelled, Some(&rir), gate25_cfg()),
+        ("no time", sum_u32_fast(false), Some(&rir), no_time),
+    ];
+    for (what, src, rir, cfg) in runs {
+        let v = verify_and_bench_with_rir(&src, &abi, baseline, rir, &cases, &[], &cfg).unwrap_or_else(|f| panic!("{}: refused: {}", what, f));
+        assert_eq!(v.verify_level, VerifyLevel::FuzzOnly, "{}", what);
+        let strict = VerifyConfig { require_symbolic: true, ..cfg };
+        match verify_and_bench_with_rir(&src, &abi, baseline, rir, &cases, &[], &strict) {
+            Err(f @ VerifyFailure::SymbolicUnknown(_)) => assert!(f.to_string().contains("one is required"), "{}", f),
+            other => panic!("{}: expected a refusal without a proof, got {:?}", what, other.map(|v| v.verify_level)),
+        }
+    }
+}
+
+#[test]
+fn verify_level_round_trips_and_an_entry_without_it_is_fuzz_only() {
+    let root = scratch("level");
+    let cache = HardCache::open(root.join("superopt"), None);
+    for (k, level) in [VerifyLevel::FuzzOnly, VerifyLevel::BoundedSymbolic { max_len: 33 }, VerifyLevel::FullSymbolic].into_iter().enumerate() {
+        let mut e = entry_for(&format!("demo::f{}", k), "{ 42 }", RET42);
+        e.provenance.verify_level = level;
+        let text = std::fs::read_to_string(cache.put(&e).unwrap()).unwrap();
+        assert!(text.contains(&format!("\nverify_level={}\n", ["fuzz", "bounded:33", "full"][k])), "{}", text);
+        assert_eq!(cache.load(e.key).unwrap().as_ref(), Some(&e), "{:?}", level);
+    }
+    // an entry written before the line: fuzzing only
+    let mut e = entry_for("demo::old", "{ 42 }", RET42);
+    e.provenance.verify_level = VerifyLevel::FullSymbolic;
+    let path = cache.put(&e).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let body: String = text[..text.rfind("sha256=").unwrap()].lines().filter(|l| !l.starts_with("verify_level=")).map(|l| format!("{}\n", l)).collect();
+    std::fs::write(&path, format!("{}sha256={}\n", body, relax_base::sha256::sha256_hex(body.as_bytes()))).unwrap();
+    e.provenance.verify_level = VerifyLevel::FuzzOnly;
+    assert_eq!(cache.load(e.key).unwrap().as_ref(), Some(&e));
+    for bad in ["bounded:", "bounded:x", "bounded:70000", "proved"] {
+        assert_eq!(VerifyLevel::parse(bad), None, "{}", bad);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verified_lookup_admits_only_full_proofs_the_host_can_run() {
+    let mut e = entry_for("demo::answer", "{ 42 }", RET42);
+    for (level, verified) in [(VerifyLevel::FuzzOnly, false), (VerifyLevel::BoundedSymbolic { max_len: 33 }, false), (VerifyLevel::FullSymbolic, true)] {
+        e.provenance.verify_level = level;
+        assert!(SuperoptMode::Lookup.admits(&e).is_ok() && SuperoptMode::Background.admits(&e).is_ok(), "lookup links every level");
+        assert_eq!(SuperoptMode::VerifiedLookup.admits(&e).is_ok(), verified, "{:?}", level);
+        assert!(SuperoptMode::Off.admits(&e).is_err());
+    }
+    e.required_features = vec!["no-such-feature".to_string()];
+    assert!(SuperoptMode::VerifiedLookup.admits(&e).is_err() && SuperoptMode::Lookup.admits(&e).is_err(), "a feature the host lacks");
 }
 
 // ---------------------------------------------------------------- 5. guard pages
@@ -594,7 +774,7 @@ fn end_to_end_relax_jit_slot_links_from_hard_cache() {
     dossier.orig_source_hash = facts.source_hash;
     dossier.abi = facts.abi.clone().with_range(0, 0, 300);
     assert!(dossier.render_prompt(None).contains("sum_sq"), "the dossier names the fn");
-    let rc = RepairConfig { verify: VerifyConfig { fuzz_cases: 512, min_speedup: 0.0, ..VerifyConfig::default() }, max_repair_rounds: 0 };
+    let rc = RepairConfig { verify: VerifyConfig { fuzz_cases: 512, min_speedup: 0.0, ..VerifyConfig::default() }, max_repair_rounds: 0, refine_rounds: 0, dir: None };
     let cases = generate_cases(&dossier.abi, &[], rc.verify.fuzz_cases, rc.verify.seed);
     let entry = superopt_with_repair(&ScriptOracle::new(&[SUM_SQ_ASM]), &dossier, base1, &cases, &[], &rc).unwrap_or_else(|f| panic!("refused: {:?}", f));
     assert_eq!(entry.key, facts.key, "the entry is filed under the slot's key");
@@ -611,7 +791,7 @@ fn end_to_end_relax_jit_slot_links_from_hard_cache() {
     let at = u2.fns[id2 as usize].code;
     assert_ne!(at, base2, "the slot runs the superoptimised code");
     assert_eq!(crate::jit::slot_word(u2, id2), at, "its slot word moved to it");
-    assert!(u2.fns[id2 as usize].o3.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(u2.fns[id2 as usize].is_o3(std::sync::atomic::Ordering::Relaxed));
     let code = unsafe { std::slice::from_raw_parts(at as *const u8, u2.fns[id2 as usize].code_len as usize) };
     assert_eq!(code, &assemble_source(SUM_SQ_ASM, &[]).unwrap().code[..], "the entry's machine code");
     let thunk = unsafe { std::mem::transmute::<u64, extern "C" fn(u64) -> u64>(u2.slots.thunk(id2)) };
@@ -626,8 +806,16 @@ fn end_to_end_relax_jit_slot_links_from_hard_cache() {
     assert_eq!(u2.fns[id2 as usize].code, base2);
     assert_eq!(crate::jit::slot_word(u2, id2), base2);
     assert_eq!(thunk(17), sum_sq(17));
-    // and links again (layer 2 now)
-    assert!(link_slot(u2, id2, &HardCache::open(&hard_dir, None)).unwrap().is_some());
+    // and links again (layer 2 now), though not where only full proofs link
+    assert_eq!(entry.provenance.verify_level, VerifyLevel::FuzzOnly, "a loop over no slice is not proved");
+    assert!(link_slot(u2, id2, &HardCache::open(&hard_dir, None), SuperoptMode::VerifiedLookup).is_err());
+    assert_eq!(u2.fns[id2 as usize].code, base2);
+    let mut proved = entry.clone();
+    proved.provenance.verify_level = VerifyLevel::FullSymbolic;
+    HardCache::open(&hard_dir, None).put(&proved).unwrap();
+    assert!(link_slot(u2, id2, &HardCache::open(&hard_dir, None), SuperoptMode::VerifiedLookup).unwrap().is_some());
+    assert!(rollback_slot(u2, id2));
+    assert!(link_slot(u2, id2, &HardCache::open(&hard_dir, None), SuperoptMode::Lookup).unwrap().is_some());
 
     // an edited body misses: its own code stays, the old entry is kept
     let edited = SUM_SQ.replace("s + i * i", "s + i * i + 1");
@@ -640,4 +828,299 @@ fn end_to_end_relax_jit_slot_links_from_hard_cache() {
     assert_eq!(f3(5), (0..5u64).map(|i| i * i + 1).sum::<u64>(), "and computes the edited body");
     assert_eq!(HardCache::open(&hard_dir, None).list(), vec![(entry.key, false)], "the entry for the old source stays");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restart_retires_queued_and_in_flight_baselines_before_verification() {
+    struct Restart<'a>(&'a BgQueue, &'a Mutex<bool>);
+    impl SuperoptOracle for Restart<'_> {
+        fn model_name(&self) -> &str { "restart" }
+        fn optimize(&self, _: &OptDossier, _: Option<&VerifyFailure>) -> Result<String, String> {
+            assert!(self.1.try_lock().is_ok(), "an oracle request cannot hold the baseline");
+            self.0.end_run();
+            Ok("invalid".to_owned())
+        }
+    }
+
+    let q = BgQueue::new();
+    let job = |name| BgJob { dossier: dossier_for(name, "sum", sum_u32_abi()), baseline: 0 };
+    assert!(q.push(job("first")));
+    assert!(!q.push(job("first")));
+    assert!(q.push(job("second")));
+    let (old, live) = q.pop();
+    // An old response is refused before even assembling a candidate.
+    let oracle = Restart(&q, &live);
+    let failures = driver::repair(&oracle, &old.dossier, old.baseline, &[], &[], &RepairConfig::default(), Some(&live)).unwrap_err();
+    assert!(matches!(&failures[..], [VerifyFailure::Unsupported(s)] if s.contains("run ended")));
+    let stale = ScriptOracle::new(&[]);
+    assert!(driver::repair(&stale, &old.dossier, old.baseline, &[], &[], &RepairConfig::default(), Some(&live)).is_err());
+    assert!(stale.told.lock().unwrap().is_empty(), "a retired job cannot start another request");
+    assert!(q.push(job("first")), "a new run can retry the same key");
+    let (fresh, live) = q.pop();
+    assert_eq!(fresh.dossier.key(), old.dossier.key(), "the second queued job expired");
+    assert!(*live.lock().unwrap());
+}
+
+// ---------------------------------------------------------------- 9. the AI Hub oracle
+
+/// What a mock hub was asked: (request line, headers, body).
+type Asked = Arc<Mutex<Vec<(String, String, String)>>>;
+
+/// A loopback AI Hub serving model `model`: job `job-<k>` runs for one poll, then answers with
+/// `answers[k]`; past the last answer a job never ends.
+fn mock_hub(model: &'static str, answers: Vec<String>) -> (String, Asked) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked: Asked = Default::default();
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        let (mut jobs, mut polls) = (0usize, std::collections::HashMap::new());
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut headers, mut length) = (String::new(), String::new(), 0);
+            r.read_line(&mut line).unwrap();
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if h.trim().is_empty() { break; }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") { length = v.trim().parse().unwrap(); }
+                headers += &h;
+            }
+            let mut body = vec![0u8; length];
+            r.read_exact(&mut body).unwrap();
+            log.lock().unwrap().push((line.trim().to_string(), headers, String::from_utf8(body).unwrap()));
+            let path = line.split(' ').nth(1).unwrap_or_default();
+            let (mut status, reply) = (200, match path {
+                "/models" => format!("{{\"models\":[{{\"id\":\"{}\",\"domain\":\"text\",\"available\":true}}]}}", model),
+                "/generate" => {
+                    jobs += 1;
+                    format!("{{\"job_id\":\"job-{}\"}}", jobs - 1)
+                }
+                p if p.ends_with("/cancel") => "{\"state\":\"cancelled\"}".to_string(),
+                p => {
+                    let k: usize = p.strip_prefix("/job/job-").and_then(|k| k.parse().ok()).unwrap_or(usize::MAX);
+                    let n = polls.entry(k).or_insert(0);
+                    *n += 1;
+                    match answers.get(k) {
+                        Some(a) if *n > 1 => {
+                            let text = makepad_strict_json::s(format!("Here.\n```asm\n{}```\n", a)).to_json();
+                            format!("{{\"job_id\":\"job-{}\",\"state\":\"done\",\"artifacts\":[],\"text\":{}}}", k, text)
+                        }
+                        _ => format!("{{\"job_id\":\"job-{}\",\"state\":\"running\",\"artifacts\":[]}}", k),
+                    }
+                }
+            });
+            if path.is_empty() { status = 404; }
+            let _ = write!(stream, "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reply.len(), reply);
+        }
+    });
+    (base, asked)
+}
+
+fn requests(asked: &Asked, start: &str) -> Vec<(String, String, String)> {
+    asked.lock().unwrap().iter().filter(|r| r.0.starts_with(start)).cloned().collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn aihub_oracle_repairs_over_the_job_protocol_and_cancels_on_timeout() {
+    isolated_test!(aihub_oracle_repairs_over_the_job_protocol_and_cancels_on_timeout);
+    let fixed = sum_u32_fast(false);
+    // the first hub listed does not serve the model: the probe passes it by
+    let (other, other_asked) = mock_hub("qwen", Vec::new());
+    let (base, asked) = mock_hub("codex-cli", vec![sum_u32_fast(true), fixed.clone()]);
+    let oracle = AiHubOracle::new(&format!("{}, {}/", other, base), "codex-cli", Some("secret-token".to_string()), std::time::Duration::from_secs(20)).unwrap();
+    let abi = sum_u32_abi();
+    let baseline = base_sum_u32 as extern "C" fn(*const u32, usize) -> u64 as usize as u64;
+    let cfg = VerifyConfig { fuzz_cases: 64, min_speedup: 0.0, bench_rounds: 1, bench_target_ns: 10_000, ..VerifyConfig::default() };
+    let cases = generate_cases(&abi, &[], cfg.fuzz_cases, cfg.seed);
+    let dossier = dossier_for("sum_u32", "pub fn sum_u32(xs: &[u32]) -> u64", abi);
+    let rc = RepairConfig { verify: cfg, max_repair_rounds: 1, refine_rounds: 0, dir: None };
+    let entry = superopt_with_repair(&oracle, &dossier, baseline, &cases, &[], &rc).unwrap_or_else(|f| panic!("refused: {:?}", f));
+    assert_eq!(entry.asm_source, fixed);
+    assert_eq!(entry.provenance.model, "codex-cli");
+
+    assert!(requests(&other_asked, "POST").is_empty(), "nothing is submitted to a hub without the model");
+    let sent = requests(&asked, "POST /generate");
+    assert_eq!(sent.len(), 2, "one job per round");
+    let body = |k: usize| makepad_strict_json::parse(sent[k].2.as_bytes()).unwrap();
+    let prompt = |k: usize| body(k).get("chat_messages").unwrap().as_arr().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string();
+    assert_eq!(body(0).get("model").unwrap().as_str(), Some("codex-cli"));
+    assert_eq!(body(0).get("domain").unwrap().as_str(), Some("chat"));
+    assert_eq!(body(0).get("queue_class").unwrap().as_str(), Some("batch"));
+    assert!(!prompt(0).contains("was refused"));
+    assert!(prompt(1).contains("wrong output") && prompt(1).contains("n=17"), "round 2 is told the sandbox's counterexample: {}", prompt(1));
+    assert!(sent[0].1.contains("Authorization: Bearer secret-token"), "the token goes to a named hub");
+    assert!(requests(&asked, "POST /job/").is_empty(), "a finished job is not cancelled");
+
+    // the third job never ends: cancelled, and a plain error
+    let slow = AiHubOracle::new(&base, "codex-cli", None, std::time::Duration::from_millis(300)).unwrap();
+    let err = slow.optimize(&dossier, None).unwrap_err();
+    assert!(err.contains("no answer within") && err.contains("job-2"), "{}", err);
+    assert_eq!(requests(&asked, "POST /job/job-2/cancel").len(), 1);
+}
+
+// ---------------------------------------------------------------- 10. slices
+
+#[cfg(unix)]
+#[test]
+fn slice_parameters_are_pointer_and_length_and_verify_against_the_jit_code() {
+    isolated_test!(slice_parameters_are_pointer_and_length_and_verify_against_the_jit_code);
+    crate::borrowck::lazy::disable_gandalf();
+    let root = scratch("slice");
+    let source = "#![no_std]\n\
+        pub fn sum(xs: &[u8]) -> u64 { let mut s = 0u64; let mut rest = xs; while let [x, r @ ..] = rest { s = s + *x as u64; rest = r; } s }\n\
+        pub fn flip(xs: &mut [u32], by: u32) { let mut rest = xs; while let [x, r @ ..] = rest { *x = *x ^ by; rest = r; } }\n\
+        pub fn text(_a: &[i64], _s: &str, _k: u64) -> u64 { 0 }\n\
+        pub fn no_mut_str(_s: &mut str) {}\n\
+        pub fn no_bools(_b: &[bool]) {}\n\
+        pub fn no_nest(_b: &[&[u8]]) {}\n\
+        pub fn no_ret(s: &[u8]) -> &[u8] { s }\n\
+        pub fn too_many(_a: &[u8], _b: &[u8], _c: &[u8], _d: &[u8], _e: &[u8]) {}\n";
+    let slot = |f: &str| unit_at(&root.join(f), "slices", source, f);
+    let (p0, p1) = if cfg!(target_arch = "aarch64") { ("x0", "x1") } else { ("rdi", "rsi") };
+    let quick = VerifyConfig { fuzz_cases: 64, min_speedup: 0.0, bench_rounds: 1, bench_target_ns: 10_000, ..VerifyConfig::default() };
+    let classes = |a: &AbiContract| a.params.iter().map(|p| p.class.clone()).collect::<Vec<_>>();
+
+    // &[u8]: the JIT's own code, called as (pointer, length), is the baseline
+    let (u, id) = slot("sum");
+    let baseline = build(u, id);
+    let d = slot_dossier(u, id).expect("a slice fn is keyed");
+    assert_eq!(classes(&d.abi), vec![AbiClass::Buf { elem: Elem::U8, mutable: false }, AbiClass::LenOf(0)]);
+    assert_eq!((d.abi.params[0].reg.as_str(), d.abi.params[1].reg.as_str()), (p0, p1));
+    let prompt = d.render_prompt(None);
+    assert!(prompt.contains(&format!("`arg0_ptr` in {} (data pointer), `arg0_len` in {}", p0, p1)) && prompt.contains("fn sum(xs: &[u8])"), "{}", prompt);
+    assert!(d.abi.verifiable());
+    let cases = generate_cases(&d.abi, &[], quick.fuzz_cases, quick.seed);
+    verify_and_bench_candidate(sum_u8(0), &d.abi, baseline, &cases, &[], &quick).unwrap_or_else(|f| panic!("refused: {}", f));
+    assert!(verify_and_bench_candidate(sum_u8(1), &d.abi, baseline, &cases, &[], &quick).is_err(), "a read past the slice");
+
+    // &mut [u32]: what it writes is compared
+    let (u, id) = slot("flip");
+    let baseline = build(u, id);
+    let d = slot_dossier(u, id).unwrap();
+    assert_eq!(classes(&d.abi), vec![AbiClass::Buf { elem: Elem::U32, mutable: true }, AbiClass::LenOf(0), AbiClass::Int { bits: 32, signed: false }]);
+    #[cfg(target_arch = "aarch64")]
+    let (good, bad) = ("cbz x1, 2f\n1:\nldr w3, [x0]\neor w3, w3, w2\nstr w3, [x0], #4\nsubs x1, x1, #1\nb.ne 1b\n2:\nret\n", "ret\n");
+    #[cfg(not(target_arch = "aarch64"))]
+    let (good, bad) = ("test rsi, rsi\njz 2f\n1:\nxor dword ptr [rdi], edx\nadd rdi, 4\nsub rsi, 1\njnz 1b\n2:\nret\n", "ret\n");
+    let cases = generate_cases(&d.abi, &[], quick.fuzz_cases, quick.seed);
+    verify_and_bench_candidate(good, &d.abi, baseline, &cases, &[], &quick).unwrap_or_else(|f| panic!("refused: {}", f));
+    assert!(matches!(verify_and_bench_candidate(bad, &d.abi, baseline, &cases, &[], &quick), Err(VerifyFailure::OutputMismatch { .. })));
+
+    // two slices and a scalar; &str is bytes
+    let (u, id) = slot("text");
+    let abi = slot_facts(u, id).unwrap().abi;
+    assert_eq!(classes(&abi)[..4], [AbiClass::Buf { elem: Elem::I64, mutable: false }, AbiClass::LenOf(0), AbiClass::Buf { elem: Elem::U8, mutable: false }, AbiClass::LenOf(2)]);
+    assert_eq!(abi.params[4].name, "arg2");
+    let same_len = generate_cases(&abi, &[], 0, 1).iter().filter(|c| c.args[1] == c.args[3]).count();
+    assert!(same_len >= verify::EDGE_LENS.len(), "both slices also get one length");
+
+    for refused in ["no_mut_str", "no_bools", "no_nest", "no_ret", "too_many"] {
+        let (u, id) = slot(refused);
+        assert!(slot_facts(u, id).is_none(), "{} is not keyed", refused);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------- 11. the semantic key
+
+#[test]
+fn superopt_key_ignores_comments_and_layout_and_follows_meaning() {
+    isolated_test!(superopt_key_ignores_comments_and_layout_and_follows_meaning);
+    crate::borrowck::lazy::disable_gandalf();
+    let root = scratch("sem");
+    let key = |name: &str, f: &str| {
+        let (u, id) = unit_at(&root.join(name), "sem", &format!("#![no_std]\n{}", f), "f");
+        slot_facts(u, id).unwrap().key
+    };
+    let base = key("base", "pub fn f(a: u32, b: u32) -> u32 { a ^ b }\n");
+    let commented = key("commented", "// moved down\n\n\n/* a block */\n/// Documented.\npub fn f(\n    a: u32, // first\n    b: u32 // second\n) -> u32 {\n\n    // what it does\n    a   ^ /* here */ b\n}\n");
+    assert_eq!(commented, base, "comments, blank lines and layout are not the fn");
+    assert_ne!(key("operator", "pub fn f(a: u32, b: u32) -> u32 { a & b }\n"), base);
+    let sub = key("sub", "pub fn f(a: u32, b: u32) -> u32 { a - b }\n");
+    assert_ne!(key("swapped", "pub fn f(b: u32, a: u32) -> u32 { a - b }\n"), sub, "the same body and ABI compute something else");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn folded_external_constant_participates_in_the_slot_key() {
+    isolated_test!(folded_external_constant_participates_in_the_slot_key);
+    crate::borrowck::lazy::disable_gandalf();
+    let root = scratch("folded");
+    let key = |name: &str, n: u64| {
+        let src = format!("#![no_std]\nconst MASK: u64 = {n};\npub fn f(x: u64) -> u64 {{ x ^ MASK }}\n");
+        let (u, id) = unit_at(&root.join(name), "folded", &src, "f");
+        build(u, id);
+        slot_facts(u, id).expect("a lowered leaf must have a durable digest").key
+    };
+    let a = key("original", 7);
+    assert_eq!(a, key("unchanged", 7));
+    assert_ne!(a, key("edited", 9));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn watchdog_recovers_from_a_loop_and_allows_the_next_call() {
+    #[cfg(any(target_vendor = "apple", all(target_os = "linux", target_arch = "x86_64")))]
+    if !crate::test_child::run_alone_within(module_path!(), "watchdog_recovers_from_a_loop_and_allows_the_next_call", 45) { return; }
+    let abi = sum_u8_abi();
+    let baseline = base_sum_u8 as extern "C" fn(*const u8, usize) -> u64 as usize as u64;
+    let cfg = VerifyConfig { min_speedup: 0.0, bench_rounds: 1, bench_target_ns: 10_000, ..VerifyConfig::default() };
+    let cases = generate_cases(&abi, &[], 0, cfg.seed);
+    let spin = if cfg!(target_arch = "aarch64") { "1:\nb 1b\n" } else { "1:\njmp 1b\n" };
+    let run = |asm| verify_and_bench_candidate(asm, &abi, baseline, &cases, &[], &cfg);
+    assert_eq!(run(spin).unwrap_err(), VerifyFailure::Timeout { case_idx: 0 });
+    run(sum_u8(0)).expect("the next session can still use the trampoline");
+}
+
+#[cfg(unix)]
+#[test]
+fn refinement_keeps_the_fastest_verified_candidate_and_the_full_ledger() {
+    isolated_test!(refinement_keeps_the_fastest_verified_candidate_and_the_full_ledger);
+    let d = dossier_for("sum", "fn sum(xs: &[u32]) -> u64", sum_u32_abi());
+    let cfg = RepairConfig {
+        verify: VerifyConfig { min_speedup: 0.0, bench_rounds: 3, bench_target_ns: 100_000, ..VerifyConfig::default() },
+        max_repair_rounds: 1, refine_rounds: 3, dir: None,
+    };
+    let cases = generate_cases(&d.abi, &[], 0, cfg.verify.seed);
+    let base = base_sum_u32 as extern "C" fn(*const u32, usize) -> u64 as usize as u64;
+    let (slow, fast) = (sum_u32_scalar(true), sum_u32_fast(false));
+    for last in [&slow, &sum_u32_fast(true)] {
+        let oracle = ScriptOracle::new(&["bad_op\n", &slow, &fast, last]);
+        let entry = superopt_with_repair(&oracle, &d, base, &cases, &[], &cfg).unwrap();
+        assert_eq!(entry.asm_source, fast);
+        let asked = oracle.told.lock().unwrap();
+        assert_eq!(asked.len(), 4);
+        assert!(asked[0].1.contains("O3 measured") && asked[0].1.contains("ns/elem"));
+        let prompt = &asked[3].1;
+        for needle in ["Round 1 refused", "bad_op", "Round 2 new best", "Round 3 new best", "Fastest verified candidate", fast.trim()] {
+            assert!(prompt.contains(needle), "missing {needle} from the refinement prompt");
+        }
+    }
+}
+
+#[test]
+fn adversarial_cases_cover_all_lengths_and_valid_strings() {
+    let abi = AbiContract::host(&[
+        ("a", "&str", AbiClass::Buf { elem: Elem::U8, mutable: false }), ("n", "usize", AbiClass::LenOf(0)),
+        ("b", "&[u8]", AbiClass::Buf { elem: Elem::U8, mutable: false }), ("m", "usize", AbiClass::LenOf(2)),
+        ("out", "&mut [u8]", AbiClass::Buf { elem: Elem::U8, mutable: true }), ("k", "usize", AbiClass::LenOf(4)),
+    ], None, vec![]).unwrap();
+    let cases = generate_cases(&abi, &[], 64, 42);
+    let mut widths = [false; 5];
+    for c in &cases {
+        let VerifyArg::Buf(b) = &c.args[0] else { panic!("first buffer must have storage") };
+        assert_eq!(c.args[1], VerifyArg::Int(b.len() as u64));
+        for ch in std::str::from_utf8(b).unwrap().chars() { widths[ch.len_utf8()] = true; }
+        assert!(matches!(c.args[4], VerifyArg::Buf(_)));
+    }
+    assert!(widths[1..].iter().all(|&b| b));
+    for n in (0..=65).chain([127, 128, 129, 255, 256, 257, 1024, 4096]) {
+        assert!(cases.iter().any(|c| c.args[1] == VerifyArg::Int(n)), "missing length {n}");
+    }
+    assert!(cases.iter().any(|c| c.args[2] == VerifyArg::Alias(0) && c.args[1] == c.args[3]));
 }

@@ -1,6 +1,6 @@
 //! Heap accounting by subsystem (RELAX_MEM_REPORT=1): which part of the compiler holds the
 //! process's memory. Off (the default) the global allocator is the system allocator plus one
-//! relaxed load per call. On, every block carries a 16-byte header with the subsystem tag of
+//! relaxed load per call. On, every block carries an aligned 8-byte header with the subsystem tag of
 //! the thread that allocated it (`tag` guards set it around parsing, type checking, lowering,
 //! ...), and per-tag live / peak / allocated byte counters are kept; the report also gives the
 //! tag split at the moment of the overall heap peak, the process RSS and the malloc
@@ -177,11 +177,9 @@ pub fn tagged<R>(t: Tag, f: impl FnOnce() -> R) -> R {
 struct Ctr {
     live: AtomicI64,
     peak: AtomicI64,
-    gross: AtomicU64,
-    n: AtomicU64,
 }
 
-const CTR0: Ctr = Ctr { live: AtomicI64::new(0), peak: AtomicI64::new(0), gross: AtomicU64::new(0), n: AtomicU64::new(0) };
+const CTR0: Ctr = Ctr { live: AtomicI64::new(0), peak: AtomicI64::new(0) };
 static CTRS: [Ctr; N_TAGS] = [CTR0; N_TAGS];
 static TOTAL: Ctr = CTR0;
 /// per-tag live bytes at the last overall peak snapshot (taken every 4 MB of new peak)
@@ -189,7 +187,9 @@ static AT_PEAK: [AtomicI64; N_TAGS] = [const { AtomicI64::new(0) }; N_TAGS];
 static AT_PEAK_TOTAL: AtomicI64 = AtomicI64::new(0);
 static SNAP_BUSY: AtomicBool = AtomicBool::new(false);
 
-const HDR: usize = 16;
+// The sampled site occupies four bytes at payload - 8. Keep the tag at
+// byte seven of the allocation even when wider alignment adds padding.
+const HDR: usize = 8;
 
 #[inline(always)]
 fn hdr(align: usize) -> usize {
@@ -200,9 +200,8 @@ fn hdr(align: usize) -> usize {
     }
 }
 
-/// The tag of the block that starts at `block` in a Relax arena (its header's last byte), for an
-/// arena walk (`zone_alloc::compiler_old_census`): `N_TAGS` when accounting is off or the byte is
-/// no tag. A block aligned wider than 16 bytes has its tag further in, so it reads as no tag.
+/// The tag of the block starting at `block` for `zone_alloc::compiler_old_census`.
+/// The arena walk knows the allocation base but not the payload alignment.
 pub fn block_tag(block: usize) -> usize {
     if !on() {
         return N_TAGS;
@@ -211,8 +210,67 @@ pub fn block_tag(block: usize) -> usize {
     t.min(N_TAGS)
 }
 
-/// live blocks per (tag, log2 size class): what kind of allocations a tag holds
-static SIZE_LIVE: [[AtomicI64; 16]; N_TAGS] = [const { [const { AtomicI64::new(0) }; 16] }; N_TAGS];
+// Live bytes and peaks need a single modification order. Allocation totals
+// and size histograms are additive, so only combine them when reporting.
+// A free on a different worker can make an individual bucket negative.
+struct Counts {
+    gross: AtomicU64,
+    n: AtomicU64,
+    sizes: [AtomicI64; 16],
+}
+
+impl Counts {
+    // GlobalAlloc takes nonempty layouts. A zero endpoint denotes
+    // allocation or free. Realloc counts only positive growth as gross.
+    #[inline(always)]
+    fn record(&self, old: usize, new: usize) {
+        if new > old {
+            self.gross.fetch_add((new - old) as u64, Relaxed);
+            self.n.fetch_add(1, Relaxed);
+        }
+        if old != 0 { self.sizes[size_class(old)].fetch_sub(1, Relaxed); }
+        if new != 0 { self.sizes[size_class(new)].fetch_add(1, Relaxed); }
+    }
+}
+
+const STRIPES: usize = 32;
+struct Striped([Counts; STRIPES]);
+
+impl Striped {
+    const EMPTY: Self = Self([const { Counts {
+        gross: AtomicU64::new(0), n: AtomicU64::new(0), sizes: [const { AtomicI64::new(0) }; 16],
+    } }; STRIPES]);
+
+    #[inline(always)]
+    fn current(&self) -> &Counts {
+        &self.0[crate::conc::thread_id() as usize % STRIPES]
+    }
+
+    fn allocated(&self) -> (u64, u64) {
+        self.0.iter().fold((0, 0), |(bytes, n), row| {
+            (bytes + row.gross.load(Relaxed), n + row.n.load(Relaxed))
+        })
+    }
+
+    fn live_blocks(&self, k: usize) -> i64 {
+        self.0.iter().map(|row| row.sizes[k].load(Relaxed)).sum()
+    }
+}
+
+static SIZE_LIVE: [Striped; N_TAGS] = [Striped::EMPTY; N_TAGS];
+
+#[test]
+fn memstat_counts_a_resize_and_free_across_workers() {
+    let counts = Striped::EMPTY;
+    let (a, b) = (&counts.0[0], &counts.0[STRIPES - 1]);
+    a.record(0, 12);
+    b.record(12, 32);
+    assert_eq!(counts.live_blocks(size_class(12)), 0);
+    assert_eq!(counts.live_blocks(size_class(32)), 1);
+    a.record(32, 0);
+    assert_eq!(counts.live_blocks(size_class(32)), 0);
+    assert_eq!(counts.allocated(), (32, 2));
+}
 
 #[inline(always)]
 fn size_class(n: usize) -> usize {
@@ -220,12 +278,9 @@ fn size_class(n: usize) -> usize {
 }
 
 #[inline(always)]
-fn add_block(tag: u8, size: usize, d: i64) {
-    SIZE_LIVE[tag as usize][size_class(size)].fetch_add(d, Relaxed);
-}
-
-#[inline(always)]
-fn add(tag: u8, n: i64) {
+fn account(tag: u8, old: usize, new: usize) {
+    let n = new as i64 - old as i64;
+    SIZE_LIVE[tag as usize].current().record(old, new);
     let l = TL_LIVE.with(|x| {
         let v = x.get() + n;
         x.set(v);
@@ -240,12 +295,8 @@ fn add(tag: u8, n: i64) {
     }
     let c = &CTRS[tag as usize];
     let v = c.live.fetch_add(n, Relaxed) + n;
-    if n > 0 {
-        c.gross.fetch_add(n as u64, Relaxed);
-        c.n.fetch_add(1, Relaxed);
-        if v > c.peak.load(Relaxed) {
-            c.peak.fetch_max(v, Relaxed);
-        }
+    if n > 0 && v > c.peak.load(Relaxed) {
+        c.peak.fetch_max(v, Relaxed);
     }
     let t = TOTAL.live.fetch_add(n, Relaxed) + n;
     if n > 0 && t > TOTAL.peak.load(Relaxed) {
@@ -321,10 +372,9 @@ unsafe impl GlobalAlloc for Counting {
             return b;
         }
         let t = cur();
-        *b.add(h - 1) = t;
+        *b.add(HDR - 1) = t;
         sites::on_alloc(b.add(h), l.size());
-        add(t, l.size() as i64);
-        add_block(t, l.size(), 1);
+        account(t, 0, l.size());
         if TRACK.load(Relaxed) {
             track_alloc(b.add(h), l.size());
         }
@@ -348,10 +398,9 @@ unsafe impl GlobalAlloc for Counting {
             return b;
         }
         let t = cur();
-        *b.add(h - 1) = t;
+        *b.add(HDR - 1) = t;
         sites::on_alloc(b.add(h), l.size());
-        add(t, l.size() as i64);
-        add_block(t, l.size(), 1);
+        account(t, 0, l.size());
         if TRACK.load(Relaxed) {
             track_alloc(b.add(h), l.size());
         }
@@ -408,8 +457,7 @@ impl Counting {
         let h = hdr(l.align());
         let b = p.sub(h);
         sites::on_free(p, l.size());
-        add(*b.add(h - 1), -(l.size() as i64));
-        add_block(*b.add(h - 1), l.size(), -1);
+        account(*b.add(HDR - 1), l.size(), 0);
         System.dealloc(b, Layout::from_size_align_unchecked(l.size() + h, l.align().max(HDR)));
     }
 
@@ -428,16 +476,14 @@ impl Counting {
         }
         let h = hdr(l.align());
         let b = p.sub(h);
-        let t = *b.add(h - 1);
+        let t = *b.add(HDR - 1);
         if l.align() <= HDR {
             let nb = outside_domains(|| System.realloc(b, Layout::from_size_align_unchecked(l.size() + h, HDR), new + h));
             if nb.is_null() {
                 return nb;
             }
             sites::on_realloc(nb.add(h), l.size(), new);
-            add(t, new as i64 - l.size() as i64);
-            add_block(t, l.size(), -1);
-            add_block(t, new, 1);
+            account(t, l.size(), new);
             return nb.add(h);
         }
         let nb = outside_domains(|| System.alloc(Layout::from_size_align_unchecked(new + h, l.align())));
@@ -445,13 +491,11 @@ impl Counting {
             return nb;
         }
         std::ptr::copy_nonoverlapping(p, nb.add(h), l.size().min(new));
-        *nb.add(h - 1) = t;
+        *nb.add(HDR - 1) = t;
         sites::moved(p, nb.add(h));
         sites::on_realloc(nb.add(h), l.size(), new);
         System.dealloc(b, Layout::from_size_align_unchecked(l.size() + h, l.align()));
-        add(t, new as i64 - l.size() as i64);
-        add_block(t, l.size(), -1);
-        add_block(t, new, 1);
+        account(t, l.size(), new);
         nb.add(h)
     }
 }
@@ -703,7 +747,7 @@ pub fn print_tag(label: &str, tag: Tag) {
     if !enabled() { return; }
     let c = &CTRS[tag as usize];
     eprintln!("relax mem: {}: {} live {:.3} MB, peak {:.3} MB, allocated {:.3} MB",
-        label, TAG_NAMES[tag as usize], mbf(c.live.load(Relaxed)), mbf(c.peak.load(Relaxed)), mbf(c.gross.load(Relaxed) as i64));
+        label, TAG_NAMES[tag as usize], mbf(c.live.load(Relaxed)), mbf(c.peak.load(Relaxed)), mbf(SIZE_LIVE[tag as usize].allocated().0 as i64));
 }
 
 /// The report lines (`relax-mem: <label> ...`): process memory, then the tags by live bytes.
@@ -712,6 +756,7 @@ pub fn report(label: &str) -> String {
     let (committed, live, chunks) = crate::zone_alloc::burst_stats();
     let (ccommitted, clive, cchunks) = crate::zone_alloc::compiler_stats();
     let (scommitted, slive, schunks) = crate::zone_alloc::slots_stats();
+    let totals: [_; N_TAGS] = std::array::from_fn(|i| SIZE_LIVE[i].allocated());
     let mut out = format!(
         "relax mem: {}: rss {} MB (peak {} MB; {}); counted heap live {:.0} MB, peak {:.0} MB, {:.0} MB allocated in {} blocks; burst arena: committed {} MB, live {} MB, chunks {}; compiler arena: committed {} MB, live {} MB, chunks {}; slot arena: committed {} MB, live {} MB, chunks {}\n",
         label,
@@ -720,8 +765,8 @@ pub fn report(label: &str) -> String {
         extra,
         mbf(TOTAL.live.load(Relaxed)),
         mbf(TOTAL.peak.load(Relaxed)),
-        mbf(CTRS.iter().map(|c| c.gross.load(Relaxed) as i64).sum()),
-        CTRS.iter().map(|c| c.n.load(Relaxed)).sum::<u64>(),
+        mbf(totals.iter().map(|&(bytes, _)| bytes as i64).sum()),
+        totals.iter().map(|&(_, n)| n).sum::<u64>(),
         mb(committed as u64),
         mb(live as u64),
         chunks,
@@ -740,7 +785,8 @@ pub fn report(label: &str) -> String {
     out.push_str(&format!("relax mem: {}:   {:<12} {:>9} {:>9} {:>9} {:>10} {:>10}\n", label, "tag", "live MB", "@peak MB", "peak MB", "alloc MB", "blocks"));
     for i in ix {
         let c = &CTRS[i];
-        if c.n.load(Relaxed) == 0 {
+        let (bytes, n) = totals[i];
+        if n == 0 {
             continue;
         }
         out.push_str(&format!(
@@ -750,8 +796,8 @@ pub fn report(label: &str) -> String {
             mbf(c.live.load(Relaxed)),
             mbf(AT_PEAK[i].load(Relaxed)),
             mbf(c.peak.load(Relaxed)),
-            mbf(c.gross.load(Relaxed) as i64),
-            c.n.load(Relaxed)
+            mbf(bytes as i64),
+            n
         ));
     }
     // live block counts by size class for the three biggest tags
@@ -760,7 +806,7 @@ pub fn report(label: &str) -> String {
     for &i in big.iter().filter(|&&i| CTRS[i].live.load(Relaxed) > 8 << 20) {
         let row: Vec<String> = (0..16)
             .filter_map(|k| {
-                let n = SIZE_LIVE[i][k].load(Relaxed);
+                let n = SIZE_LIVE[i].live_blocks(k);
                 if n > 0 {
                     Some(format!("<{}:{}k", 1u64 << k, n / 1000))
                 } else {
@@ -790,10 +836,11 @@ pub fn json(label: &str, extra: &[(String, u64)]) -> String {
     let mut first = true;
     for i in 0..N_TAGS {
         let c = &CTRS[i];
-        if c.n.load(Relaxed) == 0 {
+        let (bytes, n) = SIZE_LIVE[i].allocated();
+        if n == 0 {
             continue;
         }
-        let blocks: i64 = SIZE_LIVE[i].iter().map(|x| x.load(Relaxed)).sum();
+        let blocks: i64 = (0..16).map(|k| SIZE_LIVE[i].live_blocks(k)).sum();
         o.push_str(&format!(
             "{}{{\"name\":\"relax.{}\",\"live\":{},\"live_blocks\":{},\"at_heap_peak\":{},\"peak\":{},\"allocated\":{},\"allocations\":{}}}",
             if first { "" } else { "," },
@@ -802,8 +849,8 @@ pub fn json(label: &str, extra: &[(String, u64)]) -> String {
             blocks,
             AT_PEAK[i].load(Relaxed),
             c.peak.load(Relaxed),
-            c.gross.load(Relaxed),
-            c.n.load(Relaxed)
+            bytes,
+            n
         ));
         first = false;
     }
@@ -887,12 +934,18 @@ pub fn tune_malloc() {
     }
 }
 
-/// Returns the malloc allocator's free pages to the system (glibc malloc_trim; macOS zone
-/// pressure relief).
+/// Hand back the calling thread's idle chunks before trimming all heaps.
+pub fn release_unused_heap_pages() {
+    crate::zone_alloc::compiler_hand_back_idle();
+    trim();
+}
+
 /// Trims so far and the clock (ms since start) of the last one (`memory` shows them).
 pub static TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LAST_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Trim the burst, compiler (including slots) and domain arenas, then return
+/// the system allocator's free pages via glibc malloc_trim or macOS zone pressure relief.
 pub fn trim() {
     TRIMS.fetch_add(1, Relaxed);
     LAST_TRIM_MS.store(crate::clock::ms_since_start() as u64, Relaxed);
@@ -946,8 +999,9 @@ mod sites {
     #[cfg(target_os = "linux")]
     const DEPTH: usize = 28;
     const N: usize = 1 << 16;
-    /// the site id lives in the 4 header bytes before the tag byte's word
-    const OFF: usize = 8;
+    /// The aligned site word ends before the tag for ordinary blocks.
+    /// On wider blocks it is in the padding following the tag.
+    const OFF: usize = super::HDR;
 
     static IV: AtomicI64 = AtomicI64::new(-1);
     #[cfg(target_os = "linux")]

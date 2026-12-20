@@ -1,6 +1,13 @@
 //! Deterministic developer workloads. Each checksum consumes the computed output.
 use std::hint::black_box;
 
+pub(super) fn next(x: &mut u64) -> u64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    *x
+}
+
 fn fold(h: u64, word: u64) -> u64 {
     h.rotate_left(11).wrapping_add(word).wrapping_mul(0x9e3779b185ebca87)
 }
@@ -411,7 +418,7 @@ pub fn crdt_log_fold() -> u64 {
     // Each replica keeps a causal head; a merge optionally observes one other head.
     let mut heads = [N; 16];
     for i in 0..N {
-        let bits = super::next(&mut rng);
+        let bits = next(&mut rng);
         let actor = bits as usize & 15;
         let other = (bits >> 8) as usize & 15;
         let mut clock = 0;

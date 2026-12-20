@@ -440,8 +440,14 @@ impl Plan {
 
     pub fn skips(&self, root: &str, test: bool, path: &str) -> bool {
         self.crates.iter().position(|c| c.root == root && c.cfg.holds("test") == test).is_some_and(|ci| {
-            let key = (ci, path.to_owned());
-            ci >= self.image.eager_prefix && self.indexed.contains(&key) && !self.reached.contains(&key)
+            if ci < self.image.eager_prefix { return false; }
+            let mut key = (ci, path.to_owned());
+            // A carried CodeDB index uses VFS paths. A #[path] join can still contain "..".
+            if !self.indexed.contains(&key) {
+                key.1 = crate::vfs::normalize_path(path);
+                if key.1 == path || !self.indexed.contains(&key) { return false; }
+            }
+            !self.reached.contains(&key)
         })
     }
 
@@ -635,7 +641,7 @@ fn discover_crate(c: &PreCrate, ci: usize, context: &crate::source_context::Cont
             continue;
         }
         let source = context.read_source(&path).ok();
-        let hash = source.as_ref().map(|source| crate::crate_image::file_hash(&path, &source.src));
+        let hash = source.as_ref().map(|source| source.hash_for(&path));
         let scan = source.and_then(|source| scan_text_mode(&path, &dir, &module, &c.name, c.edition, &c.cfg, (&source.src).into(), context, true)).map(Arc::new);
         let parameters = BTreeSet::new();
         let mut opaque = Vec::new();

@@ -87,10 +87,12 @@ impl<K, V, S> HashMap<K, V, S> {
 }
 
 impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
+    #[inline]
     fn hash_of<Q: Hash + ?Sized>(&self, k: &Q) -> u64 {
         self.hash_builder.hash_one(k)
     }
 
+    #[inline]
     fn find<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
@@ -122,17 +124,24 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         self.table.shrink_to(min_capacity, &|kv: &(K, V)| hb.hash_one(&kv.0));
     }
 
+    #[inline]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let hash = self.hash_of(&key);
         if let Some(i) = self.table.find(hash, |kv: &(K, V)| kv.0 == key) {
             return Entry::Occupied(OccupiedEntry { table: &mut self.table, index: i, key: Some(key) });
         }
-        let hb = &self.hash_builder;
-        self.table.reserve(1, &|kv: &(K, V)| hb.hash_one(&kv.0));
+        self.entry_vacant(hash, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn entry_vacant(&mut self, hash: u64, key: K) -> Entry<'_, K, V> {
+        if self.len() == self.capacity() { self.reserve(1); }
         let slot = self.table.find_insert_slot(hash);
         Entry::Vacant(VacantEntry { table: &mut self.table, hash, slot, key })
     }
 
+    #[inline]
     pub fn get<Q: ?Sized + Hash + Eq>(&self, k: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -163,6 +172,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         self.find(k).is_some()
     }
 
+    #[inline]
     pub fn get_mut<Q: ?Sized + Hash + Eq>(&mut self, k: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -360,6 +370,7 @@ pub struct OccupiedError<'a, K: 'a, V: 'a> {
 }
 
 impl<'a, K, V> Entry<'a, K, V> {
+    #[inline]
     pub fn or_insert(self, default: V) -> &'a mut V {
         match self {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -429,6 +440,7 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     pub fn get_mut(&mut self) -> &mut V {
         unsafe { &mut self.table.get_mut(self.index).1 }
     }
+    #[inline]
     pub fn into_mut(self) -> &'a mut V {
         let table: &'a mut RawTable<(K, V)> = self.table;
         unsafe { &mut table.get_mut(self.index).1 }

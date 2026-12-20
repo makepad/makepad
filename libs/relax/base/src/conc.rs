@@ -47,6 +47,11 @@ impl<K: Hash + Eq, V: Clone> ShardMap<K, V> {
         self.shard(&k).write().unwrap_or_else(|e| e.into_inner()).insert(k, v);
     }
 
+    /// Concurrent publishers of a single identity agree on its first value.
+    pub fn insert_first(&self, k: K, v: V) -> V {
+        self.shard(&k).write().unwrap_or_else(|e| e.into_inner()).entry(k).or_insert(v).clone()
+    }
+
     pub fn clear(&self) {
         for s in self.shards.iter() {
             s.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -416,13 +421,17 @@ impl<K: Hash + Eq, V: Clone> MemoMap<K, V> {
     }
 
     #[inline]
-    fn find(&self, k: &K) -> Option<&V> {
-        let h = Self::hash_of(k);
+    fn find<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<&V> where K: std::borrow::Borrow<Q> {
+        self.find_hashed(k, Self::hash_of(k))
+    }
+
+    #[inline]
+    fn find_hashed<Q: Eq + ?Sized>(&self, k: &Q, h: u64) -> Option<&V> where K: std::borrow::Borrow<Q> {
         let t = unsafe { &*self.table.load(std::sync::atomic::Ordering::Acquire) };
         let mut p = t.buckets[self.bucket(h)].load(std::sync::atomic::Ordering::Acquire);
         while !p.is_null() {
             let n = unsafe { &*p };
-            if n.hash == h && n.key == *k {
+            if n.hash == h && n.key.borrow() == k {
                 return Some(&n.val);
             }
             p = n.next;
@@ -432,6 +441,12 @@ impl<K: Hash + Eq, V: Clone> MemoMap<K, V> {
 
     #[inline]
     pub fn get(&self, k: &K) -> Option<V> {
+        self.get_by(k)
+    }
+
+    /// Probe with the same hash and equality as the owned key, without allocating a key.
+    #[inline]
+    pub fn get_by<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<V> where K: std::borrow::Borrow<Q> {
         self.find(k).cloned()
     }
 
@@ -486,7 +501,7 @@ impl<K: Hash + Eq, V: Clone> MemoMap<K, V> {
         let b = self.bucket(h);
         let s = self.stripe_of_bucket(b);
         let _l = self.locks[s].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(x) = self.find(&k) {
+        if let Some(x) = self.find_hashed(&k, h) {
             return x.clone();
         }
         let t = unsafe { &*self.table.load(std::sync::atomic::Ordering::Acquire) };
@@ -505,7 +520,7 @@ impl<K: Hash + Eq, V: Clone> MemoMap<K, V> {
         let b = self.bucket(h);
         let s = self.stripe_of_bucket(b);
         let _l = self.locks[s].lock().unwrap_or_else(|e| e.into_inner());
-        if self.find(&k).is_some_and(keep) {
+        if self.find_hashed(&k, h).is_some_and(keep) {
             return;
         }
         let t = unsafe { &*self.table.load(std::sync::atomic::Ordering::Acquire) };
@@ -872,6 +887,17 @@ impl<T> AppendVec<T> {
         self.len.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// With `grow` held, publish only the next chunk in the contiguous prefix.
+    /// The box still owns the allocation if the reservation callback panics.
+    fn alloc_chunk(&self, ci: usize, fresh: impl FnOnce(*mut u8, usize)) -> *mut T {
+        debug_assert!(ci == 0 || !self.chunks[ci - 1].load(Ordering::Relaxed).is_null());
+        let mut chunk = Box::<[T]>::new_uninit_slice(AV_CHUNK);
+        fresh(chunk.as_mut_ptr().cast(), AV_CHUNK * std::mem::size_of::<T>());
+        let ptr = Box::into_raw(chunk) as *mut T;
+        self.chunks[ci].store(ptr, Ordering::Release);
+        ptr
+    }
+
     /// Makes room for entries up to index `upto` (allocating their chunks now); `fresh(ptr,
     /// bytes)` sees each chunk allocated here (a caller about to fill many: prefault it).
     pub fn reserve(&self, upto: usize, fresh: impl Fn(*mut u8, usize)) {
@@ -881,11 +907,7 @@ impl<T> AppendVec<T> {
         let last = upto.saturating_sub(1) >> AV_BITS;
         for ci in (self.len.load(Ordering::Relaxed) >> AV_BITS)..=last.min(self.chunks.len().saturating_sub(1)) {
             if self.chunks[ci].load(Ordering::Relaxed).is_null() {
-                let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(AV_CHUNK);
-                unsafe { v.set_len(AV_CHUNK) };
-                let c = Box::into_raw(v.into_boxed_slice()) as *mut T;
-                fresh(c as *mut u8, AV_CHUNK * std::mem::size_of::<T>());
-                self.chunks[ci].store(c, Ordering::Release);
+                self.alloc_chunk(ci, &fresh);
             }
         }
     }
@@ -900,10 +922,7 @@ impl<T> AppendVec<T> {
         let mut c = self.chunks[ci].load(Ordering::Relaxed);
         if c.is_null() {
             let _k = self.heap.enter();
-            let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(AV_CHUNK);
-            unsafe { v.set_len(AV_CHUNK) };
-            c = Box::into_raw(v.into_boxed_slice()) as *mut T;
-            self.chunks[ci].store(c, Ordering::Release);
+            c = self.alloc_chunk(ci, |_, _| {});
         }
         unsafe { c.add(i & (AV_CHUNK - 1)).write(v) };
         self.len.store(i + 1, Ordering::Release);
@@ -931,9 +950,7 @@ impl<T> AppendVec<T> {
             let _k = self.heap.enter();
             for ci in (first >> AV_BITS)..=(last >> AV_BITS) {
                 if self.chunks[ci].load(Ordering::Relaxed).is_null() {
-                    let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(AV_CHUNK);
-                    unsafe { v.set_len(AV_CHUNK) };
-                    self.chunks[ci].store(Box::into_raw(v.into_boxed_slice()) as *mut T, Ordering::Release);
+                    self.alloc_chunk(ci, |_, _| {});
                 }
             }
         }
@@ -1017,11 +1034,11 @@ impl<T> std::ops::IndexMut<usize> for AppendVec<T> {
 impl<T> Drop for AppendVec<T> {
     fn drop(&mut self) {
         let n = *self.len.get_mut();
+        // Reservations can run past len. All growth publishes in order, even
+        // on unwind, so the first null ends the prefix of allocated chunks.
         for (ci, c) in self.chunks.iter_mut().enumerate() {
             let p = *c.get_mut();
-            if p.is_null() {
-                continue;
-            }
+            if p.is_null() { break; }
             let live = n.saturating_sub(ci * AV_CHUNK).min(AV_CHUNK);
             unsafe {
                 for i in 0..live {
@@ -1151,6 +1168,27 @@ mod tests {
         // single inserts land in the same stripes and see the batch's keys
         assert!(!map.insert_if_absent_hashed(Map::hash_key(&5), 5, 9));
         assert!(map.insert_if_absent_hashed(Map::hash_key(&20_001), 20_001, 1));
+    }
+
+    #[test]
+    fn append_vec_reservations_keep_a_contiguous_prefix_on_unwind() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let v = AppendVec::<Counted>::with_capacity(8 * AV_CHUNK);
+        v.push(Counted { key: 0, drops: drops.clone() });
+        let calls = AtomicUsize::new(0);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            v.reserve(4 * AV_CHUNK, |_, _| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 1 { panic!("interrupted reservation"); }
+            });
+        }));
+        assert!(failed.is_err());
+        let prefix = |n| v.chunks.iter().enumerate().all(|(i, c)| c.load(Ordering::Relaxed).is_null() == (i >= n));
+        assert!(prefix(2));
+        v.reserve(4 * AV_CHUNK, |_, _| {});
+        assert!(prefix(4));
+        assert_eq!(v.len(), 1);
+        drop(v);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]

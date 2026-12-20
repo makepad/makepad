@@ -5,8 +5,6 @@ use relax_backend::{passes, rir::*};
 
 const U64: IntTy = IntTy { bits: 64, signed: false };
 const U32: IntTy = IntTy { bits: 32, signed: false };
-const I32: IntTy = IntTy { bits: 32, signed: true };
-const U8: IntTy = IntTy { bits: 8, signed: false };
 
 fn push(f: &mut Func, b: u32, i: Inst) {
     f.blocks[b as usize].insts.push(i);
@@ -141,6 +139,8 @@ fn combine_rotates_handles_loop_carried_vreg_and_rejects_redef() {
 #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
 #[test]
 fn arm64_bit_not_op_emits_bic_orn_eon_and_rejects_i32() {
+    const I32: IntTy = IntTy { bits: 32, signed: true };
+    const U8: IntTy = IntTy { bits: 8, signed: false };
     let build_pair = |ty: IntTy, op: IOp, swap: bool| -> Func {
         let mut f = Func::new("bit_not_op".into(), 0);
         let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));

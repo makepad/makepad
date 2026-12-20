@@ -21,6 +21,7 @@
 
 use super::*;
 use super::mono_fold::is_fold_safe_ty;
+use std::fmt::Write as _;
 use crate::jit::{drop_plan_glue, drop_plan_id, is_drop_plan_glue, DropPlanId, GLUE_DROP, GLUE_DROP_PLAN_BASE};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,8 +30,9 @@ use std::sync::Arc;
 const FLATTEN_MAX_DEPTH: u32 = 8;
 /// A field is flattened into its parent's steps only when it drops in at most this many.
 const FLATTEN_MAX_STEPS: usize = 2;
-/// Arrays up to this length are planned (the drop ladder is unrolled, as glue.rs does).
-const ARRAY_MAX: u64 = 32;
+/// Arrays up to this length are planned, their drop ladder unrolled; the glue of a longer one
+/// is a loop (glue.rs).
+pub(super) const ARRAY_MAX: u64 = 32;
 /// How deep plans nest while one is built (types nest no deeper in practice).
 const BUILD_MAX_DEPTH: u32 = 64;
 
@@ -150,6 +152,7 @@ pub struct DropPlanTable {
 #[derive(Default)]
 struct DropPlanTableInner {
     plans: Vec<Arc<DropPlan>>,
+    text: Vec<Option<PlanText>>,
     by_plan: crate::fxhash::HashMap<Arc<DropPlan>, DropPlanId>,
     /// a fold-safe type's canonical drop glue key (canonicalize_drop_glue)
     by_ty: crate::fxhash::HashMap<TyId, FnKey>,
@@ -166,20 +169,20 @@ impl DropPlanTable {
 
     /// `plan`'s index: the one an equal plan has, else a new one.
     pub fn intern(&self, plan: DropPlan) -> DropPlanId {
-        if let Some(&id) = self.read().by_plan.get(&plan) {
-            return id;
-        }
         let _s = crate::zone_alloc::slots();
+        let plan = Arc::new(plan);
         let mut w = self.write();
-        if let Some(&id) = w.by_plan.get(&plan) {
-            return id;
+        let DropPlanTableInner { plans, by_plan, .. } = &mut *w;
+        match by_plan.entry(plan) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let id = DropPlanId(plans.len() as u32);
+                assert!(id.0 < GLUE_DROP_PLAN_BASE, "drop plan index overflow");
+                plans.push(e.key().clone());
+                e.insert(id);
+                id
+            }
         }
-        let id = DropPlanId(w.plans.len() as u32);
-        assert!(id.0 < GLUE_DROP_PLAN_BASE, "drop plan index overflow");
-        let plan = Arc::new(plan.clone());
-        w.plans.push(plan.clone());
-        w.by_plan.insert(plan, id);
-        id
     }
 
     pub fn get(&self, id: DropPlanId) -> DropPlan {
@@ -402,17 +405,29 @@ pub(crate) fn live_glue_key(u: &Unit, ty: TyId) -> Option<FnKey> {
 }
 
 fn build_d(u: &Unit, ty: TyId, depth: u32) -> Option<DropPlan> {
-    if u.size_overflows(ty) || u.is_too_big(ty) || u.tcx.is_coroutine(ty) {
-        return None;
-    }
+    // Only plan candidates need a layout. Laying out a closure can type-check its body.
+    let fits = || !u.size_overflows(ty) && !u.is_too_big(ty);
     let unwind = u.prog.session.options.unwind;
     let tys = &u.tcx.tys;
     match tys.kind(ty).clone() {
         TyKind::Adt(d, args, _) => {
-            let adt = u.tcx.adts.get(&d)?.clone();
+            let adt = u.tcx.adts.get(&d)?;
             if adt.tag_pin().is_some() {
                 return None;
             }
+            let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+            let field = |vi: u32, fi: usize| tys.erase_regions(u.tcx.field_ty(&u.prog, env, d, vi, fi as u32, tys.list(args)));
+            // A lone unshared destructor keeps its own glue. Even a field that later folds
+            // to unit glue needs the ordinary walk for its child plans and memo entries.
+            if u.tcx.lang_items.get(LangItem::Drop).is_some()
+                && u.tcx.adt_destructor(d).is_some_and(|dt| !super::mono_fold::may_fold_destructor(u, dt.did))
+                && (adt.is_union || !adt.variants.iter().enumerate().any(|(vi, v)| {
+                    (0..v.fields.len()).any(|fi| u.needs_drop_glue(field(vi as u32, fi)))
+                }))
+            {
+                return None;
+            }
+            if !fits() { return None; }
             let (user_drop, folded) = match user_drop_of(u, d, ty, unwind).ok()? {
                 Some((ud, folded)) => (Some(ud), folded),
                 None => (None, false),
@@ -426,12 +441,10 @@ fn build_d(u: &Unit, ty: TyId, depth: u32) -> Option<DropPlan> {
                 return finish(DropPlan::Flat { user_drop, steps: Vec::new() });
             }
             let l = u.layout_of(ty);
-            let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
-            let field = |vi: u32, fi: usize| u.tcx.field_ty(&u.prog, env, d, vi, fi as u32, tys.list(args));
             if !adt.is_enum {
                 let mut steps = Vec::new();
                 for fi in 0..adt.variants[0].fields.len() {
-                    let ft = tys.erase_regions(field(0, fi));
+                    let ft = field(0, fi);
                     if !u.needs_drop_glue(ft) {
                         continue;
                     }
@@ -471,7 +484,7 @@ fn build_d(u: &Unit, ty: TyId, depth: u32) -> Option<DropPlan> {
                     for vi in 0..adt.variants.len() as u32 {
                         let steps = variant_steps(vi)?;
                         if !steps.is_empty() {
-                            variants.push((variant_key(u, l, &adt, vi)?.signed_value() as u128, steps));
+                            variants.push((variant_key(u, l, adt, vi)?.signed_value() as u128, steps));
                         }
                     }
                     variants.sort_by_key(|v| v.0);
@@ -503,7 +516,7 @@ fn build_d(u: &Unit, ty: TyId, depth: u32) -> Option<DropPlan> {
                 }
             }
         }
-        TyKind::Tuple(v) => {
+        TyKind::Tuple(v) if fits() => {
             let l = u.layout_of(ty);
             let mut steps = Vec::new();
             for (i, ft) in tys.list(v).iter().enumerate() {
@@ -511,7 +524,7 @@ fn build_d(u: &Unit, ty: TyId, depth: u32) -> Option<DropPlan> {
             }
             Some(DropPlan::Flat { user_drop: None, steps })
         }
-        TyKind::Array(e, n) => {
+        TyKind::Array(e, n) if fits() => {
             let n = n.try_to_target_usize(tys)?;
             let e = tys.erase_regions(e);
             if n == 0 || !u.needs_drop_glue(e) {
@@ -525,8 +538,6 @@ fn build_d(u: &Unit, ty: TyId, depth: u32) -> Option<DropPlan> {
             let stride = crate::layout::round_up(el.size, el.align);
             Some(DropPlan::Flat { user_drop: None, steps: vec![DropStep { off: 0, callee, may_unwind: unwind && u.drop_may_unwind(e), packed_copy: None, count: n as u32, stride }] })
         }
-        // closures read their capture storage (a type check of their body) and coroutines
-        // their suspension state: their own glue
         _ => None,
     }
 }
@@ -703,52 +714,104 @@ fn niche_in_range(f: &mut Func, b: u32, p: VReg, off: u32, bytes: u8, signed: bo
 
 // ---------------------------------------------------------------- names, types, digests
 
+/// Shared subplans print the same types many times. Keep the exact digest input
+/// with the front that owns the type IDs, and bypass it after a source edit.
+fn type_text(u: &Unit, t: TyId, out: &mut String) {
+    if u.staging || u.prog.has_edit_versions() {
+        out.push_str(&crate::syms::stable_ty(u, t));
+        return;
+    }
+    let names = u.front.drop_type_names.get_or_init(|| crate::conc::MemoMap::with_bits(12));
+    if names.with(&t, |name| out.push_str(name)).is_none() {
+        let name = crate::syms::stable_ty(u, t);
+        out.push_str(&name);
+        names.insert_first(t, Arc::from(name));
+    }
+}
+
+const TEXT_MAX_DEPTH: u32 = 64;
+
+struct PlanText {
+    text: Arc<str>,
+    digest: u64,
+    height: u32,
+}
+
+/// A wire tree numbers its children in decode order. Only the owner assigns unit IDs.
+#[derive(Clone, Copy)]
+enum PlanSource<'a> {
+    Wire(&'a [DropPlan]),
+    Cached(&'a std::cell::Cell<u32>),
+    Uncached,
+}
+
+fn child_text(u: &Unit, source: PlanSource<'_>, id: DropPlanId, out: &mut String, depth: u32) {
+    match source {
+        PlanSource::Wire(plans) => return plan_text(u, source, &plans[id.0 as usize], out, depth),
+        PlanSource::Cached(deepest) => {
+            // A cached subtree is interchangeable only if it cannot move the ellipsis.
+            let table = u.drop_plans.read();
+            if let Some(Some(saved)) = table.text.get(id.0 as usize) {
+                if depth + saved.height <= TEXT_MAX_DEPTH {
+                    deepest.set(deepest.get().max(depth + saved.height));
+                    out.push_str(&saved.text);
+                    return;
+                }
+            }
+            deepest.set(deepest.get().max(depth));
+        }
+        PlanSource::Uncached => {}
+    }
+    plan_text(u, source, &u.drop_plans.get_arc(id), out, depth);
+}
+
 /// A key as text that is the same in every run (syms.rs stable_fn_name's parts).
-fn key_text(u: &Unit, k: &FnKey, out: &mut String, depth: u32) {
+fn key_text(u: &Unit, source: PlanSource<'_>, k: &FnKey, out: &mut String, depth: u32) {
     match k {
         FnKey::Inst(d, args) => {
             out.push_str(&u.prog.def_path(*d));
             for t in args {
                 out.push(',');
-                out.push_str(&crate::syms::stable_ty(u, *t));
+                type_text(u, *t, out);
             }
         }
         FnKey::Glue(g, _) if is_drop_plan_glue(*g) => {
             out.push_str("plan{");
-            plan_text(u, &u.drop_plans.get_arc(drop_plan_id(*g)), out, depth + 1);
+            child_text(u, source, drop_plan_id(*g), out, depth + 1);
             out.push('}');
         }
         FnKey::Glue(g, t) => {
-            out.push_str(&format!("glue{}:{}", g, crate::syms::stable_ty(u, *t)));
+            write!(out, "glue{g}:").unwrap();
+            type_text(u, *t, out);
         }
-        k => out.push_str(&format!("{k:?}")),
+        k => write!(out, "{k:?}").unwrap(),
     }
 }
 
-fn steps_text(u: &Unit, steps: &[DropStep], out: &mut String, depth: u32) {
+fn steps_text(u: &Unit, source: PlanSource<'_>, steps: &[DropStep], out: &mut String, depth: u32) {
     for s in steps {
-        out.push_str(&format!("[{}+{}x{} m{} p{:?} ", s.off, s.stride, s.count, s.may_unwind as u8, s.packed_copy));
+        write!(out, "[{}+{}x{} m{} p{:?} ", s.off, s.stride, s.count, s.may_unwind as u8, s.packed_copy).unwrap();
         match &s.callee {
             DropCallee::Plan(id) => {
                 out.push_str("plan{");
-                plan_text(u, &u.drop_plans.get_arc(*id), out, depth + 1);
+                child_text(u, source, *id, out, depth + 1);
                 out.push('}');
             }
-            DropCallee::Key(k) => key_text(u, k, out, depth),
+            DropCallee::Key(k) => key_text(u, source, k, out, depth),
         }
         out.push(']');
     }
 }
 
-fn plan_text(u: &Unit, plan: &DropPlan, out: &mut String, depth: u32) {
-    if depth > 64 {
+fn plan_text(u: &Unit, source: PlanSource<'_>, plan: &DropPlan, out: &mut String, depth: u32) {
+    if depth > TEXT_MAX_DEPTH {
         out.push('…');
         return;
     }
     let user = |ud: &Option<UserDrop>, out: &mut String| {
         if let Some(ud) = ud {
-            out.push_str(&format!("user m{} ", ud.may_unwind as u8));
-            key_text(u, &ud.key, out, depth);
+            write!(out, "user m{} ", ud.may_unwind as u8).unwrap();
+            key_text(u, source, &ud.key, out, depth);
             out.push(';');
         }
     };
@@ -756,31 +819,31 @@ fn plan_text(u: &Unit, plan: &DropPlan, out: &mut String, depth: u32) {
         DropPlan::Flat { user_drop, steps } => {
             out.push_str("flat ");
             user(user_drop, out);
-            steps_text(u, steps, out, depth);
+            steps_text(u, source, steps, out, depth);
         }
         DropPlan::Enum { user_drop, kind } => {
             out.push_str("enum ");
             user(user_drop, out);
             match kind {
                 EnumDropKind::Direct { tag_off, tag_bytes, tag_signed, variants } => {
-                    out.push_str(&format!("direct {tag_off}:{tag_bytes}{} ", if *tag_signed { "i" } else { "u" }));
+                    write!(out, "direct {tag_off}:{tag_bytes}{} ", if *tag_signed { "i" } else { "u" }).unwrap();
                     for (t, steps) in variants {
-                        out.push_str(&format!("({t:#x} "));
-                        steps_text(u, steps, out, depth);
+                        write!(out, "({t:#x} ").unwrap();
+                        steps_text(u, source, steps, out, depth);
                         out.push(')');
                     }
                 }
                 EnumDropKind::NicheUntaggedOnly { tag_off, tag_bytes, tag_signed, start, span, steps } => {
-                    out.push_str(&format!("niche1 {tag_off}:{tag_bytes}{} {start:#x}+{span} ", if *tag_signed { "i" } else { "u" }));
-                    steps_text(u, steps, out, depth);
+                    write!(out, "niche1 {tag_off}:{tag_bytes}{} {start:#x}+{span} ", if *tag_signed { "i" } else { "u" }).unwrap();
+                    steps_text(u, source, steps, out, depth);
                 }
                 EnumDropKind::NicheGeneral { tag_off, tag_bytes, tag_signed, start, span, untagged_steps, niche_variants } => {
-                    out.push_str(&format!("niche {tag_off}:{tag_bytes}{} {start:#x}+{span} (u ", if *tag_signed { "i" } else { "u" }));
-                    steps_text(u, untagged_steps, out, depth);
+                    write!(out, "niche {tag_off}:{tag_bytes}{} {start:#x}+{span} (u ", if *tag_signed { "i" } else { "u" }).unwrap();
+                    steps_text(u, source, untagged_steps, out, depth);
                     out.push(')');
                     for (r, steps) in niche_variants {
-                        out.push_str(&format!("({r} "));
-                        steps_text(u, steps, out, depth);
+                        write!(out, "({r} ").unwrap();
+                        steps_text(u, source, steps, out, depth);
                         out.push(')');
                     }
                 }
@@ -799,17 +862,42 @@ fn fnv64(b: &[u8]) -> u64 {
     h
 }
 
-/// Plan `id`'s structure as a hash that is the same in every run (never its index).
+/// Plan `id`'s structure as a hash that is the same in every process (never its index).
 pub(crate) fn plan_digest(u: &Unit, id: DropPlanId) -> u64 {
+    let cache = !u.staging && !u.prog.has_edit_versions();
+    let i = id.0 as usize;
+    if cache {
+        if let Some(Some(saved)) = u.drop_plans.read().text.get(i) { return saved.digest; }
+    }
     let mut s = String::new();
-    plan_text(u, &u.drop_plans.get_arc(id), &mut s, 0);
-    fnv64(s.as_bytes())
+    let deepest = std::cell::Cell::new(0);
+    let source = if cache { PlanSource::Cached(&deepest) } else { PlanSource::Uncached };
+    plan_text(u, source, &u.drop_plans.get_arc(id), &mut s, 0);
+    let digest = fnv64(s.as_bytes());
+    if cache {
+        let _slots = crate::zone_alloc::slots();
+        let text = Arc::from(s.as_str());
+        let mut w = u.drop_plans.write();
+        if i >= w.text.len() { w.text.resize_with(i + 1, || None); }
+        w.text[i].get_or_insert(PlanText { text, digest, height: deepest.get() });
+    }
+    digest
 }
 
 /// The name of plan `id`'s slot.
 pub(crate) fn plan_name(u: &Unit, id: DropPlanId) -> String {
-    let plan = u.drop_plans.get_arc(id);
-    let what = match &*plan {
+    format_plan_name(&u.drop_plans.get_arc(id), plan_digest(u, id))
+}
+
+pub(crate) fn wire_plan_name(u: &Unit, plans: &[DropPlan]) -> String {
+    let root = plans.last().expect("decoded root drop plan");
+    let mut s = String::new();
+    plan_text(u, PlanSource::Wire(plans), root, &mut s, 0);
+    format_plan_name(root, fnv64(s.as_bytes()))
+}
+
+fn format_plan_name(plan: &DropPlan, digest: u64) -> String {
+    let what = match plan {
         DropPlan::Flat { user_drop, steps } => format!("{}{} steps", if user_drop.is_some() { "drop + " } else { "" }, steps.len()),
         DropPlan::Enum { user_drop, kind } => format!("{}{}", if user_drop.is_some() { "drop + " } else { "" }, match kind {
             EnumDropKind::Direct { variants, .. } => format!("{} variants", variants.len()),
@@ -817,7 +905,7 @@ pub(crate) fn plan_name(u: &Unit, id: DropPlanId) -> String {
             EnumDropKind::NicheGeneral { niche_variants, .. } => format!("niche + {}", niche_variants.len()),
         }),
     };
-    format!("drop_plan<{}>#{:016x}", what, plan_digest(u, id))
+    format!("drop_plan<{what}>#{digest:016x}")
 }
 
 /// The keys plan `id` calls (its destructor and its steps' callees, child plans' too), each once.
@@ -1141,6 +1229,16 @@ fn note(d: usize) { LOG.store(LOG.load(Ordering::SeqCst) * 10 + d, Ordering::Seq
 fn take() -> usize { LOG.swap(0, Ordering::SeqCst) }
 pub struct DropLog(pub u8);
 impl Drop for DropLog { fn drop(&mut self) { note(self.0 as usize); if self.0 == 9 { panic!("drop 9"); } } }
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+pub struct Nth(pub usize, pub usize);
+impl Drop for Nth {
+    fn drop(&mut self) {
+        NEXT.store(if NEXT.load(Ordering::SeqCst) == self.0 { self.0 + 1 } else { 1000 }, Ordering::SeqCst);
+        if self.0 == self.1 { panic!("drop {}", self.0); }
+    }
+}
+fn forty(bad: usize) -> [Nth; 40] { std::array::from_fn(|i| Nth(i, bad)) }
+pub fn capture(v: DropLog) { let _f = move || drop(v); }
 pub struct AlignedLog(pub u64, pub u8);
 impl Drop for AlignedLog {
     fn drop(&mut self) {
@@ -1160,13 +1258,18 @@ pub struct Wrap(pub String);
 #[repr(C)] pub struct Outer2 { pub pad: [u8; 8], pub v: Vec<u8> }
 pub enum E3 { A(u64), B(DropLog), C(u32) }
 pub enum E4 { X(i64), Y(DropLog), Z(i32) }
+pub enum Impossible { Never(Infallible, DropLog) }
+pub struct EmptyDrop(pub Impossible);
+impl Drop for EmptyDrop { fn drop(&mut self) {} }
+pub enum OuterDrop { Empty, Value(E3) }
+impl Drop for OuterDrop { fn drop(&mut self) {} }
 #[repr(packed)] pub struct Packed { pub tag: u8, pub a: AlignedLog, pub b: DropLog }
 pub union Un { pub a: u64, pub b: f64 }
 impl Drop for Un { fn drop(&mut self) { note(7); } }
 pub struct Tail { pub n: u32, pub rest: [String] }
 pub type Infal = Result<String, Infallible>;
 fn drop_it<T>(v: T) { let mut m = std::mem::ManuallyDrop::new(v); unsafe { std::ptr::drop_in_place(&mut *m as *mut T) } }
-pub fn go(out: &mut [usize; 10]) {
+pub fn go(out: &mut [usize; 12]) {
     take();
     drop_it(L1 { a: 1, x: DropLog(1), b: 2, y: DropLog(2) });
     out[0] = take();
@@ -1192,6 +1295,10 @@ pub fn go(out: &mut [usize; 10]) {
     out[8] = take();
     let r = std::panic::catch_unwind(|| drop_it(E4::Y(DropLog(9))));
     out[9] = take() * 10 + r.is_err() as usize;
+    drop_it(forty(40));
+    out[10] = NEXT.swap(0, Ordering::SeqCst);
+    let r = std::panic::catch_unwind(|| drop_it(forty(7)));
+    out[11] = NEXT.swap(0, Ordering::SeqCst) * 10 + r.is_err() as usize;
 }
 "#;
 
@@ -1299,13 +1406,13 @@ pub fn go(out: &mut [usize; 10]) {
             }
         }
 
-        fn run(&mut self) -> [usize; 10] {
+        fn run(&mut self) -> [usize; 12] {
             let go = self.def("go");
             let u = &mut self.u;
             let entry = crate::owner::call(crate::owner::Class::Program, || { let f = u.fn_id(FnKey::Inst(go, vec![])); u.entry(f) });
             let up = &mut **u as *mut Unit;
-            let mut out = [usize::MAX; 10];
-            unsafe { crate::jit::call_jit(up, entry, &mut out as *mut [usize; 10] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+            let mut out = [usize::MAX; 12];
+            unsafe { crate::jit::call_jit(up, entry, &mut out as *mut [usize; 12] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
             out
         }
     }
@@ -1323,6 +1430,110 @@ pub fn go(out: &mut [usize; 10]) {
         assert_eq!(out[7], 1, "the panic reaches catch_unwind");
         assert_eq!(out[8], 0, "the std-only drops log nothing (and free everything)");
         assert_eq!(out[9], 91, "E4::Y's panicking payload drop unwinds to catch_unwind");
+        assert_eq!(out[10], 40, "a long array's elements drop once each, in index order");
+        assert_eq!(out[11], 401, "an element's panicking drop still drops the ones after it");
+    }
+
+    #[test]
+    fn drop_plan_own_glue_skips_layout() {
+        isolated_test!(drop_plan_own_glue_skips_layout);
+        let x = Fixture::new("own");
+        let u = &x.u;
+        let body = u.tcx.typeck(&u.prog, x.def("capture"));
+        let closure = u.tcx.tys.erase_regions(body.ty(ExprId(body.closures[0])));
+        assert!(matches!(u.tcx.tys.kind(closure), TyKind::Closure(..)));
+        let first = u.drop_plans.len();
+        let own = [closure, x.ty("DropLog"), x.ty("Un")];
+        for t in own {
+            assert!(u.needs_drop_glue(t));
+            let key = x.key(t);
+            assert_eq!(key, FnKey::Glue(GLUE_DROP, t));
+            assert_eq!(u.drop_plans.memo(t), Some(key));
+        }
+        assert_eq!(u.drop_plans.len(), first);
+        assert!(u.lay.laid_out().iter().all(|(t, _)| !own.contains(t)));
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn drop_plan_destructor_visits_droppable_children_in_order() {
+        isolated_test!(drop_plan_destructor_visits_droppable_children_in_order);
+        let x = Fixture::new("children");
+        let u = &x.u;
+        let (empty, impossible) = (x.ty("EmptyDrop"), x.ty("Impossible"));
+        let first = u.drop_plans.len() as u32;
+        assert!(u.needs_drop_glue(impossible) && u.layout_of(impossible).uninhabited);
+        assert_eq!(x.key(empty), FnKey::Glue(GLUE_DROP, empty));
+        assert_eq!(u.drop_plans.memo(impossible), Some(unit_glue(u)), "the field folded to unit during the parent walk");
+        assert_eq!(u.drop_plans.len() as u32, first);
+
+        let (outer, inner) = (x.ty("OuterDrop"), x.ty("E3"));
+        let id = x.plan(outer);
+        assert_eq!(u.drop_plans.memo(inner), Some(plan_key(u, DropPlanId(first))));
+        assert_eq!(id, DropPlanId(first + 1));
+        x.verify(&[outer, inner]);
+
+        let was_live = crate::layout::LIVE_SESSION.swap(true, Ordering::Relaxed);
+        assert_eq!(x.key(outer), FnKey::Glue(GLUE_DROP, outer), "a watched type bypasses the earlier memo");
+        assert_eq!(x.key(inner), FnKey::Glue(GLUE_DROP, inner));
+        assert!(build_drop_plan_live(u, x.ty("DropLog")).is_none());
+        assert!(build_drop_plan_live(u, outer).is_some());
+        crate::layout::LIVE_SESSION.store(was_live, Ordering::Relaxed);
+        assert_eq!(x.plan(outer), id);
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn drop_plan_name_keeps_nested_depth_cutoff() {
+        isolated_test!(drop_plan_name_keeps_nested_depth_cutoff);
+        let x = Fixture::new("depth");
+        let u = &x.u;
+        let mut id = x.plan(x.ty("L1"));
+        for _ in 0..=TEXT_MAX_DEPTH {
+            plan_digest(u, id);
+            let step = DropStep { off: 0, callee: DropCallee::Plan(id), may_unwind: false, packed_copy: None, count: 1, stride: 0 };
+            id = u.drop_plans.intern(DropPlan::Flat { user_drop: None, steps: vec![step] });
+        }
+        let mut text = String::new();
+        child_text(u, PlanSource::Uncached, id, &mut text, 0);
+        assert!(text.contains('…'));
+        assert_eq!(plan_digest(u, id), fnv64(text.as_bytes()));
+        assert_eq!(&*u.drop_plans.read().text[id.0 as usize].as_ref().unwrap().text, &text);
+        std::mem::forget(x.u);
+    }
+
+    #[test]
+    fn drop_plan_name_memo_bypasses_staging_and_edits() {
+        isolated_test!(drop_plan_name_memo_bypasses_staging_and_edits);
+        let mut x = Fixture::new("memo");
+        let id = x.plan(x.ty("L1"));
+        let file = x.u.prog.def(x.def("DropLog")).file;
+        let i = id.0 as usize;
+        let u = &mut x.u;
+        let name = plan_name(u, id);
+        let (text, digest) = {
+            let table = u.drop_plans.read();
+            let saved = table.text[i].as_ref().unwrap();
+            (saved.text.clone(), saved.digest)
+        };
+        assert_eq!(fnv64(text.as_bytes()), digest);
+        assert_eq!(plan_digest(u, id), digest);
+        assert!(Arc::ptr_eq(&text, &u.drop_plans.read().text[i].as_ref().unwrap().text));
+
+        // A stale rendering must neither supply a name nor be refreshed after an edit.
+        u.drop_plans.write().text[i] = Some(PlanText { text: Arc::from("stale"), digest: !digest, height: 0 });
+        u.staging = true;
+        assert_eq!(plan_name(u, id), name);
+        u.staging = false;
+        assert_eq!(plan_digest(u, id), !digest);
+        let path = &u.prog.file_paths[file as usize];
+        let edit = u.prog.parse_version(file, path, SRC.replace("drop 9", "nine").into_bytes()).unwrap();
+        let pairs = (0..u.prog.files[file as usize].ast.items.len() as u32).map(|i| (i, i)).collect::<Vec<_>>();
+        u.prog.commit_body_version(edit, &pairs).unwrap();
+        assert!(u.prog.has_edit_versions());
+        assert_eq!(plan_name(u, id), name);
+        assert_eq!(u.drop_plans.read().text[i].as_ref().unwrap().digest, !digest);
+        std::mem::forget(x.u);
     }
 
     #[test]
@@ -1340,7 +1551,7 @@ pub fn go(out: &mut [usize; 10]) {
         assert_eq!(steps[0].callee, steps[1].callee, "String drops as Vec<u8>: one callee");
         let id = x.id(FnKey::Glue(GLUE_DROP, s1));
         assert_eq!(id, x.id(FnKey::Glue(GLUE_DROP, s2)), "one slot for S1's and S2's drop glue");
-        assert!(x.u.fns[id as usize].name.starts_with("drop_plan<2 steps>#"), "the slot's name: {}", x.u.fns[id as usize].name);
+        assert!(x.u.fns[id as usize].name().starts_with("drop_plan<2 steps>#"), "the slot's name: {}", x.u.fns[id as usize].name());
         x.verify(&[s1, s2, l1, l2]);
         run_checked(&mut x);
         assert_eq!(stats().2, 0, "no verification mismatch");
@@ -1418,7 +1629,15 @@ pub fn go(out: &mut [usize; 10]) {
     #[test]
     fn drop_plan_array_and_union_and_unsized_exclusion() {
         isolated_test!(drop_plan_array_and_union_and_unsized_exclusion);
-        let x = Fixture::new("array");
+        let mut x = Fixture::new("array");
+        for element in [x.string(), x.ty("DropLog")] {
+            let [short, long] = [33, 4096].map(|n| {
+                let array = x.array(element, n);
+                let body = super::super::glue::glue_func(&mut x.u, GLUE_DROP, array);
+                body.blocks.iter().map(|block| block.insts.len() + 1).sum::<usize>()
+            });
+            assert!(short == long && long < 32, "a long array's glue is a loop: {short} and {long} instructions");
+        }
         let tys = &x.u.tcx.tys;
         let (au, ai) = (x.array(x.boxed(tys.u64_), 4), x.array(x.boxed(tys.prim(Prim::I64)), 4));
         assert_eq!(x.plan(au), x.plan(ai), "[Box<u64>; 4] and [Box<i64>; 4] share a plan");

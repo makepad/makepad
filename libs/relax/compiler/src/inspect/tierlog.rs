@@ -80,7 +80,10 @@ pub const REFUSE_TAKE: u8 = 1;
 pub const REFUSE_PROFILE_GONE: u8 = 2;
 /// its take gave way again with nothing changed since its last one (jit::count_again_after_bail)
 pub const REFUSE_UNCHANGED: u8 = 3;
-pub const REFUSE_WHY: [&str; 4] = ["not allowed (borrow-check verdict pending, or a patch without a clean verdict)", "its snapshot bailed", "its counted profile is gone (patched or rebuilt)", "its take gave way again with nothing changed since the last one: it waits for a build on the owner or an edit"];
+/// its code is O3 already and only a profile improves it: PGO is off, or it is not hot enough for
+/// a counted window at O3 (jit::PGO_O3_RISE)
+pub const REFUSE_O3_KEPT: u8 = 4;
+pub const REFUSE_WHY: [&str; 5] = ["not allowed (borrow-check verdict pending, or a patch without a clean verdict)", "its snapshot bailed", "its counted profile is gone (patched or rebuilt)", "its take gave way again with nothing changed since the last one: it waits for a build on the owner or an edit", "its code is O3 already: PGO is off (RELAX_PGO=1 opts in), or it is not hot enough to be counted at O3"];
 
 pub const Q_WHY: [&str; 5] = ["calls", "loop", "retier", "marked", "profiled"];
 
@@ -319,7 +322,7 @@ pub fn describe(e: &Ev, code: &dyn Fn(u64) -> String) -> String {
         ev::LEFT => format!("left the O3 queue at its pick ({}) after {}: cost {} under the threshold", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a), e.b),
         ev::KEPT => "O3 queue entry stays queued (other code was installed meanwhile)".into(),
         ev::POP => format!("taken by an O3 worker ({}) after {} in the queue", Q_WHY.get(e.why as usize).unwrap_or(&"?"), ms(e.a)),
-        ev::COUNTED => format!("counted (PGO) build installed{}", if e.why == 1 { " (lukewarm: O3 once its counts show work)" } else { "" }),
+        ev::COUNTED => format!("counted (PGO) build installed{}", match e.why { 1 => " (lukewarm: O3 once its counts show work)", 2 => " at O3 (its code was O3 already)", _ => "" }),
         ev::WINDOW_END => format!("counted window ended: {} ({} entries/s)", WIN_WHY.get(e.why as usize).unwrap_or(&"?"), e.a),
         ev::PARKED => "parked in counted code: too little work for O3".into(),
         ev::O3_INSTALLED => format!("O3 code installed ({} build)", ms(e.a)),

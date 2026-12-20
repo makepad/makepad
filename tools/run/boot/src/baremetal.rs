@@ -16,7 +16,7 @@ use makepad_script::{
     host::ScriptVmHost, id, LiveId, NoTrap, ScriptMod, ScriptVm, ScriptVmBase,
 };
 use relax_base::boot_stats as stats;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,16 +42,8 @@ const STARS_BUF_ID: Id = Id::new(20, 0);
 const RING_BUF_ID: Id = Id::new(21, 0);
 const GLYPH_BUF_ID: Id = Id::new(22, 0);
 
-// Logarithmic spiral & star weight constants matching desktop `field.rs`.
-const WIND: f32 = 2.3;
-const R0: f32 = 0.08;
-const REACH0: f32 = 0.18;
-const REACH_STARS: f32 = 5600.0;
-const WEIGHT_LIGHT: f32 = 8.0 * 5.0;
-const WEIGHT_HEAVY: f32 = 8.0 * 13.0;
-const SIZE_LIGHT: f32 = 0.45;
-const SIZE_HEAVY: f32 = 2.85;
-const SPIN_EASE: f32 = 0.9;
+use makepad_boot_galaxy::{dust_at, hash as hash_u32, reach_of, size_of, spin, star_at, R0, WIND,
+    SIZE_LIGHT, SIZE_HEAVY, REACH0};
 const WARP_SECS: f32 = 1.6;
 const GLINT_SECS: f32 = 0.5;
 const GOLD_FLARE_SECS: f32 = 0.8;
@@ -324,17 +316,6 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn hash_u32(x: u32, salt: u32) -> f32 {
-    let mut h = x.wrapping_mul(0x9E37_79B1) ^ salt.wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297A_2D39);
-    h ^= h >> 15;
-    (h >> 8) as f32 / (1u32 << 24) as f32
-}
-
-#[inline]
 fn lattice_hash2d(x: i32, y: i32, seed: u32) -> f32 {
     let gx = x.rem_euclid(NOISE_LATTICE_SIZE as i32) as u32;
     let gy = y.rem_euclid(NOISE_LATTICE_SIZE as i32) as u32;
@@ -394,17 +375,6 @@ pub fn generate_noise_lattice_rgba8() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn reach_of(stars: f32) -> f32 {
-    REACH0 + (1.0 - REACH0) * (1.0 - (-stars / REACH_STARS).exp())
-}
-
-#[inline]
-fn size_of(weight: u8) -> f32 {
-    let t = ((weight as f32 - WEIGHT_LIGHT) / (WEIGHT_HEAVY - WEIGHT_LIGHT)).clamp(0.0, 1.0);
-    SIZE_LIGHT + (SIZE_HEAVY - SIZE_LIGHT) * t * t
-}
-
-#[inline]
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -427,41 +397,6 @@ fn lane_shade(a: f32, r: f32) -> f32 {
     let b3 = b * b * b;
     let lane = b3 * b3 * b * smoothstep(0.06, 0.2, r) * (1.0 - smoothstep(0.5, 0.95, r));
     1.0 - 0.8 * lane
-}
-
-/// Deterministic `(angle, radius, seed)` placement along the 2 main + 2 faint logarithmic arms
-/// and central bulge, identical to `tools/run/boot/src/field.rs::star_at`.
-fn star_at(g: u32) -> (f32, f32, f32) {
-    let h = |salt| hash_u32(g, salt);
-    let reach = reach_of(g as f32);
-    let kind = h(1);
-    let (a, r) = if kind < 0.1 {
-        let r = (0.12 * (-(h(2).max(1e-4)).ln()).sqrt())
-            .min(0.4)
-            .min(reach);
-        (h(3) * TAU, r)
-    } else {
-        let s: f32 = 0.5;
-        let x = -s * (1.0 - h(2) * (1.0 - (-1.0 / s).exp())).ln();
-        let r = 0.03 + x * reach;
-        let (base, spread) = if kind < 0.86 {
-            let arm = h(4);
-            let base = if arm < 0.4 {
-                0.0
-            } else if arm < 0.8 {
-                PI
-            } else if arm < 0.9 {
-                0.5 * PI
-            } else {
-                1.5 * PI
-            };
-            (base, (h(5) + h(6) - 1.0) * (0.26 + 0.2 * r))
-        } else {
-            (h(5) * TAU, 0.0)
-        };
-        (base + spread - WIND * (r / R0).ln(), r)
-    };
-    (a, r, h(8))
 }
 
 fn star_rest_color(a: f32, r: f32, size: f32, seed: f32) -> ([f32; 3], f32) {
@@ -551,27 +486,17 @@ impl GalaxyStarField {
         for i in 0..ambient_count {
             let g = i as u32;
             let h = |salt| hash_u32(g, salt);
-            let a0 = h(11) * TAU;
-            let r0 = 0.08 + 1.02 * h(12).powf(0.65);
-            let r1 = (r0 * (0.9 + 0.1 * h(13))).min(1.0);
-            let kind = h(16);
-            let da = if kind < 0.86 {
-                let base = if kind < 0.7 { 0.0 } else { 0.5 * PI };
-                let spread = (h(17) + h(18) - 1.0) * (0.26 + 0.2 * r1);
-                let ridge = base + spread - WIND * (r1 / R0).ln();
-                (ridge - a0 + 0.5 * PI).rem_euclid(PI) - 0.5 * PI
-            } else {
-                (h(17) - 0.5) * 0.4
-            };
+            let dust = dust_at(g);
+            let (a0, r0, r1, da) = (dust.angle, dust.radius, dust.target, dust.turn);
             let a_final = a0 + da;
-            let seed = h(15);
+            let seed = dust.seed;
             let size = 0.55 + 0.85 * h(14).powi(3);
             let (col, light) = star_rest_color(a_final, r1, size, seed);
             stars.push(Star {
                 cos_a: a_final.cos(),
                 sin_a: a_final.sin(),
                 r: r1,
-                warp_start: 0.12 + 0.25 * h(19),
+                warp_start: 0.12 + 0.25 * dust.delay,
                 warp_r0: r0,
                 warp_da: da,
                 base_angle: a0,
@@ -753,7 +678,7 @@ impl GalaxyStarField {
         self.view = [cx, cy, radius, self.reach];
 
         if !fault {
-            self.spin = 0.042 * (time_s - SPIN_EASE * (1.0 - (-time_s / SPIN_EASE).exp()));
+            self.spin = spin(time_s);
         }
         if dt > 0.0 {
             let inst_rate = installed_now as f32 / dt.max(1.0 / 240.0);

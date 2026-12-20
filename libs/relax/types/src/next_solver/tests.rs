@@ -494,6 +494,26 @@ fn round16_selection_retains_nested_ambiguity_and_rejects_failed_candidate() {
 }
 
 #[test]
+fn instance_proof_tree_is_shared_until_the_wave_joins() {
+    let (p, mut t) = program("trait Trait {} impl Trait for bool {}", "proof_wave");
+    t.queries.disable_incremental();
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&t.tys, named(&p, "Trait"), &[GenericArg::Type(t.tys.bool_)]) };
+    let tree = {
+        let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+        let a = infcx.evaluate_root_goal_for_proof_tree(&p, goal.clone());
+        let b = infcx.evaluate_root_goal_for_proof_tree(&p, goal.clone());
+        assert!(std::sync::Arc::ptr_eq(&a.final_revision, &b.final_revision));
+        a.final_revision
+    };
+    t.precompile_wave_checkpoint(usize::MAX);
+    assert_eq!(t.queries.solver.proof_trees.len(), 0);
+    let infcx = InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+    let rebuilt = infcx.evaluate_root_goal_for_proof_tree(&p, goal);
+    assert!(!std::sync::Arc::ptr_eq(&tree, &rebuilt.final_revision));
+    assert!(rebuilt.result.is_ok());
+}
+
+#[test]
 fn round16_selection_unknown_self_is_ambiguous_and_proof_cache_invalidates() {
     let (p, mut t) = program("trait Trait {} impl Trait for bool {}", "select_invalidation");
     let tr = named(&p, "Trait");
@@ -894,7 +914,7 @@ fn round22_foreign_types_are_unsized_with_thin_pointers() {
 fn round23_instance_item_default_intrinsic_and_param_branches() {
     use crate::instance::InstanceKind;
     use crate::next_solver::codegen::CodegenObligationError;
-    let (p, t) = program(r#"
+    let (p, mut t) = program(r#"
         trait Call<A> { fn invoke<B>(&self, _: A, _: B) -> u32 { 7 } }
         impl<T> Call<T> for [T; 2] {}
         fn ordinary() {}
@@ -911,6 +931,8 @@ fn round23_instance_item_default_intrinsic_and_param_branches() {
     let instance = t.resolve_instance_raw(&p, env, method, &[receiver, t.tys.u8_, t.tys.bool_]).unwrap();
     assert_eq!(instance.def, InstanceKind::Item(method));
     assert_eq!(instance.compact_args(&t), vec![receiver, t.tys.u8_, t.tys.bool_]);
+    t.queries.disable_incremental();
+    assert_eq!(t.resolve_instance_raw(&p, env, method, &[receiver, t.tys.u8_, t.tys.bool_]).unwrap(), instance);
     let generic = named(&p, "generic");
     let env = crate::tcx::TypingEnv { limit: Default::default(), param_env: t.intern_param_env(ParamEnv { clauses: t.clauses_of(&p, generic).into() }), mode: TypingMode::non_body_analysis() };
     let param = t.tys.intern(TyKind::Param(0));

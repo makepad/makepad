@@ -7,10 +7,23 @@ use crate::jit::Unit;
 use crate::program::{DefId, DefKind};
 use crate::reload::Change;
 
+/// The authenticated schema RPC already selects, flushes and re-watches
+/// a package. A code request uses a reserved non-Rust path carrying its
+/// nested method and parameters. Ordinary item paths keep schema semantics.
+pub fn schema(session: &mut Session, path: &str) -> Result<String, String> {
+    let Some(request) = path.strip_prefix("code:").filter(|request| request.starts_with('{')) else {
+        return crate::editor_query::schema(session, path);
+    };
+    let request = crate::json::parse(request.as_bytes())?;
+    let method = crate::serve_rpc::string(&request, "method")?;
+    session.code_query(method, request.get("params").ok_or("missing code params")?)
+}
+
 pub struct Session {
     pub unit: Box<Unit>,
     pub root: u32,
     pub own_crates: Vec<u32>,
+    pub(crate) code_view: Option<crate::code_view::CodeViewIndex>,
     bank: crate::check::ResidentBank,
     front_lines: Vec<String>,
     pub front: HashMap<String, Vec<Diagnostic>>,
@@ -35,7 +48,19 @@ pub struct Session {
 }
 
 impl Session {
+    /// JSON-RPC result value for a code.* request, against this session's overlays.
+    pub fn code_query(&mut self, method: &str, params: &crate::json::Json) -> Result<String, String> {
+        crate::code_view::answer(self, method, params)
+    }
+
     pub fn query_ready(&self) -> bool { self.parse_errors.is_empty() }
+
+    pub(crate) fn check_for_cache(&mut self) -> Result<(), String> {
+        self.check();
+        if self.exit_code == 0 && self.query_ready() { return Ok(()); }
+        self.emit_diagnostics();
+        Err("target program did not pass checking".into())
+    }
     pub fn paths(&self) -> Vec<String> {
         let mut paths: Vec<_> = self.files.keys().cloned().collect();
         paths.extend(self.unit.prog.module_probes.iter().filter(|(p, _)| p.ends_with(".rs")).map(|(p, _)| p.clone()));
@@ -70,7 +95,18 @@ impl Session {
 
     pub fn load(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<Self, String> { crate::run::load_check_session(sess, args) }
 
-    pub fn new(mut unit: Box<Unit>, root: u32, errors: Vec<String>) -> Self {
+    /// A one-shot check for unlinked target cache rows. The caller configures
+    /// the target before loading. No app runs or acquires a live edit history.
+    pub fn load_for_cache(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<Self, String> {
+        crate::run::load_check_session_for(sess, args, crate::run::CheckSession::TargetCache)
+    }
+
+    pub fn new(unit: Box<Unit>, root: u32, errors: Vec<String>) -> Self {
+        let kind = if unit.cache_target_only { crate::run::CheckSession::TargetCache } else { crate::run::CheckSession::Reloadable };
+        Self::from_load(unit, root, errors, kind)
+    }
+
+    pub(crate) fn from_load(mut unit: Box<Unit>, root: u32, errors: Vec<String>, kind: crate::run::CheckSession) -> Self {
         crate::borrowck::lazy::disable_gandalf();
         crate::jit::COMPILE_ERRORS_FATAL.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::layout::set_root_crate(root);
@@ -80,7 +116,11 @@ impl Session {
             .filter(|k| *k == root || crate::borrowck::event::app_crate(&unit.prog, *k)).collect();
         let mut bank = crate::check::ResidentBank::new(&unit.prog, &own_crates);
         let mut files = HashMap::new();
-        for (p, of) in unit.prog.current_source_module_files(|_| true) { files.insert(p, of); }
+        // Only a reloadable session needs editable copies and expansion priming.
+        // Priming commits new file versions which must never enter a cache row.
+        if matches!(kind, crate::run::CheckSession::Reloadable) {
+            for (p, of) in unit.prog.current_source_module_files(|_| true) { files.insert(p, of); }
+        }
         let mut parse_errors = HashMap::new();
         let mut front: HashMap<String, Vec<Diagnostic>> = HashMap::new();
         for e in &errors {
@@ -126,7 +166,7 @@ impl Session {
         }
         relax_front::macros::uses::take_snapshot().distribute(&mut bank.macro_uses);
         let lazy = !unit.prog.session.options.source_eager;
-        let mut session = Self { unit, root, own_crates, sources, deep: false, lazy, checked: Vec::new(), exit_code: 0, bank, front_lines: errors, front, items: HashMap::new(), files,
+        let mut session = Self { unit, root, own_crates, code_view: None, sources, deep: false, lazy, checked: Vec::new(), exit_code: 0, bank, front_lines: errors, front, items: HashMap::new(), files,
             parse_errors, failed_probes: Vec::new(), rechecked: 0, paths_gen: 1, rss_before_trim_mb: 0.0, rss_mb: 0.0, ms: 0.0 };
         // Late-resolved item macros initially live in separate expansion files. Normalize
         // those crates once, before readiness, so the first body edit pairs the same items.
@@ -212,7 +252,9 @@ impl Session {
         let probes = self.unit.prog.module_probes.len();
         // A skipped/appearing file has no old DefId to invalidate. Recompute the
         // demand closure and publish a canonical program before any query runs.
-        if !self.unit.prog.load_recipe.is_empty() && (self.lazy
+        // A code view has already reached the whole package. Its body edits
+        // can use the same per-owner invalidation as an eager session.
+        if !self.unit.prog.load_recipe.is_empty() && ((self.lazy && self.code_view.is_none())
             || edits.iter().any(|(p, _)| self.file(p).is_none())) {
             self.rebuild_sources(edits, check_bodies, false);
             return;
@@ -307,6 +349,9 @@ impl Session {
                         crate::reload::pair_items(&self.unit.prog.files[file as usize], &v.pf).0
                     }
                 };
+                if let Some(view) = &self.code_view {
+                    view.changed_sites(&self.unit.prog, file, &v.pf, &pairs, &mut dirty);
+                }
                 versions.push((v, pairs, digest));
             }
         }
@@ -345,6 +390,7 @@ impl Session {
             let body_added = self.unit.prog.take_body_added();
             self.bank.items_added |= !body_added.is_empty();
             if !body_added.is_empty() {
+                self.code_view = None;
                 // (its errors stay in tcx.errors, where collect_added put them)
                 let _ = self.unit.tcx.collect_added(&self.unit.prog, &body_added, false);
             }
@@ -356,7 +402,8 @@ impl Session {
         else { self.unit.tcx.invalidate_check(&[]); }
         for i in 0..self.unit.fns.len() {
             let f = &mut self.unit.fns[i];
-            f.compiled = false; f.rir = None; f.build_err = None; f.building = false;
+            f.set_compiled(false); f.set_building(false);
+            if let Some(m) = f.meta.as_deref_mut() { m.rir = None; m.build_err = None; }
         }
         let recollected = !rebuild.is_empty();
         if !rebuild.is_empty() {
@@ -460,6 +507,9 @@ impl Session {
             self.bank.recollected(&self.unit.prog, &collected);
             self.refresh_front();
         }
+        if recollected || !self.query_ready() {
+            self.code_view = None;
+        }
         if recollected || probes != self.unit.prog.module_probes.len() { self.paths_gen += 1; }
         if !check_bodies {
             if trace {
@@ -470,6 +520,9 @@ impl Session {
         }
         let invalidated_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.check_current();
+        if let Some(view) = &mut self.code_view {
+            view.edit(&self.unit, &dirty, &body_files);
+        }
         let checked_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.trim();
         self.ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -550,6 +603,7 @@ impl Session {
         // No checking job can retain the old definition/type IDs after a graph
         // replacement. Use the existing auxiliary-unit retirement protocol.
         unsafe { crate::jit::retire_unit(&mut *self.unit); }
+        self.code_view = None;
         self.unit = Unit::new(prog, tcx, core);
         self.files = self.unit.prog.current_source_module_files(|_| true).into_iter().collect();
         for (path, of) in &self.files {
@@ -616,11 +670,13 @@ impl Session {
             let core = self.unit.prog.prelude_crate.unwrap_or(0);
             let prog = std::mem::replace(&mut self.unit.prog, crate::program::Program::new(sess));
             let tcx = std::mem::replace(&mut self.unit.tcx, crate::tcx::Tcx::new());
+            let target_cache = self.unit.cache_target_only;
             self.unit = Unit::new(prog, tcx, core);
+            self.unit.cache_target_only = target_cache;
         }
         self.unit.bodies.clear(); self.unit.old_bodies.clear();
 
-        for f in self.unit.fns.iter_mut() { f.rir = None; f.spec = None; }
+        for m in self.unit.fns.iter_mut().filter_map(|f| f.meta.as_deref_mut()) { m.rir = None; m.spec = None; }
         self.unit.reload_specs.clear();
         // No worker can read these retired tables: this session has a single writer.
         unsafe {

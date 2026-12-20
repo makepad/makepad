@@ -143,6 +143,9 @@ pub(crate) struct SyncWaker {
     is_empty: AtomicBool,
 }
 
+// Waiters can arrive or leave between the fast check and taking the
+// lock. Either side can select or unregister the operation on the next run.
+#[relax(keep_reachable)]
 impl SyncWaker {
     /// Creates a new `SyncWaker`.
     #[inline]

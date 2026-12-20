@@ -15,12 +15,19 @@ pub fn args() -> (usize, *const *const c_char) {
 }
 
 /// True while the panic hook or unwinding drops run, until catch_unwind or thread start.
+#[cfg(not(relax_standalone))]
 pub fn panicking() -> bool {
     #[cfg(not(relax_web))]
     if crate::panic::panic_depth_step(0) != 0 {
         return true;
     }
     unsafe { core::intrinsics_rt::panicking() }
+}
+
+/// Standalone panics abort before any unwinding can begin.
+#[cfg(relax_standalone)]
+pub fn panicking() -> bool {
+    false
 }
 
 /// The next panic continues one already reported (resume_unwind).

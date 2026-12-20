@@ -1,9 +1,9 @@
 //! A Relax crate's own source stamp (#[path] from its build script; the build script declares
-//! `sha256` at its root): writes `$OUT_DIR/src_stamp.rs` = `pub const SRC_STAMP: u128`, a hash of
+//! `sha256` at its root): sets `RELAX_SRC_STAMP` to the 32 hex digits of a hash of
 //! the package's compiled files (Rust sources, Cargo.toml and literal include targets, as
 //! srchash::compiled_files defines them), `extra` (additional build inputs), and
 //! the package's enabled features and how rustc compiles it (version, target, CPU features,
-//! profile, flags). The crate `include!`s it, so the stamp is compiled into the
+//! profile, flags). The crate reads it at compile time, so the stamp is compiled into the
 //! same rlib as the code it describes: a crate cargo did not rebuild keeps its old stamp with its
 //! old code. relax-compiler folds every stamp of its closure into the codegen identity
 //! (codegen_id.rs), the key of every stored build.
@@ -70,6 +70,8 @@ pub fn write(extra: &[(String, Vec<u8>)]) {
     }
     let d = crate::sha256::sha256(&buf);
     let stamp = u128::from_le_bytes(d[..16].try_into().unwrap());
+    println!("cargo:rustc-env=RELAX_SRC_STAMP={:032x}", stamp);
+    // tools/run/native_macros still includes src_stamp.rs from OUT_DIR.
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("src_stamp.rs");
     let text = format!("/// This crate's source stamp (libs/relax/self_stamp.rs).\npub const SRC_STAMP: u128 = 0x{:032x};\n", stamp);
     if std::fs::read_to_string(&out).ok().as_deref() != Some(text.as_str()) {

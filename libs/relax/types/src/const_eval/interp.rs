@@ -123,12 +123,15 @@ struct Alloc {
     global: bool,
     /// a static's allocation not evaluated yet (memory.rs get_global_alloc evaluates it on access)
     lazy: bool,
+    /// a pointer to it was made (Interp::ptr_val): a local's allocation without one is reused
+    /// once it ends, nothing being able to name it again
+    escaped: std::cell::Cell<bool>,
 }
 type Val = Alloc;
 
 impl Alloc {
     fn new(size: u64, align: u64, kind: Kind) -> Alloc {
-        Alloc { bytes: vec![0; size as usize], init: vec![false; size as usize], ptrs: Vec::new(), frags: Vec::new(), align: align.max(1), mutable: true, live: true, kind, global: false, lazy: false }
+        Alloc { bytes: vec![0; size as usize], init: vec![false; size as usize], ptrs: Vec::new(), frags: Vec::new(), align: align.max(1), mutable: true, live: true, kind, global: false, lazy: false, escaped: Default::default() }
     }
     fn size(&self) -> u64 { self.bytes.len() as u64 }
     /// provenance_map.rs clear: the pointers overlapping `lo..hi` go, the bytes of them outside the
@@ -151,7 +154,7 @@ impl Alloc {
     /// a sub-range as a value of its own (provenance and init mask with it)
     fn slice(&self, lo: u64, len: u64, ps: u64) -> Val {
         let (l, h) = (lo as usize, (lo + len) as usize);
-        let mut v = Alloc { bytes: self.bytes[l..h].to_vec(), init: self.init[l..h].to_vec(), ptrs: Vec::new(), frags: Vec::new(), align: 1, mutable: true, live: true, kind: Kind::Stack, global: false, lazy: false };
+        let mut v = Alloc { bytes: self.bytes[l..h].to_vec(), init: self.init[l..h].to_vec(), ptrs: Vec::new(), frags: Vec::new(), align: 1, mutable: true, live: true, kind: Kind::Stack, global: false, lazy: false, escaped: Default::default() };
         for &(o, p) in &self.ptrs {
             if o >= lo && o + ps <= lo + len { v.ptrs.push((o - lo, p)); }
             else if o < lo + len && o + ps > lo {
@@ -252,13 +255,36 @@ struct Interp<'a> {
     /// the MIR of each body this run entered, by (def, args): rustc builds a body's
     /// mir_for_ctfe once (a query), not at every call
     bodies: HashMap<(DefId, Vec<TyId>), Rc<Body>>,
+    /// ended local allocations no pointer reached, for the next locals (Interp::stack_alloc)
+    free: Vec<u32>,
+}
+
+fn item_interpreter<'a>(prog: &'a Program, tcx: &'a Tcx, static_root: Option<DefId>) -> Interp<'a> {
+    Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, limits: step_limits(prog), long_running: Vec::new(), consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
+        statics: HashMap::new(), static_root, mut_global_ok: static_root.is_some(), in_progress: static_root.into_iter().collect(), validating: false, bodies: HashMap::new(), free: Vec::new() }
+}
+
+/// Read a validated integer initializer without transferring any interpreter
+/// pointers or partially initialized storage to a target layout.
+pub fn integer_bytes(prog: &Program, tcx: &Tcx, def: DefId) -> Option<Vec<u8>> {
+    if !matches!(prog.def(def).kind, DefKind::Const | DefKind::AnonConst)
+        || !matches!(tcx.tys.kind(tcx.const_ty(prog, def)?), TyKind::Int(_)) { return None; }
+    let mut it = item_interpreter(prog, tcx, None);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_const(def, &[], true, false)));
+    let id = match result {
+        Ok(Ok(id)) => id,
+        Ok(Err(_)) => return None,
+        Err(p) => { if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); } return None; }
+    };
+    let a = it.allocs.get(id as usize)?;
+    if !a.live || !a.ptrs.is_empty() || !a.frags.is_empty() || !a.init.iter().all(|&b| b) { return None; }
+    Some(a.bytes.clone())
 }
 
 /// Checks the initializer of const/static `def` (non-generic) of a validated crate.
 pub fn check_item(prog: &Program, tcx: &Tcx, def: DefId) -> Checked {
     let is_static = prog.def(def).kind == DefKind::Static;
-    let mut it = Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, limits: step_limits(prog), long_running: Vec::new(), consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
-        statics: HashMap::new(), static_root: is_static.then_some(def), mut_global_ok: is_static, in_progress: if is_static { vec![def] } else { Vec::new() }, validating: false, bodies: HashMap::new() };
+    let mut it = item_interpreter(prog, tcx, is_static.then_some(def));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_const(def, &[], true, is_static)));
     let _ = &r;
     let span_of_item = || { let d = prog.def(def); let lo = prog.files[d.file as usize].ast.item(d.item).lo; mir::Span { file: d.file, lo, hi: lo } };
@@ -292,8 +318,7 @@ pub enum ValtreeWalk {
     Unknown,
 }
 pub fn valtree_of_const(prog: &Program, tcx: &Tcx, def: DefId) -> ValtreeWalk {
-    let mut it = Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, limits: step_limits(prog), long_running: Vec::new(), consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
-        statics: HashMap::new(), static_root: None, mut_global_ok: false, in_progress: Vec::new(), validating: false, bodies: HashMap::new() };
+    let mut it = item_interpreter(prog, tcx, None);
     let Some(ty) = tcx.const_ty(prog, def) else { return ValtreeWalk::Unknown };
     let mut adts = Vec::new();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Option<TyId>> {
@@ -463,11 +488,32 @@ impl<'a> Interp<'a> {
         let depth = self.frames.len();
         self.push_frame(body, Vec::new(), Some((place, None)))?;
         self.frames.last_mut().unwrap().root = true;
-        while self.frames.len() > depth { self.step()?; }
+        self.run_to(depth)?;
         Ok(ret)
     }
 
     fn alloc(&mut self, a: Alloc) -> u32 { self.allocs.push(a); (self.allocs.len() - 1) as u32 }
+
+    /// A local's allocation: an ended one no pointer reached (its id and buffers), or a new one.
+    fn stack_alloc(&mut self, size: u64, align: u64) -> u32 {
+        let Some(a) = self.free.pop() else { return self.alloc(Alloc::new(size, align, Kind::Stack)) };
+        let al = &mut self.allocs[a as usize];
+        let (mut bytes, mut init) = (std::mem::take(&mut al.bytes), std::mem::take(&mut al.init));
+        bytes.clear();
+        bytes.resize(size as usize, 0);
+        init.clear();
+        init.resize(size as usize, false);
+        *al = Alloc { bytes, init, ..Alloc::new(0, align, Kind::Stack) };
+        a
+    }
+
+    /// Ends a local's allocation (StorageDead, its frame's return). Without a pointer to it, no
+    /// access can name it again: stack_alloc reuses it.
+    fn end_local(&mut self, a: u32) {
+        let al = &mut self.allocs[a as usize];
+        al.live = false;
+        if !al.escaped.get() && al.kind == Kind::Stack && !al.global { self.free.push(a); }
+    }
 
     /// intern.rs intern_const_alloc_recursive for a constant or static another one reads: its memory
     /// becomes global with the interned mutability (a constant's is immutable; a static's root is
@@ -549,7 +595,7 @@ impl<'a> Interp<'a> {
         for i in 0..n {
             if i == 0 || i <= body.arg_count as usize || !has_storage[i] {
                 let (size, align) = self.size_align(body.local_decls.ty_at(i))?;
-                locals[i] = Some(self.alloc(Alloc::new(size, align, Kind::Stack)));
+                locals[i] = Some(self.stack_alloc(size, align));
             }
         }
         for (i, v) in args.into_iter().enumerate() {
@@ -564,7 +610,7 @@ impl<'a> Interp<'a> {
     fn pop_frame(&mut self) -> R<()> {
         let f = self.frames.pop().unwrap();
         let rv = { let a = f.locals[0].unwrap(); let s = self.allocs[a as usize].size(); self.allocs[a as usize].slice(0, s, self.ps) };
-        if !f.root { for l in f.locals.iter().flatten() { self.allocs[*l as usize].live = false; } }
+        if !f.root { for &l in f.locals.iter().flatten() { self.end_local(l); } }
         if let Some((place, next)) = f.ret {
             self.write_val(place, &rv)?;
             if let Some(next) = next { let top = self.frames.last_mut().unwrap(); top.block = next; top.stmt = 0; }
@@ -739,7 +785,10 @@ impl<'a> Interp<'a> {
     fn ptr_val(&self, p: Ptr, meta: Option<u64>) -> Val {
         let ps = self.ps;
         let mut v = val_bytes(p.off as u128, ps);
-        if let Some(pr) = p.prov { v.ptrs.push((0, pr)); }
+        if let Some(pr) = p.prov {
+            if let Some(a) = self.allocs.get(pr.alloc as usize) { a.escaped.set(true); }
+            v.ptrs.push((0, pr));
+        }
         if let Some(m) = meta { let mv = val_bytes(m as u128, ps); let mut w = Alloc::new(2 * ps, 1, Kind::Stack); w.put(0, &v, ps); w.put(ps, &mv, ps); return w; }
         v
     }

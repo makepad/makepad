@@ -100,7 +100,7 @@ fn fold_to_valtree(tcx: &Tcx, prog: &Program, key: &ConstEvalKey, fold_only: boo
             GenericArg::Const(ct) => compact.push(tcx.tys.intern(TyKind::Const(ct))),
         }
     }
-    state.const_generic_frame.replace(Some((env, compact)));
+    state.const_generic_frame.replace(Some((key.def, env, compact)));
     let Ok(ty) = tcx.type_of(prog, key.def) else { return Folded::Value(Err(evaluation_error())) };
     let ty = tcx.instantiate_ty(prog, key.def, &key.args, ty);
     let ty = if !fold_only

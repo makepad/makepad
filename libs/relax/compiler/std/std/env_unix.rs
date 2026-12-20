@@ -16,10 +16,19 @@ static ENV_LOCK: RwLock<()> = RwLock::new(());
 
 /// Held while an exec has the new program's environment in place (real std's env_read_lock):
 /// a set_var or remove_var waits for it.
+#[cfg(not(relax_standalone))]
 pub(crate) fn env_read_lock() -> crate::sync::RwLockReadGuard<'static, ()> {
     ENV_LOCK.read().unwrap_or_else(crate::sync::PoisonError::into_inner)
 }
 
+/// An exec temporarily replaces environ with storage owned by the command.
+/// Readers must finish copying its contents before a failed exec drops that storage.
+#[cfg(relax_standalone)]
+pub(crate) fn env_write_lock() -> crate::sync::RwLockWriteGuard<'static, ()> {
+    ENV_LOCK.write().unwrap_or_else(crate::sync::PoisonError::into_inner)
+}
+
+#[cfg(not(relax_standalone))]
 extern "C" {
     fn relax_pm_getenv(key: *const u8, len: usize, out: *mut *const u8, out_len: *mut usize) -> i32;
     // the host (relax-base progenv.rs): the program's view of the environment; the host's value of
@@ -30,6 +39,7 @@ extern "C" {
 
 /// The host's value of `key`: what std's plumbing reads (the self-exec command line, the virtual
 /// folder), never the program's own value of that name.
+#[cfg(not(relax_standalone))]
 pub(crate) fn host_var_os(key: &str) -> Option<OsString> {
     crate::fs::run_with_cstr(key.as_bytes(), &|key| {
         let v = unsafe { __relax_host_getenv(key.as_ptr()) };
@@ -40,11 +50,14 @@ pub(crate) fn host_var_os(key: &str) -> Option<OsString> {
 // Build short keys on the stack like real std: no allocation for an absent variable.
 pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
     let kb = key.as_ref().as_encoded_bytes();
-    let mut pm_out: *const u8 = core::ptr::null();
-    let mut pm_len: usize = 0;
-    if unsafe { relax_pm_getenv(kb.as_ptr(), kb.len(), &mut pm_out, &mut pm_len) } == 0 && !pm_out.is_null() {
-        let bytes = unsafe { core::slice::from_raw_parts(pm_out, pm_len).to_vec() };
-        return Some(OsString::from_bytes_vec(bytes));
+    #[cfg(not(relax_standalone))]
+    {
+        let mut pm_out: *const u8 = core::ptr::null();
+        let mut pm_len: usize = 0;
+        if unsafe { relax_pm_getenv(kb.as_ptr(), kb.len(), &mut pm_out, &mut pm_len) } == 0 && !pm_out.is_null() {
+            let bytes = unsafe { core::slice::from_raw_parts(pm_out, pm_len).to_vec() };
+            return Some(OsString::from_bytes_vec(bytes));
+        }
     }
     crate::fs::run_with_cstr(kb, &|key| {
         let _guard = ENV_LOCK.read();
@@ -92,6 +105,7 @@ pub unsafe fn remove_var<K: AsRef<OsStr>>(key: K) {
 /// The program's view of the environment: under `makepad run` a reserved name the program wrote
 /// is its own value, not its host's (relax-base progenv.rs). Entries as `encode` writes them: per
 /// entry its byte length, `:`, `NAME=value`.
+#[cfg(not(relax_standalone))]
 pub fn vars_os() -> VarsOs {
     // (a set_var outside the reserved names changes `environ` under this lock, as real std's does)
     let _guard = ENV_LOCK.read();
@@ -100,6 +114,40 @@ pub fn vars_os() -> VarsOs {
     unsafe { __relax_env_snapshot(&mut p, &mut n) };
     let raw = if p.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } };
     super::decode_env_snapshot(raw)
+}
+
+/// Visit each native entry under the lock, retaining its original bytes for exec.
+/// As in decode_env_snapshot a leading '=' belongs to the key.
+#[cfg(relax_standalone)]
+pub(crate) fn each_env(mut visit: impl FnMut(&core::ffi::CStr, usize)) {
+    let _guard = ENV_LOCK.read();
+    let mut p = sys::os::environ();
+    // SAFETY: environ is null or a null-terminated array of C strings. The lock
+    // keeps the array and strings alive for the duration of each visit.
+    unsafe {
+        while !p.is_null() && !(*p).is_null() {
+            let entry = core::ffi::CStr::from_ptr(*p);
+            let bytes = entry.to_bytes();
+            let mut i = 1;
+            while i < bytes.len() && bytes[i] != b'=' {
+                i += 1;
+            }
+            visit(entry, i.min(bytes.len()));
+            p = p.add(1);
+        }
+    }
+}
+
+#[cfg(relax_standalone)]
+pub fn vars_os() -> VarsOs {
+    let mut out = Vec::new();
+    each_env(|entry, i| {
+        let bytes = entry.to_bytes();
+        if i < bytes.len() {
+            out.push((OsString::from_bytes_vec(bytes[..i].to_vec()), OsString::from_bytes_vec(bytes[i + 1..].to_vec())));
+        }
+    });
+    VarsOs { inner: out.into_iter() }
 }
 
 // ---- directories

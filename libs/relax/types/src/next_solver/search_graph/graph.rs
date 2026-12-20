@@ -379,11 +379,24 @@ struct Tracked { result: u32, dep_node: DepNodeIndex }
 
 struct CachedResult {
     required_depth: RequiredDepth,
-    // the nested goals as a sorted slice: a cached entry is only ever scanned, never extended
-    // (a hash table here cost ~2x the elements plus its header on every entry)
-    nested_goals: Box<[(u32, PathsToNested)]>,
     result: Tracked,
-    misses: std::sync::Arc<Vec<(u32, String)>>,
+    // Acyclic, fully resolved goals have no path or module notes to replay.
+    replay: Option<Box<Replay>>,
+}
+
+struct Replay {
+    nested_goals: Box<[(u32, PathsToNested)]>,
+    misses: Box<[(u32, String)]>,
+}
+
+impl CachedResult {
+    fn nested(&self) -> &[(u32, PathsToNested)] {
+        self.replay.as_ref().map_or(&[], |r| &r.nested_goals)
+    }
+
+    fn has_misses(&self) -> bool {
+        self.replay.as_ref().is_some_and(|r| !r.misses.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -397,33 +410,60 @@ struct CacheEntry {
 /// depth; stack overflow requires exactly the same available depth.
 #[derive(Default)]
 pub(in crate::next_solver) struct GlobalCache {
-    entries: HashMap<u32, CacheEntry>,
+    // The local input id indexes this shard directly (SolverCache::global_shard).
+    // Page growth never copies earlier answers under the shard lock.
+    pages: Vec<Option<Box<[CacheEntry]>>>,
+    len: usize,
 }
 
 impl GlobalCache {
+    const PAGE: usize = 256;
+
+    fn get(&self, input: u32) -> Option<&CacheEntry> {
+        let i = super::local_index(input);
+        Some(&self.pages.get(i / Self::PAGE)?.as_ref()?[i % Self::PAGE])
+    }
+
+    fn entry(&mut self, input: u32) -> &mut CacheEntry {
+        let i = super::local_index(input);
+        let page = i / Self::PAGE;
+        if page >= self.pages.len() { self.pages.resize_with(page + 1, || None); }
+        let entries = self.pages[page].get_or_insert_with(|| (0..Self::PAGE).map(|_| CacheEntry::default()).collect());
+        let e = &mut entries[i % Self::PAGE];
+        if e.success.is_none() && e.with_overflow.is_none() { self.len += 1; }
+        e
+    }
+
     pub(super) fn mem_stats(&self) -> (usize, usize) {
-        fn hm<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize { m.capacity() * (std::mem::size_of::<(K, V)>() + 1) * 8 / 7 }
-        let mut b = hm(&self.entries);
+        let mut b = self.pages.capacity() * std::mem::size_of::<Option<Box<[CacheEntry]>>>();
         let mut n = 0;
-        for e in self.entries.values() {
+        for e in self.pages.iter().flatten().flat_map(|p| p.iter()) {
+            b += std::mem::size_of::<CacheEntry>();
             if let Some(o) = &e.with_overflow { b += std::mem::size_of::<Vec<(RequiredDepth, CachedResult)>>() + o.capacity() * std::mem::size_of::<(RequiredDepth, CachedResult)>(); }
             let all = e.success.iter().chain(e.with_overflow.iter().flat_map(|o| o.iter().map(|x| &x.1)));
-            for s in all { n += 1; b += s.nested_goals.len() * std::mem::size_of::<(u32, PathsToNested)>(); }
+            for s in all {
+                n += 1;
+                if let Some(r) = &s.replay {
+                    b += std::mem::size_of::<Replay>() + std::mem::size_of_val(&*r.nested_goals)
+                        + std::mem::size_of_val(&*r.misses) + r.misses.iter().map(|(_, m)| m.capacity()).sum::<usize>();
+                }
+            }
         }
         (n, b)
     }
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
     pub(super) fn remove_misses(&mut self) {
-        self.entries.retain(|_, e| {
-            if e.success.as_ref().is_some_and(|v| !v.misses.is_empty()) { e.success = None; }
+        self.len = 0;
+        for e in self.pages.iter_mut().flatten().flat_map(|p| p.iter_mut()) {
+            if e.success.as_ref().is_some_and(CachedResult::has_misses) { e.success = None; }
             if let Some(o) = &mut e.with_overflow {
-                o.retain(|(_, v)| v.misses.is_empty());
+                o.retain(|(_, v)| !v.has_misses());
                 if o.is_empty() { e.with_overflow = None; }
             }
-            e.success.is_some() || e.with_overflow.is_some()
-        });
+            self.len += usize::from(e.success.is_some() || e.with_overflow.is_some());
+        }
     }
 }
 
@@ -678,7 +718,10 @@ impl SearchGraph {
             Some(parent) => parent.available_depth - 1,
         };
         if let Some(result) = self.lookup_provisional_cache(input, step, available_depth) { crate::solver_work::count(crate::solver_work::PROVISIONAL_HITS); return result; }
-        if inspect.is_noop() && !super::super::adt_summary::in_verifier() {
+        // The global result key predates declaration epochs. Only the reader's
+        // stamped candidate cache is reusable between metadata-backed goals.
+        let cacheable = delegate.tcx.codedb.is_none() && inspect.is_noop() && !super::super::adt_summary::in_verifier();
+        if cacheable {
             if let Some(result) = self.lookup_global_cache(delegate, input, step, available_depth) { crate::solver_work::count(crate::solver_work::GLOBAL_HITS); return result; }
         }
         if let Some(result) = self.check_cycle_on_stack(delegate, input, step, available_depth) {
@@ -687,7 +730,7 @@ impl SearchGraph {
         debug_assert!(!self.stack.iter().any(|entry| entry.input == input));
         self.push_goal(input, step, available_depth);
         let engine = &delegate.tcx.queries.engine;
-        let ((evaluation, misses), dep_node) = engine.with_anon_task(&mut || crate::type_queries::with_misses(|| self.evaluate_goal_in_task(delegate, input, inspect)));
+        let ((evaluation, misses), dep_node) = engine.with_anon_task(&mut || crate::type_queries::collect_misses(|| self.evaluate_goal_in_task(delegate, input, inspect)));
         Self::update_parent_goal(
             &mut self.stack,
             &mut self.free_nested,
@@ -699,15 +742,12 @@ impl SearchGraph {
         );
         let result = evaluation.result;
         if evaluation.heads.0.is_empty() {
-            if inspect.is_noop() && !super::super::adt_summary::in_verifier() {
+            if cacheable {
+            let replay = (!misses.is_empty() || !evaluation.nested_goals.as_ref().is_empty())
+                .then(|| Box::new(Replay { nested_goals: evaluation.nested_goals.compact(), misses: misses.into() }));
+            let cached = CachedResult { result: delegate.mk_tracked(result, dep_node), required_depth: evaluation.required_depth, replay };
             let mut cache = delegate.tcx.queries.solver.global(input);
-            let entry = cache.entries.entry(input).or_default();
-            let cached = CachedResult {
-                result: delegate.mk_tracked(result, dep_node),
-                misses,
-                required_depth: evaluation.required_depth,
-                nested_goals: evaluation.nested_goals.compact(),
-            };
+            let entry = cache.entry(input);
             let previous = if evaluation.encountered_overflow {
                 let o = entry.with_overflow.get_or_insert_with(Default::default);
                 match o.iter_mut().find(|(d, _)| *d == evaluation.required_depth) {
@@ -841,22 +881,22 @@ impl SearchGraph {
 
     fn lookup_global_cache(&mut self, delegate: &SolverDelegate<'_>, input: u32, step: PathKind, depth: usize) -> Option<u32> {
         let cache = delegate.tcx.queries.solver.global(input);
-        let entry = cache.entries.get(&input)?;
+        let entry = cache.get(input)?;
         let mut selected = None;
         if let Some(success) = &entry.success {
-            if depth >= success.required_depth.0 && self.candidate_is_applicable(step, &success.nested_goals) {
+            if depth >= success.required_depth.0 && self.candidate_is_applicable(step, success.nested()) {
                 selected = Some((success, false));
             }
         }
         if selected.is_none() {
             if let Some(overflow) = entry.with_overflow.as_ref().and_then(|o| o.iter().find(|(d, _)| *d == RequiredDepth(depth)).map(|e| &e.1)) {
-                if self.candidate_is_applicable(step, &overflow.nested_goals) {
+                if self.candidate_is_applicable(step, overflow.nested()) {
                     selected = Some((overflow, true));
                 }
             }
         }
         let (cached, overflow) = selected?;
-        crate::program::note_misses(&cached.misses);
+        if let Some(r) = &cached.replay { crate::program::note_misses(&r.misses); }
         Self::update_parent_goal(
             &mut self.stack,
             &mut self.free_nested,
@@ -864,7 +904,7 @@ impl SearchGraph {
             depth.checked_sub(cached.required_depth.0).unwrap(),
             &CycleHeads::default(),
             overflow,
-            UpdateParent::Ordinary(NestedRef::Slice(&cached.nested_goals)),
+            UpdateParent::Ordinary(NestedRef::Slice(cached.nested())),
         );
         Some(delegate.get_tracked(&cached.result))
     }
@@ -1024,6 +1064,33 @@ thread_local! {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn instance_cache_retires_only_answers_with_misses() {
+        let engine = crate::query::QueryEngine::new();
+        let make = |result, missing: bool| {
+            let (_, dep_node) = engine.with_anon_task(&mut || ());
+            let replay = missing.then(|| Box::new(Replay {
+                nested_goals: Box::default(), misses: Box::new([(0, "module".into())]),
+            }));
+            CachedResult { result: Tracked { result, dep_node }, required_depth: RequiredDepth(1), replay }
+        };
+        let mut cache = GlobalCache::default();
+        let later = 2 * GlobalCache::PAGE as u32;
+        cache.entry(0).success = Some(make(1, false));
+        cache.entry(later).success = Some(make(2, true));
+        assert!(cache.get(later / 2).is_none());
+        cache.entry(later).with_overflow = Some(Box::new(vec![(RequiredDepth(1), make(3, false))]));
+        cache.entry(later + 1).success = Some(make(4, true));
+        assert_eq!(cache.len(), 3);
+        cache.remove_misses();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(0).unwrap().success.as_ref().unwrap().result.result, 1);
+        let row = cache.get(later).unwrap();
+        assert!(row.success.is_none());
+        assert_eq!(row.with_overflow.as_ref().unwrap()[0].1.result.result, 3);
+        assert!(cache.get(later + 1).unwrap().success.is_none());
+    }
 
     #[test]
     fn small_head_map_empty_one_two_many_sorted_and_pop_last() {

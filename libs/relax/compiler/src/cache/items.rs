@@ -3,7 +3,9 @@ use crate::ast::{ItemId, ItemKind};
 use crate::lexer::T;
 use crate::parser::ParsedFile;
 use crate::sip::Sip128;
+use crate::reload::hash_tokens;
 use crate::check_reuse::{sysroot_crate, CrateFacts, CratePlaces, TrackedConstFn};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 /// A file's interface hash and the fn bodies outside it.
 pub(crate) struct FileDigest {
@@ -14,15 +16,59 @@ pub(crate) struct FileDigest {
     nested_in: Vec<(u32, u32)>,
     /// token_origins sorted by position (binary search; else scanned whole)
     origins_sorted: bool,
+    /// Eager expansion regions sorted by call site, shared across all body queries.
+    regions: std::sync::OnceLock<Vec<(u32, u32, u32)>>,
+    /// Ordered body spans and their location keys, only for files with cached panic sites.
+    sites: std::sync::OnceLock<Vec<SiteBody>>,
+}
+
+pub(crate) struct SiteBody {
+    pub item: ItemId,
+    pub lo: u32,
+    pub hi: u32,
+    text: std::sync::OnceLock<Option<(u128, crate::lexer::TokenOffsets)>>,
+}
+
+impl SiteBody {
+    pub(crate) fn tokens(&self, pf: &ParsedFile) -> Option<&(u128, crate::lexer::TokenOffsets)> {
+        self.text.get_or_init(|| {
+            let mut h = Sip128::new();
+            crate::reload::hash_tokens(&mut h, pf, self.lo, self.hi);
+            let tokens = crate::lexer::TokenOffsets::new(pf.bytes(self.lo, self.hi), pf.edition)?;
+            Some((h.finish128(), tokens))
+        }).as_ref()
+    }
 }
 
 impl FileDigest {
+    fn regions(&self, pf: &ParsedFile) -> &[(u32, u32, u32)] {
+        self.regions.get_or_init(|| expansion_regions(pf))
+    }
+
     fn hole(&self, item: u32) -> Option<(u32, u32)> {
         self.holes.binary_search_by_key(&item, |h| h.0).ok().map(|i| (self.holes[i].1, self.holes[i].2))
     }
     /// Every hole's span (deps.rs: the text outside the interface).
     pub(crate) fn hole_spans(&self) -> Vec<(u32, u32)> {
         self.holes.iter().map(|h| (h.1, h.2)).collect()
+    }
+
+    /// Include signatures (a track_caller shim may name its definition)
+    /// and functions whose bodies are part of the interface. A nested item
+    /// shares its outer item's coordinates even before lazy body parsing.
+    pub(crate) fn site_bodies(&self, pf: &ParsedFile) -> &[SiteBody] {
+        self.sites.get_or_init(|| {
+            let reached = reached_items(&pf.ast);
+            let mut spans = Vec::new();
+            for (i, it) in pf.ast.items.iter().enumerate() {
+                if reached[i] && matches!(it.kind, ItemKind::Fn(..) | ItemKind::Static(..) | ItemKind::Const(..))
+                    && it.lo < it.hi && it.hi <= pf.src_len {
+                    spans.push(SiteBody { item: ItemId(i as u32), lo: it.lo, hi: it.hi, text: Default::default() });
+                }
+            }
+            spans.sort_unstable_by_key(|s| s.lo);
+            spans
+        })
     }
     /// The item whose hole defines item `item` (`item` itself when none does).
     pub(crate) fn hole_owner(&self, item: ItemId) -> u32 {
@@ -62,7 +108,7 @@ impl FileDigest {
         let n = u32_(&mut p)? as usize;
         let mut nested_in = Vec::with_capacity(n.min(p.len() / 8));
         for _ in 0..n { nested_in.push((u32_(&mut p)?, u32_(&mut p)?)); }
-        p.is_empty().then_some((FileDigest { iface, holes, nested_in, origins_sorted }, extra))
+        p.is_empty().then_some((FileDigest { iface, holes, nested_in, origins_sorted, regions: Default::default(), sites: Default::default() }, extra))
     }
 
     /// The hole whose body defines item `item` (or `item`'s own hole): its span.
@@ -123,8 +169,7 @@ impl super::Cache {
             spans.dedup();
             h.u32(spans.len() as u32);
             for (lo, hi) in spans {
-                h.u32(hi - lo);
-                h.write(prog.files[f].src.get(lo as usize..hi as usize)?);
+                hash_tokens(&mut h, &prog.files[f], lo, hi);
             }
         }
         Some(h.finish128())
@@ -241,7 +286,7 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
         let mut h = Sip128::new();
         let mut t = Vec::new();
         let put = |h: &mut Sip128, t: &mut Vec<u8>, a: u32, b: u32| {
-            h.write(&src[a as usize..b as usize]);
+            hash_tokens(h, pf, a, b);
             if want_text { t.extend_from_slice(&src[a as usize..b as usize]); }
         };
         let mut done = 0u32;
@@ -331,7 +376,79 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
     nested_in.dedup_by_key(|x| x.0);
     let origins_sorted = pf.token_origins.sorted();
     let iface = h.finish128();
-    FileDigest { iface, holes, nested_in, origins_sorted }
+    FileDigest { iface, holes, nested_in, origins_sorted, regions: Default::default(), sites: Default::default() }
+}
+
+fn may_read_places(pf: &ParsedFile, places: &CratePlaces) -> bool {
+    places.coarse || std::str::from_utf8(&pf.src)
+        .map_or(true, |s| s.contains("caller") || places.names.iter().any(|n| s.contains(n.as_ref())))
+}
+
+/// Locations visible to constant evaluation outside ordinary function bodies.
+/// The byte positions select a node in the graph and never enter its hash.
+struct PlaceSite {
+    token: u32,
+    call: u32,
+    location: [usize; 4],
+}
+
+fn place_sites(pf: &ParsedFile, places: &CratePlaces, in_body: impl Fn(u32) -> bool) -> Vec<PlaceSite> {
+    let mut uses: Vec<_> = pf.ast.items.iter().filter(|it| matches!(it.kind, ItemKind::Use(_)) && it.lo < it.hi)
+        .map(|it| (it.lo, it.hi)).collect();
+    uses.sort_unstable();
+    let mut use_reach = Vec::with_capacity(uses.len());
+    for &(_, end) in &uses { use_reach.push(use_reach.last().copied().unwrap_or(0).max(end)); }
+    let in_use = |pos| {
+        let k = uses.partition_point(|u| u.0 <= pos);
+        k > 0 && use_reach[k - 1] > pos
+    };
+    let mut sites = Vec::new();
+    for i in 0..pf.toks.len() {
+        let t = pf.toks.at(i);
+        let Some(name) = ident_name(pf, t) else { continue };
+        if !places.matches_ident(name) { continue; }
+        let call = pf.call_site(t.lo);
+        if in_body(call) { continue; }
+        if name == "caller" && is_fmtmac_panic_caller(pf, i, t.lo) { continue; }
+        if in_use(t.lo) || !can_reference_place_fn(pf, i) { continue; }
+        let (tl, tc) = pf.location(t.lo);
+        let (il, ic) = pf.location(enclosing_item_lo(pf, call));
+        sites.push(PlaceSite { token: t.lo, call, location: [il, ic, tl, tc] });
+    }
+    sites
+}
+
+/// A reader may fold a constant's location into its own code. Include the
+/// observation in the crate's interface and only the affected graph nodes.
+#[derive(Default)]
+pub(super) struct InterfacePositions {
+    sites: Vec<PlaceSite>,
+    coarse: Option<u128>,
+}
+
+impl InterfacePositions {
+    pub(super) fn new(pf: &ParsedFile, dg: &FileDigest, places: &CratePlaces) -> Self {
+        if !may_read_places(pf, places) { return Self::default(); }
+        if places.coarse {
+            return Self { sites: Vec::new(), coarse: Some(check_extra(pf, places)) };
+        }
+        let mut holes = dg.hole_spans();
+        holes.sort_unstable();
+        let sites = place_sites(pf, places, |p| {
+            let k = holes.partition_point(|r| r.0 <= p);
+            k > 0 && p < holes[k - 1].1
+        });
+        Self { sites, coarse: None }
+    }
+
+    pub(super) fn hash(&self, h: &mut Sip128, segments: Option<&[(u32, u32)]>) {
+        if let Some(coarse) = self.coarse { h.u128(coarse); }
+        for site in &self.sites {
+            if segments.is_some_and(|s| !s.iter().any(|&(a, b)| (a..b).contains(&site.token) || (a..b).contains(&site.call))) { continue; }
+            h.str("const-location");
+            for value in site.location { h.u64(value as u64); }
+        }
+    }
 }
 
 /// What another crate's type check can read of a file that its interface hash (`FileDigest::iface`,
@@ -360,8 +477,7 @@ pub(crate) fn check_extra(pf: &ParsedFile, crate_places: &CratePlaces) -> u128 {
     // most files have neither: a static is an item, `caller` and a tracked fn's name are words of
     // the text (std's search)
     let any_static = ast.items.iter().any(|it| matches!(&it.kind, ItemKind::Static(_, _, e) if e.get().is_some()));
-    let may_read_places = crate_places.coarse || std::str::from_utf8(&pf.src)
-        .map_or(true, |t| t.contains("caller") || crate_places.names.iter().any(|n| t.contains(n.as_ref())));
+    let may_read_places = may_read_places(pf, crate_places);
     if !any_static && !may_read_places { return 0; }
     // the hole bodies (no constant evaluates one), sorted, with the furthest end so far: a
     // position is in one when a body starting before it ends after it
@@ -381,29 +497,9 @@ pub(crate) fn check_extra(pf: &ParsedFile, crate_places: &CratePlaces) -> u128 {
         .filter(|&(a, b)| a < b && (b as usize) <= pf.src.len() && !in_body(pf.call_site(a))).collect();
     statics.sort_unstable();
     // the sites that can read a position: (item line, item column, token line, token column)
-    let mut sites: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut sites: Vec<[usize; 4]> = Vec::new();
     if may_read_places && !crate_places.coarse {
-        let mut uses: Vec<_> = ast.items.iter().filter(|it| matches!(it.kind, ItemKind::Use(_)) && it.lo < it.hi)
-            .map(|it| (it.lo, it.hi)).collect();
-        uses.sort_unstable();
-        let mut use_reach = Vec::with_capacity(uses.len());
-        for &(_, end) in &uses { use_reach.push(use_reach.last().copied().unwrap_or(0).max(end)); }
-        let in_use = |pos| {
-            let k = uses.partition_point(|u| u.0 <= pos);
-            k > 0 && use_reach[k - 1] > pos
-        };
-        for i in 0..pf.toks.len() {
-            let t = pf.toks.at(i);
-            let Some(name) = ident_name(pf, t) else { continue };
-            if !crate_places.matches_ident(name) { continue; }
-            let cpos = pf.call_site(t.lo);
-            if in_body(cpos) { continue; }
-            if name == "caller" && is_fmtmac_panic_caller(pf, i, t.lo) { continue; }
-            if in_use(t.lo) || !can_reference_place_fn(pf, i) { continue; }
-            let (tl, tc) = pf.location(t.lo);
-            let (il, ic) = pf.location(enclosing_item_lo(pf, cpos));
-            sites.push((il, ic, tl, tc));
-        }
+        sites.extend(place_sites(pf, crate_places, in_body).into_iter().map(|s| s.location));
         sites.sort_unstable();
         sites.dedup();
     }
@@ -411,17 +507,16 @@ pub(crate) fn check_extra(pf: &ParsedFile, crate_places: &CratePlaces) -> u128 {
     let mut h = Sip128::new();
     h.str("check-extra");
     // the file's expansions by call site (deps.rs region_closure), once for all its statics
-    let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
-    regions.sort_unstable();
+    let regions = expansion_regions(pf);
     let mut hashed: Vec<u128> = statics.iter().map(|&(a, b)| span_hash(pf, &regions, a, b)).collect();
     hashed.sort_unstable();
     h.u32(hashed.len() as u32);
     for x in hashed { h.u128(x); }
     if crate_places.coarse {
-        // the start of each root item and attribute, and both ends of each hole body and static:
-        // every other position follows from one of them and the text the interface and the statics
-        // hash (a macro's expansion is placed at its call)
+        // A trait operation can call an unnamed tracked constant function. Its
+        // position inside the item also matters, even when its tokens are unchanged.
         h.str("places");
+        h.write(&pf.src);
         let mut at = |p: u32| { let (l, c) = pf.location(p); h.u64(l as u64); h.u64(c as u64); };
         for a in ast.root_attrs.iter() { if a.toks.hi > a.toks.lo { at(pf.tok(a.toks.lo).lo); } }
         for &i in ast.root_items.iter() {
@@ -433,7 +528,7 @@ pub(crate) fn check_extra(pf: &ParsedFile, crate_places: &CratePlaces) -> u128 {
     } else if !sites.is_empty() {
         h.str("places-v3");
         h.u32(sites.len() as u32);
-        for (il, ic, tl, tc) in sites { h.u64(tl as u64); h.u64(tc as u64); h.u64(il as u64); h.u64(ic as u64); }
+        for [il, ic, tl, tc] in sites { h.u64(tl as u64); h.u64(tc as u64); h.u64(il as u64); h.u64(ic as u64); }
     }
     h.finish128()
 }
@@ -573,13 +668,17 @@ fn is_fmtmac_panic_caller(pf: &ParsedFile, tok_idx: usize, pos: u32) -> bool {
     false
 }
 
+fn expansion_regions(pf: &ParsedFile) -> Vec<(u32, u32, u32)> {
+    let mut regions: Vec<_> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
+    regions.sort_unstable();
+    regions
+}
+
 /// `lo..hi` and the macro expansions called from it (and from those), sorted.
-fn spans_with_expansions(pf: &ParsedFile, lo: u32, hi: u32) -> Vec<(u32, u32)> {
+fn spans_with_expansions(regions: &[(u32, u32, u32)], lo: u32, hi: u32) -> Vec<(u32, u32)> {
     let mut spans = vec![(lo, hi)];
-    if !pf.exp_map.is_empty() {
-        let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
-        regions.sort_unstable();
-        spans.extend(super::deps::region_closure(&regions, &[(lo, hi)]));
+    if !regions.is_empty() {
+        spans.extend(super::deps::region_closure(regions, &[(lo, hi)]));
         spans.sort_unstable();
     }
     spans
@@ -589,28 +688,55 @@ fn spans_with_expansions(pf: &ParsedFile, lo: u32, hi: u32) -> Vec<(u32, u32)> {
 /// can read a position (`CratePlaces::matches_ident`, all of them in a `coarse` crate) other than
 /// a built-in panic's `caller`. check_bodies.rs asks for the bodies that hold an anonymous
 /// constant: such a constant's value can be its line, with no byte of the body changed.
-fn body_reads_places(pf: &ParsedFile, lo: u32, hi: u32, crate_places: &CratePlaces) -> bool {
+fn body_reads_places(pf: &ParsedFile, d: &FileDigest, lo: u32, hi: u32, crate_places: &CratePlaces) -> bool {
     if crate_places.coarse || lo >= hi || hi as usize > pf.src.len() { return true; }
-    let spans = spans_with_expansions(pf, lo, hi);
-    // most bodies name none: words of the text
-    let named = spans.iter().any(|&(a, b)| pf.src.get(a as usize..b as usize).is_none_or(|text| std::str::from_utf8(text)
-        .map_or(true, |t| t.contains("caller") || crate_places.names.iter().any(|n| t.contains(n.as_ref())))));
-    if !named { return false; }
-    (0..pf.toks.len()).any(|i| {
-        let t = pf.toks.at(i);
-        let p = t.lo;
-        spans.iter().any(|&(a, b)| p >= a && p < b)
-            // a skeleton lex's skipped body (one token, its identifiers unlexed) holds one of the
-            // names: it may read a place (the same answer whether the body was opened or not)
-            && (t.kind == crate::lexer::T::LazyBody || ident_name(pf, t).is_some_and(|name| crate_places.matches_ident(name) && can_reference_place_fn(pf, i)
-                && !(name == "caller" && is_fmtmac_panic_caller(pf, i, p))))
-    })
+    for (a, b) in spans_with_expansions(d.regions(pf), lo, hi) {
+        if position_macro(pf, a, b) { return true; }
+        let Ok(text) = std::str::from_utf8(pf.bytes(a, b)) else { return true };
+        if !text.contains("caller") && !crate_places.names.iter().any(|n| text.contains(n.as_ref())) { continue; }
+        for i in crate::reload::first_tok_at(&pf.toks, a)..pf.toks.len() {
+            let t = pf.toks.at(i);
+            if t.kind == T::Interp { continue; }
+            if t.lo >= b { break; }
+            if t.kind == T::LazyBody {
+                // A skipped body has no parsed identifiers yet. Re-lex to exclude
+                // names appearing only in trivia or literal text.
+                let mut found = false;
+                let ok = crate::lexer::semantic_tokens(pf.bytes(t.lo, t.hi), pf.edition, |mut tok| {
+                    tok.lo += t.lo;
+                    tok.hi += t.lo;
+                    if ident_name(pf, tok).is_some_and(|name| crate_places.matches_ident(name)) { found = true; }
+                });
+                if found || ok.is_err() { return true; }
+            } else if ident_name(pf, t).is_some_and(|name| crate_places.matches_ident(name)
+                && can_reference_place_fn(pf, i) && !(name == "caller" && is_fmtmac_panic_caller(pf, i, t.lo))) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl CratePlaces {
     /// `body_reads_places` of a body in a file of this crate.
-    pub(crate) fn body_reads(&self, pf: &ParsedFile, lo: u32, hi: u32) -> bool {
-        body_reads_places(pf, lo, hi, self)
+    pub(crate) fn body_reads(&self, pf: &ParsedFile, d: &FileDigest, lo: u32, hi: u32) -> bool {
+        body_reads_places(pf, d, lo, hi, self)
+    }
+
+    pub(crate) fn item_reads(&self, pf: &ParsedFile, d: &FileDigest, it: &crate::ast::Item) -> bool {
+        if !self.body_reads(pf, d, it.lo, it.hi) { return false; }
+        let ItemKind::Fn(sig, ..) = &it.kind else { return true };
+        if self.coarse || pf.ast.fn_sig(*sig).konst || it.lo >= it.hi || it.hi as usize > pf.src.len() { return true; }
+        // A runtime call of Location::caller or an observing tracked fn receives
+        // a relocation. Retain the position when the item may also evaluate a
+        // constant: inline const, array length, const argument, discriminant,
+        // nested initializer or macro expansion (including line!/column!/file!).
+        let mut possible = false;
+        let ok = crate::lexer::semantic_tokens(pf.bytes(it.lo, it.hi), pf.edition, |t| {
+            possible |= matches!(t.kind, T::KwConst | T::KwStatic | T::KwEnum | T::OpenBracket
+                | T::Lt | T::Shl | T::Not | T::Pound);
+        });
+        possible || ok.is_err()
     }
 }
 
@@ -619,14 +745,13 @@ impl CratePlaces {
 fn span_hash(pf: &ParsedFile, regions: &[(u32, u32, u32)], lo: u32, hi: u32) -> u128 {
     let mut h = Sip128::new();
     h.str("span");
-    h.write(&pf.src[lo as usize..hi as usize]);
+    hash_tokens(&mut h, pf, lo, hi);
     if !regions.is_empty() {
         let mut exp = super::deps::region_closure(regions, &[(lo, hi)]);
         exp.sort_unstable();
         for (ea, eb) in exp {
             if ea < eb && (eb as usize) <= pf.src.len() {
-                h.u32(eb - ea);
-                h.write(&pf.src[ea as usize..eb as usize]);
+                hash_tokens(&mut h, pf, ea, eb);
             }
         }
     }
@@ -652,19 +777,31 @@ fn use_aliases(ast: &crate::ast::Ast, tree: &crate::ast::UseTree, out: &mut Vec<
     }
 }
 
+fn const_trait_impl(prog: &crate::program::Program, c: usize, sysroot: bool, preview: bool) -> bool {
+    if sysroot { return false; }
+    let ci = &prog.crates[c];
+    let Some(root) = prog.mods.get(ci.root_mod as usize) else { return false };
+    if preview {
+        // A root replaced during collection must not seed the crate's OnceLock.
+        return (root.file as usize) < prog.files.len()
+            && relax_front::features::Features::read(prog, root.file, &ci.cfg).has("const_trait_impl");
+    }
+    ci.features(prog).has("const_trait_impl")
+}
+
 impl CrateFacts {
     /// Read one crate without consulting any dependency. Only the check store needs
     /// the attribute summary; the code cache asks just for the place facts.
     pub(crate) fn read(prog: &crate::program::Program, c: usize, files: &[usize], attributes: bool) -> Self {
         let sysroot = sysroot_crate(prog, c);
-        let mut facts = Self::default();
-        if !sysroot {
-            let ci = &prog.crates[c];
-            facts.const_trait_impl_feature = (ci.root_mod as usize) < prog.mods.len() && ci.features(prog).has("const_trait_impl");
-        }
+        Self::read_files(&prog.files, files, sysroot, const_trait_impl(prog, c, sysroot, false), attributes)
+    }
+
+    fn read_files(parsed: &[Arc<ParsedFile>], files: &[usize], sysroot: bool, const_trait_impl_feature: bool, attributes: bool) -> Self {
+        let mut facts = Self { const_trait_impl_feature, ..Self::default() };
         let mut found = Vec::new();
         for &f in files {
-            let pf = &prog.files[f];
+            let pf = &parsed[f];
             if attributes { facts.attrs |= attribute_mask(pf); }
             if sysroot { continue; }
             let ast = &pf.ast;
@@ -700,7 +837,7 @@ impl CrateFacts {
                             None => tf.observes = true,
                             Some(b) => {
                                 let b = ast.block(b);
-                                let spans = spans_with_expansions(pf, b.lo, b.hi);
+                                let spans = spans_with_expansions(&expansion_regions(pf), b.lo, b.hi);
                                 for k in 0..pf.toks.len() {
                                     let t = pf.toks.at(k);
                                     let p = t.lo;
@@ -757,6 +894,10 @@ fn attribute_mask(pf: &ParsedFile) -> u8 {
 /// proc_macro, test) count for none: of them only Location::caller gives a location as a value;
 /// the others read it to panic.
 pub(crate) fn places_crates(prog: &crate::program::Program, facts: &[CrateFacts]) -> Vec<CratePlaces> {
+    resolve_places(facts, |c| (!sysroot_crate(prog, c)).then_some(prog.crates[c].deps.as_slice()))
+}
+
+fn resolve_places<'a>(facts: &[CrateFacts], deps: impl Fn(usize) -> Option<&'a [(crate::program::Sym, u32)]>) -> Vec<CratePlaces> {
     use std::collections::BTreeSet;
     let n = facts.len();
     let mut coarse: Vec<bool> = facts.iter().map(|f| f.coarse_local).collect();
@@ -766,8 +907,8 @@ pub(crate) fn places_crates(prog: &crate::program::Program, facts: &[CrateFacts]
     loop {
         let mut changed = false;
         for c in 0..n {
-            if sysroot_crate(prog, c) { continue; }
-            for &(_, d) in &prog.crates[c].deps {
+            let Some(deps) = deps(c) else { continue };
+            for &(_, d) in deps {
                 let d = d as usize;
                 if d >= n || d == c { continue; }
                 if coarse[d] && !coarse[c] { coarse[c] = true; changed = true; }
@@ -794,9 +935,10 @@ pub(crate) fn places_crates(prog: &crate::program::Program, facts: &[CrateFacts]
     coarse.into_iter().zip(names).map(|(coarse, names)| CratePlaces { coarse, names: names.into_iter().collect() }).collect()
 }
 
-fn live_places(prog: &crate::program::Program) -> Vec<CratePlaces> {
-    let facts: Vec<_> = crate::check_reuse::files_by_crate(prog).iter().enumerate()
-        .map(|(c, files)| CrateFacts::read(prog, c, files, false)).collect();
+pub(crate) fn live_places(prog: &crate::program::Program) -> Vec<CratePlaces> {
+    let mut files = crate::check_reuse::files_by_crate(prog);
+    for group in &mut files { group.retain(|&f| prog.is_current_version(f as u32)); }
+    let facts = interface_pass(files.len(), |c| CrateFacts::read(prog, c, &files[c], false));
     places_crates(prog, &facts)
 }
 
@@ -827,31 +969,28 @@ pub(crate) fn crate_check_extras(prog: &crate::program::Program, want: &[bool]) 
 
 /// Computes the selected files' extras on the pool, in the order of `files`.
 fn file_check_extras(parsed: &[std::sync::Arc<ParsedFile>], files: &[(usize, usize)], places: &[CratePlaces]) -> Vec<u128> {
-    if files.is_empty() { return Vec::new(); }
-    struct Shared<'a>(&'a [std::sync::Arc<ParsedFile>]);
-    // SAFETY: check_extra only reads the completed parses. Their lazily built tables are OnceLocks.
-    unsafe impl Sync for Shared<'_> {}
-    let parsed = Shared(parsed);
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
-    let chunk = files.len().div_ceil(threads);
-    let mut extras = vec![0; files.len()];
-    crate::pool::scope(|s| {
-        for (out, files) in extras.chunks_mut(chunk).zip(files.chunks(chunk)) {
-            let parsed = &parsed;
-            s.spawn(move || {
-                for (extra, &(f, c)) in out.iter_mut().zip(files) {
-                    *extra = check_extra(&parsed.0[f], &places[c]);
-                }
-            });
-        }
-    });
-    extras
+    interface_pass(files.len(), |i| {
+        let (f, c) = files[i];
+        check_extra(&parsed[f], &places[c])
+    })
 }
 
 /// The hash of fn item `item`'s body (a static's initializer) when it is a hole (not in the
 /// interface).
 pub(crate) fn body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<u128> {
     hash_body(pf, d, item, false)
+}
+
+/// The own source a pool family key stands on for fn item `item` (cache/pool_cert.rs
+/// `OwnInputProof`), known before lowering: its body text with the expansions it calls (for an item
+/// a body defines, that owner body: `body_hash`), then its file's interface text (its signature,
+/// attributes and the items written beside it). None: no body text to hash (an interface fn, a
+/// lazily parsed part not parsed yet), so no warm key is named for it without lowering.
+pub(crate) fn own_input_parts(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<Vec<(super::pool_cert::OwnPart, u128)>> {
+    use super::pool_cert::OwnPart;
+    let body = body_hash(pf, d, item)?;
+    let nested = d.nested_in.binary_search_by_key(&item.0, |x| x.0).is_ok();
+    Some(vec![(if nested { OwnPart::OwnerBody } else { OwnPart::Body }, body), (OwnPart::Interface, d.iface)])
 }
 
 /// `body_hash`; with `no_include`, None for a body that includes a file (an `include!` in its
@@ -863,35 +1002,27 @@ fn hash_body(pf: &ParsedFile, d: &FileDigest, item: ItemId, no_include: bool) ->
         Err(_) => item,
     };
     let (lo, hi) = d.hole(item.0)?;
-    let mut h = hash_text(pf, "body", lo, hi, no_include)?;
-    // items the body defines are identified by their file offset (stable::def_ident: TypeId,
-    // folded into this code): the body's place is part of its code then
-    if d.nested_in.iter().any(|x| x.1 == item.0) {
-        h.u32(lo);
-    }
-    Some(h.finish128())
+    // A block-scoped item's identity uses its owner and ordinal (stable::block_place).
+    Some(hash_text(pf, d, "body", lo, hi, no_include)?.finish128())
 }
 
 /// The hash of the text `lo..hi` (`what` its kind) with what the macros it calls expanded to;
 /// with `no_include`, None for text that includes a file.
-fn hash_text(pf: &ParsedFile, what: &str, lo: u32, hi: u32, no_include: bool) -> Option<Sip128> {
+fn hash_text(pf: &ParsedFile, d: &FileDigest, what: &str, lo: u32, hi: u32, no_include: bool) -> Option<Sip128> {
     let includes = |text: &[u8]| no_include && super::deps::invokes_include(text);
     if includes(&pf.src[lo as usize..hi as usize]) { return None; }
     let mut h = Sip128::new();
     h.str(what);
-    h.write(&pf.src[lo as usize..hi as usize]);
+    hash_tokens(&mut h, pf, lo, hi);
     if !pf.exp_map.is_empty() {
-        let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
-        regions.sort_unstable();
-        let mut exp = super::deps::region_closure(&regions, &[(lo, hi)]);
+        let mut exp = super::deps::region_closure(d.regions(pf), &[(lo, hi)]);
         if !exp.is_empty() {
             exp.sort_unstable();
             h.u8(0xfd);
             for (ea, eb) in exp {
                 if ea < eb && (eb as usize) <= pf.src.len() {
                     if includes(&pf.src[ea as usize..eb as usize]) { return None; }
-                    h.u32(eb - ea);
-                    h.write(&pf.src[ea as usize..eb as usize]);
+                    hash_tokens(&mut h, pf, ea, eb);
                     h.u8(0xfc);
                 }
             }
@@ -957,9 +1088,7 @@ pub(crate) fn owner_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> 
     if blo < it.lo || blo >= bhi || bhi > it.hi || bhi as usize > pf.src.len() { return None; }
     if !(s.konst || s.asyncness || pf.returns_impl(it.lo, blo)) { return None; }
     let expand = may_expand(pf, (blo, bhi));
-    let mut h = hash_text(pf, "iface-body", blo, bhi, true)?;
-    // (an item it may define is identified by its file offset, as a hole's: the body's place)
-    if expand { h.u32(blo); }
+    let h = hash_text(pf, d, "iface-body", blo, bhi, true)?;
     Some(OwnerBody { hash: h.finish128(), span: (blo, bhi), expand, iface: true })
 }
 
@@ -1005,16 +1134,38 @@ pub(crate) fn nested_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) ->
     body_hash(pf, d, item)
 }
 
-/// Where item `item`'s code reports itself (module docs).
-pub(crate) fn pos_digest(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> u128 {
+/// Lazy bodies have no expansion text yet. Match the macro tokens, not
+/// identifiers in strings or comments, without opening the body.
+fn position_macro(pf: &ParsedFile, lo: u32, hi: u32) -> bool {
+    let src = pf.bytes(lo, hi);
+    if !src.contains(&b'!') { return false; }
+    let mut name = false;
+    let mut found = false;
+    let result = crate::lexer::semantic_tokens(src, pf.edition, |t| {
+        if t.kind == T::Not && name { found = true; }
+        let bytes = &src[t.lo as usize..t.hi as usize];
+        name = matches!(t.kind, T::Ident | T::RawIdent) &&
+            matches!(bytes.strip_prefix(b"r#").unwrap_or(bytes), b"line" | b"column" | b"file");
+    });
+    found || result.is_err()
+}
+
+/// Only a compile-time observation of a location belongs in the code key.
+/// A panic's implicit caller is a relocation. Position-dependent constants
+/// also observe edits *inside* the item, which its token digest omits.
+pub(super) fn pos_digest(pf: &ParsedFile, d: &FileDigest, item: ItemId, places: Option<&CratePlaces>) -> Option<u128> {
+    let it = pf.ast.items.get(item.0 as usize)?;
+    if places.is_some_and(|p| !p.item_reads(pf, d, it)) {
+        return None;
+    }
     let mut h = Sip128::new();
     h.str("pos");
-    let Some(it) = pf.ast.items.get(item.0 as usize) else { return h.finish128() };
-    let (l, c) = pf.line_col(it.lo);
+    h.write(pf.bytes(it.lo, it.hi));
+    let (l, c) = pf.location(it.lo);
     h.u64(l as u64);
     h.u64(c as u64);
     if !pf.token_input {
-        return h.finish128();
+        return Some(h.finish128());
     }
     // positions without an authored origin report the end of the authored file
     let (l, c) = pf.line_col(pf.src_len);
@@ -1071,14 +1222,14 @@ pub(crate) fn pos_digest(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> u128 
             }
         }
     }
-    h.finish128()
+    Some(h.finish128())
 }
 
 /// Per crate: its interface fingerprint -- its own files' interface hashes and its
 /// dependencies' interface fingerprints. A proc-macro crate's whole fingerprint (its fn bodies
 /// make the expansions of every crate that uses it).
-pub(crate) fn crate_ifaces(prog: &crate::program::Program, fps: &[u128], digests: &[Option<std::sync::Arc<FileDigest>>]) -> Vec<u128> {
-    crate_ifaces_from(prog, fps, digests, &[])
+pub(super) fn crate_ifaces(prog: &crate::program::Program, fps: &[u128], digests: &[Option<Arc<FileDigest>>], positions: Option<Vec<InterfacePositions>>) -> Vec<u128> {
+    fold_interfaces(prog, fps, digests, &[], &|_| None, positions)
 }
 
 /// `crate_ifaces` when the first crates' interfaces are `known` (a partial collected restore keeps
@@ -1090,6 +1241,11 @@ pub(crate) fn crate_ifaces_from(prog: &crate::program::Program, fps: &[u128], di
 /// `crate_ifaces` with the interfaces `known` gives kept: only the other crates' files need digests.
 /// `added`: the files of modules live edits added (Program::edit_added_files), after the boot's.
 pub(crate) fn crate_ifaces_keeping(prog: &crate::program::Program, fps: &[u128], digests: &[Option<std::sync::Arc<FileDigest>>], added: &[u32], known: &dyn Fn(usize) -> Option<u128>) -> Vec<u128> {
+    fold_interfaces(prog, fps, digests, added, known, None)
+}
+
+fn fold_interfaces(prog: &crate::program::Program, fps: &[u128], digests: &[Option<Arc<FileDigest>>],
+    added: &[u32], known: &dyn Fn(usize) -> Option<u128>, prepared: Option<Vec<InterfacePositions>>) -> Vec<u128> {
     let nc = prog.crates.len();
     let mut per: Vec<Sip128> = (0..nc)
         .map(|c| {
@@ -1106,18 +1262,38 @@ pub(crate) fn crate_ifaces_keeping(prog: &crate::program::Program, fps: &[u128],
     // the interfaces, and code keys, of the boot that recorded its code), and those of the
     // modules live edits added: they are the edited text's
     let added = added.iter().map(|&f| f as usize).filter(|&f| f >= prog.boot_files);
-    for i in (0..prog.boot_files.min(digests.len())).chain(added) {
-        if prog.front_macro_fragments.contains(&i) { continue; }
-        let (Some(&c), Some(d)) = (prog.file_crate.get(i), digests.get(i).and_then(|d| d.as_ref())) else { continue };
-        if let Some(h) = per.get_mut(c as usize) {
-            h.str(&crate::dirs::anchored(prog.file_paths.get(i).map_or("", |p| p.as_str())));
-            h.u128(d.iface);
-        }
-    }
     let mut out = vec![0u128; nc];
     let mut done = vec![false; nc];
     for c in 0..nc {
         if let Some(k) = known(c) { out[c] = k; done[c] = true; }
+    }
+    let mut files = Vec::new();
+    for i in (0..prog.boot_files.min(digests.len())).chain(added) {
+        if prog.front_macro_fragments.contains(&i) { continue; }
+        let (Some(&c), Some(d)) = (prog.file_crate.get(i), digests.get(i).and_then(|d| d.as_ref())) else { continue };
+        if done.get(c as usize) != Some(&false) { continue; }
+        let f = prog.current_versions().get(&(i as u32)).copied().unwrap_or(i as u32);
+        files.push((i, c as usize, f as usize, d));
+    }
+    // Position reads depend on the transitive set of tracked const fns.
+    // Once that set is known, scan the parses independently. Fold only in
+    // file order, with the original path and the current version's spans.
+    if !files.is_empty() {
+        let positions = if let Some(mut ready) = prepared {
+            files.iter().map(|&(_, _, f, _)| std::mem::take(&mut ready[f])).collect()
+        } else {
+            let places = live_places(prog);
+            interface_pass(files.len(), |j| {
+                let (_, c, f, d) = files[j];
+                InterfacePositions::new(&prog.files[f], d, &places[c])
+            })
+        };
+        for ((i, c, _, d), pos) in files.into_iter().zip(positions) {
+            let h = &mut per[c];
+            h.str(&crate::dirs::anchored(prog.file_paths.get(i).map_or("", |p| p.as_str())));
+            h.u128(d.iface);
+            pos.hash(h, None);
+        }
     }
     fn go(c: usize, prog: &crate::program::Program, per: &[Sip128], out: &mut Vec<u128>, done: &mut Vec<bool>, depth: u32) -> u128 {
         if done[c] || depth > 512 {
@@ -1160,10 +1336,16 @@ pub(crate) fn outside_boot_text(prog: &crate::program::Program, f: u32) -> bool 
 /// (Cache::fp_now): a warm run of an edit of such a file never links the old text's code.
 /// `memo`: the hash of each loaded file version so far.
 pub(crate) fn late_texts(prog: &crate::program::Program, memo: &mut std::collections::HashMap<u32, u128>) -> Vec<u128> {
+    late_texts_from(prog, memo, 0)
+}
+
+/// `late_texts` of the crates from `first` on (those before: 0, their files neither hashed nor read).
+pub(crate) fn late_texts_from(prog: &crate::program::Program, memo: &mut std::collections::HashMap<u32, u128>, first: usize) -> Vec<u128> {
     let mut per: Vec<Vec<(&str, u128)>> = vec![Vec::new(); prog.crates.len()];
     let added = prog.edit_added_files();
     for f in prog.boot_files.min(prog.files.len())..prog.files.len() {
         let f32 = f as u32;
+        if prog.file_crate.get(f).is_none_or(|&c| (c as usize) < first) { continue; }
         if prog.is_edit_version(f32) || prog.front_macro_fragments.contains(&f) || added.iter().any(|x| x.0 == f32) { continue; }
         let Some(&c) = prog.file_crate.get(f) else { continue };
         let Some(path) = prog.file_paths.get(f) else { continue };
@@ -1175,7 +1357,7 @@ pub(crate) fn late_texts(prog: &crate::program::Program, memo: &mut std::collect
         if let Some(v) = per.get_mut(c as usize) { v.push((path.as_str(), h)); }
     }
     for (m, (path, _, _)) in &prog.skipped_files {
-        let Some(md) = prog.mods.get(*m as usize) else { continue };
+        let Some(md) = prog.mods.get(*m as usize).filter(|md| md.krate as usize >= first) else { continue };
         // (an unreadable file: its absence is the input, its load reports it)
         let h = crate::vfs::read(path).map_or(0, |src| crate::crate_image::file_hash(path, &src));
         if let Some(v) = per.get_mut(md.krate as usize) { v.push((path.as_str(), h)); }
@@ -1189,6 +1371,34 @@ pub(crate) fn late_texts(prog: &crate::program::Program, memo: &mut std::collect
         for (p, x) in v { h.str(&crate::dirs::anchored(p)); h.u128(x); }
         h.finish128()
     }).collect()
+}
+
+impl crate::codedb::LateLedger {
+    pub(crate) fn node_reads() -> std::collections::HashMap<u128, Vec<(u8, String, u128)>> {
+        let mut nodes: std::collections::HashMap<u128, Vec<_>> = Default::default();
+        for (node, kind, name, hash) in crate::sip::node_late_inputs() { nodes.entry(node).or_default().push((kind, name, hash)); }
+        nodes
+    }
+
+    /// A crate with a graph node answers for that node alone: two crates can share their name.
+    pub(crate) fn of(prog: &crate::program::Program, nodes: &std::collections::HashMap<u128, Vec<(u8, String, u128)>>) -> Self {
+        let mut names: std::collections::HashMap<String, Vec<_>> = Default::default();
+        for (krate, kind, name, hash) in crate::sip::late_inputs() { names.entry(krate).or_default().push((kind, name, hash)); }
+        let reads = prog.crates.iter().map(|c| match c.node() {
+            Some(node) => nodes.get(&node),
+            None => names.get(prog.syms.str(c.name)),
+        }.cloned().unwrap_or_default()).collect();
+        let mut sources = vec![Vec::new(); prog.crates.len()];
+        for f in prog.boot_files.min(prog.files.len())..prog.files.len() {
+            if !outside_boot_text(prog, f as u32) { continue; }
+            if let Some(v) = prog.file_crate.get(f).and_then(|&c| sources.get_mut(c as usize)) { v.push(prog.file_paths[f].clone()); }
+        }
+        for (&m, (path, ..)) in &prog.skipped_files {
+            if let Some(v) = prog.mods.get(m as usize).and_then(|md| sources.get_mut(md.krate as usize)) { v.push(path.clone()); }
+        }
+        for v in &mut sources { v.sort_unstable(); v.dedup(); }
+        Self { reads, sources }
+    }
 }
 
 /// Per crate: the late text (`late_texts`) of it and of every crate it depends on, which its code
@@ -1321,72 +1531,290 @@ pub(crate) fn apply_bound(prog: &crate::program::Program, plain: &[u128], bound:
 
 /// The digests of files `want` into `out` (indexed by file), on several threads.
 pub(crate) fn file_digests_of(prog: &crate::program::Program, want: &[usize], out: &mut [Option<std::sync::Arc<FileDigest>>]) {
-    if want.is_empty() { return; }
-    struct Shared<'a>(&'a [std::sync::Arc<ParsedFile>]);
-    // read-only: the parses are complete (their lazily built tables are OnceLocks)
-    unsafe impl Sync for Shared<'_> {}
-    let files = Shared(&prog.files);
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, FileDigest)>> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                let (files, next) = (&files, &next);
-                s.spawn(move || {
-                    let mut v = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&f) = want.get(i) else { break };
-                        let Some(pf) = files.0.get(f) else { continue };
-                        v.push((f, file_digest(pf)));
-                    }
-                    v
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
-    for (i, d) in parts.into_iter().flatten() {
-        if let Some(o) = out.get_mut(i) { *o = Some(std::sync::Arc::new(d)); }
-    }
+    digest_files(&prog.files, want.len(), |i| want[i], &AtomicBool::new(false), out)
 }
 
 /// Every file's digest, on several threads (the cache's open).
 pub(crate) fn file_digests(prog: &crate::program::Program) -> Vec<Option<std::sync::Arc<FileDigest>>> {
-    struct Shared<'a>(&'a [std::sync::Arc<ParsedFile>]);
-    // read-only: the parses are complete (their lazily built tables are OnceLocks)
-    unsafe impl Sync for Shared<'_> {}
-    let files = Shared(&prog.files);
-    let n = prog.files.len();
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut out: Vec<Option<std::sync::Arc<FileDigest>>> = (0..n).map(|_| None).collect();
-    let parts: Vec<Vec<(usize, FileDigest)>> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                let (files, next) = (&files, &next);
-                s.spawn(move || {
-                    let mut v = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(pf) = files.0.get(i) else { break };
-                        v.push((i, file_digest(pf)));
-                    }
-                    v
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
-    for (i, d) in parts.into_iter().flatten() {
-        out[i] = Some(std::sync::Arc::new(d));
-    }
+    all_digests(&prog.files, &AtomicBool::new(false))
+}
+
+fn all_digests(files: &[Arc<ParsedFile>], stop: &AtomicBool) -> Vec<Option<Arc<FileDigest>>> {
+    let mut out = vec![None; files.len()];
+    digest_files(files, out.len(), |i| i, stop, &mut out);
     out
+}
+
+fn digest_files(files: &[Arc<ParsedFile>], n: usize, index: impl Fn(usize) -> usize + Sync, stop: &AtomicBool, out: &mut [Option<Arc<FileDigest>>]) {
+    if n == 0 { return; }
+    scan(n, crate::unit_cache::frontend_workers().min(n), stop, |i| {
+        let f = index(i);
+        Some((f, Arc::new(file_digest(files.get(f)?))))
+    }, |(_, entry)| {
+        if let Some((f, d)) = entry {
+            if let Some(slot) = out.get_mut(f) { *slot = Some(d); }
+        }
+    });
+}
+
+/// Keep the caller in the pass. A large crate or file may dominate a
+/// static partition, so workers take the next free index as they finish.
+fn interface_pass<T: Default + Send>(n: usize, read: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    interface_pass_until(n, &AtomicBool::new(false), read)
+}
+
+fn interface_pass_until<T: Default + Send>(n: usize, stop: &AtomicBool, read: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out: Vec<_> = std::iter::repeat_with(T::default).take(n).collect();
+    scan(n, super::pass_threads(n), stop, read, |(i, value)| out[i] = value);
+    out
+}
+
+fn scan<T: Send>(n: usize, workers: usize, stop: &AtomicBool, read: impl Fn(usize) -> T + Sync, mut put: impl FnMut((usize, T))) {
+    let next = AtomicUsize::new(0);
+    let take = || std::iter::from_fn(|| {
+        if stop.load(Ordering::Relaxed) { return None; }
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        (i < n).then(|| (i, read(i)))
+    });
+    if workers == 1 { return take().for_each(put); }
+    crate::pool::scope(|s| {
+        let hs: Vec<_> = (1..workers).map(|_| s.spawn(|| take().collect::<Vec<_>>())).collect();
+        take().for_each(&mut put);
+        for h in hs { h.join().unwrap().into_iter().for_each(&mut put); }
+    });
+}
+
+/// The inputs to caller-location analysis outside the immutable parses.
+/// Sysroot crates have no outgoing edges in this analysis.
+#[derive(PartialEq)]
+struct PlaceInput {
+    files: Vec<usize>,
+    deps: Option<Vec<(crate::program::Sym, u32)>>,
+    const_trait_impl: bool,
+}
+
+fn place_inputs(prog: &crate::program::Program, preview: bool) -> Option<Vec<PlaceInput>> {
+    // A live edit can map a boot file's digest to another version's spans.
+    // Leave those to the live path, including any discarded edit versions.
+    if !prog.current_versions().is_empty() || (0..prog.files.len()).any(|i| !prog.is_current_version(i as u32)) {
+        return None;
+    }
+    Some(crate::check_reuse::files_by_crate(prog).into_iter().enumerate().map(|(c, files)| {
+        let sysroot = sysroot_crate(prog, c);
+        PlaceInput { files, deps: (!sysroot).then(|| prog.crates[c].deps.clone()), const_trait_impl: const_trait_impl(prog, c, sysroot, preview) }
+    }).collect())
+}
+
+fn scan_positions(inputs: &[PlaceInput], files: &[Arc<ParsedFile>], digests: &[Option<Arc<FileDigest>>], stop: &AtomicBool) -> Vec<InterfacePositions> {
+    let facts = interface_pass_until(inputs.len(), stop, |c| {
+        let input = &inputs[c];
+        CrateFacts::read_files(files, &input.files, input.deps.is_none(), input.const_trait_impl, false)
+    });
+    if stop.load(Ordering::Relaxed) { return Vec::new(); }
+    let places = resolve_places(&facts, |c| inputs[c].deps.as_deref());
+    let rows: Vec<_> = inputs.iter().enumerate().flat_map(|(c, input)| input.files.iter().map(move |&f| (f, c))).collect();
+    let mut positions: Vec<_> = std::iter::repeat_with(InterfacePositions::default).take(files.len()).collect();
+    scan(rows.len(), super::pass_threads(rows.len()), stop, |i| {
+        let (f, c) = rows[i];
+        InterfacePositions::new(&files[f], digests[f].as_ref().unwrap(), &places[c])
+    }, |(i, value)| positions[rows[i].0] = value);
+    positions
+}
+
+struct ScannedFiles {
+    files: Vec<Arc<ParsedFile>>,
+    digests: Vec<Option<Arc<FileDigest>>>,
+    positions: Option<(Vec<PlaceInput>, Vec<InterfacePositions>)>,
+}
+
+/// Digest completed parses beside import resolution and scan their caller
+/// locations during declaration collection. The final fold stays at open.
+pub(crate) struct PendingDigests {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<ScannedFiles>>,
+}
+
+impl PendingDigests {
+    pub(crate) fn start(prog: &crate::program::Program) -> Option<Self> {
+        let files = prog.files.clone();
+        let inputs = place_inputs(prog, true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let worker = crate::run_threads::spawn("run-interface", move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            let _mem = crate::memstat::tag(crate::memstat::Tag::CacheLoad);
+            let began = std::time::Instant::now();
+            let digests = all_digests(&files, &cancelled);
+            let scanned = began.elapsed();
+            let positions = inputs.filter(|_| !cancelled.load(Ordering::Relaxed)).map(|inputs| {
+                let positions = scan_positions(&inputs, &files, &digests, &cancelled);
+                (inputs, positions)
+            });
+            if crate::preload::trace() {
+                eprintln!("boot-trace: interface digests {} files {:.1} ms, positions {:.1} ms", files.len(),
+                    scanned.as_secs_f64() * 1e3, (began.elapsed() - scanned).as_secs_f64() * 1e3);
+            }
+            ScannedFiles { files, digests, positions }
+        }).ok()?;
+        Some(Self { stop, worker: Some(worker) })
+    }
+
+    pub(super) fn finish(mut self, prog: &crate::program::Program) -> (Vec<Option<Arc<FileDigest>>>, Option<Vec<InterfacePositions>>) {
+        let began = std::time::Instant::now();
+        let ScannedFiles { files, mut digests, positions } = self.worker.take().unwrap().join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let waited = began.elapsed();
+        // Declaration collection can load further modules. Keep a slot only
+        // if it still names the very same immutable parse.
+        digests.resize(prog.files.len(), None);
+        let want: Vec<_> = prog.files.iter().enumerate().filter_map(|(i, pf)| {
+            (!files.get(i).is_some_and(|old| Arc::ptr_eq(old, pf))).then_some(i)
+        }).collect();
+        file_digests_of(prog, &want, &mut digests);
+        // A single changed input can make another crate's const fn observe
+        // its caller. Only the complete, unchanged graph can reuse positions.
+        let positions = positions.and_then(|(inputs, positions)| {
+            (want.is_empty() && files.len() == prog.files.len() && place_inputs(prog, false).as_ref() == Some(&inputs)).then_some(positions)
+        });
+        if crate::preload::trace() {
+            eprintln!("boot-trace: interface digest wait {:.1} ms, {} added or replaced, {:.1} ms exposed, positions reused {}",
+                waited.as_secs_f64() * 1e3, want.len(), began.elapsed().as_secs_f64() * 1e3, positions.is_some());
+        }
+        (digests, positions)
+    }
+}
+
+impl Drop for PendingDigests {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            // An abandoned load only waits for files already in progress.
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = worker.join();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::program::{DefId, DefKind};
+
+    #[test]
+    fn parallel_check_digests_match_serial_by_file() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&session);
+        for i in 0..17 {
+            let src = format!("{}fn f{i}() -> u32 {{ {i} }}", "\n".repeat(i));
+            let pf = crate::parser::parse_owned(&session, src.into_bytes(), 2021).unwrap();
+            prog.files.push(std::sync::Arc::new(pf));
+        }
+        let all = super::file_digests(&prog);
+        let want = [16, 3, 7, 0, 3];
+        let places = super::CratePlaces { coarse: true, ..Default::default() };
+        let positions = |f: usize| super::InterfacePositions::new(&prog.files[f], all[f].as_ref().unwrap(), &places);
+        let ordered = super::interface_pass(want.len(), |i| positions(want[i]));
+        let mut serial_positions = crate::sip::Sip128::new();
+        let mut parallel_positions = crate::sip::Sip128::new();
+        for (f, position) in want.into_iter().zip(ordered) {
+            positions(f).hash(&mut serial_positions, None);
+            position.hash(&mut parallel_positions, None);
+        }
+        assert_eq!(serial_positions.finish128(), parallel_positions.finish128());
+        let mut some = vec![None; prog.files.len()];
+        super::file_digests_of(&prog, &want, &mut some);
+        for (i, pf) in prog.files.iter().enumerate() {
+            let serial = super::file_digest(pf).encode(0);
+            assert_eq!(all[i].as_ref().unwrap().encode(0), serial);
+            assert_eq!(some[i].as_ref().map(|d| d.encode(0)), want.contains(&i).then_some(serial));
+        }
+    }
+
+    #[test]
+    fn pending_digests_follow_the_parses_at_open() {
+        use std::sync::Arc;
+        let session = Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&session);
+        let parse = |src: &str| Arc::new(crate::parser::parse_owned(&session, src.as_bytes().to_vec(), 2021).unwrap());
+        prog.files.push(parse("fn f() { struct Inner; let _ = Inner; }"));
+        prog.files.push(parse("pub const VALUE: u8 = 1;"));
+        let pending = super::PendingDigests::start(&prog).unwrap();
+        let old = super::file_digest(&prog.files[1]).iface;
+        prog.files[1] = parse("pub const VALUE: u8 = 2;");
+        prog.files.push(parse("fn new_module() -> u8 { VALUE }"));
+        let (digests, positions) = pending.finish(&prog);
+        assert!(positions.is_none());
+        assert_ne!(digests[1].as_ref().unwrap().iface, old);
+        assert_eq!(digests.len(), prog.files.len());
+        for (pf, d) in prog.files.iter().zip(digests) {
+            assert_eq!(d.unwrap().encode(0), super::file_digest(pf).encode(0));
+        }
+        let abandoned = super::PendingDigests::start(&prog).unwrap();
+        drop(abandoned);
+        assert!(prog.files.iter().all(|pf| Arc::strong_count(pf) == 1));
+    }
+
+    fn function_keys(src: &str) -> (u128, u128, Option<u128>) {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let pf = crate::parser::parse_owned(&session, src.as_bytes().to_vec(), 2021).unwrap();
+        let d = super::file_digest(&pf);
+        let item = pf.ast.root_items[0];
+        let places = super::CratePlaces { coarse: false, names: vec!["alias".into()] };
+        (d.iface, super::body_hash(&pf, &d, item).unwrap(), super::pos_digest(&pf, &d, item, Some(&places)))
+    }
+
+    #[test]
+    fn semantic_item_keys_ignore_trivia_and_preserve_token_contents() {
+        let before = function_keys("fn f(){struct S; let _ = (S, \"caller line!()\");}");
+        let after = function_keys("// moved\n\nfn /* alias() */ f () {\n  struct S ; // line!()\n\n  let _ /* nested /* x */ */ = (S,\"caller line!()\");\n}");
+        assert_eq!(before.2, None);
+        assert_eq!(before, after);
+        let body = |s: &str| function_keys(&format!("fn f() {{ {s} }}")).1;
+        assert_eq!(body("let x = 1;"), body("let/**/x = 1;"));
+        for (a, b) in [
+            ("\"a b\"", "\"a  b\""), ("b\"a b\"", "b\"a  b\""), ("r#\"a b\"#", "r#\"a  b\"#"),
+            ("' '", "'x'"), ("b' '", "b'x'"), ("__relax_1", "__relax_2"), ("a && b", "a & &b"),
+            ("stringify!(a+b)", "stringify!(a + b)"),
+            ("/// first\nstruct S;", "/// second\nstruct S;"),
+        ] {
+            assert_ne!(body(a), body(b), "{a} and {b}");
+        }
+        assert_ne!(function_keys("#[doc = \"a b\"] fn f(){}").0, function_keys("#[doc = \"a  b\"] fn f(){}").0);
+    }
+
+    #[test]
+    fn compile_time_locations_track_edits_above_and_within_the_item() {
+        for call in ["line!()", "column /* gap */ !()", "file!()", "const { alias() }",
+            "const { core::panic::Location::caller() }", "[0; alias()]", "f::<{ alias() }>()"] {
+            let key = |before: &str, inside: &str| function_keys(&format!("{before}fn f() {{ {inside}{call} }}")).2.unwrap();
+            let old = key("", "");
+            assert_ne!(old, key("\n", ""), "{call}");
+            assert_ne!(old, key("", "\n    "), "{call}");
+        }
+        assert_eq!(function_keys("fn f() { core::panic::Location::caller() }").2, None);
+        assert_eq!(function_keys("fn f() { alias() }").2, None);
+    }
+
+    #[test]
+    fn folded_location_inputs_follow_the_constant_in_the_item_graph() {
+        let keys = |source: &str| {
+            let session = std::sync::Arc::new(crate::Session::default());
+            let pf = crate::parser::parse_owned(&session, source.as_bytes().to_vec(), 2021).unwrap();
+            let d = super::file_digest(&pf);
+            let places = super::CratePlaces { coarse: false, names: vec!["alias".into()] };
+            let positions = super::InterfacePositions::new(&pf, &d, &places);
+            let key = |i: usize| {
+                let it = pf.ast.item(pf.ast.root_items[i]);
+                let mut h = crate::sip::Sip128::new();
+                positions.hash(&mut h, Some(&[(it.lo, it.hi)]));
+                h.finish128()
+            };
+            (d.iface, key(0), key(1))
+        };
+        let src = "const AT: u32 = alias();\nconst OTHER: u32 = 1;";
+        let old = keys(src);
+        let new = keys(&src.replace("= alias", "=\n  alias"));
+        assert_eq!(old.0, new.0);
+        assert_ne!(old.1, new.1);
+        assert_eq!(old.2, new.2);
+    }
 
     /// Identities (stable::def_ident: TypeId, cache definition keys) of a fixture's impls and
     /// their items, by def path.

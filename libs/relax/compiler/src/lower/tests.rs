@@ -479,3 +479,28 @@ pub mod outer {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A #[track_caller] site's Location reached through two spellings of one file (a module another
+/// crate declares with `#[path]`, as makepad-agents declares the terminal's `term`) is one object.
+/// The pool names it `loc:<file>:<line>:<col>` and identifies named data by that name alone: a
+/// second object of the name failed `makepad precompile` as conflicting storage.
+#[test]
+fn location_is_one_object_per_shown_file() {
+    isolated_test!(location_is_one_object_per_shown_file);
+    let (u, _) = crate::jit::tests::unit_of("location_spellings", r#"#![no_std]
+        #[lang = "panic_location"] pub struct Location<'a> { file: &'a str, line: u32, col: u32 }
+        pub fn main() {}
+    "#, &["main"], false);
+    let root = crate::dirs::workspace_dir();
+    let direct = format!("{root}/apps/terminal/src/term/color.rs");
+    let via_path = format!("{root}/tools/agents/src/../../../apps/terminal/src/term/color.rs");
+    let shown = crate::builtins::file_macro_path(&direct);
+    assert_eq!(crate::builtins::file_macro_path(&via_path), shown, "file!() names one file");
+    crate::owner::call(crate::owner::Class::Program, || {
+        let at = location_const(&u, &direct, 60, 19);
+        assert_eq!(location_const(&u, &via_path, 60, 19), at, "both spellings share the object");
+        let Some(&crate::syms::SymKind::Data(i)) = u.syms.kind_ref(at.id) else { panic!("{at:?} is no data object") };
+        assert_eq!(u.syms.obj_name(i), Some(format!("loc:{shown}:60:19")));
+        assert_ne!(location_const(&u, &direct, 61, 19), at, "another line is another object");
+    });
+}

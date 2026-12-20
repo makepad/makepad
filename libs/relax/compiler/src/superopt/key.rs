@@ -33,6 +33,11 @@ pub enum FloatPolicy {
 }
 
 impl FloatPolicy {
+    pub fn from_env() -> Self {
+        std::env::var("RELAX_SUPEROPT_FAST_MATH_ULP").ok().and_then(|v| v.trim().parse().ok())
+            .map_or(Self::ExactIeee, |max_ulp| Self::FastMath { max_ulp })
+    }
+
     pub fn text(&self) -> String {
         match self {
             FloatPolicy::ExactIeee => "exact".to_string(),
@@ -199,6 +204,8 @@ pub struct AbiParam {
     pub name: String,
     pub rust_ty: String,
     pub class: AbiClass,
+    /// A shared UTF-8 slice, with a byte count.
+    pub is_str: bool,
     /// the register the convention assigns it (`x0`, `d1`, `rdi`, `xmm0`)
     pub reg: String,
     /// inclusive bounds of the values the verifier tries (an integer that bounds a loop):
@@ -280,7 +287,7 @@ impl AbiContract {
                 ni += 1;
                 *iregs.get(ni - 1).ok_or_else(|| format!("parameter `{}`: more integer arguments than registers", name))?
             };
-            out.push(AbiParam { name: name.to_string(), rust_ty: ty.to_string(), class: class.clone(), reg: reg.to_string(), range: None });
+            out.push(AbiParam { name: name.to_string(), rust_ty: ty.to_string(), is_str: *ty == "&str", class: class.clone(), reg: reg.to_string(), range: None });
         }
         for (i, p) in out.iter().enumerate() {
             if let AbiClass::LenOf(b) = p.class {
@@ -291,7 +298,7 @@ impl AbiContract {
         }
         let ret = ret.map(|(ty, class)| {
             let reg = if class.is_float() { fret } else { iret };
-            AbiParam { name: "ret".to_string(), rust_ty: ty.to_string(), class, reg: reg.to_string(), range: None }
+            AbiParam { name: "ret".to_string(), rust_ty: ty.to_string(), is_str: false, class, reg: reg.to_string(), range: None }
         });
         Ok(AbiContract {
             conv: if cfg!(target_arch = "aarch64") { "aapcs64" } else { "sysv64" }.to_string(),
@@ -342,6 +349,11 @@ impl AbiContract {
         let mut s = format!("calling convention: {}\n", self.conv);
         for (i, p) in self.params.iter().enumerate() {
             s += &format!("  param {} `{}: {}` in {} ({})", i, p.name, p.rust_ty, p.reg, p.class.tag());
+            if let AbiClass::Buf { elem, mutable } = p.class {
+                s += &format!(", non-null, align_of::<{}>() = {} bytes", elem.name(), elem.size());
+                s += if mutable { ", exclusive (noalias)" } else { ", read-only, may alias other shared buffers" };
+                if p.is_str { s += ", valid UTF-8"; }
+            }
             if let Some((lo, hi)) = p.range {
                 s += &format!(", values {}..={}", lo, hi);
             }
@@ -356,7 +368,7 @@ impl AbiContract {
             s += &format!("  layout: {}\n", l);
         }
         if self.allowed_syms.is_empty() {
-            s += "  allowed symbols: none (the function must be a leaf: no calls, no symbol references)\n";
+            s += "  allowed symbols: none (pure leaf: no calls, symbol references or global side effects; write only to mutable buffers and private stack)\n";
         } else {
             for sym in &self.allowed_syms {
                 s += &format!("  allowed symbol {} = {} ({})\n", sym.placeholder, sym.symbol_name, if sym.kind == SYM_CALL { "call target" } else { "address" });
@@ -389,7 +401,8 @@ impl KeyHasher {
     }
 }
 
-/// The hash of a fn's source text (its body as written), SHA-256 based.
+/// A SHA-256 based hash of a text (a JIT slot's key takes a semantic hash instead,
+/// `jit_link`).
 pub fn source_hash(text: &str) -> u128 {
     let mut h = KeyHasher::new("relax-superopt-source-v1");
     h.field("text", text.as_bytes());

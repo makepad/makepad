@@ -50,16 +50,19 @@ pub struct FastHasher {
 }
 
 impl FastHasher {
+    #[inline]
     pub const fn with_seed(seed: u64) -> FastHasher {
         FastHasher { acc: seed, seed }
     }
     /// A RandomState's hasher: k0 starts the accumulator, k1 keys every mixing step.
+    #[inline]
     pub const fn with_keys(k0: u64, k1: u64) -> FastHasher {
         FastHasher { acc: k0, seed: k1 }
     }
 }
 
 impl Default for FastHasher {
+    #[inline]
     fn default() -> FastHasher {
         FastHasher::with_seed(DEFAULT_SEED)
     }
@@ -94,31 +97,40 @@ fn mix_bytes(acc: u64, seed: u64, bytes: &[u8]) -> u64 {
 }
 
 impl Hasher for FastHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         folded_multiply(self.acc, self.seed ^ K_FINISH)
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         self.acc = mix_bytes(self.acc, self.seed, bytes);
     }
+    #[inline]
     fn write_u8(&mut self, i: u8) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_u16(&mut self, i: u16) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.acc = folded_multiply(self.acc ^ i, MULT ^ self.seed);
     }
+    #[inline]
     fn write_u128(&mut self, i: u128) {
         self.write_u64(i as u64);
         self.write_u64((i >> 64) as u64);
     }
+    #[inline]
     fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_str(&mut self, s: &str) {
         // the length is mixed in by mix_bytes; no 0xff terminator needed
         self.acc = mix_bytes(self.acc, self.seed, s.as_bytes());
@@ -155,6 +167,7 @@ impl Default for RandomState {
 
 impl BuildHasher for RandomState {
     type Hasher = DefaultHasher;
+    #[inline]
     fn build_hasher(&self) -> DefaultHasher {
         DefaultHasher { inner: Inner::Fast(FastHasher::with_keys(self.k0, self.k1)) }
     }
@@ -176,66 +189,77 @@ enum Inner {
 }
 
 impl DefaultHasher {
+    #[inline]
     pub const fn new() -> DefaultHasher {
         DefaultHasher { inner: Inner::Sip(SipHasher13::new_with_keys(0, 0)) }
     }
 }
 
 impl Default for DefaultHasher {
+    #[inline]
     fn default() -> DefaultHasher {
         DefaultHasher::new()
     }
 }
 
 impl Hasher for DefaultHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         match &self.inner {
             Inner::Fast(h) => h.finish(),
             Inner::Sip(h) => h.finish(),
         }
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         match &mut self.inner {
             Inner::Fast(h) => h.write(bytes),
             Inner::Sip(h) => h.write(bytes),
         }
     }
+    #[inline]
     fn write_u8(&mut self, i: u8) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_u64(i as u64),
             Inner::Sip(h) => h.write_u8(i),
         }
     }
+    #[inline]
     fn write_u16(&mut self, i: u16) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_u64(i as u64),
             Inner::Sip(h) => h.write_u16(i),
         }
     }
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_u64(i as u64),
             Inner::Sip(h) => h.write_u32(i),
         }
     }
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_u64(i),
             Inner::Sip(h) => h.write_u64(i),
         }
     }
+    #[inline]
     fn write_u128(&mut self, i: u128) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_u128(i),
             Inner::Sip(h) => h.write_u128(i),
         }
     }
+    #[inline]
     fn write_usize(&mut self, i: usize) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_u64(i as u64),
             Inner::Sip(h) => h.write_usize(i),
         }
     }
+    #[inline]
     fn write_str(&mut self, s: &str) {
         match &mut self.inner {
             Inner::Fast(h) => h.write_str(s),

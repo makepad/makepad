@@ -25,9 +25,15 @@ pub mod fault;
 #[path = "os/implib.rs"]
 pub(crate) mod implib;
 // MakepadOS's kernel-served part (code memory): os/makepados.rs
-#[cfg(all(feature = "makepados", target_os = "linux"))]
+#[cfg(all(feature = "makepados", makepad_os, target_os = "linux"))]
 #[path = "os/makepados.rs"]
 pub(crate) mod makepados;
+// In the guest the PAL supplies these symbols. The host test executable
+// uses the same system TLS libraries as a native compiler build.
+#[cfg(all(feature = "makepados", target_os = "linux", test))]
+#[link(name = "ssl")]
+#[link(name = "crypto")]
+extern "C" {}
 #[path = "os/mem.rs"]
 pub mod mem;
 #[path = "os/proc.rs"]

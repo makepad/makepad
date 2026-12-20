@@ -232,6 +232,33 @@ fn native_fresh_args_cover_inherited_lifetimes_types_and_consts() {
 }
 
 #[test]
+fn signature_paths_preserve_elided_regions_and_explicit_mixed_arguments() {
+    let (prog, tcx) = program(br#"#![no_std]
+        struct View<'a>(&'a u8);
+        struct Data<'a, T, const N: usize>(&'a T);
+        fn elided(x: View) -> View { x }
+        fn explicit<'a, T, const N: usize>(x: Data<'a, T, N>) -> Data<'a, T, N> { x }
+    "#);
+    for (name, owner) in [("elided", "View"), ("explicit", "Data")] {
+        let d = named(&prog, name);
+        let sig = tcx.fn_sig(&prog, d).unwrap();
+        assert!(tcx.signature_errors(&prog, d).is_empty());
+        assert_eq!(sig.params(&tcx.tys), &[sig.ret]);
+        let TyKind::Adt(adt, args, regions) = tcx.tys.kind(sig.ret) else { panic!("expected an ADT") };
+        assert_eq!(*adt, named(&prog, owner));
+        assert_eq!(tcx.tys.region_args(*regions).len(), 1);
+        let args = tcx.tys.list(*args);
+        if name == "elided" {
+            assert!(args.is_empty());
+        } else {
+            assert_eq!(args.len(), 2);
+            assert!(matches!(tcx.tys.kind(args[0]), TyKind::Param(0)));
+            assert!(matches!(tcx.tys.kind(args[1]), TyKind::Const(_)));
+        }
+    }
+}
+
+#[test]
 fn native_definition_aliases_keep_owner_and_arguments() {
     use crate::consts::{AliasConstKind, ConstKind};
     let (mut prog, tcx) = program(br#"#![no_std]

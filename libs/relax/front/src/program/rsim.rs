@@ -2311,6 +2311,22 @@ mod tests {
     }
 
     #[test]
+    fn a_single_import_waits_for_the_other_namespace_through_pending_globs() {
+        let facade = "mod facade { pub fn entry() {} pub use crate::middle::*; }";
+        let item = "use facade::entry;";
+        for prefix in [format!("{facade}\n{item}"), format!("{item}\n{facade}")] {
+            let src = format!("{prefix}\nmod middle {{ pub use crate::source::*; }}\nmod source {{ pub type entry = u32; }}\nfn main() {{}}");
+            let (p, root, d) = replayed(&src, 2018);
+            assert!(d.is_empty(), "{src}: {d:?}");
+            let name = p.syms.get("entry").unwrap();
+            let m = &p.mods[root as usize];
+            assert_eq!(p.def_path(*m.types.get(&name).unwrap()), "rsim_test::source::entry");
+            assert_eq!(p.def_path(*m.values.get(&name).unwrap()), "rsim_test::facade::entry");
+            assert!(p.imports.iter().all(|i| i.bound & BOUND_SETTLED == 0));
+        }
+    }
+
+    #[test]
     fn a_macro_name_a_single_import_may_still_define_waits_for_it() {
         // the macro scopes (macros.rs CrateScope) resolve like the items: every order of the imports
         // expands the macro of `b`

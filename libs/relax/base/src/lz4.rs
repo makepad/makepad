@@ -440,6 +440,20 @@ pub fn compress_framed(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Keep a large cold suffix in a single frame when the frame and its tag
+/// together are smaller. Callers reserve a tag outside the plain encoding.
+pub fn pack_tail(bytes: &mut Vec<u8>, start: usize, tag: &[u8]) {
+    let tail = &bytes[start..];
+    // Skip the match table setup on short streams.
+    if tail.len() < 512 { return; }
+    let frame = compress_framed(tail);
+    if frame.len() + tag.len() < tail.len() {
+        bytes.truncate(start);
+        bytes.extend_from_slice(tag);
+        bytes.extend_from_slice(&frame);
+    }
+}
+
 /// Higher-ratio framed LZ4 (identical frame/block format to `compress_framed`).
 pub fn compress_framed_hc(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();

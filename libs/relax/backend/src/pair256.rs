@@ -30,14 +30,14 @@ pub struct Caps {
     pub avx2: bool,
     /// vfmadd*ps ymm
     pub fma: bool,
-    /// AVX2's 32-bit lane forms too (`op256_ints`: integer arithmetic, compares, shifts, zips,
-    /// conversions, rounding, selects, splats): on with AVX2 (compute's eight-lane kernels and
-    /// Relax's tiers, whose stream-map vectoriser computes a float loop's masks and blends as
-    /// such halves).
+    /// AVX2's integer lane forms too (`op256_ints`: byte to qword arithmetic, compares, shifts,
+    /// zips, packs and shuffles, conversions, rounding, selects, splats): on with AVX2
+    /// (compute's eight-lane kernels and Relax's tiers: std::simd's and core::arch's 32-byte
+    /// vectors, lowered as halves).
     pub ints: bool,
 }
 
-/// Lane-wise ops with a VEX.256 form here (the x64 emitter's `y_vx`).
+/// Lane-wise ops with an AVX (VEX.256) form here (the x64 emitter's `y`).
 pub fn op256(op: VX) -> bool {
     use VW::*;
     match op {
@@ -48,15 +48,41 @@ pub fn op256(op: VX) -> bool {
     }
 }
 
-/// The 32-bit lane forms of `Caps::ints` (the x64 emitter's `y_vx`, AVX2).
+/// The AVX2 lane forms of `Caps::ints` (the x64 emitter's `y`): the integer ops at every width
+/// x86 has them for (no 64-bit multiply, minimum, maximum, absolute value or arithmetic shift
+/// before AVX-512), and the float ones beyond `op256`. The loop vectoriser's 256-bit loops use
+/// only these and `op256`.
 pub fn op256_ints(op: VX) -> bool {
     use VW::*;
     match op {
-        VX::Add(S) | VX::Sub(S) | VX::MulLo(S) | VX::MinU(S) | VX::MaxU(S) | VX::MinS(S) | VX::MaxS(S) | VX::ICmp(_, S) | VX::Neg(S) => true,
-        VX::ShlI(S, _) | VX::ShrSI(S, _) | VX::ShrUI(S, _) | VX::ShlV(S) | VX::ShrSV(S) | VX::ShrUV(S) => true,
-        VX::ZipLo(S | D) | VX::ZipHi(S | D) => true,
-        VX::FNeg(S) | VX::FAbs(S) | VX::FRound(S, _) | VX::IToF(S) | VX::FToI(S) => true,
-        VX::FSqrt(S, n) => n != NanBits::Neon,
+        VX::Add(_) | VX::Sub(_) | VX::CmpEq(_) | VX::CmpGtS(_) | VX::ICmp(..) | VX::ZipLo(_) | VX::ZipHi(_) | VX::Neg(_) => true,
+        VX::MulLo(H | S) | VX::MinS(B | H | S) | VX::MaxS(B | H | S) | VX::MinU(B | H | S) | VX::MaxU(B | H | S) | VX::Abs(B | H | S) => true,
+        VX::AddSatU(B | H) | VX::SubSatU(B | H) | VX::AddSatS(B | H) | VX::SubSatS(B | H) | VX::AvgU(B | H) => true,
+        VX::ByteShuffle | VX::MaddH | VX::MaddUbs | VX::SadU8 | VX::PackUsH | VX::PackSsH | VX::PackSsS | VX::PackUsS => true,
+        VX::ShlI(H | S | D, _) | VX::ShrUI(H | S | D, _) | VX::ShrSI(H | S, _) | VX::ShlV(S | D) | VX::ShrUV(S | D) | VX::ShrSV(S) => true,
+        VX::FNeg(S | D) | VX::FAbs(S | D) | VX::FRound(S | D, _) | VX::IToF(S) | VX::FToI(S) => true,
+        VX::FSqrt(S | D, n) => n != NanBits::Neon,
+        _ => false,
+    }
+}
+
+/// Lane-wise ops with an AVX-512 (EVEX.512) form here (the x64 emitter's `z`) for a CPU with
+/// `cpu`'s extensions: AVX-512F, and AVX512BW for the byte and word lanes. The loop vectoriser's
+/// 512-bit loops use only these. As a V512's meaning is (the V256 op on each half), every one
+/// acts on each 128-bit lane as its V128 form does.
+pub fn op512(cpu: &relax_session::options::CpuFeatures, op: VX) -> bool {
+    use VW::*;
+    let bw = |w: VW| cpu.avx512bw || matches!(w, S | D);
+    match op {
+        VX::Add(w) | VX::Sub(w) | VX::ICmp(_, w) | VX::CmpEq(w) | VX::CmpGtS(w) | VX::Splat(w) | VX::Neg(w) => bw(w),
+        VX::MulLo(w @ (H | S)) | VX::MinS(w @ (B | H | S)) | VX::MaxS(w @ (B | H | S)) | VX::MinU(w @ (B | H | S)) | VX::MaxU(w @ (B | H | S)) | VX::Abs(w @ (B | H | S)) => bw(w),
+        VX::AddSatU(B | H) | VX::SubSatU(B | H) | VX::AddSatS(B | H) | VX::SubSatS(B | H) | VX::AvgU(B | H) => cpu.avx512bw,
+        VX::ShlI(w @ (H | S | D), _) | VX::ShrUI(w @ (H | S | D), _) | VX::ShrSI(w @ (H | S), _) => bw(w),
+        VX::ShlV(S | D) | VX::ShrUV(S | D) | VX::ShrSV(S) => true,
+        VX::FAdd(w, n) | VX::FSub(w, n) | VX::FMul(w, n) | VX::FDiv(w, n) => matches!(w, S | D) && n != NanBits::Neon,
+        VX::FMinLt(S | D) | VX::FMaxGt(S | D) | VX::FCmp(_, S | D) | VX::FNeg(S | D) | VX::FAbs(S | D) | VX::IToF(S) => true,
+        VX::FSqrt(S | D, n) => n != NanBits::Neon,
+        VX::And | VX::Or | VX::Xor | VX::AndNot | VX::Half(_) | VX::Join => true,
         _ => false,
     }
 }

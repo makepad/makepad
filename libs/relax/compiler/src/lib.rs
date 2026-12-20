@@ -292,10 +292,8 @@ pub mod lower;
 pub mod simd;
 pub mod cabi;
 pub use relax_types::*;
-// This crate's own source stamp (build.rs, libs/relax/self_stamp.rs), the codegen identity's
-// ("relax-compiler", crate::SRC_STAMP) part. Without it `crate::SRC_STAMP` resolved through the
-// glob above to relax-types' stamp, and the compiler's own source was left out of the identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// This crate's own source stamp, shadowing the one re-exported by relax-types.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 pub mod run;
 mod first_frame;
 pub mod hot_failure;
@@ -312,10 +310,16 @@ mod check_bodies;
 mod typeck_bg;
 mod gandalf_out;
 pub mod serve;
+pub mod code_view;
 mod serve_rpc;
 /// `makepad check -p a -p b ...`: a process per package, several side by side, output in order.
 mod check_packages;
-mod serve_query;
+#[path = "serve_query.rs"]
+mod editor_query;
+mod serve_query {
+    pub use crate::editor_query::position;
+    pub use crate::serve::schema;
+}
 mod serve_os;
 pub mod boundary;
 pub mod provided;
@@ -325,15 +329,24 @@ pub mod ctfe;
 mod ctfe_twin;
 mod valtrees;
 pub mod syms;
+#[cfg_attr(not(feature = "cross-backends"), path = "aot/native_only.rs")]
 pub mod wasm_export;
+#[cfg(feature = "cross-backends")]
 pub mod aot_kernel;
-#[cfg(test)]
+#[cfg(feature = "cross-backends")]
+pub mod aot_macho;
+#[cfg(feature = "cross-backends")]
+pub mod aot_elf;
+#[cfg(feature = "cross-backends")]
+pub mod aot_unwind;
+#[cfg(all(test, feature = "cross-backends"))]
 mod aot_kernel_tests;
 pub mod pack;
 pub mod store;
+pub mod cache_epoch;
 pub mod codegen_id;
-pub mod kernel_store;
 pub mod cache;
+pub mod codedb;
 // Tier 4: LLM superoptimisation and its durable cache (superopt/mod.rs)
 pub mod superopt;
 /// the digest gate's digests and its patch count (JITPERF)
@@ -487,15 +500,7 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
         None => crate::cfg::CfgSet::machine(sess, &[]),
         Some(t) => {
             use crate::options::CheckTarget as C;
-            match C::from_triple(t).ok_or_else(|| format!("could not find specification for target \"{t}\""))? {
-                C::MacosArm64 => crate::cfg::CfgSet::macos_arm64(sess, &[]),
-                C::LinuxX64 => crate::cfg::CfgSet::linux_x64(sess, &[]),
-                C::WindowsX64 => crate::cfg::CfgSet::windows_x64(sess, &[]),
-                C::AndroidArm64 => crate::cfg::CfgSet::android_arm64(sess, &[]),
-                C::IosArm64 => crate::cfg::CfgSet::ios_arm64(sess, &[]),
-                C::Web(w) => crate::cfg::CfgSet::web(sess, w, &[]),
-                C::Host => unreachable!("from_triple names a target"),
-            }
+            crate::cfg::CfgSet::for_target(sess, C::from_triple(t).ok_or_else(|| format!("could not find specification for target \"{t}\""))?, &[])
         }
     };
     let triple = cs.triple();
@@ -678,7 +683,7 @@ pub fn session_from_env(args: &[String]) -> Result<std::sync::Arc<crate::Session
 #[test]
 fn session_from_env_and_rustc_answer_refuse_unknown_check_target() {
     isolated_test!(session_from_env_and_rustc_answer_refuse_unknown_check_target);
-    let unknown = "aarch64-unknown-linux-gnu";
+    let unknown = "aarch64-unknown-linux-musl";
     std::env::set_var("RELAX_CHECK_TARGET", unknown);
     let error = session_from_env(&["makepad".into(), "check".into(), "p".into()]).err().expect("unknown target accepted");
     assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{unknown}`")), "{error}");
@@ -771,6 +776,7 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
             let code = run::cmd_run(sess, &args[2..]);
             os::proc::exit(code);
         }
+        "precompile" => os::proc::exit(run::cmd_precompile(sess, &args[2..])),
         // `makepad check [--json] [--units u.json] <package> [target flags]`: type/borrow check and
         // compile, run nothing; the target flags are cargo check's (`--lib`, `--bins`, `--bin <name>`,
         // `--tests`, `--test <name>`: resolve.rs parse_check_flags); `--watch`: the warm session
@@ -815,7 +821,7 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
         }
         // `makepad test <file.rs>`: one file's tests; `makepad test <package>`: the package's
         // lib and integration tests, each a harness program (run.rs `--harness`)
-        "test" if args[2..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "--live")
+        "test" if args[2..].iter().take_while(|a| a.as_str() != "--").any(|a| matches!(a.as_str(), "--live" | "--affected" | "--changed"))
             || !args[2..].iter().any(|a| a.ends_with(".rs")) => {
             let code = test_pkg::cmd_test_package_with_session(sess, &args[2..], &crate::options::grant_words(&sess.options, &sess.runtime));
             os::proc::exit(code);
@@ -1267,31 +1273,25 @@ pub fn load_std_crates(sess: &std::sync::Arc<crate::Session>, prog: &mut program
 }
 
 /// The boot driver can retire each std crate before loading the next one.
-pub(crate) fn load_std_crates_with(sess: &std::sync::Arc<crate::Session>, prog: &mut program::Program, mut loaded: impl FnMut(&mut program::Program, u32)) -> Result<(u32, Vec<(program::Sym, u32)>), String> {
-    let r = load_std_crates_inner(sess, prog, &mut loaded);
+pub(crate) fn load_std_crates_with(sess: &std::sync::Arc<crate::Session>, prog: &mut program::Program, loaded: impl FnMut(&mut program::Program, u32)) -> Result<(u32, Vec<(program::Sym, u32)>), String> {
+    let pre = std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
+    load_std_crates_inner(prog, pre, loaded)
+}
+
+fn load_std_crates_inner(prog: &mut program::Program, pre: Vec<preload::PreCrate>, mut loaded: impl FnMut(&mut program::Program, u32)) -> Result<(u32, Vec<(program::Sym, u32)>), String> {
+    // The recipe starts with core. Each subsequent crate sees exactly the preceding ones.
+    let mut deps = Vec::with_capacity(pre.len());
+    let r = pre.into_iter().try_for_each(|c| {
+        let id = prog.load_crate_deferred(&c.name, &c.root, c.edition, c.cfg, deps.clone())?;
+        loaded(prog, id);
+        deps.push((prog.syms.intern(&c.name), id));
+        Ok(())
+    });
     // a proc-macro world waiting for a std file this load did not make parses it itself
     if !prog.std_from_shared {
         program::share_std_end();
     }
-    r
-}
-
-fn load_std_crates_inner(sess: &std::sync::Arc<crate::Session>, prog: &mut program::Program, loaded: &mut impl FnMut(&mut program::Program, u32)) -> Result<(u32, Vec<(program::Sym, u32)>), String> {
-    let (simd, checks) = (prog.std_simd, prog.std_overflow_checks);
-    let pre = std_pre_crates(sess, simd, checks);
-    let core = prog.load_crate_deferred("core", &pre[0].root, 2021, std_cfg(sess, simd, checks), Vec::new())?;
-    loaded(prog, core);
-    let core_sym = prog.syms.intern("core");
-    let mut deps = vec![(core_sym, core)];
-    if pre.len() == 3 {
-        let alloc = prog.load_crate_deferred("alloc", &pre[1].root, 2021, std_cfg(sess, simd, checks), deps.clone())?;
-        loaded(prog, alloc);
-        deps.push((prog.syms.intern("alloc"), alloc));
-    }
-    let std = prog.load_crate_deferred("std", &pre[pre.len() - 1].root, 2021, std_cfg(sess, simd, checks), deps.clone())?;
-    loaded(prog, std);
-    deps.push((prog.syms.intern("std"), std));
-    Ok((core, deps))
+    r.map(|()| (deps[0].1, deps))
 }
 
 /// One file's crate with Relax's std; `test`: built `--test`. Its cfg is a release build's, as
@@ -1314,11 +1314,11 @@ pub fn load_with_std_checks(sess: &std::sync::Arc<crate::Session>, root: &str, n
 /// stay in `prog.errors` (the file form of `makepad test` reports them with the item checks after
 /// them, as rustc carries on from resolution to the analysis). Err: the file or std did not load.
 fn load_resolved(sess: &std::sync::Arc<crate::Session>, root: &str, name: &str, test: bool, checks: crate::resolve::ProfileChecks) -> Result<(program::Program, u32, u32), Vec<String>> {
+    let start = Instant::now();
     pmhost::install();
     let mut prog = program::Program::new(sess);
     prog.std_simd = std_simd_wanted([root]);
     prog.std_overflow_checks = checks.overflow_checks;
-    let (core, deps) = load_std_crates(sess, &mut prog).map_err(|e| vec![e])?;
     let mut cfgset = program_cfg(sess, &[]);
     if test {
         cfgset.set.push("test".to_string());
@@ -1328,14 +1328,85 @@ fn load_resolved(sess: &std::sync::Arc<crate::Session>, root: &str, name: &str, 
     // the compiletest directive; rustc takes it as --edition)
     let edition = crate::vfs::read_to_string(root).ok().and_then(|src| {
         src.lines().take_while(|l| l.starts_with("//")).find_map(|l| l.strip_prefix("//@ edition:").and_then(|e| e.trim().parse::<u16>().ok()))
-    });
-    let krate = match prog.load_crate_deferred(name, root, edition.unwrap_or(2021), cfgset, deps) {
+    }).unwrap_or(2021);
+    let pre = std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
+    if !relax_backend::stats::opt_off(&sess.options, "-frontpreload") {
+        // Scan the whole graph together. The dependency indices keep macro publication
+        // in load order, and eager mode retains every possible single-file entry point.
+        let file = preload::PreCrate {
+            name: name.to_string(), root: root.to_string(), edition, cfg: cfgset.clone(),
+            is_bin: false, harness: false, proc_macro: false, deps: Vec::new(),
+            image_deps: (0..pre.len()).collect(),
+            image_dep_names: pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect(),
+        };
+        // A caller loading a std source as itself needs two separate preload slots.
+        let key = file.key();
+        if !pre.iter().any(|c| c.key() == key) {
+            let mut graph = pre.clone();
+            graph.push(file);
+            prog.preload_images_eager(graph, None);
+        }
+    }
+    let (core, deps) = load_std_crates_inner(&mut prog, pre, |_, _| {}).map_err(|e| vec![e])?;
+    let krate = match prog.load_crate_deferred(name, root, edition, cfgset, deps) {
         Ok(c) => c,
         Err(e) => return Err(vec![e]),
     };
     prog.prelude_crate = Some(core);
+    let resolve = Instant::now();
     prog.resolve_imports();
+    if std::env::var("BASELINE_FRONT_TRACE").as_deref() == Ok("1") {
+        eprintln!("baseline front preload={:?} resolve={:?}", resolve - start, resolve.elapsed());
+    }
     Ok((prog, core, krate))
+}
+
+#[cfg(test)]
+#[test]
+fn single_file_preload_keeps_edition_checks_and_std_dependencies() {
+    isolated_test!(single_file_preload_keeps_edition_checks_and_std_dependencies);
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/let_chain_drops.rs");
+    let checks = crate::resolve::ProfileChecks { debug_assertions: true, overflow_checks: true };
+    let (prog, core, krate) = load_with_std_checks(&std::sync::Arc::new(Session::default()), path, "test_crate", true, checks).unwrap();
+    let file = &prog.load_recipe[krate as usize];
+    assert_eq!(file.edition, 2024);
+    assert!(file.cfg.holds("test") && checks.cfgs().all(|c| file.cfg.holds(c)));
+    assert!(prog.load_recipe[core as usize].cfg.holds("relax_overflow_checks"));
+    let deps: Vec<_> = prog.crates[krate as usize].deps.iter().map(|&(_, id)| id as usize).collect();
+    assert_eq!(file.image_deps, deps);
+    for (i, c) in prog.crates.iter().enumerate() {
+        let recipe = &prog.load_recipe[i];
+        assert_eq!(recipe.root, c.root_path());
+        assert_eq!(recipe.cfg.set, c.cfg.set);
+        assert_eq!(recipe.image_deps, (0..i).collect::<Vec<_>>());
+    }
+
+    let mut serial = Session::default();
+    serial.options.opt.push("-frontpreload".to_string());
+    let (other, other_core, other_krate) = load_with_std_checks(&std::sync::Arc::new(serial), path, "test_crate", true, checks).unwrap();
+    assert_eq!((core, krate, prog.defs.len()), (other_core, other_krate, other.defs.len()));
+    for i in 0..prog.defs.len() as u32 {
+        let d = program::DefId(i);
+        assert_eq!(prog.def_path(d), other.def_path(d), "definition {i}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn single_file_preload_preserves_resolution_errors_without_alloc() {
+    isolated_test!(single_file_preload_preserves_resolution_errors_without_alloc);
+    std::env::set_var("RELAX_STD", "preload");
+    let path = "preload/root.rs";
+    crate::vfs::hold_read("preload/core/lib.rs", Some(b"".as_slice().into()));
+    crate::vfs::hold_read("preload/std/lib.rs", Some(b"".as_slice().into()));
+    crate::vfs::hold_read(path, Some(b"use std::missing;".as_slice().into()));
+    let errors = |sess| load_with_std(&std::sync::Arc::new(sess), path, "root", false).err().unwrap();
+    let eager = errors(Session::default());
+    let mut serial = Session::default();
+    serial.options.opt.push("-frontpreload".to_string());
+    assert_eq!(eager, errors(serial));
+    assert!(eager.iter().any(|e| e.contains("unresolved import") && e.contains("missing")), "{eager:?}");
 }
 
 /// Resolve file arguments against the program's workspace, including virtual workspaces.

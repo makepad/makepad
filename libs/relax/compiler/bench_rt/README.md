@@ -22,6 +22,57 @@ python3 libs/relax/compiler/bench_rt/suite.py --pillar runtime,warmup --quick --
 
 Wall time includes child creation and shutdown. CPU utilization is summed user and system CPU divided by elapsed time and can exceed 100%. RSS and macOS peak physical footprint come from the host’s `/usr/bin/time` and are reported in MiB. On Linux nodes without GNU time, the runner collects per-child CPU time and peak RSS directly with `wait4`. RSS is the OS high-water value, not the sum of simultaneous child RSS. For optional Cargo checks, macOS physical footprint covers the Cargo driver and RSS includes child high-water marks. Missing platform counters are omitted. Changes above 5% in elapsed/CPU time, memory or runtime ratio, and drops above 5% in preparation hit rate are flagged; hardware and run-to-run variation matter. Checksums remain strings in JSON so readers retain all 64 bits. Failed commands, missing baseline measurements, checksum mismatches and flagged regressions return nonzero. A devhub yield request stops at the next step boundary and saves a partial scorecard marked `yielded`.
 
+## Baseline O3 before profiling
+
+Run the following inside a drained native devhub timing lease. The example uses
+the release Rust compiler as a reference and the in-process Relax JIT on the
+same sources. The first run populates a private cache and the second reopens it.
+
+```sh
+temp=$(mktemp -d)
+trap 'rm -rf "${temp:?}"' EXIT
+export BASELINE_CACHE="$temp/cache" BASELINE_WORKERS=1
+cargo run --release --offline -p relax-compiler --example baseline_o3
+cargo run --release --offline -p relax-compiler --example baseline_o3
+```
+
+Omit `BASELINE_CACHE` for a run without persistence. Omit `BASELINE_WORKERS`
+for host parallelism. Use an empty cache per worker comparison. The JIT
+precompiles the reachable graph before any kernel executes, without sampling.
+The six domain kernels below share a dispatch function with a seventh synthetic
+two-row Levenshtein workload over 192 generated words. Its input is local to
+this benchmark.
+
+- `front` includes source loading, type collection, unit construction and cache
+  setup. `precompile` counts the reachability walk, links and new builds.
+  `persist` measures recording the reached manifest and flushing it.
+- Cached code can reference fewer slots than an unoptimized body. Compare
+  links, new O3 builds, fallback and additional compiles separately.
+  `code_bytes` sums installed body lengths. Measure process RSS separately.
+- One untimed call per engine checks the result. Eleven timed calls alternate
+  which engine goes first each round. Each checksum must match. The ratio is
+  median Relax time divided by median Rust time, including dispatch for the
+  seven kernels. Both `additional_compiles` and `additional_o3_installs`
+  must be zero for a run to succeed.
+- `slower_than_rustc` lists every median above parity before rounding. Set
+  `BASELINE_REQUIRE_PARITY=1` to fail after reporting every such case.
+  Repeat on a quiet machine to distinguish noisy cases.
+
+To measure the [published Levenshtein workload](https://github.com/bddicken/languages/tree/main/levenshtein)
+alone, supply a local copy of its ASCII word list. The example never fetches it.
+
+```sh
+BASELINE_WORDS="$input" BASELINE_EXPECT_SUM=554324 BASELINE_WORKERS=1 \
+  cargo run --release --offline -p relax-compiler --example baseline_o3
+```
+
+Both engines use the same Rust function with two rows of `usize` cells and
+the shorter word in columns. Timing includes allocating the rows and collecting
+the distances for every unordered pair. File I/O, parsing and summing the
+distances happen outside the timer. The reference sum and every Relax result
+are checked. On x86-64, repeat with `RELAX_OPT=-loopforward` to disable forwarding
+the preceding iteration's store. Use separate empty caches or omit persistence.
+
 ## Kernel selection
 
 From this directory, pass arguments after the package separator. The native `relax-bench-rt` executable accepts the same arguments.

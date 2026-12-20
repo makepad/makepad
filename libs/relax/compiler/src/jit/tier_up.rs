@@ -30,12 +30,88 @@ pub(super) fn next_unfinal_tok() -> u64 {
     TIER_TOK.fetch_add(2, Ordering::Relaxed) | 1
 }
 
+/// Legacy code writes include the sync. Pool batches sync after filling the block.
+fn record_stubs(count: usize, elapsed_ns: u64) {
+    let obs = jit_obs();
+    obs.inc_tier_stubs_emitted(count as u64);
+    obs.inc_tier_stub_bytes((count * x64::COUNT_STUB_SIZE) as u64);
+    obs.inc_tier_icache_sync_us(elapsed_ns.div_ceil(1000));
+}
+
 impl Unit {
+    /// Eligibility is portable. The loading session decides whether the body
+    /// has another tier to count towards, even before its key is decoded.
+    pub(super) fn pool_counts(&self, v: relax_pool_wire::TierVerdict) -> bool {
+        use relax_pool_wire::TierRank;
+        v.counting_eligible && !v.capped && (v.rank < TierRank::O3Baseline
+            || v.rank == TierRank::O3Baseline && pgo_on(&self.session.options))
+    }
+
+    /// The same baseline serves PGO and ordinary runs. A precompiled one
+    /// counts no loops; a captured live one decrements a signed word on its
+    /// back edges even when the dispatch has no count stub.
+    pub(crate) fn pool_loop_idle(&self, v: relax_pool_wire::TierVerdict) -> bool {
+        use relax_pool_wire::TierRank;
+        v.rank == TierRank::O3Pgo || v.rank == TierRank::O3Baseline && !pgo_on(&self.session.options)
+    }
+
+    pub(crate) fn reset_pool_loop(&self, id: u32, idle: bool) {
+        // Generated loops use load/sub/store. A frame running across a patch
+        // can write its previous value after the new body starts sampling.
+        // Bound that delay to one threshold, even for an idle baseline.
+        let budget = if idle { tier_threshold(self.session.options.tier1_calls).min(i64::MAX as u64) } else { 0 };
+        // SAFETY: the installed body and its callers pin this tier record.
+        let word = unsafe { &*tier_rec(&self.slots, id).add(8) };
+        word.store(budget, Ordering::Relaxed);
+    }
+
+    fn can_count_body(&self, id: u32, code: u64) -> bool {
+        !self.immutable_dispatch()
+            || self.fns[id as usize].code == code && self.pool_verdict(id).is_some_and(|v| self.pool_counts(v))
+    }
+
+    /// Installed objects carry the counting decision even before their key is decoded.
+    /// The owner passes each distinct physical slot once, after attaching its links.
+    pub(crate) fn arm_pool_counters(&mut self, slots: impl IntoIterator<Item = (u32, u64)>) {
+        let Some((threshold, now, wall)) = self.prelink_arm_clock() else { return };
+        if !self.immutable_dispatch() || self.prog.session.options.no_codegen { return; }
+        let mut batch = Vec::new();
+        {
+            let groups = self.code_groups.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, code) in slots {
+                let f = &self.fns[id as usize];
+                if f.code != code || !f.is_compiled() || f.is_borrowed() || f.alias_of().is_some() || self.forward_of(id).is_some()
+                    || !groups.pool_tiers.get(&code).copied().is_some_and(|v| self.pool_counts(v))
+                    || SlotWord::of(&self.slots, id).load(Ordering::Acquire) != code { continue; }
+                // SAFETY: only the owner can arm an idle record.
+                if unsafe { (*tier_rec(&self.slots, id).add(3)).load(Ordering::Acquire) } == 0 {
+                    batch.push((id, code));
+                }
+            }
+        }
+        if batch.is_empty() { return; }
+        self.prelink_tier_init();
+        self.emit_count_stubs(&batch, |u, id, code, stub| {
+            let rec = tier_rec(&u.slots, id);
+            // SAFETY: each idle record is exclusively owned until T_COUNTING is visible.
+            unsafe {
+                tier_count_fresh(rec, threshold, now, wall);
+                (*rec.add(1)).store(code, Ordering::Release);
+                (*rec.add(2)).store(stub, Ordering::Release);
+                (*rec.add(5)).store(u64::from(u.fns[id as usize].code_len) | WARM_CONFIRM_INIT, Ordering::Release);
+                SlotWord::of(&u.slots, id).store(stub, Ordering::Release);
+                (*rec.add(3)).store(T_COUNTING, Ordering::Release);
+            }
+            if !u.aliased_by.is_empty() { u.propagate_aliases(id, SlotWord::of(&u.slots, id).load(Ordering::Acquire)); }
+            crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_IMAGE, code);
+        });
+    }
+
     /// A patch/recycle replaced a twin's code: count against its new address, even
     /// if the old version was already queued or optimised (unit lock held).
     pub(crate) fn rearm_sandbox_counter(&mut self, id: u32, code: u64) {
-        debug_assert!(matches!(self.fns[id as usize].key, FnKey::Sandbox(_)));
-        self.fns[id as usize].o3_baseline.store(false, Ordering::Relaxed);
+        debug_assert!(matches!(*self.fns[id as usize].key(), FnKey::Sandbox(_)));
+        if !self.immutable_dispatch() { self.fns[id as usize].set_o3_baseline(false, Ordering::Relaxed); }
         if self.tier1.is_some() {
             let rec = tier_rec(&self.slots, id);
             let prev = unsafe { (*rec.add(3)).swap(0, Ordering::SeqCst) };
@@ -56,12 +132,19 @@ impl Unit {
     /// at its install (patch changed meanwhile). A final slot is the settle sweep's
     /// (settle_rearm_all). Unit lock held.
     pub(super) fn arm_after_patch(&mut self, id: u32, code: u64) {
-        self.fns[id as usize].o3_baseline.store(false, Ordering::Relaxed);
+        if !self.can_count_body(id, code) { return; }
+        if !self.immutable_dispatch() { self.fns[id as usize].set_o3_baseline(false, Ordering::Relaxed); }
         if self.tier1.is_some() {
             let rec = tier_rec(&self.slots, id);
             loop {
                 match unsafe { (*rec.add(3)).load(Ordering::SeqCst) } {
                     0 => break,
+                    T_FINAL if self.immutable_dispatch() => {
+                        if unsafe { (*rec.add(3)).compare_exchange(T_FINAL, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() } {
+                            FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                     T_FINAL => {
                         // Stay T_FINAL for `settle_rearm_all` (or `materialize_unfinal_stubs` on a
                         // hot loop). Clear stale `rec[2]` pointing at the pre-patch body, leaving
@@ -84,7 +167,7 @@ impl Unit {
                     }
                     st if st == T_QUEUED || is_queueing_tok(st) => {
                         COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
-                        self.fns[id as usize].o3.store(false, Ordering::Relaxed);
+                        self.fns[id as usize].set_o3(false, Ordering::Relaxed);
                         bail_done(self as *mut Unit, id);
                         if unsafe { (*rec.add(3)).compare_exchange(st, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() } {
                             break;
@@ -110,10 +193,11 @@ impl Unit {
     /// changed counts already (arm_after_patch). Unit lock held.
     pub(super) fn count_again_after_patch(&mut self, id: u32) {
         let Some(threshold) = self.tier1.as_ref().map(|t| t.threshold) else { return };
+        if self.immutable_dispatch() && !self.pool_incumbent(id).is_some_and(|v| self.pool_counts(v)) { return; }
         let f = &self.fns[id as usize];
         let rec = tier_rec(&self.slots, id);
-        if !f.compiled || f.alias_of.is_some() || f.o3.load(Ordering::Relaxed)
-            || matches!(f.key, FnKey::Ctfe(_)) || self.forward_of(id).is_some()
+        if !f.is_compiled() || f.alias_of().is_some() || f.is_o3(Ordering::Relaxed)
+            || matches!(*f.key(), FnKey::Ctfe(_)) || self.forward_of(id).is_some()
             || unsafe { (*rec.add(3)).load(Ordering::Acquire) } != T_QUEUED
         {
             return;
@@ -128,11 +212,7 @@ impl Unit {
             let (now, wall) = tier_clocks();
             let (cost, _) = tier_cost_now(rec, threshold, now);
             count_again_fields(rec, threshold, cost, now, wall, true);
-            (*rec.add(1)).store(code, Ordering::Release);
-            let keep = LOOP_CHARGED | UI_PATH | LOOP_HOT_AT | PICK_RECOUNTED | RETIER_WAIT | RETIER_FIX
-                | if self.fns[id as usize].patch_gen == 0 { WARM_CONFIRM_MASK } else { 0 };
-            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & keep) | bytes);
-            (*rec.add(2)).store(at, Ordering::Release);
+            self.record_rearm(id, code, at);
             SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
             (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
             self.propagate_aliases(id, SlotWord::of(&self.slots, id).load(Ordering::SeqCst));
@@ -145,19 +225,19 @@ impl Unit {
 
     /// After a O1 compile: count calls through the slot (unit lock held).
     pub(super) fn arm_counter(&mut self, id: u32, code: u64) {
-        let counted = counted_key(self, &self.fns[id as usize].key);
+        let counted = counted_key(self, self.fns[id as usize].key());
         self.arm_counter_as(id, code, counted);
     }
 
     /// After a lazy cache link, count calls with image confirmation flags (unit lock held).
     pub(super) fn arm_counter_linked(&mut self, id: u32, code: u64) {
-        let counted = counted_key(self, &self.fns[id as usize].key);
+        let counted = counted_key(self, self.fns[id as usize].key());
         self.arm_counter_with_flags(id, code, counted, self.image_confirm(id));
     }
 
     fn image_confirm(&self, id: u32) -> u64 {
         let f = &self.fns[id as usize];
-        if f.rir.is_none() && !f.hot_hint.load(Ordering::Relaxed) && !marked_hot(self, id) { WARM_CONFIRM_INIT } else { 0 }
+        if f.meta().rir.is_none() && !f.is_hot_hint(Ordering::Relaxed) && !marked_hot(self, id) { WARM_CONFIRM_INIT } else { 0 }
     }
 
     /// Startup verdicts can put final slots directly on their installed code. Only slots
@@ -184,7 +264,7 @@ impl Unit {
         if self.tier1.is_none() || self.prog.session.options.no_codegen || !s.counted() {
             return false;
         }
-        let key = &self.fns[s.id as usize].key;
+        let key = self.fns[s.id as usize].key();
         !matches!(key, FnKey::Ctfe(_)) && Self::stored_marks(s.verdict, s.o3, s.base, matches!(key, FnKey::Plain(_))) == 0
     }
 
@@ -192,6 +272,11 @@ impl Unit {
     /// those `prelinked_needs_stub` picked; a slot that turns out not to be armed here gets
     /// its code's address in its word instead of the stub.
     pub(super) fn arm_counters_inner(&mut self, slots: &[(u32, u64, crate::cache::TierVerdict, bool, bool)], words_pending: bool) {
+        if self.immutable_dispatch() {
+            // The v1 ledger cannot describe a pool baseline, cap or measured profile.
+            self.arm_pool_counters(slots.iter().map(|&(id, code, ..)| (id, code)));
+            return;
+        }
         if !self.frequency_profiles.is_empty() {
             for &(id, ..) in slots { self.frequency_profiles.remove(&id); }
         }
@@ -202,7 +287,7 @@ impl Unit {
             let mut mark_memo = crate::fxhash::HashMap::default();
             for &(id, code, verdict, base, o3) in slots {
                 let f = &self.fns[id as usize];
-                let confirm = if f.rir.is_none() && !f.hot_hint.load(Ordering::Relaxed) && relax_level_memo(self, id, &mut mark_memo) < 2 { WARM_CONFIRM_INIT } else { 0 };
+                let confirm = if f.meta().rir.is_none() && !f.is_hot_hint(Ordering::Relaxed) && relax_level_memo(self, id, &mut mark_memo) < 2 { WARM_CONFIRM_INIT } else { 0 };
                 self.arm_counter_with_flags(id, code, true, confirm);
                 if !o3 { unsafe { stored_tier_verdict(self, id, verdict, base) }; }
             }
@@ -288,6 +373,10 @@ impl Unit {
             std::sync::atomic::fence(Ordering::SeqCst);
             return;
         }
+        if self.immutable_dispatch() {
+            self.arm_pool_counters(slots.iter().copied());
+            return;
+        }
         let cs = x64::COUNT_STUB_SIZE;
         let size = slots.len() * cs;
         let at = self.code_bump(WIN_COUNTERS, size as u64, 16);
@@ -306,6 +395,7 @@ impl Unit {
                 let publish = move || unsafe {
                     let u = me.0;
                     let span = at + (first * cs) as u64;
+                    let start = wall_ns();
                     os::mem::fill_code(span, part.len() * cs, |buf| {
                         for (j, out) in buf.chunks_exact_mut(cs).enumerate() {
                             let (id, code) = part[j];
@@ -316,6 +406,7 @@ impl Unit {
                             out[stub.len()..].fill(0xcc);
                         }
                     });
+                    record_stubs(part.len(), wall_ns().saturating_sub(start));
                     for (j, &(id, _)) in part.iter().enumerate() {
                         let stub = span + (j * cs) as u64;
                         let rec = tier_rec(&u.slots, id);
@@ -355,7 +446,18 @@ impl Unit {
             }
         };
         let workers = if slots.len() >= 1024 { crate::cache::image_workers() } else { 1 };
-        if workers == 1 {
+        let mut start = wall_ns();
+        if self.immutable_dispatch() {
+            // SAFETY: this is a fresh block, still unreachable from every slot.
+            if let Err(e) = check_pool_caps(os::mem::code_mem_caps()).and_then(|_| unsafe {
+                os::mem::try_fill_code(at, size, |buf| fill(0, buf))?;
+                start = wall_ns();
+                os::mem::try_sync_icache_all(&[(at, size)], &relax_pool_wire::NeverCancel)
+            }) {
+                eprintln!("relax: pool counters unavailable ({e})");
+                return;
+            }
+        } else if workers == 1 {
             unsafe { os::mem::fill_code(at, size, |buf| fill(0, buf)) };
         } else {
             // each worker writes and flushes its own span: the instruction cache flush (and the
@@ -369,6 +471,7 @@ impl Unit {
                 }
             });
         }
+        record_stubs(slots.len(), wall_ns().saturating_sub(start));
         let perf = perf_map_on();
         for (i, &(id, code)) in slots.iter().enumerate() {
             let stub = at + (i * cs) as u64;
@@ -381,7 +484,8 @@ impl Unit {
     fn final_stub_target(&self, id: u32, require_rec1_match: bool) -> Option<(u64, bool)> {
         if id as usize >= self.fns.len() { return None; }
         let f = &self.fns[id as usize];
-        if self.tier1.is_none() || !f.compiled || f.alias_of.is_some() || matches!(f.key, FnKey::Ctfe(_)) || self.forward_of(id).is_some() {
+        if !self.can_count_body(id, f.code) { return None; }
+        if self.tier1.is_none() || !f.is_compiled() || f.alias_of().is_some() || matches!(*f.key(), FnKey::Ctfe(_)) || self.forward_of(id).is_some() {
             return None;
         }
         let code = f.code;
@@ -441,7 +545,7 @@ impl Unit {
             }
             (*rec.add(1)).store(code, Ordering::Release);
             let bytes = u64::from(u.fns[id as usize].code_len);
-            let clear = CODE_BYTES | if u.fns[id as usize].patch_gen != 0 { WARM_CONFIRM_MASK } else { 0 };
+            let clear = CODE_BYTES | if u.fns[id as usize].patch_gen() != 0 { WARM_CONFIRM_MASK } else { 0 };
             (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & !clear) | bytes);
             (*rec.add(2)).store(stub, Ordering::Release);
             (*rec.add(3)).store(T_FINAL, Ordering::SeqCst);
@@ -468,7 +572,7 @@ impl Unit {
         unsafe { (*rec.add(2)).load(Ordering::Acquire) != 0 && (*rec.add(1)).load(Ordering::Acquire) == code }
     }
 
-    unsafe fn emit_single_count_stub(&mut self, id: u32, rec: *const AtomicU64, code: u64, bytes: u64) -> Option<u64> {
+    pub(super) unsafe fn emit_single_count_stub(&mut self, id: u32, rec: *const AtomicU64, code: u64, bytes: u64) -> Option<u64> {
         if self.prog.session.options.no_codegen {
             match relax_codegen::interp::count_entry(rec as u64, id, code, call_weight(bytes)) {
                 Ok(at) => Some(at),
@@ -479,15 +583,45 @@ impl Unit {
             }
         } else {
             let at = self.code_bump(WIN_COUNTERS, x64::COUNT_STUB_SIZE as u64, 16);
-            os::mem::write_code(at, &x64::count_stub(at, rec as u64, id, code, self.hot_entry, call_weight(bytes)));
+            let stub = x64::count_stub(at, rec as u64, id, code, self.hot_entry, call_weight(bytes));
+            let start = wall_ns();
+            if self.immutable_dispatch() {
+                // SAFETY: this bump range never held a reachable stub. Old
+                // stubs may still be executing when the new one is armed.
+                check_pool_caps(os::mem::code_mem_caps()).ok()?;
+                os::mem::try_write_code(at, &stub).ok()?;
+                os::mem::try_sync_icache_all(&[(at, stub.len())], &relax_pool_wire::NeverCancel).ok()?;
+            } else {
+                os::mem::write_code(at, &stub);
+            }
+            record_stubs(1, wall_ns().saturating_sub(start));
             Some(at)
+        }
+    }
+
+    /// Keep the accumulated cost. The owner publishes the stub before restoring T_COUNTING.
+    pub(super) fn record_rearm(&self, id: u32, code: u64, stub: u64) {
+        self.record_rearm_bytes(id, code, stub, u64::from(self.fns[id as usize].code_len));
+    }
+
+    pub(super) fn record_rearm_bytes(&self, id: u32, code: u64, stub: u64, bytes: u64) {
+        let rec = tier_rec(&self.slots, id);
+        let keep = LOOP_CHARGED | UI_PATH | LOOP_HOT_AT | PICK_RECOUNTED | RETIER_WAIT | RETIER_FIX
+            | if self.fns[id as usize].patch_gen() == 0 { WARM_CONFIRM_MASK } else { 0 };
+        // SAFETY: the owner holds T_REARMING on this slot's resident tier record.
+        unsafe {
+            debug_assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_REARMING);
+            (*rec.add(1)).store(code, Ordering::Release);
+            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & keep) | bytes);
+            (*rec.add(2)).store(stub, Ordering::Release);
         }
     }
 
     /// A counting slot whose code `code` replaced the code its count stub jumps to: a new count
     /// stub to `code` (weighed by its size) goes into the slot, its cost so far as it is.
     pub(super) fn rearm_counter(&mut self, id: u32, code: u64) -> bool {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return false; }
+        if !self.can_count_body(id, code) { return false; }
         let rec = tier_rec(&self.slots, id);
         unsafe {
             if (*rec.add(3)).load(Ordering::Acquire) != T_COUNTING || self.forward_of(id).is_some() {
@@ -498,11 +632,7 @@ impl Unit {
             if (*rec.add(3)).compare_exchange(T_COUNTING, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 return false;
             }
-            (*rec.add(1)).store(code, Ordering::Release);
-            let keep = LOOP_CHARGED | UI_PATH | LOOP_HOT_AT | PICK_RECOUNTED | RETIER_WAIT | RETIER_FIX
-                | if self.fns[id as usize].patch_gen == 0 { WARM_CONFIRM_MASK } else { 0 };
-            (*rec.add(5)).update(Ordering::AcqRel, Ordering::Acquire, |flags| (flags & keep) | bytes);
-            (*rec.add(2)).store(at, Ordering::Release);
+            self.record_rearm(id, code, at);
             SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
             (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
             self.propagate_aliases(id, SlotWord::of(&self.slots, id).load(Ordering::SeqCst));
@@ -518,7 +648,8 @@ impl Unit {
     }
 
     fn arm_counter_with_flags(&mut self, id: u32, code: u64, counted: bool, flags: u64) {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return; }
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return; }
+        if !self.can_count_body(id, code) { return; }
         self.frequency_profiles.remove(&id);
         let threshold = match &self.tier1 {
             Some(t) => t.threshold,
@@ -526,7 +657,7 @@ impl Unit {
         };
         // (a forwarder's calls are not counted: it takes no code of its own; nor an SPCS alias's:
         // its calls are its exemplar's, counted by the exemplar's stub its word follows)
-        if !counted || self.forward_of(id).is_some() || self.fns[id as usize].alias_of.is_some() {
+        if !counted || self.forward_of(id).is_some() || self.fns[id as usize].alias_of().is_some() {
             return;
         }
         let rec = tier_rec(&self.slots, id);
@@ -534,6 +665,7 @@ impl Unit {
             if (*rec.add(3)).load(Ordering::Relaxed) != 0 {
                 return;
             }
+            flush_link_code();
             let (now, wall) = tier_clocks();
             tier_count_fresh(rec, threshold, now, wall);
             let bytes = self.fns[id as usize].code_len as u64;
@@ -579,12 +711,12 @@ impl Unit {
     /// never-run code for the O3 walk.
     pub(crate) fn ran_before(&mut self, id: u32) -> bool {
         let f = &self.fns[id as usize];
-        if f.compiled || f.ran_before.load(Ordering::Relaxed) {
+        if f.is_compiled() || f.is_ran_before(Ordering::Relaxed) {
             return true;
         }
         let r = self.has_run_entry(id);
         if r {
-            self.fns[id as usize].ran_before.store(true, Ordering::Relaxed);
+            self.fns[id as usize].set_ran_before(true, Ordering::Relaxed);
         }
         r
     }
@@ -626,7 +758,7 @@ impl Unit {
     /// is built at that pick (PICK_RECOUNTED). False: the slot takes no count stub (a forwarder,
     /// its record not tiered) or other code went in meanwhile: it is built now.
     pub(super) unsafe fn retier_recount(&mut self, id: u32, threshold: u64, cost: u64, now: u64, wall: u64) -> bool {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) || self.forward_of(id).is_some() {
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) || self.forward_of(id).is_some() {
             return false;
         }
         let rec = tier_rec(&self.slots, id);
@@ -634,6 +766,7 @@ impl Unit {
             return false;
         }
         let code = SlotWord::of(&self.slots, id).load(Ordering::SeqCst);
+        if !self.can_count_body(id, code) { return false; }
         let bytes = self.fns[id as usize].code_len as u64;
         let Some(at) = self.emit_single_count_stub(id, rec, code, bytes) else {
             return false;
@@ -663,7 +796,8 @@ impl Unit {
 
     #[track_caller]
     pub(super) fn retier_as(&mut self, id: u32, fix: bool) {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return; }
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return; }
+        if !fix && self.fns[id as usize].is_o3_baseline(Ordering::Acquire) { return; }
         if tier1_trace() { eprintln!("O3 retier #{} from line {} (n={}{})", id, std::panic::Location::caller().line(), self.retiers.get(&id).copied().unwrap_or(0), if fix { ", for correctness" } else { "" }); }
         if !fix && self.tier1.is_some() && unsafe { retier_waiting(tier_rec(&self.slots, id)) } {
             if tier1_trace() { eprintln!("O3 retier #{}: waits in its count stub", id); }
@@ -695,18 +829,46 @@ impl Unit {
 
 // ---- counted tier (PGO; modelled on the CLR's tiered PGO, TieredPGO_InstrumentOnlyHotCode)
 //
-// Baseline and O1 code count only calls (count stubs) and loop iterations (loop counters). A slot that turns hot (its count stub's call rate or the
-// loop counter) gets ONE counted build first: its O1 code from the O3 input RIR plus a counter per
-// block (profile::instrument), built and installed by the O3 worker. Once that code has run long
-// enough (pgo_poll) the slot is queued for O3, whose input blocks take the counts 1:1; the passes
-// carry them (Block::count) to the profile-driven block layout and the register allocator's
-// block weights. Counts live in this process only (no profile files).
+// Opt-in (RELAX_PGO=1). Baseline and O1 code count only calls (count stubs) and loop iterations
+// (loop counters). A slot that turns hot (its count stub's call rate or the loop counter) gets ONE
+// counted build first: its O1 code from the O3 input RIR plus a counter per block
+// (profile::instrument), built and installed by the O3 worker. A slot whose code is O3 already
+// (O3 baseline: precompiled, or stored by an earlier session) never goes back to O1: only a
+// much hotter one (PGO_O3_RISE) is counted, its counters compiled through the O3 pipeline, at
+// most PGO_O3_SLOTS at a time. Once that code has run long enough (pgo_poll) the slot is queued
+// for O3, whose input blocks take the counts 1:1; the passes carry them (Block::count) to the
+// profile-driven block layout and the register allocator's block weights. Counts live in this
+// process only (no profile files).
 
-/// The counted tier runs unless block frequencies are off.
-/// A W32 web program (codegen web32.rs) addresses only its window: its block counters live there
-/// (web32::alloc_counters), so a wasm export's O3 bodies are built from the trace's counts.
+/// The counted tier runs when PGO is opted into (RELAX_PGO=1) and block frequencies are on, and
+/// in a wasm export's trace run: a W32 web program (codegen web32.rs) addresses only its window,
+/// its block counters live there (web32::alloc_counters), and the export's O3 bodies are built
+/// from the trace's counts.
 pub(super) fn pgo_on(options: &crate::options::Options) -> bool {
-    !options.no_block_freq
+    !options.no_block_freq && (options.pgo || crate::wasm_export::enabled())
+}
+
+/// An O3-origin slot (is_o3_baseline) is counted only when its queued rate holds this many times
+/// the O3 threshold's cost (rate_cost): its code is optimised already, so only a genuinely hot
+/// one pays for a counted window and a second O3 build. Under it the slot keeps its O3 code.
+pub(super) const PGO_O3_RISE: u64 = 64;
+
+/// O3-origin slots in PGO at once (counting, or queued and building their profiled O3): the rest
+/// keep their O3 code and are asked again when they next turn hot. Their builds take at most
+/// this many of the background O3 workers.
+pub(super) const PGO_O3_SLOTS: usize = 2;
+
+/// Whether a hot O3-origin slot queued at `rate` (why: its queue reason) is over PGO_O3_RISE.
+pub(super) fn o3_pgo_hot(why: u8, rate: u64, threshold: u64) -> bool {
+    rate_cost(why, rate) >= threshold.saturating_mul(PGO_O3_RISE)
+}
+
+/// O3-origin slots in PGO now: an open counting window (not parked) or a profiled O3 build queued
+/// or running (unit read; the profiled O3 install clears is_o3_baseline).
+pub(super) fn o3_pgo_slots(u: &Unit) -> usize {
+    let o3 = |id: u32| (id as usize) < u.fns.len() && u.fns[id as usize].is_o3_baseline(Ordering::Acquire);
+    let counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| !e.parked && o3(e.id)).count();
+    counting + PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| o3(e.id)).count()
 }
 
 /// O3 code of a counted body: blocks in profile order, then the counts' frequencies.
@@ -1129,32 +1291,65 @@ pub(super) fn pgo_forget(u: &Unit) {
     COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !e.parked || u.frequency_profiles.contains_key(&e.id));
 }
 
+/// The owner class of tier-up's own requests: background work, served behind the program's
+/// requests (a UI thread never waits behind it); a foreground thread's own O3 build keeps the
+/// program class (it would otherwise wait behind speculative work).
+pub(super) fn tier_root_class() -> owner::Class {
+    if owner::foreground_thread() { owner::Class::Program } else { owner::Class::Background }
+}
+
+/// A prelinked counter can turn hot while its function still has no frontend identity.
+/// Materialize before acquiring a front read or starting any snapshot publish.
+pub(super) unsafe fn materialize_tier_root(up: *mut Unit, id: u32) -> bool {
+    let gate = &(*up).hydrate;
+    if gate.pool_bridge().is_none() { return true; }
+    if !gate.is_ready() || id as usize >= (&*up).fns.len() { return false; }
+    // The front publishes each identity once. A named tier root needs no owner round trip.
+    let named = || (&*up).published_slot_key(id).is_some();
+    if named() { return true; }
+    // CodeDB selection runs only off the owner, before the commit turn.
+    if owner::is_owner() { return false; }
+    if let Err(e) = Unit::materialize_pool_slots(up, tier_root_class(), &[id], &|| Ok::<_, String>(())) {
+        if tier1_trace() { eprintln!("O3 #{id} unavailable: {e}"); }
+        return false;
+    }
+    named()
+}
+
 /// Slot `id` turned hot: builds and installs its counted code (O3 worker). False: no counted build
-/// for it (not a plain instance, closure or SPEC-V twin, no RIR, already counted, PGO off, or it failed) -- its
-/// O3 build goes ahead now.
+/// for it (not a plain instance, closure or SPEC-V twin, no RIR, already counted, PGO off, an
+/// O3-origin slot past PGO_O3_SLOTS, or it failed) -- its O3 build goes ahead now (an O3-origin
+/// slot keeps its O3 code, run_o3).
 pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bool {
     let _site = FrontSite::enter(5);
     let session = crate::jit::unit_session(up);
     let options = &session.options;
-    if !pgo_on(options) {
+    if !pgo_on(options) || !materialize_tier_root(up, id) {
         return false;
     }
     let t0 = cpu_ns();
     // a SPEC-V twin too: it runs in its base's place, whose O3 build takes its counts. Its code is
     // unverified for good: baseline RIR calling other twins, which no verified rebuild replaces
     // (its O3 build starts from it too). RELAX_OPT=-twinpgo: not
-    let (ctfe, twin) = owner::publish(|| {
-        let key = &(&*up).fns[id as usize].key;
-        (matches!(key, FnKey::Ctfe(_)), !twin_pgo_off(options) && matches!(key, FnKey::Plain(_)))
+    let (ctfe, twin, full) = owner::publish(|| {
+        let u = &*up;
+        let f = &u.fns[id as usize];
+        let key = f.key();
+        let full = f.is_o3_baseline(Ordering::Acquire) && o3_pgo_slots(u) >= PGO_O3_SLOTS;
+        (matches!(key, FnKey::Ctfe(_)), !twin_pgo_off(options) && matches!(key, FnKey::Plain(_)), full)
     });
     if ctfe { return false; }
+    if full {
+        if tier1_trace() { eprintln!("O3c-refused #{id}: {PGO_O3_SLOTS} O3-origin slots in PGO already"); }
+        return false;
+    }
     let fresh_mode = if twin { RirMode::Tier0 } else { RirMode::Normal };
     let to_upgrade = |r: &relax_backend::rir::Func| !twin && upgradable(r);
     // code linked from the disk cache has no RIR: its front end runs here first, off the unit,
     // as compile_tier1 does it (so warm launches count too)
     let needs_rir = |up: *mut Unit| {
         let f = &(&*up).fns[id as usize];
-        f.compiled && f.rir.is_none() && f.build_err.is_none() && !f.building
+        f.is_compiled() && f.meta().rir.is_none() && f.meta().build_err.is_none() && !f.is_building()
     };
     let (needs, front) = owner::publish(|| refront_settled(up, id, needs_rir(up)));
     if needs && !owner::is_owner() {
@@ -1165,7 +1360,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
     }
     // its O1 build (or the upgrade of baseline RIR it starts from) here, not in the take
     if !owner::is_owner() {
-        let mode = owner::publish(|| if needs_rir(up) { Some(fresh_mode) } else { (&*up).fns[id as usize].rir.as_ref().is_some_and(|r| to_upgrade(r)).then_some(RirMode::Normal) });
+        let mode = owner::publish(|| if needs_rir(up) { Some(fresh_mode) } else { (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| to_upgrade(r)).then_some(RirMode::Normal) });
         if let Some(m) = mode {
             build_off_owner(up, &[(id, m)]);
         }
@@ -1175,7 +1370,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
         // View::handle_event, set_uniform, ...) went to O3 with static frequencies every warm
         // launch: no PGO layout, inlining or register weights for the code that runs the most.
         // The O3 build that follows finds the RIR built (no second build).
-        let missing = |up: *mut Unit| needs_rir(up) || (&*up).fns[id as usize].rir.as_ref().is_some_and(|r| to_upgrade(r));
+        let missing = |up: *mut Unit| needs_rir(up) || (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| to_upgrade(r));
         if owner::publish(|| missing(up)) {
             // (a build tree's takes: its inline candidates are built first, off the owner,
             // build_children; the slot's own build is all that is left on the owner)
@@ -1188,7 +1383,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
                     let _t = TreeTake::enter(tree_ref, &[]);
                     if needs_rir(up) {
                         let _ = build_rir_or_skip(up, id, fresh_mode);
-                    } else if (&*up).fns[id as usize].rir.as_ref().is_some_and(|r| to_upgrade(r)) {
+                    } else if (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| to_upgrade(r)) {
                         let _ = build_rir_or_skip(up, id, RirMode::Normal);
                     }
                     (missing(up), owner::take_needs())
@@ -1217,10 +1412,10 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
             return None;
         }
         let f = &u.fns[id as usize];
-        if !(twin || matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..))) || !f.compiled || f.alias_of.is_some() || f.o3.load(Ordering::Relaxed) || f.build_err.is_some()
-            || f.building || f.inflight.load(Ordering::Acquire) || !twin && f.unverified.load(Ordering::Relaxed) || u.profile_of(id).is_some() || crate::inspect::instrument::active(id) {
+        if !(twin || matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..))) || !f.is_compiled() || f.alias_of().is_some() || f.is_o3(Ordering::Relaxed) || f.meta().build_err.is_some()
+            || f.is_building() || f.is_inflight(Ordering::Acquire) || !twin && f.is_unverified(Ordering::Relaxed) || u.profile_of(id).is_some() || crate::inspect::instrument::active(id) {
             if tier1_trace() {
-                eprintln!("O3c-refused #{} {}: key {} compiled {} o3 {} err {} building {} inflight {} unverified {} profiled {}", id, f.name, matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..)), f.compiled, f.o3.load(Ordering::Relaxed), f.build_err.is_some(), f.building, f.inflight.load(Ordering::Acquire), f.unverified.load(Ordering::Relaxed), u.profile_of(id).is_some());
+                eprintln!("O3c-refused #{} {}: key {} compiled {} o3 {} err {} building {} inflight {} unverified {} profiled {}", id, f.name(), matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..)), f.is_compiled(), f.is_o3(Ordering::Relaxed), f.meta().build_err.is_some(), f.is_building(), f.is_inflight(Ordering::Acquire), f.is_unverified(Ordering::Relaxed), u.profile_of(id).is_some());
             }
             return None;
         }
@@ -1228,28 +1423,30 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
         // was built above, off the owner; where that could not be done (a front only the owner
         // could run) the slot is not counted (rule I-PURE: no background O1 build on the owner)
         // and its O3 build goes ahead
-        if needs_rir(up) || f.rir.as_ref().is_some_and(|r| to_upgrade(r)) {
+        if needs_rir(up) || f.meta().rir.as_ref().is_some_and(|r| to_upgrade(r)) {
             PGO_STATS[3].fetch_add(1, Ordering::Relaxed);
             if tier1_trace() {
-                eprintln!("O3c-refused #{} {}: no normal RIR (needs front {}, upgradable {})", id, f.name, needs_rir(up), f.rir.as_ref().is_some_and(|r| to_upgrade(r)));
+                eprintln!("O3c-refused #{} {}: no normal RIR (needs front {}, upgradable {})", id, f.name(), needs_rir(up), f.meta().rir.as_ref().is_some_and(|r| to_upgrade(r)));
             }
             return None;
         }
         let u = &*up;
         let f = &u.fns[id as usize];
         // (a naked fn is its assembly alone: a counter would clobber its argument registers)
-        if tier1_trace() && f.rir.as_ref().filter(|r| (twin || !r.plain_calls) && !r.naked && !r.blocks.is_empty()).is_none() {
-            eprintln!("O3c-refused #{} {}: rir {} plain_calls {}", id, f.name, f.rir.is_some(), f.rir.as_ref().is_some_and(|r| r.plain_calls));
+        if tier1_trace() && f.meta().rir.as_ref().filter(|r| (twin || !r.plain_calls) && !r.naked && !r.blocks.is_empty()).is_none() {
+            eprintln!("O3c-refused #{} {}: rir {} plain_calls {}", id, f.name(), f.meta().rir.is_some(), f.meta().rir.as_ref().is_some_and(|r| r.plain_calls));
         }
-        let rir = f.rir.as_ref().filter(|r| (twin || !r.plain_calls) && !r.naked && !r.blocks.is_empty())?.clone();
+        let rir = f.meta().rir.as_ref().filter(|r| (twin || !r.plain_calls) && !r.naked && !r.blocks.is_empty())?.clone();
         let e = &u.env;
         let env = x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume, opt_regs: true, syms: e.syms, sym_class: e.sym_class, near: e.near };
-        Some((rir, env, u.opt.fold, u.opt.layout, PATCH_EPOCH.load(Ordering::SeqCst), f.version))
+        Some((rir, env, u.opt.fold, u.opt.layout, f.is_o3_baseline(Ordering::Acquire), TierTake::capture(u, id)?))
     }).flatten();
     drop(front);
-    let Some((rir, env, fold, layout, epoch, version)) = begin else {
+    let Some((rir, env, fold, layout, o3, ticket)) = begin else {
         return false;
     };
+    // (an O3-origin slot passed PGO_O3_RISE: its window is never parked as a lukewarm one's)
+    let lukewarm = lukewarm && !o3;
     let n = rir.blocks.len();
     // (a W32 program's code reaches only its window: its counters are window words)
     let counters: &'static [AtomicU64] = if relax_codegen::web32::cfg().is_some() {
@@ -1260,7 +1457,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
     // a record per indirect call (not in unverified code, whose calls go through relax_alias_entry;
     // not where code reaches only a window of memory)
     let ic_keys: Vec<IcKey> = if relax_backend::stats::opt_off(options, "-o3devirt") || twin || rir.plain_calls || relax_codegen::web32::cfg().is_some()
-        || owner::publish(|| matches!((&*up).fns[id as usize].key, FnKey::Sandbox(_))) {
+        || owner::publish(|| matches!(*(&*up).fns[id as usize].key(), FnKey::Sandbox(_))) {
         Vec::new()
     } else {
         indirect_sites(&rir).into_iter().map(|x| x.2).collect()
@@ -1280,8 +1477,20 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
             ic_instrument(&mut func, &ic_keys, ics, helper);
             func.verify_after("ic_instrument")?;
         }
+        if o3 {
+            // O3 code counts at O3: the counters go through the O3 pipeline with the body (its
+            // callees stay calls to their own O3 code), never back to O1 code. Its RIR's own
+            // inline contexts are the front's, as in an O1 counted build; a body the pipeline
+            // took in would tie this code to that callee's
+            let name = func.name.clone();
+            let (func, took) = super::o3_baseline::optimize_alone(options, id, &name, func)?;
+            if !took.is_empty() { return Err(format!("the O3 pipeline took in {} other bodies", took.len())); }
+            let freq = (!options.no_block_freq).then(|| inline_structural_freqs(&func));
+            return compile_for_slots(options, &func, &env, freq.as_deref())
+                .map(|c| (copied_out(c), crate::zone_alloc::copy_out(|| counted.clone())));
+        }
         let cg = tier0_codegen_rir(options, &func, fold, layout);
-        relax_codegen::native::compile(options, &cg, &env).map(|c| {
+        compile_for_slots(options, &cg, &env, None).map(|c| {
             dump_o1(&cg, &c);
             (copied_out(c), crate::zone_alloc::copy_out(|| counted.clone()))
         })
@@ -1298,8 +1507,10 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
         let rt = rt;
         let u = &mut *up;
         let f = &u.fns[id as usize];
-        if rt.cut || PATCH_EPOCH.load(Ordering::SeqCst) != epoch || f.version != version || f.o3.load(Ordering::Relaxed)
-            || !f.rir.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, &rir)) || crate::inspect::instrument::active(id) {
+        let gate = u.hydrate.clone();
+        let Ok(_source) = ticket.pin(u, id, &gate) else { return false };
+        if rt.cut || f.is_o3(Ordering::Relaxed)
+            || !f.meta().rir.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, &rir)) || crate::inspect::instrument::active(id) {
             return false;
         }
         let nb = if relax_codegen::interp::blob::is_blob(&c.code) { c.code.len() } else { relax_backend::rir::split_unwind_info(&c.code).code_len };
@@ -1307,11 +1518,10 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
             return false;
         }
         let len = c.code.len();
-        let _as = code_as(CodeKind::new(tier::COUNTED, origin::FRESH));
-        match u.install(id, &c.code, &c.relocs, c.pc_map, 0) {
+        match u.install_counted(id, ticket, &c) {
             Ok(a) => {
                 if perf_map_on() {
-                    perf_map(a, len, &format!("{} [counted]", u.fns[id as usize].name));
+                    perf_map(a, len, &format!("{} [counted]", u.fns[id as usize].name()));
                 }
                 let profile = crate::zone_alloc::kept_with(|| {
                     let mut pos_blocks: Vec<(u64, u32)> = Vec::new();
@@ -1342,7 +1552,10 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
                 w0_wake();
                 true
             }
-            Err(_) => false,
+            Err(e) => {
+                if tier1_trace() { eprintln!("O3c-refused #{id} install: {e}"); }
+                false
+            }
         }
     });
     if !installed {
@@ -1351,10 +1564,13 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
     }
     PGO_STATS[0].fetch_add(1, Ordering::Relaxed);
     PGO_STATS[1].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
+    if o3 {
+        PGO_O3_COUNTED.fetch_add(1, Ordering::Relaxed);
+    }
     // `jit spent` keeps the job that made it apart from the O3 builds
     queue::job_counted();
     if tier1_trace() {
-        eprintln!("O3c @{:.3} #{} counted build installed ({} blocks, {:.2} ms cpu)", wall_ns() as f64 / 1e9, id, n, (cpu_ns() - t0) as f64 / 1e6);
+        eprintln!("O3c @{:.3} #{} counted build installed ({} blocks, {}, {:.2} ms cpu)", wall_ns() as f64 / 1e9, id, n, if o3 { "O3" } else { "O1" }, (cpu_ns() - t0) as f64 / 1e6);
     }
     true
 }
@@ -1363,25 +1579,39 @@ rt_fn! {
 /// The count stub's hot path (no unit lock): queue a slot over the threshold (its stub leaves the
 /// slot until its O3 pick), fold a queued one's record; continue in the code it counts.
 pub(super) fn rt_hot(slot: u64) -> u64 {
+    #[cfg(test)]
+    pool_tests::HOT_CALLS.fetch_add(1, Ordering::Relaxed);
+    let up = TIER_UNIT.load(Ordering::Acquire);
+    // SAFETY: the stub holds the tier unit alive through this call.
+    let target = hot_target(unsafe { &*up }, slot);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // This continuation can return a newer body than the one the stub
+        // counted. Pair its acquire with a receiver ISB, as in the thunk.
+        // SAFETY: the stub holds the tier unit alive through this call.
+        unsafe {
+            if (*up).immutable_dispatch() {
+                std::arch::asm!("cbz {target}, 2f", "isb", "2:", target = in(reg) target, options(nostack, preserves_flags));
+            }
+        }
+    }
+    target
+}
+}
+
+fn hot_target(u: &Unit, slot: u64) -> u64 {
     let _z = crate::zone_alloc::compiler();
     let _keep = os::proc::KeepLastError::new();
-    let up = TIER_UNIT.load(Ordering::Acquire);
     unsafe {
-        let u = &*up;
         // a forked child on its way to exec queues no tier-up (forkexec.rs): its code runs on
         #[cfg(unix)]
         if crate::forkexec::exec_child() {
-            return (*tier_rec(&u.slots, slot as u32).add(1)).load(Ordering::Relaxed);
+            return (*tier_rec(&u.slots, slot as u32).add(1)).load(if u.immutable_dispatch() { Ordering::Acquire } else { Ordering::Relaxed });
         }
         let rec = tier_rec(&u.slots, slot as u32);
         let code = (*rec.add(1)).load(Ordering::Acquire);
-        if !u.hydrate.is_ready() {
-            if let Some(tier) = &u.tier1 {
-                (*rec).store(tier.threshold, Ordering::Relaxed);
-            }
-            return code;
-        }
-        u.exec_event(slot as u32, "call");
+        let ready = u.hydrate.is_ready();
+        if ready { u.exec_event(slot as u32, "call"); }
         let stub0 = (*rec.add(2)).load(Ordering::Acquire);
         let s = SlotWord::of(&u.slots, slot as u32);
         // from here on atomics only (rule I-CALL)
@@ -1394,10 +1624,17 @@ pub(super) fn rt_hot(slot: u64) -> u64 {
                     (*rec.add(5)).fetch_and(!LOOP_HOT_AT, Ordering::Relaxed);
                 }
                 match tier_check(rec, threshold, now, wall) {
+                    // A restored body runs on without the front: its record is folded as a
+                    // queued one's, and the monitor requests the front its O3 build needs.
+                    Some(_) if !ready => {
+                        queued_check(rec, threshold, now, wall);
+                        u.hydrate.note_hot();
+                        return code;
+                    }
                     Some(r) => r,
                     None => {
                         let cost = (*rec.add(9)).load(Ordering::Relaxed);
-                        if cost >= threshold / BASE_O2_DIV && (*rec.add(5)).load(Ordering::Relaxed) & WARM_CONFIRM_MASK == 0 {
+                        if ready && cost >= threshold / BASE_O2_DIV && (*rec.add(5)).load(Ordering::Relaxed) & WARM_CONFIRM_MASK == 0 {
                             note_slow_base(u, slot as u32);
                         }
                         crate::inspect::tierlog::note(slot as u32, crate::inspect::tierlog::ev::CHECK, 0, cost, code);
@@ -1430,7 +1667,6 @@ pub(super) fn rt_hot(slot: u64) -> u64 {
             (*rec.add(1)).load(Ordering::Acquire)
         }
     }
-}
 }
 
 /// A queued slot's cost check (rt_hot: a call that ran in its count stub as the slot was
@@ -1535,23 +1771,121 @@ pub(super) unsafe fn queue_counting(u: &Unit, id: u32, rec: *const AtomicU64, wh
     true
 }
 
+#[derive(Clone, Copy)]
+struct LazyO3 {
+    start: u64,
+    foreground: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FirstInputs {
+    workers: usize,
+    demand: Option<LazyO3>,
+    // A guarded publish cannot evaluate an initializer. A retry can
+    // take the snapshot in a regular owner call, then return to the worker.
+    take: Option<owner::Class>,
+}
+
+impl FirstInputs {
+    const fn new(workers: usize) -> Self {
+        Self { workers, demand: None, take: None }
+    }
+}
+
 thread_local! {
+    static O3_INPUT_WORKERS: std::cell::Cell<FirstInputs> = const { std::cell::Cell::new(FirstInputs::new(0)) };
+
     /// DIRECT-O3 for the O3 build this thread runs (run_o3 around compile_tier1, DirectO3In):
     /// with no counted build's counts, it takes static_heat_counts. Read on the building thread
     /// before its publishes (they may run on the owner).
-    static DIRECT_O3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// None outside the worker (explicit O3, inspect and export).
+    static DIRECT_O3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn direct_o3_active() -> bool {
-    DIRECT_O3.try_with(|c| c.get()).unwrap_or(false)
+pub(super) fn o3_input_workers() -> usize {
+    O3_INPUT_WORKERS.get().workers
+}
+
+pub(super) struct O3Inputs(FirstInputs);
+
+impl O3Inputs {
+    pub(super) fn enter(workers: usize) -> Self {
+        Self(O3_INPUT_WORKERS.replace(FirstInputs::new(workers)))
+    }
+
+    pub(super) fn owner_take(class: owner::Class) -> Self {
+        Self(O3_INPUT_WORKERS.replace(FirstInputs { take: Some(class), ..FirstInputs::new(1) }))
+    }
+
+    pub(super) fn demand(session: &crate::Session, start: u64, foreground: bool, retry: bool) -> Self {
+        // A prewarm worker has its own share of the pool already.
+        let workers = if retry { 0 } else if foreground {
+            let budget = session.runtime.parse_jobs.min(makepad_cpu_budget::cores() as usize);
+            let requests = DEMAND_COMPILES.load(Ordering::Relaxed) as usize;
+            (budget / requests.max(1)).max(1)
+        } else { 1 };
+        Self(O3_INPUT_WORKERS.replace(FirstInputs {
+            workers,
+            demand: Some(LazyO3 { start, foreground }),
+            take: retry.then_some(owner::Class::Program),
+        }))
+    }
+}
+
+impl Drop for O3Inputs {
+    fn drop(&mut self) {
+        O3_INPUT_WORKERS.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub(super) static O3_INPUT_JOBS: AtomicU64 = AtomicU64::new(0);
+
+/// A narrow frontier can use the rest of the compiler pool for independent
+/// fronts and optimizations. Publish in walk order and return each worker's
+/// constant dependencies to the requesting build. The caller holds the job pin.
+fn o3_batches<T: Send, R: Send>(items: Vec<T>, width: usize, run: impl Fn(Vec<T>) -> Vec<R> + Sync) -> Vec<R> {
+    if width <= 1 || items.len() < 8 {
+        return run(items);
+    }
+    let size = items.len().div_ceil(width);
+    let mut items = items.into_iter();
+    crate::pool::scope(|scope| {
+        let mut jobs = Vec::new();
+        let run = &run;
+        while items.len() > size {
+            let batch = items.by_ref().take(size).collect();
+            jobs.push(scope.spawn(move || {
+                #[cfg(test)]
+                O3_INPUT_JOBS.fetch_add(1, Ordering::Relaxed);
+                let _zone = crate::zone_alloc::compiler();
+                let _site = FrontSite::enter(7);
+                let _inputs = O3Inputs::enter(1);
+                let _wants = BuildWants::on();
+                let result = run(batch);
+                (result, BuildWants::noted())
+            }));
+        }
+        let last = run(items.collect());
+        let mut all = Vec::new();
+        for job in jobs {
+            let (result, wants) = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            all.extend(result);
+            if !wants.is_empty() {
+                BUILD_WANTS.with(|b| if let Some(v) = b.borrow_mut().as_mut() { v.extend(wants); });
+            }
+        }
+        all.extend(last);
+        all
+    })
 }
 
 /// DIRECT_O3 set for one build, restored after.
-pub(super) struct DirectO3In(bool);
+pub(super) struct DirectO3In(Option<bool>);
 
 impl DirectO3In {
     pub(super) fn set(on: bool) -> DirectO3In {
-        DirectO3In(DIRECT_O3.with(|c| c.replace(on)))
+        DirectO3In(DIRECT_O3.with(|c| c.replace(Some(on))))
     }
 }
 
@@ -1575,10 +1909,10 @@ pub(super) unsafe fn direct_o3_shape(up: *mut Unit, id: u32) -> bool {
             return None;
         }
         let f = &u.fns[id as usize];
-        if !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..)) || f.o3.load(Ordering::Relaxed) {
+        if !matches!(*f.key(), FnKey::Inst(..) | FnKey::Closure(..)) || f.is_o3(Ordering::Relaxed) {
             return None;
         }
-        f.rir.as_ref().filter(|r| !r.naked && !r.plain_calls && !r.blocks.is_empty() && !upgradable(r)).cloned()
+        f.meta().rir.as_ref().filter(|r| !r.naked && !r.plain_calls && !r.blocks.is_empty() && !upgradable(r)).cloned()
     });
     rir.is_some_and(|r| classify_static_heat(&r).direct_o3())
 }
@@ -1590,12 +1924,13 @@ unsafe fn finalize_queued_leaf(u: &Unit, id: u32) -> bool {
     use relax_backend::rir::{Inst, Term};
     let f = &u.fns[id as usize];
     // (an interpreter blob is no native leaf: FRAMES records only native installs)
-    if u.prog.session.options.no_codegen || !(1..=32).contains(&f.code_len) || !f.compiled || f.o3.load(Ordering::Relaxed)
-        || f.unverified.load(Ordering::Relaxed) || f.alias_of.is_some() || u.forward_of(id).is_some()
-        || !matches!(&f.key, FnKey::Inst(d, _) if u.prog.def(*d).krate == u.core_crate) {
+    if u.immutable_dispatch() && f.is_o3_baseline(Ordering::Acquire) { return false; }
+    if u.prog.session.options.no_codegen || !(1..=32).contains(&f.code_len) || !f.is_compiled() || f.is_o3(Ordering::Relaxed)
+        || f.is_unverified(Ordering::Relaxed) || f.alias_of().is_some() || u.forward_of(id).is_some()
+        || !matches!(f.key(), FnKey::Inst(d, _) if u.prog.def(*d).krate == u.core_crate) {
         return false;
     }
-    let Some(r) = &f.rir else { return false };
+    let Some(r) = &f.meta().rir else { return false };
     let [block] = r.blocks.as_slice() else { return false };
     if r.plain_calls || r.naked || !r.slots.is_empty() || !matches!(block.term, Term::Ret(_))
         || block.insts.iter().any(|i| matches!(i, Inst::Call(..)))
@@ -1620,6 +1955,25 @@ unsafe fn finalize_queued_leaf(u: &Unit, id: u32) -> bool {
 
 pub(super) fn run_o3(entry: (u32, u8, u64, u64)) {
         let (id, why, queued_at, rate) = entry;
+        let up = TIER_UNIT.load(Ordering::Acquire);
+        if up.is_null() || TIER_STOP.load(Ordering::SeqCst) { return; }
+        let baseline = unsafe { (&*up).fns[id as usize].is_o3_baseline(Ordering::Acquire) };
+        // A marked build or an inlining opportunity cannot improve an existing baseline
+        // without a profile. Check before the pick consumes a correctness repair flag.
+        if baseline && (why == Q_MARKED || why == Q_RETIER && unsafe {
+            (*tier_rec(&(&*up).slots, id).add(5)).load(Ordering::Relaxed) & RETIER_FIX == 0
+        }) {
+            return;
+        }
+        // Nor can its calls or loops: only its profile. Without PGO (RELAX_PGO=1), or under
+        // PGO_O3_RISE, a hot baseline keeps its O3 code (no build, no counted window, no owner work)
+        if baseline && queued_hot(why) && unsafe {
+            let threshold = (&*up).tier1.as_ref().map_or(0, |t| t.threshold);
+            !pgo_on(&crate::jit::unit_session(up).options) || !o3_pgo_hot(why, rate, threshold)
+        } {
+            crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_REFUSED, crate::inspect::tierlog::REFUSE_O3_KEPT, rate, 0);
+            return;
+        }
         // code that no longer runs at the threshold's rate leaves here, unbuilt
         if o3_pick_cold(entry) { return; }
         crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::POP, why, wall_ns().saturating_sub(queued_at), 0);
@@ -1628,9 +1982,8 @@ pub(super) fn run_o3(entry: (u32, u8, u64, u64)) {
             crate::zone_alloc::kept_with(|| TRACE_WHY.lock().unwrap().insert(id, (why, queued_at)));
             eprintln!("O3p @{:.6} #{} worker={} phase=popped ready={} startup={} last_compile={:.6} demand={} last_demand={:.6}", wall_ns() as f64 / 1e9, id, 0, tier1_workers_ready(), STARTUP_COMPILES.load(Ordering::SeqCst), COMPILE_LAST.load(Ordering::SeqCst) as f64 / 1e9, DEMAND_COMPILES.load(Ordering::SeqCst), DEMAND_LAST.load(Ordering::SeqCst) as f64 / 1e9);
         }
-        let up = TIER_UNIT.load(Ordering::Acquire);
         // (a lean code window takes no O3 code: Unit::code_lean)
-        if up.is_null() || TIER_STOP.load(Ordering::SeqCst) || unsafe { (*up).lean_now() } {
+        if unsafe { (*up).lean_now() } {
             return;
         }
         let _job = compile_job();
@@ -1640,7 +1993,7 @@ pub(super) fn run_o3(entry: (u32, u8, u64, u64)) {
             let finalized = owner::publish(|| unsafe {
                 if why == Q_CALLS && finalize_queued_leaf(&*up, id) {
                     let u = &mut *up;
-                    if let Some(mut c) = u.cache.take() {
+                    if let Some(mut c) = (!u.immutable_dispatch()).then(|| u.cache.take()).flatten() {
                         if (id as usize) < u.fns.len() {
                             c.record_tier_parked(u, id);
                         }
@@ -1668,7 +2021,7 @@ pub(super) fn run_o3(entry: (u32, u8, u64, u64)) {
             // Only its next call would run that code, and the window would park a slot whose work
             // stays in the frame it entered with; its O3 build goes ahead now, stored for the next
             // launch to link
-            let in_loop = why == Q_LOOP && unsafe { (*tier_rec(&(&*up).slots, id).add(5)).load(Ordering::Acquire) & LOOP_HOT_AT != 0 };
+            let in_loop = !baseline && why == Q_LOOP && unsafe { (*tier_rec(&(&*up).slots, id).add(5)).load(Ordering::Acquire) & LOOP_HOT_AT != 0 };
             if in_loop && tier1_trace() {
                 eprintln!("O3c #{} queued from inside its loop: no counted build", id);
             }
@@ -1677,19 +2030,34 @@ pub(super) fn run_o3(entry: (u32, u8, u64, u64)) {
             // would show nothing its structure does not, so its O3 build goes ahead now, with
             // block counts from that structure (static_heat_counts). A lukewarm slot's counted
             // build still proves its work first.
-            direct = !in_loop && (!lukewarm || why == Q_LOOP) && unsafe { direct_o3_shape(up, id) };
+            direct = !baseline && !in_loop && (!lukewarm || why == Q_LOOP) && unsafe { direct_o3_shape(up, id) };
             if direct && tier1_trace() {
                 eprintln!("O3c #{} direct to O3: no counted build (static heat)", id);
             }
             // PGO: its counted build first; the O3 build follows once that code has run
             if !in_loop && !direct && unsafe { counted_build(up, id, lukewarm) } {
                 o2_cancel(up, id);
-                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::COUNTED, lukewarm as u8, 0, 0);
+                // (a baseline's counted code is O3: counted_build)
+                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::COUNTED, if baseline { 2 } else { lukewarm as u8 }, 0, 0);
                 return;
             }
         }
+        // A baseline already has the static optimisations. Neither a refused counted
+        // build nor an empty counting window warrants another static O3 build.
+        if baseline && queued_hot(why) && !owner::publish(|| unsafe {
+            let u = &*up;
+            if let Some(p) = u.profile_of(id) {
+                return p.counters.iter().any(|c| c.load(Ordering::Relaxed) != 0);
+            }
+            if pgo_on(&u.prog.session.options) { count_again_now(up, id); }
+            false
+        }) {
+            return;
+        }
         // a counted slot patched (or rebuilt) since: its profile is gone, so is this build
-        if why == Q_PROFILED && !owner::publish(|| unsafe { (&*up).frequency_profiles.contains_key(&id) }) {
+        if why == Q_PROFILED && !owner::publish(|| unsafe {
+            (&*up).frequency_profiles.get(&id).is_some_and(|p| !baseline || p.counters.iter().any(|c| c.load(Ordering::Relaxed) != 0))
+        }) {
             crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_REFUSED, crate::inspect::tierlog::REFUSE_PROFILE_GONE, 0, 0);
             return;
         }
@@ -1704,7 +2072,7 @@ pub(super) fn run_o3(entry: (u32, u8, u64, u64)) {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { compile_tier1(up, id) }))
         };
         if tier1_trace() {
-            let name = owner::publish(|| unsafe { (&*up).fns[id as usize].name.to_string() });
+            let name = owner::publish(|| unsafe { (&*up).fns[id as usize].name().to_string() });
             eprintln!("O3 done #{} ({}) {}: {}", id, Q_WHY.get(why as usize).copied().unwrap_or("?"), name, match &r { Ok(true) => "installed", Ok(false) => "dropped", Err(_) => "panicked" });
         }
         if let Err(p) = r {
@@ -1850,10 +2218,10 @@ pub(super) unsafe fn churn_note(up: *mut Unit, id: u32, ns: u64, installed: bool
         c.per.len(),
         u.stats.tier1_retier,
         qlen,
-        oldest.map_or("-".to_string(), |(i, a)| format!("{} queued {:.1}s ago", u.fns[i as usize].name, a))
+        oldest.map_or("-".to_string(), |(i, a)| format!("{} queued {:.1}s ago", u.fns[i as usize].name(), a))
     );
     for (i, (b, ns, inst)) in top.iter().take(8) {
-        eprintln!("  {:>4} builds {:>4} installed {:>7.1} ms  retiers {}  {}", b, inst, *ns as f64 / 1e6, u.retiers.get(*i).copied().unwrap_or(0), u.fns[**i as usize].name);
+        eprintln!("  {:>4} builds {:>4} installed {:>7.1} ms  retiers {}  {}", b, inst, *ns as f64 / 1e6, u.retiers.get(*i).copied().unwrap_or(0), u.fns[**i as usize].name());
     }
     c.period_builds = 0;
     c.period_ns = 0;
@@ -1870,15 +2238,19 @@ pub(super) fn trace_tier1_phase(id: u32, phase: &str) {
 
 /// The body of `compile_tier1` (jit.rs).
 pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'static std::sync::OnceLock<bool>, each: &'static std::sync::OnceLock<bool>) -> bool {
+    if !materialize_tier_root(up, id) { return false; }
     let _site = FrontSite::enter(7);
     // (an O3-always first build: its take and its install see it through `first`; the real-time
     // reach's walks its install in the same publish, `walked`)
     let first = o3_first();
+    let FirstInputs { workers: inputs, demand, take: owner_take } = O3_INPUT_WORKERS.get();
     // (DIRECT-O3: read here, on the building thread; the snapshot's publish may run on the owner)
-    let direct = direct_o3_active();
+    let worker = DIRECT_O3.try_with(|c| c.get()).unwrap_or(None);
+    let direct = worker == Some(true);
     // (a stand-in of a slot without code: kept for its first call, nothing else changes)
     let standin = STANDIN_BUILD.get();
-    let _label = (!standin).then(|| crate::postframe::ActiveLabelGuard::enter(2, &(&*up).fns[id as usize].name));
+    if standin && (&*up).immutable_dispatch() { return false; }
+    let _label = (!standin).then(|| crate::postframe::ActiveLabelGuard::enter(2, &(&*up).fns[id as usize].name()));
     let reach = first && O3_REACH.with(|c| c.get()).is_some();
     let first_at = std::cell::Cell::new(0u64);
     let walked = std::cell::Cell::new(None::<bool>);
@@ -1914,27 +2286,27 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     // with ~1.5k hot builds queued (lane SETTLE trace), hot code waiting behind guesses.
     let needs_rir = |up: *mut Unit| {
         let f = &(&*up).fns[id as usize];
-        (f.compiled || standin) && f.rir.is_none() && f.build_err.is_none() && !f.building
+        (f.is_compiled() || standin || first) && f.meta().rir.is_none() && f.meta().build_err.is_none() && !f.is_building()
     };
     // Run-ahead O3 gives way to a regular build while it waits for the gate, too.
     let _regular = (!standin).then(|| Counted::on(&(&*up).tier_regular_active));
     let (pinned, settled) = match owner::publish(|| {
         let u = &*up;
         let f = &u.fns[id as usize];
-        if matches!(f.key, FnKey::Ctfe(_)) || u.forward_of(id).is_some() {
+        if (first && f.is_compiled()) || matches!(*f.key(), FnKey::Ctfe(_)) || u.forward_of(id).is_some() {
             return Gate::Skip;
         }
         if !u.o3_allowed(id) {
             return Gate::Refused;
         }
-        if f.unverified.load(Ordering::Relaxed) || matches!(f.key, FnKey::Plain(_)) {
+        if f.is_unverified(Ordering::Relaxed) || matches!(*f.key(), FnKey::Plain(_)) {
             prioritize_verdicts(up, &[id]);
         }
-        if !standin {
+        if !standin && demand.is_none() {
             return Gate::Proceed(None);
         }
-        // a stand-in's pin and its settled front, in the gate's publish: one publish fewer for
-        // every stand-in run-ahead O3 builds (what reads TIER_ACTIVE to keep RIR is a publish too)
+        // Pin the slot and get its front in the same publish for both
+        // stand-ins and first calls. The RIR sweep is a publish too.
         let settled = refront_settled(up, id, needs_rir(up));
         TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).push(id);
         Gate::Proceed(Some((TierActive(id), settled)))
@@ -1959,8 +2331,10 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         Some(s) => s,
         None => owner::publish(|| refront_settled(up, id, needs_rir(up))),
     };
-    if needs && !owner::is_owner() {
-        while !tier1_workers_ready() {
+    if needs && owner_take.is_none() && !owner::is_owner() {
+        // A foreground request holds its own DEMAND_COMPILES count until
+        // its install. Only background builds wait for demand to go quiet.
+        while demand.is_none() && !tier1_workers_ready() {
             job_sleep(TIER1_POLL);
         }
         // its type check and lowering run first, off the owner (the snapshot only takes the
@@ -1976,7 +2350,9 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     // The owner's build then only takes the lowered RIR (O1 optimisation and the candidate's own
     // small inline candidates stay there). A large app's warm start: single snapshots of 100-680 ms
     // on the owner.
-    let prefront = !owner::is_owner() && pipelined();
+    let width = if relax_backend::stats::opt_off(options, "-o3fanout") { 1 } else { inputs };
+    let prefront = owner_take.is_none() && !owner::is_owner() && (pipelined() || inputs > 0);
+    let snap_gate = first && !relax_backend::stats::opt_off(options, "-o3snapgate");
     let mut fronted: std::collections::HashSet<u32> = Default::default();
     // (slot, def, args, the base of an unverified-mode twin: its body is the base's, lowered as unverified code)
     let fronts: std::cell::RefCell<Vec<(u32, DefId, Vec<TyId>, Option<u32>)>> = Default::default();
@@ -2074,8 +2450,9 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     }
     // a take (rule I-PUB): what needs a front the snapshot cannot hand back as `fronts` bails it
     // (the root's own front: fronted here once more; else the build is dropped)
-    let taken = owner::publish_or_bail(|| {
+    let take = || {
     let _first = O3FirstIn::set(first);
+    let _inputs = O3Inputs::enter(inputs);
     // (the take runs on the owner: FRONTS_DONE is set there for this take only)
     struct FrontsDone;
     impl Drop for FrontsDone {
@@ -2113,13 +2490,13 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         impl Drop for TakeWatch {
             fn drop(&mut self) { compile_watch(None); }
         }
-        compile_watch(Some((&format!("tier1 locked: {}", (&*up).fns[id as usize].name), 0)));
+        compile_watch(Some((&format!("tier1 locked: {}", (&*up).fns[id as usize].name()), 0)));
         let _take_watch = TakeWatch;
         // a round's walk resumed where the last publish of the round stopped (WALK_ITEMS)
         let resumed = walk.borrow_mut().take();
-        let (epoch, rir, version, sandboxed, mut callees, mut seen, src_toks, inline_all, mut frontier, mut level, mut idx) = if let Some(w) = resumed { w } else {
+        let (ticket, rir, host_ver, sandboxed, mut callees, mut seen, src_toks, inline_all, mut frontier, mut level, mut idx) = if let Some(w) = resumed { w } else {
         if needs_rir(up) {
-            let mode = if matches!((&*up).fns[id as usize].key, FnKey::Plain(_)) { RirMode::Tier0 } else { RirMode::Normal };
+            let mode = if matches!(*(&*up).fns[id as usize].key(), FnKey::Plain(_)) { RirMode::Tier0 } else { RirMode::Normal };
             if splittable(up, id, false) && split_tried.borrow_mut().insert((id, false)) {
                 splits.borrow_mut().push((id, mode));
                 owner_ns.set(owner_ns.get() + cpu_ns() - s0);
@@ -2132,7 +2509,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             TIER1_RIR_REBUILT[0].fetch_add(1, Ordering::Relaxed);
             TIER1_RIR_REBUILT[1].fetch_add(wall_ns() - t, Ordering::Relaxed);
         }
-        if (&*up).fns[id as usize].rir.as_ref().is_some_and(|r| upgradable(r)) {
+        if (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| upgradable(r)) {
             if splittable(up, id, true) && split_tried.borrow_mut().insert((id, true)) {
                 splits.borrow_mut().push((id, RirMode::Normal));
                 owner_ns.set(owner_ns.get() + cpu_ns() - s0);
@@ -2146,16 +2523,17 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         // a callee before this build has registered its inlined_into edge. Capture the
         // epoch before any snapshot yields, and reject the entire old snapshot on install. (With
         // it the root's copy version, which the guards of the copies it inlines compare: copy_ver.)
-        let epoch = (PATCH_EPOCH.load(Ordering::SeqCst), copy_ver(&*up, id));
-        let (rir, version) = {
+        let ticket = TierTake::capture(&*up, id)?;
+        let host_ver = copy_ver(&*up, id);
+        let rir = {
             let u = &*up;
             let f = &u.fns[id as usize];
-            match (&f.rir, f.compiled) {
-                (Some(r), c) if c || standin || o3_first() => (r.clone(), f.version),
+            match (&f.meta().rir, f.is_compiled()) {
+                (Some(r), c) if c || standin || o3_first() => r.clone(),
                 _ => {
-                    let why = if !f.compiled {
+                    let why = if !f.is_compiled() {
                         "not compiled"
-                    } else if f.build_err.is_some() {
+                    } else if f.meta().build_err.is_some() {
                         "no RIR: build failed"
                     } else {
                         "no RIR"
@@ -2163,18 +2541,18 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     drop_why(up, why);
                     (&mut *up).stats.tier1_dropped += 1;
                     if tier1_trace() {
-                        trace_build(&*up, id, if f.rir.is_none() { "dropped(no rir)" } else { "dropped(not compiled)" }, 0);
+                        trace_build(&*up, id, if f.meta().rir.is_none() { "dropped(no rir)" } else { "dropped(not compiled)" }, 0);
                     }
                     return None;
                 }
             }
         };
-        let sandboxed = matches!((&*up).fns[id as usize].key, FnKey::Sandbox(_));
+        let sandboxed = matches!(*(&*up).fns[id as usize].key(), FnKey::Sandbox(_));
         // RELAX_NOINL on the root as this tier takes it (Tier1Cfg::noinl): no user code inlined,
         // `all:` no callee at all
         let (src_toks, inline_all, noinl_all) = {
             let t = (&*up).tier1.as_ref().unwrap();
-            let noinl = noinl_caller(t.noinl.as_deref(), &(&*up).fns[id as usize].name);
+            let noinl = noinl_caller(t.noinl.as_deref(), &(&*up).fns[id as usize].name());
             (t.src_toks, t.opt.inline_all && noinl.is_none(), noinl == Some(true))
         };
         let mut callees: Vec<u32> = Vec::new();
@@ -2207,14 +2585,15 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         // partition_one; HashMap::get -> probe_find -> Group::next)
         let frontier = callees.clone();
         TIER1_TAKE_PARTS[0].fetch_add(cpu_ns() - s0, Ordering::Relaxed);
-        (epoch, rir, version, sandboxed, callees, seen, src_toks, inline_all, frontier, 0usize, 0usize)
+        (ticket, rir, host_ver, sandboxed, callees, seen, src_toks, inline_all, frontier, 0usize, 0usize)
         };
     // (no TIER_ACTIVE pins for the callees: the walk and the snapshot's Arc clones are one publish,
     // and what reads TIER_ACTIVE to keep RIR (settle_drop, the O2 install) are publishes too)
-    let ensure_rir = |c: u32| {
+    let loop_calls = std::cell::OnceCell::new();
+    let ensure_rir = |c: u32, immediate: bool| {
         let u = &mut *up;
         u.sync_entry_ref(c);
-        if u.fns[c as usize].rir.as_ref().is_some_and(|r| upgradable(r)) {
+        if u.fns[c as usize].meta().rir.as_ref().is_some_and(|r| upgradable(r)) {
             if splittable(up, c, true) && split_tried.borrow_mut().insert((c, true)) {
                 splits.borrow_mut().push((c, RirMode::Normal));
             } else {
@@ -2224,12 +2603,12 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         }
         let u = &mut *up;
         let f = &u.fns[c as usize];
-        if f.rir.is_some() || f.building || f.build_err.is_some() || left_out.borrow().get(&c).is_some_and(|n| *n >= SPLIT_TRIES) {
+        if f.meta().rir.is_some() || f.is_building() || f.meta().build_err.is_some() || left_out.borrow().get(&c).is_some_and(|n| *n >= SPLIT_TRIES) {
             return;
         }
         // a closure whose enclosing fn came from the disk cache: its body is checked here (a
         // cold run had it from the parent's own compile)
-        if let FnKey::Closure(cfile, _, parent) = f.key {
+        if let FnKey::Closure(cfile, _, parent) = *f.key() {
             if !u.has_body(parent, cfile) {
                 if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ensure_parent_body(up, parent, cfile, 0))) {
                     let b = p.downcast::<crate::preempt::PublishBail>().unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -2246,10 +2625,10 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         let u = &mut *up;
         let f = &u.fns[c as usize];
         // (an unverified-mode twin: its base's body, lowered as unverified code)
-        let base_key = match &f.key { FnKey::Plain(b) => &u.fns[*b as usize].key, k => k };
+        let base_key = match f.key() { FnKey::Plain(b) => u.fns[*b as usize].key(), k => k };
         let attr = match base_key {
             FnKey::Inst(d, _) if u.prog.def(*d).kind != DefKind::ForeignFn => inline_attrs(&u.prog, *d),
-            FnKey::Shim(_) | FnKey::Glue(..) if !matches!(f.key, FnKey::Plain(_)) => 0,
+            FnKey::Shim(_) | FnKey::Glue(..) if !matches!(*f.key(), FnKey::Plain(_)) => 0,
             FnKey::Closure(cf, _, parent) if u.has_body(*parent, *cf) => 0,
             _ => return,
         };
@@ -2259,17 +2638,39 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         let cached_code = (&mut *up).ran_before(c);
         let u = &mut *up;
         let source_size = src_size(u, c);
-        if cached_code || is_synthetic_inline_key(&u.fns[c as usize].key) || source_size <= src_toks || attr & relax_codegen::opt::ATTR_ALWAYS != 0 {
+        // Keep oversized local peers out of a wrapper's first snapshot. A
+        // direct call in a loop can repay pricing a larger local helper.
+        let direct_peer = first && immediate && source_size > src_toks && source_size <= src_toks.saturating_mul(2)
+            && o3_local_peer(u, id, c) && (!snap_gate || loop_calls.get_or_init(|| {
+                let reach = relax_backend::regalloc::reachable(&rir);
+                let depth = relax_backend::regalloc::loop_depths(&rir, &reach);
+                let mut calls = crate::fxhash::HashSet::default();
+                for (b, d) in rir.blocks.iter().zip(depth) {
+                    if d == 0 { continue; }
+                    for i in &b.insts {
+                        if let relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(x), ..) = i {
+                            calls.insert(*x);
+                        }
+                    }
+                }
+                calls
+            }).contains(&c));
+        // A cold helper can still fold at its call site. The level scan stops
+        // there. An inline-never helper need not be built even for pricing.
+        if snap_gate && matches!(*u.fns[c as usize].key(), FnKey::Inst(d, _) if inline_never(&u.prog, d)) {
+            return;
+        }
+        if cached_code || direct_peer || is_synthetic_inline_key(u.fns[c as usize].key()) || source_size <= src_toks || attr & relax_codegen::opt::ATTR_ALWAYS != 0 {
             if prefront && !fronted.contains(&c) {
-                let twin_of = match u.fns[c as usize].key { FnKey::Plain(b) => Some(b), _ => None };
-                if let FnKey::Inst(d, args) = &u.fns[twin_of.unwrap_or(c) as usize].key {
+                let twin_of = match *u.fns[c as usize].key() { FnKey::Plain(b) => Some(b), _ => None };
+                if let FnKey::Inst(d, args) = u.fns[twin_of.unwrap_or(c) as usize].key() {
                     if matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) {
                         fronts.borrow_mut().push((c, *d, args.clone(), twin_of));
                         return;
                     }
                 }
             }
-            let mode = if matches!(u.fns[c as usize].key, FnKey::Plain(_)) { RirMode::Tier0 } else { RirMode::Normal };
+            let mode = if matches!(*u.fns[c as usize].key(), FnKey::Plain(_)) { RirMode::Tier0 } else { RirMode::Normal };
             // fronted already (a take's needs) but not built: its O1 build on this thread too
             if splittable(up, c, false) && split_tried.borrow_mut().insert((c, false)) {
                 splits.borrow_mut().push((c, mode));
@@ -2277,7 +2678,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             }
             owner_fallback(c, false, splittable(up, c, false));
             let t = wall_ns();
-            compile_watch(Some((&format!("O3 snapshot: build_rir {}", u.fns[c as usize].name), 0)));
+            compile_watch(Some((&format!("O3 snapshot: build_rir {}", u.fns[c as usize].name()), 0)));
             let _renote = Renote(owner::take_needs());
             if build_rir_or_skip(up, c, mode).is_none() {
                 let c_needs = owner::take_needs();
@@ -2286,7 +2687,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 if can_front {
                     retry_needs.set(true);
                 } else {
-                    if tier1_trace() { eprintln!("O3 cand #{} {} left out: its build on the owner was skipped", c, short_name(&(&*up).fns[c as usize].name)); }
+                    if tier1_trace() { eprintln!("O3 cand #{} {} left out: its build on the owner was skipped", c, short_name(&(&*up).fns[c as usize].name())); }
                     *left_out.borrow_mut().entry(c).or_insert(0) += 1;
                 }
             }
@@ -2302,7 +2703,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     while level < LEVELS && !frontier.is_empty() {
         while idx < frontier.len() {
             if budget == 0 {
-                *walk.borrow_mut() = Some((epoch, rir, version, sandboxed, callees, seen, src_toks, inline_all, frontier, level, idx));
+                *walk.borrow_mut() = Some((ticket, rir, host_ver, sandboxed, callees, seen, src_toks, inline_all, frontier, level, idx));
                 resume.set(true);
                 owner_ns.set(owner_ns.get() + cpu_ns() - s0);
                 return None;
@@ -2310,8 +2711,8 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             budget -= 1;
             let c = frontier[idx];
             let te = cpu_ns();
-            ensure_rir(c);
-            views.borrow_mut().insert(c, o3_view(&*up, c));
+            ensure_rir(c, level == 0);
+            views.borrow_mut().insert(c, o3_view(&*up, c, first.then_some(id)));
             TIER1_TAKE_PARTS[1].fetch_add(cpu_ns() - te, Ordering::Relaxed);
             idx += 1;
         }
@@ -2320,7 +2721,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         }
         // the level's scan (o3_next_level): off the owner when prefronted, then the walk resumes
         if prefront {
-            *walk.borrow_mut() = Some((epoch, rir, version, sandboxed, callees, seen, src_toks, inline_all, frontier, level, idx));
+            *walk.borrow_mut() = Some((ticket, rir, host_ver, sandboxed, callees, seen, src_toks, inline_all, frontier, level, idx));
             resume.set(true);
             scan.set(true);
             owner_ns.set(owner_ns.get() + cpu_ns() - s0);
@@ -2339,7 +2740,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     for &c in &callees { (&mut *up).sync_entry_ref(c); }
     let u = &*up;
     if tier1_trace() {
-        eprintln!("O3 snapshot of {}: {} callees", u.fns[id as usize].name, callees.len());
+        eprintln!("O3 snapshot of {}: {} callees", u.fns[id as usize].name(), callees.len());
     }
     // the assembly and its owner part: here when the walk ran on the owner, else the assembly off
     // it after this publish and the owner part in one more
@@ -2351,23 +2752,33 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     let ro = u.ro_reader();
     let env = x64::Env { slots: u.env.slots, tls_key: u.env.tls_key, tls_slow: u.env.tls_slow, resume: u.env.resume, opt_regs: true, syms: u.env.syms, sym_class: u.env.sym_class, near: u.env.near };
     let cfg = u.tier1.as_ref().unwrap().opt;
-    let name = u.fns[id as usize].name.to_string();
+    let name = u.fns[id as usize].name().to_string();
     // PGO: the counted build's block counts for the O3 input (they go onto its blocks; the
     // passes carry them to layout and register allocation)
     // (DIRECT-O3: no counted build ran; its structure's counts make it a counted root as well)
-    let counts = if options.no_block_freq { None } else { u.pgo_counts_for(id, &rir).or_else(|| direct.then(|| static_heat_counts(&rir))) };
-    // hot (INL5's large growth room): a counted root turned hot
-    let hot_root = counts.is_some();
+    let counts = if options.no_block_freq { None } else { u.pgo_counts_for(id, &rir) };
+    let profiled = counts.is_some();
+    // A replacement of the profile while optimizing invalidates this take.
+    // The address is only an in-process identity, never wire evidence.
+    let profile_source = if profiled && u.immutable_dispatch() {
+        u.profile_of(id).map(|p| p.counters.as_ptr() as usize)
+    } else { None };
+    let counts = counts.or_else(|| (direct && !options.no_block_freq).then(|| static_heat_counts(&rir)));
     if tier1_trace() {
         eprintln!("O3-frequency input @{:.3} ms {} {}", crate::clock::ms_since_start(),
             match &counts { Some(c) => format!("counted entries={} blocks={}", c.first().copied().unwrap_or(0.0), c.iter().filter(|x| **x > 0.0).count()), None => "structural".to_string() }, name);
     }
     TIER1_TAKE_PARTS[3].fetch_add(cpu_ns() - ta, Ordering::Relaxed);
     owner_ns.set(owner_ns.get() + cpu_ns() - s0);
-    Some((rir, version, epoch, sandboxed, assembled, callees, inline_all, ro, env, cfg, name, counts, hot_root))
+    Some((rir, host_ver, ticket, sandboxed, assembled, callees, inline_all, ro, env, cfg, name, counts, profiled, profile_source))
     })();
     (r, owner::take_needs())
-    });
+    };
+    let taken = if let Some(class) = owner_take {
+        Ok(owner::call(class, || if demand.is_some() { park_slot(id, take) } else { take() }))
+    } else {
+        owner::publish_or_bail(take)
+    };
     // (a bound for the rounds besides their fronts: a snapshot has at most a few dozen levels)
     const O3_TAKE_ROUNDS: u32 = 16;
     let snapped = match taken {
@@ -2390,7 +2801,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             if tier1_trace() {
                 eprintln!("O3 take of #{} waits for #{} in flight, off the owner", id, s);
             }
-            if let Some(w) = owner::publish(|| ((s as usize) < (&*up).fns.len() && (&*up).fns[s as usize].inflight.load(Ordering::Acquire)).then(|| yielded(up, s))) {
+            if let Some(w) = owner::publish(|| ((s as usize) < (&*up).fns.len() && (&*up).fns[s as usize].is_inflight(Ordering::Acquire)).then(|| yielded(up, s))) {
                 // (out of the job count meanwhile, as a requester waiting for a build is)
                 let _idle = JobIdle::enter();
                 w.wait();
@@ -2445,23 +2856,31 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     let tf = cpu_ns();
     TIER1_SNAP_FRONTS[0].fetch_add(more.len() as u64, Ordering::Relaxed);
     let mut ids = Vec::with_capacity(more.len() + ups.len());
-    for (c, d, args, twin_of) in more {
+    for &(c, _, _, twin_of) in &more {
         fronted.insert(c);
         split_tried.borrow_mut().insert((c, false));
         ids.push((c, if twin_of.is_some() { RirMode::Tier0 } else { RirMode::Normal }));
-        if let Some(base) = twin_of {
-            prefront_twin(&front, c, base);
-            continue;
-        }
-        let _preemptible = crate::preempt::Preemptible::on();
-        typeck_ahead(&front, d, args, 0, false, true);
-        let _want = WantConsts::on();
-        match lower_ahead(&front, c, true) {
-            AF_OK => unmade.remove(&c),
-            why => unmade.insert(c, why),
-        };
     }
     TIER1_SNAP_FRONTS[1].fetch_add(cpu_ns() - tf, Ordering::Relaxed);
+    let outcomes = o3_batches(more, width, |batch| {
+        let t = cpu_ns();
+        let mut outcomes = Vec::with_capacity(batch.len());
+        for (c, d, args, twin_of) in batch {
+            if let Some(base) = twin_of {
+                prefront_twin(&front, c, base);
+                continue;
+            }
+            let _preemptible = crate::preempt::Preemptible::on();
+            typeck_ahead(&front, d, args, 0, false, true);
+            let _want = WantConsts::on();
+            outcomes.push((c, lower_ahead(&front, c, true)));
+        }
+        TIER1_SNAP_FRONTS[1].fetch_add(cpu_ns() - t, Ordering::Relaxed);
+        outcomes
+    });
+    for (c, why) in outcomes {
+        if why == AF_OK { unmade.remove(&c); } else { unmade.insert(c, why); }
+    }
     ids.extend(ups);
     // and their O1 builds as an O2 build makes its own (o2_begin / o2_finish): the take of the RIR
     // lowered above on the owner (a publish: a candidate that needs more is left out); the
@@ -2496,14 +2915,19 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     }
     let prepped: Vec<u32> = preps.iter().map(|p| p.0).collect();
     if !preps.is_empty() {
-        let to = cpu_ns();
-        let mut done: Vec<Deferred> = Vec::new();
-        for (c, prep) in std::mem::take(&mut preps) {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| optimize_tree(options, c, prep, &mut done)));
-            done.push(match r { Ok(r) => (c, r), Err(p) => optimize_tree_panicked(up, c, p) });
-        }
-        TIER1_SNAP_OFF[0].fetch_add(done.iter().filter(|d| d.1.is_ok()).count() as u64, Ordering::Relaxed);
-        TIER1_SNAP_OFF[1].fetch_add(cpu_ns() - to, Ordering::Relaxed);
+        let unit = up as usize;
+        let done = o3_batches(preps, width, |batch| {
+            let to = cpu_ns();
+            let mut done = Vec::with_capacity(batch.len());
+            for (c, prep) in batch {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| optimize_tree(options, c, prep, &mut done)));
+                // The panic reporter reads slot names only through an owner request.
+                done.push(match r { Ok(r) => (c, r), Err(p) => optimize_tree_panicked(unit as *mut Unit, c, p) });
+            }
+            TIER1_SNAP_OFF[0].fetch_add(done.iter().filter(|d| d.1.is_ok()).count() as u64, Ordering::Relaxed);
+            TIER1_SNAP_OFF[1].fetch_add(cpu_ns() - to, Ordering::Relaxed);
+            done
+        });
         owner::publish(|| o3_candidates_finish(up, epoch0, done));
     }
     // the candidates that asked for their own inline candidates: those built first (after this
@@ -2533,7 +2957,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             // (the root's own O1 build is no inline candidate: its own front failing drops the build
             // at the next take, counted in the own-slot fronts)
             if *n == SPLIT_TRIES && !wanted.is_empty() && c != id {
-                if !standin && o3_left_out(up, id, c, &wanted, &unmade, &BuildWants::noted()) {
+                if !standin && demand.is_none() && o3_left_out(up, id, c, &wanted, &unmade, &BuildWants::noted()) {
                     waiting.insert(c);
                 }
             }
@@ -2559,34 +2983,53 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     }
     drop(front);
     let t1 = cpu_ns();
-    let Some((rir, version, (epoch, host_ver), sandboxed, assembled, callees, inline_all, ro, env, cfg, name, counts, hot_root)) = snapped else {
-        if bailed && !standin {
+    let Some((rir, host_ver, ticket, sandboxed, assembled, callees, inline_all, ro, env, cfg, name, counts, profiled, profile_source)) = snapped else {
+        if bailed && !standin && demand.is_none() {
             count_again_after_bail(up, id, bail_why);
         }
         return false;
     };
+    // A first call can get the missing inputs now. Do not trade away a
+    // hot inline candidate and wait for a later tier-up to put it back.
+    if demand.is_some() && prefront && left_out.borrow().iter().any(|(c, n)| {
+        *n != 0 && views.borrow().get(c).is_some_and(|v| v.rir.is_none())
+    }) {
+        return false;
+    }
+    let (version, epoch) = (ticket.version, ticket.epoch);
+    // Static heat grants the same inlining budget without finalising the tier.
+    let hot_root = counts.is_some();
     let assembled = assembled.unwrap_or_else(|| {
         let mut a = {
             let front = front_read("O3 snapshot assembly");
             o3_assemble(up, front.unit(up), id, &rir, &callees, &views.borrow(), inline_all)
         };
-        owner::publish(|| o3_assemble_owner(up, options, &mut a));
+        // All the owner reads here belong to candidates or to a pending
+        // verdict. A leaf has neither.
+        if !a.snap.is_empty() || !a.unverified_left.is_empty() {
+            owner::publish(|| o3_assemble_owner(up, options, &mut a));
+        }
         a
     });
-    let O3Assembled { mut snap, singles, snap_counts, unverified_left, root_unverified, unverified_in, .. } = assembled;
+    let O3Assembled { has_contracts, mut snap, singles, snap_counts, unverified_left, root_unverified, unverified_in, .. } = assembled;
+    // A first call takes the facts already available, even off the owner.
+    // Lowering more bodies for summaries after freezing its inline snapshot
+    // can invalidate that same snapshot and force a second full O3 build.
+    let build_missing = demand.is_none() && !owner::is_owner();
     // nocapture facts for the calls the build keeps (coalesce_slot_copies); the callees the answers
     // need RIR of are built off the owner first (a foreground build takes what exists)
     let nocapture = if relax_backend::stats::opt_off(options, "-o3nocap") { Vec::new() } else {
         let asks = o3_nocapture_asks(&rir, &snap);
         let mut round = 0;
         loop {
+            if asks.is_empty() { break Vec::new(); }
             let (facts, missing) = owner::publish(|| o3_nocapture_facts(up, id, &asks));
             round += 1;
-            if missing.is_empty() || round == 3 || owner::is_owner() {
+            if missing.is_empty() || round == 3 || !build_missing {
                 let mut facts = facts;
                 // RELAX_OPT=-o3flatnocap: the answers from lowered bodies alone (bisection)
                 if !relax_backend::stats::opt_off(options, "-o3flatnocap") {
-                    let more = o3_flat_nocapture(up, id, options, &asks, &facts);
+                    let more = o3_flat_nocapture(up, id, options, &asks, &facts, build_missing);
                     facts.extend(more);
                 }
                 break facts;
@@ -2600,13 +3043,13 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     // the nocapture facts, so the summaries do not depend on what happened to be built: two
     // rounds, `IP_SUMMARY_MAX_BUILD` slots each (a foreground build takes what exists).
     // RELAX_OPT=-ipsummary: none (A/B, bisection).
-    let (ip_summaries, ip_summary_deps) = if relax_backend::stats::opt_off(options, "-ipsummary") || sandboxed { (Vec::new(), Vec::new()) } else {
+    let (ip_summaries, mut ip_summary_deps) = if relax_backend::stats::opt_off(options, "-ipsummary") || sandboxed { (Vec::new(), Vec::new()) } else {
         let asks = ip_summary_asks(&rir, &snap);
         let mut round = 0;
         loop {
             let (sums, deps, missing) = collect_ip_summaries(up, &asks);
             round += 1;
-            if missing.is_empty() || round == 3 || owner::is_owner() {
+            if missing.is_empty() || round == 3 || !build_missing {
                 break (sums, deps);
             }
             build_off_owner(up, &missing.iter().take(IP_SUMMARY_MAX_BUILD).map(|&c| (c, RirMode::Tier0)).collect::<Vec<_>>());
@@ -2615,6 +3058,10 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     if let Some(m) = measure.as_mut() { m.phase(1, t1); }
     trace_tier1_phase(id, "backend");
     let devirt = devirt.into_inner();
+    let contract_root = if has_contracts && cfg.inline && cfg.fold && !root_unverified && !sandboxed
+        && !standin && devirt.is_empty() && !inspect_o3_on() {
+        contracts::specialize(up, options, id, &rir, &snap, &mut ip_summary_deps, epoch)
+    } else { None };
     // under `#[relax_api::devirt]` the guarded targets are inlined as `#[inline]` fns are
     if rir.hints.contains(relax_base::hints::RelaxHints::DEVIRT) {
         for x in snap.iter_mut().filter(|x| devirt.iter().any(|s| s.arms.iter().any(|a| a.0 == x.0))) {
@@ -2623,8 +3070,12 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     }
     // PGO: counted inline candidates carry their counts into the inliner (it scales them to the
     // call site's count)
+    // Counting changes the bodies, never their slots or order. Both outline attempts
+    // use this same first-occurrence index.
+    let snap_ix = snap_index(&snap);
     for (c, cc) in &snap_counts {
-        if let Some(x) = snap.iter_mut().find(|x| x.0 == *c) {
+        if let Some(&i) = snap_ix.get(c) {
+            let x = &mut snap[i];
             x.1 = counted_body(*c, &x.1, cc);
         }
     }
@@ -2633,8 +3084,6 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     // optimise and generate code without the lock
     let mut try_outline = outline_requested(options);
     let mut cap_frame = false;
-    // Both outline attempts read the same finalized snapshot.
-    let snap_ix = snap_index(&snap);
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let outline = try_outline.then(|| {
             if sandboxed { OutlineBody::SandboxTwin }
@@ -2644,7 +3093,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             else { OutlineBody::Native }
         });
         let _arena = crate::zone_alloc::job("O3", runtime.burst_arena);
-        let mut func = (*rir).clone();
+        let mut func = contract_root.as_ref().filter(|_| !cap_frame).unwrap_or(&rir).clone();
         func.copy_ver = host_ver;
         for x in &nocapture {
             if !func.nocapture.contains(x) {
@@ -2695,7 +3144,8 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         let optimize = || queries.optimize(id, func, &mut |func, nounwind| {
             Ok(tier1_optimize(options, func, id, &name, &snap, &get, &single, ro, &opt_cfg, nounwind, &mut frequencies, hot_root, outline.map(|kind| (kind, &mut part)), &mut rule_tally))
         });
-        // makepad inspect remarks of this build: the vectorisers' loops, then the allocator's spills
+        // makepad inspect remarks of this build: LICM's loads, the bounds checks, the vectorisers'
+        // loops, then the allocator's spills
         let remarks = relax_backend::remark::begin();
         let (optimized, inline_deps) = optimize()?;
         func = optimized;
@@ -2729,6 +3179,12 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         verified.map_err(|e| format!("RIR verify after O3: {}", e))?;
         // a wasm export's O3 body (export_o3_rir): the optimised RIR is the result, no native code
         if export_o3_mode() {
+            // its remarks are the optimiser's (no code generation: no spills)
+            let rk = relax_backend::remark::take(remarks);
+            crate::inspect::remarks::record_spills(id, Vec::new());
+            crate::inspect::remarks::record_loops(id, rk.loops);
+            crate::inspect::remarks::record_licm(id, rk.licm);
+            crate::inspect::remarks::record_bce(id, rk.bce);
             let f = crate::zone_alloc::kept_with(|| func.clone());
             EXPORT_O3.with(|c| *c.borrow_mut() = Some(Some(f)));
             return Err(EXPORT_O3_TAKEN.to_string());
@@ -2748,7 +3204,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             // tools/run/tools/asmcmp: code offset -> RIR block/instruction of the dumped fn
             x64::set_rir_map(true);
         }
-        let c = crate::memstat::tagged(crate::memstat::Tag::Codegen, || relax_codegen::native::compile_freq(options, &func, &env, freq.as_deref()));
+        let c = crate::memstat::tagged(crate::memstat::Tag::Codegen, || compile_for_slots(options, &func, &env, freq.as_deref()));
         let rk = relax_backend::remark::take(remarks);
         crate::inspect::remarks::record_spills(id, rk.spills);
         if *loop_trace.get_or_init(|| std::env::var_os("RELAX_LOOP_TRACE").is_some()) {
@@ -2760,6 +3216,8 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             }
         }
         crate::inspect::remarks::record_loops(id, rk.loops);
+        crate::inspect::remarks::record_licm(id, rk.licm);
+        crate::inspect::remarks::record_bce(id, rk.bce);
         crate::memstat::note_big("codegen O3", &func.name, mps, || cg_shape(&func));
         if trace {
             if let Err(e) = &c {
@@ -2893,7 +3351,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             baseline_rir(options, &mut p.part, ro);
             let cg = tier0_codegen_rir(options, &p.part, cfg.fold, cfg.layout);
             let base = x64::Env { opt_regs: false, ..env };
-            let compiled = relax_codegen::native::compile(options, &cg, &base);
+            let compiled = compile_for_slots(options, &cg, &base, None);
             let cpu = start.map_or(0, |t| cpu_ns() - t);
             let joined = compiled.map_err(|_| "part code generation").and_then(|p| x64::join_part(c, p).map_err(|_| "join"));
             match joined {
@@ -2908,7 +3366,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         // the result leaves the job arena; the job's own copies die with it
         let c = copied_out(c);
         let (left, cold_left, absent, inlined, nounwind_used) = crate::zone_alloc::copy_out(|| (left.clone(), cold_left.clone(), absent.clone(), inlined.clone(), nounwind_used.clone()));
-        break Ok((c.code, c.pc_map, c.relocs, (inlined, left, cold_left, absent, c.frame_size, self_call, nounwind_used, o3_digest, outlined, rule_tally)));
+        break Ok((c.code, c.pc_map, c.relocs, c.used_features, (inlined, left, cold_left, absent, c.frame_size, self_call, nounwind_used, o3_digest, outlined, rule_tally)));
     }));
     if export_o3_mode() {
         return false;
@@ -2926,7 +3384,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     // (not for an O3-always first build: that is a program thread's lazy compile)
     // (a real-time slot's new callees too: realtime_before_install)
     let mut rt = RtBuild::NONE;
-    if let (Ok(Ok((_, _, relocs, extra))), false) = (&built, standin || o3_first()) {
+    if let (Ok(Ok((_, _, relocs, _, extra))), false) = (&built, standin || o3_first()) {
         prebuild_callees(up, relocs, &extra.3);
         rt = realtime_before_install(up, id, relocs);
     }
@@ -2937,11 +3395,11 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
     // profiled O3 build). Anything else ends here, without a publish.
     if standin {
         let queued = match built {
-            Ok(Ok((code, map, relocs, (inlined, _, _, _, frame_size, self_call, nounwind_used, digest, false, _))))
+            Ok(Ok((code, map, relocs, used_features, (inlined, _, _, _, frame_size, self_call, nounwind_used, digest, false, _))))
                 if !root_unverified && !unverified_in.iter().any(|c| inlined.contains(c)) =>
             {
                 let item = PendingStandin {
-                    id, version, epoch, code, map, relocs, inlined, nounwind_used, frame_size, self_call, digest,
+                    id, version, epoch, code, map, relocs, used_features, inlined, nounwind_used, frame_size, self_call, digest,
                     ip_summary_deps: ip_summary_deps.clone(),
                     owner_ns: owner_ns.get(), free_ns: t2 - t1, enqueued_ns: wall_ns(),
                 };
@@ -2953,7 +3411,16 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         if let Some(m) = measure.as_mut() { m.installed = queued; }
         return queued;
     }
-    // (an O3-always first build is a program thread's lazy compile: its finish is foreground)
+    // Keep the demand receipt and the version-checked install in one publish.
+    let installed_first = |u: &mut Unit, at| {
+        O3_FIRST_AT.with(|c| c.set(at));
+        first_at.set(at);
+        if reach { walked.set(Some(realtime_walk_out(u, id))); }
+        if let Some(LazyO3 { start, foreground }) = demand {
+            if foreground { startup_taken(u, id); }
+            compile_note(u, id, start);
+        }
+    };
     let ok = owner::publish(|| {
         let _first = O3FirstIn::set(first);
         // (the reach's build: its install is the walk's, which reads the new code below)
@@ -2970,17 +3437,23 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         let u = &mut *up;
         u.stats.tier1_locked_ns += owner_ns.get();
         u.stats.tier1_free_ns += t2 - t1;
+        if u.immutable_dispatch() && ticket.pin(u, id, &u.hydrate).is_err() {
+            u.stats.tier1_dropped += 1;
+            u.count_again_after_patch(id);
+            return false;
+        }
         let mut built = built;
         let misses = match &mut built {
-            Ok(Ok((code, _, relocs, (inlined, _, _, _, _, _, _, _, true, _)))) => append_part_flags(u, code, relocs, inlined),
+            Ok(Ok((code, _, relocs, _, (inlined, _, _, _, _, _, _, _, true, _)))) => append_part_flags(u, code, relocs, inlined),
             _ => 0,
         };
         let ok = match built {
-            Ok(Ok((code, map, relocs, (inlined, left_calls, cold_left, absent, frame_size, self_call, nounwind_used, o3_digest, _, rule_tally)))) if !rt.cut && PATCH_EPOCH.load(Ordering::SeqCst) == epoch && !PATCH_OPEN.load(Ordering::SeqCst) && u.fns[id as usize].version == version && (!crate::inspect::instrument::active(id) || inspect_o3_on()) && !inlined_rejected(u, &unverified_in, &inlined)
+            Ok(Ok((code, map, relocs, used_features, (inlined, left_calls, cold_left, absent, frame_size, self_call, nounwind_used, o3_digest, _, rule_tally)))) if !rt.cut && PATCH_EPOCH.load(Ordering::SeqCst) == epoch && !PATCH_OPEN.load(Ordering::SeqCst) && u.fns[id as usize].version == version && (!crate::inspect::instrument::active(id) || inspect_o3_on()) && !inlined_rejected(u, &unverified_in, &inlined)
                 // (a lean code window keeps a slot's code: an O3-always build is a slot's first)
                 && (o3_first() || !u.code_lean())
-                // (the reach's: none came meanwhile -- a program thread's call built it)
-                && !(reach && u.fns[id as usize].compiled)
+                && (!matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) || u.o3_allowed(id))
+                // (the reach's or parallel O3-first prewarm: none came meanwhile -- another thread built it)
+                && !((reach || first) && u.fns[id as usize].is_compiled())
                 // (code of an invalidated group -- an unloaded module's -- is never built again)
                 && crate::invalid::group_of(u, id, 0, &inlined).map_or(true, |g| !crate::invalid::is_dead(u, g)) && {
                 let n = if relax_codegen::interp::blob::is_blob(&code) { code.len() } else { relax_backend::rir::split_unwind_info(&code).code_len };
@@ -2989,6 +3462,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 o3_owner(1, tl);
                 ok
             } => {
+                u.finish_link_walk();
                 let (listed, missing) = inlined.split_at(inlined.len() - misses);
                 register_part_flags(u, id, missing);
                 // Sign O3 machine bytes and symbolic relocations while the unit is locked.
@@ -3030,14 +3504,14 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     // choice, not the compile order's)
                     for &c in absent.iter().filter(|c| callees.contains(c)) {
                         let f = &u.fns[c as usize];
-                        if f.unverified.load(Ordering::Relaxed) {
+                        if f.is_unverified(Ordering::Relaxed) {
                             incomplete = true;
                             if !kept_calls.contains(&c) { kept_calls.push(c); }
-                            notes.push((c, if matches!(f.key, FnKey::Plain(_)) { "twin: a call (a body lowered before its verdict names it)" }
+                            notes.push((c, if matches!(*f.key(), FnKey::Plain(_)) { "twin: a call (a body lowered before its verdict names it)" }
                                 else if unverified_left.contains(&c) { "unverified: again at its verdict" } else { "unverified: again only with the root's verdict" }));
                             continue;
                         }
-                        if f.build_err.is_some() {
+                        if f.meta().build_err.is_some() {
                             notes.push((c, "not inlinable: build error"));
                             continue;
                         }
@@ -3045,13 +3519,13 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                             notes.push((c, why));
                             continue;
                         }
-                        if !f.compiled && !f.ran_before.load(Ordering::Relaxed) && f.rir.is_none() {
+                        if !f.is_compiled() && !f.is_ran_before(Ordering::Relaxed) && f.meta().rir.is_none() {
                             keep_user(u, c);
                             notes.push((c, "never ran: again once it is hot"));
                             continue;
                         }
-                        if f.rir.is_some() || f.building {
-                            let came = f.rir.is_some();
+                        if f.meta().rir.is_some() || f.is_building() {
+                            let came = f.meta().rir.is_some();
                             incomplete = true;
                             kept_calls.push(c);
                             keep_user(u, c);
@@ -3075,7 +3549,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     for &(c, w) in &notes {
                         match agg.iter_mut().find(|a| a.0 == w) {
                             Some(a) => a.1 += 1,
-                            None => agg.push((w, 1, short_name(&u.fns[c as usize].name).to_string())),
+                            None => agg.push((w, 1, short_name(&u.fns[c as usize].name()).to_string())),
                         }
                     }
                     let txt = format!("at {:.2} s: {}; root {}; {}", wall_ns() as f64 / 1e9, if incomplete { "incomplete (built again once a kept callee turns hot)" } else { "complete" },
@@ -3090,28 +3564,28 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     let st = |c: u32| {
                         let f = &u.fns[c as usize];
                         let mut s = String::new();
-                        if f.rir.is_some() { s.push('R'); }
-                        if f.building { s.push('B'); }
+                        if f.meta().rir.is_some() { s.push('R'); }
+                        if f.is_building() { s.push('B'); }
                         if let Some(n) = lo.get(&c) { s.push_str(&format!("L{}", n)); }
                         if fronted.contains(&c) { s.push('F'); }
-                        if f.build_err.is_some() { s.push('E'); }
-                        if f.unverified.load(Ordering::Relaxed) { s.push('U'); }
-                        if !f.compiled { s.push('N'); }
+                        if f.meta().build_err.is_some() { s.push('E'); }
+                        if f.is_unverified(Ordering::Relaxed) { s.push('U'); }
+                        if !f.is_compiled() { s.push('N'); }
                         if !callees.contains(&c) { s.push('-'); }
                         s
                     };
-                    eprintln!("O3 #{} {}: incomplete build; calls kept without a body: {}", id, short_name(&u.fns[id as usize].name),
-                        absent.iter().map(|&c| format!("#{} {}[{}]", c, short_name(&u.fns[c as usize].name), st(c))).collect::<Vec<_>>().join(", "));
+                    eprintln!("O3 #{} {}: incomplete build; calls kept without a body: {}", id, short_name(&u.fns[id as usize].name()),
+                        absent.iter().map(|&c| format!("#{} {}[{}]", c, short_name(&u.fns[c as usize].name()), st(c))).collect::<Vec<_>>().join(", "));
                 }
-                let frame_max = if recursive { TIER1_CACHE_FRAME_MAX } else { TIER1_CACHE_FRAME_MAX_FLAT };
+                let frame_fits = o3_baseline::frame_fits(frame_size, recursive, !inlined.is_empty());
                 // SPEC-V: unverified O3 code is never the slot's entry (it is built again once verified)
                 // (an unverified root's build, or one that took in unverified callees, is unverified
                 // code even when the root's verdict came while it was built: built again then)
                 // (a SPEC-V twin's O3 code is kept as its entry: the twin is unverified-mode code by
                 // kind, as its cached baseline is; warm runs whose callers call the twin built its O3
                 // again every launch)
-                let twin = matches!(u.fns[id as usize].key, FnKey::Plain(_));
-                let unverified_now = u.fns[id as usize].unverified.load(Ordering::Relaxed) && !twin;
+                let twin = matches!(*u.fns[id as usize].key(), FnKey::Plain(_));
+                let unverified_now = u.fns[id as usize].is_unverified(Ordering::Relaxed) && !twin;
                 let unverified_inl: Vec<u32> = unverified_in.iter().copied().filter(|c| inlined.contains(c)).collect();
                 // (a twin is unverified-mode code by kind, the unverified callees it took in too:
                 // its O3 code is kept as its entry as well; a warm link registers those callees
@@ -3119,14 +3593,26 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 // Uncached, every warm launch built ~150 twins' O3 again.)
                 let built_unverified = !twin && (root_unverified || !unverified_inl.is_empty());
                 let unverified = unverified_now || built_unverified;
+                let pool = u.immutable_dispatch();
+                if pool && (unverified || incomplete || inspect_o3_on()
+                    || profiled && (profile_source.is_none() || profile_source != u.profile_of(id).map(|p| p.counters.as_ptr() as usize)))
+                {
+                    return false;
+                }
+                // OS prewarm and static worker builds keep counting until a profile
+                // informs the root. Real-time reach and explicit desktop O3 stay direct.
+                let baseline = if pool { !profiled } else { (first || worker.is_some()) && !reach && !profiled && !unverified
+                    && o3_baseline::enabled() && !inspect_o3_on() && !u.fns[id as usize].is_o3(Ordering::Relaxed)
+                    && (matches!(*u.fns[id as usize].key(), FnKey::Inst(..) | FnKey::Closure(..))
+                        || twin && pgo_on(options) && !twin_pgo_off(options)) };
                 // (inspect's builds are this session's: never cached)
                 {
                     use crate::cache::warm_count as wc;
-                    wc::add(if unverified { wc::O3_UNVERIFIED } else if inspect_o3_on() { wc::O3_SPEC } else if frame_size > frame_max { wc::O3_FRAME } else { wc::O3_QUEUED }, 1);
+                    wc::add(if unverified { wc::O3_UNVERIFIED } else if inspect_o3_on() { wc::O3_SPEC } else if !frame_fits { wc::O3_FRAME } else { wc::O3_QUEUED }, 1);
                 }
                 if tier1_trace() {
-                    eprintln!("O3 keep #{} {}: {}", id, short_name(&u.fns[id as usize].name),
-                        if unverified { "no (unverified)" } else if inspect_o3_on() { "no (inspect)" } else if frame_size > frame_max { "no (frame)" } else if incomplete { "entry (incomplete)" } else { "entry" });
+                    eprintln!("O3 keep #{} {}: {}", id, short_name(&u.fns[id as usize].name()),
+                        if unverified { "no (unverified)" } else if inspect_o3_on() { "no (inspect)" } else if !frame_fits { "no (frame)" } else if incomplete { "entry (incomplete)" } else { "entry" });
                 }
                 // what this code took, cached or not: its copies and the nounwind answers it
                 // stood on (a first O3 build and a tier-up alike)
@@ -3137,13 +3623,17 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 // edit of one of them (reload::fact_readers builds this slot again)
                 u.fact_deps.record_ip_summary(id, ip_summary_deps.iter().copied());
                 note_body_deps(u, id, ip_summary_deps.iter().copied());
-                if frame_size <= frame_max && !unverified && !inspect_o3_on() {
+                if !pool && frame_fits && !unverified && !inspect_o3_on() && used_features & relax_backend::rir::IrFeature::ContractBounds.bit() == 0 {
                     // its key and certificate encoding in the bounded record batches (records_due),
                     // not in this publish
                     if let Some(mut c) = u.cache.take() {
                         c.note_retier_over(u, id, crate::cache::warm_count::RETIER_O3_OVER);
                         let tr = cpu_ns();
-                        let p = c.defer_record_o3(u, id, &code, &relocs, &map, &inlined, &nounwind_used, o3_digest.clone()).map(|p| p.with_kept(kept_calls));
+                        let p = if baseline {
+                            c.defer_record_o3_baseline(u, id, &code, &relocs, &map, used_features, &inlined, &nounwind_used, o3_digest.clone())
+                        } else {
+                            c.defer_record_o3(u, id, &code, &relocs, &map, used_features, &inlined, &nounwind_used, o3_digest.clone()).map(|p| p.with_kept(kept_calls))
+                        };
                         u.cache = Some(c);
                         if let Some(p) = p {
                             u.defer_cache_record(p);
@@ -3154,10 +3644,10 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                             let warm_image = u.cache.as_ref().is_some_and(|c| c.has_startup_image());
                             if !warm_image {
                                 for &c in &inlined {
-                                    if c != id && (c as usize) < u.fns.len() && !u.fns[c as usize].compiled
+                                    if c != id && (c as usize) < u.fns.len() && !u.fns[c as usize].is_compiled()
                                         && u.plain_twin_of(c).is_some_and(|t| {
                                             (t as usize) < u.fns.len()
-                                                && (u.fns[t as usize].compiled || u.fns[t as usize].rir.is_some())
+                                                && (u.fns[t as usize].is_compiled() || u.fns[t as usize].meta().rir.is_some())
                                         })
                                     {
                                         o1v_enqueue(up, c, true);
@@ -3173,7 +3663,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                         O3_INSTALL_REC[0].fetch_add(1, Ordering::Relaxed);
                         O3_INSTALL_REC[1].fetch_add(cpu_ns() - tr, Ordering::Relaxed);
                     }
-                } else if frame_size > frame_max && !unverified && !inspect_o3_on() {
+                } else if !pool && !frame_fits && !unverified && !inspect_o3_on() {
                     if let Some(mut c) = u.cache.take() {
                         c.record_tier_parked(u, id);
                         u.cache = Some(c);
@@ -3181,21 +3671,46 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 }
                 // SPEC-V: the unverified callees this code holds: a failed verdict of one makes it
                 // built again (sweep_verdicts); the root's earlier builds' entries go
-                {
-                    let mut a = UNVERIFIED_IN.lock().unwrap_or_else(|e| e.into_inner());
-                    a.retain(|&(k, _, r)| k != up as usize || r != id);
-                    // (a twin by its base: the base's verdict decides)
-                    crate::zone_alloc::kept_with(|| for &c in &unverified_inl { a.push((up as usize, match u.fns[c as usize].key { FnKey::Plain(b) => b, _ => c }, id)); });
-                }
+                u.record_unverified_inlines(id, &unverified_inl);
                 // the slots its hot sites call through their body words (Reloc::Body, past their
                 // entry marks) are reached with it, as its inlined ones are
                 if !u.aux { crate::harness::reach::note(id, inlined.iter().copied().chain(body_calls(&relocs))); }
-                u.fns[id as usize].o3.store(true, Ordering::Relaxed);
+                if pool {
+                    note_body_deps(u, id, inlined.iter().copied());
+                    for &c in listed {
+                        if c != id { note_inlined_copy(u, c, id); }
+                    }
+                    // Allocate profile order on the owner, after checking the
+                    // version captured with the actual measured inputs.
+                    let profile_gen = if profiled {
+                        let previous = u.pool_incumbent(id).map_or(0, |v| v.profile_gen);
+                        let Some(next) = previous.checked_add(1) else { return false };
+                        next
+                    } else { 0 };
+                    let Ok(at) = u.promote_pool_o3(id, ticket, &code, &relocs, &map, used_features,
+                        &inlined, &nounwind_used, &o3_digest, profile_gen, false)
+                        else { return false };
+                    if o3_first() { installed_first(u, at); }
+                    u.stats.tier1_installed += 1;
+                    u.stats.tier1_code_bytes += code.len() as u64;
+                    for (n, t) in u.stats.inline_rules.iter_mut().zip(rule_tally) { *n += t; }
+                    TIER1_INSTALLS.fetch_add(1, Ordering::Relaxed);
+                    busy::note(busy::O3);
+                    crate::boot_stats::o3_installed(id, u.aux, code.len());
+                    crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_INSTALLED, 0, t2 - t1, at);
+                    bail_done(up, id);
+                    return true;
+                }
+                let promoted = u.fns[id as usize].is_compiled() && !u.fns[id as usize].is_o3(Ordering::Acquire)
+                    && (!baseline || !u.fns[id as usize].is_o3_baseline(Ordering::Acquire));
+                if !baseline {
+                    u.fns[id as usize].set_o3(true, Ordering::Relaxed);
+                    u.fns[id as usize].set_o3_baseline(false, Ordering::Release);
+                }
                 if o3_first() {
-                    // #[relax(O3, always)]: its first code (no O1/O2 ever), installed as a lazy
-                    // compile's is, its O3 state already final (no call counter)
+                    // Only final O3 suppresses the call counter in install_compiled.
                     let rec = tier_rec(&u.slots, id);
-                    if u.tier1.is_some() {
+                    if !baseline && u.tier1.is_some() {
                         (*rec.add(3)).store(T_QUEUED, Ordering::Release);
                     }
                     for &c in listed {
@@ -3213,23 +3728,28 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     // generation, invalid::group_of)
                     note_body_deps(u, id, inlined.iter().copied());
                     let a = {
-                        let _as = code_as(CodeKind::new(tier::O3, origin::FRESH));
-                        install_compiled(up, id, &code, map, &relocs, false, None)
+                        let _as = code_as(CodeKind::new(tier::O3, if baseline { origin::O3_BASELINE } else { origin::FRESH }));
+                        let install = || install_compiled(up, id, &code, map, &relocs, None, None);
+                        if demand.is_some() { park_slot(id, install) } else { install() }
                     };
                     {
-                        let u = &*up;
+                        let u = &mut *up;
+                        if baseline && u.fns[id as usize].is_compiled() {
+                            let f = &mut u.fns[id as usize];
+                            if f.meta_mut().spec.take().is_some() {
+                                f.meta_mut().spec_state = 2;
+                                u.reload_specs.remove(&id);
+                            }
+                            o3_baseline::note_linked(f);
+                        }
                         let at = u.fns[id as usize].code;
                         let mut c = u.code.write().unwrap_or_else(|e| e.into_inner());
                         c.note_inlined(at, &inlined);
                         c.note_digest(at, Some(o3_digest.clone()), crate::gate::DigestOrigin::O3First);
                     }
-                    O3_FIRST_AT.with(|c| c.set(a));
-                    first_at.set(a);
-                    if reach {
-                        walked.set(Some(realtime_walk_out(up, id)));
-                    }
+                    installed_first(&mut *up, a);
                     // Tier 4: verified superoptimised code for this fn replaces its O3 code
-                    crate::superopt::jit_link::on_o3_installed(up, id);
+                    if !baseline { crate::superopt::jit_link::on_o3_installed(up, id); }
                     true
                 } else {
                 // an interpreted function's O3 build is its relocatable form (interp/blob.rs)
@@ -3261,30 +3781,31 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 let tx = cpu_ns();
                 // Twin spaces can precede the last host code in the address index.
                 if !blob {
-                    let kind = inspect_o3_kind().unwrap_or(CodeKind::new(tier::O3, origin::FRESH));
+                    let kind = inspect_o3_kind().unwrap_or(CodeKind::new(tier::O3, if baseline { origin::O3_BASELINE } else { origin::FRESH }));
                     let _as = code_as(kind);
-                    let twin = matches!(u.fns[id as usize].key, FnKey::Sandbox(_));
+                    let twin = matches!(*u.fns[id as usize].key(), FnKey::Sandbox(_));
                     u.code.write().unwrap_or_else(|e| e.into_inner()).install_body(at, code.len() as u32,
                         id, unwind.host, unwind.part, kind, twin, Some(&inlined),
-                        Some((Some(o3_digest.clone()), crate::gate::DigestOrigin::O3)), Some(refs));
+                        Some((Some(o3_digest.clone()), crate::gate::DigestOrigin::O3)), Some(refs), crate::clock::ms_since_start() as u32);
                     u.notify_code_indexed(id, code.len() as u32, kind);
                 } else {
                     u.code.write().unwrap_or_else(|e| e.into_inner()).note_refs(at, refs);
                 }
                 if perf_map_on() {
-                    perf_map(at, code.len(), &format!("{} [O3]", u.fns[id as usize].name));
+                    perf_map(at, code.len(), &format!("{} [O3]", u.fns[id as usize].name()));
                 }
                 // (SPCS: an alias whose O3 take ran stops running its exemplar's code)
-                if u.fns[id as usize].alias_of.is_some() {
+                if u.fns[id as usize].alias_of().is_some() {
                     u.detach_alias(id);
-                    u.fns[id as usize].compiled = true;
+                    u.fns[id as usize].set_compiled(true);
                 }
                 let f = &mut u.fns[id as usize];
-                let old_map = std::mem::take(&mut f.pc_map);
-                crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((f.code, f.code_len, old_map, f.patch_gen)));
+                let old_map = std::mem::take(&mut f.meta_mut().pc_map);
+                let row = (f.code, f.code_len, old_map, f.patch_gen());
+                crate::zone_alloc::slots_with(|| f.meta_mut().history.get_or_insert_with(Default::default).retired.push(row));
                 f.code = at;
                 f.code_len = code.len() as u32;
-                f.pc_map = PcMap::new(&map);
+                f.meta_mut().pc_map = PcMap::new(&map);
                 f.version += 1;
                 if let Some(g) = o3_group {
                     crate::invalid::note_install(u, g, id, at, code.len() as u32, u.fns[id as usize].version);
@@ -3294,9 +3815,15 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 let slot = SlotWord::of(&u.slots, id);
                 slot.store(at, Ordering::SeqCst);
                 u.propagate_aliases(id, at);
+                if baseline {
+                    // The worker consumed the old tier's stub. Count from the new body.
+                    u.arm_after_patch(id, at);
+                    u.fns[id as usize].set_base_code(false, Ordering::Relaxed);
+                    o3_baseline::note_linked(&u.fns[id as usize]);
+                }
                 // SPEC-V: a base borrowing this twin runs its O3 code; this code's uncompiled callees
                 // whose twins ran borrow their code (as Unit::install_unchecked does)
-                if matches!(u.fns[id as usize].key, FnKey::Plain(_)) {
+                if matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) {
                     u.follow_twin(id);
                 }
                 if TWINS_RAN.load(Ordering::Relaxed) > 0 {
@@ -3336,7 +3863,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 {
                     let mut a = UNVERIFIED_LEFT.lock().unwrap_or_else(|e| e.into_inner());
                     a.retain(|&(k, c, r)| {
-                        if k != up as usize || r != id || u.fns[c as usize].unverified.load(Ordering::Relaxed) {
+                        if k != up as usize || r != id || u.fns[c as usize].is_unverified(Ordering::Relaxed) {
                             return true;
                         }
                         again = true;
@@ -3345,7 +3872,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 }
                 // unverified code whose root was verified while it was built: built again as
                 // verified code (the verdict sweep saw no O3 code to relower yet)
-                if built_unverified && !unverified_now && !matches!(u.fns[id as usize].key, FnKey::Plain(_)) && u.verdict_clean(id) {
+                if built_unverified && !unverified_now && !matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) && u.verdict_clean(id) {
                     again = true;
                 }
                 if again {
@@ -3355,11 +3882,11 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 let tt = cpu_ns();
                 // SPEC-V: a twin tiered up: its warm callers that are verified by now are lowered
                 // again, so they call the base slot (which the twin's samples heat as well)
-                if matches!(u.fns[id as usize].key, FnKey::Plain(_)) {
+                if !baseline && matches!(*u.fns[id as usize].key(), FnKey::Plain(_)) {
                     let tc = twin_callers(u, &[], Some(id));
                     if specv_trace() {
-                        let l = |v: &Vec<u32>| format!("{} [{}]", v.len(), v.iter().take(4).map(|&c| format!("#{} {}", c, short_name(&u.fns[c as usize].name))).collect::<Vec<_>>().join(", "));
-                        eprintln!("specv @{:.3} twin O3 #{} {}: callers unverified {} / verified-O3 {} / verified-below-O3 {}", wall_ns() as f64 / 1e9, id, short_name(&u.fns[id as usize].name), l(&tc.unverified), l(&tc.o3), l(&tc.below));
+                        let l = |v: &Vec<u32>| format!("{} [{}]", v.len(), v.iter().take(4).map(|&c| format!("#{} {}", c, short_name(&u.fns[c as usize].name()))).collect::<Vec<_>>().join(", "));
+                        eprintln!("specv @{:.3} twin O3 #{} {}: callers unverified {} / verified-O3 {} / verified-below-O3 {}", wall_ns() as f64 / 1e9, id, short_name(&u.fns[id as usize].name()), l(&tc.unverified), l(&tc.o3), l(&tc.below));
                     }
                     for &c in &tc.o3 {
                         u.retier(c);
@@ -3374,6 +3901,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 u.stats.tier1_installed += 1;
                 for (n, t) in u.stats.inline_rules.iter_mut().zip(rule_tally) { *n += t; }
                 TIER1_INSTALLS.fetch_add(1, Ordering::Relaxed);
+                if promoted { jit_obs().inc_tier_promotions(1); }
                 busy::note(busy::O3);
                 crate::boot_stats::o3_installed(id, u.aux, code.len());
                 crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_INSTALLED, 0, t2 - t1, at);
@@ -3381,17 +3909,17 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     trace_build(u, id, "installed", t2 - t1);
                 }
                 if tier1_install_trace() {
-                    eprintln!("tier1: {} installed ({} bytes, {} callees inlined, {:.1} ms build, {:.1} ms snapshot)", u.fns[id as usize].name, code.len(), n_inl, (t2 - t1) as f64 / 1e6, owner_ns.get() as f64 / 1e6);
+                    eprintln!("tier1: {} installed ({} bytes, {} callees inlined, {:.1} ms build, {:.1} ms snapshot)", u.fns[id as usize].name(), code.len(), n_inl, (t2 - t1) as f64 / 1e6, owner_ns.get() as f64 / 1e6);
                     let mut left = Vec::new();
                     for (c, cold, snap) in &left_calls {
-                        let n = u.fns[*c as usize].rir.as_ref().map(|r| relax_codegen::opt::inst_count(r)).unwrap_or(0);
-                        let s = if *snap == 255 { format!(" nosnap{}", if u.fns[*c as usize].rir.is_none() { "(norir)" } else { "" }) } else { format!(" a{}", snap) };
-                        left.push(format!("{}[{}]{}{}", u.fns[*c as usize].name, n, s, if *cold { " (cold)" } else { "" }));
+                        let n = u.fns[*c as usize].meta().rir.as_ref().map(|r| relax_codegen::opt::inst_count(r)).unwrap_or(0);
+                        let s = if *snap == 255 { format!(" nosnap{}", if u.fns[*c as usize].meta().rir.is_none() { "(norir)" } else { "" }) } else { format!(" a{}", snap) };
+                        left.push(format!("{}[{}]{}{}", u.fns[*c as usize].name(), n, s, if *cold { " (cold)" } else { "" }));
                     }
                     eprintln!("  calls left: {}", left.join(", "));
                 }
                 // Tier 4: verified superoptimised code for this fn replaces its O3 code
-                crate::superopt::jit_link::on_o3_installed(up, id);
+                if !baseline { crate::superopt::jit_link::on_o3_installed(up, id); }
                 true
                 }
             }
@@ -3401,9 +3929,9 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     Ok(Err(_)) => "codegen error",
                     Ok(Ok(_)) if PATCH_EPOCH.load(Ordering::SeqCst) != epoch || PATCH_OPEN.load(Ordering::SeqCst) => "patch changed meanwhile",
                     Ok(Ok(_)) if u.fns[id as usize].version != version => "slot changed meanwhile",
-                    Ok(Ok((_, _, _, (inlined, ..)))) if inlined_rejected(u, &unverified_in, inlined) => "inlined a rejected callee",
+                    Ok(Ok((_, _, _, _, (inlined, ..)))) if inlined_rejected(u, &unverified_in, inlined) => "inlined a rejected callee",
                     Ok(Ok(_)) if !o3_first() && u.lean_now() => "the code window is lean",
-                    Ok(Ok(_)) if reach && u.fns[id as usize].compiled => "compiled meanwhile",
+                    Ok(Ok(_)) if reach && u.fns[id as usize].is_compiled() => "compiled meanwhile",
                     Ok(Ok(_)) => "link check failed",
                 };
                 if why == "the code window is lean" {
@@ -3434,7 +3962,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 // builds dropped this way, 17% of the main thread's JIT samples in O2 code at
                 // steady state). Build it again from the new version (retier: RETIERS times at most
                 // per slot, so a slot a patch keeps changing is not chased).
-                if why == "slot changed meanwhile" && !u.fns[id as usize].o3.load(Ordering::Relaxed) {
+                if why == "slot changed meanwhile" && !u.fns[id as usize].is_o3(Ordering::Relaxed) {
                     u.retier(id);
                 }
                 if why == "patch changed meanwhile" {
@@ -3511,11 +4039,11 @@ pub(super) unsafe fn o3_candidates_begin(up: *mut Unit, ids: &[(u32, RirMode)]) 
         let count_preps = |i: usize| { O3_OWNER[i].fetch_add(O3_OWNER[20].load(Ordering::Relaxed) - preps0, Ordering::Relaxed); };
         let u = &*up;
         let f = &u.fns[c as usize];
-        if f.building || f.inflight.load(Ordering::Acquire) || f.build_err.is_some() {
-            cand_skip(if f.building { 0 } else if f.inflight.load(Ordering::Acquire) { 1 } else { 2 });
+        if f.is_building() || f.is_inflight(Ordering::Acquire) || f.meta().build_err.is_some() {
+            cand_skip(if f.is_building() { 0 } else if f.is_inflight(Ordering::Acquire) { 1 } else { 2 });
             continue;
         }
-        let is_upgrade = mode == RirMode::Normal && f.rir.is_some();
+        let is_upgrade = mode == RirMode::Normal && f.meta().rir.is_some();
         if !splits_off_owner(u, c, is_upgrade) {
             cand_skip(3);
             continue;
@@ -3529,20 +4057,20 @@ pub(super) unsafe fn o3_candidates_begin(up: *mut Unit, ids: &[(u32, RirMode)]) 
                 cand_skip(4);
                 continue;
             }
-            let Some(r) = &f.rir else { cand_skip(5); continue };
+            let Some(r) = &f.meta().rir else { cand_skip(5); continue };
             if !upgradable(r) {
                 cand_skip(6);
                 continue;
             }
-            if r.plain_calls || !f.d3_lowered.load(Ordering::Relaxed) && u.disjoint_checks(c).is_some() {
-                if tier1_trace() { eprintln!("O3 cand #{} {} gave back: relower (plain calls {})", c, short_name(&f.name), r.plain_calls); }
+            if r.plain_calls || !f.is_d3_lowered(Ordering::Relaxed) && u.disjoint_checks(c).is_some() {
+                if tier1_trace() { eprintln!("O3 cand #{} {} gave back: relower (plain calls {})", c, short_name(&f.name()), r.plain_calls); }
                 cand_skip(7);
                 gave.push((c, Vec::new()));
                 continue;
             }
-            f.lowering.as_deref().cloned()
+            f.meta().lowering.as_deref().cloned()
         } else {
-            if f.rir.is_some() {
+            if f.meta().rir.is_some() {
                 cand_skip(8);
                 continue;
             }
@@ -3578,7 +4106,7 @@ pub(super) unsafe fn o3_candidates_begin(up: *mut Unit, ids: &[(u32, RirMode)]) 
         match r {
             Ok(Ok((p, _))) => { cand_skip(13); outcome.1.set(8); count_preps(18); preps.push((c, p)) }
             Ok(Err(e)) if e == YIELDED || e == NEEDS_FRONT => {
-                if tier1_trace() { eprintln!("O3 cand #{} {} gave back: {}", c, short_name(&(&*up).fns[c as usize].name), if e == YIELDED { "yielded" } else { "needs a front" }); }
+                if tier1_trace() { eprintln!("O3 cand #{} {} gave back: {}", c, short_name(&(&*up).fns[c as usize].name()), if e == YIELDED { "yielded" } else { "needs a front" }); }
                 cand_skip(10); outcome.1.set(9); count_preps(17); gave.push((c, Vec::new()))
             }
             // the fronts it needs go to the snapshot's next round (owner::take_needs); the inline
@@ -3587,7 +4115,7 @@ pub(super) unsafe fn o3_candidates_begin(up: *mut Unit, ids: &[(u32, RirMode)]) 
                 let mut slots = Vec::new();
                 let mut builds = None;
                 if let Ok(b) = p.downcast::<crate::preempt::PublishBail>() {
-                    if tier1_trace() { eprintln!("O3 cand #{} {} gave back: bail {} (slots {:?}, builds {})", c, short_name(&(&*up).fns[c as usize].name), b.what, b.slots, b.builds.len()); }
+                    if tier1_trace() { eprintln!("O3 cand #{} {} gave back: bail {} (slots {:?}, builds {})", c, short_name(&(&*up).fns[c as usize].name()), b.what, b.slots, b.builds.len()); }
                     if b.what == "build" {
                         builds = Some(b.builds);
                     } else {
@@ -3640,14 +4168,16 @@ pub(crate) fn cand_skip_summary() -> String {
 
 /// Slots whose O1 build (`upgrade`: of their baseline RIR to normal RIR) o3_candidates_begin
 /// prepares in a take and the caller optimises off the owner: fn instances, closures and
-/// unverified-mode twins (their fronts are made ahead: prefront_slot); an upgrade also of glue
-/// and shims (it reuses their RIR). Not sandbox/CTFE twins, not instances past the depth limit.
+/// unverified-mode twins (their fronts are made ahead: prefront_slot), and generated bodies
+/// with retained RIR or installed code in the resident baseline sweep. A warm link has
+/// no RIR, but a named shim or glue body can be regenerated without a source front.
 pub(super) fn splits_off_owner(u: &Unit, c: u32, upgrade: bool) -> bool {
-    match &u.fns[c as usize].key {
+    match u.fns[c as usize].key() {
         FnKey::Inst(d, args) => matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn)
             && !args.iter().any(|t| u.tcx.tys.depth(*t) > INSTANCE_DEPTH_LIMIT),
         FnKey::Closure(..) | FnKey::Plain(_) => true,
-        FnKey::Glue(..) | FnKey::Shim(_) => upgrade,
+        FnKey::Glue(..) | FnKey::Shim(_) => upgrade || o3_baseline::enabled()
+            && u.fns[c as usize].is_compiled() && is_synthetic_inline_key(u.fns[c as usize].key()),
         FnKey::Sandbox(_) | FnKey::Ctfe(_) => false,
     }
 }
@@ -3660,16 +4190,40 @@ pub(super) const WALK_ITEMS: usize = 128;
 /// the owner when the build is prefronted (o3_next_level, o3_assemble).
 pub(super) struct O3View {
     pub(super) rir: Option<std::sync::Arc<relax_backend::rir::Func>>,
-    /// it has run: compiled in this process, or a startup-image slot of an earlier session's
-    pub(super) ran: bool,
-    /// no O3 build inlined it yet (with !ran: never ran)
-    pub(super) uninlined: bool,
+    /// Treat as cold for the inline budget and the walk of its callees.
+    pub(super) cold: bool,
+    expand: bool,
 }
 
-/// The owner's copy of slot `c` for the walk (O(1), in the walk's publish).
-pub(super) fn o3_view(u: &Unit, c: u32) -> O3View {
+fn o3_local_peer(u: &Unit, id: u32, c: u32) -> bool {
+    matches!(*u.fns[c as usize].key(), FnKey::Inst(d, _) if u.prog.def(d).krate != u.core_crate
+        && slot_crate(&u.prog, &u.fns, id) == Some(u.prog.def(d).krate))
+}
+
+/// The owner's copy of slot `c` in the walk's publish. Before the first execution,
+/// lack of history is weak evidence of a cold call. Let the usual inliner score
+/// local helpers and explicit hints. Preserve cold, diverging and panic paths.
+pub(super) fn o3_view(u: &Unit, c: u32, first_root: Option<u32>) -> O3View {
     let f = &u.fns[c as usize];
-    O3View { rir: f.rir.clone(), ran: f.compiled || f.ran_before.load(Ordering::Relaxed), uninlined: f.history().inlined_into.is_empty() }
+    let mut cold = !f.is_compiled() && !f.is_ran_before(Ordering::Relaxed) && !u.has_copies(c);
+    if let Some(id) = first_root.filter(|_| cold && f.meta().rir.is_some()) {
+        let hinted = matches!(*f.key(), FnKey::Inst(d, _) if inline_attrs(&u.prog, d) & relax_codegen::opt::ATTR_HINT != 0);
+        if hinted || o3_local_peer(u, id, c) { cold = is_cold_fn(u, c); }
+    }
+    // Only the owner may inspect the single-reference state. The level scan
+    // can then use this decision without reading live reference counts.
+    let expand = f.meta().rir.as_ref().is_some_and(|r| {
+        let Some(id) = first_root else { return true };
+        if relax_backend::stats::opt_off(&u.prog.session.options, "-o3snapgate") { return true; }
+        if is_cold_fn(u, c) { return false; }
+        let limits = relax_codegen::opt::InlineLimits::tier1();
+        let n = relax_codegen::opt::inst_count(r);
+        if n <= limits.chain_insts { return true; }
+        callee_attrs(&u.sandbox, &u.prog, &u.tcx, &u.fns, u.core_crate, c, true, true, unverified_root(&u.fns, id))
+            .is_ok_and(|attrs| attrs & relax_codegen::opt::ATTR_ALWAYS != 0
+                || (attrs & relax_codegen::opt::ATTR_CHAIN != 0 && n <= limits.chain_single_insts && u.single_ref(c)))
+    });
+    O3View { rir: f.meta().rir.clone(), cold, expand }
 }
 
 /// RELAX_NOINL_CALLEE in the O3 walk of root `id` (Tier1Cfg::noinl_callee): callee `c` stays a call.
@@ -3677,9 +4231,9 @@ pub(super) fn o3_view(u: &Unit, c: u32) -> O3View {
 /// never visited. (Also off the owner: a unit's tier config is set before its O3 builds.)
 pub(super) unsafe fn o3_noinl_callee(up: *const Unit, id: u32, c: u32) -> bool {
     let (tier1, fns) = (&*std::ptr::addr_of!((*up).tier1), &*std::ptr::addr_of!((*up).fns));
-    let out = tier1.as_ref().and_then(|t| t.noinl_callee.as_deref()).is_some_and(|p| name_matches(&fns[c as usize].name, p));
-    if out && relax_codegen::opt::inline_trace(&fns[id as usize].name) {
-        eprintln!("inline-trace-snap {}: out fn#{} {} (RELAX_NOINL_CALLEE)", fns[id as usize].name, c, fns[c as usize].name);
+    let out = tier1.as_ref().and_then(|t| t.noinl_callee.as_deref()).is_some_and(|p| name_matches(&fns[c as usize].name(), p));
+    if out && relax_codegen::opt::inline_trace(&fns[id as usize].name()) {
+        eprintln!("inline-trace-snap {}: out fn#{} {} (RELAX_NOINL_CALLEE)", fns[id as usize].name(), c, fns[c as usize].name());
     }
     out
 }
@@ -3693,14 +4247,14 @@ pub(super) unsafe fn o3_next_level(up: *mut Unit, (prog, tcx): (&Program, &Tcx),
     let mut next = Vec::new();
     for &c in frontier {
         let Some(v) = views.get(&c) else { continue };
+        if !v.expand { continue; }
         if let Some(r) = &v.rir {
-            // Cost-model admissions also expose calls in never-run bodies.
-            let never_run = !v.ran && v.uninlined;
-            let cost_admits = !relax_backend::stats::opt_off(options, "-costmodel")
-                && callee_attrs(&*std::ptr::addr_of!((*up).sandbox), prog, tcx, fns, core, c, inline_all, true, unverified_root(fns, id))
-                    .map_or(false, |attrs| relax_codegen::opt::rustc_inline_cost(r, c) <= relax_codegen::opt::rustc_inline_threshold(r, attrs));
-            if never_run && relax_codegen::opt::inst_count(r) > relax_codegen::opt::INLINE_FREE_INSTS && !cost_admits {
-                continue;
+            // Only cold, nontrivial bodies need the cost model to expose their calls.
+            if v.cold && relax_codegen::opt::inst_count(r) > relax_codegen::opt::INLINE_FREE_INSTS {
+                let admits = !relax_backend::stats::opt_off(options, "-costmodel")
+                    && callee_attrs(&*std::ptr::addr_of!((*up).sandbox), prog, tcx, fns, core, c, inline_all, true, unverified_root(fns, id))
+                        .is_ok_and(|attrs| relax_codegen::opt::rustc_inline_cost(r, c) <= relax_codegen::opt::rustc_inline_threshold(r, attrs));
+                if !admits { continue; }
             }
             for b in &r.blocks {
                 if matches!(b.term, relax_backend::rir::Term::Unreachable | relax_backend::rir::Term::Resume) {
@@ -3713,8 +4267,8 @@ pub(super) unsafe fn o3_next_level(up: *mut Unit, (prog, tcx): (&Program, &Tcx),
                         relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(x), _, _) | relax_backend::rir::Inst::FnAddr(_, x) => x,
                         _ => continue,
                     };
-                    if *x != id && callees.len() >= 1024 && !seen.contains(x) && relax_codegen::opt::inline_trace(&fns[id as usize].name) {
-                        eprintln!("inline-trace-snap {}: out fn#{} {} (1024 candidates)", fns[id as usize].name, x, fns[*x as usize].name);
+                    if *x != id && callees.len() >= 1024 && !seen.contains(x) && relax_codegen::opt::inline_trace(&fns[id as usize].name()) {
+                        eprintln!("inline-trace-snap {}: out fn#{} {} (1024 candidates)", fns[id as usize].name(), x, fns[*x as usize].name());
                     }
                     if *x != id && callees.len() < 1024 && seen.insert(*x) && !o3_noinl_callee(up, id, *x) {
                         callees.push(*x);
@@ -3742,6 +4296,7 @@ pub(super) struct O3Assembled {
     /// SPEC-V: the build is unverified code (`unverified_root` at the snapshot): it may inline
     /// unverified callees (`unverified_in`), never cached, rebuilt once its root is verified
     pub(super) root_unverified: bool,
+    has_contracts: bool,
     /// SPEC-V: unverified callees in the snapshot (only into an unverified root; one whose verdict
     /// failed is taken out by the owner part): a failed verdict of one invalidates the build's code
     /// (UNVERIFIED_IN)
@@ -3754,7 +4309,7 @@ pub(super) struct O3Assembled {
 /// (flagged) or an unverified-mode twin.
 pub(super) fn unverified_root(fns: &crate::conc::AppendVec<FnEntry>, id: u32) -> bool {
     let f = &fns[id as usize];
-    f.unverified.load(Ordering::Relaxed) || matches!(f.key, FnKey::Plain(_))
+    f.is_unverified(Ordering::Relaxed) || matches!(*f.key(), FnKey::Plain(_))
 }
 
 /// The snapshot from the walk's views (the views, immutable slot keys and prog/tcx; off the
@@ -3769,33 +4324,32 @@ pub(super) unsafe fn o3_assemble(up: *mut Unit, (prog, tcx): (&Program, &Tcx), i
     let root_unverified = unverified_root(fns, id);
     // RELAX_INLINE_TRACE: the candidates this snapshot leaves out, and why (the inliner's
     // trace names them only as fn#<slot>)
-    let trace = relax_codegen::opt::inline_trace(&fns[id as usize].name);
+    let trace = relax_codegen::opt::inline_trace(&fns[id as usize].name());
     if trace {
-        eprintln!("inline-trace-snap {}: {} candidates", fns[id as usize].name, callees.len());
+        eprintln!("inline-trace-snap {}: {} candidates", fns[id as usize].name(), callees.len());
     }
     for &c in callees {
         let Some(v) = views.get(&c) else {
-            if trace { eprintln!("inline-trace-snap {}: out fn#{} {} (no view)", fns[id as usize].name, c, fns[c as usize].name); }
+            if trace { eprintln!("inline-trace-snap {}: out fn#{} {} (no view)", fns[id as usize].name(), c, fns[c as usize].name()); }
             continue;
         };
         let attrs = match callee_attrs(&*std::ptr::addr_of!((*up).sandbox), prog, tcx, fns, core, c, inline_all, true, root_unverified) {
             Ok(a) if xcrate_unavailable(prog, fns, core, id, c) => (a & !relax_codegen::opt::ATTR_HINT) | relax_codegen::opt::ATTR_XCRATE,
             Ok(a) => a,
             Err(why) => {
-                if trace { eprintln!("inline-trace-snap {}: out fn#{} {} ({})", fns[id as usize].name, c, fns[c as usize].name, why); }
+                if trace { eprintln!("inline-trace-snap {}: out fn#{} {} ({})", fns[id as usize].name(), c, fns[c as usize].name(), why); }
                 // (a twin is unverified code for good: its flag never clears, so a wait for it would
                 // never end, and o3_settled with it)
-                if fns[c as usize].unverified.load(Ordering::Relaxed) && !matches!(fns[c as usize].key, FnKey::Plain(_)) { unverified_left.push(c); }
+                if fns[c as usize].is_unverified(Ordering::Relaxed) && !matches!(*fns[c as usize].key(), FnKey::Plain(_)) { unverified_left.push(c); }
                 continue;
             }
         };
-        let live_cold = !v.ran && v.uninlined;
         if trace && v.rir.is_none() {
-            eprintln!("inline-trace-snap {}: out fn#{} {} (no RIR)", fns[id as usize].name, c, fns[c as usize].name);
+            eprintln!("inline-trace-snap {}: out fn#{} {} (no RIR)", fns[id as usize].name(), c, fns[c as usize].name());
         }
         if let Some(r) = &v.rir {
-            let attrs = if live_cold { attrs | relax_codegen::opt::ATTR_COLD } else { attrs };
-            if root_unverified && (fns[c as usize].unverified.load(Ordering::Relaxed) || matches!(fns[c as usize].key, FnKey::Plain(_))) {
+            let attrs = if v.cold { attrs | relax_codegen::opt::ATTR_COLD } else { attrs };
+            if root_unverified && (fns[c as usize].is_unverified(Ordering::Relaxed) || matches!(*fns[c as usize].key(), FnKey::Plain(_))) {
                 unverified_in.push(c);
             }
             snap.push((c, r.clone(), attrs));
@@ -3818,7 +4372,7 @@ pub(super) unsafe fn o3_assemble(up: *mut Unit, (prog, tcx): (&Program, &Tcx), i
         _ => None,
     }).collect();
     TIER1_TAKE_PARTS[5].fetch_add(cpu_ns() - ta, Ordering::Relaxed);
-    O3Assembled { snap, single_cands, singles: HashMap::new(), snap_counts: Vec::new(), unverified_left, root_unverified, unverified_in, root: id }
+    O3Assembled { has_contracts: relax_front::item_hints::has_contracts(prog), snap, single_cands, singles: HashMap::new(), snap_counts: Vec::new(), unverified_left, root_unverified, unverified_in, root: id }
 }
 
 /// The owner part of a snapshot (a publish: O(candidates), recursive_fn walks a candidate's calls):
@@ -3870,7 +4424,7 @@ pub(super) const CAND_TAKE: usize = 16;
 pub(super) const SPLIT_TRIES: u8 = 2;
 
 #[cfg(test)]
-mod synthetic_inline_tests {
+pub(super) mod synthetic_inline_tests {
     use super::*;
     use relax_backend::rir::{Callee, Func, Inst};
 
@@ -3880,6 +4434,10 @@ mod synthetic_inline_tests {
 
     fn unit_with_ahead<const N: usize>(source: &str, names: [&str; N], ahead: bool) -> (Box<Unit>, [u32; N]) {
         crate::borrowck::lazy::disable_gandalf();
+        test_unit(source, names, ahead, &[])
+    }
+
+    pub(in crate::jit) fn test_unit<const N: usize>(source: &str, names: [&str; N], ahead: bool, opt: &[&str]) -> (Box<Unit>, [u32; N]) {
         if std::env::var_os("RELAX_STD").is_none() {
             std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
         }
@@ -3888,6 +4446,9 @@ mod synthetic_inline_tests {
         let mut session = crate::Session::default();
         session.runtime.settle_drop = true;
         session.options.tyck_ahead = ahead;
+        session.options.opt.extend(opt.iter().map(|o| o.to_string()));
+        // (the counted tier is opt-in: RELAX_PGO=1)
+        session.options.pgo = true;
         let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "inline_test", false).unwrap();
         std::fs::remove_file(path).unwrap();
         let defs = names.map(|name| (0..prog.defs.len() as u32).map(DefId)
@@ -3901,7 +4462,7 @@ mod synthetic_inline_tests {
         (u, ids)
     }
 
-    fn run_into(u: &mut Unit, entry: u32) -> u64 {
+    pub(in crate::jit) fn run_into(u: &mut Unit, entry: u32) -> u64 {
         let mut out = 0u64;
         let at = owner::call(owner::Class::Program, || u.entry(entry));
         unsafe { call_jit(u, at, &mut out as *mut u64 as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
@@ -4001,6 +4562,50 @@ mod synthetic_inline_tests {
     }
 
     #[test]
+    fn ranges_o3_stereo_for_loop() {
+        isolated_test!(ranges_o3_stereo_for_loop);
+        let source = r#"
+            #[inline(never)]
+            pub fn stereo(samples: &[u8]) -> u64 {
+                let mut sum = 0u64;
+                for i in 0..samples.len() / 2 {
+                    sum += samples[i * 2] as u64 + samples[i * 2 + 1] as u64;
+                }
+                sum
+            }
+            #[inline(never)]
+            pub fn planar(samples: &[u8], a: usize, b: usize, m: usize, n: usize) -> u64 {
+                if m <= 65535 && n <= 65535 && a < m && b < n && m * n <= samples.len() {
+                    samples[a * n + b] as u64
+                } else { 0 }
+            }
+            #[inline(never)]
+            pub fn chunks(samples: &[u8]) -> u64 {
+                let mut sum = 0u64;
+                for pair in samples.chunks_exact(2) {
+                    sum += pair[0] as u64 + pair[1] as u64;
+                }
+                sum
+            }
+            pub fn run(out: &mut u64) {
+                let s = &[1, 2, 3, 4, 99];
+                *out = stereo(s) + planar(s, 1, 1, 2, 2) + chunks(s);
+            }
+        "#;
+        let (mut u, [stereo, planar, chunks, run]) = unit(source, ["stereo", "planar", "chunks", "run"]);
+        assert_eq!(run_into(&mut u, run), 24);
+        for id in [stereo, planar, chunks] {
+            // SAFETY: this test owns the slots in the idle Unit.
+            let mut rir = unsafe { export_o3_rir(&mut *u, id) }.expect("indexing O3");
+            // RIR preserves block IDs through the passes. Drop dead panic islands
+            // before checking that no channel has an edge to a panic.
+            relax_backend::passes::relayout(&mut rir);
+            assert!(!rir.blocks.iter().any(|b| matches!(b.term, relax_backend::rir::Term::Unreachable)),
+                "bounds panic remains\n{}", rir.dump());
+        }
+    }
+
+    #[test]
     fn glue_drop_rc_inlines_into_o3_caller() {
         isolated_test!(glue_drop_rc_inlines_into_o3_caller);
         let (mut u, [hot, entry]) = unit(r#"
@@ -4024,10 +4629,10 @@ mod synthetic_inline_tests {
         let rir = unsafe { export_o3_rir(&mut *u, hot) }.expect("rc_refcell O3 RIR");
         let glue = rir.inl_slots.iter().copied().find(|&c| {
             let f = &u.fns[c as usize];
-            matches!(f.key, FnKey::Glue(GLUE_DROP, _)) && f.name.contains("Rc<") && f.name.contains("RefCell<")
+            matches!(*f.key(), FnKey::Glue(GLUE_DROP, _)) && f.name().contains("Rc<") && f.name().contains("RefCell<")
         }).expect("Rc<RefCell<Vec<u32>>> drop glue in the O3 caller");
-        let destructor = u.fns[glue as usize].calls.iter().copied().find(|&c|
-            matches!(u.fns[c as usize].key, FnKey::Inst(d, _) if u.prog.name(d) == "drop")).unwrap();
+        let destructor = u.fns[glue as usize].meta().calls.iter().copied().find(|&c|
+            matches!(*u.fns[c as usize].key(), FnKey::Inst(d, _) if u.prog.name(d) == "drop")).unwrap();
         assert!(rir.inl_slots.contains(&destructor), "Rc::drop in the O3 caller");
         // Slice 1 intentionally keeps out-of-line drop calls in cold/unwind pads; assert all
         // normal (non-cold, non-unwind-only) blocks inline Rc drop glue and its destructor.
@@ -4037,8 +4642,30 @@ mod synthetic_inline_tests {
             .flat_map(|(_, b)| &b.insts)
             .filter_map(|i| match i { Inst::Call(Callee::Fn(c), ..) => Some(*c), _ => None });
         assert!(!normal_calls.any(|c| c == glue || c == destructor), "a normal-path block still calls Rc drop glue or its destructor");
-        assert!(calls(&rir).any(|c| matches!(u.fns[c as usize].key, FnKey::Inst(d, _) if u.prog.name(d) == "drop_slow")),
+        assert!(calls(&rir).any(|c| matches!(*u.fns[c as usize].key(), FnKey::Inst(d, _) if u.prog.name(d) == "drop_slow")),
             "the last strong reference calls the cold helper");
+    }
+
+    #[test]
+    fn first_o3_scores_unseen_local_helpers_and_respects_cold() {
+        isolated_test!(first_o3_scores_unseen_local_helpers_and_respects_cold);
+        let (mut u, [root, helper, rare]) = unit(r#"
+            fn helper(x: u32) -> u32 { x ^ 42 }
+            #[cold] fn rare(x: u32) -> u32 { x ^ 43 }
+            pub fn root(x: u32) -> u32 { if x == 0 { rare(x) } else { helper(x) } }
+        "#, ["root", "helper", "rare"]);
+        let up = &mut *u as *mut Unit;
+        owner::call(owner::Class::Program, || {
+            for c in [helper, rare] {
+                // SAFETY: the owner has exclusive access to this test unit.
+                let raw = unsafe { build_rir_lowered(up, c) }.unwrap();
+                u.fns[c as usize].meta_mut().rir = Some(std::sync::Arc::new(raw));
+                assert!(o3_view(&u, c, None).cold);
+                let view = o3_view(&u, c, Some(root));
+                assert_eq!(view.cold, c == rare);
+                assert_eq!(view.expand, c != rare);
+            }
+        });
     }
 
     #[test]
@@ -4057,9 +4684,9 @@ mod synthetic_inline_tests {
             // Start the walk with just the caller's lowering, as if none of its callees ran.
             u.opt.inline_all = true;
             let raw = build_rir_lowered(up, root).unwrap();
-            let glue = calls(&raw).find(|&c| matches!(u.fns[c as usize].key, FnKey::Glue(GLUE_DROP, _))).unwrap();
-            u.fns[root as usize].rir = Some(std::sync::Arc::new(raw));
-            u.fns[root as usize].compiled = true;
+            let glue = calls(&raw).find(|&c| matches!(*u.fns[c as usize].key(), FnKey::Glue(GLUE_DROP, _))).unwrap();
+            u.fns[root as usize].meta_mut().rir = Some(std::sync::Arc::new(raw));
+            u.fns[root as usize].set_compiled(true);
             glue
         });
         let (bailed, needs) = owner::publish_or_bail(|| unsafe {
@@ -4067,9 +4694,9 @@ mod synthetic_inline_tests {
         }).unwrap_or_else(|b| panic!("the publish itself bailed on {} for {:?}", b.what, b.slots));
         assert!(bailed && needs.len() == 1, "the fresh glue must give back for its destructor: {needs:?}");
         let drop = needs[0];
-        assert!(u.fns[drop as usize].rir.is_none() && u.fns[glue as usize].rir.is_none());
+        assert!(u.fns[drop as usize].meta().rir.is_none() && u.fns[glue as usize].meta().rir.is_none());
         let rir = unsafe { export_o3_rir(up, root) }.expect("the O3 walk resumes after the front");
-        assert!(u.fns[glue as usize].rir.is_some() && u.fns[drop as usize].rir.is_some(), "the retry rebuilt both inputs");
+        assert!(u.fns[glue as usize].meta().rir.is_some() && u.fns[drop as usize].meta().rir.is_some(), "the retry rebuilt both inputs");
         assert!(rir.inl_slots.contains(&glue) && rir.inl_slots.contains(&drop), "the completed snapshot includes the rebuilt glue");
     }
 
@@ -4100,18 +4727,18 @@ mod synthetic_inline_tests {
         let closure = owner::call(owner::Class::Program, || unsafe {
             u.opt.inline_all = true;
             let root = build_rir_lowered(up, parent).unwrap();
-            let closure = calls(&root).find(|&c| matches!(u.fns[c as usize].key, FnKey::Closure(_, _, p) if p == parent))
+            let closure = calls(&root).find(|&c| matches!(*u.fns[c as usize].key(), FnKey::Closure(_, _, p) if p == parent))
                 .expect("direct call to the child closure");
             assert!(calls(&root).any(|c| c == sibling));
             let file = u.bodies[&parent].file;
             // A cached child has code but no RIR. Completing the parent releases its checked body.
-            u.fns[closure as usize].compiled = true;
-            u.fns[parent as usize].compiled = true;
+            u.fns[closure as usize].set_compiled(true);
+            u.fns[parent as usize].set_compiled(true);
             drop_completed_body(&mut u, parent);
             assert!(!u.has_body(parent, file));
-            u.fns[parent as usize].rir = Some(std::sync::Arc::new(root));
+            u.fns[parent as usize].meta_mut().rir = Some(std::sync::Arc::new(root));
             let peer = build_rir_lowered(up, sibling).unwrap();
-            u.fns[sibling as usize].rir = Some(std::sync::Arc::new(peer));
+            u.fns[sibling as usize].meta_mut().rir = Some(std::sync::Arc::new(peer));
             closure
         });
         CHECK_CLOSURE_FRONT.with(|watch| watch.set(Some((parent, closure, ahead))));
@@ -4158,13 +4785,13 @@ mod synthetic_inline_tests {
         assert!(unsafe { counted_build(up, hot, false) }, "install the indirect call counters");
         assert_eq!(run_into(&mut u, entry), 2080);
         let shim = owner::call(owner::Class::Program, || {
-            let plan = u.devirt_plan(hot, u.fns[hot as usize].rir.as_ref().unwrap());
+            let plan = u.devirt_plan(hot, u.fns[hot as usize].meta().rir.as_ref().unwrap());
             plan.iter().flat_map(|s| &s.arms).map(|&(c, _)| c)
-                .find(|&c| matches!(u.fns[c as usize].key, FnKey::Shim(_))).expect("a profiled vtable shim")
+                .find(|&c| matches!(*u.fns[c as usize].key(), FnKey::Shim(_))).expect("a profiled vtable shim")
         });
-        assert!(u.fns[shim as usize].rir.is_some(), "installation retained the vtable shim");
+        assert!(u.fns[shim as usize].meta().rir.is_some(), "installation retained the vtable shim");
         assert!(unsafe { compile_tier1(up, hot) }, "build the guarded caller");
-        assert!(u.fns[shim as usize].history().inlined_into.contains(&hot), "the guarded target was inlined");
+        assert!(u.copies_of(shim).contains(&hot), "the guarded target was inlined");
         assert_eq!(run_into(&mut u, entry), 2080);
     }
 
@@ -4238,14 +4865,14 @@ mod synthetic_inline_tests {
         let rir = unsafe { export_o3_rir(&mut *u, hot) }.expect("vec_churn O3 RIR");
         // Neither __rg_* shims nor CountingAlloc::dealloc/alloc may be inlined into vec_churn.
         for &c in &rir.inl_slots {
-            let name = &u.fns[c as usize].name;
+            let name = u.fns[c as usize].name();
             assert!(!name.contains("__rg_"), "allocator shim `{name}` must not inline at O3");
             assert!(!name.contains("CountingAlloc"), "custom GlobalAlloc `{name}` must not inline at O3");
         }
         // Caller O3 RIR retains direct call(s) to __rg_dealloc / __rg_alloc (or __rg_checked_*).
-        let calls_rg = calls(&rir).any(|c| u.fns[c as usize].name.contains("__rg_"));
+        let calls_rg = calls(&rir).any(|c| u.fns[c as usize].name().contains("__rg_"));
         assert!(calls_rg, "expected direct Call to __rg_* shim in O3 RIR; callees: {:?}",
-            calls(&rir).map(|c| &*u.fns[c as usize].name).collect::<Vec<_>>());
+            calls(&rir).map(|c| &*u.fns[c as usize].name()).collect::<Vec<_>>());
     }
 
     #[test]
@@ -4308,10 +4935,10 @@ mod synthetic_inline_tests {
         // Ensure core::slice::slice_eq / byte_slice_eq O1 RIR is materialized before O3 export.
         let up = &mut *u as *mut Unit;
         let ids: Vec<u32> = (0..u.fns.len() as u32)
-            .filter(|&id| u.fns[id as usize].name.contains("slice_eq"))
+            .filter(|&id| u.fns[id as usize].name().contains("slice_eq"))
             .collect();
         for id in ids {
-            if u.fns[id as usize].rir.is_none() {
+            if u.fns[id as usize].meta().rir.is_none() {
                 let _ = owner::call(owner::Class::Program, || unsafe { build_rir_mode(up, id, RirMode::Normal) });
             }
         }
@@ -4698,11 +5325,11 @@ mod synthetic_inline_tests {
 pub(super) fn o3_left_out(up: *mut Unit, id: u32, c: u32, wanted: &[u32], unmade: &HashMap<u32, u8>, noted: &[u64]) -> bool {
     owner::publish(|| {
         let u = unsafe { &*up };
-        if u.fns[c as usize].rir.is_some() {
+        if u.fns[c as usize].meta().rir.is_some() {
             return false;
         }
         let wait = left_out_wait(id, wanted, noted);
-        let name = |s: u32| format!("#{} {}", s, short_name(&u.fns[s as usize].name));
+        let name = |s: u32| format!("#{} {}", s, short_name(&u.fns[s as usize].name()));
         let why = wanted.iter().map(|&s| match unmade.get(&s) {
             Some(&af) => format!("{} (its front is not made off the owner: {})", name(s), PREFRONT_FAIL_NAMES[af as usize]),
             None => format!("{} (made, and needed again)", name(s)),
@@ -4853,7 +5480,7 @@ pub(crate) fn left_out_drain() -> Vec<u32> {
         }
         for s in slots {
             let f = unsafe { &(&*up).fns[s as usize] };
-            if !f.building && f.build_err.is_none() && lowering_wanted(f) {
+            if !f.is_building() && f.meta().build_err.is_none() && lowering_wanted(f) {
                 let _ = unsafe { build_rir_mode(up, s, RirMode::Normal) };
             }
         }
@@ -4987,11 +5614,11 @@ pub(super) unsafe fn o3_candidates_finish(up: *mut Unit, epoch: u64, done: Vec<D
     for (c, r) in done {
         let Ok((f, inl)) = r else { cand_skip(18); continue };
         let x = &(&*up).fns[c as usize];
-        if x.building || x.build_err.is_some() {
+        if x.is_building() || x.meta().build_err.is_some() {
             cand_skip(15);
             continue;
         }
-        let store = match &x.rir {
+        let store = match &x.meta().rir {
             None => true,
             Some(r) => upgrade_replaces(r, &f),
         };
@@ -5085,9 +5712,9 @@ mod tests {
             assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0, "the image needed no count stub");
 
             let twin = u.plain_twin(base);
-            let (code, pc, relocs) = compile_fn(up, twin).unwrap();
+            let (code, pc, relocs, used_features) = compile_fn_with_features(up, twin).unwrap();
             let mut c = open_test_cache(&u, &root);
-            c.record(&u, twin, &code, &relocs, &pc);
+            c.record(&u, twin, &code, &relocs, &pc, used_features);
             c.record_tier_parked(&u, twin);
             c.flush().unwrap();
             u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
@@ -5101,11 +5728,11 @@ mod tests {
         let (work, twin, finals) = work;
         unsafe { o2_build_install(up, work) };
         owner::call(owner::Class::Program, || unsafe {
-            assert!(u.fns[base as usize].compiled && !u.fns[base as usize].borrowed);
+            assert!(u.fns[base as usize].is_compiled() && !u.fns[base as usize].is_borrowed());
             let rec = tier_rec(&u.slots, base);
             assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_FINAL);
             assert_eq!((*rec.add(5)).load(Ordering::Relaxed) & (STORED_FINAL | STORED_PARKED), STORED_FINAL | STORED_PARKED);
-            assert_eq!(u.fns[base as usize].rir_from, RIR_TIER_UP);
+            assert_eq!(u.fns[base as usize].meta().rir_from, RIR_TIER_UP);
             assert_eq!(FINAL_SLOTS.load(Ordering::Relaxed), finals + 1);
             let queued = queue::counts()[2];
             assert!(twin_base_build(up, twin, true), "the hot twin supersedes the parked decision");
@@ -5127,8 +5754,8 @@ mod tests {
         r.blocks[0].term = relax_backend::rir::Term::Ret(Vec::new());
         r.plain_calls = plain_calls;
         let f = &mut u.fns[id as usize];
-        f.rir = Some(Arc::new(r));
-        f.compiled = true;
+        f.meta_mut().rir = Some(Arc::new(r));
+        f.set_compiled(true);
         f.code = code;
         f.code_len = 32;
         note_frame(id, 0, 0, false);
@@ -5149,7 +5776,7 @@ mod tests {
             assert!(!finalize_queued_leaf(&u, id), "a counting slot belongs to its counter");
             (*rec.add(3)).store(T_QUEUED, Ordering::Release);
             assert!(!finalize_queued_leaf(&u, id), "unverified-mode RIR still needs its build");
-            Arc::make_mut(u.fns[id as usize].rir.as_mut().unwrap()).plain_calls = false;
+            Arc::make_mut(u.fns[id as usize].meta_mut().rir.as_mut().unwrap()).plain_calls = false;
             let count = FINAL_SLOTS.load(Ordering::Relaxed);
             assert!(finalize_queued_leaf(&u, id));
             assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_FINAL);
@@ -5200,15 +5827,116 @@ mod tests {
         }
         assert!(u.frequency_profiles.contains_key(&apply), "the indirect call gets a counted PGO build");
         assert!(COUNTING.lock().unwrap().iter().any(|entry| entry.id == apply && !entry.parked));
-        assert!(!u.fns[apply as usize].o3.load(Ordering::Acquire), "O3 must wait for the counts");
+        assert!(!u.fns[apply as usize].is_o3(Ordering::Acquire), "O3 must wait for the counts");
         unsafe {
             assert_eq!((*tier_rec(&u.slots, leaf).add(3)).load(Ordering::Acquire), T_FINAL);
             assert_eq!(slot_word(&u, leaf), u.fns[leaf as usize].code);
         }
-        assert!(!u.fns[leaf as usize].o3.load(Ordering::Acquire), "the small core leaf skips the O3 build");
+        assert!(!u.fns[leaf as usize].is_o3(Ordering::Acquire), "the small core leaf skips the O3 build");
         let stayed = crate::run_threads::end_all(std::time::Duration::from_secs(5));
         assert!(stayed.is_empty(), "run threads stayed alive: {stayed:?}");
         drop(_held);
+    }
+
+    const O3_ORIGIN_SRC: &str = "#![no_std]
+#[inline(never)] pub fn a(n: u64) -> u64 { let mut x = 3u64; let mut i = 0u64; while i < n { x = ((x & 0x0fff_ffff) * 31) + (i ^ 0x9e37); i += 1; } x }
+#[inline(never)] pub fn b(n: u64) -> u64 { let mut x = 5u64; let mut i = 0u64; while i < n { x = ((x & 0x0fff_ffff) * 37) + (i ^ 0x9e37); i += 1; } x }
+#[inline(never)] pub fn c(n: u64) -> u64 { let mut x = 7u64; let mut i = 0u64; while i < n { x = ((x & 0x0fff_ffff) * 41) + (i ^ 0x9e37); i += 1; } x }
+pub fn go(io: *mut [u64; 3]) { unsafe { (*io)[1] = a((*io)[0]) ^ b((*io)[0]) ^ c((*io)[0]); } }";
+
+    fn o3_origin_want(n: u64) -> u64 {
+        let f = |mut x: u64, m: u64| { for i in 0..n { x = ((x & 0x0fff_ffff) * m) + (i ^ 0x9e37); } x };
+        f(3, 31) ^ f(5, 37) ^ f(7, 41)
+    }
+
+    /// O3_ORIGIN_SRC's `a`, `b`, `c` as warm O3 code (O3Baseline: no profile) behind their count
+    /// stubs, and its `go`.
+    fn o3_origin_unit(tag: &str, session: crate::Session) -> (Box<super::Unit>, [u32; 3], u64) {
+        use super::*;
+        crate::borrowck::lazy::disable_gandalf();
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let (mut u, ids) = crate::jit::tests::unit_of_session(tag, O3_ORIGIN_SRC, &["a", "b", "c", "go"], session);
+        let up: *mut Unit = &mut *u;
+        unsafe { UNIT = up };
+        let entry = owner::call(owner::Class::Program, || u.entry(ids[3]));
+        // (their first calls build and install them behind count stubs)
+        assert_eq!(o3_origin_go(&mut u, entry, 40), o3_origin_want(40));
+        let counting = owner::call(owner::Class::Program, || ids[..3].iter().map(|&id| {
+            u.fns[id as usize].set_o3_baseline(true, Ordering::Release);
+            u.fns[id as usize].is_compiled() && unsafe { (*tier_rec(&u.slots, id).add(3)).load(Ordering::Acquire) } == T_COUNTING
+        }).collect::<Vec<_>>());
+        assert_eq!(counting, [true; 3], "built and counting");
+        assert_eq!(TIER_UNIT.load(Ordering::Acquire), up, "run_o3 serves this unit");
+        (u, [ids[0], ids[1], ids[2]], entry)
+    }
+
+    fn o3_origin_go(u: &mut super::Unit, entry: u64, n: u64) -> u64 {
+        let mut io = [n, 0, 0];
+        unsafe { super::call_jit(u, entry, &mut io as *mut [u64; 3] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        io[1]
+    }
+
+    #[test]
+    fn a_hot_o3_slot_keeps_its_code_without_pgo() {
+        use super::*;
+        isolated_test!(a_hot_o3_slot_keeps_its_code_without_pgo);
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        assert!(!pgo_on(&session.options), "PGO is opt-in (RELAX_PGO=1)");
+        let (mut u, [a, ..], entry) = o3_origin_unit("o3_no_pgo", session);
+        let up: *mut Unit = &mut *u;
+        let code = u.fns[a as usize].code;
+        // the hottest calls there are: no counted build, no O3 rebuild, no owner work
+        let queued = owner::call(owner::Class::Program, || unsafe { queue_counting(&*up, a, tier_rec(&(*up).slots, a), Q_CALLS, u64::MAX) });
+        assert!(queued);
+        run_o3((a, Q_CALLS, wall_ns(), u64::MAX));
+        run_o3((a, Q_LOOP, wall_ns(), u64::MAX));
+        assert!(!unsafe { counted_build(up, a, false) });
+        assert_eq!(u.fns[a as usize].code, code, "the O3 code stays");
+        assert!(u.fns[a as usize].is_o3_baseline(Ordering::Acquire));
+        assert!(!u.frequency_profiles.contains_key(&a) && COUNTING.lock().unwrap().is_empty());
+        assert_eq!(PGO_STATS[0].load(Ordering::Relaxed), 0);
+        assert_eq!(o3_origin_go(&mut u, entry, 40), o3_origin_want(40));
+    }
+
+    #[test]
+    fn an_o3_slot_is_counted_at_o3_past_its_bar_and_cap() {
+        use super::*;
+        isolated_test!(an_o3_slot_is_counted_at_o3_past_its_bar_and_cap);
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.pgo = true;
+        let (mut u, [a, b, c], entry) = o3_origin_unit("o3_pgo", session);
+        let up: *mut Unit = &mut *u;
+        let threshold = u.tier1.as_ref().unwrap().threshold;
+        assert!(!o3_pgo_hot(Q_CALLS, threshold, threshold) && o3_pgo_hot(Q_CALLS, u64::MAX, threshold), "PGO_O3_RISE");
+        // hot at the plain bar, under the O3 one: it keeps its code
+        let code = u.fns[a as usize].code;
+        run_o3((a, Q_CALLS, wall_ns(), 1));
+        assert_eq!(u.fns[a as usize].code, code);
+        assert!(!u.frequency_profiles.contains_key(&a));
+        // past it: its counting code is O3 code, never O1 (tier0_codegen_rir)
+        assert!(unsafe { counted_build(up, a, false) });
+        assert!(unsafe { counted_build(up, b, false) });
+        assert_eq!(PGO_O3_COUNTED.load(Ordering::Relaxed), 2, "both counted at O3");
+        assert!(!unsafe { counted_build(up, c, false) }, "PGO_O3_SLOTS");
+        assert_eq!(PGO_O3_COUNTED.load(Ordering::Relaxed), 2);
+        assert!(!u.frequency_profiles.contains_key(&c));
+        assert_eq!(o3_origin_go(&mut u, entry, 40), o3_origin_want(40));
+        assert!(u.frequency_profiles[&a].counters.iter().any(|n| n.load(Ordering::Relaxed) > 0), "the O3 probe counts");
+        assert!(unsafe { compile_tier1(up, a) }, "its profiled O3 build");
+        assert!(u.fns[a as usize].is_o3(Ordering::Acquire));
+        assert_eq!(o3_origin_go(&mut u, entry, 40), o3_origin_want(40));
+    }
+
+    #[test]
+    fn tier_roots_are_background_work_off_the_ui_thread() {
+        use super::*;
+        isolated_test!(tier_roots_are_background_work_off_the_ui_thread);
+        crate::jit::MAIN_TID.store(crate::os::thread::current(), Ordering::Relaxed);
+        assert_eq!(tier_root_class(), owner::Class::Program, "the UI thread's own wait keeps its rank");
+        let served = std::thread::spawn(|| owner::call(tier_root_class(), || owner::serving().0)).join().unwrap();
+        assert_eq!(served, owner::Class::Background, "an O3 worker's tier root is speculative");
     }
 
     #[test]
@@ -5221,7 +5949,7 @@ mod tests {
         STARTUP_PHASE.store(1, Ordering::Release);
         assert!(prefront_slot(&u.front, id));
         owner::call(owner::Class::Program, || unsafe {
-            assert!(startup_phase() && u.verdict_clean(id) && u.fns[id as usize].rir.is_none());
+            assert!(startup_phase() && u.verdict_clean(id) && u.fns[id as usize].meta().rir.is_none());
             let (preps, gave, asked, looked) = o3_candidates_begin(&mut *u, &[(id, RirMode::Normal)]);
             assert_eq!(looked, 1);
             assert!(gave.is_empty() && asked.is_empty());
@@ -5241,13 +5969,13 @@ mod tests {
         SPECV_HOLD.store(1, Ordering::Relaxed);
         owner::call(owner::Class::Program, || unsafe {
             let f = &u.fns[id as usize];
-            f.unverified.store(true, Ordering::Relaxed);
-            assert!(!u.verdict_clean(id) && f.rir.is_none());
+            f.set_unverified(true, Ordering::Relaxed);
+            assert!(!u.verdict_clean(id) && f.meta().rir.is_none());
             build_rir_mode(&mut *u, id, RirMode::Normal).unwrap();
-            let first = u.fns[id as usize].rir.clone().expect("a fresh unverified slot needs RIR");
+            let first = u.fns[id as usize].meta().rir.clone().expect("a fresh unverified slot needs RIR");
             assert!(first.baseline, "a pending verdict requires baseline RIR");
             build_rir_mode(&mut *u, id, RirMode::Normal).unwrap();
-            assert!(u.fns[id as usize].rir.as_ref().is_some_and(|r| Arc::ptr_eq(r, &first)), "an unverified upgrade must keep the original RIR");
+            assert!(u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| Arc::ptr_eq(r, &first)), "an unverified upgrade must keep the original RIR");
         });
     }
 
@@ -5342,8 +6070,8 @@ pub(super) enum PrelinkArm {
 pub(super) unsafe fn arm_one_prelinked(u: &Unit, id: u32, code: u64, code_len: u32, verdict: crate::cache::TierVerdict, base: bool, o3: bool,
     threshold: u64, now: u64, wall: u64, mark_memo: &mut crate::fxhash::HashMap<DefId, u8>) -> PrelinkArm {
     let f = &u.fns[id as usize];
-    if matches!(f.key, FnKey::Ctfe(_)) { return PrelinkArm::Skip; }
-    let is_twin = matches!(f.key, FnKey::Plain(_));
+    if matches!(*f.key(), FnKey::Ctfe(_)) { return PrelinkArm::Skip; }
+    let is_twin = matches!(*f.key(), FnKey::Plain(_));
     let marks = Unit::stored_marks(verdict, o3, base, is_twin);
     let rec = tier_rec(&u.slots, id);
     if (*rec.add(3)).load(Ordering::Acquire) != 0 {
@@ -5352,7 +6080,7 @@ pub(super) unsafe fn arm_one_prelinked(u: &Unit, id: u32, code: u64, code_len: u
     tier_count_fresh(rec, threshold, now, wall);
     (*rec.add(1)).store(code, Ordering::Relaxed);
     let bytes = u64::from(code_len);
-    let confirm = if f.rir.is_none() && !f.hot_hint.load(Ordering::Relaxed) && relax_level_memo(u, id, mark_memo) < 2 { WARM_CONFIRM_INIT } else { 0 };
+    let confirm = if f.meta().rir.is_none() && !f.is_hot_hint(Ordering::Relaxed) && relax_level_memo(u, id, mark_memo) < 2 { WARM_CONFIRM_INIT } else { 0 };
     (*rec.add(5)).update(Ordering::Relaxed, Ordering::Relaxed, |old| bytes | marks | confirm | (old & RETIER_FIX));
     if marks == 0 {
         PrelinkArm::NeedStub
@@ -5361,5 +6089,244 @@ pub(super) unsafe fn arm_one_prelinked(u: &Unit, id: u32, code: u64, code_len: u
         (*rec.add(7)).store(now, Ordering::Relaxed);
         (*rec.add(3)).store(T_FINAL, Ordering::Release);
         PrelinkArm::Final
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use relax_pool_wire::{NeverCancel, TierRank};
+
+    pub(super) static HOT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    rt_fn! { leaf fn seven() -> u64 { 7 } }
+    rt_fn! { leaf fn nine() -> u64 { 9 } }
+
+    #[test]
+    fn pool_o3_dispatch_without_pgo() {
+        isolated_test!(pool_o3_dispatch_without_pgo);
+        crate::borrowck::lazy::disable_gandalf();
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.tier1_calls = 64;
+        assert!(!pgo_on(&session.options));
+        let src = "#![no_std] pub fn body() -> u64 { 7 } pub fn lower() -> u64 { 9 }";
+        let (mut u, _) = crate::jit::tests::unit_of_session("pool_direct_o3", src, &[], session);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let obs = jit_obs();
+        obs.reset();
+        owner::call(owner::Class::Program, || {
+            let names = ["body", "lower"];
+            assert_eq!(u.new_pool_slots(&names, &NeverCancel).unwrap(), 0);
+            for (id, name) in names.into_iter().enumerate() {
+                let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+                assert!(u.name_slot_as(id as u32, FnKey::Inst(d, vec![]), Some(name)));
+            }
+            let code = x64::jump_to(seven as *const () as u64);
+            let digest = std::sync::Arc::new(crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() });
+            let at = u.install_pool_o3(0, &code, &[], &[], &[], &digest, 0, false).unwrap();
+            let v = u.pool_verdict(0).unwrap();
+            assert_eq!(v.rank, TierRank::O3Baseline);
+            assert!(v.counting_eligible, "the same object remains usable with PGO enabled");
+            u.arm_pool_counters([(0, at)]);
+            assert_eq!(slot_word(&u, 0), at);
+            assert_eq!(obs.snapshot().counters.tier_stubs_emitted, 0);
+            assert!(TIER_UNIT.load(Ordering::Acquire).is_null());
+            let idle = u.tier1.as_ref().unwrap().threshold;
+            // SAFETY: this isolated process keeps u and both records live.
+            unsafe {
+                adopt_runtime_unit(&mut *u);
+                let counter = &*tier_rec(&u.slots, 0).add(8);
+                assert_eq!(counter.load(Ordering::Relaxed), idle);
+                counter.store(u64::MAX, Ordering::Relaxed);
+                rt_loop_hot(u.slots.tier(0) + TIER_LOOP, 0);
+                assert_eq!(counter.load(Ordering::Relaxed), idle);
+                clear_runtime_unit_for_test(&mut *u);
+            }
+            // SAFETY: this test body and its permanent entry both return u64.
+            let call: rt_fn_ty!(fn() -> u64) = unsafe { std::mem::transmute(u.slots.thunk(0) as usize) };
+            for _ in 0..=idle { assert_eq!(call(), 7); }
+            assert_eq!(HOT_CALLS.load(Ordering::Relaxed), 0);
+            assert_eq!(TIER_QUEUED.load(Ordering::Relaxed), 0);
+            assert_eq!(TIER1_INSTALLS.load(Ordering::Relaxed), 0);
+
+            let lower = u.install(1, &x64::jump_to(nine as *const () as u64), &[], vec![], 0).unwrap();
+            u.arm_pool_counters([(1, lower)]);
+            assert_ne!(slot_word(&u, 1), lower, "O1 still counts towards O3");
+            rt_loop_hot(u.slots.tier(1) + TIER_LOOP, 0);
+            // SAFETY: this installed slot's tier record is pinned by u.
+            let budget = unsafe { (*tier_rec(&u.slots, 1).add(8)).load(Ordering::Relaxed) };
+            assert_eq!(budget, (u.tier1.as_ref().unwrap().threshold / LOOP_CHUNK_DIV).max(1));
+            let promoted = u.install_pool_o3(1, &code, &[], &[], &[], &digest, 0, false).unwrap();
+            assert_eq!(slot_word(&u, 1), promoted);
+            assert_eq!(obs.snapshot().counters.tier_stubs_emitted, 1);
+            for id in [0, 1] {
+                let rec = tier_rec(&u.slots, id);
+                // SAFETY: owner holds both installed slots and their records.
+                unsafe {
+                    assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0);
+                    assert_eq!((*rec.add(3)).load(Ordering::Acquire), 0);
+                    assert_eq!((*rec.add(8)).load(Ordering::Relaxed), idle);
+                }
+            }
+
+            let final_body = u.install_pool_o3(1, &code, &[], &[], &[], &digest, 1, false).unwrap();
+            assert_eq!(u.pool_verdict(1).unwrap().rank, TierRank::O3Pgo);
+            u.arm_pool_counters([(1, final_body)]);
+            assert_eq!(slot_word(&u, 1), final_body);
+            assert_eq!(obs.snapshot().counters.tier_stubs_emitted, 1);
+            // SAFETY: the owner holds slot 1. Its final state prevents
+            // rearming without putting any work on the hot queue.
+            unsafe {
+                let rec = tier_rec(&u.slots, 1);
+                assert_eq!((*rec.add(2)).load(Ordering::Acquire), 0);
+                assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_QUEUED);
+                assert_eq!((*rec.add(8)).load(Ordering::Relaxed), idle);
+            }
+            assert_eq!(TIER_QUEUED.load(Ordering::Relaxed), 0);
+
+            u.patch_gen = 1;
+            // SAFETY: this test is the sole owner through the patch and rollback.
+            unsafe {
+                let patched = install_patched(&mut *u, 0, &x64::jump_to(nine as *const () as u64), vec![], &[], 1).unwrap();
+                let word = &*tier_rec(&u.slots, 0).add(8);
+                assert_ne!(slot_word(&u, 0), patched, "the new O1 body must count");
+                assert_eq!(word.load(Ordering::Relaxed), 0);
+                rt_loop_hot(u.slots.tier(0) + TIER_LOOP, 0);
+                assert_eq!(word.load(Ordering::Relaxed), budget);
+                u.restore_before(0, 1);
+                assert_eq!(slot_word(&u, 0), at);
+                assert_eq!(word.load(Ordering::Relaxed), idle);
+            }
+        });
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[test]
+    fn pool_counter_batch_promotes_and_rejects_stale_takes() {
+        isolated_test!(pool_counter_batch_promotes_and_rejects_stale_takes);
+        crate::borrowck::lazy::disable_gandalf();
+        let names: Vec<_> = (0..128).map(|i| format!("body{i}")).collect();
+        let mut src = String::from("#![no_std]\n");
+        for name in &names { src.push_str(&format!("pub fn {name}() -> u64 {{ 7 }}\n")); }
+        let (mut u, _) = crate::jit::tests::unit_of("pool_counters", &src, &[], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let obs = jit_obs();
+        obs.reset();
+        owner::call(owner::Class::Program, || {
+            u.watch_code_window();
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            assert_eq!(u.new_pool_slots(&names, &NeverCancel).unwrap(), 0);
+            let code = x64::jump_to(seven as *const () as u64);
+            let better = x64::jump_to(nine as *const () as u64);
+            let digest = std::sync::Arc::new(crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() });
+            let mut rows = Vec::new();
+            for (i, name) in names.into_iter().enumerate() {
+                let id = i as u32;
+                if id != 2 {
+                    let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+                    assert!(u.name_slot_as(id, FnKey::Inst(d, vec![]), Some(name)));
+                }
+                let at = match id {
+                    0 => {
+                        let capped = u.pool_candidate(id, CodeKind::new(tier::O1, origin::FRESH), false, true, 0).unwrap();
+                        u.install_pool_body(id, u.fns[i].version, &code, &[], &[], &[], &digest, capped, false, &NeverCancel).unwrap()
+                    }
+                    1 => u.install_pool_o3(id, &code, &[], &[], &[], &digest, 1, false).unwrap(),
+                    3 => {
+                        let _kind = code_as(CodeKind::new(tier::O3, origin::O3_BASELINE));
+                        u.install(id, &code, &[], vec![], 0).unwrap()
+                    }
+                    _ => u.install(id, &code, &[], vec![], 0).unwrap(),
+                };
+                assert!(u.owns_code(at));
+                rows.push((id, at));
+            }
+            assert!(u.pool_verdict(0).unwrap().capped);
+            assert_eq!(u.pool_verdict(1).unwrap().rank, TierRank::O3Pgo);
+            assert!(!u.pool_verdict(2).unwrap().counting_eligible);
+            assert_eq!(u.pool_verdict(3).unwrap().rank, TierRank::O3Baseline);
+            u.arm_pool_counters(rows[..3].iter().copied());
+            let c = obs.snapshot().counters;
+            assert_eq!((c.tier_stubs_emitted, c.tier_stub_bytes), (0, 0));
+            let stale = TierTake::capture(&u, 6).unwrap();
+            u.arm_pool_counters(rows.iter().copied());
+            u.arm_pool_counters(rows.iter().copied());
+            let c = obs.snapshot().counters;
+            let n = rows.len() as u64 - 3;
+            assert_eq!(c.tier_stubs_emitted, n);
+            assert_eq!(c.tier_stub_bytes, n * x64::COUNT_STUB_SIZE as u64);
+            assert_eq!(u.window_use[WIN_COUNTERS].load(Ordering::Relaxed), c.tier_stub_bytes);
+            assert!(c.tier_icache_sync_us > 0);
+            eprint!("{}", obs.snapshot().format("pool-armed"));
+            let run = |u: &Unit, id| {
+                // SAFETY: all test bodies and their permanent entries have this ABI.
+                let call: rt_fn_ty!(fn() -> u64) = unsafe { std::mem::transmute(u.slots.thunk(id) as usize) };
+                call()
+            };
+            for &(id, at) in &rows {
+                assert_eq!(slot_word(&u, id) == at, id < 3);
+                assert!(u.owns_code(slot_word(&u, id)));
+                assert_eq!(run(&u, id), 7);
+            }
+            // Same target and semantic version, but the dispatch sequence changed twice.
+            // SAFETY: the owner holds the live Unit and the slots' counting records.
+            unsafe {
+                // An old baseline frame can reach the helper after PGO took its slot.
+                let retired = &*tier_rec(&u.slots, 1).add(8);
+                retired.store(u64::MAX, Ordering::Relaxed);
+                rt_loop_hot(u.slots.tier(1) + TIER_LOOP, 0);
+                assert_eq!(retired.load(Ordering::Relaxed), u.tier1.as_ref().unwrap().threshold);
+                rt_loop_hot(u.slots.tier(3) + TIER_LOOP, 0);
+                assert_eq!((*tier_rec(&u.slots, 3).add(8)).load(Ordering::Relaxed),
+                    (u.tier1.as_ref().unwrap().threshold / LOOP_CHUNK_DIV).max(1));
+                assert!(!settle_final(&u, 3), "an O3 baseline must continue to count");
+                assert!(settle_final(&u, 6));
+            }
+            assert_eq!(slot_word(&u, 6), rows[6].1);
+            assert!(u.promote_pool_o3(6, stale, &better, &[], &[], 0, &[], &[], &digest, 1, false).is_err());
+            u.install_pool_o3(3, &better, &[], &[], &[], &digest, 1, false).unwrap();
+            assert_eq!(run(&u, 3), 9);
+            assert_eq!(obs.snapshot().counters.tier_promotions, 1);
+            {
+                let _kind = code_as(CodeKind::new(tier::O2, origin::FRESH));
+                let at = u.install(5, &better, &[], vec![], 0).unwrap();
+                assert!(u.rearm_counter(5, at));
+                assert_eq!(run(&u, 5), 9);
+                assert_eq!(u.pool_verdict(5).unwrap().rank, TierRank::O2);
+            }
+            assert_eq!(obs.snapshot().counters.tier_promotions, 2);
+            {
+                let _kind = code_as(CodeKind::new(tier::COUNTED, origin::FRESH));
+                u.install(4, &code, &[], vec![], 0).unwrap();
+                assert!(u.pool_verdict(4).is_none());
+                assert_eq!(u.pool_incumbent(4).unwrap().rank, TierRank::O1);
+            }
+            for _ in 0..3 {
+                let stale = TierTake::capture(&u, 4).unwrap();
+                let gen = u.begin_patch();
+                let at = u.install(4, &better, &[], vec![], gen).unwrap();
+                u.arm_after_patch(4, at);
+                assert!(u.promote_pool_o3(4, stale, &code, &[], &[], 0, &[], &[], &digest, 1, false).is_err());
+                assert_eq!(run(&u, 4), 9);
+                assert_eq!(u.rollback_gen(gen), vec![4]);
+                assert!(crate::stale::lookup(at).is_some());
+                assert_eq!(u.fns[4].code, rows[4].1);
+                assert_eq!(u.pool_verdict(4).unwrap().rank, TierRank::O1);
+                assert_ne!(slot_word(&u, 4), rows[4].1);
+                assert_eq!(run(&u, 4), 7);
+            }
+        });
+        crate::zone_alloc::compiler_hand_back_idle();
+        crate::memstat::trim();
+        let memory = MemoryObs::sample();
+        obs.record_memory(memory);
+        let snapshot = obs.snapshot();
+        eprint!("{}", snapshot.format("pool-after-rollback"));
+        assert!(memory.mem_valid && memory.exec_rss.is_some_and(|n| n > 0));
+        assert!(memory.compiler_arena_rss.is_some_and(|n| n < 200 << 20));
+        assert_eq!((snapshot.counters.legacy_mappings, snapshot.counters.legacy_writes), (0, 0));
+        assert_eq!(snapshot.counters.tier_promotions, 2);
+        TIER_UNIT.store(std::ptr::null_mut(), Ordering::Release);
     }
 }

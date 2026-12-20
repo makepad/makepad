@@ -3,6 +3,7 @@ makepad_cpu_budget::WAIT_HOOK	native host hook, set once
 makepad_cpu_budget::global::BUDGET	the machine's budget; end_run removes the rows of ended threads
 makepad_cpu_budget::os_class::BASE	nice base of this process
 makepad_cpu_budget::MACHINE	the machine's cores, read once (MAKEPAD_MACHINE_CORES, else the OS count): the same for the process's whole life, each side of a JIT run its own (per_side)
+makepad_font_core::font_files::FILES	process-wide cache of font file bytes read once per path
 makepad_font_core::intern::INTERNER	content-keyed Arc<str> interner
 makepad_font_core::system_fonts::font_scan::INDEX	the machine's fonts
 makepad_font_core::system_fonts::font_scan::PREWARMED	one-shot prewarm of the machine's font index
@@ -31,6 +32,7 @@ makepad_hal::backend::apple::appkit::app::APP	NSApplication of the process
 makepad_hal::backend::apple::appkit::app::APPEARANCE	system appearance of the OS
 makepad_hal::backend::apple::appkit::app::EXIT_REQUESTED	read once in the exit trace (app.rs:454)
 makepad_hal::backend::apple::appkit::app::IDLE_WAKE	idle wake of the main loop
+makepad_hal::backend::apple::appkit::app::LAUNCH	how AppKit launched the process; set once when NSApplication finishes launching
 makepad_hal::backend::apple::appkit::app::TERMINATE_PENDING	AppKit's held termination waits on the process past a run in place; the next run's app session is asked to quit (ask_if_quit_held) and answers it
 makepad_hal::backend::apple::appkit::app::UNSEEN	the process's App Nap activity, begun with its NSApplication (app.rs:368): a run in place stays unseen in the same process; only an exec ends it (end_unseen_activity)
 makepad_hal::backend::apple::appkit::app::UNSEEN_KIND	which App Nap activity the process asked for, set with its NSApplication; resume_unseen_activity reads it after an exec that did not happen
@@ -67,6 +69,7 @@ makepad_hal::backend::apple::shell::global::SHARED	shell connection; session-key
 makepad_hal::backend::apple::shell::log_enabled::ON	env MAKEPAD_HAL_LOG read once, nothing sets it
 makepad_hal::backend::apple::uikit::app::APP	UIApplication of the process
 makepad_hal::backend::apple::uikit::app::APPEARANCE	system appearance of the OS
+makepad_hal::backend::apple::uikit::app::WILL_FINISH_LAUNCHING	once-per-process UIApplication willFinishLaunchingWithOptions hook set before run_main_loop
 makepad_hal::backend::apple::uikit::dialog::delegate_class::CLASS	ObjC class
 makepad_hal::backend::apple::uikit::menu::menu::MENU	UIKit menu object on the main thread; session_closed clears its session parts (menu.rs:71)
 makepad_hal::backend::apple::uikit::test_rotate::STARTED	test only
@@ -80,6 +83,9 @@ makepad_hal::backend::gl::egl::CONTEXT_LIFECYCLE	EGL lifecycle fact of the drive
 makepad_hal::backend::gl::egl::load::EGL	EGL library of the process
 makepad_hal::backend::gl::egl::load::WAYLAND	Wayland EGL library of the process
 makepad_hal::backend::gl::render::new::COMPILER_THREADS	compiler threads from the CPU
+makepad_hal::backend::gl::worker::set_priority::FAILED	log once
+makepad_hal::backend::headless::ON_HEADLESS_FIRST_FRAME	one-shot loader-only host hook set by MakepadOS jit_host for headless VM first-frame handoff
+makepad_hal::backend::headless::ON_HEADLESS_FIRST_FRAME_ARMED	one-shot arm flag for ON_HEADLESS_FIRST_FRAME, cleared on first window frame or via clear_headless_first_frame_callback
 makepad_hal::backend::linux::HOST_DARK	host's dark setting, from the OS
 makepad_hal::backend::linux::atspi::WORKER	host a11y thread and bus identity stay
 makepad_hal::backend::linux::atspi::identity::IDENTITY	host a11y thread and bus identity stay
@@ -148,6 +154,7 @@ makepad_hal::backend::windows::win32::clipboard::snapshot::PNG	clipboard format 
 makepad_hal::backend::windows::win32::compositor_clock::CLOCK	compositor clock of the OS
 makepad_hal::backend::windows::win32::dialog::open::WORKER	dialog worker thread
 makepad_hal::backend::windows::win32::global::SHARED	win32 shell connection; session-keyed parts cleared by session_closed (d3d11/mod.rs:457)
+makepad_hal::backend::windows::win32::launch::LAUNCH	how Windows launched the process (-Embedding flag parsed once from argv)
 makepad_hal::backend::windows::win32::log_enabled::ON	env MAKEPAD_HAL_LOG read once, nothing sets it
 makepad_hal::backend::windows::win32::system_dpi::DPI	system DPI of the OS
 makepad_hal::backend::windows::win32::tray::set::SAID	says once per process that it runs in the services' session, which no run changes
@@ -195,6 +202,7 @@ makepad_hal::wm_socket::discovered::PROBE	WM socket probe
 makepad_hal::xr_remote::ENABLED	this process offers the headset slot once; stays with the HAL
 makepad_hal::xr_remote::remote::R	the headset link of the process; freeing the session clears its window and events
 relax_api::APP_CALL	host's call wrapper fn, "once per process" (relax_api lib.rs:31)
+relax_api::provided_metadata_names_and_layout::ENTRY	unit test anchor in #[test], never compiled into release binaries
 relax_api::section::ANCHOR	section anchor in this binary, constant
 relax_api::section::START	linker section bound of this binary
 relax_api::section::STOP	linker section bound of this binary
@@ -254,8 +262,6 @@ makepad_shared_bytes::COW	lifetime counter
 makepad_shared_bytes::MMAP_FALLBACKS	lifetime counter
 makepad_shared_bytes::MMAP_HITS	lifetime counter
 makepad_shared_bytes::OWNED_LOADS	lifetime counter with no per-run reader
-relax_backend::arm64::RIR_MAP	switch set once by the driver
-relax_backend::arm64::lse_atomics::LSE	env RELAX_NO_LSE read once, nothing sets it
 relax_session::clock::cpu_ns::NS_PER_CYCLE	machine fact; cfg-off: windows
 relax_backend::dbgloc::finish::TRACE	env RELAX_VARS_TRACE read once, nothing sets it
 relax_backend::dbgloc::on::ON	env RELAX_VARS_STATS read once, nothing sets it
@@ -263,7 +269,6 @@ relax_backend::dbgloc::stats_on::ON	env RELAX_VARS_STATS read once, nothing sets
 relax_backend::frame::slot_colors_used::TRACE	env memo
 relax_backend::pair256::pair256_trace::ON	env RELAX_PAIR256_TRACE read once, nothing sets it
 relax_backend::passes::T	env RELAX_TRACE_OPT read once, nothing sets it
-relax_backend::passes::sroa_with::STATS	env RELAX_SROA_STATS read once, nothing sets it
 relax_backend::passes::thread_known::MAX	env RELAX_THREAD_MAX read once, nothing sets it
 relax_backend::probe::PROBE	the process's probe, first install stays
 relax_backend::regalloc::SIG_ON	switch set once by the driver
@@ -274,12 +279,13 @@ relax_backend::stats::fast_clock::F	env RELAX_PASS_TIMES read once, nothing sets
 relax_backend::stats::opt_env_off::T	env RELAX_OPT read once, nothing sets it
 relax_backend::stats::pass_clock::T0	clock epoch of the pass timer
 relax_backend::tail::trace_on::P	env memo
-relax_backend::wasm::ctx_bytes_on::T	env RELAX_WASM_EXPORT_FNLIST read once, nothing sets it
 relax_backend::x64::RIR_MAP	switch set once by the driver
 relax_base::clock::wall_ns::T0	wall_ns epoch, only compared with itself
 relax_base::compile_time::POLICY	one policy per process, chosen by the entry point
 relax_base::conc::thread_id::NEXT	thread ids are never reused
 relax_base::dirs::DEFAULT	machine fact
+relax_base::dirs::HAS_TARGET_ANCHORS	process-wide cache identity for dedicated embedder workers, restored after host prewarm and unset in the runner
+relax_base::dirs::TARGET_ANCHORS	process-wide cache identity for dedicated embedder workers, restored after host prewarm and unset in the runner
 relax_base::dirs::SET	from args, same next run
 relax_base::dirs::SET_WORKSPACE	from args, same next run
 relax_base::git::fetch::HTTP	one-shot host hook
@@ -448,6 +454,8 @@ relax_compiler::cache::collected::new::ON	env RELAX_COLLECTED_TRACE read once, n
 relax_compiler::cache::dump_filter::F	env RELAX_CACHE_DUMP read once, nothing sets it
 relax_compiler::cache::front_run::RUNS	per-process store, content keys
 relax_compiler::cache::front_run::SINKS	per-process store, content keys
+relax_compiler::cache::ident::fresh::NEXT	monotone counter for fresh lineage ids, never reused
+relax_compiler::cache::pool_cert::common_contexts::VALUES	constant digest table of the 5 tagged certificate read contexts
 relax_compiler::cache::prune::HELD	once per process
 relax_compiler::cache::prune::SHORT	once per process
 relax_compiler::cache::trace_on::T	env RELAX_CACHE_TRACE read once, nothing sets it
@@ -455,7 +463,8 @@ relax_compiler::check::SUBJECTS	`makepad test` only, the harness restarts by exe
 relax_compiler::check::TEST_DEPS	`makepad test` only, the harness restarts by exec
 relax_compiler::check::borrowck_unchecked::ON	env RELAX_CHECK_TRACE read once, nothing sets it
 relax_compiler::check::check_trace::ON	env RELAX_CHECK_TRACE read once, nothing sets it
-relax_compiler::codegen_id::front_id::ID	ids of the loader build
+relax_compiler::codegen_id::HAS_TARGET_KEYS	process-wide cache identity for dedicated embedder workers, restored after host prewarm and unset in the runner
+relax_compiler::codegen_id::TARGET_KEYS	process-wide cache identity for dedicated embedder workers, restored after host prewarm and unset in the runner
 relax_compiler::codegen_id::id::ID	ids of the loader build
 relax_compiler::ctfe::trace_on::ON	env RELAX_CTFE_TRACE read once, nothing sets it
 relax_compiler::domain::CALLED_IN	so-far count of threads stuck in ended runs
@@ -466,6 +475,7 @@ relax_compiler::domain::NEXT_THREAD	ids are never reused
 relax_compiler::domain::OBSERVER	observer of the host
 relax_compiler::domain::RUN_END_WAKE	native host fn, set once (hal_host.rs:209)
 relax_compiler::domain::SCOPES	leaked records, destroy zeroes each base
+relax_compiler::domain::SOURCE_VERSIONS	native host source-revision hook, set once before boot
 relax_compiler::domain_res::FORKED	atfork child latch
 relax_compiler::first_frame::WINDOW_OPEN	window stays, second arm_window returns at once; resetting trips watch_window's process-age deadline
 relax_compiler::first_frame::WINDOW_THREAD	watcher ended with WINDOW_OPEN true, nothing unparks it again
@@ -621,6 +631,7 @@ relax_compiler::jit::COMPILE_LAST	last-compile time on a monotonic clock; old is
 relax_compiler::jit::DEMAND_BUSY_NS	tier_clock offset, slots of the new Unit only hold later readings
 relax_compiler::jit::DEMAND_LAST	last-compile time on a monotonic clock; old is right
 relax_compiler::jit::DEMAND_SINCE	tier_clock offset, slots of the new Unit only hold later readings
+relax_compiler::jit::EMPTY_META	immutable default compiler state of a slot without its own, never written
 relax_compiler::jit::EXEC_CHECK	no-codegen or env switch
 relax_compiler::jit::FRONT_RW	lock, no value; must be unheld when threads end, or the next run wedges
 relax_compiler::jit::FRONT_WRITES	monotone count: readers compare two of its values (front_epoch)
@@ -675,10 +686,14 @@ relax_compiler::jit::history::EMPTY	empty constant returned when a slot has no h
 relax_compiler::jit::hot_align::A	env RELAX_OPT read once, nothing sets it
 relax_compiler::jit::install_ice_hook::DONE	one-shot hook install
 relax_compiler::jit::interp_trace::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
+relax_compiler::jit::lower_ahead::CHECK_WAITERS	active check waiters per bucket, back to zero before restart as each AheadWaiter drops
+relax_compiler::jit::lower_ahead::LOWER_WAITERS	active lowering waiters per bucket, back to zero before restart as each AheadWaiter drops
 relax_compiler::jit::lower_ahead::ahead_cap::CAP	env RELAX_AHEAD_CAP read once for the process's speculative type checking
+relax_compiler::jit::lower_ahead::start::NEXT	LowerClaim::start issues monotone claim tickets, never reused across runs in the process
 relax_compiler::jit::rt_names::NAMES	env RELAX_RT_THREADS read once, nothing sets it
 relax_compiler::jit::job_rows::SINCE	rows freed by guard or TLS drop, diagnostics only
 relax_compiler::jit::job_rows::TID	rows freed by guard or TLS drop, diagnostics only
+relax_compiler::jit::link::linked_linux::HOST_SYMBOLS	immutable table of static Linux resident function addresses
 relax_compiler::jit::loops_on::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
 relax_compiler::jit::main_compile_log::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
 relax_compiler::jit::new::NEXT	checker ids never reused (jit.rs:23556)
@@ -713,6 +728,9 @@ relax_compiler::jit::sig_dir::D	env RELAX_CODE_SIG_DIR read once, nothing sets i
 relax_compiler::jit::site_file::FILES	file-name memo
 relax_compiler::jit::specv_hold_ms::MS	env RELAX_SPECV_HOLD read once, nothing sets it
 relax_compiler::jit::specv_trace::T	env RELAX_O2_TRACE read once, nothing sets it
+relax_compiler::jit::startup::EMBEDDED_WRITES	serializes embedded cache writers across runs, holds no run data
+relax_compiler::jit::startup::MANIFEST_STATE	lock for the disk cache's manifest state, holds no unit or manifest
+relax_compiler::jit::startup::STATE_WANTED	domain starts waiting for MANIFEST_STATE: 0 whenever none waits
 relax_compiler::jit::static_trace::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
 relax_compiler::jit::sweep_verdicts::SWEEP_AT	rate limit on a monotonic clock
 relax_compiler::jit::test_compile_panic::WANT	env RELAX_TEST_HOT_BUILD_ERROR read once, nothing sets it
@@ -721,7 +739,7 @@ relax_compiler::jit::test_hot_build_error::WANT_REPLACEMENT	env RELAX_TEST_REPLA
 relax_compiler::jit::test_hot_compile_panic::WANT	env RELAX_TEST_HOT_BUILD_ERROR read once, nothing sets it
 relax_compiler::jit::test_stack_in_compile::WANT	env RELAX_TEST_COMPILE_STACK read once, nothing sets it
 relax_compiler::jit::tier1_install_trace::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
-relax_compiler::jit::tier1_optimize::INLINE_STATS	env RELAX_INLINE_STATS read once, nothing sets it
+relax_compiler::jit::INLINE_STATS	env RELAX_INLINE_STATS read once, nothing sets it
 relax_compiler::jit::tier1_stats_on::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
 relax_compiler::jit::tier1_trace::T	env RELAX_O2_TRACE read once, nothing sets it
 relax_compiler::jit::tls_key::CREATE	lock
@@ -730,8 +748,6 @@ relax_compiler::jit::trace::SPEC	env RELAX_TRACE read once, nothing sets it
 relax_compiler::jit::trace_on::T	env RELAX_O2_TRACE read once, nothing sets it
 relax_compiler::jit::trace_stored_verdict::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
 relax_compiler::jit::update_sampler_settled::SETTLE_ON	env RELAX_SAMPLE_MS read once, nothing sets it
-relax_compiler::kernel_store::KERNEL_COMPILER	source identity of the compute crate of this binary (kernel_store.rs:43)
-relax_compiler::kernel_store::STATE	kernel store of the process, content keys
 relax_compiler::lifeline::BEAT	appended per thread, survivors' TLS INDEX forbids clearing; past SLOTS new threads lose beats
 relax_compiler::lifeline::REG	appended per thread, survivors' TLS INDEX forbids clearing; past SLOTS new threads lose beats
 relax_compiler::lifeline::STATE	per thread-entry state next to process-kept REG and BEAT; rows are appended, survivors keep TLS indexes (lifeline.rs:134)
@@ -805,7 +821,7 @@ relax_compiler::owner::SERVED	rings and monotone count
 relax_compiler::owner::SPIN_PER_US	machine fact
 relax_compiler::owner::WAKE	owner queue, empty once threads ended
 relax_compiler::owner::calibrate::PROBE	spin target of the calibration, always 0 (owner.rs:99)
-relax_compiler::owner::forbid_in_publish::TRACE	env RELAX_BAIL_TRACE read once, nothing sets it
+relax_compiler::owner::forbid_in_publish_at::TRACE	env RELAX_BAIL_TRACE read once, nothing sets it
 relax_compiler::pack::MAPPINGS	every cache mapping, removed at unmap (forget_mapping); outlives compiler generations
 relax_compiler::pmhost::BUILDING	lock
 relax_compiler::pmhost::JIT_RUNNER	unit struct, runner vtable (pmhost.rs:114)
@@ -814,6 +830,8 @@ relax_compiler::postframe::UI_WAIT_HOOK	native host fn
 relax_compiler::postframe::owner_long_all::ALL	env RELAX_OWNER_LONG read once, nothing sets it
 relax_compiler::provided::OPTION_LAYOUTS	set once before cli_main from the loader's own link section, as REGISTRY: rustc's Option layouts of this binary
 relax_compiler::provided::REGISTRY	registered before cli_main, native shims
+relax_compiler::provided::TARGET_RUNNERS	set once per target-only cache-build process, same lifetime as OPTION_LAYOUTS
+relax_compiler::provided::TARGET_VEC_LAYOUT	set once per target-only cache-build process, same lifetime as OPTION_LAYOUTS
 relax_compiler::provided::unify_groups::GROUPS	read once from REGISTRY's embedded manifests, complete before the first resolve: fixed for the process
 relax_compiler::reload::restart::BEFORE_EXEC	native host hand-over fns, still used by a real exec
 relax_compiler::reload::domain_inputs::DOMAIN_REVISION	monotone; a new watcher starts from 0 and does one extra rescan
@@ -824,7 +842,7 @@ relax_compiler::reload::tracing::TRACE	unit struct, only a path to TRACE_CELL, w
 relax_compiler::reload::tracing::TRACE_CELL	env trace
 relax_compiler::reload::transaction::TRANSACTIONS	monotone ids
 relax_compiler::reload::domain_inputs::WATCH_READY	condvar, no value
-relax_compiler::reload::transaction::apply_mode::PATCHING	lock
+relax_compiler::reload::transaction::transact::PATCHING	lock
 relax_compiler::reload::watcher::gate_note::LAST	log dedupe
 relax_compiler::reload::host::HANDOVER	handover to a rebuilt makepad, still an exec
 relax_compiler::reload::host::HARNESS_RESTART	live test session only, the harness restarts by exec
@@ -861,6 +879,8 @@ relax_compiler::run::MAIN_HOST	native host, set once
 relax_compiler::run::ONE	lock
 relax_compiler::run::QUIET	from args, same next run, only ever set true
 relax_compiler::run::QUIT_AFTER_PRESENT	from args (cmd_run, which restart skips), only ever set true: the process quits, read once by the process's monitor
+relax_compiler::run::O3_LINES	precompile report monotone state across passes, paired with REPORT_FILE
+relax_compiler::run::PREP_LINES	precompile prep-stage report throttle, paired with REPORT_FILE
 relax_compiler::run::REPORT_FILE	launcher FIFO, reopened by --report-to
 relax_compiler::run::REPORT_PATH	env RELAX_REPORT, same next run
 relax_compiler::run::SOURCE_FAILURE	set only before the app's source is had (cmd_run_app), which restart skips
@@ -890,6 +910,7 @@ relax_compiler::stale::WAKE	wake-up event of the run-stale watcher, which its ON
 relax_compiler::stale::start_watcher::ONCE	Once of the run-stale watcher thread, which stays (stale.rs:251)
 relax_compiler::std_dir::HINT	path hint
 relax_compiler::std_source::SELECTED	std selection needs one check per process
+relax_compiler::std_source::WALKED	fence-validated /std walk memo allocated in zone_alloc::kept(); invalidated when the host source fence moves
 relax_compiler::store::EPOCH_READS	a count for the background checks' trace line; only grows, nothing reads it to decide
 relax_compiler::store::GENS	current_gen rechecks the disk on every look; a relist replaces what was known of the folder (a deleted generation goes)
 relax_compiler::store::HELD	shared build lock, held until process exit by design
@@ -932,6 +953,7 @@ relax_compiler::wasm_export::o3_lto::ON	env RELAX_WASM_EXPORT_STATS read once, n
 relax_compiler::wasm_export::o3_policy::P	env RELAX_WASM_EXPORT_INLINE read once, nothing sets it
 relax_compiler::wasm_export::prepare_shipping::PROFILE	env memo
 relax_compiler::wasm_export::size_first_on::ON	env RELAX_WASM_EXPORT_STATS read once, nothing sets it
+relax_compiler::wasm_export::static_aot::incremental::READS	wasm32 owns one process window, fold witnesses removed by the link guard on return or unwind
 relax_compiler::wasm_export::stats_on::ON	env RELAX_WASM_EXPORT_STATS read once, nothing sets it
 relax_compiler::wasm_export::untraced_on::ON	env RELAX_WASM_EXPORT_STATS read once, nothing sets it
 relax_compiler::web::EMBEDDER	native embedder lookup
@@ -957,6 +979,7 @@ relax_front::preload::trace::T	env memo
 relax_front::program::SHARED_CV	condvar, no state
 relax_front::rs_outline::verify_elision::ON	env RELAX_VERIFY_OUTLINE read once, nothing sets it
 relax_front::target_features::AARCH64_FEATURES	constant table
+relax_front::target_features::WASM_FEATURES	constant table
 relax_front::target_features::X86_FEATURES	constant table
 relax_front::unitgraph::SCRIPT_ANSWERS	the host's build-script answers, registered once (set_host)
 relax_front::unitgraph::SCRIPT_FREE	condvar, no state
@@ -1029,7 +1052,14 @@ relax_compiler::jit::RUNS_ENDED	counts the ends a staying thread compares with: 
 relax_compiler::run_end::leftovers::ON	a test mode: set once, from the process's start
 relax_front::macro_reg::PURE_CRATES	the host's audited pure proc-macro crates, set once (set_host)
 relax_front::macro_reg::CALL_KRATES	crate names the CALL_KRATE thread-locals index (no destructor, so they read the same at a thread's end): an index a thread holds stays valid, one entry per name
+makepad_run::script_answers::AI_CUDA	immutable: makepad-ai-cuda's build-script answer entry
+makepad_run::script_answers::AI_LLM	immutable: makepad-ai-llm's build-script answer entry
+makepad_run::script_answers::AI_METAL	immutable: makepad-ai-metal's build-script answer entry
+makepad_run::script_answers::AI_MODELS_COMMON	immutable: makepad-ai-models-common's build-script answer entry
+makepad_run::script_answers::AI_SPEECH	immutable: makepad-ai-speech's build-script answer entry
+makepad_run::script_answers::ALL	immutable: Makepad's registered build-script answer table
 makepad_run::script_answers::PLATFORM	immutable: makepad-platform's build-script answer entry
+makepad_run::script_answers::RUN_RUNNER	immutable: relax-runner's build-script answer entry
 makepad_cpu_budget::monotonic_ns::START	the process's clock origin: every reading of the process is relative to it
 makepad_hal::a11y::USER_SEQ	the person's input count for the process: an act's if_user_seq compares readings, so it only grows
 makepad_hal::backend::apple::appkit::app::shown_for_person::SHOWN	env MAKEPAD_SHOW read once; a run in place has the process's environment
@@ -1088,6 +1118,9 @@ relax_base::zone_alloc::burst::HEAPS_HIGH	bounds of every domain heap region the
 relax_base::zone_alloc::burst::HEAPS_LOW	bounds of every domain heap region the process made: they only widen (arena.rs)
 relax_base::zone_alloc::compiler::HEAPS_HIGH	bounds of every domain heap region the process made: they only widen (arena.rs)
 relax_base::zone_alloc::compiler::HEAPS_LOW	bounds of every domain heap region the process made: they only widen (arena.rs)
+relax_base::resolve::KNOWN	stat/fence-validated manifest byte and parse cache allocated in zone_alloc::kept()
+relax_base::resolve::SOURCE_FENCE	host source-version fence hook set once per process
+relax_base::resolve::WORKSPACES	Arc::ptr_eq-validated Workspace memo allocated in zone_alloc::kept()
 relax_base::zone_alloc::slots::HEAPS_HIGH	bounds of every domain heap region the process made: they only widen (arena.rs)
 relax_base::zone_alloc::slots::HEAPS_LOW	bounds of every domain heap region the process made: they only widen (arena.rs)
 relax_base::zone_alloc::burst::PARENT_HIGH	a plain fork's child's true heap bounds (its HEAPS_LOW/HIGH open to every address): they only widen (arena.rs)
@@ -1162,3 +1195,38 @@ relax_types::lint_table::LATE	an immutable table
 relax_types::types::scratch::NEXT_TYPES_ID	monotonic Types instance ids: never repeated in the process
 makepad_hal::backend::apple::media::permission::SCREEN_CAPTURE_ASKED	macOS TCC remembers CGRequestScreenCaptureAccess per process
 makepad_hal::desktop_capture::windows::AFFINITIES	HWND display affinity is process-wide; overlapping capture workers restore the previous value and free the table on last release
+makepad_hal::backend::apple::media::audio::NEXT_OPEN_ID	open ids must never repeat while an earlier native audio callback can still arrive
+makepad_script::shader_compile::DRAW_DIALECT_COMPILERS	loader function slots on the process heap, referenced by the retained HAL device
+makepad_script::shader_compile::GLOBAL_DRAW_DIALECTS	native driver registrations apply to every app on the device, with process-owned slot numbers
+relax_compiler::modules::TRUSTED_LOADS	trusted host handles are never reused, including across restarts
+relax_compiler::superopt::BG	the worker waits here across runs, end_run invalidates its active baseline and removes the old queue and keys
+relax_compiler::superopt::driver::optimize::SEQ	unique temporary prompt names for this process, including requests outstanding across a restart
+relax_compiler::superopt::exec::imp::ARMED	process signal handler's thread id, disarmed by Session::drop before releasing the baseline
+relax_compiler::superopt::exec::imp::CTX	stable address embedded in native trampolines, cleared by Session::drop
+relax_compiler::superopt::exec::imp::OLD_FLAGS	saved process signal dispositions restored on verifier session exit
+relax_compiler::superopt::exec::imp::OLD_HANDLER	saved process signal handlers restored on verifier session exit
+relax_compiler::superopt::exec::imp::RECOVER	process trampoline recovery address, read only while the verifier session is armed
+relax_compiler::superopt::exec::imp::SESSION	serializes temporary process-wide signal handlers and the shared trampoline context
+relax_compiler::superopt::exec::imp::tramps::T	native trampolines over the fixed context, independent of any compiled unit
+relax_compiler::superopt::hard_cache::asm_format_version::V	constant version of the assembler linked into this process
+relax_compiler::superopt::hard_cache::write_atomic::SEQ	atomic file writes use a distinct name per write in the process
+relax_compiler::superopt::manager::M	process settings and durable cache paths on the kept heap, shared with the background worker
+relax_compiler::superopt::trace::T	environment setting RELAX_SUPEROPT_TRACE read once by the process
+relax_backend::verify_sem::FORCE	test-only counter enabling RELAX_VERIFY_SEM during a test scope; zero outside tests
+relax_backend::verify_sem::VERIFY_SEM_PROVED	diagnostic counter of symbolic pass proofs across the process
+relax_backend::verify_sem::VERIFY_SEM_UNKNOWN	diagnostic counter of symbolic pass unknowns across the process
+relax_backend::verify_sem::trace_on::ON	environment setting RELAX_VERIFY_SEM read once by the process
+relax_backend::verify_sem::verify_sem_on::ON	environment setting RELAX_VERIFY_SEM read once by the process
+relax_compiler::os::mem::BANDS	process-wide sealed code-band table; drop_bands clears entries when code reservations are released
+relax_compiler::os::mem::BANDS_LOCK	serialises updates to BANDS and BANDS_N across reservations
+relax_compiler::os::mem::BANDS_N	high-water mark of used slots in the process-wide BANDS table
+relax_compiler::os::mem::CODE_SYNC_EPOCH	monotonic process-wide icache sync epoch whose address is embedded in compiled receiver thunks
+relax_compiler::os::mem::imp::membarrier_sync_core_ready::READY	Linux membarrier sync-core query and process registration, performed once per process
+makepad_cpu_budget::WEB_MACHINE_CORES	wasm page navigator.hardwareConcurrency set once at web startup
+relax_backend::arm64::features::dotprod::DOT	CPU FEAT_DotProd capability probed once per process
+relax_backend::arm64::features::lse_atomics::LSE	env RELAX_NO_LSE read once, nothing sets it
+relax_backend::arm64_emit::RIR_MAP	switch set once by the driver
+relax_backend::passes::sroa_with_scan::STATS	env RELAX_SROA_STATS read once, nothing sets it
+relax_compiler::domain::GRAPHS	process-wide RwLock serializing lease macro registry swaps against resident loaders
+relax_compiler::jit::o3_baseline::verify_precompile::RIR	env RELAX_VERIFY_RIR read once, nothing sets it
+relax_compiler::jit::optimize::contracts::CONTRACT_WITNESS_MISMATCH	monotonic diagnostic counter for contract witness mismatches

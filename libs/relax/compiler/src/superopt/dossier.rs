@@ -5,9 +5,13 @@
 //! execution counts, frequencies relative to the hottest block, loop depths, branch ratios),
 //! the current O3 machine code disassembled by Relax's own decoder, the optimisation remarks,
 //! the ABI contract (registers, callee-saved set, layouts, the only symbols it may name), the
-//! host CPU features and the float policy. The prompt asks for one fenced assembly block.
+//! CPU features, scheduling guidance, a measured baseline and the history of this search.
 
+#![forbid(unsafe_code)]
+
+use super::driver::AttemptSummary;
 use super::key::{AbiContract, CpuFeatures, FloatPolicy};
+use super::microarch::{BaselineProfile, MicroarchCard};
 use super::verify::VerifyFailure;
 use relax_backend::rir::{Func, Term};
 
@@ -26,7 +30,7 @@ pub struct PgoBlockInfo {
 }
 
 /// Everything the oracle gets for one fn.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OptDossier {
     pub fn_name: String,
     pub canonical_fn: String,
@@ -38,8 +42,38 @@ pub struct OptDossier {
     pub remarks: Vec<String>,
     pub abi: AbiContract,
     pub cpu: CpuFeatures,
+    pub microarch: MicroarchCard,
+    pub baseline: Option<BaselineProfile>,
+    pub attempts: Vec<AttemptSummary>,
+    pub best_asm: Option<String>,
     pub hot_calls: u64,
     pub float_policy: FloatPolicy,
+    /// The RIR the baseline was compiled from, for Gate 2.5 (never in the prompt)
+    pub baseline_rir: Option<std::sync::Arc<Func>>,
+}
+
+impl std::fmt::Debug for OptDossier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptDossier")
+            .field("fn_name", &self.fn_name)
+            .field("canonical_fn", &self.canonical_fn)
+            .field("rust_source", &self.rust_source)
+            .field("orig_source_hash", &self.orig_source_hash)
+            .field("rir_pgo", &self.rir_pgo)
+            .field("pgo_blocks", &self.pgo_blocks)
+            .field("o3_disasm", &self.o3_disasm)
+            .field("remarks", &self.remarks)
+            .field("abi", &self.abi)
+            .field("cpu", &self.cpu)
+            .field("microarch", &self.microarch)
+            .field("baseline", &self.baseline)
+            .field("attempts", &self.attempts)
+            .field("best_asm", &self.best_asm)
+            .field("hot_calls", &self.hot_calls)
+            .field("float_policy", &self.float_policy)
+            .field("baseline_rir", &self.baseline_rir.as_ref().map(|r| (&r.name, r.blocks.len())))
+            .finish()
+    }
 }
 
 /// Natural-loop depth per block (a back edge b -> h makes every block that reaches b without
@@ -142,21 +176,54 @@ impl OptDossier {
             .collect()
     }
 
-    /// The prompt (with the last round's refusal, when there was one).
+    /// Profile the same input used for A/B timing. Branch bias and spill counts
+    /// suggest where to look, without claiming to measure hardware events.
+    pub fn profile(&mut self, ns_per_call: f64, elements_per_call: f64, bytes_per_call: f64) {
+        let spills = self.remarks.iter().filter(|s| s.starts_with("spill:")).count();
+        let split = self.pgo_blocks.iter().filter(|b| {
+            b.rel_freq >= 0.1 && b.branch_taken_pct.is_some_and(|p| (25.0..=75.0).contains(&p))
+        }).count();
+        let bottleneck = if spills > 0 {
+            format!("register pressure ({} spilled values), check stack traffic before unrolling", spills)
+        } else if split > 0 {
+            format!("{} hot branches with weak bias, consider conditional selects", split)
+        } else if self.pgo_blocks.iter().any(|b| b.loop_depth > 0) {
+            "check loop-carried dependencies and load throughput in the hot loop".to_string()
+        } else {
+            format!("straight-line latency or branch overhead ({} static instructions)", self.o3_disasm.lines().count())
+        };
+        self.baseline = Some(BaselineProfile {
+            ns_per_call,
+            ns_per_elem: (elements_per_call > 0.0).then(|| ns_per_call / elements_per_call),
+            bytes_per_call,
+            bottleneck,
+        });
+    }
+
+    /// The prompt including all previous attempts at this function.
     pub fn render_prompt(&self, feedback: Option<&VerifyFailure>) -> String {
         let arch = &self.cpu.arch;
-        let syntax = if arch == "aarch64" { "AArch64 (ARM64) assembly, LLVM syntax" } else { "x86-64 assembly, Intel syntax (no `%` registers)" };
+        let (syntax, examples) = if arch == "aarch64" {
+            ("AArch64 (ARM64). Leave x18 and x30 alone in a leaf", ARM64_EXAMPLES)
+        } else {
+            ("x86-64 Intel syntax, destination first, no `%` register prefixes, EVEX or explicit rsp access in a leaf", X64_EXAMPLES)
+        };
         let mut s = String::new();
         s += "You are the Tier-4 superoptimiser of Relax, a Rust JIT. Write a faster drop-in replacement for one hot function, \
               in native machine assembly for this exact CPU. Your code is assembled by Relax's own assembler, then checked by \
-              differential execution against the current code on boundary values and thousands of fuzz inputs, with buffers \
-              between inaccessible guard pages and poisoned callee-saved registers, then timed. Only a candidate that is bit-exact \
-              and faster is used.\n\n";
+              differential execution against the current code on boundary values and fuzz inputs, with buffers \
+              between inaccessible guard pages and poisoned callee-saved registers, then timed. Preserve exact results \
+              subject to the float policy below.\n\n";
         s += &format!("## Function\n`{}` (canonical path `{}`), {} hot calls seen.\n\n```rust\n{}\n```\n\n", self.fn_name, self.canonical_fn, self.hot_calls, self.rust_source.trim_end());
         s += &format!("## Target\narch: {}\nCPU features: {}\nfloat policy: {}\n\n", arch, self.cpu.canonical(), match self.float_policy {
             FloatPolicy::ExactIeee => "exact IEEE-754: results must be bit-identical (no reassociation, no FMA contraction)".to_string(),
-            FloatPolicy::FastMath { max_ulp } => format!("fast math: float results may differ by up to {} ulp", max_ulp),
+            FloatPolicy::FastMath { max_ulp } => format!("FastMath allows finite float results to differ by up to {} ULP", max_ulp),
         });
+        s += &self.microarch.describe();
+        if let Some(p) = &self.baseline {
+            s += &format!("\n## Baseline profile\n{}", p.describe(&self.microarch));
+        }
+        s.push('\n');
         s += &format!("## ABI contract\n{}\n", self.abi.describe());
         if !self.remarks.is_empty() {
             s += "## Optimisation remarks\n";
@@ -167,24 +234,68 @@ impl OptDossier {
         }
         s += &format!("## Current O3 code (Relax disassembly)\n```\n{}```\n\n", self.o3_disasm);
         s += &format!("## PGO-annotated RIR\n```\n{}\n```\n\n", self.rir_pgo.trim_end());
+        if !self.attempts.is_empty() {
+            s += "## Attempt ledger\nAvoid repeating failed or slower strategies.\n";
+            for attempt in &self.attempts {
+                s += &format!("- Round {} {}", attempt.round, attempt.outcome);
+                if let Some(x) = attempt.speedup_x {
+                    s += &format!(" {:.3}x", x);
+                }
+                if let Some(ns) = attempt.ns {
+                    s += &format!(" {:.3} ns/call", ns);
+                }
+                s += &format!(" — {}\n", attempt.note);
+            }
+            s.push('\n');
+        }
         if let Some(f) = feedback {
-            s += &format!("## Your previous candidate was refused\n{}\nFix exactly this problem; keep everything else that was right.\n\n", f);
+            s += &format!("## Your previous candidate was refused\n{}\nCorrect this failure in your next attempt.\n\n", f);
+        }
+        if let Some(best) = &self.best_asm {
+            s += &format!("## Fastest verified candidate\nPush further toward the roofline while preserving correctness.\n```asm\n{}\n```\n\n", best.trim_end());
         }
         s += &format!(
-            "## Output rules\n- Answer with ONE fenced code block tagged `asm` holding {} for the function body only: its entry is the first instruction.\n\
-             - No directives that make sections or data other than code; constants go after the last instruction.\n\
-             - Name no symbol except the contract's `@SYM_n` placeholders. No system calls, privileged, trap or breakpoint instructions, no indirect calls.\n\
-             - Keep the calling convention: preserve every callee-saved register and the stack pointer; return as the contract says.\n\
-             - Handle every input length exactly, including 0 and lengths that are not a multiple of the vector width; never read or write past either end of a buffer.\n",
-            syntax
+            "## Relax assembler dialect\n{}.\nUse one statement per line, // comments and numeric local labels (1b backward, 2f forward).\n\
+             Syntax examples only, with a vector count as the second argument\n```asm\n{}```\n\n",
+            syntax, examples
         );
+        s += "## Output rules\n- First return one fenced `asm` block for the body only. Entry is the first instruction.\n\
+              - Materialise constants in registers. Omit directives, macros, raw bytes and literal pools.\n\
+              - Branch only to local instructions. Use only direct calls to allowed `@SYM_n` placeholders. Return with plain `ret`.\n\
+              - No system calls, privileged, trap or breakpoint instructions. Preserve callee-saved registers and stack pointer.\n\
+              - Handle every length including zero and partial vectors. Never access beyond either end of a buffer.\n";
+        s += super::rules::PROMPT;
         s
     }
 }
 
-/// The assembly in an oracle's answer: the first fenced block tagged as assembly (`asm`, `s`,
-/// `assembly`, `aarch64`, `arm64`, `x86_64`, `x86`, `nasm`, `gas`), else the only fenced block.
-pub fn extract_asm_block(llm_response: &str) -> Result<String, String> {
+const ARM64_EXAMPLES: &str = "movi v0.2d, #0
+cbz x1, 2f
+1:
+ldr q1, [x0], #16
+add v0.4s, v0.4s, v1.4s
+subs x1, x1, #1
+b.ne 1b
+2:
+ret
+";
+
+const X64_EXAMPLES: &str = "pxor xmm0, xmm0
+test rsi, rsi
+jz 2f
+1:
+movdqu xmm1, xmmword ptr [rdi]
+paddd xmm0, xmm1
+add rdi, 16
+sub rsi, 1
+jnz 1b
+2:
+ret
+";
+
+const ASM_TAGS: [&str; 10] = ["asm", "s", "assembly", "aarch64", "arm64", "x86_64", "x86", "nasm", "gas", "armasm"];
+
+pub(super) fn fenced_blocks(llm_response: &str) -> Result<Vec<(String, String)>, String> {
     let mut blocks: Vec<(String, String)> = Vec::new();
     let mut lines = llm_response.lines();
     while let Some(l) = lines.next() {
@@ -202,17 +313,82 @@ pub fn extract_asm_block(llm_response: &str) -> Result<String, String> {
             body.push('\n');
         }
         if !closed {
+            // A truncated optional rule must not discard an already complete kernel.
+            if blocks.iter().any(|(t, _)| ASM_TAGS.contains(&t.as_str())) {
+                break;
+            }
             return Err("an unterminated code block".to_string());
         }
         blocks.push((tag, body));
     }
-    const ASM_TAGS: [&str; 10] = ["asm", "s", "assembly", "aarch64", "arm64", "x86_64", "x86", "nasm", "gas", "armasm"];
-    if let Some((_, b)) = blocks.iter().find(|(t, _)| ASM_TAGS.contains(&t.as_str())) {
-        return Ok(b.clone());
+    Ok(blocks)
+}
+
+/// The first block tagged as assembly, or the only block if its tag is unspecified.
+pub fn extract_asm_block(llm_response: &str) -> Result<String, String> {
+    let mut blocks = fenced_blocks(llm_response)?;
+    if let Some(i) = blocks.iter().position(|(t, _)| ASM_TAGS.contains(&t.as_str())) {
+        return Ok(blocks.swap_remove(i).1);
     }
+    blocks.retain(|(tag, _)| !matches!(tag.as_str(), "rule" | "json"));
     match blocks.len() {
         1 => Ok(blocks.remove(0).1),
         0 => Err("no fenced code block in the answer".to_string()),
         _ => Err("several code blocks and none tagged as assembly".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::key::{AbiClass, Elem};
+    use relax_backend::asm::{self, Format, Kind, Piece, TargetArch};
+
+    #[test]
+    fn prompt_examples_assemble_on_both_targets() {
+        for (arch, src) in [(TargetArch::Arm64, ARM64_EXAMPLES), (TargetArch::X64, X64_EXAMPLES)] {
+            for format in [Format::MachO, Format::Elf] {
+                let out = asm::assemble(arch, format, Kind::Global, &[Piece::Text(src.into())], &[], false).unwrap();
+                assert!(out.sections.iter().any(|s| s.exec && !s.bytes.is_empty()));
+                assert!(out.fixups.is_empty(), "the numeric labels must resolve locally");
+            }
+        }
+        let host = if cfg!(target_arch = "aarch64") { ARM64_EXAMPLES } else { X64_EXAMPLES };
+        super::super::assemble_source(host, &[]).expect("syntax examples must pass the host's byte policy");
+    }
+
+    #[test]
+    fn prompt_profiles_the_timed_input_and_describes_the_host_contract() {
+        let cpu = CpuFeatures::host();
+        let microarch = MicroarchCard::host(&cpu);
+        assert!(microarch.l1_load_bytes_per_cycle() > 0 && microarch.l1d_kib > 0 && microarch.line_bytes > 0);
+        let abi = AbiContract::host(&[
+            ("xs", "&mut [u32]", AbiClass::Buf { elem: Elem::U32, mutable: true }),
+            ("n", "usize", AbiClass::LenOf(0)),
+        ], None, vec![]).unwrap();
+        let mut d = OptDossier {
+            fn_name: "clear".into(), canonical_fn: "demo::clear".into(), rust_source: String::new(), orig_source_hash: 0,
+            rir_pgo: String::new(), pgo_blocks: vec![], o3_disasm: String::new(), remarks: vec!["spill: live value".into()],
+            abi, cpu, microarch, baseline: None, attempts: vec![], best_asm: None, hot_calls: 100,
+            float_policy: FloatPolicy::FastMath { max_ulp: 2 }, baseline_rir: None,
+        };
+        d.profile(32.0, 64.0, 256.0);
+        let prompt = d.render_prompt(None);
+        for needle in [
+            d.microarch.family, "vector pipes", "L1D", "noalias", "FastMath", "2 ULP", "32.000 ns/call", "0.5000 ns/elem",
+            "L1 load roofline", "register pressure", "Relax assembler dialect", super::super::rules::PROMPT,
+            if cfg!(target_arch = "aarch64") { ARM64_EXAMPLES } else { X64_EXAMPLES },
+        ] {
+            assert!(prompt.contains(needle), "missing {needle}");
+        }
+        d.profile(1.0, 0.0, 0.0);
+        assert!(!d.render_prompt(None).contains("ns/elem"));
+    }
+
+    #[test]
+    fn broken_optional_rule_does_not_discard_assembly() {
+        let answer = "```asm\nret\n```\n```json\n{";
+        assert_eq!(extract_asm_block(answer).unwrap(), "ret\n");
+        assert!(extract_asm_block("```rule\n{}\n```").is_err());
     }
 }

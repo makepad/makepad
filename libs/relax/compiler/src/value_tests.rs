@@ -82,11 +82,11 @@ fn values_at_o3<const N: usize>(src: &str, name: &str, checks: crate::resolve::P
     let first = run(&mut u, krate);
     assert!(u.tier1.is_some(), "the fixture needs O3");
     let up = &mut *u as *mut crate::jit::Unit;
-    let ran: Vec<u32> = (0..u.fns.len() as u32).filter(|&id| u.fns[id as usize].code != 0 && match &u.fns[id as usize].key {
+    let ran: Vec<u32> = (0..u.fns.len() as u32).filter(|&id| u.fns[id as usize].code != 0 && match u.fns[id as usize].key() {
         crate::jit::FnKey::Inst(d, args) => args.is_empty() && u.prog.def(*d).krate == krate,
         _ => false,
     }).collect();
-    let refused: Vec<String> = ran.into_iter().filter(|&id| !unsafe { crate::jit::compile_tier1(up, id) }).map(|id| u.fns[id as usize].name.to_string()).collect();
+    let refused: Vec<String> = ran.into_iter().filter(|&id| !unsafe { crate::jit::compile_tier1(up, id) }).map(|id| u.fns[id as usize].name().to_string()).collect();
     (first, run(&mut u, krate), refused)
 }
 
@@ -901,12 +901,12 @@ fn a_constants_code_counts_its_steps_and_the_programs_does_not() {
     let ticks = |f: &relax_backend::rir::Func| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Call(Callee::Host(s), ..) if *s == tick)).count();
     let (mut twins, mut built) = (Vec::new(), 0);
     for s in u.fns.iter() {
-        let Some(rir) = &s.rir else { continue };
-        if matches!(s.key, crate::jit::FnKey::Ctfe(_)) {
-            twins.push((s.name.to_string(), ticks(rir)));
+        let Some(rir) = &s.meta().rir else { continue };
+        if matches!(*s.key(), crate::jit::FnKey::Ctfe(_)) {
+            twins.push((s.name().to_string(), ticks(rir)));
         } else {
             built += 1;
-            assert_eq!(ticks(rir), 0, "{}: the program's code counts constant-evaluation steps", s.name);
+            assert_eq!(ticks(rir), 0, "{}: the program's code counts constant-evaluation steps", s.name());
         }
     }
     assert!(built > 0 && twins.len() >= 3, "the initializer, count and bump each run as a twin, beside the program's code: {twins:?}");
@@ -974,8 +974,8 @@ fn a_constants_twins_link_from_the_disk_cache_in_the_next_run() {
     assert_eq!(run::<1>(&mut u, krate), [5], "HITS as its initializer left it");
     // the twins that ran, with where their code came from
     let twins: Vec<(String, &str)> = crate::owner::call(crate::owner::Class::Program, || {
-        u.fns.iter().filter(|f| f.compiled && matches!(f.key, crate::jit::FnKey::Ctfe(_)))
-            .map(|f| (f.name.to_string(), crate::inspect::codever::kind_at(&u, f.code).origin_name())).collect()
+        u.fns.iter().filter(|f| f.is_compiled() && matches!(*f.key(), crate::jit::FnKey::Ctfe(_)))
+            .map(|f| (f.name().to_string(), crate::inspect::codever::kind_at(&u, f.code).origin_name())).collect()
     });
     let ran = |name: &str| twins.iter().any(|t| t.0.contains(name));
     if phase == "cold" {

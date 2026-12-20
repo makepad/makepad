@@ -28,26 +28,31 @@ impl<T> Drop for InitGuard<T> {
 pub fn from_fn<T, const N: usize, F: FnMut(usize) -> T>(f: F) -> [T; N] {
     let mut f = f;
     let mut out: MaybeUninit<[T; N]> = MaybeUninit::uninit();
-    let p = out.as_mut_ptr() as *mut T;
-    if !crate::mem::needs_drop::<T>() {
-        // Nothing to drop if `f` panics: no guard. Its unwind path would hold `out`'s address
-        // (the drop call in a cleanup block), so `out` would stay in memory and the loop rolled:
-        // a `[bool; 4]` built by `map` stored byte by byte and reread as a word (a store-forward
-        // stall per use).
+    let array = out.as_mut_ptr();
+    let p = array as *mut T;
+    // SAFETY: this type query has no preconditions. Fold the branch even
+    // in code that does not inline core library calls.
+    if unsafe { im::needs_drop::<T>() } {
+        let mut guard = InitGuard { p, n: 0 };
+        while guard.n < N {
+            unsafe { im::ptr_write(im::ptr_add_mut(p, guard.n), f(guard.n)) };
+            guard.n += 1;
+        }
+        // A captured value can panic on drop. Keep all N elements guarded until then.
+        crate::mem::drop(f);
+        crate::mem::forget(guard);
+    } else {
+        // With no cleanup the address need not escape into an unwind block.
         let mut n = 0;
         while n < N {
             unsafe { im::ptr_write(im::ptr_add_mut(p, n), f(n)) };
             n += 1;
         }
-        return unsafe { out.assume_init() };
     }
-    let mut guard = InitGuard { p, n: 0 };
-    while guard.n < N {
-        unsafe { im::ptr_write(im::ptr_add_mut(p, guard.n), f(guard.n)) };
-        guard.n += 1;
-    }
-    crate::mem::forget(guard);
-    unsafe { out.assume_init() }
+    // SAFETY: all N elements are initialized and the guard is disarmed.
+    // Move them out once, without a by-value copy of the entire array
+    // for the receiver of MaybeUninit::assume_init.
+    unsafe { im::ptr_read(array as *const [T; N]) }
 }
 
 /// rustc 1.91.0 (array_repeat): fills an array with clones and moves the original into the last slot.

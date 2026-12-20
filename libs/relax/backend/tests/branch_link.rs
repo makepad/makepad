@@ -3,6 +3,36 @@
 use relax_backend::rir::{branch_reaches, link, link_with, Reloc, RelocAt, RelocKind};
 
 #[test]
+fn batch_slots_match_individual_emission() {
+    macro_rules! check {
+        ($arch:ident) => {{
+            use relax_backend::$arch as arch;
+            let addresses = [0, 8, i32::MAX as u64, u32::MAX as u64, 1 << 32,
+                0x1234_5678_9abc, i32::MIN as u64, u64::MAX];
+            for lazy in addresses {
+                let slots = arch::SlotTemplates::new(lazy);
+                for id in [0, 1, 0xffff, 0x10000, 0x1234_5678, u32::MAX] {
+                    let mut stub = [0xa5; arch::STUB_SIZE];
+                    slots.write_stub(id, &mut stub);
+                    let n = slots.stub_len(id);
+                    assert_eq!(&stub[..n], arch::stub(id, lazy));
+                    assert!(stub[n..].iter().all(|&b| b == 0xa5));
+                }
+                for table in addresses {
+                    let mut thunk = [0xa5; arch::THUNK_SIZE];
+                    slots.write_thunk(table, &mut thunk);
+                    assert_eq!(thunk.as_slice(), arch::thunk(table));
+                }
+            }
+        }};
+    }
+    #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+    check!(x64);
+    #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+    check!(arm64);
+}
+
+#[test]
 fn x64_call_in_reach_and_through_veneer() {
     // call rel32 at 0x1000 (disp32 at +1)
     let base = 0x1000u64;

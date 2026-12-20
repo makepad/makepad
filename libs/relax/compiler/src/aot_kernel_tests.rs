@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
-#[path = "../../../../os/makepad_os/core/src/kernel_verify.rs"]
+#[path = "../../../../os/core/src/kernel_verify.rs"]
 mod kernel_verify;
 
 struct Fixture(PathBuf);
@@ -349,7 +349,7 @@ fn elf_read_va<'a>(a: &'a KernelArtifact, va: u64, len: usize) -> &'a [u8] {
 
 #[test]
 fn aot_kernel_const_fn_statics_and_const_blocks() {
-    let os = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../os/makepad_os");
+    let os = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../os");
     let src = r##"
 #![no_std]
 #![no_main]
@@ -364,6 +364,37 @@ _start:
 1:  hlt
     jmp 1b
 "#);
+
+core::arch::global_asm!(r#"
+    .rodata
+    .global CFG_BYTES
+CFG_BYTES:
+    .byte {on}, {off}, {not_on}, {flags}
+"#,
+    on = const cfg!(feature = "on") as u8,
+    off = const cfg!(feature = "off") as u8,
+    not_on = const !cfg!(feature = "on") as u8,
+    flags = const if cfg!(feature = "on") { 0xc } else { 0xa },
+);
+
+#[repr(C)]
+pub struct Slot { seq: AtomicU64, tag: AtomicU32 }
+#[repr(C)]
+pub struct Ring { slots: [Slot; 4], len: usize }
+impl Ring {
+    pub const fn new() -> Self {
+        let mut slots = [const { Slot { seq: AtomicU64::new(0), tag: AtomicU32::new(9) } }; 4];
+        let mut i = 0;
+        while i < slots.len() {
+            slots[i].seq = AtomicU64::new(i as u64 * 3);
+            i += 1;
+        }
+        Self { len: slots.len(), slots }
+    }
+}
+
+#[no_mangle]
+pub static RING: Ring = Ring::new();
 
 #[repr(C)]
 pub struct KLock<T> {
@@ -398,8 +429,9 @@ pub extern "C" fn rust_entry() -> u64 {
         let b = core::ptr::read_volatile(LOCKED_SEED.peek());
         let c = core::ptr::read_volatile((&PER_CPU_HITS as *const [AtomicUsize; 16] as *const usize).add(15)) as u64;
         let d = core::ptr::read_volatile(&PER_CPU_ZERO as *const [AtomicUsize; 16] as *const usize) as u64;
+        let e = core::ptr::read_volatile(&RING.len) as u64;
         let magic = makepad_os_core::abi::BOOT_INFO_MAGIC ^ makepad_os_core::arm64::tcr_el1(0);
-        a ^ b ^ c ^ d ^ magic
+        a ^ b ^ c ^ d ^ e ^ magic
     }
 }
 
@@ -408,11 +440,24 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 "##;
     let fixture = Fixture::new(src);
     let mut s = spec(KernelArch::X86_64, &fixture.0);
+    s.extra_cfgs.push("feature=\"on\"".into());
+    s.deps.push(KernelDep {
+        name: "makepad_os_abi".into(),
+        root: os.join("abi/src/lib.rs").to_str().unwrap().into(),
+        edition: 2021,
+        deps: vec![],
+    });
+    s.deps.push(KernelDep {
+        name: "relax_pool_wire".into(),
+        root: os.join("../libs/relax/pool_wire/src/lib.rs").to_str().unwrap().into(),
+        edition: 2021,
+        deps: vec![],
+    });
     s.deps.push(KernelDep {
         name: "makepad_os_core".into(),
         root: os.join("core/src/lib.rs").to_str().unwrap().into(),
         edition: 2021,
-        deps: vec![],
+        deps: vec!["makepad_os_abi".into(), "relax_pool_wire".into()],
     });
     let elf = compile_kernel_o3(&Arc::new(crate::Session::default()), &s).unwrap();
     let tick_va = elf.symbols["TICK_COUNT"];
@@ -431,6 +476,12 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
     let zero_va = elf.symbols["PER_CPU_ZERO"];
     assert!(zero_va >= bss.address && zero_va + 128 <= bss.address + bss.size,
         "all-zero const-block AtomicUsize array must land in .bss");
+    let ring = elf_read_va(&elf, elf.symbols["RING"], 72);
+    for i in 0..4 {
+        assert_eq!((u64_at(ring, i * 16), u32_at(ring, i * 16 + 8)), (i as u64 * 3, 9), "slot {i} of a local array sized by .len()");
+    }
+    assert_eq!(u64_at(ring, 64), 4);
+    assert_eq!(elf_read_va(&elf, elf.symbols["CFG_BYTES"], 4), [1, 0, 0, 0xc], "cfg!(..) operands follow the kernel's features");
 }
 
 #[test]
@@ -1152,7 +1203,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
 fn real_makepados_kernel_spec(arch: KernelArch, format: KernelFormat, features: &[&str]) -> KernelBuildSpec {
     let compiler = Path::new(env!("CARGO_MANIFEST_DIR"));
     KernelBuildSpec::from_cargo_manifest(
-        &compiler.join("../../../os/makepad_os/kernel/Cargo.toml"), arch, format,
+        &compiler.join("../../../os/kernel/Cargo.toml"), arch, format,
         kernel_verify::X86_64_KERNEL_LINK_BASE, if arch == KernelArch::Aarch64 { "_head" } else { "_start" },
         features, &compiler.join("std"),
     ).expect("resolve the real kernel manifest")
@@ -1169,16 +1220,17 @@ fn from_cargo_manifest_resolves_real_kernel_graph_and_rejects_external() {
     }
     assert!(deps["apple_pcie"].deps.iter().any(|d| d == "apple_dart"));
     let usb = deps["makepad_os_usb_class"];
-    assert!(usb.root.ends_with("src/dev/usb_class.rs"));
+    assert!(usb.root.ends_with("kernel/src/lib.rs"));
     for name in ["usb_hid", "usb_midi", "usb_cdc_acm", "usb_msc", "usb_cdc_net", "usb_audio", "usb_video"] {
         assert!(usb.deps.iter().any(|d| d == name), "USB library is missing {name}");
     }
     assert!(!deps.contains_key("intel_nic"));
-    assert_eq!(arm.extra_cfgs, [r#"feature="page-16k""#, r#"feature="phys-mmio""#]);
+    // makepad-os-boot (board-apple) enables fs_exfat's `mkpos-img`, and fs_common's default `mpfs`.
+    assert_eq!(arm.extra_cfgs, ["alloc", "apple-magic", "board-apple", "board-rk3399", "boot-font", "default", "mkpos-img", "mpfs", "no_std", "page-16k", "phys-mmio"].map(|f| format!("feature=\"{f}\"")));
     let x86 = real_makepados_kernel_spec(KernelArch::X86_64, KernelFormat::Elf64, &["selftest"]);
     assert!(x86.deps.iter().any(|d| d.name == "intel_nic"));
     assert!(x86.deps.iter().all(|d| !d.name.starts_with("apple_")));
-    assert_eq!(x86.extra_cfgs, [r#"feature="phys-mmio""#, r#"feature="selftest""#]);
+    assert_eq!(x86.extra_cfgs, ["alloc", "apple-magic", "board-rk3399", "boot-font", "default", "mkpos-img", "mpfs", "phys-mmio", "selftest"].map(|f| format!("feature=\"{f}\"")));
 
     for dep in [r#"external = "1""#, r#"external = { git = "offline" }"#] {
         let fixture = Fixture::new(&format!("[package]\nname = 'kernel'\n[dependencies]\n{dep}\n"));
@@ -1355,7 +1407,7 @@ fn verify_real_arm64_kernel(features: &[&str], page_size: u64) {
     assert!(artifact.functions_compiled_o3 >= 200, "expected full real ARM64 kernel, got {} fns", artifact.functions_compiled_o3);
     assert!(artifact.asm_blocks_assembled >= 60);
     for name in ["mkp_apple_guard_vectors", "mkp_apple_tables", "mkp_apple_secondary_start"] {
-        assert!(artifact.symbols.contains_key(name), "missing Apple boot symbol {name}");
+        assert_eq!(artifact.symbols.contains_key(name), page_size == 16384, "board boot symbol {name}");
     }
     if page_size == 16384 {
         assert_eq!(kernel_verify::verify_arm64_kernel_image_for_page_size(&artifact.bytes, 4096),

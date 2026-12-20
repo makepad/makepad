@@ -499,6 +499,18 @@ fn current_euid() -> u32 {
     unsafe { geteuid() }
 }
 
+/// True when this process can recover from a cold-boot loader mismatch without leaving the user
+/// at a dead error screen: either a fresher canonical `target/host/<bin>` sibling is already
+/// built, or this binary sits in a writable Cargo target directory and can rebuild itself once.
+pub(crate) fn can_recover_at_boot(change: &crate::provided::ProvidedChange) -> bool {
+    if already_rebuilt_at_boot() { return false; }
+    #[cfg(unix)]
+    if loader().and_then(|exe| fresh_sibling_host_loader(&exe, change)).is_some() {
+        return true;
+    }
+    command(Priority::Boot).is_ok()
+}
+
 /// Checks whether the canonical sibling `host` profile binary inside the *same* Cargo target
 /// directory as `exe` exists, passes ownership/permission checks, and is strictly fresher than
 /// both the current executable and every existing changed input file in `change.files`.

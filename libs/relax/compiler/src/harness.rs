@@ -241,28 +241,53 @@ fn prepare(u: &mut Unit, krate: u32) -> Result<(Vec<Found>, Vec<Test>, u64), Str
     Ok((found, table, main_entry))
 }
 
+/// Owns the table and all the strings its rows point into until the harness returns.
+/// The program copies test descriptions before handing them to worker threads.
+pub(crate) struct Prepared {
+    main: u64,
+    tests: Tests,
+    run: Run,
+}
+
+// SAFETY: the table points into the owned vectors and strings, whose buffers do not
+// move. Only the live CLI callback uses the unit pointer, on the Program owner.
+unsafe impl Send for Prepared {}
+
+impl Prepared {
+    /// The caller keeps this allocation in place until the call returns.
+    pub(crate) fn entry(&mut self) -> (u64, u64) {
+        if self.tests.next != 0 { self.tests.context = &mut self.run as *mut Run as usize; }
+        (self.main, &mut self.tests as *mut Tests as u64)
+    }
+
+    pub(crate) fn result(&self) -> (i32, bool) {
+        // SAFETY: the JIT has returned and no worker accesses the loader's table.
+        unsafe { (std::ptr::read_volatile(&self.tests.code), std::ptr::read_volatile(&self.tests.unmatched) != 0) }
+    }
+}
+
+pub(crate) fn prepare_entry(u: &mut Unit, krate: u32, live: bool) -> Result<Box<Prepared>, String> {
+    let _k = crate::zone_alloc::kept();
+    let (found, mut table, main) = crate::owner::call(crate::owner::Class::Program, || prepare(u, krate))?;
+    if live { reach::reset(table.len()); }
+    let tests = Tests {
+        tests: table.as_mut_ptr(), len: table.len(), code: 101,
+        next: if live { next_run as *const () as usize } else { 0 },
+        fault: if live { live::take_fault as *const () as usize } else { 0 },
+        reach: if live { reach::test as *const () as usize } else { 0 },
+        context: 0, revision: 0, verbose: u.session.options.verbose as u32, unmatched: 0,
+    };
+    let run = Run { up: u, krate, found, table, why: None, initial: true, overhead_ms: 0.0 };
+    Ok(Box::new(Prepared { main, tests, run }))
+}
+
 /// The program's exit status and whether its filters ran no test (`Tests::unmatched`).
 fn run_crate(u: &mut Unit, up: *mut Unit, krate: u32) -> Result<(i32, bool), String> {
-    let (tests, main_entry) = crate::zone_alloc::kept_with(|| -> Result<_, String> {
-        let (found, table, main_entry) = crate::owner::call(crate::owner::Class::Program, || prepare(u, krate))?;
-        let run = Box::leak(Box::new(Run { up, krate, found, table, why: None, initial: true, overhead_ms: 0.0 }));
-        if live::enabled() { reach::reset(run.table.len()); }
-        let tests = Box::leak(Box::new(Tests {
-            tests: run.table.as_mut_ptr(), len: run.table.len(), code: 101,
-            next: if live::enabled() { next_run as *const () as usize } else { 0 },
-            fault: if live::enabled() { live::take_fault as *const () as usize } else { 0 },
-            reach: if live::enabled() { reach::test as *const () as usize } else { 0 },
-            context: run as *mut Run as usize,
-            revision: 0,
-            verbose: u.session.options.verbose as u32,
-            unmatched: 0,
-        }));
-        Ok((tests, main_entry))
-    })?;
-    let tests: *mut Tests = tests;
+    let mut prepared = prepare_entry(u, krate, live::enabled())?;
+    let (main_entry, tests) = prepared.entry();
     let _program = crate::os::program_thread();
-    match unsafe { jit::call_jit(up, main_entry, tests as u64) } {
-        Ok(_) => Ok(unsafe { (std::ptr::read_volatile(&(*tests).code), std::ptr::read_volatile(&(*tests).unmatched) != 0) }),
+    match unsafe { jit::call_jit(up, main_entry, tests) } {
+        Ok(_) => Ok(prepared.result()),
         Err(p) => Err(format!("the test harness {}: {}", p.kind, p.message)),
     }
 }
@@ -492,7 +517,7 @@ pub fn later_into(out: *mut u32) {
                 .iter()
                 .map(|p| {
                     let id = slot(&mut u, p);
-                    !u.fns[id as usize].compiled
+                    !u.fns[id as usize].is_compiled()
                 })
                 .collect();
             let ran = slot(&mut u, "harness_fixture::ran");
@@ -517,7 +542,7 @@ pub fn later_into(out: *mut u32) {
             jit::precompile_from(&[root_slot], true);
             for name in TARGETS {
                 let slot = named(&mut *u, name);
-                assert!(u.fns[slot as usize].compiled, "precompile missed {name} before the settle");
+                assert!(u.fns[slot as usize].is_compiled(), "precompile missed {name} before the settle");
             }
             let into = named(&mut *u, "root_into");
             u.entry(into)
@@ -538,15 +563,15 @@ pub fn later_into(out: *mut u32) {
             jit::compile_slot(up, later);
             for name in ["late_a", "late_b", "late_call"] {
                 let slot = named(&mut *u, name);
-                assert!(!u.fns[slot as usize].compiled, "building later alone built {name}");
+                assert!(!u.fns[slot as usize].is_compiled(), "building later alone built {name}");
             }
             let drops = jit::settle_drop(up);
-            assert!(u.fns[later as usize].rir.is_none(), "the settle evicted later's RIR");
+            assert!(u.fns[later as usize].meta().rir.is_none(), "the settle evicted later's RIR");
             let roots = [named(&mut *u, "root"), named(&mut *u, "later_into")];
             jit::precompile_from(&roots, true);
             for &name in TARGETS.iter().chain(&["late_a", "late_b", "late_call"]) {
                 let slot = named(&mut *u, name);
-                assert!(u.fns[slot as usize].compiled, "precompile after the settle missed {name}");
+                assert!(u.fns[slot as usize].is_compiled(), "precompile after the settle missed {name}");
             }
             let (root_into, later_into) = (named(&mut *u, "root_into"), named(&mut *u, "later_into"));
             ((u.entry(root_into), u.entry(later_into)), drops)
@@ -707,7 +732,7 @@ pub fn work_into(out: *mut u64) { unsafe { *out = work(5000) }; }
         let mut drops = crate::owner::call(crate::owner::Class::Program, || unsafe {
             let drops = jit::settle_drop(up);
             for id in [work, into] {
-                assert!(u.fns[id as usize].compiled && u.fns[id as usize].rir.is_none(), "the settle evicted slot {id}'s RIR");
+                assert!(u.fns[id as usize].is_compiled() && u.fns[id as usize].meta().rir.is_none(), "the settle evicted slot {id}'s RIR");
             }
             drops
         });
@@ -716,7 +741,7 @@ pub fn work_into(out: *mut u64) { unsafe { *out = work(5000) }; }
             assert!(unsafe { jit::compile_tier1(up, id) }, "slot {id}'s O3 build lowers it again");
         }
         crate::owner::call(crate::owner::Class::Program, || {
-            assert!([work, into].iter().all(|&id| u.fns[id as usize].o3.load(std::sync::atomic::Ordering::Relaxed)), "both run O3 code");
+            assert!([work, into].iter().all(|&id| u.fns[id as usize].is_o3(std::sync::atomic::Ordering::Relaxed)), "both run O3 code");
         });
         assert_eq!(call(), first, "the O3 code computes what the first code did");
         Box::leak(u);
@@ -784,6 +809,8 @@ pub fn total_into(io: *mut [u64; 3]) {
             std::fs::write(&path, source).unwrap();
             let mut session = crate::Session::default();
             session.options.tyck_ahead = false;
+            // (the counted tier is opt-in: RELAX_PGO=1)
+            session.options.pgo = true;
             let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "devirt_fixture", false).unwrap();
             crate::layout::set_root_crate(krate);
             let mut tcx = crate::tcx::Tcx::new();
@@ -836,13 +863,13 @@ pub fn total_into(io: *mut [u64; 3]) {
                 self.call(entry, io);
             }
             assert!(unsafe { jit::compile_tier1(up, id) }, "{root} gets O3 code");
-            assert!(self.u.fns[id as usize].o3.load(std::sync::atomic::Ordering::Relaxed), "{root} runs O3 code");
+            assert!(self.u.fns[id as usize].is_o3(std::sync::atomic::Ordering::Relaxed), "{root} runs O3 code");
             id
         }
 
         /// The names of the slots whose bodies the code of `root` took in.
         fn inlined_into(&self, root: u32) -> Vec<String> {
-            (0..self.u.fns.len()).filter(|&c| self.u.fns[c].history().inlined_into.contains(&root)).map(|c| self.u.fns[c].name.to_string()).collect()
+            (0..self.u.fns.len()).filter(|&c| self.u.copies_of(c as u32).contains(&root)).map(|c| self.u.fns[c].name().to_string()).collect()
         }
 
         /// How many of `root`'s inlined bodies are impls of `method`.
@@ -878,7 +905,7 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
         /// Whether the slot runs O3 code.
         fn o3(&self, id: u32) -> bool {
             let f = &self.u.fns[id as usize];
-            f.compiled && crate::inspect::codever::kind_at(&self.u, f.code).tier_name() == "O3"
+            f.is_compiled() && crate::inspect::codever::kind_at(&self.u, f.code).tier_name() == "O3"
         }
 
         /// Code lookups the unit's disk cache has answered.
@@ -901,7 +928,7 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
             let stats = jit::ahead_o3_stats();
             assert!(self.standin(id).is_some(), "{what}: a stand-in: {stats:?}");
             let f = &self.u.fns[id as usize];
-            assert!(!f.compiled && f.spec.is_some() && !f.o3.load(std::sync::atomic::Ordering::Relaxed), "{what}: first code waits, not installed and not O3");
+            assert!(!f.is_compiled() && f.meta().spec.is_some() && !f.is_o3(std::sync::atomic::Ordering::Relaxed), "{what}: first code waits, not installed and not O3");
             let up = self.up();
             assert!(!unsafe { jit::registered_for_rebuild(up, id) }, "{what}: nothing is built again for it, nor it for another");
         }
@@ -914,7 +941,7 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
         let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
         assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
         let (root, heavy) = (x.slot("root"), x.slot("heavy"));
-        assert!(!x.u.fns[heavy as usize].compiled, "nothing has called `heavy`");
+        assert!(!x.u.fns[heavy as usize].is_compiled(), "nothing has called `heavy`");
         let ran = x.u.fns[root as usize].code;
         x.run_ahead();
         x.ready_uncalled(heavy, "`heavy`");
@@ -923,7 +950,7 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
         assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0), "as rustc");
         assert_eq!(jit::ahead_o3_stats()[5], 1, "the first call ran the stand-in: {:?}", jit::ahead_o3_stats());
         assert!(x.standin(heavy).is_none(), "once");
-        assert!(x.u.fns[heavy as usize].compiled && !x.o3(heavy), "the slot has its first code");
+        assert!(x.u.fns[heavy as usize].is_compiled() && !x.o3(heavy), "the slot has its first code");
         assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
         assert_eq!(jit::ahead_o3_stats()[5], 1);
         // and it reaches its O3 build as any hot slot does
@@ -943,7 +970,7 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
         let (heavy, inner) = (x.slot("heavy"), x.slot("inner"));
         assert!(x.standin(heavy).is_some(), "built ahead");
         // `inner`'s body is inside `heavy`'s stand-in; neither has run
-        assert!(x.u.fns[inner as usize].history().inlined_into.contains(&heavy), "{:?}", x.inlined_into(heavy));
+        assert!(x.u.copies_of(inner).contains(&heavy), "{:?}", x.inlined_into(heavy));
         let edited = AHEAD.replace("x.rotate_left(7) ^ 0x9e37", "(x.rotate_left(7) ^ 0x9e37).wrapping_add(5)");
         let path = x.dir.join("lib.rs");
         std::fs::write(&path, &edited).unwrap();
@@ -985,7 +1012,7 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
             assert_eq!(stats[2], 0, "nothing in an empty cache: {stats:?}");
             // its record is held back until a call installs the code: code nobody ran gets no
             // cache entry (a later launch would take the slot for one that ran)
-            assert!(x.u.fns[heavy as usize].spec.as_ref().is_some_and(|s| s.held.is_some()), "the record waits for a call");
+            assert!(x.u.fns[heavy as usize].meta().spec.as_ref().is_some_and(|s| s.held.is_some()), "the record waits for a call");
             assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
             x.tier("heavy", "go_into", [500, 0, 0], 1);
             let up = x.up();
@@ -995,14 +1022,14 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
             // linked ahead, and nothing more: the slot is one nobody has called
             assert!(stats[2] >= 1 && x.standin(heavy).is_none(), "linked from the cache: {stats:?}");
             let f = &x.u.fns[heavy as usize];
-            assert!(f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())), "the cold run's O3 build from counts waits");
-            assert!(!f.compiled && !f.o3.load(std::sync::atomic::Ordering::Relaxed) && f.rir.is_none(), "not installed, not O3, never lowered");
+            assert!(f.meta().spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())), "the cold run's O3 build from counts waits");
+            assert!(!f.is_compiled() && !f.is_o3(std::sync::atomic::Ordering::Relaxed) && f.meta().rir.is_none(), "not installed, not O3, never lowered");
             let up = x.up();
             assert!(!unsafe { jit::registered_for_rebuild(up, heavy) }, "nothing is built again for it, nor it for another");
             let (hits, linked) = (x.cache_hits(), x.u.stats.tier1_cached);
             assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
             assert!(x.o3(heavy), "the first call runs it");
-            assert!(x.u.fns[heavy as usize].spec.is_none() && x.u.fns[heavy as usize].rir.is_none(), "installed as linked, nothing compiled");
+            assert!(x.u.fns[heavy as usize].meta().spec.is_none() && x.u.fns[heavy as usize].meta().rir.is_none(), "installed as linked, nothing compiled");
             assert_eq!(x.cache_hits(), hits, "without another lookup");
             assert!(x.u.stats.tier1_cached > linked, "and it takes its part as linked O3 code then");
         }
@@ -1033,6 +1060,38 @@ pub fn some_into(io: *mut [u64; 3]) { if unsafe { (*io)[0] } != 0 { total_into(i
         x.end();
     }
 
+    // ---- O3-only (optimize.rs o3_always)
+
+    /// O3-only: every fn's first call builds its O3 code (no O1 install first), and a live edit's
+    /// rebuilds run their O3 builds before the edit is said applied.
+    #[test]
+    fn o3_only_first_calls_and_live_edits_install_o3() {
+        isolated_test!(o3_only_first_calls_and_live_edits_install_o3);
+        assert!(!crate::Session::default().runtime.o3_only, "a session asks for it");
+        jit::set_o3_only(true);
+        let dir = std::env::temp_dir().join(format!("relax-harness-o3-only-{}", std::process::id()));
+        let mut x = Fixture::open(dir, AHEAD, &["go_into"], false);
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0), "as rustc");
+        for name in ["go_into", "root", "heavy"] {
+            let id = x.slot(name);
+            assert!(x.o3(id), "`{name}` runs O3 code from its first call");
+        }
+        let heavy = x.slot("heavy");
+        let edited = AHEAD.replace("t.wrapping_mul(31).wrapping_add(inner(i));", "t.wrapping_mul(31).wrapping_add(inner(i)).wrapping_add(5);");
+        assert_ne!(edited, AHEAD);
+        let path = x.dir.join("lib.rs");
+        std::fs::write(&path, &edited).unwrap();
+        let outcome = unsafe { crate::reload::apply(x.up(), vec![crate::reload::Edit { file: x.file, path: path.to_string_lossy().into_owned(), src: edited.into_bytes() }]) };
+        assert_eq!(outcome.rung, crate::reload::Rung::Patch, "{:?}", outcome.lines);
+        let rebuilt: Vec<u32> = x.u.patch_log.iter().filter(|&&(_, g)| g == outcome.group).map(|&(id, _)| id).collect();
+        assert!(rebuilt.contains(&heavy), "the edit rebuilt `heavy` ({:?})", outcome.names);
+        for id in rebuilt {
+            assert!(x.o3(id), "`{}` runs its O3 build of the edit", x.u.fns[id as usize].name());
+        }
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 5), "the first call after the edit runs the edit");
+        x.end();
+    }
+
     #[test]
     fn ahead_o3_off_by_default_zero_change_mode1() {
         isolated_test!(ahead_o3_off_by_default_zero_change_mode1);
@@ -1045,7 +1104,7 @@ pub fn some_into(io: *mut [u64; 3]) { if unsafe { (*io)[0] } != 0 { total_into(i
         // (long enough for the first worker's polls, which would start it)
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert_eq!(jit::ahead_o3_stats(), [0; 6], "nothing queued, built or waited for");
-        assert!(!x.u.fns[heavy as usize].compiled && x.standin(heavy).is_none(), "what never ran has no code");
+        assert!(!x.u.fns[heavy as usize].is_compiled() && x.standin(heavy).is_none(), "what never ran has no code");
         assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
         assert!(!x.o3(heavy), "one call does not make it hot");
         x.end();
@@ -1177,7 +1236,7 @@ pub fn guarded_into(io: *mut [u64; 3]) {
             }
             // (the patch may build the caller at O3 itself, or leave that to its tier-up)
             let up = x.up();
-            if !x.u.fns[root as usize].o3.load(std::sync::atomic::Ordering::Relaxed) {
+            if !x.u.fns[root as usize].is_o3(std::sync::atomic::Ordering::Relaxed) {
                 assert!(unsafe { jit::compile_tier1(up, root) }, "edit +{extra}: the caller tiers up again");
             }
             assert_eq!(x.call("total_into", [1, 0, 0])[1], want, "edit +{extra}: the O3 code computes the new body");
@@ -1228,7 +1287,7 @@ pub fn guarded_into(io: *mut [u64; 3]) {
             assert_eq!(out, 100);
         };
         run();
-        assert!(u.fns[through as usize].unverified.load(Ordering::Relaxed), "held verdicts: `through` runs unverified");
+        assert!(u.fns[through as usize].is_unverified(Ordering::Relaxed), "held verdicts: `through` runs unverified");
         assert!(unsafe { jit::compile_tier1(up, through) }, "its unverified O3 build");
         assert_eq!(jit::devirt_stats(), [0; 5], "which has no record to guard by");
         run();
@@ -1247,7 +1306,7 @@ pub fn guarded_into(io: *mut [u64; 3]) {
         u.refresh_verified(one);
         assert!(unsafe { jit::compile_tier1(up, through) }, "the verified rebuild");
         assert_eq!(jit::devirt_stats(), [1, 1, 1, 0, 0], "guards the target the unverified build recorded (its twin's: the verified slot)");
-        assert!((0..u.fns.len()).any(|c| u.fns[c].history().inlined_into.contains(&through) && u.fns[c].name.ends_with("::one")), "and inlines it");
+        assert!((0..u.fns.len()).any(|c| u.copies_of(c as u32).contains(&through) && u.fns[c].name().ends_with("::one")), "and inlines it");
         run();
         std::mem::forget(u);
         let _ = std::fs::remove_dir_all(dir);
@@ -1300,7 +1359,7 @@ pub fn hinted_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = hinted(one) } }
         let up = x.up();
         unsafe { jit::build_normal(up, hinted) }.unwrap();
         crate::owner::call(crate::owner::Class::Program, || unsafe {
-            std::sync::Arc::make_mut((&mut *up).fns[hinted as usize].rir.as_mut().expect("hinted's RIR")).hints = crate::hints::RelaxHints::DEVIRT;
+            std::sync::Arc::make_mut((&mut *up).fns[hinted as usize].meta_mut().rir.as_mut().expect("hinted's RIR")).hints = crate::hints::RelaxHints::DEVIRT;
         });
         x.tier("hinted", "hinted_into", [0, 0, 0], 1);
         assert_eq!(jit::devirt_stats(), [2, 1, 1, 0, 0], "the hint takes them");

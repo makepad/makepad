@@ -45,71 +45,91 @@ impl Plan {
     }
 }
 
-/// Token texts of `pf` in [lo, hi) outside `holes` (comments are not tokens: comment-only
-/// edits are no change). Items made by macro expansion lie past the file's own tokens: their
-/// bytes are compared instead.
-/// `toks` with the position digits of generated `__relax_*` names dropped: a macro's expansion
-/// (thread_local!, derives) names its helpers by where they are, so code above that grew or
-/// shrank changes them without changing the item.
-/// Tokens and expansion text compare alike: whitespace is a separator, kept only between two
-/// word characters (one version's macro expansion may be tokenized, the other's still text).
+/// Re-lex the spelling, including skeleton bodies, split operators and expansions
+/// represented only as text. Lexical trivia is irrelevant except where a builtin
+/// prints its argument with source spacing. Keep literals and doc attributes whole.
+fn normalized_tokens(pf: &crate::parser::ParsedFile, lo: u32, hi: u32, mut visit: impl FnMut(crate::lexer::Tok, &[u8], bool)) -> bool {
+    use crate::lexer::T;
+    if hi <= lo { return true; }
+    let src = pf.bytes(lo, hi);
+    let mut previous = T::Eof;
+    let mut prev_end = 0;
+    let mut prints = false;
+    let mut depth = 0usize;
+    let mut in_args = false;
+    crate::lexer::semantic_tokens(src, pf.edition, |mut t| {
+        let bytes = &src[t.lo as usize..t.hi as usize];
+        let before = depth;
+        match t.kind {
+            T::OpenParen | T::OpenBracket | T::OpenBrace if depth > 0 || prints && previous == T::Not => depth += 1,
+            T::CloseParen | T::CloseBracket | T::CloseBrace => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if t.kind != T::Not {
+            prints = matches!(t.kind, T::Ident | T::RawIdent) &&
+                matches!(bytes.strip_prefix(b"r#").unwrap_or(bytes), b"stringify" | b"assert" | b"debug_assert" | b"dbg");
+        }
+        let spaced = in_args && depth > 0 && t.lo != prev_end;
+        in_args = before > 0 && depth > 0;
+        previous = t.kind;
+        prev_end = t.hi;
+        t.lo += lo;
+        t.hi += lo;
+        visit(t, bytes, spaced);
+    }).is_ok()
+}
+
+/// Frame each token so distinct streams cannot collide by concatenation
+/// (`a && b` vs `a & &b`). Keep all identifier digits in persistent keys:
+/// even a generated identifier can select a different item. An unlexable
+/// fragment is reusable only with the same spelling.
+pub(crate) fn hash_tokens(h: &mut crate::sip::Sip128, pf: &crate::parser::ParsedFile, lo: u32, hi: u32) {
+    let ok = normalized_tokens(pf, lo, hi, |t, bytes, spaced| {
+        h.u8(t.kind as u8 | ((spaced as u8) << 7));
+        h.u32(bytes.len() as u32);
+        h.write(bytes);
+    });
+    h.u8(if ok { 0xff } else { 0xfe });
+    if !ok {
+        h.u32(hi - lo);
+        h.write(pf.bytes(lo, hi));
+    }
+}
+
+/// Readable spelling of the cache's token stream outside the holes. During
+/// reload only, pair generated helpers even when their position digits moved.
 pub(super) fn toks_norm(pf: &crate::parser::ParsedFile, lo: u32, hi: u32, holes: &[(u32, u32)]) -> Vec<Vec<u8>> {
-    let mut joined: Vec<u8> = Vec::with_capacity(hi.saturating_sub(lo) as usize);
-    let push = |bytes: &mut dyn Iterator<Item = u8>, joined: &mut Vec<u8>| {
-        for c in bytes {
-            if c.is_ascii_whitespace() {
-                if joined.last() != Some(&0) { joined.push(0); }
-            } else {
-                joined.push(c);
-            }
-        }
-    };
-    for piece in toks(pf, lo, hi, holes) {
-        // Almost every token has no generated name. Avoid a temporary allocation per
-        // token while retaining exactly the existing normalization for generated names.
-        if piece.windows(b"__relax_".len()).any(|w| w == b"__relax_") {
-            push(&mut norm_generated(piece).into_iter(), &mut joined);
-        } else {
-            push(&mut piece.iter().copied(), &mut joined);
-        }
-        // a separator keeps two identifiers from merging (`pub fn` vs `pubfn`)
-        joined.push(0);
-    }
-    // the separators between punctuation do not carry meaning: drop them next to non-word bytes
-    let w = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut out: Vec<u8> = Vec::with_capacity(joined.len());
-    for (i, &c) in joined.iter().enumerate() {
-        if c == 0 {
-            let prev = out.last().copied();
-            let next = joined[i + 1..].iter().copied().find(|&x| x != 0);
-            if !(prev.map_or(false, w) && next.map_or(false, w)) {
-                continue;
-            }
+    use crate::lexer::T;
+    let mut out: Vec<u8> = Vec::with_capacity(hi.saturating_sub(lo) as usize);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 128;
+    let mut previous = T::Eof;
+    let ok = normalized_tokens(pf, lo, hi, |t, bytes, spaced| {
+        if holes.iter().any(|&(a, b)| t.lo >= a && t.hi <= b) { return; }
+        // Retain a separator where joining tokens would form a new operator.
+        let joins = bytes.first().is_some_and(|&c| matches!((previous, c),
+            (T::And, b'&') | (T::Or, b'|') | (T::Colon, b':') | (T::Dot | T::DotDot, b'.')
+            | (T::Lt, b'<' | b'-') | (T::Gt | T::Minus | T::Eq, b'>') | (T::Slash, b'/' | b'*')
+            | (T::Eq | T::Not | T::Lt | T::Gt | T::Shl | T::Shr | T::Plus | T::Minus | T::Star | T::Slash
+                | T::Percent | T::Caret | T::And | T::Or | T::DotDot, b'=')));
+        if spaced || joins || out.last().copied().is_some_and(word) && bytes.first().copied().is_some_and(word) {
             out.push(b' ');
-            continue;
         }
-        out.push(c);
-    }
+        previous = t.kind;
+        if t.kind == T::Ident && t.lo >= pf.src_len && bytes.starts_with(b"__relax_") {
+            out.extend(norm_generated(bytes));
+        } else {
+            out.extend_from_slice(bytes);
+        }
+    });
+    if !ok { return vec![pf.bytes(lo, hi).to_vec()]; }
     vec![out]
 }
 
-/// toks_norm(a) == toks_norm(b), normalizing only when the raw token texts differ: equal
-/// tokens normalize alike, and an edit leaves almost every item's tokens as they were.
+/// An edit leaves most items byte-identical. Parsed tokens alone can omit
+/// comments consumed as attributes and spacing used by stringify-like macros.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn same_toks(a: &crate::parser::ParsedFile, alo: u32, ahi: u32, ha: &[(u32, u32)], b: &crate::parser::ParsedFile, blo: u32, bhi: u32, hb: &[(u32, u32)]) -> bool {
-    // toks() without its Vec: the token texts in [lo, hi) outside the holes
-    fn raw<'a>(pf: &'a crate::parser::ParsedFile, lo: u32, hi: u32, holes: &'a [(u32, u32)]) -> Option<impl Iterator<Item = &'a [u8]>> {
-        let i0 = pf.toks.partition_point(|t| t.lo < lo);
-        // expansion text (no token inside the range): toks() reads its bytes instead
-        if !pf.toks.get(i0).is_some_and(|t| t.hi <= hi) { return None; }
-        Some(pf.toks.iter_from(i0).take_while(move |t| t.hi <= hi)
-            .filter(move |t| !holes.iter().any(|&(x, y)| t.lo >= x && t.hi <= y))
-            .filter_map(move |t| pf.src.get(t.lo as usize..t.hi as usize)))
-    }
-    let same = match (raw(a, alo, ahi, ha), raw(b, blo, bhi, hb)) {
-        (Some(x), Some(y)) => x.eq(y),
-        _ => toks(a, alo, ahi, ha) == toks(b, blo, bhi, hb),
-    };
+    let same = ha.is_empty() && hb.is_empty() && alo <= ahi && blo <= bhi && a.bytes(alo, ahi) == b.bytes(blo, bhi);
     same || toks_norm(a, alo, ahi, ha) == toks_norm(b, blo, bhi, hb)
 }
 
@@ -141,7 +161,7 @@ pub(super) fn norm_generated(b: &[u8]) -> Vec<u8> {
 /// (a widget's generated shader items then compared as text against the running version's
 /// tokens, and every button.rx body edit took the restart rung). Interp tokens take the
 /// position of the next ordinary token, which keeps the search key monotonic.
-pub(super) fn first_tok_at(toks: &(impl crate::parser::lazy_bodies::TokSeq + ?Sized), lo: u32) -> usize {
+pub(crate) fn first_tok_at(toks: &(impl crate::parser::lazy_bodies::TokSeq + ?Sized), lo: u32) -> usize {
     let key = |i: usize| -> u32 {
         let mut j = i;
         while j < toks.len() && toks.at(j).kind == crate::lexer::T::Interp { j += 1; }
@@ -206,7 +226,17 @@ pub(super) fn start_with_outer_attrs(pf: &crate::parser::ParsedFile, lo: u32) ->
             _ => break,
         }
     }
-    toks.at(i).lo.min(lo)
+    let start = toks.at(i).lo.min(lo);
+    // The parser can omit doc tokens that the semantic lexer recovers.
+    // Include outer docs in the same child span as the following attributes.
+    let prev = if i == 0 { 0 } else { toks.at(i - 1).hi };
+    let mut first = start;
+    if prev < start && start <= pf.src_len {
+        crate::pm_tokens::for_each_gap_doc(pf.bytes(prev, start), |doc| {
+            if !doc.inner { first = first.min(prev + doc.lo as u32); }
+        });
+    }
+    first
 }
 
 pub(super) fn toks<'a>(pf: &'a crate::parser::ParsedFile, lo: u32, hi: u32, holes: &[(u32, u32)]) -> Vec<&'a [u8]> {

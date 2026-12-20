@@ -75,7 +75,7 @@ use session_log::*;
 use streams::*;
 use driver::*;
 use watcher::*;
-pub use undo::{RollbackRestart, rollback};
+pub use undo::RollbackRestart;
 pub use transaction::{apply, apply_with_sources, apply_update};
 pub use domain_inputs::{HELD_NO_RUN, inputs_wake, domain_stopping, sources_changed, __relax_live_edit_enabled, __relax_on_patch};
 pub use patched::{patches_installed, __relax_patched_files, restart_keeps_state, restart_with_state, __relax_restart_supported, __relax_restart_requested, __relax_restart_reason, __relax_restored_state, __relax_restart_saved_ms, __relax_hot_load_failed, __relax_restart_now, observations_verified};
@@ -84,7 +84,7 @@ pub use session_log::{__relax_live_log};
 pub use streams::{restart_symbol, apply_stream, __relax_live_stream};
 pub use driver::{start_watcher, watches};
 pub(crate) use tracing::{reload_trace, live_trace, trace_input, trace_sub, trace_count, gandalf_app_roots};
-pub(crate) use diff::{Change, Plan, complete_prefix};
+pub(crate) use diff::{Change, Plan, complete_prefix, first_tok_at, hash_tokens};
 pub(crate) use holding::{HELD, held_items};
 #[cfg(test)]
 pub(crate) use holding::NOT_HELD;
@@ -238,6 +238,24 @@ pub struct Undo {
     /// SPCS: the slots the patch made that became aliases (of code it may have built): a
     /// rollback detaches them
     pub attached_aliases: Vec<u32>,
+}
+
+/// Return a published group to its previous program and installed bodies.
+///
+/// # Safety
+/// The caller pins the running unit and supplies its own undo record.
+pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<String>, RollbackRestart> {
+    if (&*up).hydrate.pool_bridge().is_none() {
+        return undo::rollback(up, undo, why);
+    }
+    crate::owner::call(crate::owner::Class::Program, || {
+        let names = undo::rollback(up, undo, why)?;
+        // A reverted declaration must disappear from the projected solver
+        // before any further compilation on the owner.
+        let _front = jit::front_write();
+        (*up).advance_pool_types();
+        Ok(names)
+    })
 }
 
 fn ms(t0: Instant) -> f64 {

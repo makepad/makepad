@@ -46,6 +46,11 @@ impl<'a> Bd<'a> {
     fn vx1(&mut self, op: VX, a: VReg) -> VReg {
         self.vx(op, a, a)
     }
+    fn vx3(&mut self, op: VX, a: VReg, b: VReg, c: VReg) -> VReg {
+        let d = self.vreg(Cls::V128);
+        self.insts.push(Inst::VX3(op, d, a, b, c));
+        d
+    }
     fn iconst(&mut self, k: i64) -> VReg {
         let d = self.vreg(Cls::I);
         self.insts.push(Inst::Iconst(d, k));
@@ -95,6 +100,11 @@ fn table(name: &str) -> Option<(&'static [K], Option<K>, Gen)> {
     macro_rules! bin {
         ($op:expr) => {
             |b: &mut Bd, x: &[Val], _: &[i64]| Some(Val::V(b.vx($op, v(x[0]), v(x[1]))))
+        };
+    }
+    macro_rules! tern {
+        ($op:expr) => {
+            |b: &mut Bd, x: &[Val], _: &[i64]| Some(Val::V(b.vx3($op, v(x[0]), v(x[1]), v(x[2]))))
         };
     }
     macro_rules! bin256 {
@@ -165,6 +175,12 @@ fn table(name: &str) -> Option<(&'static [K], Option<K>, Gen)> {
             Some(Val::V(b.vx(VX::Add(S), v(x[0]), p)))
         }),
         "vpaddlq_u8" => (&[V], Some(V), |b, x, _| Some(Val::V(b.vx1(VX::PairAddLongU(B), v(x[0]))))),
+        // sdot / udot: each 32-bit lane of the result reads only that lane of a and its four bytes
+        // of b and c, so the 64-bit forms are the 128-bit ones on the low halves
+        "vdotq_s32" => (&[V, V, V], Some(V), tern!(VX::SDot)),
+        "vdotq_u32" => (&[V, V, V], Some(V), tern!(VX::UDot)),
+        "vdot_s32" => (&[N, N, N], Some(N), tern!(VX::SDot)),
+        "vdot_u32" => (&[N, N, N], Some(N), tern!(VX::UDot)),
         "vshlq_n_u32" => (&[V], Some(V), |b, x, c| {
             let k = *c.first()?;
             (0..32).contains(&k).then(|| Val::V(b.vx1(VX::ShlI(S, k as u8), v(x[0]))))
@@ -515,5 +531,84 @@ mod tests {
         let f = lower_intrinsic(&crate::options::Options::default(), name, &[4], f);
         assert_eq!(f.vregs.len(), vregs_len);
         assert_eq!(f.digest, Some(crate::gate::take(&f)));
+    }
+
+    /// Arm's SDOT / UDOT per 32-bit lane, as std's scalar `vdot*` bodies compute it.
+    fn dot_reference(signed: bool, acc: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> {
+        let byte = |v: u8| if signed { v as i8 as i32 } else { v as i32 };
+        acc.chunks_exact(4).enumerate().flat_map(|(i, a)| {
+            let sum = (0..4).map(|j| byte(b[4 * i + j]) * byte(c[4 * i + j])).fold(0i32, i32::wrapping_add);
+            i32::from_le_bytes(a.try_into().unwrap()).wrapping_add(sum).to_le_bytes()
+        }).collect()
+    }
+
+    /// Runs a lowered intrinsic's code on (acc, b, c): its `bytes`-byte result, nothing stored past it.
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", unix)))]
+    fn run(code: &[u8], acc: &[u8], b: &[u8], c: &[u8], bytes: usize) -> Vec<u8> {
+        let code = relax_backend::exec::Code::new(code).unwrap();
+        // SAFETY: the body stores `bytes` bytes at its first argument and loads as many from the others.
+        let f: extern "C" fn(*mut u8, *const u8, *const u8, *const u8) = unsafe { std::mem::transmute(code.ptr()) };
+        let mut out = [0xa5u8; 16];
+        f(out.as_mut_ptr(), acc.as_ptr(), b.as_ptr(), c.as_ptr());
+        assert!(out[bytes..].iter().all(|&x| x == 0xa5), "a store past the result: {out:?}");
+        out[..bytes].to_vec()
+    }
+
+    /// vdot(q)_s32 / vdot(q)_u32 become one VX3 SDot / UDot (the 64-bit forms on the low halves).
+    /// rir_eval, sdot / udot where the target has FEAT_DotProd, and the legaliser's expansion where
+    /// it has none (arm_dotprod off, or RELAX_NO_DOTPROD=1 under the native probe) and on x86-64,
+    /// all compute std's lanes: -128 * -128 products and accumulators that wrap.
+    #[test]
+    fn vdot_lowers_to_sdot_udot_with_std_lanes() {
+        use relax_backend::rir_eval::{eval, Arg, EvalInput, EvalOutcome};
+        let acc: Vec<u8> = [i32::MAX, -9, 7, i32::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b = [0x80, 0x80, 0x80, 0x80, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x80, 0x01, 0xfe, 0x00, 0x5a, 0xc3, 0x11u8];
+        let c = [0x80, 0x80, 0x80, 0x80, 0xff, 0xff, 0xff, 0xff, 0x80, 0x7f, 0xff, 0x02, 0xff, 0xa5, 0x3c, 0x80u8];
+        // signed lane 0: i32::MAX + 4 * (-128 * -128) wraps; unsigned lane 1: (2^32 - 9) + 4 * 255 * 255 wraps
+        assert_eq!(dot_reference(true, &acc, &b, &c)[..4], (i32::MIN + 65535).to_le_bytes());
+        assert_eq!(dot_reference(false, &acc, &b, &c)[4..8], 260_091u32.to_le_bytes());
+        for (short, op, bytes) in [("vdotq_s32", VX::SDot, 16), ("vdotq_u32", VX::UDot, 16), ("vdot_s32", VX::SDot, 8), ("vdot_u32", VX::UDot, 8)] {
+            let name = format!("core::arch::aarch64::{short}");
+            // the lowered shape: the result's address, then a, b and c by address
+            let mut f = Func::new(name.clone(), 0);
+            let params: Vec<VReg> = (0..4).map(|_| f.vreg(Cls::I)).collect();
+            f.params = params;
+            f.block();
+            f.blocks[0].term = Term::Ret(vec![]);
+            let mut options = crate::options::Options::default();
+            options.opt.push("+checkra".into());
+            let f = lower_intrinsic(&options, &name, &[], f);
+            f.verify().unwrap();
+            let dots: Vec<VX> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+                Inst::VX3(op, ..) => Some(*op),
+                _ => None,
+            }).collect();
+            assert_eq!(dots, [op], "{short}");
+            let want = dot_reference(op == VX::SDot, &acc[..bytes], &b[..bytes], &c[..bytes]);
+            let bufs = vec![vec![0; bytes], acc[..bytes].to_vec(), b[..bytes].to_vec(), c[..bytes].to_vec()];
+            let input = EvalInput { args: (0..4).map(|buf| Arg::Buf { buf, off: 0 }).collect(), bufs, ro: vec![] };
+            let EvalOutcome::Return(_, mem) = eval(&f, &input) else { panic!("{short}: rir_eval did not return") };
+            assert_eq!(mem.bufs[0], want, "rir_eval {short}");
+            for dot in [None, Some(true), Some(false)] {
+                let mut options = options.clone();
+                options.cpu.arm_dotprod = dot;
+                let native = relax_backend::arm64::target_dotprod(&options);
+                let body = relax_backend::arm64::compile(&options, &f, &relax_backend::arm64::Env::standalone(true)).unwrap();
+                // sdot / udot vd.4s|2s, vn.16b|8b, vm.16b|8b
+                let count = |enc: u32| body.code[..body.text_len as usize].chunks_exact(4)
+                    .filter(|w| u32::from_le_bytes((*w).try_into().unwrap()) & 0xBFE0_FC00 == enc).count();
+                let (this, other) = if op == VX::SDot { (0x0E80_9400, 0x2E80_9400) } else { (0x2E80_9400, 0x0E80_9400) };
+                assert_eq!((count(this), count(other)), (native as usize, 0), "{short} {dot:?}");
+                #[cfg(target_arch = "aarch64")]
+                if !native || relax_backend::arm64::dotprod() {
+                    assert_eq!(run(&body.code, &acc, &b, &c, bytes), want, "{short} {dot:?}");
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", unix))]
+            {
+                let body = relax_backend::x64::compile(&options, &f, &relax_backend::x64::Env::standalone(true)).unwrap();
+                assert_eq!(run(&body.code, &acc, &b, &c, bytes), want, "x64 {short}");
+            }
+        }
     }
 }

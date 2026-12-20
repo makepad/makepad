@@ -1,7 +1,7 @@
 //! MakepadOS: the part of the OS layer the kernel serves in its own way (feature `makepados`).
 //!
 //! The compiler runs there inside the kernel's resident JIT image, a Linux x86-64 build linked
-//! against that system's own C library layer (os/makepad_os/std_shim) instead of glibc. That
+//! against that system's own C library layer (os/std_shim) instead of glibc. That
 //! layer answers the calls the Linux halves of these modules make (mmap, mprotect, sigaction,
 //! pthread, dlsym), so they run as they are. Code memory is the exception: the kernel hands
 //! out a unit's two views itself (read+execute at the code's address, read+write at a fixed
@@ -19,19 +19,69 @@ extern "C" {
     fn __mkp_code_alias(addr: u64) -> u64;
     /// Synchronises data and instruction caches for `[addr, addr + len)` (needed on AArch64).
     fn __mkp_icache_sync(addr: u64, len: usize);
+    /// Makes code just written through its write view at `[addr, addr + len)` executable (PAL v20):
+    /// 0, or a negative errno.
+    fn __mkp_code_publish_sync(addr: u64, len: usize) -> i32;
+    /// What `__mkp_code_publish_sync` provides: the PAL's `PAL_CODE_SYNC_*` bits.
+    fn __mkp_code_publish_caps() -> u32;
 }
 
 pub(crate) mod mem {
     #[cfg(target_arch = "aarch64")]
     use super::__mkp_icache_sync;
-    use super::{__mkp_code_alias, __mkp_wx_reserve_unit, __mkp_wx_retire_unit};
+    use super::{__mkp_code_alias, __mkp_code_publish_caps, __mkp_code_publish_sync, __mkp_wx_reserve_unit, __mkp_wx_retire_unit};
+    use crate::os::mem::{CodeMemCaps, CodeMemError};
+
+    /// os/abi's `PAL_CODE_SYNC_CHECKED`: the kernel's code publication checks its range and reports
+    /// every failure.
+    const CODE_SYNC_CHECKED: u32 = 1 << 0;
+    // The errnos `__mkp_code_publish_sync` answers with, negated.
+    const EPERM: i32 = 1;
+    const EFAULT: i32 = 14;
+    const EINVAL: i32 = 22;
+
+    /// A unit's reservation, or OutOfMemory: the kernel has no room (and reserved nothing).
+    pub(crate) fn try_reserve(code: usize, rest: usize) -> Result<u64, CodeMemError> {
+        match unsafe { __mkp_wx_reserve_unit(0, code, rest) } {
+            0 => Err(CodeMemError::OutOfMemory),
+            base => Ok(base),
+        }
+    }
 
     pub fn reserve(code: usize, rest: usize) -> u64 {
-        let base = unsafe { __mkp_wx_reserve_unit(0, code, rest) };
-        if base == 0 {
-            panic!("reservation: no {} MB of address space", (code + rest) >> 20);
+        try_reserve(code, rest).unwrap_or_else(|e| crate::os::mem::reservation_refused(e, code, rest))
+    }
+
+    /// Code always has its two views here; a sync is checked when the kernel says its code
+    /// publication is (PAL v20 on both architectures).
+    pub(crate) fn code_caps() -> CodeMemCaps {
+        CodeMemCaps { strict_wx: true, checked_sync: unsafe { __mkp_code_publish_caps() } & CODE_SYNC_CHECKED != 0 }
+    }
+
+    /// Where code [addr, addr + len) is written: its write view, when one unit's code holds all
+    /// of it.
+    pub(crate) fn code_rw_span(addr: u64, len: usize) -> Option<u64> {
+        crate::os::mem::rw_span(addr, len, |a| match unsafe { __mkp_code_alias(a) } {
+            0 => None,
+            w => Some(w),
+        })
+    }
+
+    /// The kernel's checked code publication. x86-64 serialises every core that runs JIT code;
+    /// AArch64 cleans and invalidates to the point of unification and synchronises this core
+    /// only, so a reader on another core synchronises itself after it acquires the code (as on
+    /// Linux; the immutable dispatch's receivers do, `ReceiverSync::Isb`). A range that is not
+    /// all JIT code is refused, and a Hard-RT thread cannot publish.
+    pub(crate) unsafe fn sync_icache_checked(addr: u64, len: usize) -> Result<(), CodeMemError> {
+        if !code_caps().checked_sync {
+            return Err(CodeMemError::Unsupported);
         }
-        base
+        match __mkp_code_publish_sync(addr, len) {
+            0 => Ok(()),
+            e if e == -EINVAL || e == -EFAULT => Err(CodeMemError::InvalidRange),
+            e if e == -EPERM => Err(CodeMemError::Unsupported),
+            _ => Err(CodeMemError::SyncFailed),
+        }
     }
 
     /// `reserve` at exactly `at`; 0 when the range is taken.

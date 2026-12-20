@@ -22,7 +22,7 @@ mod tests {
         }).collect();
         assert!(hosts.windows(2).all(|w| w[0] < w[1]));
         assert!(u.patchable(copied));
-        set_patched(&u, guarded);
+        set_patched(&mut u, guarded);
         let sym = |id, off| {
             let s = loop_counter_sym(&u, id);
             relax_backend::rir::Sym { id: s.id, off: s.off + off }
@@ -32,27 +32,38 @@ mod tests {
         let pairs = hosts.iter().rev().chain(hosts.iter()).map(|&h| (copied, h))
             .chain([(guarded, hosts[3]), (guarded, hosts[0]), (copied, copied)]);
         let snapshot = |u: &Unit| (0..u.fns.len()).map(|i| {
-            let h = u.fns[i].history();
             let version = unsafe { (*tier_rec(&u.slots, i as u32).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
-            (h.inlined_into.clone(), h.copy_hosts.clone(), version)
+            (u.copies_of(i as u32).into_owned(), u.copy_hosts_of(i as u32).into_owned(), version)
         }).collect::<Vec<_>>();
-        let mut batch = PrelinkCopyBatch::new(&u, true);
         let _slots = crate::zone_alloc::slots();
         for (c, h) in pairs.clone() { note_inlined_copy_fast(&mut u, c, h, true); }
         note_guard_reads(&mut u, guards.iter().copied());
         let expected = snapshot(&u);
-        for i in 0..u.fns.len() {
-            u.fns[i].history = None;
-            unsafe { (*tier_rec(&u.slots, i as u32).add((TIER_COPY / 8) as usize)).store(0, Ordering::Release); }
+        let mut turn = PrelinkCopyBatch::for_turn(&u);
+        turn.guard_live = true;
+        for mut batch in [PrelinkCopyBatch::new(&u, true), turn] {
+            for i in 0..u.fns.len() {
+                u.fns[i].meta_mut().history = None;
+                if let Some(bit) = u.has_copies.get(i) { bit.store(false, Ordering::Relaxed); }
+                unsafe { (*tier_rec(&u.slots, i as u32).add((TIER_COPY / 8) as usize)).store(0, Ordering::Release); }
+            }
+            for (c, h) in pairs.clone() { batch.note_inlined_copy(&mut u, c, h); }
+            batch.note_guard_reads(&mut u, &guards);
+            if matches!(batch.inlined, HostBatch::Turn(_)) {
+                // A nested install sees sorted lists and can insert an edge
+                // the outer turn still has pending.
+                for (inlined, copies, _) in snapshot(&u) {
+                    assert!(inlined.windows(2).chain(copies.windows(2)).all(|w| w[0] < w[1]));
+                }
+                note_inlined_copy_fast(&mut u, copied, hosts[250], true);
+            }
+            batch.finish(&mut u);
+            let actual = snapshot(&u);
+            for (inlined, copies, _) in &actual {
+                assert!(inlined.windows(2).chain(copies.windows(2)).all(|w| w[0] < w[1]));
+            }
+            assert_eq!(actual, expected);
         }
-        for (c, h) in pairs { batch.note_inlined_copy(&mut u, c, h); }
-        batch.note_guard_reads(&mut u, &guards);
-        batch.finish(&mut u);
-        let actual = snapshot(&u);
-        for (inlined, copies, _) in &actual {
-            assert!(inlined.windows(2).chain(copies.windows(2)).all(|w| w[0] < w[1]));
-        }
-        assert_eq!(actual, expected);
         drop(_slots);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -72,7 +83,7 @@ pub(super) fn trace_build(u: &Unit, id: u32, what: &str, build_ns: u64) {
         "O3b @{:.3} #{} {} {} build#{} why={} waited={:.0}ms build={:.1}ms q={}",
         now as f64 / 1e9,
         id,
-        u.fns[id as usize].name,
+        u.fns[id as usize].name(),
         what,
         n,
         Q_WHY.get(why as usize).copied().unwrap_or("?"),
@@ -85,7 +96,15 @@ pub(super) fn trace_build(u: &Unit, id: u32, what: &str, build_ns: u64) {
 /// Explicit O3 promotion supersedes a counting or final verdict. Only the winner queues a build.
 /// Owner thread (unit lock held).
 pub(super) unsafe fn queue_now(u: &Unit, id: u32, why: u8, rate: u64) -> bool {
-    if matches!(u.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
+    if matches!(*u.fns[id as usize].key(), FnKey::Ctfe(_)) { return false; }
+    // A structural promotion cannot improve a baseline. Leave its count stub
+    // armed so an actual hot call can still start a profiling window.
+    if why == Q_MARKED && u.fns[id as usize].is_o3_baseline(Ordering::Acquire) { return false; }
+    if u.immutable_dispatch() && u.pool_incumbent(id).is_some_and(|v|
+        v.capped || v.rank == relax_pool_wire::TierRank::O3Baseline && why != Q_PROFILED)
+    {
+        return false;
+    }
     let rec = tier_rec(&u.slots, id);
     let state = &*rec.add(3);
     let from = loop {
@@ -110,7 +129,8 @@ pub(super) unsafe fn queue_now(u: &Unit, id: u32, why: u8, rate: u64) -> bool {
 
 /// The loop counter of slot `id` (its tier record's back-edge word), as the symbol its code names it by.
 pub(crate) fn loop_counter_sym(u: &Unit, id: u32) -> relax_backend::rir::Sym {
-    u.syms.intern(crate::syms::SymKind::TierRec(id), u.slots.tier(id) + TIER_LOOP)
+    let addr = if u.cache_target_only { 0 } else { u.slots.tier(id) + TIER_LOOP };
+    u.syms.intern(crate::syms::SymKind::TierRec(id), addr)
 }
 
 /// A live session's patchable slot (`Unit::patchable`): its patch flag, the tier record word the
@@ -124,25 +144,38 @@ pub(crate) fn patch_flag(u: &Unit, id: u32) -> Option<relax_backend::rir::Sym> {
     Some(relax_backend::rir::Sym { id: s.id, off: s.off + PATCH_FLAG_OFF })
 }
 
+/// Superseded closures also stop being inlining candidates, without
+/// redirecting the guards of their old code.
+pub(crate) fn mark_patched(u: &mut Unit, id: u32) {
+    u.finish_link_walk();
+    if !u.fns[id as usize].swap_patched(true, Ordering::Relaxed) { u.patched_slots += 1; }
+}
+
 /// A live patch replaced slot `id`'s body (installed first): its inlined copies call the slot from
 /// now on, and it is never inlined again. The copy versions of the code that reads its flag move
 /// after it is set, so their guards read the flags again.
-pub(crate) fn set_patched(u: &Unit, id: u32) {
-    u.fns[id as usize].patched.store(true, Ordering::Relaxed);
+pub(crate) fn set_patched(u: &mut Unit, id: u32) {
+    mark_patched(u, id);
     unsafe { (*tier_rec(&u.slots, id).add((TIER_PATCH / 8) as usize)).store(1, Ordering::Release) };
-    for &h in &u.fns[id as usize].history().copy_hosts {
+    for &h in u.copy_hosts_of(id).iter() {
         move_copy_ver(u, h);
     }
 }
 
-/// Slot `id`'s copy record takes `host` (`SlotHistory::inlined_into`, kept sorted: a slot
-/// inlined into thousands of hosts looks one up in a few steps, not a scan per install).
-pub(crate) fn insert_inlined_into(u: &mut Unit, id: u32, host: u32) {
-    if let Err(k) = u.fns[id as usize].history().inlined_into.binary_search(&host) {
-        crate::zone_alloc::slots_with(|| {
-            u.fns[id as usize].history.get_or_insert_with(Default::default).inlined_into.insert(k, host);
-        });
+/// Keep the reverse lists sorted for lookup by host.
+fn insert_host(hosts: &mut Vec<u32>, host: u32) {
+    if hosts.last().is_none_or(|&last| last < host) {
+        hosts.push(host);
+    } else if let Err(k) = hosts.binary_search(&host) {
+        hosts.insert(k, host);
     }
+}
+
+pub(crate) fn insert_inlined_into(u: &mut Unit, id: u32, host: u32) {
+    u.fold_linked_copies();
+    let _slots = crate::zone_alloc::slots();
+    u.mark_copy(id);
+    insert_host(u.promote_copies(id).inlined_mut(), host);
 }
 
 /// Code of slot `host` holds a copy of slot `c`'s body (its build inlined it): a live patch of `c`
@@ -160,30 +193,80 @@ pub(crate) fn note_inlined_copy(u: &mut Unit, c: u32, host: u32) {
 
 /// The caller holds the slot allocation guard and has read the live guard option.
 pub(super) fn note_inlined_copy_fast(u: &mut Unit, c: u32, host: u32, guard_live: bool) {
-    fn insert_host(hosts: &mut Vec<u32>, host: u32) {
-        if hosts.last().is_none_or(|&last| last < host) {
-            hosts.push(host);
-        } else if let Err(k) = hosts.binary_search(&host) {
-            hosts.insert(k, host);
-        }
-    }
-    insert_host(&mut u.fns[c as usize].history.get_or_insert_with(Default::default).inlined_into, host);
+    u.fold_linked_copies();
+    u.mark_copy(c);
+    insert_host(u.promote_copies(c).inlined_mut(), host);
     if c == host || !guard_live || !u.patchable(c) { return; }
-    insert_host(&mut u.fns[c as usize].history.as_mut().unwrap().copy_hosts, host);
+    insert_host(u.promote_copies(c).guards_mut(), host);
     if unsafe { (*tier_rec(&u.slots, c).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0 {
         move_copy_ver(u, host);
     }
 }
 
-/// Accumulates copy records before startup code can run. Only callees that received
-/// out-of-order hosts need their sorted, duplicate-free history restored at publication.
+/// Image placement has exclusive access to all histories. A warm link can re-enter
+/// the owner (a static initializer), so keep out-of-order edges private until finish.
+enum HostBatch {
+    Image { dirty: Vec<u32>, bits: Vec<u64> },
+    Turn(Vec<(u32, u32)>),
+}
+
+impl HostBatch {
+    fn push(&mut self, hosts: &mut Vec<u32>, slot: u32, host: u32) {
+        if let Some(&last) = hosts.last() {
+            if last == host { return; }
+            if last > host {
+                match self {
+                    Self::Turn(pending) => {
+                        pending.push((slot, host));
+                        return;
+                    }
+                    Self::Image { dirty, bits } => {
+                        let word = &mut bits[slot as usize / 64];
+                        let bit = 1u64 << (slot % 64);
+                        if *word & bit == 0 {
+                            *word |= bit;
+                            dirty.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+        hosts.push(host);
+    }
+
+    fn finish(&mut self, u: &mut Unit, list: fn(&mut CopyLists) -> &mut Vec<u32>) {
+        match self {
+            Self::Image { dirty, .. } => for &c in dirty.iter() {
+                let v = list(u.promote_copies(c));
+                v.sort_unstable();
+                v.dedup();
+            },
+            Self::Turn(pending) => {
+                pending.sort_unstable();
+                pending.dedup();
+                pending.retain(|&(c, h)| list(u.promote_copies(c)).binary_search(&h).is_err());
+                for edges in pending.chunk_by(|a, b| a.0 == b.0) {
+                    let v = list(u.promote_copies(edges[0].0));
+                    // Merge backwards. Each old host moves at most once.
+                    let mut end = v.len();
+                    v.resize(end + edges.len(), 0);
+                    for (i, &(_, h)) in edges.iter().enumerate().rev() {
+                        let at = v[..end].partition_point(|&x| x < h);
+                        v.copy_within(at..end, at + i + 1);
+                        v[at + i] = h;
+                        end = at;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct PrelinkCopyBatch<'a> {
     guard_live: bool,
     own_files: std::borrow::Cow<'a, [bool]>,
-    dirty_inlined: Vec<u32>,
-    dirty_inlined_bits: Vec<u64>,
-    dirty_copy: Vec<u32>,
-    dirty_copy_bits: Vec<u64>,
+    inlined: HostBatch,
+    copies: HostBatch,
     flags_scratch: Vec<u32>,
     vers_scratch: Vec<u32>,
 }
@@ -203,8 +286,16 @@ impl<'a> PrelinkCopyBatch<'a> {
 
     fn with_files(u: &Unit, guard_live: bool, own_files: std::borrow::Cow<'a, [bool]>) -> Self {
         let words = u.fns.len().div_ceil(64);
-        Self { guard_live, own_files, dirty_inlined: Vec::new(), dirty_inlined_bits: vec![0; words],
-            dirty_copy: Vec::new(), dirty_copy_bits: vec![0; words], flags_scratch: Vec::new(), vers_scratch: Vec::new() }
+        let batch = || HostBatch::Image { dirty: Vec::new(), bits: vec![0; words] };
+        Self { guard_live, own_files, inlined: batch(), copies: batch(), flags_scratch: Vec::new(), vers_scratch: Vec::new() }
+    }
+
+    /// The slot table can grow during lookup. Touch only this turn's callees.
+    pub(super) fn for_turn(u: &Unit) -> Self {
+        let options = &u.prog.session.options;
+        let guard_live = options.live && !relax_backend::stats::opt_off(options, "-guard");
+        Self { guard_live, own_files: std::borrow::Cow::Borrowed(&[]), inlined: HostBatch::Turn(Vec::new()),
+            copies: HostBatch::Turn(Vec::new()), flags_scratch: Vec::new(), vers_scratch: Vec::new() }
     }
 
     /// Whether each of the program's files is its own source (`reload::own_source_file`), on the
@@ -239,43 +330,40 @@ impl<'a> PrelinkCopyBatch<'a> {
         });
     }
 
-    fn push_batched(hosts: &mut Vec<u32>, host: u32, slot: u32, dirty: &mut Vec<u32>, bits: &mut [u64]) {
-        if let Some(&last) = hosts.last() {
-            if last == host { return; }
-            if last > host {
-                let word = &mut bits[slot as usize / 64];
-                let bit = 1u64 << (slot % 64);
-                if *word & bit == 0 {
-                    *word |= bit;
-                    dirty.push(slot);
-                }
-            }
-        }
-        hosts.push(host);
-    }
-
     pub(super) fn note_inlined_copy(&mut self, u: &mut Unit, c: u32, host: u32) {
-        let history = u.fns[c as usize].history.get_or_insert_with(Default::default);
-        Self::push_batched(&mut history.inlined_into, host, c, &mut self.dirty_inlined, &mut self.dirty_inlined_bits);
-        if c == host || !self.guard_live || !u.patchable_with_files(c, &self.own_files) { return; }
-        let hosts = &mut u.fns[c as usize].history.as_mut().unwrap().copy_hosts;
-        Self::push_batched(hosts, host, c, &mut self.dirty_copy, &mut self.dirty_copy_bits);
+        u.fold_linked_copies();
+        u.mark_copy(c);
+        self.inlined.push(u.promote_copies(c).inlined_mut(), c, host);
+        if c == host || !self.guard_live { return; }
+        let patchable = if self.own_files.is_empty() { u.patchable(c) } else { u.patchable_with_files(c, &self.own_files) };
+        if !patchable { return; }
+        let hosts = u.promote_copies(c).guards_mut();
+        self.copies.push(hosts, c, host);
         if unsafe { (*tier_rec(&u.slots, c).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0 {
             move_copy_ver(u, host);
         }
     }
 
     pub(super) fn note_guard_reads(&mut self, u: &mut Unit, syms: &[relax_backend::rir::Sym]) {
-        if syms.is_empty() { return; }
+        if !syms.is_empty() { self.guard_reads(u, syms.iter().copied()); }
+    }
+
+    pub(super) fn guard_reads(&mut self, u: &mut Unit, syms: impl Iterator<Item = relax_backend::rir::Sym>) {
         self.flags_scratch.clear();
         self.vers_scratch.clear();
-        collect_guard_reads(u, syms.iter().copied(), &mut self.flags_scratch, &mut self.vers_scratch);
+        collect_guard_reads(u, syms, &mut self.flags_scratch, &mut self.vers_scratch);
         if self.vers_scratch.is_empty() { return; }
+        let defer = u.defer_link_edges && matches!(self.copies, HostBatch::Turn(_));
+        if !defer { u.fold_linked_copies(); }
         for &flag in &self.flags_scratch {
+            if defer {
+                u.linked_guards.extend(self.vers_scratch.iter().map(|&v| (flag, v)));
+                continue;
+            }
             let patched = unsafe { (*tier_rec(&u.slots, flag).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0;
-            let hosts = &mut u.fns[flag as usize].history.get_or_insert_with(Default::default).copy_hosts;
+            let hosts = u.promote_copies(flag).guards_mut();
             for &v in &self.vers_scratch {
-                Self::push_batched(hosts, v, flag, &mut self.dirty_copy, &mut self.dirty_copy_bits);
+                self.copies.push(hosts, flag, v);
             }
             if patched {
                 for &v in &self.vers_scratch { move_copy_ver(u, v); }
@@ -301,7 +389,7 @@ impl<'a> PrelinkCopyBatch<'a> {
     /// edge of shard `s` names a slot `id` below `u.fns.len()` with `id % shards == s`, so no two
     /// workers write one entry, and a worker reads no other entry (the copy-host flag was worked
     /// out before, read-only). `move_copy_ver` is an atomic of the host's tier record.
-    pub(super) unsafe fn apply_sharded(self, u: &mut Unit, inlined: &[Vec<Vec<(u32, u32, bool)>>], guards: &[Vec<Vec<(u32, u32)>>], shards: usize) {
+    pub(super) unsafe fn apply_sharded(mut self, u: &mut Unit, inlined: &[Vec<Vec<(u32, u32, bool)>>], guards: &[Vec<Vec<(u32, u32)>>], shards: usize) {
         fn push(hosts: &mut Vec<u32>, host: u32) -> bool {
             let mut dirty = false;
             if let Some(&last) = hosts.last() {
@@ -315,6 +403,9 @@ impl<'a> PrelinkCopyBatch<'a> {
             hosts.sort_unstable();
             hosts.dedup();
         }
+        u.fold_linked_copies();
+        let _slots = crate::zone_alloc::slots();
+        u.has_copies.resize_with(u.fns.len(), AtomicBool::default);
         struct Shared(*mut Unit);
         unsafe impl Sync for Shared {}
         let shared = Shared(u as *mut Unit);
@@ -329,16 +420,17 @@ impl<'a> PrelinkCopyBatch<'a> {
                     let patched = |c: u32| (*tier_rec(&u.slots, c).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) != 0;
                     for chunk in 0..inlined.len() {
                         for &(c, host, copy) in &inlined[chunk][shard] {
-                            let history = (*u.fns.element_ptr(c as usize)).history.get_or_insert_with(Default::default);
-                            if push(&mut history.inlined_into, host) { dirty_inlined.push(c); }
+                            u.has_copies[c as usize].store(true, Ordering::Relaxed);
+                            let lists = (*u.fns.element_ptr(c as usize)).meta_mut().history.get_or_insert_with(Default::default).promote(&u.copy_index, c);
+                            if push(lists.inlined_mut(), host) { dirty_inlined.push(c); }
                             if !copy { continue; }
-                            if push(&mut history.copy_hosts, host) { dirty_copy.push(c); }
+                            if push(lists.guards_mut(), host) { dirty_copy.push(c); }
                             if patched(c) { move_copy_ver(u, host); }
                         }
                         for &(flag, v) in &guards[chunk][shard] {
                             debug_assert!((flag as usize) < u.fns.len(), "a guard edge names a slot of this unit (scatter_prelinked filters)");
-                            let history = (*u.fns.element_ptr(flag as usize)).history.get_or_insert_with(Default::default);
-                            if push(&mut history.copy_hosts, v) { dirty_copy.push(flag); }
+                            let lists = (*u.fns.element_ptr(flag as usize)).meta_mut().history.get_or_insert_with(Default::default).promote(&u.copy_index, flag);
+                            if push(lists.guards_mut(), v) { dirty_copy.push(flag); }
                             if patched(flag) { move_copy_ver(u, v); }
                         }
                     }
@@ -347,10 +439,10 @@ impl<'a> PrelinkCopyBatch<'a> {
                         dirty.dedup();
                     }
                     for c in dirty_inlined {
-                        settle(&mut (*u.fns.element_ptr(c as usize)).history.as_mut().unwrap().inlined_into);
+                        settle((*u.fns.element_ptr(c as usize)).meta_mut().history.as_mut().unwrap().promote(&u.copy_index, c).inlined_mut());
                     }
                     for c in dirty_copy {
-                        settle(&mut (*u.fns.element_ptr(c as usize)).history.as_mut().unwrap().copy_hosts);
+                        settle((*u.fns.element_ptr(c as usize)).meta_mut().history.as_mut().unwrap().promote(&u.copy_index, c).guards_mut());
                     }
                 });
             }
@@ -359,17 +451,9 @@ impl<'a> PrelinkCopyBatch<'a> {
         self.finish(u);
     }
 
-    pub(super) fn finish(self, u: &mut Unit) {
-        for c in self.dirty_inlined {
-            let hosts = &mut u.fns[c as usize].history.as_mut().unwrap().inlined_into;
-            hosts.sort_unstable();
-            hosts.dedup();
-        }
-        for c in self.dirty_copy {
-            let hosts = &mut u.fns[c as usize].history.as_mut().unwrap().copy_hosts;
-            hosts.sort_unstable();
-            hosts.dedup();
-        }
+    pub(super) fn finish(&mut self, u: &mut Unit) {
+        self.inlined.finish(u, CopyLists::inlined_mut);
+        self.copies.finish(u, CopyLists::guards_mut);
     }
 }
 
@@ -457,18 +541,11 @@ pub(crate) fn note_guard_reads(u: &mut Unit, syms: impl Iterator<Item = relax_ba
     if flags.is_empty() || vers.is_empty() {
         return;
     }
+    u.fold_linked_copies();
+    let _slots = crate::zone_alloc::slots();
     for &y in &flags {
-        let h = &u.fns[y as usize].history().copy_hosts;
-        if vers.iter().any(|v| h.binary_search(v).is_err()) {
-            crate::zone_alloc::slots_with(|| {
-                let h = &mut u.fns[y as usize].history.get_or_insert_with(Default::default).copy_hosts;
-                for &v in &vers {
-                    if let Err(k) = h.binary_search(&v) {
-                        h.insert(k, v);
-                    }
-                }
-            });
-        }
+        let h = u.promote_copies(y).guards_mut();
+        for &v in &vers { insert_host(h, v); }
         if unsafe { (*tier_rec(&u.slots, y).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0 {
             for &v in &vers {
                 move_copy_ver(u, v);
@@ -477,10 +554,14 @@ pub(crate) fn note_guard_reads(u: &mut Unit, syms: impl Iterator<Item = relax_ba
     }
 }
 
+pub(super) fn guard_symbols(relocs: &[relax_backend::rir::RelocAt]) -> impl Iterator<Item = relax_backend::rir::Sym> + '_ {
+    relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Sym(s) => Some(s), _ => None })
+}
+
 /// note_guard_reads for code about to be placed (a live session): the symbols its relocations name.
 pub(super) fn note_code_guard_reads(u: &mut Unit, relocs: &[relax_backend::rir::RelocAt]) {
     if u.prog.session.options.live {
-        note_guard_reads(u, relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Sym(s) => Some(s), _ => None }));
+        note_guard_reads(u, guard_symbols(relocs));
     }
 }
 
@@ -509,7 +590,7 @@ pub(crate) fn counted_key(u: &Unit, key: &FnKey) -> bool {
 /// lock held): every slot whose calls the count stub counts, when O3 is on. None: its code counts
 /// no loops (O3 off, a shim / glue / foreign fn, a naked fn).
 pub(super) unsafe fn loop_syms(u: &Unit, id: u32) -> Option<(relax_backend::rir::Sym, relax_backend::rir::Sym)> {
-    if u.tier1.is_none() || !counted_key(u, &u.fns[id as usize].key) || !loops_on() {
+    if u.tier1.is_none() || !counted_key(u, u.fns[id as usize].key()) || !loops_on() {
         return None;
     }
     Some((loop_counter_sym(u, id), loop_hot_sym(u)))
@@ -579,20 +660,29 @@ rt_fn! {
 pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
     let _z = crate::zone_alloc::compiler();
     let _keep = os::proc::KeepLastError::new();
-    let up = TIER_UNIT.load(Ordering::Acquire);
-    if up.is_null() {
-        return;
-    }
+    let active = TIER_UNIT.load(Ordering::Acquire);
+    // A deferred pool can execute before any slot starts tiering. Refill
+    // its signed loop word even then, or every back edge reenters the host.
+    let up = if active.is_null() { cur_unit() } else { active };
+    // SAFETY: the JIT call keeps its unit and resident slot records alive.
     unsafe {
-        let u = &*up;
-        let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return };
-        let Some((id, off)) = u.slots.find(3, counter) else { return };
-        if off != TIER_LOOP {
-            return;
+        let Some(u) = up.as_ref() else { return };
+        if active.is_null() && !u.immutable_dispatch() { return; }
+        let Some((id, TIER_LOOP)) = u.slots.find(3, counter) else { return };
+        // A back edge in an older frame can overwrite the new body's first
+        // budget during a promotion. Restore its idle state if that happens.
+        if u.immutable_dispatch() && (id as usize) < u.fns.len() {
+            let f = &u.fns[id as usize];
+            if f.is_o3(Ordering::Acquire) || f.is_o3_baseline(Ordering::Acquire) && !pgo_on(&u.session.options) {
+                u.reset_pool_loop(id, true);
+                return;
+            }
         }
+        let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return };
         let rec = tier_rec(&u.slots, id);
         let chunk = (threshold / LOOP_CHUNK_DIV).max(1);
         (*rec.add(8)).store(chunk, Ordering::Relaxed);
+        if active.is_null() { return; }
         // a forked child on its way to exec decides no tier (forkexec.rs): its loop runs on
         #[cfg(unix)]
         if crate::forkexec::exec_child() {
@@ -656,9 +746,12 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
                 return;
             }
             match tier_check_from(rec, threshold, now, wall, true) {
-                Some(rate) => {
+                Some(rate) if u.hydrate.is_ready() => {
                     queue_counting(u, id, rec, Q_LOOP, rate);
                 }
+                // its O3 build needs the front: the monitor requests it, and the loop's next chunk
+                // past it queues the slot
+                Some(_) => u.hydrate.note_hot(),
                 None => {
                     (*rec.add(5)).fetch_and(!LOOP_HOT_AT, Ordering::Relaxed);
                 }
@@ -691,7 +784,7 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
         // leave no record at lowering): recorded, and if the twin is hot its caller is brought to
         // the base slot (twin_seen)
         let twin = |c: u32, callee: u32| {
-            if matches!(u.fns[callee as usize].key, FnKey::Plain(_)) {
+            if matches!(*u.fns[callee as usize].key(), FnKey::Plain(_)) {
                 twin_seen(u, c, callee);
             }
         };
@@ -977,7 +1070,7 @@ pub(super) unsafe fn callee_leaf(u: &Unit, id: u32, rir: &relax_backend::rir::Fu
                 Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), _, _) => return false,
                 _ => continue,
             };
-            if c == id || c as usize >= u.fns.len() || u.fns[c as usize].o3.load(Ordering::Relaxed) {
+            if c == id || c as usize >= u.fns.len() || u.fns[c as usize].is_o3(Ordering::Relaxed) {
                 continue;
             }
             if (*tier_rec(&u.slots, c).add(3)).load(Ordering::Relaxed) == T_QUEUED {

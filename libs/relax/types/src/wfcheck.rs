@@ -884,10 +884,7 @@ pub mod obligations {
                 // captured lifetimes and their copies -- and assumed well-formed types
                 let mut rpitits: Vec<DefId> = Vec::new();
                 if def.kind == DefKind::AssocFn && prog.def(def.parent).kind == DefKind::Trait {
-                    rpitits = prog.impl_trait_in_trait_data.iter().filter_map(|(&a, v)| match v {
-                        relax_front::assoc::ImplTraitInTraitData::Trait { fn_def_id, .. } if *fn_def_id == did => Some(a),
-                        _ => None,
-                    }).collect();
+                    rpitits = prog.associated_types_for_impl_traits.get(&did).cloned().unwrap_or_default();
                     rpitits.sort_unstable_by_key(|d| d.0);
                 }
                 let mut errors = with_wfcx(prog, tcx, did, |w| check_fn(w, ast, item));

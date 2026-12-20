@@ -41,6 +41,15 @@ static mut RUN_UNIT: *mut Unit = std::ptr::null_mut();
 pub(crate) fn running_unit() -> *mut Unit {
     unsafe { RUN_UNIT }
 }
+
+/// Registers the resident `Unit` for bare-metal hosts (`makepad-jit`) so `domain::start_prepared_in_run`
+/// can load child app domains into the running window manager's program unit.
+///
+/// # Safety
+/// `up` must point to a leaked/live `Unit` valid for the remainder of the process.
+pub unsafe fn set_running_unit(up: *mut Unit) {
+    RUN_UNIT = up;
+}
 static PHASES: relax_session::sync::Mutex<Vec<(String, f64)>> = relax_session::sync::Mutex::new(Vec::new());
 static MAIN_START_MS: AtomicU64 = AtomicU64::new(0);
 static ERRORS_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -117,7 +126,10 @@ fn phase_ms(name: &str, ms: f64) {
 // Appended to <path> (a file or a FIFO), one event per line, tab-separated, each with the
 // milliseconds since Relax started:
 //   phase <name> <ms>      a boot phase finished (unit graph, build scripts, load+parse,
-//                          resolve, signatures, link libraries, image)
+//                          resolve, signatures, link libraries, image, app check, desktop CodeDB);
+//                          `makepad precompile` also says when it starts Compiling O3
+//   prep <stage> <done> <total> <ms>   how far a boot phase that takes a while has come
+//                          (`load`: the crates load+parse has loaded), at most every 100 ms
 //   main <ms>              boot done, `main` called
 //   fns <n> <ms>           functions compiled so far (every 100 ms while it changes)
 //   error <text> <ms>      a compile error (newlines and tabs as spaces)
@@ -147,6 +159,31 @@ pub(crate) fn report(kind: &str, text: &str) {
     if let Some(f) = g.as_mut() {
         let text: String = text.chars().map(|c| if c == '\n' || c == '\t' || c == '\r' { ' ' } else { c }).collect();
         let _ = f.write_all(format!("{}\t{}\t{:.0}\n", kind, text, crate::clock::ms_since_start()).as_bytes());
+    }
+}
+
+/// The `prep` lines of a run: a stage's first line at once, then one each 100 ms.
+struct PrepLines {
+    last: Option<(&'static str, u64)>,
+}
+
+impl PrepLines {
+    fn line(&mut self, stage: &'static str, done: u64, total: u64, ms: u64) -> Option<String> {
+        if self.last.is_some_and(|(last, at)| last == stage && ms < at + 100) { return None; }
+        self.last = Some((stage, ms));
+        Some(format!("prep\t{stage}\t{done}\t{total}\t{ms}\n"))
+    }
+}
+
+static PREP_LINES: relax_session::sync::Mutex<PrepLines> = relax_session::sync::Mutex::new(PrepLines { last: None });
+
+/// `prep <stage> <done> <total> <ms>` for a launcher following the run (`--report-to`).
+fn report_prep(stage: &'static str, done: u64, total: u64) {
+    use std::io::Write;
+    let mut report = REPORT_FILE.lock().unwrap();
+    let Some(f) = report.as_mut() else { return };
+    if let Some(line) = PREP_LINES.lock().unwrap().line(stage, done, total, crate::clock::ms_since_start().round() as u64) {
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -271,6 +308,7 @@ pub fn boot_begins() {
 
 /// The boot handed the run to its program, or ended without one ([`BOOTING`]).
 pub(crate) fn boot_over() {
+    debug_assert!(crate::jit::link_code_flushed());
     BOOTING.store(false, Ordering::SeqCst);
 }
 
@@ -351,10 +389,10 @@ pub fn cmd_run(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         (host.run)(Box::new(move || {
             let _boot = Boot::on();
             start_console(&args);
-            cmd_run_inner(&sess, &args, None, None)
+            cmd_run_inner(&sess, &args, None, Invocation::Run)
         }))
     } else {
-        cmd_run_inner(sess, args, None, None)
+        cmd_run_inner(sess, args, None, Invocation::Run)
     };
     run_ended(code, json, args, start)
 }
@@ -388,6 +426,8 @@ pub fn cmd_run_app(package: &str, args: Vec<String>, mut prepare: Box<dyn FnMut(
     let mut sess = None;
     boot_begins();
     let code = (host.run)(Box::new(move || {
+        // (an app's start gets its source and compiles: it never links from the pool)
+        let _compiler = crate::zone_alloc::compiler();
         let _boot = Boot::on();
         if sess.is_none() {
             *SOURCE_FAILURE.lock().unwrap() = None;
@@ -410,7 +450,7 @@ pub fn cmd_run_app(package: &str, args: Vec<String>, mut prepare: Box<dyn FnMut(
         }
         let sess = sess.as_ref().expect("the prepared session");
         start_console(&words);
-        cmd_run_inner(sess, &words, None, None)
+        cmd_run_inner(sess, &words, None, Invocation::Run)
     }));
     Some(run_ended(code, false, &args, start))
 }
@@ -465,6 +505,7 @@ fn hosted_program(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> boo
         HostedArgs::Decided(hosted) => return hosted,
         HostedArgs::Resolve { package, flags, workspace, run_dir } => (package, flags, workspace, run_dir),
     };
+    if let Some((_, hal)) = pool_preflight(sess, &workspace, &package, &flags) { return hal; }
     // resolved already by the runner's preflight (preflight_hosted), for the boot to take
     if let Some((p, f, w, _, hal)) = BOOT_UNITS.lock().unwrap().as_ref() {
         if *p == package && *f == flags && *w == workspace {
@@ -513,13 +554,15 @@ fn hosted_args(args: &[String]) -> HostedArgs {
 /// Resolves the boot's unit graph (into BOOT_UNITS) and whether it links a window host. None:
 /// it did not resolve.
 fn resolve_hosted(sess: &std::sync::Arc<crate::Session>, package: String, flags: Vec<String>, workspace: String, run_dir: Option<std::path::PathBuf>) -> Option<bool> {
+    // The host can resolve before cmd_run_inner selects the run's backend.
+    select_code_backend(&[], &workspace, false).ok()?;
     let dir = run_dir.unwrap_or_else(|| if workspace == workspace_dir() { crate::dirs::relax_dir() }
         else { crate::dirs::override_dir().unwrap_or_else(|| crate::dirs::relax_dir_for(&workspace)) });
-    let cache = (!crate::vfs::is_virtual(&workspace))
+    let cache = (legacy_stores() && !crate::vfs::is_virtual(&workspace))
         .then(|| crate::pack::unit_graph_cache(&dir))
         .flatten();
     let units = unitgraph::unit_graph_cached(
-        sess, &workspace, &package, &flags, false, &unify_for(sess, &package, false), cache,
+        sess, &workspace, &package, &flags, false, &unify_for(sess, &package, false), cache, unitgraph::test_profile(),
     ).ok()?;
     let hal = units.units.iter().any(|u| unitgraph::window_host(&unitgraph::manifest_dir_of(&u.src_path)));
     *BOOT_UNITS.lock().unwrap() = Some((package, flags, workspace, units, hal));
@@ -535,8 +578,14 @@ fn resolve_hosted(sess: &std::sync::Arc<crate::Session>, package: String, flags:
 pub fn preflight_hosted(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Option<String> {
     run_host(sess.runtime.boot_only, args)?;
     let HostedArgs::Resolve { package, flags, workspace, run_dir } = hosted_args(args) else { return None };
+    // Both the pool's build environment and the file probes name std. A loader
+    // outside this checkout must make the same choice here as at publication.
+    if !crate::vfs::is_virtual(&workspace) { checkout_std_env(&workspace); }
     let cwd = std::env::current_dir().ok()?.display().to_string();
     let here = workspace == cwd;
+    if here {
+        if let Some((dir, _)) = pool_preflight(sess, &workspace, &package, &flags) { return Some(dir); }
+    }
     resolve_hosted(sess, package, flags, workspace, run_dir)?;
     if !here { return None; }
     let boot = BOOT_UNITS.lock().unwrap();
@@ -577,9 +626,15 @@ fn session_cache_off() {
 /// crates before its own; the front images are shared), but installs no cached code: the session
 /// returns before the check's cache opens (`u.cache` stays `None`).
 pub fn load_check_session(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> Result<crate::serve::Session, String> {
+    load_check_session_for(sess, args, CheckSession::Reloadable)
+}
+
+pub(crate) enum CheckSession { Reloadable, TargetCache, Inspect }
+
+pub(crate) fn load_check_session_for(sess: &std::sync::Arc<crate::Session>, args: &[String], mode: CheckSession) -> Result<crate::serve::Session, String> {
     let mut a = vec!["--check".to_string()]; a.extend_from_slice(args);
     let mut session = None;
-    let code = cmd_run_inner(sess, &a, Some(&mut session), None);
+    let code = cmd_run_inner(sess, &a, Some((&mut session, mode)), Invocation::Run);
     session.ok_or_else(|| format!("check could not load or initialize the package (status {})", code))
 }
 
@@ -590,6 +645,9 @@ pub fn load_check_session(sess: &std::sync::Arc<crate::Session>, args: &[String]
 pub(crate) enum ResolveFor<'a> {
     Boot { session: bool, subject: Option<&'a str> },
     Domain(crate::domain::DomainId),
+    /// Offline/background O3 cache pre-warming into a live unit (additive like `Domain`, without
+    /// mutating any live domain's state or observer callbacks).
+    Prewarm,
 }
 
 /// A package resolved to the crates that make it up: cargo's unit graph (or a saved one), the
@@ -682,6 +740,24 @@ pub(crate) fn boot_window_note() -> Option<(bool, String)> {
     })
 }
 
+fn open_window(package: &str, dir: &str) {
+    if HOSTED_RUN.load(Ordering::Acquire) {
+        let (package, dir) = (package.to_string(), dir.to_string());
+        let _k = crate::zone_alloc::kept();
+        // the start waits for the window's first present: it has the first frame's deadline
+        if !HARNESS_RUN.load(Ordering::Acquire) { crate::first_frame::arm_window(&package); }
+        // a linked launch compiles nothing: its window opens outside the compiler's arena
+        let linked = is_warm_boot();
+        let window = crate::run_threads::spawn("run-open-window", move || {
+            let _z = (!linked).then(crate::zone_alloc::compiler_thread);
+            let opened = (MAIN_HOST.get().expect("run host").open)(&package, &dir);
+            crate::first_frame::window_opened();
+            opened
+        });
+        *PENDING_WINDOW.lock().unwrap() = Some(window);
+    }
+}
+
 /// Waits for the host window the resolve started to open (it opens beside the load, which does not
 /// need it), and says whether the run is hosted (HAL_RUN).
 fn finish_window() -> Result<(), String> {
@@ -753,14 +829,30 @@ fn offer_boot_update(package: &str, change: crate::provided::ProvidedChange) -> 
     0
 }
 
-/// The boot's resolved package, handed to the app domain it starts (once: a relaunch resolves
-/// again, so an edited source or manifest is read).
-static HANDOFF: relax_session::sync::Mutex<Option<Resolved>> = relax_session::sync::Mutex::new(None);
+/// Only the primary domain's first launch consumes the boot's work.
+pub(crate) enum Handoff {
+    Resolved(Resolved, Option<desktop::DesktopWrite>),
+    Linked { root: u32, slots: jit::BootSlots, allocator: Option<[usize; 2]> },
+}
 
-pub(crate) fn take_boot_resolved() -> Option<Resolved> {
+static HANDOFF: relax_session::sync::Mutex<Option<Handoff>> = relax_session::sync::Mutex::new(None);
+
+pub(crate) fn take_handoff() -> Option<Handoff> {
     HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+fn start_hosted(spec: crate::domain::AppSpec, handoff: Handoff) -> Result<(), String> {
+    *HANDOFF.lock().unwrap() = Some(handoff);
+    boot_to_domain(true);
+    (MAIN_HOST.get().expect("run host").start)(spec).inspect_err(|_| {
+        take_handoff();
+        boot_to_domain(false);
+    })
+}
+
+fn legacy_stores() -> bool {
+    crate::cache::PoolBackendMode::selected() == crate::cache::PoolBackendMode::LegacyV1
+}
 
 /// cargo's run-time environment of crate `ci`'s target (cargo Compilation::fill_env, the same for
 /// `cargo run` and `cargo test`): its package's CARGO_MANIFEST_DIR, CARGO_MANIFEST_PATH and
@@ -770,8 +862,12 @@ pub(crate) fn take_boot_resolved() -> Option<Resolved> {
 /// variables are what its crates were compiled with: a member of a virtual workspace run from the
 /// workspace root reads its own folder in CARGO_MANIFEST_DIR at run time too.
 fn program_env(g: &unitgraph::Graph, ci: usize) -> Vec<(String, String)> {
+    runtime_env(&g.env[ci])
+}
+
+fn runtime_env(vars: &[(String, String)]) -> Vec<(String, String)> {
     const RUSTC_ONLY: [&str; 6] = ["CARGO_CRATE_NAME", "CARGO_BIN_NAME", "CARGO_PRIMARY_PACKAGE", "CARGO_TARGET_TMPDIR", "CARGO_RUSTC_CURRENT_DIR", "CARGO_SBOM_PATH"];
-    let mut env: Vec<(String, String)> = g.env[ci].iter().filter(|(k, _)| !RUSTC_ONLY.contains(&k.as_str())).cloned().collect();
+    let mut env: Vec<(String, String)> = vars.iter().filter(|(k, _)| !RUSTC_ONLY.contains(&k.as_str())).cloned().collect();
     for (k, v) in crate::crates::config_env() {
         if !env.iter().any(|(n, _)| *n == k) { env.push((k, v)); }
     }
@@ -785,7 +881,7 @@ fn program_env(g: &unitgraph::Graph, ci: usize) -> Vec<(String, String)> {
 /// other unit that declares the crate gets it as a dependency unit, in check and run alike. That is
 /// how proc-macro2 is a plain library in a build script (string_cache_codegen in web_atoms'): there
 /// `proc_macro::is_available()` is false (no macro call on the thread) and it takes its fallback.
-fn with_sysroot_proc_macro(mut units: unitgraph::Units, std_dir: &str) -> unitgraph::Units {
+pub(crate) fn with_sysroot_proc_macro(mut units: unitgraph::Units, std_dir: &str) -> unitgraph::Units {
     let pm_root = format!("{}/proc_macro/lib.rs", std_dir);
     if units.units.iter().any(|u| u.sysroot) || !crate::vfs::exists(&pm_root) { return units; }
     let wants = |u: &unitgraph::GraphUnit| crate::vfs::read_shared(&u.src_path).is_ok_and(|src| {
@@ -849,7 +945,7 @@ fn can_stream_build_scripts(who: ResolveFor<'_>, sess: &crate::Session, g: &unit
     let key = (c.name.clone(), c.src_path.clone(), g.cfgs[ci].iter().any(|cfg| cfg == "test"));
     let script_can_set_test = !key.2 && g.build_scripts.iter().any(|bs| !bs.host && (bs.krate == ci || bs.also.contains(&ci)));
     let t = Instant::now();
-    let cold = crate::cache::FrontImages::has_no_stored_graph_for(&crate::dirs::relax_dir().join("cache"), &key, script_can_set_test);
+    let cold = !legacy_stores() || crate::cache::FrontImages::has_no_stored_graph_for(&crate::dirs::relax_dir().join("cache"), &key, script_can_set_test);
     if sess.options.verbose { verbose!("relax: build-script graph probe {:.3} ms, cold={cold}", t.elapsed().as_secs_f64() * 1e3); }
     cold
 }
@@ -874,11 +970,12 @@ pub(crate) fn resolve_package(
     std_dir: &str,
     who: ResolveFor<'_>,
     check_only: bool,
+    test_profile: Option<&str>,
 ) -> Result<Resolved, ResolveError> {
     let boot = matches!(who, ResolveFor::Boot { .. });
     let checkpoint = |name: &str| match who {
         ResolveFor::Domain(id) => crate::domain::compile_phase(id, name),
-        ResolveFor::Boot { .. } => Ok(()),
+        ResolveFor::Boot { .. } | ResolveFor::Prewarm => Ok(()),
     };
     checkpoint("resolve")?;
     let options = &sess.options;
@@ -895,9 +992,10 @@ pub(crate) fn resolve_package(
     } else if units_json.is_empty() {
         unitgraph::unit_graph_cached(
             sess, workspace, package, cargo_flags, check_only, &unify,
-            (boot && !crate::vfs::is_virtual(workspace))
+            (boot && legacy_stores() && !crate::vfs::is_virtual(workspace))
                 .then(|| crate::pack::unit_graph_cache(std::path::Path::new(target_dir)))
                 .flatten(),
+            test_profile,
         )
     } else {
         std::fs::read(units_json).map_err(|e| format!("{}: {}", units_json, e)).and_then(|d| unitgraph::Units::from_json(&d))
@@ -911,10 +1009,20 @@ pub(crate) fn resolve_package(
             }
         }
     }
+    // The graph builder strips non-crate edges. A dangling unit index must never
+    // disappear with them or start naming a sysroot unit appended later.
+    if units.roots.iter().any(|&r| r >= units.units.len()) {
+        return Err("unresolved unit graph root".to_string().into());
+    }
+    for u in &units.units {
+        if let Some((dep, _)) = u.deps.iter().find(|(d, _)| *d >= units.units.len()) {
+            return Err(format!("unit `{}` has an unresolved dependency {dep}", u.name).into());
+        }
+    }
     let resolved_units = units.clone();
     let units = with_sysroot_proc_macro(units, std_dir);
     let t_load = Instant::now();
-    let mut g = unitgraph::load(&units, check_only, options.allow_c)?;
+    let mut g = unitgraph::load_with_profile(&units, check_only, options.allow_c, test_profile)?;
     let t_graph = Instant::now();
     // the launched package's manifest folder (the graph's, else the walk up from its source)
     let root_dir = match g.pkg[g.root].0.as_str() {
@@ -961,20 +1069,7 @@ pub(crate) fn resolve_package(
     if boot && !hal && APP_START.load(Ordering::Acquire) {
         batch_program();
     }
-    let window = (boot && HOSTED_RUN.load(Ordering::Acquire) && hal).then(|| {
-        let (package, dir) = (package.to_string(), g.pkg[g.root].0.clone());
-        let _k = crate::zone_alloc::kept();
-        // the start waits for the window's first present: it has the first frame's deadline
-        if !HARNESS_RUN.load(Ordering::Acquire) { crate::first_frame::arm_window(&package); }
-        crate::run_threads::spawn("run-open-window", move || {
-            let _z = crate::zone_alloc::compiler_thread();
-            let opened = (MAIN_HOST.get().expect("run host").open)(&package, &dir);
-            crate::first_frame::window_opened();
-            opened
-        })
-    });
-    // Keep the window even when resolution ends with an update offer before loading.
-    if let Some(window) = window { *PENDING_WINDOW.lock().unwrap() = Some(window); }
+    if boot && hal { open_window(package, &g.pkg[g.root].0); }
     // provided crates bind only to their own source (before substitution rewrites deps); the
     // sysroot proc_macro (with_sysroot_proc_macro) is part of Relax's std, not of their identity
     let pm_root = crate::vfs::normalize_path(&format!("{}/proc_macro/lib.rs", std_dir));
@@ -994,13 +1089,22 @@ pub(crate) fn resolve_package(
     });
     let t_subst = Instant::now();
     // Validate native macros before any overlapping provided-crate identity error.
-    crate::crates::apply_substitutes(sess, &mut g.crates, std_dir, !boot).map_err(|e| format!("crate substitution: {e}"))?;
+    // On a local target-dir boot, hand off to a fresher `target/host` sibling or rebuild in place
+    // instead of failing with RR0002; remote/non-rebuildable boxes keep the raw mismatch message.
+    if let Err(e) = crate::crates::apply_substitutes(sess, &mut g.crates, std_dir, !boot) {
+        if boot && !check_only {
+            if let Some(change) = crate::native_macros::boot_change().filter(|c| crate::reload::host::can_recover_at_boot(c)) {
+                return Err(ResolveError::ProvidedChanged(change));
+            }
+        }
+        return Err(ResolveError::Failed(format!("crate substitution: {e}")));
+    }
     let t_subst_done = Instant::now();
     // a test's cargo profile (relax issue 141): each package's debug assertions and overflow
     // checks as cargo test builds it, its host units (build scripts, proc macros and what they use)
     // with the profile's build-override. Relax's std crates (the sysroot's proc_macro too) keep
     // their own.
-    let profile = unitgraph::test_profile().map(|p| crate::resolve::profile(workspace, p)).transpose()?;
+    let profile = test_profile.map(|p| crate::resolve::profile(workspace, p)).transpose()?;
     // A run's crates build as `cargo build --release` builds them: the release profile's checks
     // (cargo's default, `[profile.release]` with its `inherits`, CARGO_PROFILE_RELEASE_*), so a
     // workspace that turns on overflow checks or debug assertions in release has them. Its host
@@ -1159,7 +1263,7 @@ pub(crate) fn resolve_package(
         let _k = crate::zone_alloc::kept();
         *CRATE_DIRS.lock().unwrap() = g.crates.iter().zip(g.pkg.iter()).map(|(c, (dir, _, _))| (c.name.clone(), dir.clone())).collect();
     }
-    // every crate's cfg set (its env!() environment is set when it is loaded: `set_crate_env`)
+    // every crate's cfg set (completed with its node environment when its script finishes)
     // the crates load by how often they change (tiered_order), std ahead of them all: the
     // published crates (1: never), the path crates outside the app (2: the framework), the app's
     // own crates and the ones a check checks with them (3), the root package's crates (4), each
@@ -1176,6 +1280,95 @@ pub(crate) fn resolve_package(
     // The window is still opening: the load goes on beside it and `finish_window` joins it where
     // the run needs the host (before the program starts).
     Ok(Resolved { units, g, order, cfgs, live_inputs, scripts: stream, pending_script_crates, host_checks, profile_checks, app_roots })
+}
+
+/// A pending build script changes the identity of every crate that reaches it. Count the
+/// unfinished inputs of each such crate so independent branches can still parse in parallel.
+struct PendingNode {
+    unit: crate::crates::CrateUnit,
+    cfgs: Vec<String>,
+    checks: Option<crate::resolve::ProfileChecks>,
+    vars: Vec<(String, String)>,
+    delta: std::sync::OnceLock<unitgraph::CrateScriptDelta>,
+    users: Vec<usize>,
+    remaining: std::sync::atomic::AtomicUsize,
+}
+
+fn pending_nodes(g: &unitgraph::Graph, order: &[usize], scripts: &[bool], checks: &[Option<crate::resolve::ProfileChecks>])
+    -> Vec<Option<PendingNode>> {
+    let mut nodes: Vec<Option<PendingNode>> = (0..g.crates.len()).map(|_| None).collect();
+    for &ci in order {
+        let c = &g.crates[ci];
+        let mut remaining = usize::from(scripts[ci]);
+        for &(d, _) in &c.deps {
+            if let Some(dep) = &mut nodes[d] {
+                dep.users.push(ci);
+                remaining += 1;
+            }
+        }
+        if remaining == 0 { continue; }
+        let unit = crate::crates::CrateUnit {
+            name: c.name.clone(), src_path: c.src_path.clone(), edition: c.edition, features: c.features.clone(),
+            deps: c.deps.clone(), proc_macro: c.proc_macro, bin: c.bin, harness: c.harness, version: c.version.clone(),
+            registry: c.registry, build_script: c.build_script, host_only: c.host_only, host: None,
+        };
+        nodes[ci] = Some(PendingNode { unit, cfgs: g.cfgs[ci].clone(), checks: checks[ci], vars: g.env[ci].clone(),
+            delta: Default::default(), users: Vec::new(), remaining: remaining.into() });
+    }
+    nodes
+}
+
+fn script_completed(nodes: &[Option<PendingNode>], ci: usize, delta: &unitgraph::CrateScriptDelta,
+    mut publish: impl FnMut(usize, &PendingNode, Vec<String>, Vec<(String, String)>) -> Result<(), String>) -> Result<(), String> {
+    let Some(node) = &nodes[ci] else { return Err("unexpected build-script output".into()) };
+    if node.delta.set(delta.clone()).is_err() { return Err("duplicate build-script output".into()); }
+    let mut ready = vec![ci];
+    while let Some(k) = ready.pop() {
+        let node = nodes[k].as_ref().unwrap();
+        // The last script or dependency to arrive publishes exactly once.
+        if node.remaining.fetch_sub(1, Ordering::AcqRel) != 1 { continue; }
+        let mut vars = node.vars.clone();
+        let mut cfgs = node.cfgs.clone();
+        if let Some(delta) = node.delta.get() {
+            vars.extend_from_slice(&delta.env);
+            cfgs.extend_from_slice(&delta.cfgs);
+        }
+        publish(k, node, cfgs, vars)?;
+        ready.extend_from_slice(&node.users);
+    }
+    Ok(())
+}
+
+fn unlock_node(pool: &crate::preload::Pool, slots: &[usize], ci: usize, unit: &crate::crates::CrateUnit,
+    cfg: crate::cfg::CfgSet, vars: &[(String, String)], config: &[(String, String)]) -> Result<(), String> {
+    let node = crate::crates::CrateNode::target(unit, &cfg.set, vars);
+    let deps = unit.deps.iter().map(|(d, _)| pool.crate_env(slots[*d]).map(|e| e.node()))
+        .collect::<Option<Vec<_>>>().ok_or_else(|| format!("unresolved dependencies of `{}`", unit.name))?;
+    let env = std::sync::Arc::new(crate::crates::CrateEnv::new(&node, &deps, config)?);
+    pool.unlock_crate_with_env(slots[ci], cfg, Some(env));
+    Ok(())
+}
+
+/// The legacy image verifier and live-edit parser can still ask by name. Give them only
+/// unambiguous values. In particular a host unit must never replace a target's environment.
+fn legacy_boot_env(g: &unitgraph::Graph, envs: &[std::sync::Arc<crate::crates::CrateEnv>], pending: &[bool]) -> (Vec<bool>, bool) {
+    let mut by_name = std::collections::HashMap::new();
+    let mut unique = vec![true; g.crates.len()];
+    for (ci, c) in g.crates.iter().enumerate() {
+        let (first, shared) = by_name.entry(c.name.as_str()).or_insert((ci, true));
+        if ci != *first {
+            unique[ci] = false;
+            unique[*first] = false;
+            *shared &= envs[*first].vars().eq(envs[ci].vars());
+        }
+        *shared &= !pending.get(ci).copied().unwrap_or(false);
+    }
+    let mut ambiguous = false;
+    for (name, (first, shared)) in by_name {
+        ambiguous |= !unique[first] && !shared;
+        crate::crates::set_crate_env(name, if shared { g.env[first].clone() } else { Vec::new() });
+    }
+    (unique, ambiguous)
 }
 
 /// The preload recipe in load order, and the recipe index of each application crate.
@@ -1253,6 +1446,646 @@ fn warm_front(images: &crate::cache::FrontImages, sess: &std::sync::Arc<crate::S
 }
 
 
+use crate::cache::pool_runtime::desktop;
+
+// The runner's preflight finds and verifies the candidate once. The host
+// decision and the launch take the same one, with its pin, probe and stamps.
+static BOOT_CANDIDATE: relax_session::sync::Mutex<Option<desktop::Candidate>> = relax_session::sync::Mutex::new(None);
+
+/// The first present and a batch program's settle release this handoff.
+struct PendingPresentation {
+    boot: std::sync::Arc<desktop::Candidate>,
+    live: bool,
+    /// The launched Unit: its restored bodies count from the present on.
+    unit: usize,
+}
+
+static POOL_PRESENTED: relax_session::sync::Mutex<Option<PendingPresentation>> = relax_session::sync::Mutex::new(None);
+
+/// The launch links its program from the pool: the app presents within a few
+/// frames, and its host window opens without a load screen.
+static WARM_BOOT: AtomicBool = AtomicBool::new(false);
+/// Whether the linked program presents, as its seal says: 0 unknown, 1 no, 2 yes.
+static PRESENTS_HINT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn is_warm_boot() -> bool {
+    WARM_BOOT.load(Ordering::Acquire)
+}
+
+/// What a linked launch knows of `unitgraph::presents` before any crate folder is read.
+pub fn presents_hint() -> Option<bool> {
+    match PRESENTS_HINT.load(Ordering::Acquire) {
+        0 => None,
+        hint => Some(hint == 2),
+    }
+}
+
+/// The package's manifest folder and whether the program is hosted, from the
+/// pool. The candidate found stays for the next caller of the same launch.
+pub(crate) fn pool_preflight(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> Option<(String, bool)> {
+    // the candidate serves the whole run, past every compiler generation
+    let _kept = crate::zone_alloc::kept();
+    if std::env::var_os("RELAX_POOL_BACKEND").is_some_and(|v| v == "v1")
+        || !matches!(crate::cache::mode_from_env(&sess.options), Some(crate::cache::Mode::On)) { return None; }
+    let mut held = BOOT_CANDIDATE.lock().unwrap();
+    if !held.as_ref().is_some_and(|boot| boot.found_for(workspace, package, flags)) {
+        held.take();
+        *held = desktop::Candidate::find(workspace, package, flags, sess, true, None).inspect_err(|e| {
+            if sess.options.verbose { eprintln!("relax pool: {package} preflight failed ({e})"); }
+        }).ok()?;
+    }
+    let found = held.as_ref().and_then(|boot| {
+        let dir = boot.facts.crate_dirs.get(boot.facts.root as usize).map(|(_, dir)| dir.clone()).filter(|dir| !dir.is_empty())?;
+        let hal = boot.seal.profile_flags & desktop::WINDOW_HOST != 0;
+        if hal && MAIN_HOST.get().is_none() { return None; }
+        select_code_backend(&[], workspace, false).ok()?;
+        Some((dir, hal))
+    });
+    if found.is_none() { held.take(); }
+    found
+}
+
+/// The launch's part of the candidate handoff: the preflight's candidate when
+/// it is this session's, else one found now. With what its probe took.
+pub(crate) fn boot_candidate(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String])
+    -> Result<Option<desktop::Candidate>, String> {
+    let _kept = crate::zone_alloc::kept();
+    let probe = Instant::now();
+    let held = BOOT_CANDIDATE.lock().unwrap().take();
+    let preflight_ms = held.as_ref().map_or(0.0, |boot| boot.probe_ms);
+    let found = match held.and_then(|boot| boot.bind(workspace, package, flags, sess)) {
+        Some(boot) => Ok(Some(boot)),
+        None => desktop::Candidate::find(workspace, package, flags, sess, false, None),
+    };
+    jit::jit_obs().record_timing_ms(jit::ObsTiming::Probe, preflight_ms + probe.elapsed().as_secs_f64() * 1e3);
+    found
+}
+
+/// The linked launch gave way to a compile after its window began to open:
+/// the window is the compile's now, with its load screen.
+fn linked_window_to_compile() {
+    WARM_BOOT.store(false, Ordering::Release);
+    PRESENTS_HINT.store(0, Ordering::Release);
+    // (the compile's own open finds the window there)
+    if let Some(Ok(window)) = PENDING_WINDOW.lock().unwrap().take() { let _ = window.join(); }
+}
+
+/// The run presented, or settled without presenting: off its start, the
+/// launch's probe is stored, a live run's sources are snapshotted for their
+/// first edit, and the heaps are trimmed. Once the startup image is taken,
+/// its slots join the page's startup cohort.
+fn pool_presented() {
+    let Some(PendingPresentation { boot, live, unit }) = POOL_PRESENTED.lock().unwrap().take() else { return };
+    let _ = crate::run_threads::spawn("run-pool-pin", move || {
+        makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
+        // SAFETY: the run pins its Unit until all run threads exit.
+        unsafe { Unit::arm_restored_pool_counters(unit as *mut Unit); }
+        if let Err(e) = boot.release_probe() { verbose!("relax pool: {e}"); }
+        if live { boot.pin_sources_parallel(); }
+        crate::pack::release_resident();
+        crate::memstat::release_unused_heap_pages();
+        crate::memstat::print("pool source pins", &[]);
+        // SAFETY: run threads finish before the pinned unit is released.
+        unsafe { jit::pool_demand::startup_image_taken(RUN_UNIT) };
+    });
+}
+
+fn desktop_obs(barrier: &str) {
+    if std::env::var_os("RELAX_JIT_OBS").is_none() { return; }
+    let obs = jit::jit_obs();
+    let snapshot = obs.snapshot();
+    if snapshot.boot_path.is_none() { return; }
+    let (resolve, scripts, load) = {
+        let phases = PHASES.lock().unwrap();
+        let count = |prefix: &str| phases.iter().filter(|(phase, _)| phase.starts_with(prefix)).count();
+        (count("unit graph"), count("build scripts"), count("load+parse"))
+    };
+    eprintln!("[jit-obs] desktop barrier={barrier} resolve={resolve} build_scripts={scripts} loading_crates={load} frontend_hydrations={}", snapshot.counters.frontend_starts);
+    obs.emit(barrier);
+}
+
+/// An error is a cold miss up to the linker's commit. After that the unit
+/// owns live TLS and entry must succeed or end this run.
+fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str,
+    flags: &[String], args: &[Vec<u8>], register_run_exit: impl FnOnce(&Unit)) -> Result<Option<i32>, String> {
+    let ms = crate::clock::ms_since_process_start;
+    let driver = ms();
+    let Some(boot) = boot_candidate(sess, workspace, package, flags)? else { return Ok(None) };
+    crate::tui::linking_cache(true);
+    let hal = boot.seal.profile_flags & desktop::WINDOW_HOST != 0;
+    if hal && MAIN_HOST.get().is_some() && !HOSTED_RUN.load(Ordering::Acquire) { return Ok(None); }
+    let candidate = ms();
+    let facts = &boot.facts;
+    let root = facts.root;
+    let (name, dir) = facts.crate_dirs.get(root as usize).ok_or("missing root crate")?;
+    let platform = boot.seal.profile_flags & desktop::PRESENTS != 0;
+    if hal {
+        // Opening the GPU device overlaps arming the watch and linking. On a
+        // changed input the window becomes the cold compile's, as on a link miss.
+        PRESENTS_HINT.store(1 + platform as u8, Ordering::Release);
+        WARM_BOOT.store(true, Ordering::Release);
+        open_window(package, dir);
+    }
+    let opened = ms();
+    let linked = boot.launch_with(sess, || {
+        let arming = ms();
+        let watch = if sess.options.live {
+            Some(crate::reload::watch_events::PoolWatch::for_startup(&boot.files)?)
+        } else { None };
+        let armed = ms();
+        // Always recheck before committing the launch. A deferred native
+        // stream also reconciles against these inputs as soon as it starts.
+        let recheck = Instant::now();
+        let current = boot.recheck();
+        jit::jit_obs().record_timing_ms(jit::ObsTiming::Probe, recheck.elapsed().as_secs_f64() * 1e3);
+        current.map_err(|e| format!("inputs changed after preflight: {e:?}"))?;
+        let verified = ms();
+        let native = match native_receipt() {
+            None => None,
+            Some(path) => {
+                let lib = crate::native::read_receipt(path).ok_or("missing native receipt")?.lib;
+                if lib.as_ref().is_some_and(|lib| !sess.options.allow_c || !boot.files.iter().any(|w| w.path == lib.path)) {
+                    return Err("unproved native library".into());
+                }
+                lib
+            }
+        };
+        let mut pointers = Vec::new();
+        let (_, missing, _) = link_libraries(&facts.link_libs, &facts.link_search, native.as_ref(), Vec::new(), |_, handle| {
+            if let Some((slots, names, _)) = native_stubs(handle) {
+                pointers.extend((0..names.len()).map(|i| slots + i * 8));
+            }
+            Ok(NativeCallbacks::default())
+        })?;
+        if pointers.len() != boot.native_callback_count() { return Err("changed native callback table".into()); }
+        if !missing.is_empty() { return Err(format!("missing link libraries: {missing:?}")); }
+        verbose!("relax pool: launch at ms driver={driver:.1} candidate={candidate:.1} opened={opened:.1} arming={arming:.1} watch={armed:.1} verified={verified:.1} link={:.1}", ms());
+        Ok((pointers, watch))
+    });
+    let (out, (pointers, watch)) = match linked {
+        Ok(linked) => linked,
+        Err(e) => {
+            if hal { linked_window_to_compile(); }
+            return Err(e);
+        }
+    };
+    let linked = ms();
+    let allocator = boot.allocator_entries(&out);
+    drop(out.order);
+    crate::provided::adopt_verdicts(&facts.provided);
+    crate::crates::set_config_env(facts.config.clone());
+    let vars = facts.env.clone();
+    *ROOT_DIR.lock().unwrap() = format!("{name} {dir}");
+    *APP_DIRS.lock().unwrap() = vec![dir.into()];
+    *CRATE_DIRS.lock().unwrap() = facts.crate_dirs.clone();
+    let u = Box::leak(out.unit);
+    // SAFETY: snapshot the private unit before publishing any callback or
+    // global pointer. The run pins it until all run threads exit.
+    let prelink = unsafe { jit::pool_demand::prepare_startup_prelink(u, &out.callbacks) };
+    if !pointers.is_empty() {
+        let mut owners = SLOT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        for (ptr, &slot) in pointers.into_iter().zip(&out.callbacks) {
+            // SAFETY: this is a slot of the checked library's live table.
+            // Every callback is a compulsory root validated before commit.
+            unsafe { (*(ptr as *const AtomicU64)).store(u.entry(slot), Ordering::Release) };
+            owners.push((ptr, None, crate::program::NO_DEF));
+        }
+    }
+    let up = u as *mut Unit;
+    crate::syms::set_unit(up);
+    jit::set_program_args(args.to_vec());
+    crate::layout::set_root_crate(root);
+    crate::layout::LIVE_SESSION.store(sess.options.live, Ordering::Release);
+    // SAFETY: this run owns the leaked Unit until all of its threads exit.
+    unsafe {
+        RUN_UNIT = up;
+        jit::set_runtime_unit(up);
+        std::env::set_var("RELAX_CACHE_STATE", "warm");
+    }
+    let files = boot.files.clone();
+    let gate = std::sync::Arc::downgrade(&u.hydrate);
+    let addr = up as usize;
+    let session = sess.clone();
+    let boot = std::sync::Arc::new(boot);
+    *POOL_PRESENTED.lock().unwrap() = Some(PendingPresentation { boot: boot.clone(), live: sess.options.live, unit: addr });
+    u.hydrate.set_on_urgent(Box::new(move || {
+        let Some(gate) = gate.upgrade() else { return };
+        let (boot, session, worker) = (boot.clone(), session.clone(), gate.clone());
+        if let Err(e) = crate::run_threads::spawn("run-pool-restore", move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: run threads finish before the pinned unit is released.
+                unsafe { boot.hydrate(&session, addr as *mut Unit, &worker) }
+            })).unwrap_or_else(|p| Err(format!("CodeDB restore panicked: {}", jit::panic_diagnostic(&*p))));
+            match restored {
+                Ok(live) => {
+                    *POOL_SESSION.lock().unwrap() = Some(live);
+                    // The later event owns counter installation. A demand
+                    // before first present must not arm the entire image.
+                    if POOL_PRESENTED.lock().unwrap().is_some() { return; }
+                    // SAFETY: this restore worker still pins the running Unit.
+                    unsafe { Unit::arm_restored_pool_counters(addr as *mut Unit); }
+                }
+                Err(e) => {
+                    worker.mark_failed(e.clone());
+                    eprintln!("relax: CodeDB restore failed: {e}");
+                }
+            }
+        }) { gate.mark_failed(e.to_string()); }
+    }));
+    register_run_exit(u);
+    let hydrate = u.hydrate.clone();
+    if let Some(watch) = watch {
+        // SAFETY: the run pins its Unit until all run threads exit.
+        if let Err(e) = unsafe { watch.start_live(files, hydrate.clone(), addr) } {
+            eprintln!("relax: {e}");
+            return Ok(Some(1));
+        }
+    }
+    relax_codegen::warm::classify(true);
+    crate::run_state::emit(crate::run_state::Event::Warm { domain: None, warm: true });
+    crate::first_frame::classified(true);
+    jit::prelinked_start();
+    jit::live_needs_present(platform);
+    jit::startup_main(platform);
+    crate::mainprof::start();
+    MAIN_START_WALL.store(jit::wall_ns(), Ordering::Relaxed);
+    start_monitor(&sess.runtime, &sess.options, hydrate);
+    jit::start_cpu_budget();
+    // Link startup calls while the window finishes opening. Keep the
+    // immutable index resident through this pass. The worker and first
+    // present both return its pages after their last startup reads.
+    if let Some(task) = prelink {
+        if let Err(e) = crate::run_threads::spawn("run-pool-prelink", task) {
+            eprintln!("relax pool: startup bodies remain on demand ({e})");
+        }
+    }
+    let started = ms();
+    if hal {
+        // (it opened beside the link)
+        if let Err(e) = finish_window() {
+            eprintln!("relax: {e}");
+            crate::first_frame::no_window(package, &e);
+            return Ok(Some(1));
+        }
+    }
+    enter_program(package, workspace, &runtime_env(&vars), None, false);
+    crate::zone_alloc::compiler_hand_back_idle();
+    desktop_obs("entry");
+    crate::memstat::print("pool entry", &[]);
+    verbose!("relax pool: launch at ms linked={linked:.1} monitors={started:.1} handoff={:.1}", ms());
+    if hal && HAL_RUN.load(Ordering::Acquire) {
+        if platform { crate::first_frame::arm(package); }
+        let slots = jit::BootSlots { main: out.main, lang: out.lang, ctors: out.ctors };
+        let spec = crate::domain::AppSpec { package: package.into(), cargo_flags: flags.to_vec(), argv: Some(args.to_vec()), ..Default::default() };
+        return Ok(Some(match start_hosted(spec, Handoff::Linked { root, slots, allocator }) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("relax: {e}"); 1 }
+        }));
+    }
+    crate::hot_failure::restored();
+    boot_over();
+    // SAFETY: the receiver checked every slot against the pinned image.
+    Ok(Some(match unsafe { crate::domain::run_boot_entry_slots(up, package, root, &out.ctors, out.main, out.lang) } {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("relax: {e}"); 101 }
+    }))
+}
+
+/// The program's main starts now. A hosted app's domain says so again at its entry
+/// (`first_frame::main_entered`): the host's hand-off before it is the run's time, not main's.
+pub(crate) fn note_main_start() {
+    MAIN_START_MS.store(crate::clock::ms_since_start() as u64, Ordering::Relaxed);
+    crate::boot_stats::main_called();
+    // SAFETY: as in enter_program, the run's own variable; Rust's readers take the env lock.
+    unsafe { std::env::set_var("RELAX_MAIN_MS", crate::clock::ms_since_process_start().to_string()) };
+}
+
+fn enter_program(package: &str, workspace: &str, program_env: &[(String, String)], program_dir: Option<&str>, live_tests: bool) {
+    let main_ms = crate::clock::ms_since_start();
+    note_main_start();
+    crate::tui::compiling();
+    // cargo's run-time environment of the target (program_env), and a test's folder; a test's
+    // later look for its workspace still finds the one it was started in
+    if program_dir.is_some() { crate::dirs::set_workspace_dir(workspace.to_owned()); }
+    // a run whose host built with a handed build environment (a test's package binary, this
+    // program again): the program gets the environment it was started with, in this process's
+    // environment, so a C library's getenv and a shell it starts read that one (relax-base
+    // progenv.rs BUILD_ENV, relax issue 168)
+    if let Some(start) = crate::progenv::program_start() {
+        crate::crates::set_program_start_env(start);
+    }
+    crate::crates::set_program_env(program_env, program_dir);
+    unsafe {
+        std::env::set_var("RELAX_STARTUP_T0", crate::clock::process_start_epoch().to_string());
+        if silent() && !live_tests {
+            std::env::remove_var("RELAX_PACKAGE");
+        } else {
+            std::env::set_var("RELAX_PACKAGE", package);
+        }
+    }
+    if !silent() {
+        verbose!("relax: boot done, calling main (t={:.0} ms)", main_ms);
+    }
+    report("main", "");
+}
+
+/// Only a physical checkout can own executable code. A folder mount has a
+/// physical owner, but a store label does not identify a trusted checkout.
+pub(crate) fn desktop_pool_root(workspace: &str, create: bool) -> std::io::Result<std::path::PathBuf> {
+    crate::dirs::pool_root(&crate::dirs::cache_dir(), &desktop_checkout(workspace)?, create)
+}
+
+/// The folder on disk of the checkout a run in `workspace` builds.
+fn desktop_checkout(workspace: &str) -> std::io::Result<std::path::PathBuf> {
+    if crate::vfs::in_store(workspace) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no physical checkout for the JIT pool"));
+    }
+    let folder = crate::vfs::folder_path(workspace).unwrap_or_else(|| workspace.into());
+    // (a run from a folder of the checkout is the checkout's)
+    Ok(folder.to_str().and_then(|f| crate::resolve::find_root(f).ok()).map_or(folder, std::path::PathBuf::from))
+}
+
+/// Selects the code backend of a run of `args`: the pool of the checkout it builds, unless the pool
+/// refuses that checkout. Not for a check or a query, which run no program. Err: usage.
+fn select_code_backend(args: &[String], workspace: &str, verbose: bool) -> Result<(), String> {
+    if args.iter().take_while(|a| a.starts_with("--")).any(|a| matches!(a.as_str(), "--check" | "--watch" | "--entry" | "--exports")) { return Ok(()); }
+    crate::cache::PoolBackendMode::select_for_run(|| match desktop_pool_root(workspace, false) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            if verbose { eprintln!("relax pool: refused for this checkout ({e}): this run uses the cache of v1"); }
+            Err(e)
+        }
+        _ => Ok(()),
+    }).map(|_| ())
+}
+
+/// A program's caches as its boot opens them.
+struct BootCache {
+    cache: Result<crate::cache::Cache, String>,
+    /// the run's publications in its checkout's pool; None: it runs on v1, or stores nothing
+    pool: Option<std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>>,
+    /// the #[global_allocator] the open resolved
+    global_allocator: Option<DefId>,
+}
+
+/// The program's disk cache, from what it reads of the program and its types only. `pool`: the
+/// workspace and launch of a run whose code is in its checkout's pool.
+fn open_boot_cache(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, provided: &[(u32, crate::provided::ProvidedCrate)],
+    collected: Option<&crate::cache::CollectedCache>, mode: crate::cache::Mode, root_crate: u32,
+    pool: Option<(&str, crate::cache::pool_runtime::DesktopLaunch<'_>)>, pending: Option<crate::cache::PendingDigests>) -> BootCache {
+    let _mem = crate::memstat::tag(crate::memstat::Tag::CacheLoad);
+    let from = crate::cache::OpenFrom::from_boot(prog, tcx, provided, collected);
+    let mut run = None;
+    let global_allocator = from.global_allocator;
+    let cache = if pool.is_some() {
+        crate::cache::Cache::open_pool_from(from, mode, pending)
+    } else {
+        crate::cache::Cache::open_from(&from, mode, crate::dirs::relax_dir(), collected)
+    }.map(|mut c| {
+        if let Some((workspace, launch)) = pool {
+            let t = Instant::now();
+            match desktop_checkout(workspace).map_err(|e| e.to_string())
+                .and_then(|checkout| crate::cache::pool_runtime::attach_desktop(&mut c, &checkout, prog, &launch)) {
+                Ok(attached) => run = attached,
+                Err(e) => verbose!("relax pool: off ({e})"),
+            }
+            verbose!("relax pool: {} in {:.1} ms", c.stores_line(), t.elapsed().as_secs_f64() * 1e3);
+        } else {
+            c.load_manifest(root_crate);
+        }
+        c
+    });
+    BootCache { cache, pool: run, global_allocator }
+}
+
+/// BootCache::pool, once the cache is the unit's.
+static POOL_SESSION: relax_session::sync::Mutex<Option<std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>>> = relax_session::sync::Mutex::new(None);
+
+fn pool_session() -> Option<std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>> {
+    POOL_SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolWrite {
+    Periodic,
+    /// An early desktop record or its one settled promotion. A quit can
+    /// take over until the owner actually begins the snapshot.
+    Startup,
+    /// A quit or self-spawn must wait for any active publication.
+    Required,
+}
+
+/// Stores in the checkout's pool what this run compiled since its last write. The owner only takes the
+/// snapshot, and the store as it was written; at the run's end it is the caller, and the write
+/// runs on it.
+fn store_in_pool(kind: PoolWrite) {
+    let Some(session) = pool_session() else { return };
+    if let Some(r) = session.recording.get() {
+        if kind == PoolWrite::Required { r.wait(); }
+        if r.pending() { return; }
+    }
+    let recording = session.recording.get().is_some();
+    let canceled = || kind == PoolWrite::Startup && (jit::QUIT_SEEN.load(Ordering::Acquire) || crate::run_threads::ending());
+    if canceled() { return; }
+    if kind == PoolWrite::Periodic && (!jit::manifest_window_closed() || if recording { session.published() } else { !session.due() }) { return; }
+    let up = unsafe { RUN_UNIT };
+    if up.is_null() { return; }
+    // Drain in small turns while the program can still need the owner.
+    // The final on-owner flush picks up only the concurrent installs.
+    if !crate::owner::is_owner() { jit::drain_queued_records(); }
+    if canceled() { return; }
+    let t = Instant::now();
+    let write = session.snapshot_on_owner(kind == PoolWrite::Required, || {
+        if canceled() { return Ok(None); }
+        // SAFETY: the owner serializes the whole capture, including at exit.
+        // No borrow of the unit survives a busy writer or an idle wait.
+        let u = unsafe { &mut *up };
+        if recording {
+            session.prepare_callbacks(u);
+            session.write_progress.fetch_add(1, Ordering::Relaxed);
+        }
+        u.flush_cache_records();
+        let Some(cache) = u.cache.as_mut() else { return Ok(None) };
+        let Some(guard) = session.try_snapshot(cache)? else { return Ok(None) };
+        Ok(Some((guard, (recording || session.upgrading()).then(|| session.prepare_desktop(u)))))
+    });
+    let held = t.elapsed().as_secs_f64() * 1e3;
+    let Some((mut write, image)) = write else { return };
+    session.write_progress.fetch_add(1, Ordering::Relaxed);
+    let t = Instant::now();
+    let stored = match image {
+        Some(image) => image.and_then(|pending| pending.finish()).and_then(|image| session.publish_desktop(image)),
+        None => write.store(),
+    };
+    let wrote = t.elapsed().as_secs_f64() * 1e3;
+    session.write_progress.fetch_add(1, Ordering::Relaxed);
+    match &stored {
+        Ok(n) => verbose!("relax pool: stored, {n} bodies (snapshot {held:.1} ms, write {wrote:.1} ms)"),
+        Err(e) => verbose!("relax pool: not stored ({e}); the next write has it again (snapshot {held:.1} ms, write {wrote:.1} ms)"),
+    }
+    if recording || session.upgrading() || kind != PoolWrite::Periodic || stored.is_err() { return; }
+    if let Some((stores, batch)) = write.reopened() {
+        crate::owner::call(crate::owner::Class::Program, || {
+            if let Some(c) = unsafe { &*up }.cache.as_ref() { unsafe { &mut *c.get() }.reopen_stores(stores, batch); }
+        });
+    }
+}
+
+/// The files this run's writes replaced in its checkout's pool, and what killed runs left in it,
+/// go with the run.
+fn sweep_pool() {
+    let Some(session) = pool_session().filter(|s| s.published()) else { return };
+    let t = Instant::now();
+    match session.sweep() {
+        Ok(bytes) => verbose!("relax pool: swept {bytes} bytes in {:.1} ms", t.elapsed().as_secs_f64() * 1e3),
+        Err(e) => verbose!("relax pool: not swept ({e})"),
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod desktop_pool_tests {
+    use super::*;
+    use crate::cache::{PoolBackendMode, pool_gc::GcPolicy, pool_pack::{MergeBatch, digest, tests::*},
+        pool_publish::{PublishRequest, PublishOutcome}};
+    use relax_pool_wire::{NeverCancel, PoolFile, PoolFileKind, PoolReader, SourceFence, TierRank};
+
+    pub(crate) struct Checkout(pub std::path::PathBuf);
+
+    impl Checkout {
+        pub(crate) fn new() -> Self {
+            let path = std::env::temp_dir().canonicalize().unwrap().join(format!("relax-desktop-{:x}", crate::pack::nonce()));
+            crate::pack::ensure_private_dir(&path).unwrap();
+            std::env::set_var("MAKEPAD_JIT_CACHE_DIR", path.join("isolated"));
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &str { self.0.to_str().unwrap() }
+    }
+
+    impl Drop for Checkout {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn desktop_pool_preflight_keeps_launch_features_separate_from_runtime_flags() {
+        for option in ["--ahead", "--quiet"] {
+            let args = ["--report-to", "sample.report", option, "sample", "--no-default-features", "--features", "standalone",
+                "--", "--remote"].map(str::to_owned);
+            let HostedArgs::Resolve { package, flags, .. } = hosted_args(&args) else { panic!("no package to probe") };
+            assert_eq!(package, "sample");
+            assert_eq!(flags, ["--no-default-features", "--features", "standalone"]);
+        }
+    }
+
+    #[test]
+    fn desktop_pool_preflight_prefers_the_workspace_std_unless_given_one() {
+        isolated_test!(desktop_pool_preflight_prefers_the_workspace_std_unless_given_one);
+        let checkout = Checkout::new();
+        let workspace = checkout.0.join("apps");
+        let std = checkout.0.join("libs/relax/compiler/std");
+        std::fs::create_dir_all(std.join("std")).unwrap();
+        std::fs::write(std.join("std/lib.rs"), "").unwrap();
+        std::env::remove_var("RELAX_STD");
+        checkout_std_env(workspace.to_str().unwrap());
+        assert_eq!(crate::std_dir(), std.to_str().unwrap());
+        std::env::set_var("RELAX_STD", checkout.path());
+        checkout_std_env(workspace.to_str().unwrap());
+        assert_eq!(crate::std_dir(), checkout.path());
+    }
+
+    #[test]
+    fn desktop_runs_select_the_pool_of_a_checkout_it_trusts() {
+        isolated_test!(desktop_runs_select_the_pool_of_a_checkout_it_trusts);
+        let checkout = Checkout::new();
+        let selected = |args: &[&str]| {
+            PoolBackendMode::select_for_tests(PoolBackendMode::LegacyV1);
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            select_code_backend(&args, checkout.path(), false).map(|()| PoolBackendMode::selected())
+        };
+        std::env::remove_var("RELAX_POOL_BACKEND");
+        for args in [&["app"][..], &["--ahead=balanced", "app"], &["--harness", "app"], &["app", "--", "--check"]] {
+            assert_eq!(selected(args), Ok(PoolBackendMode::PoolV2), "{args:?}");
+        }
+        for args in [&["--check", "app"][..], &["--entry", "app::f", "app"]] {
+            assert_eq!(selected(args), Ok(PoolBackendMode::LegacyV1), "{args:?}");
+        }
+        for (backend, mode) in [("v1", PoolBackendMode::LegacyV1), ("v2", PoolBackendMode::PoolV2), ("", PoolBackendMode::PoolV2)] {
+            std::env::set_var("RELAX_POOL_BACKEND", backend);
+            assert_eq!(selected(&["app"]), Ok(mode), "{backend}");
+        }
+        std::env::set_var("RELAX_POOL_BACKEND", "v3");
+        assert!(selected(&["app"]).is_err_and(|e| e.contains("v3")));
+        std::env::remove_var("RELAX_POOL_BACKEND");
+        assert!(!checkout.0.join("isolated").exists(), "a selection writes nothing");
+        // a checkout others can write owns no executable code, whether the pool is asked for or not
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&checkout.0, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(selected(&["app"]), Ok(PoolBackendMode::LegacyV1));
+        std::env::set_var("RELAX_POOL_BACKEND", "v2");
+        assert_eq!(selected(&["app"]), Ok(PoolBackendMode::LegacyV1));
+        std::env::remove_var("RELAX_POOL_BACKEND");
+        std::fs::set_permissions(&checkout.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // coverage counts in bodies no pool holds
+        assert_eq!(selected(&["app"]), Ok(PoolBackendMode::PoolV2));
+        let prog = crate::program::Program::new(&std::sync::Arc::new(crate::Session::default()));
+        assert_eq!(PoolBackendMode::of(&prog), PoolBackendMode::PoolV2);
+        crate::coverage::enable();
+        assert_eq!(PoolBackendMode::of(&prog), PoolBackendMode::LegacyV1);
+    }
+
+    #[test]
+    fn desktop_pool_two_writers_and_scoped_clear_with_a_cold_reader() {
+        isolated_test!(desktop_pool_two_writers_and_scoped_clear_with_a_cold_reader);
+        fn committed<T: std::fmt::Debug>(outcome: PublishOutcome<T>) -> T {
+            match outcome {
+                PublishOutcome::Committed(value) => value,
+                other => panic!("pool operation failed: {other:?}"),
+            }
+        }
+        let checkout = Checkout::new();
+        let root = desktop_pool_root(checkout.path(), true).unwrap();
+        assert!(root.starts_with(checkout.0.join("isolated/code")));
+        assert_eq!(desktop_pool_root(checkout.path(), false).unwrap(), root);
+        let other = checkout.0.join("other");
+        crate::pack::ensure_private_dir(&other).unwrap();
+        for create in [false, true] {
+            assert_eq!(desktop_pool_root(other.to_str().unwrap(), create).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let pool = crate::store::desktop_pool(&root).unwrap();
+        let request = || PublishRequest { source: SourceFence::default(), overlay_gen: 0, attempts: 4, cancel: &NeverCancel };
+        let writers = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for app in [1, 2] {
+                let pool = crate::store::desktop_pool(&root).unwrap();
+                let writers = &writers;
+                scope.spawn(move || {
+                    let mut bodies = Bodies::default();
+                    bodies.add(app, shared_cert(app, 1), TierRank::O1, 900);
+                    let batch = MergeBatch { apps: vec![install(app, &[app], 1, &[])], functions: bodies.candidates(), data: vec![] };
+                    writers.wait();
+                    committed(pool.publish_promotion(request(), &batch, &mut prove_fixture, &small_goals()));
+                });
+            }
+        });
+        let (_, model) = check_closure(&*pool);
+        assert_eq!(model.apps.len(), 2);
+        let id = model.functions[&(family(1), shared_cert(1, 1))].locator.pack_id;
+        let file = PoolFile { kind: PoolFileKind::Pack, id };
+        let lease = pool.pin_generation().unwrap().unwrap();
+        committed(pool.retire_app(request(), key(1)));
+        committed(pool.retire_previous(request()));
+        let sweep = || committed(pool.run_gc_and_compact(request(), &GcPolicy { sweep: true, measure_dead: false }, None));
+        assert!(sweep().files.leased_pinned_bytes >= model.packs[&id].file_len);
+        let mut bytes = vec![0; model.packs[&id].file_len as usize];
+        lease.read_at(file, 0, &mut bytes).unwrap();
+        assert_eq!(digest(&bytes), model.packs[&id].sha256);
+        drop(lease);
+        assert!(sweep().files.removed.contains(&file));
+        let (_, retained) = check_closure(&*pool);
+        assert_eq!(retained.apps.keys().copied().collect::<Vec<_>>(), [key(2)]);
+    }
+}
+
 /// The cold start's one line: why the disk cache did not give a warm start, by level -- the
 /// front (the resolved program: `restore_collected`'s refusal), the crates' code stores (each
 /// store's name holds its crate's key: a missing one is a key that changed) and the startup
@@ -1279,6 +2112,15 @@ fn cold_start_line(c: &crate::cache::Cache, crates: usize, restored: usize, fron
         why.push("the front records were not all restored".to_string());
     }
     format!("relax cache: cold start: {}", why.join("; "))
+}
+
+/// Select once, before a checkout's first pool probe. Build scripts and their
+/// children inherit the same source tree even with a separate target dir.
+fn checkout_std_env(workspace: &str) {
+    if std::env::var_os("RELAX_STD").is_some() { return; }
+    if let Some(dir) = crate::std_candidates(Some(workspace)).into_iter().find(|c| std::path::Path::new(c).join("std/lib.rs").exists()) {
+        std::env::set_var("RELAX_STD", dir);
+    }
 }
 
 /// std's folder in one spelling, its canonical one, set back at the loader's start, after the
@@ -1407,7 +2249,7 @@ pub fn cmd_run_harness_in_process(sess: &std::sync::Arc<crate::Session>, args: &
     crate::run_end::leftovers::mark();
     let start = std::time::Instant::now();
     start_console(args);
-    let code = cmd_run_inner(sess, args, None, Some(&argv));
+    let code = cmd_run_inner(sess, args, None, Invocation::Harness(&argv));
     run_ended(code, false, args, start)
 }
 
@@ -1428,8 +2270,257 @@ pub(crate) fn program_words(argv: Option<&[Vec<u8>]>, process: Vec<Vec<u8>>) -> 
     line.iter().position(|a| a == b"--").map_or_else(Vec::new, |d| line[d + 1..].to_vec())
 }
 
-/// `argv`: the run's command line in place of this process's (an in-process harness run).
-fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session: Option<&mut Option<crate::serve::Session>>, argv: Option<&[Vec<u8>]>) -> i32 {
+enum Invocation<'a> {
+    Run,
+    Harness(&'a [Vec<u8>]),
+    Precompile,
+}
+
+/// Share resolution, options and the desktop seal with a live boot. Never
+/// enter the main-thread host or the running program's shutdown sequence.
+/// A pass the sources moved under (a land, an edit) ends as a restart in place ends a run, and
+/// the next pass builds the edited sources: it adopts every checkpointed body that still verifies,
+/// so only the changed crates compile again.
+pub(crate) fn cmd_precompile(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
+    *O3_LINES.lock().unwrap() = O3Lines { retries: SOURCE_RETRIES, ..O3Lines::new() };
+    let code = loop {
+        let code = cmd_run_inner(sess, args, None, Invocation::Precompile);
+        let Some(why) = O3_LINES.lock().unwrap().next_pass(crate::clock::ms_since_start().round() as u64) else { break code };
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!("makepad precompile: sources updated ({why}): incrementally recompiling changed crates");
+        }
+        report("phase", "Sources updated — incrementally recompiling changed crates...");
+        // SAFETY: the pass retired its own unit (DesktopCompiler) and no program code ran. Its
+        // threads and statics end as a restart in place ends them; the next pass boots afresh.
+        let ended = unsafe { crate::run_end::end(std::ptr::null_mut(), std::time::Duration::ZERO) };
+        if !ended.stayed.is_empty() { eprintln!("makepad precompile: threads of the last pass stayed: {:?}", ended.stayed); }
+    };
+    relax_codegen::fncost::flush();
+    code
+}
+
+/// How often one `makepad precompile` starts again over sources that moved under a pass.
+const SOURCE_RETRIES: u32 = 3;
+
+/// The O3 lines of one `makepad precompile` across its passes (cmd_precompile): a reader of the
+/// report (the Runner) sees counts and times that never go back, and after `o3_publish` only the
+/// `o3_done` of the same counts. A run's end leaves it, as it leaves REPORT_FILE.
+static O3_LINES: relax_session::sync::Mutex<O3Lines> = relax_session::sync::Mutex::new(O3Lines::new());
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct O3Line {
+    built: u64,
+    reached: u64,
+    lower: u64,
+    /// of `built`, the bodies linked from the cache (an earlier pass or run compiled them)
+    reused: u64,
+    publishing: bool,
+}
+
+struct O3Lines {
+    last: Option<O3Line>,
+    /// When the last pass handed over, and the command's elapsed ms then: one clock for all passes.
+    carried: Option<(Instant, u64)>,
+    retries: u32,
+    /// Why the pass that just failed starts again.
+    moved: Option<String>,
+}
+
+impl O3Lines {
+    const fn new() -> Self { Self { last: None, carried: None, retries: 0, moved: None } }
+
+    fn elapsed(&self, pass_ms: u64) -> u64 {
+        self.carried.map_or(pass_ms, |(at, ms)| ms + at.elapsed().as_millis() as u64)
+    }
+
+    /// The line for `kind`, or None for one that would take back a count already reported. The
+    /// counts of a pass after a move start low again; its lines resume once they pass the last
+    /// ones. Publication is never held back.
+    fn line(&mut self, kind: &str, built: u64, reached: u64, lower: u64, pass_ms: u64, workers: usize, reused: u64) -> Option<String> {
+        let next = O3Line { built, reached, lower, reused, publishing: kind == "o3_publish" };
+        let resumes = match self.last {
+            None => true,
+            Some(last) if last.publishing => kind == "o3_done" && (built, reached, lower, reused) == (last.built, last.reached, last.lower, last.reused),
+            Some(last) => built >= last.built && reached >= last.reached && lower >= last.lower && reused >= last.reused,
+        };
+        if !resumes && kind != "o3_done" { return None; }
+        self.last = Some(next);
+        Some(format!("{kind}\t{built}\t{reached}\t{lower}\t{}\t{workers}\t{reused}\n", self.elapsed(pass_ms)))
+    }
+
+    /// The failed pass starts again when it has a retry left.
+    fn retry(&mut self, why: &str) -> bool {
+        if self.retries == 0 { return false; }
+        self.retries -= 1;
+        self.moved = Some(why.into());
+        true
+    }
+
+    /// Why the pass that ended at `pass_ms` starts again, if it does.
+    fn next_pass(&mut self, pass_ms: u64) -> Option<String> {
+        let why = self.moved.take()?;
+        self.carried = Some((Instant::now(), self.elapsed(pass_ms)));
+        Some(why)
+    }
+}
+
+/// The precompiler owns its unit, including on an early compiler error.
+struct DesktopCompiler(Box<Unit>);
+
+impl Drop for DesktopCompiler {
+    fn drop(&mut self) {
+        // SAFETY: the scoped workers have joined. No program code ever ran.
+        unsafe { jit::retire_unit(self.0.as_mut()); }
+    }
+}
+
+/// `{kind}\t{built}\t{reached}\t{lower}\t{ms}\t{workers}\t{reused}`: `built` counts the O3 bodies
+/// compiled and those linked from the cache, `reused` the latter.
+fn report_precompile(kind: &str, built: u64, reached: u64, lower: u64, ms: u64, workers: usize, reused: u64) {
+    use std::io::Write;
+    let Some(line) = O3_LINES.lock().unwrap().line(kind, built, reached, lower, ms, workers, reused) else { return };
+    if let Some(file) = REPORT_FILE.lock().unwrap().as_mut() {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn precompile_desktop(mut unit: DesktopCompiler, pool: &std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>,
+    write: desktop::DesktopWrite, settled: Option<u64>, force: bool) -> Result<(), String> {
+    // The standalone compiler can finish the current immutable pack on
+    // SIGINT or SIGTERM. A forced exit leaves the last durable checkpoint.
+    crate::serve_os::signals();
+    let interrupted = || if crate::serve_os::STOP.load(Ordering::Acquire) { Err("precompile interrupted") } else { Ok(false) };
+    let u = unit.0.as_mut();
+    let workers = u.session.runtime.parse_jobs.min(makepad_cpu_budget::cores() as usize).max(1);
+    let t = Instant::now();
+    u.tcx.check_coherence(&u.prog);
+    // Overlap queries report through the session, orphan checks through
+    // the type context. Neither can be deferred past sibling adoption.
+    u.flush_query_errors(false);
+    if let Some(error) = u.tcx.errors.first().or_else(|| u.errors.first()) { return Err(error.clone()); }
+    if settled.is_some() {
+        u.tcx.queries.retire_resolutions();
+        u.tcx.retain_precompile_checks(&u.prog);
+    }
+    let (recorder, mut roots, recording) = write.precompile(settled)?;
+    let mut recording = Some(recording);
+    phase("desktop CodeDB inputs", t);
+    pool.begin_precompile(&recorder, u, &roots, force)?;
+    // SAFETY: the boot owns the pinned unit until all workers join. Name it for
+    // the owner drain of constants requested by off-owner lowering.
+    unsafe { jit::set_runtime_unit(u); }
+    let walk = jit::cache_target::DesktopWalk::new(u, &recorder);
+    let mut o3 = 0;
+    let mut reused = 0;
+    let mut fallback = 0;
+    let last = std::sync::Mutex::new((0, 0, 0, 0));
+    let emit = |kind: &str, built: u64, reached: u64, lower: u64, reused: u64| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = crate::clock::ms_since_start().round() as u64;
+        // The callbacks can complete out of order on different workers.
+        if kind == "o3" && last.1 + last.2 > 0 && (built < last.1 || lower < last.2 || reused < last.3 || ms.saturating_sub(last.0) < 100) { return; }
+        *last = (ms, built, lower, reused);
+        report_precompile(kind, built, reached, lower, ms, workers, reused);
+    };
+    report("phase", "Compiling O3");
+    let t = Instant::now();
+    let mut pending = loop {
+        // SAFETY: the boot owns the pinned unit and joins all workers before
+        // freezing the image. No runtime was entered and no live edits exist.
+        let (built, _) = unsafe {
+            jit::try_precompile_o3_parallel_into(u, &roots, workers, &interrupted, &|p| {
+                emit("o3", o3 + p.compiled_o3 + p.linked_from_cache, o3 + fallback + p.total, fallback + p.compiled_fallback, reused + p.linked_from_cache);
+            }, Some(&walk))?
+        };
+        if let Some(recording) = recording.take() { recording.finish()?; }
+        if built.visited == 0 || built.compiled_o3 + built.compiled_fallback + built.linked_from_cache != built.visited {
+            return Err("unresolved desktop pool bindings".into());
+        }
+        o3 += built.compiled_o3 + built.linked_from_cache;
+        reused += built.linked_from_cache;
+        fallback += built.compiled_fallback;
+        // SAFETY: this wave has joined. A proof-only extension of the
+        // graph can refill the same caches as a live run after settle.
+        unsafe { drop_program_memos(u); }
+        crate::memstat::release_unused_heap_pages();
+        let mut pending = crate::owner::call(crate::owner::Class::Program, || {
+            if crate::memstat::enabled() { crate::memstat::print("precompile reached", &crate::memreport::unit_sizes(u)); }
+            u.flush_query_errors(false);
+            if let Some(e) = u.errors.first().or_else(|| u.tcx.errors.first()) { return Err(e.clone()); }
+            if let Some((id, f)) = u.fns.iter().enumerate().find(|(_, f)| f.is_compiled() || f.code_len != 0) {
+                return Err(format!("precompile installed executable code for slot {id} {} ({} bytes, compiled {})",
+                    f.name(), f.code_len, f.is_compiled()));
+            }
+            pool.prepare_desktop(u)
+        })?;
+        // A dependency certificate or initializer can require a body even
+        // when optimization removed its last instruction-level reference.
+        roots = pending.take_unbuilt();
+        if roots.is_empty() { break pending; }
+        verbose!("relax precompile: {} additional bindings", roots.len());
+    };
+    // Certification is the last reader of the front. Retire the inline
+    // cache beside it, then drop the independent inputs and compiler in
+    // parallel. Join all three before allocating the launch dictionary.
+    let retire_inline = walk.finish();
+    let publication = Instant::now();
+    let total = o3 + fallback;
+    let t = crate::pool::scope(|scope| {
+        scope.spawn(retire_inline);
+        let retire_inputs = pending.certify_precompile()?;
+        // A pass that ends on moved sources before certification starts
+        // again under the same progress report.
+        emit("o3_publish", o3, total, fallback, reused);
+        phase("O3 bodies", t);
+        verbose!("relax precompile: owner {}", crate::owner::sites_summary(8));
+        report("phase", "Publishing FastPage");
+        let t = Instant::now();
+        scope.spawn(retire_inputs);
+        drop(unit);
+        jit::drop_compile_memos();
+        relax_types::tcx::drop_process_memos();
+        crate::program::drop_shared_std();
+        crate::pack::release_resident();
+        Ok::<_, String>(t)
+    })?;
+    crate::memstat::release_unused_heap_pages();
+    crate::memstat::print("precompile frozen", &[]);
+    let retired = t.elapsed();
+    let image = pending.finish()?;
+    if (image.functions.len() + image.checked.packed_count()) as u64 != total {
+        return Err("desktop body count changed".to_string());
+    }
+    crate::memstat::print("precompile dictionary", &[]);
+    verbose!("relax precompile: {} slots in the direct launch graph", image.recipe.order.len());
+    let encoded = t.elapsed();
+    let installed = pool.publish_desktop(image)?;
+    let installed_at = t.elapsed();
+    if recorder.has_pending() { return Err("desktop pool refused precompiled bodies".into()); }
+    phase("FastPage", t);
+    let reclaimed = pool.collect_precompile()?;
+    verbose!("relax precompile: publication ms certify {}, retire {}, encode {}, install {}, collect {}",
+        t.duration_since(publication).as_millis(), retired.as_millis(), (encoded - retired).as_millis(), (installed_at - encoded).as_millis(), (t.elapsed() - installed_at).as_millis());
+    verbose!("relax precompile: reclaimed {reclaimed} bytes");
+    emit("o3_done", o3, total, fallback, reused);
+    if !QUIET.load(Ordering::Relaxed) {
+        eprintln!("makepad precompile: {o3}/{total} at O3 ({:.1}%), {fallback} fallback, {workers} workers, {reused} reused, {installed} installed in {:.2}s",
+            o3 as f64 * 100.0 / total as f64, crate::clock::ms_since_start() / 1000.0);
+    }
+    Ok(())
+}
+
+fn precompile_failed(why: &str) -> i32 {
+    // The sources moved under this pass: the next one (cmd_precompile) reports for both.
+    if pool_session().is_some_and(|p| p.sources_moved().is_some()) && O3_LINES.lock().unwrap().retry(why) { return 1; }
+    eprintln!("makepad precompile: {why}");
+    report_failed(why, 1);
+    1
+}
+
+fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session: Option<(&mut Option<crate::serve::Session>, CheckSession)>, invocation: Invocation<'_>) -> i32 {
+    let precompile = matches!(invocation, Invocation::Precompile);
+    let mut force_precompile = precompile && std::env::var_os("MAKEPAD_FORCE_PRECOMPILE").is_some_and(|v| v == "1");
+    let argv = if let Invocation::Harness(args) = invocation { Some(args) } else { None };
     let boot_start = std::time::SystemTime::now();
     // Restore before resolution so a failed replacement compile is a JIT verdict too.
     if crate::run_end::run_input("RELAX_JIT_RECOVERY").is_some() {
@@ -1439,9 +2530,16 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     PHASES.lock().unwrap().clear();
     ERRORS_SEEN.store(0, Ordering::Relaxed);
     crate::clock::mark_process_start();
-    jit::begin_startup_phase();
+    if !precompile { jit::begin_startup_phase(); }
+    if session.is_none() {
+        if let Err(e) = select_code_backend(args, &workspace_dir(), sess.options.verbose) {
+            eprintln!("relax: {e}");
+            return 2;
+        }
+    }
     // the code a user's checkouts share (Target B, cache.rs shared_code)
-    crate::cache::set_shared_code(crate::cache::shared_code(crate::sandbox::policy(), crate::dirs::override_dir().is_some(), || {
+    let legacy = legacy_stores();
+    crate::cache::set_shared_code(crate::cache::shared_code(crate::sandbox::policy(), !legacy || crate::dirs::override_dir().is_some(), || {
         let dir = crate::cache::shared_code_root();
         let made = crate::pack::ensure_private_dir(&dir).and_then(|_| crate::pack::ensure_private_dir(&dir.join("cache")));
         if let Err(e) = &made {
@@ -1455,7 +2553,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     let mut driver_options = sess.options.clone();
     crate::registry_net::install();
     crate::pmhost::install();
-    jit::COMPILE_ERRORS_FATAL.store(true, Ordering::Relaxed);
+    jit::COMPILE_ERRORS_FATAL.store(!precompile, Ordering::Relaxed);
     jit::FAULTS_FATAL.store(true, Ordering::Relaxed);
     crate::clock::mark_start();
     let _ = jit::wall_ns();
@@ -1475,6 +2573,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
     jit::set_ahead_level(sess.runtime.ahead);
     jit::set_ahead_o3(sess.runtime.ahead_o3);
+    // a build script's run (unitgraph.rs: RELAX_BUILD_SCRIPT) inherits an O3-only parent's
+    // environment, and runs once: its first code at O1 ends it sooner
+    jit::set_o3_only(sess.runtime.o3_only && std::env::var_os("RELAX_BUILD_SCRIPT").is_none());
     let mut entries: Vec<String> = Vec::new();
     // `--exports a,b`: compile (and publish the addresses of) the `#[no_mangle]` / `#[export_name]`
     // fns whose names start with one of these, then return to the caller instead of running `main`
@@ -1488,6 +2589,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // from the collected image), keeps editable parse failures, the proc-macro world and every
     // file, and returns its unit before the check runs. `watch` is `--watch` alone.
     let session_load = session.is_some();
+    let target_cache = matches!(&session, Some((_, CheckSession::TargetCache)));
     let mut watch = false;
     let mut deep = false;
     let mut boundary: Option<Vec<String>> = None;
@@ -1515,12 +2617,19 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 i += 1;
             }
             "--offline" | "--frozen" => cargo_flags.push(args[i].clone()),
+            "--force" if precompile => force_precompile = true,
             // how much is compiled ahead of the program's calls (jit::AheadPolicy); the
             // environment carries it to processes this one starts
             // run-ahead O3 (jit.rs): spare cores build what the program can reach at O3
             "--ahead" => {
                 jit::set_ahead_o3(true);
                 std::env::set_var("RELAX_AHEAD_O3", "1");
+            }
+            // O3-only (optimize.rs o3_always): every fn's first code, a live edit's rebuild
+            // included, is its O3 build; the environment carries it to processes this one starts
+            "--o3-only" => {
+                jit::set_o3_only(true);
+                std::env::set_var("RELAX_O3_ONLY", "1");
             }
             a if a.starts_with("--ahead=") => match crate::options::AheadLevel::parse(&a[8..]) {
                 Some(l) => {
@@ -1657,6 +2766,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             a if a.starts_with("--relaxed=") => driver_options.relaxed = Some(a[10..].to_string()),
             // with --check: list every site only relaxed mode accepts (what rustc would reject)
             "--strict-report" => crate::relaxed::STRICT_REPORT.store(true, Ordering::Relaxed),
+            // with --check: list every #[makepad::allow_effect] site with path, span, effects and reason
+            "--audit-effects" => {}
             // `--boundary a,b`: with --check, audit what JIT-compiled code reaches inside
             // crates a, b (boundary.rs); `options`: the declaration-only Option guard.
             "--boundary" => {
@@ -1676,6 +2787,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     std::env::set_var("RELAX_AHEAD", jit::ahead_level().name());
     if i >= args.len() {
         return usage();
+    }
+    if precompile && (check || watch || harness || plain_test || live_tests || selftest || no_live || !entries.is_empty() || !export_names.is_empty()) {
+        return precompile_failed("expected a desktop package and its Cargo flags");
     }
     let boundary_options = boundary.as_ref().is_some_and(|b| b.len() == 1 && b[0] == "options");
     let boundary_target = (boundary_options && crate::cfg::CfgSet::host(sess, &[]).triple() != crate::cfg::CfgSet::machine(sess, &[]).triple())
@@ -1718,7 +2832,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if check || test_lints { relax_types::macros::uses::record(true); relax_front::program::set_record_import_uses(true); }
     // Android: stderr is the embedder's pipe into logcat, line by line; the session-log tee in
     // front of it held lines back for up to a minute and lost a crashing run's last lines
-    if !check && !watch && session.is_none() && !hosted && !cfg!(target_os = "android") {
+    if !precompile && !check && !watch && session.is_none() && !hosted && !cfg!(target_os = "android") {
         crate::tui::start(!driver_options.verbose && !QUIET.load(Ordering::Relaxed) && !crate::diag::enabled());
         // a line of the layers below for the session log alone (progress::say in a silent run)
         crate::progress::set_log_only(crate::tui::log_only);
@@ -1742,7 +2856,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     EDITS_PUSHED.store(driver_options.live && store_live, Ordering::Release);
     // a live run parks a call of code that does not compile until a live edit fixes it (jit.rs
     // PARK_COMPILE_ERRORS); a test, a check and a run nothing can patch keep the error fatal
-    jit::PARK_COMPILE_ERRORS.store(driver_options.live && !live_tests && !check && !harness && !plain_test, Ordering::Relaxed);
+    jit::PARK_COMPILE_ERRORS.store(!precompile && driver_options.live && !live_tests && !check && !harness && !plain_test, Ordering::Relaxed);
     // `--cfg <name>` / `--cfg=<name>` among the cargo flags (`makepad run <pkg> --cfg custom`) or
     // before the package: extra cfgs for the program's crates, not cargo flags
     let mut cargo_flags_in: Vec<String> = Vec::new();
@@ -1756,6 +2870,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             if in_prog || w == "--" {
                 in_prog = true;
                 cargo_flags_in.push(w);
+            } else if precompile && w == "--force" {
+                force_precompile = true;
             } else if w == "--domain" {
                 match words.next() {
                     Some(v) => domain_packages.push(v),
@@ -1789,7 +2905,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // RELAX_CHECK_BUILD=1 (check only, internal): the check of a build, with rustc's
     // post-monomorphization errors (the UI suite's build-fail cases); `makepad check` is cargo check's
     driver_options.post_mono = check && std::env::var("RELAX_CHECK_BUILD").is_ok_and(|v| v == "1");
-    driver_options.source_eager = loads_eagerly(
+    driver_options.source_eager = target_cache || loads_eagerly(
         watch,
         std::env::var("RELAX_CHECK_EAGER").ok().as_deref(),
         sess.runtime.lazy_verify,
@@ -1817,7 +2933,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     }
     let package = args[i].clone();
     // makepad inspect: the program answers questions from now on (compiles included)
-    if !check && session.is_none() && std::env::var_os("RELAX_SCRIPT_DEPTH").is_none() {
+    if !precompile && !check && session.is_none() && std::env::var_os("RELAX_SCRIPT_DEPTH").is_none() {
         if harness || plain_test {
             // a run that hangs answers `devhub inspect <node>/<pid> why-hung`
             crate::inspect::start_for_test(&package);
@@ -1865,7 +2981,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         eprintln!("relax run: {e}");
         return 2;
     }
-    let own = (!check && !embedded).then(|| std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| e.to_string()).and_then(|exe| {
+    let own = (!precompile && !check && !embedded).then(|| std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| e.to_string()).and_then(|exe| {
         // a test's links' folder is its launchers' words' (selfexe test_key: unitgraph.rs writes them)
         let test = (harness || plain_test).then(|| {
             let (profile, grants, ws) = (unitgraph::test_profile().unwrap_or(""), crate::options::grant_words(&sess.options, &sess.runtime).join(" "), workspace_dir());
@@ -1960,15 +3076,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     if crate::vfs::in_store(&workspace) {
         crate::std_source::select(&workspace, std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std")));
     }
-    if std::env::var_os("RELAX_STD").is_none() {
-        // the build scripts' child runs inherit it (a CARGO_TARGET_DIR outside the checkout left
-        // them looking beside the target dir)
-        let mut candidates = crate::std_candidates(Some(workspace.as_str()));
-        candidates.retain(|c| std::path::Path::new(c).join("std/lib.rs").exists());
-        if let Some(c) = candidates.first() {
-            std::env::set_var("RELAX_STD", c);
-        }
-    }
+    checkout_std_env(&workspace);
     let std_dir = crate::std_dir();
     if !silent() {
         verbose!("relax: package {} ({}), std {}", package, if cargo_flags.is_empty() { "default features".to_string() } else { cargo_flags.join(" ") }, std_dir);
@@ -1985,7 +3093,75 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         code
     };
-    let Resolved { units, mut g, order, mut cfgs, live_inputs, mut scripts, pending_script_crates, profile_checks, host_checks, app_roots: resolved_app_roots } = match resolve_package(sess, &workspace, &package, &cargo_flags, &units_json, &target_dir, &std_dir, ResolveFor::Boot { session: session_load || watch, subject: subject.as_deref().filter(|_| harness || plain_test) }, check) {
+    let register_run_exit = |u: &Unit| {
+        start_exit_summary();
+        *RUN_DIAGNOSTICS.lock().unwrap() = Some(u.tcx.dcx.clone());
+        {
+            // (once in a process, whatever number of runs it has)
+            static AT_EXIT: std::sync::Once = std::sync::Once::new();
+            AT_EXIT.call_once(|| makepad_core_util::process_end::at_exit(at_exit));
+        }
+    };
+    // CodeDB must replay expansions with the same body selection as a cold load.
+    let lazy_bodies_explicit = std::env::var("RELAX_LAZY_BODIES").ok().as_deref() == Some("1");
+    if !check && options.lazy_bodies && (lazy_bodies_explicit || !options.source_eager) {
+        crate::parser::LAZY_AUTO.store(true, Ordering::Relaxed);
+    }
+    let desktop_boot = !legacy && !crate::why::enabled() && unitgraph::test_profile().is_none() && !check && !hosted && !watch && session.is_none() && units_json.is_empty()
+        && domain_packages.is_empty() && !options.no_codegen && !runtime.boot_only
+        && !crate::vfs::is_virtual(&workspace) && !crate::vfs::recording()
+        && !["RELAX_SCRIPT_DEPTH", "RELAX_BUILD_SCRIPT", "RELAX_WASM_EXPORT"].iter().any(|k| std::env::var_os(k).is_some())
+        && matches!(crate::cache::mode_from_env(options), Some(crate::cache::Mode::On));
+    if precompile && options.allow_c {
+        return precompile_failed("--allow-c can run native library initializers and is unavailable for offline installation");
+    }
+    if precompile && (!desktop_boot || options.check_target != crate::options::CheckTarget::Host || !options.tier1) {
+        return precompile_failed("a host checkout with the desktop PoolV2 cache and tiering enabled is required");
+    }
+    if precompile && !force_precompile {
+        let complete = desktop::Candidate::find(&workspace, &package, &cargo_flags, sess, false, None).and_then(|candidate| {
+            let Some(boot) = candidate else { return Ok(None) };
+            let Some(total) = boot.is_complete_o3().map_err(|e| e.to_string())? else { return Ok(None) };
+            if let Err(e) = boot.release_probe() { verbose!("relax pool: {e}"); }
+            verbose!("relax precompile: up_to_date=true, {total} bodies, probe {:.1} ms", boot.probe_ms);
+            Ok(Some(total))
+        });
+        match complete {
+            Ok(Some(total)) => {
+                let workers = runtime.parse_jobs.min(makepad_cpu_budget::cores() as usize).max(1);
+                let ms = crate::clock::ms_since_start().round() as u64;
+                // up to date: this pass compiled nothing, every body is the cache's
+                report_precompile("o3_done", total, total, 0, ms, workers, total);
+                if !QUIET.load(Ordering::Relaxed) {
+                    eprintln!("makepad precompile: {total}/{total} at O3 (100.0%), up to date in {ms} ms");
+                }
+                return 0;
+            }
+            Ok(None) => {}
+            Err(e) => verbose!("relax precompile: desktop miss ({e})"),
+        }
+    }
+    if desktop_boot && !precompile {
+        let obs = jit::jit_obs();
+        obs.set_identity(jit::ObsIdentity { run_id: crate::pack::nonce(), app: package.clone(), target: crate::codegen_id::target_tag(),
+            fixture_id: std::env::var("RELAX_FIXTURE_ID").unwrap_or_default(), ..Default::default() });
+        if !APP_START.load(Ordering::Acquire) && BOOT_UNITS.lock().unwrap().is_none() {
+            match launch_desktop(sess, &workspace, &package, &cargo_flags, &prog_args, register_run_exit) {
+                Ok(Some(code)) => return code,
+                Ok(None) => {}
+                Err(e) => verbose!("relax pool: desktop miss ({e})"),
+            }
+            crate::tui::linking_cache(false);
+        }
+        obs.set_boot_path(jit::BootPath::ColdCompile);
+    }
+    BOOT_CANDIDATE.lock().unwrap().take();
+    // A linked launch returned above and never touched the compiler's arena. From here the run compiles.
+    let _compiler = crate::zone_alloc::compiler();
+    // Opening the progress report or creating the cache can change a
+    // package directory. The offline graph starts reading inputs here.
+    let resolving = (precompile && BOOT_UNITS.lock().unwrap().is_none()).then(std::time::SystemTime::now);
+    let Resolved { units, mut g, order, mut cfgs, live_inputs, mut scripts, pending_script_crates, profile_checks, host_checks, app_roots: resolved_app_roots } = match resolve_package(sess, &workspace, &package, &cargo_flags, &units_json, &target_dir, &std_dir, ResolveFor::Boot { session: session_load || watch, subject: subject.as_deref().filter(|_| harness || plain_test) }, check, unitgraph::test_profile()) {
         Ok(r) => r,
         Err(ResolveError::ProvidedChanged(change)) => return offer_boot_update(&package, change),
         Err(ResolveError::Failed(e)) => {
@@ -1996,6 +3172,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             return compile_failure(1, &[e]);
         }
     };
+    let mut graph_start = desktop::GraphStart::new(boot_start);
+    if let Some(resolving) = resolving {
+        for (dir, _, _) in &g.pkg { graph_start.observe_package(dir, resolving); }
+    }
     if crate::preload::trace() { eprintln!("boot-trace: package resolved at t={:.1} ms", crate::clock::ms_since_start()); }
     // a test's package binaries where cargo puts them, above its own executable's `deps/`
     if harness || plain_test {
@@ -2064,36 +3244,45 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     let mut pass = 0u8;
     let mut load_again: Vec<(String, String)> = Vec::new();
     let (mut prog, core, order, crate_of, _front_images, _cold_front, early, early_next, restored_crates, collected_restored, collected_suffix, mut collected_tcx, collected_definitions,
-        verification_graph, front_why, watch_load_errors, root_dir, root, max_err, checked, mut reuse, parsed_crates, mem_g) = loop {
+        verification_graph, front_why, watch_load_errors, root_dir, root, max_err, checked, mut reuse, parsed_crates, pending_digests, mem_g) = loop {
         let streaming = scripts.is_some();
         let order = base_order.clone();
         let mem_g = crate::memstat::tag(crate::memstat::Tag::Load);
-        // fn bodies a later parse can do alone are parsed lazily only when requested explicitly
-        // (`RELAX_LAZY_BODIES=1`) or when the demand plan is active (`!options.source_eager`); unifying
-        // ordinary `makepad check` and `makepad run` on eager parsing lets both share one `front_run`
-        // and one `collected_graph` instead of duplicating ~1.4 GB on disk.
-        let lazy_bodies_explicit = std::env::var("RELAX_LAZY_BODIES").ok().as_deref() == Some("1");
-        if !check && options.lazy_bodies && (lazy_bodies_explicit || !options.source_eager) {
-            crate::parser::LAZY_AUTO.store(true, Ordering::Relaxed);
-        }
         // ---- load + parse + collect items, crate by crate in dependency order
         let t = Instant::now();
         if crate::preload::trace() { eprintln!("boot-trace: load starts at t={:.1} ms", crate::clock::ms_since_start()); }
         let load_profile = crate::load_profile::span(sess.runtime.profile, "load-parse", "main");
         let mut prog = crate::program::Program::new(sess);
         if sess.runtime.parse_verify { let _ = crate::preload::VERIFY.set(crate::front::verify_file); }
-        // every crate's cfg set and env!() environment, then all of them scanned and parsed ahead
-        // (preload.rs) while the loop below collects them in order
-        for (ci, c) in g.crates.iter().enumerate() {
-            crate::crates::set_crate_env(&c.name, g.env[ci].clone());
-        }
+        let script_failure = |e: String| {
+            if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "resolve")); }
+            eprintln!("relax: {e}");
+            report_failed(&e, 1);
+            compile_failure(1, &[e])
+        };
+        let config = crate::crates::config_env();
+        let envs = match g.crate_envs(&cfgs, &config) {
+            Ok(envs) => envs,
+            Err(e) => return script_failure(e),
+        };
+        let (legacy, ambiguous) = legacy_boot_env(&g, &envs, if streaming { &pending_script_crates } else { &[] });
         prog.std_simd = crate::std_simd_wanted(g.crates.iter().map(|c| c.src_path.as_str()));
         // the program's checks are its root crate's (its profile's, above): std is compiled for them
         prog.std_overflow_checks = cfgs.get(subject_ci).is_some_and(|c| c.holds("overflow_checks"));
         let std = crate::std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
         let std_count = std.len();
         let (mut pre, mut pre_index) = boot_crate_recipe(std, &g.crates, &cfgs, &order);
-        let front_images = crate::cache::FrontImages::open(options);
+        // Program::ahead and replay still have a single slot per (name, root, test).
+        // Refuse an ambiguous recipe before any crate can claim another node's slot.
+        let mut keys = std::collections::HashSet::with_capacity(pre.len());
+        for c in &pre {
+            if !keys.insert(c.key()) {
+                return script_failure(format!("ambiguous preload key for crate `{}`", c.name));
+            }
+        }
+        // A name-only late-input ledger cannot establish which of two environments
+        // supplied a value. Load sources without reading or writing those images.
+        let front_images = if ambiguous { None } else { crate::cache::FrontImages::open(options) };
         // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
         // the crates it checks load again, every crate before them comes from the collected image
         // as a run's does -- their resolution and expansion record what the check's lints read
@@ -2153,7 +3342,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         let early = if !streaming && pass == 0 && check && crate::check::audit_dir().is_none() && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options) {
             front_images.as_ref().and_then(|images| crate::check_reuse::Early::open(&prog, images, &pre, crate::check_reuse::graph_key(&g), args))
         } else { None };
-        if let Some(code) = early.as_ref().and_then(|e| e.replay()) {
+        if let Some(code) = early.as_ref().and_then(|e| e.replay(&envs)) {
             phase("early check record", t);
             // (a graph store the last check's load replaced: that check held it open to its end)
             if front_recordable() && crate::cache::mode_from_env(options) == Some(crate::cache::Mode::On) {
@@ -2165,7 +3354,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // a check that checks some crates (cold, after an edit) and stores the verdicts of all of them
         // stores its output as the early record of the next check too, under the certificate of the
         // graph its load writes (record_early): the next check of the same inputs needs no load
-        let record_next = check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options);
+        let record_next = !ambiguous && check && !watch && session.is_none() && !selftest && boundary.is_none() && crate::check::reuse_allowed(options);
         let mut early_next = (!streaming && record_next)
             .then(|| (pre.clone(), crate::check_reuse::graph_key(&g)));
         let tp = Instant::now();
@@ -2187,7 +3376,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // `makepad check` and `makepad test`'s up-front check borrow-check crates outside the app
         // scope (a package under libs/): they keep their user-written types
         if check || harness || plain_test { crate::borrowck::event::set_check_scope(); }
-        if !streaming { jit::settle_rebuild::remember_boot(&pre); }
+        if !streaming && legacy_stores() { jit::settle_rebuild::remember_boot(&pre); }
         prog.record_front = front_images.is_some();
         prog.front_sink = front_images.as_ref().and_then(|images| images.sink());
         if front_images.is_none() && (crate::preload::trace() || crate::memstat::enabled()) {
@@ -2198,7 +3387,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         let mut verification_graph = None;
         let mut collected_tcx = None;
         let mut collected_definitions = None;
-        let restored = match &front_images {
+        let mut restored = match &front_images {
             _ if streaming => Err("cold build-script streaming".to_owned()),
             _ if check && !check_restore => Err("a check of these crates parses them all".to_string()),
             Some(images) => match warm_front(images, sess, &pre, check_restore) {
@@ -2215,6 +3404,18 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             },
             None => Err("this run keeps no front images".to_string()),
         };
+        // A collected image deliberately stores no environment. Bind the live graph both to
+        // its restored prefix (also in verify mode) and to the recipe for any suffix preload.
+        let bind = |p: &mut crate::program::Program| {
+            for &ci in &order { p.set_crate_env(pre[pre_index[ci]].key(), envs[ci].clone()); }
+        };
+        if let Ok((saved, _, _)) = &mut restored {
+            bind(saved);
+            if order.iter().any(|&ci| saved.crates.get(pre_index[ci]).is_some_and(|c| c.node() != Some(envs[ci].node()))) {
+                restored = Err("collected graph has different crate nodes".to_string());
+            }
+        }
+        if verify_collected || restored.is_err() { bind(&mut prog); }
         // why the front image did not restore (the cold start's line names it)
         let front_why = restored.as_ref().err().cloned();
         let restored = if verify_collected {
@@ -2300,23 +3501,25 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         } else {
             let images = front_images.as_ref().map(|x| x as &dyn crate::crate_image::CrateImages);
             let bounded = crate::cache::ColdFront::enabled(options) && mem_budget_mode();
+            let mut stream_pool = None;
             let mut final_pre = if let Some(stream) = &scripts {
+                let nodes = pending_nodes(&g, &order, &pending_script_crates, &profile_checks);
                 let mut pending = vec![false; pre.len()];
-                for &ci in &order { pending[pre_index[ci]] = pending_script_crates[ci]; }
+                for &ci in &order { pending[pre_index[ci]] = nodes[ci].is_some(); }
                 let pool = prog.preload_images_streaming(pre.clone(), pending, images, bounded);
+                stream_pool = Some(pool.clone());
                 let failed = std::sync::Arc::downgrade(&pool);
                 let macros = pool.clone();
                 let session = sess.clone();
-                let inputs: Vec<_> = g.crates.iter().enumerate().map(|(ci, c)| (pending_script_crates[ci] && pre_index[ci] != usize::MAX).then(||
-                    (c.name.clone(), c.features.clone(), g.cfgs[ci].clone(), g.env[ci].clone(), profile_checks[ci], pre_index[ci]))).collect();
+                let slots = pre_index.clone();
+                let config = config.clone();
                 stream.set_callbacks(std::sync::Arc::new(move |ci, delta| {
-                    let Some((name, features, base_cfg, base_env, checks, slot)) = &inputs[ci] else { return };
-                    let mut env = base_env.clone();
-                    env.extend_from_slice(&delta.env);
-                    crate::crates::set_crate_env(name, env);
-                    let mut cfg = base_cfg.clone();
-                    cfg.extend_from_slice(&delta.cfgs);
-                    pool.unlock_crate(*slot, build_crate_cfg(&session, features, &cfg, *checks));
+                    let result = script_completed(&nodes, ci, delta, |k, node, cfgs, vars| {
+                        if legacy[k] && node.delta.get().is_some() { crate::crates::set_crate_env(&node.unit.name, vars.clone()); }
+                        let cfg = build_crate_cfg(&session, &node.unit.features, &cfgs, node.checks);
+                        unlock_node(&pool, &slots, k, &node.unit, cfg, &vars, &config)
+                    });
+                    if let Err(e) = result { pool.fail_external(&e); }
                 }), Some(Box::new(move |r| macros.macro_closure_done(r))), std::sync::Arc::new(move |e| if let Some(pool) = failed.upgrade() { pool.fail_external(e); }));
                 Some(pre)
             } else {
@@ -2337,12 +3540,6 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                     prog.load_recipe = replay;
                 }
                 None
-            };
-            let script_failure = |e: String| {
-                if crate::run_state::observed() { crate::run_state::diagnostic(None, crate::diag::from_legacy(&e, "resolve")); }
-                eprintln!("relax: {e}");
-                report_failed(&e, 1);
-                compile_failure(1, &[e])
             };
             let (loaded_core, std_deps) = if restored_crates == 0 {
                 match crate::load_std_crates_with(sess, &mut prog, |p, k| cold_front.loaded(p, k)) {
@@ -2365,6 +3562,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             crate::tui::LOAD_TOTAL.store(order.len() as u32, Ordering::Relaxed);
             for (done, &ci) in order.iter().enumerate() {
                 crate::run_state::progress(None, crate::run_state::Phase::Parse, Some(done as u64), Some(order.len() as u64), &g.crates[ci].name);
+                report_prep("load", done as u64, order.len() as u64);
                 crate::tui::LOAD_DONE.fetch_add(1, Ordering::Relaxed);
                 if pre_index[ci] < restored_crates { continue; }
                 if let Some(stream) = scripts.as_ref().filter(|_| pending_script_crates[ci]) {
@@ -2374,9 +3572,27 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                     let c = &mut final_pre.as_mut().unwrap()[slot];
                     let old_key = c.key();
                     c.cfg = cfgs[ci].clone();
+                    if old_key != c.key() && !keys.insert(c.key()) {
+                        return script_failure(format!("ambiguous streamed preload key for crate `{}`", c.name));
+                    }
                     prog.update_preload_key(slot as u32, old_key, c.key());
                 }
                 let c = &g.crates[ci];
+                if let Some(pool) = &stream_pool {
+                    // wait_crate is signalled before the completion callback runs. The loader
+                    // takes the env before waiting for a scan, so help publish it if we won
+                    // that race. Its dependencies have all loaded. Pool publication is idempotent.
+                    let slot = pre_index[ci];
+                    if pool.crate_env(slot).is_none() {
+                        if let Err(e) = unlock_node(pool, &pre_index, ci, c, cfgs[ci].clone(), &g.env[ci], &config) {
+                            return script_failure(e);
+                        }
+                    }
+                    let env = pool.crate_env(slot).unwrap();
+                    if env.node() != envs[ci].node() {
+                        prog.set_crate_env(final_pre.as_ref().unwrap()[slot].key(), env);
+                    }
+                }
                 crate::tui::crate_begin(&c.name);
                 let mut deps = std_deps.clone();
                 for (d, n) in &c.deps {
@@ -2440,6 +3656,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
             if let Some(stream) = scripts.take() {
                 if let Err(e) = stream.finish(&mut g) { return script_failure(e); }
+                drop(stream_pool);
                 crate::macro_reg::set_build_outputs(sess, &g.crates, &g.cfgs, &g.env, &host_checks);
                 if prog.std_overflow_checks != cfgs[subject_ci].holds("overflow_checks") {
                     // A script explicitly configured the target's overflow checks.
@@ -2447,7 +3664,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                     continue;
                 }
                 let pre = final_pre.take().unwrap();
-                jit::settle_rebuild::remember_boot(&pre);
+                if legacy_stores() { jit::settle_rebuild::remember_boot(&pre); }
                 if record_next { early_next = Some((pre.clone(), crate::check_reuse::graph_key(&g))); }
                 prog.finalize_streaming_recipe(pre);
             }
@@ -2469,6 +3686,13 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                     if let Some(cx) = std::sync::Arc::get_mut(&mut c.context) { cx.finish_load(); }
                 }
             }
+        }
+        if precompile {
+            let t = Instant::now();
+            if let Err(e) = crate::front::spill_precompile_files(&mut prog, &crate::dirs::cache_dir()) {
+                eprintln!("relax precompile: retaining parsed files in memory: {e}");
+            }
+            phase("pageable parse", t);
         }
         let preload_ms = tp.elapsed().as_secs_f64() * 1e3;
         prog.prelude_crate = Some(core);
@@ -2569,6 +3793,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
 
         drop(mem_g);
         let mem_g = crate::memstat::tag(crate::memstat::Tag::Resolve);
+        let pending_digests = if desktop_boot && makepad_cpu_budget::cores() > 1
+            && crate::cache::PoolBackendMode::of(&prog) == crate::cache::PoolBackendMode::PoolV2 {
+            crate::cache::PendingDigests::start(&prog)
+        } else { None };
         // ---- resolve
         let t = Instant::now();
         if let Some((first, imports)) = collected_suffix { prog.resolve_imports_added(imports, first); }
@@ -2584,7 +3812,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // C0 (relax-cache.md): crate fingerprints + codegen identity, computed and reported only
         if std::env::var_os("RELAX_CACHE_FP").is_some() {
             crate::stable::report_fingerprints(&prog, crate::codegen_id::id());
-            if std::env::var("RELAX_CACHE_FP").map_or(false, |v| v == "features") {
+            if !precompile && std::env::var("RELAX_CACHE_FP").is_ok_and(|v| v == "features") {
                 report_derive_failures();
                 return 0;
             }
@@ -2635,7 +3863,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
         }
         break (prog, core, order, crate_of, front_images, cold_front, early, early_next, restored_crates, collected_restored, collected_suffix, collected_tcx, collected_definitions,
-            verification_graph, front_why, watch_load_errors, root_dir, root, max_err, checked, reuse, parsed_crates, mem_g);
+            verification_graph, front_why, watch_load_errors, root_dir, root, max_err, checked, reuse, parsed_crates, pending_digests, mem_g);
     };
     // what cargo gives the process of the target it runs (set at main): its package's variables,
     // and a test's folder (cargo test runs one in its package's folder, cargo run where it was
@@ -2650,13 +3878,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a failed derive leaves its generated items out of the program (rustc would reject it):
     // never silent; --check counts them as errors. Said once, of the load the check keeps.
     let derive_failures = report_derive_failures();
-    {
-        // what the unit holds, by identity: a domain started later shares these crates (domain.rs)
-        let idents = crate::domain::identities(&g, &cfgs, &order);
-        for &ci in &order {
-            if crate_of[ci] != u32::MAX {
-                crate::domain::record_loaded(idents[ci], crate_of[ci], &g.crates[ci], &cfgs[ci]);
-            }
+    match crate::domain::BootCrates::from_program(&prog, &g, &cfgs, &order, &crate_of) {
+        Ok(records) => records.publish(),
+        Err(e) => {
+            eprintln!("relax: {e}");
+            return compile_failure(1, &[e]);
         }
     }
     if !prog.errors.is_empty() {
@@ -2784,6 +4010,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         t.tys.ptr_bytes = prog.ptr_bytes;
         t
     });
+    if precompile { tcx.queries.disable_incremental(); }
     assert_eq!(tcx.tys.ptr_bytes, prog.ptr_bytes,
         "type context pointer width ({}) differs from program ({})", tcx.tys.ptr_bytes, prog.ptr_bytes);
     // RELAX_PERTURB: type ids shift (code must not depend on them; syms.rs reloc_sig)
@@ -2826,6 +4053,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         }
         prog.link_deferred_modules(f0, d0);
         tcx = crate::tcx::Tcx::new();
+        if precompile { tcx.queries.disable_incremental(); }
         crate::program::collect_misses_begin();
         tcx.collect_declarations(&prog);
     }
@@ -2873,6 +4101,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         crate::jit::compile_watch(Some(("check: unit", 0)));
         let t = Instant::now();
         let mut u = Unit::new(prog, tcx, core);
+        // Coherence can already evaluate target constants. Keep every such
+        // evaluation in the interpreter, including during initial loading.
+        u.cache_target_only = target_cache;
         // the program's unit names itself for the diagnostics that have no unit at hand (an
         // auxiliary unit -- the proc-macro world -- never takes it over)
         crate::syms::set_unit(&mut *u as *mut Unit);
@@ -2947,9 +4178,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
             return 0;
         }
-        if let Some(out) = session {
+        if let Some((out, kind)) = session {
             debug_assert!(u.cache.is_none(), "check sessions must not install JIT code cache");
-            *out = Some(crate::serve::Session::new(u, root, pre));
+            *out = Some(crate::serve::Session::from_load(u, root, pre, kind));
             return 0;
         }
         // the warm session (type + borrow check; --deep also compiles); a one-shot `relax
@@ -3124,7 +4355,17 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
 
     // ---- the libraries the build scripts link (#[link] blocks load on the first miss)
     let t = Instant::now();
-    let (n_link, missing, callbacks) = match link_libraries_collected(&prog, &g.link_libs, &g.link_search, g.native.as_ref(), None, collected_definitions.as_ref()) {
+    // A headless producer emits symbolic imports. Loading even one framework
+    // here could execute its initializers. The receiving host binds the imports.
+    let linked = if precompile {
+        if g.native.is_some() {
+            return precompile_failed("a native callback bundle requires a verified callback table");
+        }
+        Ok((0, Vec::new(), NativeCallbacks::default()))
+    } else {
+        link_libraries_collected(&prog, &g.link_libs, &g.link_search, g.native.as_ref(), None, collected_definitions.as_ref())
+    };
+    let (n_link, missing, callbacks) = match linked {
         Ok(linked) => linked,
         Err(error) => {
             eprintln!("relax: {error}");
@@ -3140,7 +4381,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
 
     let t = Instant::now();
     let ahead = jit::ahead_policy().last_run;
-    let fn_defs = if ahead { startup_defs(&prog, &format!("{}/startup/{}.startup", target_dir, package)) } else { Vec::new() };
+    let fn_defs = if legacy && ahead { startup_defs(&prog, &format!("{}/startup/{}.startup", target_dir, package)) } else { Vec::new() };
     // `main` lives at the root of the root crate (find_main)
     let root_crate = root;
     crate::layout::set_root_crate(root_crate);
@@ -3182,25 +4423,34 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     drop(mem_open);
     let provided = Unit::prepare_provided(&mut prog, core);
     let cache_mode = crate::cache::mode_from_env(options);
+    let mut live_inputs = live_inputs;
+    let desktop_facts = (desktop_boot && crate::cache::PoolBackendMode::of(&prog) == crate::cache::PoolBackendMode::PoolV2).then(|| {
+        let inputs = live_inputs.take().map(crate::reload::PendingInputs::finish)
+            .unwrap_or_else(|| crate::reload::Inputs::collect(&g, &std_dir, &workspace));
+        let attrs = link_attr_libs_collected(&prog, None, collected_definitions.as_ref());
+        let facts = desktop::graph_inputs(sess, &g, &crate_of, root_crate, &workspace, &inputs, attrs);
+        if options.live { live_inputs = Some(crate::reload::PendingInputs::ready(inputs)); }
+        facts
+    });
+    let launch = (crate::cache::PoolBackendMode::of(&prog) == crate::cache::PoolBackendMode::PoolV2).then(|| (&workspace[..], crate::cache::pool_runtime::DesktopLaunch { app: &package,
+        mode: if harness || plain_test { "test" } else if std::env::var_os("RELAX_BUILD_SCRIPT").is_some() { "script" } else { "run" },
+        root: root_crate, abi_flags: crate::cache::pool_runtime::host_abi_flags(options) }));
     let (tables, opened) = std::thread::scope(|scope| {
         let (prog, tcx, provided, collected) = (&prog, &tcx, &provided, collected_definitions.as_ref());
         let open = cache_mode.map(|mode| scope.spawn(move || {
             let _z = crate::zone_alloc::compiler_thread();
-            let _mem = crate::memstat::tag(crate::memstat::Tag::CacheLoad);
-            let from = crate::cache::OpenFrom::from_boot(prog, tcx, provided, collected);
-            let opened = crate::cache::Cache::open_from(&from, mode, crate::dirs::relax_dir(), collected).map(|mut c| {
-                c.load_manifest(root_crate);
-                c
-            });
-            (opened, from.global_allocator)
+            open_boot_cache(prog, tcx, provided, collected, mode, root_crate, launch, pending_digests)
         }));
-        let tables = Unit::alloc_tables(prog, core, provided);
+        let mut tables = Unit::alloc_tables(prog, core, provided);
+        tables.cache_target_only = precompile;
         (tables, open.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
     });
-    let u: &'static mut Unit = Box::leak(Unit::assemble(prog, tcx, core, provided, tables));
+    let unit = Unit::assemble(prog, tcx, core, provided, tables);
+    let mut compiler = None;
+    let u = if precompile { compiler.insert(DesktopCompiler(unit)).0.as_mut() } else { Box::leak(unit) };
     // the program's unit names itself for the diagnostics that have no unit at hand (an
     // auxiliary unit -- the proc-macro world -- never takes it over)
-    crate::syms::set_unit(&mut *u as *mut Unit);
+    if !precompile { crate::syms::set_unit(&mut *u as *mut Unit); }
     if let Some((saved_prog, saved_tcx, _)) = verification_graph {
         saved_prog.verify_collected(&u.prog);
         saved_tcx.verify_collected(&saved_prog, &u.prog, &u.tcx);
@@ -3222,11 +4472,13 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a warm start: every crate's pack accepted, every front image restored, and the startup
     // slot manifest an earlier run recorded still names entries of this cache
     let mut warm_start = None;
-    if let Some((opened, global_allocator)) = opened {
+    let mut desktop_write = None;
+    if let Some(BootCache { cache, pool, global_allocator }) = opened {
+        *POOL_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = pool;
         // (the open resolved the program's #[global_allocator]: the unit's need not scan for it)
         u.seed_global_allocator(root_crate, global_allocator);
         let mode = cache_mode.expect("an opened cache has a mode");
-        match opened {
+        match cache {
             Ok(mut c) => {
                 let warm = c.startup_manifest_valid() && c.stats.packs_rejected == 0 && c.stats.packs as usize == u.prog.crates.len() && (!u.prog.record_front || u.prog.front_restored.iter().all(|r| *r));
                 relax_codegen::warm::classify(warm);
@@ -3238,7 +4490,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 // checked 80k bodies ahead, 13 s cpu, for 31 its 8 builds took); until its lookups
                 // show it links little (cache.rs cold_linked_start)
                 u.front.linked_start.store(c.startup_manifest_valid() && c.stats.packs_rejected == 0, Ordering::Relaxed);
-                jit::CODE_CACHE_EMPTY.store(c.stats.code_stores == 0, Ordering::Relaxed);
+                jit::CODE_CACHE_EMPTY.store(c.opened_empty(), Ordering::Relaxed);
                 if warm {
                     warm_start = Some((c.manifest.len(), c.manifest_present, c.manifest_uncached));
                 } else if c.has_startup_manifest() && c.manifest_missing > 0 {
@@ -3251,8 +4503,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 // warm: this program ran with this cache before (its startup manifest, recorded
                 // after an earlier run reached main); entries other processes of this launch wrote
                 // (build scripts, the proc-macro host) do not make a first run warm
-                unsafe { std::env::set_var("RELAX_CACHE_STATE", if c.has_startup_manifest() { "warm" } else { "cold" }) };
-                crate::first_frame::classified(c.has_startup_manifest());
+                let ran_before = c.has_startup_manifest();
+                unsafe { std::env::set_var("RELAX_CACHE_STATE", if ran_before { "warm" } else { "cold" }) };
+                crate::first_frame::classified(ran_before);
                 if !COLLECTED_CURRENT.load(Ordering::Relaxed) && front_recordable() {
                     if test_subjects.is_empty() {
                         c.preserve_collected_boot_types(&u.prog, &u.tcx);
@@ -3260,8 +4513,39 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                         c.preserve_collected_boot(&u.prog, &u.tcx);
                     }
                 }
+                if let (Some(pool), Some(main), Some(facts)) = (pool_session(), main_def, desktop_facts) {
+                    // Replaying C code requires the same caller-supplied receipt.
+                    // A new native build still needs the resolver's toolchain proof.
+                    let receipt = native_receipt().and_then(crate::native::read_receipt);
+                    let native = g.native.as_ref().map(|n| &n.path);
+                    let unproved = g.build_scripts.iter().find(|bs| !g.answered(bs)
+                        && !receipt.as_ref().is_some_and(|r| r.scripts.iter().any(|s| s.path == bs.src_path && s.host == bs.host)));
+                    let eligible = !APP_START.load(Ordering::Acquire) && missing.is_empty()
+                        && callbacks.slots.len() == callbacks.stub_count && unproved.is_none()
+                        && native == receipt.as_ref().and_then(|r| r.lib.as_ref()).map(|n| &n.path);
+                    if !eligible {
+                        if precompile {
+                            return precompile_failed(&format!("unproved desktop inputs (script {:?}, callbacks {}/{})",
+                                unproved.map(|bs| &bs.src_path), callbacks.slots.len(), callbacks.stub_count));
+                        }
+                        verbose!("relax pool: unproved script {:?}, missing libraries {}, callbacks {}/{}, native {:?}",
+                            unproved.map(|bs| &bs.src_path), missing.len(),
+                            callbacks.slots.len(), callbacks.stub_count, native);
+                    } else {
+                        let defs: Vec<_> = callbacks.slots.iter().map(|s| s.1).collect();
+                        let mut profile = 0;
+                        if g.pkg.iter().any(|(dir, _, _)| unitgraph::window_host(dir)) { profile |= desktop::WINDOW_HOST; }
+                        if g.pkg.iter().any(|(dir, _, _)| unitgraph::presents(dir)) { profile |= desktop::PRESENTS; }
+                        match pool.record_desktop(&mut c, u, &workspace, &cargo_flags, facts, main, profile, &defs, graph_start) {
+                            Ok(write) => desktop_write = Some(write),
+                            Err(e) if precompile => return precompile_failed(&e),
+                            Err(e) => { verbose!("relax pool: desktop recording unavailable ({e})"); }
+                        }
+                    }
+                }
                 u.set_cache(c);
             }
+            Err(e) if precompile => return precompile_failed(&e),
             Err(e) => verbose!("relax cache: off ({})", e),
         }
     }
@@ -3271,6 +4555,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // (the type checks' verdict keys, check.rs BOOT_SKIPPED)
     let _ = crate::check::BOOT_SKIPPED.set(crate::check::boot_skipped(&u.prog));
     let mut app_check = None;
+    let mut settled = None;
     if !test_subjects.is_empty() {
         let t_check = Instant::now();
         // after the cache is open: subjects whose check is stored are not checked again, nor
@@ -3316,8 +4601,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             crate::check::RUN_CHECK[0].load(Ordering::Relaxed), app.len(),
             crate::check::RUN_CHECK[5].load(Ordering::Relaxed), crate::check::RUN_CHECK[6].load(Ordering::Relaxed) as f64 / 1e6,
             u.cache.as_ref().map_or(0, |c| c.stats.item_file_digests));
-        if app_check.is_some() {
-            // (the cache's: on the owner)
+        if app_check.is_some() && u.cache.as_ref().is_some_and(|c| !c.pool_only()) {
+            // Only legacy code keys need an eager item graph.
             let t_graph = Instant::now();
             let upn: *const Unit = &*u;
             let upn = upn as usize;
@@ -3335,7 +4620,11 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // after the first frame (typeck_bg.rs).
         let t_check = Instant::now();
         let app = crate::check::app_crates(&u.prog, root);
-        let errors = crate::check::run_check_crates(&mut *u, &app, true);
+        let errors = if precompile {
+            let (errors, epoch) = crate::check::check_desktop(u, &app);
+            settled = epoch;
+            errors
+        } else { crate::check::run_check_crates(&mut *u, &app, true) };
         phase("app check", t_check);
         verbose!("relax: app check: {} of {} app crates checked ({} body owners, {} item defs), {} errors; verdict lookup {:.0} ms ({} by their dependencies' interfaces, those keys {:.0} ms), skipped files' load {:.0} ms",
             crate::check::RUN_CHECK[0].load(Ordering::Relaxed), app.len(), crate::check::RUN_CHECK[1].load(Ordering::Relaxed), crate::check::RUN_CHECK[7].load(Ordering::Relaxed), errors.len(),
@@ -3352,16 +4641,27 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             return 101;
         }
         // Release transient solver/query state from the synchronous app check before main starts.
-        if runtime.settle_drop && crate::check::RUN_CHECK[0].load(Ordering::Relaxed) > 0 {
+        if !precompile && runtime.settle_drop && crate::check::RUN_CHECK[0].load(Ordering::Relaxed) > 0 {
             if let Some((values, entries)) = unsafe { jit::retire_type_side(&mut *u) } {
                 if runtime.mem_trim { crate::memstat::trim(); }
                 verbose!("relax mem: post-app-check retired {values} query values + {entries} solver entries");
             }
         }
     }
+    if precompile {
+        let (Some(pool), Some(write)) = (pool_session(), desktop_write) else {
+            return precompile_failed("cannot record a desktop image for this checkout");
+        };
+        return match precompile_desktop(compiler.unwrap(), &pool, write, settled, force_precompile) {
+            Ok(()) => 0,
+            Err(e) => precompile_failed(&e),
+        };
+    }
     // after the cache is open: a validated warm start with the program's clean verdict stored skips the check
     crate::owner::call(crate::owner::Class::Program, || jit::start_background_coherence(&u));
-    *STARTUP_PATH.lock().unwrap() = crate::zone_alloc::kept_with(|| format!("{}/startup/{}.startup", target_dir, package));
+    *STARTUP_PATH.lock().unwrap() = if legacy {
+        crate::zone_alloc::kept_with(|| format!("{}/startup/{}.startup", target_dir, package))
+    } else { String::new() };
     if let Ok(p) = crate::zone_alloc::kept_with(|| std::env::var("RELAX_REPORT")) {
         *REPORT_PATH.lock().unwrap() = p;
     }
@@ -3408,20 +4708,14 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         return crate::check::finish_test_deps(1);
     }
     if !HAL_RUN.load(Ordering::Acquire) { crate::domain::register_boot(&package, u.syms.dom0()); }
-    start_exit_summary();
-    *RUN_DIAGNOSTICS.lock().unwrap() = Some(u.tcx.dcx.clone());
-    {
-        // (once in a process, whatever number of runs it has)
-        static AT_EXIT: std::sync::Once = std::sync::Once::new();
-        AT_EXIT.call_once(|| makepad_core_util::process_end::at_exit(at_exit));
-    }
+    register_run_exit(u);
     // RELAX_TEST_BOOT_PANIC=1: the boot panics here, its unit published and the exit's
     // work registered (fixture/boot_panic.sh: the run's end and the exit's cache write meet the
     // unit an unwinding boot leaves, never a freed one)
     if std::env::var_os("RELAX_TEST_BOOT_PANIC").is_some() {
         panic!("RELAX_TEST_BOOT_PANIC: forced panic of the boot after its unit was published");
     }
-    start_monitor(runtime, options);
+    start_monitor(runtime, options, u.hydrate.clone());
     // RELAX_MEM_AT_MS=n[,m..]: the memory report (RELAX_MEM_REPORT=1) n ms after main starts,
     // without ending the run's summary (programs that never reach their exit summary: an app)
     if let Ok(v) = std::env::var("RELAX_MEM_AT_MS") {
@@ -3475,7 +4769,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // the main thread's owner waits are its program's (MAIN_ACC): the prelink and the seed walk
     // below wait on the owner for the start, not for a request of the program
     let acc_before: [u64; 12] = std::array::from_fn(|i| crate::owner::MAIN_ACC[i].load(Ordering::Relaxed));
-    let prelink = unsafe { jit::prelink_startup_report(up) };
+    let prelink = if u.immutable_dispatch() { Default::default() } else { unsafe { jit::prelink_startup_report(up) } };
     if prelink.prelinked == 0 && warm_start.is_some() {
         if let Some(s) = prelink.stats.as_ref() {
             verbose!("relax cache: warm start without a prelinked startup image (image {}, {} stale, {} unresolved, {} had code)",
@@ -3556,34 +4850,8 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a restarted run's program is in and its main is called next: the restart completed (a hosted
     // app's, at its domain's load)
     if !live_tests && !HAL_RUN.load(Ordering::Acquire) { crate::hot_failure::restored(); }
-    let main_ms = crate::clock::ms_since_start();
-    MAIN_START_MS.store(main_ms as u64, Ordering::Relaxed);
-    crate::boot_stats::main_called();
-    crate::tui::compiling();
-    // cargo's run-time environment of the target (program_env), and a test's folder; a test's
-    // later look for its workspace still finds the one it was started in
-    if program_dir.is_some() { crate::dirs::set_workspace_dir(workspace.clone()); }
-    // a run whose host built with a handed build environment (a test's package binary, this
-    // program again): the program gets the environment it was started with, in this process's
-    // environment, so a C library's getenv and a shell it starts read that one (relax-base
-    // progenv.rs BUILD_ENV, relax issue 168)
-    if let Some(start) = crate::progenv::program_start() {
-        crate::crates::set_program_start_env(start);
-    }
-    crate::crates::set_program_env(&program_env, program_dir.as_deref());
-    unsafe {
-        std::env::set_var("RELAX_STARTUP_T0", crate::clock::process_start_epoch().to_string());
-        std::env::set_var("RELAX_MAIN_MS", crate::clock::ms_since_process_start().to_string());
-        if silent() && !live_tests {
-            std::env::remove_var("RELAX_PACKAGE");
-        } else {
-            std::env::set_var("RELAX_PACKAGE", &package);
-        }
-    }
-    if !silent() {
-        verbose!("relax: boot done, calling main (t={:.0} ms)", main_ms);
-    }
-    report("main", "");
+    if desktop_boot { desktop_obs("entry"); }
+    enter_program(&package, &workspace, &program_env, program_dir.as_deref(), live_tests);
     if crate::memstat::enabled() {
         crate::memstat::print("boot", &crate::memreport::unit_sizes(&u));
         let l: Vec<u64> = crate::parser::LAZY_STATS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
@@ -3760,12 +5028,10 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         unsafe { jit::set_runtime_unit(up) };
         // The app domain is this very graph, resolved, verified and built a moment ago in this
         // process: it takes it instead of resolving the package again (domain.rs start_prepared).
-        *HANDOFF.lock().unwrap() = Some(Resolved { units, g, order, cfgs, live_inputs: domain_inputs.map(crate::reload::PendingInputs::ready), scripts: None, pending_script_crates, profile_checks, host_checks, app_roots: resolved_app_roots });
+        let handoff = Handoff::Resolved(Resolved { units, g, order, cfgs, live_inputs: domain_inputs.map(crate::reload::PendingInputs::ready), scripts: None, pending_script_crates, profile_checks, host_checks, app_roots: resolved_app_roots }, desktop_write);
         let spec = crate::domain::AppSpec { package, cargo_flags, units_json, argv: Some(prog_args), ..Default::default() };
         // the boot goes on in the app domain's load, which ends it (before it can, as it starts)
-        boot_to_domain(true);
-        let result = (MAIN_HOST.get().expect("run host").start)(spec);
-        if result.is_err() { boot_to_domain(false); }
+        let result = start_hosted(spec, handoff);
         if result.is_ok() && !domain_packages.is_empty() { crate::domain::run_vehicle(up, domain_packages); }
         return match result {
             Ok(()) => 0,
@@ -3776,6 +5042,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     let r = match main_call(u, main_def, entry) {
         Ok((target, arg)) => {
             let _program = crate::os::program_thread();
+            if let Some(write) = desktop_write { write.start(); }
             unsafe { jit::call_jit(up, target, arg) }
         }
         Err(e) => {
@@ -3927,6 +5194,7 @@ pub(crate) struct NativeCallbacks {
     lib: String,
     crates: String,
     slots: Vec<(usize, DefId, String)>,
+    stub_count: usize,
 }
 
 /// --allow-c's native libraries (handle, file, load base once a symbol of theirs was found): the
@@ -3970,6 +5238,33 @@ pub(crate) fn native_definition(name: &str) -> Option<u64> {
     None
 }
 
+pub(crate) fn native_receipt() -> Option<&'static str> { TESTS_NATIVE.get().map(String::as_str) }
+
+fn read_stub_name(at: &mut *const u8) -> String {
+    // SAFETY: native_stub emits a table of consecutive NUL-terminated names.
+    let s = unsafe { std::ffi::CStr::from_ptr(*at as *const std::ffi::c_char) };
+    *at = unsafe { at.add(s.to_bytes().len() + 1) };
+    s.to_string_lossy().into_owned()
+}
+
+fn native_stubs(handle: usize) -> Option<(usize, Vec<String>, *const u8)> {
+    let names = crate::os::proc::symbol_in(handle, crate::native_stub::NAMES);
+    let slots = crate::os::proc::symbol_in(handle, crate::native_stub::SLOTS);
+    if names == 0 || slots == 0 {
+        return None;
+    }
+    let mut at = names as *const u8;
+    let mut stubs = Vec::new();
+    loop {
+        let name = read_stub_name(&mut at);
+        if name.is_empty() {
+            break;
+        }
+        stubs.push(name);
+    }
+    Some((slots, stubs, at))
+}
+
 /// The stubs of the library `handle`, each matched to the program's fn of its name (one of the
 /// loader's crates, `crates`: a domain's own, None: any); a symbol no fn defines is the error a
 /// linker would report, except in a program that links only some of the library's packages
@@ -3978,28 +5273,9 @@ pub(crate) fn native_definition(name: &str) -> Option<u64> {
 /// would not take for the program: the library links every member, the program's imports pick
 /// the ones it needs as a linker's do (native_stub member_table, relax issue 197).
 fn native_callbacks(prog: &crate::program::Program, n: &crate::native::NativeLib, handle: usize, crates: Option<&std::collections::HashSet<u32>>) -> Result<NativeCallbacks, String> {
-    let names = crate::os::proc::symbol_in(handle, crate::native_stub::NAMES);
-    let slots = crate::os::proc::symbol_in(handle, crate::native_stub::SLOTS);
-    if names == 0 || slots == 0 {
-        return Ok(NativeCallbacks::default());
-    }
+    let Some((slots, stubs, mut at)) = native_stubs(handle) else { return Ok(NativeCallbacks::default()) };
     let in_crates = |k: u32| crates.is_none_or(|c| c.contains(&k));
     let exports = crate::global_asm::exported_fns_of(prog, in_crates);
-    // the NUL-terminated strings of the names table, one by one
-    fn read(at: &mut *const u8) -> String {
-        let s = unsafe { std::ffi::CStr::from_ptr(*at as *const std::ffi::c_char) };
-        *at = unsafe { at.add(s.to_bytes().len() + 1) };
-        s.to_string_lossy().into_owned()
-    }
-    let mut at = names as *const u8;
-    let mut stubs = Vec::new();
-    loop {
-        let name = read(&mut at);
-        if name.is_empty() {
-            break;
-        }
-        stubs.push(name);
-    }
     let mut out = Vec::new();
     let mut needed: Option<std::collections::HashSet<String>> = None;
     for (i, name) in stubs.iter().enumerate() {
@@ -4020,10 +5296,10 @@ fn native_callbacks(prog: &crate::program::Program, n: &crate::native::NativeLib
             if !has_table {
                 return stubs.iter().cloned().collect();
             }
-            read(&mut at);
+            read_stub_name(&mut at);
             let mut table = Vec::new();
             loop {
-                let t = read(&mut at);
+                let t = read_stub_name(&mut at);
                 if t.is_empty() {
                     break;
                 }
@@ -4036,7 +5312,7 @@ fn native_callbacks(prog: &crate::program::Program, n: &crate::native::NativeLib
             return Err(format!("cannot load {} (--allow-c native library of {}): its C code calls `{}`, which no library and no `#[no_mangle]` fn of the program defines", n.path, n.crates.join(", "), name));
         }
     }
-    Ok(NativeCallbacks { lib: n.path.clone(), crates: n.crates.join(", "), slots: out })
+    Ok(NativeCallbacks { lib: n.path.clone(), crates: n.crates.join(", "), stub_count: stubs.len(), slots: out })
 }
 
 /// Who bound each callback slot of the process's native libraries: (slot, the run (None) or a
@@ -4065,6 +5341,7 @@ pub(crate) fn bind_native_callbacks(u: &Unit, cb: &NativeCallbacks, owner: Optio
     let live = |o: Option<crate::domain::DomainId>| o.is_none_or(|id| crate::domain::info(id).is_some_and(|i| matches!(i.state, crate::domain::DomainState::Compiling(_) | crate::domain::DomainState::Running)));
     if let Some((slot, other, was)) = slot_conflict(&owners, owner, &slots, live) {
         let &(_, d, ref name) = cb.slots.iter().find(|s| s.0 == slot).expect("a conflicting slot is one of these");
+        if was == crate::program::NO_DEF { return Err(format!("native callback {name} is bound to the running pool image")); }
         let who = |o: Option<crate::domain::DomainId>| o.map_or("the run".to_string(), |id| format!("domain {id}"));
         return Err(format!(
             "cannot bind {} (--allow-c native library of {}) for {}: its C code calls `{}`, which {} bound to its own `{}` (this one is `{}`); one library serves both, so restart {} to pick up the edit",
@@ -4080,23 +5357,49 @@ pub(crate) fn bind_native_callbacks(u: &Unit, cb: &NativeCallbacks, owner: Optio
     Ok(())
 }
 
+/// Load the libraries selected by a domain. The calling compile job keeps
+/// the live unit at `up` valid through callback discovery.
+pub(crate) unsafe fn link_domain_libraries(up: *mut Unit, root: u32, g: &crate::unitgraph::Graph) -> Result<(usize, Vec<String>, NativeCallbacks), String> {
+    let (crates, attrs) = {
+        let read = jit::front_read("domain link attributes");
+        let prog = read.unit(up).0;
+        if prog.session.options.no_codegen { return Ok((0, Vec::new(), NativeCallbacks::default())); }
+        let crates = crate::domain::domain_crates(prog, root);
+        let attrs = link_attr_libs(prog, Some(&crates));
+        (crates, attrs)
+    };
+    // Loading a native library can run arbitrary initializers. No compiler
+    // lock is held for the OS call or the search through library paths.
+    link_libraries(&g.link_libs, &g.link_search, g.native.as_ref(), attrs, |n, handle| {
+        let read = jit::front_read("domain native exports");
+        native_callbacks(read.unit(up).0, n, handle, Some(&crates))
+    })
+}
+
 /// Loads the libraries the build scripts link (one a confined script named never from the working
 /// folder: os/proc.rs `load_library_outside_cwd`) and the ones `#[link]` blocks of the files of
 /// `crates` name (None: every crate): (how many, the optional ones not found, the native library's callbacks
 /// to bind once the unit is made). A native bundle's load failure is fatal, with the loader's
 /// diagnostic and the crates it carries, and so is a callback the program does not define.
 /// The native library's callbacks are the fns of `crates` (a domain's; None: any).
-pub(crate) fn link_libraries(prog: &crate::program::Program, link_libs: &[(String, bool, bool)], link_search: &[String], native: Option<&crate::native::NativeLib>, crates: Option<&std::collections::HashSet<u32>>) -> Result<(usize, Vec<String>, NativeCallbacks), String> {
-    link_libraries_collected(prog, link_libs, link_search, native, crates, None)
-}
-
 pub(crate) fn link_libraries_collected(prog: &crate::program::Program, link_libs: &[(String, bool, bool)], link_search: &[String], native: Option<&crate::native::NativeLib>, crates: Option<&std::collections::HashSet<u32>>, collected: Option<&crate::cache::CollectedCache>) -> Result<(usize, Vec<String>, NativeCallbacks), String> {
-    let mut missing = Vec::new();
     // no-codegen mode: nothing is linked at run time -- native code is the host binary's, and
     // the program reaches only the symbols the host exports (jit.rs foreign_addr)
     if prog.session.options.no_codegen {
-        return Ok((0, missing, NativeCallbacks::default()));
+        return Ok((0, Vec::new(), NativeCallbacks::default()));
     }
+    let t_scan = Instant::now();
+    let attr_libs = link_attr_libs_collected(prog, crates, collected);
+    if crate::preload::trace() {
+        eprintln!("boot-trace: link scan of {} crate(s) {:.2} ms ({} libraries)", crates.map_or(prog.crates.len(), |c| c.len()), t_scan.elapsed().as_secs_f64() * 1e3, attr_libs.len());
+    }
+    link_libraries(link_libs, link_search, native, attr_libs, |n, handle| native_callbacks(prog, n, handle, crates))
+}
+
+fn link_libraries(link_libs: &[(String, bool, bool)], link_search: &[String], native: Option<&crate::native::NativeLib>,
+    attr_libs: Vec<(String, bool)>, bind: impl FnOnce(&crate::native::NativeLib, usize) -> Result<NativeCallbacks, String>,
+) -> Result<(usize, Vec<String>, NativeCallbacks), String> {
+    let mut missing = Vec::new();
     // load_library looks for Windows import libraries in the build scripts' folders.
     crate::os::proc::add_link_search(link_search);
     // `--allow-c`: the native dependencies' library (front native.rs), its symbols global
@@ -4104,7 +5407,7 @@ pub(crate) fn link_libraries_collected(prog: &crate::program::Program, link_libs
     if let Some(n) = native {
         let loaded = crate::os::proc::load_path(&n.path).map_err(|error| {
             format!("cannot load {} (--allow-c native library of {}): {}", n.path, n.crates.join(", "), error)
-        }).and_then(|handle| native_callbacks(prog, n, handle, crates).inspect(|_| note_native_bundle(handle, &n.path)));
+        }).and_then(|handle| bind(n, handle).inspect(|_| note_native_bundle(handle, &n.path)));
         // a library that does not load is not kept: what its link found (the libraries, which of
         // its imports are the program's callbacks) can be what changed since, and the next run
         // links it again
@@ -4121,11 +5424,6 @@ pub(crate) fn link_libraries_collected(prog: &crate::program::Program, link_libs
     // with #[link] (frameworks register their Objective-C classes and protocols on load, and
     // the program looks those up by name at run time)
     let mut n_link = link_libs.len();
-    let t_scan = Instant::now();
-    let attr_libs = link_attr_libs_collected(prog, crates, collected);
-    if crate::preload::trace() {
-        eprintln!("boot-trace: link scan of {} crate(s) {:.2} ms ({} libraries)", crates.map_or(prog.crates.len(), |c| c.len()), t_scan.elapsed().as_secs_f64() * 1e3, attr_libs.len());
-    }
     for (name, fw) in attr_libs {
         if link_libs.iter().any(|l| l.0 == name && l.1 == fw) || provided_static(&name) {
             continue;
@@ -4338,7 +5636,6 @@ fn link_trace() -> bool {
 /// selected crates (None: every crate). A domain selects all of its crates, the ones another load
 /// recorded included: a load stopped before its link leaves its recorded crates unlinked, and a
 /// library loaded twice is the one already loaded.
-#[cfg(test)]
 pub(crate) fn link_attr_libs(prog: &crate::program::Program, crates: Option<&std::collections::HashSet<u32>>) -> Vec<(String, bool)> {
     link_attr_libs_collected(prog, crates, None)
 }
@@ -4512,7 +5809,7 @@ fn start_ahead(up: *mut Unit, defs: Vec<DefId>) {
             let _job = jit::compile_job();
             let (id, done) = crate::owner::call(crate::owner::Class::Program, || {
                 let id = unsafe { (&mut *up).fn_id(FnKey::Inst(d, Vec::new())) };
-                let done = unsafe { (&*up).fns[id as usize].compiled };
+                let done = unsafe { (&*up).fns[id as usize].is_compiled() };
                 (id, done)
             });
             if !done {
@@ -4660,6 +5957,10 @@ fn spill_cache() {
     }
     let Some(spill) = Some(crate::owner::publish(|| {
         let u = unsafe { &mut *up };
+        if u.hydrate.pool_bridge().is_some() || u.prog.codedb_generation().is_some() {
+            if let Some(c) = u.cache.as_mut() { c.discard_legacy_pending(); }
+            return None;
+        }
         match u.cache.as_mut() {
             Some(c) if c.pending_bytes() >= lim => c.spill_take(),
             _ => None,
@@ -4983,7 +6284,7 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
     // and starts over for a waiting writer, and the monitor asks this again next round (settles
     // every 330 ms under RELAX_SETTLE_STRESS had a 2.6 s capture start over 183 times, and the
     // run's collected image, so its settle rebuild, waited for the whole run).
-    if capture_running() || settle_deferred() { return false; }
+    if jit::QUIT_SEEN.load(Ordering::Acquire) || capture_running() || settle_deferred() { return false; }
     // the deferred cache records first, in bounded publishes (the type side they are keyed from
     // is retired below: what installs add meanwhile is flushed in the request)
     jit::drain_records_bounded();
@@ -4995,6 +6296,9 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
     }
     // a front write: structural work, a program-class request (rule I-PUB: no publish)
     let Some(Some((drops, pending, spill, at, landmark, retired))) = Some(crate::owner::call(crate::owner::Class::Program, || {
+        // A request already in the owner queue can outlive the window.
+        // The exit writer needs the compiler tables for its final calls.
+        if jit::QUIT_SEEN.load(Ordering::Acquire) { return None; }
         // Immediate releases must be reported even when an ahead checker kept FRONT_RW busy.
         let completed = jit::take_completed_drops();
         drops.fns += completed.fns;
@@ -5007,7 +6311,10 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         let retired = unsafe { jit::retire_type_side_and_memos_unless(up, 50) };
         let u = unsafe { &mut *up };
         let pending = u.cache.as_ref().map_or(0, |c| c.pending_bytes());
-        let spill = u.cache.as_mut().and_then(|c| c.spill_take());
+        let spill = if u.hydrate.pool_bridge().is_some() || u.prog.codedb_generation().is_some() {
+            if let Some(c) = u.cache.as_mut() { c.discard_legacy_pending(); }
+            None
+        } else { u.cache.as_mut().and_then(|c| c.spill_take()) };
         let at = crate::clock::ms_since_start();
         let present = latest_present();
         let landmark = if present == 0 { "before first present".to_owned() } else {
@@ -5025,7 +6332,7 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         // Borrowck already releases its body-owned queries at each completed check.
         let before = crate::memstat::process_rss();
         let trim_start = Instant::now();
-        if trim { crate::memstat::trim(); crate::pack::release_resident(); }
+        if trim { crate::zone_alloc::compiler_hand_back_idle(); crate::memstat::trim(); crate::pack::release_resident(); }
         if retired.is_some() { SETTLE_COMPLETED.fetch_add(1, Ordering::Release); }
         let trim_ms = trim_start.elapsed().as_secs_f64() * 1e3;
         let after = crate::memstat::process_rss();
@@ -5051,11 +6358,381 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
 const RECORD_UI_WINDOW_NS: u64 = 500_000_000;
 const RECORD_UI_WAIT_NS: u64 = 5_000_000;
 
+/// One observation of the queued startup builds. Later UI work can
+/// finish them, but cannot move the goal or re-open an empty queue.
+struct StartupWave {
+    goal: [u64; 2],
+    done: [u64; 2],
+    changed: u64,
+}
+
+impl StartupWave {
+    fn new(done: [u64; 2], pending: [u64; 2], now: u64) -> Self {
+        let goal = std::array::from_fn(|i| done[i] + pending[i]);
+        Self { goal, done, changed: now }
+    }
+
+    fn progressing(&mut self, done: [u64; 2], pending: [u64; 2], now: u64) -> bool {
+        let mut waiting = false;
+        for i in 0..self.goal.len() {
+            if self.done[i] >= self.goal[i] { continue; }
+            if done[i] != self.done[i] { self.changed = now; }
+            self.done[i] = done[i];
+            // A dropped build can leave no worker to reach the goal.
+            if pending[i] == 0 { self.goal[i] = done[i]; }
+            waiting |= done[i] < self.goal[i];
+        }
+        waiting && now.saturating_sub(self.changed) < RECORD_UI_WINDOW_NS
+    }
+}
+
+/// A cold record's startup calls have one background consumer. Hot tier
+/// builds can otherwise occupy the entire speculative budget until close.
+/// The monitor is the only sender. Each physical slot enters at most once.
+#[derive(Default)]
+pub(crate) struct StartupWorker {
+    driver: std::sync::Mutex<Option<StartupDriver>>,
+    state: std::sync::Arc<StartupState>,
+    /// The monitor's traversal. The close takes it on the owner to finish it.
+    traversal: std::sync::Mutex<Option<StartupCalls>>,
+}
+
+/// The monitor locks it briefly or inside its own owner turns, never across an owner request.
+type StartupCalls = std::sync::Arc<std::sync::Mutex<crate::cache::pool_record::DesktopCalls>>;
+
+#[derive(Default)]
+struct StartupState {
+    stopping: AtomicBool,
+    pending: AtomicU64,
+    cancelled: AtomicU64,
+}
+
+struct StartupDriver {
+    sender: Option<std::sync::mpsc::Sender<StartupBatch>>,
+    worker: std::thread::ThreadId,
+    finished: std::sync::mpsc::Receiver<()>,
+    offered: u64,
+}
+
+/// Keep each reservation until its build returns, even if the worker
+/// unwinds or disconnects with batches still in its inbox.
+struct StartupBatch {
+    state: std::sync::Arc<StartupState>,
+    seeds: std::vec::IntoIter<jit::PoolSeed>,
+}
+
+impl StartupBatch {
+    fn new(state: &std::sync::Arc<StartupState>, seeds: Vec<jit::PoolSeed>) -> Self {
+        state.pending.fetch_add(seeds.len() as u64, Ordering::Release);
+        Self { state: state.clone(), seeds: seeds.into_iter() }
+    }
+
+    fn run(&mut self, mut build: impl FnMut(&jit::PoolSeed) -> bool) -> bool {
+        while let Some(seed) = self.seeds.as_slice().first() {
+            if self.state.stopping.load(Ordering::Acquire) || !build(seed) { return false; }
+            let _ = self.seeds.next();
+            self.state.pending.fetch_sub(1, Ordering::Release);
+        }
+        true
+    }
+}
+
+impl Drop for StartupBatch {
+    fn drop(&mut self) {
+        let left = self.seeds.len() as u64;
+        if left == 0 { return; }
+        if self.state.stopping.load(Ordering::Acquire) {
+            self.state.cancelled.fetch_add(left, Ordering::Relaxed);
+        } else {
+            for seed in self.seeds.by_ref() { seed.defer(); }
+        }
+        self.state.pending.fetch_sub(left, Ordering::Release);
+    }
+}
+
+impl StartupWorker {
+    fn start(&self) -> bool {
+        let mut driver = self.driver.lock().unwrap_or_else(|e| e.into_inner());
+        if self.state.stopping.load(Ordering::Acquire) || jit::QUIT_SEEN.load(Ordering::Acquire) { return false; }
+        if driver.is_some() { return true; }
+        let _keep = crate::zone_alloc::kept();
+        let (sender, jobs) = std::sync::mpsc::channel::<StartupBatch>();
+        let (active, finished) = std::sync::mpsc::channel::<()>();
+        let worker = crate::run_threads::spawn("run-pool-seed", move || {
+            // Disconnect after releasing all reservations, also on unwind.
+            let _active = active;
+            let jobs = jobs;
+            let _z = crate::zone_alloc::compiler_thread();
+            jit::ensure_altstack();
+            makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
+            for mut batch in jobs {
+                if !batch.run(jit::PoolSeed::run) { return; }
+            }
+        });
+        let Ok(worker) = worker else { return false };
+        *driver = Some(StartupDriver { sender: Some(sender), worker: worker.thread().id(), finished, offered: 0 });
+        true
+    }
+
+    fn submit(&self, batch: Vec<jit::PoolSeed>) {
+        if batch.is_empty() { return; }
+        let n = batch.len() as u64;
+        let mut driver = self.driver.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = StartupBatch::new(&self.state, batch);
+        let Some(driver) = driver.as_mut() else { return };
+        let Some(sender) = &driver.sender else { return };
+        if crate::zone_alloc::kept_with(|| sender.send(batch)).is_ok() { driver.offered += n; }
+    }
+
+    fn cancel(&self) {
+        self.state.stopping.store(true, Ordering::Release);
+        if let Some(driver) = self.driver.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            driver.sender.take();
+        }
+    }
+
+    fn progress(&self) -> (u64, u64) {
+        let driver = self.driver.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(driver) = driver.as_ref() else { return (0, 0) };
+        let pending = self.state.pending.load(Ordering::Acquire);
+        (driver.offered - pending, pending)
+    }
+
+    /// Only at exit, before asking the owner for teardown alternatives.
+    /// Let an active build finish, subject to the same guard as the owner.
+    fn finish(&self, timeout: std::time::Duration) -> bool {
+        self.cancel();
+        let driver = self.driver.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(driver) = driver else { return true };
+        let finished = driver.worker != std::thread::current().id()
+            && !matches!(driver.finished.recv_timeout(timeout), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        verbose!("relax pool: {} startup calls offered, {} unfinished at close, worker ended {}",
+            driver.offered, self.state.pending.load(Ordering::Acquire) + self.state.cancelled.load(Ordering::Acquire), finished);
+        if !finished { *self.driver.lock().unwrap_or_else(|e| e.into_inner()) = Some(driver); }
+        finished
+    }
+
+    pub(crate) fn share(&self, calls: StartupCalls) {
+        *self.traversal.lock().unwrap_or_else(|e| e.into_inner()) = Some(calls);
+    }
+
+    /// The close finishes what the workers left (pool_record PoolRecorder::finish_startup).
+    pub(crate) fn take_traversal(&self) -> Option<crate::cache::pool_record::DesktopCalls> {
+        let calls = self.traversal.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let mut calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+        Some(std::mem::take(&mut *calls))
+    }
+}
+
+/// One optional promotion after the startup graph and settle tiers drain.
+/// The settle sweep increments its round before issuing the O2 jobs on
+/// the owner. Confirm the empty queues on the next monitor pass.
+#[derive(Default)]
+enum StartupCheckpoint {
+    #[default]
+    Building,
+    Drained,
+    Requested,
+}
+
+impl StartupCheckpoint {
+    fn request(&mut self, drained: impl FnOnce() -> bool) -> bool {
+        if matches!(self, Self::Requested) { return false; }
+        let drained = drained();
+        match self {
+            Self::Drained if drained => {
+                *self = Self::Requested;
+                return true;
+            }
+            _ => *self = if drained { Self::Drained } else { Self::Building },
+        }
+        false
+    }
+}
+
+/// A failed spawn or a writer unwind must also release the monitor.
+struct MidWrite(std::sync::Arc<AtomicBool>);
+
+impl Drop for MidWrite {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+
+#[derive(Default)]
+struct PoolStartup {
+    calls: StartupCalls,
+    worker: Option<std::sync::Arc<StartupWorker>>,
+    prefix: usize,
+    early: (usize, std::time::Duration),
+    wave: Option<StartupWave>,
+    roots_closed: bool,
+    responses: Option<u64>,
+    recovery: Option<std::collections::VecDeque<u32>>,
+    recovered: usize,
+    checkpoint: StartupCheckpoint,
+}
+
+impl PoolStartup {
+    fn calls(&self) -> std::sync::MutexGuard<'_, crate::cache::pool_record::DesktopCalls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn report_calls(&self) {
+        let calls = self.calls();
+        let [drops, neighbors, marked, callbacks, helpers, held, owned] = calls.origins();
+        let direct = self.worker.as_ref().map_or(0, |w| w.state.pending.load(Ordering::Acquire));
+        verbose!("relax pool: startup alternatives {drops} direct drops, {owned} returned or escaped drop calls, {neighbors} other neighbors, {marked} marked descendants, {callbacks} callbacks, {helpers} helpers, {held} held records processed ({} alternate implementation slots, {} virtual targets, {direct} worker pending)", calls.fallbacks(), calls.virtual_targets());
+    }
+
+    fn close_roots(&mut self) {
+        self.roots_closed = true;
+        let revisit = self.calls().revisit_changed();
+        if revisit { self.offer_calls(false); }
+        self.report_calls();
+        let mut calls = self.calls();
+        if calls.pending() == 0 { return; }
+        calls.close_roots();
+        drop(calls);
+        self.responses = Some(0);
+    }
+
+    fn progress(&self) -> (u64, u64) {
+        // Includes first-code builds held by run-ahead even when they
+        // did not lead to an optimized candidate.
+        let direct = self.worker.as_ref().map_or(0, |w| w.state.pending.load(Ordering::Acquire));
+        (jit::COMPILED_FNS.load(Ordering::Relaxed), crate::postframe::ahead_progress().1 + direct)
+    }
+
+    /// Once the queues drain, try each unserved direct reservation once.
+    /// An owner busy with the app gets the next turn. A close picks up
+    /// any remaining direct calls from the startup roots.
+    fn recover_calls(&mut self, up: *mut jit::Unit) -> bool {
+        let calls = &self.calls;
+        let slots = self.recovery.get_or_insert_with(|| calls.lock().unwrap_or_else(|e| e.into_inner()).unserved());
+        if slots.is_empty() || up.is_null() { return false; }
+        let Some(session) = pool_session() else { return false };
+        if session.recording.get().is_some_and(|r| r.pending()) { return true; }
+        let mut built = 0;
+        while !slots.is_empty() && !jit::QUIT_SEEN.load(Ordering::Acquire) && !crate::run_threads::ending() {
+            let _job = jit::compile_job();
+            let Some(count) = crate::owner::call_within(crate::owner::Class::Background, 0, || {
+                // SAFETY: this monitor belongs to the pinned unit and
+                // accesses its compiler state only inside this owner turn.
+                session.recover_startup(unsafe { &mut *up }, slots)
+            }) else { break };
+            built += count;
+        }
+        self.recovered += built;
+        built != 0 || !slots.is_empty()
+    }
+
+    fn offer_calls(&mut self, before_present: bool) {
+        if jit::ahead_level() == crate::options::AheadLevel::Minimal { return; }
+        if let Some(last) = self.responses {
+            // Only a worker finishing can expose a new call. An empty
+            // queue also gets a last pass for dropped or overtaken builds.
+            let (done, pending) = self.progress();
+            if done == last && pending != 0 { return; }
+            self.responses = Some(done);
+        }
+        let mut end = jit::ORDER_PRESENT_LEN.load(Ordering::Acquire);
+        // A lazy install precedes its thread's first-call mark. Only take
+        // the previous drain's prefix while main is still compiling.
+        if before_present { end = std::mem::replace(&mut self.prefix, end); }
+        else { self.calls().after_present(); }
+        let mut remaining = self.calls().pending();
+        let t = Instant::now();
+        let up = unsafe { RUN_UNIT };
+        let mut seeds = 0;
+        while self.calls().more(end, remaining) && !up.is_null() && !jit::QUIT_SEEN.load(Ordering::Acquire) && !crate::run_threads::ending() {
+            let _job = jit::compile_job();
+            let (count, direct) = crate::owner::call(crate::owner::Class::Program, || {
+                // SAFETY: this run's monitor pins the unit through the owner
+                // turn. Speculation runs on the JIT pool.
+                let u = unsafe { &mut *up };
+                let mut work = self.calls();
+                if u.prog.has_edit_versions() {
+                    *work = Default::default();
+                    end = 0;
+                    remaining = 0;
+                    return (0, Vec::new());
+                }
+                end = end.min(u.start_order.len());
+                let mut calls = work.batch(u, end, &mut remaining);
+                if self.worker.is_some() && !calls.is_empty() {
+                    // Keep direct calls ahead of their speculative helpers
+                    // in each bounded turn. A helper queued on the shared
+                    // workers can otherwise wait for all settle-tier work.
+                    calls.sort_by_key(|&id| !work.direct(id));
+                    let batch = jit::PoolSeed::reserve(u, &calls);
+                    (batch.len(), batch)
+                } else {
+                    // SAFETY: the owner holds the pinned resident, and
+                    // these calls came from this unit's code.
+                    if !calls.is_empty() { unsafe { jit::spec_seed(u, &calls); } }
+                    (calls.len(), Vec::new())
+                }
+            });
+            seeds += count;
+            if let Some(worker) = &self.worker { worker.submit(direct); }
+        }
+        if before_present {
+            self.early.0 += seeds;
+            self.early.1 += t.elapsed();
+        } else if seeds != 0 || self.early.0 != 0 {
+            let (early, elapsed) = std::mem::take(&mut self.early);
+            if early != 0 {
+                verbose!("relax pool: {early} early startup calls offered during cold drains in {:.1} ms", elapsed.as_secs_f64() * 1e3);
+            }
+            verbose!("relax pool: {seeds} cold startup calls offered to the workers in {:.1} ms, {} pending", t.elapsed().as_secs_f64() * 1e3, self.calls().pending());
+        }
+        if let Some(last) = self.responses {
+            if self.calls().pending() == 0 || seeds == 0 && self.progress() == (last, 0) {
+                if self.recover_calls(up) { return; }
+                let age = jit::wall_ns().saturating_sub(jit::started_ns());
+                let seeds = jit::SEED_QUEUED.load(Ordering::Relaxed);
+                verbose!("relax pool: startup workers drained at +{:.1} ms, {seeds} seeds, {} recovered on owner, {} O3 finished",
+                    age as f64 / 1e6, self.recovered, jit::o3_finished());
+                self.report_calls();
+                self.responses = None;
+            }
+        }
+    }
+
+    fn ready(&mut self, ui_light: bool, starting: bool) -> bool {
+        if self.roots_closed { return true; }
+        if crate::postframe::image_window_open() { return false; }
+        let (queued, active) = jit::live_tier_queues();
+        let o3 = (queued[1] + active[1]) as u64;
+        let done = jit::o3_finished();
+        let (built, ahead) = { let calls = self.calls(); (calls.completed(), calls.pending()) };
+        let (direct_done, direct) = self.worker.as_deref().map_or((0, 0), StartupWorker::progress);
+        let age = jit::wall_ns().saturating_sub(jit::started_ns());
+        // Keep watching this window's calls until its first O3 builds
+        // and alternatives finish. An earlier publication can freeze
+        // the observed startup order while those builds still run.
+        let completed = [direct_done, done];
+        let pending = [direct, o3];
+        let wave = self.wave.get_or_insert_with(|| {
+            let seeds = jit::SEED_QUEUED.load(Ordering::Relaxed);
+            verbose!("relax pool: startup window at +{:.1} ms, {seeds} seeds queued, {built} answered, {ahead} outstanding, {direct} worker pending, {done} O3 finished, {o3} pending", age as f64 / 1e6);
+            StartupWave::new(completed, pending, age)
+        });
+        let waiting = wave.progressing(completed, pending, age);
+        if !ui_light && (age < RECORD_UI_WINDOW_NS || crate::postframe::ui_in_episode()) { return false; }
+        if !waiting { self.close_roots(); }
+        if starting {
+            let age = jit::wall_ns().saturating_sub(jit::started_ns());
+            verbose!("relax pool: startup write at +{:.1} ms, {built} answered, {ahead} outstanding, {direct} worker pending, {done} O3 finished, {o3} pending", age as f64 / 1e6);
+        }
+        true
+    }
+}
+
 /// The background loop's reclamation pass (jit::settle_drop) runs at most this often after the
 /// first present.
 const SETTLE_DROP_EVERY_NS: u64 = 2_000_000_000;
 
-fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::options::Options) {
+fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::options::Options, hydrate: std::sync::Arc<jit::HydrateGate>) {
     let present_forward = std::env::var_os("RELAX_REPORT_TO");
     let mut present = match present_report() {
         Ok(file) => Some(file),
@@ -5074,6 +6751,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         // (for example first present + 20 s), before it reads smaps and stops the app.
         let mut mem_snapshot = std::env::var_os("RELAX_MEM_SNAPSHOT").map(std::path::PathBuf::from);
         let mut last = u64::MAX;
+        let (mut reported_present, mut reported_settle) = (false, false);
         let settle_on = runtime.settle_drop;
         let mut memos_pending = true;
         let mut settle_watch = SettleWatch::default();
@@ -5093,7 +6771,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         let mut last_stress = Instant::now();
         // the settle rebuild (jit settle_rebuild.rs): once per first present, retried while its
         // preconditions fail (settle_rebuild::Round: how often)
-        let (mut rebuild_over, mut rebuild_round, mut rebuild_done) = (!jit::settle_rebuild::enabled(), None, false);
+        let (mut rebuild_over, mut rebuild_round, mut rebuild_done) = (!legacy_stores() || !jit::settle_rebuild::enabled(), None, false);
         let (mut rebuild_next, mut rebuild, mut rebuild_said) = (Instant::now(), jit::settle_rebuild::Round::default(), String::new());
         let mut boot_compiler_bytes = 0u64;
         let mut warm_skip_at: Option<u64> = None;
@@ -5112,6 +6790,18 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         // RECORD_UI_WINDOW_NS, which the warm record's pass waits on
         let mut ui_marks: std::collections::VecDeque<(u64, u64)> = std::collections::VecDeque::new();
         let mut teardown_started = false;
+        let recording = pool_session().filter(|s| s.recording.get().is_some() && !jit::test_harness_mode());
+        let mut recorded = false;
+        let presents = recording.as_ref().and_then(|s| s.recording.get()).is_some_and(|r| r.presents());
+        let mut pool_startup = PoolStartup::default();
+        if presents && jit::ahead_level() != crate::options::AheadLevel::Minimal {
+            if let Some(r) = recording.as_ref().and_then(|s| s.recording.get()) {
+                if r.seeds.start() {
+                    r.seeds.share(pool_startup.calls.clone());
+                    pool_startup.worker = Some(r.seeds.clone());
+                }
+            }
+        }
         let _ = MONITOR.set(std::thread::current());
         crate::run_threads::on_end(monitor_wake);
         let (mut activity, mut still) = (monitor_activity(), 0u32);
@@ -5120,13 +6810,35 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             let idle = still >= MONITOR_QUIET && present.is_none() && mem_snapshot.is_none() && settle_stress.is_none()
                 && !mid_busy.load(Ordering::Relaxed) && latest_present() != 0 && !TYPECK_BG_FLUSH_DUE.load(Ordering::Acquire);
             if idle { std::thread::park_timeout(MONITOR_IDLE) } else { std::thread::sleep(MONITOR_TICK) }
-            if crate::run_threads::ending() { return; }
+            if crate::run_threads::ending() {
+                if let Some(worker) = &pool_startup.worker { worker.cancel(); }
+                if pool_startup.responses.is_some() { pool_startup.report_calls(); }
+                return;
+            }
             // inspect's timeline names the monitor's work (its owner requests and its own time)
             let _tick = crate::inspect::timeline::span("run-monitor tick");
             let now = monitor_activity();
             if now == activity { still = still.saturating_add(1) } else { (activity, still) = (now, 0) }
             crate::lifeline::beat();
             jit::poll_settled();
+            // a restored body ran hot without the front: its O3 build needs it (rule I-CALL: the
+            // program thread only noted it)
+            if hydrate.request_if_hot() { verbose!("relax pool: a hot restored body requests the front for O3"); }
+            if !reported_present && jit::FIRST_PRESENT.load(Ordering::Acquire) {
+                reported_present = true;
+                if let Some(ms) = crate::inspect::snapshot::first_present_ms() {
+                    jit::jit_obs().record_timing_ms(jit::ObsTiming::FirstPresent, ms);
+                }
+                jit::jit_obs().mark_first_present();
+                desktop_obs("first_present");
+                pool_presented();
+            }
+            if !reported_settle && jit::live_startup_done() {
+                reported_settle = true;
+                jit::jit_obs().mark_settled();
+                desktop_obs("settled");
+                pool_presented();
+            }
             if present.is_some() && FIRST_PRESENT_WALL.load(Ordering::Acquire) != 0 {
                 // the loader reported the present itself (`report_present`): nothing to forward
                 present = None;
@@ -5172,7 +6884,8 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 }
             }
             let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1];
-            if n != mid_seen {
+            let compiled = n != mid_seen;
+            if compiled {
                 mid_seen = n;
                 mid_quiet = 0;
             } else {
@@ -5217,28 +6930,69 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             // for the burst's end (ui_light): its owner requests stop at their checks for a
             // waiting request, and a frame now and then reaching a new fn held it for
             // seconds (a large app: 10 s after the present)
-            if start != 0 && (record || bg_verdicts || main_ms >= 3000 && due) && (if record { ui_light } else { !jit::ui_burst() }) && !mid_busy.swap(true, Ordering::SeqCst) {
+            // A linked desktop unit has no compiler tables to flush, trim
+            // or prepare for teardown until an actual miss restores them.
+            let ready = hydrate.is_ready();
+            // After a successful desktop recording, legacy manifest and
+            // verifier notifications do not require another publication.
+            // A settled graph can be promoted once before the quit delta.
+            // Check for a committed publication after observing the writer idle.
+            let writing = mid_busy.load(Ordering::Acquire);
+            if !recorded && !writing { recorded = recording.as_ref().is_some_and(|s| s.published()); }
+            if recorded && bg_verdicts {
+                TYPECK_BG_FLUSH_DUE.store(false, Ordering::Release);
+            }
+            let startup = recording.is_some() && reported_present;
+            let first = startup && !recorded;
+            let recording_now = ready && start != 0 && !jit::QUIT_SEEN.load(Ordering::Acquire);
+            let cold_records = recording_now && !recorded && compiled && !jit::started() && recording.is_some();
+            // Follow answers while waiting for the first O3 wave. This
+            // work never extends the fixed goal for the first write.
+            let discover = startup && !pool_startup.roots_closed && (pool_startup.wave.is_none()
+                || !jit::manifest_window_closed() || compiled && pool_startup.calls().pending() != 0)
+                || cold_records && presents;
+            if recording_now && (pool_startup.responses.is_some() || discover) {
+                pool_startup.offer_calls(!reported_present);
+            }
+            let starting = first && !writing && since >= 1_000;
+            let ready_to_record = recording_now && startup && (starting || !pool_startup.roots_closed)
+                && pool_startup.ready(ui_light, starting);
+            let checkpoint = recorded && recording_now && !writing && pool_startup.roots_closed
+                && pool_startup.checkpoint.request(|| ui_light && pool_startup.responses.is_none() && jit::desktop_tiers_drained());
+            let flush = checkpoint || recording_now && !recorded && !writing && if first {
+                starting && ready_to_record
+            } else {
+                (record || bg_verdicts || main_ms >= 3000 && due) && (if record { ui_light } else { !jit::ui_burst() })
+            };
+            if flush && !jit::QUIT_SEEN.load(Ordering::Acquire) && !mid_busy.swap(true, Ordering::SeqCst) {
                 if bg_verdicts {
                     TYPECK_BG_FLUSH_DUE.store(false, Ordering::Release);
                 }
                 mid_flushed = n;
                 mid_last = main_ms;
-                let busy = mid_busy.clone();
-                let _ = crate::run_threads::spawn("run-cache-write", move || { let _z = crate::zone_alloc::compiler_thread();
+                let busy = MidWrite(mid_busy.clone());
+                let kind = if first || checkpoint { PoolWrite::Startup } else if record { PoolWrite::Required } else { PoolWrite::Periodic };
+                if checkpoint {
+                    verbose!("relax pool: startup checkpoint at +{:.1} ms", jit::wall_ns().saturating_sub(jit::started_ns()) as f64 / 1e6);
+                }
+                if let Err(e) = crate::run_threads::spawn("run-cache-write", move || {
+                    let _busy = busy;
+                    let _z = crate::zone_alloc::compiler_thread();
                     let _mem = crate::memstat::tag(crate::memstat::Tag::CacheStore);
                     let t = Instant::now();
-                    let r = mid_flush(record);
+                    let r = mid_flush(kind);
                     if crate::memstat::enabled() || crate::cache::trace_on() {
                         verbose!("relax cache: mid-run write at t={:.0} ms: {:?} (entries, front images) in {:.1} ms", crate::clock::ms_since_start(), r, t.elapsed().as_secs_f64() * 1e3);
                     }
-                    busy.store(false, Ordering::SeqCst);
-                });
+                }) {
+                    verbose!("relax pool: background write unavailable ({e}), retaining the pending records");
+                }
             }
             // the program's teardown is built ahead once the first frame has been up for 1 s (a
             // program that never presents: 1 s after its quiet start) (jit::prepare_teardown): a
             // quit then runs it instead of compiling it
             let presented = jit::started_ns();
-            if !teardown_started && presented != 0 && jit::wall_ns().saturating_sub(presented) >= 1_000_000_000 {
+            if ready && !teardown_started && presented != 0 && jit::wall_ns().saturating_sub(presented) >= 1_000_000_000 {
                 teardown_started = true;
                 let up = unsafe { RUN_UNIT };
                 if !up.is_null() {
@@ -5248,9 +7002,16 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
             let _job = jit::compile_job();
             jit::reassert_signals();
             { let _s = crate::inspect::timeline::span("run-monitor flush errors"); flush_errors(false); }
-            // the deferred cache records of this tick's installs (rule I-PUB: bounded publishes)
-            if jit::records_due() { let _s = crate::inspect::timeline::span("run-monitor cache records"); jit::drain_records_bounded(); }
-            if settle_on {
+            // A cold desktop compile can leave the entire startup's record
+            // queue for the first frame. Use the same yielding batches as the
+            // startup writer, interleaved with this run's demand builds.
+            // After the present, the JIT pool and the first writer both
+            // drain records. A third drain here delays the write trigger.
+            if !jit::QUIT_SEEN.load(Ordering::Acquire) && (cold_records || !first && jit::records_due()) {
+                let _s = crate::inspect::timeline::span("run-monitor cache records");
+                jit::drain_records_bounded();
+            }
+            if ready && settle_on && !jit::QUIT_SEEN.load(Ordering::Acquire) {
                 let present = latest_present();
                 if present != settle_present {
                     settle_present = present;
@@ -5328,7 +7089,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 }
                 // (a one-shot test run's quiet is no reason to settle: only requests, memory)
                 let quiet = settle_watch.ready(jit::wall_ns(), present, compiled) && !jit::test_harness_mode();
-                if (quiet || requested) && !deferred() {
+                if (quiet && (!first || mid_busy.load(Ordering::Acquire)) || requested) && !deferred() {
                     let _s = crate::inspect::timeline::span("run-monitor settle");
                     if try_settle(&mut drops, runtime.mem_trim) {
                         settle_watch.settled = Some(compiled);
@@ -5345,7 +7106,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 if settle_watch.settled.is_some() && runtime.mem_trim {
                     if memos_pending {
                         if COLLECTED_RESTORED.load(Ordering::Relaxed) { memos_pending = false; }
-                        else if drop_program_memos() { memos_pending = false; converged = true; }
+                        else if unsafe { drop_program_memos(RUN_UNIT) } { memos_pending = false; converged = true; }
                     }
                     if COLLECTED_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).is_some() && adopt_collected_tables() { converged = true; }
                 }
@@ -5381,7 +7142,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 rebuild = jit::settle_rebuild::Round::default();
                 rebuild_next = Instant::now();
             }
-            let rebuild_block: Option<&'static str> = if rebuild_over || rebuild_done || Instant::now() < rebuild_next { Some("") }
+            let rebuild_block: Option<&'static str> = if hydrate.pool_bridge().is_some() || rebuild_over || rebuild_done || Instant::now() < rebuild_next { Some("") }
                 else if settled.is_none() { Some("not settled") }
                 else if COLLECTED_RESTORED.load(Ordering::Relaxed) && settle_stress.is_none() && warm_skip_at == settled { Some("") }
                 else if !jit::presented() && headless_too_young(jit::QUIET_START_NS.load(Ordering::Acquire), jit::wall_ns()) { Some("under 5 s since the quiet start of a program that never presents") }
@@ -5517,8 +7278,11 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 }
             }
             if runtime.mem_trim {
+                // Demand may touch many pack and index pages after the
+                // first present without compiling a single function.
+                let linked = jit::jit_obs().direct_installs();
                 let n = if latest_present() != 0 {
-                    jit::reclaim_generation()
+                    jit::reclaim_generation() + linked
                 } else {
                     jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed)
                 };
@@ -5532,6 +7296,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                         let show = crate::memstat::enabled() || crate::preload::trace();
                         let r0 = if show { crate::memstat::resident() } else { 0 };
                         let t = Instant::now();
+                        if linked != 0 && !ready { crate::pack::release_resident(); }
                         crate::memstat::trim();
                         if show {
                             let r1 = crate::memstat::resident();
@@ -5678,6 +7443,24 @@ fn finish_run(why: &'static str, code: Option<i32>) {
     // ending on the owner thread itself (an initializer's process::exit): it cannot serve the
     // exit worker while it waits for it
     EXIT_CALLER_HOLDS.store(crate::owner::is_owner(), Ordering::SeqCst);
+    // A large app can spend longer than the stall guard across compilation,
+    // snapshot and publication. Measure inactivity, not their combined time.
+    let pool = pool_session();
+    let prepare = why != "failed run" && !exit_caller_holds_owner();
+    if prepare {
+        if let Some(r) = pool.as_ref().and_then(|s| s.recording.get()) { r.wait(); }
+    }
+    let seeds_done = pool.as_ref().and_then(|s| s.recording.get()).is_none_or(|recording|
+        recording.seeds.finish(std::time::Duration::from_millis(if prepare { exit_quiesce_ms() } else { 0 })));
+    let progress = || pool.as_ref().map(|p| (
+        p.write_progress.load(Ordering::Relaxed), jit::COMPILED_FNS.load(Ordering::Relaxed),
+        jit::jit_obs().dep_records_materialized(),
+    ));
+    let mut previous = progress();
+    let mut advanced = || {
+        let now = progress();
+        std::mem::replace(&mut previous, now) != now
+    };
     // the quit write ends before the exit stops the keys and takes the owner thread: the window is
     // gone and the app's shutdown compiles are over, so what its passes gave way to them for (the
     // whole session's manifest -- at exit no slot key can be made, and the exit keeps the manifest
@@ -5686,14 +7469,35 @@ fn finish_run(why: &'static str, code: Option<i32>) {
     if QUIT_WRITE_RUNNING.load(Ordering::SeqCst) && !exit_caller_holds_owner() {
         QUIT_WRITE_FINISHING.store(true, Ordering::SeqCst);
         let start = Instant::now();
-        while QUIT_WRITE_RUNNING.load(Ordering::SeqCst) && start.elapsed().as_secs() < 30 {
+        let mut last = start;
+        while QUIT_WRITE_RUNNING.load(Ordering::SeqCst) && last.elapsed().as_secs() < 30 {
+            if advanced() { last = Instant::now(); }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         verbose!("relax quit: the quit write's last passes before the exit took {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
     }
-    if !QUIT_WRITE_RUNNING.load(Ordering::SeqCst) && !exit_caller_holds_owner() && IMAGE_REFRESH_WANTED.load(Ordering::Relaxed) {
+    if legacy_stores() && !QUIT_WRITE_RUNNING.load(Ordering::SeqCst) && !exit_caller_holds_owner() && IMAGE_REFRESH_WANTED.load(Ordering::Relaxed) {
         QUIT_WRITE_FINISHING.store(true, Ordering::SeqCst);
-        mid_flush(true);
+        mid_flush(PoolWrite::Required);
+    }
+    // Keep the teardown's conditional calls available on the next launch.
+    // It is too late to hydrate a missing compiler from an exit handler.
+    if prepare && seeds_done && jit::QUIT_SEEN.load(Ordering::Acquire) {
+        let up = unsafe { RUN_UNIT };
+        if let Some(session) = pool.as_ref().filter(|s| s.recording.get().is_some() && !up.is_null()) {
+            // A quick close can overtake the first post-present drain. Encode
+            // the backlog off the owner before recovering final calls there.
+            jit::drain_records_bounded();
+            // SAFETY: the owner still holds the pinned unit. No background
+            // worker is required to complete these first calls.
+            while crate::owner::call_within(crate::owner::Class::Program, exit_quiesce_ms(),
+                || session.prepare_shutdown(unsafe { &mut *up })).is_none() {
+                if !advanced() {
+                    verbose!("relax pool: owner unavailable for teardown alternatives");
+                    break;
+                }
+            }
+        }
     }
     // the background borrow checks stop after the quit write: their stop ends every preemptible
     // step (preempt::stop_all), and from then on the cache makes no slot key -- a last pass that
@@ -5726,7 +7530,7 @@ fn finish_run(why: &'static str, code: Option<i32>) {
     let mut deadline = start + std::time::Duration::from_millis(100);
     while !exit.worker.is_finished() {
         let now = Instant::now();
-        if EXIT_PLAN_WAIT.load(Ordering::SeqCst) { start = now; }
+        if EXIT_PLAN_WAIT.load(Ordering::SeqCst) || advanced() { start = now; }
         if EXIT_STAGE.load(Ordering::SeqCst) < 2 && now.duration_since(start).as_secs() < 30 {
             deadline = now + std::time::Duration::from_millis(100);
         }
@@ -5772,10 +7576,14 @@ static COLLECTED_RESTORED: AtomicBool = AtomicBool::new(false);
 /// holds the front-end write lock on the owner thread, before appending the first such crate. Publication
 /// still belongs to the post-present writer; an already-restored/written boot needs no copy.
 pub(crate) fn preserve_collected_boot(u: &mut jit::Unit) {
-    if !COLLECTED_CURRENT.load(Ordering::Relaxed) && front_recordable() {
+    if needs_collected_boot() {
         if let Some(c) = u.cache.as_mut() { c.preserve_collected_boot(&u.prog, &u.tcx); }
     }
 }
+pub(crate) fn needs_collected_boot() -> bool {
+    !COLLECTED_CURRENT.load(Ordering::Relaxed) && front_recordable()
+}
+
 /// The boot collected entry this run wrote mid-run (not one a warm restore mapped): the
 /// settle makes the program's tables views of it (adopt_collected_tables).
 static COLLECTED_WRITTEN: relax_session::sync::Mutex<Option<Box<crate::cache::CollectedWritten>>> = relax_session::sync::Mutex::new(None);
@@ -5821,9 +7629,8 @@ fn adopt_collected_tables() -> bool {
 /// The settle drops the program's name-resolution memo tables (Program::detach_caches) and the
 /// trait solver's caches (as a declaration edit does): what they held refills on use, as in a
 /// warm run (which starts with none).
-/// Retried while the locks are busy; true: done.
-fn drop_program_memos() -> bool {
-    let up = unsafe { RUN_UNIT };
+/// Retried while the locks are busy. The caller keeps the unit alive until return.
+unsafe fn drop_program_memos(up: *mut Unit) -> bool {
     if up.is_null() { return true; }
     let mut retired: Vec<Box<dyn Send>> = Vec::new();
     let before = crate::memstat::live_total();
@@ -5922,7 +7729,7 @@ pub(crate) fn main_start_wall() -> u64 {
 /// edit, or one that puts the boot text back, leaves no crate edited. Its versions stay in the
 /// tables: the collected program is not recorded from them, cache capture_boot.)
 pub(crate) fn front_recordable() -> bool {
-    crate::reload::edited_crates().is_empty()
+    legacy_stores() && crate::reload::edited_crates().is_empty()
 }
 
 /// The app was asked to quit (SIGTERM, SIGINT, SIGHUP: platform termination_signal.rs): the
@@ -6043,18 +7850,22 @@ fn quit_mark() {
         let t = Instant::now();
         // the compiles queued and not started go (here, not on the thread that quits: the drop
         // takes the queue's lock in batches)
+        if let Some(session) = pool_session() {
+            if let Some(recording) = session.recording.get() { recording.seeds.cancel(); }
+        }
         let dropped = jit::quit_compiles();
         verbose!("relax quit: {} queued compiles dropped in {:.1} ms", dropped, t.elapsed().as_secs_f64() * 1e3);
-        // the owner thread is busy while the app's shutdown compiles, and the write gives it back
-        // to each of them (mid_flush): retried until a pass is whole (no time cap: the session's
-        // final code must reach the cache; once the window is gone finish_run waits for this
-        // thread to end, its next whole pass the last, before the exit's write does the rest)
+        // Desktop PoolV2 publishes once after teardown, so the final delta
+        // includes shutdown calls and tier builds already in flight. A host
+        // that exits after quit_write_done needs the publication here.
+        let desktop = !cfg!(target_os = "android") && !legacy_stores();
+        if desktop && pool_session().is_some() { jit::drain_records_bounded(); }
         let mut r = None;
-        loop {
-            // (the exit's write does the rest)
-            if EXIT_STAGE.load(Ordering::SeqCst) != 0 { break; }
+        // The legacy writer yields to shutdown compiles and retries until
+        // one whole pass, before finish_run lets the exit take the owner.
+        while !desktop && EXIT_STAGE.load(Ordering::SeqCst) == 0 {
             let yields = MID_YIELDS.load(Ordering::Relaxed);
-            let pass = mid_flush(true);
+            let pass = mid_flush(PoolWrite::Required);
             r = pass.or(r);
             let whole = MID_YIELDS.load(Ordering::Relaxed) == yields;
             if whole && (QUIT_WRITE_FINISHING.load(Ordering::SeqCst)
@@ -6070,6 +7881,7 @@ fn quit_mark() {
         // the generations the write replaced go now: the exit summary may never run (a harness
         // kills the app, a framework ends the process)
         if r.is_some() { crate::cache::retire_replaced_in_use(); }
+        if !desktop { sweep_pool(); }
         verbose!("relax cache: quit write at t={:.0} ms: {:?} (entries, front images), collected {} in {:.1} ms",
             crate::clock::ms_since_start(), r, COLLECTED_CURRENT.load(Ordering::Relaxed), t.elapsed().as_secs_f64() * 1e3);
         // RELAX_CACHE_TRACE: written here too (the exit's write may never run)
@@ -6094,7 +7906,7 @@ pub(crate) unsafe fn settle_pass(up: *mut Unit) -> bool {
 #[cfg(test)]
 pub(crate) unsafe fn quit_write_pass(up: *mut Unit) -> Option<(usize, usize)> {
     RUN_UNIT = up;
-    let r = mid_flush(true);
+    let r = mid_flush(PoolWrite::Required);
     RUN_UNIT = std::ptr::null_mut();
     r
 }
@@ -6118,7 +7930,8 @@ pub(crate) extern "C" fn relax_self_spawn() {
     }
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let t = Instant::now();
-    let r = mid_flush(true);
+    let r = mid_flush(PoolWrite::Required);
+    if legacy_stores() { store_in_pool(PoolWrite::Required); }
     verbose!("relax cache: written before a run of this program again: {:?} (entries, front images) in {:.1} ms", r, t.elapsed().as_secs_f64() * 1e3);
 }
 
@@ -6315,10 +8128,10 @@ pub(crate) fn capture_stop() -> bool {
     crate::preempt::writer_waiting() || crate::preempt::is_stopped()
 }
 
-/// Captures of the collected program under way on any thread, from just before their front read.
+/// Captures of the collected program or a desktop CodeDB generation still using type-side facts.
 static CAPTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A capture of the collected program is under way (a settle gives way to it).
+/// A capture is under way (a settle gives way to it).
 pub(crate) fn capture_running() -> bool {
     CAPTURES.load(Ordering::Acquire) != 0
 }
@@ -6485,11 +8298,18 @@ impl Drop for CapturingNow {
     fn drop(&mut self) { let _ = CAPTURING.try_with(|c| c.set(false)); }
 }
 
-/// `wait`: the warm record's writes (after first present, at a quit) wait for the owner thread to
-/// complete its work (which a cold run's compiles fill nearly all the time); other writes skip a busy unit.
-fn mid_flush(wait: bool) -> Option<(usize, usize)> {
-    // the compiled kernels offered so far
-    crate::kernel_store::flush();
+/// A startup record and a required flush wait for the owner thread.
+/// Only a required pool flush must also wait for an earlier writer.
+fn mid_flush(kind: PoolWrite) -> Option<(usize, usize)> {
+    let wait = kind != PoolWrite::Periodic;
+    // A code-only launch retains its own lease. Only the pool sink may publish.
+    let up = unsafe { RUN_UNIT };
+    if !up.is_null() && (!legacy_stores() || unsafe { (*up).hydrate.pool_bridge().is_some() }) {
+        if pool_session().is_some() { store_in_pool(kind); }
+        MID_COLLECTED_TRIED.store(true, Ordering::Relaxed);
+        if jit::manifest_window_closed() { MID_MANIFEST_DONE.store(true, Ordering::Relaxed); }
+        return Some((0, 0));
+    }
     // the first write comes after the start: what the opened stores hold of an earlier boot's is
     // sealed now (the background pass)
     crate::cache::background_seal();
@@ -6562,6 +8382,7 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
             let session_len = u.start_order.len();
             let window_len = MANIFEST_WINDOW_LEN.load(Ordering::Relaxed).min(session_len);
             let mut write_order = |len, tail| {
+                u.fold_linked_copies();
                 yield_section("manifest order");
                 let (order, present) = jit::manifest_order(u, u.start_order[..len].to_vec(), jit::ORDER_PRESENT_LEN.load(Ordering::Relaxed));
                 let mut c = u.cache.take().unwrap();
@@ -6598,7 +8419,6 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
         for (k, v) in crate::borrowck::lazy::take_verdict_keys() {
             c.record_borrowck(k, v);
         }
-        c.flush_seen_bodies();
         probe.tick("borrowck keys");
         if front_recordable() {
             yield_section("front images");
@@ -6629,6 +8449,8 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
     probe.report("mid write");
     let held1 = elapsed.as_secs_f64() * 1e3;
     let owner_wait_ms = held.saturating_duration_since(asked).as_secs_f64() * 1e3;
+    // (before the manifest of it: a run killed between the two has code its manifest does not name)
+    store_in_pool(if jit::QUIT_SEEN.load(Ordering::Relaxed) { PoolWrite::Required } else { PoolWrite::Periodic });
     let t_spill = Instant::now();
     let n = match spill {
         Some(s) => s.write().ok()?,
@@ -6689,6 +8511,8 @@ fn summary_inner(why: &str) {
     if up.is_null() {
         return;
     }
+    desktop_obs(why);
+    if why != "stats" { exit_mark("observations"); }
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
     // at the end of the run the background compilers stop (a mid-run
@@ -6736,9 +8560,17 @@ fn summary_inner(why: &str) {
         let mut clean_warm = false;
         let mut verdicts = Vec::new();
         if why != "stats" {
+            {
+                let u = unsafe { &mut *up };
+                jit::record_queued_at_exit(u);
+                u.flush_cache_records();
+            }
+            if pool_session().is_some() {
+                store_in_pool(PoolWrite::Required);
+                sweep_pool();
+                exit_mark("pool");
+            }
             let u = unsafe { &mut *up };
-            jit::record_queued_at_exit(u);
-            u.flush_cache_records();
             verdicts = crate::borrowck::lazy::take_verdict_keys();
             // A one-shot test run that linked everything from the cache and added nothing has
             // nothing to write: no entry recorded or missed, no verdict, the collected program
@@ -6748,7 +8580,8 @@ fn summary_inner(why: &str) {
             // walk and the flush are skipped; the next run that changes anything writes as ever.
             let prelinked = jit::prelinked_order_len();
             let extra = u.start_order.len().saturating_sub(prelinked);
-            clean_warm = HARNESS_RUN.load(Ordering::Acquire)
+            clean_warm = !legacy_stores() || u.hydrate.pool_bridge().is_some() || u.prog.codedb_generation().is_some()
+                || HARNESS_RUN.load(Ordering::Acquire)
                 && !crate::harness::live::enabled()
                 && !crate::run_end::restarting()
                 && !crate::memstat::enabled()
@@ -6774,6 +8607,7 @@ fn summary_inner(why: &str) {
         }
         if why != "stats" && !clean_warm {
             let u = unsafe { &mut *up };
+            u.fold_linked_copies();
             let order = std::mem::take(&mut u.start_order);
             let (order, present) = jit::manifest_order(&*u, order, jit::ORDER_PRESENT_LEN.load(Ordering::Relaxed));
             let mut cache = u.cache.take();
@@ -6787,7 +8621,6 @@ fn summary_inner(why: &str) {
                 for (k, v) in std::mem::take(&mut verdicts) {
                     c.record_borrowck(k, v);
                 }
-                c.flush_seen_bodies();
 
                 // front images of the files the store does not have yet (front.rs) and the crate
                 // records: a run quit before its first mid-run write has all of them left
@@ -6909,10 +8742,10 @@ fn summary_inner(why: &str) {
             let n: Vec<f64> = jit::SPLIT_NS.iter().map(|x| x.load(Ordering::Relaxed) as f64 / 1e6).collect();
             let (mut built, mut used) = (0, 0);
             for f in u.fns.iter() {
-                if f.spec_state > 0 {
+                if f.meta().spec_state > 0 {
                     built += 1;
                 }
-                if f.spec_state == 2 {
+                if f.meta().spec_state == 2 {
                     used += 1;
                 }
             }
@@ -6980,7 +8813,7 @@ fn summary_inner(why: &str) {
                 let (name, hint) = if (r.slot as usize) < u.fns.len() {
                     let f = &u.fns[r.slot as usize];
                     let hint = jit::slot_key(u, r.slot);
-                    (f.name.as_ref(), hint)
+                    (f.name(), hint)
                 } else {
                     ("-", "-".to_string())
                 };
@@ -7017,13 +8850,22 @@ fn summary_inner(why: &str) {
         // (rwbench's run.py reads this line)
         if VERBOSE.load(Ordering::Relaxed) && u.tier1.is_some() {
             let stuck = jit::tier_stuck(u);
-            let why: Vec<String> = jit::tier_stuck_reasons(&stuck).iter().take(4).map(|(w, ids)| format!("{} x {} (e.g. {})", ids.len(), w, u.fns[ids[0] as usize].name)).collect();
+            let why: Vec<String> = jit::tier_stuck_reasons(&stuck).iter().take(4).map(|(w, ids)| format!("{} x {} (e.g. {})", ids.len(), w, u.fns[ids[0] as usize].name())).collect();
             verbose!("relax: O3 stuck: {} hot fns below O3 with nothing pending{}{}", stuck.len(), if why.is_empty() { "" } else { ": " }, why.join("; "));
         }
         if VERBOSE.load(Ordering::Relaxed) {
             verbose!("{}", jit::busy::report());
             // the late tier-up that keeps a warm run from settling: slots first queued after 5 s
-            let late = crate::inspect::tierlog::queued_after(5000);
+            let mut late = crate::inspect::tierlog::queued_after(0);
+            let mut installed = 0;
+            let mut distinct = 0;
+            for (_, h) in &late {
+                let n = h.n[crate::inspect::tierlog::ev::O3_INSTALLED as usize];
+                installed += n;
+                distinct += u32::from(n > 0);
+            }
+            if installed > 0 { verbose!("relax: queued O3 {installed} installs on {distinct} distinct slots"); }
+            late.retain(|(_, h)| h.first_ms[crate::inspect::tierlog::ev::QUEUE as usize] >= 5000);
             if !late.is_empty() {
                 let mut on: std::collections::BTreeMap<String, u32> = Default::default();
                 let mut how: std::collections::BTreeMap<&str, u32> = Default::default();
@@ -7033,7 +8875,7 @@ fn summary_inner(why: &str) {
                     *how.entry(crate::inspect::tierlog::outcome(h)).or_default() += 1;
                 }
                 let join = |m: Vec<(String, u32)>| m.into_iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ");
-                let eg: Vec<String> = late.iter().take(6).map(|(id, h)| format!("{} at {:.1} s ({})", crate::inspect::short(&u.fns[*id as usize].name, 70), h.first_ms[crate::inspect::tierlog::ev::QUEUE as usize] as f64 / 1e3, crate::inspect::tierlog::outcome(h))).collect();
+                let eg: Vec<String> = late.iter().take(6).map(|(id, h)| format!("{} at {:.1} s ({})", crate::inspect::short(&u.fns[*id as usize].name(), 70), h.first_ms[crate::inspect::tierlog::ev::QUEUE as usize] as f64 / 1e3, crate::inspect::tierlog::outcome(h))).collect();
                 verbose!("relax: first queued for O3 after 5 s: {} slots; on code: {}; became: {}; first: {}", late.len(),
                     join(on.into_iter().collect()), join(how.into_iter().map(|(k, n)| (k.to_string(), n)).collect()), eg.join("; "));
             }
@@ -7110,8 +8952,8 @@ fn summary_inner(why: &str) {
         // startup list: non-generic fns compiled during this run, in slot order (first-call order)
         let mut list = String::new();
         for f in u.fns.iter() {
-            if let FnKey::Inst(d, args) = &f.key {
-                if f.compiled && args.is_empty() {
+            if let FnKey::Inst(d, args) = f.key() {
+                if f.is_compiled() && args.is_empty() {
                     list.push_str(&u.prog.def_path(*d));
                     list.push('\n');
                 }
@@ -7134,7 +8976,7 @@ fn summary_inner(why: &str) {
             let frames = jit::FRAMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let fslots = jit::FRAME_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for (idx, f) in u.fns.iter().enumerate() {
-                let (kind, krate, generic) = match &f.key {
+                let (kind, krate, generic) = match f.key() {
                     FnKey::Inst(d, args) => ("inst", u.prog.syms.str(u.prog.crates[u.prog.def(*d).krate as usize].name).to_string(), !args.is_empty()),
                     FnKey::Closure(..) => ("closure", "-".to_string(), false),
                     FnKey::Shim(_) => ("shim", "-".to_string(), true),
@@ -7144,18 +8986,18 @@ fn summary_inner(why: &str) {
                     FnKey::Ctfe(_) => ("ctfe", "-".to_string(), false),
                 };
                 let src = jit::src_size(u, idx as u32);
-                let (origin, tr, selfty) = report_origin(u, &f.key);
+                let (origin, tr, selfty) = report_origin(u, f.key());
                 // def path of a non-generic fn instance (jit::slot_key has every slot's full key)
-                let hint = match &f.key {
+                let hint = match f.key() {
                     FnKey::Inst(d, args) if args.is_empty() => crate::program::hint_path(&u.prog, *d),
                     _ => "-".to_string(),
                 };
-                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", kind, krate, generic as u8, f.compiled as u8, (f.rir.is_some() || f.build_ns > 0) as u8, f.history().inlined_into.len(), f.build_ns, f.cg_ns, src as i64, f.name, f.spec_state, if f.spec_depth == u8::MAX { -1 } else { f.spec_depth as i32 }, origin, tr, selfty, hint, if f.compiled { f.code_len } else { 0 }, !f.history().retired.is_empty() as u8, frames.get(idx).map_or(0, |x| x.0), frames.get(idx).map_or(0, |x| x.1), fslots.get(idx).map_or(0, |x| x.0), fslots.get(idx).map_or(0, |x| x.1)));
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", kind, krate, generic as u8, f.is_compiled() as u8, (f.meta().rir.is_some() || f.meta().build_ns > 0) as u8, u.copies_of(idx as u32).len(), f.meta().build_ns, f.meta().cg_ns, src as i64, f.name(), f.meta().spec_state, if f.meta().spec_depth == u8::MAX { -1 } else { f.meta().spec_depth as i32 }, origin, tr, selfty, hint, if f.is_compiled() { f.code_len } else { 0 }, !f.history().retired.is_empty() as u8, frames.get(idx).map_or(0, |x| x.0), frames.get(idx).map_or(0, |x| x.1), fslots.get(idx).map_or(0, |x| x.0), fslots.get(idx).map_or(0, |x| x.1)));
             }
             let _ = std::fs::write(&p, out);
             // code-size sanity: the largest O3 functions (an inliner gone wild shows here first;
             // R13's parser function was 1.9 MB)
-            let mut t1: Vec<(u32, &str)> = u.fns.iter().filter(|f| f.compiled && !f.history().retired.is_empty()).map(|f| (f.code_len, f.name.as_ref())).collect();
+            let mut t1: Vec<(u32, &str)> = u.fns.iter().filter(|f| f.is_compiled() && !f.history().retired.is_empty()).map(|f| (f.code_len, f.name())).collect();
             t1.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
             let top: Vec<String> = t1.iter().take(5).map(|(n, name)| format!("{} {} KB", name, n / 1024)).collect();
             verbose!("relax: largest O3 functions: {}", if top.is_empty() { "none".to_string() } else { top.join(", ") });
@@ -7164,10 +9006,10 @@ fn summary_inner(why: &str) {
             for (idx, f) in u.fns.iter().enumerate() {
                 if let Some(&(a, b)) = frames.get(idx) {
                     if a > 0 {
-                        fr.push((a, "t0", f.name.as_ref()));
+                        fr.push((a, "t0", f.name()));
                     }
                     if b > 0 {
-                        fr.push((b, "t1", f.name.as_ref()));
+                        fr.push((b, "t1", f.name()));
                     }
                 }
             }
@@ -7254,8 +9096,8 @@ fn report_origin(u: &jit::Unit, key: &FnKey) -> (&'static str, String, String) {
         FnKey::Closure(file, ce, parent) => {
             let e = u.prog.files[*file as usize].ast.expr(crate::ast::ExprId(*ce));
             let origin = pos_origin(*file, e.lo);
-            let (_, tr, selfty) = if (*parent as usize) < u.fns.len() && !matches!(u.fns[*parent as usize].key, FnKey::Closure(..)) {
-                report_origin(u, &u.fns[*parent as usize].key)
+            let (_, tr, selfty) = if (*parent as usize) < u.fns.len() && !matches!(*u.fns[*parent as usize].key(), FnKey::Closure(..)) {
+                report_origin(u, u.fns[*parent as usize].key())
             } else {
                 ("-", String::new(), String::new())
             };
@@ -7274,6 +9116,37 @@ pub fn workspace_dir() -> String {
 mod build_script_streaming_tests {
     use super::*;
     use std::{fs, path::{Path, PathBuf}, process::Command, sync::Arc};
+
+    #[test]
+    fn pool_identity_streaming_waits_for_transitive_script_inputs() {
+        let unit = |name: &str, deps: Vec<(usize, String)>| unitgraph::GraphUnit {
+            pkg_id: format!("path+file:///fixture/{name}#{name}@1.0.0"), name: name.into(),
+            src_path: format!("fixture/{name}/lib.rs"), kind: vec!["lib".into()], deps, ..Default::default()
+        };
+        let units = unitgraph::Units { roots: vec![0], units: vec![
+            unit("app", vec![(1, "mid".into())]), unit("mid", vec![(2, "leaf".into())]), unit("leaf", vec![]),
+        ], ..Default::default() };
+        let session = Arc::new(crate::Session::default());
+        let mut g = unitgraph::load(&units, false, false).unwrap();
+        let nodes = pending_nodes(&g, &[2, 1, 0], &[true, false, true], &[None; 3]);
+        let mut ids = [None; 3];
+        let mut publish = |k: usize, node: &PendingNode, cfgs: Vec<String>, vars: Vec<(String, String)>| {
+            let cfg = build_crate_cfg(&session, &node.unit.features, &cfgs, node.checks);
+            let n = crate::crates::CrateNode::target(&node.unit, &cfg.set, &vars);
+            let deps: Vec<_> = n.deps.iter().map(|(d, _)| ids[*d].unwrap()).collect();
+            ids[k] = Some(crate::crates::CrateEnv::new(&n, &deps, &[])?.node());
+            Ok(())
+        };
+        let app = unitgraph::CrateScriptDelta { cfgs: vec!["configured".into()], ..Default::default() };
+        let leaf = unitgraph::CrateScriptDelta { env: vec![("SCRIPT_VALUE".into(), "".into())], ..Default::default() };
+        script_completed(&nodes, 0, &app, &mut publish).unwrap();
+        script_completed(&nodes, 2, &leaf, &mut publish).unwrap();
+        g.cfgs[0].extend(app.cfgs);
+        g.env[2].extend(leaf.env);
+        let cfgs: Vec<_> = g.crates.iter().zip(&g.cfgs).map(|(c, cfg)| build_crate_cfg(&session, &c.features, cfg, None)).collect();
+        let sync = g.crate_envs(&cfgs, &[]).unwrap();
+        for i in 0..3 { assert_eq!(ids[i], Some(sync[i].node())); }
+    }
 
     // The test executable also serves as the fixture's build-script executable.
     // Compile the very same body that the resolver reads from each package.
@@ -7376,7 +9249,7 @@ mod build_script_streaming_tests {
         let resolve = |stream: bool| {
             std::env::set_var("RELAX_STREAM_BUILD_SCRIPTS", if stream { "1" } else { "0" });
             resolve_package(&session, fixture.app().to_str().unwrap(), "app_pkg", &[], "", target.to_str().unwrap(),
-                &crate::std_dir(), ResolveFor::Boot { session: false, subject: None }, true)
+                &crate::std_dir(), ResolveFor::Boot { session: false, subject: None }, true, None)
                 .unwrap_or_else(|e| match e { ResolveError::Failed(e) => panic!("{e}"), _ => panic!("fixture sources changed") })
         };
         let mut streamed = resolve(true);
@@ -7478,6 +9351,49 @@ mod check_eager_tests {
 }
 
 #[cfg(test)]
+mod o3_lines_tests {
+    use super::O3Lines;
+
+    /// A pass the sources moved under starts again from low counts. The report keeps what it
+    /// said until the new pass passes it, runs on one clock, and after `o3_publish` takes only the
+    /// `o3_done` of the same counts (the Runner refuses anything else).
+    #[test]
+    fn precompile_report_stays_monotonic_across_a_source_retry() {
+        let mut lines = O3Lines::new();
+        lines.retries = 1;
+        assert_eq!(lines.line("o3", 10, 40, 1, 500, 4, 6).as_deref(), Some("o3\t10\t40\t1\t500\t4\t6\n"));
+        assert_eq!(lines.line("o3", 30, 40, 1, 900, 4, 20).as_deref(), Some("o3\t30\t40\t1\t900\t4\t20\n"));
+        assert_eq!(lines.line("o3", 31, 40, 1, 920, 4, 19), None, "what it reused never goes back either");
+        assert_eq!(lines.next_pass(950), None, "no move, no next pass");
+        assert!(lines.retry("desktop inputs changed: Stale"));
+        assert!(!lines.retry("changed graph input main.rs"), "the last retry is spent");
+        assert_eq!(lines.next_pass(1_000).as_deref(), Some("desktop inputs changed: Stale"));
+        assert_eq!(lines.next_pass(1_000), None);
+        // The next pass adopts what the last one checkpointed, counting from zero.
+        assert_eq!(lines.line("o3", 5, 12, 0, 10, 4, 5), None);
+        assert_eq!(lines.line("o3", 29, 40, 1, 20, 4, 29), None);
+        let resumed = lines.line("o3", 31, 41, 1, 30, 4, 30).unwrap();
+        let ms: u64 = resumed.split('\t').nth(4).unwrap().parse().unwrap();
+        assert!(ms >= 1_000, "the clock goes on across passes: {resumed}");
+        assert!(resumed.ends_with("\t4\t30\n"), "reused, last: {resumed}");
+        assert!(lines.line("o3_publish", 40, 41, 1, 40, 4, 30).unwrap().starts_with("o3_publish\t40\t41\t1\t"));
+        assert_eq!(lines.line("o3", 40, 41, 1, 50, 4, 30), None, "nothing between publication and its end");
+        assert!(lines.line("o3_done", 40, 41, 1, 60, 4, 30).unwrap().starts_with("o3_done\t40\t41\t1\t"));
+    }
+
+    /// A launcher sees a boot stage's progress at once and then each 100 ms, never a line per crate.
+    #[test]
+    fn o3_lines_prep_throttles_each_stage() {
+        let mut lines = super::PrepLines { last: None };
+        assert_eq!(lines.line("load", 0, 108, 500).as_deref(), Some("prep\tload\t0\t108\t500\n"));
+        assert_eq!(lines.line("load", 3, 108, 560), None);
+        assert_eq!(lines.line("load", 47, 108, 600).as_deref(), Some("prep\tload\t47\t108\t600\n"));
+        assert_eq!(lines.line("codedb", 1, 94, 610).as_deref(), Some("prep\tcodedb\t1\t94\t610\n"), "a new stage at once");
+        assert_eq!(lines.line("codedb", 2, 94, 709), None);
+    }
+}
+
+#[cfg(test)]
 mod report_present_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7505,6 +9421,105 @@ mod report_present_tests {
 #[cfg(test)]
 mod verdict_flush_tests {
     use super::verdicts_flush_due as due;
+
+    #[test]
+    fn desktop_pool_worker_unwind_returns_unserved_reservations() {
+        isolated_test!(desktop_pool_worker_unwind_returns_unserved_reservations);
+        use crate::{jit, owner::{call, Class}};
+        use std::sync::atomic::Ordering;
+        crate::borrowck::lazy::disable_gandalf();
+        jit::stop_queue_workers(std::time::Duration::from_secs(1));
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.spec = true;
+        jit::enable_pipelining(&session.options);
+        let (mut u, ids) = jit::tests::unit_of_session("desktop_unwind",
+            "#![no_std] pub fn first() {} pub fn second() {}", &["first", "second"], session);
+        let seeds = call(Class::Program, || jit::PoolSeed::reserve(&mut u, &ids));
+        assert_eq!(seeds.len(), 2);
+        let state = std::sync::Arc::new(super::StartupState::default());
+        let queued = jit::ahead_queued();
+        let failed = std::panic::catch_unwind(|| {
+            let mut batch = super::StartupBatch::new(&state, seeds);
+            batch.run(|_| panic!("interrupted startup worker"));
+        });
+        assert!(failed.is_err());
+        assert_eq!(state.pending.load(Ordering::Acquire), 0);
+        assert_eq!(state.cancelled.load(Ordering::Acquire), 0);
+        assert_eq!(jit::ahead_queued(), queued + 2, "both the active and queued reservations return");
+    }
+
+    #[test]
+    fn desktop_pool_quit_keeps_inflight_seed_and_cancels_the_queue() {
+        isolated_test!(desktop_pool_quit_keeps_inflight_seed_and_cancels_the_queue);
+        use crate::{jit, owner::{call, Class}};
+        use std::sync::atomic::Ordering;
+        crate::borrowck::lazy::disable_gandalf();
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        session.options.spec = true;
+        jit::enable_pipelining(&session.options);
+        let (mut u, ids) = jit::tests::unit_of_session("desktop_quit", "#![no_std]
+            pub fn first(x: u32) -> u32 { x }
+            pub fn second(x: u32) -> u32 { x }", &["first", "second"], session);
+        let worker = super::StartupWorker::default();
+        assert!(worker.start());
+        let seeds = call(Class::Program, || {
+            let seeds = jit::PoolSeed::reserve(&mut u, &ids);
+            assert!(jit::PoolSeed::reserve(&mut u, &ids).is_empty(), "one job per slot");
+            seeds
+        });
+        assert_eq!(seeds.len(), 2);
+        jit::hold_back_ends(true);
+        worker.submit(seeds);
+        jit::wait_back_end_held();
+        let inflight = worker.progress();
+        let stalled = !worker.finish(std::time::Duration::ZERO);
+        jit::hold_back_ends(false);
+        assert!(worker.finish(std::time::Duration::from_millis(super::EXIT_QUIESCE_MS)));
+        assert!(stalled, "a watchdog must be able to leave a blocked worker");
+        assert_eq!(inflight, (0, 2));
+        assert_eq!(worker.state.pending.load(Ordering::Acquire), 0);
+        assert_eq!(worker.state.cancelled.load(Ordering::Acquire), 1);
+        assert!(!worker.start(), "quit cannot re-open the queue");
+        call(Class::Program, || {
+            let first = &u.fns[ids[0] as usize];
+            assert!(!first.is_inflight(Ordering::Acquire));
+            assert!(!first.is_compiled() && first.meta().spec.is_some(), "the active build publishes without executing");
+            let second = &u.fns[ids[1] as usize];
+            assert!(second.is_baseline_hint(Ordering::Relaxed) && second.meta().spec.is_none(), "close can recover the unserved call");
+        });
+    }
+
+    #[test]
+    fn desktop_pool_startup_wave_has_a_fixed_goal_and_releases_stalls() {
+        use super::{StartupWave, RECORD_UI_WINDOW_NS as WINDOW};
+        let mut wave = StartupWave::new([1, 3], [3, 1], 0);
+        assert!(wave.progressing([1, 3], [3, 1], 0));
+        assert!(wave.progressing([2, 4], [2, 3], WINDOW / 2));
+        assert!(wave.progressing([3, 4], [2, 3], WINDOW), "the first queue is advancing");
+        assert!(!wave.progressing([4, 4], [2, 3], WINDOW), "later work cannot extend either wave");
+        let mut dropped = StartupWave::new([1, 2], [3, 1], 0);
+        assert!(dropped.progressing([2, 2], [2, 0], WINDOW / 2));
+        assert!(!dropped.progressing([4, 2], [2, 9], WINDOW), "new O3 jobs cannot reopen a dropped wave");
+        let mut stalled = StartupWave::new([0; 2], [0, 1], 0);
+        assert!(!stalled.progressing([200, 0], [1, 1], WINDOW), "later queues cannot hide a stall");
+    }
+
+    #[test]
+    fn desktop_pool_checkpoint_waits_for_the_settle_builds_once() {
+        use super::StartupCheckpoint;
+        let mut checkpoint = StartupCheckpoint::default();
+        assert!(!checkpoint.request(|| true), "the owner may still be issuing O2 builds");
+        assert!(!checkpoint.request(|| false), "a new build reopens the gate");
+        assert!(!checkpoint.request(|| true));
+        assert!(checkpoint.request(|| true));
+        assert!(!checkpoint.request(|| panic!("subsequent updates remain for the final flush")));
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let writer = super::MidWrite(busy.clone());
+        drop(writer);
+        assert!(!busy.load(std::sync::atomic::Ordering::Acquire), "an unstarted write releases the monitor");
+    }
 
     /// Queued background verdicts make a mid-run write due at once when the background check is
     /// done, after 5 s with quiet compiles or a batch queued, never with none queued.
@@ -7635,6 +9650,10 @@ pub(crate) unsafe fn reset_statics() {
     reset(&STARTUP_PATH, relax_session::sync::Mutex::new(String::new()));
     reset(&ROOT_DIR, relax_session::sync::Mutex::new(String::new()));
     reset(&GANDALF_CONSOLE, relax_session::sync::Mutex::new(None));
+    reset(&BOOT_CANDIDATE, relax_session::sync::Mutex::new(None));
+    reset(&POOL_PRESENTED, relax_session::sync::Mutex::new(None));
+    reset(&WARM_BOOT, AtomicBool::new(false));
+    reset(&PRESENTS_HINT, std::sync::atomic::AtomicU8::new(0));
     reset(&BOOT_UNITS, relax_session::sync::Mutex::new(None));
     reset(&PENDING_WINDOW, relax_session::sync::Mutex::new(None));
     reset(&WINDOW_AWAITED, AtomicBool::new(false));
@@ -7679,6 +9698,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&MID_MANIFEST_LEN, std::sync::atomic::AtomicUsize::new(0));
     reset(&MANIFEST_WINDOW_LEN, std::sync::atomic::AtomicUsize::new(usize::MAX));
     reset(&IMAGE_REFRESH_WANTED, AtomicBool::new(false));
+    reset(&POOL_SESSION, relax_session::sync::Mutex::new(None));
     reset(&MID_CACHE_DIR, relax_session::sync::Mutex::new(None));
     reset(&MAIN_START_WALL, AtomicU64::new(0));
     reset(&QUIT_WRITE_DONE, AtomicBool::new(false));

@@ -34,6 +34,33 @@ use crate::jit::Unit;
 use crate::parser::ParsedFile;
 use crate::program::{DefId, DefKind};
 use crate::types::TyKind;
+use std::borrow::Cow;
+
+// only the tests read a plan until aot_macho and aot_elf place sections
+#[cfg(test)]
+pub(crate) mod aot;
+
+/// The object format whose section rules apply: how a `#[link_section]` names its section, which
+/// symbols bound one, and which sections the platform's start code runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SectionFormat {
+    MachO,
+    Elf,
+    Coff,
+}
+
+impl SectionFormat {
+    /// The JIT's: its programs run in this process.
+    pub(crate) const fn host() -> Self {
+        if cfg!(target_vendor = "apple") {
+            Self::MachO
+        } else if cfg!(windows) {
+            Self::Coff
+        } else {
+            Self::Elf
+        }
+    }
+}
 
 /// A laid-out output section: [start, end) and its statics in layout order.
 pub(crate) struct Section {
@@ -53,42 +80,47 @@ fn item_section(f: &ParsedFile, item: ItemId) -> Option<String> {
 }
 
 /// The output section a `#[link_section]` lands in: Mach-O's `segment,section` (the attributes
-/// after them dropped), COFF's name before `$`, ELF's whole name.
-fn group_of(section: &str) -> &str {
-    if cfg!(target_vendor = "apple") {
-        match section.match_indices(',').nth(1) {
-            Some((i, _)) => &section[..i],
-            None => section,
+/// after them dropped, and the spaces around either name, as LLVM reads it), COFF's name before
+/// `$`, ELF's whole name.
+fn group_of(fmt: SectionFormat, section: &str) -> Cow<'_, str> {
+    match fmt {
+        SectionFormat::MachO => {
+            let mut fields = section.splitn(3, ',');
+            let (Some(seg), Some(sect)) = (fields.next(), fields.next()) else { return section.into() };
+            if seg.trim() == seg && sect.trim() == sect {
+                return section[..seg.len() + 1 + sect.len()].into();
+            }
+            format!("{},{}", seg.trim(), sect.trim()).into()
         }
-    } else if cfg!(windows) {
-        section.split('$').next().unwrap_or(section)
-    } else {
-        section
+        SectionFormat::Elf => section.into(),
+        SectionFormat::Coff => section.split('$').next().unwrap_or(section).into(),
     }
 }
 
 /// The section and end (`true`: the end) a linker-defined bound symbol names; `link` is the
 /// `#[link_name]` as written (None: the item's own name).
-fn bound_of(link: &str) -> Option<(String, bool)> {
-    if cfg!(target_vendor = "apple") {
-        // only the exact symbol: without `\x01` the C name gets Mach-O's `_` and names no bound
-        let rest = link.strip_prefix("\u{1}section$")?;
-        let (end, rest) = match rest.strip_prefix("start$") {
-            Some(r) => (false, r),
-            None => (true, rest.strip_prefix("end$")?),
-        };
-        let (seg, sect) = rest.split_once('$')?;
-        Some((format!("{},{}", seg, sect), end))
-    } else if cfg!(windows) {
-        None
-    } else {
-        let link = link.strip_prefix('\u{1}').unwrap_or(link);
-        let (end, name) = match link.strip_prefix("__start_") {
-            Some(n) => (false, n),
-            None => (true, link.strip_prefix("__stop_")?),
-        };
-        let ident = name.bytes().next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic()) && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric());
-        ident.then(|| (name.to_string(), end))
+fn bound_of(fmt: SectionFormat, link: &str) -> Option<(String, bool)> {
+    match fmt {
+        SectionFormat::MachO => {
+            // only the exact symbol: without `\x01` the C name gets Mach-O's `_` and names no bound
+            let rest = link.strip_prefix("\u{1}section$")?;
+            let (end, rest) = match rest.strip_prefix("start$") {
+                Some(r) => (false, r),
+                None => (true, rest.strip_prefix("end$")?),
+            };
+            let (seg, sect) = rest.split_once('$')?;
+            Some((format!("{},{}", seg, sect), end))
+        }
+        SectionFormat::Elf => {
+            let link = link.strip_prefix('\u{1}').unwrap_or(link);
+            let (end, name) = match link.strip_prefix("__start_") {
+                Some(n) => (false, n),
+                None => (true, link.strip_prefix("__stop_")?),
+            };
+            let ident = name.bytes().next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic()) && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric());
+            ident.then(|| (name.to_string(), end))
+        }
+        SectionFormat::Coff => None,
     }
 }
 
@@ -106,17 +138,30 @@ fn written_link_name(u: &Unit, d: DefId) -> String {
 
 impl Unit {
     /// The output section static `d` is placed in (`None` with it), or foreign static `d` bounds
-    /// (`Some(end)`). A wasm32 program has none: its link sections are custom sections, not memory.
+    /// (`Some(end)`), in the JIT. A wasm32 program has none: its link sections are custom sections,
+    /// not memory. An AOT unit has none either: its image's are planned (aot.rs), not laid out here.
     pub(crate) fn section_place(&self, d: DefId) -> Option<(String, Option<bool>)> {
         if self.prog.ptr_bytes == 4 || self.aot_target {
             return None;
         }
+        let fmt = SectionFormat::host();
         let def = self.prog.def(d);
         match def.kind {
-            DefKind::Static => item_section(&self.prog.files[def.file as usize], def.item).map(|s| (group_of(&s).to_string(), None)),
-            DefKind::ForeignStatic => bound_of(&written_link_name(self, d)).map(|(s, end)| (group_of(&s).to_string(), Some(end))),
+            DefKind::Static => item_section(&self.prog.files[def.file as usize], def.item).map(|s| (group_of(fmt, &s).into_owned(), None)),
+            DefKind::ForeignStatic => bound_of(fmt, &written_link_name(self, d)).map(|(s, end)| (group_of(fmt, &s).into_owned(), Some(end))),
             _ => None,
         }
+    }
+
+    /// Already placed section, in link order. Offsets are relative to the
+    /// group, including any gaps occupied by loader-provided tables.
+    pub fn pool_section(&self, group: &str) -> Option<(u64, Vec<(DefId, u64)>)> {
+        let s = self.sections.get(group)?;
+        let members = s.members.iter().map(|&d| {
+            let at = *self.statics.get(&d)?;
+            (s.start..=s.end).contains(&at).then(|| (d, at - s.start))
+        }).collect::<Option<_>>()?;
+        Some((s.end.checked_sub(s.start)?, members))
     }
 
     /// Whether foreign static `d` is a section bound the linker defines: it is the program's
@@ -163,7 +208,7 @@ fn lay_out(u: &mut Unit, group: &str) -> (u64, u64) {
             continue;
         }
         let Some(s) = item_section(&u.prog.files[def.file as usize], def.item) else { continue };
-        if group_of(&s) != group {
+        if group_of(SectionFormat::host(), &s) != group {
             continue;
         }
         match u.provided.iter().position(|(k, _)| *k == def.krate) {
@@ -334,7 +379,7 @@ pub(crate) fn edit_moves_a_section(u: &Unit, old: u32, new: &ParsedFile) -> Opti
                 continue;
             }
             if let Some(s) = item_section(f, ItemId(i as u32)) {
-                v.push((f.bytes(it.name.lo, it.name.hi).to_vec(), group_of(&s).to_string()));
+                v.push((f.bytes(it.name.lo, it.name.hi).to_vec(), group_of(SectionFormat::host(), &s).into_owned()));
             }
         }
         v.sort();
@@ -360,39 +405,43 @@ enum Startup {
     Refuse(&'static str),
 }
 
-fn startup_of(name: &str) -> Option<Startup> {
+fn startup_of(fmt: SectionFormat, name: &str) -> Option<Startup> {
     use Startup::*;
-    if cfg!(target_vendor = "apple") {
-        match name.split(',').nth(1).map(str::trim)? {
+    match fmt {
+        SectionFormat::MachO => match name.split(',').nth(1).map(str::trim)? {
             "__mod_init_func" => Some(Run(0, String::new())),
             "__mod_term_func" => Some(Refuse("a terminator table (run at exit)")),
             _ => None,
+        },
+        SectionFormat::Coff => {
+            let part = name.strip_prefix(".CRT$")?;
+            match part.as_bytes().get(..2)? {
+                // `_initterm` over [__xc_a, __xc_z): the parts in name order
+                b"XC" => Some(Run(0, part.to_string())),
+                b"XI" => Some(Refuse("a C initializer table (its int result can stop the start)")),
+                b"XL" => Some(Refuse("a TLS callback table (run at thread start and end)")),
+                b"XP" | b"XT" => Some(Refuse("a terminator table (run at exit)")),
+                _ => None,
+            }
         }
-    } else if cfg!(windows) {
-        let part = name.strip_prefix(".CRT$")?;
-        match part.as_bytes().get(..2)? {
-            // `_initterm` over [__xc_a, __xc_z): the parts in name order
-            b"XC" => Some(Run(0, part.to_string())),
-            b"XI" => Some(Refuse("a C initializer table (its int result can stop the start)")),
-            b"XL" => Some(Refuse("a TLS callback table (run at thread start and end)")),
-            b"XP" | b"XT" => Some(Refuse("a terminator table (run at exit)")),
-            _ => None,
+        SectionFormat::Elf => {
+            if name == ".preinit_array" {
+                Some(Run(0, String::new()))
+            } else if let Some(rest) = name.strip_prefix(".init_array") {
+                // ld: SORT_BY_INIT_PRIORITY(.init_array.*) before the plain .init_array
+                match rest.strip_prefix('.').map(|p| p.parse::<u32>()) {
+                    None if rest.is_empty() => Some(Run(2, String::new())),
+                    Some(Ok(n)) => Some(Run(1, format!("{:010}", n))),
+                    _ => None,
+                }
+            } else if name.starts_with(".fini_array") {
+                Some(Refuse("a terminator table (run at exit)"))
+            } else if name.starts_with(".ctors") || name.starts_with(".dtors") {
+                Some(Refuse("a legacy constructor table"))
+            } else {
+                None
+            }
         }
-    } else if name == ".preinit_array" {
-        Some(Run(0, String::new()))
-    } else if let Some(rest) = name.strip_prefix(".init_array") {
-        // ld: SORT_BY_INIT_PRIORITY(.init_array.*) before the plain .init_array
-        match rest.strip_prefix('.').map(|p| p.parse::<u32>()) {
-            None if rest.is_empty() => Some(Run(2, String::new())),
-            Some(Ok(n)) => Some(Run(1, format!("{:010}", n))),
-            _ => None,
-        }
-    } else if name.starts_with(".fini_array") {
-        Some(Refuse("a terminator table (run at exit)"))
-    } else if name.starts_with(".ctors") || name.starts_with(".dtors") {
-        Some(Refuse("a legacy constructor table"))
-    } else {
-        None
     }
 }
 
@@ -438,29 +487,36 @@ fn scan_section_statics(prog: &crate::program::Program, workers: usize) -> (usiz
     (n, out)
 }
 
-/// The def paths of the constructor tables the program crate `root` links (`constructors`).
-pub(crate) unsafe fn constructor_paths(up: *mut Unit, root: u32) -> Result<Vec<String>, String> {
-    let list = crate::owner::call(crate::owner::Class::Program, || constructors(&mut *up, root))?;
-    Ok(crate::owner::call(crate::owner::Class::Program, || list.iter().map(|(d, _)| (&*up).prog.def_path(*d)).collect()))
-}
-
-/// The constructors of the program crate `root` links (its dependency closure, proc-macro crates
-/// not), in the order the platform's start code calls them: (static, fn address). Err: the tables
-/// it has that the JIT does not run, each named.
-pub(crate) fn constructors(u: &mut Unit, root: u32) -> Result<Vec<(DefId, u64)>, String> {
-    if u.prog.ptr_bytes == 4 {
-        return Ok(Vec::new());
-    }
-    let mut linked = vec![false; u.prog.crates.len()];
+/// The crates (by index) the program crate `root` links: its dependency closure, proc-macro
+/// crates not.
+fn linked_crates(prog: &crate::program::Program, root: u32) -> Vec<bool> {
+    let mut linked = vec![false; prog.crates.len()];
     let mut next = vec![root];
     while let Some(k) = next.pop() {
-        let Some(c) = u.prog.crates.get(k as usize) else { continue };
+        let Some(c) = prog.crates.get(k as usize) else { continue };
         if linked[k as usize] || c.proc_macro {
             continue;
         }
         linked[k as usize] = true;
         next.extend(c.deps.iter().map(|d| d.1));
     }
+    linked
+}
+
+/// The def paths of the constructor tables the program crate `root` links (`constructors`).
+pub(crate) unsafe fn constructor_paths(up: *mut Unit, root: u32) -> Result<Vec<String>, String> {
+    let list = crate::owner::call(crate::owner::Class::Program, || constructors(&mut *up, root))?;
+    Ok(crate::owner::call(crate::owner::Class::Program, || list.iter().map(|(d, _)| (&*up).prog.def_path(*d)).collect()))
+}
+
+/// The constructors of the program crate `root` links (`linked_crates`), in the order the
+/// platform's start code calls them: (static, fn address). Err: the tables it has that the JIT
+/// does not run, each named.
+pub(crate) fn constructors(u: &mut Unit, root: u32) -> Result<Vec<(DefId, u64)>, String> {
+    if u.prog.ptr_bytes == 4 {
+        return Ok(Vec::new());
+    }
+    let linked = linked_crates(&u.prog, root);
     // the statics with a section: the boot's defs scanned once (section_statics), then those
     // added since (a live edit's)
     let n = u.prog.defs.len();
@@ -481,7 +537,7 @@ pub(crate) fn constructors(u: &mut Unit, root: u32) -> Result<Vec<(DefId, u64)>,
         }
         let f = &u.prog.files[def.file as usize];
         let Some(name) = item_section(f, def.item) else { continue };
-        let Some(how) = startup_of(&name) else { continue };
+        let Some(how) = startup_of(SectionFormat::host(), &name) else { continue };
         let at = u.pos_str(def.file, f.ast.item(def.item).lo);
         match how {
             Startup::Refuse(why) => refused.push(format!("{}: static `{}` is in `{}`, {}: Relax does not run it -- run the program natively (cargo)", at, u.prog.def_path(d), name, why)),

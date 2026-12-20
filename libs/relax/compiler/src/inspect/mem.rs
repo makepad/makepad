@@ -97,6 +97,21 @@ pub fn take(compiler: bool, partial: &mut Vec<String>) -> Snap {
     s
 }
 
+/// Heap residency needs just the mapping walk. Do not query the live VM,
+/// allocator registries or compiler structures on the way into the app.
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(feature = "makepados"))))]
+pub(crate) fn kept_resident() -> Option<u64> {
+    let mut regions = Snap { at_ms: now_ms(), nodes: Vec::new() };
+    os_regions(&mut regions);
+    #[cfg(target_os = "linux")]
+    if !glibc_names(&regions) { return None; }
+    let sum: u64 = regions.nodes.iter().filter_map(|(name, bytes)| {
+        let category = name.strip_prefix("rss/anon/").or_else(|| name.strip_prefix("regions/private/"))?;
+        (category.starts_with("malloc") || matches!(category, "sbrk" | "realloc")).then_some(*bytes)
+    }).sum();
+    (sum != 0).then_some(sum)
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn os_regions(s: &mut Snap) {
     let text = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();

@@ -3,8 +3,8 @@
 //! bodies read of it) recorded as that check left them.
 //!
 //! A body verdict's key is the crate's body base (check_reuse.rs `body_base`: the crate key's
-//! parts without the crate's text, the crate's interface and its checked dependencies'
-//! interfaces), the owner's stable identity (cache.rs `def_key_in`) and its body's text
+//! parts without the crate's text and without the interfaces), the owner's stable identity
+//! (cache.rs `def_key_in`) and its body's text
 //! (cache/items.rs `owner_body_hash`: a fn body no other item's check sees, or a const or async
 //! fn's or one returning `impl Trait`, whose text is interface text the body base already holds,
 //! with what its macros expanded to). Only such a fn's body is stored, and only one whose check
@@ -14,8 +14,14 @@
 //! check that met a constant's evaluation failure, a query error or a delayed bug stores none.
 //!
 //! A crate's verdicts are one blob in the check store (`KIND_BODIES`, keyed by the body base):
-//! the late inputs its check read (any value changed, none of them stands), a stable table, and
-//! each body's facts by key. The table names definitions, modules, crates and symbols: their
+//! the late inputs its check read (any value changed, none of them stands), the interfaces its
+//! bodies were checked against (the crate's own and its interface-keyed dependencies'), a stable
+//! table, and each body's facts by key with the names its check can read through (`dep_names`).
+//! Under the same interfaces every body whose key is found stands, and the item verdict with
+//! them. Under others (red/green: check_reuse.rs `body_dirty` compares the interfaces by node) a
+//! body stands when none of its names is dirty and its parse expands no macro (its expansion's
+//! names are not stored); the item checks run, and nothing stands when what changed is not known
+//! or no name shows it. The table names definitions, modules, crates and symbols: their
 //! process-local indices cannot survive another process or another load order. Resolution
 //! computes def_key_in only for matching name-and-kind candidates (about 1.6 us per def,
 //! measured), never for a crate's whole definition list.
@@ -430,7 +436,7 @@ impl FactDecodec for FactResolver<'_, '_> {
 /// a crate with no places known reads them). A lazily parsed body's macros expand only when it is
 /// parsed, past its file's text, so its text hash misses what `line!()` gives (an eager body's
 /// expansions are in it): its place goes in when its text can call `line!` or `column!`.
-fn body_key(blob: u128, owner_key: u128, pf: &crate::parser::ParsedFile, text_hash: u128, span: (u32, u32), anon: Option<Option<&crate::check_reuse::CratePlaces>>, lazy: bool) -> u128 {
+fn body_key(blob: u128, owner_key: u128, pf: &crate::parser::ParsedFile, dg: &crate::cache::FileDigest, text_hash: u128, span: (u32, u32), anon: Option<Option<&crate::check_reuse::CratePlaces>>) -> u128 {
     let mut h = crate::sip::Sip128::new();
     h.str("relax-check-body");
     h.u128(blob);
@@ -438,20 +444,16 @@ fn body_key(blob: u128, owner_key: u128, pf: &crate::parser::ParsedFile, text_ha
     h.u128(text_hash);
     if let Some(places) = anon {
         let (lo, hi) = span;
-        if places.is_none_or(|p| p.body_reads(pf, lo, hi)) || (lazy && mentions_position_macro(pf, lo, hi)) {
+        if places.is_none_or(|p| p.body_reads(pf, dg, lo, hi)) {
             let (l, c) = pf.location(lo);
             h.u8(1);
             h.u64(l as u64);
             h.u64(c as u64);
+            // Position-sensitive constants can also move within the body.
+            h.write(pf.bytes(lo, hi));
         }
     }
     h.finish128()
-}
-
-/// Whether the text `lo..hi` of `pf` names `line` or `column` (a call of `line!` or `column!`
-/// by its text; unreadable text: yes).
-fn mentions_position_macro(pf: &crate::parser::ParsedFile, lo: u32, hi: u32) -> bool {
-    pf.src.get(lo as usize..hi as usize).is_none_or(|t| t.windows(4).any(|w| w == b"line") || t.windows(6).any(|w| w == b"column"))
 }
 
 fn slices<T>(items: &[T]) -> std::slice::Chunks<'_, T> {
@@ -717,7 +719,7 @@ impl ItemPhase {
 }
 
 /// The blob format's version: a blob of another is no blob of this check's (it is in the key).
-pub(crate) const BLOB_VERSION: u32 = 6;
+pub(crate) const BLOB_VERSION: u32 = 10;
 
 /// In a stored definition entry's kind (def_kind_code is under 256): a body-local definition,
 /// its ordinal in bits 8.., named by its owner's crate, name, kind and key (DefIndex::entry).
@@ -727,14 +729,34 @@ const BODY_LOCAL_ENTRY_BIT: u32 = 1 << 31;
 struct Blob {
     /// The crate.
     krate: u32,
-    /// Its body base: the blob's store key.
-    key: u128,
+    /// Its body base now (check_reuse.rs): the blob's store key and the interfaces.
+    base: crate::check_reuse::BodyBase,
     /// The payload when it stands (its late inputs unchanged), else empty.
     raw: Vec<u8>,
     /// The table's range in `raw`.
     table: (usize, usize),
-    /// Each stored body's facts: body key -> range in `raw`.
-    entries: HashMap<u128, (usize, usize)>,
+    /// Each stored body by key: its entry in `raw`.
+    entries: HashMap<u128, Entry>,
+    /// Stored under other interfaces: the names dirty since (red/green, module doc).
+    dirty: Option<crate::fxhash::HashSet<u64>>,
+}
+
+/// A stored entry's place in its blob: the entry (its names, then its facts), its facts.
+#[derive(Clone, Copy)]
+struct Entry { at: usize, facts: usize, hi: usize }
+
+impl Blob {
+    /// The entry's facts.
+    fn facts(&self, e: Entry) -> &[u8] { &self.raw[e.facts..e.hi] }
+    /// The whole entry, as a blob that carries it writes it.
+    fn entry(&self, e: Entry) -> &[u8] { &self.raw[e.at..e.hi] }
+    /// Whether the stored body under `key` stands (module doc), `expand`: its parse expands.
+    fn stands(&self, key: u128, expand: bool) -> bool {
+        let Some(&e) = self.entries.get(&key) else { return false };
+        let Some(dirty) = &self.dirty else { return true };
+        if dirty.is_empty() { return true; }
+        !expand && self.raw[e.at + 4..e.facts].chunks_exact(8).all(|b| !dirty.contains(&u64::from_le_bytes(b.try_into().unwrap())))
+    }
 }
 
 /// Whether module `m` is a block's: it has no definition of its own to name it by.
@@ -755,6 +777,8 @@ fn items_key(base: u128) -> u128 {
 pub(crate) struct Encoding {
     new: Vec<(u128, Vec<u8>)>,
     keep: Vec<(u128, Vec<u8>)>,
+    /// (crate, interface) the blobs written under this check's interfaces were checked against
+    ifaces: Vec<(u32, u128)>,
     stored: usize,
     of: (usize, usize),
     late: Vec<(String, u8, String, u128)>,
@@ -815,6 +839,16 @@ pub(crate) struct Bodies {
     pub(crate) stats: Stats,
 }
 
+/// A reused crate's interface is enough for type checking its callers. Effects
+/// also depend on its bodies, so fetch their summaries without publishing lints.
+pub(crate) fn reused_effects(reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, crates: &[u32])
+    -> Vec<(DefId, std::sync::Arc<relax_types::effects::BodyEffectSummary>)> {
+    let mut stored = Bodies::load(reuse, prog, tcx, crates);
+    let owners: Vec<_> = crate::check::body_owners(prog, crates).into_iter().filter_map(|d|
+        Some((crate::borrowck::body::CheckedBody::item(prog, d)?, false))).collect();
+    stored.open_bodies(reuse, prog, tcx, &owners).into_iter().filter_map(|(d, f)| Some((d, f.effects?))).collect()
+}
+
 impl Bodies {
     /// Before the item checks: each fresh crate's blob whose late inputs stand, and its stored
     /// item verdict.
@@ -827,22 +861,31 @@ impl Bodies {
         };
         for &c in reuse.checked() { b.checked[c as usize] = true; }
         for &c in fresh {
-            let Some(key) = reuse.body_base(prog, c) else { continue };
+            let Some(base) = reuse.body_base(prog, c) else { continue };
             b.slot[c as usize] = Some(b.blobs.len());
-            b.blobs.push(Blob { krate: c, key, raw: Vec::new(), table: (0, 0), entries: HashMap::new() });
+            b.blobs.push(Blob { krate: c, base, raw: Vec::new(), table: (0, 0), entries: HashMap::new(), dirty: None });
         }
         // the blobs whose late inputs stand
         let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::new();
-        let keys: Vec<u128> = b.blobs.iter().map(|x| x.key).collect();
+        let keys: Vec<u128> = b.blobs.iter().map(|x| x.base.key).collect();
+        // RELAX_CHECK_REUSE_TRACE: what became of each crate's blob
+        let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some();
+        let said = |c: u32, what: &str| if trace { eprintln!("relax check: body verdicts of {}: {what}", prog.syms.str(prog.crates[c as usize].name)); };
         for (blob, raw) in b.blobs.iter_mut().zip(reuse.body_blobs(&keys)) {
-            let Some(raw) = raw else { continue };
-            let Some(parsed) = parse_blob(&raw) else { continue };
+            let Some(raw) = raw else { said(blob.krate, "none stored"); continue };
+            let Some(parsed) = parse_blob(&raw) else { said(blob.krate, "unreadable"); continue };
             // (a blob bound to another worktree: its crate's bodies are checked)
-            let Some(late) = reuse.unstow_late(parsed.tree, parsed.late) else { continue };
+            let Some(late) = reuse.unstow_late(parsed.tree, parsed.late) else { said(blob.krate, "another worktree's"); continue };
             let stands = late.iter().all(|(c, kind, name, hash)| {
                 *late_memo.entry((c.clone(), *kind, name.clone())).or_insert_with(|| crate::check_reuse::late_now(c, *kind, name)) == *hash
             });
-            if !stands { continue; }
+            if !stands { said(blob.krate, "a late input changed"); continue; }
+            // (checked against other interfaces: red/green, or nothing stands)
+            if (parsed.iface, &parsed.deps) != (blob.base.iface, &blob.base.deps) {
+                let Some(dirty) = reuse.body_dirty(prog, blob.krate, parsed.iface, &parsed.deps) else { said(blob.krate, "other interfaces, changed beyond names"); continue };
+                said(blob.krate, &format!("other interfaces, {} dirty names", dirty.len()));
+                blob.dirty = Some(dirty);
+            } else { said(blob.krate, "same interfaces"); }
             blob.table = parsed.table;
             blob.entries = parsed.entries;
             blob.raw = raw;
@@ -850,9 +893,9 @@ impl Bodies {
         let idents = reuse.idents().to_vec();
         let index = DefIndex::new(prog, tcx, &idents);
         b.items_stored = b.blobs.iter().map(|blob| {
-            let &(lo, hi) = blob.entries.get(&items_key(blob.key))?;
+            let &e = blob.entries.get(&items_key(blob.base.key)).filter(|_| blob.dirty.is_none())?;
             let mut table = &blob.raw[blob.table.0..blob.table.1];
-            BodyFacts::decode(&blob.raw[lo..hi], &mut FactResolver::read(&index, &mut table)?)
+            BodyFacts::decode(blob.facts(e), &mut FactResolver::read(&index, &mut table)?)
         }).collect();
         #[cfg(test)]
         if std::env::var_os("RELAX_CHECK_REUSE_DROP_ITEM_USES").is_some() {
@@ -874,7 +917,7 @@ impl Bodies {
         // The fns of the fresh crates that hold an anonymous constant (`const { .. }`, an array
         // length, a const argument), through the closures that hold it: its value can be the line
         // it is on with no byte of the body changed, so such a body's key takes its place when
-        // its text can read one. (An item a body defines has the body's offset in its text hash.)
+        // its text can read one.
         let mut has_anon_const: HashSet<DefId> = HashSet::new();
         for def in prog.defs.iter() {
             if def.kind != DefKind::AnonConst || slot.get(def.krate as usize).copied().flatten().is_none() { continue; }
@@ -906,7 +949,7 @@ impl Bodies {
             task.iter().filter_map(|(d, bi, pf, dg, anon)| {
                 let text = crate::cache::owner_body_hash(pf, dg, prog.def(*d).item)?;
                 let owner_key = index.key(*d, &mut memo);
-                let key = body_key(blobs[*bi].key, owner_key, pf, text.hash, text.span, *anon, prog.fn_is_lazy(*d));
+                let key = body_key(blobs[*bi].base.key, owner_key, pf, dg, text.hash, text.span, *anon);
                 Some((*d, *bi, owner_key, key, text.expand, text.iface))
             }).collect::<Vec<_>>()
         }).into_iter().flatten().collect();
@@ -920,7 +963,7 @@ impl Bodies {
         b.stats.owners = b.owners.len();
         // the owners whose verdicts stand: decoded with their blob's table
         let mut by_blob: Vec<Vec<(DefId, u128)>> = vec![Vec::new(); b.blobs.len()];
-        for (&d, &(bi, key)) in &b.owners { if b.blobs[bi].entries.contains_key(&key) { by_blob[bi].push((d, key)); } }
+        for (&d, &(bi, key)) in &b.owners { if b.blobs[bi].stands(key, b.expand.contains(&d)) { by_blob[bi].push((d, key)); } }
         let mut tables = Vec::new();
         let mut stored: Vec<Stored> = Vec::new();
         for (bi, (blob, mut want)) in b.blobs.iter().zip(by_blob).enumerate() {
@@ -928,11 +971,14 @@ impl Bodies {
             tables.push(if want.is_empty() { None } else { FactResolver::read(&index, &mut table) });
             if tables[bi].is_none() { continue; }
             want.sort_unstable();
-            stored.extend(want.into_iter().map(|(d, key)| { let (lo, hi) = blob.entries[&key]; (bi, d, &blob.raw[lo..hi]) }));
+            stored.extend(want.into_iter().map(|(d, key)| (bi, d, blob.facts(blob.entries[&key]))));
         }
         let mut replay = Vec::new();
+        let effects = relax_front::item_hints::has_effects(prog);
+        let contracts = relax_front::item_hints::has_contracts(prog);
         for (d, facts) in decode_bodies(&tables, &stored) {
             let Some(facts) = facts else { continue };
+            if (effects && facts.effects.is_none() || contracts && facts.contracts.is_none()) && matches!(prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) { continue; }
             if b.verify { b.expected.insert(d, facts); continue; }
             // (its reports, expectations and notes where its item is now; none there: checked)
             let Some(facts) = facts.placed(prog, d) else { continue };
@@ -977,8 +1023,7 @@ impl Bodies {
             let mut resolver = FactResolver::read(&index, &mut table);
             for d in ds {
                 self.stats.rechecked += 1;
-                let (lo, hi) = blob.entries[&self.owners[&d].1];
-                let stored = resolver.as_mut().and_then(|r| BodyFacts::decode(&blob.raw[lo..hi], r));
+                let stored = resolver.as_mut().and_then(|r| BodyFacts::decode(blob.facts(blob.entries[&self.owners[&d].1]), r));
                 let fresh = if unclean.contains(&d) { None } else {
                     let f = facts.binary_search_by_key(&d, |x| x.0).map_or(&none, |i| &facts[i].1);
                     f.stored_for(prog, d).map(|mut f| { f.retain_uses(prog, |c| self.checked[c as usize]); f.canonical() })
@@ -1063,7 +1108,7 @@ impl Bodies {
         let ahead = ahead.filter(|a| !blocked && a.of == (self.fresh.len(), self.replayed.len()) && a.late == crate::sip::late_inputs());
         let encoding = ahead.unwrap_or_else(|| self.encoding(reuse, prog, tcx, blocked));
         self.stats.stored += encoding.stored;
-        reuse.put_bodies(encoding.new, encoding.keep);
+        reuse.put_bodies(prog, encoding.new, encoding.keep, &encoding.ifaces);
         self.stats.store = t0.elapsed();
         self.stats
     }
@@ -1084,17 +1129,22 @@ impl Bodies {
         }
         let mut replayed: Vec<Vec<u128>> = vec![Vec::new(); self.blobs.len()];
         for d in &self.replayed { let (bi, key) = self.owners[d]; replayed[bi].push(key); }
-        let (mut new, mut keep) = (Vec::new(), Vec::new());
+        let (mut new, mut keep, mut ifaces) = (Vec::new(), Vec::new(), Vec::new());
         let index = DefIndex::new(prog, tcx, &idents);
         let (mut which, mut jobs) = (Vec::new(), Vec::new());
         let found: Vec<Option<&BodyFacts>> = self.items_found.iter().map(|f| f.as_ref().filter(|_| !blocked)).collect();
         for (bi, blob) in self.blobs.iter().enumerate() {
             if fresh[bi].is_empty() && found.get(bi).copied().flatten().is_none() {
-                if !blob.raw.is_empty() { keep.push((blob.key, blob.raw.clone())); }
+                if !blob.raw.is_empty() {
+                    keep.push((blob.base.key, blob.raw.clone()));
+                    // (one stored under other interfaces keeps their table)
+                    if blob.dirty.is_none() { ifaces.push((blob.krate, blob.base.iface)); }
+                }
                 continue;
             }
+            ifaces.push((blob.krate, blob.base.iface));
             // (a stored item verdict replayed stays with the replayed bodies)
-            if self.items_stored.get(bi).is_some_and(Option::is_some) && found.get(bi).copied().flatten().is_none() { replayed[bi].push(items_key(blob.key)); }
+            if self.items_stored.get(bi).is_some_and(Option::is_some) && found.get(bi).copied().flatten().is_none() { replayed[bi].push(items_key(blob.base.key)); }
             // the stored table, extended, while its entries are carried (their facts name its
             // indices: carried only with it); else a new one
             let extends = if replayed[bi].is_empty() { None } else {
@@ -1104,19 +1154,25 @@ impl Bodies {
             which.push(bi);
             jobs.push(Encode { extends, facts: &fresh[bi], items: found.get(bi).copied().flatten() });
         }
+        // each fresh body's names (`dep_names`), on the pool
+        let tasks: Vec<&[(DefId, BodyFacts)]> = if blocked { Vec::new() } else { slices(&self.fresh).collect() };
+        let binds = if tasks.is_empty() { HashMap::new() } else { trait_binds(prog, &which.iter().map(|&bi| self.blobs[bi].krate).collect::<Vec<_>>()) };
+        let named: HashMap<DefId, Vec<u64>> = par_each(&tasks, |task| task.iter().map(|(d, f)| (*d, dep_names(prog, *d, f, &binds))).collect::<Vec<_>>())
+            .into_iter().flatten().collect();
         let mut stored = 0;
         for ((&bi, job), encoded) in which.iter().zip(&jobs).zip(encode_blobs(&index, &jobs)) {
             let blob = &self.blobs[bi];
             let carried: &[u128] = if job.extends.is_some() { &replayed[bi] } else { &[] };
-            stored += encoded.bodies.len();
-            let mut entries: Vec<(u128, &[u8])> = carried.iter().map(|key| { let (lo, hi) = blob.entries[key]; (*key, &blob.raw[lo..hi]) }).collect();
-            entries.extend(encoded.bodies.iter().map(|(d, v)| (self.owners[d].1, v.as_slice())));
-            entries.extend(encoded.items.iter().map(|v| (items_key(blob.key), v.as_slice())));
+            let mut made: Vec<(u128, Vec<u8>)> = encoded.bodies.iter().filter_map(|(d, v)| Some((self.owners[d].1, with_names(named.get(d)?, v)))).collect();
+            stored += made.len();
+            made.extend(encoded.items.iter().map(|v| (items_key(blob.base.key), with_names(&[], v))));
+            let mut entries: Vec<(u128, &[u8])> = carried.iter().map(|key| (*key, blob.entry(blob.entries[key]))).collect();
+            entries.extend(made.iter().map(|(key, v)| (*key, v.as_slice())));
             entries.sort_unstable_by_key(|e| e.0);
             entries.dedup_by_key(|e| e.0);
-            new.push((blob.key, write_blob(reuse.stow_late(reuse.late_inputs_of(prog, blob.krate, &late)), &encoded.table, &entries)));
+            new.push((blob.base.key, write_blob(reuse.stow_late(reuse.late_inputs_of(prog, blob.krate, &late)), &blob.base, &encoded.table, &entries)));
         }
-        Encoding { new, keep, stored, of: (self.fresh.len(), self.replayed.len()), late }
+        Encoding { new, keep, ifaces, stored, of: (self.fresh.len(), self.replayed.len()), late }
     }
 }
 
@@ -1130,10 +1186,94 @@ fn test_dropped_uses(prog: &Program, d: DefId, mut facts: BodyFacts) -> BodyFact
     facts
 }
 
+/// The trait imports of the modules of crates `crates`: by module, the name each binds a trait
+/// under and the names of that trait's items (`as _` and glob imports are always nodes:
+/// check_reuse.rs). A call in the module's scope that writes an item's name can go through it.
+fn trait_binds(prog: &Program, crates: &[u32]) -> HashMap<u32, Vec<(u64, Vec<u64>)>> {
+    // (these lookups are no uses of the imports)
+    let _quiet = crate::program::QuietLookups::begin();
+    let name = |s: Sym| crate::cache::name_of(prog.syms.str(s).as_bytes());
+    let mut out: HashMap<u32, Vec<(u64, Vec<u64>)>> = HashMap::new();
+    for imp in prog.imports.iter() {
+        let Some(bind) = imp.bind.filter(|_| !imp.glob && !imp.ext) else { continue };
+        if !prog.mods.get(imp.module as usize).is_some_and(|m| crates.contains(&m.krate)) { continue; }
+        let Some(t) = prog.lookup_in_module(imp.module, bind, true, &mut Vec::new()) else { continue };
+        if prog.def(t).kind != DefKind::Trait { continue; }
+        let items = prog.traits.get(prog.def(t).sub as usize).map_or(Vec::new(), |v| v.iter().map(|&i| name(prog.def(i).name)).collect());
+        out.entry(imp.module).or_default().push((name(bind), items));
+    }
+    out
+}
+
+/// The names a body's check can read through beyond its body's text (check_reuse.rs
+/// `body_dirty`): those its item's text writes (its signature and attributes besides its body),
+/// those of the headers of the impls and traits it is an item of, the names of its modules (their
+/// attributes set its lint levels), the imports its lookups went through, and the traits its
+/// method calls may take: the traits it called methods of and the trait imports in its scope of
+/// a trait with an item whose name it writes (`binds`: a trait in scope is named by no
+/// identifier of the call). Sorted.
+fn dep_names(prog: &Program, d: DefId, facts: &BodyFacts, binds: &HashMap<u32, Vec<(u64, Vec<u64>)>>) -> Vec<u64> {
+    let def = prog.def(d);
+    let mut names: Vec<u64> = Vec::new();
+    let Some(pf) = prog.files.get(def.file as usize) else { return names };
+    let ast = &pf.ast;
+    let it = ast.item(def.item);
+    let mut segs = vec![(it.lo, it.hi)];
+    let mut at = def.parent;
+    while at != crate::program::NO_DEF {
+        let p = prog.def(at);
+        match p.kind {
+            DefKind::Impl | DefKind::Trait => {
+                let Some(hf) = prog.files.get(p.file as usize) else { break };
+                let item = hf.ast.item(p.item);
+                let members: &[crate::ast::ItemId] = match &item.kind {
+                    crate::ast::ItemKind::Impl(r) => hf.ast.list(hf.ast.row(*r).items),
+                    crate::ast::ItemKind::Trait(r) => hf.ast.list(hf.ast.row(*r).items),
+                    _ => &[],
+                };
+                let hi = members.iter().map(|m| hf.ast.item(*m).lo).min().unwrap_or(item.hi).max(item.lo);
+                if p.file == def.file { segs.push((item.lo, hi)); }
+                else { crate::cache::scan(&hf.src, &[(item.lo, hi)], &[], &mut names, &mut Vec::new()); }
+            }
+            DefKind::Mod => names.push(crate::cache::name_of(prog.syms.str(p.name).as_bytes())),
+            _ => {}
+        }
+        at = p.parent;
+    }
+    crate::cache::scan(&pf.src, &segs, &[], &mut names, &mut Vec::new());
+    names.sort_unstable();
+    names.dedup();
+    let mut m = def.scope;
+    let mut traits = Vec::new();
+    loop {
+        for (bind, items) in binds.get(&m).into_iter().flatten() {
+            if items.iter().any(|i| names.binary_search(i).is_ok()) { traits.push(*bind); }
+        }
+        match prog.mods.get(m as usize).and_then(|md| md.lexical_parent) { Some(p) => m = p, None => break }
+    }
+    names.extend(traits);
+    let uses = &facts.import_uses;
+    names.extend(uses.import.iter().map(|x| x.1).chain(uses.ext.iter().map(|x| x.1)).map(|s| crate::cache::name_of(prog.syms.str(s).as_bytes())));
+    names.extend(facts.method_traits.iter().map(|&(_, t)| crate::cache::name_of(prog.syms.str(prog.def(t).name).as_bytes())));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// A stored entry: its names (`dep_names`), then its facts.
+fn with_names(names: &[u64], facts: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 8 * names.len() + facts.len());
+    out.extend_from_slice(&(names.len() as u32).to_le_bytes());
+    for n in names { out.extend_from_slice(&n.to_le_bytes()); }
+    out.extend_from_slice(facts);
+    out
+}
+
 /// A blob: the version, the worktree it is bound to and the late inputs (crate, kind, name, value)
-/// as check_reuse.rs stores them (`Reuse::stow_late`: tree 0, worktree-free), the table (its
-/// length first), the bodies by key (key, length, facts).
-fn write_blob((tree, late): (u128, Vec<(String, u8, String, u128)>), table: &FactTable<'_, '_>, entries: &[(u128, &[u8])]) -> Vec<u8> {
+/// as check_reuse.rs stores them (`Reuse::stow_late`: tree 0, worktree-free), the interfaces its
+/// bodies were checked against (`base`), the table (its length first), the bodies by key (key,
+/// length, entry: `with_names`).
+fn write_blob((tree, late): (u128, Vec<(String, u8, String, u128)>), base: &crate::check_reuse::BodyBase, table: &FactTable<'_, '_>, entries: &[(u128, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut tb = Vec::new();
     table.write(&mut tb);
@@ -1142,6 +1282,9 @@ fn write_blob((tree, late): (u128, Vec<(String, u8, String, u128)>), table: &Fac
     w.u128(tree);
     w.u32(late.len() as u32);
     for (c, kind, name, hash) in &late { w.str(c); w.u8(*kind); w.str(name); w.u128(*hash); }
+    w.u128(base.iface);
+    w.u32(base.deps.len() as u32);
+    for &(ident, iface) in &base.deps { w.u128(ident); w.u128(iface); }
     w.u32(tb.len() as u32);
     w.0.extend_from_slice(&tb);
     w.u32(entries.len() as u32);
@@ -1149,13 +1292,15 @@ fn write_blob((tree, late): (u128, Vec<(String, u8, String, u128)>), table: &Fac
     out
 }
 
-/// A blob read (`write_blob`): its worktree and late inputs as stored, and the table's and each
-/// body's range.
+/// A blob read (`write_blob`): its worktree and late inputs as stored, the interfaces, and the
+/// table's range and each body's entry.
 struct Parsed {
     tree: u128,
     late: Vec<(String, u8, String, u128)>,
+    iface: u128,
+    deps: Vec<(u128, u128)>,
     table: (usize, usize),
-    entries: HashMap<u128, (usize, usize)>,
+    entries: HashMap<u128, Entry>,
 }
 
 fn parse_blob(p: &[u8]) -> Option<Parsed> {
@@ -1165,6 +1310,9 @@ fn parse_blob(p: &[u8]) -> Option<Parsed> {
     let tree = r.u128()?;
     let mut late = Vec::new();
     for _ in 0..r.u32()? { late.push((r.str()?, r.u8()?, r.str()?, r.u128()?)); }
+    let iface = r.u128()?;
+    let mut deps = Vec::new();
+    for _ in 0..r.u32()? { deps.push((r.u128()?, r.u128()?)); }
     let n = r.u32()? as usize;
     let lo = at(&r);
     r.take(n)?;
@@ -1174,10 +1322,12 @@ fn parse_blob(p: &[u8]) -> Option<Parsed> {
         let key = r.u128()?;
         let n = r.u32()? as usize;
         let lo = at(&r);
-        r.take(n)?;
-        entries.insert(key, (lo, lo + n));
+        let mut e = R(r.take(n)?);
+        let names = e.u32()? as usize;
+        e.take(names.checked_mul(8)?)?;
+        entries.insert(key, Entry { at: lo, facts: lo + n - e.0.len(), hi: lo + n });
     }
-    r.0.is_empty().then_some(Parsed { tree, late, table, entries })
+    r.0.is_empty().then_some(Parsed { tree, late, iface, deps, table, entries })
 }
 
 /// Little-endian table output, following check_reuse's length-prefixed encoding.
@@ -1301,7 +1451,7 @@ mod tests {
         let (stdout, err) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{err}");
         let lines: Vec<&str> = err.lines().chain(stdout.lines()).collect();
-        let diags = lines.iter().filter(|l| l.contains(": warning: ") || l.contains(": error: ") || l.contains("internal: ")).map(|l| l.to_string()).collect();
+        let diags = lines.iter().filter(|l| l.contains(": warning: ") || l.contains(": error: ") || l.contains("internal: ") || coded_error(l)).map(|l| l.to_string()).collect();
         let after = |what: &str| lines.iter().find_map(|l| l.strip_prefix("relax check: ")?.split_once(what).map(|(a, b)| (a.to_string(), b.to_string())));
         let replayed = after(" bodies replayed from stored verdicts").map_or(0, |(n, _)| n.split(' ').next().unwrap().parse().unwrap());
         let differ = after(" stored body verdicts verified, ").map(|(_, n)| n.split(' ').next().unwrap().parse().unwrap());
@@ -1330,15 +1480,164 @@ mod tests {
         reused
     }
 
+    /// An edit checked against the verdicts stored under the old interfaces (red/green): Verify
+    /// mode finds each verdict that stands as its body's check, then the reusing check prints what
+    /// a full one does (`alike`).
+    fn red_green(dir: &Path, env: &[(&str, &str)], what: &str) -> Run {
+        let mut venv = env.to_vec();
+        venv.push(("RELAX_CACHE", "verify"));
+        let verify = check(dir, true, &venv);
+        assert!(verify.differ == Some(0) && !verify.diags.iter().any(|d| d.contains("internal: ")), "{what}: a verdict that stands under the new interfaces differs from its body's check\n{}", verify.err);
+        alike(dir, env, what)
+    }
+
+    /// A package checked, `lib.rs` edited from `lib` to `edited`, and checked under red/green.
+    fn edited(name: &str, lib: &str, edited: &str, bin: &str, what: &str) -> Run {
+        let dir = package(name, &[("lib.rs", lib), ("bin.rs", bin)]);
+        check(&dir, true, &[]);
+        std::fs::write(dir.join("lib.rs"), edited).unwrap();
+        let r = red_green(&dir, &[], what);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    /// An error line: `file:line:col: E0308: message`.
+    fn coded_error(l: &str) -> bool {
+        l.split(": ").nth(1).is_some_and(|c| c.len() == 5 && c.starts_with('E') && c[1..].bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    fn has_error(r: &Run, at: &str) -> bool { r.diags.iter().any(|d| d.contains(at) && coded_error(d)) }
+
+    #[test]
+    fn red_green_signature_edit_replays_the_bodies_that_do_not_name_it() {
+        let fns: String = (0..20).map(|i| format!("pub fn f{i}() -> u32 {{ {i} }}\n")).collect();
+        let lib = format!("{fns}pub fn sig(x: u32) -> u32 {{ x }}\npub fn user() -> u32 {{ sig(1) }}\n");
+        let r = edited("rg-sig", &lib, &lib.replace("sig(x: u32) -> u32", "sig(x: u32, _y: u32) -> u32"),
+            "fn main() { pkg::f0(); pkg::user(); }\n", "a parameter added to a called fn");
+        assert!(r.replayed >= 20, "the 20 bodies that name no edited item are replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:22:"), "the caller is checked against the new signature: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_std_trait_import_removed_checks_its_method_calls() {
+        let lib = "use core::fmt::Write;\npub fn w(s: &mut String) -> core::fmt::Result { s.write_str(\"x\") }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-std-trait-out", lib, &lib.replace("use core::fmt::Write;\n", "\n"),
+            "fn main() { let _ = pkg::w(&mut String::new()); pkg::other(); }\n", "a std trait's import removed");
+        assert!(r.replayed >= 1, "`other` is replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:2:"), "`s.write_str` finds no trait in scope: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_std_trait_import_added_checks_the_calls_it_makes_ambiguous() {
+        let lib = "pub trait Local { fn write_str(&mut self, _: &str) -> core::fmt::Result { Ok(()) } }\nimpl Local for String {}\n\
+            \npub fn w(s: &mut String) -> core::fmt::Result { s.write_str(\"x\") }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-std-trait-in", lib, &lib.replacen("\n\n", "\nuse core::fmt::Write;\n", 1),
+            "fn main() { let _ = pkg::w(&mut String::new()); pkg::other(); }\n", "a std trait imported");
+        assert!(r.replayed >= 1, "`other` is replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:4:"), "two traits in scope give `s.write_str`: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_trait_import_added_checks_the_calls_it_makes_ambiguous() {
+        let lib = "pub mod t {\n    pub trait A { fn go(&self) -> u32 { 1 } }\n    pub trait B { fn go(&self) -> u32 { 2 } }\n    impl A for u8 {}\n    impl B for u8 {}\n}\n\
+            use t::A;\n\npub fn call() -> u32 { 5u8.go() }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-trait-in", lib, &lib.replace("use t::A;\n\n", "use t::A;\nuse t::B;\n"),
+            "fn main() { pkg::call(); pkg::other(); }\n", "a second trait with the method imported");
+        assert!(r.replayed >= 1, "`other` is replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:9:"), "`5u8.go()` is ambiguous: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_blanket_impl_removed_checks_its_method_calls() {
+        let lib = "pub trait Tr { fn go(&self) -> u32; }\nimpl<T: Copy> Tr for T { fn go(&self) -> u32 { 2 } }\npub fn call() -> u32 { 7u32.go() }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-blanket", lib, &lib.replace("impl<T: Copy> Tr for T { fn go(&self) -> u32 { 2 } }\n", "\n"),
+            "fn main() { pkg::call(); pkg::other(); }\n", "a blanket impl removed");
+        assert!(r.replayed >= 1, "`other` is replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:3:"), "`7u32.go()` finds no impl: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_inherent_method_edit_checks_its_callers() {
+        let lib = "pub struct S;\nimpl S { pub fn m(&self) -> u32 { 1 } }\npub fn call() -> u32 { S.m() }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-inherent", lib, &lib.replace("m(&self) -> u32 { 1 }", "m(&self) -> u64 { 1 }"),
+            "fn main() { pkg::call(); pkg::other(); }\n", "an inherent method's return type edited");
+        assert!(r.replayed >= 1, "`other` is replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:3:"), "`S.m()` returns another type: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_glob_import_edit_checks_the_crate() {
+        let lib = "pub mod a { pub fn h() -> u32 { 1 } }\npub mod b { pub fn h() -> u64 { 2 } }\nuse a::*;\npub fn call() -> u32 { h() }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-glob", lib, &lib.replace("use a::*;", "use b::*;"),
+            "fn main() { pkg::call(); pkg::other(); }\n", "a glob import's module edited");
+        assert!(has_error(&r, "lib.rs:4:"), "`h()` is the other module's: {:?}", r.diags);
+    }
+
+    #[test]
+    fn red_green_macro_edit_checks_its_invocations() {
+        let lib = "macro_rules! two { () => { 2u32 } }\npub fn call() -> u32 { two!() }\npub fn other() -> u32 { 3 }\n";
+        let r = edited("rg-macro", lib, &lib.replace("2u32", "2u64"),
+            "fn main() { pkg::call(); pkg::other(); }\n", "a macro's expansion edited");
+        assert!(r.replayed >= 1, "`other` is replayed\n{}", r.err);
+        assert!(has_error(&r, "lib.rs:1:"), "`two!()` expands to another type: {:?}", r.diags);
+    }
+
+    #[test]
+    fn contracts_replay_rejects_bad_postconditions_and_names() {
+        let lib = "#[relax::ensures(ret < 3)] pub fn bad(i: usize) -> usize { i }\n\
+                   #[relax::requires(other > 0)] pub fn invalid(_x: u32) {}\n";
+        let dir = package("contract_errors", &[("lib.rs", lib), ("bin.rs", "fn main() {}\n")]);
+        let bad = check(&dir, true, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.err.contains("E9004") && bad.err.contains("E9005") && bad.err.contains("reuse child exit 1"), "{}", bad.err);
+    }
+
+    #[test]
+    fn contracts_replay_and_reject_changed_obligations() {
+        let lib = "#[relax::requires(i < 8)] #[relax::no_panic] pub fn at(a: &[u8; 8], i: usize) -> u8 { a[i] }\n";
+        let bin = "fn main() { let _ = pkg::at(&[0; 8], 7); }\n";
+        let dir = package("contracts", &[("lib.rs", lib), ("bin.rs", bin)]);
+        let first = check(&dir, true, &[]);
+        assert!(first.err.contains("reuse child exit 0"), "{}", first.err);
+        std::fs::write(dir.join("bin.rs"), format!("{bin}fn extra() {{}}\n")).unwrap();
+        let warm = check(&dir, true, &[]);
+        assert!(warm.err.contains("reuse child exit 0") && warm.replayed > 0, "{}", warm.err);
+        std::fs::write(dir.join("lib.rs"), lib.replace("i < 8", "i < 7")).unwrap();
+        let bad = check(&dir, true, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.err.contains("E9003") && bad.err.contains("reuse child exit 1"), "{}", bad.err);
+    }
+
+    #[test]
+    fn effects_replay_keeps_the_unchanged_callers_edge() {
+        let lib = "#[makepad::bounded_loop] pub fn checked() { leaf(); }\nfn leaf() {}\n";
+        let bin = "#[makepad::bounded_loop] fn main() { pkg::checked(); }\n";
+        let dir = package("effects", &[("lib.rs", lib), ("bin.rs", bin)]);
+        let env = [("RELAX_CHECK_TEST_UNPARSED", "1")];
+        let first = check(&dir, true, &env);
+        assert!(first.err.contains("reuse child exit 0"), "{}", first.err);
+        let changed = lib.replace("fn leaf() {}", "fn leaf() { loop {} }")
+            .replace("checked() { leaf();", "checked() {\n    /* shifted */ leaf();");
+        std::fs::write(dir.join("lib.rs"), changed).unwrap();
+        let edited = check(&dir, true, &env);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(edited.replayed > 0 && edited.err.contains("replayed body not parsed: pkg::checked"), "{}", edited.err);
+        assert!(edited.err.contains("main -> checked -> leaf -> unproven loop") && edited.err.contains("reuse child exit 1"), "{}", edited.err);
+        assert!(edited.err.contains("lib.rs:2:"), "the replayed call moved to the second line: {}", edited.err);
+        assert!(edited.err.contains(": E9001:") && !edited.err.contains("internal:"), "{}", edited.err);
+    }
+
     #[test]
     fn body_verdict_replays_warning_with_shifted_line_numbers() {
         let lib = "pub fn a() {}\npub fn b() { let mut x = 1; let _ = x; }\n";
         let dir = package("shifted", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::a(); pkg::b(); }\n")]);
         let first = check(&dir, true, &[]);
         assert!(first.diags.iter().any(|d| d.contains("lib.rs:2:") && d.ends_with("[unused_mut]")), "{:?}", first.diags);
-        std::fs::write(dir.join("lib.rs"), lib.replace("pub fn a() {}", "pub fn a() {\n\n\n\n\n}")).unwrap();
-        let r = alike(&dir, &[], "lines added above a body with a warning");
-        assert_eq!(r.replayed, 1, "`b` is replayed with its warning\n{}", r.err);
+        let changed = lib.replace("pub fn a() {}", "pub fn a() {\n\n\n\n}")
+            .replace("b() { let mut", "b() {\n    /* moved */ let mut");
+        std::fs::write(dir.join("lib.rs"), changed).unwrap();
+        let r = alike(&dir, &[], "lines added above and within a body with a warning");
+        assert_eq!(r.replayed, 2, "`a` and `b` are replayed with the warning at its new position\n{}", r.err);
         assert!(r.diags.iter().any(|d| d.contains("lib.rs:7:") && d.ends_with("[unused_mut]")), "the warning moves with its line: {:?}", r.diags);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1354,7 +1653,7 @@ mod tests {
         assert!(first.diags.is_empty(), "every expectation is met: {:?}", first.diags);
         std::fs::write(dir.join("lib.rs"), lib.replace("pub fn a() {}", "pub fn a() {\n\n\n}")).unwrap();
         let r = alike(&dir, &[], "lines added above bodies that meet expectations");
-        assert_eq!(r.replayed, 3, "`b`, `d` and `c` are replayed\n{}", r.err);
+        assert_eq!(r.replayed, 4, "`a`, `b`, `d` and `c` are replayed\n{}", r.err);
         assert!(r.diags.is_empty(), "no expectation is unfulfilled: {:?}", r.diags);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1367,10 +1666,11 @@ mod tests {
         std::fs::write(dir.join("lib.rs"), lib.replace("{ 7 }", "{ 8 }")).unwrap();
         let r = alike(&dir, &[], "a leaf body edited");
         assert_eq!(r.replayed, 3, "the async, const and `impl Copy` fns are replayed\n{}", r.err);
-        // the `impl Copy` fn's body is its callers' interface: none replayed, all checked
+        // the `impl Copy` fn's body is its callers' interface: they are checked, the bodies that
+        // do not name it replayed (red/green)
         std::fs::write(dir.join("lib.rs"), lib.replace("{ 7 }", "{ 8 }").replace("5u32", "6u32")).unwrap();
-        let r = alike(&dir, &[], "an `impl Trait` fn's body edited");
-        assert_eq!(r.replayed, 0, "an interface edit replays no body\n{}", r.err);
+        let r = red_green(&dir, &[], "an `impl Trait` fn's body edited");
+        assert_eq!(r.replayed, 3, "the async and const fns and `leaf` are replayed, `f` and its caller `main` checked\n{}", r.err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1438,12 +1738,16 @@ mod tests {
                 let digest = crate::cache::file_digest(pf);
                 let text = crate::cache::owner_body_hash(pf, &digest, def.item).unwrap();
                 let anon = (*name == "at" || lazy).then_some(Some(&places));
-                super::body_key(1, 2, pf, text.hash, text.span, anon, prog.fn_is_lazy(d))
+                super::body_key(1, 2, pf, &digest, text.hash, text.span, anon)
             }).collect()
         };
         let (lazy_before, lazy_after) = (keys(src, true), keys(&shifted, true));
         assert_ne!(lazy_before[0], lazy_after[0], "a lazy body's `const {{ line!() }}` moved a line: its verdict key changes");
         assert_eq!(lazy_before[1], lazy_after[1], "a lazy body that names no position macro keeps its key across the shift");
+        let within = src.replace("let x", "\n    /* caller line!() */ let x");
+        let lazy_within = keys(&within, true);
+        assert_ne!(lazy_before[0], lazy_within[0], "the anonymous constant moved within its body");
+        assert_eq!(lazy_before[1], lazy_within[1], "a comment reads no position");
         let (eager_before, eager_after) = (keys(src, false), keys(&shifted, false));
         assert_ne!(eager_before[0], eager_after[0], "an eager body's `line!()` expansion moved: its key changes as the lazy one does");
         assert_eq!(eager_before[1], eager_after[1], "an eager body with no position keeps its key");

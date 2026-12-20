@@ -369,7 +369,7 @@ impl Program {
         self.deferred_binds.retain(|(m, _), w| { w.retain(|x| (*x as usize) < s.mods); (*m as usize) < s.mods });
         let table = Arc::make_mut(&mut self.macros);
         table.clear_lookup_cache();
-        table.defs.retain(|_, defs| { defs.retain(|d| d.krate.is_empty() || names.contains(&d.krate)); !defs.is_empty() });
+        Arc::make_mut(&mut table.defs).retain(|_, defs| { defs.retain(|d| d.krate.is_empty() || names.contains(&d.krate)); !defs.is_empty() });
         table.aliases.retain(|k, _| names.contains(k));
         table.macro_use.retain(|k, _| names.contains(k));
         table.crates.retain(|k, _| names.contains(k.split('\u{1}').next().unwrap_or(k)));
@@ -404,8 +404,8 @@ impl Program {
         assert!(self.global_asms == rebuilt.global_asms, "collected Program global_asms differ");
         assert_eq!(self.crates.len(), rebuilt.crates.len(), "collected crate count");
         for (a, b) in self.crates.iter().zip(&rebuilt.crates) {
-            assert_eq!((a.name, a.root_mod, a.edition, &a.deps, &a.cfg.set, a.proc_macro, &a.root_path),
-                (b.name, b.root_mod, b.edition, &b.deps, &b.cfg.set, b.proc_macro, &b.root_path), "collected crate");
+            assert_eq!((a.name, a.root_mod, a.edition, &a.deps, &a.cfg.set, a.proc_macro, &a.root_path, a.node()),
+                (b.name, b.root_mod, b.edition, &b.deps, &b.cfg.set, b.proc_macro, &b.root_path, b.node()), "collected crate");
         }
         for (i, (a, b)) in self.files.iter().zip(&rebuilt.files).enumerate() {
             assert_eq!(a.source_hash(&self.file_paths[i]), b.source_hash(&rebuilt.file_paths[i]), "collected file identity");
@@ -555,7 +555,8 @@ impl Program {
     /// The program of a collected image. `files` restores all its files at once: it gets the
     /// crates and, per file in file order, its crate (an index into them) and its metadata, and
     /// gives the parsed files in that order (None: one did not restore, and neither does the
-    /// program). The caller may restore them on several threads.
+    /// program). The caller may restore them on several threads. An image holds no crate's graph
+    /// node environment: the caller gives the restored crates theirs (Program::set_crate_env).
     pub fn restore_collected_batch(
         session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
         files: impl FnOnce(&[CrateInfo], Vec<(u32, FileMeta)>) -> Option<Vec<Arc<ParsedFile>>>,
@@ -592,7 +593,7 @@ impl Program {
             context.restore_fingerprint(selection_hash);
             p.crates.push(CrateInfo {
                 name, root_mod, edition, recursion_limit: 128, deps, cfg: CfgSet { set, session: session.clone() },
-                proc_macro, is_bin: pc.is_bin, harness: pc.harness, validate: false, rustc_laid: false, relaxed: OnceLock::new(), export_opt_level: OnceLock::new(), features: OnceLock::new(), impl_view: OnceLock::new(), root_path, context,
+                proc_macro, is_bin: pc.is_bin, harness: pc.harness, validate: false, rustc_laid: false, relaxed: OnceLock::new(), export_opt_level: OnceLock::new(), features: OnceLock::new(), impl_view: OnceLock::new(), root_path, context, env: None,
             });
         }
         macro_rules! get { ($($f:ident),+) => { $(p.$f = Codec::get(&mut r)?;)+ }; }

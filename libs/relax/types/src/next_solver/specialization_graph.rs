@@ -49,7 +49,7 @@ pub fn specialization_graph_of(tcx: &Tcx, prog: &Program, krate: u32, trait_def:
     // specialize/mod.rs:388-430: prune foreign non-blanket buckets with no
     // local impl unless a local blanket impl needs every bucket; remote crates
     // precede local definitions, ordered by reverse crate number then DefIndex.
-    let mut local_keys=Vec::new(); let mut has_local_blanket=false;
+    let mut local_keys=crate::fxhash::HashSet::default(); let mut has_local_blanket=false;
     let mut remote=Vec::new();
     for &imp in impls {
         // Declaration invalidation can remove a head before its index is rebuilt.
@@ -57,7 +57,7 @@ pub fn specialization_graph_of(tcx: &Tcx, prog: &Program, krate: u32, trait_def:
         let owner=prog.def(imp).krate;
         if owner==krate {
             if let Some(key)=simplify_type(&tcx.tys,tcx.impl_self(prog, imp).expect("collected impl")) {
-                if !local_keys.contains(&key) { local_keys.push(key); }
+                local_keys.insert(key);
             } else { has_local_blanket=true; }
         } else if upstream[owner as usize] { remote.push(imp); }
     }

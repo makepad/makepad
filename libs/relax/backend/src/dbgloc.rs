@@ -1000,8 +1000,15 @@ fn encode_sites<'a>(vars: &[Var], n: usize, sites: impl Iterator<Item = (u32, &'
         }
         prev = Some(row);
     }
+    // Keep the variable payload compact through cache reads, map installation
+    // and position lookups. Only inspection of locals needs the actual table.
+    relax_base::lz4::pack_tail(&mut b, 0, &PACKED_LOCALS);
     b
 }
+
+// A noncanonical encoding of one cannot begin a plain table (variable count).
+// The joined function envelope uses the distinct noncanonical zero.
+const PACKED_LOCALS: [u8; 2] = [0x81, 0];
 
 struct Rd<'a> {
     b: &'a [u8],
@@ -1056,6 +1063,11 @@ impl Rd<'_> {
 
 /// The table encoded in `b` (`encode`'s); None when it does not parse.
 pub fn decode(b: &[u8]) -> Option<Table> {
+    let unpacked;
+    let b = if let Some(frame) = b.strip_prefix(&PACKED_LOCALS) {
+        unpacked = relax_base::lz4::decompress_framed(frame, u32::MAX as usize)?;
+        &unpacked[..]
+    } else { b };
     let mut r = Rd { b, i: 0 };
     let nv = r.u()? as usize;
     let mut vars = Vec::with_capacity(nv.min(4096));
@@ -1141,6 +1153,25 @@ pub fn from_pc_entries(entries: impl Iterator<Item = (u32, u64)>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_locals_stay_compressed_through_pc_entries() {
+        let t = Table {
+            vars: vec![Var { ctx: 0, local: 5, kind: VarKind::Regs(1), consts: vec![] }],
+            sites: (1..=512).map(|i| (4 * i, vec![(0, 0, Home::Reg((i % 5) as u8))])).collect(),
+        };
+        let b = encode(&t);
+        let frame = b.strip_prefix(&PACKED_LOCALS).unwrap();
+        let plain = relax_base::lz4::decompress_framed(frame, u32::MAX as usize).unwrap();
+        assert!(b.len() < plain.len());
+        assert_eq!(decode(&plain), Some(t.clone()));
+        let bytes = from_pc_entries(pc_entries(&b, 3).into_iter());
+        let (table, off) = crate::rir::part_local_table(&bytes, 20).unwrap();
+        assert_eq!(off, 20);
+        assert_eq!(decode(table), Some(t));
+        assert_eq!(decode(&b[..b.len() - 1]), None);
+        assert_eq!(decode(&PACKED_LOCALS), None);
+    }
 
     #[test]
     fn table_round_trips_through_pc_entries() {

@@ -39,6 +39,10 @@ pub struct FileCtx {
     /// line!() and column!() in a region copied from another text count from there
     /// (parser::LineOrigins)
     pub line_origins: crate::parser::LineOrigins,
+    /// the crate's graph node and compile-time environment (crates::CrateEnv): `env!`,
+    /// `option_env!` and the proc macros it calls read it, and late inputs are noted under its
+    /// node. None: the crate's name finds them (crates::crate_env_named).
+    pub env: Option<std::sync::Arc<crate::crates::CrateEnv>>,
     lines: std::cell::OnceCell<Vec<u32>>,
     continuations: std::cell::OnceCell<Vec<u32>>,
 }
@@ -191,9 +195,20 @@ impl FileCtx {
             pkg_name,
             pkg_version,
             line_origins: Default::default(),
+            env: None,
             lines: std::cell::OnceCell::new(),
             continuations: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The file's crate as graph node `env` (None: by its name, as `new` leaves it).
+    pub fn with_env(mut self, env: Option<std::sync::Arc<crate::crates::CrateEnv>>) -> Self {
+        self.env = env;
+        self
+    }
+
+    fn crate_env(&self) -> Option<&crate::crates::CrateEnv> {
+        self.env.as_deref()
     }
 
     fn continuations(&self, src: &[u8]) -> &Vec<u32> {
@@ -793,7 +808,7 @@ pub fn expand(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
         let mut call_span = None;
         let ts = expand_pm_ts(p, true, lo, hi, call_lo, call_hi, |input, call| {
             call_span = Some(call);
-            crate::macro_reg::run_bang_in(p.session, &p.krate, i, input, call)
+            crate::macro_reg::run_bang_in(p.session, &p.krate, p.bctx.as_ref().and_then(|c| c.env.as_ref()), i, input, call)
         })?;
         let mut out = Expansion { text: String::new(), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
         emit_tokens(&ts.trees, p.edition, &mut out, &mut Vec::new())?;
@@ -952,7 +967,8 @@ fn include_input(p: &crate::parser::Parser, lo: usize, hi: usize, call_lo: u32, 
         note_include_site(current, at, &path);
     }
     let data = crate::vfs::read(&path).map_err(|e| format!("couldn't read `{}`: {}", path, e))?;
-    crate::sip::note_late_input(p.bctx.as_ref().map_or("", |c| c.krate.as_str()), crate::sip::LATE_FILE | p.late_flags(literal), &path, Some(&data));
+    let ctx = p.bctx.as_deref();
+    crate::crates::note_late_input_in(ctx.and_then(FileCtx::crate_env), ctx.map_or("", |c| c.krate.as_str()), crate::sip::LATE_FILE | p.late_flags(literal), &path, Some(&data));
     Ok((path, data))
 }
 
@@ -1438,11 +1454,16 @@ fn regroup(trees: &mut [TokenTree], synth: &crate::fxhash::HashSet<u32>, from: D
 fn env_value(ctx: Option<&FileCtx>, name: &str, flags: u8) -> Option<String> {
     let v = env_value_inner(ctx, name);
     // a macro input outside the source: part of the crate's cache validity (stable.rs ledger)
-    crate::sip::note_late_input(ctx.map_or("", |c| c.krate.as_str()), crate::sip::LATE_ENV | flags, name, v.as_deref().map(|x| x.as_bytes()));
+    crate::crates::note_late_input_in(ctx.and_then(FileCtx::crate_env), ctx.map_or("", |c| c.krate.as_str()), crate::sip::LATE_ENV | flags, name, v.as_deref().map(|x| x.as_bytes()));
     v
 }
 
 fn env_value_inner(ctx: Option<&FileCtx>, name: &str) -> Option<String> {
+    // a graph node's environment answers alone (its own variables and cargo's `[env]`, then the
+    // process environment): no table by crate name
+    if let Some(c) = ctx.filter(|c| c.env.is_some()) {
+        return crate::crates::crate_env_in(c.crate_env(), &c.krate, name);
+    }
     // cargo's per-crate environment as `makepad run` registered it (unitgraph.rs), then what Relax
     // knows from the crate's Cargo.toml, then cargo's `[env]` configuration, then the process
     // environment
@@ -1736,7 +1757,7 @@ trait DeriveHost: Sync {
     fn is_derive_helper(&self, name: &str, derives: &[String]) -> bool;
     fn scoped_derive(&self, name: &str) -> bool;
     fn derive_entry(&self, krate: &str, name: &str) -> Option<crate::macro_reg::Entry>;
-    fn run_derive_entry(&self, sess: &std::sync::Arc<crate::Session>, krate: &str, name: &str,
+    fn run_derive_entry(&self, sess: &std::sync::Arc<crate::Session>, krate: &str, env: Option<&std::sync::Arc<crate::crates::CrateEnv>>, name: &str,
         entry: &crate::macro_reg::Entry, item: &TokenStream, call: Span) -> Result<TokenStream, String>;
     fn entry_edition(&self, entry: &crate::macro_reg::Entry) -> u16;
 }
@@ -1751,9 +1772,9 @@ impl DeriveHost for RegHost {
     fn derive_entry(&self, krate: &str, name: &str) -> Option<crate::macro_reg::Entry> {
         crate::macro_reg::derive_entry(krate, name)
     }
-    fn run_derive_entry(&self, sess: &std::sync::Arc<crate::Session>, krate: &str, name: &str,
+    fn run_derive_entry(&self, sess: &std::sync::Arc<crate::Session>, krate: &str, env: Option<&std::sync::Arc<crate::crates::CrateEnv>>, name: &str,
         entry: &crate::macro_reg::Entry, item: &TokenStream, call: Span) -> Result<TokenStream, String> {
-        crate::macro_reg::run_derive_entry(sess, krate, name, entry, item, call)
+        crate::macro_reg::run_derive_entry(sess, krate, env, name, entry, item, call)
     }
     fn entry_edition(&self, entry: &crate::macro_reg::Entry) -> u16 { crate::macro_reg::entry_edition(entry) }
 }
@@ -1762,7 +1783,7 @@ impl DeriveHost for RegHost {
 /// Linked derives run natively, the rest through the JIT host (pmhost.rs; any thread).
 /// `docs`: the item's doc comments before its first token (leading_docs), as `#[doc]` trees.
 fn expand_item_with(
-    sess: &std::sync::Arc<crate::Session>, krate: &str, path: &str, item: &[u8], fresh: Vec<Tok>,
+    sess: &std::sync::Arc<crate::Session>, krate: &str, env: Option<&std::sync::Arc<crate::crates::CrateEnv>>, path: &str, item: &[u8], fresh: Vec<Tok>,
     docs: Vec<TokenTree>, item_lo: u32, location: (usize, usize), cfg: Option<&CfgSet>, edition: u16,
     authored: Option<&dyn Fn(u32, u32) -> Option<Span>>,
     resolve: Option<&dyn Fn(&str) -> Option<crate::macro_reg::Entry>>,
@@ -1807,7 +1828,7 @@ fn expand_item_with(
     for name in names {
         // The host selects a source-matched linked library or the sandboxed JIT.
         let entry = if host.scoped_derive(&name) { resolve.and_then(|resolve| resolve(&name)) } else { host.derive_entry(krate, &name) };
-        let result = entry.as_ref().map(|entry| host.run_derive_entry(sess, krate, &name, entry, &item_ts, call));
+        let result = entry.as_ref().map(|entry| host.run_derive_entry(sess, krate, env, &name, entry, &item_ts, call));
         let r = match result {
             Some(r) => r,
             // A builtin or an unrelated crate's same-named derive has no host
@@ -2170,7 +2191,7 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
     let cfg = p.bctx.as_ref().map(|c| &c.cfg);
     let path = p.bctx.as_ref().map_or("", |c| c.path.as_str());
     let mut failures = Vec::new();
-    let r = expand_item_with(sess, &p.krate, path, buf.get(item_lo, item_hi), fresh, docs, item_lo,
+    let r = expand_item_with(sess, &p.krate, p.bctx.as_ref().and_then(|c| c.env.as_ref()), path, buf.get(item_lo, item_hi), fresh, docs, item_lo,
         item_location(p, item_lo), cfg, p.edition, Some(&|lo, hi| p.input_span(lo, hi)),
         Some(&|name| derive_entry(p, lo, name)), &RegHost, &mut failures);
     record_derive_failures(path, item_lo, failures);
@@ -2195,7 +2216,8 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
 ///
 /// A hint attribute of relax-api is no macro to run: Relax reads it itself. Each one met (with
 /// arguments it takes; others run the macro, which reports them) is added to `hints` by its
-/// index. The caller keeps them on the item (item_hints::mark) when no macro replaces it.
+/// index. The caller keeps them on the item (item_hints::mark) when no macro replaces it. So are
+/// relax-attr's effect directives and value contracts.
 pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hints: &mut Vec<(usize, crate::hints::RelaxHints)>) -> Option<(usize, crate::macro_reg::Entry)> {
     let buf = Buf { src: p.src, ext: p.ext.view() };
     let toks = &p.toks;
@@ -2259,6 +2281,11 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hint
                     hints.push((k, hint));
                     continue;
                 }
+            }
+            // relax-attr's contracts: kept on the item for item_hints::mark, no macro run
+            if crate::macro_reg::relax_attr_entry(&entry) && crate::item_hints::is_relax_contract(&entry.fname) {
+                hints.push((k, crate::hints::RelaxHints::NONE));
+                continue;
             }
             cand = Some((k, last, entry));
         }
@@ -2466,7 +2493,7 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
     let item_ts = TokenStream { trees };
     let call = span_of(item_lo, item_hi);
     let mut out = Expansion { text: String::from(" "), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
-    match crate::macro_reg::run_attr(p.session, &p.krate, entry, &attr_ts, &item_ts, call) {
+    match crate::macro_reg::run_attr(p.session, &p.krate, p.bctx.as_ref().and_then(|c| c.env.as_ref()), entry, &attr_ts, &item_ts, call) {
         Ok(ts) => {
             emit_tokens(&ts.trees, p.edition, &mut out, &mut Vec::new()).map_err(|m| (item_lo, m))?;
             mark_made(&mut out, 0, call, crate::macro_reg::entry_edition(entry));
@@ -2494,12 +2521,12 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
 
 /// Expands the derives of a crate's files ahead of parsing, in parallel (the parser takes
 /// the results by item position; anything missed is expanded when parsed). `files`: (path,
-/// source, tokens) as the macro prescan lexed them.
-pub fn pre_expand_derives(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16) -> PreDerivesGuard {
-    pre_expand_derives_with(krate, files, cfg, edition, &RegHost)
+/// source, tokens) as the macro prescan lexed them; `env`: the crate's graph node (FileCtx::env).
+pub fn pre_expand_derives(krate: &str, env: Option<&std::sync::Arc<crate::crates::CrateEnv>>, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16) -> PreDerivesGuard {
+    pre_expand_derives_with(krate, env, files, cfg, edition, &RegHost)
 }
 
-fn pre_expand_derives_with(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16, host: &impl DeriveHost) -> PreDerivesGuard {
+fn pre_expand_derives_with(krate: &str, env: Option<&std::sync::Arc<crate::crates::CrateEnv>>, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16, host: &impl DeriveHost) -> PreDerivesGuard {
     let sess = &cfg.session;
     let mut guard = PreDerivesGuard { paths: Vec::new(), test_cfg: cfg.holds("test") };
     if !cfg.session.options.derives || !cfg.session.options.pre_derives || crate::macro_reg::in_world() {
@@ -2537,7 +2564,7 @@ fn pre_expand_derives_with(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &C
             let span_of = |a: u32, z: u32| Span { file: 0, lo: a, hi: z, start: LineColumn { line: 1, column: 1 }, end: LineColumn { line: 1, column: 1 } };
             let (_, docs) = leading_docs(&src[gap_lo as usize..lo as usize], gap_lo, &span_of);
             let mut failures = Vec::new();
-            let result = expand_item_with(sess, krate, files[fi].0, &src[lo as usize..hi as usize],
+            let result = expand_item_with(sess, krate, env, files[fi].0, &src[lo as usize..hi as usize],
                 site_tokens(files[fi].2, lo, hi), docs, lo, crate::lexer::line_col_at(&lines[fi], src.len(), lo),
                 Some(cfg), edition, None, None, host, &mut failures);
             out.push((k, result, failures));
@@ -3074,8 +3101,9 @@ pub fn prescan_hosted(name: &str) -> bool {
 }
 
 /// Macro definitions a hosted item macro creates (makepad's `script_err_gen!(name)` defines
-/// `macro_rules! name`): run at the crate's macro prescan so later files see them.
-pub fn prescan_defs(cfg: &CfgSet, name: &str, arg_src: &[u8], krate: &str) -> Vec<crate::macros::MacroDef> {
+/// `macro_rules! name`): run at the crate's macro prescan so later files see them; `env`: the
+/// crate's graph node (FileCtx::env).
+pub fn prescan_defs(cfg: &CfgSet, name: &str, arg_src: &[u8], krate: &str, env: Option<&std::sync::Arc<crate::crates::CrateEnv>>) -> Vec<crate::macros::MacroDef> {
     let sess = &cfg.session;
     let v = Vec::new();
     if !prescan_hosted(name) {
@@ -3091,7 +3119,7 @@ pub fn prescan_defs(cfg: &CfgSet, name: &str, arg_src: &[u8], krate: &str) -> Ve
         None => return v,
     };
     let r = match crate::macro_reg::bang_index_for(krate, name).or_else(|| crate::macro_reg::bang_index(name)) {
-        Some(i) => crate::macro_reg::run_bang_in(sess, krate, i, input, Span::DUMMY),
+        Some(i) => crate::macro_reg::run_bang_in(sess, krate, env, i, input, Span::DUMMY),
         None => return v,
     };
     let text = match r.map(|ts| render(&ts)) {
@@ -3203,7 +3231,7 @@ mod pre_derive_tests {
         fn derive_entry(&self, _krate: &str, name: &str) -> Option<Entry> {
             self.is_derive(name).then(|| Entry { unit: 0, fname: name.into(), kind: Kind::Derive })
         }
-        fn run_derive_entry(&self, _sess: &Arc<crate::Session>, _krate: &str, _name: &str,
+        fn run_derive_entry(&self, _sess: &Arc<crate::Session>, _krate: &str, _env: Option<&Arc<crate::crates::CrateEnv>>, _name: &str,
             _entry: &Entry, _item: &TokenStream, _call: Span) -> Result<TokenStream, String> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Err(self.error.into())
@@ -3291,7 +3319,7 @@ mod pre_derive_tests {
         let src = "macro_rules! call_view { ($name:ident) => { #[derive(Widget)] pub struct $name {} }; }";
         let cfg = CfgSet::host(&Arc::new(crate::Session::default()), &[]);
         let host = FakeHost::new("Expected any ident");
-        let _guard = pre_expand_derives_with("test", &[(file.0, src.as_bytes(), &lex(src))], &cfg, 2021, &host);
+        let _guard = pre_expand_derives_with("test", None, &[(file.0, src.as_bytes(), &lex(src))], &cfg, 2021, &host);
         assert_eq!(host.calls.load(Ordering::Relaxed), 0, "the template reached the derive host");
         assert!(file.cached_starts().is_empty(), "the template has a prescan entry");
         assert!(file.failures().is_empty(), "the template published a failure");
@@ -3305,7 +3333,7 @@ mod pre_derive_tests {
         let cfg = CfgSet::host(&sess, &[]);
         let host = FakeHost::new("boom");
         let toks = lex(src);
-        let guard = pre_expand_derives_with("test", &[(file.0, src.as_bytes(), &toks)], &cfg, 2021, &host);
+        let guard = pre_expand_derives_with("test", None, &[(file.0, src.as_bytes(), &toks)], &cfg, 2021, &host);
         assert_eq!(host.calls.load(Ordering::Relaxed), 2, "both item expansions must reach the host");
         assert_eq!(file.failures().len(), 0, "prescan published a failure before parsing");
         let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
@@ -3560,4 +3588,55 @@ pub(crate) unsafe fn reset_statics() {
     reset(&ROOT, std::sync::OnceLock::new());
     reset(&PAYLOADS, relax_session::sync::Mutex::new(None));
     reset(&INCLUDE_SITES, relax_session::sync::Mutex::new(None));
+}
+
+#[cfg(test)]
+mod crate_env_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn node(name: &str, vars: &[(&str, &str)]) -> Arc<crate::crates::CrateEnv> {
+        let env: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let n = crate::crates::CrateNode { name, version: "1.0.0", registry: false, root: "/g/ctx/lib.rs", edition: 2021, proc_macro: false,
+            bin: false, harness: false, host: false, features: &[], cfg: &[], env: &env, deps: &[] };
+        Arc::new(crate::crates::CrateEnv::new(&n, &[], &[]).unwrap())
+    }
+
+    /// A file's node environment answers `env!`/`option_env!` ahead of the name-keyed table and
+    /// keys its late inputs by node: unset and empty stay apart in value, provenance and expansion,
+    /// and two crates of one name never see each other's values or reads. With no node (FileCtx::new)
+    /// the name-keyed table answers as before.
+    #[test]
+    fn file_ctx_with_env_reads_its_node_first() {
+        const NAME: &str = "a13_ctx_twin";
+        const UNSET: &str = "A1_3_CTX_UNSET_7D41";
+        crate::crates::set_crate_env(NAME, vec![("A13_SHARED".into(), "legacy".into()), ("A13_EMPTY".into(), "legacy".into())]);
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let (a, b) = (node(NAME, &[("A13_SHARED", "a"), ("A13_EMPTY", "")]), node(NAME, &[("A13_SHARED", "b")]));
+        assert_ne!(a.node(), b.node());
+        let ctx = |env: Option<Arc<crate::crates::CrateEnv>>| FileCtx::new(NAME, "/g/ctx/lib.rs", NAME, &cfg).with_env(env);
+        assert!(FileCtx::new(NAME, "/g/ctx/lib.rs", NAME, &cfg).env.is_none());
+        let (fa, fb, legacy) = (ctx(Some(a.clone())), ctx(Some(b.clone())), ctx(None));
+        assert_eq!(env_value(Some(&fa), "A13_SHARED", 0).as_deref(), Some("a"));
+        assert_eq!(env_value(Some(&fb), "A13_SHARED", 0).as_deref(), Some("b"));
+        assert_eq!(env_value(Some(&legacy), "A13_SHARED", 0).as_deref(), Some("legacy"), "env: None keeps the name-keyed lookup");
+        assert_eq!(env_value(Some(&fa), "A13_EMPTY", 0).as_deref(), Some(""));
+        assert_eq!(env_value(Some(&fb), "A13_EMPTY", 0), None, "a node that does not set it never falls back to the name-keyed table");
+        assert_eq!(env_value(Some(&fa), UNSET, 0), None);
+        let late = |n: &crate::crates::CrateEnv| crate::sip::late_inputs_of_node(n.node());
+        let (env, hash) = (crate::sip::LATE_ENV, crate::sip::late_hash);
+        assert_eq!(late(&a), [(env, "A13_EMPTY".to_string(), hash(Some(b""))), (env, "A13_SHARED".to_string(), hash(Some(b"a"))), (env, UNSET.to_string(), hash(None))]);
+        assert_eq!(late(&b), [(env, "A13_EMPTY".to_string(), hash(None)), (env, "A13_SHARED".to_string(), hash(Some(b"b")))]);
+        // expansion: an empty variable expands, an unset one is env!'s error (a `compile_error!` at
+        // the call: the source, then the expansions' text)
+        let expanded = |env: &Arc<crate::crates::CrateEnv>| {
+            let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
+            let src = b"const E: &str = env!(\"A13_EMPTY\");".to_vec();
+            let (pf, _) = crate::parser::parse_owned_ctx(&sess, src, None, 2021, Some(scope), NAME, Some(std::rc::Rc::new(ctx(Some(env.clone())))), false).unwrap();
+            String::from_utf8_lossy(&pf.src).into_owned()
+        };
+        let (empty, unset) = (expanded(&a), expanded(&b));
+        assert!(!empty.contains("not defined at compile time") && unset.contains("not defined at compile time"), "{empty:?} / {unset:?}");
+    }
 }

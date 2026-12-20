@@ -1938,7 +1938,9 @@ pub struct ForeignModItem {
 
 /// An item's kind in 16 bytes: the kinds with generics or other big payloads keep them in a row
 /// of their own array (an Item used to be 116 bytes, its ItemKind 56).
+// The image writer skips the inactive bytes of each tag and payload.
 #[derive(Debug, Clone, Copy)]
+#[repr(u32)]
 pub enum ItemKind {
     Use(Row<UseItem>),
     ExternCrate(OptIdent),

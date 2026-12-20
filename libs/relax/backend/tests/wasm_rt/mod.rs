@@ -1,7 +1,8 @@
 //! A small WebAssembly interpreter for the wasm backend's tests: it decodes and runs the
 //! subset the backend emits (MVP numerics, sign-extension, saturating truncation, bulk memory,
-//! multi-value, exceptions with try_table, a SIMD128 subset), checks the section layout and
-//! traps on what it does not know. Test code only: no third-party runtime.
+//! multi-value, exceptions with try_table, a SIMD128 subset, the threads proposal's atomics on
+//! one thread), checks the section layout and traps on what it does not know. Test code only:
+//! no third-party runtime.
 
 #![allow(dead_code)]
 
@@ -41,6 +42,14 @@ pub struct Instance {
     pub mem: Vec<u8>,
     /// memory64 (limits flag 0x04): addresses are i64
     pub mem64: bool,
+    /// the memory is shared (limits flag 0x02); memory 0 is the import `env.memory`
+    pub shared: bool,
+    pub mem_import: bool,
+    /// the memory's maximum in pages (none: the address space's)
+    pub max_pages: Option<u64>,
+    /// the data segments (a passive one's bytes until its `data.drop`)
+    pub datas: Vec<Option<Vec<u8>>>,
+    pub start: Option<u32>,
     pub globals: Vec<u64>,
     pub exports: HashMap<String, (u8, u32)>,
     pub host: Vec<Option<HostFn>>,
@@ -132,6 +141,14 @@ fn skip_imm(r: &mut Rd, op: u8) -> Result<(), Trap> {
             r.u()?;
             r.u()?;
         }
+        0xFE => {
+            if r.u()? == 3 {
+                r.u8()?;
+            } else {
+                r.u()?;
+                r.u()?;
+            }
+        }
         0x3F | 0x40 => {
             r.u8()?;
         }
@@ -211,14 +228,48 @@ fn ctl_map(code: &[u8], start: usize) -> Result<HashMap<usize, (usize, usize)>, 
     Ok(m)
 }
 
+/// Memory limits: (flags, pages, maximum); a maximum must not be below the pages.
+fn limits(s: &mut Rd) -> Result<(u8, usize, Option<u64>), Trap> {
+    let fl = s.u8()?;
+    if fl & !0x07 != 0 || fl & 0x03 == 0x02 {
+        return t("memory limits flags");
+    }
+    let pages = s.u()? as usize;
+    let max = if fl & 1 != 0 { Some(s.u()?) } else { None };
+    if max.is_some_and(|m| m < pages as u64) {
+        return t("memory maximum below its minimum");
+    }
+    Ok((fl, pages, max))
+}
+
+/// The bytes an atomic op accesses (and its natural alignment's log2).
+fn atomic_bytes(k: u64) -> Result<usize, Trap> {
+    Ok(match k {
+        0x00 | 0x01 | 0x10 | 0x16 | 0x17 | 0x1D => 4,
+        0x02 | 0x11 | 0x18 => 8,
+        0x12 | 0x14 | 0x19 | 0x1B => 1,
+        0x13 | 0x15 | 0x1A | 0x1C => 2,
+        0x1E..=0x4E => [4, 8, 1, 2, 1, 2, 4][((k - 0x1E) % 7) as usize],
+        _ => return t(&format!("0xFE {:#x}", k)),
+    })
+}
+
 impl Instance {
     pub fn new(bytes: &[u8]) -> Result<Instance, Trap> {
+        Instance::with_memory(bytes, None)
+    }
+
+    /// Instantiates with `mem` as the imported memory (another instance's: a further thread of
+    /// a shared module), then runs the start function.
+    pub fn with_memory(bytes: &[u8], mem: Option<Vec<u8>>) -> Result<Instance, Trap> {
         let mut r = Rd { b: bytes, p: 0 };
         if r.bytes(8)? != [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0] {
             return t("magic");
         }
-        let mut inst = Instance { types: vec![], imports: vec![], funcs: vec![], table: vec![], mem: vec![], mem64: false, globals: vec![], exports: HashMap::new(), host: vec![], steps: 0, max_steps: 50_000_000, depth: 0 };
+        let mut inst = Instance { types: vec![], imports: vec![], funcs: vec![], table: vec![], mem: vec![], mem64: false, shared: false, mem_import: false, max_pages: None, datas: vec![], start: None, globals: vec![], exports: HashMap::new(), host: vec![], steps: 0, max_steps: 50_000_000, depth: 0 };
+        let mut given = mem;
         let mut fty: Vec<u32> = vec![];
+        let mut data_count = None;
         let mut last_id = 0u8;
         let mut datas: Vec<(Option<u64>, Vec<u8>)> = vec![];
         let order = |id: u8| -> u8 {
@@ -269,6 +320,22 @@ impl Instance {
                         let m = s.name()?;
                         let f = s.name()?;
                         let k = s.u8()?;
+                        if k == 2 {
+                            if (m.as_str(), f.as_str()) != ("env", "memory") || inst.mem_import {
+                                return t("memory import");
+                            }
+                            let (fl, pages, max) = limits(&mut s)?;
+                            inst.max_pages = max;
+                            inst.mem_import = true;
+                            inst.mem64 = fl & 0x04 != 0;
+                            inst.shared = fl & 0x02 != 0;
+                            inst.mem = match given.take() {
+                                Some(m) if m.len() >= pages * 65536 => m,
+                                Some(_) => return t("imported memory too small"),
+                                None => vec![0; pages * 65536],
+                            };
+                            continue;
+                        }
                         let ti = s.u()? as u32;
                         if k != 0 {
                             return t("import kind");
@@ -283,20 +350,20 @@ impl Instance {
                     }
                 }
                 4 => {
-                    s.u()?;
-                    s.u8()?;
-                    s.u8()?;
+                    if s.u()? != 1 || s.u8()? != 0x70 || s.u8()? != 0 {
+                        return t("expected one growable funcref table without a maximum");
+                    }
                     let n = s.u()? as usize;
                     inst.table = vec![None; n];
                 }
                 5 => {
-                    s.u()?;
-                    let fl = s.u8()?;
-                    if fl & !0x04 != 0 {
-                        return t("memory limits flags");
+                    if s.u()? != 1 || inst.mem_import {
+                        return t("one memory");
                     }
+                    let (fl, pages, max) = limits(&mut s)?;
+                    inst.max_pages = max;
                     inst.mem64 = fl & 0x04 != 0;
-                    let pages = s.u()? as usize;
+                    inst.shared = fl & 0x02 != 0;
                     inst.mem = vec![0; pages * 65536];
                 }
                 13 => {}
@@ -318,6 +385,9 @@ impl Instance {
                         inst.exports.insert(n, (k, i));
                     }
                 }
+                8 => {
+                    inst.start = Some(s.u()? as u32);
+                }
                 9 => {
                     for _ in 0..s.u()? {
                         if s.u()? != 0 {
@@ -332,7 +402,9 @@ impl Instance {
                         }
                     }
                 }
-                12 => {}
+                12 => {
+                    data_count = Some(s.u()? as usize);
+                }
                 10 => {
                     let n = s.u()? as usize;
                     if n != fty.len() {
@@ -361,6 +433,9 @@ impl Instance {
                 11 => {
                     for _ in 0..s.u()? {
                         let fl = s.u()?;
+                        if fl > 1 {
+                            return t("data flags");
+                        }
                         let addr = if fl == 0 {
                             let op = s.u8()?;
                             let v = s.s()?;
@@ -376,6 +451,12 @@ impl Instance {
                 _ => return t(&format!("section {}", id)),
             }
         }
+        if given.is_some() {
+            return t("a memory given to a module that defines its own");
+        }
+        if datas.iter().any(|d| d.0.is_none()) && data_count != Some(datas.len()) {
+            return t("passive data without a matching data count");
+        }
         for (a, d) in datas {
             if let Some(a) = a {
                 let a = a as usize;
@@ -383,7 +464,16 @@ impl Instance {
                     return t("data out of memory");
                 }
                 inst.mem[a..a + d.len()].copy_from_slice(&d);
+                inst.datas.push(None);
+            } else {
+                inst.datas.push(Some(d));
             }
+        }
+        if let Some(f) = inst.start {
+            if inst.ftype(f) != (FType { params: vec![], results: vec![] }) {
+                return t("start type");
+            }
+            inst.invoke(f, &mut vec![])?;
         }
         Ok(inst)
     }
@@ -407,7 +497,7 @@ impl Instance {
         Ok(st.into_iter().map(|v| v as u64).collect())
     }
 
-    fn ftype(&self, f: u32) -> FType {
+    pub(super) fn ftype(&self, f: u32) -> FType {
         let ni = self.imports.len() as u32;
         if f < ni {
             self.types[self.imports[f as usize].2 as usize].clone()
@@ -781,6 +871,22 @@ impl Instance {
                     let a = self.ea(base, off, n)?;
                     self.mem[a..a + n].copy_from_slice(&v.to_le_bytes()[..n]);
                 }
+                0x3F => {
+                    r.u8()?;
+                    st.push((self.mem.len() / 65536) as u128);
+                }
+                0x40 => {
+                    r.u8()?;
+                    let delta = self.addr(pop!());
+                    let old = (self.mem.len() / 65536) as u64;
+                    let max = self.max_pages.unwrap_or(if self.mem64 { 1 << 48 } else { 1 << 16 });
+                    if old.checked_add(delta).is_some_and(|n| n <= max) {
+                        self.mem.resize(((old + delta) * 65536) as usize, 0);
+                        st.push(old as u128);
+                    } else {
+                        st.push(if self.mem64 { u64::MAX as u128 } else { u32::MAX as u128 });
+                    }
+                }
                 0x41 => st.push(r.s()? as i32 as u32 as u128),
                 0x42 => st.push(r.s()? as u64 as u128),
                 0x43 => {
@@ -999,6 +1105,26 @@ impl Instance {
                             };
                             st.push(v as u128);
                         }
+                        8 => {
+                            let seg = r.u()? as usize;
+                            r.u8()?;
+                            let n = pop!() as u32 as usize;
+                            let s = pop!() as u32 as usize;
+                            let d = self.addr(pop!()) as usize;
+                            let src: &[u8] = match self.datas.get(seg).ok_or(Trap::Trap("data index".into()))? {
+                                Some(b) => b,
+                                None => &[],
+                            };
+                            if s + n > src.len() || d + n > self.mem.len() {
+                                return t("out of bounds memory.init");
+                            }
+                            let src = src[s..s + n].to_vec();
+                            self.mem[d..d + n].copy_from_slice(&src);
+                        }
+                        9 => {
+                            let seg = r.u()? as usize;
+                            *self.datas.get_mut(seg).ok_or(Trap::Trap("data index".into()))? = None;
+                        }
                         10 => {
                             r.u8()?;
                             r.u8()?;
@@ -1021,6 +1147,76 @@ impl Instance {
                             self.mem[d..d + n].fill(v);
                         }
                         _ => return t(&format!("0xFC {}", k)),
+                    }
+                }
+                0xFE => {
+                    let k = r.u()?;
+                    if k == 0x03 {
+                        if r.u8()? != 0 {
+                            return t("fence flags");
+                        }
+                        continue;
+                    }
+                    let n = atomic_bytes(k)?;
+                    if r.u()? != n.trailing_zeros() as u64 {
+                        return t("atomic alignment must be natural");
+                    }
+                    let off = r.u()?;
+                    let mask = if n == 8 { u64::MAX } else { (1u64 << (8 * n)) - 1 };
+                    let (v, x) = match k {
+                        0x10..=0x16 => (0, 0),
+                        0x00 | 0x17..=0x1D => (0, pop!() as u64),
+                        0x01 | 0x02 => {
+                            let timeout = pop!() as u64 as i64;
+                            (timeout as u64, pop!() as u64)
+                        }
+                        0x48..=0x4E => {
+                            let new = pop!() as u64;
+                            (new, pop!() as u64)
+                        }
+                        _ => (0, pop!() as u64),
+                    };
+                    let base = pop!();
+                    let a = self.ea(base, off, n)?;
+                    if a % n != 0 {
+                        return t("unaligned atomic");
+                    }
+                    let mut w = [0u8; 8];
+                    w[..n].copy_from_slice(&self.mem[a..a + n]);
+                    let old = u64::from_le_bytes(w);
+                    let put = |mem: &mut Vec<u8>, v: u64| mem[a..a + n].copy_from_slice(&v.to_le_bytes()[..n]);
+                    match k {
+                        // one thread: no waiters to wake; a wait on the expected value times out or never returns
+                        0x00 => st.push(0),
+                        0x01 | 0x02 => {
+                            if !self.shared {
+                                return t("wait on unshared memory");
+                            }
+                            if old != x & mask {
+                                st.push(1);
+                            } else if (v as i64) < 0 {
+                                return t("wait would block forever");
+                            } else {
+                                st.push(2);
+                            }
+                        }
+                        0x10..=0x16 => st.push(old as u128),
+                        0x17..=0x1D => put(&mut self.mem, x),
+                        _ => {
+                            let new = match (k - 0x1E) / 7 {
+                                0 => old.wrapping_add(x),
+                                1 => old.wrapping_sub(x),
+                                2 => old & x,
+                                3 => old | x,
+                                4 => old ^ x,
+                                5 => x,
+                                // the expected value compared whole: a narrow compare's must be
+                                // zero-extended (stricter than an engine that wraps it)
+                                _ => if old == x { v } else { old },
+                            };
+                            put(&mut self.mem, new);
+                            st.push(old as u128);
+                        }
                     }
                 }
                 0xFD => {

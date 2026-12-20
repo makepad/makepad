@@ -927,7 +927,7 @@ impl<'a> Lcx<'a> {
                     self.loops.push(LoopCx { label: l, brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
                     let v = self.lower_block(*b);
                     self.loops.pop();
-                    if !self.is_never(t) {
+                    if !self.is_never(t) && self.dead_blk != Some(self.cur) {
                         self.write_place(&res, t, v);
                     }
                     self.goto(brk);

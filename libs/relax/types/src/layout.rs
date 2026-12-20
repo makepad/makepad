@@ -6,6 +6,7 @@ mod closure;
 pub use closure::ClosureStorage;
 
 use crate::program::Prim;
+use std::sync::Arc;
 use relax_backend::rir::{Cls, Mem};
 use crate::tcx::Tcx;
 use crate::types::{TyId, TyKind};
@@ -235,10 +236,13 @@ impl<'p> LayoutCx<'p> {
 /// locks (`of` hands out references valid for the Layouts' life; `clear` retires the table
 /// instead of freeing it, since references into it may still be held).
 pub struct Layouts {
-    closure_storage: crate::conc::MemoMap<TyId, ClosureStorage>,
+    closure_storage: crate::conc::MemoMap<TyId, Arc<ClosureStorage>>,
+    /// Offline monomorphizations often differ in their owner but have
+    /// exactly the same environment, including capture and drop semantics.
+    environments: Option<crate::conc::MemoMap<Arc<ClosureStorage>, Arc<ClosureStorage>>>,
     /// The environments every checked or lowered version gave its closures. Unlike the layouts they
     /// outlive `clear`: once a version is replaced nothing can derive them again.
-    version_storage: crate::conc::MemoMap<TyId, ClosureStorage>,
+    version_storage: crate::conc::MemoMap<TyId, Arc<ClosureStorage>>,
     table: std::sync::atomic::AtomicPtr<LTable>,
     retired: relax_session::sync::Mutex<Vec<Box<LTable>>>,
     /// the distinct layouts, never freed before the Layouts (`of` hands out 'static references)
@@ -406,7 +410,7 @@ fn tz(x: u64) -> u64 {
 
 impl Layouts {
     pub fn new() -> Layouts {
-        Layouts { closure_storage: Default::default(), version_storage: Default::default(), table: std::sync::atomic::AtomicPtr::new(Box::into_raw(LTable::new())), retired: Default::default(), ents: crate::conc::AppendVec::with_capacity(1 << 24), pool: Default::default(), opaque: Default::default(), lenient_fields: false, probe: false }
+        Layouts { closure_storage: Default::default(), environments: None, version_storage: Default::default(), table: std::sync::atomic::AtomicPtr::new(Box::into_raw(LTable::new())), retired: Default::default(), ents: crate::conc::AppendVec::with_capacity(1 << 24), pool: Default::default(), opaque: Default::default(), lenient_fields: false, probe: false }
     }
 
     /// Layouts of types whose parameters were erased (see `lenient_fields`).
@@ -424,6 +428,14 @@ impl Layouts {
         tcx.try_normalize_erasing_regions(lcx.prog, env, ty).unwrap_or(ty)
     }
 
+    fn environment(&self, storage: &ClosureStorage) -> Arc<ClosureStorage> {
+        let Some(pool) = &self.environments else { return Arc::new(storage.clone()) };
+        pool.get_by(storage).unwrap_or_else(|| {
+            let shared = Arc::new(storage.clone());
+            pool.insert_first(shared.clone(), shared)
+        })
+    }
+
     /// A closure's environment. Its type names the file version whose body made it: the
     /// storages of every lowered body are recorded (`note_closure_storages`), so a closure of a
     /// version a live edit replaced keeps the environment that version gave it. Only the
@@ -434,13 +446,13 @@ impl Layouts {
     pub fn closure_storage(&self, prog: &crate::program::Program, tcx: &Tcx, ty: TyId) -> ClosureStorage {
         let ty = tcx.tys.erase_regions(ty);
         if !ty.is_scratch() {
-            if let Some(storage) = self.closure_storage.get(&ty) { return storage; }
+            if let Some(storage) = self.closure_storage.get(&ty) { return (*storage).clone(); }
         }
         let TyKind::Closure(file, ce, crate::types::ClosureArgs { parent_args: owner, .. }) = tcx.tys.kind(ty) else { panic!("closure storage for non-closure") };
         let TyKind::FnDef(def, args, _) = tcx.tys.kind(*owner) else { panic!("closure owner") };
         if !prog.is_current_version(*file) {
             if !ty.is_scratch() {
-                if let Some(storage) = self.version_storage.get(&ty) { return storage; }
+                if let Some(storage) = self.version_storage.get(&ty) { return (*storage).clone(); }
             }
             panic!("the environment of a closure of a replaced version of {} (expression {}) is unknown: no body of that version was lowered in this process",
                 prog.file_paths.get(*file as usize).map_or("?", |p| p.as_str()), ce & !crate::tcx::ASYNC_FN_BODY);
@@ -448,7 +460,7 @@ impl Layouts {
         let body = crate::typeck::codegen_body(prog, tcx, *def, tcx.tys.list(*args));
         let storage = ClosureStorage::for_codegen(prog, tcx, &body, *ce);
         if !ty.is_scratch() {
-            self.closure_storage.insert(ty, storage.clone());
+            self.closure_storage.insert(ty, self.environment(&storage));
         }
         storage
     }
@@ -471,19 +483,24 @@ impl Layouts {
             if ty.is_scratch() || !matches!(tcx.tys.kind(ty), TyKind::Closure(f, e, _) if *f == body.file && *e == ce) {
                 continue;
             }
-            if self.closure_storage.get(&ty).as_ref() != Some(storage) {
-                self.closure_storage.insert(ty, storage.clone());
-            }
-            if self.version_storage.get(&ty).as_ref() != Some(storage) {
-                self.version_storage.insert(ty, storage.clone());
-            }
+            let current = self.closure_storage.get(&ty);
+            let current = current.as_ref().filter(|s| s.as_ref() == storage);
+            let remember = self.environments.is_none() && self.version_storage.with(&ty, |s| s.as_ref() == storage) != Some(true);
+            if current.is_some() && !remember { continue; }
+            let shared = current.cloned().unwrap_or_else(|| self.environment(storage));
+            if current.is_none() { self.closure_storage.insert(ty, shared.clone()); }
+            if remember { self.version_storage.insert(ty, shared); }
         }
     }
 
     pub fn closure_storage_layout(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, ty: TyId) -> Layout {
         let storage = self.closure_storage(lcx.prog, tcx, ty);
-        let kind = if storage.fields.is_empty() { Kind::AlwaysSized } else { Kind::MaybeUnsized };
-        self.struct_layout(lcx, tcx, &storage.fields, Repr { pack: 0, align: 0, reorder: true }, kind)
+        self.capture_layout(lcx, tcx, &storage.fields)
+    }
+
+    fn capture_layout(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, fields: &[TyId]) -> Layout {
+        let kind = if fields.is_empty() { Kind::AlwaysSized } else { Kind::MaybeUnsized };
+        self.struct_layout(lcx, tcx, fields, Repr { pack: 0, align: 0, reorder: true }, kind)
     }
 
     /// Memory report (RELAX_MEM_REPORT): exact bytes of the slot tables (live and retired) and of
@@ -491,6 +508,12 @@ impl Layouts {
     pub fn mem_lines(&self) -> Vec<(String, u64)> {
         use std::sync::atomic::Ordering;
         let mut out = Vec::new();
+        let (n, b) = self.closure_storage.mem_stats(|_, _| 0);
+        out.push((format!("layout closure storage ({n} keys)"), b as u64));
+        if let Some(pool) = &self.environments {
+            let (n, b) = pool.mem_stats(|_, _| std::mem::size_of::<ClosureStorage>() + 16);
+            out.push((format!("layout shared environments ({n} entries, shallow)"), b as u64));
+        }
         let ret = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         let mut tables: Vec<(&str, &LTable)> = vec![("live", self.table())];
         for t in ret.iter() { tables.push(("retired", t)); }
@@ -854,7 +877,7 @@ impl Layouts {
                     return plain(0, 1, None);
                 }
                 let storage = self.closure_storage(lcx.prog, tcx, t);
-                let mut l = self.closure_storage_layout(lcx, tcx, t);
+                let mut l = self.capture_layout(lcx, tcx, &storage.fields);
                 // a coroutine: its upvars and state word, then the saved locals of its suspension
                 // points (rustc's coroutine layout: promoted fields, then the variants overlapping)
                 if tcx.coroutines.contains(&(file, ce)) {

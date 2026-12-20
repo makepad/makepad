@@ -265,13 +265,16 @@ pub fn join_thread(t: NativeThread) {
     // pthread_join consumes the native resource, so Drop must not detach it afterwards.
     let t = core::mem::ManuallyDrop::new(t);
     // makepad inspect's wait registry: this thread waits for thread `t` (kind 7: join)
+    #[cfg(not(relax_standalone))]
     extern "C" {
         fn __relax_wait_enter(kind: u32, addr: usize, holder: usize);
         fn __relax_wait_leave();
     }
     unsafe {
+        #[cfg(not(relax_standalone))]
         __relax_wait_enter(7, 0, t.0 as usize);
         pthread_join(t.0, core::ptr::null_mut());
+        #[cfg(not(relax_standalone))]
         __relax_wait_leave();
     }
 }

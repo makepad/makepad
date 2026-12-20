@@ -432,11 +432,7 @@ pub(super) fn classify_moving(prog: &crate::program::Program, old_file: u32, new
         match (&a.kind, &b.kind) {
             (ItemKind::Fn(..), ItemKind::Fn(..)) if body_span(old, &a.kind).is_some() && body_span(new, &b.kind).is_some() => {
                 let (body_a, body_b) = (body_span(old, &a.kind).unwrap().0, body_span(new, &b.kind).unwrap().0);
-                // a generated fn (macro expansion text: the two versions may hold it as text or as
-                // tokens) compares by its text, whitespace dropped
-                let gen = name.starts_with("__relax_");
-                let raw = |pf: &crate::parser::ParsedFile, lo: u32, hi: u32| -> Vec<u8> { norm_generated(&pf.src[lo as usize..hi as usize]).into_iter().filter(|c| !c.is_ascii_whitespace()).collect() };
-                let sig_same = if gen { raw(old, la, body_a) == raw(new, lb, body_b) } else { same_toks(old, la, body_a, &[], new, lb, body_b, &[]) };
+                let sig_same = same_toks(old, la, body_a, &[], new, lb, body_b, &[]);
                 if !attrs_same || !sig_same {
                     if reload_trace() {
                         let sh = |v: Vec<Vec<u8>>| v.iter().map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join(" ");

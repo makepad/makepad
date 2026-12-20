@@ -233,7 +233,7 @@ static APP_ENDED: AtomicBool = AtomicBool::new(false);
 /// The app domain's main starts now: the quiet of a program with no app counts from here, as the
 /// run's boot before it is no part of the program's own time.
 pub(crate) fn main_entered() {
-    let _ = MAIN_ENTERED_NS.set(crate::jit::wall_ns());
+    if MAIN_ENTERED_NS.set(crate::jit::wall_ns()).is_ok() { crate::run::note_main_start(); }
     if let Some(t) = THREAD.get() { t.unpark(); }
 }
 

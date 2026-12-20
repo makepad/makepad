@@ -14,6 +14,7 @@ pub const STUB: u8 = 7;
 /// pipeline (the same tier as the O3 code it replaced)
 pub const INSTRUMENTED_O3: u8 = 8;
 /// PGO's counted build (counted_build): O1 code generation of the slot's RIR with a counter per
-/// block. It runs until the slot's O3 build, or for good while the slot is parked
+/// block, or the O3 pipeline's for a slot whose code was O3 already (never back to O1). It runs
+/// until the slot's O3 build, or for good while the slot is parked
 pub const COUNTED: u8 = 9;
 pub const NAMES: [&str; 10] = ["?", "baseline", "O1", "O2", "O3", "forwarder", "instrumented", "error-stub", "O3-instrumented", "counted"];

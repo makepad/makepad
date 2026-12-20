@@ -69,9 +69,9 @@ pub(crate) fn cmd_versions(req: &Req, out: &mut Out) {
         .iter()
         .map(|c| (format!("{} ({})", if c.t.name.is_empty() { "-" } else { &c.t.name }, crate::tid_label(c.t.os_id)), c.frames.iter().enumerate().map(|(i, &pc)| if i == 0 { pc } else { pc.wrapping_sub(1) }).collect()))
         .collect();
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || -> Result<Vec<String>, String> {
+    let r = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || -> Result<Vec<String>, String> {
         let u = unsafe { &mut *up };
-        let found = crate::instrument::find_all(u, &q, 32);
+        let found = crate::instrument::find_targets(u, &q, 32);
         if found.is_empty() {
             return Err(format!("no fn or line matches `{}`{}", q, crate::instrument::closest(u, &q)));
         }
@@ -94,7 +94,7 @@ pub(crate) fn cmd_versions(req: &Req, out: &mut Out) {
             };
             let f = &u.fns[*id as usize];
             let word = crate::jit::slot_word(u, *id);
-            let key = match &f.key {
+            let key = match f.key() {
                 FnKey::Inst(..) => "fn".to_string(),
                 FnKey::Closure(..) => "closure".to_string(),
                 FnKey::Plain(b) => format!("SPEC-V unverified twin of slot {}", b),
@@ -109,12 +109,12 @@ pub(crate) fn cmd_versions(req: &Req, out: &mut Out) {
                 id,
                 json_str(&short(&crate::display_name(u, *id, 0), 160)),
                 json_str(&key),
-                f.compiled,
+                f.is_compiled(),
                 f.version,
                 word,
-                json_str(&if !f.compiled { "nothing yet (lazy stub: compiled on its next call)".to_string() } else if word == f.code { format!("{:#x} (its installed code)", f.code) } else { format!("{:#x} (a stub in front of {:#x}: tier-up counter or replay)", word, f.code) }),
-                f.o3.load(Relaxed),
-                f.unverified.load(Relaxed),
+                json_str(&if !f.is_compiled() { "nothing yet (lazy stub: compiled on its next call)".to_string() } else if word == f.code { format!("{:#x} (its installed code)", f.code) } else { format!("{:#x} (a stub in front of {:#x}: tier-up counter or replay)", word, f.code) }),
+                f.is_o3(Relaxed),
+                f.is_unverified(Relaxed),
                 cache_key.map_or("null".to_string(), |k| format!("\"{:032x}\"", k)),
                 json_str(crate::jit::PROVENANCE),
                 line.map_or(String::new(), |l| format!(",\"line\":{}", l)),
@@ -125,10 +125,9 @@ pub(crate) fn cmd_versions(req: &Req, out: &mut Out) {
             for b in bodies(u, *id) {
                 let mut j = body_json(u, *id, b.start, b.len, b.state, b.gen);
                 j.pop();
-                let inl = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(b.start).map(|s| s.to_vec());
-                if let Some(inl) = inl {
-                    let names: Vec<String> = inl.iter().take(24).map(|c| json_str(&short(&u.fns[*c as usize].name, 100))).collect();
-                    j.push_str(&format!(",\"inlined\":[{}]{}", names.join(","), if inl.len() > 24 { format!(",\"inlined_more\":{}", inl.len() - 24) } else { String::new() }));
+                if let Some((inl, n)) = inlined_names(u, b.start, 24) {
+                    let names: Vec<String> = inl.iter().map(|name| json_str(&short(name, 100))).collect();
+                    j.push_str(&format!(",\"inlined\":[{}]{}", names.join(","), if n > inl.len() { format!(",\"inlined_more\":{}", n - inl.len()) } else { String::new() }));
                 }
                 let th = threads_in(b.start, b.len);
                 j.push_str(&format!(",\"threads\":[{}]}}", th.iter().map(|t| json_str(t)).collect::<Vec<_>>().join(",")));
@@ -224,7 +223,7 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
         let mut found: Vec<(u32, Option<u32>)> = match qq.strip_prefix('@').and_then(|s| s.parse::<u32>().ok()) {
             Some(id) if (id as usize) < u.fns.len() => vec![(id, None)],
             Some(id) => return Err(format!("no slot @{} (have @0..@{})", id, u.fns.len().saturating_sub(1))),
-            None => crate::instrument::find_all(u, &qq, 16).into_iter().map(|x| (x.0, x.1)).collect(),
+            None => crate::instrument::find_targets(u, &qq, 16).into_iter().map(|x| (x.0, x.1)).collect(),
         };
         if found.is_empty() {
             return Err(format!("no fn or line matches `{}`{}", qq, crate::instrument::closest(u, &qq)));
@@ -232,12 +231,12 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
         // a slot's SPEC-V twin runs the same fn
         for k in 0..found.len() {
             let (id, line) = found[k];
-            let sib = match u.fns[id as usize].key {
+            let sib = match *u.fns[id as usize].key() {
                 FnKey::Plain(b) => Some(b),
                 FnKey::Inst(..) | FnKey::Closure(..) => crate::jit::plain_twin_of(u, id),
                 _ => None,
             };
-            if let Some(s) = sib.filter(|&s| u.fns[s as usize].compiled && !found.iter().any(|f| f.0 == s)) {
+            if let Some(s) = sib.filter(|&s| u.fns[s as usize].is_compiled() && !found.iter().any(|f| f.0 == s)) {
                 found.push((s, line));
             }
         }
@@ -302,7 +301,7 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
                     .into_iter()
                     .filter(|&id| {
                         let f = &u.fns[id as usize];
-                        if !f.compiled {
+                        if !f.is_compiled() {
                             return false;
                         }
                         let k = kind_at(u, f.code);
@@ -311,7 +310,7 @@ pub(crate) fn cmd_tier(req: &Req, out: &mut Out) {
                     .collect();
                 for &id in &ids {
                     if !build.contains(&id) {
-                        rows.push(format!("{{\"slot\":{},\"kept\":true,\"why\":{},\"now\":{}}}", id, json_str(if u.fns[id as usize].compiled { "it runs O3 code already (fresh=1 builds it again in this run)" } else { "it has no code of its own (it runs inlined)" }), installed_json(u, id)));
+                        rows.push(format!("{{\"slot\":{},\"kept\":true,\"why\":{},\"now\":{}}}", id, json_str(if u.fns[id as usize].is_compiled() { "it runs O3 code already (fresh=1 builds it again in this run)" } else { "it has no code of its own (it runs inlined)" }), installed_json(u, id)));
                     }
                 }
                 Ok((rows, build))
@@ -388,7 +387,7 @@ pub(crate) fn cmd_cache(req: &Req, out: &mut Out) {
         let mut tiers: std::collections::BTreeSet<u8> = Default::default();
         for id in 0..u.fns.len() as u32 {
             let f = &u.fns[id as usize];
-            if f.compiled && f.code_len > 0 {
+            if f.is_compiled() && f.code_len > 0 {
                 let k = kind_at(u, f.code);
                 *by.entry((k.origin, k.tier)).or_default() += 1;
                 tiers.insert(k.tier);
@@ -442,12 +441,12 @@ pub(crate) fn cmd_cache_verify(req: &Req, out: &mut Out) {
     if up.is_null() {
         return out.err("no running unit");
     }
-    let r = crate::owner::call_within(crate::owner::Class::Job, 120_000, move || -> Result<(String, Vec<String>), String> {
-        let u = unsafe { &*up };
+    let r = crate::owner::call_within(crate::owner::Class::Program, 120_000, move || -> Result<(String, Vec<String>), String> {
+        let u = unsafe { &mut *up };
         let targets: Vec<u32> = if q == "all" {
             (0..u.fns.len() as u32).collect()
         } else {
-            let mut v: Vec<u32> = crate::instrument::find_all(u, &q, 64).into_iter().map(|x| x.0).collect();
+            let mut v: Vec<u32> = crate::instrument::find_targets(u, &q, 64).into_iter().map(|x| x.0).collect();
             if v.is_empty() {
                 return Err(format!("no fn or line matches `{}`{}", q, crate::instrument::closest(u, &q)));
             }

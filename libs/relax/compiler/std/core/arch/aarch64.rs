@@ -709,6 +709,62 @@ pub fn vtrnq_s32(a: int32x4_t, b: int32x4_t) -> int32x4x2_t {
     )
 }
 
+// ---- Dot products (FEAT_DotProd: target feature `dotprod`), as the Arm ARM pseudocode defines
+// SDOT / UDOT (vector): 32-bit lane i is a's lane i plus the four products of b's and c's bytes
+// 4i..4i+4, each byte widened (signed or unsigned) to 32 bits; the sum wraps.
+
+fn neon_sdot_lane(acc: i32, b: &[i8], c: &[i8], lane: usize) -> i32 {
+    let mut r = acc;
+    let mut j = lane * 4;
+    while j < lane * 4 + 4 {
+        r = r.wrapping_add((b[j] as i32) * (c[j] as i32));
+        j += 1;
+    }
+    r
+}
+
+fn neon_udot_lane(acc: u32, b: &[u8], c: &[u8], lane: usize) -> u32 {
+    let mut r = acc;
+    let mut j = lane * 4;
+    while j < lane * 4 + 4 {
+        r = r.wrapping_add((b[j] as u32) * (c[j] as u32));
+        j += 1;
+    }
+    r
+}
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,dotprod"))]
+pub fn vdot_s32(a: int32x2_t, b: int8x8_t, c: int8x8_t) -> int32x2_t {
+    int32x2_t([neon_sdot_lane(a.0[0], &b.0, &c.0, 0), neon_sdot_lane(a.0[1], &b.0, &c.0, 1)])
+}
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,dotprod"))]
+pub fn vdot_u32(a: uint32x2_t, b: uint8x8_t, c: uint8x8_t) -> uint32x2_t {
+    uint32x2_t([neon_udot_lane(a.0[0], &b.0, &c.0, 0), neon_udot_lane(a.0[1], &b.0, &c.0, 1)])
+}
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,dotprod"))]
+pub fn vdotq_s32(a: int32x4_t, b: int8x16_t, c: int8x16_t) -> int32x4_t {
+    let mut r = a.0;
+    let mut i = 0;
+    while i < 4 {
+        r[i] = neon_sdot_lane(r[i], &b.0, &c.0, i);
+        i += 1;
+    }
+    int32x4_t(r)
+}
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,dotprod"))]
+pub fn vdotq_u32(a: uint32x4_t, b: uint8x16_t, c: uint8x16_t) -> uint32x4_t {
+    let mut r = a.0;
+    let mut i = 0;
+    while i < 4 {
+        r[i] = neon_udot_lane(r[i], &b.0, &c.0, i);
+        i += 1;
+    }
+    uint32x4_t(r)
+}
+
 // ---- SHA-256 (FEAT_SHA256), as the Arm ARM pseudocode defines SHA256H / SHA256H2 / SHA256SU0 /
 // SHA256SU1 (shared/functions/crypto SHA256hash, SHAchoose, SHAmajority, SHAhashSIGMA0/1).
 

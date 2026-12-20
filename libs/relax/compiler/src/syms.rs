@@ -96,6 +96,9 @@ pub struct DataObj {
     pub sym: u32,
     /// stable identity (const path + args, vtable types, location); None: by content
     pub name: Option<String>,
+    is_vtable: bool,
+    /// Another object was registered later at this same start.
+    shadowed: bool,
     /// writable at run time (promoted values in statics): a pointer target, never folded
     pub mutable: bool,
     /// pointer words (offset -> target, None = a pointer whose target is unknown, or a word
@@ -147,7 +150,7 @@ pub struct Syms {
     /// before its `initial_data` entry, so a domain's copy of an all-zero static skips its bytes.
     pub(crate) initial_meta: Mutex<HashMap<u32, u8>>,
     /// the definition behind each Foreign / Missing symbol
-    pub foreign_defs: Mutex<HashMap<u32, DefId>>,
+    pub(crate) foreign_defs: Mutex<ForeignDefs>,
     /// Reverse attribution is lazy and shared by every pointer word in this Unit.
     rt_by_addr: OnceLock<HashMap<u64, Sym>>,
     foreign_by_addr: Mutex<ForeignIndex>,
@@ -174,6 +177,21 @@ struct SymsInner {
     note_map: HashMap<String, u32>,
 }
 
+/// Resolved host addresses can have several declarations. A target
+/// relocation or a restored binding has one specific declaration.
+#[derive(Default)]
+pub(crate) struct ForeignDefs {
+    pub by_symbol: HashMap<u32, DefId>,
+    pub by_declaration: HashMap<DefId, u32>,
+}
+
+impl ForeignDefs {
+    pub fn bind(&mut self, sym: u32, d: DefId) {
+        self.by_symbol.insert(sym, d);
+        self.by_declaration.insert(d, sym);
+    }
+}
+
 #[derive(Default)]
 struct DataIndex {
     objs: Vec<DataObj>,
@@ -184,17 +202,30 @@ struct DataIndex {
     max_end: u64,
 }
 
+/// Positions in the append-only object table for snapshot static and TLS
+/// placeholders. Check the original symbol again before replacing it.
+#[derive(Default)]
+pub(crate) struct SnapshotDataRefs {
+    by_symbol: HashMap<u32, Vec<(u32, usize)>>,
+    #[cfg(test)]
+    pub(crate) visited: AtomicUsize,
+}
+
 impl DataIndex {
     fn insert_start(&mut self, start: u64, len: u64, idx: u32) {
         self.max_end = self.max_end.max(start.saturating_add(len));
         if let Some(last) = self.by_start.last_mut() {
             if last.0 == start {
+                self.objs[last.1 as usize].shadowed = true;
                 last.1 = idx;
                 return;
             }
             if last.0 > start {
                 match self.by_start.binary_search_by_key(&start, |e| e.0) {
-                    Ok(i) => self.by_start[i].1 = idx,
+                    Ok(i) => {
+                        self.objs[self.by_start[i].1 as usize].shadowed = true;
+                        self.by_start[i].1 = idx;
+                    }
                     Err(i) => self.by_start.insert(i, (start, idx)),
                 }
                 return;
@@ -206,6 +237,11 @@ impl DataIndex {
     fn get_start(&self, start: u64) -> Option<u32> {
         let i = self.by_start.binary_search_by_key(&start, |e| e.0).ok()?;
         Some(self.by_start[i].1)
+    }
+
+    fn is_vtable(&self, addr: u64) -> bool {
+        addr <= self.max_end && self.by_start.first().is_some_and(|e| addr >= e.0)
+            && self.get_start(addr).is_some_and(|i| self.objs[i as usize].is_vtable)
     }
 
     fn floor(&self, addr: u64) -> Option<(u64, u32)> {
@@ -255,7 +291,7 @@ impl Syms {
     }
 
     fn with_tables(vals: u64, dom0: u64, made: u64, classes: u64, capacity: usize) -> Syms {
-        Syms { dom0, vals, classes, made, kinds: crate::conc::AppendVec::new_kept(capacity), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(HashMap::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
+        Syms { dom0, vals, classes, made, kinds: crate::conc::AppendVec::new_kept(capacity), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(ForeignDefs::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
     }
 
     pub(crate) fn insert_static_span(&self, start: u64, def: DefId, size: u64) {
@@ -388,7 +424,7 @@ impl Syms {
 
     /// Whether symbol `s` is the start of a vtable's data object.
     pub fn is_vtable_sym(&self, s: Sym) -> bool {
-        s.off == 0 && matches!(self.kind(s.id), Some(SymKind::Data(i)) if self.is_vtable_obj(i))
+        s.off == 0 && matches!(self.kind_ref(s.id), Some(SymKind::Data(i)) if self.is_vtable_obj(*i))
     }
 
     /// The symbol for a real-time call-site note.
@@ -430,17 +466,79 @@ impl Syms {
         self.push(SymKind::Rw(id), addr)
     }
 
-    pub(crate) fn bind_snapshot_data_refs(&self, objects: &[u64], rebound: &crate::fxhash::HashMap<u32, u32>) {
+    pub(crate) fn snapshot_data_refs(&self, objects: &[u64], pending: impl Iterator<Item = u32>) -> SnapshotDataRefs {
+        let mut index = SnapshotDataRefs::default();
+        if objects.is_empty() { return index; }
+        for id in pending { index.by_symbol.entry(id).or_default(); }
+        if index.by_symbol.is_empty() { return index; }
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        for &addr in objects {
+            let Some(i) = d.get_start(addr) else { continue };
+            if let DataKind::Relocs(refs) = &d.objs[i as usize].kind {
+                for (j, (_, s)) in refs.iter().enumerate() {
+                    if let Some(rows) = index.by_symbol.get_mut(&s.id) { rows.push((i, j)); }
+                }
+            }
+        }
+        index.by_symbol.retain(|_, rows| !rows.is_empty());
+        index
+    }
+
+    pub(crate) fn bind_snapshot_data_refs(&self, objects: &[u64], rebound: &crate::fxhash::HashMap<u32, u32>, sparse: Option<&SnapshotDataRefs>) {
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = sparse {
+            for (&old, &new) in rebound {
+                let Some(rows) = index.by_symbol.get(&old) else { continue };
+                #[cfg(test)]
+                index.visited.fetch_add(rows.len(), Ordering::Relaxed);
+                for &(i, j) in rows {
+                    let obj = &mut d.objs[i as usize];
+                    if obj.shadowed { continue; }
+                    if let DataKind::Relocs(refs) = &mut obj.kind {
+                        if let Some((_, s)) = refs.get_mut(j) {
+                            if s.id == old {
+                                s.id = new;
+                                obj.ptrs = None;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for &addr in objects {
             if let Some(i) = d.get_start(addr) {
-                if let DataKind::Relocs(ref mut refs) = d.objs[i as usize].kind {
+                let obj = &mut d.objs[i as usize];
+                if let DataKind::Relocs(ref mut refs) = obj.kind {
                     for (_, s) in refs {
-                        if let Some(&id) = rebound.get(&s.id) { s.id = id; }
+                        if let Some(&id) = rebound.get(&s.id) {
+                            s.id = id;
+                            obj.ptrs = None;
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// One target relocation identity per declaration. A process symbol
+    /// keyed by link name cannot reconstruct the caller's source path.
+    pub(crate) fn target_import(&self, def: DefId, name: String) -> Sym {
+        let mut g = self.foreign_defs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = g.by_declaration.get(&def) { return Sym::new(id); }
+        let _keep = crate::zone_alloc::kept();
+        let sym = self.push(SymKind::Foreign(name.clone()), 0);
+        g.bind(sym.id, def);
+        sym
+    }
+
+    /// One resolved address may have multiple source declarations.
+    /// Their edit-time bindings need independently assignable symbols.
+    pub(crate) fn import_alias(&self, id: u32) -> Option<Sym> {
+        let kind @ (SymKind::Foreign(_) | SymKind::Missing(_)) = self.kind_ref(id)? else { return None };
+        if self.len() >= SYM_CAP { return None; }
+        let _keep = crate::zone_alloc::kept();
+        Some(self.push(kind.clone(), self.value(Sym::new(id))))
     }
 
     /// A snapshot TLS offset before its definition has been decoded. Keep the
@@ -529,7 +627,7 @@ impl Syms {
         let kind = kind.clone();
         let idx = d.objs.len() as u32;
         let s = self.intern(SymKind::Data(idx), start);
-        d.objs.push(DataObj { start, len, align, kind, sym: s.id, name: None, mutable, ptrs: None, opaque: false });
+        d.objs.push(DataObj { start, len, align, kind, sym: s.id, name: None, is_vtable: false, shadowed: false, mutable, ptrs: None, opaque: false });
         d.insert_start(start, len, idx);
         s
     }
@@ -583,17 +681,18 @@ impl Syms {
         let mut rt_vtables = Vec::new();
         for ((i, (start, len, align, name)), r) in objs.into_iter().enumerate().zip(relocs) {
             let kind = DataKind::Relocs(r);
-            if let Some(n) = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME)) {
+            let vtable = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME));
+            if let Some(n) = vtable {
                 d.vtables.push(first + i as u32);
                 rt_vtables.push((start, n.to_owned()));
             }
-            d.objs.push(DataObj { start, len, align, kind, sym: syms[i].id, name, mutable: false, ptrs: None, opaque: false });
+            d.objs.push(DataObj { start, len, align, kind, sym: syms[i].id, is_vtable: vtable.is_some(), shadowed: false, name, mutable: false, ptrs: None, opaque: false });
             d.insert_start(start, len, first + i as u32);
         }
         if !rt_vtables.is_empty() { self.vtable_count.store(d.vtables.len(), Ordering::Release); }
         // a placed object that is no vtable and points at one (a constant holding a `&dyn`): the
         // trait object exists, though no code made it this run (made_cell)
-        let is_vt = |i: usize| d.objs.get(i).and_then(|o| o.name.as_deref()).is_some_and(|n| n.starts_with(VTABLE_NAME));
+        let is_vt = |i: usize| d.objs.get(i).is_some_and(|o| o.is_vtable);
         for i in first as usize..d.objs.len() {
             if is_vt(i) {
                 continue;
@@ -671,10 +770,11 @@ impl Syms {
         {
             let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let Some(i) = d.get_start(start) else { return };
-            if vtable && !d.objs[i as usize].name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)) {
+            if vtable && !d.objs[i as usize].is_vtable {
                 d.vtables.push(i);
                 self.vtable_count.store(d.vtables.len(), Ordering::Release);
             }
+            d.objs[i as usize].is_vtable = vtable;
             d.objs[i as usize].name = Some(if vtable { name.clone() } else { std::mem::take(&mut name) });
         }
         // (the data lock released: the real-time reach's lock goes first)
@@ -723,13 +823,30 @@ impl Syms {
     /// Whether a code reference names a vtable object.
     pub fn is_vtable_obj(&self, idx: u32) -> bool {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.objs.get(idx as usize).is_some_and(|o| o.name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)))
+        d.objs.get(idx as usize).is_some_and(|o| o.is_vtable)
     }
 
     /// Whether a vtable's data object starts at `addr`.
     pub fn is_vtable(&self, addr: u64) -> bool {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.get_start(addr).and_then(|i| d.objs.get(i as usize)).is_some_and(|o| o.name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)))
+        d.is_vtable(addr)
+    }
+
+    /// The vtables made by one linked body. Take the data lock once, releasing
+    /// it before recording makers. Addends and reused starts go by address.
+    pub(crate) fn vtable_refs(&self, syms: impl Iterator<Item = Sym>) -> Vec<u64> {
+        if self.vtable_count() == 0 { return Vec::new(); }
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        syms.filter_map(|s| {
+            if s.off == 0 {
+                if let Some(&SymKind::Data(i)) = self.kind_ref(s.id) {
+                    let o = &d.objs[i as usize];
+                    if !o.shadowed { return o.is_vtable.then_some(o.start); }
+                }
+            }
+            let a = self.value(s);
+            d.is_vtable(a).then_some(a)
+        }).collect()
     }
 
     /// The runtime entry named `name` (RtSyms field name).
@@ -744,12 +861,20 @@ impl Syms {
     }
 
     pub fn foreign_def(&self, id: u32) -> Option<DefId> {
-        self.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied()
+        self.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).by_symbol.get(&id).copied()
     }
 
     /// The symbol a pointer value stands for (data object + offset, thunk, static), if any.
     pub fn symbol_at(&self, v: u64, u: &Unit) -> Option<Sym> {
         provenance(u, v)
+    }
+
+    /// A pinned front can reuse a previously captured immutable object.
+    /// A new one must be plain bytes with no pointer graph to discover.
+    pub(crate) fn is_pure_ro_bytes(&self, idx: u32, known: impl FnOnce(u32) -> bool) -> bool {
+        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.objs.get(idx as usize).is_some_and(|o| !o.mutable && !o.shadowed
+            && (!o.is_vtable && matches!(o.kind, DataKind::Bytes) || known(o.sym)))
     }
 
     /// (start, len, align, mutable) of data object `idx`.
@@ -949,7 +1074,15 @@ fn obj_thunks(u: &Unit, todo: Vec<u32>, out: &mut Vec<u32>, include_vtables: boo
 }
 
 pub(crate) fn obj_thunks_seen(u: &Unit, mut todo: Vec<u32>, out: &mut Vec<u32>, include_vtables: bool, seen: &mut crate::fxhash::HashSet<u32>) {
-    while let Some(idx) = todo.pop() {
+    visit_objects(u, &mut todo, out, include_vtables, seen, &mut || true);
+}
+
+/// Keep the unvisited object stack when a background owner turn yields.
+pub(crate) fn visit_objects(u: &Unit, todo: &mut Vec<u32>, out: &mut Vec<u32>, include_vtables: bool,
+    seen: &mut crate::fxhash::HashSet<u32>, take: &mut dyn FnMut() -> bool) -> bool {
+    while let Some(&idx) = todo.last() {
+        if !take() { return false; }
+        todo.pop();
         if !seen.insert(idx) || (!include_vtables && u.syms.is_vtable_obj(idx)) { continue; }
         let Some((_, _, ptrs, _)) = obj_ptrs(u, idx) else { continue };
         for (_, s) in ptrs.iter() {
@@ -960,6 +1093,7 @@ pub(crate) fn obj_thunks_seen(u: &Unit, mut todo: Vec<u32>, out: &mut Vec<u32>, 
             }
         }
     }
+    true
 }
 
 /// Indexes thunk words in the immutable initializer object or the captured initial bytes.
@@ -974,32 +1108,64 @@ pub(crate) fn static_initial_thunks(u: &Unit, d: DefId, initial: Option<u64>, vt
 /// `static_initial_thunks` into `slots`, skipping the symbols in `seen` (data objects, statics,
 /// thunks): one set over many statics' walks, so a graph they share is walked once.
 pub(crate) fn static_initial_thunks_seen(u: &Unit, d: DefId, initial: Option<u64>, vtables: bool, slots: &mut Vec<u32>, seen: &mut crate::fxhash::HashSet<u32>) {
-    let root = initial.and_then(|a| u.syms.data_at(a)).or_else(|| {
+    let mut todo = initializer_root(u, d, initial).into_iter().collect();
+    visit_initializer(u, &mut todo, vtables, slots, seen, &mut || true);
+}
+
+pub(crate) fn initializer_root(u: &Unit, d: DefId, initial: Option<u64>) -> Option<Sym> {
+    initial.and_then(|a| u.syms.data_at(a)).or_else(|| {
         u.statics.get(&d).and_then(|&a| u.static_sym_at(a))
-    });
-    let mut todo: Vec<_> = root.into_iter().collect();
-    while let Some(sym) = todo.pop() {
+    })
+}
+
+/// A relocation can start anywhere in an initializer graph. Follow the
+/// original image through immutable objects, writable blocks and statics.
+pub(crate) fn initial_thunks_seen(u: &Unit, mut todo: Vec<Sym>, vtables: bool, slots: &mut Vec<u32>, seen: &mut crate::fxhash::HashSet<u32>) {
+    visit_initializer(u, &mut todo, vtables, slots, seen, &mut || true);
+}
+
+/// Walk captured images outside publish. Only stable symbol IDs cross turns.
+pub(crate) fn visit_initializer(u: &Unit, todo: &mut Vec<Sym>, vtables: bool, slots: &mut Vec<u32>,
+    seen: &mut crate::fxhash::HashSet<u32>, take: &mut dyn FnMut() -> bool) -> bool {
+    while let Some(&sym) = todo.last() {
+        if !take() { return false; }
+        todo.pop();
+        let Some(kind) = u.syms.kind_ref(sym.id) else { continue };
+        match *kind {
+            SymKind::Thunk(_) | SymKind::Made(_) | SymKind::Data(_) | SymKind::Static(_)
+            | SymKind::StaticAddr(_) | SymKind::ThreadLocal(_) | SymKind::Rw(_) => {}
+            _ => continue,
+        }
         if !seen.insert(sym.id) { continue; }
-        match u.syms.kind(sym.id) {
-            Some(SymKind::Thunk(id)) => { slots.push(id); continue; }
-            Some(SymKind::Data(i)) => {
+        match *kind {
+            SymKind::Thunk(id) => { slots.push(id); continue; }
+            SymKind::Made(v) => { todo.push(Sym::new(v)); continue; }
+            SymKind::Data(i) => {
                 if !vtables && u.syms.is_vtable_obj(i) { continue; }
                 if let Some((_, _, ptrs, _)) = obj_ptrs(u, i) {
                     todo.extend(ptrs.iter().filter_map(|(_, s)| *s));
                     continue;
                 }
             }
-            Some(SymKind::Static(_) | SymKind::Rw(_)) => {}
-            _ => continue,
+            SymKind::Static(d) | SymKind::StaticAddr(d) | SymKind::ThreadLocal(d) => {
+                let initial = u.snapshot_static_initial(d).and_then(|a| u.syms.data_at(a))
+                    .or_else(|| u.statics.get(&d).and_then(|&a| u.static_sym_at(a)));
+                if let Some(root) = initial.filter(|r| r.id != sym.id) {
+                    todo.push(root);
+                    continue;
+                }
+            }
+            _ => {}
         }
         let bytes = {
             let data = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner());
             let Some(bytes) = data.get(&sym.id) else { continue };
-            // A zero initializer contains no thunk or child address. Its layout may still
-            // require const evaluation, which cannot run inside a fork precompile publish.
+            // A zero initializer contains no thunk or child address.
             if bytes.iter().all(|&b| b == 0) { continue; }
             bytes.clone()
         };
+        // Type and layout queries can wait even for an already placed static.
+        crate::owner::forbid_in_strict_publish("a static initializer layout", u32::MAX);
         let Some(offsets) = pointer_offsets(u, u.syms.addr(Sym::new(sym.id)), &bytes) else { continue };
         for off in offsets {
             if off as usize + u.ptr_bytes() as usize > bytes.len() { continue; }
@@ -1011,6 +1177,7 @@ pub(crate) fn static_initial_thunks_seen(u: &Unit, d: DefId, initial: Option<u64
             }
         }
     }
+    true
 }
 
 /// Thunk at one pointer-sized vtable word, if that word names a function.
@@ -1050,13 +1217,22 @@ pub(crate) fn data_children(u: &Unit, addr: u64) -> Vec<u64> {
 /// (start, len, pointer words, opaque) of object `idx`, computing the pointer words once.
 fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, std::sync::Arc<Vec<(u32, Option<Sym>)>>, bool)> {
     let (start, len, kind) = {
-        let d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
-        let o = d.objs.get(idx as usize)?;
+        let mut d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
+        let o = d.objs.get_mut(idx as usize)?;
         if o.mutable {
             return None;
         }
         if let Some(p) = &o.ptrs {
             return Some((o.start, o.len, p.clone(), o.opaque));
+        }
+        // Fill explicit relocations under the same lock as sparse rebinding.
+        // A worker must never republish a placeholder after its invalidation.
+        if let DataKind::Relocs(rows) = &o.kind {
+            let ptrs = crate::zone_alloc::kept_with(|| std::sync::Arc::new(
+                rows.iter().map(|(off, s)| (*off, Some(*s))).collect::<Vec<_>>()));
+            o.ptrs = Some(ptrs.clone());
+            o.opaque = false;
+            return Some((o.start, o.len, ptrs, false));
         }
         (o.start, o.len, o.kind.clone())
     };
@@ -1064,7 +1240,7 @@ fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, std::sync::Arc<Vec<(u32, Op
     let mut opaque = false;
     match &kind {
         DataKind::Bytes => {}
-        DataKind::Relocs(p) => ptrs.extend(p.iter().map(|(o, s)| (*o, Some(*s)))),
+        DataKind::Relocs(_) => unreachable!(),
         DataKind::Words(w) => {
             // fewer words than the object holds: its pointer words are unknown (a cached object
             // whose pointers could not be attributed): never stored or folded
@@ -1087,7 +1263,7 @@ fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, std::sync::Arc<Vec<(u32, Op
             // freed chunk in Types::flags during a cold run's adopt: SIGSEGV, JITCOLD3.)
             let _front = (!crate::owner::is_owner() && crate::jit::front_reads_held() == 0).then(|| crate::jit::front_read("ro data walk"));
             let mut words = Vec::new();
-            if walk(u, *t, start, 0, len, &mut words, 0, &mut Vec::new()).is_none() {
+            if walk::<false>(u, *t, start, 0, len, &mut words, 0, &mut Vec::new()).is_none() {
                 opaque = true;
             }
             for (off, pointee) in words {
@@ -1303,7 +1479,19 @@ mod tests {
             assert_eq!(bytes[value..value + 8], [0; 8], "incomplete OnceLock");
             if count == 2 { assert_eq!(bytes[stride + value..stride + value + 8], [0x55; 8], "complete OnceLock"); }
             assert_eq!(words(&u, t, &bytes), Some(vec![]));
+            assert_eq!(typed_offsets::<true>(&u, t, &bytes), Some(vec![]));
+            if count == 2 {
+                // Even a pointer-free lock must check its own unpublished payload.
+                bytes[stride + state..stride + state + 4].copy_from_slice(&3u32.to_ne_bytes());
+                assert_eq!(typed_offsets::<true>(&u, t, &bytes), None);
+            }
         }
+        // An incomplete OnceLock with non-zero bytes in its uninitialized payload must still be refused portably.
+        let l = u.layout_of(lock);
+        let mut dirty = vec![0u8; l.size as usize];
+        dirty[l.fields[0] as usize..l.fields[0] as usize + 4].copy_from_slice(&3u32.to_ne_bytes());
+        dirty[l.fields[1] as usize..l.fields[1] as usize + 8].fill(0x55);
+        assert_eq!(typed_offsets::<true>(&u, lock, &dirty), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1394,6 +1582,8 @@ mod tests {
         assert_eq!(notified, [(start, name.to_owned())]);
         assert!(syms.is_made(batch[1]), "a placed constant refers to the placed vtable");
         assert!(syms.is_vtable(start));
+        let offset = Sym { id: batch[2].id, off: -32 };
+        assert_eq!(syms.vtable_refs([old, batch[1], batch[2], offset].into_iter()), [start; 3]);
         assert_eq!(syms.data_at(start + 64), Some(batch[0]), "equal greatest start replaces that entry");
         assert_eq!(syms.object_of(start + 64), Some((start + 64, 0, 1, false)), "zero-size objects own their start");
         assert_eq!(syms.object_of(start + 65), None);
@@ -1403,6 +1593,7 @@ mod tests {
         assert!(matches!(syms.kind_at(start), DataKind::Relocs(r) if r == [(0, old)]));
         assert_eq!(pointer_offsets(&u, start, &[]), Some(vec![0]));
         assert!(!syms.is_vtable(start), "the latest object at this start has no vtable name");
+        assert!(syms.vtable_refs([batch[1], new, offset].into_iter()).is_empty());
         assert!(syms.vtable_starts().contains(&start), "the earlier vtable keeps its address");
         assert_eq!(syms.object_of(start + 7), Some((start, 8, 4, true)));
         assert_eq!(syms.object_of(start + 8), None);
@@ -1571,7 +1762,7 @@ pub unsafe fn write_ptr(u: &Unit, at: u64, v: u64) {
 
 const WALK_ARRAY_CAP: u64 = 1 << 20;
 
-fn walk(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, Option<bool>)>, depth: u32, discs: &mut Vec<(DefId, Vec<i128>)>) -> Option<()> {
+fn walk<const PORTABLE: bool>(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, Option<bool>)>, depth: u32, discs: &mut Vec<(DefId, Vec<i128>)>) -> Option<()> {
     if depth > 24 {
         return None;
     }
@@ -1613,7 +1804,7 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, 
             let total = n.checked_mul(es)?;
             if (off as u64).checked_add(total)? > limit { return None; }
             let mut probe = Vec::new();
-            walk(u, et, base, off, limit, &mut probe, depth + 1, discs)?;
+            walk::<PORTABLE>(u, et, base, off, limit, &mut probe, depth + 1, discs)?;
             let value_dep = has_value_dependent(u, et, 0);
             if probe.is_empty() && !value_dep { return Some(()); }
             if n > WALK_ARRAY_CAP { return None; }
@@ -1630,7 +1821,7 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, 
             } else {
                 for i in 1..n {
                     let elem_off = u32::try_from((off as u64).checked_add(i.checked_mul(es)?)?).ok()?;
-                    walk(u, et, base, elem_off, limit, out, depth + 1, discs)?;
+                    walk::<PORTABLE>(u, et, base, elem_off, limit, out, depth + 1, discs)?;
                 }
             }
             Some(())
@@ -1639,14 +1830,30 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, 
             let l = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t);
             for (i, ft) in u.tcx.tys.list(ts).iter().enumerate() {
                 let fo = *l.fields.get(i)?;
-                walk(u, *ft, base, off.checked_add(fo)?, limit, out, depth + 1, discs)?;
+                walk::<PORTABLE>(u, *ft, base, off.checked_add(fo)?, limit, out, depth + 1, discs)?;
             }
             Some(())
         }
         TyKind::Adt(d, args, _) => {
             let adt = u.tcx.adts.get(&d)?;
             let l = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t);
+            if !adt.is_enum && !adt.is_union {
+                let end = (off as u64).checked_add(l.size as u64)?;
+                if end <= limit && crate::ctfe::is_incomplete_once_lock(u, d, &l, base + off as u64) {
+                    let val_off = *l.fields.get(1)?;
+                    let val_ty = u.tcx.field_ty(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), d, 0, 1, u.tcx.tys.list(args));
+                    let val_size = u.lay.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, val_ty).size as usize;
+                    let val_start = (off as u64).checked_add(val_off as u64)?;
+                    if val_start.checked_add(val_size as u64)? > limit { return None; }
+                    // SAFETY: the whole payload lies within the input image.
+                    let bytes = unsafe { std::slice::from_raw_parts((base + val_start) as *const u8, val_size) };
+                    return bytes.iter().all(|&b| b == 0).then_some(());
+                }
+            }
             if adt.is_union {
+                // A zero word can be folded locally, but it does not prove which
+                // union field the producer initialized for a portable image.
+                if PORTABLE { return type_has_no_ptrs(u, t, 0).then_some(()); }
                 let end = (off as u64).checked_add(l.size as u64)?;
                 if end > limit { return None; }
                 let bytes = unsafe { std::slice::from_raw_parts((base + off as u64) as *const u8, l.size as usize) };
@@ -1684,7 +1891,7 @@ fn walk(u: &Unit, t: TyId, base: u64, off: u32, limit: u64, out: &mut Vec<(u32, 
             for fi in 0..fields.len() {
                 let ft = u.tcx.field_ty(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), d, vi as u32, fi as u32, u.tcx.tys.list(args));
                 let fo = if adt.is_enum { l.variant_fields.get(vi).and_then(|v| v.get(fi)).copied() } else { l.fields.get(fi).copied() };
-                walk(u, ft, base, off.checked_add(fo?)?, limit, out, depth + 1, discs)?;
+                walk::<PORTABLE>(u, ft, base, off.checked_add(fo?)?, limit, out, depth + 1, discs)?;
             }
             Some(())
         }
@@ -1724,6 +1931,7 @@ fn has_value_dependent(u: &Unit, t: TyId, depth: u32) -> bool {
         TyKind::Adt(d, args, _) => match u.tcx.adts.get(&d) {
             Some(a) if a.is_enum => true,
             Some(a) if a.is_union => !type_has_no_ptrs(u, t, 0),
+            Some(_) if crate::ctfe::is_std_once_lock_def(u, d) => true,
             Some(a) => a.variants.iter().enumerate().any(|(vi, v)| (0..v.fields.len()).any(|fi| {
                 let ft = u.tcx.field_ty(&u.prog, env, d, vi as u32, fi as u32, u.tcx.tys.list(args));
                 has_value_dependent(u, ft, depth + 1)
@@ -1944,7 +2152,7 @@ fn stable_fn_name_d(u: &Unit, id: u32, depth: u32) -> String {
         return format!("?{}", id);
     }
     let f = &u.fns[id as usize];
-    match f.key.clone() {
+    match f.key().clone() {
         crate::jit::FnKey::Inst(d, a) => {
             let mut s = u.prog.def_path(d);
             for t in a.iter() {
@@ -1990,6 +2198,20 @@ pub fn stable_ty(u: &Unit, t: TyId) -> String {
 /// `image` is the value being relocated: an enum's active variant must come from
 /// that image, not from the potentially mutated live object in the trace host.
 pub(crate) fn pointer_offsets(u: &Unit, start: u64, image: &[u8]) -> Option<Vec<u32>> {
+    let (len, kind) = image_kind(u, start)?;
+    match kind {
+        DataKind::Bytes => Some(Vec::new()),
+        DataKind::Relocs(p) => Some(p.iter().map(|(o, _)| *o).collect()),
+        DataKind::Words(w) => {
+            let pw = u.ptr_bytes() as u64;
+            ((w.len() as u64) >= len / pw).then(|| w.iter().enumerate().filter(|(_, x)| x.is_some()).map(|(i, _)| (i as u64 * pw) as u32).collect())
+        }
+        DataKind::Typed(t) => value_pointer_offsets(u, t, image),
+    }
+}
+
+/// No fallback to plain bytes for storage with an unknown type.
+pub(crate) fn image_kind(u: &Unit, start: u64) -> Option<(u64, DataKind)> {
     let described = {
         let d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
         d.get_start(start).map(|i| {
@@ -1997,7 +2219,7 @@ pub(crate) fn pointer_offsets(u: &Unit, start: u64, image: &[u8]) -> Option<Vec<
             (o.len, o.kind.clone())
         })
     };
-    let (len, kind) = match described {
+    Some(match described {
         Some(info) => info,
         None => {
             let promoted = u.syms.rw_starts.lock().unwrap_or_else(|e| e.into_inner()).get(&start).copied();
@@ -2010,24 +2232,19 @@ pub(crate) fn pointer_offsets(u: &Unit, start: u64, image: &[u8]) -> Option<Vec<
             };
             (len, DataKind::Typed(ty))
         }
-    };
-    match kind {
-        DataKind::Bytes => Some(Vec::new()),
-        DataKind::Relocs(p) => Some(p.iter().map(|(o, _)| *o).collect()),
-        DataKind::Words(w) => {
-            let pw = u.ptr_bytes() as u64;
-            ((w.len() as u64) >= len / pw).then(|| w.iter().enumerate().filter(|(_, x)| x.is_some()).map(|(i, _)| (i as u64 * pw) as u32).collect())
-        }
-        DataKind::Typed(t) => value_pointer_offsets(u, t, image),
-    }
+    })
 }
 
 /// The pointer offsets of a value of type `t` whose bytes are `image` (an enum's active variant
 /// comes from them). None when the type cannot tell (a union) or `image` is too short.
 pub(crate) fn value_pointer_offsets(u: &Unit, t: TyId, image: &[u8]) -> Option<Vec<u32>> {
+    typed_offsets::<false>(u, t, image)
+}
+
+pub(crate) fn typed_offsets<const PORTABLE: bool>(u: &Unit, t: TyId, image: &[u8]) -> Option<Vec<u32>> {
     if u.layout_of(t).size as usize > image.len() { return None; }
     let mut words = Vec::new();
-    walk(u, t, image.as_ptr() as u64, 0, image.len() as u64, &mut words, 0, &mut Vec::new())?;
+    walk::<PORTABLE>(u, t, image.as_ptr() as u64, 0, image.len() as u64, &mut words, 0, &mut Vec::new())?;
     Some(words.into_iter().map(|(o, _)| o).collect())
 }
 
@@ -2040,31 +2257,50 @@ pub fn obj_pointer_words(u: &Unit, idx: u32) -> Option<Vec<(u32, Sym)>> {
     for (o, t) in ptrs.iter() {
         out.push((*o, (*t)?));
     }
+    // Stable offset order also determines the first site of a shared child.
+    out.sort_unstable_by_key(|word| word.0);
     Some(out)
 }
 
-/// How code may refer to a symbol of this kind: the same in every run (it is part of the code's
-/// shape). Near = inside the unit's reservation (pc-relative), Far = anywhere (pool word), Imm =
-/// a per-run number (immediate field).
-pub fn class_of(k: &SymKind) -> relax_backend::rir::SymClass {
-    use relax_backend::rir::SymClass;
-    match k {
-        // glue emitted into the unit's code area; the rest are host functions
-        SymKind::Rt(n) => match *n {
-            "panic_site" | "panic_bounds" | "panic_impl" | "resume" | "land" => SymClass::Near,
-            _ => SymClass::Far,
-        },
-        // storage every domain has its own copy of, at the same offset of its static block
-        SymKind::Static(_) | SymKind::Rw(_) => SymClass::Domain,
-        SymKind::Data(_) | SymKind::Thunk(_) | SymKind::Missing(_) => SymClass::Near,
-        // (the tier records are a reservation of their own, outside the code area)
-        SymKind::Foreign(_) | SymKind::Provided(_) | SymKind::StaticAddr(_) | SymKind::TierRec(_) => SymClass::Far,
-        // (an address of the symbol table's own reservation)
-        SymKind::Made(_) => SymClass::Far,
-        // (an offset of the sandbox's own, or an address outside the unit's code area)
-        SymKind::SbThunk(_) | SymKind::SbPlace(_) | SymKind::SbTls(_) | SymKind::SbTable | SymKind::SbHost(_) => SymClass::Far,
-        SymKind::Site(_) | SymKind::ThreadLocal(_) | SymKind::Note(_) => SymClass::Imm,
+/// The shape of a reference, independent of whether the identity comes from a
+/// live symbol or the pool dictionary. Only runtime entries vary by name.
+pub(crate) enum SymShape<'a> {
+    Rt(&'a str), Data, Static, Foreign, Missing, StaticAddr, Site, Thunk, TierRec,
+    Rw, Provided, ThreadLocal, Sandbox, Note, Made,
+}
+
+impl SymShape<'_> {
+    pub(crate) fn class(self) -> SymClass {
+        match self {
+            Self::Rt("panic_site" | "panic_bounds" | "panic_impl" | "resume" | "land")
+            | Self::Data | Self::Thunk | Self::Missing => SymClass::Near,
+            Self::Static | Self::Rw => SymClass::Domain,
+            Self::Site | Self::ThreadLocal | Self::Note => SymClass::Imm,
+            Self::Rt(_) | Self::Foreign | Self::Provided | Self::StaticAddr
+            | Self::TierRec | Self::Made | Self::Sandbox => SymClass::Far,
+        }
     }
+}
+
+/// How a backend may encode the symbol in every run.
+pub fn class_of(k: &SymKind) -> SymClass {
+    match k {
+        SymKind::Rt(n) => SymShape::Rt(n),
+        SymKind::Data(_) => SymShape::Data,
+        SymKind::Static(_) => SymShape::Static,
+        SymKind::Foreign(_) => SymShape::Foreign,
+        SymKind::Missing(_) => SymShape::Missing,
+        SymKind::StaticAddr(_) => SymShape::StaticAddr,
+        SymKind::Site(_) => SymShape::Site,
+        SymKind::Thunk(_) => SymShape::Thunk,
+        SymKind::TierRec(_) => SymShape::TierRec,
+        SymKind::Rw(_) => SymShape::Rw,
+        SymKind::Provided(_) => SymShape::Provided,
+        SymKind::ThreadLocal(_) => SymShape::ThreadLocal,
+        SymKind::SbThunk(_) | SymKind::SbPlace(_) | SymKind::SbTls(_) | SymKind::SbTable | SymKind::SbHost(_) => SymShape::Sandbox,
+        SymKind::Note(_) => SymShape::Note,
+        SymKind::Made(_) => SymShape::Made,
+    }.class()
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.

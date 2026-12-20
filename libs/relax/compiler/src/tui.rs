@@ -196,9 +196,17 @@ pub fn print_slowest() {
 }
 
 #[cfg(unix)]
-const LABELS: [&str; 10] = [
+const LABELS: [&str; 11] = [
     "booting", "unit graph", "build scripts", "loading", "resolving", "signatures", "linking", "image", "starting", "compiling",
+    "linking cache",
 ];
+
+/// A warm launch links the app from the JIT cache (run.rs `launch_desktop`): it reads no unit
+/// graph. One that falls back to a compile goes on from the boot's first phase.
+pub fn linking_cache(linking: bool) {
+    let (from, to) = if linking { (1, 10) } else { (10, 1) };
+    let _ = PHASE.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+}
 
 /// A boot phase finished (run.rs `phase`): the one that follows is shown. A no-op without a bar.
 pub fn phase_done(name: &str) {

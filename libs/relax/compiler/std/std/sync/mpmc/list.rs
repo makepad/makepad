@@ -180,6 +180,8 @@ impl<T> Channel<T> {
     }
 
     /// Attempts to reserve a slot for sending a message.
+    // Which sender installs the next block changes between runs; the other drops its spare.
+    #[relax(keep_reachable)]
     fn start_send(&self, token: &mut Token) -> bool {
         let backoff = Backoff::new();
         let mut tail = self.tail.index.load(Ordering::Acquire);

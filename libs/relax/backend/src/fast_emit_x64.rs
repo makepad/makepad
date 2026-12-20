@@ -37,6 +37,7 @@ pub(super) const X64_FAST: FastArchCfg = FastArchCfg {
     caller_flt: &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1],
     int_arg_regs: INT_ARGS.len() as u8,
     flt_arg_regs: 8,
+    c_abi: crate::cabi::Target::SysV,
     supports_coverage: false,
     supports_ibit_rev: false,
     // per host: `fast_cfg`
@@ -50,8 +51,8 @@ fn fast_cfg(options: &relax_session::Options) -> FastArchCfg {
     FastArchCfg { supports_ibit_native: pc && lz && tz, ..X64_FAST }
 }
 
-/// `f` (a baseline body) as Tier-1.5 code, or None: the regular path compiles it.
-pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env) -> Option<Compiled> {
+/// `f` (a baseline body) as Tier-1.5 code under `dispatch`, or None: the regular path compiles it.
+pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env, dispatch: Dispatch) -> Option<Compiled> {
     let t_emit = crate::stats::pass_clock();
     let cfg = fast_cfg(options);
     let mut s = FastPlanScratch::take();
@@ -62,30 +63,17 @@ pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env)
     let _warm = crate::probe::backend(&f.name);
     let _cost_codegen = crate::probe::phase(5);
     crate::probe::size(f);
-    // reachable blocks (the regular path emits only those)
-    let nb = f.blocks.len();
-    crate::regalloc::scratch_ready(&mut s.reach, nb);
-    s.reach.resize(nb, false);
-    crate::regalloc::scratch_ready(&mut s.stack, 16);
-    s.stack.push(0);
-    while let Some(b) = s.stack.pop() {
-        if !s.reach[b as usize] {
-            s.reach[b as usize] = true;
-            s.stack.extend(f.blocks[b as usize].term.succs());
-        }
-    }
     let mut cache = std::mem::take(&mut s.cache);
     cache.start((m.n_vregs + m.n_cells) as usize, m.n_vregs as usize);
     let mut sc = EmitScratch::take();
     // the emitter's own buffers out of the plan's tables (it reads those shared)
-    let mut flush_buf = std::mem::take(&mut s.flush_buf);
-    let mut seeds = std::mem::take(&mut s.seeds);
-    flush_buf.clear();
-    seeds.clear();
+    let flush_buf = std::mem::take(&mut s.flush_buf);
+    let seeds = std::mem::take(&mut s.seeds);
     // about the size of the code: one reservation, not a growth series
     sc.b.reserve(8 * m.total_insts as usize + 64);
+    let vars = std::mem::take(&mut s.vars);
     let mut g = FastGen {
-        a: Asm { b: sc.b, sib: None, flags: None },
+        a: Asm { b: sc.b, used_features: m.used_features, ..Default::default() },
         options,
         f,
         p: &s,
@@ -93,6 +81,7 @@ pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env)
         c: cache,
         sym_class: env.sym_class,
         near: env.near,
+        slot_form: dispatch.slot_site(env.near),
         bypass: env.slots.wrapped() && f.blocks.first().is_some_and(|b| b.count > 0.0) && !crate::stats::opt_off(options, "-bypass"),
         bypass_here: false,
         bmi2: host_bmi2(options),
@@ -110,6 +99,7 @@ pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env)
         rir_map: Vec::new(),
         rir_map_on: RIR_MAP.load(std::sync::atomic::Ordering::Relaxed),
         last_call_ret: 0,
+        vars,
         pos: 0,
         flush_buf,
         seeds,
@@ -119,9 +109,10 @@ pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env)
     g.gen();
     crate::stats::pass_time(12, t_emit);
     crate::probe::code(g.a.b.len());
-    crate::dbgloc::note_stats(&g.pc_map, &[], 0);
+    g.vars.append(f, g.p, &g.m, &INT_ARGS, &mut g.pc_map);
     let saved = 8 * g.p.used_callee_int.len() as i32;
     let out = Compiled {
+        used_features: g.a.used_features,
         code: g.a.b.to_vec(),
         pc_map: g.pc_map.to_vec(),
         // the frame below the pushed registers (as the regular path's)
@@ -133,13 +124,15 @@ pub(super) fn try_compile(options: &relax_session::Options, f: &Func, env: &Env)
         rir_emitted: if g.rir_map_on { f.dump() } else { String::new() },
         rir_map: std::mem::take(&mut g.rir_map),
     };
-    let FastGen { a, c, b_spare, sites, fpool, apool, relocs, pc_map, block_pos, next_block, flush_buf, seeds, rest, .. } = g;
+    let FastGen { a, c, vars, b_spare, sites, fpool, apool, relocs, pc_map, block_pos, next_block, flush_buf, seeds, rest, .. } = g;
     let (fixups, vpool, thru, slot_off, slot_cell, slot_pos) = rest;
     EmitScratch::keep(EmitScratch { b: a.b, b_spare, fixups, fpool, vpool, apool, block_pos, next_block, thru, slot_off, slot_cell, slot_pos, pc_map, relocs, sites });
     s.cache = c;
+    s.vars = vars;
     s.flush_buf = flush_buf;
     s.seeds = seeds;
     s.give();
+    crate::fast_emit::emit_stat(f, "hit");
     Some(out)
 }
 
@@ -175,6 +168,8 @@ struct FastGen<'a> {
     c: RegCache,
     sym_class: u64,
     near: bool,
+    /// how a call of a slot reaches its thunk (`Dispatch::slot_site`, as `Gen::slot_form`)
+    slot_form: DispatchForm,
     /// a site that ran calls through the callee's body word (`Gen::bypass`)
     bypass: bool,
     bypass_here: bool,
@@ -197,6 +192,7 @@ struct FastGen<'a> {
     rir_map: Vec<(u32, u32, u32)>,
     rir_map_on: bool,
     last_call_ret: usize,
+    vars: crate::fast_emit::FastVars,
     /// the plan's position of the instruction being emitted
     pos: u32,
     flush_buf: Vec<(bool, u8, i32)>,
@@ -284,7 +280,7 @@ impl<'a> FastGen<'a> {
             let r = m.trailing_zeros() as u8;
             m &= m - 1;
             let o = self.c.owner(flt, r);
-            if o != FREE && (o as usize) < self.p.v_block.len() && self.home(o) == FastHome::Local && self.p.v_last_pos[o as usize] <= self.pos {
+            if o != FREE && o < self.m.n_vregs && self.home(o) == FastHome::Local && self.p.life[o as usize].last_use <= self.pos {
                 self.c.release(flt, r);
                 out &= !(1 << r);
             }
@@ -478,7 +474,8 @@ impl<'a> FastGen<'a> {
     /// A sequentialised parallel move (cycles through r10 / XS); memory is the plan's frame
     /// offsets.
     fn moves(&mut self, mv: &[(MLoc, MLoc)]) {
-        for (d, s) in regalloc::seq_moves(mv, R10, XS) {
+        for &(d, s) in crate::fast_emit::ordered_moves(mv, R10, XS).iter() {
+            if d == s { continue; }
             match (d, s) {
                 (MLoc::R(d), MLoc::R(s)) => self.a.mov_rr(d, s),
                 (MLoc::F(d), MLoc::F(s)) => self.a.movf_rr(true, d, s),
@@ -519,7 +516,7 @@ impl<'a> FastGen<'a> {
     /// the result's own register.
     fn occupied(&self, r: u8, rd: u8) -> bool {
         let o = self.c.owner(false, r);
-        r != rd && o != FREE && !((o as usize) < self.p.v_block.len() && self.home(o) == FastHome::Local && self.p.v_last_pos[o as usize] <= self.pos)
+        r != rd && o != FREE && !(o < self.m.n_vregs && self.home(o) == FastHome::Local && self.p.life[o as usize].last_use <= self.pos)
     }
 
     // ---- relocated values, constants, TLS (as Gen)
@@ -679,7 +676,6 @@ impl<'a> FastGen<'a> {
     /// stay where they arrive (block 0's cache takes them).
     fn params_prologue(&mut self) {
         let f = self.f;
-        let mut mv: Vec<(MLoc, MLoc)> = Vec::new();
         let (mut ni, mut nf, mut k) = (0usize, 0u8, 0i32);
         for p in &f.params {
             let flt = self.is_flt(p.0);
@@ -695,11 +691,12 @@ impl<'a> FastGen<'a> {
             let h = self.home(p.0);
             match src {
                 Some(r) => {
-                    let src = if flt { MLoc::F(r) } else { MLoc::R(r) };
+                    // Incoming registers and pinned registers are disjoint.
                     match h {
-                        FastHome::PinnedInt(d) => mv.push((MLoc::R(d), src)),
-                        FastHome::PinnedFlt(d) => mv.push((MLoc::F(d), src)),
-                        FastHome::Stack(o) => mv.push((MLoc::M(o), src)),
+                        FastHome::PinnedInt(d) => self.a.mov_rr(d, r),
+                        FastHome::PinnedFlt(d) => self.a.movf_rr(true, d, r),
+                        FastHome::Stack(o) if flt => self.stf(o, r),
+                        FastHome::Stack(o) => self.st64(o, r),
                         FastHome::Local => self.seeds.push((p.0, flt, r as i32, true)),
                         FastHome::Remat | FastHome::Dead => {}
                     }
@@ -726,7 +723,6 @@ impl<'a> FastGen<'a> {
                 }
             }
         }
-        self.moves(&mv);
     }
 
     // ---- the function
@@ -788,13 +784,13 @@ impl<'a> FastGen<'a> {
             // the compare the branch reads, emitted with it (cmp + jcc)
             let fused = match (&b.term, b.insts.last()) {
                 (Term::Branch(c, ..), Some(last)) => match Cmp::of(last) {
-                    Some((d, cmp)) if d == *c && self.p.v_uses[c.0 as usize] == 1 && self.p.v_def_count[c.0 as usize] == 1 && self.home(c.0) == FastHome::Local => Some(cmp),
+                    Some((d, cmp)) if d == *c && self.p.life[c.0 as usize].uses == 1 && self.p.life[c.0 as usize].defs == 1 && self.home(c.0) == FastHome::Local => Some(cmp),
                     _ => None,
                 },
                 _ => None,
             };
             for (ii, i) in b.insts.iter().enumerate() {
-                self.pc_map.push((self.a.pos() as u32, b.pos[ii]));
+                crate::fast_emit::note_pos(&mut self.pc_map, self.a.pos() as u32, b.pos[ii]);
                 if self.rir_map_on {
                     self.rir_map.push((self.a.pos() as u32, bi as u32, ii as u32));
                 }
@@ -804,7 +800,7 @@ impl<'a> FastGen<'a> {
                 self.pos = start + ii as u32;
                 self.inst(i);
             }
-            self.pc_map.push((self.a.pos() as u32, b.term_pos));
+            crate::fast_emit::note_pos(&mut self.pc_map, self.a.pos() as u32, b.term_pos);
             if self.rir_map_on {
                 self.rir_map.push((self.a.pos() as u32, bi as u32, u32::MAX));
             }
@@ -922,6 +918,9 @@ impl<'a> FastGen<'a> {
             *back = offsets.at(*back);
         }
         for (p, _) in &mut self.pc_map {
+            *p = offsets.at(*p as usize) as u32;
+        }
+        for (_, p) in &mut self.vars.calls {
             *p = offsets.at(*p as usize) as u32;
         }
         for (p, _, _) in &mut self.rir_map {
@@ -1052,6 +1051,10 @@ impl<'a> FastGen<'a> {
                     }
                 };
                 self.branch_cc(cc, tt, ff, bi);
+            }
+            Term::Switch(_, tab) if tab.targets.is_empty() => {
+                self.flush_dirty();
+                self.jump_to(tab.default, bi);
             }
             Term::Switch(x, tab) => {
                 // r10 = x - min; if r10 >u len - 1 { default }; jump through the table
@@ -1210,6 +1213,54 @@ impl<'a> FastGen<'a> {
             Inst::Sel(d, c, a, b) => self.sel(*d, *c, *a, *b),
             Inst::Load(m, d, base, off) => self.load(*m, *d, *base, *off),
             Inst::Store(m, base, off, src) => self.store(*m, *base, *off, *src),
+            // All x86 loads acquire. The slot scan keeps atomic addresses out of SROA.
+            Inst::AtomicLoad(m, _, d, base) => self.load(*m, *d, *base, 0),
+            Inst::AtomicStore(Mem::Int(n, _), AtomOrd::SeqCst, base, src) => {
+                let mut av = 0;
+                let rb = self.use_i(*base, R11, &mut av);
+                let rs = self.use_i(*src, R10, &mut av);
+                // XCHG with memory is implicitly locked. Only the scratch is overwritten.
+                self.a.mov_rr(R10, rs);
+                if *n == 2 { self.a.byte(0x66); }
+                self.a.rex(*n == 8, R10, 0, rb, *n == 1);
+                self.a.byte(if *n == 1 { 0x86 } else { 0x87 });
+                self.a.modrm_mem(R10, rb, 0);
+            }
+            Inst::AtomicStore(m, _, base, src) => self.store(*m, *base, 0, *src),
+            Inst::Fence(order, single) => {
+                if !*single && *order == AtomOrd::SeqCst {
+                    self.a.b.extend_from_slice(&[0x0f, 0xae, 0xf0]); // mfence
+                }
+            }
+            Inst::LoadX(m, d, base, idx, sh, off) => {
+                let mut av = 0;
+                let ri = self.use_i(*idx, R10, &mut av);
+                let (rb, o) = self.base_disp(*base, *off, &mut av);
+                self.load_mem(*m, *d, rb, o, Some((ri, *sh)), av);
+            }
+            Inst::StoreX(m, base, idx, sh, off, src) => {
+                let mut av = 0;
+                let ri = self.use_i(*idx, R10, &mut av);
+                let (rb, o) = self.base_disp(*base, *off, &mut av);
+                match *m {
+                    Mem::Int(n, _) => {
+                        // A rebuilt value can need r10 too. Finish the address before reading it.
+                        let (rb, o, sib) = if ri == R10 {
+                            self.a.sib = Some((ri, *sh));
+                            self.a.lea(R11, rb, o);
+                            (R11, 0, None)
+                        } else { (rb, o, Some((ri, *sh))) };
+                        let rs = self.use_i(*src, R10, &mut av);
+                        self.a.sib = sib;
+                        self.a.store_n(rb, o, rs, n);
+                    }
+                    Mem::F32 | Mem::F64 => {
+                        let xs = self.use_f(*src, XS, &mut 0);
+                        self.a.sib = Some((ri, *sh));
+                        self.a.storef(*m == Mem::F64, rb, o, xs);
+                    }
+                }
+            }
             Inst::SlotAddr(d, s) => {
                 let crate::fast_emit::FastSlot::Stack(so) = self.p.slots[*s as usize] else {
                     unreachable!("fast_emit: a promoted slot's address is never built")
@@ -1259,7 +1310,7 @@ impl<'a> FastGen<'a> {
     fn mov(&mut self, d: VReg, s: VReg) {
         let flt = self.is_flt(d.0);
         // a block-local source read for the last time: its register is d's now (no move)
-        if self.home(s.0) == FastHome::Local && self.p.v_last_pos[s.0 as usize] == self.pos && matches!(self.home(d.0), FastHome::Local | FastHome::Stack(_)) && self.c.reg_of(d.0).is_none() {
+        if self.home(s.0) == FastHome::Local && self.p.life[s.0 as usize].last_use == self.pos && matches!(self.home(d.0), FastHome::Local | FastHome::Stack(_)) && self.c.reg_of(d.0).is_none() {
             if let Some(r) = self.c.reg_of(s.0) {
                 self.def_from(d, flt, r);
                 return;
@@ -1302,19 +1353,7 @@ impl<'a> FastGen<'a> {
                 (FastHome::Stack(home), None) => {
                     // straight from its frame word (little-endian: the low bytes)
                     let (b, o) = self.fa(home);
-                    match m {
-                        Mem::Int(n, signed) => {
-                            let rd = self.def_i(d, 0);
-                            self.a.load_ext(rd, b, o, n, signed);
-                            self.fin_i(d, rd);
-                        }
-                        _ => {
-                            let xd = self.def_f(d, 0);
-                            self.a.loadf(m == Mem::F64, xd, b, o);
-                            self.fin_f(d, xd);
-                        }
-                    }
-                    return;
+                    return self.load_mem(m, d, b, o, None, 0);
                 }
                 (h, None) => unreachable!("fast_emit: cell home {:?}", h),
             };
@@ -1334,14 +1373,21 @@ impl<'a> FastGen<'a> {
         }
         let mut av = 0;
         let (rb, o) = self.base_disp(base, off, &mut av);
+        self.load_mem(m, d, rb, o, None, av);
+    }
+
+    fn load_mem(&mut self, m: Mem, d: VReg, rb: u8, o: i32, sib: Option<(u8, u8)>, av: u32) {
+        // Set the SIB only after allocating the destination, which may spill.
         match m {
             Mem::Int(n, signed) => {
                 let rd = self.def_i(d, av);
+                self.a.sib = sib;
                 self.a.load_ext(rd, rb, o, n, signed);
                 self.fin_i(d, rd);
             }
             _ => {
                 let xd = self.def_f(d, 0);
+                self.a.sib = sib;
                 self.a.loadf(m == Mem::F64, xd, rb, o);
                 self.fin_f(d, xd);
             }
@@ -1408,7 +1454,7 @@ impl<'a> FastGen<'a> {
             }
             FastHome::Stack(_) => {
                 // a block-local value read for the last time: its register becomes the cell's
-                if self.home(src.0) == FastHome::Local && self.p.v_last_pos[src.0 as usize] == self.pos {
+                if self.home(src.0) == FastHome::Local && self.p.life[src.0 as usize].last_use == self.pos {
                     if let Some(r) = self.c.reg_of(src.0) {
                         self.c.claim(flt, r, cell, true);
                         return;
@@ -1451,7 +1497,7 @@ impl<'a> FastGen<'a> {
     }
 
     fn copy(&mut self, dst: VReg, src: VReg, size: u32) {
-        if size == 0 {
+        if size == 0 || self.p.same_frame_addr(dst, src) {
             return;
         }
         let mut av = 0;
@@ -1529,7 +1575,7 @@ impl<'a> FastGen<'a> {
     fn call(&mut self, c: &Callee, args: &[VReg], rets: &[VReg]) {
         self.flush_dirty();
         // the indirect target first: argument moves may overwrite its register
-        if let Callee::Indirect(v) = c {
+        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
             match self.mloc(*v) {
                 MLoc::R(r) => self.a.mov_rr(R11, r),
                 MLoc::M(o) => self.ld64(R11, o),
@@ -1578,9 +1624,9 @@ impl<'a> FastGen<'a> {
                 self.mov_reloc(R11, Reloc::Body(*id));
                 self.a.call_mem(R11, 0);
             }
-            Callee::Fn(id) => self.call_reloc(Reloc::Call(*id)),
-            Callee::Indirect(_) => self.a.call_r(R11),
-            Callee::Host(sym) => {
+            Callee::Fn(id) | Callee::CFn(id, _) => dispatch_branch(&mut self.a, &mut self.relocs, &mut self.apool, Reloc::Call(*id), false, self.slot_form),
+            Callee::Indirect(_) | Callee::CIndirect(..) => self.a.call_r(R11),
+            Callee::Host(sym) | Callee::CHost(sym, _) => {
                 if !self.near {
                     self.mov_reloc(R11, Reloc::Sym(*sym));
                 }
@@ -1595,6 +1641,12 @@ impl<'a> FastGen<'a> {
             _ => unreachable!("fast_emit: rejected by the plan"),
         }
         self.last_call_ret = self.a.pos();
+        if !self.f.dbg.is_empty() {
+            self.vars.calls.push((2 * self.pos, self.last_call_ret as u32));
+        }
+        if let Some(it) = crate::fast_emit::c_signature(c).and_then(|s| s.ret_narrow) {
+            self.a.extend(RAX, it.bits, it.signed);
+        }
         // every caller-saved register is the callee's now
         self.c.reset();
         let (mut ri, mut rf) = (0usize, 0u8);
@@ -1795,6 +1847,12 @@ impl<'a> FastGen<'a> {
         let mut av = 0;
         let ra = self.use_i(a, R10, &mut av);
         let rd = self.def_i(d, av);
+        if matches!(op, IOp::Div | IOp::Rem | IOp::MulHi) {
+            self.a.mov_ri(R11, k);
+            self.muldiv(op, it, rd, ra, R11);
+            self.fin_i(d, rd);
+            return;
+        }
         let w = it != U32;
         // d = a & 0xff / 0xffff / 0xffffffff: movzx / mov r32
         let mask_bits = match k {
@@ -2265,10 +2323,13 @@ impl<'a> FastGen<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "aarch64")))]
 mod tests {
     use super::*;
     use crate::fast_emit::tests::{fill, sroa_loop};
+
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    include!("tests/diff_fast.rs");
 
     fn base(name: &str) -> Func {
         let mut f = Func::new(name.into(), 0);
@@ -2278,15 +2339,23 @@ mod tests {
 
     /// Tier-1.5 code of `f` (it must be taken).
     fn fast(f: &Func, env: &Env) -> Compiled {
+        fast_under(f, env, Dispatch::Legacy)
+    }
+
+    fn fast_under(f: &Func, env: &Env, dispatch: Dispatch) -> Compiled {
         f.verify().unwrap();
-        try_compile(&Default::default(), f, env).expect("the fast path takes it")
+        try_compile(&Default::default(), f, env, dispatch).expect("the fast path takes it")
     }
 
     /// The regular baseline path's code of `f`.
     fn regular(f: &Func, env: &Env) -> Compiled {
+        regular_under(f, env, Dispatch::Legacy)
+    }
+
+    fn regular_under(f: &Func, env: &Env, dispatch: Dispatch) -> Compiled {
         let mut options = relax_session::Options::default();
         options.opt.push("-fastbase".into());
-        compile(&options, f, env).unwrap()
+        compile_dispatch(&options, f, env, None, dispatch).unwrap()
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2641,6 +2710,119 @@ mod tests {
             let data: Vec<u64> = (0..9).map(|k| k * 0x1_0000_0003).collect();
             for n in [0u64, 1, 9] {
                 assert_eq!(run_f(data.as_ptr(), n), run_r(data.as_ptr(), n), "the loop over {n} words");
+            }
+        }
+    }
+
+    /// f(a) = slot 3(a) + 1: a call the fast path takes, not in tail position
+    fn calls_slot() -> Func {
+        let mut f = base("calls_slot");
+        let a = f.vreg(Cls::I);
+        f.params.push(a);
+        f.rets.push(Cls::I);
+        let [r, k, s] = std::array::from_fn(|_| f.vreg(Cls::I));
+        fill(&mut f, vec![Inst::Call(Callee::Fn(3), vec![a], vec![r]), Inst::Iconst(k, 1), Inst::IBin(IOp::Add, U64, s, r, k)], Term::Ret(vec![s]));
+        f
+    }
+
+    /// Both emitters place a slot call as `Dispatch::slot_site` says: `call rel32` to the thunk,
+    /// byte for byte the legacy code, or (immutable code linked without veneers) `call [rip +
+    /// pool]` with the thunk's address in an aligned pool word.
+    #[test]
+    fn slot_call_projection_is_one_in_both_emitters() {
+        let f = calls_slot();
+        for near in [true, false] {
+            let env = Env { near, ..Env::standalone(true) };
+            let legacy = [fast(&f, &env), regular(&f, &env)];
+            for dispatch in [Dispatch::Legacy, Dispatch::Immutable] {
+                let bodies = [fast_under(&f, &env, dispatch), regular_under(&f, &env, dispatch)];
+                for (body, old) in bodies.iter().zip(&legacy) {
+                    let &[r] = &body.relocs[..] else { panic!("{dispatch:?} near {near}: one call to link, {:?}", body.relocs) };
+                    assert_eq!(r.target, Reloc::Call(3));
+                    let text = body.text_len as usize;
+                    match dispatch.slot_site(near) {
+                        DispatchForm::Rel32 => {
+                            assert_eq!((r.kind, body.code[r.at as usize - 1]), (RelocKind::X64Branch32, 0xe8));
+                            assert_eq!((&body.code, &body.relocs), (&old.code, &old.relocs), "{dispatch:?} near {near}: the legacy code");
+                        }
+                        DispatchForm::Pool => {
+                            assert_eq!(r.kind, RelocKind::Pool64);
+                            assert!(r.at as usize >= text && r.at % 8 == 0, "an aligned pool word after the code");
+                            let calls: Vec<_> = crate::asm::dis_x64::decode(&body.code[..text], 0).into_iter().filter(|i| i.mnem == "call").collect();
+                            assert_eq!(calls.len(), 1);
+                            assert_eq!((calls[0].ops.starts_with("qword ptr [rip"), calls[0].pc_ref), (true, Some(u64::from(r.at))), "call [rip + pool]");
+                        }
+                    }
+                }
+                let kinds = |c: &Compiled| c.relocs.iter().map(|r| (r.kind, r.target)).collect::<Vec<_>>();
+                assert_eq!(kinds(&bodies[0]), kinds(&bodies[1]), "{dispatch:?} near {near}: both emitters");
+            }
+        }
+    }
+
+    /// A slot call's rel32 links from `i32::MIN` to `i32::MAX` past the field's end and is refused
+    /// one byte beyond (where the embedder links a veneer); the pool form links at any distance.
+    #[test]
+    fn slot_call_rel32_endpoints_and_pool_fallback() {
+        let f = calls_slot();
+        let base = 0x7f00_0000_0000u64;
+        let rel32 = fast(&f, &Env { near: true, ..Env::standalone(true) });
+        let r = rel32.relocs[0];
+        let end = base + u64::from(r.at) + 4;
+        let (max, min) = (end + i32::MAX as u64, end - (1u64 << 31));
+        for (thunk, disp) in [(max, Some(i32::MAX)), (max + 1, None), (min, Some(i32::MIN)), (min - 1, None)] {
+            let mut code = rel32.code.clone();
+            assert_eq!(crate::rir::link(&mut code, base, &[r], &|_| thunk).is_ok(), disp.is_some(), "{thunk:#x}");
+            assert_eq!(DispatchForm::of(end, thunk) == DispatchForm::Rel32, disp.is_some());
+            if let Some(d) = disp {
+                assert_eq!(code[r.at as usize..r.at as usize + 4], d.to_le_bytes());
+            }
+        }
+        let pool = fast_under(&f, &Env::standalone(true), Dispatch::Immutable);
+        let r = pool.relocs[0];
+        for thunk in [max + 1, min - 1, 1 << 47] {
+            let mut code = pool.code.clone();
+            crate::rir::link(&mut code, base, &[r], &|_| thunk).unwrap();
+            assert_eq!(code[r.at as usize..r.at as usize + 8], thunk.to_le_bytes());
+        }
+    }
+
+    /// A slot call reaches the code its table word names through an immutable thunk, from both
+    /// emitters in both site forms; a store to the word retargets the next call.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn immutable_slot_call_runs_through_its_word() {
+        extern "sysv64" fn triple(a: u64) -> u64 { a * 3 }
+        extern "sysv64" fn quintuple(a: u64) -> u64 { a * 5 }
+        let callees: [(extern "sysv64" fn(u64) -> u64, u64); 2] = [(triple, 22), (quintuple, 36)];
+        let f = calls_slot();
+        let word = Box::new(std::sync::atomic::AtomicU64::new(0));
+        let (t, r) = immutable_thunk(Reloc::Slot(3), DispatchForm::Pool);
+        let mut thunk = t.to_vec();
+        crate::rir::link(&mut thunk, 0, &[r], &|_| &*word as *const _ as u64).unwrap();
+        let mapped = crate::exec::Code::new(&thunk).unwrap();
+        for near in [true, false] {
+            let env = Env { near, ..Env::standalone(true) };
+            for dispatch in [Dispatch::Legacy, Dispatch::Immutable] {
+                for body in [fast_under(&f, &env, dispatch), regular_under(&f, &env, dispatch)] {
+                    // Rel32: a copy of the thunk after the body (pc-relative); Pool: the mapped thunk
+                    let mut code = body.code.clone();
+                    let target = if dispatch.slot_site(near) == DispatchForm::Rel32 {
+                        code.resize(code.len().next_multiple_of(8), 0xcc);
+                        let at = code.len() as u64;
+                        code.extend_from_slice(&thunk);
+                        at
+                    } else {
+                        mapped.ptr() as u64
+                    };
+                    crate::rir::link(&mut code, 0, &body.relocs, &|_| target).unwrap();
+                    let code = crate::exec::Code::new(&code).unwrap();
+                    let run: extern "sysv64" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                    for (callee, expected) in callees {
+                        word.store(callee as usize as u64, std::sync::atomic::Ordering::Release);
+                        assert_eq!(run(7), expected, "{dispatch:?} near {near}");
+                    }
+                }
             }
         }
     }

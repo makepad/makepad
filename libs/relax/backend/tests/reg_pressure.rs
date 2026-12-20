@@ -3,7 +3,7 @@ use relax_backend::{regalloc::{self, Alloc, Loc, RegConfig}, rir::*};
 use relax_session::Options;
 
 #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
-#[path = "../../../../os/makepad_os/core/src/kernel_verify.rs"]
+#[path = "../../../../os/core/src/kernel_verify.rs"]
 pub mod kernel_verify;
 
 const WORD: Mem = Mem::Int(8, false);
@@ -115,8 +115,7 @@ mod arm {
         assert!(spills[1] < spills[0], "stack homes with the old and new pools: {spills:?}");
     }
 
-    #[test]
-    fn arm64_x8_clobbered_by_llsc_atomic_and_large_copy() {
+    fn atomic_copy_pressure() -> Func {
         let mut f = Func::new("atomic_copy_pressure".into(), 0);
         let (dst, src, n, fp) = (param(&mut f), param(&mut f), param(&mut f), param(&mut f));
         let (before, old, found) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
@@ -131,6 +130,45 @@ mod arm {
         f.rets.push(Cls::I);
         f.blocks[0].term = Term::Ret(vec![out]);
 
+        f
+    }
+
+    #[test]
+    fn arm64_target_lse_controls_emission_and_x8_clobbers_together() {
+        let f = atomic_copy_pressure();
+        let linux = "aarch64-unknown-linux-gnu";
+        let bare = "aarch64-unknown-none";
+        for (target, requested, lse) in [
+            (linux, None, arm64::lse_atomics()), (linux, Some(false), false), (linux, Some(true), true),
+            (bare, None, false), (bare, Some(false), false), (bare, Some(true), false),
+        ] {
+            let mut o = options(target);
+            o.cpu.arm_lse = requested;
+            assert_eq!(arm64::target_lse_atomics(&o), lse);
+            let clobbers = arm64::reg_config_for_func(&o, &f).clobbers.unwrap();
+            for inst in &f.blocks[0].insts {
+                if matches!(inst, Inst::AtomicRmw(..) | Inst::AtomicCas(..)) {
+                    assert_eq!(clobbers(&o, &f, inst) & (1 << 8) != 0, !lse, "{inst:?}");
+                }
+                if let Inst::AtomicRmw(_, m, order, d, a, v) = *inst {
+                    let nand = Inst::AtomicRmw(RmwOp::Nand, m, order, d, a, v);
+                    assert_ne!(clobbers(&o, &f, &nand) & (1 << 8), 0);
+                }
+            }
+            let body = arm64::compile(&o, &f, &arm64::Env::standalone(true)).unwrap();
+            let count = |mask: u32, op: u32| body.code[..body.text_len as usize].chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap())).filter(|w| w & mask == op).count();
+            // The fixture has one 64-bit fetch-add and one compare-exchange.
+            assert_eq!(count(0xffe0_fc00, 0xf8e0_0000), usize::from(lse), "ldaddal");
+            assert_eq!(count(0xffe0_fc00, 0xc8e0_fc00), usize::from(lse), "casal");
+            assert_eq!(count(0xffff_fc00, 0xc85f_fc00), 2 * usize::from(!lse), "ldaxr");
+            assert_eq!(count(0xffe0_fc00, 0xc800_fc00), 2 * usize::from(!lse), "stlxr");
+        }
+    }
+
+    #[test]
+    fn arm64_x8_clobbered_by_llsc_atomic_and_large_copy() {
+        let f = atomic_copy_pressure();
         let o = options("aarch64-unknown-none");
         let mut cfg = arm64::reg_config_for_func(&o, &f);
         // Force competition for x8 so missing clobbers cannot hide behind an idle GPR.

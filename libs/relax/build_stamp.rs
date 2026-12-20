@@ -166,7 +166,7 @@ pub fn graph(dir: &Path) -> Graph {
 pub(super) fn graph_with(dir: &Path, cargo: &str, target: &str, features: Option<&[String]>, scratch: &Path, units_file: Option<&Path>) -> Graph {
     let manifest = dir.join("Cargo.toml");
     let mut command = Command::new(cargo);
-    command.args(["metadata", "--format-version", "1", "--offline"]);
+    command.args(["metadata", "--format-version", "1", "--offline", "--all-features"]);
     if !target.is_empty() {
         command.args(["--filter-platform", target]);
     }

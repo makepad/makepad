@@ -87,27 +87,31 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("fn sigs ({})", u.tcx.signature_count()), u.tcx.signature_bytes() as u64));
     let (mut n_rir, mut rir, mut spec, mut pcm, mut names) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut history = 0u64;
-    let (mut copies, mut copy_hosts) = (0u64, 0u64);
-    let mut n_fns = 0u64;
+    let (a, b) = u.copy_index_bytes();
+    let (mut copies, mut copy_hosts) = (a as u64, b as u64);
+    history += copies + copy_hosts;
+    let (mut n_fns, mut n_meta, mut n_build) = (0u64, 0u64, 0u64);
     let (mut rir_by, mut rir_n) = ([0u64; 3], [0u64; 3]);
     let mut parts = [0u64; 4];
     let (mut n_extra, mut extra) = (0u64, 0u64);
     for f in u.fns.iter() {
         n_fns += 1;
+        n_meta += u64::from(f.meta.is_some());
         // the bodies a slot keeps beside its RIR (an O2 build's normal body, a baseline lowering)
-        for r in [&f.normal_rir, &f.lowering].into_iter().flatten() {
+        for r in [&f.meta().normal_rir, &f.meta().lowering].into_iter().flatten() {
             n_extra += 1;
             extra += rir_bytes(r);
         }
-        names += f.name.len() as u64;
-        pcm += f.pc_map.bytes() as u64;
-        if let Some(h) = &f.history {
-            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + vbytes(&h.inlined_into) + vbytes(&h.copy_hosts);
-            copies += vbytes(&h.inlined_into);
-            copy_hosts += vbytes(&h.copy_hosts);
+        names += f.name().len() as u64;
+        pcm += f.meta().pc_map.bytes() as u64;
+        if let Some(h) = &f.meta().history {
+            let [(_, a), (_, b)] = h.copy_storage();
+            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + (a + b) as u64;
+            copies += a as u64;
+            copy_hosts += b as u64;
             pcm += h.prev.iter().map(|p| p.2.bytes() as u64).sum::<u64>() + h.retired.iter().map(|p| p.2.bytes() as u64).sum::<u64>();
         }
-        if let Some(r) = &f.rir {
+        if let Some(r) = &f.meta().rir {
             n_rir += 1;
             let b = rir_bytes(r);
             let pp = rir_parts(r);
@@ -120,28 +124,28 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
             rir_by[k] += b;
             rir_n[k] += 1;
         }
-        if let Some(s) = &f.spec {
-            spec += std::mem::size_of::<crate::jit::SpecCode>() as u64 + vbytes(&s.code) + vbytes(&s.map) + vbytes(&s.relocs);
+        if let Some(s) = &f.meta().spec {
+            spec += std::mem::size_of::<crate::jit::SpecCode>() as u64 + vbytes(&s.code) + s.map.bytes() as u64 + vbytes(&s.relocs);
         }
     }
     // Per-slot placement: unit-lifetime data belongs in slots, apart from disposable RIR.
     {
-        let mut pl = [[0u64; 5]; 9];
+        let mut pl = [[0u64; 5]; 10];
         let mut put = |k: usize, p: *const u8, n: usize| {
             if n != 0 {
                 pl[k][crate::zone_alloc::placement(p)] += n as u64;
             }
         };
         for f in u.fns.iter() {
-            put(0, f.name.as_ptr(), f.name.len());
-            if let Some(p) = f.pc_map.own_ptr() {
-                put(1, p, f.pc_map.bytes());
+            put(0, f.name().as_ptr(), f.name().len());
+            if let Some(p) = f.meta().pc_map.own_ptr() {
+                put(1, p, f.meta().pc_map.bytes());
             }
-            if let Some(h) = &f.history {
+            if let Some(h) = &f.meta().history {
                 put(2, (&**h as *const crate::jit::SlotHistory).cast(), std::mem::size_of::<crate::jit::SlotHistory>());
                 put(2, h.prev.as_ptr().cast(), h.prev.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap, u32)>());
                 put(2, h.retired.as_ptr().cast(), h.retired.capacity() * std::mem::size_of::<(u64, u32, crate::jit::PcMap, u32)>());
-                put(2, h.inlined_into.as_ptr().cast(), h.inlined_into.capacity() * 4);
+                for (p, bytes) in h.copy_storage() { put(2, p, bytes); }
                 for x in h.prev.iter() {
                     if let Some(p) = x.2.own_ptr() { put(1, p, x.2.bytes()); }
                 }
@@ -149,28 +153,35 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
                     if let Some(p) = x.2.own_ptr() { put(1, p, x.2.bytes()); }
                 }
             }
-            if let Some(r) = &f.rir {
+            if let Some(r) = &f.meta().rir {
                 put(3, std::sync::Arc::as_ptr(r).cast(), rir_bytes(r) as usize);
             }
-            if let Some(sc) = &f.spec {
+            if let Some(sc) = &f.meta().spec {
                 put(4, (&**sc as *const crate::jit::SpecCode).cast(), std::mem::size_of::<crate::jit::SpecCode>());
                 put(4, sc.code.as_ptr(), sc.code.capacity());
-                put(4, sc.map.as_ptr().cast(), sc.map.capacity() * std::mem::size_of::<(u32, u64)>());
+                if let Some(p) = sc.map.own_ptr() { put(4, p, sc.map.bytes()); }
                 put(4, sc.relocs.as_ptr().cast(), sc.relocs.capacity() * std::mem::size_of::<relax_backend::rir::RelocAt>());
             }
-            match &f.key {
+            match f.key() {
                 crate::jit::FnKey::Inst(_, v) | crate::jit::FnKey::Shim(crate::jit::ShimInstance { args: v, .. }) => {
                     put(5, v.as_ptr().cast(), v.capacity() * std::mem::size_of::<relax_types::types::TyId>());
                 }
                 _ => {}
             }
-            put(6, f.calls.as_ptr().cast(), f.calls.len() * 4);
+            put(6, f.meta().calls.as_ptr().cast(), f.meta().calls.len() * 4);
             put(7, f.rir_refs().as_ptr().cast(), f.rir_refs().len() * 4);
-            if let Some(e) = &f.build_err {
+            if let Some(e) = &f.meta().build_err {
                 put(8, e.as_ptr(), e.len());
             }
+            if let Some(m) = &f.meta {
+                put(9, (&**m as *const crate::jit::FnCompilerMeta).cast(), std::mem::size_of::<crate::jit::FnCompilerMeta>());
+                if let Some(b) = &m.build {
+                    n_build += 1;
+                    put(9, (&**b as *const crate::jit::FnBuildState).cast(), std::mem::size_of::<crate::jit::FnBuildState>());
+                }
+            }
         }
-        for (k, name) in ["names", "pc maps", "histories", "RIR kept", "spec code", "keys (type args)", "calls", "RIR refs", "build errors"].iter().enumerate() {
+        for (k, name) in ["names", "pc maps", "histories", "RIR kept", "spec code", "keys (type args)", "calls", "RIR refs", "build errors", "compiler state"].iter().enumerate() {
             let mb = |b: u64| b as f64 / 1048576.0;
             out.push((format!("placement of slot {name}: compiler old {:.1} / compiler new {:.1} / burst {:.1} / other {:.1} / slots {:.1} MB", mb(pl[k][0]), mb(pl[k][1]), mb(pl[k][2]), mb(pl[k][3]), mb(pl[k][4])), pl[k].iter().sum()));
         }
@@ -183,6 +194,8 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
         }
     }
     out.push((format!("slots ({}; FnEntry)", n_fns), n_fns * std::mem::size_of::<crate::jit::FnEntry>() as u64));
+    out.push((format!("slot compiler state ({}; FnCompilerMeta)", n_meta), n_meta * std::mem::size_of::<crate::jit::FnCompilerMeta>() as u64));
+    out.push((format!("slot build state ({n_build}; FnBuildState)"), n_build * std::mem::size_of::<crate::jit::FnBuildState>() as u64));
     out.push(("slot names".to_string(), names));
     out.push(("slot histories".to_string(), history));
     out.push(("slot histories: of which copy records (inlined_into)".to_string(), copies));
@@ -192,14 +205,20 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     // debug tables the retained RIR carries
     let (mut n_vars, mut var_bytes, mut dbg_bytes) = (0u64, 0u64, 0u64);
     for f in u.fns.iter() {
-        let e = f.pc_map.entries();
-        let k = e.iter().position(|x| x.0 == relax_backend::dbgloc::PC_VARS);
-        if let Some(k) = k {
-            // its length entry, then its bytes as they are (PcMap::encode_to)
-            n_vars += 1;
-            var_bytes += relax_backend::dbgloc::varint_bytes(if k > 0 { e[k - 1] } else { (0, 0) }, &e[k..k + 1]) + e[k].1 as u32 as u64;
+        // Only owned maps contribute to the slot arena. Leave mapped
+        // diagnostics cold and stop before either debug payload.
+        if f.meta().pc_map.bytes() != 0 {
+            let mut prev = (0, 0);
+            f.meta().pc_map.each(|o, p| {
+                if o == relax_backend::dbgloc::PC_VARS {
+                    n_vars += 1;
+                    var_bytes += relax_backend::dbgloc::varint_bytes(prev, &[(o, p)]) + p as u32 as u64;
+                }
+                prev = (o, p);
+                o < relax_backend::dbgloc::PC_VARS
+            });
         }
-        if let Some(r) = &f.rir {
+        if let Some(r) = &f.meta().rir {
             dbg_bytes += vbytes(&r.dbg) + r.dbg.iter().map(|d| vbytes(&d.k) + match &d.loc { relax_backend::rir::DbgLoc::Regs(v) => vbytes(v), _ => 0 }).sum::<u64>();
         }
     }
@@ -239,10 +258,11 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     {
         let lists = |m: &crate::fxhash::HashMap<u32, Vec<u32>>| (m.capacity() * (std::mem::size_of::<(u32, Vec<u32>)>() + 1)) as u64 + m.values().map(vbytes).sum::<u64>();
         out.push((format!("unit body_deps ({} slots)", u.body_deps.len()), lists(&u.body_deps)));
-        let (inlined, nounwind, nocapture, files) = u.fact_deps.mem_bytes();
+        let deps = u.summary_deps();
+        let (inlined, nounwind, nocapture, files) = u.fact_deps.mem_bytes(deps);
         out.push((format!("unit fact_deps.inlined ({} slots)", u.fact_deps.inlined.len()), inlined as u64));
-        out.push((format!("unit fact_deps.nounwind ({} slots)", u.fact_deps.nounwind.len()), nounwind as u64));
-        out.push((format!("unit fact_deps.nocapture ({} slots)", u.fact_deps.nocapture.len()), nocapture as u64));
+        out.push((format!("unit fact_deps.nounwind ({} slots)", deps.nounwind.len()), nounwind as u64));
+        out.push((format!("unit fact_deps.nocapture ({} slots)", deps.nocapture.len()), nocapture as u64));
         out.push((format!("unit fact_deps.summary_file_hosts ({} files)", u.fact_deps.summary_file_hosts.len()), files as u64));
     }
     if std::env::var_os("RELAX_AST_STATS").is_some() {
@@ -332,11 +352,25 @@ pub fn rir_parts(f: &relax_backend::rir::Func) -> [u64; 4] {
 }
 
 pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
-    use relax_backend::rir::{Callee, DbgLoc, Inst, Term};
+    rir_storage(f, false)
+}
+
+/// A cache entry can become the last owner of a shared digest. Charge
+/// it at admission so other workers dropping their copies costs no space.
+pub(crate) fn rir_storage(f: &relax_backend::rir::Func, charge_shared: bool) -> u64 {
+    use relax_backend::rir::{Callee, CArg, CSig, DbgLoc, Inst, Term};
+    fn signature(s: &CSig) -> u64 {
+        let mut bytes = std::mem::size_of_val(s) as u64 + vbytes(&s.args);
+        for arg in &s.args {
+            if let CArg::Agg(agg) = arg { bytes += vbytes(&agg.fields); }
+        }
+        if let Some(ret) = &s.ret { bytes += vbytes(&ret.fields); }
+        bytes
+    }
     // a callee's own boxes (a foreign signature, an assembly block)
     fn callee(c: &Callee) -> u64 {
         match c {
-            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => std::mem::size_of_val(&**s) as u64 + vbytes(&s.args),
+            Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => signature(s),
             Callee::Asm(a) => std::mem::size_of_val(&**a) as u64 + vbytes(&a.code) + vbytes(&a.fixups) + vbytes(&a.ins) + vbytes(&a.outs),
             _ => 0,
         }
@@ -345,11 +379,11 @@ pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
     let mut b = std::mem::size_of::<relax_backend::rir::Func>() as u64 + f.name.capacity() as u64;
     b += vbytes(&f.blocks) + vbytes(&f.vregs) + vbytes(&f.slots) + vbytes(&f.params) + vbytes(&f.rets);
     b += vbytes(&f.noalias) + vbytes(&f.withheld_noalias) + vbytes(&f.deref) + vbytes(&f.sret_callees) + vbytes(&f.notes);
-    b += vbytes(&f.nocapture) + vbytes(&f.nounwind_inputs) + vbytes(&f.pending) + vbytes(&f.owned) + vbytes(&f.nonnull);
+    b += vbytes(&f.nocapture) + vbytes(&f.nounwind_inputs) + vbytes(&f.call_summaries) + vbytes(&f.pending) + vbytes(&f.owned) + vbytes(&f.nonnull);
     b += vbytes(&f.param_ints) + vbytes(&f.ranged) + vbytes(&f.inl) + vbytes(&f.inl_slots) + vbytes(&f.dbg) + vbytes(&f.halves);
     b += vbytes(&f.guard_calls) + vbytes(&f.unguarded_flags) + vbytes(&f.inl_digest) + vbytes(&f.inl_waits);
     if let Some(s) = &f.cabi {
-        b += std::mem::size_of_val(&**s) as u64 + vbytes(&s.args);
+        b += signature(s);
     }
     for (c, ..) in &f.nocapture {
         b += callee(c);
@@ -360,8 +394,7 @@ pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
             b += vbytes(v);
         }
     }
-    // a digest is shared by every body that took its body in: counted where only one holds it
-    if let Some(d) = f.digest.as_ref().filter(|d| std::sync::Arc::strong_count(d) == 1) {
+    if let Some(d) = f.digest.as_ref().filter(|d| charge_shared || std::sync::Arc::strong_count(d) == 1) {
         b += std::mem::size_of_val(&**d) as u64 + vbytes(&d.slots) + vbytes(&d.syms);
     }
     for blk in &f.blocks {
@@ -371,12 +404,16 @@ pub fn rir_bytes(f: &relax_backend::rir::Func) -> u64 {
                 b += vbytes(args) + vbytes(rets) + callee(c);
             }
         }
-        if let Term::Ret(v) = &blk.term {
-            b += vbytes(v);
+        match &blk.term {
+            Term::Ret(v) => b += vbytes(v),
+            Term::Switch(_, table) => {
+                b += std::mem::size_of_val(&**table) as u64 + vbytes(&table.targets) + vbytes(&table.succ);
+            }
+            _ => {}
         }
     }
     if let Some(l) = &f.lowering {
-        b += rir_bytes(l);
+        b += rir_storage(l, charge_shared);
     }
     b
 }
@@ -462,5 +499,13 @@ mod tests {
         let before = rir_bytes(&f);
         f.lowering = Some(std::sync::Arc::new(Func::new(String::new(), 0)));
         assert_eq!(rir_bytes(&f) - before, empty, "a carried lowering");
+        let before = rir_bytes(&f);
+        let digest = std::sync::Arc::new(relax_backend::rir::BodyDigest { raw: 0, slots: vec![1; 16], syms: vec![2; 4] });
+        f.digest = Some(digest.clone());
+        let charged = rir_storage(&f, true);
+        assert!(charged >= before + 20 * 4);
+        assert_eq!(rir_bytes(&f), before);
+        drop(digest);
+        assert_eq!(rir_bytes(&f), charged);
     }
 }

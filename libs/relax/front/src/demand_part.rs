@@ -448,7 +448,7 @@ impl MacroPart {
         // declaration order. Counting same-named definitions loses replacements
         // made by proc macros and can let an earlier generated macro shadow a
         // later authored declaration.
-        for defs in table.defs.values_mut() { defs.retain(|d| d.krate != krate); }
+        for defs in std::sync::Arc::make_mut(&mut table.defs).values_mut() { defs.retain(|d| d.krate != krate); }
         for def in &self.definitions {
             table.push(def.clone());
         }

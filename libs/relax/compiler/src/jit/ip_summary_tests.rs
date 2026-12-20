@@ -248,7 +248,7 @@ fn ip_summary_cross_crate_diff_and_relax_hints() {
         let (mix_sites, mix_looped) = call_blocks(&o3, mix_slot);
         assert_eq!(mix_sites, 1, "{case}: `mix` is of another crate: called, not inlined\n{}", o3.dump());
         assert!(unsafe { compile_tier1(up, hot) }, "{case}: hot_loop gets O3 code");
-        assert!(u.fns[hot as usize].o3.load(Ordering::Relaxed), "{case}: hot_loop runs O3 code");
+        assert!(u.fns[hot as usize].is_o3(Ordering::Relaxed), "{case}: hot_loop runs O3 code");
         run("O3 code");
         let deps = u.fact_deps.ip_summary_of(hot).to_vec();
         if on {
@@ -307,7 +307,7 @@ fn ip_summary_hot_reload_invalidates_and_rebuilds_caller() {
         let o3 = unsafe { export_o3_rir(up, caller) }.expect("caller's O3 RIR");
         assert_eq!(call_blocks(&o3, helper), (1, 0), "the pure `helper(seed)` is hoisted out of the loop\n{}", o3.dump());
         assert!(unsafe { compile_tier1(up, caller) }, "caller gets O3 code");
-        assert!(u.fns[caller as usize].o3.load(Ordering::Relaxed), "caller runs O3 code");
+        assert!(u.fns[caller as usize].is_o3(Ordering::Relaxed), "caller runs O3 code");
         assert!(u.ip_summaries.get(helper).is_some_and(|s| s.is_pure() && s.is_speculatable()), "helper: {:?}", u.ip_summaries.get(helper));
         assert!(u.fact_deps.ip_summary_of(caller).contains(&helper), "caller's code is on helper's summary: {:?}", u.fact_deps.ip_summary_of(caller));
         assert_eq!(run("O3 code"), 0);
@@ -377,12 +377,12 @@ fn ip_summary_hot_reload_trait_override_rebuilds_caller() {
             Inst::Call(Callee::Fn(c), ..) => Some(*c),
             _ => None,
         }).expect("caller calls the default `weight`");
-        assert!(u.fns[weight as usize].name.contains("weight"), "caller's callee: {}", u.fns[weight as usize].name);
+        assert!(u.fns[weight as usize].name().contains("weight"), "caller's callee: {}", u.fns[weight as usize].name());
         assert_eq!(call_blocks(&o3, weight), (1, 0), "the pure default `weight(seed)` is hoisted out of the loop\n{}", o3.dump());
         assert!(unsafe { compile_tier1(up, caller) }, "caller gets O3 code");
-        assert!(u.fns[caller as usize].o3.load(Ordering::Relaxed), "caller runs O3 code");
+        assert!(u.fns[caller as usize].is_o3(Ordering::Relaxed), "caller runs O3 code");
         assert!(u.fact_deps.ip_summary_of(caller).contains(&weight), "caller's code is on the default method's summary: {:?}", u.fact_deps.ip_summary_of(caller));
-        assert!(!u.fns[weight as usize].history().inlined_into.contains(&caller), "and holds no copy of it");
+        assert!(!u.copies_of(weight).contains(&caller), "and holds no copy of it");
         assert_eq!(run("O3 code"), 0);
 
         let lib = crate::vfs::normalize_path(&dir.0.join("app/src/lib.rs").to_string_lossy());
@@ -418,18 +418,18 @@ fn ip_summary_skips_unverified_and_sandbox_callees() {
             let u = &mut *up;
             let twins = (u.fn_id(FnKey::Sandbox(leaf)), u.fn_id(FnKey::Plain(leaf)));
             // (a twin holds the base slot's body)
-            let rir = u.fns[leaf as usize].rir.clone();
-            u.fns[twins.0 as usize].rir = rir.clone();
-            u.fns[twins.1 as usize].rir = rir;
+            let rir = u.fns[leaf as usize].meta().rir.clone();
+            u.fns[twins.0 as usize].meta_mut().rir = rir.clone();
+            u.fns[twins.1 as usize].meta_mut().rir = rir;
             twins
         });
-        assert!(u.fns[leaf as usize].rir.is_some(), "leaf has RIR to read");
+        assert!(u.fns[leaf as usize].meta().rir.is_some(), "leaf has RIR to read");
         let asks = [leaf, sandbox, plain];
-        u.fns[leaf as usize].unverified.store(true, Ordering::Relaxed);
+        u.fns[leaf as usize].set_unverified(true, Ordering::Relaxed);
         let (sums, deps, _) = unsafe { collect_ip_summaries(up, &asks) };
         assert!(sums.is_empty() && deps.is_empty(), "no verdict yet, and twins: no summary ({sums:?})");
         assert!(asks.iter().all(|&s| u.ip_summaries.get(s).is_none()), "nothing is kept for them");
-        u.fns[leaf as usize].unverified.store(false, Ordering::Relaxed);
+        u.fns[leaf as usize].set_unverified(false, Ordering::Relaxed);
         let (sums, deps, _) = unsafe { collect_ip_summaries(up, &asks) };
         assert_eq!(sums.iter().map(|x| x.0).collect::<Vec<_>>(), [leaf], "the verified body alone has a summary");
         assert!(sums[0].1.is_pure() && sums[0].1.is_speculatable(), "leaf: {:?}", sums[0].1);
@@ -528,17 +528,17 @@ pub fn run_into(io: *mut [u64; 3]) {
         // The baseline input skips the cold arm. Lower its callees without executing it.
         let (closure, trap) = crate::owner::call(crate::owner::Class::Program, || unsafe {
             build_rir_mode(up, decode, RirMode::Normal).unwrap();
-            let closure = u.fns.iter().position(|f| matches!(f.key, FnKey::Closure(_, _, parent) if parent == decode))
+            let closure = u.fns.iter().position(|f| matches!(*f.key(), FnKey::Closure(_, _, parent) if parent == decode))
                 .expect("decode's fallback closure") as u32;
             build_rir_mode(up, closure, RirMode::Normal).unwrap();
-            let trap = u.fns.iter().position(|f| matches!(f.key, FnKey::Inst(d, _) if u.prog.def(d).krate == u.core_crate && u.prog.name(d) == "unreachable_unchecked"))
+            let trap = u.fns.iter().position(|f| matches!(*f.key(), FnKey::Inst(d, _) if u.prog.def(d).krate == u.core_crate && u.prog.name(d) == "unreachable_unchecked"))
                 .expect("core::hint::unreachable_unchecked") as u32;
             build_rir_mode(up, trap, RirMode::Normal).unwrap();
             (closure, trap)
         });
         let (sums, _, _) = unsafe { collect_ip_summaries(up, &[trap, closure]) };
         for id in [trap, closure] {
-            let name = &u.fns[id as usize].name;
+            let name = u.fns[id as usize].name();
             let (_, s) = sums.iter().find(|(slot, _)| *slot == id).unwrap_or_else(|| panic!("missing summary for {name}"));
             assert!(!s.is_willreturn() && !s.is_speculatable(), "{name}: {s:?}");
         }
@@ -546,7 +546,7 @@ pub fn run_into(io: *mut [u64; 3]) {
         let (sites, looped) = call_blocks(&o3, closure);
         assert!(sites > 0 && sites == looped, "every fallback call must stay in the loop\n{}", o3.dump());
         assert!(unsafe { compile_tier1(up, entry) }, "install O3 for run_into");
-        assert!(u.fns[entry as usize].o3.load(Ordering::Relaxed), "run_into uses O3");
+        assert!(u.fns[entry as usize].is_o3(Ordering::Relaxed), "run_into uses O3");
         run(10, 20, "O3");
         run(0, 0, "O3");
         std::mem::forget(u);

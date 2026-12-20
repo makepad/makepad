@@ -379,24 +379,25 @@ pub(super) fn lay_out_stored_holders(u: &Unit, d: DefId, visible: &[bool]) -> Re
         // tables' lock held for that alone: what follows asks type queries, which can evaluate a
         // const by running its initializer, whose lazy compile installs code (index_code takes the
         // lock to write it: under this read, on this thread, it waited for good -- an app, 11-17)
-        let stored: Vec<u32> = {
+        let mut stored: Vec<u32> = {
             let code = u.code.read().unwrap_or_else(|e| e.into_inner());
-            u.fns.iter().enumerate().filter(|(_, f)| {
+            u.fns.iter().enumerate().filter(|(i, f)| {
                 let o = code.kind_of(f.code).origin;
-                o == origin::CACHE || o == origin::IMAGE || (o == origin::UNKNOWN && !f.history().inlined_into.is_empty())
+                o == origin::CACHE || o == origin::IMAGE || (o == origin::UNKNOWN && u.has_copies(*i as u32))
             }).map(|(i, _)| i as u32).collect()
         };
+        stored.extend(pool_holders(u));
         let mut done: crate::fxhash::HashSet<u32> = Default::default();
         for i in stored {
             // a closure's body is checked with its owner's
             let mut k = i;
-            while let FnKey::Closure(_, _, p) | FnKey::Sandbox(p) | FnKey::Plain(p) | FnKey::Ctfe(p) = u.fns[k as usize].key {
+            while let FnKey::Closure(_, _, p) | FnKey::Sandbox(p) | FnKey::Plain(p) | FnKey::Ctfe(p) = *u.fns[k as usize].key() {
                 k = p;
             }
             if !done.insert(k) {
                 continue;
             }
-            match &u.fns[k as usize].key {
+            match u.fns[k as usize].key() {
                 FnKey::Inst(fd, args) => {
                     types.extend(args.iter().copied());
                     let names = args.iter().any(|a| ty_holds(u, *a, &[d], 0));
@@ -733,15 +734,14 @@ pub(super) fn no_live_values(u: &Unit, d: DefId, s: &[DefId], visible: &[bool]) 
             return Some(format!("struct `{}` changed its layout, and `{}` may hold values of it in the old one -- restart the app", name, u.prog.def_path(n)));
         }
     }
-    let lowered = u.vtables.snapshot();
-    if let Some(&(src, _)) = lowered.keys().find(|(src, _)| held(*src)) {
+    let lowered = stored_vtables(u);
+    if let Some(&(src, _)) = lowered.values().find(|(src, _)| held(*src)) {
         return Some(format!("struct `{}` changed its layout, and the running code made trait objects of {}, which may hold values of it in the old one -- restart the app", name, object_type_name(u, src)));
     }
     // the vtables of code linked from the disk cache or placed from the startup image are not in
     // Unit::vtables: the code each one holds says whose it is (a warm session took a struct's
     // new layout while a trait object the stored code made held a value of it, 11-14)
-    let lowered: crate::fxhash::HashSet<u64> = lowered.values().copied().collect();
-    if let Some((a, n)) = u.syms.vtable_objs().into_iter().find(|(a, _)| !lowered.contains(a) && stored_vtable_holds(u, *a, s)) {
+    if let Some((a, n)) = u.syms.vtable_objs().into_iter().find(|(a, _)| !lowered.contains_key(a) && stored_vtable_holds(u, *a, s)) {
         let of = stored_vtable_type_name(u, a).unwrap_or_else(|| format!("`{}`", vtable_name_types(&n).map_or_else(|| n.clone(), |t| t.0)));
         return Some(format!("struct `{}` changed its layout, and the running code made trait objects of {}, which may hold values of it in the old one -- restart the app", name, of));
     }
@@ -769,7 +769,7 @@ pub(super) fn stored_vtable_holds(u: &Unit, a: u64, s: &[DefId]) -> bool {
     thunks.into_iter().any(|mut sl| {
         let mut owner = false;
         loop {
-            match &u.fns[sl as usize].key {
+            match u.fns[sl as usize].key() {
                 FnKey::Closure(_, _, p) => {
                     owner = true;
                     sl = *p;
@@ -932,9 +932,9 @@ pub(super) fn enum_numbers_read(u: &Unit, d: DefId, versions: &[(crate::program:
     };
     let moves = if positions_move { "a variant added before running ones moves their positions and discriminants" } else { "a discriminant written out may change" };
     let mut seen: crate::fxhash::HashSet<(DefId, bool)> = Default::default();
-    for f in u.fns.iter() {
-        let FnKey::Inst(fd, args) = &f.key else { continue };
-        if !(f.compiled || f.rir.is_some() || !f.history().inlined_into.is_empty()) {
+    for (i, f) in u.fns.iter().enumerate() {
+        let FnKey::Inst(fd, args) = f.key() else { continue };
+        if !(f.is_compiled() || f.meta().rir.is_some() || u.has_copies(i as u32)) {
             continue;
         }
         let fd = *fd;

@@ -258,14 +258,14 @@ pub mod detect {
         let fma = avx && p.ecx & (1 << 12) != 0;
         let f16c = avx && p.ecx & (1 << 29) != 0;
         // Rust's AVX-512 target feature also implies FMA and F16C.
-        //
-        // Relax's asm! / global_asm! assembler (backend/src/asm/x64.rs) has no EVEX encoding, so
-        // an AVX-512 kernel that names zmm registers fails when it is assembled at run time. Crates
-        // that choose kernels by `is_x86_feature_detected!` would choose exactly those, so the
-        // AVX-512 features report what code run here can execute, not what the CPU has: none
-        // until the assembler encodes EVEX (relax PR #114).
-        const ASM_ENCODES_EVEX: bool = false;
-        let avx512 = ASM_ENCODES_EVEX && avx && xcr0 & 0xe0 == 0xe0 && fma && f16c;
+        let avx512 = avx && xcr0 & 0xe0 == 0xe0 && fma && f16c;
+        // The AVX-512 features report what code run here can execute, not just what the CPU has
+        // (relax PR #114): crates choose kernels by `is_x86_feature_detected!`, and an `asm!` one
+        // is assembled by Relax (backend/src/asm/x64.rs) when it first runs. That assembler
+        // encodes the F, VL, BW, DQ, VBMI and VBMI2 EVEX forms; CD, IFMA, VNNI, BITALG,
+        // VPOPCNTDQ, BF16, FP16, ER, PF and VP2INTERSECT report absent until it encodes theirs.
+        const ASM_ENCODES_AVX512_EXTENSIONS: bool = false;
+        let avx512_ext = ASM_ENCODES_AVX512_EXTENSIONS && avx512;
         // Intel SKL052: affected non-AVX chips falsely advertise BMI1/BMI2.
         let intel = root.ebx == 0x756e6547 && root.edx == 0x49656e69 && root.ecx == 0x6c65746e;
         // SSE4a and TBM: AMD and Hygon only ("AuthenticAMD", "HygonGenuine")
@@ -294,9 +294,9 @@ pub mod detect {
             | bit(Feature::Avx512bw, avx512 && e.ebx & (1 << 30) != 0)
             | bit(Feature::Avx512vl, avx512 && e.ebx & (1 << 31) != 0)
             | bit(Feature::Avx512dq, avx512 && e.ebx & (1 << 17) != 0)
-            | bit(Feature::Avx512cd, avx512 && e.ebx & (1 << 28) != 0)
-            | bit(Feature::Avx512bf16, avx512 && e1.eax & (1 << 5) != 0)
-            | bit(Feature::Avx512fp16, avx512 && e.edx & (1 << 23) != 0)
+            | bit(Feature::Avx512cd, avx512_ext && e.ebx & (1 << 28) != 0)
+            | bit(Feature::Avx512bf16, avx512_ext && e1.eax & (1 << 5) != 0)
+            | bit(Feature::Avx512fp16, avx512_ext && e.edx & (1 << 23) != 0)
             | bit(Feature::Vpclmulqdq, avx && e.ecx & (1 << 10) != 0)
             | bit(Feature::Cmpxchg16b, p.ecx & (1 << 13) != 0)
             | bit(Feature::Movbe, p.ecx & (1 << 22) != 0)
@@ -308,12 +308,12 @@ pub mod detect {
             // std_detect x86.rs: leaf 7 ecx / ebx and leaf 7.1 eax (chacha20 / aes / curve25519 backends)
             | bit(Feature::Vaes, avx && e.ecx & (1 << 9) != 0)
             | bit(Feature::Gfni, e.ecx & (1 << 8) != 0)
-            | bit(Feature::Avx512ifma, avx512 && e.ebx & (1 << 21) != 0)
+            | bit(Feature::Avx512ifma, avx512_ext && e.ebx & (1 << 21) != 0)
             | bit(Feature::Avx512vbmi, avx512 && e.ecx & (1 << 1) != 0)
             | bit(Feature::Avx512vbmi2, avx512 && e.ecx & (1 << 6) != 0)
-            | bit(Feature::Avx512vnni, avx512 && e.ecx & (1 << 11) != 0)
-            | bit(Feature::Avx512bitalg, avx512 && e.ecx & (1 << 12) != 0)
-            | bit(Feature::Avx512vpopcntdq, avx512 && e.ecx & (1 << 14) != 0)
+            | bit(Feature::Avx512vnni, avx512_ext && e.ecx & (1 << 11) != 0)
+            | bit(Feature::Avx512bitalg, avx512_ext && e.ecx & (1 << 12) != 0)
+            | bit(Feature::Avx512vpopcntdq, avx512_ext && e.ecx & (1 << 14) != 0)
             | bit(Feature::Avxvnni, avx && e1.eax & (1 << 4) != 0)
             | bit(Feature::Tsc, p.edx & (1 << 4) != 0)
             | bit(Feature::Mmx, p.edx & (1 << 23) != 0)
@@ -333,9 +333,9 @@ pub mod detect {
             | bit(Feature::Avxvnniint8, avx_state && e1.edx & (1 << 4) != 0)
             | bit(Feature::Avxneconvert, avx_state && e1.edx & (1 << 5) != 0)
             | bit(Feature::Avxvnniint16, avx_state && e1.edx & (1 << 10) != 0)
-            | bit(Feature::Avx512er, avx512 && e.ebx & (1 << 27) != 0)
-            | bit(Feature::Avx512pf, avx512 && e.ebx & (1 << 26) != 0)
-            | bit(Feature::Avx512vp2intersect, avx512 && e.edx & (1 << 8) != 0)
+            | bit(Feature::Avx512er, avx512_ext && e.ebx & (1 << 27) != 0)
+            | bit(Feature::Avx512pf, avx512_ext && e.ebx & (1 << 26) != 0)
+            | bit(Feature::Avx512vp2intersect, avx512_ext && e.edx & (1 << 8) != 0)
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))]

@@ -57,11 +57,11 @@ pub struct Host {
     pub provenance: Option<&'static str>,
     /// once, before anything else (the compute crate's kernel store)
     pub init: fn(),
-    /// before a session is made: registers the provided crates and the main-thread run host
+    /// registers the provided crates, including for a headless compiler session
     pub provide: fn(),
     /// the HAL's host and the main-thread run host (the window, the run's end) without the
     /// provided crates, before the program's source is had: an app's start opens its window
-    /// first (`provide` registers them too)
+    /// first
     pub run_host: fn(),
     /// how much the JIT compiles ahead of the program's calls when neither `--ahead=` nor
     /// RELAX_AHEAD says (jit::AheadPolicy): the entry point's default
@@ -361,6 +361,7 @@ fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
 
 /// The runner on this process's command line, with `host` added.
 pub fn main(host: &'static Host) {
+    raise_open_file_limit();
     // a package binary above a test's deps/ (Windows): its run, with the environment its .cmd
     // would give it, before anything reads the environment
     let bin = relax_compiler::selfexe::bin_start(&relax_compiler::os::proc::args_bytes());
@@ -456,8 +457,6 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
         let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
         let _ = rx.recv_timeout(std::time::Duration::ZERO);
     }
-    // the boot thread compiles: its allocations go to the compiler arena (JIT calls switch back)
-    let _phase = relax_compiler::zone_alloc::compiler();
     relax_compiler::clock::mark_process_start();
     // A build script's CARGO / RUSTC calls are answered before normal loader commands.
     if cargo::dispatch(&raw_args) || relax_compiler::relax_as_rustc() {
@@ -488,6 +487,13 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
             eprintln!("relax: {e}");
             std::process::exit(2);
         }
+    };
+    // The host keeps the invocation and session across live restarts. A checkout
+    // run enters the compiler arena in cmd_run_inner only on a pool miss.
+    let _phase = if raw_args.get(1).is_some_and(|word| word == b"run" || word == b"precompile") {
+        relax_compiler::zone_alloc::kept()
+    } else {
+        relax_compiler::zone_alloc::compiler()
     };
     // a run that can restart becomes the child of this process, which waits: Windows has no exec,
     // and on macOS an exec keeps a pid the window server has marked as exiting (restart_parent.rs)
@@ -631,16 +637,18 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
         _ => {}
     }
     // The provided crates register while the session is made (neither reads the other's).
-    // The main-thread run host first: `provided` registers it too, and the preflight below asks
-    // for it.
-    (host().run_host)();
+    // A precompile needs the same provided ABI but must leave the HAL uninitialized.
+    let loader_ms = relax_compiler::clock::ms_since_process_start();
+    if args.get(1).map(String::as_str) != Some("precompile") {
+        (host().run_host)();
+    }
     let sess = std::thread::scope(|s| {
         let prov = s.spawn(provided);
         let sess = relax_compiler::session_from_env(&args);
         prov.join().unwrap();
         sess
     });
-    let sess = match sess {
+    let mut sess = match sess {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
@@ -650,18 +658,45 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
     // `run <package>` in a checkout: the package's run-env (the program's values; neither the
     // session nor the unit graph reads them). The boot's unit graph, resolved once the provided
     // crates are registered (feature unification reads them), names the package's folder.
-    if args.get(1).map(String::as_str) == Some("run") {
-        if let Some(pkg) = run_package(&args[2..]) {
-            let applied = match relax_compiler::run::preflight_hosted(&sess, &args[2..]) {
-                Some(dir) => apply_run_env_dir(&dir, &pkg),
+    if matches!(args.get(1).map(String::as_str), Some("run" | "precompile")) {
+        if let Some(index) = run_package(&args[2..]) {
+            let pkg = &args[2 + index];
+            if args[1] == "run" {
+                if let Err(e) = prepare_o3(&sess, &args[2..], index) {
+                    // The run can still compile on demand. Keep --ahead, but
+                    // don't make the first frame pay for each O3 build.
+                    eprintln!("relax: {e}, starting with tiered compilation");
+                    let mut runtime = sess.runtime.clone();
+                    runtime.o3_only = false;
+                    sess = std::sync::Arc::new(relax_compiler::Session { options: sess.options.clone(), runtime });
+                    let mut end = index + 2;
+                    let mut pos = 2;
+                    while pos < end {
+                        if raw_args[pos] == b"--o3-only" {
+                            raw_args.remove(pos);
+                            end -= 1;
+                        } else { pos += run_option_len(&raw_args[pos]); }
+                    }
+                    relax_compiler::os::proc::set_args(raw_args);
+                }
+            }
+            let session_ms = relax_compiler::clock::ms_since_process_start();
+            let preflight = if args[1] == "run" { relax_compiler::run::preflight_hosted(&sess, &args[2..]) } else { None };
+            let applied = match preflight {
+                Some(dir) => apply_run_env_dir(&dir, pkg),
                 None => match std::env::current_dir() {
-                    Ok(cwd) => apply_run_env(&cwd.display().to_string(), &pkg),
+                    Ok(cwd) => apply_run_env(&cwd.display().to_string(), pkg),
                     Err(_) => Ok(()),
                 },
             };
             if let Err(e) = applied {
                 eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
                 std::process::exit(2);
+            }
+            if sess.options.verbose && std::env::var_os("RELAX_JIT_OBS").is_some()
+                && !args.iter().take_while(|a| a.as_str() != "--").any(|a| matches!(a.as_str(), "--silent" | "--json")) {
+                eprintln!("relax pool: runner at ms loader={loader_ms:.1} session={session_ms:.1} preflight={:.1}",
+                    relax_compiler::clock::ms_since_process_start());
             }
         }
     }
@@ -695,26 +730,78 @@ fn take_privileged(raw: &mut Vec<Vec<u8>>) -> bool {
                 raw.remove(i);
                 return true;
             }
-            b"--units" | b"--report-to" | b"--entry" | b"--boundary" | b"--run-dir" | b"--workspace-dir" | b"--cfg" => i += 2,
-            w if w.starts_with(b"--") => i += 1,
+            w if w.starts_with(b"--") => i += run_option_len(w),
             _ => return false,
         }
     }
     false
 }
 
-/// The package a `run` names: the first word after its options (and their values).
-fn run_package(words: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i].as_str();
-        match w {
-            "--units" | "--report-to" | "--entry" | "--boundary" | "--run-dir" | "--workspace-dir" | "--cfg" => i += 2,
-            _ if w.starts_with("--") => i += 1,
-            _ => return Some(w.to_string()),
+/// A cold O3-only checkout uses the same parallel walk, checkpointing and
+/// progress stream as an explicit precompile. A separate loader owns that
+/// pass's compiler arena, signals and threads. The app starts only here.
+fn prepare_o3(sess: &std::sync::Arc<relax_compiler::Session>, words: &[String], index: usize) -> Result<(), String> {
+    let options = || run_options(&words[..index]);
+    if !(sess.runtime.o3_only || options().any(|o| o[0] == "--o3-only"))
+        || !(sess.runtime.ahead_o3 || options().any(|o| o[0] == "--ahead")) {
+        return Ok(());
+    }
+    let mut workspace = relax_compiler::run::workspace_dir();
+    let mut flags = Vec::new();
+    let mut args: Vec<&String> = Vec::new();
+    for option in options() {
+        match option[0].as_str() {
+            "--units" | "--entry" | "--exports" | "--harness" | "--plain-test" | "--check" | "--watch"
+                | "--selftest" | "--profile" | "--live" | "--self-exec" | "--allow-c" => return Ok(()),
+            "--unattended" | "--no-live" | "--quit-after-present" => continue,
+            "--workspace-dir" => workspace.clone_from(&option[1]),
+            "--offline" | "--frozen" => flags.push(option[0].clone()),
+            _ => {}
+        }
+        args.extend(option);
+    }
+    let end = words[index..].iter().position(|a| a == "--").map_or(words.len(), |i| index + i);
+    if index == end { return Ok(()); }
+    let mut rest = words[index + 1..end].iter();
+    while let Some(w) = rest.next() {
+        match w.as_str() {
+            "--domain" => return Ok(()),
+            "--cfg" => { rest.next(); }
+            _ if w.starts_with("--cfg=") => {}
+            _ => flags.push(w.clone()),
         }
     }
-    None
+    if !relax_compiler::jit::needs_o3_precompile(sess, &workspace, &words[index], &flags)? { return Ok(()); }
+    let loader = loader_exe().ok_or("cannot locate the running loader for O3 compilation")?;
+    let status = std::process::Command::new(loader).arg("precompile")
+        .args(args)
+        .args(&words[index..end]).env_remove("MAKEPAD_FORCE_PRECOMPILE")
+        .status().map_err(|e| format!("cannot start O3 precompile: {e}"))?;
+    if !status.success() { return Err(format!("O3 precompile failed ({status})")); }
+    Ok(())
+}
+
+fn run_option_len(word: &[u8]) -> usize {
+    match word {
+        b"--units" | b"--report-to" | b"--entry" | b"--boundary" | b"--run-dir" | b"--workspace-dir" | b"--cfg"
+            | b"--known-refused" | b"--subject" | b"--profile" | b"--harness-restart" => 2,
+        _ => 1,
+    }
+}
+
+/// Keep each option with its value, even when that value looks like a switch.
+fn run_options(mut words: &[String]) -> impl Iterator<Item = &[String]> {
+    std::iter::from_fn(move || {
+        let w = words.first().filter(|w| w.starts_with("--"))?;
+        let (option, tail) = words.split_at(run_option_len(w.as_bytes()).min(words.len()));
+        words = tail;
+        Some(option)
+    })
+}
+
+fn run_package(words: &[String]) -> Option<usize> {
+    let index = run_options(words).map(|o| o.len()).sum::<usize>();
+    (index < words.len()).then_some(index)
 }
 
 /// The package's `[package.metadata.relax.run-env]` (resolve::run_env), for every way it is run
@@ -851,8 +938,7 @@ fn run_src(words: &[String]) -> i32 {
                 i += 2;
                 continue;
             }
-            "--units" | "--report-to" | "--entry" | "--boundary" | "--run-dir" | "--workspace-dir" | "--cfg" => 2,
-            _ => 1,
+            w => run_option_len(w.as_bytes()),
         };
         opts.extend(words[i..(i + n).min(words.len())].iter().cloned());
         i += n;
@@ -999,6 +1085,7 @@ fn session(opts: Vec<String>, rest: Vec<String>) -> Result<(std::sync::Arc<relax
         let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
         let _ = rx.recv_timeout(std::time::Duration::ZERO);
     }
+    (host().run_host)();
     provided();
     let mut a = opts;
     a.extend(rest);
@@ -1007,3 +1094,79 @@ fn session(opts: Vec<String>, rest: Vec<String>) -> Result<(std::sync::Arc<relax
     let sess = relax_compiler::session_from_env(&invocation)?;
     Ok((sess, a, invocation))
 }
+
+/// Lifts this process's soft open-file limit before Relax opens cache pack/index files.
+/// On macOS, LaunchServices starts GUI app bundles (such as Makepad.app Runner and the apps it
+/// spawns) with a soft limit of 256 while `rlim_max` is `RLIM_INFINITY`, so apps that hold
+/// PoolV2 packs, Metal caches, fonts and sockets hit `EMFILE` immediately unless raised.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn raise_open_file_limit() {
+    #[cfg(target_os = "macos")]
+    type Rlim = u64;
+    #[cfg(not(target_os = "macos"))]
+    type Rlim = std::ffi::c_ulong;
+    #[repr(C)]
+    struct Rlimit { current: Rlim, max: Rlim }
+    extern "C" {
+        fn getrlimit(resource: std::ffi::c_int, limit: *mut Rlimit) -> std::ffi::c_int;
+        fn setrlimit(resource: std::ffi::c_int, limit: *const Rlimit) -> std::ffi::c_int;
+    }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: std::ffi::c_int = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_NOFILE: std::ffi::c_int = 7;
+
+    let mut limit = Rlimit { current: 0, max: 0 };
+    // SAFETY: `limit` is a valid writable `rlimit` struct for `getrlimit(RLIMIT_NOFILE, ...)`.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 { return; }
+
+    #[cfg(target_os = "macos")]
+    let target = {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut max_per_proc: std::ffi::c_int = 0;
+        let mut len = std::mem::size_of::<std::ffi::c_int>();
+        // SAFETY: `kern.maxfilesperproc` is NUL-terminated and `max_per_proc` matches `len`.
+        let cap = if unsafe {
+            sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut max_per_proc as *mut std::ffi::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0 && max_per_proc > 0 {
+            max_per_proc as Rlim
+        } else {
+            10240
+        };
+        limit.max.min(cap)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let target = limit.max;
+
+    if limit.current >= target { return; }
+    let raised = Rlimit { current: target, max: limit.max };
+    // SAFETY: `raised` is a valid `rlimit` struct with `current <= max`.
+    if unsafe { setrlimit(RLIMIT_NOFILE, &raised) } != 0 {
+        #[cfg(target_os = "macos")]
+        {
+            let fallback = limit.max.min(10240);
+            if fallback > limit.current && fallback < target {
+                let low = Rlimit { current: fallback, max: limit.max };
+                // SAFETY: `low` is a valid `rlimit` struct with `current <= max`.
+                let _ = unsafe { setrlimit(RLIMIT_NOFILE, &low) };
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn raise_open_file_limit() {}

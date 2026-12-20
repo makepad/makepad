@@ -3,7 +3,7 @@
 use super::dossier::{extract_asm_block, OptDossier};
 use super::hard_cache::{HardCacheEntry, SuperoptProvenance, ENTRY_VERSION};
 use super::key::{compute_superopt_key, SuperoptKey};
-use super::verify::{verify_and_bench_candidate, TestCase, VerifyConfig, VerifyFailure};
+use super::verify::{verify_and_bench_with_rir, TestCase, VerifyConfig, VerifyFailure};
 
 /// Whatever writes candidates: a model behind a command line, a test's script, a person.
 pub trait SuperoptOracle: Send + Sync {
@@ -105,7 +105,7 @@ impl SuperoptOracle for CliOracle {
             }
         };
         let _ = std::fs::remove_file(&file);
-        extract_asm_block(&answer?)
+        answer
     }
 }
 
@@ -116,39 +116,105 @@ impl OptDossier {
     }
 }
 
+/// One round of the oracle dialogue. Timings are present even for a rejected slowdown.
+#[derive(Clone, Debug)]
+pub struct AttemptSummary {
+    pub round: u32,
+    pub outcome: String,
+    pub speedup_x: Option<f64>,
+    pub ns: Option<f64>,
+    pub note: String,
+}
+
 /// The repair loop's settings.
 #[derive(Clone, Debug)]
 pub struct RepairConfig {
     pub verify: VerifyConfig,
     /// rounds after the first one in which the oracle gets its last refusal back
     pub max_repair_rounds: u32,
+    pub refine_rounds: u32,
+    /// Optional destination for discoveries from verified wins.
+    pub dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RepairConfig {
     fn default() -> Self {
-        RepairConfig { verify: VerifyConfig::default(), max_repair_rounds: 3 }
+        RepairConfig { verify: VerifyConfig::default(), max_repair_rounds: 3, refine_rounds: 1, dir: None }
     }
 }
 
 /// Asks `oracle` for a replacement of `baseline_fn` (callable by `dossier.abi`) and verifies it
 /// on `cases`; a refusal goes back to the oracle, for up to `max_repair_rounds` more rounds.
-/// The first candidate through every gate becomes a hard-cache entry (not stored here). Err:
+/// The fastest candidate through every gate becomes a hard-cache entry (not stored here). Err:
 /// every round's refusal, in order.
 pub fn superopt_with_repair(oracle: &dyn SuperoptOracle, dossier: &OptDossier, baseline_fn: u64, cases: &[TestCase], sym_addrs: &[u64], cfg: &RepairConfig) -> Result<HardCacheEntry, Vec<VerifyFailure>> {
-    let mut failures: Vec<VerifyFailure> = Vec::new();
-    for _round in 0..=cfg.max_repair_rounds {
-        let answer = match oracle.optimize(dossier, failures.last()) {
-            Ok(a) => a,
-            Err(e) => {
-                failures.push(VerifyFailure::Oracle(e));
-                continue;
+    repair(oracle, dossier, baseline_fn, cases, sym_addrs, cfg, None)
+}
+
+pub(super) fn repair(
+    oracle: &dyn SuperoptOracle,
+    dossier: &OptDossier,
+    baseline_fn: u64,
+    cases: &[TestCase],
+    sym_addrs: &[u64],
+    cfg: &RepairConfig,
+    live: Option<&std::sync::Mutex<bool>>,
+) -> Result<HardCacheEntry, Vec<VerifyFailure>> {
+    let mut failures = Vec::new();
+    let mut best: Option<(HardCacheEntry, f64)> = None;
+    let mut dossier = dossier.clone();
+    // The policy in the key must be precisely the one used for comparison.
+    let verify = VerifyConfig { float_policy: dossier.float_policy, ..cfg.verify.clone() };
+    let retired = || VerifyFailure::Unsupported("the baseline's run ended".to_string());
+    let borrow = || live.map(|run| run.lock().unwrap_or_else(|e| e.into_inner()));
+    {
+        let guard = borrow();
+        if guard.as_deref() == Some(&false) { return Err(vec![retired()]); }
+        super::verify::profile(&mut dossier, baseline_fn, cases, &verify).map_err(|e| vec![e])?;
+    }
+    let mut remaining = cfg.refine_rounds;
+    let mut round = 0u32;
+    loop {
+        if best.is_some() {
+            if remaining == 0 { break; }
+            remaining -= 1;
+        } else if round > cfg.max_repair_rounds {
+            break;
+        }
+        if borrow().as_deref() == Some(&false) {
+            failures.push(retired());
+            break;
+        }
+        round = round.saturating_add(1);
+        let feedback = if best.is_none() { failures.last() } else { None };
+        let answer = oracle.optimize(&dossier, feedback);
+        let guard = borrow();
+        if guard.as_deref() == Some(&false) {
+            failures.push(retired());
+            break;
+        }
+        let mut asm = String::new();
+        let verified = match &answer {
+            Ok(reply) => {
+                asm = extract_asm_block(reply).unwrap_or_else(|_| reply.clone());
+                verify_and_bench_with_rir(&asm, &dossier.abi, baseline_fn, dossier.baseline_rir.as_deref(), cases, sym_addrs, &verify)
             }
+            Err(e) => Err(VerifyFailure::Oracle(e.clone())),
         };
-        let asm = extract_asm_block(&answer).unwrap_or(answer);
-        match verify_and_bench_candidate(&asm, &dossier.abi, baseline_fn, cases, sym_addrs, &cfg.verify) {
+        drop(guard);
+        let strategy = asm.lines().map(str::trim).filter(|l| !l.is_empty()).take(6).collect::<Vec<_>>().join(" / ");
+        match verified {
             Ok(v) => {
+                let previous = best.as_ref().map(|(_, ns)| *ns);
+                let faster = previous.is_none_or(|ns| v.opt_ns < ns);
+                dossier.attempts.push(AttemptSummary {
+                    round, outcome: if faster { "new best" } else { "regressed" }.into(),
+                    speedup_x: Some(v.speedup_x), ns: Some(v.opt_ns), note: strategy,
+                });
+                if !faster { break; }
+                dossier.best_asm = Some(asm.clone());
                 let key = dossier.key();
-                return Ok(HardCacheEntry {
+                let entry = HardCacheEntry {
                     version: ENTRY_VERSION,
                     key,
                     fn_name: dossier.canonical_fn.clone(),
@@ -169,16 +235,30 @@ pub fn superopt_with_repair(oracle: &dyn SuperoptOracle, dossier: &OptDossier, b
                         verify_seed: v.seed,
                         pgo_calls: dossier.hot_calls,
                         float_policy: dossier.float_policy,
+                        verify_level: v.verify_level,
                     },
+                };
+                if let (Some(dir), Ok(reply)) = (&cfg.dir, answer) {
+                    if v.speedup_x > 1.0 {
+                        super::rules::record_verified(dir, &reply, &entry);
+                    }
+                }
+                best = Some((entry, v.opt_ns));
+                if previous.is_some_and(|ns| v.opt_ns > ns * 0.95) { break; }
+            }
+            Err(f) => {
+                let (ns, speedup_x) = match &f {
+                    VerifyFailure::SpeedupTooLow { opt_ns, speedup_x, .. } => (Some(*opt_ns), Some(*speedup_x)),
+                    _ => (None, None),
+                };
+                dossier.attempts.push(AttemptSummary {
+                    round, outcome: "refused".into(), ns, speedup_x, note: format!("{} {}", f, strategy),
                 });
-            }
-            // not the candidate's fault: another round cannot help
-            Err(f @ (VerifyFailure::Unsupported(_) | VerifyFailure::BaselineFault { .. })) => {
+                let stop = best.is_some() || matches!(f, VerifyFailure::Unsupported(_) | VerifyFailure::BaselineFault { .. });
                 failures.push(f);
-                return Err(failures);
+                if stop { break; }
             }
-            Err(f) => failures.push(f),
         }
     }
-    Err(failures)
+    best.map(|(entry, _)| entry).ok_or(failures)
 }

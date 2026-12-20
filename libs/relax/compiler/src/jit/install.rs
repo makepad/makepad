@@ -1,9 +1,312 @@
 //! Linking cached code and installing compiled code into slots; build errors and verdict bookkeeping.
 
 use super::*;
+use std::borrow::Cow;
+
+impl Unit {
+    /// Reserve an unpublished pool namespace, including the permanent entry
+    /// wrappers. The linker can do this before attaching a cache or a front.
+    /// On failure discard the private Unit. Never convert a live legacy table.
+    pub fn new_pool_slots(&mut self, names: &[&str], cancel: &dyn relax_pool_wire::Cancel) -> Result<u32, String> {
+        use relax_backend::rir::SlotTable;
+        if self.staging || self.prog.ptr_bytes != 8 || self.prog.session.options.no_codegen
+            || self.slots.has_callable_hook() || self.cache.is_some() && self.pool_backend() != crate::cache::PoolBackendMode::PoolV2
+        {
+            return Err("unsupported pool slot configuration".into());
+        }
+        check_pool_caps(os::mem::code_mem_caps()).map_err(|e| e.to_string())?;
+        let first = u32::try_from(self.fns.len()).map_err(|_| "slot overflow")?;
+        if names.is_empty() { return Ok(first); }
+        if self.fns.len().checked_add(names.len()).is_none_or(|n| u32::try_from(n - 1).is_err()) {
+            return Err("slot overflow".into());
+        }
+        if !self.immutable_dispatch() {
+            if first != 0 || self.slots.has_seg(0) { return Err("pool needs a fresh slot table".into()); }
+            // Keep the address held by Env::slots.
+            *self.slots = SlotTable::new(THUNK_SIZE as u64, STUB_SIZE as u64, POOL_STRIDE, TIER_REC as u64);
+        }
+        Ok(self.new_pool_slots_with(names.len(), |i| Some(names[i]).filter(|s| !s.is_empty()).map(Into::into), false, cancel)?.0)
+    }
+
+    /// `n` pool slots without names (a warm launch's: the names stay in the pool until a
+    /// diagnostic asks, `Unit::display_name`): no allocation per slot. Returns the first id.
+    pub fn new_pool_slots_unnamed(&self, n: usize, cancel: &dyn relax_pool_wire::Cancel) -> Result<u32, String> {
+        Ok(self.new_pool_slots_with(n, |_| None, false, cancel)?.0)
+    }
+
+    /// `new_slots_with_names` under immutable dispatch. Err leaves slots without an entry, which
+    /// nothing can have reached. `name` None: an unnamed slot. `pending`: each slot's name stays
+    /// in the frozen pool page until the slot installs code (`name_pool_slots`).
+    pub(crate) fn new_pool_slots_with(&self, n: usize, name: impl Fn(usize) -> Option<std::sync::Arc<str>> + Sync,
+        pending: bool, cancel: &dyn relax_pool_wire::Cancel) -> Result<(u32, [u64; 3], bool), String> {
+        let create = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+        let first = self.fns.len() as u32;
+        if n == 0 { return Ok((first, [0; 3], false)); }
+        let t0 = wall_ns();
+        self.ensure_slots(first, n);
+        let t1 = wall_ns();
+        // A target image reserves the same slot ids, including the first
+        // main slot, but no dispatch entry can be called in the writer.
+        let stubs = if self.cache_target_only {
+            if cancel.cancelled() { return Err(os::mem::CodeMemError::Cancelled.to_string()); }
+            None
+        } else {
+            Some(self.init_pool_slots_batch(first, n, create.end, cancel)?)
+        };
+        let t2 = wall_ns();
+        let _slots = crate::zone_alloc::slots();
+        let entry = |id: u32| {
+            let (at, len) = stubs.map_or((0, 0), |len| (self.slots.stub(id), len[usize::from(id != 0)]));
+            let mut f = FnEntry::new_slot(unit::unnamed_key(), name((id - first) as usize), 0, at, len, false);
+            if pending { *f.atomic_flags.get_mut() |= FnEntry::F_NAME_PENDING; }
+            f
+        };
+        let workers = if n >= 4096 { crate::cache::image_workers() } else { 1 };
+        if workers > 1 {
+            let at = self.fns.extend_par(n, workers, |i| entry(i as u32));
+            debug_assert_eq!(at, first as usize);
+        } else {
+            self.fns.reserve(first as usize + n, |p, len| os::mem::prefault(p as u64, len));
+            for id in first..first + n as u32 { self.fns.push(entry(id)); }
+        }
+        Ok((first, [t1 - t0, t2 - t1, wall_ns() - t2], workers > 1))
+    }
+
+    /// Makes the reserved, unpublished slots [first, first + n) callable: every word names the lazy
+    /// stub, through a thunk no later install rewrites. The code of the slots below `ready` is
+    /// written already. Returns the stub lengths of slot 0 and of every other slot.
+    fn init_pool_slots_batch(&self, first: u32, n: usize, ready: usize, cancel: &dyn relax_pool_wire::Cancel) -> Result<[u32; 2], String> {
+        let (lo, end) = ((first as usize).max(ready), first as usize + n);
+        let len = self.fill_pool_slots(lo as u32, end.saturating_sub(lo), cancel)?;
+        self.publish_pool_slots(first, n, cancel)?;
+        Ok(len)
+    }
+
+    /// The code of unpublished slots: their stubs and thunks, one checked write of each and one
+    /// checked sync per slot segment. A creator of single slots fills the rest of their page too.
+    pub(super) fn fill_pool_slots(&self, first: u32, n: usize, cancel: &dyn relax_pool_wire::Cancel) -> Result<[u32; 2], String> {
+        use relax_backend::rir::{self, SlotTable};
+        check_pool_caps(os::mem::code_mem_caps()).map_err(|e| e.to_string())?;
+        let templates = x64::SlotTemplates::new(self.lazy_entry);
+        // Every ordinary thunk has the same instructions. Only the address
+        // of the immutable dispatch slot's body word varies.
+        let body_thunk = (!self.marks_entries() && n != 0).then(|| Self::body_thunk(first));
+        if let Some((_, relocs)) = &body_thunk {
+            if relocs.as_ref().is_empty() || relocs.as_ref().iter().any(|r| r.target != rir::Reloc::Body(first)) {
+                return Err("invalid pool thunk relocation".into());
+            }
+        }
+        let mut done = 0;
+        while done < n {
+            if cancel.cancelled() { return Err(os::mem::CodeMemError::Cancelled.to_string()); }
+            let lo = first + done as u32;
+            let (seg, ix) = SlotTable::locate(lo);
+            let run = (SlotTable::seg_slots(seg) - ix).min(n - done);
+            let (stubs, thunks) = ((self.slots.stub(lo), run * STUB_SIZE), (self.slots.thunk(lo), run * THUNK_SIZE));
+            #[cfg(target_arch = "aarch64")]
+            let receiver = if body_thunk.is_some() {
+                self.thunk_receiver(thunks.0, thunks.0 + (thunks.1 - THUNK_SIZE) as u64, cancel)?
+            } else {
+                None
+            };
+            let mut linked = Ok(());
+            // SAFETY: the run lies in one committed segment and no entry of it has been published.
+            unsafe {
+                os::mem::try_fill_code(stubs.0, stubs.1, |buf| {
+                    for (i, dest) in buf.chunks_exact_mut(STUB_SIZE).enumerate() { templates.write_stub(lo + i as u32, dest); }
+                }).map_err(|e| e.to_string())?;
+                os::mem::try_fill_code(thunks.0, thunks.1, |buf| {
+                    for (i, dest) in buf.chunks_exact_mut(THUNK_SIZE).enumerate() {
+                        let id = lo + i as u32;
+                        let at = self.slots.thunk(id);
+                        if let Some((thunk, relocs)) = &body_thunk {
+                            let body = self.slots.body(id);
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(receiver) = receiver {
+                                if x64::write_receiver_thunk(at, body, receiver, dest) { continue; }
+                            }
+                            dest.copy_from_slice(thunk);
+                            linked = rir::link(dest, at, relocs.as_ref(), &|_| body);
+                            if linked.is_err() { return; }
+                        } else {
+                            // Marked thunks jump to the entry wrapper via the table word.
+                            let table = self.slots.table(id);
+                            #[cfg(target_arch = "aarch64")]
+                            x64::write_immutable_thunk(at, table, dest, x64::ReceiverSync::Isb);
+                            #[cfg(not(target_arch = "aarch64"))]
+                            x64::write_immutable_thunk(at, table, dest);
+                        }
+                    }
+                }).map_err(|e| e.to_string())?;
+                linked?;
+                os::mem::try_sync_icache_all(&[thunks, stubs], cancel).map_err(|e| e.to_string())?;
+            }
+            done += run;
+        }
+        Ok([templates.stub_len(0) as u32, templates.stub_len(1) as u32])
+    }
+
+    /// Whether slot entries carry the live harness's mark (harness_reach.rs).
+    fn marks_entries(&self) -> bool { crate::harness::live::enabled() && !self.aux }
+
+    /// A receiver every pool thunk in [lo, hi] reaches (`x64::write_receiver_thunk`): one the
+    /// window has, else a new one placed now, written and synced before any thunk names it. None:
+    /// no room in reach; those thunks take the ordinary immutable thunk (no head to patch).
+    #[cfg(target_arch = "aarch64")]
+    fn thunk_receiver(&self, lo: u64, hi: u64, cancel: &dyn relax_pool_wire::Cancel) -> Result<Option<u64>, String> {
+        use relax_backend::rir::{branch_reaches, RelocKind::A64Branch26};
+        let reaches = |r: u64| branch_reaches(A64Branch26, lo + 12, r) && branch_reaches(A64Branch26, hi + 12, r);
+        let mut receivers = self.thunk_receivers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = receivers.iter().find(|r| reaches(r.start)) { return Ok(Some(r.start)); }
+        let code = self.receiver_code();
+        let Some(at) = self.try_code_bump(WIN_GLUE, code.len() as u64, 16) else { return Ok(None) };
+        // SAFETY: fresh glue that no thunk names yet.
+        unsafe {
+            os::mem::try_fill_code(at, code.len(), |buf| buf.copy_from_slice(&code)).map_err(|e| e.to_string())?;
+            os::mem::try_sync_icache_all(&[(at, code.len())], cancel).map_err(|e| e.to_string())?;
+        }
+        let _kept = crate::zone_alloc::kept();
+        receivers.push(at..at + code.len() as u64);
+        Ok(reaches(at).then_some(at))
+    }
+
+    /// The pool thunks' receiver: on native Apple threads the epoch receiver, which runs an `isb`
+    /// only when code was published since the thread's last one (it reads the thread's block
+    /// through the key `init_tls` set up); elsewhere one `isb` per call.
+    #[cfg(target_arch = "aarch64")]
+    fn receiver_code(&self) -> Vec<u8> {
+        #[cfg(all(target_os = "macos", not(relax), not(feature = "makepados")))]
+        if !crate::web32::on() && self.env.tls_slow != 0 {
+            if let Some(r) = x64::AppleEpochReceiver::new(self.env.tls_key, TLS_SYNC_EPOCH, os::mem::code_sync_epoch_addr()) {
+                return r.code().to_vec();
+            }
+        }
+        x64::isb_receiver()
+    }
+
+    fn body_thunk(id: u32) -> ([u8; THUNK_SIZE], impl AsRef<[relax_backend::rir::RelocAt]>) {
+        use relax_backend::rir::Reloc;
+        #[cfg(target_arch = "aarch64")]
+        { x64::immutable_thunk(Reloc::Body(id), x64::DispatchForm::Pool, x64::ReceiverSync::Isb) }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let (thunk, reloc) = x64::immutable_thunk(Reloc::Body(id), x64::DispatchForm::Pool);
+            (thunk, [reloc])
+        }
+    }
+
+    /// Publishes slots whose stubs and thunks are filled and synced: the table word names the
+    /// entry, the body word the lazy stub.
+    pub(super) fn publish_pool_slots(&self, first: u32, n: usize, cancel: &dyn relax_pool_wire::Cancel) -> Result<(), String> {
+        let mut entries = Vec::new();
+        if self.marks_entries() {
+            let mut spans = Vec::with_capacity(n);
+            for id in first..first + n as u32 {
+                crate::harness::reach::slot(id);
+                #[cfg(target_arch = "aarch64")]
+                let (mut bytes, relocs) = x64::immutable_entry_thunk(id, crate::harness::reach::TLS_ENTERED, x64::DispatchForm::Pool, x64::ReceiverSync::Isb);
+                #[cfg(not(target_arch = "aarch64"))]
+                let (mut bytes, relocs) = x64::immutable_entry_thunk(id, crate::harness::reach::TLS_ENTERED, x64::DispatchForm::Pool);
+                relax_backend::rir::link(&mut bytes, 0, &relocs, &|r| self.env.reloc_value(r))?;
+                let entry = self.entry_thunk(id, &bytes, true);
+                entries.push(entry);
+                spans.push((entry, bytes.len()));
+            }
+            // SAFETY: fresh entry code, named by no word yet.
+            unsafe { os::mem::try_sync_icache_all(&spans, cancel) }.map_err(|e| e.to_string())?;
+        }
+        for (i, id) in (first..first + n as u32).enumerate() {
+            let (table, entry) = (self.slots.table(id), entries.get(i).copied().unwrap_or(self.slots.thunk(id)));
+            let slot = SlotWord::of(&self.slots, id);
+            // SAFETY: the slot's stub, thunk and entry are synced and stay for the unit's life; the
+            // table word is this fresh slot's own.
+            unsafe { slot.commit_install(slot.version(), self.slots.stub(id), &[], cancel, || (table as *mut u64).write(entry)) }
+                .map_err(|e| format!("pool entry: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Tier workers take their dispatch ABI from the captured slot table, even
+/// while the owner has lent the cache to a writer.
+pub(super) fn compile_for_slots(options: &crate::options::Options, func: &relax_backend::rir::Func,
+    env: &x64::Env, freq: Option<&[f32]>) -> Result<x64::Compiled, String> {
+    // SAFETY: the compiling job holds the Unit alive, as for Env::reloc_value.
+    if env.slots.0.is_null() || unsafe { (*env.slots.0).table_stride() } != POOL_STRIDE {
+        return relax_codegen::native::compile_freq(options, func, env, freq);
+    }
+    relax_codegen::native::install_probe();
+    #[cfg(target_arch = "aarch64")]
+    let dispatch = x64::Dispatch::Immutable(x64::ReceiverSync::Isb);
+    #[cfg(not(target_arch = "aarch64"))]
+    let dispatch = x64::Dispatch::Immutable;
+    let mut c = x64::compile_dispatch(options, func, env, freq, dispatch)?;
+    use relax_backend::rir::{Reloc, RelocAt, RelocKind};
+    c.relocs.extend(func.notes.iter().map(|&s| RelocAt { at: 0, kind: RelocKind::Note, target: Reloc::Sym(s) }));
+    if !func.inl.is_empty() && !c.pc_map.is_empty() {
+        c.pc_map.extend(relax_backend::rir::inline_pc_entries(func));
+    }
+    Ok(c)
+}
 
 impl Default for CodeRefs {
     fn default() -> Self { Self { ids: Box::default(), ends: [0; 4] } }
+}
+
+/// Taken with the actual tier inputs. A dispatch can change and return to the
+/// same body without changing FnEntry.version (counter arming and removal).
+#[derive(Clone, Copy)]
+pub(super) struct TierTake {
+    pub(super) epoch: u64,
+    pub(super) version: u32,
+    dispatch: Option<DispatchVersion>,
+    source: Option<relax_pool_wire::SourceFence>,
+}
+
+impl HydrateGate {
+    /// A sparse run can only publish code for its sealed launch. Never wait for a save.
+    fn launch_fence(&self) -> Result<Option<std::sync::RwLockReadGuard<'_, relax_pool_wire::SourceFence>>, &'static str> {
+        let Some(b) = self.pool_bridge() else { return Ok(None) };
+        let current = b.boot.current.try_read().map_err(|_| "pool source busy")?;
+        if *current != b.boot.launch.source || PATCH_OPEN.load(Ordering::SeqCst) || RELOADING.load(Ordering::Acquire) != 0 {
+            return Err("pool source changed");
+        }
+        Ok(Some(current))
+    }
+}
+
+impl TierTake {
+    pub(super) fn capture(u: &Unit, id: u32) -> Option<Self> {
+        let f = &u.fns[id as usize];
+        let dispatch = u.immutable_dispatch().then(|| SlotWord::of(&u.slots, id).version());
+        let source = u.hydrate.launch_fence().ok()?.map(|fence| *fence);
+        if source.is_some() && f.patch_gen() != 0 { return None; }
+        Some(Self { epoch: PATCH_EPOCH.load(Ordering::SeqCst), version: f.version, dispatch, source })
+    }
+
+    /// Keep the launch witness pinned through dispatch and queueing the write.
+    pub(super) fn pin<'a>(&self, u: &Unit, id: u32, gate: &'a HydrateGate)
+        -> Result<Option<std::sync::RwLockReadGuard<'a, relax_pool_wire::SourceFence>>, &'static str> {
+        if self.epoch != PATCH_EPOCH.load(Ordering::SeqCst) || PATCH_OPEN.load(Ordering::SeqCst)
+            || u.fns[id as usize].version != self.version
+            || self.dispatch != u.immutable_dispatch().then(|| SlotWord::of(&u.slots, id).version()) {
+            return Err("stale tier take");
+        }
+        let current = gate.launch_fence()?;
+        if current.as_deref().copied() != self.source || current.is_some() && u.fns[id as usize].patch_gen() != 0 {
+            return Err("pool source changed");
+        }
+        Ok(current)
+    }
+}
+
+enum Publish<'l, 'a> {
+    Body(Option<&'l mut CacheTier<'a>>),
+    /// A staged build whose cache record was made with its original RIR.
+    Spec { baseline: bool, inputs: &'l SpecInputs, digest: Option<&'l std::sync::Arc<crate::gate::CodeDigest>> },
+    Counted(TierTake),
+    Rearm,
+    Pool { take: TierTake, inlined: &'l [u32], digest: &'l std::sync::Arc<crate::gate::CodeDigest>, verdict: relax_pool_wire::TierVerdict, rearm: bool, cancel: &'l dyn relax_pool_wire::Cancel },
 }
 
 /// What a batch of image installs reports, read once for the batch (publish_prelinked_at_fast).
@@ -26,9 +329,9 @@ impl Unit {
     pub(super) fn src_at(&self, id: u32, pc: u64) -> (u32, String) {
         let f = &self.fns[id as usize];
         let (base, map) = if pc >= f.code && pc < f.code + f.code_len as u64 {
-            (f.code, &f.pc_map)
+            (f.code, &f.meta().pc_map)
         } else {
-            let mut found = (f.code, &f.pc_map);
+            let mut found = (f.code, &f.meta().pc_map);
             for (c, l, m, _) in &f.history().prev {
                 if pc >= *c && pc < *c + *l as u64 {
                     found = (*c, m);
@@ -131,7 +434,7 @@ impl Unit {
                     };
                     let (start, kind, version) = at.unwrap_or((fe.code, CodeKind::default(), None));
                     let version = version.map_or(String::new(), |(v, of, ms)| format!(",\"v\":{},\"of\":{},\"tiered_ms\":{}", v, of, ms));
-                    s.push_str(&format!("{{\"fn\":{:?},\"at\":{:?},\"off\":{},\"patch_gen\":{},\"tier\":{},\"code\":\"{} {} {:#x}\"{},\"frame\":{}}}", fe.name, loc, f.wrapping_sub(start), fe.patch_gen, t1 as u8, kind.tier_name(), kind.origin_name(), start, version, fr))
+                    s.push_str(&format!("{{\"fn\":{:?},\"at\":{:?},\"off\":{},\"patch_gen\":{},\"tier\":{},\"code\":\"{} {} {:#x}\"{},\"frame\":{}}}", fe.name, loc, f.wrapping_sub(start), fe.patch_gen(), t1 as u8, kind.tier_name(), kind.origin_name(), start, version, fr))
                 }
                 None => s.push_str(&format!("{{\"pc\":\"{:#x}\"}}", f)),
             }
@@ -158,7 +461,7 @@ impl Unit {
             if i > 0 {
                 s.push(',');
             }
-            s.push_str(&format!("{{\"fn\":{:?},\"gen\":{}}}", self.fns[*slot as usize].name, gen));
+            s.push_str(&format!("{{\"fn\":{:?},\"gen\":{}}}", self.fns[*slot as usize].name(), gen));
         }
         s.push(']');
         if let Some(sk) = nowait.filter(|sk| !sk.is_empty()) {
@@ -194,6 +497,9 @@ impl Unit {
                 self.old_bodies.insert((id, old.file), old);
             }
         }
+        if let Some(parents) = self.front.desktop_parents.get() {
+            parents.insert(id, (self.tcx.collect_epoch.load(Ordering::SeqCst), body.clone()));
+        }
         self.bodies.insert(id, body);
     }
 
@@ -211,23 +517,35 @@ impl Unit {
         // `makepad run --check-first`: a body's first code is installed only once its checker
         // accepts it (a live patch, gen > 0, passed reload's gate instead). Off by default:
         // Gandalf checks lazily in the background and the JIT never waits for it.
-        if gen == 0 && CHECK_FIRST.load(Ordering::Relaxed) && !self.fns[id as usize].compiled {
+        if gen == 0 && CHECK_FIRST.load(Ordering::Relaxed) && !self.fns[id as usize].is_compiled() {
             if let Some(e) = self.refused_by_check(id) {
                 return Ok(unsafe { install_error(self, id, &e) });
             }
             // D3: code lowered before the verdict lacks its run-time disjoint-index checks: it runs
             // as unverified code and is built again with them
-            if !self.fns[id as usize].d3_lowered.load(Ordering::Relaxed) && self.disjoint_checks(id).is_some() {
-                self.fns[id as usize].unverified.store(true, Ordering::Relaxed);
+            if !self.fns[id as usize].is_d3_lowered(Ordering::Relaxed) && self.disjoint_checks(id).is_some() {
+                self.fns[id as usize].set_unverified(true, Ordering::Relaxed);
                 note_unverified(self, id);
-                self.fns[id as usize].rir = None;
+                self.fns[id as usize].meta_mut().rir = None;
                 // (no summary of the body without its checks outlives it)
                 self.ip_summaries.invalidate(id);
                 unsafe { (*tier_rec(&self.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed) };
                 tier_push(id, Q_RETIER, 0);
             }
         }
-        self.install_unchecked(id, code, relocs, &pc_map, gen)
+        let before = self.fns[id as usize].code;
+        let at = self.install_unchecked(id, Cow::Borrowed(code), relocs, &pc_map, gen)?;
+        if gen == 0 && at != before && self.immutable_dispatch() {
+            // the pool's record of an O2 build, or of a verified rebuild (an O3 one: promote_pool_o3)
+            let kind = match code_as_now().map(|k| k.tier) {
+                Some(tier::O2) => Some(crate::cache::RecKind::O2),
+                Some(tier::O1 | tier::BASELINE) => Some(crate::cache::RecKind::O1Up),
+                _ => None,
+            };
+            let record = kind.and_then(|kind| self.cache.as_ref()?.defer_record_as(self, id, code, relocs, pc_map, 0, kind, None));
+            if let Some(record) = record { self.defer_cache_record(record); }
+        }
+        Ok(at)
     }
 
     /// check-before-run: whether slot `id` (an app fn instance about to get its first code) may
@@ -242,16 +560,25 @@ impl Unit {
         Some(format!("{} (the borrow checker rejects this body, so Relax does not execute it)", first.error.one_line()))
     }
 
+    pub(super) fn check_first_item(&self, id: u32) -> Option<(u32, DefId)> {
+        if !crate::borrowck::lazy::gandalf_enabled(&self.prog.session.options) { return None; }
+        // Cached and fallback twin installs must check the same owner as a fresh build.
+        let id = match *self.fns[id as usize].key() {
+            FnKey::Plain(_) => self.borrowck_owner_slot(id).unwrap_or(id),
+            _ => id,
+        };
+        let d = match self.fns[id as usize].key() {
+            FnKey::Inst(d, _) if crate::borrowck::event::admit(&self.prog, self.prog.def(*d).krate) => *d,
+            _ => return None,
+        };
+        crate::borrowck::body::CheckedBody::item(&self.prog, d)?;
+        Some((id, d))
+    }
+
     /// `--check-first`: slot `id`'s owner checked now (or its verdict from this run / the disk cache); the
     /// errors that refuse it.
     pub(super) fn check_first_events(&mut self, id: u32) -> Vec<crate::borrowck::event::GandalfEvent> {
-        let options = &self.prog.session.clone().options;
-        if !crate::borrowck::lazy::gandalf_enabled(options) { return Vec::new(); }
-        let d = match &self.fns[id as usize].key {
-            FnKey::Inst(d, _) if crate::borrowck::event::admit(&self.prog, self.prog.def(*d).krate) => *d,
-            _ => return Vec::new(),
-        };
-        if crate::borrowck::body::CheckedBody::item(&self.prog, d).is_none() { return Vec::new(); }
+        let Some((id, d)) = self.check_first_item(id) else { return Vec::new() };
         let mut c = self.cache.take();
         let key = c.as_mut().and_then(|c| c.borrowck_key(self, id));
         let cached = match (&c, key) {
@@ -271,8 +598,10 @@ impl Unit {
     /// is in (and with relaxed Rust's `disjoint-index`, its first code makes the verdict's run-time
     /// disjoint-index checks). The install then takes this verdict.
     pub(crate) fn check_before_lowering(&mut self, id: u32) {
-        if !CHECK_FIRST.load(Ordering::Relaxed) || self.fns[id as usize].compiled { return; }
-        match self.fns[id as usize].key {
+        if self.fns[id as usize].is_compiled() { return; }
+        // A cold recording cannot publish speculative, unverified bodies.
+        if !CHECK_FIRST.load(Ordering::Relaxed) && !(self.immutable_dispatch() && self.hydrate.pool_bridge().is_none()) { return; }
+        match *self.fns[id as usize].key() {
             FnKey::Inst(..) => { let _ = self.check_first_events(id); }
             FnKey::Closure(_, _, parent) => self.check_before_lowering(parent),
             _ => {}
@@ -280,7 +609,102 @@ impl Unit {
     }
 
     #[track_caller]
-    pub(super) fn install_unchecked(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
+    pub(super) fn install_unchecked(&mut self, id: u32, code: Cow<'_, [u8]>, relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
+        self.install_candidate(id, code, relocs, pc_map, gen, Publish::Body(None))
+    }
+
+    /// The sampling window is temporary but must own the same slot publication
+    /// as its snapshot. A refused install must not start a profile.
+    pub(super) fn install_counted(&mut self, id: u32, take: TierTake, c: &x64::Compiled) -> Result<u64, String> {
+        note_progress(PROGRESS_JIT);
+        let _kind = code_as(CodeKind::new(tier::COUNTED, origin::FRESH));
+        let at = self.install_candidate(id, Cow::Borrowed(&c.code), &c.relocs, &c.pc_map, 0, Publish::Counted(take))?;
+        if self.fns[id as usize].version == take.version { return Err("counted build refused".into()); }
+        Ok(at)
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_pool_o3(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
+        map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>, profile_gen: u64,
+        rearm: bool) -> Result<u64, String> {
+        let take = TierTake::capture(self, id).ok_or("pool source changed")?;
+        self.promote_pool_o3(id, take, code, relocs, map, 0, inlined, &[], digest, profile_gen, rearm)
+    }
+
+    pub(super) fn promote_pool_o3(&mut self, id: u32, take: TierTake, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
+        map: &[(u32, u64)], used_features: u64, inlined: &[u32], nounwind: &[(u32, bool)],
+        digest: &std::sync::Arc<crate::gate::CodeDigest>, profile_gen: u64, rearm: bool) -> Result<u64, String> {
+        let gate = self.hydrate.clone();
+        let _source = take.pin(self, id, &gate)?;
+        let origin = if profile_gen == 0 { origin::O3_BASELINE } else { origin::FRESH };
+        let verdict = self.pool_candidate(id, CodeKind::new(tier::O3, origin), false, false, profile_gen)
+            .ok_or("unsupported pool O3")?;
+        let at = self.install_pool_take(id, take, code, relocs, map, inlined, digest, verdict,
+            rearm, &relax_pool_wire::NeverCancel)?;
+        if used_features & relax_backend::rir::IrFeature::ContractBounds.bit() != 0 { return Ok(at); }
+        let installed = SlotWord::of(&self.slots, id).version();
+        if self.fns[id as usize].patch_gen() != 0 || self.fns[id as usize].version != take.version + 1
+            || self.fns[id as usize].code != at || PATCH_EPOCH.load(Ordering::SeqCst) != take.epoch { return Ok(at); }
+        let record = self.cache.as_ref().and_then(|c| {
+            if profile_gen == 0 { c.defer_record_o3_baseline(self, id, code, relocs, map, used_features, inlined, nounwind, digest.clone()) }
+            else { c.defer_record_o3(self, id, code, relocs, map, used_features, inlined, nounwind, digest.clone()) }
+        });
+        if let Some(record) = record {
+            if installed == SlotWord::of(&self.slots, id).version() && take.epoch == PATCH_EPOCH.load(Ordering::SeqCst) {
+                self.defer_cache_record(record);
+            }
+        }
+        Ok(at)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_pool_body(&mut self, id: u32, version: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
+        map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>,
+        verdict: relax_pool_wire::TierVerdict, rearm: bool, cancel: &dyn relax_pool_wire::Cancel) -> Result<u64, String> {
+        let take = TierTake::capture(self, id).ok_or("pool source changed")?;
+        if take.version != version { return Err("stale pool version".into()); }
+        self.install_pool_take(id, take, code, relocs, map, inlined, digest, verdict, rearm, cancel)
+    }
+
+    /// Owner-side install of a verified immutable build. The caller has
+    /// validated the family, dependencies and profile lineage for this version.
+    /// A counter replacement requires the owner's T_REARMING claim.
+    fn install_pool_take(&mut self, id: u32, take: TierTake, code: &[u8], relocs: &[relax_backend::rir::RelocAt],
+        map: &[(u32, u64)], inlined: &[u32], digest: &std::sync::Arc<crate::gate::CodeDigest>,
+        verdict: relax_pool_wire::TierVerdict, rearm: bool, cancel: &dyn relax_pool_wire::Cancel) -> Result<u64, String> {
+        if !self.immutable_dispatch() || id as usize >= self.fns.len() || self.fns[id as usize].version != take.version
+            || cancel.cancelled() || inlined.iter().any(|&i| i as usize >= self.fns.len())
+        {
+            return Err("stale or cancelled pool build".into());
+        }
+        let origin = if verdict.rank == relax_pool_wire::TierRank::O3Baseline { origin::O3_BASELINE } else { origin::FRESH };
+        let kind = CodeKind::from_pool_tier(verdict, origin).ok_or("invalid pool verdict")?;
+        if self.pool_candidate(id, kind, false, verdict.capped, verdict.profile_gen) != Some(verdict)
+            || rearm && (!self.pool_counts(verdict) || unsafe { (*tier_rec(&self.slots, id).add(3)).load(Ordering::Acquire) } != T_REARMING)
+        {
+            return Err("ineligible or superseded pool build".into());
+        }
+        let _kind = code_as(kind);
+        let at = self.install_candidate(id, Cow::Borrowed(code), relocs, map, 0,
+            Publish::Pool { take, inlined, digest, verdict, rearm, cancel })?;
+        if self.fns[id as usize].version == take.version { return Err("pool build refused".into()); }
+        if !rearm && verdict.rank == relax_pool_wire::TierRank::O3Baseline && self.pool_counts(verdict) {
+            self.arm_after_patch(id, at);
+        }
+        Ok(at)
+    }
+
+    /// Replace a compiled body under the owner's T_REARMING claim. Only the new
+    /// counter goes into the live slot, never the bare body between two stubs.
+    #[track_caller]
+    pub(super) fn install_with_rearm(&mut self, id: u32, c: &x64::Compiled) -> Result<u64, String> {
+        note_progress(PROGRESS_JIT);
+        debug_assert!(self.fns[id as usize].is_compiled());
+        self.install_candidate(id, Cow::Borrowed(&c.code), &c.relocs, &c.pc_map, 0, Publish::Rearm)
+    }
+
+    #[track_caller]
+    fn install_candidate(&mut self, id: u32, code: Cow<'_, [u8]>, relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32, publish: Publish<'_, '_>) -> Result<u64, String> {
         // a forwarder runs its lineage's newest code: a build of the slot's own body is an older
         // version of it and is dropped (a tier-up, a verdict's rebuild, a probe); only the next
         // forwarder or a rollback replaces it
@@ -289,36 +713,116 @@ impl Unit {
         }
         // the code window is lean (code_lean): a slot that has code keeps it, the new build is
         // dropped as above (a live edit's installs are refused before they are built: reload.rs)
-        if gen == 0 && self.fns[id as usize].compiled && self.code_lean() {
+        if gen == 0 && self.fns[id as usize].is_compiled() && self.code_lean() {
             self.lean_refused.fetch_add(1, Ordering::Relaxed);
             return Ok(self.fns[id as usize].code);
         }
-        self.install_code(id, code, relocs, pc_map, gen)
+        self.install_code(id, code, relocs, pc_map, gen, publish)
     }
 
     #[track_caller]
-    pub(super) fn install_code(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
+    fn install_code(&mut self, id: u32, code: Cow<'_, [u8]>, relocs: &[relax_backend::rir::RelocAt], pc_map: &[(u32, u64)], gen: u32, mut publish: Publish<'_, '_>) -> Result<u64, String> {
         let t = if main_compile_log() { wall_ns() } else { 0 };
-        let refs = CodeRefs::of_relocs(self, relocs);
+        let refs = match &mut publish {
+            Publish::Body(Some(l)) => l.refs.take(),
+            _ => None,
+        }.unwrap_or_else(|| CodeRefs::of_relocs(self, relocs));
         if t != 0 { let e = wall_ns(); main_rec(|r| r.inst[0] += e - t); }
-        self.install_code_refs(id, code, relocs, refs, pc_map, gen)
+        self.install_code_refs(id, code, relocs, refs, pc_map, gen, publish)
     }
 
     /// install_code with what the code references (`refs`: its relocations name them, except a
     /// forwarder's jump, which holds its target's address). (Its caller is the install site
     /// realtime_installed names: `#[track_caller]` from Unit::install down.)
     #[track_caller]
-    pub(super) fn install_code_refs(&mut self, id: u32, code: &[u8], relocs: &[relax_backend::rir::RelocAt], refs: CodeRefs, pc_map: &[(u32, u64)], gen: u32) -> Result<u64, String> {
+    fn install_code_refs(&mut self, id: u32, mut bytes: Cow<'_, [u8]>, relocs: &[relax_backend::rir::RelocAt], refs: CodeRefs, pc_map: &[(u32, u64)], gen: u32, publish: Publish<'_, '_>) -> Result<u64, String> {
         let _cost_install = relax_codegen::fncost::phase(6);
+        let take = match &publish { Publish::Pool { take, .. } | Publish::Counted(take) => Some(*take), _ => None };
+        let staged = match &publish { Publish::Spec { inputs, digest, .. } => Some((*inputs, *digest)), _ => None };
+        let (mut link, rearm, optimized, cancel) = match publish {
+            Publish::Body(link) => (link, false, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
+            Publish::Counted(_) | Publish::Spec { .. } => (None, false, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
+            Publish::Rearm => (None, true, None, &relax_pool_wire::NeverCancel as &dyn relax_pool_wire::Cancel),
+            Publish::Pool { inlined, digest, verdict, rearm, cancel, .. } => (None, rearm, Some((inlined, digest, verdict)), cancel),
+        };
+        let pool = self.immutable_dispatch();
+        if pool { self.name_pool_slots([id])?; }
+        let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
+        let mut verdict = None;
+        let mut promotion = false;
+        let mut retire_counted = false;
+        let expected = if pool {
+            if gen != 0 { crate::invalid::check_terminal(self)?; }
+            let f = &self.fns[id as usize];
+            if gen != 0 && (gen != self.patch_gen || gen <= f.patch_gen()) {
+                return Err("stale pool patch generation".into());
+            }
+            if link.is_some() || crate::coverage::on()
+                || relax_codegen::interp::blob::is_blob(&bytes) || f.version == u32::MAX
+                || matches!(kind.origin, origin::IMAGE | origin::CACHE)
+            {
+                return Err(format!("unsupported pool body (origin {}, version {})", kind.origin, f.version as i32));
+            }
+            if let Some(c) = relocs.iter().find_map(|r| match r.target {
+                relax_backend::rir::Reloc::Body(c) |
+                relax_backend::rir::Reloc::Thunk(c) | relax_backend::rir::Reloc::Slot(c) | relax_backend::rir::Reloc::Call(c)
+                    if c as usize >= self.fns.len() || !SlotWord::of(&self.slots, c).initialized() => Some(c),
+                _ => None,
+            }) {
+                return Err(format!("pool body refers to slot {c}, which has no dispatch entry"));
+            }
+            let current = if gen == 0 { self.pool_incumbent(id) } else { None };
+            if matches!(kind.tier, tier::COUNTED | tier::O3) && take.is_none() && self.hydrate.pool_bridge().is_some() {
+                return Err("missing pool tier snapshot".into());
+            }
+            if kind.tier == tier::COUNTED {
+                if !self.pool_verdict(id).is_some_and(|v| self.pool_counts(v)) || !self.o3_allowed(id) {
+                    return Err("pool slot cannot enter counting".into());
+                }
+            } else {
+                // (probes make the body this process's alone, whatever its tier)
+                let v = if crate::inspect::instrument::active(id) { None }
+                    else if let Some((inputs, _)) = staged {
+                        self.pool_candidate_with_unverified(id, kind, inputs.unverified, inputs.provisional, false, 0)
+                    } else { optimized.map(|o| o.2).or_else(|| self.pool_candidate(id, kind, false, false, 0)) };
+                if !pool_installs(v, current, kind) { return Err("ineligible or superseded pool tier".into()); }
+                promotion = current.zip(v).is_some_and(|(old, new)| old.rank < new.rank);
+                verdict = v;
+            }
+            let slot = SlotWord::of(&self.slots, id);
+            if !slot.initialized() { return Err("unlinked pool slot".into()); }
+            let dispatch = slot.version();
+            if take.is_some_and(|t| t.dispatch != Some(dispatch) || t.epoch != PATCH_EPOCH.load(Ordering::SeqCst)
+                || t.version != f.version || f.patch_gen() != 0 || PATCH_OPEN.load(Ordering::SeqCst)) {
+                return Err("stale pool promotion".into());
+            }
+            Some(dispatch)
+        } else {
+            None
+        };
         // (SPCS: an alias that gets code of its own stops running its exemplar's)
-        if self.fns[id as usize].alias_of.is_some() {
+        if !pool && self.fns[id as usize].alias_of().is_some() {
             self.detach_alias(id);
         }
         // (RELAX_MAIN_COMPILE_LOG: the install's parts)
         let tm = main_compile_log();
         let mut lt = if tm { wall_ns() } else { 0 };
         macro_rules! lap { ($i:expr) => { if tm { let e = wall_ns(); main_rec(|r| r.inst[$i] += e - lt); lt = e; } } }
-        note_code_guard_reads(self, relocs);
+        if link.is_none() {
+            self.finish_link_walk();
+        } else if link.as_ref().is_some_and(|l| l.turn.is_none()) {
+            self.fold_linked_copies();
+        }
+        let turn = link.as_mut().and_then(|l| l.turn.as_deref_mut());
+        let timestamp = turn.as_ref().map(|t| t.timestamp);
+        if let Some(turn) = turn {
+            if self.prog.session.options.live {
+                let _slots = crate::zone_alloc::slots();
+                turn.copies.guard_reads(self, guard_symbols(relocs));
+            }
+        } else {
+            note_code_guard_reads(self, relocs);
+        }
         // the slots its hot sites call through their body words, past their entry marks, are
         // reached with it (noted before it can run; the O3 install and the links note their own)
         if !self.aux && relocs.iter().any(|r| matches!(r.target, relax_backend::rir::Reloc::Body(_))) {
@@ -328,114 +832,259 @@ impl Unit {
         // a lazy recompile) replaces its counters and probes, and the first code of a slot whose
         // SPEC-V twin (or base) is instrumented runs the same fn: either way the instruments are
         // put into the new code on the owner afterwards
-        let sibling = match self.fns[id as usize].key {
+        let sibling = || match *self.fns[id as usize].key() {
             FnKey::Plain(b) => Some(b),
             FnKey::Inst(..) | FnKey::Closure(..) => self.plain_twin_of(id),
             _ => None,
         };
         crate::inspect::patches::replaced(id, sibling);
-        let options = &self.prog.session.clone().options;
         // an interpreted function (its relocatable form) or, in no-codegen mode, a jump (a
         // foreign function's veneer): the slot takes the entry itself, nothing is written
+        let code = bytes.as_ref();
         let interp = relax_codegen::interp::blob::is_blob(code);
         // the unwind trailer is kept beside the code, not in it
-        let unwind = if interp { SplitUnwindInfo::no_trailer(code.len()) } else { relax_backend::rir::split_unwind_info(code) };
+        let unwind = link.as_mut().and_then(|l| l.unwind.take()).unwrap_or_else(|| {
+            if interp { SplitUnwindInfo::no_trailer(code.len()) } else { relax_backend::rir::split_unwind_info(code) }
+        });
         let code = &code[..unwind.code_len];
-        let twin = matches!(self.fns[id as usize].key, FnKey::Sandbox(_));
-        let redirect = if interp || options.no_codegen { Some(self.no_codegen_target(code, relocs, &self.fns[id as usize].name)?) } else { None };
+        let twin = matches!(*self.fns[id as usize].key(), FnKey::Sandbox(_));
+        let redirect = if interp || self.prog.session.options.no_codegen { Some(self.no_codegen_target(code, relocs, &self.fns[id as usize].name())?) } else { None };
         // (code is append-only: a replaced version stays mapped, twins' too; code that may be
         // invalidated -- a patch generation's, a module's -- has pages of its own: invalid.rs)
-        let group = if redirect.is_none() { crate::invalid::group_of(self, id, gen, &[]) } else { None };
-        let at = match redirect {
-            Some(t) => t,
-            None => self.emit_grouped(group, code, relocs)?,
+        let group = if redirect.is_none() { crate::invalid::group_of(self, id, gen, optimized.map_or(&[][..], |o| o.0)) } else { None };
+        let turn = link.as_ref().and_then(|l| l.turn.as_deref());
+        // Only a checked worker hit in the warm walk can lend its text.
+        // Counters, provisional tiers, aliases, twins, live edits and
+        // coverage may all replace a target before a turn finishes.
+        let f = &self.fns[id as usize];
+        let defer = turn.is_some() && self.defer_link_edges && matches!(bytes, Cow::Borrowed(_))
+            && link.as_ref().is_some_and(|l| l.tier1.is_some() && !l.provisional && !l.seeding)
+            && redirect.is_none() && group.is_none() && gen == 0 && !code.is_empty()
+            && !f.is_compiled() && !f.is_borrowed() && !self.aliased_by.contains_key(&id)
+            && !matches!(*f.key(), FnKey::Plain(_) | FnKey::Ctfe(_) | FnKey::Sandbox(_))
+            && !self.prog.session.options.live && !crate::coverage::on();
+        if !defer { flush_link_code(); }
+        let mut spans = Vec::new();
+        let at = match (redirect, group, turn, &mut bytes) {
+            (None, group, _, buf) if pool => {
+                let len = unwind.code_len;
+                let at = match group {
+                    Some(g) => crate::invalid::alloc(self, g, len as u64, code_start_align(),
+                        |n, align| self.code_bump(WIN_GROUPS, n, align))?,
+                    None => self.code_bump(WIN_CODE, len as u64, code_start_align()),
+                };
+                let extra = std::cell::RefCell::new(Vec::new());
+                let code = &mut buf.to_mut()[..len];
+                relax_backend::rir::link_with(code, at, relocs, &|r| self.env.reloc_value(r), &|kind, target, pc| {
+                    let v = self.veneer(kind, target, pc)?;
+                    extra.borrow_mut().push((v, x64::veneer(target).len()));
+                    Some(v)
+                })?;
+                spans = extra.into_inner();
+                // SAFETY: fresh private bump or group allocation, no target published.
+                unsafe { os::mem::try_write_code(at, code) }.map_err(|e| e.to_string())?;
+                spans.push((at, len));
+                at
+            }
+            (Some(t), ..) => t,
+            (None, None, Some(turn), buf) => self.emit_stored(&buf[..unwind.code_len], relocs, turn, defer)?,
+            (None, None, None, Cow::Owned(buf)) => self.emit_linked_mut(&mut buf[..unwind.code_len], relocs)?,
+            (None, group, _, buf) => self.emit_grouped(group, &buf[..unwind.code_len], relocs)?,
         };
-        if gen > 0 { self.detach_all_aliases_of(id); }
+        let stub = if rearm {
+            let rec = tier_rec(&self.slots, id);
+            // SAFETY: the owner holds the tier claim and the freshly placed body is resident.
+            unsafe {
+                debug_assert_eq!((*rec.add(3)).load(Ordering::Acquire), T_REARMING);
+                Some(self.emit_single_count_stub(id, rec, at, unwind.code_len as u64).ok_or("cannot rearm counter")?)
+            }
+        } else { None };
+        // All fallible placement is done. Register inlined copies and verdict
+        // dependencies before publishing the entry to running threads.
+        let linked_pc = if let Some(link) = link.as_mut() {
+            if let Some(inl) = &link.tier1 {
+                // SAFETY: this is the owner, before the slot's first publication.
+                unsafe {
+                    cached_tier1_inner(self, id, inl, &link.kept, link.seeding, link.turn.as_deref_mut(), note_inlined_copy);
+                    twin_stored(self, id, true);
+                }
+            }
+            if link.o2 { unsafe { o2_cached(self, id) }; }
+            link.installed = true;
+            Some(std::mem::take(&mut link.pc_map))
+        } else { None };
+        let code = &bytes[..unwind.code_len];
+        if !pool && gen > 0 { self.detach_all_aliases_of(id); }
         lap!(1);
-        if redirect.is_none() && !self.fns[id as usize].compiled {
+        if redirect.is_none() && !self.fns[id as usize].is_compiled() {
             self.first_code.fetch_add(code.len() as u64, Ordering::Relaxed);
         }
         self.mark_interpreted(id, at);
         unsafe { realtime_installed(self, id, refs.as_ref(), std::panic::Location::caller()) };
+        let linked_digest = link.as_mut().and_then(|l| l.digest.take());
+        let linked_inlined = link.as_ref().and_then(|l| l.tier1.as_deref());
         if redirect.is_none() {
-            let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
-            // every non-O3 build uses the slot's RIR; linked code's RIR may be another build's
-            let rir = self.fns[id as usize].rir.as_ref().filter(|_| code_as_now().is_none_or(|k|
-                !matches!(k.origin, origin::CACHE | origin::IMAGE) && !matches!(k.tier, tier::O3 | tier::STUB)));
-            let mut inlined = rir.map_or_else(Vec::new, |r| r.inl_slots.clone());
+            // Only a direct build can borrow the slot's current lowering.
+            let (slots, digest) = if let Some((inputs, digest)) = staged {
+                (&*inputs.inlined, Some(digest.cloned()))
+            } else {
+                let rir = self.fns[id as usize].meta().rir.as_ref().filter(|_| code_as_now().is_none_or(|k|
+                    !matches!(k.origin, origin::CACHE | origin::IMAGE) && !matches!(k.tier, tier::O3 | tier::STUB)));
+                (rir.map_or(&[][..], |r| r.inl_slots.as_slice()), rir.map(|r| crate::gate::keeping().then(|| crate::gate::of_func(r))))
+            };
+            let mut inlined: Vec<_> = slots.iter().copied().map(Callee::from_slot).collect();
+            if let Some((ids, _, _)) = optimized { inlined.extend(ids.iter().copied().map(Callee::from_slot)); }
             inlined.sort_unstable();
             inlined.dedup();
-            inlined.retain(|&s| s != id);
-            let digest = rir.map(|r| (crate::gate::keeping().then(|| crate::gate::of_func(r)), crate::gate::DigestOrigin::Built));
+            inlined.retain(|s| s.as_slot() != Some(id));
+            let digest = digest.map(|d| (d, crate::gate::DigestOrigin::Built));
             {
                 let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
+                let f = &self.fns[id as usize];
+                if pool && gen > 0 {
+                    // A patch ends the sampling window. Keep its PCs for live frames,
+                    // but rollback must resume the durable body and its certificate.
+                    retire_counted = f.is_compiled() && tables.kind_of(f.code).tier == tier::COUNTED;
+                } else if !pool && gen == 0 && kind.tier == tier::O2 && kind.origin == origin::FRESH {
+                    promotion = f.is_compiled() && matches!(tables.kind_of(f.code).tier, tier::BASELINE | tier::O1);
+                }
                 tables.install_body(at, code.len() as u32, id, unwind.host, unwind.part, kind, twin,
-                    (!inlined.is_empty()).then_some(inlined.as_slice()), digest, Some(refs));
+                    linked_inlined.or_else(|| (!inlined.is_empty()).then_some(inlined.as_slice())),
+                    optimized.map(|o| (Some(o.1.clone()), if kind.tier == tier::O3 { crate::gate::DigestOrigin::O3 } else { crate::gate::DigestOrigin::Built })).or(linked_digest).or(digest), Some(refs), link.as_ref().and_then(|l| l.turn.as_ref())
+                        .map_or_else(|| crate::clock::ms_since_start() as u32, |t| t.installed_ms));
             }
-            self.notify_code_indexed(id, code.len() as u32, kind);
+            if let Some(turn) = link.as_mut().and_then(|l| l.turn.as_deref_mut()) {
+                turn.indexed.push((id, code.len() as u32, kind));
+            } else {
+                self.notify_code_indexed(id, code.len() as u32, kind);
+            }
         } else {
-            self.code.write().unwrap_or_else(|e| e.into_inner()).note_refs(at, refs);
+            let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
+            tables.note_refs(at, refs);
+            if let Some(inlined) = linked_inlined { tables.note_inlined(at, inlined); }
+            if let Some((digest, origin)) = linked_digest { tables.note_digest(at, digest, origin); }
+        }
+        if let Some(expected) = expected {
+            if let Some(stub) = stub { spans.push((stub, x64::COUNT_STUB_SIZE)); }
+            if let Some(v) = verdict {
+                let mut groups = self.code_groups.lock().unwrap_or_else(|e| e.into_inner());
+                crate::zone_alloc::kept_with(|| groups.pool_tiers.insert(at, v));
+            }
+            if let Some(g) = group {
+                crate::invalid::note_install(self, g, id, at, code.len() as u32, self.fns[id as usize].version + 1);
+            }
+            let idle = verdict.is_some_and(|v| self.pool_loop_idle(v));
+            let slot = SlotWord::of(&self.slots, id);
+            // SAFETY: placed spans and all code tables are resident. The owner
+            // holds the semantic version, and T_REARMING for a stub replacement.
+            unsafe {
+                slot.commit_install(expected, stub.unwrap_or(at), &spans, cancel, || {
+                    if let Some(v) = verdict {
+                        self.set_pool_rank(id, Some(v.rank));
+                        self.reset_pool_loop(id, idle);
+                    }
+                    if let Some(stub) = stub {
+                        self.record_rearm_bytes(id, at, stub, code.len() as u64);
+                    } else if let Some(v) = verdict.filter(|v| v.profile_present || v.capped
+                        || v.rank == relax_pool_wire::TierRank::O3Baseline && !self.pool_counts(*v))
+                    {
+                        // Retire the lower tier's stub. A baseline with no PGO
+                        // has neither a queued pick nor a counter to resume.
+                        let rec = tier_rec(&self.slots, id);
+                        let next = if v.profile_present || v.capped { T_QUEUED } else { 0 };
+                        let state = (*rec.add(3)).swap(next, Ordering::SeqCst);
+                        if state == T_FINAL || is_unfinal_tok(state) { FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed); }
+                        (*rec.add(2)).store(0, Ordering::Release);
+                        (*rec.add(1)).store(at, Ordering::Release);
+                    }
+                })
+            }.map_err(|e| format!("pool install: {e:?}"))?;
+            if self.fns[id as usize].alias_of().is_some() { self.detach_alias_keep_word(id); }
+            if gen > 0 { self.detach_all_aliases_of(id); }
         }
         lap!(2);
         if redirect.is_none() {
             code_growth(if twin { GROW_MODULE } else if gen > 0 { GROW_PATCH } else { GROW_FIRST }, code.len());
         }
         let f = &mut self.fns[id as usize];
-        if f.compiled {
-            let old_map = std::mem::take(&mut f.pc_map);
-            crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).prev.push((f.code, f.code_len, old_map, f.patch_gen)));
+        if f.is_compiled() {
+            let old_map = std::mem::take(&mut f.meta_mut().pc_map);
+            let row = (f.code, f.code_len, old_map, f.patch_gen());
+            crate::zone_alloc::slots_with(|| {
+                let history = f.meta_mut().history.get_or_insert_with(Default::default);
+                let versions = if retire_counted { &mut history.retired } else { &mut history.prev };
+                versions.push(row);
+            });
         } else if gen > 0 {
             // a patch group's first code for a slot: rolling it back restores the lazy stub
             // (length 0 marks it), so the slot builds again from the restored source
-            crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).prev.push((f.code, 0, PcMap::default(), 0)));
+            let code = f.code;
+            crate::zone_alloc::slots_with(|| f.meta_mut().history.get_or_insert_with(Default::default).prev.push((code, 0, PcMap::default(), 0)));
         }
         f.code = at;
         f.code_len = code.len() as u32;
-        f.pc_map = PcMap::new(pc_map);
+        f.meta_mut().pc_map = linked_pc.unwrap_or_else(|| PcMap::new(pc_map));
         lap!(3);
-        if code_as_now().is_none_or(|k| k.tier != tier::STUB) { self.note_first_code(id); }
+        if code_as_now().is_none_or(|k| k.tier != tier::STUB) {
+            if let Some(now) = timestamp { self.note_first_code_at(id, now); } else { self.note_first_code(id); }
+        }
         crate::inspect::patches::code_installed(self, id);
         lap!(4);
         let f = &mut self.fns[id as usize];
-        let first = !f.compiled;
-        f.compiled = true;
+        let first = !f.is_compiled();
+        f.set_compiled(true);
         f.version += 1;
-        if let Some(g) = group {
+        if promotion { jit_obs().inc_tier_promotions(1); }
+        if let Some(g) = group.filter(|_| !pool) {
             crate::invalid::note_install(self, g, id, at, code.len() as u32, self.fns[id as usize].version);
         }
         let f = &mut self.fns[id as usize];
         if gen > 0 {
-            f.patch_gen = gen;
+            f.meta_mut().patch_gen = gen;
             crate::zone_alloc::kept_with(|| self.patch_log.push((id, gen)));
         }
         // borrowck lane: a fn instance's first code, and every live-patched version of it, is checked
         // lazily in the background (D3: a patch is never refused synchronously unless --check-first;
         // its verdict arrives as a Gandalf event, at the front of the queue: RANK_EDIT, ahead of hot
         // code's checks too).
-        if (first && gen == 0 || gen > 0) && crate::borrowck::lazy::gandalf_enabled(options) {
-            self.note_first_borrowck(id, (gen > 0).then_some(crate::borrowck::lazy::RANK_EDIT));
+        if first || gen > 0 {
+            if let Some(turn) = link.as_mut().and_then(|l| l.turn.as_deref_mut()).filter(|_| gen == 0) {
+                if let Some(ids) = &mut turn.borrowck {
+                    if let Some(owner) = self.admitted_borrowck_owner(id) { ids.push(owner); }
+                }
+            } else if crate::borrowck::lazy::gandalf_enabled(&self.prog.session.options) {
+                self.note_first_borrowck(id, (gen > 0).then_some(crate::borrowck::lazy::RANK_EDIT));
+            }
         }
         lap!(5);
         // (SPEC-V: a slot that ran its twin's code runs its own now)
-        if std::mem::take(&mut self.fns[id as usize].borrowed) {
+        if self.fns[id as usize].take_borrowed() {
             SPECV_BORROWS_OWN.fetch_add(1, Ordering::Relaxed);
         }
-        SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
-        // SPCS: the exemplar's aliases follow its new code. (A live edit's exemplar has none
-        // left: the transaction detached every alias of a slot it rebuilds before its install,
-        // reload/transaction/install.rs commit_patch, and builds them their own code.)
-        self.propagate_aliases(id, at);
-        // SPEC-V: a base borrowing this twin follows it; this code's uncompiled callees whose twins
-        // ran borrow their twins' code (its first calls never compile on the calling thread)
-        if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
-            self.follow_twin(id);
+        if !defer || !queue_link_word(self, id, at) {
+            let entry = stub.unwrap_or(at);
+            if !pool {
+                if let Some(stub) = stub { self.record_rearm(id, at, stub); }
+                SlotWord::of(&self.slots, id).store(entry, Ordering::SeqCst);
+            }
+            // SPCS: the exemplar's aliases follow its new code. A live edit
+            // has detached aliases before installing their own code.
+            self.propagate_aliases(id, entry);
+            // SPEC-V: a base borrowing this twin follows it.
+            if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
+                self.follow_twin(id);
+            }
         }
         if TWINS_RAN.load(Ordering::Relaxed) > 0 && !INSTALLING_MANIFEST.with(|f| f.get())
             && code_as_now().is_none_or(|k| k.tier != tier::STUB && k.origin != origin::CACHE) {
             self.borrow_callees(relocs.iter().filter_map(|r| match r.target { relax_backend::rir::Reloc::Call(c) | relax_backend::rir::Reloc::Body(c) => Some(c), _ => None }));
         }
         self.stats.code_bytes += code.len() as u64;
-        self.exec_event(id, "install");
+        if let Some(turn) = link.and_then(|l| l.turn.as_deref_mut()) {
+            if let Some(census) = &mut turn.census { census.installed.push(id); }
+        } else {
+            self.exec_event(id, "install");
+        }
         if self.prog.session.runtime.profile {
             self.exec_note(id, if crate::exec_profile::is_call(self as *const Unit as usize, id) {
                 crate::exec_profile::CALL
@@ -448,7 +1097,33 @@ impl Unit {
     /// borrowck lane: slot `id`'s first code (a fn instance) is checked lazily in the background,
     /// unless the disk cache has a verdict for its body.
     pub(crate) fn note_first_borrowck(&mut self, id: u32, rank: Option<u32>) {
-        let options = &self.prog.session.clone().options;
+        use crate::borrowck::lazy;
+        let group = self.fns[id as usize].patch_gen();
+        let Some(owner) = self.admitted_borrowck_owner(id) else { return };
+        let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
+        let note = self.borrowck_note(owner, epoch, rank);
+        self.publish_owner_verdicts();
+        let options = &self.prog.session.options;
+        let src: std::sync::Arc<dyn lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
+        if borrowck_discovery() { lazy::note_program(options, &src, epoch); }
+        // A live patch's check is wanted until its group is settled.
+        if note.rank == Some(lazy::RANK_EDIT) && group > 0 {
+            lazy::want(&src, note.def, note.args.clone(), group);
+        }
+        lazy::note_compiled(options, &src, note);
+    }
+
+    fn note_linked_borrowck(&mut self, owners: &[u32]) {
+        use crate::borrowck::lazy;
+        if owners.is_empty() { return; }
+        let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
+        let notes = owners.iter().map(|&id| self.borrowck_note(id, epoch, None)).collect();
+        self.publish_owner_verdicts();
+        let src: std::sync::Arc<dyn lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
+        lazy::note_compiled_batch(&self.prog.session.options, &src, borrowck_discovery(), notes);
+    }
+
+    fn admitted_borrowck_owner(&self, id: u32) -> Option<u32> {
         // only the running app's own crates are checked in the background (event::admit,
         // the app-crate rule of the live-edit gate): framework, dependency and std
         // instances are not queued, and their verdict keys are not computed
@@ -461,47 +1136,33 @@ impl Unit {
         // twin: a base whose callers ran before their verdicts may have only its twin's code, and a
         // patch that builds the twin again (it folded a changed const, it inlined a changed fn) left
         // its group waiting for the base's verdict for good (an app, 11-17)
-        // a live patch's code (its group): its check is wanted until the group is settled
-        let group = self.fns[id as usize].patch_gen;
-        let Some(id) = self.borrowck_owner_slot(id) else { return };
-        if let Some((d, a)) = match &self.fns[id as usize].key {
-            FnKey::Inst(d, a) if crate::borrowck::event::admit(&self.prog, self.prog.def(*d).krate) => Some((*d, a.clone())),
+        let owner = self.borrowck_owner_slot(id)?;
+        let FnKey::Inst(d, _) = self.fns[owner as usize].key() else { return None };
+        crate::borrowck::event::admit(&self.prog, self.prog.def(*d).krate).then_some(owner)
+    }
+
+    fn borrowck_note(&mut self, id: u32, epoch: u64, rank: Option<u32>) -> crate::borrowck::lazy::NoteFn {
+        let FnKey::Inst(d, a) = self.fns[id as usize].key() else { unreachable!() };
+        let (d, args) = (*d, a.clone());
+        // a clean verdict for this body is in the disk cache: checked once ever
+        let mut c = self.cache.take();
+        let key = c.as_mut().and_then(|c| c.borrowck_key(self, id));
+        let cached = match (&c, key) {
+            (Some(c), Some(k)) => c.borrowck_stored(k),
             _ => None,
-        } {
-            // a clean verdict for this body is in the disk cache: checked once ever
-            let mut c = self.cache.take();
-            let key = c.as_mut().and_then(|c| c.borrowck_key(self, id));
-            let cached = match (&c, key) {
-                (Some(c), Some(k)) => c.borrowck_stored(k),
-                _ => None,
-            };
-            // a body no earlier run of the program checked clean (the one just edited, after a
-            // start or a restart in place) is checked ahead of the startup's other checks: every
-            // body misses the verdict cache after a Relax update, and an edited per-frame body's
-            // error waited 228 s behind them (W14431, 11-19)
-            let edited = c.as_mut().is_some_and(|c| c.edited_body(self, d, key, cached.as_ref()));
-            let rank = if edited { Some(rank.map_or(crate::borrowck::lazy::RANK_EDITED, |r| r.min(crate::borrowck::lazy::RANK_EDITED))) } else { rank };
-            self.cache = c;
-            self.publish_owner_verdicts();
-            trace_stored_verdict(&self.prog, d, "instance", cached.as_ref());
-            let src: std::sync::Arc<dyn crate::borrowck::lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
-            let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
-            if borrowck_discovery() {
-                crate::borrowck::lazy::note_program(options, &src, epoch);
-            }
-            if rank == Some(crate::borrowck::lazy::RANK_EDIT) && group > 0 {
-                crate::borrowck::lazy::want(&src, d, a.clone(), group);
-            }
-            crate::borrowck::lazy::note_compiled(options, &src, crate::borrowck::lazy::NoteFn {
-                def: d, args: a, cache_key: key, epoch, rank, cached,
-            });
-        }
+        };
+        // a body of a crate edited in this session is checked ahead of the startup's other checks
+        let edited = crate::reload::edited_crates().contains(&self.prog.def(d).krate);
+        let rank = if edited { Some(rank.map_or(crate::borrowck::lazy::RANK_EDITED, |r| r.min(crate::borrowck::lazy::RANK_EDITED))) } else { rank };
+        self.cache = c;
+        trace_stored_verdict(&self.prog, d, "instance", cached.as_ref());
+        crate::borrowck::lazy::NoteFn { def: d, args, cache_key: key, epoch, rank, cached }
     }
 
     /// The slot whose body the borrow checker checks for slot `id`'s code: a closure's parent, a
     /// twin's base (constant-evaluation or unverified-mode), up the chain. None: a slot out of range.
     pub(crate) fn borrowck_owner_slot(&self, mut id: u32) -> Option<u32> {
-        while let FnKey::Closure(_, _, parent) | FnKey::Ctfe(parent) | FnKey::Plain(parent) = self.fns[id as usize].key {
+        while let FnKey::Closure(_, _, parent) | FnKey::Ctfe(parent) | FnKey::Plain(parent) = *self.fns[id as usize].key() {
             if parent as usize >= self.fns.len() { return None; }
             id = parent;
         }
@@ -513,7 +1174,7 @@ impl Unit {
     /// was under way, by the owner's name.
     pub(crate) fn ask_verdict(&self, id: u32, group: u32) -> Option<String> {
         let id = self.borrowck_owner_slot(id)?;
-        let FnKey::Inst(d, a) = &self.fns[id as usize].key else { return None };
+        let FnKey::Inst(d, a) = self.fns[id as usize].key() else { return None };
         if !crate::borrowck::event::admit(&self.prog, self.prog.def(*d).krate) { return None; }
         let src: std::sync::Arc<dyn crate::borrowck::lazy::FrontSource> = std::sync::Arc::new(BorrowckFront(self.front.clone()));
         let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
@@ -533,7 +1194,7 @@ impl Unit {
     /// SPEC-V: the owner whose recorded verdict decides slot `id`'s (`verdict_state`): a fn
     /// instance's item, a closure's parent's. None: a slot no verdict changes.
     pub(crate) fn verdict_owner(&self, id: u32) -> Option<DefId> {
-        match &self.fns[id as usize].key {
+        match self.fns[id as usize].key() {
             FnKey::Inst(d, _) => Some(*d),
             FnKey::Closure(_, _, parent) | FnKey::Ctfe(parent) => self.verdict_owner(*parent),
             _ => None,
@@ -546,7 +1207,7 @@ impl Unit {
     pub(crate) fn pending_why(&self, id: u32) -> String {
         if specv_held() { return "verdicts are held (SPEC-V hold)".into(); }
         // (an unverified-mode twin waits for its base's verdict)
-        let id = match self.fns[id as usize].key { FnKey::Plain(b) if (b as usize) < self.fns.len() => b, _ => id };
+        let id = match *self.fns[id as usize].key() { FnKey::Plain(b) if (b as usize) < self.fns.len() => b, _ => id };
         let Some(d) = self.verdict_owner(id) else { return "no owner".into() };
         let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
         let src = self.front.checker_id;
@@ -563,7 +1224,7 @@ impl Unit {
         use crate::borrowck::lazy::FnVerdict;
         let options = &self.prog.session.options;
         if !crate::borrowck::lazy::gandalf_enabled(options) { return Verdict::Clean; }
-        match &self.fns[id as usize].key {
+        match self.fns[id as usize].key() {
             FnKey::Inst(d, args) => {
                 if !crate::borrowck::event::admit(&self.prog, self.prog.def(*d).krate) || crate::borrowck::body::CheckedBody::item(&self.prog, *d).is_none() { return Verdict::Clean; }
                 // (the repro hook: every verdict pending until its release)
@@ -640,7 +1301,7 @@ impl Unit {
     /// to make (the borrow checker accepted index borrows as disjoint without a proof). A closure is
     /// checked with its parent. None: no such checks (or no verdict yet: unverified code has none).
     pub(crate) fn disjoint_checks(&self, id: u32) -> Option<std::sync::Arc<Vec<(relax_types::mir::Span, relax_types::mir::Span)>>> {
-        match &self.fns[id as usize].key {
+        match self.fns[id as usize].key() {
             FnKey::Inst(d, _) => {
                 let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
                 crate::borrowck::lazy::disjoint_checks(self.front.checker_id, *d, epoch)
@@ -666,7 +1327,7 @@ impl Unit {
                 _ => id,
             };
         }
-        match self.fns[id as usize].key {
+        match *self.fns[id as usize].key() {
             FnKey::Inst(..) | FnKey::Closure(..) => self.fn_id(FnKey::Plain(id)),
             _ => id,
         }
@@ -695,7 +1356,8 @@ impl Unit {
     pub(crate) fn twin_link_target(&self, caller: u32, target: u32, stored: impl FnOnce(u32) -> bool) -> u32 {
         let n = self.fns.len();
         if target as usize >= n || caller as usize >= n { return target }
-        let FnKey::Plain(base) = self.fns[target as usize].key else { return target };
+        if self.front.slot_keys.plain(target) == Some(false) { return target; }
+        let FnKey::Plain(base) = *self.fns[target as usize].key() else { return target };
         match self.twin_kept(caller, base, stored) {
             None => {
                 TWIN_RETARGETS.fetch_add(1, Ordering::Relaxed);
@@ -714,8 +1376,8 @@ impl Unit {
     pub(crate) fn twin_kept(&self, caller: u32, base: u32, stored: impl FnOnce(u32) -> bool) -> Option<TwinKept> {
         if let Some(why) = self.twin_caller_kept(caller) { return Some(why); }
         if base as usize >= self.fns.len() { return Some(TwinKept::BaseNoCode); }
-        if matches!(self.verdict_state(base), Verdict::Failed(_)) || self.fns[base as usize].build_err.is_some() { return Some(TwinKept::BaseFailed); }
-        if !self.fns[base as usize].compiled && !stored(base) { return Some(TwinKept::BaseNoCode); }
+        if matches!(self.verdict_state(base), Verdict::Failed(_)) || self.fns[base as usize].meta().build_err.is_some() { return Some(TwinKept::BaseFailed); }
+        if !self.fns[base as usize].is_compiled() && !stored(base) { return Some(TwinKept::BaseNoCode); }
         if relax_backend::stats::opt_off(&self.prog.session.options, "-twinlink") { return Some(TwinKept::Off); }
         None
     }
@@ -731,7 +1393,7 @@ impl Unit {
     /// until this run's checker has it, and then its checks are known.)
     /// Used where that code is linked (twin_link_target) and where the image is written (build_image).
     pub(crate) fn twin_caller_kept(&self, caller: u32) -> Option<TwinKept> {
-        if matches!(self.fns[caller as usize].key, FnKey::Plain(_)) { return Some(TwinKept::CallerTwin); }
+        if matches!(*self.fns[caller as usize].key(), FnKey::Plain(_)) { return Some(TwinKept::CallerTwin); }
         match self.verdict_state(caller) {
             Verdict::Clean => {}
             Verdict::Pending => return Some(TwinKept::CallerPending),
@@ -754,7 +1416,7 @@ impl Unit {
             return None;
         }
         let f = &self.fns[id as usize];
-        if !f.compiled {
+        if !f.is_compiled() {
             return None;
         }
         self.forwards.get(&f.code).copied()
@@ -768,7 +1430,7 @@ impl Unit {
     pub(crate) fn superseded(&self, c: u32) -> bool {
         // (a closure's parent is the slot whose lowering made it: the chain ends at a fn)
         let mut k = c;
-        while let FnKey::Closure(_, _, p) = self.fns[k as usize].key {
+        while let FnKey::Closure(_, _, p) = *self.fns[k as usize].key() {
             if self.kept_old.contains_key(&k) || self.forward_of(k).is_some() {
                 return true;
             }
@@ -778,24 +1440,24 @@ impl Unit {
     }
 
     pub(crate) fn o3_allowed(&self, id: u32) -> bool {
-        if matches!(self.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
+        if matches!(*self.fns[id as usize].key(), FnKey::Ctfe(_)) { return false; }
         // (a forwarder's own body is an older version: it gets no code of its own; a superseded
         // closure's text is no longer the program's)
         if self.forward_of(id).is_some() || self.superseded(id) { return false; }
         if self.refresh_verified(id) { return true; }
-        let body = match self.fns[id as usize].key { FnKey::Plain(b) => b, _ => id };
+        let body = match *self.fns[id as usize].key() { FnKey::Plain(b) => b, _ => id };
         // a body the borrow checker rejected never reaches O3 (its first-run code included: the
         // optimiser would trust values that rejected code may have made)
         if matches!(self.verdict_state(body), Verdict::Failed(_)) { return false; }
         crate::reload::observations_verified()
-            && (self.fns[id as usize].patch_gen == 0 && self.fns[body as usize].patch_gen == 0 || self.verdict_clean(body))
+            && (self.fns[id as usize].patch_gen() == 0 && self.fns[body as usize].patch_gen() == 0 || self.verdict_clean(body))
     }
 
     /// SPEC-V: whether slot `id`'s code is verified. A flagged slot whose verdict has become clean
     /// is cleared here (the flag is only ever raised by a build that lacked the verdict).
     pub(crate) fn refresh_verified(&self, id: u32) -> bool {
         let f = &self.fns[id as usize];
-        if !f.unverified.load(Ordering::Relaxed) { return true; }
+        if !f.is_unverified(Ordering::Relaxed) { return true; }
         if !self.verdict_clean(id) { return false; }
         // (the swap makes exactly one clearer: a slot cleared here outside sweep_verdicts is handed
         // to its next sweep, which runs what waits for the verdict -- the O3 builds that left it out
@@ -803,7 +1465,7 @@ impl Unit {
         // (o3_allowed, o2_begin, a RIR upgrade) hid the slot from the sweep, which looks at
         // flagged slots only: those waits never ran. Fractal's escape<Pair<F64x2>> kept 11 SIMD
         // wrappers as calls for the whole run in 1 of ~10 launches: 23-51 s per frame for 0.7)
-        if f.unverified.swap(false, Ordering::Relaxed) && !IN_SWEEP.with(|c| c.get()) {
+        if f.swap_unverified(false, Ordering::Relaxed) && !IN_SWEEP.with(|c| c.get()) {
             note_verified(self, id);
         }
         true
@@ -819,27 +1481,55 @@ impl Unit {
     /// `publish_prelinked_at` for the startup image's batch: `write_word` false leaves the
     /// slot word to arm_prelinked (its count stub); `flags` are read once for the batch.
     pub(super) fn publish_prelinked_at_fast(&mut self, id: u32, at: u64, len: u32, pc_map: PcMap, now_unix_ns: u64, write_word: bool, flags: PublishFlags) {
+        assert!(!self.immutable_dispatch(), "legacy prelink cannot publish a pool body");
         let f = &mut self.fns[id as usize];
         f.code = at;
         f.code_len = len;
-        f.pc_map = pc_map.into_slots();
-        f.compiled = true;
+        f.meta_mut().pc_map = pc_map.into_slots();
+        f.set_compiled(true);
         f.version += 1;
         self.note_first_code_prelink(id, now_unix_ns);
         crate::inspect::patches::code_installed(self, id);
-        if std::mem::take(&mut self.fns[id as usize].borrowed) {
+        if self.fns[id as usize].take_borrowed() {
             SPECV_BORROWS_OWN.fetch_add(1, Ordering::Relaxed);
         }
         if write_word {
             SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
         }
         if !self.aliased_by.is_empty() { self.propagate_aliases(id, at); }
-        if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
+        if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
             self.follow_twin(id);
         }
         self.stats.code_bytes += len as u64;
         if flags.census { self.exec_event(id, "install"); }
         if flags.profile { self.exec_note(id, crate::exec_profile::AHEAD); }
+    }
+
+    fn set_pool_rank(&self, id: u32, rank: Option<relax_pool_wire::TierRank>) {
+        use relax_pool_wire::TierRank;
+        let f = &self.fns[id as usize];
+        f.set_base_code(rank == Some(TierRank::InternalBase), Ordering::Relaxed);
+        f.set_cached_o2(rank == Some(TierRank::O2), Ordering::Relaxed);
+        f.set_o3(rank == Some(TierRank::O3Pgo), Ordering::Release);
+        f.set_o3_baseline(rank == Some(TierRank::O3Baseline), Ordering::Release);
+    }
+
+    /// A retired counter names the replaced generation's address. Recover the
+    /// restored body's tier and counting decision from its own certificate.
+    fn restore_pool_tier(&mut self, id: u32) {
+        let verdict = self.pool_verdict(id);
+        self.set_pool_rank(id, verdict.map(|v| v.rank));
+        if let Some(v) = verdict {
+            self.reset_pool_loop(id, self.pool_loop_idle(v));
+            self.fns[id as usize].set_unverified(!v.verified, Ordering::Release);
+            if v.profile_present || v.capped {
+                // SAFETY: reset_retired_counter has revoked the old token and
+                // installed the restored address in this owner's tier record.
+                unsafe { (*tier_rec(&self.slots, id).add(3)).store(T_QUEUED, Ordering::Release); }
+            } else if self.pool_counts(v) {
+                self.arm_pool_counters([(id, self.fns[id as usize].code)]);
+            }
+        }
     }
 
     /// makepad inspect: slot `id` gets back the code it ran before its install of generation
@@ -849,23 +1539,23 @@ impl Unit {
         // the code it replaces stays findable by pc (a thread may still be in it)
         {
             let f = &mut self.fns[id as usize];
-            if f.patch_gen >= first && f.patch_gen > 0 && f.code_len > 0 {
-                let m = crate::zone_alloc::slots_with(|| f.pc_map.clone());
-                crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((f.code, f.code_len, m, f.patch_gen)));
+            if f.patch_gen() >= first && f.patch_gen() > 0 && f.code_len > 0 {
+                let row = (f.code, f.code_len, crate::zone_alloc::slots_with(|| f.meta().pc_map.clone()), f.patch_gen());
+                crate::zone_alloc::slots_with(|| f.meta_mut().history.get_or_insert_with(Default::default).retired.push(row));
             }
         }
         loop {
             let f = &mut self.fns[id as usize];
-            if f.patch_gen < first || f.patch_gen == 0 {
+            if f.patch_gen() < first || f.patch_gen() == 0 {
                 break;
             }
-            let Some(prev) = f.history.as_mut().and_then(|h| h.prev.pop()) else { break };
+            let Some(prev) = f.meta_mut().history.as_mut().and_then(|h| h.prev.pop()) else { break };
             f.code = prev.0;
             f.code_len = prev.1;
-            f.pc_map = prev.2;
-            f.patch_gen = prev.3;
+            f.meta_mut().pc_map = prev.2;
+            f.meta_mut().patch_gen = prev.3;
             if prev.1 == 0 {
-                f.compiled = false;
+                f.set_compiled(false);
             }
             changed = true;
         }
@@ -876,7 +1566,7 @@ impl Unit {
             // (a version a layout patch invalidated never runs again: built anew)
             if crate::stale::lookup(at).is_none() {
                 SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
-                if f.compiled {
+                if f.is_compiled() {
                     realtime_seen(id, true);
                     self.propagate_aliases(id, at);
                 } else {
@@ -885,42 +1575,78 @@ impl Unit {
             } else {
                 self.stub_if_invalidated(id);
             }
-            if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
+            if self.immutable_dispatch() {
+                self.reset_retired_counter(id);
+                self.restore_pool_tier(id);
+            }
+            if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
                 self.follow_twin(id);
             }
         }
     }
 
+    /// Revoke the old counter token before exposing a new body to rt_hot.
+    /// A late recount cannot then pair the new body with a retired stub.
+    pub(crate) fn reset_retired_counter(&mut self, id: u32) {
+        if self.tier1.is_some() {
+            let rec = tier_rec(&self.slots, id);
+            let prev_st = unsafe {
+                // SAFETY: the owner holds the slot and its resident tier record.
+                let prev_st = (*rec.add(3)).swap(0, Ordering::SeqCst);
+                if prev_st == T_FINAL || is_unfinal_tok(prev_st) {
+                    FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+                }
+                (*rec.add(2)).store(0, Ordering::SeqCst);
+                (*rec.add(1)).store(self.fns[id as usize].code, Ordering::SeqCst);
+                prev_st
+            };
+            if prev_st != 0 {
+                COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
+                bail_done(self as *mut Unit, id);
+            }
+        }
+        self.frequency_profiles.remove(&id);
+    }
+
     /// Rolls back every slot installed by patch group `gen`. Their cached RIR is dropped,
     /// so later inlining recompiles them from source (the agent's next edit).
     pub fn rollback_gen(&mut self, gen: u32) -> Vec<u32> {
+        if crate::invalid::check_terminal(self).is_err() { return Vec::new(); }
+        let pool = self.immutable_dispatch();
         let mut out = Vec::new();
         for id in 0..self.fns.len() {
-            if self.fns[id].patch_gen != gen || gen == 0 {
+            if self.fns[id].patch_gen() != gen || gen == 0 {
                 continue;
             }
             let f = &mut self.fns[id];
-            let prev = match f.history.as_mut().and_then(|h| h.prev.pop()) {
+            if pool {
+                // A patched body may have been promoted several times. None
+                // of that generation's bodies can be a rollback target.
+                if let Some(h) = &mut f.meta_mut().history {
+                    while h.prev.last().is_some_and(|p| p.3 == gen) { h.prev.pop(); }
+                }
+            }
+            let prev = match f.meta_mut().history.as_mut().and_then(|h| h.prev.pop()) {
                 Some(p) => p,
                 None => continue,
             };
             f.code = prev.0;
             f.code_len = prev.1;
-            f.pc_map = prev.2;
-            f.patch_gen = prev.3;
-            f.rir = None;
-            crate::inspect::patches::replaced(id as u32, None);
-            f.o3_baseline.store(false, Ordering::Relaxed);
+            f.meta_mut().pc_map = prev.2;
+            f.meta_mut().patch_gen = prev.3;
+            f.meta_mut().rir = None;
+            crate::inspect::patches::replaced(id as u32, || None);
+            f.set_o3_baseline(false, Ordering::Relaxed);
             // SPEC-V: the previous code is what ran before the group (its own status is rebuilt with it)
-            f.unverified.store(false, Ordering::Relaxed);
+            f.set_unverified(false, Ordering::Relaxed);
             f.version += 1;
             if prev.1 == 0 {
-                f.compiled = false;
+                f.set_compiled(false);
             }
             // (a version a layout patch invalidated never runs again: built anew)
             if crate::stale::lookup(prev.0).is_none() {
                 SlotWord::of(&self.slots, id as u32).store(prev.0, Ordering::SeqCst);
-                if f.compiled {
+                if f.is_compiled() {
                     realtime_seen(id as u32, true);
                     self.propagate_aliases(id as u32, prev.0);
                 } else {
@@ -929,30 +1655,16 @@ impl Unit {
             } else {
                 self.stub_if_invalidated(id as u32);
             }
-            if self.tier1.is_some() {
-                let rec = tier_rec(&self.slots, id as u32);
-                let prev_st = unsafe {
-                    // Invalidate any live token BEFORE updating rec[1] so no racing recount
-                    // can pair restored `prev.0` with the rolled-back `new_stub`.
-                    let prev_st = (*rec.add(3)).swap(0, Ordering::SeqCst);
-                    if prev_st == T_FINAL || is_unfinal_tok(prev_st) {
-                        FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    (*rec.add(2)).store(0, Ordering::SeqCst);
-                    (*rec.add(1)).store(self.fns[id].code, Ordering::SeqCst);
-                    prev_st
-                };
-                if prev_st != 0 {
-                    COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id as u32);
-                    bail_done(self as *mut Unit, id as u32);
-                }
-            }
-            if matches!(self.fns[id].key, FnKey::Plain(_)) {
+            self.reset_retired_counter(id as u32);
+            if matches!(*self.fns[id].key(), FnKey::Plain(_)) {
                 self.follow_twin(id as u32);
             }
-            self.frequency_profiles.remove(&(id as u32));
             self.devirt_unverified.remove(&(id as u32));
+            if pool { self.restore_pool_tier(id as u32); }
             out.push(id as u32);
+        }
+        if pool && gen != 0 {
+            crate::invalid::invalidate(self, |g| g.gen() == gen, gen, "invalidated code", None, "patch rolled back");
         }
         out
     }
@@ -965,28 +1677,29 @@ impl Unit {
         let before = self.fns[id as usize].code;
         let at = {
             let _as = code_as(CodeKind::new(tier::O3, origin::CACHE));
-            self.install_unchecked(id, code, &[], &[], 0)?
+            self.install_unchecked(id, Cow::Borrowed(code), &[], &[], 0)?
         };
         if at == before {
             return Err("the slot kept its code (a forwarder or a lean code window)".to_string());
         }
-        self.fns[id as usize].o3.store(true, Ordering::Relaxed);
+        self.fns[id as usize].set_o3(true, Ordering::Relaxed);
         Ok(at)
     }
 
     /// Gives slot `id` back the code its last install replaced (superopt's rollback: the O3 code
     /// a Tier-4 body replaced). False: no previous version.
     pub(crate) fn superopt_rollback(&mut self, id: u32) -> bool {
+        if self.immutable_dispatch() { return false; }
         let f = &mut self.fns[id as usize];
-        let Some(prev) = f.history.as_mut().and_then(|h| h.prev.pop()) else { return false };
+        let Some(prev) = f.meta_mut().history.as_mut().and_then(|h| h.prev.pop()) else { return false };
         if prev.1 == 0 {
-            f.history.as_mut().unwrap().prev.push(prev);
+            f.meta_mut().history.as_mut().unwrap().prev.push(prev);
             return false;
         }
         f.code = prev.0;
         f.code_len = prev.1;
-        f.pc_map = prev.2;
-        f.patch_gen = prev.3;
+        f.meta_mut().pc_map = prev.2;
+        f.meta_mut().patch_gen = prev.3;
         f.version += 1;
         SlotWord::of(&self.slots, id).store(prev.0, Ordering::SeqCst);
         self.propagate_aliases(id, prev.0);
@@ -1004,8 +1717,8 @@ impl Unit {
 /// O3 already now, another once its own O3 build proves it hot (kept_users). Linked as it was,
 /// the cold run's incomplete code ran for good: a warm sort_by_key ran 2.3x slower than with
 /// the cache off (its quicksort kept the closure its cold build had no verdict for as a call).
-pub(super) unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[u32], kept: &[u32]) {
-    cached_tier1_with_copy(up, id, inlined, kept, false, note_inlined_copy);
+pub(super) unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[Callee], kept: &[u32]) {
+    cached_tier1_inner(up, id, inlined, kept, false, None, note_inlined_copy);
 }
 
 /// Check the same per-instance key that note_first_borrowck will read after startup.
@@ -1025,23 +1738,79 @@ fn callee_stored_clean(u: &Unit, c: u32) -> bool {
     matches!(cache.borrowck_stored(key), Some(crate::borrowck::lazy::StoredVerdict::Clean))
 }
 
+impl Unit {
+    // A caller of a twin observes its base's verdict. The receiver reconstructs
+    // this same dependency for a provisional image and a final PGO entry.
+    pub(super) fn record_unverified_inlines(&self, id: u32, inlined: &[u32]) {
+        let unit = self as *const Unit as usize;
+        let mut a = UNVERIFIED_IN.lock().unwrap_or_else(|e| e.into_inner());
+        a.retain(|&(k, _, r)| k != unit || r != id);
+        crate::zone_alloc::kept_with(|| for &c in inlined {
+            let base = match *self.fns[c as usize].key() { FnKey::Plain(b) => b, _ => c };
+            a.push((unit, base, id));
+        });
+    }
+
+    pub(crate) fn restore_linked_twin_inputs<T: Copy + Into<Callee>>(&mut self, id: u32, inlined: &[T]) {
+        if matches!(*self.fns[id as usize].key(), FnKey::Plain(_)) {
+            let slots: Vec<_> = inlined.iter().map(|&c| c.into().as_slot().expect("twin verdict input")).collect();
+            self.restore_twin_inputs(id, &slots);
+        }
+    }
+
+    pub(crate) fn restore_twin_inputs(&mut self, id: u32, inlined: &[u32]) {
+        let f = &self.fns[id as usize];
+        if !matches!(*f.key(), FnKey::Plain(_)) { return; }
+        if !f.swap_unverified(true, Ordering::Relaxed) { note_unverified(self, id); }
+        let pending: Vec<_> = inlined.iter().copied().filter(|&c| c != id
+            && (matches!(*self.fns[c as usize].key(), FnKey::Plain(_)) || self.verdict_owner(c).is_some())
+            && !self.verdict_clean(c)).collect();
+        // An inlined body may never acquire a standalone entry. Mark that
+        // dependency for the verdict sweep even before its first install.
+        for &c in &pending {
+            let b = match *self.fns[c as usize].key() { FnKey::Plain(b) => b, _ => c };
+            let callee = &self.fns[b as usize];
+            if !callee.is_compiled() && !self.verdict_clean(b) && !callee.swap_unverified(true, Ordering::Relaxed) {
+                note_unverified(self, b);
+            }
+        }
+        self.record_unverified_inlines(id, &pending);
+        if pending.iter().any(|&c| matches!(self.verdict_state(c), Verdict::Failed(_))) {
+            self.retier_fix(id);
+        }
+    }
+}
+
 pub(super) unsafe fn cached_tier1_with_copy(
-    up: *mut Unit, id: u32, inlined: &[u32], kept: &[u32], from_image: bool, mut note_copy: impl FnMut(&mut Unit, u32, u32),
+    up: *mut Unit, id: u32, inlined: &[u32], kept: &[u32], from_image: bool, note_copy: impl FnMut(&mut Unit, u32, u32),
+) {
+    cached_tier1_inner(up, id, inlined, kept, from_image, None, note_copy);
+}
+
+unsafe fn cached_tier1_inner<T: Copy + Into<Callee>>(
+    up: *mut Unit, id: u32, inlined: &[T], kept: &[u32], from_image: bool,
+    mut turn: Option<&mut LinkTurn>, mut note_copy: impl FnMut(&mut Unit, u32, u32),
 ) {
     let u = &mut *up;
-    u.fns[id as usize].o3.store(true, Ordering::Relaxed);
+    let defer = turn.is_some() && u.defer_link_edges;
+    if !defer { u.fold_linked_copies(); }
+    u.fns[id as usize].set_o3(true, Ordering::Relaxed);
     let mut wait = Vec::new();
     let mut again = false;
     for &c in kept {
         if c == id || c as usize >= u.fns.len() {
             continue;
         }
-        let c_o3 = u.fns[c as usize].o3.load(Ordering::Relaxed);
+        let c_o3 = u.fns[c as usize].is_o3(Ordering::Relaxed);
         match u.verdict_state(c) {
             Verdict::Failed(_) => continue,
             Verdict::Pending if u.verdict_owner(c).is_some() && !callee_stored_clean(u, c) => wait.push(c),
             _ if c_o3 => {
                 if !from_image && !u.cache.as_ref().is_some_and(|cache| cache.is_linked(c)) { again = true; }
+                continue;
+            }
+            _ if defer => {
+                crate::zone_alloc::kept_with(|| u.linked_kept.push((c, id)));
                 continue;
             }
             _ => {}
@@ -1050,7 +1819,12 @@ pub(super) unsafe fn cached_tier1_with_copy(
         // swept, its O3 build is)
         crate::zone_alloc::kept_with(|| {
             let v = u.kept_users.entry(c).or_default();
-            if !v.contains(&id) { v.push(id); }
+            if let Some(turn) = turn.as_deref_mut() {
+                if v.last() != Some(&id) {
+                    if !v.is_empty() { turn.kept.push(c); }
+                    v.push(id);
+                }
+            } else if !v.contains(&id) { v.push(id); }
         });
     }
     if !wait.is_empty() {
@@ -1062,8 +1836,12 @@ pub(super) unsafe fn cached_tier1_with_copy(
     }
     let u = &mut *up;
     // A demand link can improve a caller built this run. Relinking two cached O3 bodies
-    // gives the caller no new information about the callee.
-    if let Some(users) = u.kept_users.remove(&id).filter(|_| !from_image) {
+    // gives the caller no new information about the callee. During a walk
+    // we consume only eager users here. The fold discards deferred users
+    // of slots that have linked in the meantime.
+    if let Some(mut users) = u.kept_users.remove(&id).filter(|_| !from_image) {
+        // A callee can itself link before the end of the turn.
+        if turn.is_some() { users.sort_unstable(); users.dedup(); }
         for t in users {
             if t != id && !u.cache.as_ref().is_some_and(|cache| cache.is_linked(t)) {
                 u.retier(t);
@@ -1073,31 +1851,24 @@ pub(super) unsafe fn cached_tier1_with_copy(
     if again {
         u.retier(id);
     }
-    // SPEC-V: a twin's stored O3 code may hold callees without a clean verdict (unverified-mode
-    // code by kind): registered as a fresh build registers them (UNVERIFIED_IN), so a failed
-    // verdict builds it again without them; one failed already: built again now
-    if matches!(u.fns[id as usize].key, FnKey::Plain(_)) {
-        let pending: Vec<u32> = inlined.iter().copied().filter(|&c| c != id && u.verdict_owner(c).is_some() && !u.verdict_clean(c)).collect();
-        if !pending.is_empty() {
-            let failed = pending.iter().any(|&c| matches!(u.verdict_state(c), Verdict::Failed(_)));
-            {
-                let mut a = UNVERIFIED_IN.lock().unwrap_or_else(|e| e.into_inner());
-                a.retain(|&(k, _, r)| k != up as usize || r != id);
-                crate::zone_alloc::kept_with(|| for &c in &pending { a.push((up as usize, c, id)); });
-            }
-            if failed {
-                u.retier_fix(id);
-            }
-        }
-    }
+    u.restore_linked_twin_inputs(id, inlined);
     if u.tier1.is_some() {
         let rec = tier_rec(&u.slots, id);
         (*rec.add(3)).store(T_QUEUED, Ordering::Release);
     }
-    for &c in inlined {
-        u.exec_event(c, "inline");
-        if c != id {
-            note_copy(u, c, id);
+    if let Some(turn) = turn {
+        if let Some(census) = &mut turn.census { census.inlined.extend(inlined.iter().map(|&c| c.into())); }
+        LinkTurn::note_inlined(Some(turn), u, id, inlined);
+    } else {
+        let _slots = crate::zone_alloc::slots();
+        for &c in inlined {
+            let c = u.resolve_callee(c.into());
+            if let Some(slot) = c.as_slot() {
+                u.exec_event(slot, "inline");
+                if slot != id { note_copy(u, slot, id); }
+            } else {
+                u.defer_copy(c, id);
+            }
         }
     }
     u.stats.tier1_cached += 1;
@@ -1106,11 +1877,13 @@ pub(super) unsafe fn cached_tier1_with_copy(
 /// The code run-ahead O3 linked for slot `id`, handed on as a lookup's: the cache says of it
 /// what it said at the link (LinkedAhead). None: there is none (or a verifying run, which looks up
 /// again).
-pub(super) fn take_linked_ahead(u: &mut Unit, id: u32) -> Option<(Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>)> {
-    if !u.fns[id as usize].spec.as_ref().is_some_and(|s| s.deferred.is_some()) || !u.cache.as_ref().is_some_and(|c| !matches!(c.mode, crate::cache::Mode::Verify)) {
+pub(super) fn take_linked_ahead(u: &mut Unit, id: u32) -> Option<crate::cache::LinkedRow<'static>> {
+    if !u.fns[id as usize].meta().spec.as_ref().is_some_and(|s| s.deferred.is_some()) || !u.cache.as_ref().is_some_and(|c| !matches!(c.mode, crate::cache::Mode::Verify)) {
         return None;
     }
-    let SpecCode { code, map, relocs, digest, deferred, .. } = *u.fns[id as usize].spec.take()?;
+    let SpecCode { code, map: SpecMap::Linked(map), relocs, digest, deferred, .. } = *u.fns[id as usize].meta_mut().spec.take()? else {
+        unreachable!("only a cache link defers its tier metadata")
+    };
     let (c, d) = (u.cache.as_mut()?, deferred?);
     let LinkedAhead { callees, tier1, o2, provisional } = *d;
     let (tier1, kept) = match tier1 {
@@ -1123,15 +1896,15 @@ pub(super) fn take_linked_ahead(u: &mut Unit, id: u32) -> Option<(Vec<u8>, Vec<(
     c.last_digest = digest;
     c.last_o2 = o2;
     c.last_provisional = provisional;
-    Some((code, map, relocs))
+    Some((crate::cache::LinkedText { bytes: code.into(), refs: None, unwind: None }, map, relocs))
 }
 
 /// The callable body of an installed slot. A damaged alias must re-enter the build
 /// path: handing its own lazy stub back to that stub would loop forever.
 fn installed_target(u: &mut Unit, id: u32) -> Option<u64> {
     let f = &u.fns[id as usize];
-    if !f.compiled { return None; }
-    if f.alias_of.is_none() { return Some(f.code); }
+    if !f.is_compiled() { return None; }
+    if f.alias_of().is_none() { return Some(f.code); }
     let word = SlotWord::of(&u.slots, id).load(Ordering::SeqCst);
     if word != 0 && word != u.slots.stub(id) { return Some(word); }
     debug_assert!(false, "alias #{id} word is stub/null");
@@ -1142,51 +1915,257 @@ fn installed_target(u: &mut Unit, id: u32) -> Option<u64> {
 /// Code that needs no compile (on the owner thread): already compiled, linked ahead from the disk
 /// cache, found in the disk cache, or built ahead by a speculative worker. None: compile it.
 pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
+    // A row can run an initializer which links a callee in the same walk.
+    // Demand may return an already compiled body by address, past its word.
+    flush_link_code();
+    let mut turn = (*up).defer_link_edges.then(|| LinkTurn::new(up));
+    ready_code_checked(up, id, None, turn.as_mut())
+}
+
+pub(super) unsafe fn ready_code_checked(up: *mut Unit, id: u32, checked: Option<crate::cache::CheckedLink<'_, '_>>, mut turn: Option<&mut LinkTurn>) -> Option<u64> {
+    match ready_slot(up, id, checked, turn.as_deref_mut()) {
+        Ready::Code(at) => Some(at),
+        Ready::Alias(p, deps) => cached_alias(up, id, p, deps, turn),
+        Ready::Miss => None,
+    }
+}
+
+enum Ready {
+    Code(u64),
+    Alias(u32, Box<[u32]>),
+    Miss,
+}
+
+#[derive(Default)]
+struct LinkCensus {
+    installed: Vec<u32>,
+    inlined: Vec<Callee>,
+}
+
+// Owner-local so a nested demand or initializer can drain the prefix without
+// borrowing the enclosing turn or Unit. Only first installs without aliases
+// or twin followers enter this queue. They publish just their own body word.
+struct LinkWrites {
+    slots: *const relax_backend::rir::SlotTable,
+    lo: u64,
+    hi: u64,
+    targets: Vec<(u32, u64)>,
+}
+
+thread_local! {
+    static LINK_WRITES: std::cell::RefCell<Option<LinkWrites>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn link_code_flushed() -> bool {
+    LINK_WRITES.try_with(|w| w.borrow().is_none()).unwrap_or(true)
+}
+
+pub(crate) fn flush_link_code() {
+    let Ok(Some(w)) = LINK_WRITES.try_with(|w| {
+        if w.borrow().is_none() { None } else { w.take() }
+    }) else { return };
+    // SAFETY: wrote_body only joins consecutive committed RX regions, with
+    // their alignment padding. The owner's LinkTurn keeps the boxed table
+    // alive until this drain, including on early return and unwind.
+    let slots = unsafe {
+        os::mem::flush_code(w.lo, (w.hi - w.lo) as usize);
+        &*w.slots
+    };
+    for (id, at) in w.targets {
+        SlotWord::of(slots, id).store(at, Ordering::SeqCst);
+    }
+}
+
+fn queue_link_word(u: &Unit, id: u32, at: u64) -> bool {
+    LINK_WRITES.with(|cell| {
+        let mut current = cell.borrow_mut();
+        let Some(w) = current.as_mut() else { return false };
+        // A reentrant drain while installing metadata already made this
+        // body coherent, so it may now publish on the ordinary path.
+        if !std::ptr::eq(w.slots, &*u.slots) || !(w.lo..w.hi).contains(&at) { return false; }
+        w.targets.push((id, at));
+        true
+    })
+}
+
+/// One owner request. Recursive links and ordinary demand installs keep their own
+/// publication path. Settle the reverse edges even if the request unwinds.
+pub(crate) struct LinkTurn {
+    up: *mut Unit,
+    pub(super) far: FarBranches,
+    timestamp: u64,
+    installed_ms: u32,
+    copies: PrelinkCopyBatch<'static>,
+    kept: Vec<u32>,
+    census: Option<LinkCensus>,
+    borrowck: Option<Vec<u32>>,
+    indexed: Vec<(u32, u32, CodeKind)>,
+}
+
+impl LinkTurn {
+    /// SAFETY: the owner must drop this turn before releasing the unit,
+    /// its slot table or its code reservation.
+    pub(crate) unsafe fn new(up: *mut Unit) -> Self {
+        let u = &*up;
+        Self { up, timestamp: Unit::first_code_timestamp(), installed_ms: crate::clock::ms_since_start() as u32,
+            copies: PrelinkCopyBatch::for_turn(u),
+            far: FarBranches::default(), kept: Vec::new(), indexed: Vec::new(), census: relax_codegen::exec_census::active().then(LinkCensus::default),
+            borrowck: crate::borrowck::lazy::gandalf_enabled(&u.prog.session.options).then(Vec::new) }
+    }
+
+    /// SAFETY: the body occupies a fresh committed bump interval in this
+    /// unit. Its next aligned boundary may skip only the bump's padding.
+    pub(super) unsafe fn wrote_body(&self, u: &Unit, at: u64, len: usize, align: u64) {
+        assert!(std::ptr::eq(self.up, u));
+        LINK_WRITES.with(|cell| {
+            if cell.borrow().as_ref().is_some_and(|w|
+                !std::ptr::eq(w.slots, &*u.slots) || w.hi.next_multiple_of(align) != at) {
+                flush_link_code();
+            }
+            let mut current = cell.borrow_mut();
+            let w = current.get_or_insert_with(|| LinkWrites {
+                slots: &*u.slots, lo: at, hi: at, targets: Vec::new(),
+            });
+            w.hi = at + len as u64;
+        });
+    }
+
+    // A worker miss or a singleton can link without a CheckedLink. Its
+    // non-O3 row still belongs to the walk even without the worker's turn.
+    pub(crate) fn note_inlined<T: Copy + Into<Callee>>(mut turn: Option<&mut Self>, u: &mut Unit, host: u32, inlined: &[T]) {
+        if inlined.is_empty() { return; }
+        let _slots = crate::zone_alloc::slots();
+        for &c in inlined {
+            let c = c.into();
+            if u.defer_link_edges || c.as_ident().is_some() {
+                if c.as_slot().is_none_or(|s| (s as usize) < u.fns.len()) { u.defer_copy(c, host); }
+                continue;
+            }
+            let Some(c) = c.as_slot() else { continue };
+            if c == host || c as usize >= u.fns.len() { continue; }
+            if let Some(t) = turn.as_deref_mut() { t.copies.note_inlined_copy(u, c, host); }
+            else { note_inlined_copy(u, c, host); }
+        }
+    }
+}
+
+impl Drop for LinkTurn {
+    fn drop(&mut self) {
+        flush_link_code();
+        // SAFETY: scoped to the owner request by LinkTurn::new.
+        let u = unsafe { &mut *self.up };
+        crate::zone_alloc::slots_with(|| self.copies.finish(u));
+        self.kept.sort_unstable();
+        self.kept.dedup();
+        for c in &self.kept {
+            if let Some(users) = u.kept_users.get_mut(c) {
+                users.sort_unstable();
+                users.dedup();
+            }
+        }
+        u.notify_linked_code(&self.indexed);
+        if let Some(owners) = &self.borrowck { u.note_linked_borrowck(owners); }
+        if let Some(census) = &mut self.census {
+            census.inlined.sort_unstable();
+            census.inlined.dedup();
+            for &c in &census.inlined {
+                if let Some(id) = u.materialize_callee(c) { u.exec_event(id, "inline"); }
+            }
+            for &id in &census.installed { u.exec_event(id, "install"); }
+        }
+    }
+}
+
+/// Keep lookup metadata local while the install may still reject this body.
+/// A compile-error stub or parked slot also returns an address to the caller.
+#[derive(Default)]
+struct CacheTier<'a> {
+    turn: Option<&'a mut LinkTurn>,
+    provisional: bool,
+    refs: Option<CodeRefs>,
+    unwind: Option<SplitUnwindInfo>,
+    pc_map: PcMap,
+    tier1: Option<Vec<Callee>>,
+    digest: Option<(Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin)>,
+    kept: Vec<u32>,
+    o2: bool,
+    seeding: bool,
+    installed: bool,
+}
+
+/// Non-deferred speculative hits already registered their tier at link time.
+/// Move their maps into the same placement step as a direct cache hit.
+pub(super) unsafe fn install_spec(up: *mut Unit, id: u32, code: Vec<u8>, map: SpecMap,
+    relocs: Vec<relax_backend::rir::RelocAt>, digest: Option<std::sync::Arc<crate::gate::CodeDigest>>, recorded: Option<bool>) -> u64 {
+    let at = match map {
+        SpecMap::Fresh { rows, used_features, inputs } => {
+            let publish = recorded.map_or(Publish::Body(None), |baseline| Publish::Spec { baseline, inputs: &inputs, digest: digest.as_ref() });
+            return install_compiled_inner(up, id, code.into(), rows, relocs.into(), Some(used_features), None, publish);
+        }
+        SpecMap::Linked(pc_map) => {
+            let mut link = CacheTier { pc_map, ..Default::default() };
+            let at = install_compiled_inner(up, id, code.into(), Vec::new(), relocs.into(), None, None, Publish::Body(Some(&mut link)));
+            if !link.installed { return at; }
+            at
+        }
+    };
+    note_linked_digest(up, id, digest);
+    at
+}
+
+/// Inspect just this slot. An alias leaves resolving the exemplar to the caller.
+unsafe fn ready_slot(up: *mut Unit, id: u32, checked: Option<crate::cache::CheckedLink<'_, '_>>, mut turn: Option<&mut LinkTurn>) -> Ready {
     // a link may run a static's initializer (and, verifying the cache, a front): never in a
     // publish; a background thread links in a take (publish_or_bail), which bails on them
     owner::forbid_in_strict_publish("a warm-cache link", id);
     let u = &mut *up;
     if let Some(target) = installed_target(u, id) {
         main_how(0);
-        return Some(target);
+        return Ready::Code(target);
     }
     SPEC_UNIT.store(up, Ordering::Release);
     // linked from the disk cache ahead by a speculative worker: install it as it is
-    if u.fns[id as usize].spec.as_ref().is_some_and(|s| !s.record && s.deferred.is_none()) && !matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
-        if let Some(spec) = u.fns[id as usize].spec.take() {
+    if u.fns[id as usize].meta().spec.as_ref().is_some_and(|s| !s.record && s.deferred.is_none()) && !matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
+        if let Some(spec) = u.fns[id as usize].meta_mut().spec.take() {
             let SpecCode { code, map, relocs, digest, .. } = *spec;
             u.reload_specs.remove(&id);
-            u.fns[id as usize].spec_state = 2;
+            u.fns[id as usize].meta_mut().spec_state = 2;
             main_how(1);
-            let a = install_compiled(up, id, &code, map, &relocs, false, None);
-            note_linked_digest(up, id, digest);
-            return Some(a);
+            return Ready::Code(install_spec(up, id, code, map, relocs, digest, None));
         }
     }
     // the disk cache (cache.rs): linked code from an earlier run, no front end or back end. A cold
     // start's cache opened with no code store: the lookup could only miss, and it computes the
     // slot's cache key on the main thread's path; the key is made when the entry is recorded
+    // (the program's store: a macro world's unit has its own)
+    let walking = checked.is_some();
     let cached = match take_linked_ahead(u, id) {
-        Some(linked) => Some(linked),
-        None if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() => None,
-        None => cache_lookup(up, id),
+        hit @ Some(_) => hit,
+        None if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() && !u.aux => None,
+        None => {
+            let checked = checked.map(|row| match turn.as_deref_mut() {
+                Some(t) => row.with_turn(t),
+                None => row,
+            });
+            cache_lookup_checked(up, id, checked)
+        }
     };
     // SPCS: the lookup found the alias an earlier run's instance made (KIND_ALIAS), not code
     let alias = if cached.is_none() { (&mut *up).cache.as_mut().and_then(|c| c.last_alias.take()) } else { None };
     // A relocation may install this slot recursively even if a later relocation
     // fails. Reuse that installation regardless of the outer lookup's result.
     // (SPCS: an alias made by that installation runs its exemplar's code as its word holds it)
-    if let Some(target) = installed_target(u, id) { return Some(target); }
-    if let Some((logical, p, deps)) = alias.filter(|a| a.0 == id) {
-        return cached_alias(up, logical, p, deps);
+    if let Some(target) = installed_target(u, id) { return Ready::Code(target); }
+    if let Some((_, p, deps)) = alias.filter(|a| a.0 == id) {
+        return Ready::Alias(p, deps);
     }
     if let Some((code, map, crelocs)) = cached {
         main_how(1);
         u.reload_specs.remove(&id);
-        u.fns[id as usize].spec = None;
+        u.fns[id as usize].meta_mut().spec = None;
         // RELAX_CACHE=verify: compile it too and compare; the fresh code is the one installed
         if matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
-            if let Ok((fresh, fmap, relocs)) = compile_fn(up, id) {
+            if let Ok((fresh, fmap, relocs, used_features)) = compile_fn_with_features(up, id) {
                 let u = &mut *up;
                 let mut c = u.cache.take();
                 let same = c.as_mut().map_or(Some(true), |c| c.verify_entry(u, id, &fresh, &relocs));
@@ -1199,32 +2178,24 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
                         None => {}
                     }
                 }
-                return Some(install_compiled(up, id, &fresh, fmap, &relocs, true, None));
+                return Ready::Code(install_compiled(up, id, &fresh, fmap, &relocs, Some(used_features), None));
             }
         }
         // linked from the cache: nothing to record; its cached callees get linked ahead
         let callees = (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_callees)).unwrap_or_default();
-        let t1 = (&mut *up).cache.as_mut().and_then(|c| c.last_tier1.take());
-        let kept = (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_kept)).unwrap_or_default();
         let seeding = INSTALLING_MANIFEST.with(|f| f.get());
-        if let Some(inl) = &t1 {
-            cached_tier1_with_copy(up, id, inl, &kept, seeding, note_inlined_copy);
-        }
-        twin_stored(up, id, t1.is_some());
-        if (&mut *up).cache.as_mut().is_some_and(|c| std::mem::take(&mut c.last_o2)) {
-            o2_cached(up, id);
-        }
-        let digest = (&mut *up).cache.as_mut().and_then(|c| c.last_digest.take());
-        let a = install_compiled(up, id, &code, map, &crelocs, false, None);
-        {
-            let u = &*up;
-            let at = u.fns[id as usize].code;
-            let mut c = u.code.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(inl) = &t1 {
-                c.note_inlined(at, inl);
-            }
-            c.note_digest(at, digest, crate::gate::DigestOrigin::CacheLink);
-        }
+        let provisional = (&mut *up).cache.as_mut().and_then(|c| c.last_provisional.take());
+        let mut link = CacheTier {
+            turn, pc_map: map, refs: code.refs, unwind: code.unwind, provisional: provisional.is_some(),
+            digest: Some(((&mut *up).cache.as_mut().and_then(|c| c.last_digest.take()), crate::gate::DigestOrigin::CacheLink)),
+            tier1: (&mut *up).cache.as_mut().and_then(|c| c.last_tier1.take()),
+            kept: (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_kept)).unwrap_or_default(),
+            o2: (&mut *up).cache.as_mut().is_some_and(|c| std::mem::take(&mut c.last_o2)),
+            seeding, installed: false,
+        };
+        let a = install_compiled_inner(up, id, code.bytes, Vec::new(), crelocs.into(), None, None, Publish::Body(Some(&mut link)));
+        if !link.installed { return Ready::Code(a); }
+        let t1 = link.tier1;
         // Tier 4: verified superoptimised code replaces O3 code linked from the disk cache too
         if t1.is_some() {
             crate::superopt::jit_link::on_o3_installed(up, id);
@@ -1233,55 +2204,83 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
         // verified O1 rebuild becomes the entry (o1v_begin checks the verdict)
         if !seeding {
             let u = &*up;
-            if t1.is_none() && callees.iter().any(|&c| (c as usize) < u.fns.len() && matches!(u.fns[c as usize].key, FnKey::Plain(_))) {
+            if t1.is_none() && callees.iter().any(|&c| (c as usize) < u.fns.len() && matches!(*u.fns[c as usize].key(), FnKey::Plain(_))) {
                 o1v_enqueue(up, id, false);
             }
         }
         // provisional code (an earlier session's build that left slots out) starts nothing: the
         // entry is valid code for its recorded inputs, upgraded when the slot is built again
-        linked_provisional(up, id);
-        if !seeding {
+        if let Some(level) = provisional { note_linked_provisional(up, id, level); }
+        // The exhaustive walk schedules these callees itself.
+        if !seeding && !walking {
             spec_enqueue_cached(up, &callees, 0);
         }
-        return Some(a);
+        return Ready::Code(a);
     }
     // built ahead by a speculative worker: the first call installs it
-    if let Some(spec) = u.fns[id as usize].spec.take() {
+    if let Some(spec) = u.fns[id as usize].meta_mut().spec.take() {
         let SpecCode { code, map, relocs, record, digest, baseline, held, .. } = *spec;
         u.reload_specs.remove(&id);
-        u.fns[id as usize].spec_state = 2;
+        u.fns[id as usize].meta_mut().spec_state = 2;
         main_how(2);
-        let relowered = ahead_o3_found_work() && record && baseline && !u.fns[id as usize].rir.as_ref().is_some_and(|r| r.baseline);
-        if record && (relowered || held.is_some()) {
-            SPEC_RECORDED.set(Some(baseline));
-        }
+        let relowered = ahead_o3_found_work() && record && baseline && !u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline);
+        // split_finish captured the pool build with the RIR that produced its inline map.
+        // On first use the sweep may have dropped that RIR or a tier-up replaced it.
+        let recorded = (record && (u.immutable_dispatch() || relowered || held.is_some())).then_some(baseline);
         if let Some(p) = held.and_then(std::sync::Arc::into_inner) {
             u.defer_cache_record(p);
         }
-        let a = install_compiled(up, id, &code, map, &relocs, record, None);
-        note_linked_digest(up, id, digest);
-        return Some(a);
+        return Ready::Code(install_spec(up, id, code, map, relocs, digest, recorded));
     }
-    None
+    Ready::Miss
 }
 
 /// SPCS: slot `id` runs exemplar `p`'s code, as an earlier run's did (its lookup found the
 /// KIND_ALIAS entry: Cache::last_alias), with `p` linked or built first. A warm hit, no shape
 /// computed. None: the exemplar lends no code (a miss: the slot builds its own).
-pub(super) unsafe fn cached_alias(up: *mut Unit, id: u32, p: u32, deps: Box<[u32]>) -> Option<u64> {
-    if ready_code_locked(up, p).is_some() {
+pub(super) unsafe fn cached_alias(up: *mut Unit, id: u32, p: u32, deps: Box<[u32]>, mut turn: Option<&mut LinkTurn>) -> Option<u64> {
+    // Different runs can elect different exemplars. Individually valid
+    // entries can form a chain, even a cycle with no code at its end.
+    // Keep the ordinary single hop allocation-free.
+    let mut path = Vec::new();
+    let mut seen = crate::fxhash::HashSet::default();
+    let mut link = (id, p, deps);
+    let mut ready = loop {
+        let (from, to, _) = link;
+        if from == to || seen.contains(&to) { break false; }
+        match ready_slot(up, to, None, turn.as_deref_mut()) {
+            Ready::Code(_) => break true,
+            Ready::Miss => break false,
+            Ready::Alias(next, deps) => {
+                seen.insert(from);
+                path.push(link);
+                link = (to, next, deps);
+            }
+        }
+    };
+    loop {
+        let (id, p, deps) = link;
+        let code = finish_cached_alias(&mut *up, id, p, deps, ready);
+        let Some(prev) = path.pop() else { return code };
+        link = prev;
+        ready = code.is_some();
+    }
+}
+
+fn finish_cached_alias(u: &mut Unit, id: u32, p: u32, deps: Box<[u32]>, ready: bool) -> Option<u64> {
+    if ready {
         // (linking the exemplar may have built this slot itself: its relocations, a static's
         // initializer -- that code stands)
-        if (&*up).fns[id as usize].compiled {
-            return ready_code_locked(up, id);
+        if let Some(target) = installed_target(u, id) {
+            main_how(0);
+            return Some(target);
         }
-        let p = (&*up).resolve_alias(p);
-        if lends(&*up, p, id) {
-            let u = &mut *up;
+        let p = u.resolve_alias(p);
+        if lends(u, p, id) {
             if !deps.is_empty() {
                 u.shape_pool.alias_deps.insert(id, deps);
             }
-            u.fns[id as usize].spec = None;
+            u.fns[id as usize].meta_mut().spec = None;
             u.reload_specs.remove(&id);
             u.attach_alias(id, p);
             if let Some(c) = u.cache.as_mut() {
@@ -1290,7 +2289,7 @@ pub(super) unsafe fn cached_alias(up: *mut Unit, id: u32, p: u32, deps: Box<[u32
             return Some(SlotWord::of(&u.slots, id).load(Ordering::SeqCst));
         }
     }
-    if let Some(c) = (&mut *up).cache.as_mut() {
+    if let Some(c) = u.cache.as_mut() {
         c.note_alias_miss(id);
     }
     None
@@ -1317,17 +2316,26 @@ pub(crate) unsafe fn ready_twin(up: *mut Unit, id: u32) -> Option<Vec<u32>> {
     Some(u.code.read().unwrap_or_else(|e| e.into_inner()).refs_at(at).map_or_else(Vec::new, |r| r.slots().to_vec()))
 }
 
-/// A lazy compile's result: the code, or (outer and pipelined) the back end still to run off
-/// the unit, on the requesting thread.
+/// A lazy compile's result: installed code or work for the requesting thread.
 pub(crate) enum Compiled {
     Code(u64),
     Back(BackWork),
+    FirstO3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotRequest {
+    Nested,
+    Outer,
+    SplitO3,
+    OwnerSnapshot,
+    O3Failed,
 }
 
 /// Slot `id` builds whole on the owner, never split off it (compile_slot_locked): a foreign fn, a
 /// sandbox wrapper's, a twin, a constant's evaluation.
 pub(super) fn plain_path(u: &Unit, id: u32) -> bool {
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => u.prog.def(*d).kind == DefKind::ForeignFn || crate::sandbox::is_wrapper_crate(u, u.prog.def(*d).krate),
         // twins (and wrappers) take the plain path: their code is made from other slots' RIR
         FnKey::Sandbox(_) | FnKey::Ctfe(_) => true,
@@ -1340,16 +2348,18 @@ pub(super) fn plain_path(u: &Unit, id: u32) -> bool {
 /// key compiled becomes its exemplar. A warm run takes the alias its cache recorded. The drop glue
 /// of a type a live session watches runs its plan's code (`spcs_glue_alias`, W2.2c). None: it
 /// builds its own code. Owner thread.
-unsafe fn spcs_alias(up: *mut Unit, id: u32) -> Option<u64> {
+pub(super) unsafe fn spcs_alias(up: *mut Unit, id: u32) -> Option<u64> {
     let u = &mut *up;
-    if u.aux || u.reload_rir.is_some() || !crate::lower::shape::enabled() {
+    // A pool slot can be named by a caller before the callee has code.
+    // Folding it now would replace its already captured structural identity.
+    if u.aux || u.immutable_dispatch() || u.reload_rir.is_some() || !crate::lower::shape::enabled() {
         return None;
     }
     let f = &u.fns[id as usize];
-    if f.compiled || f.patch_gen != 0 || f.build_err.is_some() || f.alias_of.is_some() {
+    if f.is_compiled() || f.patch_gen() != 0 || f.meta().build_err.is_some() || f.alias_of().is_some() {
         return None;
     }
-    let (def, args) = match &f.key {
+    let (def, args) = match f.key() {
         FnKey::Inst(def, args) if !args.is_empty() => (*def, args.clone()),
         FnKey::Glue(GLUE_DROP, t) => return spcs_glue_alias(up, id, *t),
         FnKey::Glue(g, _) if is_drop_plan_glue(*g) => {
@@ -1386,7 +2396,7 @@ unsafe fn shape_guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// Exemplar `p` can lend its code to slot `id` now.
 pub(crate) fn lends(u: &Unit, p: u32, id: u32) -> bool {
     let pf = &u.fns[p as usize];
-    p != id && pf.compiled && pf.code_len > 0 && pf.alias_of.is_none() && pf.build_err.is_none() && pf.patch_gen == 0
+    p != id && pf.is_compiled() && pf.code_len > 0 && pf.alias_of().is_none() && pf.meta().build_err.is_none() && pf.patch_gen() == 0
         && crate::stale::lookup(pf.code).is_none()
 }
 
@@ -1410,7 +2420,7 @@ unsafe fn pool_alias(up: *mut Unit, id: u32, key: crate::lower::shape::PoolKey, 
     if !lends(u, p, id) {
         // (an exemplar whose build failed lends nothing: this slot takes its place)
         let pf = &u.fns[p as usize];
-        if pf.build_err.is_some() || pf.alias_of.is_some() || pf.patch_gen != 0 || crate::stale::lookup(pf.code).is_some() {
+        if pf.meta().build_err.is_some() || pf.alias_of().is_some() || pf.patch_gen() != 0 || crate::stale::lookup(pf.code).is_some() {
             u.shape_pool.replace(key, p, id);
             become_exemplar(u, deps);
         }
@@ -1431,7 +2441,7 @@ unsafe fn pool_alias(up: *mut Unit, id: u32, key: crate::lower::shape::PoolKey, 
             panic!("RELAX_SHAPE_VERIFY: #{id} would run #{p}'s code, but their lowerings differ: {why}");
         }
         // (the verifier's lowerings may have built the slot itself)
-        if u.fns[id as usize].compiled || !lends(u, p, id) {
+        if u.fns[id as usize].is_compiled() || !lends(u, p, id) {
             return None;
         }
     }
@@ -1480,11 +2490,11 @@ unsafe fn spcs_glue_alias(up: *mut Unit, id: u32, ty: crate::types::TyId) -> Opt
             return None;
         }
         let pf = &u.fns[p0 as usize];
-        if !pf.compiled && pf.build_err.is_none() && !pf.building && !pf.inflight.load(Ordering::Acquire) {
+        if !pf.is_compiled() && pf.meta().build_err.is_none() && !pf.is_building() && !pf.is_inflight(Ordering::Acquire) {
             let _ = compile_slot_locked(up, p0, false);
         }
         let u = &*up;
-        if u.fns[id as usize].compiled {
+        if u.fns[id as usize].is_compiled() {
             return ready_code_locked(up, id);
         }
         let p = u.resolve_alias(p0);
@@ -1519,6 +2529,13 @@ unsafe fn spcs_glue_alias(up: *mut Unit, id: u32, ty: crate::types::TyId) -> Opt
 /// (it may wait for an in-flight build, load deferred modules and split off its back end); a
 /// nested one (a constant's initializer running code) builds everything here.
 pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) -> Compiled {
+    compile_request_locked(up, id, if outer { SlotRequest::Outer } else { SlotRequest::Nested })
+}
+
+/// A claimed demand can run its first O3 build off the owner. A failed
+/// take comes through the same lookup again with the owner as fallback.
+pub(super) unsafe fn compile_request_locked(up: *mut Unit, id: u32, request: SlotRequest) -> Compiled {
+    let outer = request != SlotRequest::Nested;
     // A suspended caller can re-enter a different unit from the one current at fork.
     if !queue::takes_jobs() { end_flight(up, &[id]); }
     cost_name(up, id);
@@ -1528,13 +2545,23 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
     if let Some(c) = spcs_alias(up, id) {
         return Compiled::Code(c);
     }
-    if queue::takes_jobs() && relax_level(&*up, id) == 4 && !(&*up).fns[id as usize].inflight.load(Ordering::Acquire) {
-        if let Some(c) = compile_o3_always(up, id) {
-            return Compiled::Code(c);
+    if queue::takes_jobs() && (&*up).tier1.is_some() && o3_always(&*up, id) && !(&*up).fns[id as usize].is_inflight(Ordering::Acquire) {
+        match request {
+            SlotRequest::SplitO3 if !plain_path(&*up, id) => {
+                // The first take must see the same verdict as build_rir_mode.
+                (&mut *up).check_before_lowering(id);
+                return Compiled::FirstO3;
+            }
+            SlotRequest::OwnerSnapshot => {
+                // An initializer can run here. The caller still runs the O3 backend.
+                if build_rir_mode(up, id, RirMode::Normal).is_ok() { return Compiled::FirstO3; }
+            }
+            SlotRequest::O3Failed => {}
+            _ => if let Some(c) = compile_o3_always(up, id) { return Compiled::Code(c); }
         }
     }
     let u = &mut *up;
-    if u.fns[id as usize].inflight.load(Ordering::Acquire) {
+    if u.fns[id as usize].is_inflight(Ordering::Acquire) {
         if outer {
             // another thread optimises / generates it off the unit: wait for that build
             // instead of making a second one (its finish is served meanwhile)
@@ -1544,7 +2571,7 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
             SPLIT_NS[3].fetch_add(w1 - w, Ordering::Relaxed);
             main_how(3);
             main_rec(|r| r.ns[5] += w1 - w);
-            return compile_slot_locked(up, id, outer);
+            return compile_request_locked(up, id, request);
         }
         // nested inside a compile (CTFE running code): build it here; the other build's
         // result is dropped when it finds the slot compiled
@@ -1559,7 +2586,7 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
             Begin::Done(Split::Installed(a)) => Compiled::Code(a),
             Begin::Done(Split::Spec | Split::Restart) => unreachable!(),
             // it looked into a module the selection skipped: load it, build again
-            Begin::Done(Split::Failed(e)) if e.starts_with(DEFERRED_RETRY) && load_deferred(up, id) => compile_slot_locked(up, id, outer),
+            Begin::Done(Split::Failed(e)) if e.starts_with(DEFERRED_RETRY) && load_deferred(up, id) => compile_request_locked(up, id, request),
             // the process is ending on another thread: this request is never answered
             Begin::Done(Split::Failed(e)) if e == YIELDED => owner::park_for_exit(),
             Begin::Done(Split::Failed(e)) => Compiled::Code(install_error(up, id, &e)),
@@ -1571,7 +2598,7 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
     install_ice_hook();
     crate::lifeline::clear_panic_at();
     let scope = IceScope::enter();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_fn(up, id)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_fn_with_features(up, id)));
     drop(scope);
     let r = match r {
         Ok(r) => r,
@@ -1591,7 +2618,7 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
             Err(if let Some(fatal) = p.downcast_ref::<crate::infer::diagnostics::FatalError>() {
                 positioned_fatal(u, id, &fatal.0)
             } else {
-                build_failure(up, id, format!("internal compiler error in {}: {}{}", u.fns[id as usize].name, msg, ice_location()))
+                build_failure(up, id, format!("internal compiler error in {}: {}{}", u.fns[id as usize].name(), msg, ice_location()))
             })
         }
     };
@@ -1599,13 +2626,13 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
         // built from a layout so far (a constant's initializer run while a coroutine's frame is
         // found, coro_frame): this call runs it; nothing is installed or recorded, and the slot is
         // built again at its next use
-        Ok((code, _, relocs)) if partial_layouts() != partial0 => {
+        Ok((code, _, relocs, _)) if partial_layouts() != partial0 => {
             let u = &mut *up;
             u.emit_or_redirect(&code, &relocs, "code from a layout so far").unwrap_or(0)
         }
-        Ok((code, map, relocs)) => install_compiled(up, id, &code, map, &relocs, true, None),
+        Ok((code, map, relocs, used_features)) => install_compiled(up, id, &code, map, &relocs, Some(used_features), None),
         // it looked into a module the selection skipped: load it, build again
-        Err(e) if outer && e.starts_with(DEFERRED_RETRY) && load_deferred(up, id) => return compile_slot_locked(up, id, outer),
+        Err(e) if outer && e.starts_with(DEFERRED_RETRY) && load_deferred(up, id) => return compile_request_locked(up, id, request),
         // nested (a constant's initializer run inside another build): nothing is installed;
         // the call fails with DEFERRED_RETRY and the outer compile retries after the load
         Err(e) if !outer && e.starts_with(DEFERRED_RETRY) => {
@@ -1620,46 +2647,86 @@ pub(super) unsafe fn compile_slot_locked(up: *mut Unit, id: u32, outer: bool) ->
 impl Unit {
     /// Queues a record for the record batches (records_due), in install order.
     pub(crate) fn defer_cache_record(&mut self, p: crate::cache::PendingRecord) {
-        self.pending_cache_records.push(Some(p));
+        self.defer_shared_cache_record(std::sync::Arc::new(p));
+    }
+
+    pub(crate) fn defer_shared_cache_record(&mut self, p: std::sync::Arc<crate::cache::PendingRecord>) {
+        let Ok(_source) = self.hydrate.launch_fence() else { return };
+        self.pending_cache_records.push_back(Some(crate::cache::pool_record::Pending::new(p)));
         PENDING_RECORDS.fetch_add(1, Ordering::Relaxed);
         crate::cache::warm_count::add(crate::cache::warm_count::RECORDS_WAITING, 1);
     }
 
     /// Encodes every deferred cache record (owner thread).
     pub(crate) fn flush_cache_records(&mut self) {
-        self.record_cache_batch(u64::MAX, true);
-        if let Some(mut cache) = self.cache.take() {
-            cache.flush_deferred_consts(self);
-            self.cache = Some(cache);
-        }
+        self.flush_cache_batch(u64::MAX, None);
     }
 
-    /// Encodes deferred cache records in install order until the budget expires or a program
-    /// request needs the owner. A forced batch encodes at least one before yielding.
-    /// An unbounded flush always finishes. True: more are left.
-    pub(super) fn record_cache_batch(&mut self, budget: u64, force_one: bool) -> bool {
-        if self.pending_cache_records.is_empty() { return false; }
+    /// Finish constants only after their pending code records. True asks the writer to
+    /// release the owner and request another turn before taking the live flush.
+    pub(super) fn flush_cache_batch(&mut self, budget: u64, batch: Option<&mut crate::cache::pool_record::Batch>) -> bool {
+        if self.cache.as_ref().is_some_and(|c| c.capture_pending()) { return false; }
+        if self.record_cache_batch(budget, true, batch) { return true; }
+        if let Some(mut cache) = self.cache.take() {
+            cache.flush_deferred_consts(self);
+            // Cold embedded recorders have no live store sink at this point.
+            if cache.pool_only() { cache.discard_legacy_pending(); }
+            self.cache = Some(cache);
+        }
+        false
+    }
+
+    /// Freeze the tail at the first turn. Another drain can empty and refill
+    /// the queue to exactly the same length between turns.
+    pub(super) fn queued_record_end(&self, tail: &mut Option<u64>) -> usize {
+        let end = tail.get_or_insert(self.pending_cache_base + self.pending_cache_records.len() as u64);
+        end.saturating_sub(self.pending_cache_base) as usize
+    }
+
+    /// Forced flushes preserve the synchronous interface for cache replacement
+    /// and edits. The normal background drain takes its encoder work with it.
+    pub(crate) fn record_cache_batch(&mut self, budget: u64, force_one: bool,
+        batch: Option<&mut crate::cache::pool_record::Batch>) -> bool {
+        self.record_cache_through(usize::MAX, budget, force_one, batch)
+    }
+
+    pub(super) fn record_cache_through(&mut self, end: usize, budget: u64, force_one: bool,
+        mut batch: Option<&mut crate::cache::pool_record::Batch>) -> bool {
+        let mut remaining = end.min(self.pending_cache_records.len());
+        if remaining == 0 || self.cache.as_ref().is_some_and(|c| c.capture_pending()) { return false; }
         if !force_one && budget != u64::MAX && (owner::main_waiting() || owner::program_waiting()) { return true; }
         let Some(mut cache) = self.cache.take() else { return false };
         let t0 = wall_ns();
-        while self.pending_cache_cursor < self.pending_cache_records.len() {
-            let record = self.pending_cache_records[self.pending_cache_cursor].take().unwrap();
-            self.pending_cache_cursor += 1;
-            cache.record_pending(self, &record);
+        let mut next = 0;
+        while next < remaining {
+            if let Some(mut record) = self.pending_cache_records[next].take() {
+                // A save can land before preparation or during the worker's encoding.
+                if let Ok(_source) = self.hydrate.launch_fence() {
+                    if !record.step(&mut cache, self, batch.as_deref_mut()) {
+                        self.pending_cache_records[next] = Some(record);
+                    }
+                }
+            }
+            // A refused build can leave an empty position after an in-flight
+            // one. Pop only the completed prefix, without moving the tail.
+            if next == 0 && self.pending_cache_records[0].is_none() {
+                self.pending_cache_records.pop_front();
+                self.pending_cache_base += 1;
+                remaining -= 1;
+            } else {
+                next += 1;
+            }
+            if batch.as_ref().is_some_and(|b| b.full(RECORD_DUE)) { break; }
             if budget != u64::MAX && (wall_ns() - t0 >= budget || owner::main_waiting() || owner::program_waiting()) {
                 break;
             }
         }
         self.cache = Some(cache);
-        PENDING_RECORDS.store(self.pending_cache_records.len() - self.pending_cache_cursor, Ordering::Relaxed);
-        crate::cache::warm_count::N[crate::cache::warm_count::RECORDS_WAITING].store((self.pending_cache_records.len() - self.pending_cache_cursor) as u64, Ordering::Relaxed);
-        if self.pending_cache_cursor == self.pending_cache_records.len() {
-            self.pending_cache_records = Vec::new();
-            self.pending_cache_cursor = 0;
-            false
-        } else {
-            true
-        }
+        let waiting = self.pending_cache_records.len();
+        PENDING_RECORDS.store(waiting, Ordering::Relaxed);
+        crate::cache::warm_count::N[crate::cache::warm_count::RECORDS_WAITING].store(waiting as u64, Ordering::Relaxed);
+        if waiting == 0 { self.pending_cache_records = Default::default(); }
+        remaining != 0
     }
 }
 
@@ -1674,13 +2741,25 @@ pub(crate) fn records_due() -> bool {
 /// Encodes every deferred cache record in publishes of RECORD_BATCH_NS, from a thread that is not
 /// the owner (the startup release, the run monitor, the cache writer, the settle): what a program
 /// thread waits for is one batch, never the whole backlog (OWNERARCH.DESIGN.md §6.1, step 4).
-pub(crate) fn drain_records_bounded() {
+pub(crate) fn drain_records_bounded() { drain_records(false) }
+
+/// `drain_records_bounded` for the records queued when it starts. A writer flushes the rest
+/// on the owner with its snapshot, and a busy run keeps queueing installs: following them,
+/// its drain could last until the quit.
+pub(crate) fn drain_queued_records() { drain_records(true) }
+
+fn drain_records(queued_only: bool) {
     const MAX_DRAIN_STALLS: u32 = 8;
     debug_assert!(!owner::is_owner());
     let mut batches = 0u32;
     let mut stalls = 0u32;
+    let width = crate::unit_cache::worker_cores();
+    let trace = crate::run::VERBOSE.load(Ordering::Relaxed);
+    let (mut owner_ns, mut longest, mut encoded_ns, mut records) = (0u64, 0u64, 0u64, 0usize);
+    let mut tail = None;
     loop {
         let _job = compile_job();
+        let mut batch = crate::cache::pool_record::Batch::new(width);
         let (more, stalled) = owner::publish(|| {
             let up = SPEC_UNIT.load(Ordering::Acquire);
             {
@@ -1688,18 +2767,29 @@ pub(crate) fn drain_records_bounded() {
                 use crate::cache::warm_count as wc;
                 let why = if SPEC_STOP.load(Ordering::SeqCst) { 1 } else if up.is_null() { 2 } else if unsafe { (&*up).cache.is_none() } { 3 } else if up != TIER_UNIT.load(Ordering::Acquire) { 4 } else { 5 };
                 wc::N[wc::DRAIN_WHY].store(why, Ordering::Relaxed);
-                if !up.is_null() { wc::N[wc::DRAIN_LEN].store(unsafe { (&*up).pending_cache_records.len() - (&*up).pending_cache_cursor } as u64, Ordering::Relaxed); }
+                if !up.is_null() { wc::N[wc::DRAIN_LEN].store(unsafe { (&*up).pending_cache_records.len() } as u64, Ordering::Relaxed); }
             }
             if up.is_null() || owner::exit_tid() != 0 || SPEC_STOP.load(Ordering::SeqCst) && !DRAIN_ANYWAY.load(Ordering::SeqCst) {
                 return (false, false);
             }
             let u = unsafe { &mut *up };
-            let cursor = u.pending_cache_cursor;
-            let more = u.record_cache_batch(RECORD_BATCH_NS, stalls >= MAX_DRAIN_STALLS);
-            (more, more && u.pending_cache_cursor == cursor)
+            let cursor = u.pending_cache_base;
+            let end = if queued_only { u.queued_record_end(&mut tail) } else { usize::MAX };
+            let start = trace.then(wall_ns);
+            let more = u.record_cache_through(end, RECORD_BATCH_NS, stalls >= MAX_DRAIN_STALLS, Some(&mut batch));
+            if let Some(start) = start {
+                let elapsed = wall_ns() - start;
+                owner_ns += elapsed;
+                longest = longest.max(elapsed);
+            }
+            (more, more && u.pending_cache_base == cursor)
         });
+        let start = (trace && batch.len() != 0).then(wall_ns);
+        records += batch.len();
+        let progress = batch.run();
+        if let Some(start) = start { encoded_ns += wall_ns() - start; }
         if !more { break; }
-        if stalled {
+        if stalled && !progress {
             stalls = stalls.saturating_add(1);
             job_sleep(std::time::Duration::from_micros(200));
         } else {
@@ -1707,43 +2797,51 @@ pub(crate) fn drain_records_bounded() {
             batches += 1;
         }
     }
-    if crate::run::VERBOSE.load(Ordering::Relaxed) {
+    if trace {
         use crate::cache::warm_count as wc;
         let (why, len) = (wc::N[wc::DRAIN_WHY].load(Ordering::Relaxed), wc::N[wc::DRAIN_LEN].load(Ordering::Relaxed));
         if batches > 0 || len > 0 {
-            eprintln!("relax cache: record drain: {batches} batches; stopped {why} (1 spec stop, 2 no unit, 3 cache out, 4 other unit, 5 ran), backlog {len}, waiting {} (t={:.0} ms)", PENDING_RECORDS.load(Ordering::Relaxed), crate::clock::ms_since_start());
+            eprintln!("relax cache: record drain: {batches} batches; stopped {why} (1 spec stop, 2 no unit, 3 cache out, 4 other unit, 5 ran), backlog {len}, waiting {} (t={:.0} ms), owner {:.1} ms (longest {:.2} ms), {records} off-owner in {:.1} ms",
+                PENDING_RECORDS.load(Ordering::Relaxed), crate::clock::ms_since_start(),
+                owner_ns as f64 / 1e6, longest as f64 / 1e6, encoded_ns as f64 / 1e6);
         }
     }
 }
 
 /// Installs a slot's compiled code (on the owner thread): perf map, O3 counter, and the
 /// speculative builds of its callees.
-/// Links and installs a slot's code (`relocs` are the code's own; `record`: the disk cache
-/// stores it -- false for code that came from the cache).
+/// Fresh builds carry their feature mask for recording. Linked bodies have no new record.
 /// `pc`: the record's pc map section when the back end made it (else the record makes it).
-pub(super) unsafe fn install_compiled(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], record: bool, pc: Option<crate::cache::PcSection>) -> u64 {
-    install_compiled_owned(up, id, code.into(), map, relocs.into(), record, pc)
+pub(super) unsafe fn install_compiled(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], features: Option<u64>, pc: Option<crate::cache::PcSection>) -> u64 {
+    install_compiled_owned(up, id, code.into(), map, relocs.into(), features, pc)
 }
 
-pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::borrow::Cow<'_, [u8]>,
-    map: Vec<(u32, u64)>, relocs: std::borrow::Cow<'_, [relax_backend::rir::RelocAt]>, record: bool,
+pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: Cow<'_, [u8]>,
+    map: Vec<(u32, u64)>, relocs: Cow<'_, [relax_backend::rir::RelocAt]>, features: Option<u64>,
     pc: Option<crate::cache::PcSection>) -> u64 {
+    install_compiled_inner(up, id, code, map, relocs, features, pc, Publish::Body(None))
+}
+
+unsafe fn install_compiled_inner(up: *mut Unit, id: u32, mut code: Cow<'_, [u8]>,
+    map: Vec<(u32, u64)>, relocs: Cow<'_, [relax_backend::rir::RelocAt]>, features: Option<u64>,
+    pc: Option<crate::cache::PcSection>, publish: Publish<'_, '_>) -> u64 {
     note_progress(PROGRESS_JIT);
     let _cost_install = relax_codegen::fncost::phase(6);
     // made in this run (recorded or not) vs linked from the disk cache
-    let fresh = record;
+    let fresh = features.is_some();
+    let recorded = match &publish { Publish::Spec { baseline, .. } => Some(*baseline), _ => None };
+    let link = match &publish { Publish::Body(link) => link.as_deref(), _ => None };
     // check-before-run (Unit::install), before the code is recorded: a refused body's code
     // never reaches the disk cache or the startup image (a warm start would run it unchecked)
-    if CHECK_FIRST.load(Ordering::Relaxed) && (&*up).fns[id as usize].patch_gen == 0 && !(&*up).fns[id as usize].compiled {
+    if CHECK_FIRST.load(Ordering::Relaxed) && (&*up).fns[id as usize].patch_gen() == 0 && !(&*up).fns[id as usize].is_compiled() {
         if let Some(e) = (&mut *up).refused_by_check(id) {
             return install_error(up, id, &e);
         }
     }
     // built while an earlier request's slot was open (it was left out): no cache record
-    if record && TAINTED.with(|t| t.get()) { crate::cache::trace_lookup(&*up, id, "norecord:tainted"); }
-    let ctfe = matches!((&*up).fns[id as usize].key, FnKey::Ctfe(_));
-    let record = record && !TAINTED.with(|t| t.get());
-    let recorded = SPEC_RECORDED.replace(None);
+    if fresh && TAINTED.with(|t| t.get()) { crate::cache::trace_lookup(&*up, id, "norecord:tainted"); }
+    let ctfe = matches!(*(&*up).fns[id as usize].key(), FnKey::Ctfe(_));
+    let record = fresh && !TAINTED.with(|t| t.get());
     // a slot marked O2 (`#[relax(O2)]`, a closure of a hinted fn, a slot found hot) gets its O2
     // build from the O2 worker, whose code replaces its entry (record_o2). Its O1 code is still
     // recorded: that worker runs at the lowest priority and a run can end before it gets there,
@@ -1755,9 +2853,9 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
     let base = if let Some(base) = recorded {
         base
     } else if record || ctfe && fresh {
-        (&*up).fns[id as usize].rir.as_ref().is_some_and(|r| r.baseline)
+        (&*up).fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline)
     } else {
-        (&mut *up).cache.as_mut().is_some_and(|c| c.base_linked.remove(&id))
+        (&mut *up).cache.as_mut().is_some_and(|c| c.take_linked_base(id))
     };
     {
         {
@@ -1767,31 +2865,35 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
             // warm launch links all of it ahead after its first present, not on a program thread
             // at its first call (a Play's ~30,000 lazy links in the click frame)
             let before_present = !FIRST_PRESENT.load(Ordering::Acquire);
-            if !ctfe && u.fns[id as usize].patch_gen == 0 && !u.fns[id as usize].compiled {
+            if !ctfe && u.fns[id as usize].patch_gen() == 0 && !u.fns[id as usize].is_compiled() {
                 order_install(u, id);
                 // RELAX_PRESENT_FILES=1: the source file of every fn installed before the first
                 // present (what startup executes, per file)
                 if before_present && present_files() {
-                    if let FnKey::Inst(d, _) = &u.fns[id as usize].key {
+                    if let FnKey::Inst(d, _) = u.fns[id as usize].key() {
                         eprintln!("pre-present-fn: {:?}", u.prog.file_paths[u.prog.def(*d).file as usize]);
                     }
                 }
             }
-            let linked_from_cache = !record && !ctfe && !u.fns[id as usize].compiled && !u.fns[id as usize].o3.load(Ordering::Relaxed);
+            let f = &u.fns[id as usize];
+            let cached_o3 = link.as_ref().is_some_and(|l| l.tier1.is_some());
+            let linked_from_cache = !record && !ctfe && !f.is_compiled() && !cached_o3 && !f.is_o3(Ordering::Relaxed) && !o3_first();
+            let baseline = linked_from_cache && !fresh && o3_baseline::enabled() && f.patch_gen() == 0
+                && u.cache.as_ref().is_some_and(|c| c.is_standin_o3(id));
             // fresh code of a marked slot gets its O2 build, and so does O1 code linked for one (an
             // earlier run ended before that build); linked baseline code gets it by running
             // (base_running), and an O2 entry's slot is queued already (o2_cached)
-            let o2 = queue::takes_jobs() && marked && (record || linked_from_cache && !base);
+            let o2 = queue::takes_jobs() && marked && (record || linked_from_cache && !base && !baseline);
             if o2 && record { crate::cache::trace_lookup(u, id, "o2-marked"); }
             // makepad inspect: what this code is (O3-always's first code says so itself)
             let kind = if fresh {
                 CodeKind::new(if base { tier::BASELINE } else { tier::O1 }, origin::FRESH)
             } else {
-                let t = if u.fns[id as usize].o3.load(Ordering::Relaxed) {
+                let t = if baseline || cached_o3 || u.fns[id as usize].is_o3(Ordering::Relaxed) {
                     tier::O3
                 } else if base {
                     tier::BASELINE
-                } else if installed_o2(u, id) {
+                } else if link.as_ref().is_some_and(|l| l.o2) || installed_o2(u, id) {
                     tier::O2
                 } else {
                     tier::O1
@@ -1802,13 +2904,16 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
             let code_len = code.len();
             let a = {
                 let _ph = rt_ph(5);
-                u.install_unchecked(id, &code, &relocs, &map, 0)
+                // Recording needs the original fields. A cache link can lend
+                // the worker's immutable bytes through placement.
+                let bytes = if fresh { Cow::Borrowed(code.as_ref()) } else { std::mem::take(&mut code) };
+                u.install_candidate(id, bytes, &relocs, &map, 0, publish)
             };
             let a = match a {
                 Ok(a) => a,
                 Err(e) => return install_error(up, id, &format!("link: {}", e)),
             };
-            if record && recorded.is_none() {
+            if let Some(used_features) = features.filter(|_| record && recorded.is_none()) {
                 let _ph = rt_ph(4);
                 if let Some(c) = u.cache.take() {
                     // its entry (slot keys, dependency certificate) is encoded later, in the record
@@ -1823,7 +2928,7 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
                     };
                     if foreground { crate::cache::trace_lookup(u, id, "fg-compile"); }
                     let t = if main_compile_log() { wall_ns() } else { 0 };
-                    let deferred = c.defer_record(u, id, code, relocs, map, pc);
+                    let deferred = c.defer_record(u, id, code, relocs, map, used_features, pc);
                     u.cache = Some(c);
                     if let Some(p) = deferred {
                         u.defer_cache_record(p);
@@ -1837,7 +2942,7 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
             }
             if perf_map_on() {
                 // the code's level: cached O3 / baseline / O2 (cached or marked) / O1
-                let tier = if u.fns[id as usize].o3.load(Ordering::Relaxed) {
+                let tier = if baseline || o3_first() || u.fns[id as usize].is_o3(Ordering::Relaxed) {
                     " [O3]"
                 } else if base {
                     " [B]"
@@ -1849,6 +2954,7 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
                 perf_map(a, code_len, &format!("{}{}", perf_name(u, id), tier));
             }
             if linked_from_cache {
+                if baseline { o3_baseline::note_linked(&u.fns[id as usize]); }
                 u.arm_counter_linked(id, a);
                 if let Some(v) = u.cache.as_ref().and_then(|c| c.tier_verdict(id)) {
                     stored_tier_verdict(u, id, v, base);
@@ -1892,8 +2998,8 @@ pub(super) unsafe fn install_compiled_owned(up: *mut Unit, id: u32, code: std::b
 /// A slot's name in the perf map: impl methods' names lack the self type, so the source line and
 /// the type arguments are added.
 pub(crate) fn perf_name(u: &Unit, id: u32) -> String {
-    let mut name = u.fns[id as usize].name.to_string();
-    if let FnKey::Inst(d, args) = &u.fns[id as usize].key {
+    let mut name = u.fns[id as usize].name().to_string();
+    if let FnKey::Inst(d, args) = u.fns[id as usize].key() {
         let def = u.prog.def(*d);
         let pf = &u.prog.files[def.file as usize];
         let (line, _) = pf.line_col(pf.ast.item(def.item).lo);
@@ -1944,8 +3050,8 @@ pub(super) fn note_const_reader(u: &Unit, d: DefId, slot: u32) {
 
 /// Hot reload (reload.rs): installs the first code of a slot as a lazy compile would (cache
 /// record, O3 counter, speculation of its callees).
-pub(crate) unsafe fn install_first(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt]) -> u64 {
-    install_compiled(up, id, code, map, relocs, true, None)
+pub(crate) unsafe fn install_first(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], features: Option<u64>) -> u64 {
+    install_compiled(up, id, code, map, relocs, features, None)
 }
 
 /// Hot reload: a slot whose build failed panics when called (as a lazy compile's would).
@@ -1986,7 +3092,7 @@ pub(crate) unsafe fn keep_built_digest(up: *mut Unit, id: u32) {
         return;
     }
     let u = &mut *up;
-    if let Some(r) = &u.fns[id as usize].rir {
+    if let Some(r) = &u.fns[id as usize].meta().rir {
         let d = crate::gate::of_func(r);
         crate::zone_alloc::kept_with(|| u.built_digests.insert(id, d));
     }
@@ -1994,13 +3100,13 @@ pub(crate) unsafe fn keep_built_digest(up: *mut Unit, id: u32) {
 
 pub(crate) unsafe fn install_patched(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], gen: u32) -> Result<u64, String> {
     let u = &mut *up;
-    let t = if u.fns[id as usize].rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
+    let t = if u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
     let _as = code_as(CodeKind::new(t, origin::PATCH));
     let old = crate::gate::before_install(u, id);
     let a = u.install(id, code, relocs, map, gen)?;
     note_built_digest(u, id, a);
     crate::gate::installed(u, id, old, a);
-    if matches!(u.fns[id as usize].key, FnKey::Sandbox(_)) {
+    if matches!(*u.fns[id as usize].key(), FnKey::Sandbox(_)) {
         u.rearm_sandbox_counter(id, a);
     } else {
         u.arm_after_patch(id, a);
@@ -2008,15 +3114,39 @@ pub(crate) unsafe fn install_patched(up: *mut Unit, id: u32, code: &[u8], map: V
     Ok(a)
 }
 
+/// O3-only (`o3_always`): the slots patch group `gen` installed get their O3 builds now, before
+/// the edit is reported applied. The transaction installs its staged first-tier code as one group
+/// (all of it or none, with its rollback); each O3 build then replaces one slot's code in place, as
+/// a tier-up does. A slot whose O3 build is refused (no clean verdict for its new text yet) or
+/// fails keeps the patch's code and tiers as usual; each is said. Off the owner, after the
+/// transaction closed its patch.
+pub(crate) unsafe fn o3_after_patch(up: *mut Unit, gen: u32) {
+    let ids: Vec<u32> = owner::call(owner::Class::Program, || {
+        let u = &*up;
+        if u.tier1.is_none() { return Vec::new(); }
+        let mut ids: Vec<u32> = u.patch_log.iter().filter(|&&(id, g)| g == gen && o3_always(u, id)).map(|&(id, _)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    });
+    for id in ids {
+        let compiled = owner::publish(|| { let u = &*up; u.fns[id as usize].is_compiled() && u.forward_of(id).is_none() });
+        if compiled && !compile_tier1(up, id) {
+            let name = owner::publish(|| (&*up).fns[id as usize].name().to_string());
+            eprintln!("relax o3-only: `{name}` runs the edit's first-tier code until its O3 build is allowed (patch gen {gen})");
+        }
+    }
+}
+
 /// Hot reload: slot `id`, which an earlier patch made a forwarder (install_forward), gets code of
 /// its own again in patch group `gen`: its instance is its own again (the override that took its
 /// place went). A rollback brings the forwarder back.
 pub(crate) unsafe fn install_unforwarded(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], gen: u32) -> Result<u64, String> {
     let u = &mut *up;
-    let t = if u.fns[id as usize].rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
+    let t = if u.fns[id as usize].meta().rir.as_ref().is_some_and(|r| r.baseline) { tier::BASELINE } else { tier::O1 };
     let _as = code_as(CodeKind::new(t, origin::PATCH));
     let old = crate::gate::before_install(u, id);
-    let a = u.install_code(id, code, relocs, &map, gen)?;
+    let a = u.install_code(id, Cow::Borrowed(code), relocs, &map, gen, Publish::Body(None))?;
     note_built_digest(u, id, a);
     crate::gate::installed(u, id, old, a);
     u.arm_after_patch(id, a);
@@ -2037,10 +3167,10 @@ pub(crate) unsafe fn install_forward(up: *mut Unit, id: u32, target: u32, cell: 
     // its own RIR is the old version's (nothing is inlined into a jump), and the old version's
     // verdict does not rebuild it
     let f = &mut u.fns[id as usize];
-    f.rir = None;
-    f.unverified.store(false, Ordering::Relaxed);
+    f.meta_mut().rir = None;
+    f.set_unverified(false, Ordering::Relaxed);
     // (its jump holds the target's address: what it references, real-time code walks as a call)
-    let a = u.install_code_refs(id, &code, &[], CodeRefs::new(RefList { slots: vec![target], ..Default::default() }), &[], gen)?;
+    let a = u.install_code_refs(id, Cow::Borrowed(&code), &[], CodeRefs::new(RefList { slots: vec![target], ..Default::default() }), &[], gen, Publish::Body(None))?;
     crate::zone_alloc::kept_with(|| u.forwards.insert(a, (target, cell)));
     Ok(a)
 }
@@ -2061,10 +3191,10 @@ pub(super) unsafe fn install_error(up: *mut Unit, id: u32, e: &str) -> u64 {
     if PARK_SLOT.with(|s| s.get()) == id && PARK_COMPILE_ERRORS.load(Ordering::Relaxed) && !(*up).aux {
         let u = &mut *up;
         let f = &mut u.fns[id as usize];
-        if f.build_err.as_deref() != Some(e) {
-            f.build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e)));
+        if f.meta().build_err.as_deref() != Some(e) {
+            f.meta_mut().build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e)));
         }
-        let name = f.name.to_string();
+        let name = f.name().to_string();
         u.reload_errors.insert(id);
         let mut noted = PARK_NOTED.lock().unwrap_or_else(|p| p.into_inner());
         if !follow_on && !noted.iter().any(|(s, t)| *s == id && **t == *e) {
@@ -2077,9 +3207,9 @@ pub(super) unsafe fn install_error(up: *mut Unit, id: u32, e: &str) -> u64 {
     {
         {
             let u = &mut *up;
-            let mut name = u.fns[id as usize].name.to_string();
+            let mut name = u.fns[id as usize].name().to_string();
             // the instance a generic body failed for (its args decide most such errors)
-            if let FnKey::Inst(_, args) = &u.fns[id as usize].key {
+            if let FnKey::Inst(_, args) = u.fns[id as usize].key() {
                 if !args.is_empty() && !name.contains('<') {
                     let a: Vec<String> = args.iter().map(|t| crate::typeck::ty_to_string(false, &u.prog, &u.tcx, *t)).collect();
                     name = format!("{}<{}>", name, a.join(", "));
@@ -2087,7 +3217,7 @@ pub(super) unsafe fn install_error(up: *mut Unit, id: u32, e: &str) -> u64 {
             }
             // a startup image slot whose key does not decode is not the program's error: no
             // identity to rebuild, only the stub that reports it if the slot is ever called
-            if !follow_on && !matches!(u.fns[id as usize].key, FnKey::Glue(GLUE_UNNAMED, _)) {
+            if !follow_on && !matches!(*u.fns[id as usize].key(), FnKey::Glue(GLUE_UNNAMED, _)) {
                 u.note_error(format!("compile error in {}: {}", name, e));
                 // printed now, once (a test run printed it at its end, and its report in each
                 // test that called it); its end names the body (run.rs failed_bodies_line)
@@ -2097,8 +3227,11 @@ pub(super) unsafe fn install_error(up: *mut Unit, id: u32, e: &str) -> u64 {
             // a body that failed to compile panics when called, with the error's first line
             let msg = format!("compile error in {}: {}", name, e.lines().next().unwrap_or(""));
             let (code, relocs) = error_stub(u, &msg);
-            let _as = code_as(CodeKind::new(tier::STUB, origin::FRESH));
-            u.install_unchecked(id, &code, &relocs, &[], 0).expect("error stub links")
+            // code_as normally lets the outer tier win. The failed body and
+            // its error stub are different code, even inside a cached O3 install.
+            let stub = CodeKind::new(tier::STUB, origin::FRESH);
+            let _as = CodeAs(CODE_AS.try_with(|c| c.replace(Some(stub))).ok().flatten());
+            u.install_unchecked(id, Cow::Borrowed(&code), &relocs, &[], 0).expect("error stub links")
         }
     }
 }
@@ -2129,9 +3262,9 @@ pub(super) fn error_stub(u: &mut Unit, msg: &str) -> (Vec<u8>, Vec<relax_backend
 
 pub(super) fn why_function(u: &Unit, id: u32, phase: &str) -> Option<crate::why::Scope> {
     if !crate::why::enabled() { return None; }
-    let cause = match &u.fns[id as usize].key {
+    let cause = match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => u.prog.why_def(*d, phase),
-        _ => crate::why::Cause::new("<generated>", 0, phase, &u.fns[id as usize].name),
+        _ => crate::why::Cause::new("<generated>", 0, phase, &u.fns[id as usize].name()),
     };
     crate::why::event(phase, &cause.file, cause.line, &cause.symbol, None);
     Some(crate::why::enter(cause))
@@ -2142,6 +3275,449 @@ pub(super) fn why_compile(u: &Unit, id: u32) -> Option<crate::why::Scope> { why_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_turn_fold_matches_eager_edges_and_promotes_only_edited_rows() {
+        isolated_test!(link_turn_fold_matches_eager_edges_and_promotes_only_edited_rows);
+        crate::borrowck::lazy::disable_gandalf();
+        let run = |defer| {
+            let (mut u, ids) = crate::jit::tests::unit_of("fold_edges", "#![no_std]
+                fn leaf() {} fn flag() {} fn cold() {} fn a() {} fn b() {} fn later() {}",
+                &["leaf", "flag", "cold", "a", "b", "later"], true);
+            let [leaf, flag, cold, a, b, later] = ids[..] else { unreachable!() };
+            // SAFETY: this test is the only owner and finishes each turn before dropping the unit.
+            owner::call(owner::Class::Program, || unsafe {
+                let up = &mut *u as *mut Unit;
+                u.defer_link_edges = defer;
+                for host in [b, a, later] {
+                    let mut turn = LinkTurn::new(up);
+                    let mut patch = loop_counter_sym(&u, flag);
+                    let mut version = loop_counter_sym(&u, host);
+                    patch.off += PATCH_FLAG_OFF;
+                    version.off += COPY_VER_OFF;
+                    turn.copies.note_guard_reads(&mut u, &[patch, version, patch]);
+                    let kept = if host == later { &[][..] } else { &[later, cold, cold][..] };
+                    cached_tier1_inner(up, host, &[leaf, host, leaf], kept, false, Some(&mut turn), note_inlined_copy);
+                    drop(turn);
+                    if host == a { u.fold_linked_copies(); }
+                }
+                // A non-O3 cache hit without a worker probe has no turn handle.
+                LinkTurn::note_inlined(None, &mut u, later, &[cold]);
+                assert!(u.has_copies(cold));
+                if defer { assert!(u.fns[cold as usize].meta().history.is_none()); }
+                let bits = (0..u.fns.len() as u32).map(|id| u.has_copies(id)).collect::<Vec<_>>();
+                assert!(bits[leaf as usize] && !bits[flag as usize]);
+                if defer {
+                    assert_eq!(u.copies_of(leaf).as_ref(), [a, b, later]);
+                    assert_eq!(u.copy_hosts_of(flag).as_ref(), [a, b, later]);
+                    assert!(!u.linked_copies.is_empty());
+                }
+                u.fold_linked_copies();
+                if defer { assert!(u.fns[leaf as usize].meta().history.is_none() && u.fns[flag as usize].meta().history.is_none()); }
+                assert_eq!(u.kept_users[&cold], [a, b]);
+                assert!(!u.kept_users.contains_key(&later));
+                let rows = (0..u.fns.len() as u32).map(|id| {
+                    let copies = u.copies_of(id);
+                    assert_eq!(bits[id as usize], !copies.is_empty());
+                    assert_eq!(bits[id as usize], u.has_copies(id));
+                    (copies.into_owned(), u.copy_hosts_of(id).into_owned(), u.kept_users.get(&id).cloned())
+                }).collect::<Vec<_>>();
+                u.retain_copies(leaf, |_| false);
+                assert!(!u.has_copies(leaf) && u.copies_of(leaf).is_empty());
+                set_patched(&mut u, leaf);
+                let before = copy_ver(&u, cold).unwrap().1;
+                let mut turn = LinkTurn::new(up);
+                LinkTurn::note_inlined(Some(&mut turn), &mut u, cold, &[leaf]);
+                assert_eq!(copy_ver(&u, cold).unwrap().1, before + 1);
+                drop(turn);
+                assert!(u.has_copies(leaf) && u.linked_copies.is_empty());
+                assert_eq!(u.take_copies(leaf), [cold]);
+                assert!(!u.has_copies(leaf));
+                rows
+            })
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn link_turn_prioritizes_pending_kept_and_marks_twin_before_publication() {
+        isolated_test!(link_turn_prioritizes_pending_kept_and_marks_twin_before_publication);
+        use crate::borrowck::lazy;
+        let (mut u, ids) = crate::jit::tests::unit_of("turn_twin", "#![no_std]
+            pub fn host() {} fn inline() {} fn kept() {}", &["host", "inline", "kept"], false);
+        let [host, inline, kept] = ids[..] else { unreachable!() };
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        CHECK_FIRST.store(false, Ordering::Relaxed);
+        crate::borrowck::event::set_app_scope(vec![u.prog.crates[0].root_path().to_owned()]);
+        // SAFETY: exercise the pre-publication step under exclusive ownership.
+        owner::call(owner::Class::Program, || unsafe {
+            let _waiting = crate::preempt::WriterWaiting::new();
+            let up = &mut *u as *mut Unit;
+            let twin = u.plain_twin(host);
+            assert_eq!(u.front.slot_keys.plain(host), Some(false));
+            assert_eq!(u.front.slot_keys.plain(twin), Some(true));
+            let word = SlotWord::of(&u.slots, twin).load(Ordering::Acquire);
+            u.defer_link_edges = true;
+            let mut turn = LinkTurn::new(up);
+            cached_tier1_inner(up, twin, &[inline], &[kept], false, Some(&mut turn), note_inlined_copy);
+            let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
+            let d = u.verdict_owner(kept).unwrap();
+            assert_eq!(lazy::queue_place(u.front.checker_id, d, epoch).unwrap().0, lazy::RANK_HOT);
+            assert!(UNVERIFIED_LEFT.lock().unwrap().contains(&(up as usize, kept, twin)));
+            assert!(u.fns[twin as usize].is_unverified(Ordering::Relaxed));
+            assert!(u.fns[inline as usize].is_unverified(Ordering::Relaxed));
+            assert!(UNVERIFIED_IN.lock().unwrap().contains(&(up as usize, inline, twin)));
+            assert_eq!(SlotWord::of(&u.slots, twin).load(Ordering::Acquire), word);
+            assert_eq!(u.linked_copies, [(Callee::from_slot(inline), twin)]);
+            drop(turn);
+            lazy::stop();
+        });
+    }
+
+    #[test]
+    fn link_turn_reuses_only_stored_borrowck_verdicts() {
+        isolated_test!(link_turn_reuses_only_stored_borrowck_verdicts);
+        use crate::borrowck::lazy::{self, FnVerdict, StoredVerdict};
+        use crate::cache::tests::open_test_cache;
+        let (mut u, ids) = crate::jit::tests::unit_of("link_verdicts", "#![no_std]
+            pub fn clean() -> u32 { 3 } pub fn pending() -> u32 { 7 }", &["clean", "pending"], false);
+        let [clean, pending] = ids[..] else { unreachable!() };
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        crate::borrowck::event::set_app_scope(vec![u.prog.crates[0].root_path().to_owned()]);
+        let root = std::env::temp_dir().join(format!("relax-link-verdicts-{}", std::process::id()));
+        owner::call(owner::Class::Program, || {
+            let mut c = open_test_cache(&u, &root);
+            for &id in &ids { c.record(&u, id, &[0; 16], &[], &[], 1); }
+            let key = c.borrowck_key(&u, clean).unwrap();
+            c.record_borrowck(key, StoredVerdict::Clean);
+            c.flush().unwrap();
+            u.set_cache(open_test_cache(&u, &root));
+            let src = u.front.checker_id;
+            let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
+            let [a, b] = [clean, pending].map(|id| u.verdict_owner(id).unwrap());
+            // Hold the worker at its front gate so the queued check stays observable.
+            let _waiting = crate::preempt::WriterWaiting::new();
+            // SAFETY: the isolated owner keeps the unit through turn end and never runs the bytes.
+            unsafe {
+                let up = &mut *u as *mut Unit;
+                let mut turn = LinkTurn::new(up);
+                for id in ids { assert!(ready_code_checked(up, id, None, Some(&mut turn)).is_some()); }
+                for d in [a, b] { assert_eq!(lazy::verdict(src, d, &[], epoch), FnVerdict::Unchecked("not queued".into())); }
+            }
+            assert_eq!(lazy::verdict(src, a, &[], epoch), FnVerdict::Clean);
+            assert_eq!(lazy::queue_place(src, a, epoch), None);
+            assert_eq!(lazy::verdict(src, b, &[], epoch), FnVerdict::Pending);
+            assert!(lazy::queue_place(src, b, epoch).is_some());
+            lazy::stop();
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn link_turn_flushes_before_execution_alias_and_exit() {
+        isolated_test!(link_turn_flushes_before_execution_alias_and_exit);
+        use relax_backend::rir::{Reloc, RelocAt, RelocKind};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("turn_emit", "#![no_std]
+            pub fn first(out: &mut u32) { *out = 42; }
+            pub fn second() {} pub fn body() {} pub fn alias() {}
+            pub fn last() {} pub fn bad() {} pub fn provisional() {}",
+            &["first", "second", "body", "alias", "last", "bad", "provisional"], false);
+        let [first, second, body, alias, last, bad, provisional] = ids[..] else { unreachable!() };
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        // SAFETY: the isolated owner keeps the unit and native code alive
+        // through all turns and calls the first slot with its declared ABI.
+        owner::call(owner::Class::Program, || unsafe {
+            let up: *mut Unit = &mut *u;
+            let (code, _, relocs) = compile_fn(up, first).unwrap();
+            let (empty, _, fixups) = compile_fn(up, second).unwrap();
+            let word = |u: &Unit, id| SlotWord::of(&u.slots, id).load(Ordering::Acquire);
+            let install = |u: &mut Unit, turn: &mut LinkTurn, id, bytes: &[u8], fields: &[RelocAt]| {
+                let mut link = CacheTier {
+                    turn: Some(turn), tier1: Some(Vec::new()), provisional: id == provisional, ..Default::default()
+                };
+                u.install_candidate(id, Cow::Borrowed(bytes), fields, &[], 0, Publish::Body(Some(&mut link)))
+            };
+            u.defer_link_edges = true;
+            let _as = code_as(CodeKind::new(tier::O3, origin::CACHE));
+            let mut turn = LinkTurn::new(up);
+            let entry = u.entry(first);
+            let old = [first, second].map(|id| word(&u, id));
+            let a = install(&mut u, &mut turn, first, &code, &relocs).unwrap();
+            let b = install(&mut u, &mut turn, second, &empty, &fixups).unwrap();
+            assert!(!link_code_flushed());
+            assert_eq!([first, second].map(|id| word(&u, id)), old);
+            let mut out = 0u32;
+            call_jit(up, entry, &mut out as *mut u32 as u64).unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(out, 42);
+            assert!(link_code_flushed());
+            assert_eq!([first, second].map(|id| word(&u, id)), [a, b]);
+            let phys = install(&mut u, &mut turn, body, &empty, &fixups).unwrap();
+            assert!(!link_code_flushed());
+            u.attach_alias(alias, body);
+            assert!(link_code_flushed());
+            assert_eq!(word(&u, alias), phys);
+            let eager = install(&mut u, &mut turn, provisional, &empty, &fixups).unwrap();
+            assert!(link_code_flushed());
+            assert_eq!(word(&u, provisional), eager);
+            let previous = word(&u, bad);
+            let at = install(&mut u, &mut turn, last, &empty, &fixups).unwrap();
+            let invalid = RelocAt { at: empty.len() as u32, kind: RelocKind::Pool64, target: Reloc::Slot(first) };
+            assert!(install(&mut u, &mut turn, bad, &empty, &[invalid]).is_err());
+            assert_ne!(word(&u, last), at);
+            drop(turn);
+            assert!(link_code_flushed());
+            assert_eq!(word(&u, last), at);
+            assert_eq!(word(&u, bad), previous);
+            assert!(!u.fns[bad as usize].is_compiled());
+        });
+    }
+
+    #[test]
+    fn link_turn_static_calls_earlier_slot_before_recorder_batch() {
+        isolated_test!(link_turn_static_calls_earlier_slot_before_recorder_batch);
+        use crate::cache::tests::{open_test_cache, snapshot_def};
+        use crate::inspect::flightrec;
+        use relax_backend::rir::Reloc;
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("turn_static", "#![no_std]
+            #[inline(never)] pub const fn early() -> u64 { 37 }
+            pub static VALUE: u64 = early() + 5;", &["early", "VALUE"], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-turn-static-{}", std::process::id()));
+        // SAFETY: the isolated owner keeps both the unit and its static storage alive.
+        owner::call(owner::Class::Program, || unsafe {
+            let up: *mut Unit = &mut *u;
+            let d = snapshot_def(&u, 0, "VALUE");
+            let [early, init] = [ids[0], ids[1]].map(|id| crate::ctfe_twin::twin(&u, id));
+            let mut c = open_test_cache(&u, &root);
+            for id in [early, init] {
+                let (code, pc, relocs, used_features) = compile_fn_with_features(up, id).unwrap();
+                if id == init {
+                    assert!(relocs.iter().any(|r| matches!(r.target, Reloc::Call(k) | Reloc::Slot(k) if k == early)));
+                }
+                c.record(&u, id, &code, &relocs, &pc, used_features);
+            }
+            c.flush().unwrap();
+            u.set_cache(open_test_cache(&u, &root));
+            flightrec::ON.store(true, Ordering::Relaxed);
+            let start = flightrec::jits().fill().0;
+            let mut turn = LinkTurn::new(up);
+            for id in [early, init] {
+                let at = ready_code_checked(up, id, None, Some(&mut turn)).unwrap();
+                assert_eq!(SlotWord::of(&u.slots, id).load(Ordering::Acquire), at);
+            }
+            let addr = u.static_addr(d);
+            assert_ne!(addr, 0);
+            assert_eq!(*(addr as *const u64), 42);
+            assert_eq!(u.stats.ctfe_code, 1);
+            assert_eq!(flightrec::jits().fill().0, start);
+            drop(turn);
+            let mut records = Vec::new();
+            let (_, lost) = flightrec::jits().read(start, &mut |_, e| records.push((e.id, e.len)));
+            assert_eq!(lost, 0);
+            assert_eq!(records, [early, init].map(|id| (id, u.fns[id as usize].code_len)));
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_alias_cycle_misses_and_chain_installs_one_exemplar() {
+        isolated_test!(cached_alias_cycle_misses_and_chain_installs_one_exemplar);
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        let (mut u, ids) = crate::jit::tests::unit_of("alias_path", "#![no_std]
+            pub fn first() {} pub fn a() {} pub fn b() {}
+            pub fn x() {} pub fn y() {} pub fn body() {}",
+            &["first", "a", "b", "x", "y", "body"], false);
+        let [first, a, b, x, y, body] = ids[..] else { unreachable!() };
+        let up: *mut Unit = &mut *u;
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-alias-path-{}", std::process::id()));
+        owner::call(owner::Class::Program, || unsafe {
+            // Both a and b have valid keys. Neither has a body to lend.
+            let edges = [(first, a), (a, b), (b, a), (x, y), (y, body)];
+            let mut c = open_test_cache(&u, &root);
+            for (id, p) in edges { c.record_alias(&u, id, p, &[]); }
+            let (code, pc, relocs, used_features) = compile_fn_with_features(up, body).unwrap();
+            c.record(&u, body, &code, &relocs, &pc, used_features);
+            c.flush().unwrap();
+            let mut c = open_test_cache(&u, &root);
+            for (id, p) in edges { assert_eq!(c.lookup_alias(&u, id), Some(p)); }
+            u.cache = Some(Box::new(CacheCell::new(c)));
+            assert_eq!(ready_code_locked(up, first), None);
+            assert_eq!(u.cache.as_ref().unwrap().stats.misses, 3);
+            for id in [first, a, b] { assert!(!u.fns[id as usize].is_compiled()); }
+            assert!(ready_code_locked(up, x).is_some());
+            assert!(u.fns[body as usize].is_compiled());
+            for id in [x, y] { assert_eq!(u.fns[id as usize].alias_of(), Some(body)); }
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pool_speculative_first_call_keeps_the_build_record_after_sweep() {
+        isolated_test!(pool_speculative_first_call_keeps_the_build_record_after_sweep);
+        use crate::cache::{pool_capture, tests::{open_test_cache, snapshot_def}, PoolBackendMode};
+        struct CheckDigest;
+        impl pool_capture::Hook for CheckDigest {
+            fn capture(&self, _: &mut crate::cache::Cache, _: &Unit, build: &pool_capture::UnlinkedBuild<'_>) {
+                assert!(build.digest.is_some(), "the PC map needs the build's inline contexts");
+            }
+        }
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let (mut u, _) = crate::jit::tests::unit_of("spec_sweep", "#![no_std]
+            #[inline(always)] fn leaf() -> u64 { 42 }
+            pub fn body() -> u64 { leaf() }", &[], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-spec-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // SAFETY: this isolated owner serializes the build, sweep and first call.
+        owner::call(owner::Class::Program, || unsafe {
+            let up: *mut Unit = &mut *u;
+            let id = u.new_pool_slots(&["body", "leaf"], &relax_pool_wire::NeverCancel).unwrap();
+            let leaf = id + 1;
+            assert!(u.name_slot_as(leaf, FnKey::Inst(snapshot_def(&u, 0, "leaf"), vec![]), Some("leaf")));
+            let key = FnKey::Inst(snapshot_def(&u, 0, "body"), vec![]);
+            assert!(u.name_slot_as(id, key, Some("body")));
+            let mut c = open_test_cache(&u, &root);
+            c.set_pool_capture(std::sync::Arc::new(CheckDigest)).unwrap();
+            u.set_cache(c);
+            build_rir_mode(up, leaf, RirMode::Normal).unwrap();
+            u.fns[id as usize].set_baseline_hint(true, Ordering::Relaxed);
+            let Begin::Back(w) = split_begin(up, id, true) else { panic!("expected speculative build") };
+            let mut guard = FlightGuard::new(up, w.slots.clone());
+            assert!(matches!(split_finish(up, w.run(), &mut guard), Split::Spec));
+            assert_eq!(u.pending_cache_records.len(), 1);
+            let meta = u.fns[id as usize].meta();
+            assert!(meta.rir.is_some() && meta.spec.as_ref().is_some_and(|s| s.record && s.baseline));
+            assert_eq!(meta.rir.as_ref().unwrap().inl_slots, [leaf]);
+            settle_drop(up).release();
+            assert!(u.fns[id as usize].meta().rir.is_none());
+            // A new lowering for a caller can have different pending inputs.
+            let mut other = relax_backend::rir::Func::new("body".into(), 0);
+            other.pending.push(leaf);
+            u.fns[id as usize].meta_mut().rir = Some(std::sync::Arc::new(other));
+            assert_eq!(pool_call_count(up), 0);
+            let at = rt_compile_in(up as usize, u64::from(id));
+            assert!(!u.pool_verdict(id).unwrap().provisional);
+            assert_eq!(ready_code_locked(up, id), Some(at));
+            assert!(u.fns[id as usize].is_compiled());
+            assert!(u.fns[id as usize].is_first_by_call(Ordering::Acquire));
+            assert_eq!(pool_call_count(up), 1);
+            assert_eq!(u.pending_cache_records.len(), 1, "first use must not recapture with swept inputs");
+            assert_eq!(u.code.read().unwrap().inlined_at(at), Some(&[Callee::from_slot(leaf)][..]));
+            u.flush_cache_records();
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unnamed_pool_slots_allocate_nothing_per_slot() {
+        isolated_test!(unnamed_pool_slots_allocate_nothing_per_slot);
+        use crate::cache::PoolBackendMode;
+        const N: usize = 100_000;
+        assert!(std::mem::size_of::<FnEntry>() <= 72, "FnEntry is {} bytes", std::mem::size_of::<FnEntry>());
+        crate::borrowck::lazy::disable_gandalf();
+        PoolBackendMode::select_for_tests(PoolBackendMode::PoolV2);
+        let (mut u, _) = crate::jit::tests::unit_of("unnamed_slots", "#![no_std] pub fn body() -> u64 { 42 }", &[], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        owner::call(owner::Class::Program, || {
+            let named = u.new_pool_slots(&["body"], &relax_pool_wire::NeverCancel).unwrap();
+            assert_eq!(u.display_name(named), "body");
+            let live = || crate::zone_alloc::slots_stats().1;
+            let before = live();
+            let first = u.new_pool_slots_unnamed(N, &relax_pool_wire::NeverCancel).unwrap() as usize;
+            let grown = live() - before;
+            assert_eq!(u.fns.len(), first + N);
+            for f in (first..first + N).map(|id| &u.fns[id]) {
+                assert!(f.name.is_none() && f.meta.is_none());
+                assert!(*f.key() == unit::unnamed_key());
+            }
+            // Only the entry vector grows (whole chunks of 4096 entries): no name or meta box per slot.
+            assert!(grown <= (N + 4096) * std::mem::size_of::<FnEntry>() && grown < 8 << 20, "{N} unnamed slots took {grown} slot-arena bytes");
+            // SAFETY: this isolated owner has exclusive access to the idle unit.
+            unsafe { settle_drop(&mut *u) }.release();
+            assert!((first..first + N).all(|id| u.fns[id].meta.is_none()));
+            assert_eq!(u.display_name(first as u32), "<unnamed>");
+            if !u.marks_entries() {
+                for id in [named, first as u32, (first + N / 2) as u32, (first + N - 1) as u32] {
+                    let at = u.slots.thunk(id);
+                    // SAFETY: this test owns the Unit and all synchronized thunk ranges.
+                    let live = unsafe { std::slice::from_raw_parts(at as *const u8, THUNK_SIZE) };
+                    // aarch64: through one of the unit's shared receivers
+                    #[cfg(target_arch = "aarch64")]
+                    let expected = {
+                        let mut expected = [0u8; THUNK_SIZE];
+                        let receivers = u.thunk_receivers.lock().unwrap().clone();
+                        assert!(receivers.iter().any(|r| x64::write_receiver_thunk(at, u.slots.body(id), r.start, &mut expected) && expected[..] == *live),
+                            "slot {id} has a receiver thunk");
+                        expected
+                    };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let expected = {
+                        let (mut expected, relocs) = Unit::body_thunk(id);
+                        assert!(relocs.as_ref().iter().all(|r| r.target == relax_backend::rir::Reloc::Body(id)));
+                        relax_backend::rir::link(&mut expected, at, relocs.as_ref(), &|r| u.env.reloc_value(r)).unwrap();
+                        expected
+                    };
+                    assert_eq!(live, &expected, "thunk for slot {id}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn speculative_links_keep_mapped_positions_through_alias_and_first_call() {
+        isolated_test!(speculative_links_keep_mapped_positions_through_alias_and_first_call);
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        let _whole = crate::store::tests::whole_file_commits();
+        let (mut u, ids) = crate::jit::tests::unit_of("spec_maps", "#![no_std]
+            pub fn alias() {} pub fn body() {} pub fn ahead() {} pub fn seed() {}",
+            &["alias", "body", "ahead", "seed"], false);
+        let [alias, body, ahead, seed] = ids[..] else { unreachable!() };
+        let up: *mut Unit = &mut *u;
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-spec-maps-{}", std::process::id()));
+        // SAFETY: this isolated owner serializes all links and installations.
+        owner::call(owner::Class::Program, || unsafe {
+            let mut c = open_test_cache(&u, &root);
+            c.record_alias(&u, alias, body, &[]);
+            let file = (u.fns[body as usize].file as u64) << 32;
+            for id in [body, ahead, seed] {
+                let (code, _, relocs, used_features) = compile_fn_with_features(up, id).unwrap();
+                c.record(&u, id, &code, &relocs, &[(0, file | id as u64)], used_features);
+            }
+            c.flush().unwrap();
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
+            assert!(matches!(split_begin(up, body, true), Begin::Done(Split::Spec)));
+            assert_eq!(link_cached_ahead_on_owner(up, ahead), LinkCached::Linked);
+            let [ordinary, deferred] = [body, ahead].map(|id| {
+                let spec = u.fns[id as usize].meta().spec.as_ref().unwrap();
+                assert_eq!(spec.deferred.is_some(), id == ahead);
+                let SpecMap::Linked(pc) = &spec.map else { panic!("expanded a cache hit") };
+                pc.keep().unwrap()
+            });
+            assert!(matches!(split_begin(up, alias, true), Begin::Done(Split::Spec)));
+            assert_eq!(u.fns[alias as usize].alias_of(), Some(body));
+            assert!(ready_code_locked(up, ahead).is_some());
+            u.fns[seed as usize].set_baseline_hint(true, Ordering::Relaxed);
+            assert!(matches!(split_begin(up, seed, true), Begin::Done(Split::Spec)));
+            for (id, pin) in [(body, Some(ordinary)), (ahead, Some(deferred)), (seed, None)] {
+                let f = &u.fns[id as usize];
+                assert!(f.is_compiled() && f.meta().spec.is_none());
+                let installed = f.meta().pc_map.keep().unwrap();
+                if let Some(pin) = pin { assert!(std::sync::Arc::ptr_eq(&pin, &installed)); }
+                assert_eq!(f.meta().pc_map.lookup(0), Some(file | id as u64));
+            }
+        });
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn installing_manifest_skips_borrow_callees_and_o1v_enqueue() {
@@ -2160,13 +3736,13 @@ mod tests {
             let twin = u.plain_twin(base);
             let (code, pc, relocs) = compile_fn(up, twin).unwrap();
             u.install(twin, &code, &relocs, pc, 0).unwrap();
-            assert!(u.fns[base as usize].twin_ran.load(Ordering::Relaxed));
+            assert!(u.fns[base as usize].is_twin_ran(Ordering::Relaxed));
             let mut c = open_test_cache(&u, &root);
             let edges = [
                 RelocAt { at: 0, kind: RelocKind::Pool64, target: Reloc::Call(base) },
                 RelocAt { at: 8, kind: RelocKind::Pool64, target: Reloc::Slot(twin) },
             ];
-            for id in [seeded, demanded] { c.record(&u, id, &[0; 16], &edges, &[]); }
+            for id in [seeded, demanded] { c.record(&u, id, &[0; 16], &edges, &[], 1); }
             c.flush().unwrap();
             u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
             let _manifest = InstallingManifest::enter();
@@ -2178,7 +3754,7 @@ mod tests {
         let before = LAZY_FRONTS.load(Ordering::Relaxed);
         let at = unsafe { compile_slot(up, base) };
         owner::call(owner::Class::Program, || unsafe {
-            assert!(u.fns[base as usize].borrowed && !u.fns[base as usize].compiled);
+            assert!(u.fns[base as usize].is_borrowed() && !u.fns[base as usize].is_compiled());
             assert_eq!(at, SlotWord::of(&u.slots, base).load(Ordering::Acquire));
             assert_eq!(LAZY_FRONTS.load(Ordering::Relaxed), before);
             assert!(ready_code_locked(up, demanded).is_some());
@@ -2189,14 +3765,71 @@ mod tests {
     }
 
     #[test]
+    fn failed_cache_link_does_not_publish_o3_metadata() {
+        isolated_test!(failed_cache_link_does_not_publish_o3_metadata);
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        use relax_backend::rir::{unwind_info_words, Reloc, RelocAt, RelocKind};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("failed_o3_link", "#![no_std]
+            pub fn bad() {} pub fn parked() {} pub fn good() {} pub fn callee() {}",
+            &["bad", "parked", "good", "callee"], false);
+        let [bad, parked, good, callee] = ids[..] else { unreachable!() };
+        let root = std::env::temp_dir().join(format!("relax-failed-o3-link-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        PARK_COMPILE_ERRORS.store(true, Ordering::Relaxed);
+        owner::call(owner::Class::Program, || {
+            u.cache = Some(Box::new(CacheCell::new(open_test_cache(&u, &root))));
+        });
+        let mut code = vec![0; 16];
+        code.extend(unwind_info_words(&[3], &[], &[], 32).into_iter().flat_map(u32::to_le_bytes));
+        for id in [bad, parked, good] {
+            let result = owner::call(owner::Class::Program, || {
+                // The bad field starts in the unwind trailer, past the native text.
+                let at = if id == good { 8 } else { 16 };
+                let field = RelocAt { at, kind: RelocKind::Pool64, target: Reloc::Slot(callee) };
+                let mut spec = SpecCode::linked(&code, PcMap::default(), &[field]);
+                spec.deferred = Some(Box::new(LinkedAhead {
+                    tier1: Some((vec![callee.into()], vec![])), callees: vec![], o2: false, provisional: None,
+                }));
+                u.fns[id as usize].meta_mut().spec = Some(spec);
+                // SAFETY: this isolated owner installs the record without executing it.
+                unsafe { park_slot(parked, || ready_code_locked(&mut *u, id)) }
+            }).unwrap_or_else(|| panic!("missing deferred code for slot {id}"));
+            // The owner suppresses panic reports, so assert on the requesting thread.
+            let f = &u.fns[id as usize];
+            let success = id == good;
+            assert_eq!(f.is_o3(Ordering::Relaxed), success, "O3 flag for slot {id}");
+            assert_eq!(u.stats.tier1_cached, if success { 1 } else { 0 }, "cache count after slot {id}");
+            assert_eq!(u.copies_of(callee).contains(&id), success, "copy in slot {id}");
+            let tables = u.code.read().unwrap();
+            if success {
+                assert_eq!(tables.kind_of(result), CodeKind::new(tier::O3, origin::CACHE));
+                assert_eq!(tables.inlined_at(result), Some(&[callee.into()][..]));
+            } else {
+                assert!(tables.inlined_at(f.code).is_none(), "failed slot {id} has inlines");
+                assert!(tables.digest_origin_at(f.code).is_none(), "failed slot {id} has a digest origin");
+                if id == parked {
+                    assert_eq!(result, PARK_AT_ERROR);
+                    assert!(!f.is_compiled() && f.meta().build_err.is_some());
+                } else {
+                    assert_eq!(tables.kind_of(result), CodeKind::new(tier::STUB, origin::FRESH));
+                }
+            }
+        }
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn prelink_o3_kept_stored_clean_and_image_o3_does_not_retier() {
         isolated_test!(prelink_o3_kept_stored_clean_and_image_o3_does_not_retier);
         use crate::borrowck::lazy::StoredVerdict;
         use crate::cache::{tests::open_test_cache, CacheCell};
         let (mut u, ids) = crate::jit::tests::unit_of("prelink_kept", "#![no_std]
-            pub fn caller() {} pub fn early() {} pub fn late() {} pub fn clean(x: u32) -> u32 { x ^ 3 }",
-            &["caller", "early", "late", "clean"], false);
-        let [caller, early, late, clean] = ids[..] else { unreachable!() };
+            pub fn caller() {} pub fn early() {} pub fn late() {} pub fn clean(x: u32) -> u32 { x ^ 3 } pub fn linked() {}",
+            &["caller", "early", "late", "clean", "linked"], false);
+        let [caller, early, late, clean, linked] = ids[..] else { unreachable!() };
         let up: *mut Unit = &mut *u;
         queue::stop_workers(std::time::Duration::from_secs(1));
         CHECK_FIRST.store(false, Ordering::Relaxed);
@@ -2217,7 +3850,12 @@ mod tests {
             assert!(u.retiers.is_empty(), "neither image publication order triggers a rebuild");
             assert!(!UNVERIFIED_LEFT.lock().unwrap().iter().any(|&(unit, _, host)| unit == up as usize && host == caller));
             assert_eq!(u.kept_users.get(&clean).map(Vec::as_slice), Some(&[caller][..]));
-            // The checker has caught up. A live O3 install must still notify the caller.
+            u.defer_link_edges = true;
+            let mut turn = LinkTurn::new(up);
+            cached_tier1_inner(up, linked, &[] as &[u32], &[clean], false, Some(&mut turn), note_inlined_copy);
+            drop(turn);
+            assert_eq!(u.linked_kept, [(clean, linked)]);
+            // The checker has caught up. A live O3 install must notify both callers.
             crate::borrowck::lazy::disable_gandalf();
             let (code, pc, relocs) = compile_fn(up, clean).unwrap();
             u.install(clean, &code, &relocs, pc, 0).unwrap();
@@ -2225,9 +3863,36 @@ mod tests {
         assert!(unsafe { compile_tier1(up, clean) });
         owner::call(owner::Class::Program, || {
             assert_eq!(u.retiers.get(&caller), Some(&1));
+            assert_eq!(u.retiers.get(&linked), Some(&1));
+            assert!(!u.defer_link_edges && u.linked_kept.is_empty());
             assert!(!u.kept_users.contains_key(&clean));
         });
         drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_flush_yields_with_pending_records_and_finishes_the_tail() {
+        isolated_test!(embedded_flush_yields_with_pending_records_and_finishes_the_tail);
+        use crate::cache::{tests::open_test_cache, CacheCell};
+        let (mut u, ids) = crate::jit::tests::unit_of("flush_turns",
+            "#![no_std] pub fn left() {} pub fn right() {}", &["left", "right"], false);
+        let root = std::env::temp_dir().join(format!("relax-flush-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        owner::call(owner::Class::Program, || {
+            let cache = open_test_cache(&u, &root);
+            for id in ids {
+                let p = cache.defer_record(&u, id, &[0; 8], &[], &[], 1, None).unwrap();
+                u.defer_cache_record(p);
+            }
+            u.cache = Some(Box::new(CacheCell::new(cache)));
+            // A zero time budget forces one record of progress per turn.
+            assert!(u.flush_cache_batch(0, None));
+            assert_eq!(u.pending_cache_records.len(), 1);
+        });
+        unsafe { startup_tier_upgrades(&mut *u) };
+        assert!(u.pending_cache_records.is_empty());
+        assert_eq!(u.pending_cache_base, 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

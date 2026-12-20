@@ -388,7 +388,7 @@ impl Publication<'_, '_> {
                     if chain.contains(child) { continue; }
                     if !seen.insert((child.clone(), child_module.clone())) { continue; }
                     let source = cx.contexts[ci].read_source(child).ok();
-                    let hash = source.as_ref().map(|s| crate::crate_image::file_hash(child, &s.src));
+                    let hash = source.as_ref().map(|s| s.hash_for(child));
                     let child_scan = source.and_then(|s| scan_text_mode(child, dir, child_module, &c.name, c.edition, &c.cfg, (&s.src).into(), &cx.contexts[ci], true)).map(Arc::new);
                     pending.push_back(((child.clone(), child_module.clone(), hash, child_scan, BTreeSet::new(), Vec::new()), chain.clone()));
                 }

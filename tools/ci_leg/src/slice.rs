@@ -1,14 +1,16 @@
 //! A licensed app's slice of the commercial repository ships complete: the slice of the
 //! tree's commercial commit, cut for the app's roots as a release builds
 //! them (no default features), goes into a clean checkout of the tree's makepad commit at
-//! `apps/commercial`, as a customer's Runner has it; its crates' outside references must be in
-//! their declared includes (lint), and the roots must check there (under the JIT).
+//! `apps/commercial`, beside the open apps at `apps/apps`, as a customer's Runner has it;
+//! its crates' outside references must be in their declared includes (lint), and the roots
+//! must check there (under the JIT).
 
 use crate::report::Run;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const COMMERCIAL: &str = "apps/commercial";
+const APPS: &str = "apps/apps";
 /// The features a slice is cut and checked with: none (no release names any).
 const FEATURES: &[String] = &[];
 
@@ -27,35 +29,44 @@ fn slice_dir(root: &Path, app: &str) -> PathBuf {
 }
 
 fn checkout(root: &Path, app: &str, roots: &[String]) -> Result<(PathBuf, String), String> {
+    let apps = root.join(APPS);
+    if !apps.join(".git").exists() {
+        return Err("no open apps checkout in the tree".into());
+    }
+    let apps_tip = git(&["rev-parse", "HEAD"], &apps)?;
     let commercial = root.join(COMMERCIAL);
     let slice = makepad_source_slice::slice(&commercial, "HEAD", app, roots, FEATURES)?;
     let dir = slice_dir(root, app);
     let tip = git(&["rev-parse", "HEAD"], root)?;
     if dir.join(".git").exists() {
         git(&["checkout", "-q", "-f", "--detach", &tip], &dir)?;
-        git(&["clean", "-q", "-ffdx", "-e", "/Cargo.lock", "-e", "/apps/commercial/"], &dir)?;
+        git(&["clean", "-q", "-ffdx", "-e", "/Cargo.lock", "-e", "/apps/commercial/", "-e", "/apps/apps/"], &dir)?;
     } else {
         git(&["worktree", "prune"], root)?;
         std::fs::create_dir_all(dir.parent().unwrap()).map_err(|e| e.to_string())?;
         git(&["worktree", "add", "-q", "--detach", &dir.display().to_string(), &tip], root)?;
     }
-    // the slice is its own repository, whose objects are the commercial checkout's
-    let sliced = dir.join(COMMERCIAL);
-    if !sliced.join(".git").exists() {
-        std::fs::create_dir_all(&sliced).map_err(|e| e.to_string())?;
-        git(&["init", "-q"], &sliced)?;
+    checkout_nested(&apps, &dir.join(APPS), &apps_tip)?;
+    checkout_nested(&commercial, &dir.join(COMMERCIAL), &slice.commit)?;
+    let crates: Vec<String> = slice.crates.iter().map(|(name, dir)| format!("{name} ({dir})")).collect();
+    Ok((dir, format!("slice {} of commercial {} for {app} with apps {}: {} crates, {} files, {} bytes: {}", &slice.commit[..12], &slice.source[..12], &apps_tip[..12], slice.crates.len(), slice.files, slice.bytes, crates.join(", "))))
+}
+
+fn checkout_nested(source: &Path, dir: &Path, commit: &str) -> Result<(), String> {
+    if !dir.join(".git").exists() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        git(&["init", "-q"], dir)?;
     }
-    // the commercial checkout's objects (its `.git` may be a gitlink file: ask git), every run: a
+    // the source checkout's objects (its `.git` may be a gitlink file: ask git), every run: a
     // run that stopped after the init left none
-    let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"], &commercial)?;
+    let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"], source)?;
     let objects = Path::new(&common).join("objects").canonicalize().map_err(|e| format!("{common}/objects: {e}"))?;
-    let info = sliced.join(".git/objects/info");
+    let info = dir.join(".git/objects/info");
     std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
     std::fs::write(info.join("alternates"), format!("{}\n", objects.display())).map_err(|e| e.to_string())?;
-    git(&["checkout", "-q", "-f", "--detach", &slice.commit], &sliced)?;
-    git(&["clean", "-q", "-ffdx"], &sliced)?;
-    let crates: Vec<String> = slice.crates.iter().map(|(name, dir)| format!("{name} ({dir})")).collect();
-    Ok((dir, format!("slice {} of commercial {} for {app}: {} crates, {} files, {} bytes: {}", &slice.commit[..12], &slice.source[..12], slice.crates.len(), slice.files, slice.bytes, crates.join(", "))))
+    git(&["checkout", "-q", "-f", "--detach", commit], dir)?;
+    git(&["clean", "-q", "-ffdx"], dir)?;
+    Ok(())
 }
 
 fn lint(root: &Path, roots: &[String]) -> Result<String, String> {

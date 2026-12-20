@@ -9,21 +9,20 @@ use core::time::Duration;
 
 // makepad inspect's wait registry (loader entries): a blocking wait names what it waits on and,
 // for a mutex, its holder. Called only around a wait that blocks anyway.
-// Web programs have no Relax session: wait directly through the wasm atomic futex instead.
-#[cfg(not(relax_web))]
+// Web and standalone programs have no Relax session and use the platform futex directly.
+#[cfg(not(any(relax_web, relax_standalone)))]
 extern "C" {
     fn __relax_wait_enter(kind: u32, addr: usize, holder: usize);
     fn __relax_wait_leave();
     // makepad inspect's timeline: a wake is an edge that ends someone's wait (recorded only while
-    // a client records; the flag is the loader's). Web programs are never recorded by the
-    // host timeline, so neither the hook nor its flag belongs to the web ABI.
+    // a client records; the flag is the loader's).
     fn __relax_wake(addr: usize);
     static __relax_recording: core::sync::atomic::AtomicBool;
 }
 
 /// futex_wake, noted on makepad inspect's timeline while it records.
 pub(crate) fn futex_wake(futex: &AtomicU32) -> bool {
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     if unsafe { __relax_recording.load(Relaxed) } {
         unsafe { __relax_wake(futex.as_ptr() as usize) };
     }
@@ -32,7 +31,7 @@ pub(crate) fn futex_wake(futex: &AtomicU32) -> bool {
 
 /// futex_wake_all, noted like futex_wake.
 pub(crate) fn futex_wake_all(futex: &AtomicU32) {
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     if unsafe { __relax_recording.load(Relaxed) } {
         unsafe { __relax_wake(futex.as_ptr() as usize) };
     }
@@ -50,19 +49,19 @@ pub(crate) const WAIT_SLEEP: u32 = 8;
 /// thread::sleep, recorded in the wait registry while it sleeps (a sleeping thread is a quiet
 /// one: makepad run settles its heap chunks there, as at a futex wait).
 pub(crate) fn sleep(dur: Duration) {
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe { __relax_wait_enter(WAIT_SLEEP, 0, 0) };
     crate::sys::time::sleep(dur);
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe { __relax_wait_leave() };
 }
 
 /// futex_wait, recorded in the wait registry while it blocks.
 pub(crate) fn futex_wait(futex: &AtomicU32, expected: u32, timeout: Option<Duration>, _kind: u32, _holder: usize) -> bool {
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe { __relax_wait_enter(_kind, futex.as_ptr() as usize, _holder) };
     let r = crate::sys::os::futex_wait(futex, expected, timeout);
-    #[cfg(not(relax_web))]
+    #[cfg(not(any(relax_web, relax_standalone)))]
     unsafe { __relax_wait_leave() };
     r
 }
@@ -108,7 +107,9 @@ impl RawMutex {
         }
     }
 
+    // Contention depends on thread timing, so the next run can meet it.
     #[cold]
+    #[relax(keep_reachable)]
     fn lock_contended(&self, me: u32) {
         let mut state = self.spin();
         if state == UNLOCKED {
@@ -258,7 +259,9 @@ impl RawRwLock {
         }
     }
 
+    // Contention depends on thread timing, so the next run can meet it.
     #[cold]
+    #[relax(keep_reachable)]
     fn read_contended(&self) {
         let mut has_slept = false;
         let mut state = self.spin_read();
@@ -323,7 +326,9 @@ impl RawRwLock {
         }
     }
 
+    // Contention depends on thread timing, so the next run can meet it.
     #[cold]
+    #[relax(keep_reachable)]
     fn write_contended(&self) {
         let mut state = self.spin_write();
         let mut other_writers_waiting = 0;
@@ -354,7 +359,9 @@ impl RawRwLock {
         }
     }
 
+    // Contention depends on thread timing, so the next run can meet it.
     #[cold]
+    #[relax(keep_reachable)]
     fn wake_writer_or_readers(&self, mut state: u32) {
         if state == WRITERS_WAITING {
             match self.state.compare_exchange(state, 0, Relaxed, Relaxed) {

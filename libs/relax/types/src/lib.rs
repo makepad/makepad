@@ -20,6 +20,8 @@ pub mod instance;
 pub mod consts;
 pub mod const_eval;
 pub mod tcx;
+#[path = "codedb_reader.rs"]
+pub mod codedb_types;
 pub mod type_queries;
 pub mod typeck;
 pub mod layout;
@@ -28,6 +30,8 @@ pub mod cycle;
 pub mod borrowck;
 /// Per-owner body-check side effects, merged before the crate-wide passes read their sinks.
 pub mod body_facts;
+pub mod effects;
+pub mod contracts;
 pub mod lint;
 pub mod lint_table;
 pub mod lint_levels;
@@ -90,8 +94,8 @@ pub(crate) fn unique_test_suffix() -> String {
     format!("{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
-// This crate's source stamp (build.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub unsafe fn reset_statics() {

@@ -26,6 +26,7 @@ macro_rules! print {
 }
 
 pub mod baremetal;
+pub use makepad_boot_galaxy as galaxy;
 #[cfg(feature = "desktop")]
 mod caption;
 #[cfg(feature = "desktop")]
@@ -345,17 +346,8 @@ pub struct Boot {
 
 #[cfg(feature = "desktop")]
 impl Boot {
-    /// An `exact` launch size (`MAKEPAD_WINDOW`) bypasses display fitting and fixes the rect
-    /// through adoption. A `remembered` rect stands unless the app requests a position and size.
-    /// With the default rect, the app can request a size alone or both a position and a size.
-    pub fn new(
-        info: HalInfo,
-        document: Document,
-        state: State,
-        geometry: [f32; 4],
-        exact: bool,
-        remembered: bool,
-    ) -> Result<Self, String> {
+    /// Session 0 serves hosted programs even when they never need a window.
+    pub fn new(info: HalInfo, state: State, geometry: [f32; 4]) -> Self {
         let mut boot = Self {
             window: None,
             geometry,
@@ -413,40 +405,91 @@ impl Boot {
         if let Some(chrome) = boot.dump.as_ref().and_then(|d| d.chrome) {
             boot.chrome = chrome;
         }
+        boot
+    }
+
+    /// An `exact` launch size (`MAKEPAD_WINDOW`) bypasses display fitting and fixes the rect
+    /// through adoption. A `remembered` rect stands unless the app requests a position and size.
+    /// With the default rect, the app can request a size alone or both a position and a size.
+    pub fn open_window(&mut self, info: HalInfo, document: Document, exact: bool, remembered: bool) -> Result<(), String> {
         // A backend without a shader dialect has no native HAL window to draw into.
         // In particular Linux/Windows do not manufacture a clear-only fake window.
         if info.backend == backend_id::HEADLESS || info.dialect == dialect::NONE {
-            return Ok(boot);
+            return Ok(());
         }
-        let (program, bundled, clear_errors_on_install) =
-            match Program::compile(&document, info.dialect, 0, 1) {
-                Ok(program) => (program, document.source.as_ref() == DEFAULT_DOCUMENT, true),
-                Err(errors) => {
-                    boot.events.push(Event::DocumentErrors(errors));
-                    (
-                        Program::compile(&Document::bundled(), info.dialect, 0, 1).map_err(
-                            |errors| {
-                                errors
-                                    .iter()
-                                    .map(diagnostic_text)
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            },
-                        )?,
-                        true,
-                        false,
-                    )
-                }
-            };
-        let hal = Hal::global();
+        let compiled = self.compile(&document, info.dialect)?;
+        let mut writer = CmdWriter::new(HOST);
+        let window = self.window_create(&mut writer, exact, remembered);
+        let renderer = Self::renderer_create(&mut writer, info.dialect, compiled)?;
+        Hal::global().submit(&writer.buf());
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    /// The window with nothing to draw into it: a launch whose app presents at once shows no
+    /// load screen. `open_renderer` follows once the host has something of its own to show.
+    pub fn open_window_bare(&mut self, info: HalInfo, exact: bool, remembered: bool) {
+        if info.backend == backend_id::HEADLESS || info.dialect == dialect::NONE {
+            return;
+        }
+        let mut writer = CmdWriter::new(HOST);
+        let window = self.window_create(&mut writer, exact, remembered);
+        Hal::global().submit(&writer.buf());
+        self.window = Some(window);
+    }
+
+    /// What `open_window` makes besides the window, for one opened bare.
+    pub fn open_renderer(&mut self, info: HalInfo, document: Document) -> Result<(), String> {
+        if self.window.is_none() || self.renderer.is_some() {
+            return Ok(());
+        }
+        let compiled = self.compile(&document, info.dialect)?;
+        let mut writer = CmdWriter::new(HOST);
+        let renderer = Self::renderer_create(&mut writer, info.dialect, compiled)?;
+        Hal::global().submit(&writer.buf());
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    /// The document's program, whether it is the bundled one, and whether installing it
+    /// clears the document's errors.
+    fn compile(&mut self, document: &Document, dialect: u32) -> Result<(Program, bool, bool), String> {
+        Ok(match Program::compile(document, dialect, 0, 1) {
+            Ok(program) => (program, document.source.as_ref() == DEFAULT_DOCUMENT, true),
+            Err(errors) => {
+                self.events.push(Event::DocumentErrors(errors));
+                (
+                    Program::compile(&Document::bundled(), dialect, 0, 1).map_err(
+                        |errors| {
+                            errors
+                                .iter()
+                                .map(diagnostic_text)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        },
+                    )?,
+                    true,
+                    false,
+                )
+            }
+        })
+    }
+
+    fn window_create(&self, writer: &mut CmdWriter, exact: bool, remembered: bool) -> Id {
         use makepad_hal::session::HostGeom;
         let host_geom = if exact { HostGeom::Fixed } else if remembered { HostGeom::Remembered } else { HostGeom::Open };
-        let window = hal.with_world(|world| world.host_window(geometry, host_geom));
-        let mut writer = CmdWriter::new(HOST);
+        let geometry = self.geometry;
+        let window = Hal::global().with_world(|world| world.host_window(geometry, host_geom));
         let style = if exact { window_style::EXACT_SIZE } else { 0 };
         writer.window_create(window, window_kind::NORMAL | style, Id::NONE, geometry, false);
-        writer.str_def(1, boot.state.app.as_bytes());
+        writer.str_def(1, self.state.app.as_bytes());
         writer.window_title(window, 1);
+        window
+    }
+
+    fn renderer_create(writer: &mut CmdWriter, dialect: u32, compiled: (Program, bool, bool)) -> Result<Renderer, String> {
+        let (program, bundled, clear_errors_on_install) = compiled;
         let (vertices, indices) = quad();
         writer.buffer_create(
             gpu::VERTICES,
@@ -460,7 +503,7 @@ impl Boot {
             indices.len() as u64,
             Attr::default(),
         );
-        upload_quad(&mut writer);
+        upload_quad(writer);
         writer.texture_create(
             LATTICE_TEXTURE,
             usage::RENDER_TARGET | usage::SAMPLED,
@@ -470,11 +513,9 @@ impl Boot {
             [1, 1],
             Attr::default(),
         );
-        let text = text::Text::new(&mut writer)?;
-        program.create(&mut writer, info.dialect);
-        hal.submit(&writer.buf());
-        boot.window = Some(window);
-        boot.renderer = Some(Renderer {
+        let text = text::Text::new(writer)?;
+        program.create(writer, dialect);
+        Ok(Renderer {
             active: None,
             pending: Some(program),
             generation: 1,
@@ -487,7 +528,7 @@ impl Boot {
             selected: 0,
             reveal_selection: false,
             scroll: 0.0,
-            dialect: info.dialect,
+            dialect,
             bundled,
             clear_errors_on_install,
             icon_aspect: None,
@@ -499,8 +540,7 @@ impl Boot {
             field: field::Field::new(),
             layer: layer::Layer::new(),
             instances: InstanceBuffers::new(),
-        });
-        Ok(boot)
+        })
     }
 
     pub fn window(&self) -> Option<Id> {
@@ -1127,7 +1167,7 @@ impl Boot {
                     alive = false
                 }
                 HalEvent::Lifecycle {
-                    kind: lifecycle::QUIT_REQUESTED,
+                    kind: lifecycle::QUIT_REQUESTED | lifecycle::SHUTDOWN,
                 } => {
                     eprintln!("relax: the boot window ends: the system asked the app to quit");
                     alive = false

@@ -119,7 +119,7 @@ def code_setup(r):
     # Open an existing Rust source through the FILES panel's tree filter.
     r.click(r.widget('files_tab_tab'))
     r.click(r.widget('filter'))
-    path = 'apps/code/src/ide/editor.rs'
+    path = 'apps/apps/code/src/ide/editor.rs'
     r.input('text', 't=' + path)
     r.widget('hit_head')
     r.key('ReturnKey')

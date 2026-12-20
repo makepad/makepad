@@ -35,7 +35,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
         // frames run that code: pause_for_layout); a rebuilt exemplar lends its old code to no
         // new alias from here on
         for &id in slots.iter().chain(fresh.iter()).chain(retarget.iter().map(|(id, _)| id)) {
-            if let Some(p) = u.fns[id as usize].alias_of {
+            if let Some(p) = u.fns[id as usize].alias_of() {
                 aliases_before.push((id, p));
             }
             if u.shape_pool.evict_phys(id) {
@@ -47,15 +47,13 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
             // caller of this batch looks at them (unverified code is not inlined)
             let unverified = !u.verdict_clean(id);
             if unverified { crate::jit::note_unverified(u, id); }
+            let copies = u.take_copies(id);
+            if !copies.is_empty() { copies_before.push((id, copies)); }
             let f = &mut u.fns[id as usize];
-            f.unverified.store(unverified, Ordering::Relaxed);
-            f.rir = None;
-            if let Some(h) = &mut f.history {
-                if !h.inlined_into.is_empty() { copies_before.push((id, h.inlined_into.clone())); }
-                h.inlined_into.clear();
-            }
-            f.build_err = None;
-            f.spec = None;
+            f.set_unverified(unverified, Ordering::Relaxed);
+            f.meta_mut().rir = None;
+            f.meta_mut().build_err = None;
+            f.meta_mut().spec = None;
             u.reload_errors.remove(&id);
             u.reload_specs.remove(&id);
         }
@@ -65,28 +63,28 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
         let plain: Vec<u32> = slots.iter().chain(fresh.iter()).filter_map(|&id| u.plain_twin_of(id)).filter(|t| !slots.contains(t) && !fresh.contains(t)).collect();
         for &id in &plain {
             let f = &mut u.fns[id as usize];
-            f.rir = None;
-            f.build_err = None;
-            f.spec = None;
+            f.meta_mut().rir = None;
+            f.meta_mut().build_err = None;
+            f.meta_mut().spec = None;
             u.reload_errors.remove(&id);
             u.reload_specs.remove(&id);
         }
         // Module base slots only supply RIR. Their twins are already in the dependency
         // closure above; rebuild compiled twins and leave cold twins for first use.
-        let targets: Vec<u32> = slots.iter().chain(fresh.iter()).copied().chain(plain.iter().copied().filter(|&id| u.fns[id as usize].compiled)).filter(|&id| {
+        let targets: Vec<u32> = slots.iter().chain(fresh.iter()).copied().chain(plain.iter().copied().filter(|&id| u.fns[id as usize].is_compiled())).filter(|&id| {
             !crate::sandbox::is_sandboxed_slot(u, id)
-                && (!matches!(u.fns[id as usize].key, FnKey::Sandbox(_) | FnKey::Ctfe(_)) || u.fns[id as usize].compiled)
+                && (!matches!(*u.fns[id as usize].key(), FnKey::Sandbox(_) | FnKey::Ctfe(_)) || u.fns[id as usize].is_compiled())
         }).collect();
         // host slots: front ends under the lock, back ends without it (program threads keep
         // running and compiling); twins under the lock (their transform places sandbox data)
         let (twins, host): (Vec<u32>, Vec<u32>) = targets.into_iter().partition(|id| under_lock(&*up, *id));
-        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+        let threads = jit::patch_workers(&u.session);
         for (id, r) in jit::compile_batch_off_lock(up, &host, threads) {
             match r {
                 Ok(c) => staged.push((id, c)),
                 Err(e) => {
                     let u = &*up;
-                    errs.push(format!("{}: {}", u.fns[id as usize].name, e));
+                    errs.push(format!("{}: {}", u.fns[id as usize].name(), e));
                 }
             }
         }
@@ -98,7 +96,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
                 }
                 Err(e) => {
                     let u = &*up;
-                    errs.push(format!("{}: {}", u.fns[id as usize].name, e));
+                    errs.push(format!("{}: {}", u.fns[id as usize].name(), e));
                 }
             }
         }
@@ -122,7 +120,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
             referenced_slots(&c.2, &mut roots);
         }
         for &(id, _) in &staged {
-            if matches!((&*up).fns[id as usize].key, FnKey::Sandbox(_)) {
+            if matches!(*(&*up).fns[id as usize].key(), FnKey::Sandbox(_)) {
                 roots.extend(crate::sandbox::extra_refs(&*up, id));
             }
         }
@@ -131,7 +129,7 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
         let seeds: Vec<u32> = staged.iter().map(|s| s.0).collect();
         // an error in code the edit made (a new closure of a changed fn) refuses the edit; one
         // in code it merely reaches is reported as its first call would
-        let mine = |u: &Unit, id: u32| match &u.fns[id as usize].key {
+        let mine = |u: &Unit, id: u32| match u.fns[id as usize].key() {
             FnKey::Closure(file, _, _) => news.iter().any(|(_, n)| n == file),
             FnKey::Inst(d, _) => body_defs.contains(d) || consts_hit.contains(d),
             _ => false,
@@ -150,14 +148,14 @@ pub(super) unsafe fn stage_build(up: *mut Unit, reached: &Reached, consts_hit: &
                     if let Ok(c) = r {
                         referenced_slots(&c.2, &mut pending_ahead);
                     }
-                    if matches!(u.fns[*id as usize].key, FnKey::Sandbox(_)) {
+                    if matches!(*u.fns[*id as usize].key(), FnKey::Sandbox(_)) {
                         pending_ahead.extend(crate::sandbox::extra_refs(u, *id));
                         pending_ahead.extend(crate::sandbox::extra_refs(u, u32::MAX));
                     }
                 }
                 pending_ahead.extend((n0..u.fns.len()).map(|k| k as u32));
                 let built: std::collections::HashSet<u32> = b.iter().map(|x| x.0).chain(staged.iter().map(|x| x.0)).collect();
-                pending_ahead.retain(|&id| (id as usize) < u.fns.len() && !u.fns[id as usize].compiled && !built.contains(&id));
+                pending_ahead.retain(|&id| (id as usize) < u.fns.len() && !u.fns[id as usize].is_compiled() && !built.contains(&id));
                 pending_ahead.sort_unstable();
                 pending_ahead.dedup();
                 pre = b;
@@ -189,7 +187,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
     for id in u.closures_of_slots(rebuilt.iter().copied()) {
         trace_count("slot_visits", 1);
         let f = &u.fns[id as usize];
-        if let FnKey::Closure(_, ce, _) = &f.key {
+        if let FnKey::Closure(_, ce, _) = f.key() {
             // (what the parent's lowering makes now: of this edit's new files, or of the
             // version an earlier edit moved its def to when this patch rebuilt it for a
             // constant it reads or a body it inlined; an async fn's body is the poll block's)
@@ -202,7 +200,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
         }
     }
     {
-        let parent = |c: u32| match u.fns[c as usize].key { FnKey::Closure(_, _, p) => p, _ => u32::MAX };
+        let parent = |c: u32| match *u.fns[c as usize].key() { FnKey::Closure(_, _, p) => p, _ => u32::MAX };
         let mut unlowered: Vec<u32> = olds_c.iter().map(|&o| parent(o)).filter(|&p| !news_c.iter().any(|&n| parent(n) == p)).collect();
         unlowered.sort_unstable();
         unlowered.dedup();
@@ -215,10 +213,10 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
     // code it runs), by the parent and the old version of its text
     let u = &*up;
     // (whether code runs it now: its own, or a copy in code this patch does not rebuild)
-    let has_code = |o: u32| { let f = &u.fns[o as usize]; f.compiled || f.history().inlined_into.iter().any(|h| !rebuilt.contains(h)) };
+    let has_code = |o: u32| { let f = &u.fns[o as usize]; f.is_compiled() || u.copies_of(o).iter().any(|h| !rebuilt.contains(h)) };
     let target = |o: u32| match u.forward_of(o) { Some((t, true)) => t, _ => o };
-    let parent_of = |c: u32| match u.fns[c as usize].key { FnKey::Closure(f, _, p) => (p, f), _ => (u32::MAX, u32::MAX) };
-    let new_file = |p: u32, o: u32| news_c.iter().find_map(|&n| match u.fns[n as usize].key { FnKey::Closure(f, _, q) if q == p => Some(f), _ => None })
+    let parent_of = |c: u32| match *u.fns[c as usize].key() { FnKey::Closure(f, _, p) => (p, f), _ => (u32::MAX, u32::MAX) };
+    let new_file = |p: u32, o: u32| news_c.iter().find_map(|&n| match *u.fns[n as usize].key() { FnKey::Closure(f, _, q) if q == p => Some(f), _ => None })
         .or_else(|| closure_owner_def(u, o).map(|d| u.prog.def(d).file));
     let mut groups: Vec<(u32, u32, u32)> = Vec::new();
     for &o in &olds_c {
@@ -240,7 +238,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
     for &(p, f, nf) in &groups {
         let (Some(old), Some(new)) = (ClosureTree::of(u, p, f), ClosureTree::of(u, p, nf)) else { continue };
         for (i, r) in align_closures(&old, &new).into_iter().enumerate() {
-            let r = r.and_then(|j| news_c.iter().copied().find(|&n| u.fns[n as usize].key == FnKey::Closure(nf, new.exprs[j], p)).ok_or(KEPT_UNMATCHED));
+            let r = r.and_then(|j| news_c.iter().copied().find(|&n| *u.fns[n as usize].key() == FnKey::Closure(nf, new.exprs[j], p)).ok_or(KEPT_UNMATCHED));
             aligned.insert((f, old.exprs[i]), r);
         }
     }
@@ -248,7 +246,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
         if lowered_now(u, s) {
             return Ok(s);
         }
-        let FnKey::Closure(f, ce, _) = u.fns[s as usize].key else { return Err(KEPT_UNMATCHED) };
+        let FnKey::Closure(f, ce, _) = *u.fns[s as usize].key() else { return Err(KEPT_UNMATCHED) };
         let n = aligned.get(&(f, ce)).copied().unwrap_or(Err(KEPT_UNMATCHED))?;
         match closure_shape(u, s) {
             None => Err(KEPT_UNMATCHED),
@@ -281,7 +279,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
     // an old frame that still runs one finishes on it, as on any removed code)
     for o in u.closures_of_slots(u.slots_of_defs(removed_defs.iter().copied())) {
         let f = &u.fns[o as usize];
-        let body = matches!(f.key, FnKey::Closure(_, ce, _) if ce & crate::tcx::ASYNC_FN_BODY != 0);
+        let body = matches!(*f.key(), FnKey::Closure(_, ce, _) if ce & crate::tcx::ASYNC_FN_BODY != 0);
         if !body && target(o) == o && !olds_c.contains(&o) {
             out.lines.extend(held_closure_line(u, o, KEPT_NO_PLACE));
         }
@@ -291,7 +289,7 @@ pub(super) unsafe fn rebind_closures(up: *mut Unit, olds: &[u32], tables: &Table
     // reverted_waits), as a held item is held again by each save of its file
     let reached: Vec<u32> = olds.iter().map(|&f| u.prog.first_version(f)).collect();
     let mut again: Vec<u32> = u.kept_old.keys().copied().filter(|&o| {
-        !olds_c.contains(&o) && target(o) == o && matches!(u.fns[o as usize].key, FnKey::Closure(f, _, _) if reached.contains(&u.prog.first_version(f)))
+        !olds_c.contains(&o) && target(o) == o && matches!(*u.fns[o as usize].key(), FnKey::Closure(f, _, _) if reached.contains(&u.prog.first_version(f)))
     }).collect();
     again.sort_unstable();
     for o in again {
@@ -355,9 +353,9 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
             Some(toks_norm(pf, item.lo, end, &[]))
         };
         u.slots_of_defs(removed_defs.iter().copied()).into_iter().filter_map(|id| {
-            let FnKey::Inst(old, args) = &u.fns[id as usize].key else { return None };
-            if !u.closures_of_slots([id]).iter().any(|&c| u.fns[c as usize].compiled
-                && matches!(u.fns[c as usize].key, FnKey::Closure(_, ce, _) if ce & crate::tcx::ASYNC_FN_BODY != 0)) {
+            let FnKey::Inst(old, args) = u.fns[id as usize].key() else { return None };
+            if !u.closures_of_slots([id]).iter().any(|&c| u.fns[c as usize].is_compiled()
+                && matches!(*u.fns[c as usize].key(), FnKey::Closure(_, ce, _) if ce & crate::tcx::ASYNC_FN_BODY != 0)) {
                 return None;
             }
             let sig = signature(*old)?;
@@ -399,8 +397,8 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
         for o in old_closures {
             let fo = &u.fns[o as usize];
             trace_count("slot_visits", 1);
-            let (FnKey::Closure(of, oce, op), true) = (&fo.key, is_body(&fo.key) && fo.compiled && !matches!(u.forward_of(o), Some((_, false)))) else { continue };
-            let replaced = matches!(&u.fns[*op as usize].key, FnKey::Inst(d, _) if removed_defs.contains(d) || replaced_paths.contains(&u.prog.def_path(*d)));
+            let (FnKey::Closure(of, oce, op), true) = (fo.key(), is_body(fo.key()) && fo.is_compiled() && !matches!(u.forward_of(o), Some((_, false)))) else { continue };
+            let replaced = matches!(u.fns[*op as usize].key(), FnKey::Inst(d, _) if removed_defs.contains(d) || replaced_paths.contains(&u.prog.def_path(*d)));
             if !(rebuilt.contains(op) || replaced) || lowered_now(u, o) {
                 continue;
             }
@@ -409,9 +407,9 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
             }
             // the new body: the same parent slot (a body edit), or the async fn that replaced
             // the parent (an async fn's body edit is a new fn: same path)
-            let pname = |p: u32| -> Option<String> { match &u.fns[p as usize].key { FnKey::Inst(d, a) => Some(format!("{}{:?}", u.prog.def_path(*d), a)), _ => None } };
+            let pname = |p: u32| -> Option<String> { match u.fns[p as usize].key() { FnKey::Inst(d, a) => Some(format!("{}{:?}", u.prog.def_path(*d), a)), _ => None } };
             let want = pname(*op);
-            if let Some(n) = new_closures.iter().copied().find(|&id| matches!(&u.fns[id as usize].key, FnKey::Closure(_, nce, np) if *nce & crate::tcx::ASYNC_FN_BODY != 0 && (np == op || (want.is_some() && pname(*np) == want)))) {
+            if let Some(n) = new_closures.iter().copied().find(|&id| matches!(u.fns[id as usize].key(), FnKey::Closure(_, nce, np) if *nce & crate::tcx::ASYNC_FN_BODY != 0 && (np == op || (want.is_some() && pname(*np) == want)))) {
                 v.push((o as u32, n as u32, *of, *oce));
             }
         }
@@ -445,7 +443,7 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
             Some((args.closure_sig_as_fn_ptr_ty, u.closure_storage(ty).fields))
         };
         let prefix = |id: u32| -> Option<Vec<Vec<u8>>> {
-            let FnKey::Closure(file, ce, _) = &u.fns[id as usize].key else { return None };
+            let FnKey::Closure(file, ce, _) = u.fns[id as usize].key() else { return None };
             let pf = &u.prog.files[*file as usize];
             let blk = pf.ast.block(crate::ast::BlockId(*ce & !crate::tcx::ASYNC_FN_BODY));
             // A future with no await has no suspended body state. Its captured
@@ -456,10 +454,10 @@ pub(super) unsafe fn rebind_suspended(up: *mut Unit, tables: &Tables, rebuild: &
         match (shape(o), shape(n), prefix(o), prefix(n)) {
             (Some(a), Some(b), Some(pa), Some(pb)) if a == b && pa == pb && interface(o).is_some() && interface(o) == interface(n) => {
                 rebind.push((o, n));
-                out.lines.push(format!("suspended `{}` values resume in the new code (same state up to the last await)", u.fns[o as usize].name));
+                out.lines.push(format!("suspended `{}` values resume in the new code (same state up to the last await)", u.fns[o as usize].name()));
             }
             _ => {
-                out.lines.push(format!("kept: suspended `{}` values finish on their old code (its code before an await, saved state, captures or output changed)", u.fns[o as usize].name));
+                out.lines.push(format!("kept: suspended `{}` values finish on their old code (its code before an await, saved state, captures or output changed)", u.fns[o as usize].name()));
                 why.push((o, "its code before an await, saved state, captures or output changed"));
             }
         }
@@ -477,10 +475,10 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
     let Staged { staged, rebind, copies_before, rebuilt_hosts, aliases_before, evicted_exemplars, .. } = staged;
     let errs = &mut found.errs;
     let rebuilt: Vec<u32> = slots.iter().chain(fresh.iter()).copied().collect();
-    let hosts = rebound_hosts(&*up, &rebind, &rebuilt);
+    let hosts = rebound_hosts(&mut *up, &rebind, &rebuilt);
     trace_count("rebound_hosts", hosts.len());
     if reload_trace() && !hosts.is_empty() {
-        let n = |id: u32| format!("{}#{id}", (&*up).fns[id as usize].name);
+        let n = |id: u32| format!("{}#{id}", (&*up).fns[id as usize].name());
         eprintln!("reload-trace: rebound hosts {:?} over {:?}", hosts.iter().map(|&h| n(h)).collect::<Vec<_>>(), rebind.iter().map(|&(o, w)| (n(o), n(w))).collect::<Vec<_>>());
     }
     let u = &mut *up;
@@ -488,35 +486,33 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
     // (the hosts' bodies change too: no summary made since the batch began outlives them)
     u.ip_summaries.clear_all();
     for &id in &hosts {
-        if let Some(p) = u.fns[id as usize].alias_of { aliases_before.push((id, p)); }
+        if let Some(p) = u.fns[id as usize].alias_of() { aliases_before.push((id, p)); }
         if u.shape_pool.evict_phys(id) { evicted_exemplars.push(id); }
         let unverified = !u.verdict_clean(id);
         if unverified { crate::jit::note_unverified(u, id); }
+        let copies = u.take_copies(id);
+        if !copies.is_empty() { copies_before.push((id, copies)); }
         let f = &mut u.fns[id as usize];
-        f.unverified.store(unverified, Ordering::Relaxed);
-        f.rir = None;
-        if let Some(h) = &mut f.history {
-            if !h.inlined_into.is_empty() { copies_before.push((id, h.inlined_into.clone())); }
-            h.inlined_into.clear();
-        }
-        f.build_err = None;
-        f.spec = None;
+        f.set_unverified(unverified, Ordering::Relaxed);
+        f.meta_mut().rir = None;
+        f.meta_mut().build_err = None;
+        f.meta_mut().spec = None;
         u.reload_errors.remove(&id);
         u.reload_specs.remove(&id);
         // (one with no code of its own, only ever inlined, is built from its text at its next
         // use; the code that inlined it is among the hosts)
-        if (u.fns[id as usize].compiled || fresh.contains(&id)) && !crate::sandbox::is_sandboxed_slot(u, id)
-            && (!matches!(u.fns[id as usize].key, FnKey::Sandbox(_) | FnKey::Ctfe(_)) || u.fns[id as usize].compiled) {
+        if (u.fns[id as usize].is_compiled() || fresh.contains(&id)) && !crate::sandbox::is_sandboxed_slot(u, id)
+            && (!matches!(*u.fns[id as usize].key(), FnKey::Sandbox(_) | FnKey::Ctfe(_)) || u.fns[id as usize].is_compiled()) {
             targets.push(id);
         }
     }
     staged.retain(|(id, _)| !targets.contains(id));
     let (twins, host): (Vec<u32>, Vec<u32>) = targets.iter().copied().partition(|id| under_lock(&*up, *id));
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let threads = jit::patch_workers(&u.session);
     for (id, r) in jit::compile_batch_off_lock(up, &host, threads) {
         match r {
             Ok(c) => staged.push((id, c)),
-            Err(e) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name, e)),
+            Err(e) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name(), e)),
         }
     }
     for id in twins {
@@ -525,7 +521,7 @@ pub(super) unsafe fn rebuild_rebound_hosts(up: *mut Unit, rebuild: &mut Rebuild,
                 jit::keep_built_digest(up, id);
                 staged.push((id, c));
             }
-            Err(e) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name, e)),
+            Err(e) => errs.push(format!("{}: {}", (&*up).fns[id as usize].name(), e)),
         }
     }
     for &id in &targets {
@@ -558,7 +554,7 @@ pub(super) unsafe fn pause_for_layout(up: *mut Unit, reached: &Reached, tables: 
     let Findings { errs, as_restart, .. } = found;
     let staged_gen = u.patch_gen + 1;
     let staged_keeps: Vec<u32> = {
-        let entered: Vec<(u32, &'static str, (u32, u32))> = kept_closures.iter().filter(|x| !rebind.iter().any(|r| r.0 == x.0) && kept_retired(u, x.0)).filter_map(|&(o, why)| match u.fns[o as usize].key {
+        let entered: Vec<(u32, &'static str, (u32, u32))> = kept_closures.iter().filter(|x| !rebind.iter().any(|r| r.0 == x.0) && kept_retired(u, x.0)).filter_map(|&(o, why)| match *u.fns[o as usize].key() {
             FnKey::Closure(file, ce, _) => Some((o, why, (file, ce))),
             _ => None,
         }).collect();

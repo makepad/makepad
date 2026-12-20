@@ -427,3 +427,19 @@ fn a_constant_whose_paths_carry_user_types_is_evaluated() {
         assert!(matches!(checked.outcome, Outcome::Ok), "{name}: {:?}", checked.outcome);
     }
 }
+
+// A loop's locals reuse the allocations of their ended iterations when no pointer reached them;
+// one a pointer reached stays ended, so reading it through that pointer is still UB.
+#[test]
+fn loop_locals_reuse_storage_and_a_dead_one_stays_dangling() {
+    use crate::const_eval::interp::{check_item, integer_bytes, Outcome};
+    let (prog, tcx) = program(br#"#![no_std]
+        pub const SUM: u32 = { let mut s = 0; let mut i = 0; while i < 50 { let t = i * 2; let u = t + 1; s += u; i += 1; } s };
+        pub const REFS: u32 = { let mut s = 0; let mut i = 0; while i < 50 { let t = i; let r = &t; s += *r; i += 1; } s };
+        pub const DEAD: u32 = { let first = 0u32; let mut p: *const u32 = &first; let mut i = 0; while i < 2 { let t = 7 + i; if i == 0 { p = &t; } i += 1; } unsafe { *p } };
+    "#);
+    assert_eq!(integer_bytes(&prog, &tcx, named(&prog, "SUM")), Some(2500u32.to_le_bytes().to_vec()));
+    assert_eq!(integer_bytes(&prog, &tcx, named(&prog, "REFS")), Some(1225u32.to_le_bytes().to_vec()));
+    let checked = check_item(&prog, &tcx, named(&prog, "DEAD"));
+    assert!(matches!(&checked.outcome, Outcome::Error(_, m) if m.contains("E0080") && m.contains("dangling")), "{:?}", checked.outcome);
+}

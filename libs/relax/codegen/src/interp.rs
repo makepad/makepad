@@ -2102,6 +2102,23 @@ unsafe extern "C" fn h_vfma(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     vput(c(fp, w, 0), r);
     next!(pc.add(3), fp, cx)
 }
+/// [h, d|acc|a|b, signed]: per 32-bit lane, acc's plus the products of a's and b's four bytes
+/// there, sign-extended (signed: VX::SDot) or zero-extended (VX::UDot), wrapping
+unsafe extern "C" fn h_vdot(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
+    let w = *pc.add(1);
+    let signed = *pc.add(2) != 0;
+    let (acc, a, b) = (vget(c(fp, w, 1)), vget(c(fp, w, 2)), vget(c(fp, w, 3)));
+    let mut r = acc;
+    for i in 0..4 {
+        for j in 0..4 {
+            let (x, y) = ((a[i] >> (8 * j)) as u8, (b[i] >> (8 * j)) as u8);
+            let p = if signed { (x as i8 as i32 * y as i8 as i32) as u32 } else { x as u32 * y as u32 };
+            r[i] = r[i].wrapping_add(p);
+        }
+    }
+    vput(c(fp, w, 0), r);
+    next!(pc.add(3), fp, cx)
+}
 /// [h, d|s]
 unsafe extern "C" fn h_vsplat(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     let w = *pc.add(1);
@@ -2957,6 +2974,17 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     }
     let covered = relax_backend::passes::lower_coverage(f);
     let f = covered.as_ref().unwrap_or(f);
+    // the x64 vectoriser's masked accesses (AVX-512) run as per-lane code, its 512-bit and
+    // 256-bit vectors as their 128-bit quarters / halves
+    let wide = f.vregs.iter().any(|c| matches!(c, Cls::V256 | Cls::V512));
+    let halves = (wide || relax_backend::legal::lowers_vmask(f, &|_| false)).then(|| {
+        let mut g = f.clone();
+        relax_backend::legal::split_v512(&mut g);
+        relax_backend::legal::lower_vmask(&mut g, &|_| false);
+        relax_backend::legal::split_v256(&mut g);
+        g
+    });
+    let f = halves.as_ref().unwrap_or(f);
     // calls in tail position become jumps, as the arm64 back end makes them (the same analysis:
     // only moves of the results follow, no frame address escapes), so chains of calls run in
     // constant interpreter and native stack
@@ -3298,7 +3326,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                             Cls::F32 => 1,
                             Cls::F64 => 2,
                             Cls::V128 => 3,
-                            Cls::V256 => unreachable!("V256 exists only inside the x64 back end (pair256)"),
+                            Cls::V256 | Cls::V512 => unreachable!("lower splits V256 and V512 into their halves (legal::split_v256, split_v512)"),
                         };
                         ws.push(l.r(*v) | code << 32);
                     }
@@ -3603,6 +3631,7 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
             l.emit(h_atomic_cas, &[w, mem_code(*m)]);
         }
         Inst::Coverage { .. } => unreachable!("coverage lowered before interpreter emission"),
+        Inst::VMaskLoad(..) | Inst::VMaskStore(..) => unreachable!("lower expands masked accesses (legal::lower_vmask)"),
         // (removed by the coroutine transform before any pass)
         Inst::StorageDead(..) => {}
         Inst::Fence(_, compiler_only) => l.emit(h_fence, &[*compiler_only as u64]),
@@ -3674,6 +3703,10 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
             let at = l.code.len() - 1;
             l.persist.vx.push((at, *op));
         }
+        Inst::VX3(op @ (VX::SDot | VX::UDot), d, acc, a, b) => {
+            let w = l.w4(*d, *acc, *a, *b);
+            l.emit(h_vdot, &[w, (*op == VX::SDot) as u64]);
+        }
         #[cfg(target_arch = "aarch64")]
         Inst::VX3(op, d, a, b, c) => {
             let w = l.w4(*d, *a, *b, *c);
@@ -3691,7 +3724,7 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
 /// The vregs an instruction defines (its results).
 fn defs_of(i: &Inst, out: &mut Vec<VReg>) {
     match i {
-        Inst::Store(..) | Inst::StoreX(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::AtomicStore(..) | Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
+        Inst::Store(..) | Inst::StoreX(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::VMaskStore(..) | Inst::AtomicStore(..) | Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
         Inst::FpEnv(w, v) => {
             if !*w {
                 out.push(*v)
@@ -3701,7 +3734,7 @@ fn defs_of(i: &Inst, out: &mut Vec<VReg>) {
         Inst::Cpuid(ds, _, _) => out.extend_from_slice(ds),
         Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => out.push(*d),
         Inst::Mov(d, _) | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::IBit(_, d, _) | Inst::FUnary(_, _, d, _) | Inst::Conv(_, d, _) | Inst::IBinI(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::Load(_, d, _, _) | Inst::VSplat(d, _) | Inst::VExtract(d, _, _) | Inst::VLoad(d, _, _) | Inst::VAny(d, _) | Inst::AtomicLoad(_, _, d, _) | Inst::Xgetbv(d, _) => out.push(*d),
-        Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => out.push(*d),
+        Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VMaskLoad(d, _, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => out.push(*d),
         Inst::VInsert(d, _, _, _) | Inst::Sel(d, _, _, _) | Inst::SelCmp(d, _, _, _) | Inst::VX3(_, d, _, _, _) | Inst::VSel(d, _, _, _) | Inst::VFma(_, _, _, _, d, _, _, _) | Inst::FMulAdd(_, _, _, d, _, _, _) | Inst::AtomicCas(_, _, _, d, _, _, _) => out.push(*d),
     }
 }
@@ -3726,4 +3759,41 @@ pub(crate) unsafe fn reset_statics() {
     reset(&LOWER_NS, AtomicU64::new(0));
     reset(&NATIVE, [const { AtomicU64::new(0) }; 4]);
     reset(&REFUSALS, relax_session::sync::Mutex::new(Vec::new()));
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod dot_tests {
+    use super::*;
+    use crate::pass_oracle_tests::run_entry;
+    use relax_backend::rir_eval::{eval, Arg, EvalInput, EvalOutcome};
+
+    /// The dot product handler (h_vdot) against rir_eval: per 32-bit lane, the accumulator plus
+    /// four byte products, signed (SDot) or unsigned (UDot), wrapping.
+    #[test]
+    fn sdot_udot_handler_matches_rir_eval() {
+        let acc: Vec<u8> = [7i32, -9, i32::MAX, i32::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
+        let data = [&acc[..], &bytes[..]].concat();
+        for op in [VX::SDot, VX::UDot] {
+            let mut f = Func::new("interp_dot".into(), 0);
+            let [p, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let [c, a, b, d] = std::array::from_fn(|_| f.vreg(Cls::V128));
+            f.params.extend([p, out]);
+            let insts = vec![Inst::VLoad(c, p, 0), Inst::VLoad(a, p, 16), Inst::VLoad(b, p, 32), Inst::VX3(op, d, c, a, b), Inst::VStore(out, 0, d)];
+            f.block();
+            f.blocks[0].pos = vec![0; insts.len()];
+            f.blocks[0].insts = insts;
+            f.blocks[0].term = Term::Ret(vec![]);
+            f.verify().unwrap();
+            let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }], bufs: vec![data.clone(), vec![0; 16]], ro: vec![] };
+            let want = eval(&f, &input);
+            assert!(matches!(want, EvalOutcome::Return(..)), "{op:?}: {want:?}");
+            let (ifunc, persist) = lower(&relax_session::Options::default(), &f, SlotsPtr::NONE, 0, 0).unwrap();
+            let (code, relocs) = blob::serialize(&ifunc, &persist);
+            free_lowered(ifunc, &persist);
+            assert!(relocs.is_empty());
+            let entry = install_linked(&code, 0, 0, 0).unwrap();
+            assert_eq!(run_entry(entry as *const u8, &f, &input), want, "{op:?}");
+        }
+    }
 }

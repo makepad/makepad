@@ -10,6 +10,12 @@ pub(super) unsafe fn analyze(up: *mut Unit, edit: &mut Edited, base: &IncludeBas
     let u = &mut *up;
     let Edited { versions, changes, static_type_defs, restart, .. } = edit;
     let visible_crates = crates_seeing_edit(&u.prog, versions.iter().map(|(v, _)| v.old));
+    if changes.iter().any(|c| matches!(c, Change::Layout(_))) || versions.iter().any(|(v, p)| {
+        p.removed.iter().any(|&d| u.prog.def(d).kind == DefKind::Impl)
+            || p.added.iter().any(|&(i, _)| matches!(v.pf.ast.items[i as usize].kind, crate::ast::ItemKind::Impl(_)))
+    }) {
+        if let Err(why) = u.bind_structural_inputs(&visible_crates) { restart.push(why); }
+    }
     let replaced_raw = replaced_raw_writers(u, changes, versions);
     let mut body_defs: Vec<DefId> = changes.iter().filter_map(|c| if let Change::Body(d) = c { Some(*d) } else { None }).collect();
     let (mut set_names, use_names) = rebinding_names(u, changes, versions);
@@ -180,14 +186,14 @@ fn layout_reach(u: &mut Unit, changes: &[Change], versions: &[(crate::program::F
             }
             let mut seen: crate::fxhash::HashSet<DefId> = Default::default();
             let mut named = 0usize;
-            for f in u.fns.iter() {
+            for (i, f) in u.fns.iter().enumerate() {
             trace_count("slot_visits", 1);
-                if let FnKey::Inst(fd, _) = &f.key {
+                if let FnKey::Inst(fd, _) = f.key() {
                     if !visible_crates[u.prog.def(*fd).krate as usize] { continue; }
                     // (a fn an earlier edit replaced keeps its slots for code in flight; it is no
                     // longer the program's and is never checked against the new definitions)
                     // (code of a reader only ever inlined, as stored code holds it, has no build of its own)
-                    if !(f.compiled || f.rir.is_some() || !f.history().inlined_into.is_empty()) || !seen.insert(*fd) || !matches!(u.prog.def(*fd).kind, DefKind::Fn | DefKind::AssocFn) || body_defs.contains(fd) || !def_is_bound(&u.prog, *fd) {
+                    if !(f.is_compiled() || f.meta().rir.is_some() || u.has_copies(i as u32)) || !seen.insert(*fd) || !matches!(u.prog.def(*fd).kind, DefKind::Fn | DefKind::AssocFn) || body_defs.contains(fd) || !def_is_bound(&u.prog, *fd) {
                         continue;
                     }
                     if !item_mentions(&u.prog, *fd, &names) && !may_update_struct(&u.prog, *fd, &types, &type_macros) {
@@ -220,10 +226,10 @@ fn fresh_struct_users(u: &mut Unit, fresh_structs: &[(DefId, Vec<DefId>)], visib
     let mut fresh_consts: Vec<DefId> = Vec::new();
     if !fresh_structs.is_empty() {
         let mut seen: crate::fxhash::HashSet<DefId> = Default::default();
-        for f in u.fns.iter() {
-            let FnKey::Inst(fd, _) = &f.key else { continue };
+        for (i, f) in u.fns.iter().enumerate() {
+            let FnKey::Inst(fd, _) = f.key() else { continue };
             let fd = *fd;
-            if !(f.compiled || f.rir.is_some() || !f.history().inlined_into.is_empty()) || !visible_crates[u.prog.def(fd).krate as usize] || !def_is_bound(&u.prog, fd) || !seen.insert(fd) {
+            if !(f.is_compiled() || f.meta().rir.is_some() || u.has_copies(i as u32)) || !visible_crates[u.prog.def(fd).krate as usize] || !def_is_bound(&u.prog, fd) || !seen.insert(fd) {
                 continue;
             }
             match u.prog.def(fd).kind {
@@ -340,9 +346,9 @@ fn edited_trait_names(u: &mut Unit, versions: &[(crate::program::FileVersion, Pl
             restart.push(format!("`{}` returns `impl Trait` or a future: removing or replacing it in a trait is not applied live yet -- restart the app", u.prog.def_path(d)));
         }
         let subs: Vec<DefId> = u.tcx.traits.closures().filter(|(k, v)| *k != td && v.contains(&td)).map(|(k, _)| k).collect();
-        let lowered = u.vtables.snapshot();
+        let lowered = stored_vtables(u);
         let mut held = false;
-        for (&(src, dy), _) in &lowered {
+        for &(src, dy) in lowered.values() {
             if let crate::types::TyKind::Dyn(p, ..) = u.tcx.tys.kind(dy) {
                 if *p == td || u.tcx.trait_closure(&u.prog, *p).is_some_and(|v| v.contains(&td)) {
                     restart.push(format!("trait `{}` changes its methods, and trait objects of it (`{}` as `{}`) the running code made hold its old method table -- restart the app", u.prog.def_path(td), crate::syms::stable_ty(u, src), crate::syms::stable_ty(u, dy)));
@@ -355,10 +361,9 @@ fn edited_trait_names(u: &mut Unit, versions: &[(crate::program::FileVersion, Pl
         // not in Unit::vtables: their names say whose they are (a warm run patched the edit, and
         // a reader built after it called the new method table's entries on the old one)
         if !held {
-            let lowered: std::collections::HashSet<u64> = lowered.values().copied().collect();
             let heads: Vec<String> = std::iter::once(td).chain(subs.iter().copied()).map(|t| format!("dyn {}", u.prog.def_path(t))).collect();
             for (a, n) in u.syms.vtable_objs() {
-                if lowered.contains(&a) { continue; }
+                if lowered.contains_key(&a) { continue; }
                 let Some((_, dy)) = vtable_name_types(&n) else { continue };
                 if heads.iter().any(|h| dy.strip_prefix(h.as_str()).is_some_and(|r| r.is_empty() || r.starts_with(['<', ' ']))) {
                     restart.push(format!("trait `{}` changes its methods, and trait objects of it (`{}`) the running code made hold its old method table -- restart the app", u.prog.def_path(td), vtable_types(&n)));
@@ -445,7 +450,7 @@ fn removed_impl_callers(u: &mut Unit, versions: &[(crate::program::FileVersion, 
             u.syms.vtable_objs().into_iter().filter_map(|(a, n)| {
                 let mut t = Vec::new();
                 crate::syms::data_thunks(u, a, &mut t);
-                t.retain(|&s| !matches!(u.fns[s as usize].key, FnKey::Glue(..)));
+                t.retain(|&s| !matches!(*u.fns[s as usize].key(), FnKey::Glue(..)));
                 (!t.is_empty()).then_some((a, n, t))
             }).collect()
         };
@@ -453,8 +458,13 @@ fn removed_impl_callers(u: &mut Unit, versions: &[(crate::program::FileVersion, 
         let gone = slots_of_impls(u, &gone_impls);
         let mut seen = gone.clone();
         let mut frontier = gone;
+        let facts = if frontier.is_empty() { Default::default() } else { fact_readers(u) };
         while !frontier.is_empty() && restart.is_empty() {
-            let mut users: Vec<u32> = frontier.iter().flat_map(|&s| u.fns[s as usize].history().inlined_into.iter().copied()).collect();
+            let mut users: Vec<u32> = Vec::new();
+            for &s in &frontier {
+                users.extend(hosts_of(u, s, &facts));
+                users.extend(twins_of(u, s));
+            }
             // A trait object holding the frontier's code was made by code no call shows (a
             // coercion to `dyn`, at the type): that code is checked as a caller is
             // (Unit::vtable_makers), and with it the code making the trait objects whose
@@ -481,13 +491,13 @@ fn removed_impl_callers(u: &mut Unit, versions: &[(crate::program::FileVersion, 
                 }
                 if let Some(&i) = hit.iter().find(|&&i| !makers.contains_key(&vts[i].0) && !covered.contains(&vts[i].0)) {
                     let s = vts[i].2.iter().copied().find(|s| frontier.contains(s)).unwrap_or(vts[i].2[0]);
-                    restart.push(format!("`{}` of a removed impl is in trait objects (`{}`) the running code made, and which code makes them is not known -- removing it is applied by a restart", u.fns[s as usize].name, vtable_types(&vts[i].1)));
+                    restart.push(format!("`{}` of a removed impl is in trait objects (`{}`) the running code made, and which code makes them is not known -- removing it is applied by a restart", u.fns[s as usize].name(), vtable_types(&vts[i].1)));
                     break;
                 }
             }
             for (i, f) in u.fns.iter().enumerate() {
                 trace_count("slot_visits", 1);
-                if f.rir_refs().iter().chain(f.calls.iter()).any(|c| frontier.contains(c)) {
+                if f.rir_refs().iter().chain(f.meta().calls.iter()).any(|c| frontier.contains(c)) {
                     users.push(i as u32);
                 }
             }
@@ -502,7 +512,7 @@ fn removed_impl_callers(u: &mut Unit, versions: &[(crate::program::FileVersion, 
                     Some((d, _)) if removed_all.contains(&d) || !def_is_bound(&u.prog, d) => {}
                     Some((d, args)) if !std_crates.contains(&u.prog.def(d).krate) && !(blanket && !args.is_empty()) && !args.iter().any(|a| ty_mentions(u, *a, &adts, 0)) => {
                         if !matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) {
-                            restart.push(format!("`{}` was evaluated with a removed impl's `{}` -- restart the app", u.prog.def_path(d), u.fns[c as usize].name));
+                            restart.push(format!("`{}` was evaluated with a removed impl's `{}` -- restart the app", u.prog.def_path(d), u.fns[c as usize].name()));
                         } else if !body_defs.contains(&d) {
                             body_defs.push(d);
                         }
@@ -537,13 +547,23 @@ fn reach_to_fixpoint(u: &mut Unit, versions: &mut Vec<(crate::program::FileVersi
             scanned = set_names.len();
             placed_scanned = true;
             let mut seen: std::collections::HashSet<DefId> = std::collections::HashSet::new();
+            if !names.is_empty() {
+                for d in u.ident_copy_defs() {
+                    let def = u.prog.def(d);
+                    if visible_crates[def.krate as usize] && !std_crates.contains(&def.krate)
+                        && matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && seen.insert(d)
+                        && !body_defs.contains(&d) && def_is_bound(&u.prog, d) && item_or_impl_mentions(&u.prog, d, &names) {
+                        body_defs.push(d);
+                    }
+                }
+            }
             for f in u.fns.iter() {
                 trace_count("slot_visits", 1);
-                if let FnKey::Inst(d, _) = &f.key {
+                if let FnKey::Inst(d, _) = f.key() {
                     if !visible_crates[u.prog.def(*d).krate as usize] { continue; }
                     // (a fn returning an opaque type with a slot: compiled code built for the type
                     // it returns calls it, or will)
-                    if (f.compiled || f.rir.is_some() || defines_opaque(&u.prog, *d)) && !std_crates.contains(&u.prog.def(*d).krate) && matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) && seen.insert(*d) {
+                    if (f.is_compiled() || f.meta().rir.is_some() || defines_opaque(&u.prog, *d)) && !std_crates.contains(&u.prog.def(*d).krate) && matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) && seen.insert(*d) {
                         if !body_defs.contains(d) && def_is_bound(&u.prog, *d) && item_or_impl_mentions(&u.prog, *d, &names) {
                             body_defs.push(*d);
                         }
@@ -642,9 +662,11 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
         let names: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
         let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut cands: Vec<DefId> = u.consts.keys().map(|(d, _)| *d).collect();
+        // A linked reader can name an intermediate const never evaluated here.
+        cands.extend(readers.keys().copied().filter(|&d| matches!(u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst)));
         for d in &consts_hit {
             for &s in readers.get(d).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if let FnKey::Inst(c, _) = &u.fns[s as usize].key {
+                if let FnKey::Inst(c, _) = u.fns[s as usize].key() {
                     if matches!(u.prog.def(*c).kind, DefKind::Const | DefKind::AssocConst | DefKind::Static) {
                         cands.push(*c);
                     }
@@ -658,9 +680,9 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
             if consts_hit.contains(&c) || u.prog.def(c).kind == DefKind::Static {
                 continue;
             }
-            let via_slot = readers.iter().any(|(d, v)| consts_hit.contains(d) && v.iter().any(|&s| matches!(&u.fns[s as usize].key, FnKey::Inst(x, _) if *x == c)));
+            let via_slot = readers.iter().any(|(d, v)| consts_hit.contains(d) && v.iter().any(|&s| matches!(u.fns[s as usize].key(), FnKey::Inst(x, _) if *x == c)));
             if via_slot || item_mentions(&u.prog, c, &names) {
-                if u.tcx.const_was_evaluated(c) {
+                if u.tcx.const_was_evaluated(c) || pool_type_const(u, c) {
                     out.rung = Rung::Restart;
                     out.lines.extend(late_restart.iter().cloned());
                     let named = if u.prog.def(c).kind == DefKind::AnonConst { consts_hit[0] } else { c };
@@ -676,7 +698,7 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
             break;
         }
     }
-    if let Some(d) = const_read_by_a_type(u, &consts_hit) {
+    if let Some(d) = const_read_by_a_type(u, &consts_hit).or_else(|| consts_hit.iter().copied().find(|&d| pool_type_const(u, d))) {
         out.rung = Rung::Restart;
         out.lines.extend(late_restart.iter().cloned());
         out.lines.push(format!("const `{}` is used in a type (an array length or const generic argument): its users' types change -- restart the app", def_name(&u.prog, d)));
@@ -694,7 +716,7 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
 }
 
 /// The slots to rebuild for the changed bodies, consts and layouts, and what inlined them.
-pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefId], layout_defs: &[DefId]) -> Rebuild {
+pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefId], layout_defs: &[DefId], identities: &[crate::jit::Callee], pool_roots: &[u32]) -> Rebuild {
     // the slots to rebuild: every instance of a changed fn or const initializer, the readers of
     // every affected const, and (transitively) the callers that inlined any of them
     let n0 = u.fns.len();
@@ -705,7 +727,7 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
         let readers = u.const_readers.lock().unwrap_or_else(|e| e.into_inner());
         for id in u.slots_of_defs(body_defs.iter().chain(consts_hit.iter()).copied()) {
             trace_count("slot_visits", 1);
-            if u.fns[id as usize].compiled { slots.push(id); } else { fresh.push(id); }
+            if u.fns[id as usize].is_compiled() { slots.push(id); } else { fresh.push(id); }
         }
         // A changed field list invalidates drop glue. Expanded derive bodies
         // are ordinary changed definitions above.
@@ -713,14 +735,14 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
             let is_it = |t: TyId| matches!(u.tcx.tys.kind(t), crate::types::TyKind::Adt(d, _, _) if layout_defs.contains(d));
             for (i, f) in u.fns.iter().enumerate() {
                 trace_count("slot_visits", 1);
-                let hit = match &f.key {
+                let hit = match f.key() {
                     FnKey::Glue(k, t) => *k == crate::jit::GLUE_DROP && is_it(*t),
                     _ => false,
                 };
                 if hit && !slots.contains(&(i as u32)) && !fresh.contains(&(i as u32)) {
-                    if f.compiled {
+                    if f.is_compiled() {
                         slots.push(i as u32);
-                    } else if f.rir.is_some() {
+                    } else if f.meta().rir.is_some() {
                         fresh.push(i as u32);
                     } else {
                         // Its hosts still contain the old glue after its own RIR was swept.
@@ -729,17 +751,22 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
                 }
             }
         }
-        for d in consts_hit.iter() {
-            for &s in readers.get(d).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if slots.contains(&s) || fresh.contains(&s) {
-                    continue;
-                }
-                // a reader only ever inlined (never called) still holds the folded value in its RIR
-                if u.fns[s as usize].compiled {
-                    slots.push(s);
-                } else if u.fns[s as usize].rir.is_some() {
-                    fresh.push(s);
-                }
+        // A shared constant or pool proof can have thousands of readers.
+        // Preserve first-seen order without scanning the growing patch per edge.
+        let mut selected: crate::fxhash::HashSet<_> = Default::default();
+        if !consts_hit.is_empty() || !pool_roots.is_empty() {
+            selected.extend(slots.iter().chain(&fresh).chain(&flagged).copied());
+        }
+        for &s in consts_hit.iter().filter_map(|d| readers.get(d)).flatten().chain(pool_roots) {
+            if !selected.insert(s) { continue; }
+            // a reader only ever inlined (never called) still holds the folded value in its RIR
+            if u.fns[s as usize].is_compiled() {
+                slots.push(s);
+            } else if u.fns[s as usize].meta().rir.is_some() {
+                fresh.push(s);
+            } else {
+                // A swept reader can still have copies in linked code.
+                flagged.push(s);
             }
         }
     }
@@ -752,42 +779,61 @@ pub(super) fn select_slots(u: &mut Unit, body_defs: &[DefId], consts_hit: &[DefI
     flagged.extend(slots.iter().chain(fresh.iter()).copied());
     let mut inlining_callers: Vec<u32> = Vec::new();
     let mut work: Vec<u32> = flagged.clone();
-    let mut twins_walked: Vec<u32> = Vec::new();
     let facts = fact_readers(u);
+    // Seed the same transitive walk with hosts of slotless inputs. Keep
+    // these edges intact until an edit succeeds, including across refusals.
+    if !identities.is_empty() {
+        u.fold_linked_copies();
+        let mut hosts = Vec::new();
+        for &c in identities { hosts.extend_from_slice(u.ident_copies_of(c)); }
+        let summaries = u.summary_deps();
+        for deps in [&summaries.nounwind, &summaries.nocapture] {
+            for (&host, inputs) in deps {
+                if inputs.iter().any(|c| identities.binary_search(c).is_ok()) { hosts.push(host); }
+            }
+        }
+        hosts.sort_unstable();
+        hosts.dedup();
+        let flagged_set: crate::fxhash::HashSet<_> = flagged.iter().copied().collect();
+        for host in hosts {
+            if flagged_set.contains(&host) { continue; }
+            if u.fns[host as usize].is_compiled() {
+                inlining_callers.push(host);
+                slots.push(host);
+            } else {
+                fresh.push(host);
+            }
+            work.push(host);
+        }
+    }
+    let mut rebuild = Rebuild { n0, slots, fresh, flagged, inlining_callers, facts };
+    walk_hosts(u, work, &mut rebuild);
+    rebuild
+}
+
+/// All installed tiers use the same slot. Mode twins have separate slots.
+/// Walk a Plain twin even when stage_build will rebuild it with its base.
+pub(super) fn walk_hosts(u: &Unit, mut work: Vec<u32>, rebuild: &mut Rebuild) {
+    let Rebuild { slots, fresh, flagged, inlining_callers, facts, .. } = rebuild;
+    let mut seen: crate::fxhash::HashSet<_> = slots.iter().chain(fresh.iter()).chain(&work).copied().collect();
+    let mut marked: crate::fxhash::HashSet<_> = flagged.iter().copied().collect();
     while let Some(s) = work.pop() {
-        let mut deps = hosts_of(u, s, &facts);
+        let mut deps = hosts_of(u, s, facts);
         let inl = deps.len();
-        deps.extend(crate::sandbox::twin_of(u, s));
-        deps.extend(crate::ctfe_twin::twin_of(u, s));
-        // SPEC-V: the slot's unverified-mode twin is its old text too, and unverified code inlines
-        // it as it would the slot (jit::callee_attrs): the twin's flag is set with the slot's and
-        // the code that inlined it is rebuilt. The twin itself is built again below (`plain`).
-        let plain_twin = u.plain_twin_of(s);
-        deps.extend(plain_twin);
+        deps.extend(twins_of(u, s));
         for (k, d) in deps.into_iter().enumerate() {
-            if k >= inl && flagged.contains(&s) && !flagged.contains(&d) {
-                flagged.push(d);
-            }
-            if slots.contains(&d) || fresh.contains(&d) {
-                continue;
-            }
-            if Some(d) == plain_twin {
-                if !twins_walked.contains(&d) {
-                    twins_walked.push(d);
-                    work.push(d);
-                }
-                continue;
-            }
-            if u.fns[d as usize].compiled {
+            if k >= inl && marked.contains(&s) && marked.insert(d) { flagged.push(d); }
+            if !seen.insert(d) { continue; }
+            work.push(d);
+            if k >= inl && !u.fns[d as usize].is_compiled() && matches!(*u.fns[d as usize].key(), FnKey::Plain(_)) { continue; }
+            if u.fns[d as usize].is_compiled() {
                 if k < inl { inlining_callers.push(d); }
                 slots.push(d);
             } else {
                 fresh.push(d);
             }
-            work.push(d);
         }
     }
-    Rebuild { n0, slots, fresh, flagged, inlining_callers, facts }
 }
 
 /// Discriminants and type-level constants computed by running code (RELOAD'): the edited enums'
@@ -859,7 +905,7 @@ pub(super) unsafe fn computed_by_changed_code(up: *mut Unit, versions: &[(crate:
         for (d, args) in u.consts.keys() {
             if !matches!(u.prog.def(*d).kind, DefKind::Const | DefKind::AssocConst) || !visible_crates[u.prog.def(*d).krate as usize] || changed.contains(d) { continue; }
             for s in u.slots_of_defs([*d]) {
-                if matches!(&u.fns[s as usize].key, FnKey::Inst(x, a) if x == d && a == args) && u.fns[s as usize].compiled { ran.push((*d, s)); }
+                if matches!(u.fns[s as usize].key(), FnKey::Inst(x, a) if x == d && a == args) && u.fns[s as usize].is_compiled() { ran.push((*d, s)); }
             }
         }
         ran.sort_unstable_by_key(|r| r.1);

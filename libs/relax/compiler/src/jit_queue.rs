@@ -35,7 +35,7 @@ pub(super) enum Job {
 impl Job {
     fn slot(&self) -> Option<(usize, u32)> {
         match self {
-            Self::Ahead(f, AheadWork::Slot(id)) => Some((f.unit.load(Ordering::Acquire) as usize, *id)),
+            Self::Ahead(f, AheadWork::Slot(id) | AheadWork::Leaf(id) | AheadWork::StartupSpec(id)) => Some((f.unit.load(Ordering::Acquire) as usize, *id)),
             Self::Ahead(_, AheadWork::Body(..) | AheadWork::Look(..)) | Self::Tick | Self::Check(..) => None,
             Self::O2(u, id, _) | Self::Spec(u, id) | Self::Reach(u, id, _) => Some((*u, *id)),
             Self::O3(e) => Some((TIER_UNIT.load(Ordering::Acquire) as usize, e.0)),
@@ -220,15 +220,39 @@ impl Queue {
     }
     /// Queues `job` and identifies a drain for it if it can start now.
     pub(super) fn push(&mut self, job: Job, at: u64) -> Option<Kind> {
+        self.sync_ahead();
+        let i = self.enqueue(job, at, &HeatNow::take())?;
+        let entry = &self.entries[i];
+        let policy = self.policy();
+        self.blocked(entry, &policy).is_none().then(|| DrainsNow::get().for_job(entry.job.tier(), self.class_of(entry)))
+    }
+    /// Insert or merge work. Inbox batches share a heat sample and make a
+    /// single admission decision when the drain selects its next job.
+    fn enqueue(&mut self, job: Job, at: u64, now: &HeatNow) -> Option<usize> {
         // A producer can finish discovering work after the settle rebuild retired its front.
         if matches!(&job, Job::Ahead(front, _) if !front.alive.load(Ordering::Acquire)) { return None; }
         if !matches!(job, Job::Tick) && W0_IDLING.load(Ordering::Relaxed) { self.tick_at = Instant::now(); }
-        self.sync_ahead();
-        let now = HeatNow::take();
         let slot = job.slot();
         let wanted = slot.and_then(|slot| self.wanted(slot));
         // the run quits: a compile nobody waits for is speculative (`quit`)
         if wanted.is_none() && self.quitting && quit_drops(&job) { return None; }
+        // A startup backend already checks and lowers its slot. Upgrade the
+        // queued front in place, keeping a waiter's promotion and its serial.
+        if let (Job::Ahead(front, AheadWork::StartupSpec(_)), Some(slot)) = (&job, slot) {
+            let queued = self.by_slot.get(&slot).and_then(|serials| serials.iter()
+                .map(|s| self.indices[&s]).find(|&i| matches!(&self.entries[i].job,
+                    Job::Ahead(f, AheadWork::Slot(_) | AheadWork::Leaf(_)) if Arc::ptr_eq(front, f))));
+            if let Some(i) = queued {
+                let e = &mut self.entries[i];
+                let bucket = &mut self.plan[0][e.class as usize];
+                bucket.remove(&order(e.key, e.serial));
+                e.job = job;
+                e.at = at;
+                e.key = key(e, now);
+                bucket.insert(order(e.key, e.serial));
+                return None;
+            }
+        }
         let mut hold = 0;
         if let Job::O3((_, super::Q_RETIER, _, _)) = &job {
             let Job::O3(t) = &job else { unreachable!() };
@@ -242,26 +266,23 @@ impl Queue {
             if waits { hold = at.saturating_add(retier_holds().0); }
         }
         let promoted = wanted.is_some();
-        let class = if job.tier() == 0 { budget::BACKGROUND } else { job_class(&job, &now) };
+        let class = if job.tier() == 0 { budget::BACKGROUND } else { job_class(&job, now) };
         let class = wanted.map_or(class, |w| w.min(self.bucket_class(job.tier(), class)));
         self.serial += 1;
         let urgent = at == O2_FRONT_AT && matches!(job, Job::O2(..));
         let at = if urgent { wall_ns() } else { at };
         let mut entry = Entry { serial: self.serial, job, at, since: at, urgent, class, promoted, key: 0, slot, hold };
         if hold != 0 { self.held.push(self.serial); }
-        entry.key = key(&entry, &now);
+        entry.key = key(&entry, now);
         self.plan[entry.job.tier()][class as usize].insert(order(entry.key, entry.serial));
         self.indices.insert(entry.serial, self.entries.len());
         if let Some(slot) = slot { self.by_slot.entry(slot).or_default().push(entry.serial); }
-        let class = self.class_of(&entry);
         if entry.job.tier() == 0 && !entry.promoted { self.ahead_len += 1; }
         COUNTS[entry.job.tier()].fetch_add(1, Ordering::Relaxed);
         if o2_non_verified(&entry.job) { O2_NON_VERIFIED.fetch_add(1, Ordering::SeqCst); }
         if matches!(entry.job, Job::Reach(..)) { REACH_QUEUED.fetch_add(1, Ordering::SeqCst); }
         self.entries.push(entry);
-        let policy = self.policy();
-        let entry = self.entries.last().unwrap();
-        self.blocked(entry, &policy).is_none().then(|| DrainsNow::get().for_job(entry.job.tier(), class))
+        Some(self.entries.len() - 1)
     }
     /// Another ask for `slot`'s rebuild while one is queued: that entry serves both. `waits`: the
     /// ask can be coalesced (the entry's start moves to RETIER_QUIET_NS after it, within
@@ -531,11 +552,9 @@ impl Queue {
         e
     }
 }
-/// The startup's workers checking ahead of the main thread: the cores but the main thread's and the
-/// owner's, at most four (more check further ahead than its lazy compiles reach, and take the CPU
-/// they need).
+/// Reserve a core each for main and the owner, then use half the remainder for ahead work.
 fn startup_ahead() -> usize {
-    (budget::cores() as usize).saturating_sub(2).clamp(1, 4)
+    ((budget::cores() as usize).saturating_sub(2) / 2).max(1)
 }
 fn rank(class: u8, key: i64, serial: u64) -> (u8, std::cmp::Reverse<i64>, u64) {
     (class, std::cmp::Reverse(key), serial)
@@ -652,7 +671,10 @@ fn key(e: &Entry, now: &HeatNow) -> i64 {
     // takes them next).
     let ahead = match e.job {
         Job::Ahead(_, AheadWork::Look(..)) => -LOOK_BEHIND,
-        Job::Ahead(_, AheadWork::Body(..)) => BODY_FIRST + 2 * age_key(e.at),
+        Job::Ahead(_, AheadWork::StartupSpec(..)) => {
+            BODY_FIRST / 2 + (e.at / 1000).min((BODY_FIRST / 4) as u64) as i64
+        }
+        Job::Ahead(_, AheadWork::Body(..) | AheadWork::Leaf(_)) => BODY_FIRST + 2 * age_key(e.at),
         _ => 0,
     };
     // callee-first: an O3 entry whose slot waits on no callee's O3 build ranks a heat doubling up
@@ -933,8 +955,9 @@ impl Drop for QueueGuard {
 }
 fn lock() -> QueueGuard {
     let mut guard = queue().lock().unwrap_or_else(|e| e.into_inner());
+    let acquired = Instant::now();
     crate::zone_alloc::kept_with(|| drain_ahead_inbox(&mut guard));
-    QueueGuard { guard, acquired: Instant::now() }
+    QueueGuard { guard, acquired }
 }
 pub(super) fn start() {
     if FORKED.load(Ordering::Relaxed) || DRAINS.started.load(Ordering::Acquire) { return; }
@@ -1141,7 +1164,9 @@ fn drain_ahead_inbox(q: &mut Queue) {
         std::mem::swap(&mut *inbox, &mut q.inbox);
     }
     let mut items = std::mem::take(&mut q.inbox);
-    for (front, work, at) in items.drain(..) { q.push(Job::Ahead(front, work), at); }
+    q.sync_ahead();
+    let now = HeatNow::take();
+    for (front, work, at) in items.drain(..) { q.enqueue(Job::Ahead(front, work), at, &now); }
     q.inbox = items;
 }
 pub(super) fn counts() -> [usize; TIERS] {
@@ -1627,7 +1652,7 @@ pub(super) fn view(n: usize) -> Vec<String> {
         let why = match &e.job {
             Job::O3(t) => Q_WHY[t.1 as usize],
             Job::O2(_, _, kind) => match kind { O2Kind::Normal => "optimize", O2Kind::Base => "baseline", O2Kind::TwinBase => "twin's base", O2Kind::Borrow => "borrow", O2Kind::Verified => "verified O1" },
-            Job::Ahead(_, AheadWork::Slot(_)) => "prepare", Job::Ahead(_, AheadWork::Body(..)) => "inline candidate", Job::Ahead(_, AheadWork::Look(..)) => "look ahead", Job::Spec(..) => "speculate", Job::Reach(..) => "real-time reach", Job::Tick => "housekeeping", Job::Check(..) => "dependency check",
+            Job::Ahead(_, AheadWork::Slot(_) | AheadWork::Leaf(_)) => "prepare", Job::Ahead(_, AheadWork::Body(..)) => "inline candidate", Job::Ahead(_, AheadWork::Look(..)) => "look ahead", Job::Ahead(_, AheadWork::StartupSpec(_)) | Job::Spec(..) => "speculate", Job::Reach(..) => "real-time reach", Job::Tick => "housekeeping", Job::Check(..) => "dependency check",
         };
         let name = slot_label(e.slot);
         rows.push(format!("queued {} class={} heat={}{} why={} waited={:.3}s {}{}", e.job.label(), class_name(q.class_of(e)), heat,
@@ -1688,6 +1713,8 @@ mod tests {
 
     #[test]
     fn a_granted_run_caps_its_awake_jobs_and_finishes_past_its_width() {
+        // Model one core of outside work and two awake jobs even in a one-core test shard.
+        isolated_test!(a_granted_run_caps_its_awake_jobs_and_finishes_past_its_width, cores = 3);
         assert_eq!(outside_reading(1_000_000_000, 400_000_000, 100_000_000), 6000, "drain time leaves six cores of outside work");
         assert_eq!(outside_reading(100_000_000, 400_000_000, 100_000_000), 0, "drain time above process CPU time leaves zero outside work");
 
@@ -2074,6 +2101,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn startup_spec_reuses_a_promoted_slot_in_the_same_front() {
+        let mut q = Queue::new();
+        let session = Arc::new(crate::Session::default());
+        let front = Arc::new(FrontShared::new(&session));
+        let other = Arc::new(FrontShared::new(&session));
+        for f in [&front, &other] { f.alive.store(true, Ordering::Release); }
+        q.push(Job::Ahead(front.clone(), AheadWork::Slot(7)), 1);
+        q.push(Job::Ahead(other.clone(), AheadWork::Slot(7)), 2);
+        let slot = q.entries[0].slot.unwrap();
+        q.waiters.insert(slot, [1, 0]);
+        q.promote(slot.0, slot.1);
+        let serial = q.entries[0].serial;
+        q.push(Job::Ahead(front.clone(), AheadWork::StartupSpec(7)), 3);
+        assert_eq!(q.entries.len(), 2);
+        let entry = &q.entries[q.indices[&serial]];
+        assert!(entry.promoted);
+        assert!(matches!(&entry.job, Job::Ahead(f, AheadWork::StartupSpec(7)) if Arc::ptr_eq(f, &front)));
+        assert!(q.entries.iter().any(|e| matches!(&e.job, Job::Ahead(f, AheadWork::Slot(7)) if Arc::ptr_eq(f, &other))));
+        assert_eq!(q.plan[0].iter().map(BTreeSet::len).sum::<usize>(), 2);
+        q.end_wait(slot.0, slot.1, 0);
+        while !q.entries.is_empty() { q.remove(0); }
+        assert_eq!(q.ahead_len, 0);
+        assert!(q.plan[0].iter().all(BTreeSet::is_empty));
+    }
+
     /// At the quit the compiles queued and not started go, but one a thread waits for; the O3
     /// tier-ups stay queued (stopped: the exit records their verdicts), and nothing new nobody
     /// waits for is queued after it.
@@ -2117,12 +2170,12 @@ static LOOKS_GONE: AtomicBool = AtomicBool::new(false);
 /// look-ahead still queued goes when the startup ends.
 pub(super) fn cleanup_ahead() {
     if startup_phase() { return; }
-    if !LOOKS_GONE.swap(true, Ordering::Relaxed) && LOOK_QUEUED.load(Ordering::Relaxed) != 0 {
-        retain(|job| !matches!(job, Job::Ahead(_, AheadWork::Look(..))));
+    if !LOOKS_GONE.swap(true, Ordering::Relaxed) {
+        retain(|job| !matches!(job, Job::Ahead(_, AheadWork::Look(..) | AheadWork::Leaf(_) | AheadWork::StartupSpec(_))));
     }
     // (between the UI's bursts, or past the startup of a program that never presents)
     if ahead_phase() && ahead_burst() { return; }
-    let front = LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let front = LAST_FRONT.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
     let Some(front) = front else { return };
     let q = lock();
     if q.entries.iter().any(|e| e.job.tier() == 0) || q.running.iter().any(|r| r.tier == 0) { return; }

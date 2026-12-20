@@ -112,6 +112,109 @@ impl<'a> Lcx<'a> {
         }
     }
 
+    /// Direct calls in the sealed desktop graph. The core revision is part
+    /// of every compile seal. Reification and vtables still use normal slots.
+    /// Expose layout predicates before branch lowering and keep these leaf
+    /// operations out of the optimizer's bounded inline snapshot.
+    pub(super) fn core_wrapper(&mut self, d: DefId, args: &[TyId], vals: &[(Val, TyId)], ret: TyId) -> Option<Val> {
+        let u = self.u;
+        let def = u.prog.def(d);
+        let name = u.prog.name(d);
+        let covered = |ty: &TyId| super::mono_fold::covered_by_caller(u, &self.b.args, *ty);
+        if def.kind == DefKind::Fn {
+            if !matches!(name, "size_of" | "align_of" | "needs_drop" | "forget" | "drop" | "replace" | "dangling" | "dangling_mut")
+                || !args.iter().all(covered) { return None; }
+            return match (name, args, vals) {
+                ("size_of" | "align_of" | "needs_drop", [_], []) | ("forget", [_], [_])
+                    if u.core_path(&["mem", name]) == Some(d) => self.mem_intrinsic(name, args, vals, ret),
+                ("drop", [_], [(v, ty)]) if u.core_path(&["mem", name]) == Some(d) => {
+                    self.drop_val(v.clone(), *ty);
+                    Some(self.unit())
+                }
+                ("replace", [ty], [(dst, dt), (src, _)]) if u.core_path(&["mem", name]) == Some(d) => {
+                    let p = self.to_leaves(dst.clone(), *dt)[0];
+                    let old = self.read_place(&Place::Mem(p, 0), *ty);
+                    self.store_val(p, 0, *ty, src.clone());
+                    Some(old)
+                }
+                ("dangling" | "dangling_mut", [_], []) if u.core_path(&["ptr", name]) == Some(d) =>
+                    self.mem_intrinsic("align_of", args, vals, ret),
+                _ => None,
+            };
+        }
+        if def.kind != DefKind::AssocFn { return None; }
+        let lang = |item| u.tcx.lang_items.get(item);
+        if name == "collect" && lang(LangItem::Iterator) == Some(def.parent) {
+            // The default body is B::from_iter(self). Resolve it with
+            // the actual Item. Vec<T> can also have a downstream
+            // FromIterator<LocalType> implementation.
+            let ([iter, out], [(_, input)]) = (args, vals) else { return None };
+            if input != iter || *out != ret { return None; }
+            let TyKind::Adt(vec, params, _) = u.tcx.tys.kind(ret) else { return None };
+            let [elem, alloc] = u.tcx.tys.list(*params) else { return None };
+            if !crate::provided::is_global_alloc(&u.tcx, *alloc) || u.core_path(&["vec", "Vec"]) != Some(*vec) { return None; }
+            let item = u.tcx.trait_assoc(&u.prog, def.parent, u.prog.syms.get("Item")?)?;
+            let projection = u.tcx.tys.intern(TyKind::Alias(crate::consts::IsRigid::No, AliasTy {
+                kind: AliasTyKind::Projection { def_id: item }, args: u.tcx.tys.mk_list(&[*iter]), regions: crate::types::RegionArgsId::EMPTY,
+            }));
+            let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+            if u.tcx.try_normalize_after_erasing_regions(&u.prog, env, projection).ok()? != *elem { return None; }
+            let from = u.core_path(&["iter", "FromIterator"])?;
+            let method = u.prog.traits[u.prog.def(from).sub as usize].iter().copied().find(|&it| u.prog.name(it) == "from_iter")?;
+            let instance = u.tcx.resolve_instance_raw(&u.prog, env, method, &[ret, *elem, *iter]).ok()?;
+            let InstanceKind::Item(target) = instance.def else { return None };
+            // The destination still names both substitutions in its key.
+            if u.prog.def(target).krate != u.core_crate || instance.compact_args(&u.tcx) != [*elem, *iter] { return None; }
+            return Some(self.emit_instance(instance, vals.to_vec(), ret));
+        }
+        if u.prog.def(def.parent).kind != DefKind::Impl { return None; }
+        let implementation = u.tcx.impl_row(&u.prog, def.parent)?;
+        let receiver = u.tcx.tys.kind(implementation.self_ty);
+        if name == "into_iter" {
+            // Only the blanket impl for Iterator returns self unchanged.
+            let [(value, ty)] = vals else { return None };
+            if matches!(receiver, TyKind::Param(0)) && *ty == ret && !self.is_never(ret)
+                && lang(LangItem::IntoIterIntoIter).is_some_and(|method| u.prog.trait_item_def_id.get(&d.skeleton()) == Some(&method))
+                && args.iter().all(covered) {
+                return Some(value.clone());
+            }
+            return None;
+        }
+        if implementation.trait_def().is_some() { return None; }
+        if let Some(folded) = super::mono_fold::buffer_args(u, &self.b.args, receiver, name, args) {
+            let id = u.fn_id(FnKey::Inst(d, folded));
+            return Some(self.emit_call(Callee::Fn(id), vals.to_vec(), ret));
+        }
+        if !matches!(name, "len" | "as_ptr" | "as_mut_ptr" | "new_unchecked" | "cast" | "cast_const"
+            | "cast_mut" | "add" | "sub" | "offset" | "dangling" | "new" | "into_inner")
+            || !args.iter().all(covered) { return None; }
+        let nonnull = matches!(receiver, TyKind::Adt(ad, ..) if lang(LangItem::NonNull) == Some(*ad));
+        match (name, args, vals) {
+            ("dangling", [_], []) if nonnull => self.mem_intrinsic("align_of", args, vals, ret),
+            ("add" | "offset" | "sub", [_], [_, _]) if nonnull || matches!(receiver, TyKind::Ptr(..)) =>
+                self.mem_intrinsic(if name == "sub" { "ptr_sub" } else { "ptr_add" }, args, vals, ret),
+            ("len", [_], [(v, ty)]) if lang(LangItem::SliceLen) == Some(d) =>
+                Some(Val::L(SmallVRegs::single(self.to_leaves(v.clone(), *ty)[1]))),
+            ("as_ptr" | "as_mut_ptr", [_], [(v, ty)]) if matches!(receiver, TyKind::Slice(_)) =>
+                Some(Val::L(SmallVRegs::single(self.to_leaves(v.clone(), *ty)[0]))),
+            // NonNull is transparent. A cast to a sized pointee strips
+            // metadata while changing pointer mutability preserves it.
+            ("cast", [_, _], [(v, ty)]) if nonnull || matches!(receiver, TyKind::Ptr(..)) =>
+                Some(Val::L(SmallVRegs::single(self.to_leaves(v.clone(), *ty)[0]))),
+            ("cast_mut" | "cast_const", [_], [(v, _)]) if matches!(receiver, TyKind::Ptr(..)) => Some(v.clone()),
+            ("as_ptr" | "new_unchecked", [_], [(v, _)]) if nonnull => Some(v.clone()),
+            ("new", [_], []) if matches!(receiver, TyKind::Adt(ad, ..) if lang(LangItem::AllocLayout) == Some(*ad)) => {
+                let word = u.tcx.tys.usize_;
+                let size = self.mem_intrinsic("size_of", args, vals, word)?;
+                let align = self.mem_intrinsic("align_of", args, vals, word)?;
+                Some(self.build_record(ret, 0, vec![(size, word), (align, word)]))
+            }
+            ("new" | "into_inner", [_], [(v, _)]) if matches!(receiver, TyKind::Adt(ad, ..) if lang(LangItem::ManuallyDrop) == Some(*ad)) =>
+                Some(v.clone()),
+            _ => None,
+        }
+    }
+
     pub(super) fn mem_intrinsic(&mut self, name: &str, gargs: &[TyId], vals: &[(Val, TyId)], t: TyId) -> Option<Val> {
         let g0 = gargs.first().copied();
         let elem = |s: &mut Self| -> (u32, u32) {
@@ -1078,6 +1181,8 @@ impl<'a> Lcx<'a> {
     /// domains route to its allocator calls the checked `__rg_checked_<op>` instead, except for
     /// the loader's own `loader_<op>` calls.
     pub(super) fn allocator_shim(&mut self, op: &str, vals: &[(Val, TyId)], t: TyId) -> Val {
+        // Both the default and custom branches depend on the receiver's allocator.
+        self.f.used_features |= IrFeature::AllocatorShim.bit();
         let mut args = vals.to_vec();
         // the loader's own calls (rust_loader_*) are never checked; the program's are when its
         // domains route to its allocator (Unit::routes_allocator)
@@ -1107,7 +1212,7 @@ impl<'a> Lcx<'a> {
                 self.u.fn_id(FnKey::Inst(shim, vec![a]))
             }
             None => {
-                if self.u.aot_target {
+                if self.u.aot_target && self.u.prog.session.options.target.ends_with("-none") {
                     self.err(self.pos, format!("kernel uses allocator `{op}` without a #[global_allocator] static"));
                     return self.dummy_val(t);
                 }

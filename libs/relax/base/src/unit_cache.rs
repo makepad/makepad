@@ -4,16 +4,57 @@
 use crate::resolve::{self, GraphUnit, LibTarget, ProfileChecks, ScriptFolders, TestTargets, Unified, Unify, Units};
 use crate::sip::Sip128;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use relax_session::sync::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 pub const UNIT_CACHE_MAGIC: [u8; 8] = *b"RLXUG002";
+
+/// Unit-graph cache files read or written by this process (`unit-graph-<16hex>.bin`).
+/// Pruners preserve these while sweeping superseded unit-graph files from earlier builds/commits.
+static LIVE_UNIT_GRAPHS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+/// Matches a resolved unit-graph cache file written by [`UnitCache`]: `unit-graph-<16hex>.bin`.
+pub fn is_unit_graph_file(name: &str) -> bool {
+    let Some(hex) = name.strip_prefix("unit-graph-").and_then(|s| s.strip_suffix(".bin")) else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Matches a temporary unit-graph file staged by [`UnitCache`]: `unit-graph-*.tmp`.
+pub fn is_unit_graph_tmp(name: &str) -> bool {
+    name.starts_with("unit-graph-") && name.ends_with(".tmp")
+}
+
+/// Marks `path` as an active unit-graph cache file for this process.
+pub fn mark_unit_graph_live(path: &Path) {
+    LIVE_UNIT_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(path.to_path_buf());
+}
+
+/// Unit-graph cache files actively used by this process.
+pub fn live_unit_graph_files() -> HashSet<PathBuf> {
+    LIVE_UNIT_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    relax_session::reset_static(&LIVE_UNIT_GRAPHS, Mutex::new(None));
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
@@ -339,12 +380,21 @@ const ENV_KEYS: &[&str] = &["CARGO_HOME", "HOME", "USERPROFILE", "CARGO_TARGET_D
     "CARGO_ENCODED_RUSTFLAGS", "RELAX_CHECK_TARGET", "RELAX_FEATURES", "RELAX_PROFILE", "RELAX_HOME",
     "CARGO_NET_OFFLINE", "RELAX_OFFLINE", "RELAX_TRACE"];
 
+/// Variable `name` as a resolve input: RELAX_HOME only when it selects another home than the
+/// default (gitstore::relax_home_override), every other as set.
+pub fn input_var(name: &str) -> Option<std::ffi::OsString> {
+    match name {
+        "RELAX_HOME" => crate::gitstore::relax_home_override().map(PathBuf::into_os_string),
+        _ => env::var_os(name),
+    }
+}
+
 fn environment() -> Option<Vec<(String, Option<String>)>> {
     ENV_KEYS.iter().map(|&name| {
-        let value = match env::var(name) {
-            Ok(s) => Some(s),
-            Err(env::VarError::NotPresent) => None,
-            Err(_) => return None,
+        let value = match input_var(name).map(std::ffi::OsString::into_string) {
+            Some(Ok(s)) => Some(s),
+            None => None,
+            Some(Err(_)) => return None,
         };
         Some((name.to_owned(), value))
     }).collect()
@@ -452,6 +502,7 @@ impl UnitGraphCache {
                         .is_some_and(|i| !mature((cached.files[i].mtime_sec, cached.files[i].mtime_nsec), now))).collect();
                     let _ = write_atomic(&path, &encode(&cached, &Guards { started: now, recent_files }));
                 }
+                mark_unit_graph_live(&path);
                 return Ok(cached.units);
             }
         }
@@ -472,7 +523,9 @@ impl UnitGraphCache {
             trusted_roots: r.trusted_roots.unwrap_or_default(), files: r.files.into_values().collect(), dirs: r.dirs.into_values().collect(),
             env_vars: vars, units };
         let guards = Guards { started: now, recent_files: r.recent_files.into_iter().collect() };
-        let _ = write_atomic(&path, &encode(&cached, &guards));
+        if write_atomic(&path, &encode(&cached, &guards)).is_ok() {
+            mark_unit_graph_live(&path);
+        }
         Ok(cached.units)
     }
 }
@@ -480,6 +533,100 @@ impl UnitGraphCache {
 struct Guards {
     started: Time,
     recent_files: Vec<(String, u64)>,
+}
+
+/// Keep two cores for foreground work. Even the smallest grant can run serially.
+fn worker_limit(cores: u32) -> u32 {
+    cores.saturating_sub(2).max(1)
+}
+
+/// CPU share visible to build scripts, independent of changes in available RAM.
+pub fn worker_cores() -> usize {
+    worker_limit(makepad_cpu_budget::cores()) as usize
+}
+
+/// A cgroup v2 scope or any of its parents can throttle a compiler while the host
+/// still has free RAM. Inactive file pages can be reclaimed for compiler work.
+#[cfg(all(target_os = "linux", not(feature = "makepados")))]
+fn linux_worker_headroom(mut available: u64, membership: &str, read: impl Fn(&Path) -> Option<String>) -> u64 {
+    let Some(relative) = membership.lines().find_map(|s| s.strip_prefix("0::/")) else { return available };
+    let relative = Path::new(relative);
+    let root = Path::new("/sys/fs/cgroup");
+    if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) { return available; }
+    for scope in relative.ancestors() {
+        let group = root.join(scope);
+        let value = |name| read(&group.join(name))?.trim().parse::<u64>().ok();
+        let Some(limit) = [value("memory.high"), value("memory.max")].into_iter().flatten().min() else { continue };
+        let Some(used) = value("memory.current") else { continue };
+        if limit.saturating_sub(used) >= available { continue; }
+        let inactive = read(&group.join("memory.stat")).and_then(|s| {
+            s.lines().find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok())
+        }).unwrap_or(0);
+        available = available.min(limit.saturating_sub(used.saturating_sub(inactive)));
+    }
+    available
+}
+
+/// Available RAM in bytes at the start of a batch. Without a host probe, account for
+/// the process's own footprint against physical memory.
+pub fn worker_headroom() -> u64 {
+    #[cfg(all(target_os = "linux", not(feature = "makepados")))]
+    if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+        if let Some(kib) = info.lines().find_map(|s| s.strip_prefix("MemAvailable:"))
+            .and_then(|s| s.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()) {
+            let host = kib.saturating_mul(1024);
+            let Ok(group) = fs::read_to_string("/proc/self/cgroup") else { return host };
+            return linux_worker_headroom(host, &group, |p| fs::read_to_string(p).ok());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_host_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+            fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+            fn getpagesize() -> i32;
+        }
+        // HOST_VM_INFO64: vm_statistics64 starts with free, active and inactive page counts.
+        #[repr(align(8))]
+        struct VmStats([u32; 38]);
+        let mut stats = VmStats([0; 38]);
+        let mut count = stats.0.len() as u32;
+        // SAFETY: count bounds the kernel's output in 32-bit words. Release the host send right
+        // obtained for this call even if the kernel could not supply statistics.
+        let (rc, page) = unsafe {
+            let host = mach_host_self();
+            let rc = host_statistics64(host, 4, stats.0.as_mut_ptr().cast(), &mut count);
+            mach_port_deallocate(mach_task_self_, host);
+            (rc, getpagesize())
+        };
+        if rc == 0 && count >= 3 && page > 0 {
+            return (stats.0[0] as u64 + stats.0[2] as u64) * page as u64;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use makepad_windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: status is writable and its length matches the structure.
+        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() { return status.ullAvailPhys; }
+    }
+    (crate::stack::physical_memory() as u64).saturating_sub(crate::memstat::resident())
+}
+
+fn worker_count(cores: u32, available: u64, per_worker: usize) -> usize {
+    (worker_limit(cores) as u64).min(available / per_worker as u64).max(1) as usize
+}
+
+/// Width for short front-end batches, budgeting a compiler stack per worker.
+pub fn frontend_workers() -> usize {
+    worker_count(makepad_cpu_budget::cores(), worker_headroom(), crate::run_threads::COMPILER_STACK)
+}
+
+/// Body checks retain their allocator chunks and scratch frames throughout a pass.
+pub fn check_workers() -> usize {
+    worker_count(makepad_cpu_budget::cores(), worker_headroom(), 1536 << 20)
 }
 
 fn validate_cached<T>(c: &CachedResolve<T>, guards: &Guards, now: Time, tree: Option<&[PathBuf]>) -> bool {
@@ -505,7 +652,7 @@ fn validate_cached<T>(c: &CachedResolve<T>, guards: &Guards, now: Time, tree: Op
     let (files, dirs) = (&c.files, &c.dirs);
     let count = files.len() + dirs.len();
     let valid = |i| if i < files.len() { valid_file(&files[i]) } else { valid_dir(&dirs[i - files.len()]) };
-    let workers = if files.len() >= 64 { makepad_cpu_budget::pool_cores().clamp(1, 8) as usize } else { 1 };
+    let workers = if files.len() >= 64 { frontend_workers().min(makepad_cpu_budget::pool_cores() as usize) } else { 1 };
     let stamps_ok = if workers == 1 { (0..count).all(valid) } else {
         crate::pool::scope(|s| {
             let chunk = count.div_ceil(workers);
@@ -734,6 +881,39 @@ fn decode<T: Wire>(bytes: &[u8], key: u128) -> Option<(CachedResolve<T>, Guards)
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(all(target_os = "linux", not(feature = "makepados")))]
+    #[test]
+    fn compiler_worker_scope_observes_parent_and_reclaimable_memory() {
+        let read = |p: &Path| Some(match p.strip_prefix("/sys/fs/cgroup").unwrap().to_str().unwrap() {
+            "build/test/memory.high" => "max\n",
+            "build/test/memory.max" => "900",
+            "build/test/memory.current" => "750",
+            "build/memory.high" => "1000",
+            "build/memory.max" => "1500",
+            "build/memory.current" => "1020",
+            "build/memory.stat" => "anon 700\nfile 320\ninactive_file 120\n",
+            _ => return None,
+        }.to_string());
+        assert_eq!(linux_worker_headroom(500, "0::/build/test\n", read), 100);
+        assert_eq!(linux_worker_headroom(75, "0::/build/test\n", read), 75);
+        assert_eq!(linux_worker_headroom(500, "0::/build/test\n", |p| {
+            if p.file_name()? == "memory.stat" { None } else { read(p) }
+        }), 0);
+        assert_eq!(linux_worker_headroom(500, "1:cpu:/build/test", read), 500);
+        assert_eq!(linux_worker_headroom(500, "0::/../build/test", |_| unreachable!()), 500);
+    }
+
+    #[test]
+    fn compiler_worker_count_scales_with_grant_and_headroom() {
+        let per = crate::run_threads::COMPILER_STACK;
+        assert_eq!(worker_count(1, u64::MAX, per), 1);
+        assert_eq!(worker_count(4, u64::MAX, per), 2);
+        assert_eq!(worker_count(16, u64::MAX, per), 14);
+        assert_eq!(worker_count(64, u64::MAX, per), 62);
+        assert_eq!(worker_count(64, 3 * per as u64 - 1, per), 2);
+        assert_eq!(worker_count(64, 0, per), 1);
+    }
 
     struct Workspace {
         root: PathBuf,

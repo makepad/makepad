@@ -46,7 +46,7 @@ impl LifetimeResolution {
         inh.chain(own).collect()
     }
     /// No lifetime declared, inherited or used anywhere in the owner (most items).
-    fn is_empty(&self) -> bool { self.inherited.is_empty() && self.declarations.is_empty() && self.uses.is_empty() && self.binders.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool { self.inherited.is_empty() && self.declarations.is_empty() && self.uses.is_empty() && self.binders.is_empty() }
     /// The answer to share: every empty resolution is the same value, kept once.
     pub(crate) fn share(self) -> std::sync::Arc<LifetimeResolution> {
         static EMPTY: std::sync::OnceLock<std::sync::Arc<LifetimeResolution>> = std::sync::OnceLock::new();

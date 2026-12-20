@@ -240,6 +240,10 @@ fn compare(old: (&Program, &Tcx), new: (&Program, &Tcx), restored_tys: usize) ->
     if old.0.file_paths != new.0.file_paths {
         return Err("file paths differ".into());
     }
+    // (a crate's node is in every identity of its definitions: TypeIds folded into code, cache keys)
+    if let Some(i) = (0..a.crates).find(|&i| old.0.crates[i].node() != new.0.crates[i].node()) {
+        return Err(format!("crate {i}'s graph node differs"));
+    }
     let step = |n: usize| (n / 96).max(1);
     for i in (0..a.defs).step_by(step(a.defs)) {
         let d = DefId(i as u32);
@@ -274,6 +278,25 @@ fn compare(old: (&Program, &Tcx), new: (&Program, &Tcx), restored_tys: usize) ->
         }
     }
     Ok(())
+}
+
+// The executable mapping and its lease stay with the Unit. A newer selector on
+// disk does not change the source the live slots were bound against.
+fn pool_fence(gate: &HydrateGate) -> Result<Option<std::sync::RwLockReadGuard<'_, relax_pool_wire::SourceFence>>, Outcome> {
+    let Some(bridge) = gate.pool_bridge() else { return Ok(None) };
+    if gate.state() == HydrateState::Failed {
+        return Err(Outcome::Refused(gate.failure_message().unwrap_or_else(|| "pool hydration failed".into())));
+    }
+    if !gate.is_ready() { return Err(Outcome::Retry("the pool front is not attached".into())); }
+    let fence = match bridge.boot.current.try_read() {
+        Ok(fence) => fence,
+        Err(std::sync::TryLockError::WouldBlock) => return Err(Outcome::Retry("a pool source edit is in progress".into())),
+        Err(std::sync::TryLockError::Poisoned(_)) => return Err(Outcome::Refused("the pool source fence is unavailable".into())),
+    };
+    if *fence != bridge.boot.launch.source {
+        return Err(Outcome::Refused("the pool source changed, restart required".into()));
+    }
+    Ok(Some(fence))
 }
 
 /// Reasons the rebuild can never run in this process.
@@ -429,6 +452,16 @@ struct Fresh {
 /// image is current; `up` is the run's unit.
 /// `patient`: the rebuild may still wait for the tier-up tail (`TAIL_WAIT`).
 pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
+    // SAFETY: the monitor pins the Unit and its hydration gate for this round.
+    let gate = unsafe { &(*up).hydrate };
+    if gate.pool_bridge().is_some() || owner::publish(|| unsafe { (*up).prog.codedb_generation().is_some() }) {
+        // The monitor's settle sweep already released idle RIR and query memos.
+        // A sparse Program cannot be represented by the collected graph.
+        crate::zone_alloc::compiler_hand_back_idle();
+        crate::memstat::trim();
+        return Outcome::Done;
+    }
+    if let Err(outcome) = pool_fence(gate) { return outcome; }
     if let Some(why) = refuse(up) {
         return Outcome::Refused(why);
     }
@@ -459,8 +492,17 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     let sess = unsafe { unit_session(up) };
     let Some(mode) = crate::cache::mode_from_env(&sess.options) else { return Outcome::Refused("the cache mode is off".into()) };
 
+    // a pool run's cache, with its front from the pool or built by this run
+    let pool = owner::publish(|| unsafe { (*up).cache.as_ref().is_some_and(|c| c.pool_backend() == crate::cache::PoolBackendMode::PoolV2) });
+    if pool && (mode != crate::cache::Mode::On || !owner::publish(|| unsafe { (*up).cache.as_ref().is_some_and(|c| c.mode == mode) })) {
+        return Outcome::Refused("no writable cache for this pool run".into());
+    }
+    if !pool && gate.pool_bridge().is_some() {
+        return Outcome::Refused("no cache for the attached pool front".into());
+    }
+
     // a slot being built would defer the replace: ask before paying for the encode and restore
-    if let Some(i) = owner::publish(|| unsafe { (*up).fns.iter().position(|f| f.building || f.inflight.load(Ordering::Acquire)) }) {
+    if let Some(i) = owner::publish(|| unsafe { (*up).fns.iter().position(|f| f.is_building() || f.is_inflight(Ordering::Acquire)) }) {
         return Outcome::Retry(format!("slot {i} is being built"));
     }
     // the recorded entries go to the stores now, off the owner: the new cache opens the stores
@@ -537,7 +579,7 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     // what the old state's chunks still hold after the rebuild is counted apart (`memory` arena
     // states: "old"); the new state goes into chunks carved from here on
     crate::zone_alloc::compiler_mark_old();
-    let fresh = {
+    let mut fresh = {
         let _c = crate::zone_alloc::compiler();
         // the new state in fresh chunks: compact, not in the old state's partly free ones
         let _f = crate::zone_alloc::compiler_fresh();
@@ -572,6 +614,17 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
         let (prog, tcx) = r.unit(up);
         let now = Counts::of(prog, tcx);
         let prefix_ok = restored.same_program(&now) && fresh.tcx.tys.is_prefix_of(&tcx.tys);
+        // A collected image holds no crate's graph node (Program::restore_collected_batch): the
+        // restored crates take the running program's before the cache opens over them, as a warm
+        // start's take its graph's (run.rs). Every definition's identity hashes its crate's node
+        // (stable::crate_ident): without it, code built after the replace folds other TypeIds than
+        // the code before it (a value boxed as `dyn Any` before fails `downcast_mut` after), and
+        // the cache keys the crates as another program's.
+        if prefix_ok {
+            let _c = crate::zone_alloc::compiler();
+            let _f = crate::zone_alloc::compiler_fresh();
+            fresh.prog.inherit_crate_envs(prog);
+        }
         (now, prefix_ok)
     };
     if !before.same_program(&now) {
@@ -616,9 +669,10 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
     if let Some(s) = spill {
         if let Err(e) = steps.time("spill written", || s.write()) { return failed(format!("the cache spill failed: {e}")); }
     }
-    let mut fresh = fresh;
-    let t_open = Instant::now();
-    {
+    // A pool cache owns this run's capture hook and dictionary. Reopening
+    // would lose both and select stores unrelated to the pinned namespace.
+    if !pool {
+        let t_open = Instant::now();
         let (opt, tier1, provided, shared) = settings;
         let from = crate::cache::OpenFrom { prog: &fresh.prog, tcx: &fresh.tcx, opt, tier1, global_allocator: crate::jit::global_allocator_static_of(&fresh.prog, false), provided, anchors: None, shared };
         let mut cache = match crate::cache::Cache::open_from(&from, mode, crate::dirs::relax_dir(), Some(&fresh.collected)) {
@@ -627,11 +681,11 @@ pub(crate) fn run(up: *mut Unit, patient: bool) -> Outcome {
         };
         cache.load_manifest(crate::layout::root_crate());
         fresh.cache = Some(cache);
+        trace(&format!("cache opened in {:.1} ms", ms(t_open)));
+        steps.0.push(("cache opened", ms(t_open)));
+        // and the pages the open read once (indexes, ledgers), before the replace
+        steps.time("pages released after the open", crate::pack::release_resident);
     }
-    trace(&format!("cache opened in {:.1} ms", ms(t_open)));
-    steps.0.push(("cache opened", ms(t_open)));
-    // and the pages the open read once (indexes, ledgers), before the replace
-    steps.time("pages released after the open", crate::pack::release_resident);
     // what was recorded while the cache opened goes the same way, so that the replace's own flush
     // and spill, on the owner under the front write, are only what the last moments added
     let t = Instant::now();
@@ -724,7 +778,7 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
         return Err(busy("the program changed after the encode"));
     }
     for (i, f) in u.fns.iter().enumerate() {
-        if f.building || f.inflight.load(Ordering::Acquire) {
+        if f.is_building() || f.is_inflight(Ordering::Acquire) {
             return Err(busy(format!("slot {i} is being built")));
         }
     }
@@ -764,19 +818,18 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
     }
     lap("spill", &mut laps);
     // the cache, as the warm start opens it, and what the old one learned
-    let _ = mode;
-    let mut cache = fresh_cache.ok_or_else(|| failed("no cache"))?;
+    let mut cache = fresh_cache;
     lap("cache open", &mut laps);
     if yielded() { return Err(busy(gave_way("cache open", t_r))); }
-    if let Some(old) = u.cache.as_ref() {
-        cache.inherit_run_state(old);
+    if let Some(new) = &mut cache {
+        if let Some(old) = u.cache.as_ref() { new.inherit_run_state(old); }
     }
     let mut front = FrontShared::new(sess);
     front.census_id = u.front.census_id;
     front.checker_id = u.front.checker_id;
     front.linked_start.store(u.front.linked_start.load(Ordering::Relaxed), Ordering::Relaxed);
     for (i, f) in u.fns.iter().enumerate() {
-        front.slot_keys.insert(i as u32, f.key.clone());
+        front.slot_keys.insert(i as u32, f.key().clone());
     }
     let mut lay = crate::layout::Layouts::new();
     lay.opaque = u.lay.opaque.clone();
@@ -785,6 +838,17 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
     let checked_epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
     lap("front state", &mut laps);
     if yielded() { return Err(busy(gave_way("front state", t_r))); }
+    // Recheck under the front write. A save can race the off-owner restore,
+    // including an edit that leaves all declaration counts unchanged.
+    let gate = u.hydrate.clone();
+    let _fence = pool_fence(&gate)?;
+    if u.cache.as_ref().is_some_and(|c| c.pool_backend() == crate::cache::PoolBackendMode::PoolV2 && c.mode == mode) {
+        if cache.is_some() || crate::reload::program_edits() != 0 {
+            return Err(Outcome::Refused("pool bindings no longer match the restored front".into()));
+        }
+    } else if cache.is_none() {
+        return Err(failed("no cache"));
+    }
     // the replace: nothing can fail from here
     u.front.retire_memos();
     // the old front state names the old program: no reader may reach it after the replace (a
@@ -795,17 +859,17 @@ unsafe fn replace(up: *mut Unit, sess: &std::sync::Arc<crate::Session>, mode: cr
     // between its blocks: kept, it held the cold chunks resident (a large app: 20 MB of RIR in
     // 600 old chunks, 194 MB resident). A build after the rebuild lowers again from the new one.
     let mut rir = Vec::new();
-    for e in u.fns.iter_mut() {
-        rir.extend(e.rir.take());
-        rir.extend(e.lowering.take());
-        rir.extend(e.normal_rir.take());
-        e.build_err = None;
+    for m in u.fns.iter_mut().filter_map(|e| e.meta.as_deref_mut()) {
+        rir.extend(m.rir.take());
+        rir.extend(m.lowering.take());
+        rir.extend(m.normal_rir.take());
+        m.build_err = None;
     }
     let old = Old {
         _prog: std::mem::replace(&mut u.prog, prog),
         _tcx: std::mem::replace(&mut u.tcx, tcx),
         _lay: std::mem::replace(&mut u.lay, lay),
-        _cache: std::mem::replace(&mut u.cache, Some(Box::new(crate::cache::CacheCell::new(cache)))),
+        _cache: cache.and_then(|new| u.cache.replace(Box::new(crate::cache::CacheCell::new(new)))),
         _front: std::mem::replace(&mut u.front, std::sync::Arc::new(front)),
         _const_failed: std::mem::replace(&mut u.const_failed, const_failed),
         _bodies: std::mem::replace(&mut u.bodies, Default::default()),

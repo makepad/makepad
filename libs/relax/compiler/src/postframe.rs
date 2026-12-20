@@ -21,7 +21,7 @@ pub struct HydrateHudStatus {
 
 // Publish into the other bank. Even a preempted writer leaves a complete
 // snapshot available to the GPU worker.
-static HYDRATE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HYDRATE_WRITER: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
 static HYDRATE_SEQ: AtomicU64 = AtomicU64::new(0);
 static HYDRATE_WORDS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
 
@@ -95,7 +95,8 @@ static BEFORE_HOW: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 // ------------------------------------------------------------ readiness (the warm-up veil)
 
-/// UI-thread JIT waits open now (a lazy compile, an owner request; nested ones count once each)
+/// JIT waits open across all interactive domains. Nested and concurrent waits
+/// count once each, but only their union contributes to the UI duty cycle.
 static UI_WAITING: AtomicU64 = AtomicU64::new(0);
 /// wall ns the UI thread's current outermost JIT wait began
 static UI_WAIT_START: AtomicU64 = AtomicU64::new(0);
@@ -169,26 +170,33 @@ pub fn ui_blocks() -> (u64, u64, u64) {
     (EP_MAX.load(Relaxed), EP_ALL.load(Relaxed), EP_BLOCKS.load(Relaxed))
 }
 
-/// The UI (main) thread begins / ends a wait on the JIT (jit.rs lazy compiles, owner.rs requests).
+pub(crate) struct UiWait;
+
+impl Drop for UiWait {
+    fn drop(&mut self) {
+        ui_wait_end();
+    }
+}
+
+/// A foreground compile can unwind or contain several owner requests.
+pub(crate) fn ui_wait() -> UiWait {
+    let wait = UiWait;
+    ui_wait_begin();
+    wait
+}
+
 pub(crate) fn ui_wait_begin() {
-    let outer = UI_WAITING.load(Relaxed) == 0;
-    if outer {
-        let now = wall_ns();
-        if now.saturating_sub(UI_WAIT_END.load(Relaxed)) >= EPISODE_GAP_NS {
-            episode_end();
-        }
-        UI_WAIT_START.store(now, Relaxed);
+    if UI_WAITING.fetch_add(1, Relaxed) != 0 { return; }
+    let now = wall_ns();
+    if now.saturating_sub(UI_WAIT_END.load(Relaxed)) >= EPISODE_GAP_NS {
+        episode_end();
     }
-    UI_WAITING.fetch_add(1, Relaxed);
-    if outer {
-        crate::inspect::flightrec::ui_busy();
-    }
-    if outer {
-        let hook = UI_WAIT_HOOK.load(Relaxed);
-        if !hook.is_null() && (present_ns() != 0 || hydrate_status().is_some_and(|s| s.urgent)) {
-            // SAFETY: only `on_ui_wait` stores here, always a `fn()`
-            unsafe { std::mem::transmute::<*mut (), fn()>(hook)() }
-        }
+    UI_WAIT_START.store(now, Relaxed);
+    crate::inspect::flightrec::ui_busy();
+    let hook = UI_WAIT_HOOK.load(Relaxed);
+    if !hook.is_null() && (present_ns() != 0 || hydrate_status().is_some_and(|s| s.urgent)) {
+        // SAFETY: only `on_ui_wait` stores here, always a `fn()`
+        unsafe { std::mem::transmute::<*mut (), fn()>(hook)() }
     }
 }
 
@@ -201,9 +209,11 @@ pub fn on_ui_wait(hook: fn()) {
 }
 pub(crate) fn ui_wait_end() {
     let now = wall_ns();
-    UI_WAIT_END.store(now, Relaxed);
+    // Sample before releasing the last wait. The next domain can start
+    // another episode immediately and replace UI_WAIT_START.
+    let start = UI_WAIT_START.load(Relaxed);
+    UI_WAIT_END.fetch_max(now, Relaxed);
     if UI_WAITING.fetch_sub(1, Relaxed) == 1 {
-        let start = UI_WAIT_START.load(Relaxed);
         UI_WAIT_SUM.fetch_add(now.saturating_sub(start), Relaxed);
         let fp = present_ns();
         if fp != 0 {
@@ -248,6 +258,21 @@ pub fn ui_in_episode() -> bool {
 }
 fn in_episode(waiting: u64, wait_end: u64, last_frame: u64, now: u64) -> bool {
     waiting > 0 || (wait_end > last_frame && now.saturating_sub(wait_end) < EPISODE_GAP_NS)
+}
+
+/// Let main finish the burst of lazy calls that draws a frame before a background
+/// loader takes the compiler front for another crate. Never require a frame for
+/// progress: even a wait depending on the load gets at most one quiet interval.
+pub(crate) fn yield_to_ui(served: &mut Option<u64>, cancelled: impl Fn() -> bool) {
+    let start = UI_WAIT_START.load(Relaxed);
+    if Some(start) == *served || !ui_in_episode() { return; }
+    let until = wall_ns().saturating_add(EPISODE_GAP_NS);
+    while ui_in_episode() && !cancelled() {
+        *served = Some(UI_WAIT_START.load(Relaxed));
+        let left = until.saturating_sub(wall_ns());
+        if left == 0 { break; }
+        crate::jit::job_sleep(std::time::Duration::from_nanos(left.min(1_000_000)));
+    }
 }
 
 /// Functions built ahead since the first present, and those still queued or building (the
@@ -387,7 +412,7 @@ impl Default for LiveJitSnapshot {
     }
 }
 
-static LABEL_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LABEL_WRITER: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
 static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
 static LABEL_WORDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static LABEL_TOKEN: AtomicU32 = AtomicU32::new(1);
@@ -595,6 +620,48 @@ mod tests {
         assert!(in_episode(0, end, frame, end + GAP - 1), "a wait that just ended, no frame since, goes on");
         assert!(!in_episode(0, end, frame, end + GAP), "a gap of EPISODE_GAP_NS ends it");
         assert!(!in_episode(0, end, end + 1, end + 2), "a frame since the last wait ends it at once");
+    }
+
+    #[test]
+    fn overlapping_domain_waits_share_one_ui_episode() {
+        isolated_test!(overlapping_domain_waits_share_one_ui_episode);
+        use super::{ui_wait, ui_in_episode, UI_WAIT_START, UI_WAITING, Relaxed};
+        use crate::owner::{call, Class};
+        let outer = ui_wait();
+        let start = UI_WAIT_START.load(Relaxed);
+        std::thread::Builder::new().name("domain-ui".into()).spawn(move || {
+            crate::domain::register_boot("fixture", 0x7200_0000);
+            assert_ne!(crate::owner::current_thread(), crate::jit::MAIN_TID.load(Relaxed));
+            call(Class::Program, || {
+                assert_eq!(UI_WAITING.load(Relaxed), 2);
+                assert_eq!(UI_WAIT_START.load(Relaxed), start);
+                assert!(ui_in_episode());
+            });
+        }).unwrap().join().unwrap();
+        assert_eq!(UI_WAITING.load(Relaxed), 1);
+        assert!(ui_in_episode());
+        drop(outer);
+        assert_eq!(UI_WAITING.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_background_load_yields_once_per_open_wait_and_respects_cancellation() {
+        isolated_test!(a_background_load_yields_once_per_open_wait_and_respects_cancellation);
+        use super::{ui_wait_begin, ui_wait_end, yield_to_ui};
+        let mut served = None;
+        yield_to_ui(&mut served, || panic!("idle load yielded"));
+        ui_wait_begin();
+        let checked = std::cell::Cell::new(false);
+        yield_to_ui(&mut served, || checked.replace(true));
+        assert!(checked.get());
+        assert_eq!(served, Some(super::UI_WAIT_START.load(super::Relaxed)));
+        yield_to_ui(&mut served, || panic!("same wait stalled the next crate"));
+        ui_wait_end();
+        ui_wait_begin();
+        let previous = served;
+        yield_to_ui(&mut served, || true);
+        assert_eq!(served, previous);
+        ui_wait_end();
     }
 
     #[test]
@@ -921,9 +988,9 @@ pub(crate) fn before_present_line(main_ns: u64) -> String {
     let how: Vec<String> = crate::jit::MAIN_HOW_NAMES.iter().enumerate().filter(|(i, _)| BEFORE_HOW[*i].load(Relaxed) > 0).map(|(i, n)| format!("{} {}", n, BEFORE_HOW[i].load(Relaxed))).collect();
     let busy = |i: usize| crate::owner::BUSY_NS[i].load(Relaxed) as f64 / 1e6;
     format!(
-        "relax before the first present: main {:.0} ms after its start, {} main-thread compiles ({}) {:.0} ms wall: typeck ahead {:.0}, owner queue {:.0}, front {:.0}, back {:.0}, finish {:.0}, in-flight {:.0} ms; cpu front {:.0}, opt {:.0}, codegen {:.0} ms; main's owner requests {} waited {:.0} ms (queue {:.0}, wake {:.0}); owner busy: job {:.0}, publish {:.0}, program {:.0} ms",
+        "relax before the first present: main {:.0} ms after its start, {} main-thread compiles ({}) {:.0} ms wall: typeck ahead {:.0}, owner queue {:.0}, front {:.0}, back {:.0}, finish {:.0}, in-flight {:.0} ms; cpu front {:.0}, opt {:.0}, codegen {:.0} ms; main's owner requests {} waited {:.0} ms (queue {:.0}, wake {:.0}); owner busy: job {:.0}, publish {:.0}, program {:.0}, background {:.0} ms",
         main_ns as f64 / 1e6, BEFORE[0].load(Relaxed), how.join(", "), b(1), b(2), b(3), b(4), b(5), b(6), b(7), b(8), b(9), b(10),
-        m(0), m(1) as f64 / 1e6, m(2) as f64 / 1e6, m(3) as f64 / 1e6, busy(0), busy(1), busy(2)
+        m(0), m(1) as f64 / 1e6, m(2) as f64 / 1e6, m(3) as f64 / 1e6, busy(0), busy(1), busy(2), busy(3)
     ) + &{
         let a = |i: usize| crate::jit::AHEAD_STATS[i].load(Relaxed);
         let w = |i: usize| crate::jit::MAIN_AHEAD_WAIT[i].load(Relaxed);
@@ -996,7 +1063,7 @@ static MAIN_COMPILES: AtomicU64 = AtomicU64::new(0);
 static MAIN_COMPILES_AT_FRAME: AtomicU64 = AtomicU64::new(0);
 /// How long after the first present the startup image's window stays open at most (an app that
 /// reaches new code on main in every frame: past it the slots stay lazy, or the manifest's tail)
-const IMAGE_WINDOW_NS: u64 = 1_000_000_000;
+pub(crate) const IMAGE_WINDOW_NS: u64 = 1_000_000_000;
 /// Only the manifest seed thread waits here. An unpark's permit covers a close racing its park;
 /// the frame/present hooks take no lock and never wait for the installer.
 static IMAGE_WINDOW_WAITER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
@@ -1196,10 +1263,12 @@ pub(crate) unsafe fn reset_statics() {
     reset(&BEFORE, [const { AtomicU64::new(0) }; 11]);
     reset(&BEFORE_HOW, [const { AtomicU64::new(0) }; 7]);
     reset(&UI_WAITING, AtomicU64::new(0));
+    reset(&HYDRATE_WRITER, relax_session::sync::Mutex::new(()));
     reset(&HYDRATE_SEQ, AtomicU64::new(0));
     reset(&HYDRATE_WORDS, [const { [const { AtomicU64::new(0) }; 7] }; 2]);
     reset(&UI_WAIT_START, AtomicU64::new(0));
     reset(&UI_WAIT_END, AtomicU64::new(0));
+    reset(&LABEL_WRITER, relax_session::sync::Mutex::new(()));
     reset(&LABEL_SEQ, AtomicU64::new(0));
     reset(&LABEL_WORDS, [const { AtomicU64::new(0) }; 6]);
     reset(&LABEL_TOKEN, AtomicU32::new(1));

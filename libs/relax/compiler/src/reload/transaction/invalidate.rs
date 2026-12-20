@@ -13,7 +13,7 @@ pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_al
         let holds = |u: &Unit, t: TyId| ty_holds(u, t, &fresh_held, 0);
         let mut users: Vec<u32> = Vec::new();
         for (i, f) in u.fns.iter().enumerate() {
-            let hit = match &f.key {
+            let hit = match f.key() {
                 FnKey::Inst(_, args) => args.iter().any(|a| holds(u, *a)),
                 FnKey::Glue(_, t) => holds(u, *t),
                 FnKey::Shim(sh) => sh.args.iter().any(|a| holds(u, *a)),
@@ -35,17 +35,17 @@ pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_al
             }
             let f = &u.fns[c as usize];
             if !slots.contains(&c) && !fresh.contains(&c) {
-                if f.compiled {
+                if f.is_compiled() {
                     slots.push(c);
-                } else if f.rir.is_some() {
+                } else if f.meta().rir.is_some() {
                     fresh.push(c);
                 }
             }
             // (what inlined it, and what was built on an answer read from its body: `hosts_of`)
-            for x in hosts_of(u, c, facts) {
+            for x in hosts_of(u, c, facts).into_iter().chain(twins_of(u, c)) {
                 if !in_flight_only(u, x, &removed_all) {
                     if reload_trace() && !seen.contains(&x) {
-                        eprintln!("reload: `{}` inlined or stood on `{}`, rebuilt for a struct taking its new layout", u.fns[x as usize].name, f.name);
+                        eprintln!("reload: `{}` inlined or stood on `{}`, rebuilt for a struct taking its new layout", u.fns[x as usize].name(), f.name());
                     }
                     work.push(x);
                 }
@@ -98,7 +98,7 @@ pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &
             if in_flight_only(u, i as u32, removed_all) {
                 continue;
             }
-            let hit = match &f.key {
+            let hit = match f.key() {
                 FnKey::Glue(_, t) => holds(*t),
                 FnKey::Shim(sh) => sh.args.iter().any(|a| holds(*a)),
                 // Exact type dependencies still rebuild instances such as Vec<Edited>
@@ -115,7 +115,7 @@ pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &
         work.extend(closures.into_iter().filter(|&c| lowered_now(u, c)));
         let mut marked: crate::fxhash::HashSet<u32> = flagged.iter().copied().collect();
         // Shim copies have no patch guard (Unit::patchable). Rebuild their hosts below.
-        flagged.extend(work.iter().copied().filter(|&c| !matches!(u.fns[c as usize].key, FnKey::Shim(_)) && marked.insert(c)));
+        flagged.extend(work.iter().copied().filter(|&c| !matches!(*u.fns[c as usize].key(), FnKey::Shim(_)) && marked.insert(c)));
 
         // A swept inline copy still has hosts, even if it has no code or RIR of its own.
         let mut seen: crate::fxhash::HashSet<u32> = Default::default();
@@ -123,13 +123,14 @@ pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &
             if !seen.insert(c) || in_flight_only(u, c, removed_all) { continue; }
             let f = &u.fns[c as usize];
             if !slots.contains(&c) && !fresh.contains(&c) {
-                if f.compiled {
+                if f.is_compiled() {
                     slots.push(c);
-                } else if f.rir.is_some() {
+                } else if f.meta().rir.is_some() {
                     fresh.push(c);
                 }
             }
             work.extend(hosts_of(u, c, facts));
+            work.extend(twins_of(u, c));
         }
     }
 }
@@ -154,12 +155,13 @@ pub(super) fn rebuild_replaced_impls(u: &mut Unit, added_impls: &[DefId], remove
                 if slots.contains(&c) || fresh.contains(&c) {
                     continue;
                 }
-                if u.fns[c as usize].compiled {
+                if u.fns[c as usize].is_compiled() {
                     slots.push(c);
-                } else if u.fns[c as usize].rir.is_some() {
+                } else if u.fns[c as usize].meta().rir.is_some() {
                     fresh.push(c);
                 }
             }
+            walk_hosts(u, impl_over.iter().copied().collect(), rebuild);
         }
     }
 }
@@ -236,7 +238,7 @@ pub(super) fn refuse_readded_impls(u: &mut Unit, added_impls: &[DefId], removed_
             crate::syms::data_thunks(u, addr, &mut thunks);
             if let Some(&s) = thunks.iter().find(|&&s| slot_instance(u, s).is_some_and(|(d, _)| removed_all.contains(&d) || !def_is_bound(&u.prog, d))) {
                 let ty = |t| crate::typeck::ty_to_string(false, &u.prog, &u.tcx, t);
-                errs.push(format!("`{}` gets an impl of `{}` again, and its trait objects (`{}` as `{}`) the running code made hold the removed impl's `{}` -- restart the app", ty(src), u.prog.def_path(td), ty(src), ty(dy), u.fns[s as usize].name));
+                errs.push(format!("`{}` gets an impl of `{}` again, and its trait objects (`{}` as `{}`) the running code made hold the removed impl's `{}` -- restart the app", ty(src), u.prog.def_path(td), ty(src), ty(dy), u.fns[s as usize].name()));
                 *as_restart = true;
                 break 'readd;
             }
@@ -297,7 +299,7 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
         }
         let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
         for s in 0..u.fns.len() as u32 {
-            let (ti, targs): (DefId, Vec<TyId>) = match &u.fns[s as usize].key {
+            let (ti, targs): (DefId, Vec<TyId>) = match u.fns[s as usize].key() {
                 FnKey::Inst(d, args) if items.contains(d) => (*d, args.clone()),
                 FnKey::Inst(d, args) => {
                     let Some(&(_, imp, ti)) = gone_overrides.iter().find(|x| x.0 == *d) else { continue };
@@ -324,7 +326,7 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
             let Ok(inst) = u.tcx.resolve_instance_raw(&u.prog, env, ti, &targs) else { continue };
             let crate::instance::InstanceKind::Item(nd) = inst.def else { continue };
             let key = FnKey::Inst(nd, inst.compact_args(&u.tcx));
-            if key == u.fns[s as usize].key {
+            if key == *u.fns[s as usize].key() {
                 if u.forward_of(s).is_some() {
                     homes.push(s);
                 }
@@ -347,7 +349,7 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
         let mut twins: Vec<(u32, u32)> = Vec::new();
         for &(s, t) in &retarget {
             if crate::sandbox::twin_of(u, s).is_some() {
-                errs.push(format!("`{}` has sandboxed code, which does not take a forwarder -- restart the app", u.fns[s as usize].name));
+                errs.push(format!("`{}` has sandboxed code, which does not take a forwarder -- restart the app", u.fns[s as usize].name()));
                 *as_restart = true;
             }
             // a constant-evaluation twin runs the target's twin
@@ -362,17 +364,17 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
         // the callers that inlined a forwarded slot or were built on an answer read from its body
         // (`hosts_of`: the forwarder runs another body, of which the answer says nothing), and
         // theirs
-        let mut work: Vec<u32> = retarget.iter().map(|x| x.0).collect();
+        let mut work: Vec<u32> = retarget.iter().chain(&twins).map(|x| x.0).collect();
         let mut seen: std::collections::HashSet<u32> = work.iter().copied().collect();
         while let Some(s) = work.pop() {
-            for c in hosts_of(u, s, facts) {
+            for c in hosts_of(u, s, facts).into_iter().chain(twins_of(u, s)) {
                 if !seen.insert(c) || in_flight_only(u, c, &removed_all) {
                     continue;
                 }
                 if !slots.contains(&c) && !fresh.contains(&c) {
-                    if u.fns[c as usize].compiled {
+                    if u.fns[c as usize].is_compiled() {
                         slots.push(c);
-                    } else if u.fns[c as usize].rir.is_some() {
+                    } else if u.fns[c as usize].meta().rir.is_some() {
                         fresh.push(c);
                     }
                 }
@@ -394,9 +396,8 @@ pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_al
 /// the keys moved.
 pub(super) unsafe fn rekey_const_readers(up: *mut Unit, keys: &ConstKeys, rebuild: &mut Rebuild, found: &mut Findings) -> bool {
     let u = &mut *up;
-    let ConstKeys { linked_process, const_before } = keys;
-    let linked_process = *linked_process;
-    let Rebuild { slots, fresh, flagged, inlining_callers, facts, .. } = rebuild;
+    let ConstKeys { legacy_linked, const_before, .. } = keys;
+    let Rebuild { slots, fresh, flagged, .. } = rebuild;
     let Findings { errs, as_restart, .. } = found;
     // The keys follow the text. What a new run of this text would not link is rebuilt with the
     // edit's slots, by the same walk as const_readers' readers before the commit.
@@ -404,7 +405,7 @@ pub(super) unsafe fn rekey_const_readers(up: *mut Unit, keys: &ConstKeys, rebuil
     if rekeyed {
         let found = crate::cache::rekey_after_const_edit(up, &const_before);
         trace_count("rekey_readers", found.readers.len());
-        if linked_process {
+        if *legacy_linked {
             for d in &found.blind {
                 errs.push(format!("const `{}` changed outside the text the keys are made from (an included file): no key shows its readers in this run's code from the disk cache -- restart the app", def_name(&u.prog, *d)));
                 *as_restart = true;
@@ -416,34 +417,15 @@ pub(super) unsafe fn rekey_const_readers(up: *mut Unit, keys: &ConstKeys, rebuil
         for s in found.readers {
             // an initializer that ran does not run again. Whether it read the edit was asked of its
             // text before the commit (static_of_changed_consts): a key also moves with its fn's names
-            if matches!(&u.fns[s as usize].key, FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::Static && u.statics.get(d).is_some_and(|&a| a != 0)) { continue; }
+            if matches!(u.fns[s as usize].key(), FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::Static && u.statics.get(d).is_some_and(|&a| a != 0)) { continue; }
             if marked.insert(s) { flagged.push(s); }
             if seen.insert(s) {
-                if u.fns[s as usize].compiled { slots.push(s); } else { fresh.push(s); }
+                if u.fns[s as usize].is_compiled() { slots.push(s); } else { fresh.push(s); }
                 work.push(s);
             }
         }
-        while let Some(s) = work.pop() {
-            let mut deps = hosts_of(u, s, &facts);
-            let inl = deps.len();
-            deps.extend(crate::sandbox::twin_of(u, s));
-            deps.extend(crate::ctfe_twin::twin_of(u, s));
-            // (its unverified-mode twin: flagged and walked, built again with `plain`)
-            let plain_twin = u.plain_twin_of(s);
-            deps.extend(plain_twin);
-            for (k, d) in deps.into_iter().enumerate() {
-                if k >= inl && marked.contains(&s) && marked.insert(d) { flagged.push(d); }
-                if !seen.insert(d) { continue; }
-                if Some(d) == plain_twin { work.push(d); continue; }
-                if u.fns[d as usize].compiled {
-                    if k < inl { inlining_callers.push(d); }
-                    slots.push(d);
-                } else {
-                    fresh.push(d);
-                }
-                work.push(d);
-            }
-        }
+        walk_hosts(u, work, rebuild);
+        let Rebuild { slots, fresh, .. } = rebuild;
         // an armed real-time root's code is not replaced under it (as before the commit)
         if let Some(line) = jit::realtime_frozen(u, &slots.iter().chain(fresh.iter()).copied().collect::<Vec<u32>>()) {
             errs.push(line);
@@ -485,7 +467,7 @@ pub(super) unsafe fn expand_aliases(up: *mut Unit, rebuild: &mut Rebuild, retarg
     let stable = |d: DefId| immutable(d) || retained.contains(&d);
     // An exemplar with no aliases yet can still lend its obsolete key to the next cold slot.
     let evict: Vec<_> = u.shape_pool.key_of_phys.keys().copied().filter(|&p| {
-        match &u.fns[p as usize].key {
+        match u.fns[p as usize].key() {
             FnKey::Inst(d, _) => !stable(*d),
             _ => true,
         }
@@ -496,7 +478,7 @@ pub(super) unsafe fn expand_aliases(up: *mut Unit, rebuild: &mut Rebuild, retarg
     if !pure_body { u.shape_pool.watched_plans.clear(); }
     for (&p, aliases) in &u.aliased_by {
         let replaced = seen.contains(&p);
-        if !replaced && matches!(&u.fns[p as usize].key, FnKey::Inst(d, _) if stable(*d)) {
+        if !replaced && matches!(u.fns[p as usize].key(), FnKey::Inst(d, _) if stable(*d)) {
             continue;
         }
         for &l in aliases {
@@ -516,8 +498,8 @@ pub(super) unsafe fn expand_aliases(up: *mut Unit, rebuild: &mut Rebuild, retarg
 fn still_shares(u: &Unit, l: u32, p: u32) -> bool {
     use crate::jit::{drop_plan_id, is_drop_plan_glue};
     use crate::lower::shape::{dtor_glue_key, plan_equiv, shape_key_of};
-    let lk = &u.fns[l as usize].key;
-    let pk = &u.fns[p as usize].key;
+    let lk = u.fns[l as usize].key();
+    let pk = u.fns[p as usize].key();
     let same_plan = |a, b| a == b || plan_equiv(u, a, 0) == plan_equiv(u, b, 0);
     let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (lk, pk) {
         (FnKey::Inst(dl, al), FnKey::Inst(dp, ap)) => {
@@ -559,9 +541,9 @@ pub(super) fn skip_superseded(u: &mut Unit, removed_all: &[DefId], rebuild: &mut
     // would read its frozen body's field indices in a struct's new layout.
     {
         let rebuilt: crate::fxhash::HashSet<u32> = slots.iter().chain(fresh.iter()).copied().collect();
-        let base = |c: u32| match u.fns[c as usize].key { FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => b, _ => c };
-        let superseded = |c: u32| match u.fns[c as usize].key {
-            FnKey::Closure(_, _, p) => u.superseded(c) || (rebuilt.contains(&p) && !lowered_now(u, c)),
+        let base = |c: u32| match *u.fns[c as usize].key() { FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => b, _ => c };
+        let superseded = |c: u32| match *u.fns[base(c) as usize].key() {
+            FnKey::Closure(_, _, p) => u.superseded(base(c)) || (rebuilt.contains(&p) && !lowered_now(u, base(c))),
             _ => false,
         } || in_flight_only(u, base(c), &removed_all);
         let before = slots.len() + fresh.len();

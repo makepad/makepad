@@ -7,9 +7,9 @@
 #      (cache lookups linked + startup image slots placed >= 90% of the baseline warm session's; no more entries
 #      missed as recorded under another key or gone than the baseline warm session (RELAX_WARM_STRICT
 #      ledger); first compiles under a quarter of the cold session's);
-#   3. a change of an RIR pass (libs/relax/codegen version.rs MAX_LOOPS): rebuild. The codegen id changes, the
-#      next session uses no stored code of the old code generator (no lookup linked, no startup image slot; first
-#      compiles at least 3/4 of the cold session's) and the app presents.
+#   3. a correctness epoch bump (libs/relax/compiler/src/cache_epoch.rs CORRECTNESS_EPOCH_COMMON): rebuild.
+#      The codegen id changes, the next session uses no stored code of the old epoch (no lookup linked, no
+#      startup image slot; first compiles at least 3/4 of the cold session's) and the app presents.
 # The edits are restored (and makepad rebuilt) on exit. Run from the workspace root on a pool node (it rebuilds
 # makepad three times; never on the user's Mac). Each session: launch hidden + muted, first present, JIT idle
 # (3 idle `inspect jit` looks in a row), `inspect cache`, quit (SIGTERM).
@@ -24,13 +24,13 @@ BIN=${CARGO_TARGET_DIR:-$PWD/target}/host/makepad
 PACKAGE=${PACKAGE:-makepad-app-calculator,--no-default-features,--features,standalone}
 WAIT=${WAIT:-300}
 DEVHUB=libs/devhub/src/cli.rs
-PASS=libs/relax/codegen/src/version.rs
+EPOCH=libs/relax/compiler/src/cache_epoch.rs
 dir=$(mktemp -d "${TMPDIR:-/tmp}/codegen_id.XXXXXX") || exit 1
-cp "$DEVHUB" "$dir/devhub.orig"; cp "$PASS" "$dir/pass.orig"
+cp "$DEVHUB" "$dir/devhub.orig"; cp "$EPOCH" "$dir/epoch.orig"
 build() { CARGO_INCREMENTAL=0 cargo build --profile host -p makepad-run --bin makepad --bin makepad-launcher -j${CARGO_BUILD_JOBS:-8} > "$dir/build.log" 2>&1 || { tail -20 "$dir/build.log"; echo "codegen_id: FAIL build"; exit 1; }; }
 restore() {
     cmp -s "$dir/devhub.orig" "$DEVHUB" || cp "$dir/devhub.orig" "$DEVHUB"
-    cmp -s "$dir/pass.orig" "$PASS" || { cp "$dir/pass.orig" "$PASS"; build; }
+    cmp -s "$dir/epoch.orig" "$EPOCH" || { cp "$dir/epoch.orig" "$EPOCH"; build; }
 }
 trap restore EXIT
 id() { RELAX_CACHE_FP=1 RELAX_VERBOSE=1 $B check makepad-app-calculator 2>&1 | sed -n 's/.*codegen id \([0-9a-f]*\).*/\1/p' | head -1; }
@@ -87,20 +87,20 @@ l0=$(echo "$warm" | ledger); l=$(echo "$dev" | ledger)
 f0=$(echo "$warm" | first); f1=$(echo "$dev" | first); fc=$(echo "$cold" | first)
 [ -n "$f1" ] && [ $((f1 * 4)) -lt $((fc))  ] || fail="$fail devhub-compiled-like-cold($f1 of cold $fc)"
 cp "$dir/devhub.orig" "$DEVHUB"
-# 3. an RIR pass
-sed 's/^const MAX_LOOPS: usize = 4;/const MAX_LOOPS: usize = 3;/' "$dir/pass.orig" > "$PASS"
-cmp -s "$dir/pass.orig" "$PASS" && fail="$fail pass-edit-not-applied"
+# 3. a correctness epoch bump
+sed 's/^pub const CORRECTNESS_EPOCH_COMMON: u32 = \([0-9][0-9]*\);/pub const CORRECTNESS_EPOCH_COMMON: u32 = 999;/' "$dir/epoch.orig" > "$EPOCH"
+cmp -s "$dir/epoch.orig" "$EPOCH" && fail="$fail epoch-edit-not-applied"
 build
 id2=$(id)
-[ -n "$id2" ] && [ "$id2" != "$id0" ] || fail="$fail codegen-id-unchanged-by-pass-edit"
-cg=$(session after-pass)
-echo "after an RIR pass change: codegen id $id2"; echo "  warm: $cg" | tr '\n' ' '; echo
-echo "$cg" | grep -qx present || fail="$fail pass-not-present"
+[ -n "$id2" ] && [ "$id2" != "$id0" ] || fail="$fail codegen-id-unchanged-by-epoch-bump"
+cg=$(session after-epoch)
+echo "after a correctness epoch bump: codegen id $id2"; echo "  warm: $cg" | tr '\n' ' '; echo
+echo "$cg" | grep -qx present || fail="$fail epoch-not-present"
 h2=$(echo "$cg" | hits "$cg"); f2=$(echo "$cg" | first)
-[ "$h2" = 0 ] || fail="$fail pass-change-reused-old-code($h2 stored fns used)"
-[ -n "$f2" ] && [ $((f2 * 4)) -ge $((fc * 3)) ] || fail="$fail pass-change-not-a-full-compile($f2 of cold $fc)"
+[ "$h2" = 0 ] || fail="$fail epoch-bump-reused-old-code($h2 stored fns used)"
+[ -n "$f2" ] && [ $((f2 * 4)) -ge $((fc * 3)) ] || fail="$fail epoch-bump-not-a-full-compile($f2 of cold $fc)"
 if [ -z "$fail" ]; then
-    echo "codegen_id: OK (devhub change: id kept, stored code used $h1 vs baseline warm $h0, first compiles $f1 vs warm $f0 / cold $fc, key-changed+gone $l vs $l0; pass change: new id, 0 stored fns used, $f2 first compiles)"
+    echo "codegen_id: OK (devhub change: id kept, stored code used $h1 vs baseline warm $h0, first compiles $f1 vs warm $f0 / cold $fc, key-changed+gone $l vs $l0; epoch bump: new id, 0 stored fns used, $f2 first compiles)"
     [ "${KEEP:-0}" = 1 ] || rm -rf "$dir"
 else
     echo "codegen_id: FAIL$fail (logs in $dir)"

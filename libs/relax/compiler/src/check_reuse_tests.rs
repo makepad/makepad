@@ -287,12 +287,15 @@ fn a_dependency_body_edit_checks_only_that_dependency() {
     let warm = check_in_child(&dir, true, &[]);
     assert!(warm.full && warm.hits == 2, "{warm:?}");
     assert_eq!((&warm.diags, warm.code), (&first.diags, first.code));
-    std::fs::write(dir.join("lib.rs"), lib.replace("pub fn f() -> u32 { 1 }", "pub fn f() -> u32 {\n    2\n}")).unwrap();
+    let changed = lib.replace("pub fn f() -> u32 { 1 }", "pub fn f() -> u32 {\n    2\n}")
+        .replace("warned() -> usize { let unused", "warned() -> usize {\n    /* moved */ let unused");
+    std::fs::write(dir.join("lib.rs"), changed).unwrap();
     let (reused, cold) = reused_and_verified(&dir, &[], "a body edit");
     assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 4, 7), "a body edit: {reused:?}, {cold:?}");
     std::fs::write(dir.join("lib.rs"), lib.replace("#[allow(unused_variables)]\n", "")).unwrap();
     let (reused, cold) = reused_and_verified(&dir, &[], "a parent module's attribute removed");
-    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 0, 5), "a parent module's attribute removed: {reused:?}, {cold:?}");
+    // (red/green: the module's body is checked, the others replayed)
+    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 3, 7), "a parent module's attribute removed: {reused:?}, {cold:?}");
     std::fs::remove_dir_all(&dir).unwrap();
     let uses = format!("use std::io::Cursor;\nuse std::sync::*;\n{LIB}pub fn cur_a() -> u64 {{ Cursor::new(Arc::new(1u8)).position() }}\n\
         pub fn cur_b() -> u64 {{ Cursor::new(Arc::new(2u8)).position() }}\n");
@@ -321,7 +324,8 @@ fn a_dependency_body_edit_checks_only_that_dependency() {
     let dir = package("item-uses", &[("lib.rs", lib), ("bin.rs", bin)]);
     let first = check_in_child(&dir, true, &one);
     assert_eq!((first.hits, first.code, first.diags.len()), (0, 0, 1), "{first:?}");
-    let bin = format!("{bin}pub fn g() {{}}\n");
+    // (with a glob import: a change no name shows, so no body verdict of the old interface stands)
+    let bin = format!("{bin}pub fn g() {{}}\nuse std::collections::*;\n");
     std::fs::write(dir.join("bin.rs"), &bin).unwrap();
     let (reused, cold) = reused_and_verified(&dir, &one, "the binary's interface edited");
     // checked: the binary's five bodies, `a` computing `show`'s item text first; verified: those and `show`
@@ -1270,13 +1274,19 @@ impl AppAndDep {
     fn check(&self) -> (i32, String) { self.check_of(false) }
 
     /// `check`, of every workspace crate when `workspace` (`--workspace`).
-    fn check_of(&self, workspace: bool) -> (i32, String) {
+    fn check_of(&self, workspace: bool) -> (i32, String) { self.child(workspace, false) }
+
+    /// `check` in Verify mode: each stored body verdict that stands found as its body's check.
+    fn verify(&self) -> (i32, String) { self.child(false, true) }
+
+    fn child(&self, workspace: bool, verify: bool) -> (i32, String) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         if workspace { command.env(APP_WORKSPACE, "1"); } else { command.env_remove(APP_WORKSPACE); }
+        if verify { command.env("RELAX_CACHE", "verify"); } else { command.env_remove("RELAX_CACHE"); }
         let out = crate::test_child::output(command
             .args(["--exact", "check_reuse_tests::app_check_child", "--nocapture", "--test-threads=1", "--format=terse"])
             .env(APP_CHILD, self.0.join("ws")).env("RELAX_CACHE_DIR", self.0.join("cache"))
-            .env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_CHECK_EAGER"));
+            .env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CHECK_EAGER"));
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
         let code = stderr.lines().find_map(|l| l.strip_prefix("app child exit ")).map(|c| c.parse().unwrap());
@@ -1360,7 +1370,8 @@ fn replayed_bodies(stderr: &str) -> usize {
 /// an edit in a plain fn body of it replays their crate verdict, and beside an edit of their own
 /// their other bodies'. An edit of what their checks can read -- a const fn's body, an exported
 /// macro, a signature, the body behind an `impl Trait` return, a static's value -- checks them
-/// again, and the error each brings is reported.
+/// again (beside an edit of their own: the bodies that read it), and the error each brings is
+/// reported.
 #[test]
 fn an_unchecked_dependency_is_keyed_by_its_interface() {
     if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() || std::env::var_os(APP_CHILD).is_some() || std::env::var_os(TARGET_CHILD).is_some() { return; }
@@ -1399,10 +1410,13 @@ fn an_unchecked_dependency_is_keyed_by_its_interface() {
         ws.write("dep/lib.rs", &dep.replace(old, new));
         let r = ws.check();
         assert!(r.0 != 0 && r.1.contains(code) && unchanged_crates(&r.1) == 0, "{what}: the app is checked again and {code} reported: {}", r.1);
-        // (with an edit of the app's too: no body verdict of the old interface stands)
+        // (with an edit of the app's too: of the body verdicts of the old interface, those of the
+        // bodies that name nothing it changed stand -- red/green -- each as its body's check)
         ws.write("ws/app/lib.rs", &app(3));
+        let v = ws.verify();
+        assert!(v.1.contains(" stored body verdicts verified, 0 differ"), "{what}, with an app edit: a verdict that stands differs from its body's check: {}", v.1);
         let r = ws.check();
-        assert!(r.0 != 0 && r.1.contains(code) && replayed_bodies(&r.1) == 0, "{what}, with an app edit: {}", r.1);
+        assert!(r.0 != 0 && r.1.contains(code), "{what}, with an app edit: {}", r.1);
         ws.write("ws/app/lib.rs", &app(2));
         ws.write("dep/lib.rs", dep);
         let r = ws.check();
@@ -2513,7 +2527,7 @@ fn incr2c_fresh_crate_hitting_iface_cache_materializes_digests_for_body_base() {
     let mut fresh = ws.reuse(&prog, &crates, Mode::ReadOnly);
     assert!(!fresh.is_hit(mid) && files.iter().all(|&f| fresh.digest(f).is_none()), "fresh mid hit its interface");
     let mut oracle = ws.reuse(&prog, &crates, Mode::Verify);
-    assert_eq!(fresh.body_base(&prog, mid).unwrap(), oracle.body_base(&prog, mid).unwrap());
+    assert_eq!(fresh.body_base(&prog, mid).unwrap().key, oracle.body_base(&prog, mid).unwrap().key);
     for &f in files {
         let (got, expected) = (fresh.digest(f).unwrap(), oracle.digest(f).unwrap());
         assert_eq!(got.hole_spans(), expected.hole_spans());

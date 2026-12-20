@@ -10,6 +10,13 @@ use crate::types::fold::{TypeFolder, super_fold_ty};
 use relax_front::assoc::ImplTraitInTraitData;
 impl Tcx {
     pub fn type_of(&self, prog: &Program, def: DefId) -> Result<TyId, NoSolution> {
+        if self.codedb.is_some() {
+            return self.try_type_of(prog, def).expect("type metadata").ok_or(NoSolution);
+        }
+        self.local_type_of(prog, def)
+    }
+
+    pub(crate) fn local_type_of(&self, prog: &Program, def: DefId) -> Result<TyId, NoSolution> {
         match prog.impl_trait_in_trait_data.get(&def) {
             Some(ImplTraitInTraitData::Impl { fn_def_id }) => {
                 let values = self.collect_return_position_impl_trait_in_trait_tys(prog, *fn_def_id)?;
@@ -180,8 +187,9 @@ impl TypeFolder for RemapHiddenTyRegions {
     }
 }
 impl eval_ctxt::EvalCtxt<'_, '_> {
-    pub(super) fn type_of(&self, def: DefId, args: &[GenericArg]) -> Result<TyId, NoSolution> {
-        let ty = self.delegate.tcx.type_of(self.solver.prog, def)?;
+    pub(super) fn type_of(&mut self, def: DefId, args: &[GenericArg]) -> Result<TyId, NoSolution> {
+        let ty = self.delegate.tcx.try_type_of(self.solver.prog, def)
+            .map_err(|e| self.solver.read_failed(e))?.ok_or(NoSolution)?;
         Ok(self.delegate.tcx.instantiate_ty(self.solver.prog, def, args, ty))
     }
 }

@@ -9,6 +9,37 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 type Build = Result<(Func, Vec<(u32, usize)>), String>;
+type Optimize<'a> = dyn FnMut(&mut Func, &dyn Fn(u32) -> bool) -> Result<Vec<(u32, usize)>, String> + 'a;
+
+// Use a candidate's own answers, never facts inferred from its caller.
+// Unbuilt and recursive callees have no optimistic seed.
+fn proven(body: &Func) -> bool {
+    !relax_codegen::opt::body_may_unwind(body, &|callee| {
+        body.nounwind_inputs.iter().find(|f| f.0 == callee).is_some_and(|f| f.1)
+    })
+}
+
+fn collect(mut f: Func, resolve: &dyn Fn(u32) -> bool, build: &mut Optimize<'_>) -> Build {
+    let used = RefCell::new(crate::fxhash::HashMap::default());
+    let answer = |callee| *used.borrow_mut().entry(callee).or_insert_with(|| resolve(callee));
+    let inlined = build(&mut f, &answer)?;
+    // The resident recorder and cross-prewarmer publish the same facts
+    // about the resulting body, including surviving out-of-line calls.
+    relax_codegen::opt::body_may_unwind(&f, &answer);
+    f.nounwind_inputs = used.into_inner().into_iter().collect();
+    f.nounwind_inputs.sort_unstable();
+    Ok((f, inlined))
+}
+
+/// A sealed precompile has one immutable, bounded snapshot and persists the
+/// answers directly in the certificate. No incremental graph outlives this call.
+pub(crate) fn optimize_snapshot(f: Func, candidates: &[(u32, Arc<Func>, u8)], build: &mut Optimize<'_>) -> Build {
+    // A caller already on the stack can take a guard's slow call into
+    // the replacement after an edit. That version may unwind.
+    let answer = |slot| candidates.iter().find(|c| c.0 == slot)
+        .is_some_and(|c| c.1.patch_flag.is_none() && proven(&c.1));
+    collect(f, &answer, build)
+}
 
 fn slot_fp(slot: &u32) -> Fingerprint { Fingerprint::from_bytes(&slot.to_le_bytes()) }
 fn bool_fp(value: &bool) -> Fingerprint { Fingerprint::from_bytes(&[*value as u8]) }
@@ -90,33 +121,18 @@ impl QueryCx {
             let body = &self.bodies[key].1;
             self.engine.input(1, key as u32)?;
             self.engine.input(2, key as u32)?;
-            // Use this body's own build answers, never answers derived from its caller's
-            // snapshot. Unbuilt/recursive callees were recorded as false in that build.
             // Rust's unwind ABI defaults to may-unwind without rustc_nounwind:
             // rustc_middle/src/ty/layout.rs:1238,1300. No optimistic cycle seed.
-            Ok(!relax_codegen::opt::body_may_unwind(body, &|callee| {
-                body.nounwind_inputs.iter().find(|f| f.0 == callee).is_some_and(|f| f.1)
-            }))
+            Ok(proven(body))
         }, &|id| self.force(id)))
     }
 
     /// The optimizer receives a query oracle explicitly. Afterwards the caller's input
     /// query reads the same immutable answers, retaining caller -> callee dependency edges.
     /// Q6's full RIR query will consume this input query; cache.rs persists its result now.
-    pub(crate) fn optimize(mut self, slot: u32, mut f: Func, build: &mut dyn FnMut(&mut Func, &dyn Fn(u32) -> bool) -> Result<Vec<(u32, usize)>, String>) -> Build {
-        let used = RefCell::new(crate::fxhash::HashMap::default());
-        let answer = |callee| {
-            let value = self.get(callee).expect("nounwind query");
-            used.borrow_mut().insert(callee, value);
-            value
-        };
-        let inlined = build(&mut f, &answer)?;
-        // Capture the answers needed when this body later becomes a callee input.
-        relax_codegen::opt::body_may_unwind(&f, &answer);
-        let mut requested = Vec::new();
-        for fact in used.into_inner() { requested.push(fact); }
-        requested.sort_unstable();
-        f.nounwind_inputs = self.build_inputs(slot, &requested);
+    pub(crate) fn optimize(mut self, slot: u32, f: Func, build: &mut Optimize<'_>) -> Build {
+        let (mut f, inlined) = collect(f, &|callee| self.get(callee).expect("nounwind query"), build)?;
+        f.nounwind_inputs = self.build_inputs(slot, &f.nounwind_inputs);
         Ok((f, inlined))
     }
 
@@ -208,16 +224,37 @@ mod tests {
         for known in [false, true] {
             let candidates = if known { vec![(1, Arc::new(body(&[])), 0)] } else { vec![] };
             let q = QueryCx::new(&candidates);
-            let (out, _) = q.optimize(0, f.clone(), &mut |out, nounwind| {
+            let mut optimize = |out: &mut Func, nounwind: &dyn Fn(u32) -> bool| {
                 relax_codegen::opt::demote_invokes(out, nounwind);
                 // Repeated consultation must be deduplicated.
                 assert_eq!(nounwind(1), known);
                 assert!(!nounwind(77));
                 Ok(vec![])
-            }).unwrap();
+            };
+            let (out, _) = q.optimize(0, f.clone(), &mut optimize).unwrap();
+            let (sealed, _) = optimize_snapshot(f.clone(), &candidates, &mut optimize).unwrap();
             assert_eq!(matches!(out.blocks[0].term, Term::Jump(1)), known);
             assert_eq!(out.nounwind_inputs, vec![(1, known), (77, false)]);
+            assert_eq!(matches!(sealed.blocks[0].term, Term::Jump(1)), known);
+            assert_eq!(sealed.nounwind_inputs, out.nounwind_inputs);
         }
+        let mut live = body(&[]);
+        live.patch_flag = Some(relax_backend::rir::Sym::new(1));
+        let (sealed, _) = optimize_snapshot(f, &[(1, Arc::new(live), 0)], &mut |out, nounwind| {
+            relax_codegen::opt::demote_invokes(out, nounwind);
+            Ok(vec![])
+        }).unwrap();
+        assert!(matches!(sealed.blocks[0].term, Term::Invoke(1, 2)));
+        assert!(sealed.nounwind_inputs.contains(&(1, false)));
+    }
+
+    #[test]
+    fn sealed_body_records_optimizer_and_remaining_call_inputs() {
+        let (out, _) = optimize_snapshot(body(&[7]), &[], &mut |_, read| {
+            assert!(!read(8));
+            Ok(vec![])
+        }).unwrap();
+        assert_eq!(out.nounwind_inputs, [(7, false), (8, false)]);
     }
 
     #[test]

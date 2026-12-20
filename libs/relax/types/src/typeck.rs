@@ -660,6 +660,51 @@ pub struct Fcx<'a> {
     diverging: Vec<TyId>,
 }
 
+/// Check a recollected owner before handing the private front to lowering.
+/// A deferred lookup or a changed candidate universe is not a negative answer.
+/// A lookup that missed in a module the private selection skipped is one only
+/// when `settled` shows that loading that module could not bind the name: the
+/// demand front answers from its generation's record of every module's scope.
+/// A shim the backend synthesizes from the owner's declaration (e.g. the
+/// `FnMut::call_mut` of a fn item) has no body of its own to check.
+pub fn check_demand_owner(prog: &Program, tcx: &Tcx, def: DefId, body: bool, settled: &dyn Fn(u32, &str) -> bool)
+    -> Result<(), String> {
+    let epoch = tcx.candidate_universe();
+    if epoch.map(|e| e.root) != prog.codedb_generation() { return Err("mismatched CodeDB generations".into()); }
+    let Some(row) = prog.definition(def).map_err(|e| format!("missing demand owner: {e:?}"))? else {
+        return Err("missing demand owner".into());
+    };
+    if !prog.has_def(def) || body && !prog.fn_has_body(row.file.instance, prog.def(def).item) {
+        return Err("demand owner has no collected body".into());
+    }
+    let mark = crate::program::missing_mark();
+    tcx.try_fn_sig(prog, def).map_err(|e| format!("unavailable demand signature: {e:?}"))?
+        .ok_or("missing demand signature")?;
+    if let Some(error) = tcx.signature_errors(prog, def).first() { return Err(error.clone()); }
+    let mut misses = Vec::new();
+    if body {
+        let body = tcx.typeck(prog, def);
+        if let Some(error) = body.errors.first() { return Err(error.clone()); }
+        misses.extend(body.deferred_misses.iter().cloned());
+    }
+    if tcx.candidate_universe() != epoch {
+        return Err(format!("changed demand candidate universe for {}", prog.def_path(def)));
+    }
+    misses.extend(crate::program::missing_since(mark));
+    if let Some((m, name)) = misses.iter().find(|(m, name)| !settled(*m, name)) {
+        let module = prog.mods.get(*m as usize).map_or_else(|| format!("module {m}"), |md| prog.def_path(md.def));
+        let what = if name.is_empty() { "a deferred import".to_owned() } else { format!("`{name}`") };
+        return Err(format!("incomplete demand declarations for {}: {what} may be bound in unloaded {module}", prog.def_path(def)));
+    }
+    Ok(())
+}
+
+/// Check a recollected body-owning function before handing the private front
+/// to lowering, settling no miss.
+pub fn check_demand_body(prog: &Program, tcx: &Tcx, def: DefId) -> Result<(), String> {
+    check_demand_owner(prog, tcx, def, true, &|_, _| false)
+}
+
 /// Codegen shares identity bodies; lowering erases regions and normalizes on use,
 /// as rustc_codegen_ssa::mir::FunctionCx::monomorphize does. Analysis consumers
 /// requesting fully normalized tables use instantiate_body instead.
@@ -680,6 +725,12 @@ pub fn try_codegen_body(prog: &Program, tcx: &Tcx, def: DefId, args: &[TyId]) ->
     let _cost_typeck = relax_codegen::fncost::phase(1);
     let _mem = crate::memstat::tag(crate::memstat::Tag::Typeck);
     let body = tcx.typeck(prog, def);
+    try_codegen_from_checked(prog, tcx, def, body, args)
+}
+
+/// A front that already holds this epoch's identity body can substitute
+/// directly. It still goes through the same fallible codegen normalization.
+pub fn try_codegen_from_checked(prog: &Program, tcx: &Tcx, def: DefId, body: std::sync::Arc<Body>, args: &[TyId]) -> Option<std::sync::Arc<Body>> {
     // an instance with the wrong number of type/const arguments (`fn main<T>()`, E0131) has no
     // body to monomorphize (instantiating it trips complete_args' assertion)
     if *body.args != *args && args.len() != tcx.generic_indices_of(prog, def).types_consts.len() {
@@ -807,10 +858,12 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
     };
     // (the body's own lifetimes: a lazily parsed body's are resolved with it, not its signature)
     let env = tcx.item_env_for_body(prog, def);
-    let sig = match tcx.fn_sig(prog, def) {
-        Some(s) => s.clone(),
-        None => FnSigT::empty(tcx.tys.unit),
-    };
+    // Initializers, including anonymous array lengths, have a declared
+    // type but no function signature to fetch from CodeDB.
+    let sig = match d.kind {
+        DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst => None,
+        _ => tcx.fn_sig(prog, def),
+    }.cloned().unwrap_or_else(|| FnSigT::empty(tcx.tys.unit));
     let n_expr1 = ranges[1] - ranges[0];
     let n_pat1 = ranges[3] - ranges[2];
     let n_expr = (n_expr1 + ranges2.map_or(0, |r| r[1] - r[0])) as usize;
@@ -907,7 +960,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         await_count: 0,
         cur_binop: 0,
         keep_literal_vars: true,
-        keep_user_types: crate::borrowck::event::user_types_wanted(prog, prog.def(def).krate),
+        keep_user_types: tcx.force_user_types || crate::borrowck::event::user_types_wanted(prog, prog.def(def).krate),
         diverging: Vec::new(),
         deferred_dyn: Vec::new(),
         deferred_casts: Vec::new(),
@@ -8129,6 +8182,9 @@ impl<'a> Fcx<'a> {
             if matches!(self.tcx.tys.const_kind(count), crate::consts::ConstKind::Error) || self.tcx.tys.has_error(self.tcx.tys.intern(TyKind::Const(count))) { continue; }
             todo.push((et, count));
         }
+        // A lookup into a deferred marker module is itself a demand. Only
+        // repetitions with an element to check need the Copy language item.
+        if todo.is_empty() { return; }
         let Some(td) = self.lang_item(&["marker", "Copy"]) else { return };
         // checks.rs:164-185: a value count of 0 or 1 copies nothing; a parameter or an
         // unevaluated (rigid) count may be > 1 after monomorphization

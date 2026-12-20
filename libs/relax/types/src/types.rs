@@ -156,6 +156,14 @@ impl Default for Regions {
     }
 }
 impl Regions {
+    /// Common variables have direct IDs in `Preinterned`. Append them in image
+    /// order without also entering them in the general hash index.
+    fn preintern(&mut self, ids: &mut [RegionId], kind: impl Fn(u32) -> RegionKind + Sync) {
+        let start = self.kinds.len();
+        self.kinds.extend_par(ids.len(), 1, |i| kind((i - start) as u32));
+        for (i, id) in ids.iter_mut().enumerate() { *id = RegionId((start + i + 1) as u32); }
+    }
+
     /// A restored image's entries (ids follow their order); the maps are built on first use.
     pub(crate) fn restored(kinds: Vec<RegionKind>, args: Vec<List<RegionId>>) -> Self {
         let r = Regions::default();
@@ -583,16 +591,14 @@ impl Types {
         t.f32_ = t.intern(TyKind::Float(Prim::F32));
         t.f64_ = t.intern(TyKind::Float(Prim::F64));
         t.str_ref = t.intern(TyKind::Ref(false, t.str_, crate::types::RegionId::ERASED));
-        let mut pre = Box::new(Preinterned::EMPTY);
-        for (v, id) in pre.ty_vars.iter_mut().enumerate() { *id = t.intern_kind(TyKind::Infer(v as u32)); }
-        for (d, row) in pre.anon_bound_tys.iter_mut().enumerate() {
-            for (v, id) in row.iter_mut().enumerate() { *id = t.intern_kind(TyKind::Bound(d as u32, BoundTy { var: BoundVar(v as u32), kind: BoundTyKind::Anon })); }
+        t.pre.ty_vars = std::array::from_fn(|v| t.intern_kind(TyKind::Infer(v as u32)));
+        t.pre.anon_bound_tys = std::array::from_fn(|d| std::array::from_fn(|v| {
+            t.intern_kind(TyKind::Bound(d as u32, BoundTy { var: BoundVar(v as u32), kind: BoundTyKind::Anon }))
+        }));
+        t.regions.preintern(&mut t.pre.re_vars, RegionKind::ReVar);
+        for (d, row) in t.pre.anon_re_bounds.iter_mut().enumerate() {
+            t.regions.preintern(row, |v| RegionKind::ReBound(d as u32, BoundVar(v)));
         }
-        for (v, id) in pre.re_vars.iter_mut().enumerate() { *id = t.intern_region_kind(RegionKind::ReVar(v as u32)); }
-        for (d, row) in pre.anon_re_bounds.iter_mut().enumerate() {
-            for (v, id) in row.iter_mut().enumerate() { *id = t.intern_region_kind(RegionKind::ReBound(d as u32, BoundVar(v as u32))); }
-        }
-        t.pre = pre;
         t
     }
 
@@ -1443,6 +1449,33 @@ impl Types {
 #[cfg(test)]
 mod region_tests {
     use super::*;
+
+    #[test]
+    fn preinterned_regions_keep_their_ids_outside_the_index() {
+        let tys = Types::new();
+        assert!(tys.preinterned_hold());
+        let count = PRE_RE_VARS + PRE_BOUND_DEPTHS * PRE_BOUND_VARS;
+        assert_eq!(tys.regions.kinds.len(), count);
+        let bounds = (0..PRE_BOUND_DEPTHS as u32).flat_map(|d| {
+            (0..PRE_BOUND_VARS as u32).map(move |v| RegionKind::ReBound(d, BoundVar(v)))
+        });
+        let expected = (0..PRE_RE_VARS as u32).map(RegionKind::ReVar).chain(bounds);
+        for (i, kind) in expected.enumerate() {
+            let id = RegionId(i as u32 + 1);
+            assert_eq!(tys.region_kind(id), kind);
+            assert_eq!(tys.intern_region(kind), id);
+        }
+        assert_eq!(tys.regions.ids.count(), 0);
+        for (i, kind) in [RegionKind::ReVar(PRE_RE_VARS as u32),
+            RegionKind::ReBound(PRE_BOUND_DEPTHS as u32, BoundVar(0)),
+            RegionKind::ReBound(0, BoundVar(PRE_BOUND_VARS as u32))].into_iter().enumerate() {
+            let id = RegionId((count + i + 1) as u32);
+            assert_eq!(tys.intern_region(kind), id);
+            assert_eq!(tys.intern_region(kind), id);
+            assert_eq!(tys.region_kind(id), kind);
+        }
+        assert_eq!(tys.regions.ids.count(), 3);
+    }
 
     // A1 source typeck only creates erased regions, so UI tests cannot exercise
     // non-erased interning, erasure or preservation through structural folders.

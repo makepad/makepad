@@ -27,6 +27,8 @@ pub mod macro_check;
 pub mod preload;
 pub mod crate_image;
 pub mod collected;
+#[path = "codedb_reader.rs"]
+pub mod codedb_front;
 pub mod builtins;
 pub mod crates;
 pub mod unitgraph;
@@ -54,8 +56,8 @@ pub mod target_features;
 pub mod feature_tables;
 pub mod features;
 
-// This crate's source stamp (build.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub unsafe fn reset_statics() {

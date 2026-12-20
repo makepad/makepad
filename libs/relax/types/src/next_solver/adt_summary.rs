@@ -426,7 +426,7 @@ fn evaluate(cx: Context<'_>, memo: &mut Memo, ty: TyId, tr: DefId, remaining: u1
 
 pub(super) fn adt_trait_fast_eval(tcx: &Tcx, prog: &Program, tr: DefId, ty: TyId, depth_budget: usize, record_deps: bool) -> Option<usize> {
     let cx = Context { tcx, prog, record: record_deps };
-    if in_verifier() || !ground(tcx, ty) || tcx.is_coroutine(ty) || !cx.tracked(tr) { return None; }
+    if tcx.codedb.is_some() || in_verifier() || !ground(tcx, ty) || tcx.is_coroutine(ty) || !cx.tracked(tr) { return None; }
     let limit = depth_budget.min(usize::from(MAX_SUMMARY_DEPTH)) as u16;
     evaluate(cx, &mut Memo::default(), ty, tr, limit).ok().map(usize::from)
 }

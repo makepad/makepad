@@ -102,6 +102,8 @@ fn xcrate_pgo_diff_matches_rustc_and_speeds_hot_loop() {
     let (helper_path, app_path) = (write("pgo_helper.rs", helper_source()), write("pgo_app.rs", app_source()));
     let mut session = crate::Session::default();
     session.options.tyck_ahead = false;
+    // (the counted tier is opt-in: RELAX_PGO=1)
+    session.options.pgo = true;
     if !lifts {
         session.options.opt.push("-pgo-xcrate".into());
     }
@@ -151,10 +153,10 @@ fn xcrate_pgo_diff_matches_rustc_and_speeds_hot_loop() {
     }
     for (slot, name) in [(hot, "hot_loop"), (cold, "cold_setup")] {
         assert!(unsafe { compile_tier1(up, slot) }, "{case}: {name} gets O3 code");
-        assert!(u.fns[slot as usize].o3.load(Ordering::Relaxed), "{case}: {name} runs O3 code");
+        assert!(u.fns[slot as usize].is_o3(Ordering::Relaxed), "{case}: {name} runs O3 code");
     }
     run("O3 code");
-    let took = |caller: u32| u.fns[kernel_slot as usize].history().inlined_into.contains(&caller);
+    let took = |caller: u32| u.copies_of(kernel_slot).contains(&caller);
     let lifted = u.stats.inline_rules[relax_codegen::opt::RULE_XCRATE_PGO];
     let rules = || relax_codegen::opt::RULE_NAMES.iter().zip(u.stats.inline_rules).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ");
     assert!(!took(cold), "{case}: cold_setup's {SETUP_CALLS} straight-line sites stay calls ({})", rules());

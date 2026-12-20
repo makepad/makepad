@@ -132,7 +132,8 @@ fn ring() -> Option<&'static Ring> {
     // a ring is process state (the owner records on its own thread too)
     let _k = crate::zone_alloc::kept();
     let r: &'static Ring = Box::leak(Box::new(Ring {
-        recs: (0..RING).map(|_| std::cell::UnsafeCell::new(Rec { t: 0, kind: 0, label_len: 0, label: 0, a: 0, b: 0 })).collect(),
+        // SAFETY: Rec contains only integers. A zero kind marks unused storage.
+        recs: unsafe { Box::<[std::cell::UnsafeCell<Rec>]>::new_zeroed_slice(RING).assume_init() },
         next: AtomicUsize::new(0),
         os_id: super::threads::self_os_id(),
         handle: crate::waits::me(),

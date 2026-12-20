@@ -76,7 +76,7 @@ impl std::fmt::Debug for RollbackRestart {
 /// (kept_old) or a forwarder `g` installed.
 pub(super) fn superseded_by(u: &Unit, g: u32) -> Option<u32> {
     let kept = u.kept_old.iter().filter(|(_, e)| e.0 == g).map(|(&s, _)| s).min();
-    kept.or_else(|| (0..u.fns.len() as u32).find(|&s| u.fns[s as usize].patch_gen == g && u.forward_of(s).is_some()))
+    kept.or_else(|| (0..u.fns.len() as u32).find(|&s| u.fns[s as usize].patch_gen() == g && u.forward_of(s).is_some()))
 }
 
 /// Rolls back an installed patch group (a panic or fault in its code, M7): the slots return
@@ -89,6 +89,7 @@ pub(super) fn superseded_by(u: &Unit, g: u32) -> Option<u32> {
 pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<String>, RollbackRestart> {
     crate::owner::call(crate::owner::Class::Program, || {
         let u = &mut *up;
+        u.fold_linked_copies();
         if let Some(&later) = u.layout_groups.iter().find(|&&l| l > undo.group) {
             if let Some(s) = superseded_by(u, undo.group) {
                 let why = format!(
@@ -117,21 +118,21 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
         if u.kept_old.values().any(|e| e.0 == group) {
             let back: crate::fxhash::HashSet<u32> = ids.iter().copied().collect();
             let fns = &u.fns;
-            u.kept_old.retain(|&s, e| !(e.0 == group && matches!(fns[s as usize].key, FnKey::Closure(_, _, p) if back.contains(&p))));
-            crate::zone_alloc::kept_with(|| u.kept_at = u.kept_old.keys().filter_map(|&s| match fns[s as usize].key { FnKey::Closure(f, e, _) => Some((f, e)), _ => None }).collect());
+            u.kept_old.retain(|&s, e| !(e.0 == group && matches!(*fns[s as usize].key(), FnKey::Closure(_, _, p) if back.contains(&p))));
+            crate::zone_alloc::kept_with(|| u.kept_at = u.kept_old.keys().filter_map(|&s| match *fns[s as usize].key() { FnKey::Closure(f, e, _) => Some((f, e)), _ => None }).collect());
         }
         // code built after the patch that inlined its bodies is in its group (invalid::group_of);
         // RIR built meanwhile that took them in and has no code yet is dropped (built anew from
         // the restored source)
         for &id in &ids {
-            for d in u.fns[id as usize].history().inlined_into.clone() {
-                if !u.fns[d as usize].compiled {
-                    u.fns[d as usize].rir = None;
+            for d in u.copies_of(id).into_owned() {
+                if !u.fns[d as usize].is_compiled() {
+                    u.fns[d as usize].meta_mut().rir = None;
                 }
             }
         }
         crate::invalid::invalidate(u, |g| g.gen() == group, group, "invalidated code", None, &format!("patch gen {} rolled back: {}", group, why));
-        let names = ids.iter().map(|id| u.fns[*id as usize].name.to_string()).collect();
+        let names = ids.iter().map(|id| u.fns[*id as usize].name().to_string()).collect();
         {
             let fw = jit::front_write();
             u.tcx.collect_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -174,12 +175,12 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
         u.const_failed.extend(undo.const_failed);
         // RIR built from the rolled-back text (inlining sources) is dropped
         for id in std::mem::take(&mut u.reload_specs) {
-            u.fns[id as usize].spec = None;
+            u.fns[id as usize].meta_mut().spec = None;
         }
         for &(_, n) in &undo.versions {
             for f in u.fns.iter_mut() {
-                if f.rir.as_ref().map_or(false, |r| r.file == n) {
-                    f.rir = None;
+                if f.meta().rir.as_ref().map_or(false, |r| r.file == n) {
+                    f.meta_mut().rir = None;
                 }
             }
         }
@@ -193,7 +194,7 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
         }
         for &(l, p) in &undo.detached_aliases {
             let (lf, pf) = (&u.fns[l as usize], &u.fns[p as usize]);
-            if lf.alias_of.is_none() && !lf.compiled && pf.compiled && pf.alias_of.is_none() && pf.build_err.is_none() && pf.code_len > 0 && u.forward_of(p).is_none() && pf.patch_gen < undo.group && crate::stale::lookup(pf.code).is_none() {
+            if lf.alias_of().is_none() && !lf.is_compiled() && pf.is_compiled() && pf.alias_of().is_none() && pf.meta().build_err.is_none() && pf.code_len > 0 && u.forward_of(p).is_none() && pf.patch_gen() < undo.group && crate::stale::lookup(pf.code).is_none() {
                 u.attach_alias(l, p);
             }
         }

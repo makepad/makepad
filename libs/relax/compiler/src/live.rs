@@ -218,7 +218,7 @@ pub fn cmd_live(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
                 let mut best_gen = 0;
                 for pc in &p.frames {
                     if let Some(id) = u.find_fn(*pc) {
-                        best_gen = best_gen.max(u.fns[id as usize].patch_gen);
+                        best_gen = best_gen.max(u.fns[id as usize].patch_gen());
                     }
                 }
                 best_gen

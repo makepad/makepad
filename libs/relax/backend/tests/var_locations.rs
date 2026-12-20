@@ -41,7 +41,7 @@ fn alloc(f: &Func, loc: Vec<Loc>) -> Alloc {
         block_end.push(pos);
     }
     let n = f.vregs.len();
-    Alloc { loc, used_callee_int: CALLEE.to_vec(), used_callee_flt: Vec::new(), spill_bytes: 256, block_start, block_end, saves: Default::default(), start: vec![0; n], end: vec![0; n], uses: vec![0; n], remat: vec![Remat::No; n], windows: Vec::new(), chained: Vec::new(), save_skip: Default::default(), restore_skip: Default::default(), store_skip: Default::default(), exit_stores: Default::default(), entry_saves: Default::default() }
+    Alloc { loc, used_callee_int: CALLEE.to_vec(), used_callee_flt: Vec::new(), spill_bytes: 256, block_start, block_end, saves: Default::default(), start: vec![0; n], end: vec![0; n], uses: vec![0; n], remat: vec![Remat::No; n], windows: Vec::new(), chained: Vec::new(), save_skip: Default::default(), restore_skip: Default::default(), store_skip: Default::default(), exit_stores: Default::default(), entry_saves: Default::default(), copy_reg: Default::default() }
 }
 
 fn name(f: &mut Func, local: u32, v: VReg) {

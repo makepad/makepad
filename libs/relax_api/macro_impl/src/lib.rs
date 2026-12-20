@@ -7,7 +7,18 @@ use makepad_micro_proc_macro::proc_macro::{Delimiter, Group, Spacing, TokenStrea
 use makepad_micro_proc_macro::TokenBuilder;
 use std::collections::BTreeMap;
 
+pub mod effects;
 pub mod hints;
+
+/// Check the exact same arguments that Relax reads and return the input unchanged.
+pub fn effect_impl(name: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
+    let tokens: Vec<_> = attr.into_iter().map(|t| t.to_string()).collect();
+    let args: Vec<_> = tokens.iter().map(String::as_str).collect();
+    if let Err(e) = effects::parse_effect_attr(name, &args) {
+        panic!("#[relax_api::effect::{name}]: {e}");
+    }
+    item
+}
 
 /// A hint attribute, `name` the attribute's own: the marked item as written. Arguments
 /// [`hints::parse_relax_hint_attr`] refuses panic, which the compiler reports as the attribute's
@@ -61,13 +72,11 @@ fn loader_arg(ts: &[TokenTree]) -> Result<Option<String>, String> {
 
 /// The entry of an item the loader keeps to itself (`#[relax_api(loader = "..")]`): its key and
 /// the text JIT code's error at a call, fn pointer or read of it gives. `cfg`: the item's own.
-fn loader_code(id: u64, key: &str, text: &str, cfg: &[String]) -> String {
+fn loader_code(id: u64, key: Key, text: &str, cfg: &[String]) -> String {
     let own = if cfg.is_empty() { String::new() } else { format!("#[cfg(all({}))]", cfg.join(", ")) };
-    format!(
-        "{CFG} {own} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_l{id:016x}: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::LOADER, run: false, module: module_path!(), key: {key}, sig: {{ fn s() -> &'static str {{ {text} }} s }},
-  shim: None, slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }};"
-    )
+    let entry = entry_code(&format!("__relax_api_l{id:016x}"), key, &format!("::relax_api::EntryName::Literal({text})"),
+        "kind: ::relax_api::LOADER, run: false, shim: None, slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None");
+    format!("{CFG} {own} {entry}")
 }
 
 fn idents(ts: &TokenStream) -> Vec<String> {
@@ -456,16 +465,49 @@ fn call_path(o: &Owner, name: &str) -> String {
 /// method as `<T as Trait>::m` and a free fn by its path, which Relax prints the same way; an
 /// inherent method it prints by where the impl sits (`m::<impl T>::f`, or `T<'_>::f` when the
 /// impl is in T's module), so that one is `<T>::f` with T as `type_name` prints it.
-fn key_code(o: &Owner, name: &str) -> String {
+fn key_code(o: &Owner, name: &str) -> Key {
     if !o.self_ty.is_empty() && o.trait_.is_none() {
         let ty = text(&o.self_ty, Some("'_"));
-        return format!("{{ fn k() -> &'static str {{ static K: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new(); K.get_or_init(|| format!(\"<{{}}>::{name}\", ::core::any::type_name::<{ty}>())) }} k }}");
+        return Key::Inherent(type_name(&ty), name.into());
     }
-    format!("{{ fn k() -> &'static str {{ ::core::any::type_name_of_val(&{}) }} k }}", call_path(o, name))
+    Key::Exact(format!("::relax_api::const_type_name_of_val(&{})", call_path(o, name)))
 }
 
 const CFG: &str = "#[cfg(feature = \"host-shims\")]";
 const SECTION: &str = "#[used] #[cfg_attr(target_vendor = \"apple\", link_section = \"__DATA,__relax_api\")] #[cfg_attr(all(not(target_vendor = \"apple\"), not(windows)), link_section = \"relax_api\")] #[cfg_attr(windows, link_section = \".relaxapi$m\")]";
+const EMPTY: &str = "::relax_api::EntryName::Literal(\"\")";
+
+enum Key {
+    Exact(String),
+    Inherent(String, String),
+    StaticMarker(String, String),
+}
+
+fn type_name(ty: &str) -> String {
+    format!("::relax_api::EntryName::Type(::core::any::type_name::<{ty}>)")
+}
+
+/// One spelling of each key and signature for both the linked table and the ELF reader.
+fn entry_code(name: &str, key: Key, sig: &str, fields: &str) -> String {
+    let (fmt, a, b) = match key {
+        Key::Exact(a) => ("Exact", a, String::new()),
+        Key::Inherent(a, b) => ("Inherent", a, b),
+        Key::StaticMarker(a, b) => ("StaticMarker", a, b),
+    };
+    let read = if b.is_empty() {
+        "__RELAX_API_META.key_text()"
+    } else {
+        "static K: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
+         K.get_or_init(|| __RELAX_API_META.format_key().into_owned()).as_str()"
+    };
+    format!("{SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static {name}: ::relax_api::Entry = {{
+    #[cfg_attr(target_os = \"linux\", used, link_section = \"relax_api_meta\")]
+    static __RELAX_API_META: ::relax_api::EntryMetadata = ::relax_api::EntryMetadata::new(&{name}, ::relax_api::KeyFormat::{fmt}, {a}, {b:?}, {sig});
+    fn __relax_api_key() -> &'static str {{ {read} }}
+    fn __relax_api_sig() -> &'static str {{ __RELAX_API_META.signature() }}
+    ::relax_api::Entry {{ module: module_path!(), key: __relax_api_key, sig: __relax_api_sig, {fields} }}
+}};")
+}
 
 /// Payload spelling -> the cfg predicates of each occurrence in this marked item.
 type OptionSpellings = BTreeMap<String, Vec<String>>;
@@ -553,19 +595,17 @@ fn collect_options(toks: &[TokenTree], cfg: &[String], out: &mut OptionSpellings
 fn option_code(id: u64, options: &OptionSpellings, explicit: bool) -> String {
     let mut extra = String::new();
     for (n, (payload, conditions)) in options.iter().enumerate() {
-        extra.push_str(&format!(
-            "\n{CFG} #[cfg(any({conditions}))] {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)]
-static __relax_api_o{id:016x}_{n}: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::OPTION, run: false, module: module_path!(),
-  key: {{ fn k() -> &'static str {{ ::core::any::type_name::<::core::option::Option<{payload}>>() }} k }},
-  sig: {{ fn s() -> &'static str {{ \"{origin}\" }} s }},
-  shim: None, slots: &[], size: 0, align: 0, offsets: &[],
+        let entry = entry_code(&format!("__relax_api_o{id:016x}_{n}"),
+            Key::Exact(type_name(&format!("::core::option::Option<{payload}>"))),
+            if explicit { "::relax_api::EntryName::Literal(\"option_layouts\")" } else { EMPTY },
+            &format!("kind: ::relax_api::OPTION, run: false, shim: None, slots: &[], size: 0, align: 0, offsets: &[],
   enum_layout: {{ const TABLE: [u64; 6] = ::relax_api::option_layout::<{payload}>(); &TABLE }},
-  drop: None, addr: None }};
+  drop: None, addr: None"));
+        extra.push_str(&format!(
+            "\n{CFG} #[cfg(any({conditions}))] {entry}
 #[cfg(any({conditions}))] #[doc(hidden)] #[allow(non_upper_case_globals, dead_code)]
 const __relax_api_l{id:016x}_{n}: ::relax_api::OptionListed<::core::option::Option<{payload}>> = ::relax_api::OptionListed(::core::marker::PhantomData);\n",
             conditions = conditions.join(", "),
-            origin = if explicit { "option_layouts" } else { "" },
         ));
     }
     extra
@@ -688,15 +728,11 @@ fn op_code(o: &Owner, s: &Sig, args: &[String]) -> String {
         fnptr_params.join(", "),
         if ret.is_empty() { String::new() } else { format!(" -> {}", text_static(&ret)) }
     );
+    let entry = entry_code(&format!("{w}_E"), key_code(o, &s.name), &type_name(&fnptr),
+        &format!("kind: ::relax_api::OP, run: {run}, shim: Some({w}), slots: &[{}], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None", slots.join(", ")));
     let mut extra = format!(
         "{CFG} #[doc(hidden)] #[allow(non_snake_case, unused_unsafe, clippy::all)] unsafe extern \"C\" fn {w}(a: *const *mut u8, r: *mut u8) -> u32 {{ let _ = r; {phase} {body} }}
-{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static {w}_E: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::OP, run: {run}, module: module_path!(),
-  key: {key},
-  sig: {{ fn s() -> &'static str {{ ::core::any::type_name::<{fnptr}>() }} s }},
-  shim: Some({w}), slots: &[{slots}], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }};",
-        key = key_code(o, &s.name),
-        slots = slots.join(", "),
+{CFG} {entry}"
     );
     extra.push_str(&option_code(id, &options, false));
     extra
@@ -713,7 +749,7 @@ fn expand_fn(toks: &[TokenTree], args: &[String], loader: Option<String>) -> Res
     let o = Owner { self_ty: Vec::new(), trait_: None };
     if let Some(text) = loader {
         let id = fnv(&format!("loader fn {}", s.name));
-        return Ok((toks.iter().cloned().collect(), loader_code(id, &key_code(&o, &s.name), &text, &s.cfg)));
+        return Ok((toks.iter().cloned().collect(), loader_code(id, key_code(&o, &s.name), &text, &s.cfg)));
     }
     let extra = op_code(&o, &s, args);
     Ok((toks.iter().cloned().collect(), extra))
@@ -847,7 +883,7 @@ fn expand_impl(toks: &[TokenTree], args: &[String], impl_loader: Option<String>)
                 return Err(format!("`{}` is generic: a loader mark names one fn", s.name));
             }
             let id = fnv(&format!("loader {} {} {}", text(&owner.self_ty, None), owner.trait_.as_ref().map_or(String::new(), |t| text(t, None)), s.name));
-            extra.push_str(&loader_code(id, &key_code(&owner, &s.name), words, &s.cfg));
+            extra.push_str(&loader_code(id, key_code(&owner, &s.name), words, &s.cfg));
             extra.push('\n');
             continue;
         }
@@ -903,36 +939,20 @@ fn expand_static(toks: &[TokenTree], attr: &TokenStream) -> Result<(TokenStream,
         return Err(format!("`{name}`: a static is marked #[relax_api] (one instance, the loader's), #[relax_api(per_side)] (each side its own) or #[relax_api(loader = \"..\")] (the loader's code alone uses it)"));
     }
     let id = fnv(&format!("static {name}"));
-    let none = "{ fn s() -> &'static str { \"\" } s }";
     // The static's def path, as Relax keys it: the scope of a marker fn declared beside it. A
     // static inside a fn body is in that fn's scope, which module_path!() leaves out.
     let marker = format!("{CFG} #[doc(hidden)] #[allow(non_snake_case)] fn __relax_api_m{id:016x}() {{}}");
-    let key = format!(
-        "{{ fn k() -> &'static str {{
-    static K: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
-    K.get_or_init(|| {{
-        let marker = ::core::any::type_name_of_val(&__relax_api_m{id:016x});
-        let scope = marker.rsplit_once(\"::\").expect(\"a static marker's def path\").0;
-        let mut key = ::std::string::String::from(scope);
-        key.push_str(\"::{name}\");
-        key
-    }}).as_str()
-}} k }}"
-    );
+    let key = Key::StaticMarker(format!("::relax_api::const_type_name_of_val(&__relax_api_m{id:016x})"), name.clone());
     if let Some(words) = loader {
-        return Ok((toks.iter().cloned().collect(), format!("{marker}\n{}", loader_code(id, &key, &words, &[]))));
+        return Ok((toks.iter().cloned().collect(), format!("{marker}\n{}", loader_code(id, key, &words, &[]))));
     }
+    let ident = format!("__relax_api_s{id:016x}");
     if per_side {
         if mutable {
             return Err("a `static mut` is not marked: use a static with interior mutability".to_string());
         }
-        let extra = format!(
-            "{marker}
-{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_s{id:016x}: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::PER_SIDE, run: false, module: module_path!(), key: {key}, sig: {none},
-  shim: None, slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }};"
-        );
-        return Ok((toks.iter().cloned().collect(), extra));
+        let entry = entry_code(&ident, key, EMPTY, "kind: ::relax_api::PER_SIDE, run: false, shim: None, slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None");
+        return Ok((toks.iter().cloned().collect(), format!("{marker}\n{CFG} {entry}")));
     }
     if !is_punct(toks.get(i + 1), ':') {
         return Err(format!("`{name}`: cannot read the static's type"));
@@ -955,14 +975,10 @@ fn expand_static(toks: &[TokenTree], attr: &TokenStream) -> Result<(TokenStream,
         return Err(format!("`{name}`: cannot read the static's type and initializer"));
     }
     let ty = toks[start..end].iter().cloned().collect::<TokenStream>().to_string();
-    let extra = format!(
-        "{marker}
-{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_s{id:016x}: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::SHARED, run: false, module: module_path!(), key: {key}, sig: {none},
+    let entry = entry_code(&ident, key, EMPTY, &format!("kind: ::relax_api::SHARED, run: false,
   shim: None, slots: &[], size: ::core::mem::size_of::<{ty}>() as u64, align: ::core::mem::align_of::<{ty}>() as u64,
-  offsets: &[], enum_layout: &[], drop: None, addr: Some({{ fn a() -> usize {{ (&raw const {name}) as usize }} a }}) }};"
-    );
-    Ok((toks.iter().cloned().collect(), extra))
+  offsets: &[], enum_layout: &[], drop: None, addr: Some({{ fn __relax_api_addr() -> usize {{ (&raw const {name}) as usize }} __relax_api_addr }})"));
+    Ok((toks.iter().cloned().collect(), format!("{marker}\n{CFG} {entry}")))
 }
 
 /// Unlike `text`, keep named lifetimes and discriminant expressions as written.
@@ -1184,8 +1200,7 @@ fn expand_type(toks: &[TokenTree], args: &[String]) -> Result<(TokenStream, Stri
     if plain == handle {
         return Err(format!("`{name}`: say #[relax_api(plain)] or #[relax_api(handle, ..)]"));
     }
-    let key = format!("{{ fn k() -> &'static str {{ concat!(module_path!(), \"::{name}\") }} k }}");
-    let none = "{ fn s() -> &'static str { \"\" } s }";
+    let key = Key::Exact(format!("::relax_api::EntryName::Literal(concat!(module_path!(), \"::{name}\"))"));
     let (mut extra, enum_layout) = if is_struct {
         (String::new(), "&[]".to_string())
     } else {
@@ -1212,46 +1227,42 @@ fn expand_type(toks: &[TokenTree], args: &[String]) -> Result<(TokenStream, Stri
             }
         }
     }
-    if plain {
-        extra.push_str(&format!(
-            "{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_t{id:016x}: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::PLAIN, run: false, module: module_path!(), key: {key}, sig: {none},
-  shim: None, slots: &[], size: ::core::mem::size_of::<{ty}>() as u64, align: ::core::mem::align_of::<{ty}>() as u64,
-  offsets: &[{}], enum_layout: {enum_layout}, drop: None, addr: None }};",
-            offsets.join(", ")
-        ));
+    let (kind, drop) = if plain {
+        ("PLAIN", "None".to_string())
     } else {
         extra.push_str(&format!(
-            "{CFG} #[doc(hidden)] #[allow(non_snake_case)] unsafe extern \"C\" fn __relax_api_d{id:016x}(p: *mut u8) {{ let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| unsafe {{ ::core::ptr::drop_in_place(p as *mut {ty}) }})); }}
-{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_t{id:016x}: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::HANDLE, run: false, module: module_path!(), key: {key}, sig: {none},
-  shim: None, slots: &[], size: ::core::mem::size_of::<{ty}>() as u64, align: ::core::mem::align_of::<{ty}>() as u64,
-  offsets: &[{}], enum_layout: {enum_layout}, drop: if ::core::mem::needs_drop::<{ty}>() {{ Some(__relax_api_d{id:016x}) }} else {{ None }}, addr: None }};",
-            offsets.join(", ")
+            "{CFG} #[doc(hidden)] #[allow(non_snake_case)] unsafe extern \"C\" fn __relax_api_d{id:016x}(p: *mut u8) {{ let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| unsafe {{ ::core::ptr::drop_in_place(p as *mut {ty}) }})); }}\n"
         ));
+        ("HANDLE", format!("if ::core::mem::needs_drop::<{ty}>() {{ Some(__relax_api_d{id:016x}) }} else {{ None }}"))
+    };
+    let entry = entry_code(&format!("__relax_api_t{id:016x}"), key, EMPTY, &format!(
+        "kind: ::relax_api::{kind}, run: false, shim: None, slots: &[],
+  size: ::core::mem::size_of::<{ty}>() as u64, align: ::core::mem::align_of::<{ty}>() as u64,
+  offsets: &[{}], enum_layout: {enum_layout}, drop: {drop}, addr: None", offsets.join(", ")));
+    extra.push_str(&format!("{CFG} {entry}"));
+    if handle {
         if args.iter().any(|a| a == "default") {
             // a derived Default: an ordinary op (JIT code may not build the handle itself)
             let h = fnv(&format!("{name} default"));
             let (phase, run) = (op_phase(args), op_runs(args));
+            let key = Key::Exact(format!("::relax_api::const_type_name_of_val(&<{ty} as ::core::default::Default>::default)"));
+            let entry = entry_code(&format!("__relax_api_h{h:016x}_E"), key, &type_name(&format!("fn() -> {ty}")),
+                &format!("kind: ::relax_api::OP, run: {run}, shim: Some(__relax_api_h{h:016x}), slots: &[[::core::mem::size_of::<{ty}>() as u64, ::core::mem::align_of::<{ty}>() as u64, 0, 0]], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None"));
             extra.push_str(&format!(
                 "\n{CFG} #[doc(hidden)] #[allow(non_snake_case, unused_unsafe)] unsafe extern \"C\" fn __relax_api_h{h:016x}(a: *const *mut u8, r: *mut u8) -> u32 {{ let _ = a; {phase} match ::std::panic::catch_unwind(<{ty} as ::core::default::Default>::default) {{ Ok(v) => {{ ::core::ptr::write(r as *mut {ty}, v); 0 }} Err(p) => ::relax_api::caught(p) }} }}
-{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_h{h:016x}_E: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::OP, run: {run}, module: module_path!(),
-  key: {{ fn k() -> &'static str {{ ::core::any::type_name_of_val(&<{ty} as ::core::default::Default>::default) }} k }},
-  sig: {{ fn s() -> &'static str {{ ::core::any::type_name::<fn() -> {ty}>() }} s }},
-  shim: Some(__relax_api_h{h:016x}), slots: &[[::core::mem::size_of::<{ty}>() as u64, ::core::mem::align_of::<{ty}>() as u64, 0, 0]], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }};"
+{CFG} {entry}"
             ));
         }
         // the handle's trait ops, under the keys Relax's bridges look up
         let mut helper = |tag: &str, trait_key: &str, call: String| {
             let h = fnv(&format!("{name} {tag}"));
             let (phase, run) = (op_phase(args), op_runs(args));
+            let key = Key::Exact(format!("::relax_api::EntryName::Literal(concat!(\"<\", module_path!(), \"::{name} as {trait_key}\"))"));
+            let entry = entry_code(&format!("__relax_api_h{h:016x}_E"), key, EMPTY,
+                &format!("kind: ::relax_api::OP, run: {run}, shim: Some(__relax_api_h{h:016x}), slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None"));
             extra.push_str(&format!(
                 "\n{CFG} #[doc(hidden)] #[allow(non_snake_case, unused_unsafe)] unsafe extern \"C\" fn __relax_api_h{h:016x}(a: *const *mut u8, r: *mut u8) -> u32 {{ {phase} match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| unsafe {{ {call} }})) {{ Ok(v) => {{ ::core::ptr::write(r as *mut _, v); 0 }} Err(p) => ::relax_api::caught(p) }} }}
-{CFG} {SECTION} #[doc(hidden)] #[allow(non_upper_case_globals)] static __relax_api_h{h:016x}_E: ::relax_api::Entry = ::relax_api::Entry {{
-  kind: ::relax_api::OP, run: {run}, module: module_path!(),
-  key: {{ fn k() -> &'static str {{ concat!(\"<\", module_path!(), \"::{name} as {trait_key}\") }} k }}, sig: {none},
-  shim: Some(__relax_api_h{h:016x}), slots: &[], size: 0, align: 0, offsets: &[], enum_layout: &[], drop: None, addr: None }};"
+{CFG} {entry}"
             ));
         };
         if args.iter().any(|a| a == "clone") {

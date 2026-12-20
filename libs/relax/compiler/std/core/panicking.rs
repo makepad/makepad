@@ -1,28 +1,50 @@
-//! Panic entry points. Relax lowers `panic!` to `panic_fmt` (coord.md S2/S3); bounds and
-//! unwrap failures call the specific helpers so their messages match real core exactly.
-//! The message is formatted into a fixed stack buffer (no allocation), the hook (if std set
-//! one) runs, then `intrinsics_rt::panic_impl` reports and unwinds (live) or aborts (AOT).
+//! Panic entry points. By default the hook sees the original arguments before the
+//! runtime gets a bounded stack copy. `relax_panic_immediate_abort` skips both.
 
 use crate::fmt;
 use crate::panic::{Location, PanicInfo};
 
+/// The live runtime lowers its abort intrinsic to a recoverable panic. Hosted
+/// programs need the same process abort as std::process::abort, even inside a catch.
+#[cfg(relax_panic_immediate_abort)]
+#[rustc_do_not_const_check]
+const fn immediate_abort() -> ! {
+    // SAFETY: the C runtime's abort takes no arguments and never returns.
+    #[cfg(any(unix, windows))]
+    unsafe {
+        extern "C" {
+            fn abort() -> !;
+        }
+        abort()
+    }
+    // SAFETY: on freestanding targets the abort intrinsic terminates execution.
+    #[cfg(not(any(unix, windows)))]
+    unsafe { crate::intrinsics_rt::abort() }
+}
+
 /// Set by std::panic::set_hook (std-os lane); None = default hook (the runtime's report).
+#[cfg(not(relax_panic_immediate_abort))]
 static mut HOOK: Option<fn(&PanicInfo<'_>)> = None;
 /// Nesting depth: a panic inside the hook or while formatting aborts. Process-wide until std
 /// installs its per-thread counter (DEPTH_FN), so concurrent panics on different threads do not
 /// see each other as nested.
+#[cfg(not(relax_panic_immediate_abort))]
 static mut DEPTH: u32 = 0;
 /// std's per-thread depth: called with +1 on entry (returns the new depth) and -1 on exit.
+#[cfg(not(relax_panic_immediate_abort))]
 static mut DEPTH_FN: Option<fn(i32) -> u32> = None;
 
 pub fn set_hook_fn(hook: Option<fn(&PanicInfo<'_>)>) {
+    #[cfg(not(relax_panic_immediate_abort))]
     unsafe { HOOK = hook }
 }
 
 pub fn set_depth_fn(f: fn(i32) -> u32) {
+    #[cfg(not(relax_panic_immediate_abort))]
     unsafe { DEPTH_FN = Some(f) }
 }
 
+#[cfg(not(relax_panic_immediate_abort))]
 fn depth_step(delta: i32) -> u32 {
     unsafe {
         match DEPTH_FN {
@@ -36,12 +58,16 @@ fn depth_step(delta: i32) -> u32 {
 }
 
 pub fn hook_fn() -> Option<fn(&PanicInfo<'_>)> {
+    #[cfg(not(relax_panic_immediate_abort))]
     unsafe { HOOK }
+    #[cfg(relax_panic_immediate_abort)]
+    { None }
 }
 
 /// The message as the runtime's report gets it, in a fixed stack buffer (no allocation). One
 /// that does not fit keeps its head and its end, and names the bytes cut between them: the end
 /// of a long message is often what it is about (a child process's failure after its log).
+#[cfg(not(relax_panic_immediate_abort))]
 struct StackBuf {
     buf: [u8; 4096],
     /// bytes of `buf` in use: the message so far, or, once it is cut, the head, the room for
@@ -55,9 +81,12 @@ struct StackBuf {
 }
 
 /// A cut message's head, and the room after it for the mark that names the cut.
+#[cfg(not(relax_panic_immediate_abort))]
 const HEAD: usize = 1024;
+#[cfg(not(relax_panic_immediate_abort))]
 const MARK: usize = 48;
 
+#[cfg(not(relax_panic_immediate_abort))]
 impl StackBuf {
     const fn new() -> Self {
         StackBuf { buf: [0; 4096], len: 0, cut: false, head: 0, dropped: 0 }
@@ -74,38 +103,21 @@ impl StackBuf {
             t += 1;
             self.dropped += 1;
         }
-        let mut mark = [0u8; MARK];
-        let mut n = 0;
-        for &c in b"\n[... " {
-            mark[n] = c;
-            n += 1;
-        }
-        let (mut digits, mut d, mut v) = ([0u8; 20], 0, self.dropped);
-        loop {
-            digits[d] = b'0' + (v % 10) as u8;
-            d += 1;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        while d > 0 {
-            d -= 1;
-            mark[n] = digits[d];
-            n += 1;
-        }
-        for &c in b" bytes cut ...]\n" {
-            mark[n] = c;
-            n += 1;
-        }
+        let mut digits = fmt::NumBuffer::new();
+        let count = self.dropped.format_into(&mut digits);
         let h = self.head;
-        self.buf[h..h + n].copy_from_slice(&mark[..n]);
+        let mut n = 0;
+        for part in ["\n[... ", count, " bytes cut ...]\n"] {
+            self.buf[h + n..h + n + part.len()].copy_from_slice(part.as_bytes());
+            n += part.len();
+        }
         self.buf.copy_within(t..self.len, h + n);
         self.len = h + n + (self.len - t);
         &self.buf[..self.len]
     }
 }
 
+#[cfg(not(relax_panic_immediate_abort))]
 impl fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let mut b = s.as_bytes();
@@ -154,6 +166,9 @@ impl fmt::Write for StackBuf {
 #[lang = "panic_fmt"]
 #[rustc_do_not_const_check] // hooked by const-eval
 pub const fn panic_fmt(args: fmt::Arguments<'_>) -> ! {
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
     panic_at(args, Location::caller())
 }
 
@@ -162,6 +177,9 @@ pub const fn panic_fmt(args: fmt::Arguments<'_>) -> ! {
 #[cfg_attr(relax_web, relax(keep_reachable))]
 #[rustc_do_not_const_check] // panic_fmt's body (hooked by const-eval)
 pub const fn panic_at(args: fmt::Arguments<'_>, loc: &Location<'_>) -> ! {
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
     unsafe {
         let depth = depth_step(1);
         #[cfg(relax_web)]
@@ -204,43 +222,70 @@ pub const fn panic_at(args: fmt::Arguments<'_>, loc: &Location<'_>) -> ! {
 #[cold]
 #[track_caller]
 pub const fn panic_str(msg: &'static str) -> ! {
-    let pieces = [msg];
-    panic_fmt(fmt::Arguments::new_const(&pieces))
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
+    panic_fmt(fmt::Arguments::new_const(&[msg]))
 }
 
 #[track_caller]
 #[lang = "panic_display"]
 #[rustc_do_not_const_check] // hooked by const-eval
 pub const fn panic_display<T: fmt::Display>(x: &T) -> ! {
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
     panic_fmt(format_args!("{}", x))
+}
+
+#[cfg(not(relax_panic_immediate_abort))]
+#[inline(never)]
+#[cold]
+#[track_caller]
+fn panic_indices(pieces: &[&'static str; 2], first: usize, second: usize) -> ! {
+    use crate::fmt::rt::Argument;
+    let args = [Argument::new_display(&first), Argument::new_display(&second)];
+    panic_fmt(fmt::Arguments::new_v1(pieces, &args))
 }
 
 #[inline(never)]
 #[cold]
 #[track_caller]
 pub fn panic_bounds(index: usize, len: usize) -> ! {
-    panic_fmt(format_args!("index out of bounds: the len is {} but the index is {}", len, index))
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
+    panic_indices(&["index out of bounds: the len is ", " but the index is "], len, index)
 }
 
 #[inline(never)]
 #[cold]
-#[track_caller]
+#[cfg_attr(not(relax_panic_immediate_abort), track_caller)]
 pub fn slice_index_order_fail(index: usize, end: usize) -> ! {
-    panic_fmt(format_args!("slice index starts at {} but ends at {}", index, end))
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
+    panic_indices(&["slice index starts at ", " but ends at "], index, end)
 }
 
 #[inline(never)]
 #[cold]
-#[track_caller]
+#[cfg_attr(not(relax_panic_immediate_abort), track_caller)]
 pub fn slice_start_index_len_fail(index: usize, len: usize) -> ! {
-    panic_fmt(format_args!("range start index {} out of range for slice of length {}", index, len))
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
+    panic_indices(&["range start index ", " out of range for slice of length "], index, len)
 }
 
 #[inline(never)]
 #[cold]
-#[track_caller]
+#[cfg_attr(not(relax_panic_immediate_abort), track_caller)]
 pub fn slice_end_index_len_fail(index: usize, len: usize) -> ! {
-    panic_fmt(format_args!("range end index {} out of range for slice of length {}", index, len))
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
+    panic_indices(&["range end index ", " out of range for slice of length "], index, len)
 }
 
 /// `assert_eq!` (kind 0) / `assert_ne!` (kind 1) failure.
@@ -248,12 +293,17 @@ pub fn slice_end_index_len_fail(index: usize, len: usize) -> ! {
 #[cold]
 #[track_caller]
 pub fn assert_failed(kind: u8, left: &dyn fmt::Debug, right: &dyn fmt::Debug, args: Option<fmt::Arguments<'_>>) -> ! {
-    let op = if kind == 0 { "==" } else { "!=" };
-    match args {
-        Some(a) => panic_fmt(format_args!(
-            "assertion `left {} right` failed: {}\n  left: {:?}\n right: {:?}",
-            op, a, left, right
-        )),
-        None => panic_fmt(format_args!("assertion `left {} right` failed\n  left: {:?}\n right: {:?}", op, left, right)),
+    #[cfg(relax_panic_immediate_abort)]
+    { immediate_abort() }
+    #[cfg(not(relax_panic_immediate_abort))]
+    {
+        let op = if kind == 0 { "==" } else { "!=" };
+        match args {
+            Some(a) => panic_fmt(format_args!(
+                "assertion `left {} right` failed: {}\n  left: {:?}\n right: {:?}",
+                op, a, left, right
+            )),
+            None => panic_fmt(format_args!("assertion `left {} right` failed\n  left: {:?}\n right: {:?}", op, left, right)),
+        }
     }
 }

@@ -24,20 +24,40 @@
 //! that starts another run for the same program (a build script) hands its run dir over
 //! with `makepad run --run-dir <dir>` (set_relax_dir).
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 static SET: OnceLock<PathBuf> = OnceLock::new();
 static SET_WORKSPACE: OnceLock<String> = OnceLock::new();
 static DEFAULT: OnceLock<PathBuf> = OnceLock::new();
+
+// A producer's writers run on the Relax pool. Keep their path identity separate
+// from where the producer actually writes files, including its build scripts.
+static TARGET_ANCHORS: std::sync::RwLock<Option<Anchors>> = std::sync::RwLock::new(None);
+static HAS_TARGET_ANCHORS: AtomicBool = AtomicBool::new(false);
+
+/// Change only between loads, with all writers quiescent. Returns the previous
+/// override so a caller can restore it without changing the process defaults.
+pub fn set_target_anchors_override(target: Option<Anchors>) -> Option<Anchors> {
+    let mut slot = TARGET_ANCHORS.write().unwrap_or_else(|e| e.into_inner());
+    let old = std::mem::replace(&mut *slot, target);
+    HAS_TARGET_ANCHORS.store(slot.is_some(), Ordering::Release);
+    old
+}
+
+fn with_target_anchors<T>(f: impl FnOnce(&Anchors) -> T) -> Option<T> {
+    if !HAS_TARGET_ANCHORS.load(Ordering::Acquire) { return None; }
+    TARGET_ANCHORS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+}
+
 /// An absolute, lexically normalized anchor directory.
 fn absolute_dir(dir: &str) -> String {
     let path = std::path::absolute(dir).unwrap_or_else(|_| PathBuf::from(dir));
     crate::vfs::normalize_path(&path.to_string_lossy())
 }
 
-/// The anchors, fixed once per process. std has none of its own: inside the workspace its files
-/// are the workspace's, elsewhere (an installed runner's) its absolute path is one place for
-/// every worktree that runs that install -- and a key must not change with when std is located.
+/// The anchors fixed once per process, before std is located. A cache opened with
+/// Anchors::current also anchors an installed std outside these directories.
 fn anchors() -> &'static [(&'static str, String)] {
     static ANCHORS: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
     ANCHORS.get_or_init(|| crate::zone_alloc::kept_with(|| {
@@ -49,8 +69,10 @@ fn anchors() -> &'static [(&'static str, String)] {
 
 /// The longest normalized containing anchor, with component-wise containment on every OS.
 fn anchor_from<'a>(path: &str, anchors: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let path = crate::vfs::normalized_path(path);
     anchors.filter_map(|(tag, dir)| {
-        crate::vfs::relative_path(path, dir).map(|rel| (crate::vfs::normalize_path(dir).len(), tag, rel))
+        let dir = crate::vfs::normalized_path(dir);
+        crate::vfs::relative(&path, &dir).map(|rel| (dir.len(), tag, rel))
     }).max_by_key(|(len, _, _)| *len).map(|(_, tag, rel)| format!("\0{tag}\0{rel}"))
 }
 
@@ -61,12 +83,13 @@ fn anchor_in(path: &str, anchors: &[(&'static str, String)]) -> Option<String> {
 
 /// The persisted spelling of a path under its longest anchor; unrelated paths stay borrowed.
 pub fn anchored(path: &str) -> std::borrow::Cow<'_, str> {
-    anchor_in(path, anchors()).map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned)
+    with_target_anchors(|a| a.anchored(path)).unwrap_or_else(|| anchor_in(path, anchors()))
+        .map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned)
 }
 
 /// The absolute anchor locations as one key input (the worktree).
 pub fn anchors_key() -> u128 {
-    key_of(anchors())
+    with_target_anchors(Anchors::key).unwrap_or_else(|| key_of(anchors()))
 }
 
 fn key_of(anchors: &[(&'static str, String)]) -> u128 {
@@ -97,7 +120,14 @@ const PRINTED: &str = ":p";
 impl Anchors {
     /// This process's: anchors() and `std`, std's source folder.
     pub fn current(std: &str) -> Anchors {
-        Anchors { dirs: anchors().to_vec(), std: absolute_dir(std), printed: Vec::new() }
+        with_target_anchors(Clone::clone).unwrap_or_else(|| {
+            let mut dirs = anchors().to_vec();
+            let std = absolute_dir(std);
+            if !std.is_empty() && !dirs.iter().any(|(_, dir)| crate::vfs::is_under_normalized(&std, dir)) {
+                dirs.push(("std", std.clone()));
+            }
+            Anchors { dirs, std, printed: Vec::new() }
+        })
     }
 
     /// The anchors `dirs` (each made absolute) with std at `std`.
@@ -171,8 +201,7 @@ impl Anchors {
     /// Hashes the same length and bytes as `str(anchored(path))`, directly from slices.
     pub fn hash_anchored(&self, h: &mut crate::sip::Sip128, path: &str) {
         // Most inputs are already normalized absolute paths. Their relative tail is one slice.
-        if path.starts_with('/') && !path.contains('\\')
-            && path[1..].split('/').all(|c| !matches!(c, "" | "." | "..")) {
+        if crate::vfs::plain_absolute(path) {
             if let Some((tag, dir)) = self.dirs().filter(|(_, dir)| crate::vfs::is_under_normalized(path, dir))
                 .max_by_key(|(_, dir)| dir.len()) {
                 let rel = path[dir.len()..].trim_start_matches('/');
@@ -506,6 +535,96 @@ pub fn cache_dir() -> PathBuf {
     relax_dir().join("cache")
 }
 
+/// Desktop v2 storage. Only the v2 opener consults this override. In particular
+/// it must never redirect v1 stores, build outputs or the run's source anchors.
+pub fn pool_root(cache: &Path, checkout: &Path, create: bool) -> std::io::Result<PathBuf> {
+    let isolated = std::env::var_os("MAKEPAD_JIT_CACHE_DIR").filter(|p| !p.is_empty()).map(PathBuf::from);
+    pool_partition(isolated.as_deref().unwrap_or(cache), checkout, crate::compile_time::policy(), create)
+}
+
+/// Bind `cache/code` to one checkout, with separate roots for open and sandboxed
+/// producers. A virtual workspace must supply its trusted on-disk lane directory,
+/// never a display label or the short hash used to locate the v1 run dir.
+/// A read-only probe creates nothing. An incomplete first claim is a miss.
+pub fn pool_partition(cache: &Path, checkout: &Path, policy: crate::compile_time::Policy, create: bool) -> std::io::Result<PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = (cache, checkout, policy, create);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(unix)]
+    {
+        use std::fs;
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        unsafe extern "C" { fn geteuid() -> u32; }
+        // SAFETY: geteuid takes no arguments and returns the effective user id.
+        let uid = unsafe { geteuid() };
+        let denied = || Error::new(ErrorKind::PermissionDenied, "untrusted JIT pool directory or checkout");
+        let check = |path: &Path, ancestor: bool| -> std::io::Result<_> {
+            let m = fs::symlink_metadata(path)?;
+            // System-owned ancestors and sticky temporary directories can
+            // contain private roots. The root itself must be this user's.
+            if !m.is_dir() || (m.uid() != uid && !(ancestor && m.uid() == 0))
+                || (m.mode() & 0o022 != 0 && !(ancestor && m.mode() & 0o1000 != 0)) {
+                return Err(denied());
+            }
+            Ok(m)
+        };
+        let checkout = fs::canonicalize(checkout)?;
+        let owner = check(&checkout, false)?;
+        let mut identity = b"relax-desktop-pool-v2\0".to_vec();
+        identity.extend(owner.dev().to_le_bytes());
+        identity.extend(owner.ino().to_le_bytes());
+        identity.extend(checkout.as_os_str().as_encoded_bytes());
+        let scope = crate::sha256::sha256_hex(&identity);
+
+        let cache = std::path::absolute(cache)?;
+        if cache.components().any(|c| c == std::path::Component::ParentDir) { return Err(denied()); }
+        let mkdir = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path);
+        for dir in cache.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            match check(dir, dir != cache) {
+                Err(e) if create && e.kind() == ErrorKind::NotFound => {
+                    match mkdir(dir) {
+                        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+                        _ => { check(dir, false)?; }
+                    }
+                }
+                other => { other?; }
+            }
+        }
+        let code = cache.join("code");
+        let partition = code.join(scope);
+        // Only the creator may bind the directory. A losing writer must find
+        // its own binding already present, even when the winner is still busy.
+        if create {
+            match mkdir(&code) {
+                Ok(()) => mkdir(&partition)?,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        check(&code, false)?;
+        check(&partition, false).map_err(|e| if e.kind() == ErrorKind::NotFound { denied() } else { e })?;
+        let root = partition.join(match policy {
+            crate::compile_time::Policy::Open => "open",
+            crate::compile_time::Policy::Sandboxed => "sandboxed",
+        });
+        if create {
+            if let Err(e) = mkdir(&root) {
+                if e.kind() != ErrorKind::AlreadyExists { return Err(e); }
+            }
+        }
+        check(&root, false)?;
+        for dir in ["indices", "packs", "leases", "staging"] {
+            if let Err(e) = check(&root.join(dir), false) {
+                if e.kind() != ErrorKind::NotFound { return Err(e); }
+            }
+        }
+        Ok(root)
+    }
+}
+
 /// Generated wrappers and staged source for run-time modules, shared by runs.
 pub fn modules_dir() -> PathBuf {
     relax_dir().join("modules")
@@ -648,6 +767,50 @@ mod volume {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn pool_partitions_reject_other_checkouts_links_and_writable_roots() {
+        use super::pool_partition;
+        use crate::compile_time::Policy::{Open, Sandboxed};
+        use std::fs;
+        use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+        let tmp = std::env::temp_dir().canonicalize().unwrap().join(format!("relax-pool-scope-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
+        let cache = tmp.join("isolated");
+        let checkouts = [tmp.join("a"), tmp.join("b")];
+        for dir in &checkouts { fs::DirBuilder::new().mode(0o700).create(dir).unwrap(); }
+        assert!(pool_partition(&cache, &checkouts[0], Open, false).is_err());
+        assert!(!cache.exists());
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|s| {
+            let run = |dir: &std::path::Path| {
+                start.wait();
+                pool_partition(&cache, dir, Open, true)
+            };
+            let second = &checkouts[1];
+            let other = s.spawn(move || run(second));
+            [run(&checkouts[0]), other.join().unwrap()]
+        });
+        assert_ne!(results[0].is_ok(), results[1].is_ok());
+        let i = usize::from(results[1].is_ok());
+        let root = results[i].as_ref().unwrap();
+        let probe = |create| pool_partition(&cache, &checkouts[i], Open, create);
+        assert_eq!(&probe(false).unwrap(), root);
+        assert_ne!(&pool_partition(&cache, &checkouts[i], Sandboxed, true).unwrap(), root);
+        for create in [true, false] {
+            assert!(pool_partition(&cache, &checkouts[1 - i], Open, create).is_err());
+        }
+        assert_eq!(fs::read_dir(cache.join("code")).unwrap().count(), 1);
+        symlink(&cache, tmp.join("link")).unwrap();
+        assert!(pool_partition(&tmp.join("link"), &checkouts[i], Open, true).is_err());
+        fs::set_permissions(root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(probe(true).is_err());
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&tmp, root.join("packs")).unwrap();
+        assert!(probe(false).is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     /// The volume query reads the system's struct right: a folder's volume has a size, at most
     /// all of it free, and a missing path has none.
     #[test]

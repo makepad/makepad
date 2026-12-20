@@ -162,7 +162,7 @@ pub fn note_call(u: &Unit, def: DefId, args: &[TyId], callee: u32) {
         return;
     }
     // (a lowering ahead's temporary callee identity names its key there: it has no slot yet)
-    let key = crate::jit::lower_ahead_fn_key(callee).unwrap_or_else(|| u.fns[callee as usize].key.clone());
+    let key = crate::jit::lower_ahead_fn_key(callee).unwrap_or_else(|| u.fns[callee as usize].key().clone());
     let FnKey::Inst(cd, cargs) = key else { return };
     let mut g = AUDIT.lock().unwrap();
     let Some(a) = g.as_mut() else { return };
@@ -214,7 +214,7 @@ pub fn note_field(u: &Unit, def: DefId, args: &[TyId], t: TyId, fi: u32) {
 pub fn note_violation(u: &Unit, krate: u32, body: u32, error: &str) {
     let mut g = AUDIT.lock().unwrap();
     let Some(a) = g.as_mut() else { return };
-    a.violations.insert((krate, u.fns[body as usize].name.to_string(), error.lines().next().unwrap_or("").to_string()));
+    a.violations.insert((krate, u.fns[body as usize].name().to_string(), error.lines().next().unwrap_or("").to_string()));
 }
 
 /// A static `d` (of type `t`) read or borrowed in the body of (`def`, `args`).
@@ -307,6 +307,28 @@ fn c_representable(s: &str) -> bool {
         || s.starts_with('&') && !s.starts_with("&dyn") && !s.starts_with("&other")
 }
 
+/// Nongeneric bodies with source in the selected crates, excluding trait declarations.
+pub(crate) fn concrete_roots(u: &Unit, jit_crates: &[bool]) -> Vec<DefId> {
+    let mut roots = Vec::new();
+    for (di, d) in u.prog.defs.iter().enumerate() {
+        if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn) || !jit_crates[d.krate as usize] {
+            continue;
+        }
+        let it = u.prog.files[d.file as usize].ast.item(d.item);
+        match &it.kind {
+            crate::ast::ItemKind::Fn(_, b, _) if b.is_some() => {}
+            crate::ast::ItemKind::Fn(s, _, _) if u.prog.files[d.file as usize].ast.fn_sig(*s).lazy_body.is_some() => {}
+            _ => continue,
+        }
+        let in_trait = u.prog.def(d.parent).kind == DefKind::Trait;
+        let generic = u.tcx.fn_sig(&u.prog, DefId(di as u32)).map_or(true, |s| s.n_generics > 0);
+        if !generic && !in_trait {
+            roots.push(DefId(di as u32));
+        }
+    }
+    roots
+}
+
 /// Lowers every JIT-side body a run of package `root` reaches from its `main` (a library: from
 /// the non-generic fns of the crates JIT code is made of, the package and its dependencies, not
 /// entering a provided crate or std: a crate only a provided crate depends on, wayland-client
@@ -329,23 +351,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
         jit_crates[c as usize] = true;
         stack.extend(u.prog.crates[c as usize].deps.iter().map(|(_, d)| *d));
     }
-    let mut roots = Vec::new();
-    for (di, d) in u.prog.defs.iter().enumerate() {
-        if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn) || !jit_crates[d.krate as usize] {
-            continue;
-        }
-        let it = u.prog.files[d.file as usize].ast.item(d.item);
-        match &it.kind {
-            crate::ast::ItemKind::Fn(_, b, _) if b.is_some() => {}
-            crate::ast::ItemKind::Fn(s, _, _) if u.prog.files[d.file as usize].ast.fn_sig(*s).lazy_body.is_some() => {}
-            _ => continue,
-        }
-        let in_trait = u.prog.def(d.parent).kind == DefKind::Trait;
-        let generic = u.tcx.fn_sig(&u.prog, DefId(di as u32)).map_or(true, |s| s.n_generics > 0);
-        if !generic && !in_trait {
-            roots.push(DefId(di as u32));
-        }
-    }
+    let mut roots = concrete_roots(u, &jit_crates);
     // a program: what its run reaches, from its `main` (calls, fn pointers, vtables, closures
     // and drop glue are followed to the fixpoint); a library: every fn of the JIT-side crates
     if let Some(main) = crate::run::find_main(&u.prog, root) {
@@ -367,7 +373,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
             break;
         }
         for id in done..n {
-            let key = u.fns[id].key.clone();
+            let key = u.fns[id].key().clone();
             let lower_it = match &key {
                 FnKey::Inst(d, args) => {
                     let k = u.prog.def(*d).krate;
@@ -412,7 +418,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
                     ),
                     Ok(Ok(())) => String::new(),
                 };
-                fails.push(format!("fail\t{}\t{}", u.fns[id].name, msg.lines().next().unwrap_or("")));
+                fails.push(format!("fail\t{}\t{}", u.fns[id].name(), msg.lines().next().unwrap_or("")));
 
             }
         }
@@ -439,12 +445,12 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
     for (k, body, e) in &a.violations {
         let _ = writeln!(out, "violation\t{}\t{}\t{}\t{}", if a.crates.contains(k) { "FAIL" } else { "other" }, crate_name(*k), body, e);
         // the way in: from the app's body to this one, each a body compiled from source
-        if let Some(mut id) = (0..u.fns.len()).find(|i| *u.fns[*i].name == **body) {
-            let mut path = vec![u.fns[id].name.to_string()];
+        if let Some(mut id) = (0..u.fns.len()).find(|i| *u.fns[*i].name() == **body) {
+            let mut path = vec![u.fns[id].name().to_string()];
             while let Some(&p) = made_by.get(id).filter(|p| **p != u32::MAX && path.len() < 24) {
-                path.push(u.fns[p as usize].name.to_string());
+                path.push(u.fns[p as usize].name().to_string());
                 id = p as usize;
-                if !matches!(&u.fns[id].key, FnKey::Inst(d, _) if u.provided.iter().any(|(pk, _)| *pk == u.prog.def(*d).krate)) {
+                if !matches!(u.fns[id].key(), FnKey::Inst(d, _) if u.provided.iter().any(|(pk, _)| *pk == u.prog.def(*d).krate)) {
                     break;
                 }
             }

@@ -126,7 +126,7 @@ unsafe fn arm_new(up: *mut crate::jit::Unit) {
         if placed {
             let _ = super::codever::cover_inliners(up, owner, &[(slot, None)], false);
         }
-        let name = short(&(&*up).fns[slot as usize].name, 120);
+        let name = short(&(&*up).fns[slot as usize].name(), 120);
         let why = match (&err, placed) {
             (_, true) => "it got code (first call) over a line that writes the field: watched now".to_string(),
             (Some(e), false) => format!("it got code over a writer line but was not watched: {}", e),
@@ -264,7 +264,7 @@ fn add(query: &str) -> Result<(Arc<Watch>, Vec<String>), String> {
     }
     let q = query.to_string();
     let r = crate::owner::call_within(crate::owner::Class::Program, 60_000, move || -> Result<(Arc<Watch>, Vec<String>), String> {
-        let u = unsafe { &*up };
+        let u = unsafe { &mut *up };
         let fields = fields_named(u, &q)?;
         let fname = q.rsplit("::").next().unwrap_or("").to_string();
         let needle = format!(".{}", fname);
@@ -274,37 +274,36 @@ fn add(query: &str) -> Result<(Arc<Watch>, Vec<String>), String> {
         // writer lines no fn with code spans (not called yet): watched when they get code
         let mut pending: Vec<(String, u32)> = Vec::new();
         let nb = needle.as_bytes();
-        let mut seen_paths: Vec<&str> = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
         for fi in (0..u.prog.files.len()).rev() {
-            let path = u.prog.file_paths[fi].as_str();
-            if seen_paths.contains(&path) {
-                continue;
-            }
-            seen_paths.push(path);
+            let path = u.prog.file_paths[fi].clone();
+            if !seen_paths.insert(path.clone()) { continue; }
             let file = &u.prog.files[fi];
             // a file loaded from the front image holds no text: its source on disk
             let disk;
             let text: &[u8] = if file.src_len > 0 {
                 file.bytes(0, file.src_len)
             } else {
-                disk = std::fs::read(path).unwrap_or_default();
+                disk = std::fs::read(&path).unwrap_or_default();
                 &disk
             };
+            let mut lines = Vec::new();
             let mut k = 0;
             while k + nb.len() <= text.len() {
                 if &text[k..k + nb.len()] == nb && text.get(k + nb.len()).map_or(true, |c| !(c.is_ascii_alphanumeric() || *c == b'_')) && assigns(&text[k + nb.len()..]) {
                     let line = 1 + text[..k].iter().filter(|&&c| c == b'\n').count();
-                    let found = super::instrument::find_all(u, &format!("{}:{}", path, line), 8);
-                    if found.is_empty() {
-                        pending.push((path.to_string(), line as u32));
-                    }
-                    for (slot, _, _) in found {
-                        if !cands.contains(&slot) {
-                            cands.push(slot);
-                        }
-                    }
+                    lines.push(line as u32);
                 }
                 k += 1;
+            }
+            for line in lines {
+                let found = super::instrument::find_targets(u, &format!("{}:{}", path, line), 8);
+                if found.is_empty() {
+                    pending.push((path.clone(), line));
+                }
+                for (slot, _, _) in found {
+                    if !cands.contains(&slot) { cands.push(slot); }
+                }
             }
             if cands.len() >= 64 {
                 break;
@@ -323,7 +322,7 @@ fn add(query: &str) -> Result<(Arc<Watch>, Vec<String>), String> {
             ws.len() as u64 - 1
         };
         let owner = super::patches::Owner::Watch(id);
-        let mut notes = vec![format!("{} compiled fn(s) assign `.{}` in their text: {}", cands.len(), fname, cands.iter().take(8).map(|c| short(&u.fns[*c as usize].name, 80)).collect::<Vec<_>>().join(", "))];
+        let mut notes = vec![format!("{} compiled fn(s) assign `.{}` in their text: {}", cands.len(), fname, cands.iter().take(8).map(|c| short(&u.fns[*c as usize].name(), 80)).collect::<Vec<_>>().join(", "))];
         notes.extend(pending_note);
         let mut ok: Vec<(u32, Option<u32>)> = Vec::new();
         for slot in cands {
@@ -337,8 +336,8 @@ fn add(query: &str) -> Result<(Arc<Watch>, Vec<String>), String> {
                             ok.push((slot, None));
                         }
                     }
-                    Ok(false) => notes.push(format!("{}: relowered, no write of {} found (another struct's field of that name?)", short(&u.fns[slot as usize].name, 120), q)),
-                    Err(e) => notes.push(format!("{}: not watched: {}", short(&u.fns[slot as usize].name, 120), e)),
+                    Ok(false) => notes.push(format!("{}: relowered, no write of {} found (another struct's field of that name?)", short(&u.fns[slot as usize].name(), 120), q)),
+                    Err(e) => notes.push(format!("{}: not watched: {}", short(&u.fns[slot as usize].name(), 120), e)),
                 }
             }
         }
@@ -427,7 +426,7 @@ fn read(up: *mut crate::jit::Unit, w: &Watch, n: usize, out: &mut Out) {
         let mut ss = sites.clone();
         ss.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
         for (slot, pos, n, last) in ss {
-            let f = if slot != u32::MAX && (slot as usize) < u.fns.len() { u.fns[slot as usize].name.to_string() } else { String::new() };
+            let f = if slot != u32::MAX && (slot as usize) < u.fns.len() { u.fns[slot as usize].name().to_string() } else { String::new() };
             rows.push(format!("{{\"site\":{},\"fn\":{},\"writes\":{},\"last_value\":{}}}", json_str(&site_text(u, pos)), json_str(&short(&f, 140)), n, json_str(&last)));
         }
         for (t, pos, v, addr) in recent {

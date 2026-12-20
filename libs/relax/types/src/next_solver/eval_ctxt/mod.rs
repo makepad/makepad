@@ -37,6 +37,10 @@ impl InferCtxt<'_> {
         self.enter_root_with_depth(prog, self.recursion_limit(prog), f)
     }
     pub(crate) fn enter_root_with_depth<T>(&self, prog: &crate::program::Program, root_depth: usize, f: impl FnOnce(&mut EvalCtxt<'_, '_>) -> T) -> T {
+        self.try_enter_root(prog, root_depth, f).expect("solver declaration metadata")
+    }
+    fn try_enter_root<T>(&self, prog: &crate::program::Program, root_depth: usize, f: impl FnOnce(&mut EvalCtxt<'_, '_>) -> T)
+        -> Result<T, crate::codedb_types::ReadError> {
         let mut graph = super::scratch::SearchGraphGuard::new(SearchGraphConfig { recursion_limit: root_depth, ..Default::default() });
         let mut solver = SolverDelegate::new(self.tcx, prog);
         solver.cause = self.cause; solver.limit = self.recursion_limit;
@@ -47,7 +51,8 @@ impl InferCtxt<'_> {
         let result = f(&mut ecx);
         assert!(!ecx.opaque_accesses.might_rerun());
         assert!(ecx.nested_goals.is_empty());
-        result
+        if let Some(error) = ecx.solver.read_error { return Err(error); }
+        Ok(result)
     }
     pub(super) fn verify_summary(&self, prog: &crate::program::Program, goal: &Goal, depth: usize) {
         adt_summary::with_verifier(|| {
@@ -72,17 +77,41 @@ impl InferCtxt<'_> {
             ecx.evaluate_goal(GoalSource::Misc, goal)
         }).is_ok())
     }
+    /// Metadata workers must distinguish a rejected goal from a failed read.
+    /// Roll back inference if any nested declaration failed or crossed epochs.
+    pub fn try_evaluate_root_goal(&self, prog: &crate::program::Program, goal: Goal)
+        -> Result<Option<GoalEvaluation>, crate::codedb_types::ReadError> {
+        let epoch = self.tcx.candidate_universe();
+        self.commit_if_ok(|_| {
+            let result = self.evaluate_unstalled_goal(prog, goal)?;
+            if self.tcx.candidate_universe() != epoch { return Err(crate::codedb_types::ReadError::Stale); }
+            Ok(result.ok())
+        })
+    }
+
     pub fn evaluate_root_goal(&self, prog: &crate::program::Program, goal: Goal, stalled_on: Option<&GoalStalledOn>) -> Result<GoalEvaluation, NoSolution> {
+        if self.tcx.codedb.is_some() {
+            return self.try_evaluate_root_goal(prog, goal).expect("solver declaration metadata").ok_or(NoSolution);
+        }
         if !fast_path::rerunning_stalled_goal_may_make_progress(self, stalled_on) {
             return Ok(GoalEvaluation { goal, certainty: Certainty::Maybe(stalled_on.unwrap().stalled_maybe_info), has_changed: false, stalled_on: stalled_on.cloned() });
         }
         if stalled_on.is_some() {
             if let Some(result) = fast_path::compute_goal_fast_path(self, prog, &goal) { return Ok(result); }
         }
-        let evaluate = |ecx: &mut EvalCtxt<'_, '_>| ecx.evaluate_goal_raw(GoalSource::Misc, goal.clone()).map(|(nested, result)| { assert!(nested.is_empty()); result });
-        let result = self.enter_root(prog, &evaluate);
-        let result = self.rerun_at_twice_the_limit_on_overflow(prog, result, |r| matches!(r, Ok(e) if e.certainty.is_overflow()), |depth| self.enter_root_with_depth(prog, depth, &evaluate));
-        result.map_err(NoSolutionOrRerunNonErased::assert_no_rerun)
+        self.evaluate_unstalled_goal(prog, goal).expect("eager solver")
+    }
+
+    fn evaluate_unstalled_goal(&self, prog: &crate::program::Program, goal: Goal)
+        -> Result<Result<GoalEvaluation, NoSolution>, crate::codedb_types::ReadError> {
+        let evaluate = |ecx: &mut EvalCtxt<'_, '_>| ecx.evaluate_goal_raw(GoalSource::Misc, goal.clone()).map(|(nested, result)| {
+            assert!(nested.is_empty());
+            result
+        });
+        let first = self.try_enter_root(prog, self.recursion_limit(prog), &evaluate)?;
+        let result = self.rerun_at_twice_the_limit_on_overflow(prog, Ok(first),
+            |r| matches!(r, Ok(Ok(e)) if e.certainty.is_overflow()), |depth| self.try_enter_root(prog, depth, &evaluate))?;
+        Ok(result.map_err(NoSolutionOrRerunNonErased::assert_no_rerun))
     }
     /// rustc_next_trait_solver eval_ctxt (maybe_evaluate_root_goal_with_higher_recursion_limit and
     /// its proof-tree twin): the old solver checks no depth when it reads its cache, the next
@@ -398,13 +427,13 @@ impl InferCtxt<'_> {
         let mut solver = SolverDelegate::new(self.tcx, prog);
         solver.cause = self.cause; solver.limit = self.recursion_limit;
         let input = solver.input(input);
-        let (result, final_revision, required_depth) = if cached {
+        let (result, final_revision, required_depth) = if cached && self.tcx.codedb.is_none() {
             let root = solver.evaluate_root_goal_for_proof_tree_raw_provider(input, root_depth);
             (root.result, root.final_revision, root.required_depth)
         } else {
             let mut inspect = super::inspect::ProofTreeBuilder::new();
             let (result, depth) = SearchGraph::evaluate_root_goal_for_proof_tree(&mut solver, root_depth, input, &mut inspect);
-            (result, inspect.unwrap(), depth)
+            (result, std::sync::Arc::new(inspect.unwrap()), depth)
         };
         let result = solver.result(result).0.clone();
         if let Ok(response) = &result {

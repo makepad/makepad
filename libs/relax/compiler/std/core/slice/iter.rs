@@ -60,11 +60,13 @@ pub struct Iter<'a, T> {
 unsafe impl<T: Sync> Send for Iter<'_, T> {}
 unsafe impl<T: Sync> Sync for Iter<'_, T> {}
 
+#[inline]
 pub fn iter<T>(s: &[T]) -> Iter<'_, T> {
     Iter::new(s)
 }
 
 impl<'a, T> Iter<'a, T> {
+    #[inline]
     pub(crate) const fn new(s: &'a [T]) -> Iter<'a, T> {
         let ptr = s.as_ptr();
         Iter { ptr, end: end_of(ptr, s.len()), _m: crate::marker::PhantomData }
@@ -231,11 +233,13 @@ pub struct IterMut<'a, T> {
 unsafe impl<T: Send> Send for IterMut<'_, T> {}
 unsafe impl<T: Sync> Sync for IterMut<'_, T> {}
 
+#[inline]
 pub fn iter_mut<T>(s: &mut [T]) -> IterMut<'_, T> {
     IterMut::new(s)
 }
 
 impl<'a, T> IterMut<'a, T> {
+    #[inline]
     pub(crate) const fn new(s: &'a mut [T]) -> IterMut<'a, T> {
         let len = s.len();
         let ptr = s.as_mut_ptr();

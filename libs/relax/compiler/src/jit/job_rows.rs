@@ -43,3 +43,34 @@ pub(crate) fn describe() -> String {
     let v: Vec<String> = snapshot().into_iter().map(|(t, since)| format!("{} for {:.1} s", crate::os::thread::name(t), now.saturating_sub(since) as f64 / 1e9)).collect();
     if v.is_empty() { "none listed".to_string() } else { v.join(", ") }
 }
+
+/// Waits on a run thread that is no job until none of the jobs running began more than `most` ago.
+/// A pause holds every new job until the last running one ends, so work that needs one and can wait
+/// begins it after the long ones. False: the run ends.
+pub(crate) fn after_long(most: std::time::Duration) -> bool {
+    let long = |since: u64| super::wall_ns().saturating_sub(since) > most.as_nanos() as u64;
+    while snapshot().iter().any(|&(_, since)| long(since)) {
+        if !crate::run_threads::sleep(most) { return false; }
+    }
+    true
+}
+
+#[test]
+fn a_wait_for_the_long_jobs_outlasts_one() {
+    use std::{sync::{atomic::AtomicBool, Barrier}, thread::sleep, time::Duration};
+    let (long, ended) = (Barrier::new(2), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            counted(true);
+            sleep(Duration::from_millis(40));
+            long.wait();
+            sleep(Duration::from_millis(80));
+            ended.store(true, Release);
+            counted(false);
+        });
+        long.wait();
+        // (another test's run may end meanwhile)
+        while !after_long(Duration::from_millis(20)) {}
+        assert!(ended.load(Acquire));
+    });
+}

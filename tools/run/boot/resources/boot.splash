@@ -127,15 +127,16 @@ let dust_px = fn(d: vec2, size: float, u: float, r: float, seed: float, time: fl
     let c = mix(#9890e0, place, u)
     return vec4(c.rgb * light * a, 0.0)
 }
-// the disk's square: its half side (points), 1.4 radii, less while the field falls
-let disk_extent = fn(view: vec4, fall: float) -> float {
-    return view.z * mix(1.4, min(1.4, view.w + 0.3), step(1.0, fall))
+// the disk's square: its half side (points), 1.4 radii, less while the field falls (its light ends
+// at the reach), but not while it is halted (the ember core glows out to 1.3 radii)
+let disk_extent = fn(view: vec4, fall: float, fault: float) -> float {
+    return view.z * mix(1.4, min(1.4, view.w + 0.3), step(1.0, fall) * (1.0 - step(0.5, fault)))
 }
 // the disk at q, its place before the turn (radii), with n its turbulence there (value noise that
 // turns with the disk): the core's glow (lit by the dust the parse brings in, swelling when main()
 // starts), the arms' diffuse light out to the reach with dust lanes along them; a halted field
-// glows ember at its core
-let disk_px = fn(q: vec2, n: float, reach: float, parsed: float, main_age: float, fault: float, px: vec2) -> vec4 {
+// glows ember at its core; `edge` is the square's half side (radii)
+let disk_px = fn(q: vec2, n: float, reach: float, parsed: float, main_age: float, fault: float, edge: float, px: vec2) -> vec4 {
     let r = length(q)
     // across the arms without an angle: 2 psi (`arm_phase`) is q's double angle turned by the
     // spiral's winding at r, so its cosine and sine come from q itself and one turn
@@ -168,8 +169,8 @@ let disk_px = fn(q: vec2, n: float, reach: float, parsed: float, main_age: float
         let e = exp(-r / 0.25)
         c = mix(c, c * 0.35 + mix(#ff7a5c, #ffd2c4, e * e).rgb * e * 0.6, fault)
     }
-    // nothing at the quad's edge
-    c = c * (1.0 - smoothstep(1.15, 1.38, r))
+    // nothing at the quad's edge: the outer sixth of its half side fades out (1.15..1.38 at full size)
+    c = c * (1.0 - smoothstep(edge * 0.82, edge * 0.985, r))
     return vec4(c + vec3(dither(px) * step(0.0005, c.r + c.g + c.b)), 0.0)
 }
 let ring_px = fn(d: vec2, swap_age: float, view: vec4, px: vec2) -> vec4 {
@@ -504,7 +505,7 @@ let Quad = {
         typecheck: "Checking"
         codegen: "JIT compiling"
         link: "Linking"
-        first_frame: "JIT compiling"
+        first_frame: "Starting"
         restart: "R restart"
         retry: "R retry compile"
         copy: "C copy error"
@@ -614,7 +615,28 @@ let Quad = {
         aux: varying(vec4f)
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
-        vertex: fn() {
+        // A live field can use the noise function directly and draw every star.
+        direct_noise: fn(p: vec2) -> float { return vnoise(p) }
+        noise_at: fn(p: vec2) -> float { return self.lattice.sample(lattice_uv(p)).x }
+        rest_light: fn(q: vec2) -> vec4 {
+            let fault = self.field_fault.x
+            if self.field_stars.y > 0.5 {
+                // the baked stars, under the disk's light: their place in the layers (one
+                // bilinear tap each). Each star twinkles at its own phase (the phasor's
+                // weights) and its place's pace (the lattice's noise: 0.9..2.7), so a lone
+                // star's twinkle is its own, overlapping ones average out as on screen
+                let uv = vec2(0.5) + q / 2.8
+                let la = self.bake_a.sample(uv)
+                let lb = self.bake_b.sample(uv)
+                let rate = 0.9 + 1.8 * self.lattice.sample(lattice_uv(q * 20.0)).x
+                let w = max(dot(la.rgb + lb.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.000001)
+                let phasor = (la.w * sin(self.time * rate) + lb.w * cos(self.time * rate)) / w
+                let tw = 1.0 - (1.0 - self.reduce_motion) * (1.0 - fault) * 0.11 * (1.0 + phasor)
+                return vec4((la.rgb * self.field_stars.x + lb.rgb) * tw, 0.0)
+            }
+            return vec4(0.0)
+        }
+        field_point: fn(uv: vec2) -> vec2 {
             let k = self.info.x
             let scale = self.field_params.y
             // dust warps in place onto its arm: from 0.15 s plus its own start (up to 0.25 s) it
@@ -632,11 +654,11 @@ let Quad = {
             // a layer's backdrop it does not draw is empty, the brackets only frame a halted view
             let gone = step(0.5, self.field_layer.x) * (1.0 - step(0.001, self.field_layer.z))
             let arc = vec2(self.view.z * 1.45 + 10.0) * step(-0.5, self.field_layer.w) * step(0.5, self.field_layer.x)
-            let square = disk_extent(self.view, self.field_fall.x)
+            let square = disk_extent(self.view, self.field_fall.x, self.field_fault.x)
             // the swap ring only while it shows (its first second)
             let ring = step(0.0, self.field_params.w) * step(self.field_params.w, 1.0)
             let extent = if k < 1.5 { vec2(self.rect.z * scale * 2.1 + 1.0) } else if k < 3.5 { vec2(square) } else if k < 4.5 { vec2(self.view.z * 1.7 + 6.0) * ring } else if k < 5.5 { frame.zw * 0.5 * step(0.5, self.field_fault.x) } else { arc }
-            var p = center + (self.geom * 2.0 - vec2(1.0)) * extent
+            var p = center + (uv * 2.0 - vec2(1.0)) * extent
             if k > 5.5 && k < 6.5 {
                 // the backdrop: band info.y (0 above the disk's square, 1 below, 2 left, 3 right of
                 // it) of the frame; the disk draws it under its square, so each pixel is drawn
@@ -648,12 +670,17 @@ let Quad = {
                 let band = self.info.y
                 let lo = if band < 0.5 { f0 } else if band < 1.5 { vec2(f0.x, s1.y) } else if band < 2.5 { vec2(f0.x, s0.y) } else { vec2(s1.x, s0.y) }
                 let hi = if band < 0.5 { vec2(f1.x, s0.y) } else if band < 1.5 { f1 } else if band < 2.5 { vec2(s0.x, s1.y) } else { vec2(f1.x, s1.y) }
-                let corner = vec2(if self.geom.x > 0.5 { hi.x } else { lo.x }, if self.geom.y > 0.5 { hi.y } else { lo.y })
+                let corner = vec2(if uv.x > 0.5 { hi.x } else { lo.x }, if uv.y > 0.5 { hi.y } else { lo.y })
                 p = if gone > 0.5 { center } else { corner }
             }
             self.d = p - center
             self.px = p * self.dpi
             self.aux = vec4(u, r, 1.0 - 0.8 * lane(arm_phase(a, r), r), 0.0)
+            return p
+        }
+        vertex: fn() {
+            let p = self.field_point(self.geom)
+            let vp = self.viewport
             self.vertex_pos = vec4(p.x / vp.x * 2.0 - 1.0, 1.0 - p.y / vp.y * 2.0, 0.0, 1.0)
         }
         fragment: fn() {
@@ -678,22 +705,10 @@ let Quad = {
                     let cs = cos(self.field_params.x)
                     let sn = sin(self.field_params.x)
                     let q = vec2(pd.x * cs + pd.y * sn, pd.y * cs - pd.x * sn)
-                    let n = self.lattice.sample(lattice_uv(q * 7.0)).x * 0.6 + self.lattice.sample(lattice_uv(q * 19.0 + vec2(5.2, 1.3))).x * 0.4
-                    light = disk_px(q, n, self.view.w, self.field_fall.x, self.field_params.z, fault, self.px)
-                    if self.field_stars.y > 0.5 {
-                        // the baked stars, under the disk's light: their place in the layers (one
-                        // bilinear tap each). Each star twinkles at its own phase (the phasor's
-                        // weights) and its place's pace (the lattice's noise: 0.9..2.7), so a lone
-                        // star's twinkle is its own, overlapping ones average out as on screen
-                        let uv = vec2(0.5) + q / 2.8
-                        let la = self.bake_a.sample(uv)
-                        let lb = self.bake_b.sample(uv)
-                        let rate = 0.9 + 1.8 * self.lattice.sample(lattice_uv(q * 20.0)).x
-                        let w = max(dot(la.rgb + lb.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.000001)
-                        let phasor = (la.w * sin(self.time * rate) + lb.w * cos(self.time * rate)) / w
-                        let tw = 1.0 - (1.0 - self.reduce_motion) * (1.0 - fault) * 0.11 * (1.0 + phasor)
-                        light = light + vec4((la.rgb * self.field_stars.x + lb.rgb) * tw, 0.0)
-                    }
+                    let n = self.noise_at(q * 7.0) * 0.6 + self.noise_at(q * 19.0 + vec2(5.2, 1.3)) * 0.4
+                    let edge = disk_extent(self.view, self.field_fall.x, fault) / max(self.view.z, 1.0)
+                    light = disk_px(q, n, self.view.w, self.field_fall.x, self.field_params.z, fault, edge, self.px)
+                    light = light + self.rest_light(q)
                 }
                 // the backdrop under the square (the frame's own place: d from its centre)
                 var under = vec4(0.0)
@@ -850,14 +865,13 @@ let Quad = {
         glow: varying(vec4f)
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
-        vertex: fn() {
+        field_point: fn(uv: vec2) -> vec2 {
             let a = self.rect.x
             let r = self.rect.y
             let size = self.rect.z
             let scale = self.field_params.y
             let dpi = max(self.dpi, 1.0)
             let at = project(a, r, self.view, self.field_params.x)
-            let vp = self.viewport
             let fault = self.field_fault.x
             let calm = (1.0 - self.reduce_motion) * (1.0 - fault)
             let rest = star_rest(a, r, size, self.info.w)
@@ -930,9 +944,9 @@ let Quad = {
             let peak = max(dot_tint.r, max(dot_tint.g, dot_tint.b)) * k * k
             let reach = sqrt(max(2.0 * log(max(510.0 * peak, 1.0)), 0.0)) * sp
             let dot = min(rest, reach + step(0.0001, reach) * 0.5 / dpi)
-            let corner = vec2(self.geom.x, self.geom.x * self.geom.y)
+            let corner = vec2(uv.x, uv.x * uv.y)
             var p = if sparks + step(0.0, gold) > 0.5 {
-                at + (self.geom * 2.0 - vec2(1.0)) * vec2(extent)
+                at + (uv * 2.0 - vec2(1.0)) * vec2(extent)
             } else {
                 at + (corner - vec2(0.70710678, 0.29289322)) * (dot * 3.41421356)
             }
@@ -947,7 +961,7 @@ let Quad = {
                     let ray = max(tint.r, max(tint.g, tint.b)) * core.w
                     let wide = log(max(510.0 * ray, 1.0)) / (1.5 * dpi) + 0.5 / dpi
                     let span = if band < 1.5 { vec2(core.z, wide) } else { vec2(wide, core.z) }
-                    p = at + (self.geom * 2.0 - vec2(1.0)) * span * step(0.0001, ray)
+                    p = at + (uv * 2.0 - vec2(1.0)) * span * step(0.0001, ray)
                     core = vec4(core.x, band, core.z, core.w)
                 }
             }
@@ -956,6 +970,11 @@ let Quad = {
             self.dot_tint = vec4(dot_tint, 0.0)
             self.core = core
             self.glow = glow
+            return p
+        }
+        vertex: fn() {
+            let p = self.field_point(self.geom)
+            let vp = self.viewport
             self.vertex_pos = vec4(p.x / vp.x * 2.0 - 1.0, 1.0 - p.y / vp.y * 2.0, 0.0, 1.0)
         }
         fragment: fn() {

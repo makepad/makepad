@@ -3,6 +3,21 @@
 use super::*;
 
 impl Unit {
+    /// Resolve a cached location before interning the runtime Site. The file's
+    /// live line table supplies both coordinates, including edits inside an item.
+    pub(crate) fn link_site_position(&self, file: u32, digest: &crate::cache::FileDigest, id: crate::ast::ItemId, delta: u32, want: u128) -> Option<u32> {
+        let pf = self.prog.files.get(file as usize)?;
+        if pf.token_input || !pf.line_origins.0.is_empty() { return None; }
+        let lo = pf.ast.items.get(id.0 as usize)?.lo;
+        let spans = digest.site_bodies(pf);
+        let item = &spans[spans.binary_search_by_key(&lo, |s| s.lo).ok()?];
+        if item.item != id { return None; }
+        let (key, tokens) = item.tokens(pf)?;
+        if *key != want { return None; }
+        let pos = item.lo.checked_add(tokens.decode(delta)?)?;
+        (pos < item.hi).then_some(pos)
+    }
+
     /// The callee-saved registers of the function holding `pc` ([fp - 8k], k = 1..;
     /// rir::unwind_info_words) and that function's start.
     pub(crate) fn saved_regs_at(&self, pc: u64) -> Option<(u64, Vec<u32>)> {
@@ -67,6 +82,7 @@ impl Unit {
     /// A foreign address already available in this process. Reverse pointer attribution must
     /// not load new libraries or manufacture missing-function stubs just to search for a name.
     pub(crate) fn loaded_foreign_addr(&self, d: DefId) -> Option<u64> {
+        if self.cache_target_only { return None; }
         let link = self.link_name(d);
         if let Some(a) = lookup_interposer(&link) {
             return Some(a);
@@ -83,9 +99,18 @@ impl Unit {
         if let Some(a) = crate::run::native_definition(&link) {
             return Some(a);
         }
-        let name = format!("{}\0", link);
-        let p = unsafe { os::proc::find(name.as_ptr()) };
-        if p.is_null() { None } else { Some(p as u64) }
+        process_symbol(&link)
+    }
+
+    /// Inspect a pool import without loading libraries or synthesizing a stub.
+    /// The caller checks the receiver's ABI and optional-function policy.
+    pub fn pool_import(&self, d: DefId, name: &str) -> Option<(DefKind, Option<u64>)> {
+        let kind = self.prog.defs.get(d.0 as usize)?.kind;
+        if !matches!(kind, DefKind::ForeignFn | DefKind::ForeignStatic)
+            || self.is_section_bound(d) || self.link_name(d) != name {
+            return None;
+        }
+        Some((kind, self.loaded_foreign_addr(d)))
     }
 
     /// Code that panics with "foreign function `x` is not available on this host", or why a
@@ -119,6 +144,10 @@ impl Unit {
         };
         crate::zone_alloc::kept_with(|| m.insert(name.clone(), a));
         a
+    }
+
+    pub(crate) fn interpreted_initializers_only(&self) -> bool {
+        self.aot_target || self.cache_target_only
     }
 
     /// const_addr from shared lowering: constant evaluation runs code and changes the unit, so
@@ -210,9 +239,9 @@ impl Unit {
         owner::pure_note(owner::PURE_BG_EVAL);
         owner::forbid_in_publish("promoted initializer", parent);
         let l = self.layout_of(t);
-        let bytes = match crate::ctfe::eval_promoted(self, body, e, t) {
+        let bytes = match crate::ctfe::eval_promoted_for(self, body, e, t, Some(parent)) {
             Some(v) => v,
-            None if self.aot_target => {
+            None if self.interpreted_initializers_only() => {
                 let why = crate::ctfe::last_failure().unwrap_or_else(|| "unsupported promoted expression".to_string());
                 return Err(format!("promoted initializer in {} requires target-only CTFE ({why})", self.prog.def_path(body.def)));
             }
@@ -457,6 +486,7 @@ impl Unit {
                 let r = self.run_init(d, Vec::new(), a);
                 pending.disarm();
                 if r.is_none() {
+                    if self.cache_target_only { return self.reject_static(d, a); }
                     if DEFERRED_ABORT.with(|f| f.get()) { crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert(d.0)); }
                     return a;
                 }
@@ -553,13 +583,11 @@ impl Unit {
         } else if ran.as_ref().and_then(|r| r.0).is_none() {
             // needs a skipped module: evaluated again (same storage) once the outer compile
             // loaded it; the build using it fails meanwhile (DEFERRED_ABORT)
-            if DEFERRED_ABORT.with(|a| a.get()) {
+            if !self.cache_target_only && DEFERRED_ABORT.with(|a| a.get()) {
                 crate::zone_alloc::kept_with(|| DEFERRED_STATICS.lock().unwrap_or_else(|e| e.into_inner()).insert(d.0));
                 return buf;
             }
-            crate::zone_alloc::kept_with(|| self.statics.insert(d, 0));
-            self.syms.remove_static_span(buf, d);
-            return 0;
+            return self.reject_static(d, buf);
         } else {
             let cert = ran.map(|r| r.1).expect("ran");
             self.record_static(d, t, buf, &cert);
@@ -571,6 +599,12 @@ impl Unit {
         // every other live domain gets its own copy of the new static (none: nothing to do)
         crate::domain::materialize(self, sym);
         buf
+    }
+
+    fn reject_static(&mut self, d: DefId, buf: u64) -> u64 {
+        crate::zone_alloc::kept_with(|| self.statics.insert(d, 0));
+        self.syms.remove_static_span(buf, d);
+        0
     }
 
     /// A check validates the final value of a constant or static (rustc: validity of the result).
@@ -611,6 +645,15 @@ impl Unit {
     /// and that build defers (DEFERRED_RETRY) with the caller's storage kept (static_addr).
     pub(super) fn ctfe_eval_into(&mut self, d: DefId, args: &[TyId], buf: u64) -> bool {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::ctfe::eval_into(self, d, args, buf))) {
+            Ok(false) if self.cache_target_only && args.is_empty() && self.prog.session.options.ctfe != crate::options::Ctfe::Off => {
+                let Some(bytes) = relax_types::const_eval::interp::integer_bytes(&self.prog, &self.tcx, d) else { return false };
+                let Some(ty) = self.tcx.const_ty(&self.prog, d) else { return false };
+                if self.layout_of(ty).size as usize != bytes.len() { return false; }
+                // SAFETY: the initializer's caller allocated buf for this exact
+                // layout. The interpreter returned owned, fully defined bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()); }
+                true
+            }
             Ok(ok) => ok,
             Err(p) if p.is::<crate::preempt::NeedsLoad>() => false,
             Err(p) => std::panic::resume_unwind(p),
@@ -679,7 +722,7 @@ impl Unit {
         // twin's, recorded when an earlier run fell back to code. Trying CTFE first would
         // type-check the bodies it calls on every warm launch (std's STDOUT under println!).
         // Verification mode still evaluates both implementations.
-        if !self.aot_target
+        if !self.interpreted_initializers_only()
             && !crate::ctfe::check_mode(options)
             && self.cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::Verify)
             && crate::reload::edited_crates().is_empty()
@@ -695,7 +738,7 @@ impl Unit {
         }
         // tables and other plain-data initializers: evaluated to bytes, no code (ctfe.rs)
         let t0 = cpu_ns();
-        if !self.aot_target && crate::ctfe::check_mode(options) {
+        if !self.interpreted_initializers_only() && crate::ctfe::check_mode(options) {
             let t = self.tcx.const_ty(&self.prog, d).map(|t| self.tcx.tys.subst_erasing_regions(t, &args));
             if let Some(t) = t {
                 let l = self.layout_of(t);
@@ -730,7 +773,7 @@ impl Unit {
             self.stats.ctfe_data += 1;
             return Some(buf);
         }
-        if self.aot_target {
+        if self.interpreted_initializers_only() {
             let why = crate::ctfe::last_failure().unwrap_or_else(|| "unsupported initializer".to_string());
             self.note_error(format!("{}: target-only CTFE failed ({why})", self.prog.def_path(d)));
             return None;
@@ -746,7 +789,8 @@ impl Unit {
     /// instead of running the initializer: an immutable snapshot taken before any other code
     /// sees the static, keyed by the static and the fingerprints of the crates it is made of.
     pub(super) fn record_static(&mut self, d: DefId, t: TyId, buf: u64, cert: &ConstCert) {
-        if !self.cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::ReadOnly) {
+        let writable = self.cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::ReadOnly);
+        if !self.cache_target_only && !writable {
             return;
         }
         // Register the destination first, so self/cross-static references
@@ -757,6 +801,7 @@ impl Unit {
         let initial = self.data(&bytes, l.align.max(8) as u64, crate::syms::DataKind::Typed(t));
         crate::ctfe::zero_undefined(self, t, initial);
         crate::zone_alloc::kept_with(|| self.rt_static_initials.insert(d, initial));
+        if !writable { return; }
         // During the startup image's prelink the entry waits for the next flush: its
         // certificate's walk (the dependency graph's load) stays off the start.
         if self.cache.as_ref().is_some_and(|c| c.in_prelink) {
@@ -773,8 +818,9 @@ impl Unit {
     /// Runs the initializer of const/static `d` as code (its constant-evaluation twin, ctfe_twin.rs)
     /// into `buf`; `limited`: ConstEvalScope's.
     pub(super) fn run_init_code(&mut self, d: DefId, args: Vec<TyId>, buf: u64, limited: bool) -> Option<u64> {
-        if self.aot_target {
-            self.note_error(format!("{}: host JIT initializer execution is forbidden in target AOT mode", self.prog.def_path(d)));
+        if self.interpreted_initializers_only() {
+            let mode = if self.aot_target { "target AOT" } else { "target cache" };
+            self.note_error(format!("{}: host JIT initializer execution is forbidden in {mode} mode", self.prog.def_path(d)));
             return None;
         }
         self.stats.ctfe_code += 1;
@@ -899,6 +945,68 @@ impl Unit {
     }
 }
 
+// Static Linux residents can link functions directly without exporting them
+// through dlsym. Keep their names and addresses together for both the ELF
+// reader (mkp_jit_symbols) and the running loader, even after symbol stripping.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(relax)))]
+mod linked_linux {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn getifaddrs(list: *mut *mut c_void) -> i32;
+        fn freeifaddrs(list: *mut c_void);
+        fn getgid() -> u32;
+        fn getpgrp() -> i32;
+        fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
+        fn tcdrain(fd: i32) -> i32;
+        fn tcflush(fd: i32, queue: i32) -> i32;
+        fn unshare(flags: i32) -> i32;
+        fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut [i64; 18]) -> i32;
+    }
+
+    #[repr(C)]
+    struct Symbol { name: &'static str, address: *const () }
+    // SAFETY: the table holds only immutable names and process-lifetime function addresses.
+    unsafe impl Sync for Symbol {}
+
+    #[used]
+    #[link_section = ".data.rel.ro.relax.HOST_SYMBOLS"]
+    static HOST_SYMBOLS: [Symbol; 9] = [
+        Symbol { name: "freeifaddrs", address: freeifaddrs as *const () },
+        Symbol { name: "getgid", address: getgid as *const () },
+        Symbol { name: "getifaddrs", address: getifaddrs as *const () },
+        Symbol { name: "getpgrp", address: getpgrp as *const () },
+        Symbol { name: "setrlimit", address: setrlimit as *const () },
+        Symbol { name: "tcdrain", address: tcdrain as *const () },
+        Symbol { name: "tcflush", address: tcflush as *const () },
+        Symbol { name: "unshare", address: unshare as *const () },
+        Symbol { name: "wait4", address: wait4 as *const () },
+    ];
+
+    pub(super) fn find(name: &str) -> Option<u64> {
+        HOST_SYMBOLS.iter().find(|s| s.name == name).map(|s| s.address as u64)
+    }
+}
+
+pub(super) fn process_symbol(link: &str) -> Option<u64> {
+    let name = std::ffi::CString::new(link).ok()?;
+    // SAFETY: the symbol name is live and NUL-terminated for this lookup.
+    let p = unsafe { os::proc::find(name.as_ptr().cast()) };
+    if !p.is_null() { return Some(p as u64); }
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(relax)))]
+    if let Some(a) = linked_linux::find(link) { return Some(a); }
+    None
+}
+
+/// Data exported directly by the loader, including in stripped images.
+pub(super) fn loader_static(name: &[u8]) -> Option<usize> {
+    match name {
+        b"relax_retry_on" => Some(&crate::inspect::events::RELAX_RETRY_ON as *const _ as usize),
+        b"__relax_recording" | b"relax_recording" => Some(&crate::inspect::timeline::RELAX_RECORDING as *const _ as usize),
+        _ => None,
+    }
+}
+
 /// Symbols the loader provides to the programs it runs (found through dlsym).
 pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
     match name {
@@ -981,7 +1089,6 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         // makepad inspect's timeline: makepad's UI phases (platform thread/ui_hang.rs), Relax std's
         // futex wakes and the recording flag they check
         // makepad inspect's retry boundaries (makepad's event dispatch)
-        b"relax_retry_on" => Some(&crate::inspect::events::RELAX_RETRY_ON as *const _ as usize),
         b"relax_retry_enter" => Some(crate::inspect::events::relax_retry_enter as *const () as usize),
         b"relax_retry_leave" => Some(crate::inspect::events::relax_retry_leave as *const () as usize),
         b"relax_retry_take" => Some(crate::inspect::events::relax_retry_take as *const () as usize),
@@ -1003,7 +1110,6 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         b"relax_span_begin" => Some(crate::inspect::timeline::relax_span_begin as *const () as usize),
         b"relax_span_end" => Some(crate::inspect::timeline::relax_span_end as *const () as usize),
         b"__relax_wake" => Some(crate::inspect::timeline::relax_wake as *const () as usize),
-        b"__relax_recording" | b"relax_recording" => Some(&crate::inspect::timeline::RELAX_RECORDING as *const _ as usize),
         // std::relax::realtime: code a real-time thread runs is compiled ahead
         b"__relax_realtime" => Some(__relax_realtime as *const () as usize),
         b"__relax_realtime_ready" => Some(__relax_realtime_ready as *const () as usize),
@@ -1060,7 +1166,7 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
         // the web target's runtime and its embedder's page side (web.rs), then run-time modules
         // (modules.rs; Relax's std::relax); the C allocator through relax inspect's heap veneers
         // (one indirect jump; tracking patches the word)
-        _ => crate::web::symbol(name).or_else(|| crate::inspect::heap::veneer(name)).or_else(|| crate::modules::symbol(name)),
+        _ => loader_static(name).or_else(|| crate::web::symbol(name)).or_else(|| crate::inspect::heap::veneer(name)).or_else(|| crate::modules::symbol(name)),
     }
 }
 
@@ -1495,7 +1601,7 @@ pub(crate) fn const_drain() {
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u.entry(id))).is_ok();
                 left_out_drained(item, ok);
                 if ahead_trace() {
-                    eprintln!("const-drain: entry of {} {}", u.fns[id as usize].name, if ok { "taken" } else { "failed" });
+                    eprintln!("const-drain: entry of {} {}", u.fns[id as usize].name(), if ok { "taken" } else { "failed" });
                 }
                 continue;
             }
@@ -1525,7 +1631,7 @@ pub(crate) fn const_drain() {
                 BUILD_STACK.with(|s| s.borrow_mut().truncate(depth));
                 left_out_drained(item, ok);
                 if ahead_trace() {
-                    eprintln!("const-drain: a value of the body of {} {}", u.fns[slot as usize].name, if ok { "evaluated" } else { "failed" });
+                    eprintln!("const-drain: a value of the body of {} {}", u.fns[slot as usize].name(), if ok { "evaluated" } else { "failed" });
                 }
                 continue;
             }
@@ -1562,8 +1668,7 @@ pub(crate) fn const_drain() {
 /// Indexes newly named vtables between owner requests and schedules outstanding data thunks.
 pub(crate) fn realtime_drain() {
     if !RT_NOTES.load(Ordering::Acquire) { return; }
-    let up = cur_unit();
-    if up.is_null() { return; }
+    let Some(up) = realtime_program() else { return };
     let u = unsafe { &*up };
     let pending = RT_PENDING.lock().unwrap_or_else(|e| e.into_inner()).len();
     if pending != 0 {
@@ -1644,6 +1749,7 @@ impl Unit {
             self.provided_layout_reasons.extend(crate::zone_alloc::kept_clone(&layout_reasons));
         });
         self.provided_static_index.take();
+        self.provided_drops.take();
         self.lay.opaque.extend(opaque);
         // rustc's layout must be Relax's for a plain type, else it is used through the crate's fns only
         let probe = crate::layout::Layouts::new();
@@ -1667,6 +1773,202 @@ impl Unit {
             crate::zone_alloc::kept_with(|| set.extend(shared));
             let _ = self.provided_shared.set(set);
         }
+    }
+}
+
+#[cfg(test)]
+mod target_cache_tests {
+    use super::*;
+    use crate::cache::tests::snapshot_def;
+    use crate::jit::tests::{unit_of, unit_of_session};
+
+    #[test]
+    fn target_cache_linux_tls_accounts_for_padding_and_initialization_flags() {
+        isolated_test!(target_cache_linux_tls_accounts_for_padding_and_initialization_flags);
+        use crate::cache::{Cache, CacheCell, Mode};
+        use crate::jit::cache_target::MakepadOsTarget;
+        let source = r#"#![no_std] #![feature(thread_local)]
+            #[thread_local] pub static START: [u8; 16373] = [0; 16373];
+            #[thread_local] pub static VALUE: u64 = 7;
+            #[thread_local] pub static ZERO: u64 = 0;
+            #[thread_local] pub static LAST: u8 = 0;
+        "#;
+        let root = std::env::temp_dir().join(format!("relax-target-reserve-{}", std::process::id()));
+        for target in [MakepadOsTarget::X86_64, MakepadOsTarget::Arm64Llsc] {
+            let mut session = crate::Session::default();
+            target.configure(&mut session.options);
+            let (mut u, _) = unit_of_session("target_reserve", source, &[], session);
+            u.cache_target_only = true;
+            let cache = Cache::open_in(&u, Mode::ReadOnly, root.join(target.tag())).unwrap();
+            u.cache = Some(Box::new(CacheCell::new(cache)));
+            owner::call(owner::Class::Program, || {
+                let next = u.tls_next;
+                // Alignment leaves eight bytes. VALUE needs nine, so ZERO can
+                // still take the final word even after VALUE fell back.
+                for (name, fixed, init) in [("START", true, None), ("VALUE", false, Some(8)), ("ZERO", true, None), ("LAST", false, None)] {
+                    let d = snapshot_def(&u, 0, name);
+                    let p = u.thread_local_place(d).unwrap();
+                    assert_eq!((p.fixed, p.init, u.syms.value(p.sym)), (fixed, init, 0), "{name}");
+                    assert_eq!(u.thread_local_place(d), Some(p));
+                    let initial = u.snapshot_static_initial(d).unwrap();
+                    assert_ne!(initial, u.static_addr(d));
+                    assert!(u.syms.data_at(initial).is_some());
+                }
+                assert_eq!(u.tls_next, next);
+            });
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_tls_leaves_room_for_the_replay_alignment() {
+        isolated_test!(native_tls_leaves_room_for_the_replay_alignment);
+        let source = r#"#![no_std] #![feature(thread_local)]
+            #[thread_local] pub static LARGE: [u64; 2047] = [1; 2047];
+            #[thread_local] pub static BYTE: u8 = 0;
+        "#;
+        let (mut u, _) = unit_of_session("native_reserve", source, &[], crate::Session::default());
+        owner::call(owner::Class::Program, || {
+            let [large, byte] = ["LARGE", "BYTE"].map(|s| snapshot_def(&u, 0, s));
+            let first = u.thread_local_place(large).unwrap();
+            assert_eq!(first.fixed, u.static_tls_ok());
+            assert_eq!(first.init, Some(16376));
+            // The byte fits physically after LARGE but placing it first
+            // would require seven bytes of padding before the array.
+            assert!(!u.thread_local_place(byte).unwrap().fixed);
+        });
+    }
+
+    #[test]
+    fn target_cache_interpreter_only_transfers_defined_integer_values() {
+        isolated_test!(target_cache_interpreter_only_transfers_defined_integer_values);
+        let source = r#"#![no_std]
+            pub const COUNT: usize = match () { _ if cfg!(target_os = "linux") => 3, _ => 1 };
+            pub const NOT_INT: &u64 = &17;
+            pub const FAILED: u64 = 10 / 0;
+        "#;
+        let mut session = crate::Session::default();
+        crate::jit::cache_target::MakepadOsTarget::Arm64Llsc.configure(&mut session.options);
+        let (mut u, _) = unit_of_session("checked_count", source, &[], session);
+        u.cache_target_only = true;
+        owner::call(owner::Class::Program, || {
+            let [count, ptr, failed] = ["COUNT", "NOT_INT", "FAILED"].map(|s| snapshot_def(&u, 0, s));
+            let bytes = |d| relax_types::const_eval::interp::integer_bytes(&u.prog, &u.tcx, d);
+            assert_eq!(bytes(count).unwrap(), 3u64.to_le_bytes());
+            assert!(bytes(ptr).is_none());
+            assert!(bytes(failed).is_none());
+            let addr = u.const_addr(count, Vec::new()).unwrap();
+            // SAFETY: count is a successfully evaluated, target-width usize.
+            assert_eq!(unsafe { *(addr as *const u64) }, 3);
+            assert_eq!(u.stats.ctfe_code, 0);
+            assert!(!u.fns.iter().any(|f| f.is_compiled()));
+        });
+    }
+
+    #[test]
+    fn target_cache_slice_casts_keep_the_coerced_metadata() {
+        isolated_test!(target_cache_slice_casts_keep_the_coerced_metadata);
+        let source = r#"#![no_std]
+            pub static EMPTY: &[u64] = &[] as &[u64];
+            pub static TABLE: &[u64] = &[11, 23] as &[u64];
+        "#;
+        let (mut u, _) = unit_of_session("slice_cast", source, &[], crate::Session::default());
+        u.cache_target_only = true;
+        owner::call(owner::Class::Program, || {
+            for (name, len) in [("EMPTY", 0), ("TABLE", 2)] {
+                let d = snapshot_def(&u, 0, name);
+                let a = u.static_addr(d);
+                assert_ne!(a, 0, "{:?}", u.errors);
+                // SAFETY: the initialized slice reference occupies two target words.
+                let [ptr, count] = unsafe { *(a as *const [u64; 2]) };
+                assert_ne!(ptr, 0);
+                assert_eq!(count, len);
+            }
+            assert_eq!(u.stats.ctfe_code, 0);
+            assert!(u.errors.is_empty(), "{:?}", u.errors);
+        });
+    }
+
+    #[test]
+    fn target_cache_check_never_builds_or_runs_initializer_twins() {
+        isolated_test!(target_cache_check_never_builds_or_runs_initializer_twins);
+        let source = r#"#![no_std]
+            pub const GOOD: u64 = 6 * 7;
+            pub static DATA: u64 = GOOD + 1;
+            extern "C" { fn missing(); fn dlsym(); #[link_name = "dlsym"] fn lookup(); static EXTERNAL: u64; }
+            pub const BAD: unsafe extern "C" fn() = missing;
+            pub static BAD_STATIC: unsafe extern "C" fn() = missing;
+        "#;
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Check;
+        let (mut u, slots) = unit_of_session("cache_ctfe", source, &["BAD"], session);
+        assert!(!u.cache_target_only);
+        u.cache_target_only = true;
+        owner::call(owner::Class::Program, || {
+            let [good, data, bad, bad_static] = ["GOOD", "DATA", "BAD", "BAD_STATIC"].map(|s| snapshot_def(&u, 0, s));
+            let before = (u.fns.len(), u.code_next.load(Ordering::Relaxed));
+            let a = u.const_addr(good, Vec::new()).unwrap();
+            let b = u.static_addr(data);
+            assert_ne!(b, 0);
+            // SAFETY: both initializers above succeeded and their u64 storage lives in u.
+            assert_eq!(unsafe { (*(a as *const u64), *(b as *const u64)) }, (42, 43));
+            assert!(u.errors.is_empty(), "{:?}", u.errors);
+            assert_eq!(u.stats.ctfe_data, 2);
+
+            // A reified extern function cannot be interpreted without a target identity.
+            assert_eq!(u.const_addr(bad, Vec::new()), None);
+            assert_eq!(u.static_addr(bad_static), 0);
+            assert!(u.errors.iter().any(|e| e.contains("target-only CTFE failed")), "{:?}", u.errors);
+            let e = relax_types::const_eval::const_body(&u.prog, bad).unwrap();
+            let body = crate::typeck::codegen_body(&u.prog, &u.tcx, bad, &[]);
+            let ty = u.tcx.const_ty(&u.prog, bad).unwrap();
+            let err = u.eval_promoted(&body, e, ty, slots[0]).unwrap_err();
+            assert!(err.contains("requires target-only CTFE"), "{err}");
+            assert_eq!(u.stats.ctfe_code, 0);
+            assert_eq!((u.fns.len(), u.code_next.load(Ordering::Relaxed)), before);
+            assert!(u.fns.iter().all(|f| !f.is_compiled()));
+
+            let [dlsym_def, lookup_def] = ["dlsym", "lookup"].map(|name| snapshot_def(&u, 0, name));
+            let (lookup, dlsym) = (u.foreign_code_sym(lookup_def).unwrap(), u.foreign_code_sym(dlsym_def).unwrap());
+            assert_ne!(lookup.id, dlsym.id);
+            assert_eq!(u.syms.kind_ref(lookup.id), u.syms.kind_ref(dlsym.id));
+            assert_eq!(u.foreign_code_sym(dlsym_def).unwrap().id, dlsym.id);
+            assert_eq!(u.foreign_code_sym(lookup_def).unwrap().id, lookup.id);
+            for name in ["missing", "dlsym", "lookup", "EXTERNAL"] {
+                let d = snapshot_def(&u, 0, name);
+                assert!(u.foreign_addr(d).is_none());
+                assert!(u.loaded_foreign_addr(d).is_none());
+                assert!(u.foreign_sym(d).is_none());
+                let sym = u.foreign_code_sym(d).unwrap();
+                assert_eq!(u.syms.addr(sym), 0);
+                assert_eq!(u.syms.foreign_def(sym.id), Some(d));
+                assert!(u.foreign_sym(d).is_none());
+            }
+            assert!(u.missing_stubs.lock().unwrap().is_empty());
+            let sym = u.shared_static_sym(data, b as usize);
+            assert_eq!(u.syms.addr(sym), 0);
+        });
+    }
+
+    #[test]
+    fn target_cache_with_ctfe_disabled_declines_even_a_literal() {
+        isolated_test!(target_cache_with_ctfe_disabled_declines_even_a_literal);
+        let (mut u, _) = unit_of("cache_ctfe_off", "#![no_std] pub static DATA: u64 = 7;", &[], false);
+        u.cache_target_only = true;
+        owner::call(owner::Class::Program, || {
+            let d = snapshot_def(&u, 0, "DATA");
+            // A loader retry cannot grant the target a partially initialized object.
+            let previous = DEFERRED_ABORT.with(|a| a.replace(true));
+            let addr = u.static_addr(d);
+            DEFERRED_ABORT.with(|a| a.set(previous));
+            assert_eq!(addr, 0);
+            assert_eq!(u.static_addr(d), 0);
+            let mut out = 91u64;
+            assert!(u.run_init_code(d, Vec::new(), &mut out as *mut u64 as u64, false).is_none());
+            assert_eq!(out, 91);
+            assert_eq!((u.stats.ctfe_code, u.stats.ctfe_data), (0, 0));
+            assert_eq!(u.fns.len(), 0);
+        });
     }
 }
 
@@ -1704,6 +2006,72 @@ mod preplaced_tests {
         let (a, b) = (u.static_addr(defs[2]), u.static_addr(defs[3]));
         assert_eq!(unsafe { *(a as *const u64) }, b);
         assert_eq!(unsafe { *(b as *const u64) }, a);
+        // Even a previously resolved object is unavailable to a target cache walk.
+        u.cache_target_only = true;
+        assert!(unsafe { crate::cache::const_value_preplaced(&mut *u, defs[1]) }.is_none());
+        assert!(unsafe { crate::cache::const_value(&mut *u, defs[1], &[]) }.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn cached_panic_uses_live_location_after_trivia_edits() {
+    isolated_test!(cached_panic_uses_live_location_after_trivia_edits);
+    use crate::borrowck::lazy::{self, StoredVerdict};
+    use crate::cache::tests::{open_test_cache, slot, snapshot_dir, unit_over};
+
+    // The same ABI that supplies std's PanicHookInfo::location for bounds checks.
+    thread_local! {
+        static LOCATION: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    extern "C" fn hook(_: *const u8, _: usize, _: *const u8, _: usize, line: u32, col: u32, _: bool) {
+        LOCATION.set((line, col));
+    }
+
+    let dir = snapshot_dir("panic_trivia", "");
+    let db = dir.join("cache");
+    // Dropping a Unit stops further key queries for the process.
+    let mut runs = Vec::new();
+    let mut first = None;
+    for (above, inside, indent) in [(0, "", 4), (50, "", 4), (50, "    /* moved */\n\n", 8)] {
+        let src = format!("#![no_std]\n{}pub fn fail(i: usize) -> u64 {{\n{inside}{}[9u64, 8][i]\n}}\n",
+            "// spacer\n\n".repeat(above / 2), " ".repeat(indent));
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        // SAFETY: this isolated process has no active runs between loads.
+        unsafe { relax_session::reset_statics() };
+        let (mut u, crates) = unit_over(&dir, &[("app", &[])]);
+        let id = slot(&u, crates["app"], "fail");
+        crate::borrowck::event::set_app_scope(vec![u.prog.crates[0].root_path().to_owned()]);
+        let mut cache = open_test_cache(&u, &db);
+        let key = cache.borrowck_key(&u, id).unwrap();
+        assert_eq!(cache.borrowck_stored(key), first.map(|_| StoredVerdict::Clean));
+        u.set_cache(cache);
+        assert!(u.check_first_events(id).is_empty());
+        u.panic_hook.store(hook as host_calls::RuntimePanicHook as usize, Ordering::Release);
+        let entry = u.entry(id);
+        // SAFETY: the live unit owns the entry, whose one argument is a usize.
+        let panic = unsafe { call_jit(&mut *u, entry, 5) }.unwrap_err();
+        assert!(panic.message.contains("index out of bounds"), "{}", panic.message);
+        let (line, col) = LOCATION.take();
+        assert_eq!(line, 3 + above as u32 + inside.lines().count() as u32);
+        assert!(col > 0);
+        u.flush_cache_records();
+        let c = u.cache.as_mut().unwrap();
+        if let Some((cold_key, cold_col)) = first {
+            assert_eq!(key, cold_key);
+            assert_eq!(col, cold_col + indent as u32 - 4);
+            assert_eq!((u.stats.compiled, c.stats.hits, c.stats.misses, c.stats.link_fail), (0, 1, 0, 0));
+            assert!(c.is_linked(id));
+        } else {
+            assert_eq!(u.stats.compiled, 1);
+            first = Some((key, col));
+            for (k, v) in lazy::take_verdict_keys() { c.record_borrowck(k, v); }
+            assert_eq!(c.borrowck_stored(key), Some(StoredVerdict::Clean));
+            assert!(c.flush().unwrap() > 0);
+        }
+        runs.push(u);
+    }
+    lazy::stop();
+    drop(runs);
+    std::fs::remove_dir_all(dir).unwrap();
 }

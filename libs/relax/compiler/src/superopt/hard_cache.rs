@@ -26,6 +26,37 @@ pub const ENTRY_VERSION: u32 = 1;
 const RSO_MAGIC: &str = "RSO1";
 const RSL_MAGIC: &[u8; 4] = b"RSL1";
 
+/// How far a candidate was proved against its baseline beyond the fuzzed cases.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum VerifyLevel {
+    /// The fuzzed and edge cases only
+    #[default]
+    FuzzOnly,
+    /// Equal on every input whose slice has at most `max_len` elements
+    BoundedSymbolic { max_len: u16 },
+    /// Equal on every input
+    FullSymbolic,
+}
+
+impl VerifyLevel {
+    /// As an entry's `verify_level` line: `fuzz`, `bounded:<N>` or `full`
+    pub fn text(self) -> String {
+        match self {
+            VerifyLevel::FuzzOnly => "fuzz".to_string(),
+            VerifyLevel::BoundedSymbolic { max_len } => format!("bounded:{}", max_len),
+            VerifyLevel::FullSymbolic => "full".to_string(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<VerifyLevel> {
+        match s {
+            "fuzz" => Some(VerifyLevel::FuzzOnly),
+            "full" => Some(VerifyLevel::FullSymbolic),
+            _ => Some(VerifyLevel::BoundedSymbolic { max_len: s.strip_prefix("bounded:")?.parse().ok()? }),
+        }
+    }
+}
+
 /// Where a verified candidate came from and what it was measured at.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SuperoptProvenance {
@@ -38,6 +69,8 @@ pub struct SuperoptProvenance {
     pub verify_seed: u64,
     pub pgo_calls: u64,
     pub float_policy: FloatPolicy,
+    /// What Gate 2.5 proved (an entry written before it had none: fuzzed only)
+    pub verify_level: VerifyLevel,
 }
 
 /// One layer-1 entry.
@@ -96,6 +129,7 @@ impl HardCacheEntry {
         kv("verify_seed", &p.verify_seed.to_string());
         kv("pgo_calls", &p.pgo_calls.to_string());
         kv("float_policy", &p.float_policy.text());
+        kv("verify_level", &p.verify_level.text());
         kv("asm", &self.asm_source);
         let sum = relax_base::sha256::sha256_hex(s.as_bytes());
         s += "sha256=";
@@ -161,6 +195,10 @@ impl HardCacheEntry {
                 verify_seed: num("verify_seed")?,
                 pgo_calls: num("pgo_calls")?,
                 float_policy: FloatPolicy::parse(&get("float_policy")?).ok_or("bad float policy")?,
+                verify_level: match f.get("verify_level") {
+                    Some(v) => VerifyLevel::parse(v).ok_or("bad verify level")?,
+                    None => VerifyLevel::FuzzOnly,
+                },
             },
         })
     }
@@ -356,7 +394,11 @@ impl HardCache {
         out
     }
 
-    /// Whether there is nothing to look up (no entry in either layer): the JIT hook's fast exit.
+    pub(super) fn has_store(&self) -> bool {
+        self.dir.join("v1").is_dir() || self.team_dir.as_ref().is_some_and(|t| t.join("v1").is_dir())
+    }
+
+    /// Whether there is no entry in either layer.
     pub fn is_empty(&self) -> bool {
         Self::keys_in(&self.dir).is_empty() && self.team_dir.as_ref().is_none_or(|t| Self::keys_in(t).is_empty())
     }
@@ -387,10 +429,23 @@ impl HardCache {
     /// The entry's machine code: layer 2 when it holds this build's assembly of this very
     /// source, else assembled from layer 1 now (and layer 2 written for the next link).
     pub fn link(&self, e: &HardCacheEntry) -> Result<Linked, String> {
+        self.link_inner(e, true)
+    }
+
+    pub(super) fn link_for_jit(&self, e: &HardCacheEntry, mode: super::SuperoptMode) -> Result<Linked, String> {
+        mode.admits(e)?;
+        if !e.allowed_syms.is_empty() {
+            return Err("an entry naming symbols is not linked into a JIT slot".to_string());
+        }
+        self.link_inner(e, mode != super::SuperoptMode::VerifiedLookup)
+    }
+
+    fn link_inner(&self, e: &HardCacheEntry, write_back: bool) -> Result<Linked, String> {
         let asm_sha = relax_base::sha256::sha256(e.asm_source.as_bytes());
         let lp = self.link_path(e.key);
         if let Ok(bytes) = std::fs::read(&lp) {
             if let Some(a) = decode_rsl(&bytes, e.key, &asm_sha) {
+                super::decode::check(&a, &e.allowed_syms)?;
                 return Ok(Linked { assembled: a, from_layer2: true, assemble_ns: 0 });
             }
         }
@@ -398,7 +453,9 @@ impl HardCache {
         let a = assemble_source(&e.asm_source, &e.allowed_syms).map_err(|f| f.to_string())?;
         let assemble_ns = t.elapsed().as_nanos() as u64;
         // (a failed write of the fast-link copy is no failure of the link)
-        let _ = write_atomic(&lp, &encode_rsl(&a, e.key, &asm_sha));
+        if write_back {
+            let _ = write_atomic(&lp, &encode_rsl(&a, e.key, &asm_sha));
+        }
         Ok(Linked { assembled: a, from_layer2: false, assemble_ns })
     }
 }

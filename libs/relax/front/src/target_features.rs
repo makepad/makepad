@@ -1,7 +1,7 @@
 // ported from compiler/rustc_target/src/target_features.rs @8d1a764
 // ported from compiler/rustc_codegen_ssa/src/target_features.rs @8d1a764
 // ported from compiler/rustc_attr_parsing/src/attributes/codegen_attrs.rs @8d1a764
-//! `#[target_feature]`: the feature tables of the targets Relax builds for (x86_64, aarch64),
+//! `#[target_feature]`: the feature tables of the targets Relax builds for (x86_64, aarch64, Wasm),
 //! the attribute's parse and the codegen_fn_attrs subset it yields (from_target_feature_attr).
 //! The other architectures' tables are not ported: Relax has no such target (Session::target).
 //! `#[force_target_feature]` is feature-gated (effective_target_features) and cut (DEBLOAT).
@@ -231,19 +231,43 @@ static X86_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
     ("xsaves", Stable, &["xsave"]),
 ];
 
+// Wasm32 and Wasm64 share the same instruction set. Only the threaded
+// profile sets cfg(target_feature = "atomics"); the attribute is still gated.
+static WASM_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
+    ("atomics", Unstable("wasm_target_feature"), &[]),
+    ("bulk-memory", Stable, &[]),
+    ("exception-handling", Unstable("wasm_target_feature"), &[]),
+    ("extended-const", Stable, &[]),
+    ("gc", Unstable("wasm_target_feature"), &["reference-types"]),
+    ("multivalue", Stable, &[]),
+    ("mutable-globals", Stable, &[]),
+    ("nontrapping-fptoint", Stable, &[]),
+    ("reference-types", Stable, &[]),
+    ("relaxed-simd", Stable, &["simd128"]),
+    ("sign-ext", Stable, &[]),
+    ("simd128", Stable, &[]),
+    ("tail-call", Stable, &[]),
+    ("wide-arithmetic", Unstable("wasm_target_feature"), &[]),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Arch { X86_64, AArch64 }
+pub enum Arch { X86_64, AArch64, Wasm }
 
 /// The architecture `file` is compiled for: its crate's cfg set, the one its `cfg(target_arch)`
 /// reads (a proc macro's is the machine's, not the session target's).
 pub fn target_arch(prog: &Program, file: u32) -> Arch {
-    let cfg = &prog.crates[prog.file_crate[file as usize] as usize].cfg;
-    if cfg.holds("target_arch=aarch64") { Arch::AArch64 } else { Arch::X86_64 }
+    arch_for_cfg(&prog.crates[prog.file_crate[file as usize] as usize].cfg)
+}
+
+fn arch_for_cfg(cfg: &crate::cfg::CfgSet) -> Arch {
+    if cfg.holds("target_arch=wasm32") || cfg.holds("target_arch=wasm64") { Arch::Wasm }
+    else if cfg.holds("target_arch=aarch64") { Arch::AArch64 }
+    else { Arch::X86_64 }
 }
 
 /// Target::rust_target_features (target_features.rs:1183-1204).
 pub fn rust_target_features(arch: Arch) -> &'static [(&'static str, Stability, ImpliedFeatures)] {
-    match arch { Arch::X86_64 => X86_FEATURES, Arch::AArch64 => AARCH64_FEATURES }
+    match arch { Arch::X86_64 => X86_FEATURES, Arch::AArch64 => AARCH64_FEATURES, Arch::Wasm => WASM_FEATURES }
 }
 
 fn lookup(arch: Arch, name: &str) -> Option<&'static (&'static str, Stability, ImpliedFeatures)> {
@@ -252,7 +276,7 @@ fn lookup(arch: Arch, name: &str) -> Option<&'static (&'static str, Stability, I
 
 /// Target::tied_target_features (target_features.rs:1250).
 pub fn tied_target_features(arch: Arch) -> &'static [&'static [&'static str]] {
-    match arch { Arch::X86_64 => &[], Arch::AArch64 => AARCH64_TIED_FEATURES }
+    match arch { Arch::X86_64 | Arch::Wasm => &[], Arch::AArch64 => AARCH64_TIED_FEATURES }
 }
 
 /// Target::implied_target_features (target_features.rs:1259-1277): the transitive closure,
@@ -278,6 +302,7 @@ pub fn abi_required_features(arch: Arch) -> (&'static [&'static str], &'static [
     match arch {
         Arch::X86_64 => (&["x87", "sse2"], &["soft-float"]),
         Arch::AArch64 => (&["neon"], &[]),
+        Arch::Wasm => (&[], &[]),
     }
 }
 
@@ -398,10 +423,11 @@ pub fn from_target_feature_attr(arch: Arch, features: &[(String, u32)], out: &mu
     }
 }
 
-/// TyCtxt::is_target_feature_call_safe (middle/ty/context.rs:1252-1265); no Relax target is
-/// wasm-like.
+/// A Wasm engine rejects unsupported instructions at module load. Safe functions
+/// with Wasm-only features can therefore be called even from an unannotated body.
 pub fn is_target_feature_call_safe(callee_features: &[TargetFeature], body_features: &[TargetFeature]) -> bool {
-    callee_features.iter().all(|feature| body_features.iter().any(|f| f.name == feature.name))
+    callee_features.iter().all(|feature| body_features.iter().any(|f| f.name == feature.name)
+        || lookup(Arch::Wasm, feature.name).is_some())
 }
 
 crate::collected_enum!(TargetFeatureKind; 0 => Implied, 1 => Enabled);
@@ -412,7 +438,59 @@ impl crate::crate_image::Codec for TargetFeature {
     fn get(r: &mut crate::crate_image::Decode<'_>) -> Option<Self> {
         use crate::crate_image::Codec;
         let name = String::get(r)?;
-        let name = X86_FEATURES.iter().chain(AARCH64_FEATURES).find(|f| f.0 == name)?.0;
+        let name = X86_FEATURES.iter().chain(AARCH64_FEATURES).chain(WASM_FEATURES).find(|f| f.0 == name)?.0;
         Some(Self { name, kind: Codec::get(r)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cfg::CfgSet, crate_image, options::{CheckTarget, PtrWidth}};
+
+    #[test]
+    fn web_target_features_follow_the_crate_cfg() {
+        for width in [PtrWidth::W32, PtrWidth::W64] {
+            let mut session = crate::Session::default();
+            session.options.check_target = CheckTarget::Web(width);
+            session.options.cfgs.push("target_feature=simd128".into());
+            let session = std::sync::Arc::new(session);
+            let target = CfgSet::host(&session, &[]);
+            assert_eq!(arch_for_cfg(&target), Arch::Wasm);
+            assert!(target.holds("target_feature=simd128"));
+            let host = CfgSet::machine(&session, &[]);
+            assert_ne!(arch_for_cfg(&host), Arch::Wasm);
+            assert!(!host.holds("target_feature=simd128"));
+        }
+    }
+
+    #[test]
+    fn wasm_features_imply_simd_and_survive_crate_images() {
+        let mut out = Vec::new();
+        let mut errors = Vec::new();
+        from_target_feature_attr(Arch::Wasm, &[("relaxed-simd".into(), 1)], &mut out, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(out, [
+            TargetFeature { name: "relaxed-simd", kind: TargetFeatureKind::Enabled },
+            TargetFeature { name: "simd128", kind: TargetFeatureKind::Implied },
+        ]);
+        assert!(is_target_feature_call_safe(&out, &[]));
+        assert_eq!(crate_image::decode(&crate_image::encode(&out)), Some(out));
+    }
+
+    #[test]
+    fn wasm_features_keep_native_safety_and_nightly_gates() {
+        // The call-safety check sees feature names without the architecture.
+        for &(name, _, _) in X86_FEATURES.iter().chain(AARCH64_FEATURES) {
+            assert!(lookup(Arch::Wasm, name).is_none(), "{name}");
+        }
+        let mut out = Vec::new();
+        let mut errors = Vec::new();
+        from_target_feature_attr(Arch::Wasm, &[("simd128".into(), 1), ("atomics".into(), 2), ("sse".into(), 3)], &mut out, &mut errors);
+        assert_eq!(out, [TargetFeature { name: "simd128", kind: TargetFeatureKind::Enabled }]);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].1.starts_with("E0658"));
+        assert!(errors[1].1.contains("not valid for this target"));
+        assert!(!is_target_feature_call_safe(&[TargetFeature { name: "sse", kind: TargetFeatureKind::Enabled }], &[]));
     }
 }

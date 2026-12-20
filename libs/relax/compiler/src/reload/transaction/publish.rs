@@ -212,12 +212,19 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
             }
             Err(e) => {
                 let _ = u.prog.take_body_added();
+                // This file reverted itself. Earlier files of a multi-file
+                // transaction may already have changed the binding tables.
+                u.prog.unbind_defs(added_defs);
+                u.prog.unbind_imports_from(imports0);
+                u.prog.rebind_use(std::mem::take(use_undo));
+                u.prog.rebind_defs(removed_defs);
                 for (k, &(o, n)) in news.iter().enumerate().rev() {
                     u.prog.revert_version(o, n, &news_pairs[k]);
                 }
-                u.prog.rebind_use(std::mem::take(use_undo));
+                recollect_impls(u, removed_defs, Some(&visible_crates));
                 for (d, had) in saved_variants.iter() { u.prog.restore_variants(*d, had); }
                 restore_traits(u, &saved_traits, Some(&visible_crates));
+                if !added_defs.is_empty() || !removed_defs.is_empty() { u.advance_pool_types(); }
                 u.tcx.publish_collected();
                 u.publish_owner_verdicts();
                 drop(fw);
@@ -336,6 +343,7 @@ pub(super) unsafe fn commit_versions(up: *mut Unit, versions: Vec<(crate::progra
         let e = u.tcx.collect_added_in(&u.prog, &added_defs, false, scope.as_deref());
         add_errs.extend(e);
     }
+    if !body_only { u.advance_pool_types(); }
     trace_sub("collect_added");
     for (d, running, old_file, old_item, init_restart) in static_types {
         let (fresh, errors) = u.tcx.const_ty_fresh(&u.prog, d);

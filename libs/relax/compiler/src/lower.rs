@@ -65,6 +65,22 @@ pub const VT_SIZE: u32 = 1;
 pub const VT_ALIGN: u32 = 2;
 pub const VT_METHODS: u32 = 3;
 
+/// Normalize the private slot's actual type and const substitutions before
+/// publication. The resulting body belongs to the same interner as the slot.
+pub(crate) fn demand_instance(prog: &crate::program::Program, tcx: &crate::tcx::Tcx,
+    def: DefId, args: &[TyId]) -> Result<std::sync::Arc<Body>, String> {
+    let epoch = tcx.candidate_universe();
+    if epoch.map(|e| e.root) != prog.codedb_generation() || args.iter().any(|t| t.is_scratch() || !tcx.tys.contains(*t)) {
+        return Err("unbound CodeDB substitutions".into());
+    }
+    let body = crate::typeck::try_codegen_body(prog, tcx, def, args).ok_or("CodeDB instance does not normalize")?;
+    if let Some(error) = body.errors.first() { return Err(error.clone()); }
+    if tcx.candidate_universe() != epoch || body.def != def || body.file != prog.def(def).file {
+        return Err("CodeDB instance changed during lowering".into());
+    }
+    Ok(body)
+}
+
 /// Records a slot whose completed lowering calls indirectly without a call-site note.
 pub(crate) fn rt_check_notes(u: &Unit, id: u32, f: &Func) {
     let indirect = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -129,7 +145,7 @@ pub struct WatchField {
 /// (`[unverified]`: jit::build_rir_lowered lowers a twin as its base slot): a probe or watch on
 /// the twin -- often the only slot with code -- goes into that lowering.
 fn lowers_slot(u: &Unit, slot: u32, cur_fn: u32) -> bool {
-    slot == cur_fn || (slot as usize) < u.fns.len() && matches!(u.fns[slot as usize].key, crate::jit::FnKey::Plain(b) if b == cur_fn)
+    slot == cur_fn || (slot as usize) < u.fns.len() && matches!(*u.fns[slot as usize].key(), crate::jit::FnKey::Plain(b) if b == cur_fn)
 }
 
 crate::memo_local! {
@@ -638,9 +654,9 @@ pub fn fn_name_into(u: &Unit, key: &FnKey, out: &mut String) {
         FnKey::Glue(k, _) if crate::jit::is_drop_plan_glue(*k) => { out.push_str(&drop_plan::plan_name(u, crate::jit::drop_plan_id(*k))); Ok(()) }
         FnKey::Glue(k, t) => write!(out, "glue{}<{}>", k, crate::typeck::ty_to_string(false, &u.prog, &u.tcx, *t)),
         FnKey::Sandbox(b) if *b == u32::MAX => { out.push_str("sandbox:invalid-fn-pointer"); Ok(()) }
-        FnKey::Sandbox(b) => write!(out, "sandbox:{}", u.fns[*b as usize].name),
-        FnKey::Plain(b) => write!(out, "{} [unverified]", u.fns[*b as usize].name),
-        FnKey::Ctfe(b) => write!(out, "ctfe:{}", u.fns[*b as usize].name),
+        FnKey::Sandbox(b) => write!(out, "sandbox:{}", u.fns[*b as usize].name()),
+        FnKey::Plain(b) => write!(out, "{} [unverified]", u.fns[*b as usize].name()),
+        FnKey::Ctfe(b) => write!(out, "ctfe:{}", u.fns[*b as usize].name()),
     };
 }
 
@@ -843,13 +859,13 @@ impl<'a> Lcx<'a> {
     /// crosses the boundary. Such a fn must be marked `#[relax_api]` (an op), so it runs on the
     /// compiled side.
     fn check_provided_ownership(&mut self, callee: u32) {
-        let crate::jit::FnKey::Inst(d, args) = self.u.fns[self.cur_fn as usize].key.clone() else { return };
+        let crate::jit::FnKey::Inst(d, args) = self.u.fns[self.cur_fn as usize].key().clone() else { return };
         let krate = self.u.prog.def(d).krate;
         if !args.is_empty() || !self.u.provided.iter().any(|(k, _)| *k == krate) {
             return;
         }
         // (a lowering ahead's temporary callee identity names its key there)
-        let ckey = crate::jit::lower_ahead_fn_key(callee).unwrap_or_else(|| self.u.fns[callee as usize].key.clone());
+        let ckey = crate::jit::lower_ahead_fn_key(callee).unwrap_or_else(|| self.u.fns[callee as usize].key().clone());
         let crate::jit::FnKey::Inst(cd, cargs) = ckey else { return };
         let path = self.u.prog.def_path(cd);
         // a Box of a provided crate's opaque type is one owner: JIT code allocates it, rustc's
@@ -923,7 +939,7 @@ impl<'a> Lcx<'a> {
     /// the fn would fail later and further in, at a static its body reaches.
     fn check_loader_only(&mut self, callee: u32) {
         // (a lowering ahead's temporary callee identity names its key there: it has no slot yet)
-        let key = crate::jit::lower_ahead_fn_key(callee).unwrap_or_else(|| self.u.fns[callee as usize].key.clone());
+        let key = crate::jit::lower_ahead_fn_key(callee).unwrap_or_else(|| self.u.fns[callee as usize].key().clone());
         let FnKey::Inst(d, args) = key else { return };
         if !args.is_empty() {
             return;
@@ -955,7 +971,7 @@ impl<'a> Lcx<'a> {
     fn err(&mut self, pos: u32, mut msg: String) {
         // A provided fn may have a shim but refuse binding: report that reason, not a missing mark.
         if msg.contains("lives in a provided crate") {
-            if let crate::jit::FnKey::Inst(d, args) = self.u.fns[self.cur_fn as usize].key.clone() {
+            if let crate::jit::FnKey::Inst(d, args) = self.u.fns[self.cur_fn as usize].key().clone() {
                 let krate = self.u.prog.def(d).krate;
                 if args.is_empty() {
                     if let Some((_, pc)) = self.u.provided.iter().find(|(k, _)| *k == krate) {

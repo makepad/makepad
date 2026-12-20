@@ -57,7 +57,7 @@ unsafe fn run(up: *mut Unit, id: u32) -> u32 {
 /// Does slot `id`'s installed code hold an instruction of `leaf`'s lines (an inlined copy)?
 fn holds_leaf(u: &Unit, id: u32, leaf: u32) -> bool {
     let lines = codever::target_lines(u, &[(leaf, None)]);
-    codever::map_holds(u, &u.fns[id as usize].pc_map, &lines)
+    codever::map_holds(u, &u.fns[id as usize].meta().pc_map, &lines)
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn inlined_fn_versions_probes_and_pins() {
             let c = unsafe { compile_fn(up, id) }.unwrap();
             u.install(id, &c.0, &c.2, c.1, 0).unwrap();
             let k = kind_now(&u, id);
-            assert_eq!((k.tier_name(), k.origin_name()), ("O1", "fresh"), "{}", u.fns[id as usize].name);
+            assert_eq!((k.tier_name(), k.origin_name()), ("O1", "fresh"), "{}", u.fns[id as usize].name());
         }
         // caller3's O1 code is built now (with leaf inlined) and installed only after `count`:
         // a build that started before the probe
@@ -117,19 +117,19 @@ fn inlined_fn_versions_probes_and_pins() {
         if !holds_leaf(&u, caller, leaf) {
             let lines = codever::target_lines(&u, &[(leaf, None)]);
             let mut pos = Vec::new();
-            u.fns[caller as usize].pc_map.each(|o, p| { pos.push((o, codever::pos_line(&u, p))); true });
+            u.fns[caller as usize].meta().pc_map.each(|o, p| { pos.push((o, codever::pos_line(&u, p))); true });
             let inl = u.code.read().unwrap().inlined_at(u.fns[caller as usize].code).map(|s| s.to_vec());
-            panic!("the fixture needs leaf inlined into caller's O3 code: leaf lines {:?}, caller map {:?}, inlined {:?}, rir {}", lines, pos, inl, u.fns[caller as usize].rir.as_ref().map(|r| r.dump()).unwrap_or_default());
+            panic!("the fixture needs leaf inlined into caller's O3 code: leaf lines {:?}, caller map {:?}, inlined {:?}, rir {}", lines, pos, inl, u.fns[caller as usize].meta().rir.as_ref().map(|r| r.dump()).unwrap_or_default());
         }
         let code = u.fns[caller as usize].code;
         let inl = u.code.read().unwrap().inlined_at(code).map(|s| s.to_vec()).unwrap_or_default();
         // (leaf came in with caller's O1 RIR: the slot's body_deps name it; the O3 body records
         // what O3 inlined on top)
-        assert!(inl.contains(&leaf) || u.body_deps.get(&caller).is_some_and(|d| d.contains(&leaf)), "the code records what it inlined: {:?}", inl);
+        assert!(inl.contains(&crate::jit::Callee::from_slot(leaf)) || u.body_deps.get(&caller).is_some_and(|d| d.contains(&leaf)), "the code records what it inlined: {:?}", inl);
         // a pc in the inlined copy: named as leaf, inlined into caller's O3 code
         let lines = codever::target_lines(&u, &[(leaf, None)]);
         let mut off = None;
-        u.fns[caller as usize].pc_map.each(|o, p| {
+        u.fns[caller as usize].meta().pc_map.each(|o, p| {
             if lines.iter().any(|l| l.holds(&u, p)) {
                 off = Some(o);
                 return false;
@@ -157,11 +157,11 @@ fn inlined_fn_versions_probes_and_pins() {
     // gone (leaf no longer names caller a host: the bug class it looks for) it is the one
     // untracked copy, named, unguarded (no live session) and among the recorded inputs
     crate::owner::call(crate::owner::Class::Program, || {
-        let c = codever::check_copies(&u, &[caller], 8);
+        let c = codever::check_copies(&mut u, &[caller], 8);
         assert!(c.copies >= 1 && c.untracked == 0, "caller's copy of leaf is tracked: {} copies, {} untracked", c.copies, c.untracked);
-        let kept = std::mem::take(&mut u.fns[leaf as usize].history.get_or_insert_with(Default::default).inlined_into);
-        let c = codever::check_copies(&u, &[caller], 8);
-        u.fns[leaf as usize].history.get_or_insert_with(Default::default).inlined_into = kept;
+        let kept = u.take_copies(leaf);
+        let c = codever::check_copies(&mut u, &[caller], 8);
+        for host in kept { crate::jit::insert_inlined_into(&mut u, leaf, host); }
         assert_eq!((c.untracked, c.unguarded), (1, 1), "the copy whose edge is gone: {:?}", c.rows.iter().map(|r| r.0).collect::<Vec<_>>());
         assert!(c.rows.iter().any(|r| r.0 == caller && r.1.contains(&leaf_d) && !r.2 && r.3), "named as leaf's copy in caller, recorded");
     });
@@ -379,14 +379,14 @@ fn a_split_keeps_a_branch_whose_body_ends_in_an_empty_guarded_copy() {
     crate::owner::call(crate::owner::Class::Program, || {
         let f = &u.fns[caller as usize];
         let mut pat = None;
-        f.pc_map.each(|o, p| {
+        f.meta().pc_map.each(|o, p| {
             if o < f.code_len && relax_backend::rir::pos_patched(p) {
                 pat = Some(f.code + u64::from(o));
                 return false;
             }
             true
         });
-        let pc = pat.unwrap_or_else(|| panic!("caller's O3 code has a patched path: {}", f.rir.as_ref().map(|r| r.dump()).unwrap_or_default()));
+        let pc = pat.unwrap_or_else(|| panic!("caller's O3 code has a patched path: {}", f.meta().rir.as_ref().map(|r| r.dump()).unwrap_or_default()));
         assert!(codever::describe_pc(&u, &mut codever::Resolver::new(), pc).unwrap().patched);
         assert!(codever::in_patched_path(&u, caller, f.code, pc));
     });
@@ -446,7 +446,7 @@ fn a_frame_in_a_patched_path_is_named() {
     let (pc, location) = crate::owner::call(crate::owner::Class::Program, || {
         let mut pc = None;
         let lines = codever::target_lines(&u, &[(leaf, None)]);
-        u.fns[caller as usize].pc_map.each(|o, p| {
+        u.fns[caller as usize].meta().pc_map.each(|o, p| {
             let at = code + u64::from(o);
             if (part..code + u64::from(u.fns[caller as usize].code_len)).contains(&at)
                 && relax_backend::rir::pos_ctx(p) != 0 && lines.iter().any(|l| l.holds(&u, p)) {
@@ -557,7 +557,7 @@ fn joined_body_unwind_uses_each_functions_frame() {
 }
 
 fn unwind_starts(tables: &CodeTables, start: u64, end: u64) -> Vec<u64> {
-    let mut frames: Vec<_> = tables.unwind.keys().copied().chain(tables.image_unwind.iter().map(|t| t.0))
+    let mut frames: Vec<_> = tables.unwind_starts().chain(tables.image_unwind.iter().map(|t| t.0))
         .filter(|a| (start..end).contains(a)).collect();
     frames.sort_unstable();
     frames
@@ -814,7 +814,7 @@ pub fn drive(addr: usize) {
         assert!(unsafe { prelink_startup(up) } > 0, "the image placed code before the first call");
     } else if phase == "corrupt" {
         unsafe { prelink_startup(up) };
-        assert!(!u.fns[host as usize].compiled, "prelink left the malformed host uninstalled");
+        assert!(!u.fns[host as usize].is_compiled(), "prelink left the malformed host uninstalled");
         assert!(u.cache.as_ref().unwrap().stats.prelink_failed > 0, "prelink rejected the malformed image slot");
     }
     // The same call links the disk entry, or compiles the host on a miss.
@@ -837,7 +837,7 @@ pub fn drive(addr: usize) {
         let origin = match phase.as_str() { "cold" => origin::FRESH, "warm" => origin::CACHE, "image" => origin::IMAGE, _ => unreachable!() };
         joined_install(&u, host, 1, origin);
         assert_eq!(copy_ver(&u, host).unwrap().1, 0, "{phase}: exits start at the recorded copy version");
-        assert!(u.fns[leaf as usize].history().copy_hosts.contains(&host), "{phase}: P's leaf flag guards the host");
+        assert!(u.copy_hosts_of(leaf).contains(&host), "{phase}: P's leaf flag guards the host");
         if phase == "cold" {
             u.flush_cache_records();
             let mut cache = u.cache.take().unwrap();
@@ -875,7 +875,7 @@ pub fn drive(addr: usize) {
     assert_eq!(state[1].load(Ordering::Acquire), 1, "the guard created before the exit dropped once");
     assert_eq!(state[2].load(Ordering::Acquire), 1, "the guard created in P dropped once");
     assert_eq!(state[3].load(Ordering::Acquire), 1110, "the cleanup read both locals from their live homes");
-    assert!(u.fns[leaf as usize].patched.load(Ordering::Acquire), "{phase}: the edit set P's leaf flag");
+    assert!(u.fns[leaf as usize].is_patched(Ordering::Acquire), "{phase}: the edit set P's leaf flag");
     assert_ne!(copy_ver(&u, host).unwrap().1, 0, "{phase}: patching the leaf moved the host's copy version");
     call(start);
     assert_eq!(normal[3].load(Ordering::Acquire), 1110, "{phase}: the saved exit returns the slow leaf's values");

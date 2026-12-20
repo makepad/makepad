@@ -65,6 +65,9 @@ pub mod image;
 pub mod why;
 pub mod waits;
 pub mod hints;
+pub mod effects;
+pub mod contracts;
+pub mod range_domain;
 
 pub mod scc;
 
@@ -108,8 +111,8 @@ pub fn tool_name() -> &'static str {
     TOOL_NAME.get().copied().unwrap_or("relax")
 }
 
-// This crate's source stamp (build.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub unsafe fn reset_statics() {
@@ -124,6 +127,7 @@ pub unsafe fn reset_statics() {
     query::reset_statics();
     relaxed::reset_statics();
     solver_work::reset_statics();
+    unit_cache::reset_statics();
     vfs::reset_statics();
     waits::reset_statics();
     why::reset_statics();

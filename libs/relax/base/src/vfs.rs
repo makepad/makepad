@@ -51,6 +51,59 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+/// A resident compiler can serve several source trees at once. Within the
+/// root this view is authoritative, including for absent paths and whiteouts.
+/// Paths passed to the reader are normalized, relative to the root.
+pub trait ScopedVfs: Send + Sync {
+    fn root(&self) -> &str;
+    fn cwd(&self) -> &str { self.root() }
+    fn env(&self, _name: &str) -> Option<String> { None }
+    fn vars(&self) -> Vec<(String, String)> { Vec::new() }
+    fn identity(&self) -> String;
+    fn read(&self, rel: &str) -> io::Result<Arc<[u8]>>;
+    fn metadata(&self, rel: &str) -> io::Result<Metadata>;
+    fn list(&self, rel: &str) -> io::Result<Vec<(String, bool)>>;
+    /// Freeze a live view for the duration of a compiler load.
+    fn snapshot(&self) -> Option<Arc<dyn ScopedVfs>> { None }
+}
+
+thread_local! {
+    static SCOPE_VFS: std::cell::RefCell<Vec<(u64, Arc<dyn ScopedVfs>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub struct SourceScope { id: u64, _thread: std::marker::PhantomData<*const ()> }
+
+pub fn bind_source(view: Arc<dyn ScopedVfs>) -> SourceScope {
+    let _kept = crate::zone_alloc::kept();
+    let id = BIND_SEQ.fetch_add(1, Ordering::Relaxed);
+    SCOPE_VFS.with(|s| s.borrow_mut().push((id, view)));
+    SourceScope { id, _thread: std::marker::PhantomData }
+}
+
+impl Drop for SourceScope {
+    fn drop(&mut self) {
+        let _ = SCOPE_VFS.try_with(|s| {
+            let mut s = s.borrow_mut();
+            s.iter().rposition(|e| e.0 == self.id).map(|i| s.remove(i))
+        });
+    }
+}
+
+#[inline]
+pub fn source() -> Option<Arc<dyn ScopedVfs>> {
+    SCOPE_VFS.try_with(|s| s.borrow().last().map(|(_, v)| v.clone())).ok().flatten()
+}
+
+pub fn domain_env(key: &str) -> Option<String> { source()?.env(key) }
+
+#[inline]
+fn scoped(path: &std::path::Path) -> Option<(Arc<dyn ScopedVfs>, String)> {
+    let view = source()?;
+    let absolute = std::path::Path::new(view.cwd()).join(path);
+    let rel = relative_path(&absolute.to_string_lossy(), view.root())?;
+    Some((view, rel))
+}
+
 struct Mount {
     /// the virtual folder, without a trailing separator
     root: String,
@@ -280,6 +333,7 @@ fn folder_mount(p: &str) -> Option<(String, std::path::PathBuf, String)> {
 
 /// The disk path of `path` when it lies under a folder mount.
 pub fn folder_path(path: &str) -> Option<std::path::PathBuf> {
+    if scoped(path.as_ref()).is_some() { return None; }
     let (_, dir, rel) = folder_mount(&normalize_path(path))?;
     Some(if rel.is_empty() { dir } else { dir.join(rel) })
 }
@@ -287,6 +341,7 @@ pub fn folder_path(path: &str) -> Option<std::path::PathBuf> {
 /// Whether `path` lies under a mount, of a store or a folder: it is on no disk under this name
 /// (callers that hand paths to other programs check this, and map a folder mount's with `on_disk`).
 pub fn is_virtual(path: &str) -> bool {
+    if scoped(path.as_ref()).is_some() { return true; }
     ANY.load(Ordering::Acquire) && (find(path).is_some() || folder_path(path).is_some())
 }
 
@@ -298,6 +353,7 @@ pub fn in_folder(path: &str) -> bool {
 /// Whether `path` lies under a store mount: immutable, changed only by an edit through the edits
 /// ledger (a folder mount's path is a disk file under another name).
 pub fn in_store(path: &str) -> bool {
+    if scoped(path.as_ref()).is_some() { return true; }
     ANY.load(Ordering::Acquire) && find(path).is_some()
 }
 
@@ -414,7 +470,19 @@ pub fn write_out(text: std::fmt::Arguments<'_>) {
 /// authored component case is kept. Mounts have no symlinked folders, so `..` is
 /// resolved here too. Disk operations still receive the caller's original path.
 pub fn normalize_path(path: &str) -> String {
-    normalize_components(path, true)
+    normalized_path(path).into_owned()
+}
+
+pub(crate) fn plain_absolute(path: &str) -> bool {
+    path.starts_with('/') && !path.contains('\\')
+        && path[1..].split('/').all(|c| !matches!(c, "" | "." | ".."))
+}
+
+/// Most source and anchor paths already have the VFS spelling. Borrow
+/// those when only comparing components, including a failed lookup.
+pub(crate) fn normalized_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if plain_absolute(path) { std::borrow::Cow::Borrowed(path) }
+    else { std::borrow::Cow::Owned(normalize_components(path, true)) }
 }
 
 fn normalize_components(path: &str, parents: bool) -> String {
@@ -464,7 +532,7 @@ fn normalize_components(path: &str, parents: bool) -> String {
 
 /// Strip a directory prefix by normalized components, never by a partial name.
 pub fn relative_path(path: &str, root: &str) -> Option<String> {
-    relative(&normalize_path(path), &normalize_path(root)).map(str::to_string)
+    relative(&normalized_path(path), &normalized_path(root)).map(str::to_string)
 }
 
 /// relative_path's containment for inputs already normalized (normalize_path): many paths
@@ -475,7 +543,7 @@ pub fn is_under_normalized(path: &str, root: &str) -> bool {
 
 // Inputs already have normalized spelling. Kept separate so canonicalize can
 // check `..` before resolving it, using exactly the same mount boundaries.
-fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+pub(crate) fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
     if path == root { return Some(""); }
     if root.is_empty() { return None; }
     let prefix = |s: &str| {
@@ -522,6 +590,7 @@ fn outer_rel(p: &str) -> Option<String> {
 /// The outermost mount root containing `path` (a git run's virtual workspace root, a shared
 /// workspace's mount), normalized.
 pub fn outer_root(path: &str) -> Option<String> {
+    if let Some((v, _)) = scoped(path.as_ref()) { return Some(v.root().to_owned()); }
     let p = normalize_path(path);
     let m = MOUNTS.read().unwrap();
     let stores = m.iter().filter(|mount| relative(&p, &mount.root).is_some()).map(|mount| mount.root.clone());
@@ -533,6 +602,7 @@ pub fn outer_root(path: &str) -> Option<String> {
 /// Where `path` (virtual) lives in the edits folder, whether or not it exists there.
 /// A folder mount's path has none: the edits folder serves store mounts only.
 fn edit_path(path: &str) -> Option<(std::path::PathBuf, String)> {
+    if scoped(path.as_ref()).is_some() { return None; }
     let dir = EDITS.read().unwrap().clone()?;
     let path = normalize_path(path);
     if folder_mount(&path).is_some() {
@@ -726,6 +796,11 @@ pub enum StoreKind {
 }
 
 pub fn store_kind(path: &str) -> Option<StoreKind> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return Some(match v.metadata(&rel) {
+        Ok(m) if m.is_dir => StoreKind::Dir,
+        Ok(m) => StoreKind::File(m.len, m.modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64),
+        Err(_) => StoreKind::Missing,
+    }); }
     let (m, rel) = find(path)?;
     Some(match m.file(&rel) {
         Some(e) if e.mode == 0o160000 => StoreKind::Missing,
@@ -736,6 +811,7 @@ pub fn store_kind(path: &str) -> Option<StoreKind> {
 }
 
 pub fn store_read(path: &str) -> Option<io::Result<Vec<u8>>> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return Some(v.read(&rel).map(|b| b.to_vec())); }
     let (m, rel) = find(path)?;
     let Some(e) = m.file(&rel).filter(|e| e.mode != 0o160000) else { return Some(Err(not_found(path))) };
     Some(match m.store.object(&e.oid) {
@@ -747,11 +823,13 @@ pub fn store_read(path: &str) -> Option<io::Result<Vec<u8>>> {
 
 /// The root of the store mount `path` lies under (a git package's repository).
 pub fn store_root(path: &str) -> Option<String> {
+    if let Some((v, _)) = scoped(path.as_ref()) { return Some(v.root().to_owned()); }
     find(path).map(|(m, _)| m.root.clone())
 }
 
 /// A store folder's entries (name, is folder).
 pub fn store_list(path: &str) -> Option<io::Result<Vec<(String, bool)>>> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return Some(v.list(&rel)); }
     let (m, rel) = find(path)?;
     Some(m.folders().get(&rel).cloned().ok_or_else(|| not_found(path)))
 }
@@ -767,7 +845,7 @@ thread_local! {
 static BIND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Binds a snapshot to this thread until dropped (on this thread: it is !Send).
-pub struct ReadScope { id: u64, _thread: std::marker::PhantomData<*const ()> }
+pub struct ReadScope { id: u64, _source: Option<SourceScope>, _thread: std::marker::PhantomData<*const ()> }
 
 impl Drop for ReadScope {
     fn drop(&mut self) {
@@ -801,11 +879,12 @@ struct ReadPaths {
 /// same module file from a later lazy expansion reads the disk.
 #[derive(Default)]
 pub struct ReadSnapshot {
+    source: Option<Arc<dyn ScopedVfs>>,
     paths: relax_session::sync::Mutex<ReadPaths>,
     profile: bool,
 }
 impl ReadSnapshot {
-    pub fn new(profile: bool) -> Arc<Self> { Arc::new(Self { profile, ..Self::default() }) }
+    pub fn new(profile: bool) -> Arc<Self> { Arc::new(Self { profile, source: source().map(|v| v.snapshot().unwrap_or(v)), ..Self::default() }) }
     /// Snapshot keys preserve parent components until canonicalization records an alias.
     pub fn key(path: &str) -> String { normalize_components(path, false) }
     pub fn bind(self: &Arc<Self>) -> ReadScope {
@@ -813,7 +892,7 @@ impl ReadSnapshot {
         // the thread's table outlives the compiler generation the load runs in
         let _k = crate::zone_alloc::kept();
         BOUND.with(|b| b.borrow_mut().push((id, self.clone())));
-        ReadScope { id, _thread: std::marker::PhantomData }
+        ReadScope { id, _source: self.source.clone().map(bind_source), _thread: std::marker::PhantomData }
     }
     pub fn alias(&self, path: &std::path::Path, canonical: &std::path::Path) {
         let path = Self::key(&path.to_string_lossy());
@@ -879,8 +958,9 @@ impl ReadSnapshot {
         eprintln!("relax source-reads: calls={calls} paths={} opens={opens} repeated_paths={repeated} max_opens_per_path={max}", totals.len());
     }
 }
-/// The innermost snapshot bound on this thread.
-fn read_snapshot() -> Option<Arc<ReadSnapshot>> {
+/// The innermost snapshot bound on this thread. Scoped file readers
+/// bind the same snapshot for the duration of their work.
+pub fn read_snapshot() -> Option<Arc<ReadSnapshot>> {
     BOUND.try_with(|b| b.borrow().last().map(|e| e.1.clone())).ok().flatten()
 }
 fn read_disk(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Vec<u8>> {
@@ -897,6 +977,11 @@ pub fn read_shared(path: impl AsRef<std::path::Path>) -> io::Result<Arc<[u8]>> {
 /// Whether these bytes came from a disk open at the requested path. Held, mounted and
 /// redirected inputs still share the normal read snapshot, but cannot back a disk source image.
 pub fn read_shared_with_origin(path: impl AsRef<std::path::Path>) -> io::Result<(Arc<[u8]>, bool)> {
+    if let Some((v, rel)) = scoped(path.as_ref()) {
+        let bytes = v.read(&rel)?;
+        crate::why::read(path.as_ref());
+        return Ok((bytes, false));
+    }
     let path = path.as_ref();
     if let Some(held) = landing_read(path) { return held.map(|bytes| (bytes, false)).ok_or_else(|| not_found(&path.to_string_lossy())); }
     if whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
@@ -911,14 +996,27 @@ pub fn read_shared_with_origin(path: impl AsRef<std::path::Path>) -> io::Result<
 
 /// The file's bytes (a held landing's file: as it was before the landing, [`hold_read`]).
 pub fn read(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
+    if let Some((v, rel)) = scoped(path.as_ref()) {
+        let bytes = v.read(&rel)?;
+        crate::why::read(path.as_ref());
+        return Ok(bytes.to_vec());
+    }
     let path = path.as_ref();
     if let Some(held) = landing_read(path) { return held.map(|b| b.to_vec()).ok_or_else(|| not_found(&path.to_string_lossy())); }
-    read_unheld(path)
+    read_default(path)
 }
 
 /// The file's bytes as they are, a held landing's too (the live watch compares them with it).
 pub fn read_unheld(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
-    let path = path.as_ref();
+    if let Some((v, rel)) = scoped(path.as_ref()) {
+        let bytes = v.read(&rel)?;
+        crate::why::read(path.as_ref());
+        return Ok(bytes.to_vec());
+    }
+    read_default(path.as_ref())
+}
+
+fn read_default(path: &std::path::Path) -> io::Result<Vec<u8>> {
     if whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
     let result = if let Some(snapshot) = read_snapshot() {
         snapshot.read_shared_with_origin(path).map(|(bytes, _)| bytes.to_vec())
@@ -995,6 +1093,7 @@ pub fn metadata(path: impl AsRef<std::path::Path>) -> io::Result<Metadata> {
 }
 
 fn metadata_inner(path: &std::path::Path) -> io::Result<Metadata> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.metadata(&rel); }
     let s = path.to_string_lossy();
     if let Some(p) = folder_path(&s) { return disk_metadata(&p); }
     if whiteout(&s) { return Err(not_found(&s)); }
@@ -1029,6 +1128,7 @@ fn disk_metadata(path: &std::path::Path) -> io::Result<Metadata> {
 /// Virtual paths normalize lexically and keep their mount identity. A traversal
 /// that would leave its mount is rejected instead of falling through to disk.
 pub fn canonicalize(path: impl AsRef<std::path::Path>) -> io::Result<std::path::PathBuf> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.metadata(&rel).map(|_| std::path::Path::new(v.root()).join(rel)); }
     let path = path.as_ref();
     if ANY.load(Ordering::Acquire) {
         let raw = normalize_components(&path.to_string_lossy(), false);
@@ -1077,6 +1177,7 @@ pub fn exists(path: impl AsRef<std::path::Path>) -> bool {
 }
 
 fn exists_inner(path: &std::path::Path) -> bool {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.metadata(&rel).is_ok(); }
     if let Some(held) = landing_read(path) { return held.is_some(); }
     if !ANY.load(Ordering::Acquire) {
         return path.exists();
@@ -1099,6 +1200,7 @@ pub fn is_file(path: impl AsRef<std::path::Path>) -> bool {
 }
 
 fn is_file_inner(path: &std::path::Path) -> bool {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.metadata(&rel).is_ok_and(|m| m.is_file); }
     if let Some(held) = landing_read(path) { return held.is_some(); }
     if !ANY.load(Ordering::Acquire) {
         return path.is_file();
@@ -1121,6 +1223,7 @@ pub fn is_dir(path: impl AsRef<std::path::Path>) -> bool {
 }
 
 fn is_dir_inner(path: &std::path::Path) -> bool {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.metadata(&rel).is_ok_and(|m| m.is_dir); }
     if !ANY.load(Ordering::Acquire) {
         return path.is_dir();
     }
@@ -1143,6 +1246,7 @@ pub fn read_dir(path: impl AsRef<std::path::Path>) -> io::Result<Vec<(String, bo
 }
 
 fn read_dir_inner(path: &std::path::Path) -> io::Result<Vec<(String, bool)>> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.list(&rel); }
     let folder = folder_path(&path.to_string_lossy());
     let path = folder.as_deref().unwrap_or(path);
     if folder.is_none() && whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
@@ -1211,6 +1315,7 @@ pub struct DirEntry {
     pub is_symlink: bool,
 }
 pub fn read_dir_entries(path: impl AsRef<std::path::Path>) -> io::Result<Vec<DirEntry>> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return Ok(v.list(&rel)?.into_iter().map(|(name, is_dir)| DirEntry { name, is_dir, is_file: !is_dir, is_symlink: false }).collect()); }
     let path = path.as_ref();
     let disk = |path: &std::path::Path| -> io::Result<Vec<DirEntry>> {
         let mut entries = std::fs::read_dir(path)?.map(|entry| {
@@ -1238,6 +1343,7 @@ pub fn read_dir_entries(path: impl AsRef<std::path::Path>) -> io::Result<Vec<Dir
 
 /// Resolve a link's authored target without canonicalizing a source file.
 pub fn read_link(path: impl AsRef<std::path::Path>) -> io::Result<std::path::PathBuf> {
+    if scoped(path.as_ref()).is_some() { return Err(io::Error::from(io::ErrorKind::InvalidInput)); }
     let path = path.as_ref();
     let name = path.to_string_lossy();
     if let Some(p) = folder_path(&name) { return std::fs::read_link(p); }
@@ -1307,6 +1413,7 @@ fn disk_stat(path: &str) -> Option<FileStat> {
 
 /// When the file last changed (a git file: never, None; the caller treats it as unchanged).
 pub fn modified(path: impl AsRef<std::path::Path>) -> Option<std::time::SystemTime> {
+    if let Some((v, rel)) = scoped(path.as_ref()) { return v.metadata(&rel).ok().map(|m| m.modified); }
     let path = path.as_ref();
     if let Some(p) = folder_path(&path.to_string_lossy()) {
         return std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -1327,14 +1434,33 @@ pub fn identity(path: &str) -> Option<String> {
     identity_in(path, false)
 }
 
-/// [`identity`] of a package's folder by cargo's rule for its files: its target folders and
-/// hidden entries at its top are not its files (unitgraph.rs `newest_mtime_pkg`). The rerun key of
-/// a build script that names no input.
+/// A build script without declared inputs watches its package, excluding
+/// top-level target directories and hidden entries (`script_package_entry`).
 pub fn package_identity(dir: &str) -> Option<String> {
     identity_in(dir, true)
 }
 
+/// Disk inputs and the writable overlay of a store use the same content
+/// key. A restored modification time cannot stand in for unchanged bytes.
+pub fn disk_file_identity(path: &std::path::Path, len: u64) -> io::Result<u128> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = crate::sip::Sip128::new();
+    hash.str("file");
+    hash.u64(len);
+    let mut bytes = [0; 8192];
+    loop {
+        match file.read(&mut bytes) {
+            Ok(0) => return Ok(hash.finish128()),
+            Ok(n) => hash.write(&bytes[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn identity_in(path: &str, package: bool) -> Option<String> {
+    if let Some((v, _)) = scoped(path.as_ref()) { return Some(v.identity()); }
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
@@ -1352,11 +1478,8 @@ fn identity_in(path: &str, package: bool) -> Option<String> {
     })
 }
 
-/// The edits of virtual `path` and below it as a key, None when it has none: each file the edits
-/// folder holds there with its length and modification time (cargo's key of a package's files),
-/// and each whiteout there. One walk of the edits folder at that place: the few files edited
-/// there, never the store's files, and none read. `package`: not its top's target folders and
-/// hidden entries ([`package_identity`]).
+/// Bind each override and whiteout under `path` without reading files
+/// already sealed by the store's commit. See [`package_identity`].
 fn edits_below(path: &str, package: bool) -> Option<String> {
     let (at, rel) = edit_path(path)?;
     let dir = EDITS.read().unwrap().clone()?;
@@ -1382,9 +1505,9 @@ fn edits_below(path: &str, package: bool) -> Option<String> {
                     todo.push((e.path(), r));
                 }
             }
-        } else {
-            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-            lines.push(format!("e {r} {} {t}", m.len()));
+        } else if m.is_file() {
+            let content = disk_file_identity(&p, m.len()).unwrap_or_default();
+            lines.push(format!("e {r} {content:032x}"));
         }
     }
     lines.extend(deleted_paths(&dir).iter().filter(|d| kept(d)).map(|d| format!("d {d}")));
@@ -1420,6 +1543,7 @@ pub fn mounts_text() -> String {
 /// (`root\tstore@commit[@range]` per store mount, `root\tdir` per folder mount). Two checkouts of
 /// one shared workspace give the same.
 pub fn mounts_key_text() -> String {
+    if let Some(v) = source() { return format!("{}\t{}\n", v.root(), v.identity()); }
     let mut out = String::new();
     for x in MOUNTS.read().unwrap().iter() {
         out.push_str(&format!("{}\t{}@{}", x.root, x.store.path.display(), store::hex(&x.commit)));
@@ -1536,11 +1660,23 @@ fn hold(data: Vec<u8>, out: *mut *const u8, out_len: *mut usize) -> u64 {
 /// changed: an edited file's disk time, a store file's [`store_time_ns`]), 2: a folder, -1: virtual
 /// but missing.
 pub extern "C" fn relax_vfs_stat(p: *const u8, n: usize, size: *mut u64, mtime_ns: *mut u64) -> i32 {
-    if !ANY.load(Ordering::Acquire) {
-        return 0;
-    }
     let path = unsafe { path_arg(p, n) };
     let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    if let Some((view, rel)) = scoped(path.as_ref()) {
+        return match view.metadata(&rel) {
+            Ok(meta) if meta.is_dir => 2,
+            Ok(meta) => {
+                // SAFETY: the JIT supplies writable output slots for a file.
+                unsafe {
+                    *size = meta.len;
+                    *mtime_ns = since(meta.modified);
+                }
+                1
+            }
+            Err(_) => -1,
+        };
+    }
+    if !ANY.load(Ordering::Acquire) { return 0; }
     if let Some(disk) = folder_path(path) {
         return match std::fs::metadata(disk) {
             Ok(meta) if meta.is_dir() => 2,
@@ -1835,6 +1971,7 @@ pub fn edits_ledger_stamp() -> Option<(std::time::SystemTime, u64)> {
 /// exists or not: removing a dangling one removes the link, as on the disk (it was NotFound, so a
 /// folder holding one could not be removed, 11-25).
 pub fn edited_disk_path(path: &str) -> Option<std::path::PathBuf> {
+    if scoped(path.as_ref()).is_some() { return None; }
     let present = |p: &std::path::Path| p.symlink_metadata().is_ok();
     if let Some(disk) = folder_path(path) {
         return present(&disk).then_some(disk);
@@ -1848,6 +1985,7 @@ pub fn edited_disk_path(path: &str) -> Option<std::path::PathBuf> {
 /// while a held landing answers the file's reads ([`hold_read`]), which every read then gives
 /// alike, and for a file only the store holds (read from a copy).
 pub fn read_disk_path(path: &str) -> Option<std::path::PathBuf> {
+    if scoped(path.as_ref()).is_some() { return None; }
     if landing_read(std::path::Path::new(path)).is_some() {
         return None;
     }
@@ -2120,6 +2258,7 @@ fn program_edit(disk: &std::path::Path) {
 /// removal or folder (modes 0 to 3) is the program's own ([`program_edited`]).
 pub extern "C" fn relax_vfs_edit(p: *const u8, n: usize, mode: u32, out: *mut *const u8, out_len: *mut usize) -> u64 {
     let path = unsafe { path_arg(p, n) };
+    if scoped(path.as_ref()).is_some() { return 0; }
     let r = match mode {
         0 => edited_disk_path(path).ok_or_else(|| not_found(path)),
         1 => prepare_edit(path, true),
@@ -2157,6 +2296,57 @@ mod tests {
         if let Some(hook) = TAKE_HOOK.with(Cell::take) {
             hook();
         }
+    }
+
+    #[test]
+    fn concurrent_scopes_hide_missing_files_and_follow_loads_to_workers() {
+        struct View(u8);
+        impl ScopedVfs for View {
+            fn root(&self) -> &str { "/src" }
+            fn identity(&self) -> String { self.0.to_string() }
+            fn read(&self, rel: &str) -> io::Result<Arc<[u8]>> {
+                if rel != "lib.rs" { return Err(not_found(rel)); }
+                Ok(Arc::from([self.0]))
+            }
+            fn metadata(&self, rel: &str) -> io::Result<Metadata> {
+                let b = self.read(rel)?;
+                Ok(Metadata { len: b.len() as u64, is_file: true, is_dir: false, is_symlink: false, modified: std::time::UNIX_EPOCH })
+            }
+            fn list(&self, _: &str) -> io::Result<Vec<(String, bool)>> { Ok(vec![("lib.rs".into(), false)]) }
+        }
+        let base = bind_source(Arc::new(View(0)));
+        let sync = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            for id in [1, 2] {
+                let sync = &sync;
+                s.spawn(move || {
+                    let guard = bind_source(Arc::new(View(id)));
+                    sync.wait();
+                    assert_eq!(read("/src/lib.rs").unwrap(), [id]);
+                    assert_eq!(identity("/src").unwrap(), id.to_string());
+                    assert!(!exists("/src/deleted"));
+                    assert!(read("deleted").is_err());
+                    let p = "/src/lib.rs";
+                    let (mut size, mut time) = (0, 1);
+                    assert_eq!(relax_vfs_stat(p.as_ptr(), p.len(), &mut size, &mut time), 1);
+                    assert_eq!((size, time), (1, 0));
+                    let mut out = std::ptr::null();
+                    let mut len = 0;
+                    assert_eq!(relax_vfs_edit(p.as_ptr(), p.len(), 2, &mut out, &mut len), 0);
+                    let snapshot = ReadSnapshot::new(false);
+                    drop(guard);
+                    std::thread::spawn(move || {
+                        let _held = snapshot.bind();
+                        assert_eq!(&*read_shared("lib.rs").unwrap(), &[id]);
+                        assert_eq!(read_dir("/src").unwrap(), [("lib.rs".into(), false)]);
+                    }).join().unwrap();
+                });
+            }
+            sync.wait();
+            assert_eq!(read("lib.rs").unwrap(), [0]);
+        });
+        drop(base);
+        assert!(source().is_none());
     }
 
     const LEDGER_CHILD: &str = "RELAX_VFS_LEDGER_CHILD_STORE";
@@ -2807,6 +2997,11 @@ mod tests {
         std::fs::write(&disk, b"edited").unwrap();
         let edited_identity = super::identity(&path).unwrap();
         assert_ne!(edited_identity, identity, "an edit moves the file's identity (a script's rerun key)");
+        let stamp = std::fs::metadata(&disk).unwrap().modified().unwrap();
+        std::fs::write(&disk, b"second").unwrap();
+        std::fs::File::options().write(true).open(&disk).unwrap().set_modified(stamp).unwrap();
+        assert_ne!(super::identity(&path).unwrap(), edited_identity);
+        std::fs::write(&disk, b"edited").unwrap();
         for root in roots {
             let path = format!("{root}/{file}");
             assert_eq!(read(&path).unwrap(), b"edited");

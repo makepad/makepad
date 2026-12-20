@@ -12,9 +12,11 @@ mod imp;
 mod imp;
 
 pub use imp::*;
-#[cfg(unix)]
+#[cfg(all(unix, not(relax_standalone)))]
 pub(crate) use imp::env_read_lock;
-#[cfg(any(unix, windows))]
+#[cfg(all(unix, relax_standalone))]
+pub(crate) use imp::{each_env, env_write_lock};
+#[cfg(any(all(unix, not(relax_standalone)), windows))]
 pub(crate) use imp::host_var_os;
 
 use alloc::string::String;
@@ -109,7 +111,7 @@ impl fmt::Debug for VarsOs {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 pub(super) fn decode_env_snapshot(mut s: &[u8]) -> VarsOs {
     let mut out = Vec::new();
     while let Some(colon) = s.iter().position(|&b| b == b':') {
@@ -241,7 +243,7 @@ pub(super) fn c_bytes(p: *const c_char) -> Vec<u8> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 /// Under `makepad run`, the program's own executable: Relax's hard link for this run (Relax
 /// selfexe.rs), the first word of RELAX_SELF_EXEC. The process itself runs the loader's file.
 fn run_exe() -> Option<PathBuf> {
@@ -253,13 +255,19 @@ fn run_exe() -> Option<PathBuf> {
 #[cfg(not(target_family = "wasm"))]
 pub fn current_dir() -> io::Result<PathBuf> {
     // a git repository run (Relax's VFS): the virtual workspace folder
+    #[cfg(not(relax_standalone))]
     if let Some(d) = crate::fs::vfs::cwd() {
         return Ok(d);
     }
     imp::os_current_dir()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(relax_standalone)]
+pub fn set_current_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    imp::os_set_current_dir(path.as_ref())
+}
+
+#[cfg(not(any(target_family = "wasm", relax_standalone)))]
 /// A git run's virtual folder is no folder the OS knows: it becomes the program's current folder
 /// in std (fs_vfs.rs `cwd`); a real one is the OS's, and the program is in no virtual one after it.
 pub fn set_current_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
@@ -274,6 +282,7 @@ pub fn set_current_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn current_exe() -> io::Result<PathBuf> {
+    #[cfg(not(relax_standalone))]
     if let Some(p) = run_exe() {
         return Ok(p);
     }

@@ -335,6 +335,76 @@ fn fma_one_nan_operand() {
     }
 }
 
+#[test]
+fn narrow_long_load_chains() {
+    let mut f = B::new(&[Cls::I], &[Cls::I, Cls::I, Cls::I]);
+    let p = f.iconst(128);
+    f.i(Inst::Store(Mem::Int(8, false), p, 0, f.p(0)));
+    let mut results = Vec::new();
+    for m in [Mem::Int(8, false), Mem::Int(4, true)] {
+        let mut v = f.v(Cls::I);
+        f.i(Inst::Load(m, v, p, 0));
+        for _ in 0..96 {
+            let next = f.v(Cls::I);
+            f.i(Inst::Mov(next, v));
+            v = next;
+        }
+        results.push(v);
+    }
+    // A low-half use of the wide load must not change its full-width return.
+    f.i(Inst::Store(Mem::Int(4, false), p, 8, results[0]));
+    let low = f.v(Cls::I);
+    f.i(Inst::Load(Mem::Int(4, false), low, p, 8));
+    results.push(low);
+    f.term(Term::Ret(results));
+    let value = 0x1234_5678_89ab_cdef;
+    assert_eq!(run2(&[f.done()], 0, &[value]).unwrap(), vec![value, 0xffff_ffff_89ab_cdef, 0x89ab_cdef]);
+}
+
+#[test]
+fn narrow_mixed_width_loop_phi() {
+    let mut f = B::new(&[Cls::I, Cls::I], &[Cls::I]);
+    let (head, body, wide, signed, join, exit) = (f.blk(), f.blk(), f.blk(), f.blk(), f.blk(), f.blk());
+    let p = f.iconst(128);
+    f.i(Inst::Store(Mem::Int(8, false), p, 0, f.p(0)));
+    let x = f.iconst(7);
+    let n = f.p(1);
+    f.term(Term::Jump(head));
+    f.at(head);
+    f.term(Term::Branch(n, body, exit));
+    f.at(body);
+    let last = f.v(Cls::I);
+    f.i(Inst::ICmpI(Cond::Eq, false, last, n, 1));
+    f.term(Term::Branch(last, signed, wide));
+    // RIR represents a phi by writing the same vreg on both incoming edges.
+    let merged = f.v(Cls::I);
+    f.at(wide);
+    f.i(Inst::Load(Mem::Int(8, false), merged, p, 0));
+    f.term(Term::Jump(join));
+    f.at(signed);
+    f.i(Inst::Load(Mem::Int(4, true), merged, p, 0));
+    f.term(Term::Jump(join));
+    f.at(join);
+    let mut v = f.v(Cls::I);
+    f.i(Inst::IBin(IOp::Xor, I64, v, x, merged));
+    for _ in 0..72 {
+        let next = f.v(Cls::I);
+        f.i(Inst::Mov(next, v));
+        v = next;
+    }
+    f.i(Inst::Mov(x, v));
+    f.i(Inst::IBinI(IOp::Sub, U32, n, n, 1));
+    f.term(Term::Jump(head));
+    f.at(exit);
+    f.term(Term::Ret(vec![x]));
+    let fs = [f.done()];
+    let value = 0x1234_5678_8000_0000;
+    let negative = i32::MIN as i64 as u64;
+    for (count, expected) in [(0, 7), (1, 7 ^ negative), (2, 7 ^ value ^ negative)] {
+        assert_eq!(run2(&fs, 0, &[value, count]).unwrap(), vec![expected]);
+    }
+}
+
 /// Sum of 0..n with a loop; nested loops; early exits.
 #[test]
 fn loops_and_branches() {
@@ -567,6 +637,126 @@ fn calls() {
     assert_eq!(st.untraced_sites, 1);
     let mut i = inst(&b);
     assert_eq!(i.call_export("f3", &[]), Err(Trap::Trap("unreachable".into())));
+}
+
+#[test]
+fn c_indirect_growable_compute_table() {
+    let sig = CSig {
+        conv: CConv::Host, args: vec![CArg::Scalar(Mem::Int(4, false)); 6],
+        ret: None, n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false,
+    };
+    // A non-exported C function whose address escapes into data.
+    let mut entry = B::new(&[Cls::I; 6], &[]);
+    entry.f.cabi = Some(Box::new(sig.clone()));
+    entry.i(Inst::Call(Callee::CHost(Sym::new(1), Box::new(sig.clone())), entry.f.params.clone(), vec![]));
+    entry.term(Term::Ret(vec![]));
+    let mut caller = B::new(&[Cls::I; 7], &[]);
+    caller.i(Inst::Call(Callee::CIndirect(caller.p(0), Box::new(sig)), caller.f.params[1..].to_vec(), vec![]));
+    caller.term(Term::Ret(vec![]));
+    let (entry, caller) = (entry.done(), caller.done());
+    let mut m = Module::new(opts());
+    m.add_func(0, &entry);
+    m.add_func(1, &caller);
+    let local = m.table_index(0);
+    m.export_func(1, "run");
+    let out = m.finish(&relax_session::Options::default(), &L);
+    assert!(out.stats.failed.is_empty(), "{:?}", out.stats.failed);
+    let mut i = inst(&out.bytes);
+    assert_eq!(i.exports["__indirect_function_table"], (1, 0));
+    assert_eq!(i.table[0], None);
+    // Link a separately typed host function into a new slot as the page does
+    // for a compute module. The interpreter checks the call_indirect type.
+    let external = i.imports.iter().position(|(m, f, _)| m == "env" && f == "add7").unwrap();
+    let ty = i.ftype(external as u32);
+    assert_eq!(ty.params, [wasm::Val::I32 as u8; 6]);
+    assert!(ty.results.is_empty());
+    let linked = i.table.len();
+    i.table.push(Some(external as u32));
+    i.bind("env", "add7", Box::new(|mem, args| {
+        assert_eq!(args, [1, 2, 3, 4, 0x8000_0000, 0xffff_ffff]);
+        mem[0] += 1;
+        Ok(vec![])
+    }));
+    for slot in [linked as u64, local as u64] {
+        i.call_export("run", &[slot, 1, 2, 3, 4, 0x8000_0000, u64::MAX]).unwrap();
+    }
+    assert_eq!(i.mem[0], 2);
+    assert_eq!(i.ftype(i.table[local as usize].unwrap()), ty);
+}
+
+#[test]
+fn c_indirect_mixed_widths_and_signed_result() {
+    let sig = CSig {
+        conv: CConv::Host, args: vec![CArg::Scalar(Mem::Int(4, true)), CArg::Scalar(Mem::Int(8, false))],
+        ret: None, n_fixed: u32::MAX, ret_narrow: Some(I32), unwinds: false, math: false,
+    };
+    let mut entry = B::new(&[Cls::I; 2], &[Cls::I]);
+    entry.f.cabi = Some(Box::new(sig.clone()));
+    let p = entry.iconst(128);
+    entry.i(Inst::Store(Mem::Int(8, false), p, 0, entry.p(0)));
+    entry.i(Inst::Store(Mem::Int(8, false), p, 8, entry.p(1)));
+    entry.term(Term::Ret(vec![entry.p(0)]));
+    let mut caller = B::new(&[Cls::I; 2], &[Cls::I; 3]);
+    let fp = caller.v(Cls::I);
+    caller.i(Inst::FnAddr(fp, 0));
+    let r = caller.v(Cls::I);
+    caller.i(Inst::Call(Callee::CIndirect(fp, Box::new(sig)), caller.f.params.clone(), vec![r]));
+    let p = caller.iconst(128);
+    let (a, b) = (caller.v(Cls::I), caller.v(Cls::I));
+    caller.i(Inst::Load(Mem::Int(8, false), a, p, 0));
+    caller.i(Inst::Load(Mem::Int(8, false), b, p, 8));
+    caller.term(Term::Ret(vec![r, a, b]));
+    let fs = [entry.done(), caller.done()];
+    let wide = 0x1234_5678_89ab_cdef;
+    for memory64 in [false, true] {
+        let (bytes, _) = build(&fs, Options { memory64, ..opts() });
+        let mut i = inst(&bytes);
+        assert_eq!(i.table[1], Some(i.exports["f0"].1));
+        let ty = i.ftype(i.table[1].unwrap());
+        assert_eq!(ty.params, [wasm::Val::I32 as u8, wasm::Val::I64 as u8]);
+        assert_eq!(ty.results, [wasm::Val::I32 as u8]);
+        assert_eq!(i.call_export("f1", &[0xffff_ffff, wide]).unwrap(), vec![u64::MAX, u64::MAX, wide]);
+    }
+}
+
+#[test]
+fn rust_fn_pointer_and_escaping_vtable_keep_rir_widths() {
+    let mut method = B::new(&[Cls::I], &[Cls::I]);
+    method.f.nonnull.push(method.p(0));
+    let field = method.v(Cls::I);
+    method.i(Inst::Load(Mem::Int(8, false), field, method.p(0), 0));
+    method.term(Term::Ret(vec![field]));
+    let mut identity = B::new(&[Cls::I], &[Cls::I]);
+    identity.term(Term::Ret(vec![identity.p(0)]));
+    let mut caller = B::new(&[Cls::I, Cls::I], &[Cls::I]);
+    let (slot, fp, value, result) = (caller.v(Cls::I), caller.v(Cls::I), caller.v(Cls::I), caller.v(Cls::I));
+    caller.i(Inst::Load(Mem::Int(4, false), slot, caller.p(1), 12));
+    caller.i(Inst::Call(Callee::Indirect(slot), vec![caller.p(0)], vec![value]));
+    caller.i(Inst::FnAddr(fp, 1));
+    caller.i(Inst::Call(Callee::Indirect(fp), vec![value], vec![result]));
+    caller.term(Term::Ret(vec![result]));
+    let fs = [method.done(), identity.done(), caller.done()];
+    let mut m = Module::new(opts());
+    for (id, f) in fs.iter().enumerate() {
+        m.add_func(id as u32, f);
+    }
+    let data = m.place(8, 8);
+    let vtable = m.place(16, 4);
+    let wide = 0x1234_5678_89ab_cdefu64;
+    m.data_at(data, wide.to_le_bytes().to_vec());
+    let slot = m.table_index(0);
+    m.data_at(vtable + 12, slot.to_le_bytes().to_vec());
+    m.export_func(2, "run");
+    let out = m.finish(&relax_session::Options::default(), &L);
+    assert!(out.stats.failed.is_empty(), "{:?}", out.stats.failed);
+    let mut i = inst(&out.bytes);
+    assert_eq!(i.table.len(), 3);
+    for entry in &i.table[1..] {
+        let ty = i.ftype(entry.unwrap());
+        assert_eq!(ty.params, [wasm::Val::I64 as u8]);
+        assert_eq!(ty.results, [wasm::Val::I64 as u8]);
+    }
+    assert_eq!(i.call_export("run", &[data, vtable]).unwrap(), vec![wide]);
 }
 
 /// Panics: Resume throws, Invoke catches into the cleanup pad, CatchPanic stops it, the shadow
@@ -922,7 +1112,7 @@ fn web_memory_size_builtin() {
 }
 
 /// A real module boundary uses JS Numbers for <=32-bit integers and wasm32
-/// pointers, BigInts for u64 and memory64 pointers; table calls remain internal.
+/// pointers, BigInts for u64 and memory64 pointers, including C table calls.
 #[test]
 fn web_c_boundary_numbers_and_bigints() {
     for memory64 in [false, true] {
@@ -1013,4 +1203,399 @@ fn web_atomic_notify_builtin() {
 #[test]
 fn web_atomic_wait32_builtin() {
     web_builtin(Builtin::AtomicWait32, 3, "assert.equal(x.run(0n,1n,0n),1n); if(shared) assert.equal(x.run(0n,0n,0n),2n); else assert.throws(()=>x.run(0n,0n,0n),WebAssembly.RuntimeError);");
+}
+#[test]
+fn web_atomic_wait64_builtin() {
+    web_builtin(Builtin::AtomicWait64, 3, "assert.equal(x.run(0n,1n,0n),1n); if(shared) assert.equal(x.run(0n,0n,0n),2n); else assert.throws(()=>x.run(0n,0n,0n),WebAssembly.RuntimeError);");
+}
+
+// ---------------------------------------------------------------- shared memory (threads)
+
+/// A shared module as the web runtime loads it: the imported shared `env.memory`.
+fn threaded(memory64: bool) -> Options {
+    Options { memory64, shared_max_pages: Some(65536), import_memory: true, ..opts() }
+}
+
+/// The module's sections: (id, body).
+fn sections(b: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    let mut p = 8;
+    while p < b.len() {
+        let id = b[p];
+        let (n, w) = leb(&b[p + 1..]);
+        p += 1 + w;
+        out.push((id, &b[p..p + n as usize]));
+        p += n as usize;
+    }
+    out
+}
+
+fn leb(b: &[u8]) -> (u64, usize) {
+    let (mut v, mut i) = (0u64, 0);
+    loop {
+        v |= ((b[i] & 0x7f) as u64) << (7 * i);
+        i += 1;
+        if b[i - 1] & 0x80 == 0 {
+            return (v, i);
+        }
+    }
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// `fs` exported as "f{k}", no data.
+fn build_bare(fs: &[Func], o: Options, link: &dyn Link, tls: Option<(u64, u64)>) -> Vec<u8> {
+    let mut m = Module::new(o);
+    for (k, f) in fs.iter().enumerate() {
+        f.verify().unwrap();
+        m.add_func(k as u32, f);
+        m.export_func(k as u32, &format!("f{}", k));
+    }
+    if let Some((size, align)) = tls {
+        let base = m.place(size, align);
+        m.set_tls_layout(base, size, align);
+    }
+    let out = m.finish(&relax_session::Options::default(), link);
+    assert!(out.stats.failed.is_empty(), "{:?}", out.stats.failed);
+    dump(&out.bytes);
+    out.bytes
+}
+
+/// The data of a shared module is passive: the first instance's start function copies it in,
+/// a further instance on the same memory (another thread) keeps what the program changed.
+#[test]
+fn threaded_module_copies_its_data_once() {
+    for memory64 in [false, true] {
+        let mut f = B::new(&[], &[Cls::I]);
+        let k = f.iconst(5);
+        f.term(Term::Ret(vec![k]));
+        let f = f.done();
+        let mut m = Module::new(threaded(memory64));
+        m.add_func(0, &f);
+        m.export_func(0, "f0");
+        let a = m.place(16, 16) as usize;
+        m.data_at(a as u64, b"hello, threads!\0".to_vec());
+        let out = m.finish(&relax_session::Options::default(), &L);
+        assert!(out.stats.failed.is_empty(), "{:?}", out.stats.failed);
+        let b = out.bytes;
+        dump(&b);
+        let secs = sections(&b);
+        let ids: Vec<u8> = secs.iter().map(|s| s.0).collect();
+        assert!(!ids.contains(&5), "{ids:?}: the memory is imported");
+        assert!(ids.contains(&8) && ids.contains(&12), "{ids:?}: a start function and a data count");
+        // env.memory: kind 2, shared, with the 4 GiB maximum (65536 pages)
+        let imports = secs.iter().find(|s| s.0 == 2).unwrap().1;
+        let at = imports.windows(7).position(|w| w == b"\x06memory").unwrap() + 7;
+        assert_eq!(imports[at], 2);
+        assert_eq!(imports[at + 1], if memory64 { 0x07 } else { 0x03 });
+        let (_, w) = leb(&imports[at + 2..]);
+        assert_eq!(leb(&imports[at + 2 + w..]).0, 65536);
+        // every data segment passive
+        let data = secs.iter().find(|s| s.0 == 11).unwrap().1;
+        let (n, mut p) = leb(data);
+        for _ in 0..n {
+            assert_eq!(data[p], 1, "a passive segment");
+            let (len, w) = leb(&data[p + 1..]);
+            p += 1 + w + len as usize;
+        }
+        let mut first = Instance::new(&b).unwrap();
+        assert!(first.mem_import && first.shared);
+        assert_eq!(&first.mem[a..a + 16], b"hello, threads!\0");
+        assert!(first.datas.iter().all(|d| d.is_none()), "segments dropped");
+        assert_eq!(first.globals.len(), 5);
+        for (name, kind) in [("__tls_base", 3), ("__tls_size", 3), ("__tls_align", 3), ("__wasm_init_tls", 0), ("memory", 2), ("h", 3)] {
+            assert_eq!(first.exports.get(name).map(|e| e.0), Some(kind), "{name}");
+        }
+        assert_eq!(first.call_export("f0", &[]).unwrap(), vec![5]);
+        first.mem[a] = b'H';
+        let mut second = Instance::with_memory(&b, Some(std::mem::take(&mut first.mem))).unwrap();
+        assert_eq!(&second.mem[a..a + 16], b"Hello, threads!\0");
+        assert!(second.datas.iter().all(|d| d.is_none()));
+        assert_eq!(second.call_export("f0", &[]).unwrap(), vec![5]);
+        // the same in a real engine: two instances on one shared memory
+        if !memory64 {
+            let script = format!(r#"
+                const assert=require('node:assert/strict');
+                const bytes=require('node:fs').readFileSync(0);
+                assert(WebAssembly.validate(bytes));
+                const module=new WebAssembly.Module(bytes);
+                const memory=new WebAssembly.Memory({{initial:64,maximum:65536,shared:true}});
+                const one=new WebAssembly.Instance(module,{{env:{{memory}}}}).exports;
+                const view=new Uint8Array(memory.buffer);
+                assert.equal(new TextDecoder().decode(view.slice({a},{a}+15)),'hello, threads!');
+                view[{a}]=72;
+                const two=new WebAssembly.Instance(module,{{env:{{memory}}}}).exports;
+                assert.equal(new TextDecoder().decode(new Uint8Array(memory.buffer).slice({a},{a}+15)),'Hello, threads!');
+                assert.equal(two.f0(),5n);
+                assert.equal(one.__tls_size.value,0);
+            "#);
+            let Some(ok) = node_run(&script, &b) else { continue };
+            assert!(ok);
+        }
+    }
+}
+
+/// Thread-local symbols of a shared module are offsets in the thread's block (`__tls_base`);
+/// `__wasm_init_tls` moves a thread to its own block and zeroes it.
+#[test]
+fn threaded_tls_is_relative_to_the_thread_block() {
+    struct TlsL;
+    impl Link for TlsL {
+        fn sym(&self, id: u32) -> u64 { id as u64 * 8 }
+        fn host(&self, _: u32) -> HostBind { HostBind::Trap }
+    }
+    // f0(v): [tls + 8] += v, the new value; f1: tls + 8; f2: the u8 at tls + 3 (TlsStatic)
+    let mut f = B::new(&[Cls::I], &[Cls::I]);
+    let p = f.v(Cls::I);
+    f.i(Inst::TlsAddr(p, Sym::new(1)));
+    let old = f.v(Cls::I);
+    f.i(Inst::Load(Mem::Int(8, false), old, p, 0));
+    let x = f.p(0);
+    let new = f.bin(IOp::Add, I64, old, x);
+    f.i(Inst::Store(Mem::Int(8, false), p, 0, new));
+    f.term(Term::Ret(vec![new]));
+    let mut g = B::new(&[], &[Cls::I]);
+    let q = g.v(Cls::I);
+    g.i(Inst::TlsAddr(q, Sym::new(1)));
+    g.term(Term::Ret(vec![q]));
+    let mut h = B::new(&[], &[Cls::I]);
+    let r = h.v(Cls::I);
+    h.i(Inst::TlsStatic(r, Sym { id: 0, off: 3 }));
+    let byte = h.v(Cls::I);
+    h.i(Inst::Load(Mem::Int(1, false), byte, r, 0));
+    h.term(Term::Ret(vec![byte]));
+    let fs = [f.done(), g.done(), h.done()];
+    for memory64 in [false, true] {
+        for fold_offsets in [false, true] {
+            let b = build_bare(&fs, Options { fold_offsets, ..threaded(memory64) }, &TlsL, Some((64, 16)));
+            let mut i = Instance::new(&b).unwrap();
+            let base = i.globals[2];
+            assert_eq!((i.globals[3], i.globals[4]), (64, 16), "__tls_size, __tls_align");
+            assert_eq!(i.call_export("f1", &[]).unwrap(), vec![base + 8]);
+            assert_eq!(i.call_export("f0", &[5]).unwrap(), vec![5]);
+            assert_eq!(i.call_export("f0", &[5]).unwrap(), vec![10]);
+            // a worker's block, reused dirty
+            let other = i.globals[1] as usize;
+            i.mem[other..other + 64].fill(0xAB);
+            i.call_export("__wasm_init_tls", &[other as u64]).unwrap();
+            assert!(i.mem[other..other + 64].iter().all(|b| *b == 0), "the block zeroed");
+            assert_eq!(i.globals[2], other as u64);
+            assert_eq!(i.call_export("f1", &[]).unwrap(), vec![other as u64 + 8]);
+            assert_eq!(i.call_export("f0", &[7]).unwrap(), vec![7]);
+            i.mem[other + 3] = 9;
+            assert_eq!(i.call_export("f2", &[]).unwrap(), vec![9]);
+            // the main thread's block kept its value
+            assert_eq!(u64::from_le_bytes(i.mem[base as usize + 8..base as usize + 16].try_into().unwrap()), 10);
+        }
+    }
+}
+
+/// `v` as an `n`-byte integer extended by `sg`.
+fn ext_n(v: u64, n: u8, sg: bool) -> u64 {
+    if n == 8 {
+        return v;
+    }
+    let sh = 64 - 8 * n as u32;
+    if sg { (((v << sh) as i64) >> sh) as u64 } else { (v << sh) >> sh }
+}
+
+fn rmw_model(op: RmwOp, a: u64, b: u64, n: u8) -> u64 {
+    let (sa, sb) = (ext_n(a, n, true) as i64, ext_n(b, n, true) as i64);
+    let (ua, ub) = (ext_n(a, n, false), ext_n(b, n, false));
+    match op {
+        RmwOp::Xchg => b,
+        RmwOp::Add => a.wrapping_add(b),
+        RmwOp::Sub => a.wrapping_sub(b),
+        RmwOp::And => a & b,
+        RmwOp::Nand => !(a & b),
+        RmwOp::Or => a | b,
+        RmwOp::Xor => a ^ b,
+        RmwOp::Max => if sa > sb { a } else { b },
+        RmwOp::Min => if sa < sb { a } else { b },
+        RmwOp::UMax => if ua > ub { a } else { b },
+        RmwOp::UMin => if ua < ub { a } else { b },
+    }
+}
+
+const RMW_OPS: [RmwOp; 11] = [RmwOp::Xchg, RmwOp::Add, RmwOp::Sub, RmwOp::And, RmwOp::Nand, RmwOp::Or, RmwOp::Xor, RmwOp::Max, RmwOp::Min, RmwOp::UMax, RmwOp::UMin];
+const ATOMIC_VALS: [u64; 6] = [0, 5, (-3i64) as u64, 0x7F, 0x80, 0x8000_0000_7FFF_FF80];
+
+/// f{k}(init, src) -> (old, new) for RMW_OPS[k]: an atomic store of `init` to a frame slot (a
+/// narrow source: its i32 form), the op, an atomic load back; f11(init, exp, new) -> (old,
+/// after) for a compare-exchange.
+fn atomic_fns(n: u8, sg: bool) -> Vec<Func> {
+    let m = Mem::Int(n, sg);
+    let mut fs: Vec<Func> = RMW_OPS.iter().map(|op| {
+        let mut f = B::new(&[Cls::I, Cls::I], &[Cls::I, Cls::I]);
+        let s = f.f.slot(8, 8);
+        let p = f.v(Cls::I);
+        f.i(Inst::SlotAddr(p, s));
+        let init = if n < 8 {
+            let v = f.v(Cls::I);
+            f.i(Inst::Conv(Conv::IntToInt(IntTy { bits: 8 * n, signed: sg }), v, f.f.params[0]));
+            v
+        } else {
+            f.p(0)
+        };
+        f.i(Inst::AtomicStore(m, AtomOrd::SeqCst, p, init));
+        let old = f.v(Cls::I);
+        let src = f.p(1);
+        f.i(Inst::AtomicRmw(*op, m, AtomOrd::SeqCst, old, p, src));
+        let new = f.v(Cls::I);
+        f.i(Inst::AtomicLoad(m, AtomOrd::Acquire, new, p));
+        f.term(Term::Ret(vec![old, new]));
+        f.done()
+    }).collect();
+    let mut f = B::new(&[Cls::I, Cls::I, Cls::I], &[Cls::I, Cls::I]);
+    let s = f.f.slot(8, 8);
+    let p = f.v(Cls::I);
+    f.i(Inst::SlotAddr(p, s));
+    let init = f.p(0);
+    f.i(Inst::AtomicStore(m, AtomOrd::Release, p, init));
+    let old = f.v(Cls::I);
+    let (exp, new) = (f.p(1), f.p(2));
+    f.i(Inst::AtomicCas(m, AtomOrd::SeqCst, AtomOrd::Relaxed, old, p, exp, new));
+    let after = f.v(Cls::I);
+    f.i(Inst::AtomicLoad(m, AtomOrd::SeqCst, after, p));
+    f.term(Term::Ret(vec![old, after]));
+    fs.push(f.done());
+    fs
+}
+
+/// The cases of `atomic_fns`: (function, args, expected results), the operands in their
+/// canonical (extended) form.
+fn atomic_cases(n: u8, sg: bool) -> Vec<(usize, Vec<u64>, Vec<u64>)> {
+    let mut out = Vec::new();
+    for (k, op) in RMW_OPS.iter().enumerate() {
+        // a signed max / min of an unsigned access is no Rust operation
+        if matches!(op, RmwOp::Max | RmwOp::Min) && !sg && n < 8 {
+            continue;
+        }
+        for a in ATOMIC_VALS {
+            for b in ATOMIC_VALS {
+                let (x, s) = (ext_n(a, n, sg), ext_n(b, n, sg));
+                out.push((k, vec![x, s], vec![x, ext_n(rmw_model(*op, x, s, n), n, sg)]));
+            }
+        }
+    }
+    for a in ATOMIC_VALS {
+        let x = ext_n(a, n, sg);
+        for (e, new) in [(x, ext_n(0x5A5A, n, sg)), (ext_n(x.wrapping_add(1), n, sg), ext_n(7, n, sg)), (x, ext_n((-2i64) as u64, n, sg))] {
+            out.push((RMW_OPS.len(), vec![x, e, new], vec![x, if e == x { new } else { x }]));
+        }
+    }
+    out
+}
+
+/// The threads proposal's atomic ops, every width and signedness (narrow results extended,
+/// the ops with no single instruction as compare-exchange loops), against a model and the
+/// single-thread lowering.
+#[test]
+fn threaded_atomics_match_the_model() {
+    for n in [1u8, 2, 4, 8] {
+        for sg in [false, true] {
+            let fs = atomic_fns(n, sg);
+            let cases = atomic_cases(n, sg);
+            for memory64 in [false, true] {
+                for shared in [false, true] {
+                    let o = if shared { threaded(memory64) } else { Options { memory64, ..opts() } };
+                    let b = build_bare(&fs, o, &L, None);
+                    let code = sections(&b).into_iter().find(|s| s.0 == 10).unwrap().1;
+                    // the i64 compare-exchange of this width (CAS loops and f11) only where shared
+                    let cmpxchg = [0xFE, 0x48 + [0, 4, 5, 0, 6, 0, 0, 0, 1][n as usize]];
+                    assert_eq!(has(code, &cmpxchg), shared, "n={n} sg={sg} memory64={memory64}");
+                    let mut i = inst(&b);
+                    for (k, args, want) in &cases {
+                        let got = i.call_export(&format!("f{k}"), args).unwrap();
+                        assert_eq!(&got, want, "f{k} ({:?}) n={n} sg={sg} shared={shared} memory64={memory64} args={args:#x?}", RMW_OPS.get(*k));
+                    }
+                }
+            }
+            // the same in a real engine (wasm32, shared)
+            let b = build_bare(&fs, threaded(false), &L, None);
+            let calls: String = cases.iter().map(|(k, a, w)| format!("[{k},[{}],[{}]],", a.iter().map(|v| format!("{v}n")).collect::<Vec<_>>().join(","), w.iter().map(|v| format!("{v}n")).collect::<Vec<_>>().join(","))).collect();
+            let script = format!(r#"
+                const assert=require('node:assert/strict');
+                const bytes=require('node:fs').readFileSync(0);
+                assert(WebAssembly.validate(bytes));
+                const memory=new WebAssembly.Memory({{initial:64,maximum:65536,shared:true}});
+                const x=new WebAssembly.Instance(new WebAssembly.Module(bytes),{{env:{{memory}}}}).exports;
+                for (const [k,args,want] of [{calls}]) {{
+                    const got=x['f'+k](...args).map(v=>BigInt.asUintN(64,v));
+                    assert.deepEqual(got,want,'f'+k+' '+args);
+                }}
+            "#);
+            let Some(ok) = node_run(&script, &b) else { continue };
+            assert!(ok, "n={n} sg={sg}");
+        }
+    }
+}
+
+/// A volatile access stays a plain one (it may be unaligned or a float); a fence is
+/// `atomic.fence` unless compiler-only.
+#[test]
+fn threaded_volatile_and_fences() {
+    // f0(x): an unaligned volatile u32 store and load, an f64 volatile round trip
+    let mut f = B::new(&[Cls::I, Cls::F64], &[Cls::I, Cls::F64]);
+    let s = f.f.slot(16, 8);
+    let p = f.v(Cls::I);
+    f.i(Inst::SlotAddr(p, s));
+    let q = f.v(Cls::I);
+    f.i(Inst::IBinI(IOp::Add, I64, q, p, 1));
+    let x = f.p(0);
+    f.i(Inst::AtomicStore(Mem::Int(4, false), AtomOrd::Volatile, q, x));
+    let y = f.v(Cls::I);
+    f.i(Inst::AtomicLoad(Mem::Int(4, false), AtomOrd::Volatile, y, q));
+    let d = f.p(1);
+    f.i(Inst::AtomicStore(Mem::F64, AtomOrd::Volatile, p, d));
+    let e = f.v(Cls::F64);
+    f.i(Inst::AtomicLoad(Mem::F64, AtomOrd::Volatile, e, p));
+    f.term(Term::Ret(vec![y, e]));
+    let fs = [f.done()];
+    for memory64 in [false, true] {
+        let b = build_bare(&fs, threaded(memory64), &L, None);
+        let code = sections(&b).into_iter().find(|s| s.0 == 10).unwrap().1;
+        assert!(!has(code, &[0xFE, 0x10]) && !has(code, &[0xFE, 0x17]), "plain accesses");
+        let mut i = inst(&b);
+        let r = i.call_export("f0", &[0x1234_5678, 2.5f64.to_bits()]).unwrap();
+        assert_eq!(r, vec![0x1234_5678, 2.5f64.to_bits()]);
+    }
+    for (single, fence) in [(false, true), (true, false)] {
+        let mut f = B::new(&[], &[]);
+        f.i(Inst::Fence(AtomOrd::SeqCst, single));
+        f.term(Term::Ret(vec![]));
+        let fs = [f.done()];
+        for shared in [false, true] {
+            let o = if shared { threaded(false) } else { opts() };
+            let b = build_bare(&fs, o, &L, None);
+            let code = sections(&b).into_iter().find(|s| s.0 == 10).unwrap().1;
+            assert_eq!(has(code, &[0xFE, 0x03, 0x00]), fence && shared, "single={single} shared={shared}");
+            inst(&b).call_export("f0", &[]).unwrap();
+        }
+    }
+}
+
+/// `memory.atomic.wait64` of a shared module: a different value returns 1, the expected one
+/// times out (2).
+#[test]
+fn threaded_wait64_builtin() {
+    struct W;
+    impl Link for W {
+        fn sym(&self, _: u32) -> u64 { 0 }
+        fn host(&self, _: u32) -> HostBind { HostBind::Builtin(Builtin::AtomicWait64) }
+    }
+    let mut f = B::new(&[Cls::I, Cls::I, Cls::I], &[Cls::I]);
+    let r = f.v(Cls::I);
+    f.i(Inst::Call(Callee::Host(Sym::new(0)), f.f.params.clone(), vec![r]));
+    f.term(Term::Ret(vec![r]));
+    let fs = [f.done()];
+    for memory64 in [false, true] {
+        let b = build_bare(&fs, threaded(memory64), &W, None);
+        let mut i = Instance::new(&b).unwrap();
+        i.mem[8..16].copy_from_slice(&0x1_0000_0002u64.to_le_bytes());
+        assert_eq!(i.call_export("f0", &[8, 2, 0]).unwrap(), vec![1]);
+        assert_eq!(i.call_export("f0", &[8, 0x1_0000_0002, 0]).unwrap(), vec![2]);
+    }
 }

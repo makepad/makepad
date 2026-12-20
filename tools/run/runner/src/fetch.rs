@@ -376,6 +376,7 @@ pub fn split_args(args: &[String]) -> Option<Result<(Vec<String>, Spec, bool, Ve
 pub fn inherited_mount_serves(words: &[String], table: &str) -> bool {
     match words.first().map(String::as_str) {
         None | Some("app") => return false,
+        Some("precompile") if words.get(1).is_some_and(|w| w == "--app") => return false,
         Some("export") if words.get(1).is_some_and(|w| w == "--mounted") => return true,
         Some("run" | "fetch" | "export") if split_args(&words[1..]).is_some() => return false,
         _ => {}
@@ -423,6 +424,7 @@ mod tests {
         assert!(!serves(&["run", "--workspace-dir", "/real/checkout", "pkg"]), "a --workspace-dir outside the mount drops it");
         assert!(!serves(&["run", "https://example.com/org/repo", "pkg"]), "a git URL run mounts its own");
         assert!(!serves(&["app", "calculator"]) && !serves(&[]), "a launch record names its own workspace");
+        assert!(!serves(&["precompile", "--app", "calculator"]), "a precompile uses the launch record's workspace too");
         assert!(serves(&["export", "--mounted", "out"]), "export --mounted writes the inherited mount out");
         use relax_compiler::progenv::{EDITS, MOUNT, VFS, WORKSPACE};
         let dropped = |w: &[&str]| dropped_mount_names(&s(w), table);

@@ -815,8 +815,8 @@ impl<K: Codec + ImageKey + std::hash::Hash + Eq, V: Codec> ImageMap<K, V> {
     /// Key `k`'s entry in the owned map (moved there from the image).
     fn own(&mut self, k: &K) {
         *self.snap.get_mut() = false;
-        if self.owned.contains_key(k) { return; }
         if let Some(m) = &mut self.mapped {
+            if self.owned.contains_key(k) { return; }
             if let Some(i) = m.find(k.image_key()) { let (k, v) = m.take_row(i); self.owned.insert(k, v); }
         }
     }
@@ -874,7 +874,11 @@ impl<K: Codec + ImageKey + std::hash::Hash + Eq, V: Codec> ImageMap<K, V> {
     pub fn clear(&mut self) { *self.snap.get_mut() = false; self.mapped = None; self.owned.clear() }
 }
 impl<K: Codec + ImageKey + std::hash::Hash + Eq, V: Codec> Extend<(K, V)> for ImageMap<K, V> {
-    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, it: I) { for (k, v) in it { self.insert(k, v); } }
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, it: I) {
+        let it = it.into_iter();
+        if self.mapped.is_none() && self.owned.is_empty() { self.owned.reserve(it.size_hint().0); }
+        for (k, v) in it { self.insert(k, v); }
+    }
 }
 impl<K: Codec + ImageKey + std::hash::Hash + Eq, V: Codec> FromIterator<(K, V)> for ImageMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(it: I) -> Self { Self { owned: it.into_iter().collect(), mapped: None, snap: Default::default() } }

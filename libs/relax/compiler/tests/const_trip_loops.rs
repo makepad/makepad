@@ -2,6 +2,11 @@
 // loop `for _ in 0..3` with an early return (deflate's hash-chain shape), a counted loop stepping by 2 with
 // `<=`, a 4-trip loop whose counter feeds an index, a 5-trip loop (left as a loop), a loop whose counter is read
 // after it (left alone), and a do-while that runs once. Called often enough for O3; output = rustc --test.
+// Inner loops an outer loop enters again with a counter set in front of it, so each entry resumes where the
+// last one left it: a `while c < 4 { .. break }`, a lockstep counter beside a `for i in 0..4`, and the
+// `(0..4).filter(..).chain(once(p)).filter(..)` cursor of an oscilloscope view's wave order. Their sums start
+// from a parameter and the outer loops count down: a second constant 0 in front of the loop would be the
+// counter's own to O3's value numbering (the counter then reads as used outside, and the loop stays rolled).
 #[inline(never)]
 fn probe(next: &[u16; 64], mut p: usize, want: u16) -> (u32, usize) {
     let mut hits = 0u32;
@@ -71,6 +76,84 @@ fn once(x: u64) -> u64 {
         }
     }
     v
+}
+
+#[inline(never)]
+fn persisted_inner_counter(primary: usize, base: u64) -> u64 {
+    let mut c = 0usize;
+    let mut sum = base;
+    let mut outer = 10usize;
+    while outer != 0 {
+        outer -= 1;
+        while c < 4 {
+            let i = c;
+            c += 1;
+            if i != primary {
+                sum += i as u64 + 1;
+                break;
+            }
+        }
+    }
+    sum
+}
+
+#[inline(never)]
+fn persisted_secondary_lockstep_iv(n: usize, base: u64) -> u64 {
+    let mut j = 0usize;
+    let mut sum = base;
+    let mut outer = n;
+    while outer != 0 {
+        outer -= 1;
+        for i in 0..4usize {
+            sum = sum.wrapping_add((i as u64 + 1) * 100 + j as u64);
+            j += 1;
+        }
+    }
+    sum
+}
+
+#[inline(never)]
+fn chain_filter_once(primary: usize, group: u8, base: u64) -> u64 {
+    let mut sum = base;
+    for i in (0..4usize)
+        .filter(|&i| i != primary)
+        .chain(core::iter::once(primary))
+        .filter(|&i| group & (1 << i) != 0)
+    {
+        sum = sum * 10 + (i as u64 + 1);
+    }
+    sum
+}
+
+/// Calls `f` until its O3 build has run for a while (O3 installs some 50-100 ms after the first calls).
+fn hot_into_o3(f: impl Fn()) {
+    let start = std::time::Instant::now();
+    let mut n = 0u32;
+    while n < 300_000 || start.elapsed().as_millis() < 400 {
+        f();
+        n += 1;
+    }
+}
+
+#[test]
+fn outer_loop_carries_inner_counter() {
+    hot_into_o3(|| assert_eq!(persisted_inner_counter(1, std::hint::black_box(0)), 8));
+}
+
+#[test]
+fn outer_loop_carries_lockstep_counter() {
+    hot_into_o3(|| assert_eq!(persisted_secondary_lockstep_iv(3, std::hint::black_box(0)), 3066));
+}
+
+#[test]
+fn chained_filter_cursor_resumes() {
+    hot_into_o3(|| {
+        let base = std::hint::black_box(0);
+        assert_eq!(chain_filter_once(0, 0b0001, base), 1);
+        assert_eq!(chain_filter_once(1, 0b0010, base), 2);
+        assert_eq!(chain_filter_once(0, 0b1111, base), 2341);
+        assert_eq!(chain_filter_once(2, 0b1111, base), 1243);
+    });
 }
 
 #[test]

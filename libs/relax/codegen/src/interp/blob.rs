@@ -82,7 +82,7 @@ fn cls_code(c: Cls) -> u64 {
         Cls::F32 => 1,
         Cls::F64 => 2,
         Cls::V128 => 3,
-        Cls::V256 => unreachable!("V256 exists only inside the x64 back end (pair256)"),
+        Cls::V256 | Cls::V512 => unreachable!("lower splits V256 and V512 into their halves (legal::split_v512, split_v256)"),
     }
 }
 fn cls_of(v: u64) -> Option<Cls> {
@@ -227,8 +227,9 @@ fn cond_of(k: u8) -> Option<Cond> {
 /// A vector op as a word: variant << 16 | w << 8 | k.
 fn vx_code(op: VX) -> u64 {
     let (t, w, k): (u64, Option<VW>, u8) = match op {
-        VX::Join | VX::Half(_) => unreachable!("256-bit halves exist only inside the x64 back end (pair256)"),
+        VX::Join | VX::Half(_) => unreachable!("lower splits 256-bit vectors into their halves (legal::split_v256)"),
         VX::ArmUShl(_) | VX::ArmSShl(_) => unreachable!("signed-amount shifts exist only inside the arm64 back end (fold_shift_amounts)"),
+        VX::SDot | VX::UDot => unreachable!("dot products run as interp's h_vdot, never as a vx word"),
         VX::Add(w) => (0, Some(w), 0),
         VX::Sub(w) => (1, Some(w), 0),
         VX::MulLo(w) => (2, Some(w), 0),

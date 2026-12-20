@@ -26,6 +26,11 @@ pub struct Diagnostic {
 }
 
 pub const CODES: &[(&str, &str)] = &[
+    ("E9001", "effect contract violation"),
+    ("E9002", "lock rank inversion or interrupt lock ceiling violation"),
+    ("E9003", "unproven precondition at a call site"),
+    ("E9004", "unproven postcondition at a return"),
+    ("E9005", "invalid or undecidable contract predicate"),
     ("RB0001", "borrow checking failure"),
     ("RC0001", "code generation failure"),
     ("RC0002", "internal compiler error"),
@@ -196,6 +201,13 @@ mod tests {
         for pair in CODES.windows(2) { assert!(pair[0].0 < pair[1].0); }
         let titles: std::collections::HashSet<_> = CODES.iter().map(|x|x.1).collect();
         assert_eq!(titles.len(), CODES.len());
+    }
+    #[test] fn contract_codes_are_kept_from_their_messages() {
+        for code in ["E9001", "E9002", "E9003", "E9004", "E9005"] {
+            assert!(CODES.iter().any(|c| c.0 == code), "{code}");
+            let d = from_legacy(&format!("a.rs:3:4: {code}: a contract"), "post");
+            assert_eq!((d.code.as_str(), d.message.as_str()), (code, "a contract"));
+        }
     }
     #[test] fn fallback_and_distance() {
         let d = from_legacy("C:/a.rs:12:7: E0425: missing: x", "typeck");

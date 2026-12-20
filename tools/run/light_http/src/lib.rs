@@ -14,7 +14,7 @@ use std::time::Duration;
 mod apple;
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod h1;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "makepados")))]
 mod openssl;
 #[cfg(windows)]
 mod winhttp;

@@ -515,6 +515,7 @@ impl Tcx {
 
     /// The definition's own clauses (`own_clauses_uncached`: the clauses and their errors).
     pub(crate) fn declared_own_clauses(&self, prog: &Program, def: DefId, compute: impl FnOnce() -> (Vec<Predicate>, Vec<String>)) -> &[Predicate] {
+        if let Some(facts) = self.codedb.as_ref().and_then(|db| db.facts(def)) { return &facts.header.predicates; }
         self.read_declaration(prog, def);
         let q = &self.declarations;
         let cell = if def.is_body_local() { &q.body_decls.row(prog, def).own_clauses } else { cell_of(&q.own_clauses, || prog.defs.len(), def.0 as usize) };
@@ -549,6 +550,7 @@ impl Tcx {
     }
 
     pub(crate) fn declared_generics(&self, prog: &Program, def: DefId, compute: impl FnOnce() -> GenericIndices) -> &GenericIndices {
+        if let Some(facts) = self.codedb.as_ref().and_then(|db| db.facts(def)) { return &facts.header.generics; }
         self.read_declaration(prog, def);
         let q = &self.declarations;
         let krate = prog.def(def.skeleton()).krate;
@@ -558,6 +560,7 @@ impl Tcx {
     }
 
     pub(crate) fn declared_impl_trait_ref(&self, prog: &Program, imp: DefId, compute: impl FnOnce() -> TraitRef) -> &TraitRef {
+        if let Some(facts) = self.codedb.as_ref().and_then(|db| db.facts(imp)) { return crate::query::init_once(&facts.identity, compute, |_| {}); }
         self.read_declaration(prog, imp);
         let q = &self.declarations;
         let def = prog.def(imp);
@@ -567,6 +570,7 @@ impl Tcx {
     }
 
     pub(crate) fn declared_impl_super_outlives(&self, prog: &Program, imp: DefId, compute: impl FnOnce() -> Vec<Predicate>) -> &[Predicate] {
+        if let Some(facts) = self.codedb.as_ref().and_then(|db| db.facts(imp)) { return crate::query::init_once(&facts.outlives, compute, |_| {}); }
         self.read_declaration(prog, imp);
         let q = &self.declarations;
         let def = prog.def(imp);

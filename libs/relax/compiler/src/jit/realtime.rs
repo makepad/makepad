@@ -1,6 +1,22 @@
 //! Real-time code: the reach, its builds and the notes that extend it.
 
 use super::*;
+use std::sync::{Arc, OnceLock};
+
+/// One run thread drains overlapping waits. An advisory mark stays in
+/// pool_hints until a caller actually asks for a deadline.
+#[derive(Default)]
+struct PoolPrefetch {
+    worker: Option<std::thread::Thread>,
+    roots: crate::fxhash::HashSet<u32>,
+    due: u64,
+}
+
+#[derive(Default)]
+struct Wake {
+    ticket: OnceLock<u64>,
+    ready: AtomicBool,
+}
 
 /// The real-time reach of the program's unit (owner only; a mutex for the static).
 #[derive(Default)]
@@ -8,14 +24,28 @@ pub(super) struct RealTime {
     /// An explicit waiter, an armed or realtime thread, or the first present released startup work.
     urgent: bool,
     deferred_startup: bool,
-    /// slots reached, in order (what the disk cache records)
+    /// slots reached, in order
     pub(super) set: Vec<u32>,
     pub(super) seen: crate::fxhash::HashSet<u32>,
+    // Pool-only reach includes unnamed slots invisible to the typed walk.
+    pool_held: std::collections::HashSet<u32>,
+    // The marker names a type. A function pointer or trait object also
+    // identifies its target. A typed walk must cover each distinct one.
+    // Repeated advisory marks share a ticket until somebody starts its wait.
+    pool_open: std::collections::HashMap<(u64, u64), Option<u64>>,
+    // An outstanding wait belongs to its own marker until timeout or the
+    // typed walk which covered that marker, even if RT_DONE moved past it.
+    pool_waits: std::collections::HashMap<u64, (u64, u64)>,
+    // Slot numbers survive the marker's borrow. Only a deadline (wake or
+    // ready) consumes these hints. They never certify strict admission.
+    pool_hints: crate::fxhash::HashSet<u32>,
+    pool_prefetch: Option<PoolPrefetch>,
+    pool_guards: usize,
+    pool_pins: usize,
     /// These reached slots had code installed or restored since the top tier last ran.
     pub(super) dirty: Vec<u32>,
-    /// Call-site symbols read from code or the disk record, and their order in the record.
+    /// Call-site symbols read from installed code.
     pub(super) notes: crate::fxhash::HashSet<u32>,
-    pub(super) note_order: Vec<u32>,
     /// Vtable words called through each principal key.
     pub(super) called: crate::fxhash::HashMap<String, Called>,
     /// Principal keys whose vtables also serve calls through the principal-less key.
@@ -25,19 +55,12 @@ pub(super) struct RealTime {
     pub(super) vt_cursor: usize,
     /// Words already followed at each address. u32::MAX covers the whole vtable.
     pub(super) vt_taken: crate::fxhash::HashSet<(u64, u32)>,
-    /// the earlier runs' set was taken (into `link`)
-    pub(super) loaded: bool,
-    /// This run has recorded these prefixes of `set` and `note_order` in `parts` parts.
-    pub(super) stored: usize,
-    pub(super) notes_stored: usize,
-    pub(super) parts: u32,
     /// the slots of the set whose code the audit found whole, and that code's start
     /// (realtime_audit checks each code once)
     pub(super) audited: crate::fxhash::HashMap<u32, u64>,
     /// slots of the set whose compile failed: a call still compiles them (Realtime::lazy counts them)
     pub(super) failed: crate::fxhash::HashSet<u32>,
-    /// Earlier runs' slots to link, slots to walk, and unread call-site symbols.
-    pub(super) link: Vec<u32>,
+    /// Slots to walk and unread call-site symbols.
     pub(super) todo: Vec<u32>,
     pub(super) new_notes: Vec<u32>,
     /// The first reason for each queued or held slot and its origin (`origins`), and counts of
@@ -72,23 +95,6 @@ pub(super) struct RealTime {
     /// The index's catch-up (realtime_sig_open): the slots installed code had taken when the index
     /// started, still to index (Next::Taken, a budget at a time).
     pub(super) taken_backlog: Vec<u32>,
-    /// The earlier runs' set (realtime_step_for): its keys still to resolve, last first, and the
-    /// slots resolved so far (they go to `link` together, in the set's order, Next::Load)
-    pub(super) load_keys: Vec<Vec<u8>>,
-    pub(super) load_found: Vec<u32>,
-    /// (trace) the missed slots' keys the load took
-    pub(super) load_n: usize,
-    /// The earlier runs' other slots (RtSet::marked): keys still to link ahead once no ticket waits,
-    /// last first (realtime_prefetch), whether its step is posted, and its counts for the trace:
-    /// keys, resolved, linked, owner ns, steps, steps that ended for a waiting request, the longest
-    /// item's ns, and that item's slot.
-    pub(super) pre_keys: Vec<Vec<u8>>,
-    pub(super) pre_posted: bool,
-    pub(super) pre: [u64; 7],
-    pub(super) pre_top: u32,
-    /// The slots of the set that joined through a counted miss, an audit's hole or an earlier run's
-    /// such slot (cache::RtSet: the next run walks them before the tickets).
-    pub(super) missed: crate::fxhash::HashSet<u32>,
     /// Back ends of given-back slots whose fronts the owner made (realtime_split): the slot's
     /// reach build runs it (reach_build), or the owner's step when the whole reach runs there
     pub(super) backs: crate::fxhash::HashMap<u32, RtBack>,
@@ -128,16 +134,19 @@ pub(super) struct RealTime {
     /// each when its build is installed or dropped (RtBuild), and reads that code's references
     pub(super) building: crate::fxhash::HashMap<u32, u32>,
     pub(super) held: Vec<u32>,
-    /// Reached slots whose build runs off the owner (queue::reach, reach_build), with the way and
-    /// origin each was taken by: the reach is not done while one is out. Those of them given back
-    /// to the owner, whose steps compile them.
-    pub(super) out: crate::fxhash::HashMap<u32, (RtWay, u32)>,
+    /// Work off the owner (queue::reach, reach_build). The reach is not done while any is out.
+    pub(super) out: crate::fxhash::HashMap<u32, RtWork>,
     pub(super) given: Vec<u32>,
     /// a step is posted to the owner
     pub(super) scheduled: bool,
     /// the newest ticket whose roots are in the reach, and the wakes of tickets not done yet
     pub(super) added: u64,
-    pub(super) wakes: Vec<(u64, Option<crate::domain::Callback>, usize)>,
+    wakes: std::collections::HashMap<u64, Arc<Wake>>,
+    // The soft deadline of each outstanding wait, in wall ns.
+    deadlines: std::collections::HashMap<u64, u64>,
+    // Closed ranges of elapsed waits above RT_DONE. A late poll can
+    // start an earlier ticket's wait after a later one already expired.
+    expired: std::collections::BTreeMap<u64, u64>,
     /// Set and note counts at the start of this reach, and work spent on it.
     pub(super) n0: usize,
     pub(super) notes0: usize,
@@ -159,7 +168,23 @@ pub(super) struct Called {
 #[derive(Clone, Copy)]
 pub(super) enum RtWay { Direct, Word, Host, Signature, Share }
 
+pub(super) enum RtWork {
+    /// Still in `queued`. Link or name it before the owner decides whether to take it.
+    Pool,
+    Build(RtWay, u32),
+}
+
 impl RealTime {
+    fn schedule_prefetch(&mut self, due: u64) -> bool {
+        if self.pool_hints.is_empty() { return false; }
+        let start = self.pool_prefetch.is_none();
+        let job = self.pool_prefetch.get_or_insert_with(Default::default);
+        job.roots.extend(self.pool_hints.drain());
+        job.due = job.due.max(due);
+        if let Some(worker) = &job.worker { worker.unpark(); }
+        start
+    }
+
     /// Keeps the first reason a slot joined the queue, including while an install holds it.
     pub(super) fn queue(&mut self, id: u32, way: RtWay, origin: u32) -> bool {
         if self.seen.contains(&id) || self.queued.contains_key(&id) { return false; }
@@ -345,7 +370,7 @@ pub(super) fn rt_ph(i: usize) -> Option<RtPh> {
     RT_PH.try_with(|p| p.get().is_some()).unwrap_or(false).then(|| RtPh(i, wall_ns()))
 }
 
-pub(super) const RT_KIND_NAMES: [&str; 11] = ["load", "link", "given", "walk", "notes", "vtables", "static", "named", "cross", "symbols", "taken"];
+pub(super) const RT_KIND_NAMES: [&str; 9] = ["given", "walk", "notes", "vtables", "static", "named", "cross", "symbols", "taken"];
 
 /// Times one item of a reach step into RT_KIND_MAX (on drop: an item that `continue`s counts),
 /// and the longest item of all with its slot and why the owner ran it (RT_ITEM_TOP).
@@ -418,6 +443,112 @@ pub(super) fn with_rt<R>(f: impl FnOnce(&mut RealTime) -> R) -> R {
     crate::zone_alloc::kept_with(|| f(g.get_or_insert_with(Default::default)))
 }
 
+impl RealTime {
+    fn register(&mut self, marker: (u64, u64), typed: bool, timed: bool) -> u64 {
+        if !typed && !timed {
+            if let Some(&Some(ticket)) = self.pool_open.get(&marker) { return ticket; }
+        }
+        let ticket = RT_TICKET.fetch_add(1, Ordering::AcqRel) + 1;
+        if typed {
+            self.added = ticket;
+            self.pool_open.remove(&marker);
+        } else {
+            let advisory = self.pool_open.entry(marker).or_default();
+            self.pool_waits.insert(ticket, marker);
+            if !timed { *advisory = Some(ticket); }
+        }
+        ticket
+    }
+
+    fn expire(&mut self, ticket: u64) {
+        self.pool_waits.remove(&ticket);
+        if RT_DONE.load(Ordering::Acquire) >= ticket { return; }
+        let mut start = ticket;
+        if let Some((&lo, &hi)) = self.expired.range(..=ticket).next_back() {
+            if hi >= ticket { return; }
+            if hi + 1 == ticket { start = lo; }
+        }
+        let end = self.expired.remove(&ticket.saturating_add(1)).unwrap_or(ticket);
+        self.expired.insert(start, end);
+    }
+
+    /// Keep only outstanding waits. A deferred pool may run forever
+    /// without a typed reach to retire these tickets in realtime_done.
+    fn deadline(&mut self, ticket: u64, now: u64) -> u64 {
+        if let Some(&due) = self.deadlines.get(&ticket) {
+            if now < due { return due; }
+        }
+        let mut pending = std::mem::take(&mut self.deadlines);
+        pending.retain(|&t, at| {
+            if *at > now { return true; }
+            self.expire(t);
+            false
+        });
+        self.deadlines = pending;
+        if let Some(advisory) = self.pool_waits.get(&ticket).and_then(|key| self.pool_open.get_mut(key)) {
+            if *advisory == Some(ticket) { *advisory = None; }
+        }
+        if self.expired.range(..=ticket).next_back().is_some_and(|(_, &hi)| hi >= ticket)
+            || !self.pool_waits.contains_key(&ticket) && RT_DONE.load(Ordering::Acquire) >= ticket {
+            return now;
+        }
+        let at = now.saturating_add(rt_wait_ns());
+        self.deadlines.insert(ticket, at);
+        at
+    }
+
+    fn timeout(&mut self, ticket: u64) -> Option<Arc<Wake>> {
+        let wake = self.wakes.remove(&ticket)?;
+        self.expire(ticket);
+        self.deadlines.remove(&ticket);
+        Some(wake)
+    }
+}
+
+fn notify_realtime() {
+    drop(RT_DONE_WAKE.0.lock().unwrap_or_else(|e| e.into_inner()));
+    RT_DONE_WAKE.1.notify_all();
+}
+
+impl Wake {
+    /// One run thread owns the callback through typed completion or its
+    /// absolute deadline. It drops the wait lock before touching the reach.
+    fn start(wake: usize, due: u64) -> Arc<Self> {
+        let scope = crate::domain::callback();
+        let pending = crate::zone_alloc::kept_with(Arc::<Self>::default);
+        let timer = pending.clone();
+        crate::run_threads::on_end(notify_realtime);
+        crate::run_threads::spawn("run-rt-wake", move || {
+            let mut guard = RT_DONE_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !timer.ready.load(Ordering::Acquire) && !crate::run_threads::ending() {
+                let wait = due.saturating_sub(wall_ns());
+                if wait == 0 { break; }
+                guard = RT_DONE_WAKE.1.wait_timeout(guard, std::time::Duration::from_nanos(wait))
+                    .unwrap_or_else(|e| e.into_inner()).0;
+            }
+            drop(guard);
+            if crate::run_threads::ending() { return; }
+            if !timer.ready.load(Ordering::Acquire) {
+                let ticket = *timer.ticket.get_or_init(|| 0);
+                if ticket != 0 { let _ = with_rt(|rt| rt.timeout(ticket)); }
+                if rt_trace() {
+                    eprintln!("relax rt: ticket {} due after {} ms with the reach still running: the callback starts now", ticket, rt_wait_ns() / 1_000_000);
+                }
+            }
+            call_wake(scope, wake);
+        }).expect("relax: cannot start real-time wake thread");
+        pending
+    }
+}
+
+// The reach uses program slot numbers. Macro units have their own slots
+// and can be retired while a queued program step is waiting on the owner.
+pub(super) fn realtime_program() -> Option<*mut Unit> {
+    let up = cur_unit();
+    // SAFETY: the calling thread holds its active unit for this call.
+    if up.is_null() || unsafe { (*up).aux } { None } else { Some(up) }
+}
+
 fn post_realtime_step(up: *mut Unit) {
     // A reach may compile or run an initializer. Only serve it outside nested owner waits.
     let upn = up as usize;
@@ -425,13 +556,66 @@ fn post_realtime_step(up: *mut Unit) {
 }
 
 pub(super) fn realtime_resume_urgent() {
-    let up = cur_unit();
-    if up.is_null() { return; }
-    let post = with_rt(|rt| {
+    // First present releases queued work. Only an actual realtime thread
+    // needs a frontend for a pool marker whose ticket nobody has used.
+    resume_realtime(if rt_live() { Resume::Strict } else { Resume::Startup });
+}
+
+enum Resume { Startup, Deadline(u64), Strict }
+
+fn pool_deadline(u: &Unit) -> bool {
+    u.hydrate.state() == HydrateState::Deferred && !u.hydrate.is_urgent() && !pgo_on(&u.session.options)
+        && u.hydrate.pool_bridge().is_some_and(|b| b.complete_o3 && !b.staged())
+}
+
+pub(super) fn realtime_prefetch_batch() -> Option<(crate::fxhash::HashSet<u32>, u64)> {
+    with_rt(|rt| {
+        let job = rt.pool_prefetch.as_mut()?;
+        job.worker.get_or_insert_with(std::thread::current);
+        (!job.roots.is_empty()).then(|| (std::mem::take(&mut job.roots), std::mem::take(&mut job.due)))
+    })
+}
+
+fn end_prefetch() {
+    let rt = REALTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(worker) = rt.as_ref().and_then(|rt| rt.pool_prefetch.as_ref()).and_then(|job| job.worker.as_ref()) {
+        worker.unpark();
+    }
+}
+
+fn resume_realtime(demand: Resume) {
+    let Some(up) = realtime_program() else { return };
+    // SAFETY: the calling thread holds its active unit through this call.
+    let warm = matches!(demand, Resume::Deadline(_)) && !rt_live() && RT_ARMED.load(Ordering::Acquire) == 0
+        && unsafe { pool_deadline(&*up) };
+    let (post, open, start) = with_rt(|rt| {
         rt.urgent = true;
-        std::mem::take(&mut rt.deferred_startup) && !std::mem::replace(&mut rt.scheduled, true)
+        let post = std::mem::take(&mut rt.deferred_startup) && !std::mem::replace(&mut rt.scheduled, true);
+        let start = warm && matches!(demand, Resume::Deadline(due) if wall_ns() < due && rt.schedule_prefetch(due));
+        (post, !rt.pool_open.is_empty(), start)
     });
+    // The urgency hook can re-enter, so release the reach lock first.
+    if open && !warm && !matches!(demand, Resume::Startup) { request_realtime_front(); }
+    if start {
+        crate::run_threads::on_end(end_prefetch);
+        // SAFETY: the run keeps the program unit pinned through run-thread
+        // teardown. No callback waits for this speculation or its owner calls.
+        if !unsafe { pool_demand::prefetch_realtime(up) } {
+            with_rt(|rt| {
+                if let Some(job) = rt.pool_prefetch.take() { rt.pool_hints.extend(job.roots); }
+            });
+        }
+    }
     if post { post_realtime_step(up); }
+}
+
+fn request_realtime_front() {
+    let Some(up) = realtime_program() else { return };
+    // SAFETY: the calling thread holds its active unit through this call.
+    let gate = unsafe { &(&*up).hydrate };
+    if !gate.is_ready() && !gate.is_urgent() && gate.pool_bridge().is_some() {
+        pool_demand::urgent(gate, HydrateDemand::Host);
+    }
 }
 
 /// std::relax::realtime: `root` is the address of `__realtime_root::<T>` (its slot names T), `data`
@@ -441,29 +625,42 @@ pub(super) fn realtime_resume_urgent() {
 /// The ticket (0: nothing to wait for) is done when __relax_realtime_ready says so.
 pub(super) extern "C" fn __relax_realtime(root: usize, data: usize, meta: usize, wake: usize) -> u64 {
     crate::jit::host_boundary("__relax_realtime", move || {
-        let up = cur_unit();
-        if up.is_null() {
-            return 0;
-        }
-        let ticket = RT_TICKET.fetch_add(1, Ordering::AcqRel) + 1;
-        let scope = crate::domain::callback();
-        // the wake also comes when the ticket is due (the reach may still run)
-        if wake != 0 {
-            let wait = rt_wait_ns();
-            let due = wall_ns() + wait;
-            crate::zone_alloc::kept_with(|| RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).push((ticket, due)));
-            realtime_resume_urgent();
-            let _ = crate::run_threads::spawn("run-rt-wake", move || {
-                if crate::run_threads::sleep(std::time::Duration::from_nanos(wait)) && RT_DONE.load(Ordering::Acquire) < ticket {
-                    if rt_trace() {
-                        eprintln!("relax rt: ticket {} due after {} ms with the reach still running: the callback starts now", ticket, wait / 1_000_000);
-                    }
-                    call_wake(scope, wake);
-                }
-            });
-        }
+        let Some(up) = realtime_program() else { return 0 };
+        // The wait includes time in the owner queue. If the timer wins
+        // before registration, zero records that it took the wake itself.
+        let timer = (wake != 0).then(|| {
+            let start = wall_ns();
+            (Wake::start(wake, start.saturating_add(rt_wait_ns())), start)
+        });
+        // SAFETY: the calling thread holds its active unit for this call.
+        unsafe { name_realtime_root(up, root as u64) };
         let upn = up as usize;
-        owner::call(owner::Class::Program, move || unsafe { realtime_mark(upn as *mut Unit, root as u64, data as u64, meta as u64, ticket, scope, wake) });
+        let (ticket, deadline) = owner::call(owner::Class::Program, move || {
+            // A completed walk can release every earlier ticket. Assign
+            // tickets in mark order, including when a caller jumps the queue.
+            // SAFETY: this synchronous owner turn holds the caller's borrow.
+            let (target, typed) = unsafe { realtime_mark(upn as *mut Unit, root as u64, data as u64, meta as u64, wake) };
+            with_rt(|rt| {
+                let ticket = rt.register((root as u64, target), typed, timer.is_some());
+                let deadline = timer.map(|(pending, start)| {
+                    if pending.ticket.set(ticket).is_err() {
+                        rt.expire(ticket);
+                        return start.saturating_add(rt_wait_ns());
+                    }
+                    rt.wakes.insert(ticket, pending);
+                    rt.deadline(ticket, start)
+                });
+                (ticket, deadline)
+            })
+        });
+        // A no-wake mark alone is advisory. Check for an active realtime
+        // thread after publishing pool_open so a concurrent start sees it
+        // or we see the thread. Strict admission still needs a typed walk.
+        if let Some(due) = deadline {
+            resume_realtime(Resume::Deadline(due));
+        } else if rt_live() || RT_ARMED.load(Ordering::Acquire) != 0 {
+            request_realtime_front();
+        }
         ticket
     })
 }
@@ -473,21 +670,15 @@ pub(super) extern "C" fn __relax_realtime(root: usize, data: usize, meta: usize,
 /// first call there, reported: a click beats no audio).
 pub(super) extern "C" fn __relax_realtime_ready(ticket: u64) -> bool {
     crate::jit::host_boundary("__relax_realtime_ready", move || {
-        if RT_DONE.load(Ordering::Acquire) >= ticket { return true; }
-        let expired = {
-            let mut due = RT_DUE.lock().unwrap_or_else(|e| e.into_inner());
-            if RT_DONE.load(Ordering::Acquire) >= ticket { return true; }
-            if let Some(&(_, at)) = due.iter().find(|&&(t, _)| t == ticket) {
-                wall_ns() >= at
-            } else {
-                if ticket <= RT_TICKET.load(Ordering::Acquire) {
-                    crate::zone_alloc::kept_with(|| due.push((ticket, wall_ns() + rt_wait_ns())));
-                }
-                false
-            }
-        };
-        realtime_resume_urgent();
-        expired || RT_DONE.load(Ordering::Acquire) >= ticket
+        let done = || RT_DONE.load(Ordering::Acquire) >= ticket && realtime_program().is_none_or(|up| {
+            // SAFETY: this call holds the active program unit.
+            unsafe { &*up }.hydrate.pool_bridge().is_none() || with_rt(|rt| !rt.pool_waits.contains_key(&ticket))
+        });
+        if done() { return true; }
+        if ticket > RT_TICKET.load(Ordering::Acquire) { return false; }
+        let deadline = with_rt(|rt| rt.deadline(ticket, wall_ns()));
+        resume_realtime(Resume::Deadline(deadline));
+        wall_ns() >= deadline || done()
     })
 }
 
@@ -495,8 +686,9 @@ pub(super) extern "C" fn __relax_realtime_ready(ticket: u64) -> bool {
 /// nothing real-time code can reach waits for a compile: never true because a wait ran out.
 pub(crate) extern "C" fn __relax_realtime_compiled(ticket: u64) -> bool {
     crate::jit::host_boundary("__relax_realtime_compiled", move || {
-        realtime_resume_urgent();
+        resume_realtime(Resume::Strict);
         RT_DONE.load(Ordering::Acquire) >= ticket && realtime_pending() == 0
+            && realtime_program().is_none_or(|up| unsafe { pool_demand::realtime_pool_ready(up, false) })
     })
 }
 
@@ -504,9 +696,11 @@ pub(crate) extern "C" fn __relax_realtime_compiled(ticket: u64) -> bool {
 /// their first call (0: none), at least 1 while the mark's own reach is not done.
 pub(crate) extern "C" fn __relax_realtime_lazy(ticket: u64) -> u32 {
     crate::jit::host_boundary("__relax_realtime_lazy", move || {
-        realtime_resume_urgent();
+        resume_realtime(Resume::Strict);
         let n = realtime_pending();
-        let n = if RT_DONE.load(Ordering::Acquire) < ticket { n.max(1) } else { n };
+        let n = if RT_DONE.load(Ordering::Acquire) < ticket || n == 0
+            && realtime_program().is_some_and(|up| unsafe { !pool_demand::realtime_pool_ready(up, false) })
+        { n.max(1) } else { n };
         n.min(u32::MAX as u64) as u32
     })
 }
@@ -516,16 +710,56 @@ pub(crate) extern "C" fn __relax_realtime_misses() -> u64 {
     RT_LAZY.load(Ordering::Relaxed)
 }
 
+pub(super) fn arm_pool(slots: &std::collections::HashSet<u32>) -> bool {
+    with_rt(|rt| {
+        if slots.iter().any(|id| rt.building.contains_key(id) || rt.out.contains_key(id)
+            || rt.failed.contains(id) || rt.held.contains(id)) { return false; }
+        rt.pool_held.extend(slots);
+        RT_ARMED.fetch_add(1, Ordering::AcqRel);
+        true
+    })
+}
+
+pub(super) fn disarm_pool() {
+    let last = with_rt(|rt| {
+        if RT_ARMED.fetch_sub(1, Ordering::AcqRel) != 1 { return false; }
+        rt.pool_held.clear();
+        true
+    });
+    if last { crate::reload::realtime_disarmed(); }
+}
+
 /// std::relax::Realtime::arm (on) and the drop of its guard (off): while any root is armed, a live
 /// patch that would replace real-time code is held (refused, then applied at the last disarm).
 pub(crate) extern "C" fn __relax_realtime_arm(on: bool) {
     crate::jit::host_boundary("__relax_realtime_arm", move || {
+        let Some(up) = realtime_program() else { return };
+        if unsafe { (&*up).hydrate.pool_bridge().is_some() } {
+            // The std ABI returns no token for a refused arm. Guards can
+            // drop out of order, so preserve every successful pin until
+            // the last matching drop, including across a refused request.
+            if on {
+                resume_realtime(Resume::Strict);
+                let pinned = realtime_pending() == 0 && RT_DONE.load(Ordering::Acquire) >= RT_TICKET.load(Ordering::Acquire)
+                    && unsafe { pool_demand::realtime_pool_ready(up, true) };
+                with_rt(|rt| {
+                    rt.pool_guards += 1;
+                    rt.pool_pins += usize::from(pinned);
+                });
+            } else {
+                let pins = with_rt(|rt| {
+                    rt.pool_guards -= 1;
+                    if rt.pool_guards == 0 { std::mem::take(&mut rt.pool_pins) } else { 0 }
+                });
+                for _ in 0..pins { disarm_pool(); }
+            }
+            return;
+        }
         if on {
             RT_ARMED.fetch_add(1, Ordering::AcqRel);
             realtime_resume_urgent();
             // the invariant at the arm (a reach still running checks it when it is done)
-            let up = cur_unit();
-            if !up.is_null() && RT_ANY.load(Ordering::Acquire) {
+            if RT_ANY.load(Ordering::Acquire) {
                 let upn = up as usize;
                 owner::call(owner::Class::Program, move || unsafe {
                     // (a reach whose builds are out runs too, with no step posted)
@@ -541,10 +775,9 @@ pub(crate) extern "C" fn __relax_realtime_arm(on: bool) {
 }
 
 /// What real-time code can reach that a call would still compile: the reach's work left (slots to
-/// link or walk, slots whose build is out, call-site notes and matching vtable words to follow, the
+/// walk, slots whose build is out, call-site notes and matching vtable words to follow, the
 /// new callees of new code) and the set's slots whose compile failed. The reach is one walk for every mark (a slot two roots reach is
-/// walked once; a warm run compiles the earlier runs' set ahead and walks from the roots all the
-/// same), so this is the whole real-time set's answer: never 0 while something on any root's path is lazy.
+/// walked once), so this is the whole real-time set's answer: never 0 while something on any root's path is lazy.
 ///
 /// The queues realtime_drain empties are read first: it adds their work to the reach before it
 /// takes them off, so a read never falls between the two (a vtable made just now is counted in
@@ -554,9 +787,9 @@ pub(super) fn realtime_pending() -> u64 {
     queued + with_rt(|rt| {
         // (the thunk scan runs once a signature is both called and crossing: RT_SIGS)
         let symbols = RT_SIGS.load(Ordering::Acquire) && unsafe { cur_unit().as_ref() }.is_some_and(|u| rt.thunks_scanned < u.syms.thunk_count());
-        (rt.todo.len() + rt.link.len() + rt.out.len() + rt.new_notes.len() + rt.new_statics.len() + rt.new_named.len() + rt.x_todo.len() + rt.x_vts.len() + rt.held.len() + rt.failed.len()) as u64
+        (rt.pool_open.len() + rt.todo.len() + rt.out.len() + rt.new_notes.len() + rt.new_statics.len() + rt.new_named.len() + rt.x_todo.len() + rt.x_vts.len() + rt.held.len() + rt.failed.len()) as u64
             + rt.scheduled as u64 + rt.deferred_startup as u64 + symbols as u64 + !rt.taken_backlog.is_empty() as u64
-            + !rt.hash_backlog.is_empty() as u64 + !rt.load_keys.is_empty() as u64
+            + !rt.hash_backlog.is_empty() as u64
     })
 }
 
@@ -566,19 +799,43 @@ pub(crate) fn realtime_frozen(u: &Unit, slots: &[u32]) -> Option<String> {
     if RT_ARMED.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let hit = with_rt(|rt| slots.iter().copied().find(|s| rt.seen.contains(s)))?;
-    Some(format!("frozen: `{}` is real-time code and a real-time root is armed (std::relax::Realtime::arm): the edit applies when it is disarmed", short_name(&u.fns[hit as usize].name)))
+    let hit = with_rt(|rt| slots.iter().copied().find(|s| rt.seen.contains(s) || rt.pool_held.contains(s)))?;
+    Some(format!("frozen: `{}` is real-time code and a real-time root is armed (std::relax::Realtime::arm): the edit applies when it is disarmed", short_name(&u.fns[hit as usize].name())))
 }
 
-pub(super) unsafe fn realtime_mark(up: *mut Unit, root: u64, data: u64, meta: u64, ticket: u64, scope: Option<crate::domain::Callback>, wake: usize) {
+/// A sparse front names the marker's root before its owner turn: CodeDB
+/// selection never runs on the owner. A failure leaves the mark code-only.
+unsafe fn name_realtime_root(up: *mut Unit, root: u64) {
+    let gate = &(*up).hydrate;
+    let Some(bridge) = gate.pool_bridge() else { return };
+    if owner::is_owner() || !gate.is_ready() { return; }
+    let Some(id) = (&*up).thunk_slot(root).filter(|&id| (id as usize) < bridge.slot_count()) else { return };
+    if (&*up).published_slot_key(id).is_some() { return; }
+    if let Err(e) = Unit::materialize_pool_slots(up, owner::Class::Program, &[id], &|| Ok::<_, String>(())) {
+        if rt_trace() { eprintln!("relax rt: root #{id} stays unnamed: {e}"); }
+    }
+}
+
+/// Returns the callable identity and whether it joined the typed reach.
+unsafe fn realtime_mark(up: *mut Unit, root: u64, data: u64, meta: u64, wake: usize) -> (u64, bool) {
     let u = &mut *up;
     let mut roots = Vec::new();
-    if let Some(FnKey::Inst(_, args)) = u.thunk_slot(root).map(|r| u.fns[r as usize].key.clone()) {
+    let mut fn_ptr = false;
+    let root_slot = u.thunk_slot(root);
+    // A Host restore may attach only a sparse front. A re-submitted
+    // marker still needs its actual type before it can retire a root.
+    let code_only = u.hydrate.pool_bridge().is_some() && (!u.hydrate.is_ready() || root_slot.is_none_or(|id| {
+        matches!(u.fns[id as usize].key(), FnKey::Glue(GLUE_UNNAMED, _))
+    }));
+    if code_only {
+        fn_ptr = u.hydrate.pool_bridge().is_some_and(|b| root_slot.is_some_and(|id| b.fn_ptr_arg(id)));
+        if wake != 0 { roots.extend(u.thunk_slot(wake as u64)); }
+    } else if let Some(FnKey::Inst(_, args)) = root_slot.map(|r| u.fns[r as usize].key().clone()) {
         if let Some(&t) = args.first() {
             let t = u.tcx.tys.erase_regions(t);
             match u.tcx.tys.kind(t).clone() {
                 TyKind::Closure(..) => roots.extend(u.closure_fn_id(t)),
-                TyKind::FnPtr(..) if data != 0 => roots.extend(u.thunk_slot(*(data as *const u64))),
+                TyKind::FnPtr(..) => fn_ptr = true,
                 TyKind::FnDef(d, a, _) => roots.push(u.fn_id(FnKey::Inst(d, u.tcx.tys.list(a).to_vec()))),
                 _ => {}
             }
@@ -587,29 +844,40 @@ pub(super) unsafe fn realtime_mark(up: *mut Unit, root: u64, data: u64, meta: u6
             }
         }
     }
+    // SAFETY: __realtime_root<T> and the borrowed &T come from the same
+    // marker. Only the exact T = fn pointer type, proven by the authenticated
+    // dictionary or the attached frontend, permits this one-word read.
+    let target = if fn_ptr && meta == 0 && data != 0 {
+        let entry = crate::syms::read_ptr(u, data);
+        roots.extend(u.thunk_slot(entry));
+        entry
+    } else { meta };
+    let prefetch = code_only && pool_deadline(u);
     // An explicitly marked object's methods and supertrait methods are entry points.
-    if meta != 0 {
+    if meta != 0 && (!code_only || prefetch) {
         crate::syms::data_thunks(u, meta, &mut roots);
+    }
+    if code_only {
+        // The borrow ends here. Retain the callable or metadata identity,
+        // never the address of the borrow or the value behind a trait object.
+        if prefetch { with_rt(|rt| rt.pool_hints.extend(roots)); }
+        return (target, false);
     }
     // the value marked: a trait object's is the concrete type behind its vtable, not every type
     // of its trait (the UI waker's `dyn Fn()` is one closure, not each `dyn Fn()` of the program)
-    let value: Vec<TyId> = match u.thunk_slot(root).map(|r| u.fns[r as usize].key.clone()) {
+    let value: Vec<TyId> = match root_slot.map(|r| u.fns[r as usize].key().clone()) {
         _ if meta != 0 => realtime_vtable_self_types(u, meta),
         Some(FnKey::Inst(_, args)) => args.first().map(|&t| u.tcx.tys.erase_regions(t)).into_iter().collect(),
         _ => Vec::new(),
     };
     realtime_cross_sources(u, &roots, &value);
     realtime_reach_queued(up, roots, "mark");
-    with_rt(|rt| {
-        rt.added = rt.added.max(ticket);
-        if wake != 0 {
-            rt.wakes.push((ticket, scope, wake));
-        }
-    });
+    (target, true)
 }
 
 /// Adds `roots` to the reach and schedules its next owner step.
 pub(crate) unsafe fn realtime_reach_queued(up: *mut Unit, roots: Vec<u32>, why: &'static str) {
+    if (*up).aux { return; }
     RT_ANY.store(true, Ordering::Release);
     let post = with_rt(|rt| {
         if !rt.scheduled && !rt.deferred_startup && rt.held.is_empty() && rt.out.is_empty() {
@@ -642,15 +910,15 @@ pub(crate) unsafe fn realtime_reach_queued(up: *mut Unit, roots: Vec<u32>, why: 
     }
 }
 
-/// One bounded owner step of the reach (see the section comment): compiles the earlier runs' set
-/// ahead, then compiles and walks slots until the reach is done or RT_STEP_NS passed; the rest is posted
-/// behind the program's requests. Done: the set's top tier, its disk cache record, the tickets.
+/// One bounded owner step of the reach (see the section comment): compiles and walks slots until
+/// the reach is done or RT_STEP_NS passed; the rest is posted behind the program's requests. Done:
+/// the set's top tier, the tickets.
 pub(super) unsafe fn realtime_step(up: *mut Unit) {
     realtime_step_for(up, RT_STEP_NS);
 }
 
-/// realtime_step with `budget` wall ns (u64::MAX: the whole reach now, realtime_before_install on
-/// the owner).
+/// realtime_step with `budget` wall ns (u64::MAX: drain all owner work now,
+/// realtime_before_install on the owner).
 pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
     let _on = RtStepOn::enter();
     let t0 = wall_ns();
@@ -664,52 +932,12 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             rt.gave_at = 0;
         }
     });
-    // the earlier runs' set, once, first: on a warm run most of it links from the disk cache. A
-    // slot's key names its identity, not its body, so a set an older program recorded still
-    // resolves where the bodies call other code now; a set walked no further kept its hole for good
-    // (the land gate's recorded 5182 slots of which 3 resolved, its root among them: that run
-    // reached 1934 of 8250, and every run after linked those 1934, meeting 27 to 67 lazy compiles on
-    // the cell's loop thread, 11-10). The notes are names, read again as this run's code would read
-    // them. Its missed slots (RtSet) are walked before the tickets, as roots: nothing announces
-    // that code, and walked it joins this run's set and record again. The rest is what marks
-    // reached, which walk again when they come: it is linked after the tickets (realtime_prefetch).
-    if with_rt(|rt| !std::mem::replace(&mut rt.loaded, true)) {
-        let _item = RtItem::new(0);
-        let root = crate::layout::root_crate();
-        let u = &mut *up;
-        let set = match u.cache.take() {
-            Some(mut c) => {
-                let record = c.rt_set_load(u, root);
-                u.cache = Some(c);
-                record
-            }
-            None => Default::default(),
-        };
-        let u = &*up;
-        if rt_trace() {
-            eprintln!("relax rt: earlier runs: {} keys, {} call-site notes ({} keys of missed slots, walked before the tickets; {} linked after them)",
-                set.miss.len() + set.marked.len(), set.notes.len(), set.miss.len(), set.marked.len());
-        }
-        let notes: Vec<_> = set.notes.into_iter().map(|name| u.syms.note(name).id).collect();
-        // (its keys resolve to slots in the steps, a budget at a time: Next::Load. A warm launch's
-        // 5.4k keys resolved in one go held the owner 12-13 ms, 11-19/20.)
-        let mut keys = set.miss;
-        keys.reverse();
-        let mut pre = set.marked;
-        pre.reverse();
-        with_rt(|rt| {
-            rt.load_n = keys.len();
-            rt.load_keys = keys;
-            rt.pre[0] = pre.len() as u64;
-            rt.pre_keys = pre;
-            rt.new_notes.extend(notes);
-        });
-    }
-    // the whole reach now (a build the owner installs waits for it): what is out is built here
+    // The owner can take over builds, but cannot join a pool flight or select CodeDB
+    // records. Those workers need an owner turn themselves.
     let sync = budget == u64::MAX;
     if sync {
         with_rt(|rt| {
-            let out: Vec<u32> = rt.out.keys().copied().collect();
+            let out: Vec<u32> = rt.out.iter().filter_map(|(&id, w)| matches!(w, RtWork::Build(..)).then_some(id)).collect();
             rt.given.extend(out);
         });
     }
@@ -730,8 +958,6 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
     // counting them, a warm launch of 5.3k links gave 664 times while its 5.4k keys loaded, 0
     // items left, and its ticket came 385 ms after its mark, 11-19).
     let mut items = 0u32;
-    // (the keys a Load item holds while it resolves them, and the slots found so far)
-    let loading = std::cell::Cell::new(0u64);
     let (began, items0) = with_rt(|rt| (rt.began, rt.items));
     let mut kept = false;
     let mut gave = false;
@@ -742,12 +968,14 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
         let main = owner::main_waiting();
         if !main && !owner::program_waiting() { return false; }
         let done = RT_DONE.load(Ordering::Acquire);
-        let due = RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&(t, _)| t > done).map(|&(_, at)| at).min();
+        let (due, left, out, longest) = with_rt(|rt| {
+            let due = rt.deadlines.iter().filter_map(|(&t, &at)| (t > done).then_some(at)).min();
+            (due, (rt.todo.len() + rt.given.len()) as u64, rt.out.len() as u64, rt.give_gap_max)
+        });
         if !main { return due.is_none(); }
         let pace = now.saturating_sub(began) / (items0 + items as u64).max(1);
         let installs = RT_PUB[2][0].load(Ordering::Relaxed);
         let per_build = if installs == 0 { pace } else { (0..3).map(|k| RT_PUB[k][1].load(Ordering::Relaxed)).sum::<u64>() / installs };
-        let (left, out, longest) = with_rt(|rt| ((rt.link.len() + rt.todo.len() + rt.given.len() + rt.load_keys.len() + rt.load_found.len()) as u64 + loading.get(), rt.out.len() as u64, rt.give_gap_max));
         let reserve = match RT_GIVE_GAP[0].load(Ordering::Relaxed) {
             0 => longest.max(RT_STEP_NS),
             n => longest.max(RT_GIVE_GAP[1].load(Ordering::Relaxed) / n),
@@ -760,16 +988,15 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
         give
     };
     let mut batch = [0; RT_SIG_BATCH];
+    let mut waiting = false;
     let done = loop {
         if over(items) {
             break false;
         }
         items += 1;
         enum Next {
-            Load,
-            Link(u32),
             Given(u32),
-            Walk(u32),
+            Walk(u32, bool),
             Notes(Vec<u32>),
             Vtables,
             Static(u32),
@@ -781,17 +1008,16 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             Done,
         }
         let next = with_rt(|rt| {
-            if !rt.load_keys.is_empty() {
-                return Next::Load;
-            }
-            if let Some(id) = rt.link.pop() {
-                return Next::Link(id);
-            }
             if let Some(id) = rt.given.pop() {
+                if matches!(rt.out.get(&id), Some(RtWork::Pool)) {
+                    rt.out.remove(&id);
+                    rt.give_why.remove(&id);
+                    return Next::Walk(id, true);
+                }
                 return Next::Given(id);
             }
             if let Some(id) = rt.todo.pop() {
-                return Next::Walk(id);
+                return Next::Walk(id, false);
             }
             if !rt.new_notes.is_empty() {
                 return Next::Notes(std::mem::take(&mut rt.new_notes));
@@ -804,81 +1030,60 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             if !rt.x_todo.is_empty() || !rt.x_vts.is_empty() { return Next::Cross; }
             if !rt.taken_backlog.is_empty() { return Next::Taken(pop_slot_batch(&mut rt.taken_backlog, &mut batch)); }
             if RT_SIGS.load(Ordering::Acquire) && rt.thunks_scanned < syms.thunk_count() { return Next::Symbols(rt.sym_cursor); }
+            // Stop in the same turn that found the queues empty. A pool worker
+            // giving back a slot must either be seen above or post the next step.
+            waiting = !rt.held.is_empty() || !rt.out.is_empty();
+            if waiting { rt.scheduled = false; }
             Next::Done
         });
         let mut item = RtItem::new(match &next {
-            Next::Load => 0,
-            Next::Link(_) => 1,
-            Next::Given(_) => 2,
-            Next::Walk(_) => 3,
-            Next::Notes(_) => 4,
-            Next::Vtables => 5,
-            Next::Static(_) => 6,
-            Next::Named(_) => 7,
-            Next::Cross => 8,
-            Next::Symbols(_) | Next::Done => 9,
-            Next::Taken(_) | Next::HashBacklog(_) => 10,
+            Next::Given(_) => 0,
+            Next::Walk(..) => 1,
+            Next::Notes(_) => 2,
+            Next::Vtables => 3,
+            Next::Static(_) => 4,
+            Next::Named(_) => 5,
+            Next::Cross => 6,
+            Next::Symbols(_) | Next::Done => 7,
+            Next::Taken(_) | Next::HashBacklog(_) => 8,
         });
         match next {
-            Next::Load => {
-                let mut keys = with_rt(|rt| std::mem::take(&mut rt.load_keys));
-                let mut found = Vec::new();
-                while let Some(k) = keys.pop() {
-                    if let Some(id) = crate::cache::slot_for_bytes_unit(up, &k) {
-                        found.push(id);
-                    }
-                    loading.set((keys.len() + found.len()) as u64);
-                    if over(items) {
-                        break;
-                    }
-                }
-                loading.set(0);
-                let all = with_rt(|rt| {
-                    rt.load_keys = keys;
-                    rt.load_found.extend(found);
-                    if !rt.load_keys.is_empty() {
-                        return None;
-                    }
-                    let all = std::mem::take(&mut rt.load_found);
-                    let n = all.len();
-                    // linked first, then walked as roots
-                    let origin = rt.origin("earlier miss");
-                    for &id in &all { rt.queue(id, RtWay::Direct, origin); }
-                    rt.link.extend(all.into_iter().rev());
-                    Some((n, rt.load_n))
-                });
-                if let Some((n, of)) = all.filter(|_| rt_trace()) {
-                    eprintln!("relax rt: earlier runs: {} of {} keys of missed slots resolved", n, of);
-                }
-            }
-            Next::Link(id) => {
-                item.at(id, 15);
-                // compiled ahead only (the walk reads its references from that code)
-                if (id as usize) < (&*up).fns.len() && !(&*up).fns[id as usize].compiled {
-                    let _ = compile_slot_locked(up, id, false);
-                    compiled += 1;
-                }
-            }
-            Next::Walk(id) => {
+            Next::Walk(id, probed) => {
                 // a diverging fn (a panic, an abort) ends the callback's normal path: it stays lazy
                 if (id as usize) >= (&*up).fns.len() || realtime_cut(&*up, id) {
                     with_rt(|rt| rt.queued.remove(&id));
                     continue;
                 }
+                // Every source of slots (including installed references and vtable words)
+                // comes through here. A hit can be walked without ever decoding its key.
+                let u = &*up;
+                let f = &u.fns[id as usize];
+                if !probed && !f.is_compiled() && u.hydrate.pool_bridge().is_some_and(|b| (id as usize) < b.slot_count())
+                    && u.hydrate.is_ready() && queue::takes_jobs() {
+                    with_rt(|rt| rt.out.insert(id, RtWork::Pool));
+                    SPEC_UNIT.store(up, Ordering::Release);
+                    reach_queue(up, id);
+                    continue;
+                }
                 let Some((way, origin)) = realtime_take(id) else { continue };
+                // A failed or cancelled selection must leave the lazy thunk intact.
+                if !f.is_compiled() && matches!(f.key(), FnKey::Glue(GLUE_UNNAMED, _)) {
+                    with_rt(|rt| rt.failed.insert(id));
+                    continue;
+                }
                 // its build goes off the owner; its walk is that build's install
                 item.at(id, 8);
                 if !sync {
                     match realtime_send(up, id) {
                         Ok(()) => {
-                            with_rt(|rt| rt.out.insert(id, (way, origin)));
+                            with_rt(|rt| rt.out.insert(id, RtWork::Build(way, origin)));
                             item.at(u32::MAX, u8::MAX);
                             continue;
                         }
                         Err(why) => item.at(id, why),
                     }
                 }
-                let was = (&*up).fns[id as usize].compiled;
+                let was = (&*up).fns[id as usize].is_compiled();
                 if realtime_walked(up, id, way, origin) && !was {
                     compiled += 1;
                     RT_OFF[3].fetch_add(1, Ordering::Relaxed);
@@ -886,7 +1091,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             }
             Next::Given(id) => {
                 // (a build off the owner gave it back, or this reach runs whole here)
-                let Some((way, origin)) = with_rt(|rt| rt.out.remove(&id)) else { continue };
+                let Some(RtWork::Build(way, origin)) = with_rt(|rt| rt.out.remove(&id)) else { continue };
                 let why = with_rt(|rt| rt.give_why.remove(&id));
                 item.at(id, why.map_or(8, |w| 9 + w));
                 // (the whole reach here: a back end whose fronts the owner made runs here too)
@@ -901,7 +1106,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
                 if !sync && matches!(why, Some(0 | 2)) && realtime_split(up, id, way, origin) {
                     continue;
                 }
-                let was = (&*up).fns[id as usize].compiled;
+                let was = (&*up).fns[id as usize].is_compiled();
                 if realtime_walked(up, id, way, origin) && !was {
                     compiled += 1;
                     RT_OFF[3].fetch_add(1, Ordering::Relaxed);
@@ -980,18 +1185,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
         }
         (rt.n0, rt.notes0, rt.compiled, rt.ns, rt.why)
     });
-    // all that is left is held (slots whose tier-up build is about to be installed) or out (slots
-    // built off the owner). The reach goes on when the last of them is (RtBuild's drop, the reach
-    // build's install or give-back posts the step); not done until then.
-    if done && with_rt(|rt| {
-        let wait = !rt.held.is_empty() || !rt.out.is_empty();
-        if wait {
-            rt.scheduled = false;
-        }
-        wait
-    }) {
-        return;
-    }
+    if waiting { return; }
     // (the invariant, before the tickets are done: a hole the audit finds is walked first)
     let tail0 = wall_ns();
     if !done || realtime_audit(up, "reach", false) {
@@ -1013,7 +1207,6 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             eprintln!("relax rt: {}: nothing new ({} such completions), tail {}; {:.1} ms on the owner in all; {}", why, quiet, t, RT_AHEAD[1].load(Ordering::Relaxed) as f64 / 1e6, waits);
         }
         realtime_done();
-        realtime_prefetch_post(up);
         return;
     }
     // the top tier for what is new since the last completion: the set's new slots and the slots
@@ -1029,25 +1222,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
     let tail2 = wall_ns();
     realtime_top_tier(up, &slots);
     let tail3 = wall_ns();
-    let u = &mut *up;
-    if let Some(mut c) = u.cache.take_if(|c| grew && c.mode != crate::cache::Mode::ReadOnly) {
-        let (ids, notes, part) = with_rt(|rt| {
-            let ids: Vec<(u32, bool)> = rt.set[rt.stored..].iter().map(|&id| (id, rt.missed.contains(&id))).collect();
-            let notes = rt.note_order[rt.notes_stored..].iter().map(|&s| {
-                let Some(crate::syms::SymKind::Note(name)) = u.syms.kind(s) else { unreachable!("call-site note") };
-                name
-            }).collect::<Vec<_>>();
-            (ids, notes, rt.parts)
-        });
-        if (!ids.is_empty() || !notes.is_empty()) && c.rt_set_store(u, crate::layout::root_crate(), &ids, &notes, part) {
-            with_rt(|rt| {
-                rt.stored += ids.len();
-                rt.notes_stored += notes.len();
-                rt.parts += 1;
-            });
-        }
-        u.cache = Some(c);
-    }
+    let u = &*up;
     let tail = rt_tail(&[tail1 - tail0, tail2 - tail1, tail3 - tail2, wall_ns() - tail3]);
     if rt_trace() && new > 0 {
         // what the new part of the set is, by crate (an unexpectedly large reach shows here)
@@ -1068,77 +1243,6 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
         eprintln!("relax rt: {}: real-time code reaches {} slots ({} new), {} compiled now, {:.1} ms on the owner ({:.1} ms in all), mark to done {:.1} ms; tail {}; {}; {}", why, set_len, new, total_compiled, ns as f64 / 1e6, RT_AHEAD[1].load(Ordering::Relaxed) as f64 / 1e6, wall_ns().saturating_sub(began) as f64 / 1e6, tail, waits, rt_off_summary(u));
     }
     realtime_done();
-    realtime_prefetch_post(up);
-}
-
-/// Posts realtime_prefetch once the earlier runs' marked slots have keys left and it is not posted.
-pub(super) unsafe fn realtime_prefetch_post(up: *mut Unit) {
-    if with_rt(|rt| rt.pre_keys.is_empty() || std::mem::replace(&mut rt.pre_posted, true)) {
-        return;
-    }
-    let upn = up as usize;
-    owner::post_queued(owner::Class::Program, move || unsafe { realtime_prefetch(upn as *mut Unit) });
-}
-
-/// Links the earlier runs' marked slots (RtSet) ahead, on an idle owner: only while no reach runs
-/// and no ticket waits (a reach that starts goes first; its completion posts this again), and a
-/// step ends after any item when a program request or the main thread waits, or after
-/// RT_STEP_NS (the rest is posted behind them). A linked slot does not join the set: a walk that
-/// reaches it takes it (realtime_take), and the link is the certificate-checked one every link is.
-pub(super) unsafe fn realtime_prefetch(up: *mut Unit) {
-    let t0 = wall_ns();
-    let mut asked = false;
-    let more = loop {
-        let next = with_rt(|rt| {
-            if rt.scheduled || !rt.out.is_empty() || !rt.held.is_empty() || RT_DONE.load(Ordering::Acquire) < rt.added {
-                rt.pre_posted = false;
-                return None;
-            }
-            let k = rt.pre_keys.pop();
-            if k.is_none() {
-                rt.pre_posted = false;
-            }
-            Some(k)
-        });
-        let Some(Some(k)) = next else { break false };
-        let t = wall_ns();
-        let id = crate::cache::slot_for_bytes_unit(up, &k);
-        let link = id.filter(|&id| (id as usize) < (&*up).fns.len() && !(&*up).fns[id as usize].compiled);
-        if let Some(id) = link {
-            let _ = compile_slot_locked(up, id, false);
-        }
-        let dt = wall_ns() - t;
-        with_rt(|rt| {
-            rt.pre[1] += id.is_some() as u64;
-            rt.pre[2] += link.is_some() as u64;
-            if dt > rt.pre[6] {
-                rt.pre[6] = dt;
-                rt.pre_top = id.unwrap_or(u32::MAX);
-            }
-        });
-        if owner::program_waiting() || owner::main_waiting() {
-            asked = true;
-            break true;
-        }
-        if wall_ns() - t0 >= RT_STEP_NS {
-            break true;
-        }
-    };
-    let end = with_rt(|rt| {
-        rt.pre[3] += wall_ns() - t0;
-        rt.pre[4] += 1;
-        rt.pre[5] += asked as u64;
-        (!more && rt.pre_keys.is_empty()).then_some((rt.pre, rt.pre_top))
-    });
-    if more {
-        let upn = up as usize;
-        owner::post_queued(owner::Class::Program, move || unsafe { realtime_prefetch(upn as *mut Unit) });
-    } else if let Some((p, top)) = end.filter(|_| rt_trace()) {
-        let u = &*up;
-        let name = if (top as usize) < u.fns.len() { short_name(&u.fns[top as usize].name) } else { "-" };
-        eprintln!("relax rt: prefetch: {} of {} keys of the earlier runs' marked slots resolved, {} linked, {:.1} ms on the owner in {} steps ({} ended for a waiting request); longest item {:.1} ms: `{}`",
-            p[1], p[0], p[2], p[3] as f64 / 1e6, p[4], p[5], p[6] as f64 / 1e6, name);
-    }
 }
 
 /// Adds the audit, new slots, top tier and disk record times to RT_TAIL after a reach's walk.
@@ -1184,7 +1288,7 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
         let candidates = |ids: &[u32]| -> Vec<u32> {
             ids.iter().copied().filter(|&s| {
                 let i = s as usize;
-                i < u.fns.len() && u.fns[i].compiled && rt.audited.get(&s) != Some(&u.fns[u.resolve_alias(s) as usize].code)
+                i < u.fns.len() && u.fns[i].is_compiled() && rt.audited.get(&s) != Some(&u.fns[u.resolve_alias(s) as usize].code)
             }).collect()
         };
         if full {
@@ -1238,13 +1342,13 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
     for &(s, h) in &holes {
         let k = code.kind_of(u.fns[u.resolve_alias(s) as usize].code);
         let message = match h {
-            Hole::Slot(c) => format!("references unreached slot {}", short_name(&u.fns[c as usize].name)),
-            Hole::Exemplar(p) => format!("runs unreached exemplar {}", short_name(&u.fns[p as usize].name)),
+            Hole::Slot(c) => format!("references unreached slot {}", short_name(&u.fns[c as usize].name())),
+            Hole::Exemplar(p) => format!("runs unreached exemplar {}", short_name(&u.fns[p as usize].name())),
             Hole::Note(n) => format!("references unread {}", crate::syms::describe(u, relax_backend::rir::Sym::new(n))),
             Hole::NoRecord => "has no reference record".to_string(),
             Hole::Unnoted => "has an indirect call without a call-site note".to_string(),
         };
-        eprintln!("relax rt: hole ({}): real-time {} ({} {} code) {}", why, short_name(&u.fns[s as usize].name), k.tier_name(), k.origin_name(), message);
+        eprintln!("relax rt: hole ({}): real-time {} ({} {} code) {}", why, short_name(&u.fns[s as usize].name()), k.tier_name(), k.origin_name(), message);
     }
     drop(code);
     with_rt(|rt| {
@@ -1267,7 +1371,7 @@ pub(super) unsafe fn realtime_audit(up: *mut Unit, why: &str, full: bool) -> boo
 /// The reach is done: the tickets whose roots were in are; their wakes run on a thread of their own
 /// (program code, not on the owner).
 pub(super) fn realtime_done() {
-    let wakes = with_rt(|rt| {
+    with_rt(|rt| {
         let [direct, word, host, sig, share] = std::mem::take(&mut rt.joined);
         let by_origin = std::mem::take(&mut rt.by_origin);
         let top_all: Vec<(u32, usize)> = if rt_trace() { by_origin.iter().map(|(&o, &n)| (o, n)).collect() } else { Vec::new() };
@@ -1305,25 +1409,23 @@ pub(super) fn realtime_done() {
         rt.compiled = 0;
         RT_DONE.fetch_max(rt.added, Ordering::AcqRel);
         let done = rt.added;
-        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut rt.wakes).into_iter().partition(|w| w.0 <= done);
-        rt.wakes = later;
-        RT_DUE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(t, due)| {
-            if t <= done && rt_trace() {
+        rt.expired.retain(|_, hi| *hi > done);
+        rt.pool_waits.retain(|_, marker| rt.pool_open.contains_key(marker));
+        let ready = |ticket| ticket <= done && !rt.pool_waits.contains_key(&ticket);
+        rt.wakes.retain(|&ticket, wake| {
+            if !ready(ticket) { return true; }
+            wake.ready.store(true, Ordering::Release);
+            false
+        });
+        rt.deadlines.retain(|&t, &mut due| {
+            if !ready(t) { return true; }
+            if rt_trace() {
                 eprintln!("relax rt: ticket {} ready {:.1} ms after its mark", t, (wall_ns() + rt_wait_ns()).saturating_sub(due) as f64 / 1e6);
             }
-            t > done
+            false
         });
-        now
     });
-    drop(RT_DONE_WAKE.0.lock().unwrap_or_else(|e| e.into_inner()));
-    RT_DONE_WAKE.1.notify_all();
-    if !wakes.is_empty() {
-        let _ = crate::run_threads::spawn("run-rt-wake", move || {
-            for (_, scope, wake) in wakes {
-                call_wake(scope, wake);
-            }
-        });
-    }
+    notify_realtime();
 }
 
 /// Calls the program's wake (std::relax::realtime) in its domain.
@@ -1361,7 +1463,7 @@ pub(super) unsafe fn realtime_miss_caller(up: *mut Unit, id: u32, frames: &[u64]
         }
     }
     let through = if through.is_empty() { String::new() } else { format!(", in the vtables of `{}`", through.join("`, `")) };
-    eprintln!("relax rt: miss `{}` called by {} (caller in the real-time set: {}){}", short_name(&u.fns[id as usize].name), who, if inset { "yes" } else { "no" }, through);
+    eprintln!("relax rt: miss `{}` called by {} (caller in the real-time set: {}){}", short_name(&u.fns[id as usize].name()), who, if inset { "yes" } else { "no" }, through);
 }
 
 /// What values of some types can call through: their trait-object types and fn-pointer types (TyId).
@@ -1432,7 +1534,7 @@ pub(super) fn realtime_vtable_self_types(u: &Unit, addr: u64) -> Vec<TyId> {
     let mut out = Vec::new();
     for id in crate::syms::vtable_thunks(u, addr) {
         if (id as usize) >= u.fns.len() { continue; }
-        match &u.fns[id as usize].key {
+        match u.fns[id as usize].key() {
             FnKey::Inst(d, args) => {
                 if let Some(p) = u.tcx.fn_sig(&u.prog, *d).and_then(|s| s.params(&u.tcx.tys).first().copied()) {
                     out.push(u.tcx.tys.subst_erasing_regions(p, args));
@@ -1456,7 +1558,7 @@ pub(super) fn realtime_root_params(u: &Unit, roots: &[u32], types: &[TyId]) -> V
         if (id as usize) >= u.fns.len() {
             continue;
         }
-        match &u.fns[id as usize].key {
+        match u.fns[id as usize].key() {
             FnKey::Inst(d, args) => {
                 if let Some(sig) = u.tcx.fn_sig(&u.prog, *d) {
                     out.extend(sig.params(&u.tcx.tys).iter().map(|p| u.tcx.tys.subst_erasing_regions(*p, args)));
@@ -1782,7 +1884,7 @@ fn realtime_slot_sig(u: &Unit, c: u32) -> Option<(RtSignature<'_>, Option<&[TyId
     if (c as usize) >= u.fns.len() {
         return None;
     }
-    let (d, args) = match &u.fns[c as usize].key {
+    let (d, args) = match u.fns[c as usize].key() {
         FnKey::Inst(d, args) => (*d, args.as_slice()),
         FnKey::Shim(sh) => match sh.kind {
             ShimKind::Reify(d, _) => (d, sh.args.as_slice()),
@@ -1993,14 +2095,13 @@ pub(super) fn realtime_called(u: &Unit, key: &str, word: u32, host: bool) -> (us
     (tables.len(), n)
 }
 
-/// Reads one symbol from installed code or the disk record and applies its call-site rule.
+/// Reads one symbol from installed code and applies its call-site rule.
 pub(super) fn realtime_note(u: &Unit, id: u32) {
     if with_rt(|rt| rt.notes.contains(&id)) { return; }
     let Some(crate::syms::SymKind::Note(name)) = u.syms.kind(id) else { return };
     let Some(note) = RtNote::parse(&name) else { return };
     with_rt(|rt| {
         rt.notes.insert(id);
-        rt.note_order.push(id);
         RT_NOTES.store(true, Ordering::Release);
     });
     let (tables, added) = match note {
@@ -2047,7 +2148,7 @@ pub(super) fn realtime_partner(u: &Unit, id: u32) -> Option<u32> {
     if (id as usize) >= u.fns.len() {
         return None;
     }
-    match u.fns[id as usize].key {
+    match *u.fns[id as usize].key() {
         FnKey::Plain(b) => Some(b),
         FnKey::Inst(..) | FnKey::Closure(..) => u.plain_twin_of(id),
         _ => None,
@@ -2057,7 +2158,7 @@ pub(super) fn realtime_partner(u: &Unit, id: u32) -> Option<u32> {
 /// A diverging slot (a fn returning `!`: a panic, an abort, an exit) or a thread's entry (it runs
 /// on the new thread, not the taking one): the walk stops there.
 pub(super) fn realtime_cut(u: &Unit, id: u32) -> bool {
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, _) => u.tcx.fn_sig(&u.prog, *d).is_some_and(|s| s.ret == u.tcx.tys.never) || rt_thread_entry(u, *d),
         _ => false,
     }
@@ -2078,9 +2179,6 @@ pub(super) fn realtime_take(id: u32) -> Option<(RtWay, u32)> {
         let (way, origin) = rt.queued.remove(&id)?;
         rt.seen.insert(id);
         rt.set.push(id);
-        if rt.origins.get(origin as usize).is_some_and(|o| matches!(o.as_str(), "miss" | "audit" | "earlier miss")) {
-            rt.missed.insert(id);
-        }
         rt.joined[way as usize] += 1;
         *rt.by_origin.entry(origin).or_default() += 1;
         Some((way, origin))
@@ -2093,7 +2191,7 @@ pub(super) fn realtime_take(id: u32) -> Option<(RtWay, u32)> {
 pub(super) unsafe fn realtime_walked(up: *mut Unit, id: u32, way: RtWay, origin: u32) -> bool {
     let (slots, statics, notes, named) = realtime_refs(up, id);
     let partner = realtime_partner(&*up, id);
-    let now = (&*up).fns[id as usize].compiled;
+    let now = (&*up).fns[id as usize].is_compiled();
     with_rt(|rt| {
         if now { rt.failed.remove(&id); } else { rt.failed.insert(id); }
         for slot in slots { rt.queue(slot, RtWay::Direct, origin); }
@@ -2112,7 +2210,7 @@ pub(super) unsafe fn realtime_walked(up: *mut Unit, id: u32, way: RtWay, origin:
 pub(super) unsafe fn realtime_send(up: *mut Unit, id: u32) -> Result<(), u8> {
     let u = &*up;
     let f = &u.fns[id as usize];
-    let why = if f.compiled { 0 } else if f.inflight.load(Ordering::Acquire) { 1 } else if f.building { 2 } else if f.build_err.is_some() { 3 } else if !pipelined() { 4 }
+    let why = if f.is_compiled() { 0 } else if f.is_inflight(Ordering::Acquire) { 1 } else if f.is_building() { 2 } else if f.meta().build_err.is_some() { 3 } else if !pipelined() { 4 }
         else if plain_path(u, id) { 5 } else if !queue::takes_jobs() { 6 } else { u8::MAX };
     if why != u8::MAX {
         return Err(why);
@@ -2131,18 +2229,16 @@ pub(super) unsafe fn realtime_send(up: *mut Unit, id: u32) -> Result<(), u8> {
 }
 
 /// (trace) Why a step item ran on the owner: realtime_send's refusals (0-7), the whole reach
-/// at once (8), a give-back's reason (9 + RT_GIVE_NAMES), the earlier runs' set (15).
-pub(super) const RT_WHY_NAMES: [&str; 16] = ["compiled", "in flight", "building", "build error", "no pipeline", "plain path", "no workers", "linked",
-    "whole reach", "take bailed", "busy", "front failed", "patched", "panic", "no O3 code", "earlier set"];
+/// at once (8), a give-back's reason (9 + RT_GIVE_NAMES).
+pub(super) const RT_WHY_NAMES: [&str; 15] = ["compiled", "in flight", "building", "build error", "no pipeline", "plain path", "no workers", "linked",
+    "whole reach", "take bailed", "busy", "front failed", "patched", "panic", "no O3 code"];
 
-/// (any thread) Reached slot `id`, out for a build off the owner, goes back to the owner's steps.
+/// (any thread) Resume the owner walk after a pool lookup or a build that needs the owner.
 pub(super) unsafe fn realtime_give_back(up: *mut Unit, id: u32) {
     let post = with_rt(|rt| {
-        if !rt.out.contains_key(&id) {
-            return false;
-        }
+        let Some(work) = rt.out.get(&id) else { return false };
+        if matches!(work, RtWork::Build(..)) { RT_OFF[2].fetch_add(1, Ordering::Relaxed); }
         rt.given.push(id);
-        RT_OFF[2].fetch_add(1, Ordering::Relaxed);
         !std::mem::replace(&mut rt.scheduled, true)
     });
     if post {
@@ -2153,7 +2249,7 @@ pub(super) unsafe fn realtime_give_back(up: *mut Unit, id: u32) {
 /// (publish) Reached slot `id`, out for a build off the owner, has code: the walk reads its
 /// references. True: post a step (none is): the reach goes on, or completes.
 pub(super) unsafe fn realtime_walk_out(up: *mut Unit, id: u32) -> bool {
-    let Some((way, origin)) = with_rt(|rt| rt.out.remove(&id)) else { return false };
+    let Some(RtWork::Build(way, origin)) = with_rt(|rt| rt.out.remove(&id)) else { return false };
     realtime_walked(up, id, way, origin);
     with_rt(|rt| !std::mem::replace(&mut rt.scheduled, true))
 }
@@ -2168,8 +2264,19 @@ pub(super) unsafe fn realtime_walk_out(up: *mut Unit, id: u32) -> bool {
 /// Ok: its walk is done (or nothing waits for it); Err: give it back, why (RT_GIVE_NAMES).
 pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
     let _site = FrontSite::enter(8);
+    let (pool, back) = with_rt(|rt| (matches!(rt.out.get(&id), Some(RtWork::Pool)), rt.backs.remove(&id)));
+    if pool {
+        // Both operations can call the owner. Hold neither the front nor the reach lock.
+        if pool_demand::demand_post_attach(up, id).is_none() && owner::publish(|| (&*up).needs_pool_binding(id)) {
+            if let Err(e) = Unit::demand_pool_slot(up, id) {
+                if rt_trace() { eprintln!("relax rt: slot #{id} stays unnamed: {e}"); }
+            }
+        }
+        realtime_give_back(up, id);
+        return Ok(());
+    }
     // a back end whose fronts the owner made (realtime_split): only it is left
-    if let Some(RtBack(w)) = with_rt(|rt| rt.backs.remove(&id)) {
+    if let Some(RtBack(w)) = back {
         RT_SPLIT[2].fetch_add(1, Ordering::Relaxed);
         let Some(post) = reach_back(up, id, w) else { return Err(3) };
         if post {
@@ -2179,7 +2286,7 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
     }
     let free = |up: *mut Unit| {
         let f = &(&*up).fns[id as usize];
-        !SPEC_STOP.load(Ordering::SeqCst) && !(f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some())
+        !SPEC_STOP.load(Ordering::SeqCst) && !(f.is_inflight(Ordering::Acquire) || f.is_building() || f.meta().build_err.is_some())
     };
     enum Take { Walked(bool), Owner, Build, Begin(Begin), Rir(bool) }
     // (an always-O3 slot: its RIR in the take, its O3 build here, reach_o3)
@@ -2190,10 +2297,10 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
         if !with_rt(|rt| rt.out.contains_key(&id)) {
             return Take::Walked(false);
         }
-        if (&*up).fns[id as usize].compiled {
+        if (&*up).fns[id as usize].is_compiled() {
             return Take::Walked(realtime_walk_out(up, id));
         }
-        o3 = relax_level(&*up, id) == 4 && (&*up).tier1.is_some();
+        o3 = o3_always(&*up, id) && (&*up).tier1.is_some();
         if free(up) { Take::Build } else { Take::Owner }
     });
     let post = match first {
@@ -2210,11 +2317,11 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
                 if !with_rt(|rt| rt.out.contains_key(&id)) {
                     return Take::Walked(false);
                 }
-                if (&*up).fns[id as usize].spec.is_some() {
+                if (&*up).fns[id as usize].meta().spec.is_some() {
                     // built ahead meanwhile by a speculative worker: installed as a call would
                     let _ = ready_code_locked(up, id);
                 }
-                if (&*up).fns[id as usize].compiled {
+                if (&*up).fns[id as usize].is_compiled() {
                     return Take::Walked(realtime_walk_out(up, id));
                 }
                 if !free(up) {
@@ -2239,7 +2346,7 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
                     if rt_trace() {
                         let (td, af, s) = TAKE_DROP.try_with(|d| d.get()).unwrap_or((TD_ROUNDS, AF_OK, u32::MAX));
                         let fns = &(&*up).fns;
-                        let kind = match ((s as usize) < fns.len()).then(|| &fns[s as usize].key) {
+                        let kind = match ((s as usize) < fns.len()).then(|| fns[s as usize].key()) {
                             None => "-", Some(FnKey::Inst(..)) => "inst", Some(FnKey::Closure(..)) => "closure", Some(FnKey::Plain(_)) => "twin",
                             Some(FnKey::Ctfe(_)) => "ctfe", Some(FnKey::Glue(..)) => "glue", Some(FnKey::Shim(..)) => "shim", Some(_) => "other",
                         };
@@ -2264,7 +2371,7 @@ pub(super) unsafe fn reach_build(up: *mut Unit, id: u32) -> Result<(), usize> {
                                 if !with_rt(|rt| rt.out.contains_key(&id)) {
                                     return Some(false);
                                 }
-                                (&*up).fns[id as usize].compiled.then(|| realtime_walk_out(up, id))
+                                (&*up).fns[id as usize].is_compiled().then(|| realtime_walk_out(up, id))
                             });
                             let Some(post) = r else { return Err(5) };
                             post
@@ -2292,7 +2399,7 @@ pub(super) unsafe fn reach_back(up: *mut Unit, id: u32, w: BackWork) -> Option<b
         let _pub = RtPub::start(2, id, 0);
         let _keep = RtKeepOn::on();
         match split_finish(up, d, &mut guard) {
-            Split::Installed(_) if (&*up).fns[id as usize].compiled => {
+            Split::Installed(_) if (&*up).fns[id as usize].is_compiled() => {
                 let _ph = rt_ph(7);
                 Some(realtime_walk_out(up, id))
             }
@@ -2314,8 +2421,8 @@ pub(super) unsafe fn reach_back(up: *mut Unit, id: u32, w: BackWork) -> Option<b
 pub(super) unsafe fn realtime_split(up: *mut Unit, id: u32, way: RtWay, origin: u32) -> bool {
     let u = &*up;
     let f = &u.fns[id as usize];
-    if f.compiled || f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some() || !pipelined() || !queue::takes_jobs() || plain_path(u, id)
-        || relax_level(u, id) == 4 && u.tier1.is_some() || SPEC_STOP.load(Ordering::SeqCst) {
+    if f.is_compiled() || f.is_inflight(Ordering::Acquire) || f.is_building() || f.meta().build_err.is_some() || !pipelined() || !queue::takes_jobs() || plain_path(u, id)
+        || o3_always(u, id) && u.tier1.is_some() || SPEC_STOP.load(Ordering::SeqCst) {
         return false;
     }
     let t0 = cpu_ns();
@@ -2336,7 +2443,7 @@ pub(super) unsafe fn realtime_split(up: *mut Unit, id: u32, way: RtWay, origin: 
                 }
             }
             with_rt(|rt| {
-                rt.out.insert(id, (way, origin));
+                rt.out.insert(id, RtWork::Build(way, origin));
                 rt.backs.insert(id, RtBack(w));
             });
             RT_SPLIT[0].fetch_add(1, Ordering::Relaxed);
@@ -2356,6 +2463,7 @@ pub(super) unsafe fn realtime_split(up: *mut Unit, id: u32, way: RtWay, origin: 
 /// an inline candidate its own split had put in flight, main waiting on the owner (11-19). False:
 /// no such back end (another thread's build holds the flight).
 pub(super) unsafe fn realtime_back_for_wait(up: *mut Unit, id: u32) -> bool {
+    if (*up).aux { return false; }
     let Some(root) = (&*up).flights.get(&id).map(|f| f.root) else { return false };
     let back = crate::zone_alloc::kept_with(|| REALTIME.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|rt| rt.backs.remove(&root)));
     let Some(RtBack(w)) = back else { return false };
@@ -2376,6 +2484,7 @@ pub(super) unsafe fn realtime_back_for_wait(up: *mut Unit, id: u32) -> bool {
 /// another place). A live patch landing meanwhile leaves the slot to that queued reach build, which
 /// builds it from the new source. True: it ran here.
 pub(super) unsafe fn realtime_back_off_owner(up: *mut Unit, root: u32) -> bool {
+    if (*up).aux { return false; }
     let back = crate::zone_alloc::kept_with(|| REALTIME.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|rt| rt.backs.remove(&root)));
     let Some(RtBack(w)) = back else { return false };
     RT_SPLIT[3].fetch_add(1, Ordering::Relaxed);
@@ -2408,7 +2517,7 @@ pub(super) unsafe fn reach_o3(up: *mut Unit, id: u32) -> Option<bool> {
     let at = O3_FIRST_AT.with(|c| c.get());
     let walked = O3_REACH.with(|c| c.get()).flatten();
     if rt_trace() || crate::run::VERBOSE.load(Ordering::Relaxed) {
-        eprintln!("relax O3 always: {} built off the owner for the real-time reach in {:.1} ms{}", (&*up).fns[id as usize].name, (wall_ns() - w0) as f64 / 1e6, if ok && at != 0 { "" } else { " (no O3 code)" });
+        eprintln!("relax O3 always: {} built off the owner for the real-time reach in {:.1} ms{}", (&*up).fns[id as usize].name(), (wall_ns() - w0) as f64 / 1e6, if ok && at != 0 { "" } else { " (no O3 code)" });
     }
     if ok && at != 0 { walked } else { None }
 }
@@ -2465,8 +2574,7 @@ pub(super) unsafe fn reach_queue(up: *mut Unit, id: u32) {
     let waited = with_rt(|rt| RT_DONE.load(Ordering::Acquire) < rt.added);
     queue::reach(up as usize, id, waited);
     if RT_WAITERS.load(Ordering::SeqCst) != 0 {
-        drop(RT_DONE_WAKE.0.lock().unwrap_or_else(|e| e.into_inner()));
-        RT_DONE_WAKE.1.notify_all();
+        notify_realtime();
     }
 }
 
@@ -2474,7 +2582,7 @@ pub(super) unsafe fn reach_queue(up: *mut Unit, id: u32) {
 pub(super) fn rt_off_summary(u: &Unit) -> String {
     let [sent, built, given, owner] = std::array::from_fn::<u64, 4, _>(|i| RT_OFF[i].load(Ordering::Relaxed));
     let ms = |v: u64| v as f64 / 1e6;
-    let name = |id: u32| if (id as usize) < u.fns.len() { u.fns[id as usize].name.to_string() } else { "-".to_string() };
+    let name = |id: u32| if (id as usize) < u.fns.len() { u.fns[id as usize].name().to_string() } else { "-".to_string() };
     let why: Vec<String> = RT_GIVE_NAMES.iter().enumerate().filter(|(i, _)| RT_GIVE[*i].load(Ordering::Relaxed) != 0).map(|(i, n)| format!("{} {}", n, RT_GIVE[i].load(Ordering::Relaxed))).collect();
     let pubs: Vec<String> = ["look", "take", "install"].iter().enumerate().map(|(i, n)| format!("{} {}x {:.1} ms (cpu {:.1})", n, RT_PUB[i][0].load(Ordering::Relaxed), ms(RT_PUB[i][1].load(Ordering::Relaxed)), ms(RT_PUB[i][2].load(Ordering::Relaxed)))).collect();
     let takes: Vec<String> = [(0, 0, "first done"), (1, 0, "first bailed"), (0, 1, "later done"), (1, 1, "later bailed")].iter().map(|&(b, r, n)| format!("{} {}x {:.1} ms", n, RT_TAKE[b][r][0].load(Ordering::Relaxed), ms(RT_TAKE[b][r][1].load(Ordering::Relaxed)))).collect();
@@ -2576,6 +2684,17 @@ pub(super) fn realtime_new_notes(id: u32, refs: CodeRefsRef<'_>, queued_covered:
     })
 }
 
+/// Discover entries on the same publication path for fresh code and warm
+/// links. Include referenced slots before the callback's first invocation,
+/// when a generic entry already has its concrete substitutions.
+fn effect_entries(u: &Unit, slots: impl Iterator<Item = u32>) -> Vec<u32> {
+    slots.filter(|&id| {
+        if id as usize >= u.fns.len() { return false; }
+        let FnKey::Inst(d, _) = u.fns[id as usize].key() else { return false };
+        relax_types::effects::contract(&u.prog, *d).rt_entry
+    }).collect()
+}
+
 /// New code for slot `id` is installed at `site` (Unit::install_code, install_prelinked: every
 /// install), referencing `refs`. What real-time code references is walked after the current
 /// request. A build that replaces real-time code has had that done before its install
@@ -2584,14 +2703,25 @@ pub(super) fn realtime_new_notes(id: u32, refs: CodeRefsRef<'_>, queued_covered:
 /// counted by std::relax::realtime_holes. A first successful install after a failed compile
 /// schedules its references for the walk.
 pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRef<'_>, site: &'static std::panic::Location<'static>) {
-    if !RT_ANY.load(Ordering::Acquire) { return; }
     let u = &*up;
+    if u.aux { return; }
+    if up == cur_unit() && relax_front::item_hints::has_effects(&u.prog) {
+        let mut roots = effect_entries(u, std::iter::once(id).chain(realtime_ref_slots(u, refs)).chain(refs.taken().iter().copied()));
+        if !roots.is_empty() {
+            with_rt(|rt| roots.retain(|i| !rt.seen.contains(i) && !rt.queued.contains_key(i)));
+            if !roots.is_empty() {
+                realtime_cross_sources(u, &roots, &[]);
+                realtime_reach_queued(up, roots, "effect entry");
+            }
+        }
+    }
+    if !RT_ANY.load(Ordering::Acquire) { return; }
     // Keep the candidate index current even for code compiled by the walk.
     if RT_SIGS.load(Ordering::Acquire) && !refs.taken().is_empty() {
         let hit = realtime_sig_hits(u, refs.taken());
         if hit != 0 {
             if rt_trace() {
-                eprintln!("relax rt: code of `{}` takes the address of {} slots under a real-time fn-pointer signature", short_name(&u.fns[id as usize].name), hit);
+                eprintln!("relax rt: code of `{}` takes the address of {} slots under a real-time fn-pointer signature", short_name(&u.fns[id as usize].name()), hit);
             }
             realtime_reach_queued(up, Vec::new(), "fn pointer");
         }
@@ -2614,14 +2744,14 @@ pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRe
         rt.new_notes.extend_from_slice(&notes);
         rt.new_named.extend(named);
     });
-    if u.fns[id as usize].compiled {
+    if u.fns[id as usize].is_compiled() {
         RT_HOLES.fetch_add(1, Ordering::Relaxed);
         let kind = code_as_now().map_or_else(|| "?".to_string(), |k| format!("{} {}", k.tier_name(), k.origin_name()));
-        let names: Vec<String> = new.iter().take(4).map(|&c| format!("`{}`", short_name(&u.fns[c as usize].name))).collect();
+        let names: Vec<String> = new.iter().take(4).map(|&c| format!("`{}`", short_name(&u.fns[c as usize].name()))).collect();
         let thread = if owner::is_owner() { owner::serving_detail() } else { format!("thread `{}`", std::thread::current().name().unwrap_or("?")) };
-        eprintln!("relax rt: hole: new {} code of real-time `{}` installed at {}:{} ({}) before its walk: {} slots ({}), {} statics and {} notes it references were not walked ahead{}", kind, short_name(&u.fns[id as usize].name), site.file(), site.line(), thread, new.len(), names.join(", "), statics.len(), notes.len(), if RT_ARMED.load(Ordering::Acquire) > 0 { "; a real-time thread can meet them" } else { "" });
+        eprintln!("relax rt: hole: new {} code of real-time `{}` installed at {}:{} ({}) before its walk: {} slots ({}), {} statics and {} notes it references were not walked ahead{}", kind, short_name(&u.fns[id as usize].name()), site.file(), site.line(), thread, new.len(), names.join(", "), statics.len(), notes.len(), if RT_ARMED.load(Ordering::Acquire) > 0 { "; a real-time thread can meet them" } else { "" });
     } else if rt_trace() {
-        eprintln!("relax rt: real-time `{}` got its first code: {} slots it references walked", short_name(&u.fns[id as usize].name), new.len());
+        eprintln!("relax rt: real-time `{}` got its first code: {} slots it references walked", short_name(&u.fns[id as usize].name()), new.len());
     }
     realtime_reach_queued(up, new, "new code");
 }
@@ -2640,19 +2770,22 @@ pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRe
 /// read the references of the code this build replaces. Every program's tier-up builds pass here
 /// (the first mark can come while one is in flight): a lock and a map entry each.
 pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[relax_backend::rir::RelocAt]) -> RtBuild {
-    if RT_KEEP.with(|k| k.get()) {
+    if (*up).aux || RT_KEEP.with(|k| k.get()) {
         return RtBuild::NONE;
     }
-    let in_set = with_rt(|rt| {
-        let i = rt.seen.contains(&id);
-        if !i {
+    // Pool admission pins an exact resident version. Track even an
+    // already-reached build through publication so it cannot pass a new arm.
+    let pool = (&*up).hydrate.pool_bridge().is_some();
+    let (in_set, mut build) = with_rt(|rt| {
+        if pool && rt.pool_held.contains(&id) { return (false, RtBuild { slot: None, cut: true }); }
+        let seen = rt.seen.contains(&id);
+        let slot = (pool || !seen).then(|| {
             *rt.building.entry(id).or_default() += 1;
-        }
-        i
+            (up as usize, id)
+        });
+        (seen, RtBuild { slot, cut: false })
     });
-    if !in_set {
-        return RtBuild { slot: Some((up as usize, id)), cut: false };
-    }
+    if !in_set { return build; }
     let ticket = owner::publish(|| {
         let u = &*up;
         // (a slot held for its own build in flight is not walked yet: this install waits for it)
@@ -2664,7 +2797,7 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
             return 0;
         }
         if rt_trace() {
-            eprintln!("relax rt: new code of {} needs {} slots, {} statics and {} notes walked before install", short_name(&u.fns[id as usize].name), new.len(), statics.len(), notes.len());
+            eprintln!("relax rt: new code of {} needs {} slots, {} statics and {} notes walked before install", short_name(&u.fns[id as usize].name()), new.len(), statics.len(), notes.len());
         }
         with_rt(|rt| { rt.new_statics.extend(statics); rt.new_notes.extend(notes); });
         let t = RT_TICKET.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2673,11 +2806,12 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
         t
     });
     if ticket == 0 {
-        return RtBuild::NONE;
+        return build;
     }
     if owner::is_owner() {
         realtime_step_for(up, u64::MAX);
-        return RtBuild::NONE;
+        if pool && RT_DONE.load(Ordering::Acquire) < ticket { build.cut = true; }
+        return build;
     }
     // (a stop ends the wait: the process is ending, or the tiers stopped for a cache write)
     let waiting = || RT_DONE.load(Ordering::Acquire) < ticket && !TIER_STOP.load(Ordering::SeqCst) && !SPEC_STOP.load(Ordering::SeqCst);
@@ -2707,9 +2841,10 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
     RT_WAITERS.fetch_sub(1, Ordering::SeqCst);
     let cut = RT_DONE.load(Ordering::Acquire) < ticket;
     if cut && rt_trace() {
-        eprintln!("relax rt: the tiers stopped before the new references of `{}` were walked: its build is dropped", short_name(&(&*up).fns[id as usize].name));
+        eprintln!("relax rt: the tiers stopped before the new references of `{}` were walked: its build is dropped", short_name(&(&*up).fns[id as usize].name()));
     }
-    RtBuild { slot: None, cut }
+    build.cut = cut;
+    build
 }
 
 /// A tier-up build of a slot outside the real-time set, from its walk check
@@ -2717,8 +2852,8 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
 /// holds the slot meanwhile (RealTime::building / held) and takes it now, reading the references
 /// of the code that was installed (or kept, when the build was dropped).
 ///
-/// `cut`: the walk of the new code's references did not finish (the tiers stopped meanwhile: the
-/// process ends, the unit goes): the site drops its build, the old code stays.
+/// `cut`: the walk of the new references did not finish (the tiers stopped or the owner
+/// needs an off-owner pool lookup). The site drops its build, the old code stays.
 #[must_use]
 pub(crate) struct RtBuild {
     pub(super) slot: Option<(usize, u32)>,
@@ -2762,15 +2897,15 @@ pub(super) unsafe fn realtime_top_tier(up: *mut Unit, ids: &[u32]) {
     let o2_seen = O2_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     for &id in ids {
         let u = &*up;
-        if (id as usize) >= u.fns.len() || !u.fns[id as usize].compiled || matches!(u.fns[id as usize].key, FnKey::Glue(..) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
+        if (id as usize) >= u.fns.len() || !u.fns[id as usize].is_compiled() || matches!(*u.fns[id as usize].key(), FnKey::Glue(..) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
             continue;
         }
-        if u.fns[id as usize].o3.load(Ordering::Relaxed) {
+        if u.fns[id as usize].is_o3(Ordering::Relaxed) {
             o3 += 1;
             continue;
         }
         let seen = o2_seen.as_ref().is_some_and(|m| m.contains(&(up as usize, id)));
-        if u.fns[id as usize].base_code.load(Ordering::Relaxed) {
+        if u.fns[id as usize].is_base_code(Ordering::Relaxed) {
             base.push(id);
         } else if seen {
             o2 += 1;
@@ -2791,15 +2926,15 @@ pub(super) unsafe fn realtime_top_tier(up: *mut Unit, ids: &[u32]) {
 pub(super) unsafe fn realtime_refs(up: *mut Unit, id: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<(u64, String)>) {
     let was = RT_KEEP.with(|k| k.replace(true));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !(&*up).fns[id as usize].compiled {
+        if !(&*up).fns[id as usize].is_compiled() {
             let _ = compile_slot_locked(up, id, false);
         }
         let u = &*up;
         let f = &u.fns[id as usize];
-        if !f.compiled {
+        if !f.is_compiled() {
             return Default::default();
         }
-        if let Some(p) = f.alias_of {
+        if let Some(p) = f.alias_of() {
             return (vec![p], Vec::new(), Vec::new(), Vec::new());
         }
         // (every install records its code's references: code without a record is a hole the
@@ -2848,6 +2983,63 @@ pub fn manifest_order(u: &Unit, order: Vec<u32>, present: usize) -> (Vec<u32>, u
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn realtime_auxiliary_slots_never_join_the_program_reach() {
+        isolated_test!(realtime_auxiliary_slots_never_join_the_program_reach);
+        crate::borrowck::lazy::disable_gandalf();
+        let names = ["entry", "helper"];
+        let (mut app, ids) = crate::jit::tests::unit_of("rt_app", "#![no_std] pub fn entry() {} pub fn helper() {}", &names, false);
+        let (mut aux, other) = crate::jit::tests::unit_of("rt_aux", "#![no_std] pub fn entry() -> fn() { helper } pub fn helper() {}", &names, false);
+        assert_eq!(ids, other);
+        let (entry, helper) = (ids[0], ids[1]);
+        // As in pmhost, only the program owns the process-wide tier-up state.
+        aux.aux = true;
+        aux.keep_compile_state = true;
+        aux.tier1 = None;
+        // SAFETY: both units stay boxed through the owner requests and retirement.
+        let ticket = owner::call(owner::Class::Program, || unsafe {
+            adopt_runtime_unit(&mut *app);
+            adopt_runtime_unit(&mut *aux);
+            let ticket = realtime_mark_slots(&mut *app, vec![entry]);
+            realtime_step_for(&mut *app, u64::MAX);
+            ticket
+        });
+        let reach = || {
+            let slots = with_rt(|rt| (rt.set.clone(), rt.dirty.len(), rt.queued.len(), rt.building.len()));
+            (slots, RT_DONE.load(Ordering::Acquire), realtime_pending(), owner::queued_in(owner::Class::Program))
+        };
+        let (before, held, after) = owner::call(owner::Class::Program, || unsafe {
+            let before = reach();
+            let build = realtime_before_install(&mut *aux, helper, &[]);
+            let held = with_rt(|rt| rt.building.contains_key(&helper));
+            drop(build);
+            let _ = compile_slot_locked(&mut *aux, entry, false);
+            realtime_reach_queued(&mut *aux, vec![helper], "new code");
+            // Even a failing test must not leave the owner a pointer into a freed unit.
+            if owner::program_waiting() { owner::void_posts(); }
+            (before, held, reach())
+        });
+        unsafe { retire_unit(&mut *aux); }
+        let body = &aux.fns[entry as usize];
+        assert!(body.is_compiled(), "{:?}", body.meta().build_err);
+        let slots = aux.code.read().unwrap().refs_at(body.code).unwrap().slots().to_vec();
+        assert!(slots.contains(&helper), "expected helper {helper} among {slots:?}");
+        drop(aux);
+        assert_eq!(before, ((vec![entry], 0, 0, 0), ticket, 0, 0));
+        assert!(!held);
+        assert_eq!(after, before);
+        assert_eq!(owner::call(owner::Class::Program, reach), before);
+        assert!(!app.fns[helper as usize].is_compiled());
+    }
+
+    #[test]
+    fn effects_seed_audio_and_interrupt_slots() {
+        isolated_test!(effects_seed_audio_and_interrupt_slots);
+        let (u, ids) = crate::jit::tests::unit_of("effect_roots", "#![no_std] #[makepad::rt_audio] pub fn a() {} #[makepad::irq_context] pub fn b() {} #[makepad::ui_thread] pub fn c() {}", &["a", "b", "c"], false);
+        assert!(relax_front::item_hints::has_effects(&u.prog));
+        assert_eq!(effect_entries(&u, ids.iter().copied()), ids[..2]);
+    }
 
     #[test]
     fn realtime_arity_bucketing_matches_unbucketed_reach_on_open_and_late_sigs() {
@@ -2934,6 +3126,353 @@ mod startup_tests {
         });
     }
 
+    #[cfg(unix)]
+    fn wait_for_reach(ticket: u64) {
+        let guard = RT_DONE_WAKE.0.lock().unwrap();
+        let (_guard, _) = RT_DONE_WAKE.1.wait_timeout_while(guard, std::time::Duration::from_secs(5),
+            |_| RT_DONE.load(Ordering::Acquire) < ticket).unwrap();
+        assert!(RT_DONE.load(Ordering::Acquire) >= ticket, "reach still pending: {}", realtime_pending());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn realtime_sparse_callback_links_unnamed_callees() {
+        isolated_test!(realtime_sparse_callback_links_unnamed_callees);
+        sparse_callback(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn realtime_sparse_callback_compiles_after_pool_miss() {
+        isolated_test!(realtime_sparse_callback_compiles_after_pool_miss);
+        sparse_callback(Some("callback"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn realtime_sparse_callee_miss_below_linked_callback() {
+        isolated_test!(realtime_sparse_callee_miss_below_linked_callback);
+        sparse_callback(Some("leaf"));
+    }
+
+    #[cfg(unix)]
+    fn sparse_callback(first_miss: Option<&str>) {
+        let src = r#"#![no_std]
+            fn marker<T>(_: &T) {}
+            #[inline(never)] fn leaf(n: u64) -> u64 { n ^ 42 }
+            pub extern "C" fn callback(n: u64) -> u64 { leaf(n) }
+            pub extern "C" fn main() -> usize {
+                (marker::<extern "C" fn(u64) -> u64> as usize) ^ (callback as usize)
+            }
+        "#;
+        crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, boot| {
+            let session = out.unit.session.clone();
+            let gate = out.unit.hydrate.clone();
+            let bridge = gate.pool_bridge().unwrap();
+            let slot = |name: &str| (0..bridge.slot_count() as u32)
+                .find(|&id| bridge.slot_binding(id).unwrap().name.contains(name)).unwrap();
+            let (marker, callback, leaf) = (slot("marker"), slot("callback"), slot("leaf"));
+            let root = out.unit.entry(marker) as usize;
+            // SAFETY: this is callback's permanent thunk with its exact ABI.
+            let entry: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(out.unit.entry(callback) as usize) };
+            let up = &mut *out.unit as *mut Unit;
+            // SAFETY: the isolated test pins the running unit through attach and the reach.
+            unsafe { set_runtime_unit(up); }
+            gate.request(HydrateDemand::Host);
+            let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+            unsafe { name_realtime_root(up, root as u64); }
+            *CHECK_FAILURES.lock().unwrap() = Some(Vec::new());
+            assert!(out.unit.published_slot_key(marker).is_some());
+            for id in [callback, leaf] {
+                let f = &out.unit.fns[id as usize];
+                assert!(!f.is_compiled() && matches!(f.key(), FnKey::Glue(GLUE_UNNAMED, _)));
+                assert!(out.unit.published_slot_key(id).is_none());
+            }
+            let mark = || __relax_realtime(root, &entry as *const _ as usize, 0, 0);
+            let miss = first_miss.map(slot);
+            let ticket = if let Some(id) = miss {
+                if id == leaf {
+                    // The linked caller cannot name its callee by lowering it.
+                    assert!(unsafe { pool_demand::demand_post_attach(up, callback) }.is_some());
+                    assert!(out.unit.needs_pool_binding(leaf));
+                }
+                // Refuse remaining launch bodies while retaining their CodeDB identities.
+                // A synchronous walk must not steal an outstanding pool job either.
+                hold_reach_builds(true);
+                let ticket = owner::call(owner::Class::Program, || unsafe {
+                    (*up).begin_patch();
+                    let ticket = mark();
+                    realtime_step_for(up, u64::MAX);
+                    realtime_step_for(up, u64::MAX);
+                    ticket
+                });
+                assert!(realtime_out(id) && !realtime_reached(id));
+                hold_reach_builds(false);
+                ticket
+            } else { mark() };
+            wait_for_reach(ticket);
+            stop_queue_workers(std::time::Duration::from_secs(1));
+            let failures = CHECK_FAILURES.lock().unwrap().take().unwrap();
+            assert!(failures.is_empty(), "{failures:?}");
+            for id in [callback, leaf] {
+                let f = &out.unit.fns[id as usize];
+                assert!(realtime_reached(id) && f.is_compiled(), "slot {id}: {:?}", f.meta().build_err);
+                assert_ne!(out.unit.code.read().unwrap().kind_of(f.code).tier, tier::STUB);
+                let linked = miss.is_none() || miss == Some(leaf) && id == callback;
+                assert_eq!(out.unit.published_slot_key(id).is_none(), linked);
+                assert_eq!(bridge.installed(id).is_some(), linked);
+            }
+            assert_eq!(realtime_pending(), 0);
+            assert_eq!(__relax_realtime_holes(), 0);
+            assert_eq!(entry(100), 100 ^ 42);
+            unsafe { clear_runtime_unit_for_test(up); }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn precompiled_realtime_keeps_same_signature_callbacks_distinct() {
+        isolated_test!(precompiled_realtime_keeps_same_signature_callbacks_distinct);
+        use std::time::Duration;
+        static WOKEN: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+        extern "C" fn wake() { let _ = WOKEN.get().unwrap().send(()); }
+        let (send, receive) = std::sync::mpsc::channel();
+        WOKEN.set(send).unwrap();
+        let src = r#"#![no_std]
+            fn marker<T>(_: &T) {}
+            pub extern "C" fn callback_a() -> u64 { 1 }
+            pub extern "C" fn callback_b() -> u64 { 2 }
+            pub extern "C" fn main() -> usize {
+                (marker::<extern "C" fn() -> u64> as usize) ^ (callback_a as usize) ^ (callback_b as usize)
+            }
+        "#;
+        crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, boot| {
+            let gate = out.unit.hydrate.clone();
+            let b = gate.pool_bridge().unwrap();
+            let entry = |name: &str| out.unit.entry((0..b.slot_count() as u32)
+                .find(|&id| b.slot_binding(id).unwrap().name.contains(name)).unwrap()) as usize;
+            let root = entry("marker");
+            let (a, b) = (entry("callback_a"), entry("callback_b"));
+            let mark = |target: usize| {
+                // SAFETY: both entries have exactly the marker's function type.
+                let callback: extern "C" fn() -> u64 = unsafe { std::mem::transmute(target) };
+                __relax_realtime(root, &callback as *const _ as usize, 0, 0)
+            };
+            let session = out.unit.session.clone();
+            let up = &mut *out.unit as *mut Unit;
+            // SAFETY: this test pins the running Unit throughout synchronous
+            // hydration and drains the reach before releasing its owner.
+            unsafe { set_runtime_unit(up); }
+            let first = mark(a);
+            let second = mark(b);
+            assert!(!__relax_realtime_compiled(first));
+            assert_eq!(with_rt(|rt| rt.pool_open.len()), 2);
+            let _live = unsafe { boot.hydrate(&session, up, &gate) }.unwrap();
+            // Put B's wait beyond this test. Only a walk covering B can
+            // release its wake, even if an unrelated mark advances RT_DONE.
+            let start = wall_ns() + 30_000_000_000;
+            let timer = Wake::start(wake as *const () as usize, start + rt_wait_ns());
+            timer.ticket.set(second).unwrap();
+            let due = with_rt(|rt| {
+                rt.wakes.insert(second, timer.clone());
+                rt.deadline(second, start)
+            });
+            // A marker runs on a program thread: it names its root before its owner turn.
+            let later = mark(a);
+            wait_for_reach(later);
+            let (done, pending, strict, last) = owner::call(owner::Class::Program, || unsafe {
+                let done = RT_DONE.load(Ordering::Acquire) >= later && __relax_realtime_ready(later) && __relax_realtime_ready(first);
+                let pending = !__relax_realtime_ready(second) && with_rt(|rt| {
+                    rt.pool_open.len() == 1 && rt.pool_open.contains_key(&(root as u64, b as u64))
+                        && rt.deadline(second, wall_ns()) == due && !timer.ready.load(Ordering::Acquire)
+                });
+                let strict = __relax_realtime_compiled(second);
+                let last = mark(b);
+                realtime_step_for(up, u64::MAX);
+                (done, pending, strict, last)
+            });
+            wait_for_reach(last);
+            let closed = __relax_realtime_ready(second) && with_rt(|rt| rt.pool_open.is_empty() && rt.pool_waits.is_empty());
+            let woke = receive.recv_timeout(Duration::from_secs(2));
+            let stayed = crate::run_threads::end_all(Duration::from_secs(2));
+            unsafe { clear_runtime_unit_for_test(up); }
+            assert!(stayed.is_empty() && woke.is_ok() && receive.try_recv().is_err());
+            assert!(done && pending && !strict && closed, "done={done}, pending={pending}, strict={strict}, closed={closed}");
+        });
+    }
+
+    #[test]
+    fn realtime_ticket_order_follows_marks_even_after_wake_timeout() {
+        isolated_test!(realtime_ticket_order_follows_marks_even_after_wake_timeout);
+        use std::time::Duration;
+        static WOKEN: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+        extern "C" fn wake() { let _ = WOKEN.get().unwrap().send(()); }
+        let (send, receive) = std::sync::mpsc::channel();
+        WOKEN.set(send).unwrap();
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, _) = crate::jit::tests::unit_of("rt_order", "#![no_std] pub fn body() {}", &["body"], false);
+        let up = &mut *u as *mut Unit;
+        // SAFETY: the unit stays pinned until both marks and their owner steps finish.
+        unsafe { adopt_runtime_unit(up); }
+        let (queued, woke, first) = owner::call(owner::Class::Program, || {
+            let queued = std::thread::spawn(|| __relax_realtime(0, 0, 0, wake as *const () as usize));
+            // Hold the owner through the other caller's deadline. A mark
+            // processed here must still get the first ticket.
+            let woke = receive.recv_timeout(Duration::from_secs(2));
+            let first = __relax_realtime(0, 0, 0, 0);
+            unsafe { realtime_step_for(up, u64::MAX); }
+            (queued, woke, first)
+        });
+        let second = queued.join().unwrap();
+        owner::call(owner::Class::Program, || unsafe {
+            realtime_step_for(up, u64::MAX);
+            owner::void_posts();
+        });
+        unsafe { clear_runtime_unit_for_test(up); }
+        assert!(crate::run_threads::end_all(Duration::from_secs(2)).is_empty());
+        assert!(woke.is_ok() && receive.try_recv().is_err());
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(RT_DONE.load(Ordering::Acquire), second);
+        assert!(__relax_realtime_ready(second));
+        assert!(with_rt(|rt| rt.wakes.is_empty() && rt.expired.is_empty() && rt.deadlines.is_empty()));
+    }
+
+    #[test]
+    fn realtime_later_timeout_preserves_unpolled_pool_mark() {
+        isolated_test!(realtime_later_timeout_preserves_unpolled_pool_mark);
+        with_rt(|rt| {
+            let first = rt.register((1, 1), false, false);
+            for _ in 0..128 { assert_eq!(rt.register((1, 1), false, false), first); }
+            let second = rt.register((1, 2), false, true);
+            rt.expire(second); // the timer fired before owner registration
+            let now = wall_ns();
+            assert_eq!(rt.deadline(second, now), now);
+            let due = rt.deadline(first, now);
+            assert_eq!(due, now + rt_wait_ns());
+            rt.pool_hints.insert(1);
+            assert!(rt.schedule_prefetch(due));
+            assert_eq!(rt.deadline(first, due), due);
+            assert_eq!(rt.expired.get(&first), Some(&second));
+            assert!(rt.pool_waits.is_empty());
+        });
+    }
+
+    #[test]
+    fn realtime_deadlines_retire_once_across_typed_completion() {
+        isolated_test!(realtime_deadlines_retire_once_across_typed_completion);
+        use std::time::Duration;
+        static WOKEN: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+        extern "C" fn wake() { let _ = WOKEN.get().unwrap().send(()); }
+        let (send, receive) = std::sync::mpsc::channel();
+        WOKEN.set(send).unwrap();
+        let timer = Wake::start(wake as *const () as usize, wall_ns() + 30_000_000_000);
+        timer.ticket.set(130).unwrap();
+        with_rt(|rt| {
+            let mut now = 0;
+            for ticket in 1..=128 {
+                now = rt.deadline(ticket, now);
+                assert_eq!(rt.deadline(ticket, now), now);
+            }
+            assert_eq!(rt.deadline(1, now), now);
+            assert_eq!(rt.expired.len(), 1);
+            assert!(rt.deadlines.is_empty());
+            assert_eq!(RT_DONE.load(Ordering::Acquire), 0);
+            rt.pool_hints.extend([1, 2]);
+            assert!(rt.schedule_prefetch(10));
+            rt.pool_hints.extend([2, 3]);
+            assert!(!rt.schedule_prefetch(20));
+            for t in [129, 130] { rt.deadline(t, now); }
+            rt.wakes.insert(129, Arc::default());
+            rt.wakes.insert(130, timer);
+            assert!(rt.timeout(129).is_some());
+            assert!(rt.timeout(129).is_none());
+            // A later typed marker finishes across the still-pending wake.
+            rt.added = 131;
+        });
+        let (roots, due) = realtime_prefetch_batch().unwrap();
+        assert_eq!((roots.len(), due), (3, 20));
+        assert!(realtime_prefetch_batch().is_none());
+        realtime_done();
+        let woke = receive.recv_timeout(Duration::from_secs(2));
+        assert!(crate::run_threads::end_all(Duration::from_secs(2)).is_empty());
+        assert!(woke.is_ok() && receive.try_recv().is_err());
+        assert!(with_rt(|rt| rt.timeout(130).is_none() && rt.wakes.is_empty() && rt.deadlines.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn precompiled_realtime_wakes_without_starting_the_frontend() {
+        isolated_test!(precompiled_realtime_wakes_without_starting_the_frontend);
+        use std::time::Duration;
+        static WOKEN: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+        extern "C" fn wake() { let _ = WOKEN.get().unwrap().send(()); }
+        let (send, receive) = std::sync::mpsc::channel();
+        WOKEN.set(send).unwrap();
+        let src = r#"#![no_std]
+            fn marker<T>(_: &T) {}
+            fn deadline<T>(_: &T) {}
+            #[inline(never)] fn leaf(mut n: u64) -> u64 {
+                let mut out = 42u64;
+                while n != 0 { out = out ^ n; n = n - 1; }
+                out
+            }
+            pub extern "C" fn callback(n: u64) -> u64 { leaf(n) }
+            pub extern "C" fn main() -> usize {
+                (marker::<extern "C" fn(u64) -> u64> as usize) ^ (deadline::<u64> as usize) ^ (callback as usize)
+            }
+        "#;
+        crate::cache::pool_runtime::with_precompiled_desktop(src, |mut out, _| {
+            let gate = out.unit.hydrate.clone();
+            let b = gate.pool_bridge().unwrap();
+            assert!(b.complete_o3 && b.ready_arena().is_none());
+            let slot = |name: &str| (0..b.slot_count() as u32)
+                .find(|&id| b.slot_binding(id).unwrap().name.contains(name)).unwrap();
+            let (marker, callback, leaf) = (slot("marker"), slot("callback"), slot("leaf"));
+            assert!(b.fn_ptr_arg(marker) && !b.fn_ptr_arg(callback));
+            assert!(b.installed(callback).is_none() && b.installed(leaf).is_none());
+            assert!(out.unit.ahead_o3_never(callback), "a lazy mapped winner already has O3 code");
+            let root = out.unit.entry(marker) as usize;
+            let deadline = out.unit.entry(slot("deadline")) as usize;
+            let entry = out.unit.entry(callback);
+            // SAFETY: this is callback's permanent thunk with its exact ABI.
+            let call: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
+            let up = &mut *out.unit as *mut Unit;
+            // SAFETY: this isolated test holds the unit until both run threads end.
+            unsafe { set_runtime_unit(up); }
+            let before = TIER1_INSTALLS.load(Ordering::Relaxed);
+            // The audio API first marks its borrowed entry, then supplies a
+            // deadline on a different marker. Only the slot number survives.
+            let _ = __relax_realtime(root, &call as *const _ as usize, 0, 0);
+            let ticket = __relax_realtime(deadline, &entry as *const u64 as usize, 0, wake as *const () as usize);
+            let _ = __relax_realtime_ready(ticket);
+            let woke = receive.recv_timeout(Duration::from_secs(2));
+            let ready = __relax_realtime_ready(ticket);
+            let result = b.installed(callback).zip(b.installed(leaf)).map(|_| call(40_000));
+            let demand = gate.first_demand();
+            let strict = __relax_realtime_compiled(ticket);
+            let stayed = crate::run_threads::end_all(Duration::from_secs(2));
+            // SAFETY: no worker retains the runtime pointer.
+            unsafe { clear_runtime_unit_for_test(up); }
+            assert!(stayed.is_empty(), "{stayed:?}");
+            assert!(woke.is_ok() && ready && !strict);
+            assert_eq!(result, Some(42 ^ 40_000));
+            assert_eq!(demand, None, "a deadline is advisory");
+            assert_eq!(gate.first_demand(), Some(HydrateDemand::Host), "strict admission still needs the typed walk");
+            for id in [out.main, callback, leaf] {
+                assert_eq!(slot_word(&out.unit, id), b.installed(id).unwrap().code);
+            }
+            // Precompiled O3 images carry no loop counters, so running `leaf` leaves
+            // its loop tier word untouched.
+            // SAFETY: this precompiled loop's tier record is pinned by out.unit.
+            let budget = unsafe { (*tier_rec(&out.unit.slots, leaf).add(8)).load(Ordering::Relaxed) };
+            assert_eq!(budget, 0, "a precompiled loop must carry no loop counter ({budget})");
+            let c = jit_obs().snapshot().counters;
+            assert_eq!((c.frontend_starts, c.genuine_misses, c.tier_stubs_emitted), (0, 0, 0));
+            assert_eq!(TIER1_INSTALLS.load(Ordering::Relaxed), before);
+            assert_eq!(TIER_QUEUED.load(Ordering::Relaxed), 0);
+        });
+    }
+
     #[test]
     fn realtime_wake_none_defers_until_first_present_and_wakes_on_urgent() {
         isolated_test!(realtime_wake_none_defers_until_first_present_and_wakes_on_urgent);
@@ -2950,7 +3489,7 @@ mod startup_tests {
             let mut ticket = owner::call(owner::Class::Program, || unsafe { realtime_mark_slots(up, ids.clone()) });
             assert!(with_rt(|rt| rt.deferred_startup && !rt.scheduled), "{trigger}: mark started walking");
             assert!(RT_DONE.load(Ordering::Acquire) < mark && realtime_pending() > 0);
-            assert!(RT_DUE.lock().unwrap().iter().all(|&(t, _)| t != mark));
+            assert!(with_rt(|rt| !rt.deadlines.contains_key(&mark)));
             match trigger {
                 "poll" => { __relax_realtime_ready(ticket); }
                 "compiled" => { __relax_realtime_compiled(ticket); }

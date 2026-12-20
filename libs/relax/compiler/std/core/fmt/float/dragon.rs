@@ -63,6 +63,8 @@ fn ge(a: &Big, b: &Big) -> bool {
 
 /// Shortest digits that round-trip: returns (number of digits in buf, k) with
 /// v = 0.d1d2..dn * 10^k.
+// Grisu hands only some values to this fallback, and the next run can print one.
+#[relax(keep_reachable)]
 pub(crate) fn format_shortest(d: &Decoded, buf: &mut [u8]) -> (usize, i16) {
     let inclusive = d.inclusive;
     let mut k = estimate_scaling_factor(d.mant + d.plus, d.exp);
@@ -177,6 +179,8 @@ fn div_2pow10(x: &mut Big, n: usize) {
 
 /// Exactly rounded digits: at most `buf.len()` digits and none at or below 10^limit.
 /// Returns (digits in buf, k) with v ~ 0.d1d2..dn * 10^k.
+// Grisu hands only some values to this fallback, and the next run can print one.
+#[relax(keep_reachable)]
 pub(crate) fn format_exact(d: &Decoded, buf: &mut [u8], limit: i16) -> (usize, i16) {
     let mut k = estimate_scaling_factor(d.mant, d.exp);
 

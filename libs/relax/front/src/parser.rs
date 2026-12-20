@@ -936,7 +936,10 @@ impl<'a> Parser<'a> {
                         crate::builtins::macro_def_for(&self.krate, name)
                     };
                     match bdef {
-                        Some(d) if d.builtin < crate::builtins::HOSTED && !crate::builtins::is_item_level(d.builtin) => {}
+                        // (`env!` / `option_env!` read late inputs: the load parses their bodies,
+                        // as the skeleton lex keeps them, skip_body::PURE_EXPR_BUILTINS)
+                        Some(d) if d.builtin < crate::builtins::HOSTED && !crate::builtins::is_item_level(d.builtin)
+                            && !matches!(crate::builtins::from_id(d.builtin), crate::builtins::Builtin::Env | crate::builtins::Builtin::OptionEnv) => {}
                         // the parser's own built-ins (format family, assert*, vec!, matches!, ..:
                         // arguments parsed in place, MacArgs; Relax's dialect rule R2)
                         None if crate::program::BUILTIN_MACROS.contains(&name) && !matches!(name, "include" | "thread_local" | "global_asm" | "naked_asm" | "test" | "bench" | "test_case" | "derive" | "cfg_accessible" | "cfg_eval" | "global_allocator" | "alloc_error_handler" | "derive_const" | "compile_error") => {}
@@ -2462,6 +2465,8 @@ impl<'a> Parser<'a> {
         let key = crate::parse_work::rules_key(self, def, call_lo, self.toks.at(toks.hi as usize).hi);
         let (text, rtoks, origins, bodies, groups, metas) = if let Some(x) = crate::parse_work::get_rules(&key).filter(|_| !crate::macros::uses::recording()) { x } else {
             if crate::macros::uses::recording() { crate::macros::uses::synth_clear(); }
+            let exp_len = self.exp_map.len();
+            let ext_len = self.ext.len();
             let x = crate::preload::timed_named(2, &def.name, || self.expand_rules(def, toks.lo as usize, toks.hi as usize)).map_err(|e| {
                 if trace {
                     eprintln!("expand {}! failed in {} using {}:{} module {}: {}", def.name, self.cur_module(), def.def_file, def.def_pos, def.def_mod, e.msg);
@@ -2470,7 +2475,12 @@ impl<'a> Parser<'a> {
                 // at the input token no arm matched (rustc failed_to_match_macro), else the call
                 PErr { pos: e.at.unwrap_or(call_lo), msg: e.msg }
             })?;
-            crate::parse_work::put_rules(key, &x);
+            // Skip caching when matching mutated parser buffers (e.g., doc-comment desugaring
+            // appends to `ext` and `exp_map`); a cache hit would omit those mutations and shift
+            // later expansion offsets.
+            if self.exp_map.len() == exp_len && self.ext.len() == ext_len {
+                crate::parse_work::put_rules(key, &x);
+            }
             x
         };
         if trace {
@@ -6959,7 +6969,7 @@ pub struct ParsedFile {
     /// the fn bodies this parse skipped (FnSig::lazy_body) and what parsing them later needs
     pub lazy: FileLazy,
     /// Immutable body segments, published when their owners are demanded.
-    pub part: std::sync::OnceLock<Box<FilePart>>,
+    pub part: FileParts,
     /// per item: (an impl's header, how many earlier impls of the file have that header)
     pub impl_heads: std::sync::OnceLock<Box<[(Box<[u8]>, u32)]>>,
     /// Where the arrays above are mapped from (None: they are on the heap).
@@ -7023,21 +7033,25 @@ pub trait ImageSink: Send + Sync {
 /// encoded until a body parse asks for it; whether there is one needs no decoding.
 pub struct FileLazy {
     bytes: Option<&'static [u8]>,
-    value: std::sync::OnceLock<Option<Box<LazyCtx>>>,
+    value: std::sync::OnceLock<Option<Box<LazyBodyCtx>>>,
 }
 impl Default for FileLazy {
     fn default() -> Self { None.into() }
 }
 impl From<Option<Box<LazyCtx>>> for FileLazy {
-    fn from(v: Option<Box<LazyCtx>>) -> Self { Self { bytes: None, value: std::sync::OnceLock::from(v) } }
+    fn from(v: Option<Box<LazyCtx>>) -> Self { Self::new(v.map(LazyBodyCtx::from_image)) }
 }
 impl FileLazy {
+    fn new(value: Option<Box<LazyBodyCtx>>) -> Self {
+        Self { bytes: None, value: std::sync::OnceLock::from(value) }
+    }
     /// An encoded `Option<Box<LazyCtx>>` in a checksummed image.
     pub fn mapped(bytes: &'static [u8]) -> Self { Self { bytes: Some(bytes), value: std::sync::OnceLock::new() } }
-    pub fn as_ref(&self) -> Option<&LazyCtx> {
+    pub fn as_ref(&self) -> Option<&LazyBodyCtx> {
         self.value.get_or_init(|| {
             let mut r = crate::crate_image::Decode::new(self.bytes.expect("mapped LazyCtx"));
             crate::crate_image::read_lazy(&mut r).filter(|_| r.bytes.is_empty()).expect("checksummed collected LazyCtx")
+                .map(LazyBodyCtx::from_image)
         }).as_deref()
     }
     pub fn is_some(&self) -> bool {
@@ -7054,7 +7068,23 @@ impl FileLazy {
     pub fn image(&self) -> Option<&'static [u8]> { self.bytes.filter(|_| self.value.get().is_none()) }
 }
 
-/// What parsing a file's skipped fn bodies needs besides the file (ParsedFile::part).
+/// Runtime context for a file's skipped bodies. Only the five fields of LazyCtx
+/// belong in the v1 codec. A graph node owns its environment, never the image.
+pub struct LazyBodyCtx {
+    ctx: LazyCtx,
+    pub env: Option<std::sync::Arc<crate::crates::CrateEnv>>,
+}
+
+impl LazyBodyCtx {
+    fn from_image(ctx: Box<LazyCtx>) -> Box<Self> { Box::new(Self { ctx: *ctx, env: None }) }
+}
+
+impl std::ops::Deref for LazyBodyCtx {
+    type Target = LazyCtx;
+    fn deref(&self) -> &LazyCtx { &self.ctx }
+}
+
+/// The serializable part of the lazy context (crate_image::read_lazy).
 pub struct LazyCtx {
     pub krate: String,
     pub path: String,
@@ -7070,7 +7100,7 @@ pub struct LazyCtx {
 /// `Plain(Arena::Mapped)` (tiny/incompressible files) or `Deferred(Arc<DeferredSrc>)`
 /// (LZ4-compressed or immutable-disk-backed, decoded lazily on first read).
 #[derive(Clone)]
-pub struct FileSrc(FileSrcStorage);
+pub struct FileSrc(FileSrcStorage, std::sync::OnceLock<(u32, [u8; 32])>);
 
 #[derive(Clone)]
 enum FileSrcStorage {
@@ -7135,15 +7165,15 @@ impl DeferredSrc {
 }
 
 impl Default for FileSrc {
-    fn default() -> Self { Self(FileSrcStorage::Plain(Default::default())) }
+    fn default() -> Self { Self(FileSrcStorage::Plain(Default::default()), Default::default()) }
 }
 
 impl From<Vec<u8>> for FileSrc {
-    fn from(v: Vec<u8>) -> Self { Self(FileSrcStorage::Plain(v.into())) }
+    fn from(v: Vec<u8>) -> Self { Self(FileSrcStorage::Plain(v.into()), Default::default()) }
 }
 
 impl From<crate::arena::Arena<u8>> for FileSrc {
-    fn from(a: crate::arena::Arena<u8>) -> Self { Self(FileSrcStorage::Plain(a)) }
+    fn from(a: crate::arena::Arena<u8>) -> Self { Self(FileSrcStorage::Plain(a), Default::default()) }
 }
 
 impl std::ops::Deref for FileSrc {
@@ -7159,7 +7189,7 @@ impl std::ops::Deref for FileSrc {
 
 impl FileSrc {
     pub fn mapped(bytes: &'static [u8]) -> Self {
-        Self(FileSrcStorage::Plain(crate::arena::Arena::Mapped(bytes)))
+        Self(FileSrcStorage::Plain(crate::arena::Arena::Mapped(bytes)), Default::default())
     }
 
     pub fn lz4(frame: &'static [u8], src_len: usize, total_len: usize, cold: Option<Vec<u8>>) -> Self {
@@ -7172,7 +7202,7 @@ impl FileSrc {
             total_len,
             backing: SrcBacking::Lz4(frame),
             materialized,
-        })))
+        })), Default::default())
     }
 
     pub fn disk(
@@ -7199,7 +7229,7 @@ impl FileSrc {
                 ext_bytes,
             },
             materialized,
-        })))
+        })), Default::default())
     }
 
     #[inline]
@@ -7255,7 +7285,10 @@ impl FileSrc {
 
     pub fn take_owned_vec(&mut self) -> Option<Vec<u8>> {
         match &mut self.0 {
-            FileSrcStorage::Plain(crate::arena::Arena::Owned(v)) => Some(std::mem::take(v)),
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(v)) => {
+                let _ = self.1.take();
+                Some(std::mem::take(v))
+            }
             _ => None,
         }
     }
@@ -7263,9 +7296,9 @@ impl FileSrc {
     /// Pre-populates a deferred `FileSrc`'s shared `OnceLock` with an already-owned cold buffer,
     /// avoiding redundant decompression/reads during cold check while sharing the `Arc` with both
     /// `CompactTokProvider` and `SourceRegistry`.
-    pub fn populate_cold(&self, cold: Vec<u8>) {
+    pub fn populate_cold(&mut self, cold: Vec<u8>) {
         if let FileSrcStorage::Deferred(d) = &self.0 {
-            let _ = d.materialized.set(std::sync::Arc::new(cold));
+            if d.materialized.set(std::sync::Arc::new(cold)).is_ok() { let _ = self.1.take(); }
         }
     }
 
@@ -7289,6 +7322,22 @@ impl FileSrc {
             },
             _ => None,
         }
+    }
+
+    pub fn has_authored_sha256(&self, len: u32) -> bool {
+        self.1.get().is_some_and(|(n, _)| *n == len)
+    }
+
+    /// One digest per immutable authored prefix. Replacing the source replaces
+    /// the digest too. Appending expansion text leaves the prefix intact.
+    /// The compiler can supply its hardware-accelerated SHA-256 implementation.
+    pub fn authored_sha256(&self, len: u32, sha256: fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
+        let hash = || {
+            assert!(len as usize <= self.len());
+            self.with_authored(len as usize, sha256)
+        };
+        let &(n, digest) = self.1.get_or_init(|| (len, hash()));
+        if n == len { digest } else { hash() }
     }
 
     /// Reads the authored prefix `0..src_len` without permanently materializing a deferred `FileSrc`.
@@ -7400,6 +7449,45 @@ impl std::ops::Deref for PartText {
                 crate::lz4::decompress_framed(f.bytes, f.len).expect("validated body expansion text").into()
             }),
         }
+    }
+}
+
+/// A loader belongs to just this version of a file. It returns a complete,
+/// unpublished pair or a miss. In particular it cannot append a partial AST.
+type LoadPart = dyn Fn(&ParsedFile) -> Option<(FilePart, Ast)> + Send + Sync;
+
+struct DeferredPart {
+    load: Box<LoadPart>,
+    owner: std::sync::atomic::AtomicU32,
+    publishing: std::sync::atomic::AtomicBool,
+}
+
+/// The file cell is the commit point for both halves. Ast also needs its own
+/// link for arena indexing. During the final link, a reader that can already
+/// see that AST must acquire the file cell, even through a non-demanding get.
+#[derive(Default)]
+pub struct FileParts {
+    ready: std::sync::OnceLock<Box<FilePart>>,
+    deferred: Option<Box<DeferredPart>>,
+}
+
+impl FileParts {
+    pub fn get(&self) -> Option<&Box<FilePart>> {
+        self.ready.get().or_else(|| {
+            self.deferred.as_ref()?.publishing.load(std::sync::atomic::Ordering::Acquire).then(|| self.ready.wait())
+        })
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut Box<FilePart>> { self.ready.get_mut() }
+
+    pub fn take(&mut self) -> Option<Box<FilePart>> {
+        self.deferred = None;
+        self.ready.take()
+    }
+
+    pub fn set(&mut self, part: Box<FilePart>) -> Result<(), Box<FilePart>> {
+        self.deferred = None;
+        self.ready.set(part)
     }
 }
 
@@ -7585,9 +7673,8 @@ impl ParsedFile {
         Ok(())
     }
 
-    /// Gives `source_hash(path)` its value ahead: `hash` is that hash as an earlier process took
-    /// it of this very text (a collected restore's file metadata, written from `source_hash`).
-    /// A hash taken already stays.
+    /// Reuse the hash of this exact path and authored text from the
+    /// prescan or collected file metadata. A hash taken already stays.
     pub fn seed_source_hash(&self, path: String, hash: u128) {
         let _ = self.source_hash.set((path, hash));
     }
@@ -7682,6 +7769,18 @@ impl ParsedFile {
         false
     }
 
+    /// Attach only to an unpublished, independently restorable first segment.
+    /// Edits create a new ParsedFile. Taking the old segment retires its loader.
+    pub fn defer_part(&mut self, load: impl Fn(&ParsedFile) -> Option<(FilePart, Ast)> + Send + Sync + 'static) -> bool {
+        if self.lazy.is_none() || self.part.deferred.is_some() || self.part.get().is_some() || self.ast.part.get().is_some() {
+            return false;
+        }
+        self.part.deferred = Some(Box::new(DeferredPart {
+            load: Box::new(load), owner: Default::default(), publishing: Default::default(),
+        }));
+        true
+    }
+
     /// Parse a file's skipped ordinary bodies together, on the first need of any of them, in
     /// source order: their expression/pattern IDs are a function of the file alone, so IDs that
     /// outlive a run (closure slot keys in the code cache) mean the same expression in the next
@@ -7689,16 +7788,36 @@ impl ParsedFile {
     /// A file with an image gets its part written and mapped (ImageSink::part) before the part
     /// and its AST are published: readers never hold heap part arrays that later go away.
     pub fn part(&self, cfg: &crate::cfg::CfgSet) -> Option<&FilePart> {
-        self.lazy.as_ref()?;
-        Some(self.part.get_or_init(|| {
-            let (mut fp, mut ast) = parse_part(self, cfg);
-            if let (Some(sink), Some(_)) = (&self.sink, &self.image) {
-                sink.part(self, &mut fp, &mut ast);
+        use std::sync::atomic::Ordering;
+        if self.lazy.is_none() { return None; }
+        if let Some(part) = self.part.get() { return Some(part); }
+        let deferred = self.part.deferred.as_deref();
+        // A recursive lookup has no body yet. Only other threads may wait
+        // for the initializer. Clear the owner on unwind so a retry can win.
+        if deferred.is_some_and(|d| d.owner.load(Ordering::Relaxed) == crate::conc::thread_id()) { return None; }
+        Some(self.part.ready.get_or_init(|| {
+            struct Loading<'a>(&'a DeferredPart);
+            impl Drop for Loading<'_> {
+                fn drop(&mut self) { self.0.owner.store(0, Ordering::Relaxed); }
             }
+            let _loading = deferred.map(|d| {
+                d.owner.store(crate::conc::thread_id(), Ordering::Relaxed);
+                Loading(d)
+            });
+            let (fp, ast) = deferred.and_then(|d| (d.load)(self)).unwrap_or_else(|| {
+                let (mut fp, mut ast) = parse_part(self, cfg);
+                if let (Some(sink), Some(_)) = (&self.sink, &self.image) {
+                    sink.part(self, &mut fp, &mut ast);
+                }
+                (fp, ast)
+            });
             let mut tail = &self.ast;
             while let Some(next) = tail.part.get() { tail = next; }
-            assert!(tail.part.set(Box::new(ast)).is_ok());
-            Box::new(fp)
+            let (fp, ast) = (Box::new(fp), Box::new(ast));
+            // No callbacks, allocation or fallible work after this point.
+            if let Some(d) = deferred { d.publishing.store(true, Ordering::Release); }
+            assert!(tail.part.set(ast).is_ok());
+            fp
         }))
     }
 
@@ -8413,7 +8532,6 @@ fn parse_owned_attempt(sess: &std::sync::Arc<crate::Session>, mut src: Vec<u8>, 
         p.macros = macros;
         p.krate = krate.to_string();
         p.lazy_auto = lazy && bctx.is_some() && p.macros.is_some();
-        let lazy_ctx = bctx.as_ref().map(|c| (c.krate.clone(), c.path.clone(), c.module_path.clone()));
         p.bctx = bctx;
         let parsed = { let _timing = crate::parse_work::time(1); p.parse_file() };
         if p.skeleton_fallback {
@@ -8438,10 +8556,11 @@ fn parse_owned_attempt(sess: &std::sync::Arc<crate::Session>, mut src: Vec<u8>, 
         }
         let s2_fmt = p.macros.as_ref().map_or(false, |m| m.table.s2_fmt);
         let skipped = p.ast.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(sig, body, _) if body.is_none() && p.ast.fn_sig(*sig).lazy_body.is_some()));
-        let lazy = match lazy_ctx {
-            Some((krate, path, module_path)) if (p.lazy_auto && skipped) => Some(Box::new(LazyCtx { krate, path, module_path, mods: std::mem::take(&mut p.lazy_mods), s2_fmt })),
-            _ => None,
-        };
+        let lazy = FileLazy::new(p.bctx.as_ref().filter(|_| p.lazy_auto && skipped).map(|c| {
+            let ctx = LazyCtx { krate: c.krate.clone(), path: c.path.clone(), module_path: c.module_path.clone(),
+                mods: std::mem::take(&mut p.lazy_mods), s2_fmt };
+            Box::new(LazyBodyCtx { ctx, env: c.env.clone() })
+        }));
         let (authored_n, authored_patches) = if token_input { (0, Box::default()) } else { p.toks.take_authored_patches() };
         let lazy_flags: Box<[(u32, u16)]> = if !skeleton_lex { Box::default() } else {
             p.lazy_meta.iter().map(|m| (m.tok_idx, m.flags)).collect()
@@ -8450,7 +8569,7 @@ fn parse_owned_attempt(sess: &std::sync::Arc<crate::Session>, mut src: Vec<u8>, 
     };
     src.reserve_exact(ext.len());
     src.extend_from_slice(&ext);
-    let mut pf = ParsedFile { src: src.into(), toks: toks.into(), authored_n, authored_patches, ast, edition, exp_map: Table::from_rows(&exp_map), line_starts: std::sync::OnceLock::new(), src_len, source_hash: Default::default(), numbering: Default::default(), tok_origin: Table::from_rows(&tok_origin), token_origins: Table::from_rows(&token_origins), token_input, sources: FileSources::Ready(sources), rules_exp: Table::from_rows(&rules_exp), body_origin: Table::from_rows(&body_origin), meta_origin: Table::from_rows(&meta_origin), pm_editions: Table::from_rows(&pm_editions), lazy: lazy.into(), part: std::sync::OnceLock::new(), impl_heads: std::sync::OnceLock::new(), image: None, sink: None, line_origins, skeleton_lex, lazy_flags: LazyFlags::Owned(lazy_flags) };
+    let mut pf = ParsedFile { src: src.into(), toks: toks.into(), authored_n, authored_patches, ast, edition, exp_map: Table::from_rows(&exp_map), line_starts: std::sync::OnceLock::new(), src_len, source_hash: Default::default(), numbering: Default::default(), tok_origin: Table::from_rows(&tok_origin), token_origins: Table::from_rows(&token_origins), token_input, sources: FileSources::Ready(sources), rules_exp: Table::from_rows(&rules_exp), body_origin: Table::from_rows(&body_origin), meta_origin: Table::from_rows(&meta_origin), pm_editions: Table::from_rows(&pm_editions), lazy, part: Default::default(), impl_heads: std::sync::OnceLock::new(), image: None, sink: None, line_origins, skeleton_lex, lazy_flags: LazyFlags::Owned(lazy_flags) };
     pf.shrink();
     Ok((pf, used))
 }
@@ -8538,7 +8657,7 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
     p.ast.set_base(ast_tail.ends());
     let (n_ext, n_toks, n_rules) = (pf.src.len() - n_src, pf.toks.len(), pf.rules_exp.len());
     p.krate = ctx.krate.clone();
-    let mut bctx = crate::builtins::FileCtx::new(&ctx.krate, &ctx.path, &ctx.module_path, cfg);
+    let mut bctx = crate::builtins::FileCtx::new(&ctx.krate, &ctx.path, &ctx.module_path, cfg).with_env(ctx.env.clone());
     bctx.line_origins = pf.line_origins.clone();
     p.bctx = Some(std::rc::Rc::new(bctx));
     let mut bodies = Vec::new();
@@ -8807,6 +8926,51 @@ mod diagnostic_tests {
         PARSER_SCRATCH.with(|stack| assert_eq!(stack.borrow().len(), MAX_SCRATCH_DEPTH));
         crate::memo_local::retire_all();
         PARSER_SCRATCH.with(|stack| assert_eq!(stack.borrow().capacity(), 0));
+    }
+
+    #[test]
+    fn body_env_follows_the_node_or_the_legacy_name() {
+        use std::sync::Arc;
+        const NAME: &str = "lazy_env_twins";
+        const KEY: &str = "RELAX_LAZY_OPTION_89C2";
+        crate::crates::set_crate_env(NAME, vec![("LAZY_SHARED".into(), "legacy".into()), (KEY.into(), "registered".into())]);
+        let sess = Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let node = |value: &str, empty: bool| {
+            let mut env = vec![("LAZY_SHARED".into(), value.into())];
+            if empty { env.push((KEY.into(), String::new())); }
+            let n = crate::crates::CrateNode { name: NAME, version: "1", root: "lib.rs", edition: 2021,
+                registry: false, proc_macro: false, bin: false, harness: false, host: false, features: &[], cfg: &[], env: &env, deps: &[] };
+            Arc::new(crate::crates::CrateEnv::new(&n, &[], &[]).unwrap())
+        };
+        let parse = |env| {
+            let ctx = crate::builtins::FileCtx::new(NAME, "lib.rs", NAME, &cfg).with_env(env);
+            let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
+            // `f` reads late inputs, which the load expands (skip_body::PURE_EXPR_BUILTINS); `g` stays lazy
+            let src = br#"fn f() { (env!("LAZY_SHARED"), option_env!("RELAX_LAZY_OPTION_89C2")); } fn g() { let a = 1 + 2; }"#;
+            let (f, _) = parse_owned_ctx(&sess, src.to_vec(), None, 2021, Some(scope), NAME, Some(std::rc::Rc::new(ctx)), true).unwrap();
+            assert!(f.lazy.is_some() && f.part.get().is_none());
+            f
+        };
+        let (mut a, b, legacy) = (parse(Some(node("first", true))), parse(Some(node("second", false))), parse(None));
+        // A recursive demand from the loader cannot wait on itself or publish a
+        // placeholder. The outer miss still needs the original node for parsing.
+        let nested = cfg.clone();
+        assert!(a.defer_part(move |file| {
+            assert!(file.part(&nested).is_none());
+            assert!(file.part.get().is_none() && file.ast.part.get().is_none());
+            None
+        }));
+        let expand = |f: &ParsedFile| {
+            // (bodies by item: `g` is item 1)
+            let part = f.part(&cfg).unwrap();
+            assert!(part.bodies.get(0).is_none() && part.bodies.get(1).unwrap().is_ok());
+            String::from_utf8_lossy(&f.src[f.src_len as usize..]).replace(' ', "")
+        };
+        let (b, a, legacy) = (expand(&b), expand(&a), expand(&legacy));
+        assert!(a.contains(r#""first""#) && a.contains(r#"Some("")"#), "{a}");
+        assert!(b.contains(r#""second""#) && b.contains("None") && !b.contains("registered"), "{b}");
+        assert!(legacy.contains(r#""legacy""#) && legacy.contains(r#"Some("registered")"#), "{legacy}");
     }
 
     #[test]
@@ -9115,7 +9279,6 @@ mod skeleton_tests {
             "concat" => "(\"a\", 1)",
             "stringify" => "(a b)",
             "line" | "column" | "file" | "module_path" | "panic" | "todo" | "unimplemented" | "unreachable" => "()",
-            "env" | "option_env" => "(\"RELAX_SKELETON_TEST\")",
             "cfg" => "(test)",
             "dbg" => "(1)",
             _ => "(\"{}\", 1)",
@@ -9128,6 +9291,14 @@ mod skeleton_tests {
             assert!(skel.skeleton_lex && skel.lazy_flags.len() == 1, "`{name}!`: {:?}", skel.lazy_flags);
             assert_eq!(deferred(&skel), [true], "`{name}!` skeleton");
             verify_lazy_parse("pure.rs", &skel, &full, &cfg);
+        }
+        // `env!` / `option_env!` read late inputs: both lexes parse their bodies at load
+        for call in ["env!(\"PATH\")", "option_env!(\"RELAX_SKELETON_TEST\")"] {
+            let src = format!("fn f() {{ let _ = {call}; }}\nfn g() {{ let a = 1 + 2; }}\n");
+            let (skel, full) = parse_both(sess, &cfg, src.as_bytes());
+            let (skel, full) = (skel.unwrap(), full.unwrap());
+            assert_eq!(deferred(&full), [false, true], "body_outline defers a `{call}` body");
+            assert_eq!(deferred(&skel), [false, true], "`{call}` skeleton");
         }
     }
 
@@ -9274,5 +9445,29 @@ mod skeleton_tests {
         // rows without flags: each body scanned once, the same flags as the lex's
         let (scanned, _) = parse_owned_input(sess, src.to_vec(), Some(crate::lexer::LexToks::from_aos(&rows)), 2021, scope(), "test", Some(ctx()), true, None, None).unwrap();
         assert!(scanned.lazy_flags.iter().eq(flags.iter().copied()));
+    }
+
+    #[test]
+    fn rules_reuse_preserves_desugared_macro_docs() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let source = br#"macro_rules! items { ($($t:tt)*) => { $($t)* } }
+            items! {
+                /// A documented item.
+                pub struct Example;
+            }"#;
+        let parse = |prior| {
+            let reuse = crate::parse_work::Session::new(prior);
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("demo", "lib.rs", "demo", &cfg));
+            let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+            let (file, _) = parse_owned_ctx(&sess, source.to_vec(), None, 2021, Some(scope), "demo", Some(ctx), true).unwrap();
+            (file, reuse.finish())
+        };
+        let (cold, cache) = parse(std::sync::Arc::default());
+        let (warm, _) = parse(cache);
+        assert_eq!(cold.exp_map.len(), 2);
+        assert_eq!(warm.exp_map.bytes(), cold.exp_map.bytes());
+        assert_eq!(&warm.src[..], &cold.src[..]);
+        assert_eq!(warm.tok_origin.bytes(), cold.tok_origin.bytes());
     }
 }

@@ -307,8 +307,9 @@ pub struct CrateMods {
     /// Modules with `#![macro_use]`, owned by the file containing their body.
     /// Kept separate from the parent-owned `mod` item so a child-only edit replaces it.
     pub inner_macro_use: crate::fxhash::HashSet<String>,
-    /// `use` / `extern crate` bindings per module
-    pub uses: HashMap<String, Vec<UseItem>>,
+    /// Prescan and loader scopes share the scanned bindings until an edit
+    /// or expansion adds imports to one of them.
+    pub uses: std::sync::Arc<HashMap<String, Vec<UseItem>>>,
     /// extern prelude: names the crate refers to other crates by -> their crate names
     pub externs: HashMap<String, String>,
     /// names `use .. as name` binds under another name
@@ -373,18 +374,18 @@ impl CrateMods {
                 }
             }
         }
-        self.uses.entry(u.module.clone()).or_default().push(u);
+        std::sync::Arc::make_mut(&mut self.uses).entry(u.module.clone()).or_default().push(u);
     }
 
     /// A copy whose scopes are computed afresh on next use.
-    fn unresolved(&self) -> CrateMods {
+    pub(crate) fn unresolved(&self) -> CrateMods {
         CrateMods { root: self.root.clone(), src: self.src.clone(), mods: self.mods.clone(), items: self.items.clone(), inner_macro_use: self.inner_macro_use.clone(), uses: self.uses.clone(),
             externs: self.externs.clone(), renames: self.renames.clone(), recursion_limit: self.recursion_limit, scope: Default::default() }
     }
 
     fn replace_imports(&mut self, e: &ImportEdit) {
         for u in &e.was.uses {
-            if let Some(v) = self.uses.get_mut(&u.module) { v.retain(|x| x != u); }
+            if let Some(v) = std::sync::Arc::make_mut(&mut self.uses).get_mut(&u.module) { v.retain(|x| x != u); }
             // `extern crate x as y;` at the root named `y`; a dependency's own name stays
             let names_a_crate = u.path.len() == 1 && u.path[0] == "crate" || u.path.len() == 2 && u.path[0].is_empty();
             if let (true, Some(b)) = (u.module == self.root && names_a_crate && u.path.last() != u.bind.as_ref(), &u.bind) {
@@ -764,7 +765,9 @@ fn add_import_module(modules: &mut crate::fxhash::HashSet<String>, owner: &str) 
 /// first), with each crate's module tree and imports.
 #[derive(Default, Clone)]
 pub struct MacroTable {
-    pub defs: HashMap<String, Vec<MacroRef>>,
+    /// A snapshot for a crate with no new definitions shares all preceding
+    /// crates' names and ordered definitions.
+    pub defs: std::sync::Arc<HashMap<String, Vec<MacroRef>>>,
     /// `use path::{orig as alias}` per crate: crate -> alias -> (first path segment, orig).
     /// One shared map per crate: a snapshot of the table (one per published crate, for its
     /// parses) copies 1 pointer per crate, not every alias of every crate.
@@ -829,7 +832,7 @@ impl MacroTable {
     pub fn push(&mut self, d: MacroRef) {
         self.replay_snapshot.0.get_mut().unwrap().clear();
         self.import_snapshot.0.get_mut().unwrap().clear();
-        self.defs.entry(d.name.clone()).or_default().push(d);
+        std::sync::Arc::make_mut(&mut self.defs).entry(d.name.clone()).or_default().push(d);
     }
 
     /// Replace the definitions published by this version. Save each removed
@@ -839,7 +842,8 @@ impl MacroTable {
         let prefix = format!("{mod_path}::");
         let names: std::collections::HashSet<_> = added.iter().map(|d| d.name.as_str()).collect();
         let mut removed = Vec::new();
-        self.defs.retain(|name, defs| {
+        let by_name = std::sync::Arc::make_mut(&mut self.defs);
+        by_name.retain(|name, defs| {
             if shared_path && !names.contains(name.as_str()) { return true; }
             let mut index = 0;
             defs.retain(|d| {
@@ -853,7 +857,7 @@ impl MacroTable {
         });
         let mut pushed = Vec::new();
         for d in added {
-            let defs = self.defs.entry(d.name.clone()).or_default();
+            let defs = by_name.entry(d.name.clone()).or_default();
             if !defs.iter().any(|old| std::sync::Arc::ptr_eq(old, &d)) {
                 defs.push(d.clone());
                 pushed.push(d);
@@ -867,14 +871,15 @@ impl MacroTable {
     }
 
     pub fn revert_file_defs(&mut self, removed: Vec<(usize, MacroRef)>, pushed: &[MacroRef]) {
+        let by_name = std::sync::Arc::make_mut(&mut self.defs);
         for d in pushed {
-            if let Some(defs) = self.defs.get_mut(&d.name) {
+            if let Some(defs) = by_name.get_mut(&d.name) {
                 defs.retain(|x| !std::sync::Arc::ptr_eq(d, x));
-                if defs.is_empty() { self.defs.remove(&d.name); }
+                if defs.is_empty() { by_name.remove(&d.name); }
             }
         }
         for (i, d) in removed {
-            let defs = self.defs.entry(d.name.clone()).or_default();
+            let defs = by_name.entry(d.name.clone()).or_default();
             defs.insert(i.min(defs.len()), d);
         }
         self.replay_snapshot.0.get_mut().unwrap().clear();
@@ -1058,7 +1063,7 @@ impl MacroTable {
                     None => break,
                 }
             }
-            let v = uses.entry(m.clone()).or_default();
+            let v = std::sync::Arc::make_mut(&mut uses).entry(m.clone()).or_default();
             for entry in entries {
                 let path = &entry.path;
                 let bind = (b != GLOB).then_some(b.as_str());
@@ -1489,7 +1494,7 @@ impl CrateScope {
         }
         // the root's `#[macro_export]` macros (the latest definition of each name)
         let mut exported = HashMap::default();
-        for (n, ds) in &table.defs {
+        for (n, ds) in table.defs.iter() {
             if let Some(d) = ds.iter().rev().find(|d| d.krate == krate_name(k) && d.exported) {
                 exported.insert(n.clone(), (d.clone(), ScopeVis::PUB));
             }
@@ -5489,6 +5494,24 @@ mod replay_tests {
             table.add_crate(name.into(), std::sync::Arc::new(cm));
         }
         table
+    }
+
+    #[test]
+    fn published_macro_snapshots_keep_their_definitions_and_imports() {
+        let mut table = macro_table();
+        table.push(definition("first", "one"));
+        let snapshot = table.clone();
+        assert!(std::sync::Arc::ptr_eq(&snapshot.defs, &table.defs));
+        table.push(definition("second", "two"));
+        assert_eq!(snapshot.defs["value"].len(), 1);
+        assert_eq!(table.defs["value"].len(), 2);
+
+        let mut app = snapshot.crates["app"].unresolved();
+        assert!(std::sync::Arc::ptr_eq(&snapshot.crates["app"].uses, &app.uses));
+        app.add_use(UseItem { module: "app".into(), path: vec!["first".into(), "value".into()],
+            bind: Some("selected".into()), vis: UseVis::Private });
+        assert_eq!(app.uses["app"].len(), 1);
+        assert!(snapshot.crates["app"].uses.is_empty());
     }
 
     #[test]

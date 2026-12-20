@@ -2,6 +2,254 @@
 
 use super::*;
 
+fn pool_roots(bridge: &crate::cache::pool_bind::Bridge, slot: Option<u32>, reader: &crate::codedb::CodeDbReader)
+    -> Result<crate::codedb::PoolRoots, String> {
+    let Some(slot) = slot else { return Ok(Default::default()); };
+    let arena = bridge.arena()?;
+    let symbol = bridge.symbol(slot).ok_or("unknown pool slot")?;
+    let key = arena.lookup(&symbol).ok_or("missing pool identity")?;
+    let Some((def, paths, shim)) = crate::cache::pool_bind::owner_paths(arena, key)? else { return Ok(Default::default()); };
+    let owner = DefId(reader.resolve(def).map_err(|e| format!("CodeDB pool owner: {e:?}"))?);
+    let mut files = Vec::new();
+    for path in paths {
+        let row = reader.resolve(&path).and_then(|id| reader.definition(id))
+            .map_err(|e| format!("CodeDB pool argument: {e:?}"))?.ok_or("missing CodeDB pool argument")?;
+        files.push(row.file);
+    }
+    files.sort_unstable();
+    files.dedup();
+    Ok(crate::codedb::PoolRoots { owner: Some(owner), argument_files: files, shim })
+}
+
+fn sparse_ids(gate: &std::sync::Arc<HydrateGate>, prog: &Program, runtime: &crate::codedb::DemandRuntime)
+    -> Result<crate::cache::pool_bind::FrontIds, String> {
+    let mut ids = crate::cache::pool_runtime::front_ids_for_program(gate, prog, crate::dirs::Anchors::current(&crate::std_dir()))?;
+    for (i, k) in ids.crates.iter_mut().enumerate() {
+        *k = runtime.logical(i as u32).ok_or("missing projected crate")?;
+    }
+    Ok(ids)
+}
+
+enum PoolInput<'a> { File(&'a str), Slots(&'a [u32]) }
+
+impl HydrateGate {
+    /// Resolve the actual launch symbol. Runtime slots, dictionary ordinals
+    /// and generation DefIds are three different number spaces.
+    pub fn stage_codedb_demand(self: &std::sync::Arc<Self>, front: &crate::codedb::DemandFront,
+        cancel: &AtomicBool) -> Result<PoolStage, String> {
+        let slot = match self.first_demand() { Some(HydrateDemand::Slot(id)) => Some(id), _ => None };
+        owner::forbid_in_publish("front", slot.unwrap_or(u32::MAX));
+        if owner::is_owner() { return Err("stage CodeDB demand on a worker".into()); }
+        let bridge = self.pool_bridge().ok_or("missing pool bridge")?;
+        let boot = &bridge.boot;
+        let root = front.reader().root();
+        let current = || -> Result<(), String> {
+            if cancel.load(Ordering::Acquire) { return Err("CodeDB demand cancelled".into()); }
+            if let Some(error) = self.failure_message() { return Err(error); }
+            let fence = boot.current.try_read().map_err(|_| "source edit in progress")?;
+            if root.seal != boot.launch.seal || root.source_sequence != boot.launch.source.sequence
+                || *fence != boot.launch.source || root.recipe.crates[root.recipe.root as usize].id.logical != boot.launch.root.0 {
+                return Err("CodeDB and running pool generations differ, restart required".into());
+            }
+            Ok(())
+        };
+        current()?;
+        let roots = pool_roots(bridge, slot, front.reader())?;
+        // A save can include watched files no crate compiles: nothing selects them.
+        let mut recorded = Vec::new();
+        for (path, _) in self.edits() {
+            if front.records(path)? { recorded.push(path.as_str()); }
+        }
+        let mut edits = recorded.into_iter();
+        let path = if slot.is_none() { edits.next() } else { None };
+        let (mut prog, mut types, runtime) = front.prepare_pool(path, roots, cancel)?;
+        for path in edits {
+            let selection = runtime.selection(Some(path), Default::default(), cancel)?;
+            runtime.extend(&mut prog, &mut types, selection, cancel)?;
+        }
+        let core = prog.crates.iter().position(|c| prog.syms.str(c.name) == "core").unwrap_or(0) as u32;
+        let ids = sparse_ids(self, &prog, &runtime)?;
+        let provided = Unit::prepare_provided(&mut prog, core);
+        current()?;
+        let mut stage = Unit::stage_pool_front_sparse(self, prog, types, core, provided, ids, slot.as_slice())?;
+        if let Some((_, FnKey::Inst(d, args))) = stage.resolved.rows.iter().find(|(id, _)| Some(*id) == slot) {
+            crate::lower::demand_instance(&stage.unit.prog, &stage.unit.tcx, *d, args)?;
+        }
+        stage.runtime = Some(runtime);
+        current()?;
+        Ok(stage)
+    }
+}
+
+impl Unit {
+    pub(crate) fn pool_reader(&self) -> Option<&crate::codedb::CodeDbReader> {
+        Some(self.hydrate.runtime.get()?.reader())
+    }
+
+    pub(crate) fn pool_logical(&self, krate: u32) -> Option<crate::cache::pool_identity::CrateLogicalId> {
+        self.hydrate.runtime.get()?.logical(krate)
+    }
+
+    pub(crate) fn pool_path(&self, d: DefId) -> Option<crate::cache::pool_identity::DefPathId> {
+        let logical = self.pool_logical(self.prog.def(d).krate)?;
+        crate::cache::pool_identity::DefPathId::of(&self.prog, logical, d, &crate::dirs::Anchors::current(&crate::std_dir())).ok()
+    }
+
+    pub(crate) fn advance_pool_types(&self) {
+        if let Some(runtime) = self.hydrate.runtime.get() { runtime.refresh(&self.prog, &self.tcx); }
+    }
+
+    /// Return the running source revision, appending its selected file
+    /// only when it is still missing. None: no crate compiles the file (its
+    /// cfg excludes it), so no running code reads it. The watcher pins the live Unit.
+    pub(crate) unsafe fn materialize_pool_file(up: *mut Unit, path: &str) -> Result<Option<u32>, String> {
+        let find = || {
+            let _read = front_read("CodeDB live source");
+            // SAFETY: the front read pins the current Program across the lookup.
+            let prog = unsafe { &*std::ptr::addr_of!((*up).prog) };
+            prog.current_source_files(|p| p == path).get(path).copied()
+        };
+        if let Some(id) = find() { return Ok(Some(id)); }
+        let gate = (*std::ptr::addr_of!((*up).hydrate)).clone();
+        if !gate.runtime.get().ok_or("pool has no demand runtime")?.records(path)? { return Ok(None); }
+        Self::materialize_pool(up, owner::Class::Program, PoolInput::File(path), &|| Ok::<_, String>(()))?;
+        find().map(Some).ok_or_else(|| format!("no running source for {path}"))
+    }
+
+    /// Only sparse launch slots can require CodeDB work at a compiler handoff.
+    pub(super) fn needs_pool_binding(&self, id: u32) -> bool {
+        self.hydrate.pool_bridge().is_some_and(|b| (id as usize) < b.slot_count())
+            && self.hydrate.is_ready() && !self.fns[id as usize].is_compiled()
+            && self.front.slot_keys.get(&id).is_none()
+    }
+
+    pub(super) unsafe fn demand_pool_slot(up: *mut Unit, slot: u32) -> Result<(), String> {
+        Self::materialize_pool_slots(up, owner::Class::Program, &[slot], &|| Ok(()))
+    }
+
+    pub(crate) const POOL_BIND_BATCH: usize = 16;
+
+    /// The caller pins the running Unit. Select the roots from the pinned
+    /// generation before requesting the owner, and retain the selection
+    /// across yields while waiting for the front's readers.
+    pub(crate) unsafe fn materialize_pool_slots<E: From<String>>(up: *mut Unit, class: owner::Class, slots: &[u32],
+        ready: &dyn Fn() -> Result<(), E>) -> Result<(), E> {
+        Self::materialize_pool(up, class, PoolInput::Slots(slots), ready)
+    }
+
+    unsafe fn materialize_pool<E: From<String>>(up: *mut Unit, class: owner::Class, input: PoolInput<'_>,
+        ready: &dyn Fn() -> Result<(), E>) -> Result<(), E> {
+        let (path, slots) = match input {
+            PoolInput::File(path) => (Some(path), &[][..]),
+            PoolInput::Slots(ids) => (None, ids),
+        };
+        owner::forbid_in_publish("front", slots.first().copied().unwrap_or(u32::MAX));
+        let gate = (*std::ptr::addr_of!((*up).hydrate)).clone();
+        let runtime = gate.runtime.get().ok_or_else(|| "pool has no demand runtime".to_owned())?;
+        let bridge = gate.pool_bridge().ok_or_else(|| "missing pool bridge".to_owned())?;
+        let current = *bridge.boot.current.try_read().map_err(|_| "source edit in progress".to_owned())?;
+        let cancel = pool_demand::cancellation(&gate).unwrap_or_default();
+        let ended = (*std::ptr::addr_of!((*up).code_ended)).clone();
+        let background = class == owner::Class::Background;
+        let stopped = || Self::pool_turn_stopped(&ended, class);
+        let check = || -> Result<(), String> {
+            if stopped() { return Err("CodeDB demand stopped during shutdown".into()); }
+            if cancel.load(Ordering::Acquire) { return Err("CodeDB demand cancelled".into()); }
+            Ok(())
+        };
+        let ready = || { ready()?; check().map_err(E::from) };
+        ready()?;
+        let mut roots = Vec::with_capacity(slots.len().max(1));
+        if path.is_some() { roots.push(Default::default()); }
+        for &slot in slots {
+            ready()?;
+            roots.push(pool_roots(bridge, Some(slot), runtime.reader())?);
+        }
+        let select = || runtime.select_batch(path, roots.iter().cloned(), &cancel, &ready);
+        let mut selection = Some(select()?);
+        while selection.is_some() {
+            ready()?;
+            if !runtime.selection_current(selection.as_ref().unwrap()) { selection = Some(select()?); }
+            let commit = || -> Result<(), String> {
+                check()?;
+                let yield_now = || owner::main_waiting() || owner::program_waiting() || stopped() || cancel.load(Ordering::Acquire);
+                if background && yield_now() { return Ok(()); }
+                let needed: Vec<_> = slots.iter().copied().filter(|id| (&*up).front.slot_keys.get(id).is_none()).collect();
+                if path.is_none() && needed.is_empty() {
+                    selection.take();
+                    return Ok(());
+                }
+                let _front = if background {
+                    let Some(write) = front_write_unless(2, &yield_now) else { return Ok(()) };
+                    if yield_now() { return Ok(()); }
+                    write
+                } else {
+                    let Some(write) = front_try_write() else { return Ok(()) };
+                    write
+                };
+                check()?;
+                // A racing append may have exposed more impls. Reselect off-owner.
+                if !runtime.selection_current(selection.as_ref().unwrap()) { return Ok(()); }
+                (&mut *up).extend_pool(&needed, selection.take().unwrap(), current)
+            };
+            // Exit can start after enqueue. Only unstarted turns can be
+            // withdrawn, and the selection stays pinned across retries.
+            if let Some(result) = owner::call_within(class, 10, commit) {
+                result?;
+                if !background && selection.is_some() {
+                    // Give readers a chance to release the front off-owner.
+                    let _waiting = crate::preempt::WriterWaiting::new();
+                    job_sleep(std::time::Duration::from_micros(200));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The owner holds front_write. Only advance the reverse directory
+    /// after preflight and the source fence have both succeeded.
+    fn extend_pool(&mut self, slots: &[u32], selection: crate::codedb::Selection,
+        current: relax_pool_wire::SourceFence) -> Result<(), String> {
+        let gate = self.hydrate.clone();
+        let runtime = gate.runtime.get().ok_or("pool has no demand runtime")?;
+        let bridge = gate.pool_bridge().ok_or("missing pool bridge")?;
+        let cancel = pool_demand::cancellation(&gate).unwrap_or_default();
+        if *bridge.boot.current.try_read().map_err(|_| "source edit in progress")? != current {
+            return Err("stale CodeDB selection".into());
+        }
+        // A refused edit can change the collection without publishing a
+        // source revision. Check the prefix before this append advances it.
+        let previous = self.sparse_bindings.take().filter(|index| index.current(current, self));
+        let first = self.prog.crates.len();
+        runtime.extend(&mut self.prog, &mut self.tcx, selection, &cancel)?;
+        if first < self.prog.crates.len() {
+            let added: Vec<_> = (first as u32..self.prog.crates.len() as u32).collect();
+            // SAFETY: the Program owner holds front_write, and these crates were just collected.
+            unsafe { self.bind_added_provided(&added); }
+            if let Some(cache) = self.cache.as_mut() {
+                let bound = self.provided.iter().map(|(k, p)| (*k, p.binding)).collect();
+                cache.extend_pool_tables(&self.prog, bound);
+            }
+        }
+        let mut index = match previous {
+            Some(mut index) => {
+                index.extend(&self.prog, runtime)?;
+                index
+            }
+            None => crate::cache::pool_bind::SparseBindings::new(sparse_ids(&gate, &self.prog, runtime)?, current),
+        };
+        let mut resolved = crate::zone_alloc::with_transient_job("CodeDB bind", self.session.runtime.burst_arena, || {
+            bridge.decode_sparse(self, &mut index, slots)
+        })?;
+        let plan = self.preflight_pool(&bridge.boot.storage, &resolved)?;
+        let fence = bridge.boot.current.try_read().map_err(|_| "source edit in progress")?;
+        if *fence != current || cancel.load(Ordering::Acquire) { return Err("stale CodeDB extension".into()); }
+        self.bind_pool(bridge, &mut resolved, plan);
+        self.sparse_bindings = Some(index);
+        Ok(())
+    }
+}
+
 /// The front end of a split compile (lock held): the slot's RIR exists already (an inline
 /// candidate) -> code generation only; else a preparation for optimize_rir.
 pub(super) enum Front {
@@ -9,17 +257,21 @@ pub(super) enum Front {
     Opt(Prep, u64),
 }
 
+/// A staged build keeps the emitter's mask. The cache supplies no new mask
+/// when it resolves a reachable slot from an existing record.
+pub(crate) type StagedCode = (Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, Option<u64>);
+
 /// Hot reload: builds a set of slots with the unit lock held only for their front ends (type
 /// check + lowering); optimisation and code generation run with the lock released, on up to
 /// `threads` threads, so program threads keep compiling and running meanwhile. Nothing is
 /// installed. The caller holds the unit lock (as it does on return). Slots in flight are marked
 /// (a program thread needing one waits for its build, as for pipelined compiles).
-pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads: usize) -> Vec<(u32, Result<(Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>), String>)> {
+pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads: usize) -> Vec<(u32, Result<StagedCode, String>)> {
     let census_unit = (&*up).front.census_id;
     let export_unit = (&*up).wasm_export_id;
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
-    let mut out: Vec<(u32, Result<(Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>), String>)> = Vec::new();
+    let mut out: Vec<(u32, Result<StagedCode, String>)> = Vec::new();
     // fronts, under the lock; each front's slots go in flight at once (no other thread starts
     // them meanwhile). A later front of this batch that inlines one of them does not wait for it
     // (wait_inflight skips BATCH_FLIGHT): its back end starts only after the last front.
@@ -38,13 +290,13 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
                 }
                 let u = &mut *up;
                 for &x in &slots {
-                    if !u.fns[x as usize].inflight.load(Ordering::Acquire) {
+                    if !u.fns[x as usize].is_inflight(Ordering::Acquire) {
                         begin_flight(up, id, owner::owner_tid(), &[x]);
                         flight.push(x);
                         BATCH_FLIGHT.with(|b| b.borrow_mut().push(x));
                     }
                 }
-                work.push((id, f, u.fns[id as usize].name.to_string(), loop_syms(u, id)));
+                work.push((id, f, u.fns[id as usize].name().to_string(), loop_syms(u, id)));
             }
             Err(e) => out.push((id, Err(e))),
         }
@@ -57,7 +309,7 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
     };
     // back ends, off the unit (on helper threads; the owner serves requests meanwhile)
     type Digest = Option<std::sync::Arc<crate::gate::CodeDigest>>;
-    type Built = (u32, Result<(Option<(std::sync::Arc<relax_backend::rir::Func>, Vec<(u32, usize)>, u64)>, Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, Digest), String>, Vec<Deferred>);
+    type Built = (u32, Result<(Option<(std::sync::Arc<relax_backend::rir::Func>, Vec<(u32, usize)>, u64)>, Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, u64, Digest), String>, Vec<Deferred>);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: relax_session::sync::Mutex<Vec<Built>> = relax_session::sync::Mutex::new(Vec::new());
     let work_cells: Vec<relax_session::sync::Mutex<Option<(u32, Front, String, Lc)>>> = work.into_iter().map(|w| relax_session::sync::Mutex::new(Some(w))).collect();
@@ -103,13 +355,13 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
                         let env = x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume, opt_regs: e.opt_regs && !rir.baseline, syms: e.syms, sym_class: e.sym_class, near: e.near };
                         let c = {
                             let _arena = crate::zone_alloc::job("ahead back end", session.runtime.burst_arena);
-                            copied_out(relax_codegen::native::compile(options, &cg, &env)?)
+                            copied_out(compile_for_slots(options, &cg, &env, None)?)
                         };
                         note_frame(id, c.frame_size, slot_bytes(&cg), false);
                         dump_o1(&cg, &c);
                         // (live sessions: the digest of what this code was built from goes with it)
                         let digest = crate::gate::keeping().then(|| crate::gate::of_func(&rir));
-                        Ok((opt, c.code, c.pc_map, c.relocs, digest))
+                        Ok((opt, c.code, c.pc_map, c.relocs, c.used_features, digest))
                     }));
                     let r = match r {
                         Ok(r) => r,
@@ -132,20 +384,20 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
             match rr {
                 Ok((f, inl)) => {
                     let x = &(&*up).fns[c as usize];
-                    if x.rir.as_ref().map_or(true, |r| upgrade_replaces(r, &f) && !x.building) {
+                    if x.meta().rir.as_ref().map_or(true, |r| upgrade_replaces(r, &f) && !x.is_building()) {
                         store_rir(up, c, f, inl, 0, RIR_BESIDE);
                     }
                 }
                 Err(e) => {
                     (&mut *up).reload_errors.insert(c);
-                    (&mut *up).fns[c as usize].build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e.as_str())));
+                    (&mut *up).fns[c as usize].meta_mut().build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e.as_str())));
                 },
             }
         }
         match r {
-            Ok((opt, code, map, relocs, digest)) => {
+            Ok((opt, code, map, relocs, used_features, digest)) => {
                 if let Some((f, inl, ns)) = opt {
-                    if (&*up).fns[id as usize].rir.is_none() {
+                    if (&*up).fns[id as usize].meta().rir.is_none() {
                         let f = std::sync::Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone());
                         store_rir(up, id, f, inl, ns, RIR_OWN);
                     }
@@ -154,7 +406,7 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
                     let u = &mut *up;
                     crate::zone_alloc::kept_with(|| u.built_digests.insert(id, d));
                 }
-                out.push((id, Ok((code, map, relocs))));
+                out.push((id, Ok((code, map, relocs, Some(used_features)))));
             }
             Err(e) => out.push((id, Err(e))),
         }
@@ -169,23 +421,23 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
 /// would make again (calls to twins, missing disjoint-index checks) and sandbox twins are upgraded
 /// here as before.
 pub(super) unsafe fn split_upgrade(up: *mut Unit, id: u32) -> Option<Prep> {
-    if matches!((&*up).fns[id as usize].key, FnKey::Ctfe(_)) { return None; }
+    if matches!(*(&*up).fns[id as usize].key(), FnKey::Ctfe(_)) { return None; }
     (&mut *up).check_before_lowering(id);
     if !(&*up).refresh_verified(id) {
         return None;
     }
     let u = &*up;
     let f = &u.fns[id as usize];
-    let r = f.rir.as_ref()?;
-    if !upgradable(r) || f.building || f.inflight.load(Ordering::Acquire) || f.build_err.is_some() {
+    let r = f.meta().rir.as_ref()?;
+    if !upgradable(r) || f.is_building() || f.is_inflight(Ordering::Acquire) || f.meta().build_err.is_some() {
         return None;
     }
-    if r.plain_calls || !f.d3_lowered.load(Ordering::Relaxed) && u.disjoint_checks(id).is_some() || matches!(f.key, FnKey::Sandbox(_)) {
+    if r.plain_calls || !f.is_d3_lowered(Ordering::Relaxed) && u.disjoint_checks(id).is_some() || matches!(*f.key(), FnKey::Sandbox(_)) {
         let _ = build_rir_mode(up, id, RirMode::Normal);
         return None;
     }
     // from the lowering the baseline RIR kept (none kept: lowered again)
-    let lowered = f.lowering.as_deref().cloned();
+    let lowered = f.meta().lowering.as_deref().cloned();
     begin_build(up, id).ok()?;
     let depth0 = BUILD_STACK.try_with(|s| s.borrow().len()).unwrap_or(0);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_rir_from(up, id, true, lowered, RirMode::Normal)));
@@ -211,7 +463,7 @@ pub(super) unsafe fn split_normal(up: *mut Unit, id: u32) -> Option<Prep> {
         return None;
     }
     let f = &(&*up).fns[id as usize];
-    if !needs_normal(f) || f.building || f.inflight.load(Ordering::Acquire) || f.build_err.is_some() || matches!(f.key, FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
+    if !needs_normal(f) || f.is_building() || f.is_inflight(Ordering::Acquire) || f.meta().build_err.is_some() || matches!(*f.key(), FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
         return None;
     }
     begin_build(up, id).ok()?;
@@ -242,22 +494,23 @@ pub(super) unsafe fn split_front(up: *mut Unit, id: u32) -> Result<Front, String
 }
 
 pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Result<Front, String> {
-    if matches!((&*up).fns[id as usize].key, FnKey::Ctfe(_)) {
+    if matches!(*(&*up).fns[id as usize].key(), FnKey::Ctfe(_)) {
         return Err("constant-evaluation twins must be built on the owner thread".into());
     }
+    (&mut *up).check_before_lowering(id);
     {
         let u = &mut *up;
-        if let Some(r) = &u.fns[id as usize].rir {
+        if let Some(r) = &u.fns[id as usize].meta().rir {
             return Ok(Front::Codegen(r.clone()));
         }
-        if let Some(e) = &u.fns[id as usize].build_err {
+        if let Some(e) = &u.fns[id as usize].meta().build_err {
             return Err(e.to_string());
         }
     }
-    if let Some(r) = &(&*up).fns[id as usize].rir {
+    if let Some(r) = &(&*up).fns[id as usize].meta().rir {
         return Ok(Front::Codegen(r.clone()));
     }
-    if let Some(e) = &(&*up).fns[id as usize].build_err {
+    if let Some(e) = &(&*up).fns[id as usize].meta().build_err {
         return Err(e.to_string());
     }
     begin_build(up, id)?;
@@ -280,7 +533,7 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
     let dt = cpu_ns() - t0;
     let nested = child_pop(dt);
     let u = &mut *up;
-    u.fns[id as usize].build_ns = dt.saturating_sub(nested);
+    u.fns[id as usize].meta_mut().build_ns = dt.saturating_sub(nested);
     end_build(up, id);
     let u = &mut *up;
     match r {
@@ -292,10 +545,18 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
             Err(if let Some(fatal) = p.downcast_ref::<crate::infer::diagnostics::FatalError>() {
                 positioned_fatal(u, id, &fatal.0)
             } else {
-                build_failure(up, id, format!("internal compiler error in {}: {}{}", u.fns[id as usize].name, msg, ice_location()))
+                build_failure(up, id, format!("internal compiler error in {}: {}{}", u.fns[id as usize].name(), msg, ice_location()))
             })
         }
     }
+}
+
+/// The build keeps its origin across the owner round trips and first present.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitKind {
+    Demand,
+    Spec,
+    Startup,
 }
 
 /// A split compile's back end: inlining, optimisation and code generation of a front's result.
@@ -304,7 +565,7 @@ pub(super) unsafe fn split_front_as(up: *mut Unit, id: u32, mode: RirMode) -> Re
 pub(crate) struct BackWork {
     pub(super) id: u32,
     pub(super) capture_unit: usize,
-    pub(super) spec: bool,
+    kind: SplitKind,
     pub(super) front: Front,
     /// the slot and its deferred inline candidates, in flight until the finish
     pub(super) slots: Vec<u32>,
@@ -320,16 +581,18 @@ pub(crate) struct BackWork {
     pub(super) w1: u64,
     /// the back-end memo may answer it (bmemo::worthy)
     pub(super) memo: bool,
+    /// Only key-based records consume a file-local PC section. Pool capture takes the rows.
+    record_pc: bool,
 }
 
 /// What a back end made, for its finish (a unit call).
 pub(crate) struct BackDone {
     pub(super) id: u32,
-    pub(super) spec: bool,
+    kind: SplitKind,
     pub(super) slots: Vec<u32>,
     pub(super) epoch: u64,
     /// (its record's pc map section is made here too: crate::cache::pc_section)
-    pub(super) built: Result<(Option<(std::sync::Arc<relax_backend::rir::Func>, Vec<(u32, usize)>, u64)>, Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, u64, crate::cache::PcSection), String>,
+    pub(super) built: Result<(Option<(std::sync::Arc<relax_backend::rir::Func>, Vec<(u32, usize)>, u64)>, Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>, u64, u64, Option<crate::cache::PcSection>), String>,
     pub(super) done: Vec<Deferred>,
 }
 
@@ -355,20 +618,20 @@ pub(crate) enum LinkCached {
 /// (owner) The code a disk-cache lookup of slot `id` just returned, left for the slot's first call
 /// as run-ahead O3 leaves it (LinkedAhead: what a link does to the tiering waits for that call),
 /// and counted (AO_CACHED). `split_begin`'s and `link_cached_ahead_on_owner`'s.
-pub(super) unsafe fn store_linked_ahead_spec(up: *mut Unit, id: u32, code: Vec<u8>, map: Vec<(u32, u64)>, crelocs: Vec<relax_backend::rir::RelocAt>) {
+pub(super) unsafe fn store_linked_ahead_spec(up: *mut Unit, id: u32, code: Vec<u8>, map: PcMap, crelocs: Vec<relax_backend::rir::RelocAt>) {
     let u = &mut *up;
     let Some(c) = u.cache.as_mut() else { return };
     let (digest, o2, provisional) = (c.last_digest.take(), std::mem::take(&mut c.last_o2), c.last_provisional.take());
     let callees = std::mem::take(&mut c.last_callees);
     let kept = std::mem::take(&mut c.last_kept);
     let tier1 = c.last_tier1.take().map(|inlined| (inlined, kept));
-    if u.fns[id as usize].spec.is_none() {
+    if u.fns[id as usize].meta().spec.is_none() {
         u.reload_specs.insert(id);
-        let mut sc = SpecCode::new(&code, &map, &crelocs, false);
+        let mut sc = SpecCode::linked(&code, map, &crelocs);
         sc.digest = digest;
         sc.deferred = Some(crate::zone_alloc::slots_with(|| Box::new(LinkedAhead { callees, tier1, o2, provisional })));
-        u.fns[id as usize].spec = Some(sc);
-        u.fns[id as usize].spec_state = 1;
+        u.fns[id as usize].meta_mut().spec = Some(sc);
+        u.fns[id as usize].meta_mut().spec_state = 1;
         u.exec_note(id, crate::exec_profile::SPEC);
         let session = crate::jit::unit_session(up);
         note_spec_built(&session.options, &*up, id);
@@ -378,15 +641,15 @@ pub(super) unsafe fn store_linked_ahead_spec(up: *mut Unit, id: u32, code: Vec<u
 
 /// A speculative lookup either returns code to stage or installs a stored alias on the
 /// owner. Both callers check the slot after lookup since a relocation may also install it.
-unsafe fn spec_cache_lookup(up: *mut Unit, id: u32) -> Option<crate::cache::LinkedCode> {
+unsafe fn spec_cache_lookup(up: *mut Unit, id: u32) -> Option<crate::cache::LinkedCode<PcMap>> {
     let t0 = wall_ns();
-    let code = cache_lookup(up, id);
-    let installed = (&*up).fns[id as usize].compiled;
+    let code = cache_lookup_checked(up, id, None).map(|(text, pc, relocs)| (text.bytes.into_owned(), pc, relocs));
+    let installed = (&*up).fns[id as usize].is_compiled();
     let hit = if code.is_some() {
         !installed
     } else {
         let alias = (&mut *up).cache.as_mut().and_then(|c| c.last_alias.take()).filter(|a| a.0 == id);
-        alias.is_some_and(|(_, p, deps)| !installed && cached_alias(up, id, p, deps).is_some())
+        alias.is_some_and(|(_, p, deps)| !installed && cached_alias(up, id, p, deps, None).is_some())
     };
     if hit {
         if let Some(c) = (&mut *up).cache.as_mut() {
@@ -406,7 +669,7 @@ pub(crate) unsafe fn link_cached_ahead_on_owner(up: *mut Unit, id: u32) -> LinkC
     {
         let u = &*up;
         let f = &u.fns[id as usize];
-        if f.compiled || f.spec.is_some() {
+        if f.is_compiled() || f.meta().spec.is_some() {
             return LinkCached::AlreadyDone;
         }
         let Some(c) = u.cache.as_ref() else { return LinkCached::Missed };
@@ -415,7 +678,7 @@ pub(crate) unsafe fn link_cached_ahead_on_owner(up: *mut Unit, id: u32) -> LinkC
         }
     }
     let r = spec_cache_lookup(up, id);
-    if (&*up).fns[id as usize].compiled {
+    if (&*up).fns[id as usize].is_compiled() {
         return LinkCached::AlreadyDone;
     }
     let Some((code, map, crelocs)) = r else { return LinkCached::Missed };
@@ -427,14 +690,19 @@ pub(crate) unsafe fn link_cached_ahead_on_owner(up: *mut Unit, id: u32) -> LinkC
 /// speculative build, then type check + lower (+ inline candidates' fronts); the slot and its
 /// deferred candidates are in flight until `split_finish`.
 pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
+    split_begin_as(up, id, if spec { SplitKind::Spec } else { SplitKind::Demand })
+}
+
+unsafe fn split_begin_as(up: *mut Unit, id: u32, kind: SplitKind) -> Begin {
+    let spec = kind != SplitKind::Demand;
     let _why = why_compile(&*up, id);
     cost_name(up, id);
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
     // the disk cache first (unit lock held): a speculative build of a cached fn only links it
-    if spec {
+    if kind == SplitKind::Spec {
         let r = spec_cache_lookup(up, id);
-        if (&*up).fns[id as usize].compiled { return Begin::Done(Split::Spec); }
+        if (&*up).fns[id as usize].is_compiled() { return Begin::Done(Split::Spec); }
         let ahead = r.is_some() && ahead_o3_builds_first_code(up, id) && !(&*up).cache.as_ref().is_some_and(|c| matches!(c.mode, crate::cache::Mode::Verify));
         if ahead {
             if let Some((code, map, crelocs)) = r {
@@ -453,7 +721,7 @@ pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
             }
             linked_provisional(up, id);
             let u = &mut *up;
-            if !u.fns[id as usize].compiled && u.fns[id as usize].spec.is_none() {
+            if !u.fns[id as usize].is_compiled() && u.fns[id as usize].meta().spec.is_none() {
                 // cached O3 code: no call counter once installed, inlined slots know it
                 if let Some(inl) = &t1 {
                     cached_tier1(up, id, inl, &kept);
@@ -464,25 +732,24 @@ pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
                 // is installed now, as its first call would: that call then finds it ready instead
                 // of installing it on the UI thread (JITLOOP-B: an app's warm Play installed
                 // ~24k staged links there, 1.2 s of UI blocks)
-                if u.fns[id as usize].baseline_hint.load(Ordering::Relaxed) {
+                if u.fns[id as usize].is_baseline_hint(Ordering::Relaxed) {
                     u.exec_note(id, crate::exec_profile::SPEC);
-                    install_compiled(up, id, &code, map, &crelocs, false, None);
-                    note_linked_digest(up, id, digest);
+                    install_spec(up, id, code, SpecMap::Linked(map), crelocs, digest, None);
                     let u = &mut *up;
-                    let d = u.fns[id as usize].spec_depth;
+                    let d = u.fns[id as usize].meta().spec_depth;
                     spec_enqueue_cached(up, &callees, d);
                     return Begin::Done(Split::Spec);
                 }
                 u.reload_specs.insert(id);
-                let mut sc = SpecCode::new(&code, &map, &crelocs, false);
+                let mut sc = SpecCode::linked(&code, map, &crelocs);
                 sc.digest = digest;
-                u.fns[id as usize].spec = Some(sc);
-                u.fns[id as usize].spec_state = 1;
+                u.fns[id as usize].meta_mut().spec = Some(sc);
+                u.fns[id as usize].meta_mut().spec_state = 1;
                 u.exec_note(id, crate::exec_profile::SPEC);
                 note_spec_built(options, &*up, id);
             }
             let u = &mut *up;
-            let d = u.fns[id as usize].spec_depth;
+            let d = u.fns[id as usize].meta().spec_depth;
             spec_enqueue_cached(up, &callees, d);
             return Begin::Done(Split::Spec);
         }
@@ -500,14 +767,24 @@ pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
         Err(e) => return Begin::Done(Split::Failed(e)),
     };
     let mut slots = vec![id];
+    if let Front::Codegen(rir) = &front {
+        if !spec && cold_start_front(&(&*up).front) {
+            SPEC_OUTCOMES[1].fetch_add(1, Ordering::Relaxed);
+            startup_calls(&mut *up, id, rir, &[]);
+        }
+    }
     if let Front::Opt(p, _) = &front {
         deferred_slots(p, &mut slots);
         // the callees go to the speculative workers now, not after this back end: the ones
         // O1 will inline (ready or deferred candidates) are left out
         let mut skip: Vec<u32> = p.callees.iter().map(|x| x.0).collect();
         skip.extend(p.deferred.iter().map(|x| x.0));
-        let depth = if spec { (&*up).fns[id as usize].spec_depth } else { 0 };
-        if !pipelined() || !defer_startup_root(up, id, depth) {
+        let depth = if spec { (&*up).fns[id as usize].meta().spec_depth } else { 0 };
+        if !spec && cold_start_front(&(&*up).front) {
+            // Only a demanded caller starts its callees. Its eventual install
+            // records the root for the post-present policy.
+            startup_calls(&mut *up, id, &p.func, &skip);
+        } else if kind != SplitKind::Startup && (!pipelined() || !defer_startup_root(up, id, depth)) {
             let _ph = rt_ph(1);
             if !(spec && ahead_o3_builds_first_code(up, id)) {
                 spec_enqueue_calls(up, id, &p.func, &skip, depth);
@@ -520,12 +797,11 @@ pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
         0 => owner::owner_tid(),
         requester => requester,
     };
-    begin_flight(up, id, holder, &slots);
     let u = &mut *up;
     let e = &u.env;
     let env = x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume, opt_regs: !TIER1_ENABLED.load(Ordering::Relaxed), syms: e.syms, sym_class: e.sym_class, near: e.near };
     let (fold, rotate) = (u.opt.fold, u.opt.layout);
-    let name = u.fns[id as usize].name.to_string();
+    let name = u.fns[id as usize].name().to_string();
     let w1 = wall_ns();
     SPLIT_NS[k].fetch_add(w1 - w0, Ordering::Relaxed);
     if !spec {
@@ -536,8 +812,16 @@ pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
         });
     }
     let lc = loop_syms(u, id);
-    let memo = bmemo::worthy(&*up, id);
-    Begin::Back(BackWork { id, capture_unit: u.wasm_export_id, spec, front, slots, epoch, env, fold, rotate, lc, session, name, w1, memo })
+    let memo = bmemo::worthy(u, id);
+    let record_pc = u.cache.as_ref().is_some_and(|c| c.mode != crate::cache::Mode::ReadOnly
+        && (c.pool_backend() == crate::cache::PoolBackendMode::LegacyV1 || !u.immutable_dispatch())
+        && u.fns[id as usize].patch_gen() == 0 && !c.is_linked(id));
+    let capture_unit = u.wasm_export_id;
+    // Finish any queries and allocations before marking the slots in flight.
+    if !reserve_flight(up, id, holder, &slots, kind) {
+        std::panic::resume_unwind(Box::new(crate::preempt::PublishBail { what: "demand", slots: Vec::new(), builds: Vec::new(), flight: None }));
+    }
+    Begin::Back(BackWork { id, capture_unit, kind, front, slots, epoch, env, fold, rotate, lc, session, name, w1, memo, record_pc })
 }
 
 impl BackWork {
@@ -569,10 +853,11 @@ impl BackWork {
             }
             BACK_ENDS_HELD.fetch_sub(1, Ordering::SeqCst);
         }
-        let BackWork { id, capture_unit, spec, front, slots, epoch, env, fold, rotate, lc, session, name, w1, memo: worthy } = self;
+        let BackWork { id, capture_unit, kind, mut front, slots, epoch, env, fold, rotate, lc, session, name, w1, memo: worthy, record_pc } = self;
+        let spec = kind != SplitKind::Demand;
         let options = &session.options;
         let runtime = &session.runtime;
-        let done_out: relax_session::sync::Mutex<Vec<Deferred>> = relax_session::sync::Mutex::new(Vec::new());
+        let mut done_out = Vec::new();
         let tm = !spec && main_compile_log();
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
             let t0 = cpu_ns();
@@ -581,37 +866,39 @@ impl BackWork {
             // the back-end memo (bmemo.rs): an earlier back end over the same preparation up to
             // slot names made this code; a miss keeps what the back end got for its entry
             let mut memo = None;
-            if let Front::Opt(p, _) = &front {
+            if let Front::Opt(p, _) = &mut front {
                 if worthy && bmemo::on(options) {
                     let a = now();
                     let k = bmemo::key(id, p, (fold, rotate, env.opt_regs, lc.is_some(), epoch));
                     let b = now();
                     let hit = bmemo::lookup(&k, p, lc.map(|x| x.0));
                     let c = now();
+                    bmemo::STATS[4].fetch_add(cpu_ns() - t0, Ordering::Relaxed);
                     bt[0] += b - a;
                     bt[1] += c - b;
-                    if let Some((opt, code, map, relocs, cg_ns, mut done, frame)) = hit {
-                        // (the memo's copies carry no lowering: a baseline body gets this
-                        // preparation's own, the input of its upgrade)
-                        let opt = opt.map(|(f, inl, ns)| (std::sync::Arc::new(relax_backend::rir::Func { lowering: p.func.lowering.clone(), ..std::sync::Arc::unwrap_or_clone(f) }), inl, ns));
-                        for (c, r) in &mut done {
-                            if let (Ok((f, _)), Some(q)) = (r, p.deferred.iter().find(|d| d.0 == *c)) {
-                                f.lowering = q.2.func.lowering.clone();
+                    if let Some((opt, code, map, relocs, used_features, cg_ns, done, frame)) = hit {
+                        let Front::Opt(p, _) = front else { unreachable!() };
+                        let opt = opt.map(|o| o.resolve(p.func));
+                        if relax_backend::rir::verify_passes_on() {
+                            if let Some((f, ..)) = &opt { verify_pass(f, "backend memo"); }
+                            for (_, result) in &done {
+                                if let Ok((f, _)) = result { verify_pass(f, "deferred memo"); }
                             }
                         }
-                        *done_out.lock().unwrap() = done;
+                        done_out = done;
                         note_frame(id, frame.0, frame.1, false);
                         if !spec {
                             main_rec(|r| if r.how == 4 { r.how = 6 });
                         }
                         let b2 = now();
-                        let pc = crate::cache::pc_section(&map);
+                        bmemo::STATS[7 + usize::from(record_pc)].fetch_add(1, Ordering::Relaxed);
+                        let pc = record_pc.then(|| crate::cache::pc_section(&map));
                         if tm {
                             bt[2] += b2 - c;
                             bt[6] += now() - b2;
                             main_rec(|r| for i in 0..7 { r.back[i] += bt[i] });
                         }
-                        return Ok((opt, code, map, relocs, cg_ns, pc));
+                        return Ok((opt, code, map, relocs, used_features, cg_ns, pc));
                     }
                     let a = now();
                     memo = Some((k, bmemo::SPrep::of(p)));
@@ -620,7 +907,7 @@ impl BackWork {
             } else {
                 bmemo::STATS[5].fetch_add(1, Ordering::Relaxed);
             }
-            let (rir, opt) = match front {
+            let (rir, optimized) = match front {
                 Front::Codegen(r) => (r, None),
                 Front::Opt(p, prep_ns) => {
                     let mut done: Vec<Deferred> = Vec::new();
@@ -629,11 +916,11 @@ impl BackWork {
                         main_rec(|r| r.insts[0] += n);
                     }
                     let r = optimize_tree(options, id, p, &mut done);
-                    *done_out.lock().unwrap() = done;
+                    done_out = done;
                     let (f, inl) = r?;
                     let f = std::sync::Arc::new(f);
                     let ns = cpu_ns() - t0 + prep_ns;
-                    (f.clone(), Some((f, inl, ns)))
+                    (f, Some((inl, ns)))
                 }
             };
             let t1 = cpu_ns();
@@ -646,7 +933,7 @@ impl BackWork {
             let mps = crate::memstat::peak_start();
             let c = crate::memstat::tagged(crate::memstat::Tag::Codegen, || {
                 let _arena = crate::zone_alloc::job("back-end job", runtime.burst_arena);
-                relax_codegen::native::compile(options, &cg, &env).map(copied_out)
+                compile_for_slots(options, &cg, &env, None).map(copied_out)
             });
             crate::memstat::note_big("codegen", &cg.name, mps, || cg_shape(&cg));
             compile_watch(None);
@@ -669,18 +956,22 @@ impl BackWork {
                     r.insts[1] += n;
                 });
             }
+            drop(cg);
+            let mut opt = optimized.map(|(inl, ns)| (rir, inl, ns));
             let a = now();
             if let Some((k, prep)) = memo {
-                bmemo::store(k, prep, &opt, &c.code, &c.pc_map, &c.relocs, t2 - t1, &done_out.lock().unwrap(), frame, t2 - t0, lc.map(|x| x.0));
+                let done = std::mem::take(&mut done_out);
+                bmemo::store(k, prep, &mut opt, &c.code, &c.pc_map, &c.relocs, c.used_features, t2 - t1, &done, frame, t2 - t0, lc.map(|x| x.0));
+                done_out = done;
             }
             let b = now();
-            let pc = crate::cache::pc_section(&c.pc_map);
+            let pc = record_pc.then(|| crate::cache::pc_section(&c.pc_map));
             if tm {
                 bt[5] += b - a;
                 bt[6] += now() - b;
                 main_rec(|r| for i in 0..7 { r.back[i] += bt[i] });
             }
-            Ok((opt, c.code, c.pc_map, c.relocs, t2 - t1, pc))
+            Ok((opt, c.code, c.pc_map, c.relocs, c.used_features, t2 - t1, pc))
         }));
         let w2 = wall_ns();
         SPLIT_NS[if spec { 5 } else { 1 }].fetch_add(w2 - w1, Ordering::Relaxed);
@@ -694,7 +985,7 @@ impl BackWork {
                 Err(if let Some(fatal) = p.downcast_ref::<crate::infer::diagnostics::FatalError>() { fatal.0.clone() } else { format!("internal compiler error in {}: {}", name, msg) })
             }
         };
-        BackDone { id, spec, slots, epoch, built, done: done_out.into_inner().unwrap_or_default() }
+        BackDone { id, kind, slots, epoch, built, done: done_out }
     }
 }
 
@@ -703,7 +994,8 @@ impl BackWork {
 /// speculative). Restart: a live patch landed while the back end ran (build again from the new
 /// source). Never runs a front.
 pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut FlightGuard) -> Split {
-    let BackDone { id, spec, slots, epoch, built, done } = d;
+    let BackDone { id, kind, slots, epoch, built, done } = d;
+    let spec = kind != SplitKind::Demand;
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
     let _cost_install = relax_codegen::fncost::phase(6);
@@ -724,13 +1016,13 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
             match r {
                 Ok((f, inl)) => {
                     let x = &(&*up).fns[c as usize];
-                    if x.rir.as_ref().map_or(true, |r| upgrade_replaces(r, &f) && !x.building) {
+                    if x.meta().rir.as_ref().map_or(true, |r| upgrade_replaces(r, &f) && !x.is_building()) {
                         store_rir(up, c, f, inl, 0, RIR_BESIDE);
                     }
                 }
                 Err(e) => {
                     (&mut *up).reload_errors.insert(c);
-                    (&mut *up).fns[c as usize].build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e.as_str())));
+                    (&mut *up).fns[c as usize].meta_mut().build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e.as_str())));
                 },
             }
         }
@@ -743,10 +1035,10 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
         return if spec { Split::Spec } else { Split::Restart };
     }
     match built {
-        Ok((opt, code, map, relocs, cg_ns, pc)) => {
+        Ok((opt, code, map, relocs, used_features, cg_ns, pc)) => {
             let u = &mut *up;
             if let Some((f, inl, ns)) = opt {
-                if u.fns[id as usize].rir.is_none() {
+                if u.fns[id as usize].meta().rir.is_none() {
                     let _ph = rt_ph(3);
                     let f = std::sync::Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone());
                     store_rir(up, id, f, inl, ns, RIR_OWN);
@@ -755,8 +1047,8 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
             lap(1);
             let u = &mut *up;
             u.stats.codegen_ns += cg_ns;
-            u.fns[id as usize].cg_ns = cg_ns;
-            if u.fns[id as usize].compiled {
+            u.fns[id as usize].meta_mut().cg_ns = cg_ns;
+            if u.fns[id as usize].is_compiled() {
                 // built meanwhile by a nested compile: that code stays
                 return if spec { Split::Spec } else { Split::Installed(u.fns[id as usize].code) };
             }
@@ -765,18 +1057,21 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
                 SPEC_FNS.fetch_add(1, Ordering::Relaxed);
             }
             COMPILED_FNS.fetch_add(1, Ordering::Relaxed);
+            if !u.aux { jit_obs().inc_fns_compiled(1); }
             crate::boot_stats::fn_installed(id, u.aux, code.len());
             if spec {
-                // a speculative build is valid code whether or not it gets called: its record now,
-                // encoded in the record batches as every install's is (a marked slot's too: its
-                // O2 build replaces the entry, install_compiled)
+                // The slot owns the staged copy. Move the original buffers into
+                // the pending cache record, which may outlive that slot's code.
+                let f = &u.fns[id as usize];
+                let staged = f.meta().spec.is_none().then(|| SpecCode::fresh(&code, &map, &relocs, used_features, f));
                 let ahead = ahead_o3_builds_first_code(up, id);
+                let startup = kind == SplitKind::Startup;
                 let mut held = None;
                 if let Some(c) = u.cache.take() {
-                    let p = c.defer_record(u, id, &code, &relocs, &map, Some(pc));
+                    let p = c.defer_record(u, id, code, relocs, map, used_features, pc);
                     u.cache = Some(c);
                     if let Some(p) = p {
-                        if ahead {
+                        if ahead || startup {
                             held = Some(crate::zone_alloc::slots_with(|| std::sync::Arc::new(p)));
                         } else {
                             u.defer_cache_record(p);
@@ -784,24 +1079,22 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
                     }
                 }
                 let u = &mut *up;
-                if u.fns[id as usize].spec.is_none() {
+                if let Some(mut sc) = staged {
                     u.reload_specs.insert(id);
-                    let baseline = u.fns[id as usize].rir.as_ref().is_some_and(|r| r.baseline);
-                    let mut sc = SpecCode::new(&code, &map, &relocs, true);
-                    sc.baseline = baseline;
                     sc.held = held;
-                    u.fns[id as usize].spec = Some(sc);
-                    u.fns[id as usize].spec_state = 1;
+                    u.fns[id as usize].meta_mut().spec = Some(sc);
+                    u.fns[id as usize].meta_mut().spec_state = 1;
+                    if startup && cold_start_front(&u.front) { startup_spec_staged(id); }
                     u.exec_note(id, crate::exec_profile::SPEC);
                     note_spec_built(options, &*up, id);
-                    let d = u.fns[id as usize].spec_depth;
-                    if !ahead {
+                    let d = u.fns[id as usize].meta().spec_depth;
+                    if !ahead && !startup {
                         spec_enqueue(up, id, d);
                     }
                 }
                 Split::Spec
             } else {
-                let a = install_compiled_owned(up, id, code.into(), map, relocs.into(), true, Some(pc));
+                let a = install_compiled_owned(up, id, code.into(), map, relocs.into(), Some(used_features), pc);
                 lap(2);
                 Split::Installed(a)
             }
@@ -811,6 +1104,31 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut Flight
         Err(_) if spec => Split::Spec,
         Err(e) => Split::Installed(install_error(up, id, &e)),
     }
+}
+
+thread_local! {
+    static STARTUP_JOB: std::cell::Cell<Option<(usize, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Keep run_spec's normal lifetime and error guards. Only this worker's
+/// matching request uses the startup policy, even if its check crosses present.
+pub(super) fn with_startup_spec<R>(unit: usize, id: u32, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(usize, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { STARTUP_JOB.set(self.0); }
+    }
+    let _restore = Restore(STARTUP_JOB.replace(Some((unit, id))));
+    let _no_init = WantConsts(WANT_CONSTS.with(|w| w.replace(false)));
+    work()
+}
+
+pub(super) fn startup_spec_job(unit: usize, id: u32) -> bool {
+    STARTUP_JOB.get() == Some((unit, id))
+}
+
+/// Includes inline candidates of the current speculative preparation.
+pub(super) fn in_startup_spec(u: &Unit) -> bool {
+    STARTUP_JOB.get().is_some_and(|(unit, _)| unit == u as *const Unit as usize)
 }
 
 /// A speculative build of slot `id` driven from a background thread (rules I-PUB, I-PURE): its
@@ -824,32 +1142,93 @@ pub(super) unsafe fn spec_build(up: *mut Unit, id: u32) -> bool {
     SPEC_BACK_RAN.with(|b| b.set(false));
     let fresh = |up: *mut Unit| {
         let f = &(&*up).fns[id as usize];
-        if f.building { SEED_RECURSIVE_SKIPPED.fetch_add(1, Ordering::Relaxed); }
-        !SPEC_STOP.load(Ordering::SeqCst) && !(f.compiled || f.spec.is_some() || f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some())
+        if f.is_building() { SEED_RECURSIVE_SKIPPED.fetch_add(1, Ordering::Relaxed); }
+        !SPEC_STOP.load(Ordering::SeqCst) && !(f.is_compiled() || f.meta().spec.is_some() || f.is_inflight(Ordering::Acquire) || f.is_building() || f.meta().build_err.is_some())
     };
     // a slot with a stored code entry links it (split_begin looks the disk cache up first): its
     // type check and lowering are not made ahead. One whose entry no longer links (a dependency
     // was edited) needs its front in the take, which bails for it (take_prefronted).
-    let Some((front, stored)) = owner::publish(|| fresh(up).then(|| {
-        let u = &mut *up;
-        let stored = u.has_stored_entry(id) || u.cache.as_ref().is_some_and(|c| c.has_stored_alias(u, id));
-        (u.front.clone(), stored)
-    })) else { return true };
-    if !stored {
-        prefront_slot(&front, id);
-    }
-    let b = take_prefronted(&front, None, || {
-        if !fresh(up) {
+    let startup = startup_spec_job(up as usize, id);
+    let front = if startup {
+        if !cold_start_front(&(&*up).front) { return true; }
+        // run_spec just checked and lowered this slot. An empty store cannot link it.
+        // Leave an unfinished front for demand instead of making the owner run it.
+        if demand_claimed(up as usize, id) {
+            SPEC_OUTCOMES[if owner::request_waiting() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let front = (&*up).front.clone();
+        if !matches!(front.lowered.lock().unwrap_or_else(|e| e.into_inner()).get(&id), Some(LoweredState::Ready(_)))
+            && !front.leaf_lowerings.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
+            SPEC_OUTCOMES[4].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        front
+    } else {
+        let Some((front, stored)) = owner::publish(|| fresh(up).then(|| {
+            let u = &mut *up;
+            let stored = u.has_stored_entry(id) || u.cache.as_ref().is_some_and(|c| c.has_stored_alias(u, id));
+            (u.front.clone(), stored)
+        })) else { return true };
+        if !stored { prefront_slot(&front, id); }
+        front
+    };
+    let begin = || {
+        if startup && (!cold_start_front(&front) || owner::main_waiting() || owner::request_waiting()
+            || demand_claimed(up as usize, id)) {
+            SPEC_OUTCOMES[5].fetch_add(1, Ordering::Relaxed);
+            return Begin::Done(Split::Spec);
+        }
+        if !fresh(up) || !startup && demand_claimed(up as usize, id) {
+            if startup { SPEC_OUTCOMES[6].fetch_add(1, Ordering::Relaxed); }
             return Begin::Done(Split::Spec);
         }
         COMPILE_LAST.store(wall_ns(), Ordering::Relaxed);
-        split_begin(up, id, true)
-    });
+        if startup {
+            with_startup_spec(up as usize, id, || split_begin_as(up, id, SplitKind::Startup))
+        } else {
+            split_begin(up, id, true)
+        }
+    };
+    // Retry once for the exact missing fronts while the owner is free.
+    // Leave initializer requests and further work to demand.
+    let b = if startup {
+        let take = || take_fronts_once(&Tree::default(), false, begin);
+        let mut result = take();
+        if let Err(missing) = &result {
+            let idle = || cold_start_front(&front) && !demand_claimed(up as usize, id)
+                && !owner::main_waiting() && !owner::request_waiting();
+            if missing.what == "front" && !missing.slots.is_empty() && idle() {
+                SPEC_OUTCOMES[26].fetch_add(1, Ordering::Relaxed);
+                let ready = missing.slots.iter().all(|&s| {
+                    if s == id || demand_claimed(up as usize, s) || !idle() { return false; }
+                    let Some(FnKey::Inst(d, args)) = front.slot_keys.get(&s) else { return false };
+                    typeck_ahead(&front, d, args, 0, false, false);
+                    idle() && lower_ahead(&front, s, false) == AF_OK
+                });
+                if ready && idle() {
+                    SPEC_OUTCOMES[27].fetch_add(1, Ordering::Relaxed);
+                    result = take();
+                }
+            }
+        }
+        match result {
+            Ok(b) => Some(b),
+            Err(b) => {
+                SPEC_OUTCOMES[match b.what { "front" => 7, "demand" => 8, "initializer" => 9, _ => 10 }].fetch_add(1, Ordering::Relaxed);
+                spec_dropped(up as usize, id, || format!("startup take deferred for {}", b.what));
+                return true;
+            }
+        }
+    } else {
+        take_prefronted(&front, None, begin)
+    };
     drop(front);
     match b {
         Some(Begin::Back(w)) => {
-            busy::note(busy::SPEC);
             let mut guard = FlightGuard::new(up, w.slots.clone());
+            busy::note(busy::SPEC);
+            if startup { SPEC_OUTCOMES[11].fetch_add(1, Ordering::Relaxed); }
             let d = w.run();
             owner::publish(|| split_finish(up, d, &mut guard));
             COMPILE_LAST.store(wall_ns(), Ordering::Relaxed);
@@ -857,7 +1236,7 @@ pub(super) unsafe fn spec_build(up: *mut Unit, id: u32) -> bool {
             SPEC_BACK_RAN.with(|b| b.set(true));
             true
         }
-        Some(Begin::Done(Split::Failed(e))) if e == YIELDED => false,
+        Some(Begin::Done(Split::Failed(e))) if e == YIELDED => startup,
         Some(Begin::Done(Split::Failed(e))) => {
             spec_dropped(up as usize, id, || format!("its build failed: {e}"));
             true
@@ -875,7 +1254,7 @@ pub(super) unsafe fn spec_build(up: *mut Unit, id: u32) -> bool {
 pub(super) unsafe fn refront_settled(up: *mut Unit, id: u32, needs: bool) -> (bool, std::sync::Arc<FrontShared>) {
     let u = &*up;
     if needs {
-        if let FnKey::Inst(d, args) = &u.fns[id as usize].key {
+        if let FnKey::Inst(d, args) = u.fns[id as usize].key() {
             u.front.unbuild(&(*d, args.clone()));
         }
     }
@@ -960,18 +1339,13 @@ pub(super) fn prefront_slot(front: &FrontShared, id: u32) -> bool {
 }
 
 pub(super) fn prefront_slot_once(front: &FrontShared, id: u32) -> bool {
-    match front.slot_keys.get(&id) {
+    let key = match front.slot_keys.get(&id) {
+        Some(FnKey::Inst(d, args)) => (d, args),
         Some(FnKey::Closure(..)) => return prefront_closure(front, id),
         Some(FnKey::Plain(base)) => return prefront_twin(front, id, base),
-        Some(FnKey::Ctfe(_)) => return prefront_fail(AF_NOT_BODY),
-        _ => {}
-    }
-    let Some(FnKey::Inst(d, args)) = front.slot_keys.get(&id) else {
-        prefront_fail(AF_NOT_BODY);
-        return false;
+        _ => return prefront_fail(AF_NOT_BODY),
     };
     let t0 = cpu_ns();
-    let key = (d, args);
     if front.ahead.contains_key(&key) { PREFRONTS[4].fetch_add(1, Ordering::Relaxed); }
     let why = {
         let _preemptible = crate::preempt::Preemptible::on();
@@ -1016,14 +1390,37 @@ pub(super) fn prefront_closure(front: &FrontShared, id: u32) -> bool {
 /// build of a hot caller that inlines it left it out (a large app: a view's draw closures, a text
 /// layout's closure, all unverified).
 pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain: Option<u32>) -> bool {
-    let Some(key @ FnKey::Closure(cfile, _, parent)) = front.slot_keys.get(&id) else { return prefront_fail(AF_NOT_BODY) };
-    let up = front.unit.load(Ordering::Relaxed);
-    let kept = owner::publish(|| unsafe { (&*up).body_of(parent, cfile).cloned() });
+    let Some(key @ FnKey::Closure(cfile, ce, parent)) = front.slot_keys.get(&id) else { return prefront_fail(AF_NOT_BODY) };
     if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(true) {
         return prefront_fail(AF_NESTED);
     }
+    let patch = patch_epoch();
+    let (generation, kept) = if let Some(parents) = front.desktop_parents.get() {
+        // Even a miss needs no owner round trip. A newly made body is
+        // checked against the parent's actual file and version at the take.
+        match parents.get(&parent) {
+            Some((epoch, body)) if body.file == cfile => (Some(epoch), Some(body)),
+            _ => (None, None),
+        }
+    } else {
+        let Some((epoch, kept)) = owner::publish(|| {
+            if !front.alive.load(Ordering::Acquire) { return None; }
+            let up = front.unit.load(Ordering::Acquire);
+            // SAFETY: the owner holds the live front's unit throughout this publish.
+            let u = unsafe { &*up };
+            Some((u.tcx.collect_epoch.load(Ordering::SeqCst), u.body_of(parent, cfile).cloned()))
+        }) else { return prefront_fail(AF_OTHER) };
+        (Some(epoch), kept)
+    };
     let r = front_read("lower_ahead");
+    if !front.alive.load(Ordering::Acquire) { return prefront_fail(AF_OTHER); }
     let u = r.unit_of(front);
+    let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
+    if generation.is_some_and(|e| e != epoch) { return prefront_fail(AF_STALE); }
+    // Recording a coroutine's frame layout belongs to build_rir_lowered on the owner.
+    if !closure_in_parse(u, cfile, ce) || u.tcx.coroutines.contains(&(cfile, ce)) {
+        return prefront_fail(AF_REFUSED);
+    }
     // the parent's checked body is gone (dropped once its own code was complete, or its code came
     // from the disk cache): made again here, as lower_ahead_as makes an instance's. The closures of
     // a parent built long ago are what turns hot later (a benchmark's or a frame's callback): their
@@ -1041,7 +1438,13 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::typeck::try_codegen_body(&u.prog, &u.tcx, d, &args)));
             let missing = !crate::program::take_missing().is_empty();
             match made {
-                Ok(Some(b)) if !missing && b.file == cfile => b,
+                Ok(Some(b)) if !missing && b.file == cfile => {
+                    if let Some(parents) = front.desktop_parents.get().filter(|_| b.errors.is_empty() && b.deferred_misses.is_empty()) {
+                        let (generation, shared) = parents.insert_first(parent, (epoch, b));
+                        if generation != epoch || shared.file != cfile { return prefront_fail(AF_STALE); }
+                        shared
+                    } else { b }
+                }
                 Err(p) if !p.is::<crate::preempt::NeedsUnit>() && !crate::preempt::is_cancelled(&*p) => std::panic::resume_unwind(p),
                 _ => {
                     prefront_fail(AF_NO_PARENT);
@@ -1050,14 +1453,13 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
             }
         }
     };
-    let epoch = u.tcx.collect_epoch.load(Ordering::SeqCst);
     if !front.alive.load(Ordering::SeqCst) || !body.errors.is_empty() || !statics_ready(u, &body) {
         if ahead_trace() {
             eprintln!("ahead-lower of closure #{} not tried: alive {} body errors {} statics ready {}", id, front.alive.load(Ordering::SeqCst), body.errors.len(), statics_ready(u, &body));
         }
         return prefront_fail(if front.alive.load(Ordering::SeqCst) { AF_NOT_READY } else { AF_OTHER });
     }
-    {
+    let claim = {
         let mut pending = front.lowered.lock().unwrap_or_else(|e| e.into_inner());
         // a lowering from a body its parent no longer has (the take of the parent's own lowering
         // made ahead put the body that came from) is no front: its take refuses it (take_lowered_ahead: "closure parent body
@@ -1078,27 +1480,41 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
             }
             return ready || prefront_fail(AF_PENDING);
         }
-        pending.insert(into, LoweredState::Running);
-    }
+        LowerClaim::start(front, into, &mut pending)
+    };
     let t0 = cpu_ns();
     let _preemptible = crate::preempt::Preemptible::on();
     let _ = crate::program::take_missing();
+    install_ice_hook();
+    let scope = IceScope::enter();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         LOWERING_AHEAD.with(|a| a.set(true));
         let _guard = LowerAheadGuard;
         let _plain = PlainLower::enter(plain.map(|t| (id, t)));
+        if !ahead_values_ready(u, id, &body) { return Ok(None); }
         LOWER_AHEAD_IDS.with(|a| a.borrow_mut().body = Some(body.clone()));
-        let (mut func, _) = lower_checked_body(u, id, &key, &body)?;
+        let (mut func, _, d3) = lower_checked_body(u, id, &key, &body)?;
         if !crate::coverage::on() { func.digest = Some(crate::gate::take(&func)); }
         crate::lower::rt_check_notes(u, into, &func);
         let (callees, consts, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.tls)) });
-        Ok::<_, String>(LoweredAhead { epoch, file: u.fns[into as usize].file, func, body: plain.is_none().then(|| body.clone()), callees, consts, tls })
+        Ok::<_, String>(Some(LoweredAhead { patch, epoch, file: body.file, func, d3, body: Some(body.clone()), callees, consts, tls }))
     }));
+    drop(scope);
     let missing = !crate::program::take_missing().is_empty();
     let mut why = AF_OK;
     let ready = match r {
-        Ok(Ok(r)) if !missing => Some(r),
-        Err(p) if !p.is::<crate::preempt::NeedsUnit>() && !crate::preempt::is_cancelled(&*p) => std::panic::resume_unwind(p),
+        Ok(Ok(Some(r))) if !missing => Some(r),
+        Ok(Ok(None)) => {
+            why = AF_NEEDS_UNIT;
+            None
+        }
+        Err(p) if is_off_owner_statics_panic(&*p) || crate::cache::is_off_owner_cache_panic(&*p) => {
+            std::panic::resume_unwind(p);
+        }
+        Err(p) if !p.is::<crate::preempt::NeedsUnit>() && !crate::preempt::is_cancelled(&*p) => {
+            why = AF_PANIC;
+            None
+        }
         Err(_) => {
             owner::pure_note(owner::PURE_AHEAD_BAIL);
             why = AF_NEEDS_UNIT;
@@ -1117,20 +1533,8 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
         }
     };
     prefront_count(t0);
-    let ok = ready.is_some();
-    {
-        let mut pending = front.lowered.lock().unwrap_or_else(|e| e.into_inner());
-        if transient_ahead_fail(why) {
-            pending.remove(&into);
-        } else if let Some(slot) = pending.get_mut(&into) {
-            *slot = ready.map_or(LoweredState::Failed, LoweredState::Ready);
-        }
-    }
-    lowered_end();
-    if !ok {
-        prefront_fail(why);
-    }
-    ok
+    let why = claim.finish(ready, why);
+    why == AF_OK || prefront_fail(why)
 }
 
 pub(super) fn prefronted(id: u32) {
@@ -1157,16 +1561,7 @@ pub(super) fn take_prefronted<R>(front: &FrontShared, leave_out: Option<u32>, mu
     let mut tree = Tree::default();
     let mut rounds = 0;
     while rounds < PREFRONT_ROUNDS {
-        let tree_ref = &tree;
-        let r = owner::publish_or_bail(|| {
-            // (on the owner, for this take only) lowerings this round takes go back if it bails
-            let _back = TakenBack::start();
-            let _done = FrontsDone::set(last);
-            let _tree = TreeTake::enter(tree_ref, &[]);
-            let r = take();
-            TakenBack::keep();
-            r
-        });
+        let r = take_fronts_once(&tree, last, &mut take);
         match r {
             Ok(r) => return Some(r),
             Err(b) if b.what == "build" => {
@@ -1353,7 +1748,7 @@ pub(super) fn tree_ask(c: u32, how: u8) -> u8 {
 /// constant-evaluation twin (split_normal a sandbox body too); a build that is not deferred, and a
 /// fact's build, make those on the owner in place, as before
 pub(super) fn tree_askable(u: &Unit, c: u32, defer: bool) -> bool {
-    defer || !matches!(u.fns[c as usize].key, FnKey::Ctfe(_) | FnKey::Sandbox(_))
+    defer || !matches!(*u.fns[c as usize].key(), FnKey::Ctfe(_) | FnKey::Sandbox(_))
 }
 
 /// The asks of this build tree's take so far (a preparation's own start after them)
@@ -1468,7 +1863,7 @@ pub(super) fn prefront_kids(front: &FrontShared, ids: &[(u32, u8)]) {
         if how & 3 == HOW_UP || !matches!(front.slot_keys.get(&c), Some(FnKey::Inst(..) | FnKey::Closure(..))) {
             continue;
         }
-        if matches!(front.lowered.lock().unwrap_or_else(|e| e.into_inner()).get(&c), Some(LoweredState::Ready(_) | LoweredState::Running)) {
+        if matches!(front.lowered.lock().unwrap_or_else(|e| e.into_inner()).get(&c), Some(LoweredState::Ready(_) | LoweredState::Running(_))) {
             continue;
         }
         let _ = prefront_slot(front, c);
@@ -1663,6 +2058,19 @@ impl Drop for FrontsDone {
 /// a request served while a take waits -- has its own list, and the outer one's comes back after it.)
 pub(super) struct TakenBack(pub(super) Option<Vec<(*mut Unit, u32, relax_backend::rir::Func)>>);
 
+/// Return every completed lowering to the front if this publish needs more work.
+#[track_caller]
+fn take_fronts_once<R>(tree: &Tree, last: bool, take: impl FnOnce() -> R) -> Result<R, crate::preempt::PublishBail> {
+    owner::publish_or_bail(|| {
+        let _back = TakenBack::start();
+        let _done = FrontsDone::set(last);
+        let _tree = TreeTake::enter(tree, &[]);
+        let r = take();
+        TakenBack::keep();
+        r
+    })
+}
+
 impl TakenBack {
     pub(super) fn start() -> TakenBack {
         TakenBack(TAKEN_BACK.try_with(|t| t.borrow_mut().replace(Vec::new())).ok().flatten())
@@ -1819,6 +2227,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_startup_backend_finishing_after_present_only_stages_its_root() {
+        isolated_test!(a_startup_backend_finishing_after_present_only_stages_its_root);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of_opt("late_spec", r#"#![no_std]
+            pub fn parent(x: u32) -> u32 { child(x) }
+            #[inline(never)] pub fn child(x: u32) -> u32 { x ^ 3 }
+        "#, &["parent", "child"], false, &["+basenoinl_all"]);
+        let (parent, child) = (ids[0], ids[1]);
+        let up = &mut *u as *mut Unit;
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        STARTUP_PHASE.store(1, Ordering::Release);
+        CODE_CACHE_EMPTY.store(true, Ordering::Release);
+        PIPELINE.store(true, Ordering::Release);
+        SPEC_UNIT.store(up, Ordering::Release);
+        set_ahead_level(crate::options::AheadLevel::Balanced);
+        assert!(reserve_startup_spec(parent));
+        assert!(prefront_slot(&u.front, parent));
+        // SAFETY: this test owns the live unit through the owner finish.
+        let Begin::Back(w) = owner::call(owner::Class::Program, || unsafe {
+            split_begin_as(up, parent, SplitKind::Startup)
+        }) else { panic!("no startup backend") };
+        let mut guard = FlightGuard::new(up, w.slots.clone());
+        FIRST_PRESENT.store(true, Ordering::Release);
+        STARTUP_PHASE.store(0, Ordering::Release);
+        startup_spec_report();
+        let result = w.run();
+        owner::publish(|| {
+            // SAFETY: the owner's finish consumes the matching flight.
+            assert!(matches!(unsafe { split_finish(up, result, &mut guard) }, Split::Spec));
+            assert!(u.fns[parent as usize].meta().spec.is_some());
+            assert!(!u.fns[parent as usize].is_inflight(Ordering::Acquire));
+            assert_eq!(u.fns[child as usize].meta().spec_depth, u8::MAX);
+            assert!(STARTUP_SLOTS.lock().unwrap().is_empty());
+        });
+        queue::retain(|_| false);
+        SPEC_UNIT.store(std::ptr::null_mut(), Ordering::Release);
+    }
+
+    #[test]
     fn build_children_batch_preserves_bottom_up_order() {
         isolated_test!(build_children_batch_preserves_bottom_up_order);
         crate::borrowck::lazy::disable_gandalf();
@@ -1853,11 +2300,126 @@ mod tests {
         assert!(TREE_STATS[TS_ASKED].load(Ordering::Relaxed) > asked, "A had to wait for B's RIR");
         assert!(takes > 0 && takes * 3 <= groups.len() as u64, "{takes} takes for {count} distinct parents");
         owner::call(owner::Class::Program, || {
-            for &id in leaves { assert!(u.fns[id as usize].rir.is_some(), "missing stored RIR for #{id}"); }
-            let a = u.fns[leaves[0] as usize].rir.as_ref().unwrap();
+            for &id in leaves { assert!(u.fns[id as usize].meta().rir.is_some(), "missing stored RIR for #{id}"); }
+            let a = u.fns[leaves[0] as usize].meta().rir.as_ref().unwrap();
             assert!(a.inl_slots.contains(&leaves[1]), "A inlined the stored B on its retry");
-            let c = u.fns[leaves[2] as usize].rir.as_ref().unwrap();
+            let c = u.fns[leaves[2] as usize].meta().rir.as_ref().unwrap();
             assert!(c.inl_slots.contains(&leaves[count - 1]), "a child outside the first wave was stored before its parent");
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn demand_test_code(prog: Program, tcx: crate::tcx::Tcx, def: DefId, args: Vec<crate::types::TyId>,
+    ahead: bool) -> (Vec<u8>, Box<Unit>) {
+    crate::borrowck::lazy::disable_gandalf();
+    if ahead { crate::lower::demand_instance(&prog, &tcx, def, &args).unwrap(); }
+    let core = prog.crates.iter().position(|c| prog.syms.str(c.name) == "core").map_or(prog.def(def).krate, |k| k as u32);
+    let mut unit = Unit::new(prog, tcx, core);
+    let id = owner::call(owner::Class::Program, || unit.fn_id(FnKey::Inst(def, args)));
+    if ahead { assert!(prefront_slot(&unit.front, id)); }
+    // SAFETY: the isolated test owns this unit and only the owner enters codegen.
+    let (code, _, _) = owner::call(owner::Class::Program, || unsafe { compile_fn(&mut *unit, id) }).unwrap();
+    assert!(!code.is_empty());
+    // Drop stops preemptible work process-wide. The fixture keeps each
+    // comparison unit alive through the last off-owner compilation.
+    (code, unit)
+}
+
+#[cfg(test)]
+pub(crate) fn demand_test_file(u: &mut Unit, path: &str) -> Option<u32> {
+    // SAFETY: the test owns this unit through selection and the owner commit.
+    unsafe { Unit::materialize_pool_file(u, path) }.unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn demand_test_miss(u: &mut Unit, slot: u32) {
+    // SAFETY: this test owns a pinned code-only unit throughout the probe.
+    assert!(unsafe { pool_demand::demand(u, slot) }.is_none());
+    assert_eq!(u.hydrate.first_demand(), Some(HydrateDemand::Slot(slot)));
+}
+
+#[cfg(test)]
+pub(crate) fn demand_test_attach(u: &mut Unit, stage: PoolStage, expected_type: u128) -> Result<Vec<u8>, String> {
+    let gate = u.hydrate.clone();
+    let Some(HydrateDemand::Slot(id)) = gate.first_demand() else { return Err("missing slot".into()); };
+    let address = gate.pool_bridge().unwrap().boot.storage.statics[0].address;
+    assert!(u.in_rw(address, 8) && address % 8 == 0);
+    // SAFETY: the isolated test owns this aligned live static and pins its Unit.
+    unsafe {
+        (address as *mut u64).write(73);
+        Unit::attach_pool_front(u, stage, |_| {})?;
+        assert_eq!((address as *const u64).read(), 73);
+    }
+    assert!(gate.is_ready());
+    assert!(prefront_slot(&u.front, id));
+    // SAFETY: the unit remains pinned through the synchronous owner call.
+    let (code, pc, relocs) = owner::call(owner::Class::Program, || unsafe { compile_fn(u, id) })?;
+    let entry = owner::call(owner::Class::Program, || u.install(id, &code, &relocs, pc, 0))?;
+    if matches!(*u.fns[id as usize].key(), FnKey::Closure(..)) {
+        // SAFETY: the test closure borrows its single captured u32 and takes a u32.
+        let f = unsafe { std::mem::transmute::<u64, extern "C" fn(&u32, u32) -> u32>(entry) };
+        assert_eq!(f(&82, 37), 82 ^ 37);
+    } else {
+        let mut cell = [0u64; 2];
+        // SAFETY: the leaf takes a u32 and an exclusive pair of repr(C) u64s.
+        let f = unsafe { std::mem::transmute::<u64, extern "C" fn(u32, &mut [u64; 2]) -> u32>(entry) };
+        assert_eq!(f(82, &mut cell), 82 ^ 37);
+        assert_eq!(cell[0] as u128 | (cell[1] as u128) << 64, expected_type);
+    }
+    Ok(code)
+}
+
+#[cfg(test)]
+pub(crate) fn demand_test_exit_leaf(u: &mut Unit, slot: u32) -> u32 {
+    assert!(u.needs_pool_binding(slot));
+    let up = u as *mut Unit;
+    let invoke = || {
+        THREAD_EXIT.with(|e| e.set(true));
+        let entry = rt_compile_in(up as usize, slot as u64);
+        THREAD_EXIT.with(|e| e.set(false));
+        entry
+    };
+    owner::begin_exit();
+    let rejected = invoke();
+    owner::end_exit();
+    assert_eq!(rejected, u.hydrate_fail_stub);
+    assert!(u.needs_pool_binding(slot));
+
+    // Exit wins after the worker submits a turn, just as the owner picks
+    // it up. Both the destructor and the tier worker must leave it lazy.
+    let caller = owner::current_thread();
+    for class in [owner::Class::Program, owner::Class::Background] {
+        *owner::PICKED_TEST.lock().unwrap() = Some((caller, Box::new(move || owner::begin_exit_for(caller))));
+        // SAFETY: this isolated test pins its sole Unit until the turn returns.
+        let result = unsafe { Unit::materialize_pool_slots(up, class, &[slot], &|| Ok::<_, String>(())) };
+        owner::end_exit();
+        assert_eq!(result.unwrap_err(), "CodeDB demand stopped during shutdown");
+        assert!(u.needs_pool_binding(slot));
+    }
+
+    // A quit request alone still permits a synchronous destructor call.
+    let quit = QUIT_SEEN.swap(true, Ordering::AcqRel);
+    let entry = invoke();
+    QUIT_SEEN.store(quit, Ordering::Release);
+    assert_ne!(entry, u.hydrate_fail_stub);
+    assert!(u.fns[slot as usize].is_compiled());
+    // SAFETY: this test owns a pinned Unit and the leaf takes no arguments.
+    unsafe { std::mem::transmute::<u64, extern "C" fn() -> u32>(entry)() }
+}
+
+#[cfg(test)]
+pub(crate) fn demand_test_cold_leaf(u: &mut Box<Unit>, slot: u32) -> u32 {
+    // Use the published pointer, as a program thread does. Taking &mut Unit
+    // here would exclude a concurrent CodeDB reader of the front.
+    let up = u.front.unit.load(Ordering::Acquire);
+    assert!(std::ptr::eq(up, &**u));
+    // SAFETY: the isolated test pins its sole Unit through compilation
+    // and calls its argument-free leaf before releasing it.
+    unsafe {
+        let entry = compile_slot(up, slot);
+        assert_ne!(entry, u.hydrate_fail_stub);
+        assert!(u.fns[slot as usize].is_compiled());
+        std::mem::transmute::<u64, extern "C" fn() -> u32>(entry)()
     }
 }

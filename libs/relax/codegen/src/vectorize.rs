@@ -1,7 +1,9 @@
 //! Vectorise stream maps and reductions and pack independent floating-point expressions and recurrences.
 
 use relax_base::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
-use crate::loops::{head_pos, U64_TY};
+use crate::loops::{head_pos, whole_groups, Bound, U64_TY};
+use crate::OptObjective;
+use relax_backend::analysis::{FuncAnalysis, PassMut};
 use relax_backend::regalloc::{for_defs, for_uses};
 use relax_backend::rir::*;
 
@@ -20,38 +22,160 @@ fn packed_float_op(op: FOp, width: VW) -> VX {
     }
 }
 
+/// A wrapping integer operation on 32-bit lanes: the low 32 bits of its result depend only on the
+/// low 32 bits of its operands.
+fn packed_int_op(op: IOp) -> Option<VX> {
+    Some(match op {
+        IOp::Add => VX::Add(VW::S),
+        IOp::Sub => VX::Sub(VW::S),
+        IOp::Mul => VX::MulLo(VW::S),
+        IOp::And => VX::And,
+        IOp::Or => VX::Or,
+        IOp::Xor => VX::Xor,
+        _ => return None,
+    })
+}
+
+/// A packed node's operation. Each lane is its scalar instruction exactly: the operand order, every
+/// rounding, and of a 32-bit integer operation the low 32 bits.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum FloatPackOp {
+enum SlpOp {
+    /// a lane-wise op (a unary one repeats its operand)
     Lane(VX),
+    /// `FMulAdd(neg_prod, neg_add)` fused in hardware: a negation flips a NaN's sign, as the scalar's
+    Fma(bool, bool),
+    /// `Sel` by the lane masks of a packed compare
     Select,
 }
 
-impl FloatPackOp {
+impl SlpOp {
     fn arity(self) -> usize {
-        match self { Self::Lane(op) => op.arity(), Self::Select => 3 }
+        match self { Self::Lane(op) => op.arity(), Self::Fma(..) | Self::Select => 3 }
     }
 
-    fn emit(self, dst: VReg, [a, b, c]: [VReg; 3]) -> Inst {
-        match self { Self::Lane(op) => Inst::VX(op, dst, a, b), Self::Select => Inst::VSel(dst, a, b, c) }
+    /// All ones or zero per lane where the scalar is 1 or 0: only a select may read it.
+    fn mask(self) -> bool {
+        matches!(self, Self::Lane(VX::FCmp(..)))
+    }
+
+    fn emit(self, width: VW, dst: VReg, [a, b, c]: [VReg; 3]) -> Inst {
+        match self {
+            Self::Lane(op) => Inst::VX(op, dst, a, b),
+            Self::Fma(np, na) => Inst::VFma(np, na, false, width == VW::D, dst, a, b, c),
+            Self::Select => Inst::VSel(dst, a, b, c),
+        }
     }
 }
 
-fn float_pack_op(i: &Inst, w: VW, classes: &[Cls]) -> Option<(FloatPackOp, VReg, [VReg; 3])> {
+/// `i` in lanes of `w` (D: f64; S: f32, or 32-bit integers in I registers): its operation, result
+/// and register operands (a unary op repeats its operand), and the immediate an `IBinI` has for
+/// operand 1. `fma`: the target fuses `FMulAdd` in hardware.
+fn slp_op(i: &Inst, w: VW, classes: &[Cls], fma: bool) -> Option<(SlpOp, VReg, [VReg; 3], Option<i64>)> {
     let double = w == VW::D;
-    let (op, dst, a, b) = match *i {
+    let (op, d, a, b) = match *i {
         Inst::FBin(op, wide, d, a, b) if wide == double => (packed_float_op(op, w), d, a, b),
         Inst::FCmp(c, wide, d, a, b) if wide == double => (VX::FCmp(c, w), d, a, b),
         Inst::FUnary(op, wide, d, a) if wide == double => (match op {
             FUn::Abs => VX::FAbs(w),
             FUn::Sqrt => VX::FSqrt(w, NanBits::Host),
             FUn::Neg => VX::FNeg(w),
-            _ => return None,
+            FUn::Floor => VX::FRound(w, RoundTo::Floor),
+            FUn::Ceil => VX::FRound(w, RoundTo::Ceil),
+            FUn::Trunc => VX::FRound(w, RoundTo::Trunc),
+            FUn::RoundEven => VX::FRound(w, RoundTo::Even),
+            FUn::RoundAway => VX::FRound(w, RoundTo::Away),
         }, d, a, a),
-        Inst::Sel(d, mask, t, e) if classes[d.0 as usize] == if double { Cls::F64 } else { Cls::F32 } =>
-            return Some((FloatPackOp::Select, d, [mask, t, e])),
+        Inst::FMulAdd(np, na, wide, d, a, b, c) if wide == double && fma => return Some((SlpOp::Fma(np, na), d, [a, b, c], None)),
+        Inst::Sel(d, mask, t, e) if classes[d.0 as usize] == if double { Cls::F64 } else { Cls::F32 }
+            || !double && classes[d.0 as usize] == Cls::I => return Some((SlpOp::Select, d, [mask, t, e], None)),
+        Inst::IBin(op, it, d, a, b) if !double && it.bits == 32 => (packed_int_op(op)?, d, a, b),
+        Inst::IBinI(IOp::Shl, it, d, a, k) if !double && it.bits == 32 && (1..32).contains(&k) => (VX::ShlI(VW::S, k as u8), d, a, a),
+        Inst::IBinI(op, it, d, a, k) if !double && it.bits == 32 => return Some((SlpOp::Lane(packed_int_op(op)?), d, [a, a, a], Some(k))),
+        Inst::INeg(it, d, a) if !double && it.bits == 32 => (VX::Neg(VW::S), d, a, a),
         _ => return None,
     };
-    Some((FloatPackOp::Lane(op), dst, [a, b, b]))
+    Some((SlpOp::Lane(op), d, [a, b, b], None))
+}
+
+/// How a 32-bit integer sits in its 64-bit register after `i` defined it (true: sign-extended),
+/// when `i` is a packed integer operation or a load.
+fn int_extension(i: &Inst) -> Option<bool> {
+    match *i {
+        Inst::IBin(_, it, ..) | Inst::IBinI(_, it, ..) | Inst::INeg(it, ..) if it.bits == 32 => Some(it.signed),
+        Inst::Load(Mem::Int(4, signed), ..) => Some(signed),
+        _ => None,
+    }
+}
+
+/// `r` = lane `k` of `vector` as its scalar definition left it: an f64 through its bits, an f32, or
+/// a 32-bit integer extended by `signed`. An integer of unknown extension keeps its scalar.
+fn extract_lane(f: &mut Func, width: VW, r: VReg, vector: VReg, k: u8, signed: Option<bool>, out: &mut Vec<Inst>) {
+    if width == VW::D {
+        let bits = f.vreg(Cls::I);
+        out.push(Inst::VX(VX::Extract(VW::D, k), bits, vector, vector));
+        out.push(Inst::Conv(Conv::BitsToF(true), r, bits));
+    } else if f.vregs[r.0 as usize] != Cls::I || signed == Some(true) {
+        out.push(Inst::VExtract(r, vector, k));
+    } else if signed == Some(false) {
+        out.push(Inst::VX(VX::Extract(VW::S, k), r, vector, vector));
+    }
+}
+
+/// The address `b + off` a load at `at` reads, as (root, offset) through the moves and constant
+/// steps the window defines once before their readers (`defs`: a register's definition in the
+/// window, `usize::MAX` for more than one; a register it does not define keeps its value there).
+fn window_address(insts: &[Inst], defs: &FxHashMap<VReg, usize>, mut b: VReg, mut off: i64, mut at: usize) -> Option<(VReg, i64)> {
+    for _ in 0..4 {
+        let Some(&i) = defs.get(&b) else { break };
+        // read before its definition, or defined again: not one value
+        if i >= at {
+            return None;
+        }
+        let (x, step) = match insts[i] {
+            Inst::IBinI(IOp::Add, it, _, x, c) if it.bits == 64 => (x, c),
+            Inst::IBinI(IOp::Sub, it, _, x, c) if it.bits == 64 => (x, c.checked_neg()?),
+            Inst::Mov(_, x) => (x, 0),
+            _ => break,
+        };
+        off = off.checked_add(step)?;
+        b = x;
+        at = i;
+    }
+    // the root too holds one value from before the first step on
+    if defs.get(&b).is_some_and(|&i| i >= at) {
+        return None;
+    }
+    Some((b, off))
+}
+
+/// Lanes each defined by one load `m` of the window (`defs` as for `window_address`) from
+/// `root + off + k * size`, in any order, as one vector load: no memory effect lies between the
+/// first and the last of them and `root` holds its value from the first on. Returns the loads'
+/// positions, the root and the offset.
+fn contiguous_loads(insts: &[Inst], defs: &FxHashMap<VReg, usize>, regs: &[VReg], m: Mem) -> Option<([usize; 8], VReg, i32)> {
+    let size = i64::from(relax_backend::passes::mem_size(m));
+    let mut at = [usize::MAX; 8];
+    let mut first = None;
+    for (k, &r) in regs.iter().enumerate() {
+        let p = *defs.get(&r)?;
+        let Some(&Inst::Load(kind, _, b, o)) = insts.get(p) else { return None };
+        if kind != m {
+            return None;
+        }
+        let (root, off) = window_address(insts, defs, b, i64::from(o), p)?;
+        let start = (root, off.checked_sub(k as i64 * size)?);
+        if *first.get_or_insert(start) != start {
+            return None;
+        }
+        at[k] = p;
+    }
+    let (root, off) = first?;
+    let lo = *at[..regs.len()].iter().min()?;
+    let hi = *at[..regs.len()].iter().max()?;
+    if defs.get(&root).is_some_and(|&i| i >= lo) || insts[lo..=hi].iter().any(relax_backend::passes::is_mem_effect) {
+        return None;
+    }
+    Some((at, root, i32::try_from(off).ok()?))
 }
 
 fn double_constant(v: VReg, insts: &[Inst], defs: &FxHashMap<VReg, usize>) -> Option<u64> {
@@ -76,151 +200,409 @@ struct SplatCache {
     hoist_candidates: Vec<(u64, VReg, bool)>,
 }
 
-type Lanes = (VReg, VReg);
-struct DoubleTree {
-    // Children precede their parent. Leaves read the original scalar registers.
-    nodes: Vec<(Lanes, Option<(FloatPackOp, [usize; 3])>)>,
-    cached: FxHashMap<Lanes, usize>,
+impl SplatCache {
+    /// The 32-bit pattern `k` in every lane, made once per block when `share`.
+    fn vconst(&mut self, f: &mut Func, k: u32, share: bool, out: &mut Vec<Inst>) -> VReg {
+        let n = u64::from(k) << 32 | u64::from(k);
+        if share {
+            if let Some(&prior) = self.vconsts.get(&k) {
+                self.hoist_candidates.push((n, prior, true));
+                return prior;
+            }
+        }
+        let v = f.vreg(Cls::V128);
+        out.push(Inst::VConst(v, k));
+        if share {
+            self.vconsts.insert(k, v);
+            self.hoist_candidates.push((n, v, true));
+        }
+        v
+    }
 }
 
-impl DoubleTree {
-    fn collect(&mut self, pair: Lanes, insts: &[Inst], defs: &FxHashMap<VReg, usize>, loads: &FxHashMap<VReg, VReg>, classes: &[Cls]) -> Option<usize> {
-        let pair = (*loads.get(&pair.0).unwrap_or(&pair.0), *loads.get(&pair.1).unwrap_or(&pair.1));
-        if let Some(&idx) = self.cached.get(&pair) {
+/// Up to four lanes of one packed value: `SlpTree::lanes` of them, then `NO_LANE`.
+type LaneTuple = [VReg; 4];
+const NO_LANE: VReg = VReg(u32::MAX);
+
+/// How a tuple of lanes becomes a vector.
+#[derive(Clone, Copy)]
+enum SlpNode {
+    /// the scalar registers as they are at the tree (one broadcast when every lane is the same)
+    Leaf,
+    /// one vector load of `base + off` for lanes the region loads one by one (32-bit lanes)
+    Load(VReg, i32),
+    /// an `IBinI` immediate in every lane
+    Imm(u32),
+    Op(SlpOp, [usize; 3]),
+}
+
+/// What a region's trees read: its instructions, each register's definition there (`usize::MAX`:
+/// more than one), and (f64) the first read of a stack field for each repeated read.
+struct RegionView<'a> {
+    insts: &'a [Inst],
+    defs: &'a FxHashMap<VReg, usize>,
+    loads: &'a FxHashMap<VReg, VReg>,
+    classes: &'a [Cls],
+    fma: bool,
+}
+
+/// The scalar instructions a tree replaces (region positions), and how many of them are loads.
+struct Replaced {
+    at: Vec<usize>,
+    loads: usize,
+}
+
+/// A packed expression of one store-free region: two f64 lanes, or four f32 or 32-bit integer lanes.
+struct SlpTree {
+    width: VW,
+    lanes: usize,
+    // Children precede their parent. Leaves read the original scalar registers.
+    nodes: Vec<(LaneTuple, SlpNode)>,
+    cached: FxHashMap<LaneTuple, usize>,
+}
+
+impl SlpTree {
+    fn new(width: VW) -> SlpTree {
+        SlpTree { width, lanes: if width == VW::D { 2 } else { 4 }, nodes: Vec::new(), cached: FxHashMap::default() }
+    }
+
+    fn collect(&mut self, mut t: LaneTuple, cx: &RegionView) -> Option<usize> {
+        let n = self.lanes;
+        for r in &mut t[..n] {
+            *r = *cx.loads.get(r).unwrap_or(r);
+        }
+        if let Some(&idx) = self.cached.get(&t) {
             return Some(idx);
         }
         // Bound speculative work per seed, including the depth before the first leaf.
         if self.cached.len() == 96 {
             return None;
         }
-        self.cached.insert(pair, usize::MAX);
-        let op = |v| defs.get(&v).and_then(|&i| float_pack_op(&insts[i], VW::D, classes));
-        let node = match (op(pair.0), op(pair.1)) {
-            (Some((x, _, a)), Some((y, _, b))) if x == y && pair.0 != pair.1 => {
-                let mut children = [0; 3];
-                for k in 0..x.arity() {
-                    let child = self.collect((a[k], b[k]), insts, defs, loads, classes)?;
-                    if x == FloatPackOp::Select && k == 0 &&
-                        !matches!(self.nodes[child].1, Some((FloatPackOp::Lane(VX::FCmp(..)), _))) {
-                        return None;
-                    }
-                    children[k] = child;
-                }
-                if x.arity() == 1 { children[1] = children[0]; }
-                Some((x, children))
-            }
-            _ => None,
+        self.cached.insert(t, usize::MAX);
+        // A register defined more than once in the region has no one value at the tree.
+        if t[..n].iter().any(|r| cx.defs.get(r) == Some(&usize::MAX)) {
+            return None;
+        }
+        let node = if t[1..n].iter().all(|&r| r == t[0]) {
+            SlpNode::Leaf
+        } else if let Some((base, off)) = self.vector_load(&t[..n], cx) {
+            SlpNode::Load(base, off)
+        } else {
+            self.op_node(&t, cx)?
         };
         let idx = self.nodes.len();
-        self.nodes.push((pair, node));
-        self.cached.insert(pair, idx);
+        self.nodes.push((t, node));
+        self.cached.insert(t, idx);
         Some(idx)
     }
 
-    /// Every scalar instruction removed belongs exclusively to this pair of trees.
-    /// Shared subexpressions within the same pair are computed once; an outside
-    /// consumer or a dependence through a scalar leaf keeps the original trees.
-    fn profitable(&self, uses: &[u32], defs: &FxHashMap<VReg, usize>, insts: &[Inst]) -> bool {
-        let mut removed = FxHashSet::default();
-        let mut reads = FxHashMap::<VReg, u32>::default();
-        let mut inputs = FxHashSet::default();
-        let mut overhead = 4; // two 64-bit extracts and bit casts
-        for &((lo, hi), node) in &self.nodes {
-            if node.is_some() {
-                for v in [lo, hi] {
-                    if !removed.insert(v) {
-                        return false;
-                    }
-                    for_uses(&insts[defs[&v]], |r| *reads.entry(r).or_default() += 1);
-                }
-            } else {
-                inputs.extend([lo, hi]);
-                let constant = double_constant(lo, insts, defs);
-                overhead += if lo == hi || constant.is_some() && constant == double_constant(hi, insts, defs) { 2 } else { 4 };
-            }
+    /// 32-bit lanes the region loads one by one from side by side: one vector load.
+    fn vector_load(&self, regs: &[VReg], cx: &RegionView) -> Option<(VReg, i32)> {
+        if self.width != VW::S {
+            return None;
         }
-        let &(roots, _) = self.nodes.last().unwrap();
-        let ops = removed.len() / 2;
-        ops >= 6
-            && ops > overhead
-            && removed.is_disjoint(&inputs)
-            && removed.iter().all(|&v| v == roots.0 || v == roots.1 || uses[v.0 as usize] == *reads.get(&v).unwrap_or(&0))
+        let m = match cx.insts[*cx.defs.get(&regs[0])?] {
+            Inst::Load(m @ (Mem::F32 | Mem::Int(4, _)), ..) => m,
+            _ => return None,
+        };
+        let (_, base, off) = contiguous_loads(cx.insts, cx.defs, regs, m)?;
+        Some((base, off))
     }
 
-    fn emit(&self, f: &mut Func, insts: &[Inst], defs: &FxHashMap<VReg, usize>, constants: &FxHashMap<VReg, u64>, cache: &mut SplatCache, share: bool) -> Vec<Inst> {
-        let mut out = Vec::new();
-        let mut vectors = Vec::new();
-        for &((lo, hi), node) in &self.nodes {
-            let v = f.vreg(Cls::V128);
-            if let Some((op, children)) = node {
-                out.push(op.emit(v, children.map(|i| vectors[i])));
-            } else {
-                let constant = |v| double_constant(v, insts, defs).or_else(|| constants.get(&v).copied());
-                let bits = |f: &mut Func, s, out: &mut Vec<Inst>| {
-                    let r = f.vreg(Cls::I);
-                    out.push(match constant(s) {
-                        Some(n) => Inst::Iconst(r, n as i64),
-                        None => Inst::Conv(Conv::FToBits(true), r, s),
-                    });
-                    r
-                };
-                let k = constant(lo);
-                if lo == hi || (k.is_some() && k == constant(hi)) {
-                    if let Some(n) = k.filter(|&n| n as u32 == (n >> 32) as u32) {
-                        if share {
-                            if let Some(&prior) = cache.vconsts.get(&(n as u32)) {
-                                cache.hoist_candidates.push((n, prior, true));
-                                vectors.push(prior);
-                                continue;
-                            }
-                            cache.vconsts.insert(n as u32, v);
-                            cache.hoist_candidates.push((n, v, true));
-                        }
-                        out.push(Inst::VConst(v, n as u32));
-                    } else {
-                        // These broadcasts otherwise materialise a 64-bit literal in an
-                        // integer register for every independent tree in the same block.
-                        if let Some(n) = k {
-                            if let Some(&prior) = cache.const64.get(&n) {
-                                if share {
-                                    cache.hoist_candidates.push((n, prior, false));
-                                }
-                                vectors.push(prior);
-                                continue;
-                            }
-                            cache.const64.insert(n, v);
-                            if share {
-                                cache.hoist_candidates.push((n, v, false));
-                            }
-                        } else if share {
-                            // The same scalar feeds both lanes of several trees (a point's
-                            // coordinate in each gradient): one broadcast while it is unchanged.
-                            if let Some(&prior) = cache.scalars.get(&lo) {
-                                vectors.push(prior);
-                                continue;
-                            }
-                            cache.scalars.insert(lo, v);
-                        }
-                        let a = bits(f, lo, &mut out);
-                        out.push(Inst::VX(VX::Splat(VW::D), v, a, a));
-                    }
-                } else {
-                    let (a, b) = (bits(f, lo, &mut out), bits(f, hi, &mut out));
-                    let t = f.vreg(Cls::V128);
-                    out.push(Inst::VX(VX::FromLo64, t, a, a));
-                    out.push(Inst::VX(VX::Insert(VW::D, 1), v, t, b));
+    /// The lanes as one operation of packed operands, or a leaf when they are different operations;
+    /// None when no tree over them is sound.
+    fn op_node(&mut self, t: &LaneTuple, cx: &RegionView) -> Option<SlpNode> {
+        let n = self.lanes;
+        let op = |r: VReg| cx.defs.get(&r).and_then(|&i| slp_op(&cx.insts[i], self.width, cx.classes, cx.fma));
+        let Some(first) = op(t[0]) else { return Some(SlpNode::Leaf) };
+        let mut ops = [first; 4];
+        for k in 1..n {
+            match op(t[k]) {
+                Some(o) if (o.0, o.3) == (first.0, first.3) => ops[k] = o,
+                _ => return Some(SlpNode::Leaf),
+            }
+        }
+        let x = first.0;
+        let mut children = [0; 3];
+        for j in 0..x.arity() {
+            if let (1, Some(k)) = (j, first.3) {
+                children[1] = self.nodes.len();
+                self.nodes.push(([NO_LANE; 4], SlpNode::Imm(k as u32)));
+                continue;
+            }
+            let mut args = [NO_LANE; 4];
+            for k in 0..n {
+                args[k] = ops[k].2[j];
+                // each lane reads its operand's one value in the region, defined before it
+                if cx.defs.get(&args[k]).is_some_and(|&i| i >= cx.defs[&t[k]]) {
+                    return None;
                 }
             }
+            let child = self.collect(args, cx)?;
+            // a compare's lane masks are a select's alone
+            if matches!(self.nodes[child].1, SlpNode::Op(o, _) if o.mask()) != (x == SlpOp::Select && j == 0) {
+                return None;
+            }
+            children[j] = child;
+        }
+        if x.arity() == 1 {
+            children[1] = children[0];
+        }
+        Some(SlpNode::Op(x, children))
+    }
+
+    /// Every scalar instruction removed belongs exclusively to this tree: each operation lane's
+    /// value is read by the tree alone (`extra`: the seed's own instructions, which go too) or is
+    /// one of the `roots` it extracts again, and none is also a scalar input. Shared subexpressions
+    /// are computed once; an outside consumer or a dependence through a scalar leaf keeps the
+    /// original trees. A load lane goes when only those instructions read it.
+    fn replaced(&self, roots: &[VReg], extra: &[usize], uses: &[u32], cx: &RegionView) -> Option<Replaced> {
+        let n = self.lanes;
+        let mut ops = FxHashSet::default();
+        let mut inputs = FxHashSet::default();
+        let mut at = extra.to_vec();
+        for (t, node) in &self.nodes {
+            match node {
+                SlpNode::Op(..) => {
+                    for &v in &t[..n] {
+                        if !ops.insert(v) {
+                            return None;
+                        }
+                        at.push(cx.defs[&v]);
+                    }
+                }
+                SlpNode::Leaf => inputs.extend(t[..n].iter().copied()),
+                SlpNode::Load(..) | SlpNode::Imm(_) => {}
+            }
+        }
+        let mut reads = FxHashMap::<VReg, u32>::default();
+        for &i in &at {
+            for_uses(&cx.insts[i], |r| *reads.entry(r).or_default() += 1);
+        }
+        let only_tree = |v: &VReg| uses[v.0 as usize] == *reads.get(v).unwrap_or(&0);
+        if !ops.is_disjoint(&inputs) || !ops.iter().all(|v| roots.contains(v) || only_tree(v)) {
+            return None;
+        }
+        let mut loads = 0;
+        for (t, node) in &self.nodes {
+            if let SlpNode::Load(..) = node {
+                for v in &t[..n] {
+                    let i = cx.defs[v];
+                    if only_tree(v) && !inputs.contains(v) && !at.contains(&i) {
+                        at.push(i);
+                        loads += 1;
+                    }
+                }
+            }
+        }
+        Some(Replaced { at, loads })
+    }
+
+    /// Two f64 lanes: at least six operations, and more than the bit casts and packs around them.
+    fn pair_profitable(&self, insts: &[Inst], defs: &FxHashMap<VReg, usize>) -> bool {
+        let mut ops = 0;
+        let mut overhead = 4; // two 64-bit extracts and bit casts
+        for &(t, node) in &self.nodes {
+            if let SlpNode::Op(..) = node {
+                ops += 1;
+            } else {
+                let constant = double_constant(t[0], insts, defs);
+                overhead += if t[0] == t[1] || constant.is_some() && constant == double_constant(t[1], insts, defs) { 2 } else { 4 };
+            }
+        }
+        ops >= 6 && ops > overhead
+    }
+
+    /// Four lanes: the scalar instructions `replaced` against the vector ones made (one per
+    /// operation, load and broadcast, four per lane-by-lane pack), plus what the seed's own
+    /// instructions save (`seed`, negative for a cost). Without a load the tree must have three
+    /// operations and save two more.
+    fn quad_profitable(&self, replaced: &Replaced, seed: i64) -> bool {
+        let (mut ops, mut loads, mut made) = (0i64, 0i64, 0i64);
+        for (t, node) in &self.nodes {
+            made += match node {
+                SlpNode::Op(..) => {
+                    ops += 1;
+                    1
+                }
+                SlpNode::Load(..) => {
+                    loads += 1;
+                    1
+                }
+                SlpNode::Leaf if t[1..].iter().any(|&r| r != t[0]) => 4,
+                SlpNode::Leaf | SlpNode::Imm(_) => 1,
+            };
+        }
+        let gain = 4 * ops + replaced.loads as i64 - made + seed;
+        if loads > 0 { gain > 0 } else { ops >= 3 && gain >= 2 }
+    }
+
+    /// The vector code of a two-lane f64 tree, its results extracted into the roots' registers.
+    fn emit_pair(&self, f: &mut Func, insts: &[Inst], defs: &FxHashMap<VReg, usize>, constants: &FxHashMap<VReg, u64>, cache: &mut SplatCache, share: bool) -> Vec<Inst> {
+        let mut out = Vec::new();
+        let mut vectors = Vec::new();
+        for &(t, node) in &self.nodes {
+            let (lo, hi) = (t[0], t[1]);
+            let v = match node {
+                SlpNode::Op(op, children) => {
+                    let v = f.vreg(Cls::V128);
+                    out.push(op.emit(VW::D, v, children.map(|i| vectors[i])));
+                    v
+                }
+                SlpNode::Load(..) | SlpNode::Imm(_) => unreachable!("an f64 tree reads its loads as scalars"),
+                SlpNode::Leaf => {
+                    let constant = |v| double_constant(v, insts, defs).or_else(|| constants.get(&v).copied());
+                    let bits = |f: &mut Func, s, out: &mut Vec<Inst>| {
+                        let r = f.vreg(Cls::I);
+                        out.push(match constant(s) {
+                            Some(n) => Inst::Iconst(r, n as i64),
+                            None => Inst::Conv(Conv::FToBits(true), r, s),
+                        });
+                        r
+                    };
+                    let k = constant(lo);
+                    if lo == hi || (k.is_some() && k == constant(hi)) {
+                        if let Some(n) = k.filter(|&n| n as u32 == (n >> 32) as u32) {
+                            cache.vconst(f, n as u32, share, &mut out)
+                        } else {
+                            // These broadcasts otherwise materialise a 64-bit literal in an
+                            // integer register for every independent tree in the same block.
+                            if let Some(n) = k {
+                                if let Some(&prior) = cache.const64.get(&n) {
+                                    if share {
+                                        cache.hoist_candidates.push((n, prior, false));
+                                    }
+                                    vectors.push(prior);
+                                    continue;
+                                }
+                            } else if share {
+                                // The same scalar feeds both lanes of several trees (a point's
+                                // coordinate in each gradient): one broadcast while it is unchanged.
+                                if let Some(&prior) = cache.scalars.get(&lo) {
+                                    vectors.push(prior);
+                                    continue;
+                                }
+                            }
+                            let v = f.vreg(Cls::V128);
+                            if let Some(n) = k {
+                                cache.const64.insert(n, v);
+                                if share {
+                                    cache.hoist_candidates.push((n, v, false));
+                                }
+                            } else if share {
+                                cache.scalars.insert(lo, v);
+                            }
+                            let a = bits(f, lo, &mut out);
+                            out.push(Inst::VX(VX::Splat(VW::D), v, a, a));
+                            v
+                        }
+                    } else {
+                        let (a, b) = (bits(f, lo, &mut out), bits(f, hi, &mut out));
+                        let (t, v) = (f.vreg(Cls::V128), f.vreg(Cls::V128));
+                        out.push(Inst::VX(VX::FromLo64, t, a, a));
+                        out.push(Inst::VX(VX::Insert(VW::D, 1), v, t, b));
+                        v
+                    }
+                }
+            };
             vectors.push(v);
         }
-        let ((lo, hi), _) = *self.nodes.last().unwrap();
+        let (t, _) = *self.nodes.last().unwrap();
         let v = *vectors.last().unwrap();
-        for (lane, dst) in [lo, hi].into_iter().enumerate() {
-            let bits = f.vreg(Cls::I);
-            out.push(Inst::VX(VX::Extract(VW::D, lane as u8), bits, v, v));
-            out.push(Inst::Conv(Conv::BitsToF(true), dst, bits));
+        for lane in 0..2 {
+            extract_lane(f, VW::D, t[lane], v, lane as u8, None, &mut out);
         }
         out
+    }
+
+    /// The vector code of a four-lane tree; returns it and the root's vector. Leaves that are
+    /// constants (`constants`: defined once in the function) are `VConst`s.
+    fn emit_quad(&self, f: &mut Func, insts: &[Inst], defs: &FxHashMap<VReg, usize>, constants: &FxHashMap<VReg, u32>, cache: &mut SplatCache, share: bool) -> (Vec<Inst>, VReg) {
+        let mut out = Vec::new();
+        let mut vectors = Vec::new();
+        let constant = |r: VReg| match defs.get(&r).and_then(|&i| insts.get(i)) {
+            Some(&Inst::Fconst(_, bits, false)) => Some(bits as u32),
+            Some(&Inst::Iconst(_, k)) => Some(k as u32),
+            _ => constants.get(&r).copied(),
+        };
+        for (t, node) in &self.nodes {
+            let v = match *node {
+                SlpNode::Op(op, children) => {
+                    let v = f.vreg(Cls::V128);
+                    out.push(op.emit(VW::S, v, children.map(|i| vectors[i])));
+                    v
+                }
+                SlpNode::Load(base, off) => {
+                    let v = f.vreg(Cls::V128);
+                    out.push(Inst::VLoad(v, base, off));
+                    v
+                }
+                SlpNode::Imm(k) => cache.vconst(f, k, share, &mut out),
+                SlpNode::Leaf if t[1..].iter().any(|&r| r != t[0]) => {
+                    let v = f.vreg(Cls::V128);
+                    pack_scalars(f, v, t, false, &mut out);
+                    v
+                }
+                SlpNode::Leaf => match (constant(t[0]), cache.scalars.get(&t[0]).copied().filter(|_| share)) {
+                    (Some(k), _) => cache.vconst(f, k, share, &mut out),
+                    (None, Some(prior)) => {
+                        cache.hoist_candidates.push((0, prior, false));
+                        prior
+                    }
+                    (None, None) => {
+                        let v = f.vreg(Cls::V128);
+                        out.push(Inst::VSplat(v, t[0]));
+                        if share {
+                            cache.scalars.insert(t[0], v);
+                            cache.hoist_candidates.push((0, v, false));
+                        }
+                        v
+                    }
+                },
+            };
+            vectors.push(v);
+        }
+        (out, *vectors.last().unwrap())
+    }
+}
+
+/// Reads of each register in `f`, its blocks' terminators included.
+fn use_counts(f: &Func) -> Vec<u32> {
+    let mut uses = vec![0u32; f.vregs.len()];
+    let mut regs = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_uses(i, |v| uses[v.0 as usize] += 1);
+        }
+        regs.clear();
+        relax_backend::regalloc::term_uses(&b.term, &mut regs);
+        for v in &regs {
+            uses[v.0 as usize] += 1;
+        }
+    }
+    uses
+}
+
+/// `old`, a block's instructions before packing, back into `b` with `insert` in front of its
+/// positions and the instructions at `removed_at` gone; source positions follow.
+fn splice_block(b: &mut Block, old: Vec<Inst>, mut insert: FxHashMap<usize, Vec<Inst>>, removed_at: &[bool]) {
+    let mut pos = std::mem::take(&mut b.pos);
+    if !pos.is_empty() {
+        pos.resize(old.len(), 0);
+    }
+    for (i, inst) in old.into_iter().enumerate() {
+        if let Some(ops) = insert.remove(&i) {
+            if !pos.is_empty() {
+                b.pos.resize(b.pos.len() + ops.len(), pos[i]);
+            }
+            b.insts.extend(ops);
+        }
+        if !removed_at[i] {
+            b.insts.push(inst);
+            if !pos.is_empty() {
+                b.pos.push(pos[i]);
+            }
+        }
     }
 }
 
@@ -230,6 +612,7 @@ fn plan_double_region(
     region: &[Inst],
     slots: &[Option<(u32, u32)>],
     uses: &[u32],
+    fma: bool,
     start: usize,
     removed_at: &mut [bool],
     insert: &mut FxHashMap<usize, Vec<Inst>>,
@@ -264,7 +647,7 @@ fn plan_double_region(
     // the same operation (e.g. two returned coordinates) also provide one.
     let mut live_out = FxHashMap::default();
     for inst in region {
-        if let Some((op, d, _)) = float_pack_op(inst, VW::D, &f.vregs) {
+        if let Some((op, d, ..)) = slp_op(inst, VW::D, &f.vregs, fma) {
             if f.vregs[d.0 as usize] != Cls::F64 { continue; }
             if uses[d.0 as usize] > *local_uses.get(&d).unwrap_or(&0) {
                 if let Some(prev) = live_out.insert(op, d) {
@@ -304,55 +687,59 @@ fn plan_double_region(
         }
     }
     let mut accepted = Vec::new();
-    for (lo, hi) in seeds.into_iter().rev() {
-        let (Some(&a), Some(&b)) = (defs.get(&lo), defs.get(&hi)) else { continue };
-        let at = a.max(b);
-        if removed_at[a]
-            || removed_at[b]
-            || first_use.get(&lo).is_some_and(|&u| u <= at)
-            || first_use.get(&hi).is_some_and(|&u| u <= at)
-        {
-            continue;
-        }
-        let (Some((x, ..)), Some((y, ..))) = (float_pack_op(&region[a], VW::D, &f.vregs), float_pack_op(&region[b], VW::D, &f.vregs)) else { continue };
-        if x != y {
-            continue;
-        }
-        let mut tree = DoubleTree { nodes: Vec::new(), cached: FxHashMap::default() };
-        if tree.collect((lo, hi), region, &defs, &loads, &f.vregs).is_none() || !tree.profitable(uses, &defs, region) {
-            continue;
-        }
-        let removed: Vec<_> = tree.nodes.iter().filter(|n| n.1.is_some()).flat_map(|&((l, h), _)| [defs[&l], defs[&h]]).collect();
-        if removed.iter().any(|&i| removed_at[i]) {
-            continue;
-        }
-        accepted.push((at, tree));
-        for i in removed {
-            removed_at[i] = true;
+    {
+        let view = RegionView { insts: region, defs: &defs, loads: &loads, classes: &f.vregs, fma };
+        for (lo, hi) in seeds.into_iter().rev() {
+            let (Some(&a), Some(&b)) = (defs.get(&lo), defs.get(&hi)) else { continue };
+            let at = a.max(b);
+            if removed_at[a]
+                || removed_at[b]
+                || first_use.get(&lo).is_some_and(|&u| u <= at)
+                || first_use.get(&hi).is_some_and(|&u| u <= at)
+            {
+                continue;
+            }
+            let (Some((x, ..)), Some((y, ..))) = (slp_op(&region[a], VW::D, &f.vregs, fma), slp_op(&region[b], VW::D, &f.vregs, fma)) else { continue };
+            if x != y {
+                continue;
+            }
+            let mut tree = SlpTree::new(VW::D);
+            if tree.collect([lo, hi, NO_LANE, NO_LANE], &view).is_none() || !tree.pair_profitable(region, &defs) {
+                continue;
+            }
+            let Some(replaced) = tree.replaced(&[lo, hi], &[], uses, &view) else { continue };
+            if replaced.at.iter().any(|&i| removed_at[i]) {
+                continue;
+            }
+            for &i in &replaced.at {
+                removed_at[i] = true;
+            }
+            accepted.push((at, tree));
         }
     }
     // Seed priority is independent of emission order. Only an earlier
     // broadcast in program order can supply a later tree.
     accepted.sort_unstable_by_key(|(at, _)| *at);
     for (at, tree) in accepted {
-        insert.insert(start + at, tree.emit(f, region, &defs, constants, cache, share));
+        insert.insert(start + at, tree.emit_pair(f, region, &defs, constants, cache, share));
     }
 }
 
 fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
     let share = !relax_backend::stats::opt_off(options, "-vecsplat");
+    let fma = crate::opt::hardware_fma(options);
     // Avoid allocating any per-register tables for ordinary integer or short FP blocks.
     let candidates: Vec<_> = f
         .blocks
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.insts.iter().filter(|i| float_pack_op(i, VW::D, &f.vregs).is_some()).take(12).count() == 12)
+        .filter(|(_, b)| b.insts.iter().filter(|i| slp_op(i, VW::D, &f.vregs, fma).is_some()).take(12).count() == 12)
         .map(|(i, _)| i)
         .collect();
     if candidates.is_empty() {
         return false;
     }
-    let mut uses = vec![0u32; f.vregs.len()];
+    let uses = use_counts(f);
     let mut slots = vec![None; f.vregs.len()];
     let mut constants = FxHashMap::default();
     let mut seen = vec![false; f.vregs.len()];
@@ -361,7 +748,6 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     for b in &f.blocks {
         for i in &b.insts {
-            for_uses(i, |v| uses[v.0 as usize] += 1);
             for_defs(i, |v| {
                 let vi = v.0 as usize;
                 if seen[vi] {
@@ -376,16 +762,12 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
                 seen[vi] = true;
             });
         }
-        let mut regs = Vec::new();
-        relax_backend::regalloc::term_uses(&b.term, &mut regs);
-        for v in regs {
-            uses[v.0 as usize] += 1;
-        }
     }
     let mut changed = false;
     // per constant vector made, the trees reading it
     let mut readers: FxHashMap<VReg, u32> = FxHashMap::default();
     for bi in candidates {
+        let at = head_pos(f, bi);
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut removed_at = vec![false; old.len()];
         let mut insert = FxHashMap::default();
@@ -403,7 +785,7 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
         let barrier = |i: &Inst, classes: &[Cls]| match *i {
             Inst::Load(Mem::F64, _, base, off) => !slots[base.0 as usize].is_some_and(|(_, size)| off >= 0 && off as u64 + 8 <= size as u64),
             Inst::SlotAddr(..) | Inst::Fconst(_, _, true) => false,
-            _ => float_pack_op(i, VW::D, classes).is_none(),
+            _ => slp_op(i, VW::D, classes, fma).is_none(),
         };
         let mut start = 0;
         while start < old.len() {
@@ -416,7 +798,7 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
             }
             if region.len() >= 12 {
                 let block = share.then_some((&mut block_fields, &block_defs));
-                plan_double_region(f, region, &slots, &uses, start, &mut removed_at[start..end], &mut insert, &constants, &mut cache, block);
+                plan_double_region(f, region, &slots, &uses, fma, start, &mut removed_at[start..end], &mut insert, &constants, &mut cache, block);
             }
             if let Some(stop) = old.get(end) {
                 if matches!(*stop, Inst::Call(..)) {
@@ -432,7 +814,7 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
                     .filter(|&(_, size)| off >= 0 && off as u64 + bytes <= size as u64).map(|(s, _)| s);
                 let written = match *stop {
                     Inst::Store(m, base, off, _) => Some(slot_of(base, off, relax_backend::passes::mem_size(m) as u64)),
-                    Inst::VStore(base, off, v) => Some(slot_of(base, off, if f.vregs[v.0 as usize] == Cls::V256 { 32 } else { 16 })),
+                    Inst::VStore(base, off, v) => Some(slot_of(base, off, relax_backend::passes::vec_bytes(&f.vregs, v) as u64)),
                     ref other if relax_backend::passes::is_pure(other) => None,
                     _ => Some(None),
                 };
@@ -449,28 +831,12 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         if insert.is_empty() {
             f.blocks[bi].insts = old;
+            note_slp(f, bi, at, Some("no-f64-tree"));
             continue;
         }
         changed = true;
-        let b = &mut f.blocks[bi];
-        let mut pos = std::mem::take(&mut b.pos);
-        if !pos.is_empty() {
-            pos.resize(old.len(), 0);
-        }
-        for (i, inst) in old.into_iter().enumerate() {
-            if let Some(ops) = insert.remove(&i) {
-                if !pos.is_empty() {
-                    b.pos.resize(b.pos.len() + ops.len(), pos[i]);
-                }
-                b.insts.extend(ops);
-            }
-            if !removed_at[i] {
-                b.insts.push(inst);
-                if !pos.is_empty() {
-                    b.pos.push(pos[i]);
-                }
-            }
-        }
+        splice_block(&mut f.blocks[bi], old, insert, &removed_at);
+        note_slp(f, bi, at, None);
     }
     if changed && share {
         hoist_constant_splats(options, f, &readers);
@@ -478,16 +844,257 @@ fn pack_double_trees(options: &relax_session::Options, f: &mut Func) -> bool {
     changed
 }
 
-/// Constant vectors made inside an innermost loop (a `VConst`, or a 64-bit literal and its
-/// broadcast) are computed once in front of it instead of every iteration, but only while the
-/// loop leaves float registers free: each one holds a register across the whole loop, and in a
-/// loop that already fills them it costs a spill per iteration (measured: more than the
-/// broadcast it saves). The loop needs a single block entering it that ends in a plain jump;
-/// the patterns with the most readers go first (`readers`: the packed trees per vector made
-/// here; other vectors count once), at most four. A constant has no inputs and its register no
-/// other definition, so its place in front of the loop reaches every reader.
+/// Registers `f` defines once, by a constant of 32-bit lanes: an f32's bits or an integer's low
+/// 32 bits.
+fn constants32(f: &Func) -> FxHashMap<VReg, u32> {
+    let mut seen = vec![false; f.vregs.len()];
+    for &v in &f.params {
+        seen[v.0 as usize] = true;
+    }
+    let mut constants = FxHashMap::default();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_defs(i, |v| {
+                let first = !std::mem::replace(&mut seen[v.0 as usize], true);
+                match *i {
+                    Inst::Fconst(_, bits, false) if first => constants.insert(v, bits as u32),
+                    Inst::Iconst(_, k) if first => constants.insert(v, k as u32),
+                    _ => constants.remove(&v),
+                };
+            });
+        }
+    }
+    constants
+}
+
+/// The four f32 terms (in operand order) of the sum `region[p]` and the positions of its three
+/// adds: `(t0 + t1) + (t2 + t3)`, or with `fast` any association. An inner add is read by its
+/// parent alone; every operand has one definition in the region, before its reader, or none.
+fn sum_terms(region: &[Inst], defs: &FxHashMap<VReg, usize>, uses: &[u32], p: usize, fast: bool) -> Option<(LaneTuple, [usize; 3])> {
+    let add = |i: usize| match region[i] {
+        Inst::FBin(FOp::Add, false, _, a, b) => Some([a, b]),
+        _ => None,
+    };
+    let [a, b] = add(p)?;
+    let mut terms = [NO_LANE; 4];
+    let mut adds = [p, 0, 0];
+    let (mut n, mut m) = (0, 1);
+    // depth first, in operand order: (operand, the add reading it)
+    let mut stack = [(NO_LANE, 0); 6];
+    stack[..2].copy_from_slice(&[(b, p), (a, p)]);
+    let mut sp = 2;
+    while sp > 0 {
+        sp -= 1;
+        let (v, reader) = stack[sp];
+        let def = defs.get(&v).copied();
+        if def.is_some_and(|i| i >= reader) {
+            return None;
+        }
+        match def.filter(|_| uses[v.0 as usize] == 1 && m < 3 && (fast || reader == p)).and_then(|i| Some((i, add(i)?))) {
+            Some((i, [x, y])) => {
+                adds[m] = i;
+                m += 1;
+                stack[sp] = (y, i);
+                stack[sp + 1] = (x, i);
+                sp += 2;
+            }
+            None if n < 4 => {
+                terms[n] = v;
+                n += 1;
+            }
+            None => return None,
+        }
+    }
+    (n == 4 && m == 3).then_some((terms, adds))
+}
+
+/// Pack the four-lane trees of one store-free region (`pack_quad_trees`). A tree goes at its seed's
+/// last instruction: every register it reads has one definition in the region, before its readers,
+/// or none, so it holds there the value the tree's operations read.
+fn plan_quad_region(
+    f: &mut Func,
+    region: &[Inst],
+    uses: &[u32],
+    fast: bool,
+    fma: bool,
+    start: usize,
+    removed_at: &mut [bool],
+    insert: &mut FxHashMap<usize, Vec<Inst>>,
+    constants: &FxHashMap<VReg, u32>,
+    cache: &mut SplatCache,
+    share: bool,
+) {
+    let mut defs = FxHashMap::default();
+    let mut first_use = FxHashMap::default();
+    let mut local_uses = FxHashMap::<VReg, u32>::default();
+    for (i, inst) in region.iter().enumerate() {
+        for_uses(inst, |v| {
+            first_use.entry(v).or_insert(i);
+            *local_uses.entry(v).or_default() += 1;
+        });
+        for_defs(inst, |v| {
+            defs.entry(v).and_modify(|p| *p = usize::MAX).or_insert(i);
+        });
+    }
+    // (lanes, the seed's last instruction, a sum's three adds)
+    let mut seeds: Vec<(LaneTuple, usize, Option<[usize; 3]>)> = Vec::new();
+    // per operation, up to four of its values later code reads
+    let mut live_out: Vec<((SlpOp, Option<i64>), LaneTuple, usize)> = Vec::new();
+    for (i, inst) in region.iter().enumerate() {
+        if let Some((terms, adds)) = sum_terms(region, &defs, uses, i, fast) {
+            seeds.push((terms, i, Some(adds)));
+        }
+        let Some((op, d, _, imm)) = slp_op(inst, VW::S, &f.vregs, fma) else { continue };
+        if f.vregs[d.0 as usize] != Cls::F32 || defs[&d] != i || uses[d.0 as usize] <= *local_uses.get(&d).unwrap_or(&0) {
+            continue;
+        }
+        match live_out.iter().position(|g| g.0 == (op, imm)) {
+            Some(g) => {
+                let (_, lanes, n) = &mut live_out[g];
+                lanes[*n] = d;
+                *n += 1;
+                if *n == 4 {
+                    seeds.push((*lanes, i, None));
+                    live_out.swap_remove(g);
+                }
+            }
+            None => live_out.push(((op, imm), [d, NO_LANE, NO_LANE, NO_LANE], 1)),
+        }
+    }
+    if seeds.is_empty() {
+        return;
+    }
+    let mut accepted = Vec::new();
+    {
+        let no_loads = FxHashMap::default();
+        let view = RegionView { insts: region, defs: &defs, loads: &no_loads, classes: &f.vregs, fma };
+        for (lanes, at, sum) in seeds.into_iter().rev() {
+            let roots = match (sum, &region[at]) {
+                (Some(_), &Inst::FBin(_, _, r, ..)) => vec![r],
+                _ => lanes.to_vec(),
+            };
+            // the tree defines its results at `at`: nothing in the region reads them before
+            if roots.iter().any(|r| defs[r] == usize::MAX || first_use.get(r).is_some_and(|&u| u <= at)) {
+                continue;
+            }
+            let extra = sum.as_ref().map_or(&[][..], |adds| &adds[..]);
+            if extra.iter().any(|&i| removed_at[i]) {
+                continue;
+            }
+            let mut tree = SlpTree::new(VW::S);
+            let Some(top) = tree.collect(lanes, &view) else { continue };
+            if matches!(tree.nodes[top].1, SlpNode::Op(o, _) if o.mask()) {
+                continue;
+            }
+            let Some(replaced) = tree.replaced(&roots, extra, uses, &view) else { continue };
+            // a sum's three adds become two shuffles, two adds and an extract; a quad's values
+            // four extracts
+            if !tree.quad_profitable(&replaced, if sum.is_some() { -2 } else { -4 }) || replaced.at.iter().any(|&i| removed_at[i]) {
+                continue;
+            }
+            for &i in &replaced.at {
+                removed_at[i] = true;
+            }
+            accepted.push((at, tree, roots, sum.is_some()));
+        }
+    }
+    accepted.sort_unstable_by_key(|a| a.0);
+    for (at, tree, roots, sum) in accepted {
+        let (mut code, v) = tree.emit_quad(f, region, &defs, constants, cache, share);
+        if sum {
+            // lane 0: (t0 + t1) + (t2 + t3), each add in the scalar operand order
+            let [swapped, pairs, upper, total] = std::array::from_fn(|_| f.vreg(Cls::V128));
+            code.extend([
+                Inst::VX(VX::ShufS(0xb1), swapped, v, v),
+                Inst::VX(VX::FAdd(VW::S, NanBits::Host), pairs, v, swapped),
+                Inst::VX(VX::ShufS(0x4e), upper, pairs, pairs),
+                Inst::VX(VX::FAdd(VW::S, NanBits::Host), total, pairs, upper),
+                Inst::VExtract(roots[0], total, 0),
+            ]);
+        } else {
+            for (k, &r) in roots.iter().enumerate() {
+                code.push(Inst::VExtract(r, v, k as u8));
+            }
+        }
+        insert.insert(start + at, code);
+    }
+}
+
+/// Four-lane f32 trees in a block's store-free regions: the four terms of a sum
+/// (`(t0 + t1) + (t2 + t3)`; with fast math any association) or four values of one operation that
+/// later code reads, packed with their operations; lanes loaded side by side are one vector load.
+fn pack_quad_trees(options: &relax_session::Options, f: &mut Func) -> bool {
+    let fma = crate::opt::hardware_fma(options);
+    // the smallest tree that pays: four products and the three adds of their sum
+    let candidates: Vec<usize> = (0..f.blocks.len())
+        .filter(|&b| f.blocks[b].insts.iter().filter(|i| slp_op(i, VW::S, &f.vregs, fma).is_some_and(|(_, d, ..)| f.vregs[d.0 as usize] == Cls::F32)).take(7).count() == 7)
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let share = !relax_backend::stats::opt_off(options, "-vecsplat");
+    let fast = crate::opt::simd_fast(f);
+    let uses = use_counts(f);
+    let constants = constants32(f);
+    let mut changed = false;
+    // per constant vector or broadcast made, the trees reading it
+    let mut readers: FxHashMap<VReg, u32> = FxHashMap::default();
+    for bi in candidates {
+        let at = head_pos(f, bi);
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let mut removed_at = vec![false; old.len()];
+        let mut insert = FxHashMap::default();
+        let mut cache = SplatCache::default();
+        let mut start = 0;
+        while start < old.len() {
+            let end = start + old[start..].iter().position(|i| !relax_backend::passes::is_pure(i)).unwrap_or(old.len() - start);
+            let region = &old[start..end];
+            // a broadcast of a scalar this region defines again is not that scalar here
+            for i in region {
+                for_defs(i, |d| { cache.scalars.remove(&d); });
+            }
+            if region.len() >= 7 {
+                plan_quad_region(f, region, &uses, fast, fma, start, &mut removed_at[start..end], &mut insert, &constants, &mut cache, share);
+            }
+            if let Some(stop) = old.get(end) {
+                if matches!(*stop, Inst::Call(..)) {
+                    cache.vconsts.clear();
+                    cache.scalars.clear();
+                }
+                for_defs(stop, |d| { cache.scalars.remove(&d); });
+            }
+            start = end + 1;
+        }
+        for &(_, v, _) in &cache.hoist_candidates {
+            *readers.entry(v).or_default() += 1;
+        }
+        if insert.is_empty() {
+            f.blocks[bi].insts = old;
+            note_slp(f, bi, at, Some("no-f32-tree"));
+            continue;
+        }
+        changed = true;
+        splice_block(&mut f.blocks[bi], old, insert, &removed_at);
+        note_slp(f, bi, at, None);
+    }
+    if changed && share {
+        hoist_constant_splats(options, f, &readers);
+    }
+    changed
+}
+
+/// Constant vectors made inside an innermost loop (a `VConst`, a 64-bit literal and its
+/// broadcast, or a `VSplat` of a scalar the loop never defines) are computed once in front of it
+/// instead of every iteration, but only while the loop leaves float registers free: each one
+/// holds a register across the whole loop, and in a loop that already fills them it costs a
+/// spill per iteration (measured: more than the broadcast it saves). The loop needs a single
+/// block entering it that ends in a plain jump; the patterns with the most readers go first
+/// (`readers`: the packed trees per vector made here; other vectors count once), at most four.
+/// A constant has no inputs, a broadcast's scalar holds in front of the loop the value every
+/// iteration reads, and the vector's register has no other definition, so its place in front of
+/// the loop reaches every reader.
 fn hoist_constant_splats(options: &relax_session::Options, f: &mut Func, readers: &FxHashMap<VReg, u32>) {
-    let recipe = |i: &Inst| matches!(i, Inst::VConst(..) | Inst::VX(VX::Splat(VW::D), ..));
+    let recipe = |i: &Inst| matches!(i, Inst::VConst(..) | Inst::VSplat(..) | Inst::VX(VX::Splat(VW::D), ..));
     if !f.blocks.iter().any(|b| b.insts.iter().any(recipe)) {
         return;
     }
@@ -519,10 +1126,15 @@ fn hoist_constant_splats(options: &relax_session::Options, f: &mut Func, readers
             continue;
         }
         let mut floats = FxHashSet::default();
+        // the registers the loop defines
+        let mut defined = FxHashSet::default();
         for &b in &members {
             for i in &f.blocks[b].insts {
-                let mut note = |v: VReg| if matches!(f.vregs[v.0 as usize], Cls::F32 | Cls::F64 | Cls::V128 | Cls::V256) { floats.insert(v); };
-                for_defs(i, &mut note);
+                let mut note = |v: VReg| if matches!(f.vregs[v.0 as usize], Cls::F32 | Cls::F64 | Cls::V128 | Cls::V256 | Cls::V512) { floats.insert(v); };
+                for_defs(i, |v| {
+                    note(v);
+                    defined.insert(v);
+                });
                 for_uses(i, &mut note);
             }
         }
@@ -550,15 +1162,17 @@ fn hoist_constant_splats(options: &relax_session::Options, f: &mut Func, readers
             }
             (ndef, nuse)
         });
-        // per 64-bit pattern: its vectors in program order (block, vector), and their readers
-        let mut groups: Vec<(u64, Vec<(usize, VReg)>, u32)> = Vec::new();
+        // per 64-bit pattern (Ok) or broadcast scalar (Err): its vectors in program order
+        // (block, vector), and their readers
+        let mut groups: Vec<(Result<u64, VReg>, Vec<(usize, VReg)>, u32)> = Vec::new();
         for &b in &members {
             let insts = &f.blocks[b].insts;
             for (k, i) in insts.iter().enumerate() {
                 let (bits, v) = match *i {
-                    Inst::VConst(v, n) => (u64::from(n) << 32 | u64::from(n), v),
+                    Inst::VConst(v, n) => (Ok(u64::from(n) << 32 | u64::from(n)), v),
+                    Inst::VSplat(v, s) if !defined.contains(&s) => (Err(s), v),
                     Inst::VX(VX::Splat(VW::D), v, r, r2) if r == r2 && k > 0 && ndef[r.0 as usize] == 1 && nuse[r.0 as usize] == 1 => match insts[k - 1] {
-                        Inst::Iconst(d, n) if d == r => (n as u64, v),
+                        Inst::Iconst(d, n) if d == r => (Ok(n as u64), v),
                         _ => continue,
                     },
                     _ => continue,
@@ -573,15 +1187,16 @@ fn hoist_constant_splats(options: &relax_session::Options, f: &mut Func, readers
                 }
             }
         }
-        // most readers first; then a 64-bit literal (two instructions) before a `VConst`
+        // most readers first; then a 64-bit literal (two instructions) before a `VConst` or a
+        // `VSplat`
         let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by_key(|&g| (std::cmp::Reverse(groups[g].2), groups[g].0 as u32 == (groups[g].0 >> 32) as u32, g));
+        order.sort_by_key(|&g| (std::cmp::Reverse(groups[g].2), groups[g].0.map_or(true, |n| n as u32 == (n >> 32) as u32), g));
         for &g in order.iter().take(budget) {
             let keep = groups[g].1[0].1;
             for (n, &(b, v)) in groups[g].1.iter().enumerate() {
                 let block = &mut f.blocks[b];
-                let Some(at) = block.insts.iter().position(|i| matches!(*i, Inst::VConst(d, _) | Inst::VX(VX::Splat(VW::D), d, ..) if d == v)) else { continue };
-                let from = if matches!(block.insts[at], Inst::VConst(..)) { at } else { at - 1 };
+                let Some(at) = block.insts.iter().position(|i| matches!(*i, Inst::VConst(d, _) | Inst::VSplat(d, _) | Inst::VX(VX::Splat(VW::D), d, ..) if d == v)) else { continue };
+                let from = if matches!(block.insts[at], Inst::VX(..)) { at - 1 } else { at };
                 let made: Vec<Inst> = block.insts.drain(from..=at).collect();
                 let positions = (block.pos.len() > at).then(|| block.pos.drain(from..=at).collect::<Vec<_>>());
                 if n == 0 {
@@ -608,8 +1223,11 @@ fn hoist_constant_splats(options: &relax_session::Options, f: &mut Func, readers
 enum FieldNode {
     Input,
     Previous(VReg),
-    Load(usize, VReg, i32),
-    Op(FloatPackOp, [usize; 3]),
+    /// one load at the first of the lanes' loads (their positions), from `base + off`, of `Mem`
+    Load([usize; 8], VReg, i32, Mem),
+    /// an `IBinI` immediate in every lane
+    Imm(u32),
+    Op(SlpOp, [usize; 3]),
 }
 
 struct FieldTree<'a> {
@@ -620,6 +1238,7 @@ struct FieldTree<'a> {
     nodes: Vec<(Vec<VReg>, FieldNode)>,
     indices: FxHashMap<Vec<VReg>, usize>,
     width: VW,
+    fma: bool,
 }
 
 impl FieldTree<'_> {
@@ -630,39 +1249,44 @@ impl FieldTree<'_> {
             return None;
         }
         if let Some(&id) = self.indices.get(&regs) { return Some(id); }
-        // As for DoubleTree, bound speculative descent per seed. The scalar
+        // As for SlpTree, bound speculative descent per seed. The scalar
         // code remains available for expressions beyond the search budget.
         if self.indices.len() >= 96 { return None; }
+        // f32 and 32-bit integer lanes share the width, not their extracts
+        if regs.iter().any(|r| self.classes[r.0 as usize] != self.classes[regs[0].0 as usize]) { return None; }
         self.indices.insert(regs.clone(), usize::MAX);
         let at = |r: &VReg| self.defs.get(r).copied();
         let def = |r: &VReg| at(r).and_then(|i| self.insts.get(i));
-        let mem = if self.width == VW::D { Mem::F64 } else { Mem::F32 };
         let n = regs.len();
         let old = self.previous.get(&regs[0]).map(|x| x.0);
         let node = if old.is_some_and(|v| regs.iter().enumerate().all(|(lane, r)|
             self.previous.get(r) == Some(&(v, lane, n)))) {
             FieldNode::Previous(old.unwrap())
-        } else if let Some(&Inst::Load(m, _, base, off)) = def(&regs[0]) {
-            let first = at(&regs[0])?;
-            if m == mem && regs.iter().enumerate().all(|(lane, r)| at(r) == Some(first + lane) &&
-                matches!(self.insts[first + lane], Inst::Load(kind, _, b, o) if kind == m && b == base &&
-                    i64::from(o) == i64::from(off) + lane as i64 * i64::from(self.width.bits()/8))) {
-                FieldNode::Load(first, base, off)
-            } else { FieldNode::Input }
+        } else if let Some(&Inst::Load(m, ..)) = def(&regs[0]) {
+            let width = match m { Mem::F64 => Some(VW::D), Mem::F32 | Mem::Int(4, _) => Some(VW::S), _ => None };
+            match contiguous_loads(self.insts, self.defs, &regs, m).filter(|_| width == Some(self.width)) {
+                Some((lanes, base, off)) => FieldNode::Load(lanes, base, off, m),
+                None => FieldNode::Input,
+            }
         } else if regs.iter().all(|r| *r == regs[0]) {
             FieldNode::Input
         } else {
-            let ops: Option<Vec<_>> = regs.iter().map(|r| float_pack_op(def(r)?, self.width, self.classes)).collect();
-            if let Some(ops) = ops.filter(|ops| ops.iter().all(|o| o.0 == ops[0].0)) {
+            let ops: Option<Vec<_>> = regs.iter().map(|r| slp_op(def(r)?, self.width, self.classes, self.fma)).collect();
+            if let Some(ops) = ops.filter(|ops| ops.iter().all(|o| (o.0, o.3) == (ops[0].0, ops[0].3))) {
                 let op = ops[0].0;
                 let mut children = [0; 3];
                 for (j, child) in children[..op.arity()].iter_mut().enumerate() {
+                    if let (1, Some(k)) = (j, ops[0].3) {
+                        *child = self.nodes.len();
+                        self.nodes.push((Vec::new(), FieldNode::Imm(k as u32)));
+                        continue;
+                    }
                     let args: Vec<_> = ops.iter().map(|o| o.2[j]).collect();
                     // Each lane reads its own operand version at its own definition.
                     if args.iter().zip(&regs).any(|(a, r)| at(a).is_some_and(|i| i >= at(r).unwrap())) { return None; }
                     *child = self.collect(args, before)?;
-                    if op == FloatPackOp::Select && j == 0 &&
-                        !matches!(self.nodes[*child].1, FieldNode::Op(FloatPackOp::Lane(VX::FCmp(..)), _)) { return None; }
+                    // a compare's lane masks are a select's alone
+                    if matches!(self.nodes[*child].1, FieldNode::Op(o, _) if o.mask()) != (op == SlpOp::Select && j == 0) { return None; }
                 }
                 if op.arity() == 1 { children[1] = children[0]; }
                 FieldNode::Op(op, children)
@@ -675,7 +1299,8 @@ impl FieldTree<'_> {
     }
 
     fn profitable(&self) -> bool {
-        let Some((roots, FieldNode::Op(..))) = self.nodes.last() else { return false };
+        let Some((roots, FieldNode::Op(op, _))) = self.nodes.last() else { return false };
+        if op.mask() { return false; }
         let half = self.width == VW::S && roots.len() == 2;
         let mut savings = 0;
         // A half-width store crosses from SIMD to integer registers. Each
@@ -689,15 +1314,48 @@ impl FieldTree<'_> {
                 FieldNode::Load(..) => { memory_input = true; cost += usize::from(half); }
                 FieldNode::Previous(_) => memory_input = true,
                 FieldNode::Input if regs.iter().any(|r| r != &regs[0]) => cost += regs.len() + usize::from(half),
-                FieldNode::Input => cost += 1,
+                FieldNode::Input | FieldNode::Imm(_) => cost += 1,
             }
         }
         memory_input && savings >= cost
     }
 
+    /// The x64 back end has a 256-bit form (`Gen::y`) of every operation.
+    fn ymm_ops(&self) -> bool {
+        self.nodes.iter().all(|(_, node)| match *node {
+            FieldNode::Op(SlpOp::Lane(op), _) => relax_backend::pair256::op256(op) || relax_backend::pair256::op256_ints(op),
+            _ => true,
+        })
+    }
+
+    /// How each root lane's register holds its integer (see `int_extension`); f32 and f64 lanes need none.
+    fn root_extensions(&self) -> Vec<Option<bool>> {
+        let (roots, _) = self.nodes.last().unwrap();
+        roots.iter().map(|r| self.defs.get(r).and_then(|&i| int_extension(&self.insts[i]))).collect()
+    }
 }
 
-fn emit_field_tree(nodes: &[(Vec<VReg>, FieldNode)], width: VW, f: &mut Func, edits: &mut [Option<Vec<Inst>>], at: usize, base: VReg, off: i32) -> VReg {
+/// The upper half of a 256-bit `v` (none for a 128-bit one), for the lanes above the lower half's.
+fn upper_half(f: &mut Func, v: VReg, out: &mut Vec<Inst>) -> Option<VReg> {
+    (f.vregs[v.0 as usize] == Cls::V256).then(|| {
+        let hi = f.vreg(Cls::V128);
+        out.push(Inst::VX(VX::Half(true), hi, v, v));
+        hi
+    })
+}
+
+/// Lane `k` of `v` as `extract_lane` reads it: from `upper` (`upper_half`) above the first `half`.
+fn extract_any_lane(f: &mut Func, width: VW, r: VReg, (v, upper): (VReg, Option<VReg>), k: u8, signed: Option<bool>, out: &mut Vec<Inst>) {
+    let half = (128 / width.bits()) as u8;
+    match upper {
+        Some(hi) if k >= half => extract_lane(f, width, r, hi, k - half, signed, out),
+        _ => extract_lane(f, width, r, v, k, signed, out),
+    }
+}
+
+/// `cls`: V128, or V256 for a 32-byte run (x64 AVX2), whose lanes above the first 16 bytes the
+/// upper half holds. The store follows any other tree's at `at` (a run's halves).
+fn emit_field_tree(nodes: &[(Vec<VReg>, FieldNode)], extensions: &[Option<bool>], width: VW, cls: Cls, f: &mut Func, edits: &mut [Option<Vec<Inst>>], at: usize, base: VReg, off: i32) -> VReg {
     let mut tail = Vec::new();
     let mut values = Vec::new();
     for (regs, node) in nodes {
@@ -705,26 +1363,40 @@ fn emit_field_tree(nodes: &[(Vec<VReg>, FieldNode)], width: VW, f: &mut Func, ed
             values.push(*v);
             continue;
         }
-        let v = f.vreg(Cls::V128);
+        let v = f.vreg(cls);
         let half = regs.len() == 2 && width == VW::S;
         match *node {
-            FieldNode::Load(first, b, o) => {
+            FieldNode::Load(lanes, b, o, m) => {
+                let lanes = &lanes[..regs.len()];
+                let first = *lanes.iter().min().unwrap();
                 let mut read = Vec::new();
                 if half {
                     let bits = f.vreg(Cls::I);
                     read.push(Inst::Load(Mem::Int(8, false), bits, b, o));
                     read.push(Inst::VX(VX::Splat(VW::D), v, bits, bits));
                 } else { read.push(Inst::VLoad(v, b, o)); }
-                // Restore scalar values for any use outside the pack. DCE
-                // removes the extracts whose only uses belonged to the tree.
-                extract_fields(f, width, regs, v, &mut read);
-                edits[first] = Some(read);
-                for i in 1..regs.len() { edits[first + i] = Some(Vec::new()); }
+                let upper = upper_half(f, v, &mut read);
+                // One read at the first load. Each lane's scalar keeps the place of its own load,
+                // for any use outside the pack; DCE removes the extracts only the tree read.
+                let signed = match m { Mem::Int(_, signed) => Some(signed), _ => None };
+                for (k, (&r, &p)) in regs.iter().zip(lanes).enumerate() {
+                    let mut lane = if p == first { std::mem::take(&mut read) } else { Vec::new() };
+                    extract_any_lane(f, width, r, (v, upper), k as u8, signed, &mut lane);
+                    edits[p] = Some(lane);
+                }
             }
-            FieldNode::Op(op, args) => tail.push(op.emit(v, args.map(|i| values[i]))),
+            FieldNode::Op(op, args) => tail.push(op.emit(width, v, args.map(|i| values[i]))),
+            FieldNode::Imm(k) => tail.push(Inst::VConst(v, k)),
             FieldNode::Input => {
                 if regs.iter().all(|r| *r == regs[0]) {
                     pack_scalars(f, v, &regs[..1], width == VW::D, &mut tail);
+                } else if cls == Cls::V256 {
+                    // lane inserts reach 128 bits: the two halves, joined
+                    let n = regs.len() / 2;
+                    let [lo, hi] = [f.vreg(Cls::V128), f.vreg(Cls::V128)];
+                    pack_scalars(f, lo, &regs[..n], width == VW::D, &mut tail);
+                    pack_scalars(f, hi, &regs[n..], width == VW::D, &mut tail);
+                    tail.push(Inst::VX(VX::Join, v, lo, hi));
                 } else {
                     pack_scalars(f, v, regs, width == VW::D, &mut tail);
                     // Repeat the active lanes, including for divides and comparisons.
@@ -737,51 +1409,57 @@ fn emit_field_tree(nodes: &[(Vec<VReg>, FieldNode)], width: VW, f: &mut Func, ed
     }
     let (roots, _) = nodes.last().unwrap();
     let v = *values.last().unwrap();
-    extract_fields(f, width, roots, v, &mut tail);
+    // Restore scalar values for any use after the pack.
+    let upper = upper_half(f, v, &mut tail);
+    for (k, (&r, &signed)) in roots.iter().zip(extensions).enumerate() {
+        extract_any_lane(f, width, r, (v, upper), k as u8, signed, &mut tail);
+    }
     if roots.len() == 2 && width == VW::S {
         let bits = f.vreg(Cls::I);
         tail.push(Inst::VX(VX::Extract(VW::D, 0), bits, v, v));
         tail.push(Inst::Store(Mem::Int(8, false), base, off, bits));
     } else { tail.push(Inst::VStore(base, off, v)); }
-    edits[at] = Some(tail);
+    edits[at].get_or_insert_with(Vec::new).extend(tail);
     v
 }
 
-fn extract_fields(f: &mut Func, width: VW, regs: &[VReg], vector: VReg, out: &mut Vec<Inst>) {
-    for (i, &r) in regs.iter().enumerate() {
-        if width == VW::D {
-            let bits = f.vreg(Cls::I);
-            out.push(Inst::VX(VX::Extract(width, i as u8), bits, vector, vector));
-            out.push(Inst::Conv(Conv::BitsToF(true), r, bits));
-        } else { out.push(Inst::VExtract(r, vector, i as u8)); }
-    }
-}
-
-fn pack_field_stores(f: &mut Func) -> bool {
+/// Pack runs of adjacent f64, f32 and 32-bit integer field stores with the expressions they
+/// store (RELAX_OPT=-f32slp: f64 only), up to 32 bytes at once.
+fn pack_field_stores(options: &relax_session::Options, f: &mut Func) -> bool {
+    let fma = crate::opt::hardware_fma(options);
+    let narrow = !relax_backend::stats::opt_off(options, "-f32slp");
     let mut changed = false;
     for bi in 0..f.blocks.len() {
         let block = &f.blocks[bi];
-        if !block.insts.iter().any(|i| matches!(i, Inst::FBin(..) | Inst::Sel(..) | Inst::FUnary(..))) ||
-            block.insts.iter().filter(|i| matches!(i, Inst::Store(Mem::F32 | Mem::F64, ..))).take(2).count() < 2 { continue; }
+        if !block.insts.iter().any(|i| matches!(i, Inst::FBin(..) | Inst::Sel(..) | Inst::FUnary(..) | Inst::FMulAdd(..) | Inst::IBin(..) | Inst::IBinI(..))) ||
+            block.insts.iter().filter(|i| matches!(i, Inst::Store(Mem::F32 | Mem::F64 | Mem::Int(4, _), ..))).take(2).count() < 2 { continue; }
+        let at_head = head_pos(f, bi);
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut edits = vec![None; old.len()];
+        // a run of two or more field stores was found
+        let mut seeded = false;
         let mut previous = FxHashMap::default();
         let mut defs = FxHashMap::default();
         let mut at = 0;
         while at < old.len() {
-            if let Inst::Store(m @ (Mem::F32 | Mem::F64), base, off, r) = old[at] {
-                let width = if m == Mem::F32 { VW::S } else { VW::D };
+            let run = match old[at] {
+                Inst::Store(m @ (Mem::F32 | Mem::F64 | Mem::Int(4, _)), base, off, r) if m == Mem::F64 || narrow => Some((m, base, off, r)),
+                _ => None,
+            };
+            if let Some((m, base, off, r)) = run {
+                let width = if m == Mem::F64 { VW::D } else { VW::S };
                 let bytes = (width.bits() / 8) as i64;
+                let int = matches!(m, Mem::Int(..));
                 let mut stores = vec![at];
                 let mut regs = vec![r];
                 let mut end = at + 1;
                 // Store forwarding can place a copy of the value between fields.
                 // Only cross copies that leave the base and every field value intact.
                 let mut copied = Vec::new();
-                while end < old.len() && regs.len() < 16 / bytes as usize {
+                while end < old.len() && regs.len() < 32 / bytes as usize {
                     match old[end] {
                         Inst::Mov(d, _) if d != base && !regs.contains(&d) => copied.push(d),
-                        Inst::Store(kind, b, o, s) if m == kind && b == base && !copied.contains(&s) &&
+                        Inst::Store(kind, b, o, s) if (m == kind || int && matches!(kind, Mem::Int(4, _))) && b == base && !copied.contains(&s) &&
                             i64::from(o) == i64::from(off) + regs.len() as i64 * bytes => {
                             stores.push(end);
                             regs.push(s);
@@ -790,25 +1468,48 @@ fn pack_field_stores(f: &mut Func) -> bool {
                     }
                     end += 1;
                 }
-                if regs.len() == 3 { regs.pop(); stores.pop(); }
+                // 3 lanes (5 to 7): the 2 (4) that fill a vector
+                let fill = match regs.len() { 3 => 2, 5..=7 => 4, n => n };
+                regs.truncate(fill);
+                stores.truncate(fill);
+                seeded |= fill >= 2;
                 let last = *stores.last().unwrap();
-                if regs.len() > 1 {
+                // A 32-byte run is one 256-bit vector where the back end has the 256-bit form of
+                // every operation (`wide_loops`, `ymm_ops`), else its two 16-byte halves. Each
+                // vector's store takes the first store's place, after every load the run's
+                // trees read (the run between holds only stores and copies of other values).
+                // Integer lanes: full vectors.
+                let n = regs.len();
+                let mut parts = if n as i64 * bytes == 32 && !wide_loops(options) { vec![(0, n / 2), (n / 2, n / 2)] } else { vec![(0, n)] };
+                // Different nodes may share a scalar load but must not replace the same memory
+                // instruction twice with overlapping packed reads.
+                let mut reads = FxHashSet::default();
+                let mut k = 0;
+                while k < parts.len() {
+                    let (start, len) = parts[k];
+                    k += 1;
+                    let lanes = &regs[start..start + len];
+                    let cls = if len as i64 * bytes == 32 { Cls::V256 } else { Cls::V128 };
+                    if len < 2 || int && (len as i64) * bytes < 16 { continue; }
                     let mut tree = FieldTree { insts: &old, classes: &f.vregs, defs: &defs, previous: &previous,
-                        nodes: Vec::new(), indices: FxHashMap::default(), width };
-                    if tree.collect(regs.clone(), at).is_some() && tree.profitable() {
-                        // Different nodes may share a scalar load but must not replace the
-                        // same memory instruction twice with overlapping packed reads.
-                        let mut reads = FxHashSet::default();
-                        if tree.nodes.iter().all(|(lanes, n)| match n {
-                            FieldNode::Load(i, ..) => (*i..*i + lanes.len()).all(|j| reads.insert(j)),
+                        nodes: Vec::new(), indices: FxHashMap::default(), width, fma };
+                    let mut fresh = reads.clone();
+                    if !(tree.collect(lanes.to_vec(), at).is_some() && tree.profitable() && (cls == Cls::V128 || tree.ymm_ops()) &&
+                        tree.nodes.iter().all(|(roots, node)| match node {
+                            FieldNode::Load(positions, ..) => positions[..roots.len()].iter().all(|&j| fresh.insert(j)),
                             _ => true,
-                        }) {
-                            let nodes = tree.nodes;
-                            let v = emit_field_tree(&nodes, width, f, &mut edits, at, base, off);
-                            for (lane, &s) in regs.iter().enumerate() { previous.insert(s, (v, lane, regs.len())); }
-                            for &i in &stores[1..] { edits[i] = Some(Vec::new()); }
-                        }
+                        })) {
+                        if cls == Cls::V256 { parts.extend([(0, n / 2), (n / 2, n / 2)]); }
+                        continue;
                     }
+                    reads = fresh;
+                    // the upper half alone keeps the first store
+                    if start > 0 { edits[at].get_or_insert_with(|| vec![old[at].clone()]); }
+                    let extensions = tree.root_extensions();
+                    let nodes = tree.nodes;
+                    let v = emit_field_tree(&nodes, &extensions, width, cls, f, &mut edits, at, base, off + (start as i64 * bytes) as i32);
+                    for (lane, &s) in lanes.iter().enumerate() { previous.insert(s, (v, lane, len)); }
+                    for &i in &stores[start.max(1)..start + len] { edits[i] = Some(Vec::new()); }
                 }
                 for i in &old[at + 1..=last] {
                     if let Inst::Mov(d, s) = *i {
@@ -821,9 +1522,7 @@ fn pack_field_stores(f: &mut Func) -> bool {
                 continue;
             }
             let inst = &old[at];
-            if !matches!(inst, Inst::Load(..) | Inst::SlotAddr(..) | Inst::Iconst(..) | Inst::Fconst(..) |
-                Inst::IBin(..) | Inst::IBinI(..) | Inst::Mov(..) | Inst::FBin(..) | Inst::FUnary(..) |
-                Inst::FCmp(..) | Inst::Sel(..) | Inst::Conv(..)) {
+            if !relax_backend::passes::is_pure(inst) {
                 defs.clear();
                 previous.clear();
             }
@@ -836,7 +1535,11 @@ fn pack_field_stores(f: &mut Func) -> bool {
             }
             at += 1;
         }
-        if edits.iter().all(Option::is_none) { f.blocks[bi].insts = old; continue; }
+        if edits.iter().all(Option::is_none) {
+            f.blocks[bi].insts = old;
+            if seeded { note_slp(f, bi, at_head, Some("no-field-tree")); }
+            continue;
+        }
         changed = true;
         let block = &mut f.blocks[bi];
         let pos = std::mem::take(&mut block.pos);
@@ -845,6 +1548,7 @@ fn pack_field_stores(f: &mut Func) -> bool {
             else { block.insts.push(inst); }
             if !pos.is_empty() { block.pos.resize(block.insts.len(), pos[i]); }
         }
+        note_slp(f, bi, at_head, None);
     }
     if changed {
         relax_backend::passes::live_dce(f);
@@ -982,6 +1686,8 @@ fn instruction_reason(i: &Inst, stored: bool) -> &'static str {
         Inst::VStoreX(..) => "op-vstore-indexed",
         Inst::VAny(..) => "op-vany",
         Inst::VGather(..) => "op-vgather",
+        Inst::VMaskLoad(..) => "op-vmask-load",
+        Inst::VMaskStore(..) => "op-vmask-store",
         Inst::VTbl(..) => "op-vtbl",
         Inst::VShuffle(..) => "op-vshuffle",
         Inst::VX(..) => "op-vx",
@@ -1045,13 +1751,6 @@ struct Stream {
     iv: Option<VReg>,
     sh: u8,
     disp: i64,
-}
-
-/// A loop bound: a loop-invariant register or a constant.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Bound {
-    Reg(VReg),
-    Imm(i64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1170,8 +1869,10 @@ fn wtype(wops: &[WOp], vregs: &[Cls], kind: Lane, k: usize) -> Wt {
 /// computes on them with lane-wise operations and loop-invariant scalars, and stores one result
 /// element at the current position of a stream. Streams advance by one element per iteration; the
 /// loop's exits are guards on a down-counting length (`n != 0`), a pointer or counter reaching an end
-/// (`p == end`), a counter below a bound (`i < n`) or a pointer being null (an iterator's niche test). The scalar loop remains the tail
-/// and fallback, including its exact short-circuit exhaustion behavior. A vector iteration (one
+/// (`p == end`), a counter below a bound (`i < n`) or a pointer being null (an iterator's niche test).
+/// The scalar loop remains the fallback and, unless the run fills whole vectors, the tail,
+/// including its exact short-circuit exhaustion behavior (with AVX-512, fewer elements
+/// than a vector's take one masked vector iteration instead). A vector iteration (one
 /// 16-byte vector per stream; with AVX2 two side by side, which pair256 makes one 256-bit
 /// vector, then one more when a vector's elements are left) is admitted only when every scalar
 /// guard succeeds for all of its elements (the back edge's own test of its last element
@@ -1180,21 +1881,94 @@ fn wtype(wops: &[WOp], vregs: &[Cls], kind: Lane, k: usize) -> Wt {
 /// stack slot whose address goes nowhere else, which no other pointer reaches. A float loop's
 /// lanes also compare, blend, and read a float's bits; a body that branches only to pick values
 /// is widened as a copy with those branches folded into selects.
-pub(crate) fn vectorize_stream_maps(options: &relax_session::Options, f: &mut Func) -> bool {
-    let mut changed = stream_maps(options, f, None);
+pub(crate) fn vectorize_stream_maps_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
+    let maps = !relax_backend::passes::forward_only(f) && stream_maps(options, f, None, a);
+    let packed = pack_expressions(options, f);
+    a.apply(if maps { PassMut::Cfg } else if packed { PassMut::InstsOnly } else { PassMut::Unchanged });
+    let changed = maps || packed;
+    if changed { f.used_features |= IrFeature::SlpVectorize.bit(); }
+    changed
+}
+
+#[cfg(test)]
+fn vectorize_stream_maps(options: &relax_session::Options, f: &mut Func) -> bool {
+    vectorize_stream_maps_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+fn pack_expressions(options: &relax_session::Options, f: &mut Func) -> bool {
+    let mut changed = false;
     if options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-") {
-        changed |= pack_field_stores(f);
+        changed |= pack_field_stores(options, f);
         if !relax_backend::stats::opt_off(options, "-f64slp") {
             changed |= pack_double_trees(options, f);
+        }
+        if !relax_backend::stats::opt_off(options, "-f32slp") {
+            changed |= pack_quad_trees(options, f);
         }
     }
     changed
 }
 
+/// makepad inspect remarks (`slp`): an SLP packer packed block `bi` (whose head was at `at`), or
+/// why not. A refusal is noted only for a block that defines no vector, so another packer's or
+/// an earlier round's packing of it stands.
+fn note_slp(f: &Func, bi: usize, at: u64, refusal: Option<&'static str>) {
+    if !relax_backend::remark::on() || refusal.is_some() && defines_vector(f, bi) {
+        return;
+    }
+    relax_backend::remark::loop_try("slp", at);
+    match refusal {
+        Some(why) => relax_backend::remark::loop_refuse(why),
+        None => relax_backend::remark::loop_done(),
+    }
+}
+
+fn defines_vector(f: &Func, bi: usize) -> bool {
+    f.blocks[bi].insts.iter().any(|i| {
+        let mut v = false;
+        for_defs(i, |d| v |= f.vregs[d.0 as usize].is_vec());
+        v
+    })
+}
+
+/// Price the actual packs, extracts and broadcasts after dead scalars go
+/// away. Keep all edits (including register and feature metadata) together.
+pub(crate) fn compact_expressions(options: &relax_session::Options, f: &mut Func, vectorize: bool) -> bool {
+    let fast = crate::opt::simd_fast(f);
+    if !(fast || vectorize) || !f.blocks.iter().any(|b| b.insts.iter().any(|i|
+        matches!(i, Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::SelCmp(_, Cmp::F(..), ..)))) {
+        return false;
+    }
+    let mut g = f.clone();
+    let mut changed = false;
+    if fast {
+        changed |= crate::opt::fast_float_folds(&mut g);
+        changed |= crate::opt::fast_minmax_selects(&mut g);
+    }
+    if vectorize && pack_expressions(options, &mut g) {
+        g.used_features |= IrFeature::SlpVectorize.bit();
+        changed = true;
+    }
+    if fast { changed |= crate::opt::contract_fast_products(options, &mut g); }
+    if !changed { return false; }
+    relax_backend::passes::dce(&mut g);
+    if crate::opt::inst_count(&g) >= crate::opt::inst_count(f) {
+        // the packed copy is dropped: blocks only it vectorised stay scalar
+        if relax_backend::remark::on() && g.blocks.len() == f.blocks.len() {
+            for bi in (0..f.blocks.len()).filter(|&bi| defines_vector(&g, bi)) {
+                note_slp(f, bi, head_pos(f, bi), Some("not-smaller"));
+            }
+        }
+        return false;
+    }
+    *f = g;
+    true
+}
+
 /// The stream-map vectoriser over every loop of `f`, or (`only`) over the loop at that head alone:
 /// a copy whose value branches were folded, tried without a remark of its own (its checks and
 /// verdict go to the remark of the loop it came from).
-fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>) -> bool {
+fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>, a: &mut FuncAnalysis) -> bool {
     let fast_sums = crate::opt::simd_fast(f) && (options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-"));
     let native = options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-");
     if !fast_sums && !f.blocks.iter().any(|b| b.insts.iter().any(|i|
@@ -1202,20 +1976,12 @@ fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>
         || native && matches!(i, Inst::Load(Mem::Int(4 | 8, _), ..)))) {
         return false;
     }
-    let reach = relax_backend::regalloc::reachable(f);
-    let mut preds = vec![Vec::new(); f.blocks.len()];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if reach[bi] {
-            for s in b.term.succs() {
-                preds[s as usize].push(bi as u32);
-            }
-        }
-    }
-    let loops = relax_backend::regalloc::natural_loops(f, &reach, &preds, false);
+    let (reach, preds, loops) = a.loops_cfg(f);
+    if loops.is_empty() { return false; }
     let mut changed = false;
     let mut transformed = vec![false; f.blocks.len()];
     let mut reads = None;
-    for (head, members) in loops {
+    for &(head, ref members) in loops {
         if only.is_some_and(|h| h != head) { continue; }
         if members.iter().zip(&transformed).any(|(a, b)| *a && *b) { continue; }
         // makepad inspect remarks: the last check passed (stages 1..4) or vectorised
@@ -1223,17 +1989,17 @@ fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>
             relax_backend::remark::loop_try("stream-map", head_pos(f, head as usize));
         }
         let mut nonlinear = false;
-        let Some(mut p) = plan(options, f, fast_sums, head, &members, &preds, &mut nonlinear) else {
+        let Some(mut p) = plan(options, f, fast_sums, head, members, preds, &mut nonlinear) else {
             // a body that branches only to pick values (`if c { a } else { b }` of arithmetic):
             // every lane computes both arms anyway, so fold the member blocks in place and
             // restore them if the folded loop cannot be widened
-            if nonlinear && only.is_none() && value_branch_loop(f, head, &members, fast_sums) {
+            if nonlinear && only.is_none() && value_branch_loop(f, head, members, fast_sums) {
                 let nv = f.vregs.len();
                 let nb = f.blocks.len();
                 let saved: Vec<_> = members.iter().enumerate().filter(|(_, m)| **m).map(|(b, _)| (b, f.blocks[b].clone())).collect();
-                if fold_value_branches(f, head, &members) && stream_maps(options, f, Some(head)) {
+                if fold_value_branches(f, head, members) && stream_maps(options, f, Some(head), &mut FuncAnalysis::new()) {
                     transformed.resize(f.blocks.len(), false);
-                    for (done, member) in transformed.iter_mut().zip(&members) { *done |= *member; }
+                    for (done, member) in transformed.iter_mut().zip(members) { *done |= *member; }
                     reads = None;
                     changed = true;
                 } else {
@@ -1248,12 +2014,12 @@ fn stream_maps(options: &relax_session::Options, f: &mut Func, only: Option<u32>
             continue;
         };
         let shape = cost(options, &p);
-        let Some(checks) = legal(f, &mut p, shape.span, &reach, &preds, &mut reads) else {
+        let Some(checks) = legal(f, &mut p, shape.span, reach, preds, &mut reads) else {
             // legal recorded its failed check with loop_refuse.
             continue;
         };
         emit(options, f, p, checks, shape);
-        for (done, member) in transformed.iter_mut().zip(&members) { *done |= *member; }
+        for (done, member) in transformed.iter_mut().zip(members) { *done |= *member; }
         reads = None;
         changed = true;
     }
@@ -1293,8 +2059,10 @@ struct Plan<'a> {
 }
 
 /// The tail permitted by the static dependence and live-out checks.
-struct Checks {
-    tail: bool,
+enum Epilogue {
+    Scalar,
+    TestLatch,
+    Exit(u32),
 }
 
 /// Vector width, elements per vector and element-to-byte shift for emission.
@@ -1304,6 +2072,49 @@ struct Shape {
     span: i64,
     lanes: i64,
     shift: i64,
+    /// V128, V256 (x64 AVX2: `wide_loops`) or V512 (x64 AVX-512: `wide_512_loops`): 16, 32 or 64
+    /// bytes a vector
+    vec_cls: Cls,
+}
+
+/// x64 with AVX2: the vectorisers make 256-bit vectors themselves (RELAX_OPT=-v256: 128-bit
+/// halves, which the back end's pair256 may still fuse).
+fn wide_loops(options: &relax_session::Options) -> bool {
+    options.target.starts_with("x86_64-") && options.cpu.avx2 && !options.no_codegen && !relax_backend::stats::opt_off(options, "-v256")
+}
+
+/// x64 with AVX-512: the 256-bit loops' main loop on 512-bit vectors (RELAX_OPT=-v512 or
+/// RELAX_NO_AVX512: the 256-bit loops).
+fn wide_512_loops(options: &relax_session::Options) -> bool {
+    options.target.starts_with("x86_64-") && options.cpu.avx512 && !options.no_avx512 && !options.no_codegen && !relax_backend::stats::opt_off(options, "-v512")
+}
+
+/// Whether the x64 back end has a 512-bit form of every operation of a body with 256-bit ones
+/// (`wide_body`; `Gen::z`, `pair256::op512`): byte lanes with AVX512BW only.
+fn wide_512_body(options: &relax_session::Options, p: &Plan<'_>) -> bool {
+    let has = |op: VX| relax_backend::pair256::op512(&options.cpu, op);
+    let width = if p.sz == 8 { VW::D } else { VW::S };
+    // (the partials fold with each sum's combining op)
+    (p.sz != 1 || options.cpu.avx512bw) && p.sums.iter().all(|s| has(s.1.combine().vector(width, false))) && p.wops.iter().all(|w| match *w {
+        WOp::Bin(op, ..) | WOp::Int(op, ..) | WOp::Un(op, _) => has(op),
+        WOp::SumUpdate(id, _) => has(p.sums[id].1.vector(width, false)),
+        WOp::Fma(..) | WOp::SumFma(..) | WOp::Load(_) | WOp::SumInput | WOp::Splat(_) | WOp::Const(_) | WOp::Double(_) | WOp::Sel(..) | WOp::Same(..) => true,
+        WOp::Index(..) => false,
+    })
+}
+
+/// Whether the x64 back end has a 256-bit form of every operation of a widened body (`Gen::y`).
+fn wide_body(options: &relax_session::Options, p: &Plan<'_>) -> bool {
+    let has = |op: VX| relax_backend::pair256::op256(op) || relax_backend::pair256::op256_ints(op);
+    let width = if p.sz == 8 { VW::D } else { VW::S };
+    p.wops.iter().all(|w| match *w {
+        WOp::Bin(op, ..) | WOp::Int(op, ..) | WOp::Un(op, _) => has(op),
+        WOp::SumUpdate(id, _) => has(p.sums[id].1.vector(width, false)),
+        WOp::Fma(..) | WOp::SumFma(..) => options.cpu.fma,
+        // per-lane index vectors are built lane by lane in 128 bits
+        WOp::Index(..) => false,
+        WOp::Load(_) | WOp::SumInput | WOp::Splat(_) | WOp::Const(_) | WOp::Double(_) | WOp::Sel(..) | WOp::Same(..) => true,
+    })
 }
 
 /// Per block, the distinct registers read before that block defines them. Block stamps
@@ -1630,7 +2441,8 @@ fn plan<'a>(options: &relax_session::Options, f: &Func, fast_sums: bool, head: u
                     sv[d.0 as usize] = Sv::Lane(wops.len() - 1);
                 }
                 Inst::FBin(_, true, ..) | Inst::FUnary(_, true, ..) if store.is_none() && kind == Some(Lane::F64) => {
-                    let Some((FloatPackOp::Lane(op), d, [a, b, _])) = float_pack_op(i, VW::D, &f.vregs) else { refuse!("op-f64"); };
+                    // (rounding stays scalar here, as for f32 streams)
+                    let Some((SlpOp::Lane(op), d, [a, b, _], None)) = slp_op(i, VW::D, &f.vregs, false).filter(|o| !matches!(o.0, SlpOp::Lane(VX::FRound(..)))) else { refuse!("op-f64"); };
                     let x = lane_of!(a, Wt::F);
                     let w = if matches!(i, Inst::FUnary(..)) { WOp::Un(op, x) } else {
                         let y = lane_of!(b, Wt::F);
@@ -1893,7 +2705,7 @@ fn plan<'a>(options: &relax_session::Options, f: &Func, fast_sums: bool, head: u
 }
 
 /// Check static dependence and live-out temporaries, then decide the scalar tail.
-fn legal(f: &Func, p: &mut Plan<'_>, span: i64, reach: &[bool], preds: &[Vec<u32>], reads: &mut Option<Vec<Vec<VReg>>>) -> Option<Checks> {
+fn legal(f: &Func, p: &mut Plan<'_>, span: i64, reach: &[bool], preds: &[Vec<u32>], reads: &mut Option<Vec<Vec<VReg>>>) -> Option<Epilogue> {
     let Plan { nv, chain, members, defined, inputs, loads, store, last, before_last,
         zero_guards, end_guards, lt_guards, counts, walkers, sz, .. } = p;
     let (nv, last, before_last, sz) = (*nv, *last, *before_last, *sz);
@@ -1963,30 +2775,101 @@ fn legal(f: &Func, p: &mut Plan<'_>, span: i64, reach: &[bool], preds: &[Vec<u32
             }
         }
     }
-    Some(Checks { tail })
+    // A single trip bound divisible by the narrowest vector leaves no
+    // scalar work. Only bypass a header that does nothing but this test,
+    // or a latch already proven safe to leave directly.
+    let head = &f.blocks[p.head as usize];
+    let exit = if tail {
+        latch_exit
+    } else if let (Term::Branch(_, t, e), [Inst::ICmp(..) | Inst::ICmpI(..)]) = (&head.term, head.insts.as_slice()) {
+        let x = if members[*t as usize] { *e } else { *t };
+        (!reads_temporary(x as usize, &|_| false)).then_some(x)
+    } else {
+        None
+    };
+    if let Some(x) = exit {
+        let bounds = match (lt_guards.as_slice(), end_guards.as_slice(), zero_guards.as_slice()) {
+            ([(iv, 0, n, _)], [], []) => Some((*iv, *n)),
+            ([], [(iv, 0, n, 0)], []) if p.ivs.contains(iv) => Some((*iv, Bound::Reg(*n))),
+            ([], [], [(len, 0)]) if counts.contains(len) => Some((*len, Bound::Imm(0))),
+            _ => None,
+        };
+        if let Some((iv, n)) = bounds {
+            if p.indexed_nonnull.is_empty() && p.invariant_guards.is_empty()
+                && !matches!(n, Bound::Reg(r) if defined[r.0 as usize])
+                && whole_groups(f, p.head, last, iv, n, (16 / sz) as u64) {
+                return Some(Epilogue::Exit(x));
+            }
+        }
+    }
+    Some(if tail { Epilogue::TestLatch } else { Epilogue::Scalar })
 }
 
 /// Choose today's vector width and entry threshold; every legal plan has a shape.
 fn cost(options: &relax_session::Options, p: &Plan<'_>) -> Shape {
-    let lanes = 16 / p.sz;
     let shift = p.sz.trailing_zeros() as i64;
-    // AVX2 (x64): an iteration takes two vectors per stream, side by side, which pair256
-    // makes one 256-bit vector; one vector more when that many elements are left
+    // AVX2 (x64): 256-bit vectors (two per stream an iteration, then one, then a 128-bit one
+    // when that many elements are left); a body with an op the back end has no 256-bit form of
+    // takes two 128-bit vectors side by side, which pair256 may make one 256-bit vector
+    let wide = wide_loops(options) && !p.loads.is_empty() && wide_body(options, p);
+    // AVX-512: the main loop on 512-bit vectors when a run has that many elements, the 256-bit
+    // loop's stages after it (and for a shorter run: no 512-bit register is touched)
+    let (vec_cls, vec_bytes) = if wide && wide_512_loops(options) && wide_512_body(options, p) {
+        (Cls::V512, 64)
+    } else if wide { (Cls::V256, 32) } else { (Cls::V128, 16) };
+    let lanes = vec_bytes / p.sz;
     let use_cursors = options.target.starts_with("aarch64-") && p.kind != Lane::Byte;
-    let pair = !p.loads.is_empty() && (use_cursors || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte));
+    let pair = !p.loads.is_empty() && (use_cursors || wide || (options.target.starts_with("x86_64-") && options.cpu.avx2 && p.kind != Lane::Byte));
     // Four independent chains hide reduction latency. Keep the live-vector budget
     // for dual reductions and for maps carrying a separate float index per chunk.
     let chunks = if !pair { 1 } else if p.sums.len() == 1 && p.wops.len() <= 12
         && !p.wops.iter().any(|w| matches!(w, WOp::Index(..))) { 4 } else { 2 };
-    Shape { chunks, use_cursors, span: 16 * chunks as i64, lanes, shift }
+    Shape { chunks, use_cursors, span: vec_bytes * chunks as i64, lanes, shift, vec_cls }
+}
+
+/// Whether widened value `k` is 0 in every lane whose loads are 0 (a masked iteration's lanes
+/// past the end): loads, and sums, differences, products and selections of such values (an
+/// integer product or AND needs one such factor; a float product both: 0 * inf is NaN).
+fn zero_preserving(wops: &[WOp], k: usize) -> bool {
+    let z = |x: usize| zero_preserving(wops, x);
+    match wops[k] {
+        WOp::Load(_) | WOp::Const(0) | WOp::Double(0) => true,
+        WOp::Bin(VX::FAdd(..) | VX::FSub(..) | VX::FMul(..), a, b) => z(a) && z(b),
+        WOp::Int(VX::Add(_) | VX::Sub(_) | VX::Or | VX::Xor, a, b) => z(a) && z(b),
+        WOp::Int(VX::MulLo(_) | VX::And, a, b) => z(a) || z(b),
+        WOp::Un(VX::FNeg(_) | VX::FAbs(_) | VX::Neg(_) | VX::Abs(_), a) | WOp::Same(a, _) => z(a),
+        WOp::Fma(_, _, a, b, c) => z(a) && z(b) && z(c),
+        WOp::Sel(_, a, b) => z(a) && z(b),
+        _ => false,
+    }
 }
 
 /// Build the guards and vector blocks, preserving scalar allocation and block order.
-fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Checks, shape: Shape) {
+fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, epilogue: Epilogue, shape: Shape) {
     let Plan { head, members, slots, sv, loads, mut store, sums, row, wops, ordered_bounds, invariant_guards, indexed_nonnull,
         zero_guards, end_guards, lt_guards, last, sz, counts, walkers, ivs, .. } = p;
-    let Checks { tail } = checks;
-    let Shape { chunks, use_cursors, span, lanes, shift } = shape;
+    let resume = if let Epilogue::Exit(exit) = epilogue { exit } else { head };
+    let Shape { chunks, use_cursors, span, lanes, shift, vec_cls } = shape;
+    // a 256-bit loop's last vector may be a 128-bit one: entry takes that many elements (a
+    // 512-bit main loop is the first stage of one)
+    let wide = matches!(vec_cls, Cls::V256 | Cls::V512);
+    let v512 = vec_cls == Cls::V512;
+    let narrow = 16 / sz;
+    // x64 AVX-512 (RELAX_OPT=-vmask: off): the elements the vector loops leave, fewer than a
+    // 128-bit vector's, and a whole run that short, take one masked 128-bit iteration (lanes past
+    // them load 0 and touch no memory; no vector operation traps) instead of the scalar loop. Not
+    // with a per-lane index, and a sum only when the lanes past the end add nothing: an update
+    // of zero identity that is 0 where its inputs are.
+    let lane_w = match sz { 1 => VW::B, 4 => VW::S, _ => VW::D };
+    let masked = resume == head && options.target.starts_with("x86_64-") && !options.no_codegen && !relax_backend::stats::opt_off(options, "-vmask")
+        && relax_backend::legal::vmask_native(options, lane_w)
+        && !wops.iter().any(|w| matches!(w, WOp::Index(..)))
+        && sums.iter().enumerate().all(|(id, &(_, r))| !r.extremum() && r.identity_bits() == 0 && wops.iter().all(|w| match *w {
+            WOp::SumUpdate(i, x) if i == id => zero_preserving(&wops, x),
+            WOp::SumFma(i, _, a, b) if i == id => zero_preserving(&wops, a) && zero_preserving(&wops, b),
+            _ => true,
+        }));
+    let least = if masked { 1 } else if wide { narrow } else { lanes };
     // entry: one guard's run length against a vector's elements, so a short run (the common
     // entry of a loop over a few elements) goes to the scalar loop after two instructions;
     // guard: every check (any one failing also leaves for the scalar loop); then the vector loop
@@ -2000,9 +2883,9 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         let step = if walkers.contains(&p) { sz } else { 1 };
         let left = f.vreg(Cls::I);
         pre.push(Inst::IBin(IOp::Sub, U64_TY, left, e, p));
-        pre.push(Inst::ICmpI(Cond::Ge, false, long, left, (lanes + oa / step) * step));
+        pre.push(Inst::ICmpI(Cond::Ge, false, long, left, (least + oa / step) * step));
     } else if let Some(&(c, o)) = zero_guards.iter().find(|g| counts.contains(&g.0)) {
-        pre.push(Inst::ICmpI(Cond::Ge, false, long, c, lanes + (-o).max(0)));
+        pre.push(Inst::ICmpI(Cond::Ge, false, long, c, least + (-o).max(0)));
     } else if let Some(&(iv, o, nb, _)) = lt_guards.first() {
         let n = match nb {
             Bound::Reg(r) => r,
@@ -2014,7 +2897,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         };
         let left = f.vreg(Cls::I);
         pre.push(Inst::IBin(IOp::Sub, U64_TY, left, n, iv));
-        pre.push(Inst::ICmpI(Cond::Ge, false, long, left, lanes + o.max(0)));
+        pre.push(Inst::ICmpI(Cond::Ge, false, long, left, least + o.max(0)));
     } else {
         pre.push(Inst::Iconst(long, 1));
     }
@@ -2128,7 +3011,14 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         } else {
             init.push(Inst::Mov(elems, from));
         }
-        min_into(f, &mut init, trip, elems);
+        // A shorter pointer-limited run might require a scalar remainder.
+        // When jumping straight to the exit, require the entire run to fit.
+        if resume == head {
+            min_into(f, &mut init, trip, elems);
+        } else {
+            let fits = f.vreg(Cls::I);
+            and_ok(f, &mut init, ok, Inst::ICmp(Cond::Le, false, fits, trip, elems));
+        }
     }
     // Factor an invariant row index into the destination base once, in modular
     // byte arithmetic. Only the original scalar loop observes the unadjusted base.
@@ -2179,7 +3069,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         min_into(f, &mut init, trip, remaining);
     }
     let enough = f.vreg(Cls::I);
-    and_ok(f, &mut init, ok, Inst::ICmpI(Cond::Ge, false, enough, trip, lanes));
+    and_ok(f, &mut init, ok, Inst::ICmpI(Cond::Ge, false, enough, trip, least));
     // A store into a private stack slot and a load from any other pointer (or a load from
     // one and a store elsewhere) never overlap: no check between them
     let private = (store.is_some() && !loads.is_empty()).then(|| private_slots(f)).flatten();
@@ -2218,7 +3108,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
     }
     // the invariant scalars and constants in every lane, made in `at`: each goes into a vector
     // once, however many operations read it (each copy would hold a register across the loop)
-    let invariants = |f: &mut Func, at: &mut Vec<Inst>| -> Vec<Option<VReg>> {
+    let invariants = |f: &mut Func, at: &mut Vec<Inst>, cls: Cls| -> Vec<Option<VReg>> {
         let mut inv: Vec<Option<VReg>> = vec![None; wops.len()];
         for (k, w) in wops.iter().enumerate() {
             let made = match *w {
@@ -2230,7 +3120,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             inv[k] = Some(match made {
                 Some(j) => inv[j].expect("made before"),
                 None => {
-                    let v = f.vreg(Cls::V128);
+                    let v = f.vreg(cls);
                     let splat = match *w {
                         WOp::Double(_) | WOp::Splat(_) if sz == 8 => {
                             let bits = f.vreg(Cls::I);
@@ -2258,28 +3148,43 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
     // converted type and mantissa before making any floats. Leave headroom for the
     // unused high lanes of the last update (also for a pair with only one vector left).
     let arm = options.target.starts_with("aarch64-");
-    let partials: Vec<Vec<VReg>> = sums.iter().map(|&(seed, reduction)| {
-        let first = f.vreg(Cls::V128);
+    // A numeric seed in every lane ignores an unordered sample with
+    // x86 MIN/MAX(sample, accumulator). A NaN seed takes the original loop.
+    for &(seed, reduction) in &sums {
         if reduction.extremum() {
-            // A numeric seed in every lane ignores an unordered sample with
-            // x86 MIN/MAX(sample, accumulator). A NaN seed takes the original loop.
             let ordered = f.vreg(Cls::I);
             init.push(Inst::FCmp(Cond::Eq, sz == 8, ordered, seed, seed));
             init.push(Inst::IBin(IOp::And, U64_TY, ok, ok, ordered));
-            if sz == 8 {
-                let bits = f.vreg(Cls::I);
-                init.push(Inst::Conv(Conv::FToBits(true), bits, seed));
-                init.push(Inst::VX(VX::Splat(VW::D), first, bits, bits));
-            } else { init.push(Inst::VSplat(first, seed)); }
-        } else { init.push(Inst::VConst(first, reduction.identity_bits())); }
-        let mut parts = vec![first];
-        for _ in 1..chunks {
-            let other = f.vreg(Cls::V128);
-            init.push(if reduction.extremum() { Inst::Mov(other, first) } else { Inst::VConst(other, reduction.identity_bits()) });
-            parts.push(other);
         }
-        parts
-    }).collect();
+    }
+    // the sums' `n` partial vectors of class `cls` each, made in `at`
+    let partials_of = |f: &mut Func, at: &mut Vec<Inst>, cls: Cls, n: usize| -> Vec<Vec<VReg>> {
+        sums.iter().map(|&(seed, reduction)| {
+            let first = f.vreg(cls);
+            if reduction.extremum() {
+                if sz == 8 {
+                    let bits = f.vreg(Cls::I);
+                    at.push(Inst::Conv(Conv::FToBits(true), bits, seed));
+                    at.push(Inst::VX(VX::Splat(VW::D), first, bits, bits));
+                } else { at.push(Inst::VSplat(first, seed)); }
+            } else { at.push(Inst::VConst(first, reduction.identity_bits())); }
+            let mut parts = vec![first];
+            for _ in 1..n {
+                let other = f.vreg(cls);
+                at.push(if reduction.extremum() { Inst::Mov(other, first) } else { Inst::VConst(other, reduction.identity_bits()) });
+                parts.push(other);
+            }
+            parts
+        }).collect()
+    };
+    // 512 bits: the main loop's partials and invariants are made where a run is known to have a
+    // 512-bit vector's elements (`pre512`); the 256-bit stages after it keep one partial each
+    let mut pre512 = Vec::new();
+    let (partials, partials256) = if v512 {
+        (partials_of(f, &mut pre512, vec_cls, chunks), partials_of(f, &mut init, Cls::V256, 1))
+    } else {
+        (partials_of(f, &mut init, vec_cls, chunks), Vec::new())
+    };
     let step = chunks as i64 * lanes;
     let mut index_init = Vec::new();
     let mut indices = Vec::new();
@@ -2345,17 +3250,25 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             inc
         });
     }
-    // a vector iteration of `n` vectors per stream (the n vectors of a value made one after
-    // another, each operation's in a row) over the invariants `inv` (None: its own, made
-    // first), stepping the streams by as many elements; per iteration the addresses of the
-    // indexed streams
-    let iteration = |f: &mut Func, n: usize, inv: Option<&[Option<VReg>]>| -> Vec<Inst> {
+    // a vector iteration of `n` vectors of class `cls` per stream (the n vectors of a value made
+    // one after another, each operation's in a row) over the invariants `inv` (None: its own,
+    // made first) and the sums' accumulators `accs`, stepping the streams by as many elements;
+    // per iteration the addresses of the indexed streams. `mask` (mask, count): one vector whose
+    // loads and store reach only the first `count` elements, the lanes of `mask`, stepping by
+    // `count`
+    let iteration = |f: &mut Func, n: usize, inv: Option<&[Option<VReg>]>, cls: Cls, accs: &[Vec<VReg>], mask: Option<(VReg, VReg)>| -> Vec<Inst> {
+        let bytes = match cls {
+            Cls::V512 => 64,
+            Cls::V256 => 32,
+            _ => 16,
+        };
+        let lanes = bytes / sz;
         let mut wide = Vec::new();
         let own;
         let inv = match inv {
             Some(inv) => inv,
             None => {
-                own = invariants(f, &mut wide);
+                own = invariants(f, &mut wide, cls);
                 &own
             }
         };
@@ -2394,7 +3307,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
                 continue;
             }
             if let WOp::SumFma(id, np, a, b) = *w {
-                for (h, &acc) in partials[id][..n].iter().enumerate() {
+                for (h, &acc) in accs[id][..n].iter().enumerate() {
                     wide.push(Inst::VFma(np, false, false, sz == 8, acc, vectors[a][h], vectors[b][h], acc));
                 }
                 vectors.push(Vec::new());
@@ -2404,7 +3317,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
                 let width = if sz == 8 { VW::D } else { VW::S };
                 let reduction = sums[id].1;
                 let op = reduction.vector(width, arm);
-                for (h, &acc) in partials[id][..n].iter().enumerate() {
+                for (h, &acc) in accs[id][..n].iter().enumerate() {
                     let x = vectors[expr][h];
                     let (a, b) = if reduction.extremum() { (x, acc) } else { (acc, x) };
                     wide.push(Inst::VX(op, acc, a, b));
@@ -2413,12 +3326,16 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
                 continue;
             }
             if matches!(w, WOp::SumInput) { vectors.push(Vec::new()); continue; }
-            let vs: Vec<VReg> = (0..n).map(|_| f.vreg(Cls::V128)).collect();
+            let vs: Vec<VReg> = (0..n).map(|_| f.vreg(cls)).collect();
             for (h, &v) in vs.iter().enumerate() {
                 match *w {
                     WOp::Load(st) => {
                         let a = addr_of(f, &mut wide, st);
-                        wide.push(Inst::VLoad(v, a, (st.disp + 16 * h as i64) as i32));
+                        let off = (st.disp + bytes * h as i64) as i32;
+                        wide.push(match mask {
+                            Some((m, _)) => Inst::VMaskLoad(v, a, off, lane_w, m),
+                            None => Inst::VLoad(v, a, off),
+                        });
                     }
                     WOp::Fma(np, na, a, b, c) => wide.push(Inst::VFma(np, na, false, sz == 8, v, vectors[a][h], vectors[b][h], vectors[c][h])),
                     WOp::Bin(o, a, b2) | WOp::Int(o, a, b2) => wide.push(Inst::VX(o, v, vectors[a][h], vectors[b2][h])),
@@ -2433,7 +3350,11 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         if let Some((dst, value)) = store {
             let a = addr_of(f, &mut wide, dst);
             for h in 0..n {
-                wide.push(Inst::VStore(a, (dst.disp + 16 * h as i64) as i32, vectors[value][h]));
+                let off = (dst.disp + bytes * h as i64) as i32;
+                wide.push(match mask {
+                    Some((m, _)) => Inst::VMaskStore(a, off, vectors[value][h], lane_w, m),
+                    None => Inst::VStore(a, off, vectors[value][h]),
+                });
             }
         }
         let n = n as i64;
@@ -2443,20 +3364,74 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
                 wide.push(Inst::VX(add, v, v, inc));
             }
         }
-        for &(_, cursor) in &cursors { wide.push(Inst::IBinI(IOp::Add, U64_TY, cursor, cursor, 16 * n)); }
-        for &p in &walkers { wide.push(Inst::IBinI(IOp::Add, U64_TY, p, p, 16 * n)); }
+        if let Some((_, count)) = mask {
+            let step = f.vreg(Cls::I);
+            wide.push(Inst::IBinI(IOp::Shl, U64_TY, step, count, shift));
+            for &(_, cursor) in &cursors { wide.push(Inst::IBin(IOp::Add, U64_TY, cursor, cursor, step)); }
+            for &p in &walkers { wide.push(Inst::IBin(IOp::Add, U64_TY, p, p, step)); }
+            for &c in &counts { wide.push(Inst::IBin(IOp::Sub, U64_TY, c, c, count)); }
+            for &i in &ivs { wide.push(Inst::IBin(IOp::Add, U64_TY, i, i, count)); }
+            wide.push(Inst::IBin(IOp::Sub, U64_TY, trip, trip, count));
+            return wide;
+        }
+        for &(_, cursor) in &cursors { wide.push(Inst::IBinI(IOp::Add, U64_TY, cursor, cursor, bytes * n)); }
+        for &p in &walkers { wide.push(Inst::IBinI(IOp::Add, U64_TY, p, p, bytes * n)); }
         for &c in &counts { wide.push(Inst::IBinI(IOp::Sub, U64_TY, c, c, lanes * n)); }
         for &i in &ivs { wide.push(Inst::IBinI(IOp::Add, U64_TY, i, i, lanes * n)); }
         wide.push(Inst::IBinI(IOp::Sub, U64_TY, trip, trip, lanes * n));
         wide
     };
     // Keep invariants in the main loop's preferred width. The cleanup materializes its own.
-    let inv = invariants(f, &mut init);
+    let inv = invariants(f, if v512 { &mut pre512 } else { &mut init }, vec_cls);
     let (mut one, unrolled) = if chunks > 1 {
-        (iteration(f, 1, None), Some(iteration(f, chunks, Some(&inv))))
+        (iteration(f, 1, None, vec_cls, &partials, None), Some(iteration(f, chunks, Some(&inv), vec_cls, &partials, None)))
     } else {
-        (iteration(f, 1, Some(&inv)), None)
+        (iteration(f, 1, Some(&inv), vec_cls, &partials, None), None)
     };
+    // 512 bits: the sums' partials folded into the 256-bit ones (each 512-bit partial's halves
+    // into it), then one 256-bit vector when that many elements are left
+    let width = if sz == 8 { VW::D } else { VW::S };
+    let mut fold512 = Vec::new();
+    let mut one256 = Vec::new();
+    if v512 {
+        for (&(_, reduction), (parts, into)) in sums.iter().zip(partials.iter().zip(&partials256)) {
+            let op = reduction.combine().vector(width, arm);
+            if chunks == 4 {
+                fold512.push(Inst::VX(op, parts[0], parts[0], parts[2]));
+                fold512.push(Inst::VX(op, parts[1], parts[1], parts[3]));
+            }
+            fold512.push(Inst::VX(op, parts[0], parts[0], parts[1]));
+            let (lo, hi, both) = (f.vreg(Cls::V256), f.vreg(Cls::V256), f.vreg(Cls::V256));
+            fold512.push(Inst::VX(VX::Half(false), lo, parts[0], parts[0]));
+            fold512.push(Inst::VX(VX::Half(true), hi, parts[0], parts[0]));
+            fold512.push(Inst::VX(op, both, lo, hi));
+            fold512.push(Inst::VX(op, into[0], into[0], both));
+        }
+        one256 = iteration(f, 1, None, Cls::V256, &partials256, None);
+    }
+    // 256 bits: the sums' partials folded into one 128-bit accumulator each, then one 128-bit
+    // vector when that many elements are left
+    let mut fold = Vec::new();
+    let mut half_step = Vec::new();
+    let mut accs128: Vec<Vec<VReg>> = Vec::new();
+    if wide {
+        for (&(_, reduction), parts) in sums.iter().zip(if v512 { &partials256 } else { &partials }) {
+            let op = reduction.combine().vector(width, arm);
+            if parts.len() == 4 {
+                fold.push(Inst::VX(op, parts[0], parts[0], parts[2]));
+                fold.push(Inst::VX(op, parts[1], parts[1], parts[3]));
+            }
+            if parts.len() > 1 {
+                fold.push(Inst::VX(op, parts[0], parts[0], parts[1]));
+            }
+            let (lo, hi, acc) = (f.vreg(Cls::V128), f.vreg(Cls::V128), f.vreg(Cls::V128));
+            fold.push(Inst::VX(VX::Half(false), lo, parts[0], parts[0]));
+            fold.push(Inst::VX(VX::Half(true), hi, parts[0], parts[0]));
+            fold.push(Inst::VX(op, acc, lo, hi));
+            accs128.push(vec![acc]);
+        }
+        half_step = iteration(f, 1, None, Cls::V128, &accs128, None);
+    }
     // tail: the back edge's test of the vector's last element, its operands as they were
     // then (each root now, less the step it took since)
     let mut tested = Vec::new();
@@ -2465,7 +3440,7 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
         Term::Branch(_, t, e) => Some((t, e)),
         _ => None,
     };
-    if let (true, Some((t, e))) = (tail, latch_targets) {
+    if let (Epilogue::TestLatch, Some((t, e))) = (epilogue, latch_targets) {
         let mut test = f.blocks[last as usize].insts.last().cloned().expect("a guard's test ends its block");
         let mut operands = Vec::new();
         for_uses(&test, |u| operands.push(u));
@@ -2498,10 +3473,11 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
     // Only the vector path reaches this epilogue. Add the original scalar
     // seed exactly once, then resume the unchanged scalar loop or its exit.
     if !sums.is_empty() {
-        for (&(scalar, reduction), parts) in sums.iter().zip(&partials) {
-            let vector = parts[0];
+        for (k, (&(scalar, reduction), parts)) in sums.iter().zip(&partials).enumerate() {
+            let vector = if wide { accs128[k][0] } else { parts[0] };
             let double = sz == 8;
-            if chunks > 1 {
+            let lanes = if wide { narrow } else { lanes };
+            if chunks > 1 && !wide {
                 let width = if double { VW::D } else { VW::S };
                 let op = reduction.combine().vector(width, arm);
                 if chunks == 4 {
@@ -2528,26 +3504,82 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             }
             tested.push(if reduction.extremum() { Inst::Mov(scalar, total) } else { reduction.scalar_combine(double, scalar, scalar, total) });
         }
-        tail_term.get_or_insert(Term::Jump(head));
+        tail_term.get_or_insert(Term::Jump(resume));
     }
-    // The unrolled body consumes whole groups, then the cleanup consumes whole vectors.
+    // The unrolled body consumes whole groups, then the cleanup consumes whole vectors; masked,
+    // the elements left go on to their check and the masked iteration (`rest`), then to the tail
+    // test or the scalar loop (`after`).
     let mut made: Vec<(Vec<Inst>, Term)> = Vec::new();
     let at = entry + 2;
+    let rest = at + match unrolled { None => 1 + masked as u32, Some(_) if v512 => 10, Some(_) if wide => 6, Some(_) => 4 };
+    let after = if tail_term.is_some() { rest + 2 * masked as u32 } else { resume };
+    let left = if masked { rest } else { after };
     match unrolled {
         None => {
-            let after = if tail_term.is_some() { at + 1 } else { head };
             let again = f.vreg(Cls::I);
             one.push(Inst::ICmpI(Cond::Ge, false, again, trip, lanes));
-            made.push((one, Term::Branch(again, at, after)));
+            // masked, a run may hold less than a vector
+            let top = if masked {
+                let first = f.vreg(Cls::I);
+                made.push((vec![Inst::ICmpI(Cond::Ge, false, first, trip, lanes)], Term::Branch(first, at + 1, left)));
+                at + 1
+            } else { at };
+            made.push((one, Term::Branch(again, top, left)));
         }
-        Some(mut wide) => {
-            // The vector entry guard guarantees at least one vector. After the
-            // four-way body the cleanup can still have up to three vectors.
-            let after = if tail_term.is_some() { at + 4 } else { head };
+        Some(mut body) if v512 => {
+            // A run of a 512-bit vector's elements or more takes the 512-bit stages (a shorter one
+            // touches no zmm register: their partials and invariants are made in the first): the
+            // body, whole 512-bit vectors, the partials folded into the 256-bit ones. Then the
+            // 256-bit stages: a last 256-bit vector, the fold and a last 128-bit vector.
+            let after = left;
+            let [big, first, again, rest, rest256, last] = std::array::from_fn(|_| f.vreg(Cls::I));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, big, trip, lanes)], Term::Branch(big, at + 1, at + 6)));
+            pre512.push(Inst::ICmpI(Cond::Ge, false, first, trip, step));
+            made.push((pre512, Term::Branch(first, at + 2, at + 3)));
+            body.push(Inst::ICmpI(Cond::Ge, false, again, trip, step));
+            made.push((body, Term::Branch(again, at + 2, at + 3)));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, rest, trip, lanes)], Term::Branch(rest, at + 4, at + 5)));
+            let done = if chunks == 4 {
+                let more = f.vreg(Cls::I);
+                one.push(Inst::ICmpI(Cond::Ge, false, more, trip, lanes));
+                Term::Branch(more, at + 4, at + 5)
+            } else { Term::Jump(at + 5) };
+            made.push((one, done));
+            made.push((fold512, Term::Jump(at + 6)));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, rest256, trip, lanes / 2)], Term::Branch(rest256, at + 7, at + 8)));
+            made.push((one256, Term::Jump(at + 8)));
+            fold.push(Inst::ICmpI(Cond::Ge, false, last, trip, narrow));
+            made.push((fold, Term::Branch(last, at + 9, after)));
+            made.push((half_step, Term::Jump(after)));
+        }
+        Some(mut body) if wide => {
+            // Each stage tests what is left (the entry guard guarantees one 128-bit vector, unless
+            // masked): the 256-bit body, then whole 256-bit vectors, then the partials fold and a
+            // last 128-bit vector.
+            let after = left;
+            let (first, again, rest, last) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, first, trip, step)], Term::Branch(first, at + 1, at + 2)));
+            body.push(Inst::ICmpI(Cond::Ge, false, again, trip, step));
+            made.push((body, Term::Branch(again, at + 1, at + 2)));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, rest, trip, lanes)], Term::Branch(rest, at + 3, at + 4)));
+            let done = if chunks == 4 {
+                let more = f.vreg(Cls::I);
+                one.push(Inst::ICmpI(Cond::Ge, false, more, trip, lanes));
+                Term::Branch(more, at + 3, at + 4)
+            } else { Term::Jump(at + 4) };
+            made.push((one, done));
+            fold.push(Inst::ICmpI(Cond::Ge, false, last, trip, narrow));
+            made.push((fold, Term::Branch(last, at + 5, after)));
+            made.push((half_step, Term::Jump(after)));
+        }
+        Some(mut body) => {
+            // The vector entry guard guarantees at least one vector (masked: the cleanup tests
+            // first). After the four-way body the cleanup can still have up to three vectors.
+            let after = left;
             let (first, again, rest) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-            made.push((vec![Inst::ICmpI(Cond::Ge, false, first, trip, step)], Term::Branch(first, at + 1, at + 3)));
-            wide.push(Inst::ICmpI(Cond::Ge, false, again, trip, step));
-            made.push((wide, Term::Branch(again, at + 1, at + 2)));
+            made.push((vec![Inst::ICmpI(Cond::Ge, false, first, trip, step)], Term::Branch(first, at + 1, if masked { at + 2 } else { at + 3 })));
+            body.push(Inst::ICmpI(Cond::Ge, false, again, trip, step));
+            made.push((body, Term::Branch(again, at + 1, at + 2)));
             made.push((vec![Inst::ICmpI(Cond::Ge, false, rest, trip, lanes)], Term::Branch(rest, at + 3, after)));
             let done = if chunks == 4 {
                 let more = f.vreg(Cls::I);
@@ -2556,6 +3588,15 @@ fn emit(options: &relax_session::Options, f: &mut Func, p: Plan<'_>, checks: Che
             } else { Term::Jump(after) };
             made.push((one, done));
         }
+    }
+    if masked {
+        // the elements left, fewer than a vector's: their lanes of one 128-bit vector
+        debug_assert_eq!(at + made.len() as u32, rest);
+        let (all, m) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        let mut last = vec![Inst::Iconst(all, -1), Inst::IBin(IOp::Bzhi, U64_TY, m, all, trip)];
+        last.extend(iteration(f, 1, if wide { None } else { Some(&inv) }, Cls::V128, if wide { &accs128 } else { &partials }, Some((m, trip))));
+        made.push((Vec::new(), Term::Branch(trip, rest + 1, after)));
+        made.push((last, Term::Jump(after)));
     }
     if let Some(term) = tail_term {
         made.push((tested, term));
@@ -2773,25 +3814,39 @@ fn emit_lanes(f: &mut Func, lanes: &[&LNode], width: VW, enter: &mut Vec<Inst>, 
     v
 }
 
+pub fn vectorize_lane_accumulators_with_objective(options: &relax_session::Options, f: &mut Func, objective: OptObjective) -> bool {
+    objective == OptObjective::Speed && vectorize_lane_accumulators(options, f)
+}
+
 /// Pack independent accumulator recurrences across lanes. Each lane keeps the
 /// operand order and all the intermediate roundings of its original expression.
 pub fn vectorize_lane_accumulators(options: &relax_session::Options, f: &mut Func) -> bool {
-    if options.no_vectorize || relax_backend::stats::opt_off(options, "-slpacc") {
+    vectorize_lane_accumulators_with_analysis(options, f, &mut FuncAnalysis::new())
+}
+
+pub(crate) fn vectorize_lane_accumulators_with_analysis(options: &relax_session::Options, f: &mut Func, a: &mut FuncAnalysis) -> bool {
+    if options.no_vectorize || relax_backend::stats::opt_off(options, "-slpacc") || relax_backend::passes::forward_only(f) {
         return false;
     }
     let mut changed = false;
     // Each successful rewrite removes at least two scalar recurrences.
-    while lane_accumulators_once(f) { changed = true; }
+    while lane_accumulators_once(f, a) { a.invalidate_cfg(); changed = true; }
+    if changed { f.used_features |= IrFeature::SlpVectorize.bit(); }
     changed
 }
 
-fn lane_accumulators_once(f: &mut Func) -> bool {
+fn lane_accumulators_once(f: &mut Func, a: &mut FuncAnalysis) -> bool {
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i,
+        Inst::FBin(FOp::Add | FOp::Sub | FOp::Mul | FOp::Min | FOp::Max | FOp::MinLt | FOp::MaxGt, ..)))) {
+        return false;
+    }
     let nv = f.vregs.len();
-    let reach = relax_backend::regalloc::reachable(f);
+    let (reach, preds, loops) = a.loops_cfg(f);
+    if loops.is_empty() { return false; }
     let mut ndef = vec![0u32; nv];
     let mut nuse = vec![0u32; nv];
     let mut constants = FxHashMap::default();
-    let mut any_recurrence = false;
+    let mut tu = Vec::new();
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
@@ -2803,21 +3858,14 @@ fn lane_accumulators_once(f: &mut Func) -> bool {
             for_defs(i, |d| ndef[d.0 as usize] += 1);
             for_uses(i, |u| nuse[u.0 as usize] += 1);
             if let Inst::Fconst(v, bits, _) = *i { constants.insert(v, bits); }
-            any_recurrence |= matches!(i, Inst::FBin(FOp::Add | FOp::Sub | FOp::Mul | FOp::Min | FOp::Max | FOp::MinLt | FOp::MaxGt, ..));
         }
-        let mut tu = Vec::new();
         relax_backend::regalloc::term_uses(&b.term, &mut tu);
-        for u in tu {
+        for u in &tu {
             nuse[u.0 as usize] += 1;
         }
     }
-    if !any_recurrence {
-        return false;
-    }
-    let preds = relax_backend::regalloc::preds_of(f, &reach);
-    let loops = relax_backend::regalloc::natural_loops(f, &reach, &preds, false);
-    for (head, members) in &loops {
-        let Some(chain) = linear_cycle(f, *head, members, &preds) else { continue };
+    for (head, members) in loops {
+        let Some(chain) = linear_cycle(f, *head, members, preds) else { continue };
         if *head == 0 || chain.iter().any(|&b| f.blocks[b as usize].insts.iter().any(crate::opt::is_mem_effect_pub)) { continue; }
         if preds[*head as usize].iter().any(|&p| !members[p as usize]
             && matches!(f.blocks[p as usize].term, Term::Invoke(_, unwind) if unwind == *head)) { continue; }
@@ -2828,7 +3876,7 @@ fn lane_accumulators_once(f: &mut Func) -> bool {
         for &bi in &chain {
             let bi = bi as usize;
             if let Some(plan) = lane_group(f, bi, &ndef, &nuse, members, &loop_defs, &constants) {
-                apply_lane_group(f, *head, members, &preds, bi, plan);
+                apply_lane_group(f, *head, members, preds, bi, plan);
                 return true;
             }
         }
@@ -3437,12 +4485,12 @@ mod double_tree_tests {
             let mut interrupted = f.clone();
             interrupted.blocks[0].insts.insert(start, Inst::FpEnv(false, base));
             interrupted.blocks[0].pos.push(0);
-            assert!(!pack_field_stores(&mut interrupted), "environment barrier");
+            assert!(!pack_field_stores(&relax_session::Options::default(), &mut interrupted), "environment barrier");
             let mut overwritten = f.clone();
             overwritten.blocks[0].insts.insert(start, Inst::Mov(pivot, values[0]));
             overwritten.blocks[0].pos.push(0);
-            assert!(!pack_field_stores(&mut overwritten), "old comparison operand");
-            assert!(pack_field_stores(&mut f));
+            assert!(!pack_field_stores(&relax_session::Options::default(), &mut overwritten), "old comparison operand");
+            assert!(pack_field_stores(&relax_session::Options::default(), &mut f));
             f.verify().unwrap();
             let insts = &f.blocks[0].insts;
             assert!(insts.iter().any(|i| matches!(i, Inst::VX(VX::FCmp(Cond::Ne, w), ..) if *w == width)));
@@ -3485,6 +4533,15 @@ mod double_tree_tests {
             f.blocks[0].insts.push(Inst::FBin(FOp::Sub, true, d, result[0], result[1]));
             f.blocks[0].term = Term::Ret(vec![d]);
             f.rets.push(Cls::F64);
+            f.blocks[0].pos = vec![0; f.blocks[0].insts.len()];
+            for objective in [OptObjective::SizeRaw, OptObjective::SizeCompressed] {
+                let mut g = f.clone();
+                let options = relax_session::Options { target: "aarch64-apple-darwin".into(), ..Default::default() };
+                let packed = crate::loops::vectorize_reductions_with_objective(&options, &mut g, objective);
+                assert_eq!(packed, !dependent && !store);
+                assert_eq!(crate::opt::inst_count(&g) < crate::opt::inst_count(&f), packed);
+                g.verify().unwrap();
+            }
             assert_eq!(pack_double_trees(&relax_session::Options::default(), &mut f), !dependent && !store);
             let packed = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VX(VX::FSqrt(VW::D, NanBits::Host), ..))).count();
             assert_eq!(packed, if dependent || store { 0 } else { 6 });
@@ -3547,6 +4604,9 @@ mod accumulator_tests {
                     }
                     "disabled" => options.opt.push("-slpacc".into()),
                     _ => {}
+                }
+                for objective in [OptObjective::SizeRaw, OptObjective::SizeCompressed] {
+                    assert!(!vectorize_lane_accumulators_with_objective(&options, &mut g, objective));
                 }
                 assert_eq!(vectorize_lane_accumulators(&options, &mut g), variant == "packed", "{variant}");
                 g.verify().unwrap();
@@ -3634,6 +4694,797 @@ mod accumulator_tests {
                 let count = f.blocks.iter().map(|b| b.insts.iter().filter(|i|
                     matches!(i, Inst::VFma(true, na, false, false, d, _, _, c) if *na == neg_add && (map || d == c))).count()).max();
                 assert_eq!(count, Some(if map { 2 } else { 4 }));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod slp_tests {
+    use super::*;
+    use relax_backend::rir_eval::{self, Arg, EvalInput, EvalOutcome};
+    use relax_session::Options;
+
+    /// f32 inputs: NaNs (quiet, with a payload, signalling), signed zeros and infinities,
+    /// subnormals, normals.
+    const SPECIAL: [u32; 12] = [0x7fc0_0000, 0x7fc0_1234, 0xff80_0117, 0, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 1, 0x807f_ffff, 0x3fc0_0000, 0xc0a8_0000, 0x4b80_0001];
+
+    /// The host's options, with its fused multiply-add.
+    fn host() -> Options {
+        let o = Options::default();
+        #[cfg(target_arch = "x86_64")]
+        let o = {
+            let mut o = o;
+            o.cpu.avx = std::is_x86_feature_detected!("avx");
+            o.cpu.fma = o.cpu.avx && std::is_x86_feature_detected!("fma");
+            o
+        };
+        o
+    }
+
+    fn count(f: &Func, p: impl Fn(&Inst) -> bool) -> usize {
+        f.blocks.iter().flat_map(|b| &b.insts).filter(|i| p(i)).count()
+    }
+
+    fn finish(f: &mut Func) {
+        for b in &mut f.blocks {
+            b.pos = vec![1; b.insts.len()];
+        }
+        f.verify().unwrap();
+    }
+
+    /// Outcomes alike, a NaN in a 32-bit word of memory any NaN (which NaN an operation makes is
+    /// the CPU's choice).
+    fn alike(a: &EvalOutcome, b: &EvalOutcome) -> bool {
+        let nan = |w: &[u8]| w.len() == 4 && f32::from_le_bytes([w[0], w[1], w[2], w[3]]).is_nan();
+        match (a, b) {
+            (EvalOutcome::Return(x, m), EvalOutcome::Return(y, n)) => x == y && m.bufs.len() == n.bufs.len()
+                && m.bufs.iter().zip(&n.bufs).all(|(p, q)| p.len() == q.len() && p.chunks(4).zip(q.chunks(4)).all(|(u, v)| u == v || nan(u) && nan(v))),
+            _ => a == b,
+        }
+    }
+
+    /// `packed` gives `scalar`'s outcome on every input, under the evaluator (256-bit vectors
+    /// too) and as host code.
+    fn same_outcomes(o: &Options, scalar: &Func, packed: &Func, inputs: &[EvalInput]) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let code = crate::pass_oracle_tests::native_code(o, packed);
+        for input in inputs {
+            let want = rir_eval::eval(scalar, input);
+            assert!(matches!(want, EvalOutcome::Return(..)), "{want:?}");
+            let got = rir_eval::eval(packed, input);
+            assert!(alike(&got, &want), "{input:?}\nscalar: {want:?}\npacked: {got:?}\n{}", packed.dump());
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            {
+                let got = crate::pass_oracle_tests::run_entry(code.code.ptr(), packed, input);
+                assert!(alike(&got, &want), "{input:?}\nscalar: {want:?}\nhost code: {got:?}\n{}", packed.dump());
+            }
+        }
+        let _ = o;
+    }
+
+    fn words(xs: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        xs.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    /// Two Vec4s of special values per input (every value in every lane of both), and room for one.
+    fn vec4_inputs(out: bool) -> Vec<EvalInput> {
+        (0..SPECIAL.len()).map(|s| EvalInput {
+            args: (0..2 + usize::from(out)).map(|buf| Arg::Buf { buf, off: 0 }).collect(),
+            bufs: [words((0..4).map(|k| SPECIAL[(s + k) % 12])), words((0..4).map(|k| SPECIAL[(5 * s + 7 * k + 3) % 12]))].into_iter()
+                .chain(out.then(|| vec![0; 16])).collect(),
+            ro: Vec::new(),
+        }).collect()
+    }
+
+    /// Loads of the f32 fields of the Vec4s at `a` and `b`, interleaved (a.x, b.x, a.y, ...), the
+    /// last two of `a` through `a + 8`; `store`: `a.x = b.x` after the first two pairs.
+    fn interleaved_loads(f: &mut Func, a: VReg, b: VReg, store: bool, insts: &mut Vec<Inst>) -> ([VReg; 4], [VReg; 4]) {
+        let (xs, ys): (Vec<_>, Vec<_>) = (0..4).map(|_| (f.vreg(Cls::F32), f.vreg(Cls::F32))).unzip();
+        let upper = f.vreg(Cls::I);
+        for k in 0..4 {
+            if k == 2 {
+                insts.push(Inst::IBinI(IOp::Add, U64, upper, a, 8));
+                if store {
+                    insts.push(Inst::Store(Mem::F32, a, 0, ys[0]));
+                }
+            }
+            let (base, off) = if k < 2 { (a, 4 * k as i32) } else { (upper, 4 * k as i32 - 8) };
+            insts.push(Inst::Load(Mem::F32, xs[k], base, off));
+            insts.push(Inst::Load(Mem::F32, ys[k], b, 4 * k as i32));
+        }
+        (xs.try_into().unwrap(), ys.try_into().unwrap())
+    }
+
+    /// `out[k] = op(a[k], b[k])` over two Vec4s and the four fields of `out`.
+    fn vec4_map(op: &str, store: bool) -> Func {
+        let mut f = Func::new("vec4_map".into(), 0);
+        let [a, b, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![a, b, out];
+        f.block();
+        let mut insts = Vec::new();
+        let (xs, ys) = interleaved_loads(&mut f, a, b, store, &mut insts);
+        let mut stores = Vec::new();
+        for k in 0..4 {
+            let (x, y, r) = (xs[k], ys[k], f.vreg(Cls::F32));
+            match op {
+                "add" => insts.push(Inst::FBin(FOp::Add, false, r, x, y)),
+                "mul" => insts.push(Inst::FBin(FOp::Mul, false, r, x, y)),
+                // x * y - x
+                "fma" => insts.push(Inst::FMulAdd(false, true, false, r, x, y, x)),
+                _ => {
+                    let t = f.vreg(Cls::F32);
+                    insts.extend([Inst::FUnary(FUn::RoundEven, false, t, x), Inst::FBin(FOp::Sub, false, r, t, y)]);
+                }
+            }
+            stores.push(Inst::Store(Mem::F32, out, 4 * k as i32, r));
+        }
+        insts.extend(stores);
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![]);
+        finish(&mut f);
+        f
+    }
+
+    #[test]
+    fn interleaved_vec4_fields_are_two_vector_loads() {
+        let o = host();
+        for op in ["add", "mul", "fma", "round"] {
+            let scalar = vec4_map(op, false);
+            let mut f = scalar.clone();
+            let fused = op != "fma" || crate::opt::hardware_fma(&o);
+            assert_eq!(pack_field_stores(&o, &mut f), fused, "{op}");
+            f.verify().unwrap();
+            if !fused {
+                continue;
+            }
+            assert_eq!(count(&f, |i| matches!(i, Inst::VLoad(..))), 2, "{op}:\n{}", f.dump());
+            assert_eq!(count(&f, |i| matches!(i, Inst::VStore(..))), 1, "{op}");
+            assert_eq!(count(&f, |i| matches!(i, Inst::Load(..) | Inst::Store(..) | Inst::FBin(..) | Inst::FMulAdd(..) | Inst::FUnary(..))), 0, "{op}:\n{}", f.dump());
+            assert_eq!(count(&f, |i| matches!(i, Inst::VFma(false, true, false, false, ..))), usize::from(op == "fma"));
+            assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::FRound(VW::S, RoundTo::Even), ..))), usize::from(op == "round"));
+            same_outcomes(&o, &scalar, &f, &vec4_inputs(true));
+            // a store between the loads: each field is read where it was
+            let mut interrupted = vec4_map(op, true);
+            assert!(!pack_field_stores(&o, &mut interrupted), "{op}: a store between the loads");
+            // RELAX_OPT=-f32slp: no 32-bit lanes
+            let mut off = o.clone();
+            off.opt = vec!["-f32slp".into()];
+            assert!(!pack_field_stores(&off, &mut scalar.clone()), "{op}: -f32slp");
+        }
+    }
+
+    /// makepad inspect remarks: a packed block is an `slp` win at its head, a run of field stores
+    /// that does not pack a refusal, and a later refusal leaves a packed block's win alone. With
+    /// the sink off the packers gather nothing (note_slp returns at `remark::on`).
+    #[test]
+    fn slp_remarks_name_wins_and_refusals() {
+        use relax_backend::remark::{self, LoopRemark};
+        let o = host();
+        assert!(!remark::on());
+        assert!(pack_field_stores(&o, &mut vec4_map("add", false)));
+        let sink = remark::begin();
+        let mut f = vec4_map("add", false);
+        assert!(pack_field_stores(&o, &mut f));
+        note_slp(&f, 0, 1, Some("no-f32-tree"));
+        let mut interrupted = vec4_map("add", true);
+        interrupted.blocks[0].pos.fill(2);
+        assert!(!pack_field_stores(&o, &mut interrupted));
+        assert_eq!(remark::take(sink).loops, [
+            LoopRemark { pos: 1, pass: "slp", stage: 0, done: true, reason: "" },
+            LoopRemark { pos: 2, pass: "slp", stage: 0, done: false, reason: "no-field-tree" },
+        ]);
+    }
+
+    /// `a · b` of two Vec4s: `(m0 + m1) + (m2 + m3)` (`balanced`) or `((m0 + m1) + m2) + m3`.
+    fn vec4_dot(balanced: bool, store: bool, fast: bool) -> Func {
+        let mut f = Func::new("vec4_dot".into(), 0);
+        if fast {
+            f.hints = relax_base::hints::RelaxHints::SIMD_FAST;
+        }
+        let [a, b] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![a, b];
+        f.rets = vec![Cls::F32];
+        f.block();
+        let mut insts = Vec::new();
+        let (xs, ys) = interleaved_loads(&mut f, a, b, store, &mut insts);
+        let m: [VReg; 4] = std::array::from_fn(|k| {
+            let m = f.vreg(Cls::F32);
+            insts.push(Inst::FBin(FOp::Mul, false, m, xs[k], ys[k]));
+            m
+        });
+        let [s, t, r] = std::array::from_fn(|_| f.vreg(Cls::F32));
+        insts.push(Inst::FBin(FOp::Add, false, s, m[0], m[1]));
+        if balanced {
+            insts.extend([Inst::FBin(FOp::Add, false, t, m[2], m[3]), Inst::FBin(FOp::Add, false, r, s, t)]);
+        } else {
+            insts.extend([Inst::FBin(FOp::Add, false, t, s, m[2]), Inst::FBin(FOp::Add, false, r, t, m[3])]);
+        }
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![r]);
+        finish(&mut f);
+        f
+    }
+
+    #[test]
+    fn vec4_dot_packs_exact_pairs_and_fast_chains() {
+        let o = host();
+        for (balanced, fast) in [(true, false), (false, false), (false, true), (true, true)] {
+            let scalar = vec4_dot(balanced, false, fast);
+            let mut f = scalar.clone();
+            let packed = balanced || fast;
+            assert_eq!(pack_quad_trees(&o, &mut f), packed, "balanced {balanced}, fast {fast}");
+            f.verify().unwrap();
+            if !packed {
+                continue;
+            }
+            assert_eq!(count(&f, |i| matches!(i, Inst::VLoad(..))), 2, "{}", f.dump());
+            assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::FMul(VW::S, _), ..))), 1);
+            assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::ShufS(_), ..))), 2);
+            assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::FAdd(VW::S, _), ..))), 2);
+            assert_eq!(count(&f, |i| matches!(i, Inst::Load(..) | Inst::FBin(..))), 0, "{}", f.dump());
+            // a fast chain adds as the balanced sum does
+            same_outcomes(&o, &vec4_dot(true, false, false), &f, &vec4_inputs(false));
+            let mut interrupted = vec4_dot(balanced, true, fast);
+            assert!(!pack_quad_trees(&o, &mut interrupted), "a store between the loads");
+            let mut off = o.clone();
+            off.opt = vec!["-f32slp".into()];
+            let mut g = scalar.clone();
+            assert!(!pack_expressions(&off, &mut g) || count(&g, |i| matches!(i, Inst::VX(VX::ShufS(_), ..))) == 0, "-f32slp");
+        }
+    }
+
+    #[test]
+    fn four_values_later_code_reads_are_one_tree() {
+        // r[k] = sqrt(x[k] * x[k] + 0.5), stored 8 bytes apart (no adjacent fields)
+        let mut f = Func::new("quad".into(), 0);
+        let [a, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![a, out];
+        f.block();
+        let half = f.vreg(Cls::F32);
+        let mut insts = vec![Inst::Fconst(half, 0.5f32.to_bits() as u64, false)];
+        let xs: [VReg; 4] = std::array::from_fn(|_| f.vreg(Cls::F32));
+        // the loads in any order
+        for k in (0..4).rev() {
+            insts.push(Inst::Load(Mem::F32, xs[k], a, 4 * k as i32));
+        }
+        let mut stores = Vec::new();
+        for (k, &x) in xs.iter().enumerate() {
+            let [sq, s, r] = std::array::from_fn(|_| f.vreg(Cls::F32));
+            insts.extend([
+                Inst::FBin(FOp::Mul, false, sq, x, x),
+                Inst::FBin(FOp::Add, false, s, sq, half),
+                Inst::FUnary(FUn::Sqrt, false, r, s),
+            ]);
+            stores.push(Inst::Store(Mem::F32, out, 24 - 8 * k as i32, r));
+        }
+        insts.extend(stores);
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![]);
+        finish(&mut f);
+        let o = host();
+        let scalar = f.clone();
+        assert!(!pack_field_stores(&o, &mut f));
+        assert!(pack_quad_trees(&o, &mut f));
+        f.verify().unwrap();
+        assert_eq!(count(&f, |i| matches!(i, Inst::VLoad(..))), 1, "{}", f.dump());
+        assert_eq!(count(&f, |i| matches!(i, Inst::VConst(_, k) if *k == 0.5f32.to_bits())), 1);
+        assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::FSqrt(VW::S, _), ..))), 1);
+        assert_eq!(count(&f, |i| matches!(i, Inst::VExtract(..))), 4);
+        let inputs: Vec<_> = (0..SPECIAL.len()).map(|s| EvalInput {
+            args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }],
+            bufs: vec![words((0..4).map(|k| SPECIAL[(s + 5 * k) % 12])), vec![0; 32]],
+            ro: Vec::new(),
+        }).collect();
+        same_outcomes(&o, &scalar, &f, &inputs);
+    }
+
+    /// `out[k] = ((a[k] op b[k]) + 7) << 3` of 32-bit integers, the last also returned.
+    fn i32x4_map(op: IOp, signed: bool) -> Func {
+        let ty = IntTy { bits: 32, signed };
+        let mut f = Func::new("i32x4_map".into(), 0);
+        let [a, b, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![a, b, out];
+        f.rets = vec![Cls::I];
+        f.block();
+        let mut insts = Vec::new();
+        let (xs, ys): (Vec<_>, Vec<_>) = (0..4).map(|k| {
+            let (x, y) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            insts.extend([Inst::Load(Mem::Int(4, signed), x, a, 4 * k), Inst::Load(Mem::Int(4, signed), y, b, 4 * k)]);
+            (x, y)
+        }).unzip();
+        let mut rs = Vec::new();
+        for k in 0..4 {
+            let [t, u, r] = std::array::from_fn(|_| f.vreg(Cls::I));
+            insts.extend([Inst::IBin(op, ty, t, xs[k], ys[k]), Inst::IBinI(IOp::Add, ty, u, t, 7), Inst::IBinI(IOp::Shl, ty, r, u, 3)]);
+            rs.push(r);
+        }
+        for (k, &r) in rs.iter().enumerate() {
+            insts.push(Inst::Store(Mem::Int(4, !signed), out, 4 * k as i32, r));
+        }
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![rs[3]]);
+        finish(&mut f);
+        f
+    }
+
+    #[test]
+    fn i32x4_field_stores_pack_wrapping_lanes() {
+        let o = host();
+        let edges = [0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 0x8000_0001, 0x1234_5678, 0xdead_beef, 3, 0xffff_0000];
+        for (op, vx) in [(IOp::Add, VX::Add(VW::S)), (IOp::Mul, VX::MulLo(VW::S)), (IOp::Xor, VX::Xor)] {
+            for signed in [true, false] {
+                let scalar = i32x4_map(op, signed);
+                let mut f = scalar.clone();
+                assert!(pack_field_stores(&o, &mut f), "{op:?} {signed}");
+                f.verify().unwrap();
+                assert_eq!(count(&f, |i| matches!(i, Inst::VLoad(..))), 2, "{}", f.dump());
+                assert_eq!(count(&f, |i| matches!(i, Inst::VStore(..))), 1);
+                // (an add's immediate is one more)
+                assert_eq!(count(&f, |i| matches!(i, Inst::VX(x, ..) if *x == vx)), 1 + usize::from(matches!(op, IOp::Add)));
+                assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::ShlI(VW::S, 3), ..))), 1);
+                assert_eq!(count(&f, |i| matches!(i, Inst::VConst(_, 7))), 1);
+                assert_eq!(count(&f, |i| matches!(i, Inst::Load(..) | Inst::Store(..) | Inst::IBin(..) | Inst::IBinI(..))), 0, "{}", f.dump());
+                // the returned lane, extended as its scalar was
+                assert_eq!(count(&f, |i| matches!(i, Inst::VExtract(_, _, 3))), usize::from(signed));
+                assert_eq!(count(&f, |i| matches!(i, Inst::VX(VX::Extract(VW::S, 3), ..))), usize::from(!signed));
+                let inputs: Vec<_> = (0..edges.len()).map(|s| EvalInput {
+                    args: (0..3).map(|buf| Arg::Buf { buf, off: 0 }).collect(),
+                    bufs: vec![words((0..4).map(|k| edges[(s + k) % 10])), words((0..4).map(|k| edges[(3 * s + 7 * k + 1) % 10])), vec![0; 16]],
+                    ro: Vec::new(),
+                }).collect();
+                same_outcomes(&o, &scalar, &f, &inputs);
+            }
+        }
+    }
+
+    #[test]
+    fn invariant_scalar_broadcasts_move_in_front_of_their_loop() {
+        for invariant in [true, false] {
+            // b0 -> b1: [p] = [p] * splat(s); p += 16; n -= 1, while n != 0
+            let mut f = Func::new("splat_loop".into(), 0);
+            let [p, n] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let s = f.vreg(Cls::F32);
+            let [k, x, y] = std::array::from_fn(|_| f.vreg(Cls::V128));
+            f.params = vec![p, n];
+            for _ in 0..3 {
+                f.block();
+            }
+            f.blocks[0].insts.push(Inst::Fconst(s, 1.5f32.to_bits() as u64, false));
+            f.blocks[0].term = Term::Jump(1);
+            if !invariant {
+                f.blocks[1].insts.push(Inst::FBin(FOp::Mul, false, s, s, s));
+            }
+            f.blocks[1].insts.extend([
+                Inst::VSplat(k, s),
+                Inst::VLoad(x, p, 0),
+                Inst::VX(VX::FMul(VW::S, NanBits::Host), y, x, k),
+                Inst::VStore(p, 0, y),
+                Inst::IBinI(IOp::Add, U64, p, p, 16),
+                Inst::IBinI(IOp::Sub, U64, n, n, 1),
+            ]);
+            f.blocks[1].term = Term::Branch(n, 1, 2);
+            f.blocks[2].term = Term::Ret(vec![]);
+            finish(&mut f);
+            hoist_constant_splats(&Options::default(), &mut f, &FxHashMap::default());
+            f.verify().unwrap();
+            assert_eq!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VSplat(..))), invariant, "{}", f.dump());
+            assert_eq!(f.blocks[1].insts.iter().any(|i| matches!(i, Inst::VSplat(..))), !invariant);
+            assert_eq!(f.blocks[0].pos.len(), f.blocks[0].insts.len());
+        }
+    }
+
+    /// The host's options with every extension it has: x86-64 with AVX2 runs 256-bit code.
+    fn host_all() -> Options {
+        let o = Options::default();
+        #[cfg(target_arch = "x86_64")]
+        let o = Options { cpu: relax_backend::x64::detect_cpu(&o), ..o };
+        o
+    }
+
+    /// x86-64 with AVX2, on any host: the vectorisers make 256-bit vectors.
+    fn avx2() -> Options {
+        let mut o = Options::default();
+        o.target = "x86_64-unknown-linux-gnu".into();
+        o.cpu.avx = true;
+        o.cpu.avx2 = true;
+        o
+    }
+
+    /// `*dst++ = *a++ ^ *b++` for i < n.
+    fn byte_xor_loop() -> Func {
+        let mut f = Func::new("bytes".into(), 0);
+        let [dst, a, b, n] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [i, c, x, y, z] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![dst, a, b, n];
+        for _ in 0..4 {
+            f.block();
+        }
+        f.blocks[0].insts = vec![Inst::Iconst(i, 0)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![Inst::ICmp(Cond::Lt, false, c, i, n)];
+        f.blocks[1].term = Term::Branch(c, 2, 3);
+        f.blocks[2].insts = vec![
+            Inst::Load(Mem::Int(1, false), x, a, 0),
+            Inst::Load(Mem::Int(1, false), y, b, 0),
+            Inst::IBin(IOp::Xor, IntTy { bits: 8, signed: false }, z, x, y),
+            Inst::Store(Mem::Int(1, false), dst, 0, z),
+            Inst::IBinI(IOp::Add, U64, a, a, 1),
+            Inst::IBinI(IOp::Add, U64, b, b, 1),
+            Inst::IBinI(IOp::Add, U64, dst, dst, 1),
+            Inst::IBinI(IOp::Add, U64, i, i, 1),
+        ];
+        f.blocks[2].term = Term::Jump(1);
+        f.blocks[3].term = Term::Ret(vec![]);
+        finish(&mut f);
+        f
+    }
+
+    #[test]
+    fn byte_stream_map_is_256_bit_with_avx2() {
+        let scalar = byte_xor_loop();
+        let mut f = scalar.clone();
+        assert!(vectorize_stream_maps(&avx2(), &mut f), "{}", f.dump());
+        f.verify().unwrap();
+        let xors = |f: &Func, cls: Cls| count(f, |i| matches!(*i, Inst::VX(VX::Xor, d, ..) if f.vregs[d.0 as usize] == cls));
+        let y = |v: VReg| f.vregs[v.0 as usize] == Cls::V256;
+        // 32 bytes a vector, and one 16-byte step when fewer are left
+        assert!(xors(&f, Cls::V256) > 0 && xors(&f, Cls::V128) > 0, "{}", f.dump());
+        assert!(count(&f, |i| matches!(*i, Inst::VLoad(d, ..) if y(d))) > 0 && count(&f, |i| matches!(*i, Inst::VStore(_, _, v) if y(v))) > 0, "{}", f.dump());
+        // RELAX_OPT=-v256, or no AVX2: 16 bytes
+        let mut off = avx2();
+        off.opt.push("-v256".into());
+        let mut avx = avx2();
+        avx.cpu.avx2 = false;
+        for o in [off, avx] {
+            let mut g = scalar.clone();
+            assert!(vectorize_stream_maps(&o, &mut g));
+            assert!(!g.vregs.contains(&Cls::V256) && xors(&g, Cls::V128) > 0, "{}", g.dump());
+        }
+        // x64: the xor on ymm registers, and the upper state cleared for the caller
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let c = relax_backend::x64::compile(&avx2(), &f, &relax_backend::x64::Env::standalone(true)).unwrap();
+            let code = relax_backend::asm::dis_x64::decode(&c.code[..c.text_len as usize], 0);
+            assert!(code.iter().any(|i| i.mnem.contains("xor") && i.ops.contains("ymm")), "{:?}", code.iter().map(|i| i.text()).collect::<Vec<_>>());
+            assert!(code.iter().any(|i| i.mnem == "vzeroupper"));
+        }
+        // every length; destinations over either source at several distances
+        let mut inputs = Vec::new();
+        for len in [0u64, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 100] {
+            inputs.push(EvalInput {
+                args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::Buf { buf: 2, off: 0 }, Arg::I(len)],
+                bufs: vec![vec![0; 128], (0..128).map(|k| (k * 37 + 11) as u8).collect(), (0..128).map(|k| (k * 101 + 3) as u8).collect()],
+                ro: Vec::new(),
+            });
+        }
+        for (d, s, len) in [(1u32, 0u32, 64u64), (0, 1, 64), (16, 0, 70), (0, 17, 70), (32, 0, 90), (5, 5, 40)] {
+            inputs.push(EvalInput {
+                args: vec![Arg::Buf { buf: 0, off: d }, Arg::Buf { buf: 0, off: s }, Arg::Buf { buf: 1, off: 0 }, Arg::I(len)],
+                bufs: vec![(0..192).map(|k| (k * 13 + 1) as u8).collect(), (0..128).map(|k| (k * 7 + 5) as u8).collect()],
+                ro: Vec::new(),
+            });
+        }
+        same_outcomes(&host_all(), &scalar, &f, &inputs);
+    }
+
+    /// x86-64 with AVX-512 (and its byte lanes), on any host.
+    fn avx512() -> Options {
+        let mut o = avx2();
+        o.cpu.avx512 = true;
+        o.cpu.avx512bw = true;
+        o
+    }
+
+    #[test]
+    fn masked_trip_skips_scalar_and_masked_vector_tails() {
+        let inputs: Vec<_> = (0..70u64).map(|len| EvalInput {
+            args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::I(len)],
+            bufs: vec![words(0..70)], ro: vec![],
+        }).collect();
+        for (start, rotated) in [(0, false), (0, true), (1, false), (4, true)] {
+            let mut scalar = Func::new("aligned_map".into(), 0);
+            let [p, n, i, x, y, c, enter] = std::array::from_fn(|_| scalar.vreg(Cls::I));
+            scalar.params = vec![p, n];
+            for _ in 0..4 { scalar.block(); }
+            scalar.blocks[0].insts = vec![Inst::Iconst(i, start), Inst::IBinI(IOp::And, U64, n, n, -4)];
+            scalar.blocks[0].term = Term::Jump(1);
+            scalar.blocks[1].insts = vec![Inst::ICmp(Cond::Lt, false, c, i, n)];
+            scalar.blocks[1].term = Term::Branch(c, 2, 3);
+            scalar.blocks[2].insts = vec![
+                Inst::Load(Mem::Int(4, false), x, p, 0),
+                Inst::IBinI(IOp::Add, U32, y, x, 7),
+                Inst::Store(Mem::Int(4, false), p, 0, y),
+                Inst::IBinI(IOp::Add, U64, p, p, 4),
+                Inst::IBinI(IOp::Add, U64, i, i, 1),
+            ];
+            scalar.blocks[2].term = Term::Jump(1);
+            if rotated {
+                scalar.blocks[0].insts.push(Inst::ICmp(Cond::Lt, false, enter, i, n));
+                scalar.blocks[0].term = Term::Branch(enter, 2, 3);
+                scalar.blocks[1].insts.clear();
+                scalar.blocks[1].term = Term::Unreachable;
+                scalar.blocks[2].insts.push(Inst::ICmp(Cond::Lt, false, c, i, n));
+                scalar.blocks[2].term = Term::Branch(c, 2, 3);
+            }
+            scalar.blocks[3].term = Term::Ret(vec![]);
+            finish(&mut scalar);
+            let mut f = scalar.clone();
+            assert!(vectorize_stream_maps(&avx512(), &mut f));
+            f.verify().unwrap();
+            let head = if rotated { 2 } else { 1 };
+            // The two entry guards still have their scalar fallback.
+            let work = &f.blocks[scalar.blocks.len() + 2..];
+            assert_eq!(work.iter().any(|b| b.term.succs().any(|s| s == head)), start == 1, "{}", f.dump());
+            assert_eq!(count(&f, |i| matches!(i, Inst::VMaskStore(..))), usize::from(start == 1));
+            same_outcomes(&host_all(), &scalar, &f, &inputs);
+        }
+    }
+
+    /// Why: with AVX-512 the elements fewer than a vector's (all of a run that short) take one
+    /// masked iteration instead of the scalar loop, its lanes past the end touching no memory and
+    /// adding nothing to a sum; RELAX_OPT=-vmask, byte lanes without AVX512BW, and a sum whose
+    /// identity is not zero (an AND) keep the scalar tail. Every length gives the scalar outcome.
+    #[test]
+    fn stream_tails_take_one_masked_iteration_with_avx512() {
+        let masks = |f: &Func, w: VW| count(f, |i| matches!(*i, Inst::VMaskLoad(.., x, _) | Inst::VMaskStore(.., x, _) if x == w));
+        let scalar = byte_xor_loop();
+        let mut f = scalar.clone();
+        assert!(vectorize_stream_maps(&avx512(), &mut f), "{}", f.dump());
+        f.verify().unwrap();
+        // both loads and the store
+        assert_eq!(masks(&f, VW::B), 3, "{}", f.dump());
+        let mut off = avx512();
+        off.opt.push("-vmask".into());
+        let mut no_bw = avx512();
+        no_bw.cpu.avx512bw = false;
+        for o in [off, no_bw] {
+            let mut g = scalar.clone();
+            assert!(vectorize_stream_maps(&o, &mut g));
+            assert_eq!(masks(&g, VW::B), 0, "{}", g.dump());
+        }
+        let inputs: Vec<EvalInput> = (0..70u64).map(|len| EvalInput {
+            args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::Buf { buf: 2, off: 0 }, Arg::I(len)],
+            bufs: vec![vec![0; len as usize], (0..len).map(|k| (k * 37 + 11) as u8).collect(), (0..len).map(|k| (k * 101 + 3) as u8).collect()],
+            ro: Vec::new(),
+        }).collect();
+        same_outcomes(&host_all(), &scalar, &f, &inputs);
+        // `sum op= *p++` while --n != 0, over u32
+        for (op, masked) in [(IOp::Add, true), (IOp::Xor, true), (IOp::And, false)] {
+            let mut f = Func::new("u32_fold".into(), 0);
+            let [p, n, sum, x, again] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![p, n, sum];
+            f.rets = vec![Cls::I];
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].term = Term::Jump(1);
+            f.blocks[1].insts = vec![
+                Inst::Load(Mem::Int(4, false), x, p, 0),
+                Inst::IBin(op, U32, sum, sum, x),
+                Inst::IBinI(IOp::Add, U64, p, p, 4),
+                Inst::IBinI(IOp::Sub, U64, n, n, 1),
+                Inst::ICmpI(Cond::Ne, false, again, n, 0),
+            ];
+            f.blocks[1].term = Term::Branch(again, 1, 2);
+            f.blocks[2].term = Term::Ret(vec![sum]);
+            finish(&mut f);
+            let scalar = f.clone();
+            assert!(vectorize_stream_maps(&avx512(), &mut f), "{op:?}");
+            f.verify().unwrap();
+            assert_eq!(masks(&f, VW::S), usize::from(masked), "{op:?}\n{}", f.dump());
+            let inputs: Vec<EvalInput> = (1..40u32).map(|len| EvalInput {
+                args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::I(len.into()), Arg::I(0x0123_4567)],
+                bufs: vec![words((0..len).map(|k| k.wrapping_mul(0x9e37_79b9) ^ 0xffff_0f0f))],
+                ro: Vec::new(),
+            }).collect();
+            same_outcomes(&host_all(), &scalar, &f, &inputs);
+        }
+    }
+
+    /// `*dst++ = *a++ * k` for i < n, over f64 (`k` defined ahead of the loop).
+    fn f64_scale_loop() -> Func {
+        let mut f = Func::new("f64_scale".into(), 0);
+        let [dst, a, n, i, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [k, x, y] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        f.params = vec![dst, a, n];
+        for _ in 0..4 {
+            f.block();
+        }
+        f.blocks[0].insts = vec![Inst::Iconst(i, 0), Inst::Fconst(k, (-2.5f64).to_bits(), true)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![Inst::ICmp(Cond::Lt, false, c, i, n)];
+        f.blocks[1].term = Term::Branch(c, 2, 3);
+        f.blocks[2].insts = vec![
+            Inst::Load(Mem::F64, x, a, 0),
+            Inst::FBin(FOp::Mul, true, y, x, k),
+            Inst::Store(Mem::F64, dst, 0, y),
+            Inst::IBinI(IOp::Add, U64, a, a, 8),
+            Inst::IBinI(IOp::Add, U64, dst, dst, 8),
+            Inst::IBinI(IOp::Add, U64, i, i, 1),
+        ];
+        f.blocks[2].term = Term::Jump(1);
+        f.blocks[3].term = Term::Ret(vec![]);
+        finish(&mut f);
+        f
+    }
+
+    /// Why: with AVX-512 a stream loop's main loop runs 512-bit vectors, but only for a run of a
+    /// 512-bit vector's elements or more: from the entry, past every `trip >= 64 / size` test on
+    /// its false side only, no instruction touches a 512-bit value, so a short buffer never wakes
+    /// the zmm registers. RELAX_OPT=-v512, and byte lanes without AVX512BW, keep the 256-bit
+    /// loops. Every length gives the scalar outcome.
+    #[test]
+    fn stream_loops_are_512_bit_only_from_a_whole_zmm_vector() {
+        let zmm = |f: &Func, i: &Inst| {
+            let mut wide = false;
+            i.clone().vregs_mut(|v| wide |= f.vregs[v.0 as usize] == Cls::V512);
+            wide
+        };
+        // the blocks a run of fewer than `lanes` elements reaches
+        let short_reach = |f: &Func, lanes: i64| {
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![0u32];
+            while let Some(b) = work.pop() {
+                if std::mem::replace(&mut seen[b as usize], true) { continue; }
+                let block = &f.blocks[b as usize];
+                let short = match (block.insts.last(), &block.term) {
+                    (Some(&Inst::ICmpI(Cond::Ge, false, c, _, k)), &Term::Branch(t, _, e)) if t == c && k == lanes => Some(e),
+                    _ => None,
+                };
+                match short {
+                    Some(e) => work.push(e),
+                    None => work.extend(block.term.succs()),
+                }
+            }
+            seen
+        };
+        let check = |f: &Func, lanes: i64| {
+            f.verify().unwrap();
+            let seen = short_reach(f, lanes);
+            assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| zmm(f, i)), "{}", f.dump());
+            for (b, block) in f.blocks.iter().enumerate().filter(|&(b, _)| seen[b]) {
+                assert!(!block.insts.iter().any(|i| zmm(f, i)), "block {b} on a short run's path: {}", f.dump());
+            }
+        };
+        let mut off = avx512();
+        off.opt.push("-v512".into());
+        let mut no_bw = avx512();
+        no_bw.cpu.avx512bw = false;
+        // bytes: 64 a vector
+        let scalar = byte_xor_loop();
+        let mut f = scalar.clone();
+        assert!(vectorize_stream_maps(&avx512(), &mut f), "{}", f.dump());
+        check(&f, 64);
+        for o in [off.clone(), no_bw] {
+            let mut g = scalar.clone();
+            assert!(vectorize_stream_maps(&o, &mut g));
+            assert!(!g.vregs.contains(&Cls::V512) && g.vregs.contains(&Cls::V256), "{}", g.dump());
+        }
+        let inputs: Vec<EvalInput> = (0..140u64).map(|len| EvalInput {
+            args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::Buf { buf: 2, off: 0 }, Arg::I(len)],
+            bufs: vec![vec![0; len as usize], (0..len).map(|k| (k * 37 + 11) as u8).collect(), (0..len).map(|k| (k * 101 + 3) as u8).collect()],
+            ro: Vec::new(),
+        }).collect();
+        same_outcomes(&host_all(), &scalar, &f, &inputs);
+        // f64 times an invariant: 8 a vector, the invariant broadcast to all eight lanes
+        let scalar = f64_scale_loop();
+        let mut f = scalar.clone();
+        assert!(vectorize_stream_maps(&avx512(), &mut f), "{}", f.dump());
+        check(&f, 8);
+        let mut g = scalar.clone();
+        assert!(vectorize_stream_maps(&off, &mut g));
+        assert!(!g.vregs.contains(&Cls::V512) && g.vregs.contains(&Cls::V256), "{}", g.dump());
+        let inputs: Vec<EvalInput> = (0..140u64).map(|len| EvalInput {
+            args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::I(len)],
+            bufs: vec![vec![0; 8 * len as usize], (0..len).flat_map(|k| ((k as f64 - 60.0) * 0.75).to_le_bytes()).collect()],
+            ro: Vec::new(),
+        }).collect();
+        same_outcomes(&host_all(), &scalar, &f, &inputs);
+        // a u32 sum (`sum += *p++` while --n != 0): 16 a vector, the partials folded through 256 bits
+        let mut f = Func::new("u32_sum".into(), 0);
+        let [p, n, sum, x, again] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![p, n, sum];
+        f.rets = vec![Cls::I];
+        for _ in 0..3 { f.block(); }
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![
+            Inst::Load(Mem::Int(4, false), x, p, 0),
+            Inst::IBin(IOp::Add, U32, sum, sum, x),
+            Inst::IBinI(IOp::Add, U64, p, p, 4),
+            Inst::IBinI(IOp::Sub, U64, n, n, 1),
+            Inst::ICmpI(Cond::Ne, false, again, n, 0),
+        ];
+        f.blocks[1].term = Term::Branch(again, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![sum]);
+        finish(&mut f);
+        let scalar = f.clone();
+        assert!(vectorize_stream_maps(&avx512(), &mut f), "{}", f.dump());
+        check(&f, 16);
+        let inputs: Vec<EvalInput> = (1..141u32).map(|len| EvalInput {
+            args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::I(len.into()), Arg::I(0x0123_4567)],
+            bufs: vec![words((0..len).map(|k| k.wrapping_mul(0x9e37_79b9) ^ 0xffff_0f0f))],
+            ro: Vec::new(),
+        }).collect();
+        same_outcomes(&host_all(), &scalar, &f, &inputs);
+    }
+
+    /// `out.k = op(a.k, b.k)` over eight f32 fields (`double`: four f64 fields).
+    fn vec8_map(double: bool, op: FOp) -> Func {
+        let (cls, mem, size, lanes) = if double { (Cls::F64, Mem::F64, 8, 4) } else { (Cls::F32, Mem::F32, 4, 8) };
+        let mut f = Func::new("vec8_map".into(), 0);
+        let [a, b, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![a, b, out];
+        f.block();
+        let (mut insts, mut stores) = (Vec::new(), Vec::new());
+        for k in 0..lanes {
+            let [x, y, r] = std::array::from_fn(|_| f.vreg(cls));
+            insts.extend([Inst::Load(mem, x, a, size * k), Inst::Load(mem, y, b, size * k), Inst::FBin(op, double, r, x, y)]);
+            stores.push(Inst::Store(mem, out, size * k, r));
+        }
+        insts.extend(stores);
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![]);
+        finish(&mut f);
+        f
+    }
+
+    /// Two Vec8s (`double`: Vec4s of f64) of special values per input, and room for one.
+    fn vec8_inputs(double: bool) -> Vec<EvalInput> {
+        const F64: [f64; 12] = [0.0, -0.0, 1.5, -2.25, 1.0e300, -1.0e300, 5.0e-324, 3.0e-310, 7.0, -1.0e-3, 1.0e10, 0.125];
+        let lane = |k: usize| if double { F64[k % 12].to_le_bytes().to_vec() } else { SPECIAL[k % 12].to_le_bytes().to_vec() };
+        let n = if double { 4 } else { 8 };
+        (0..12).map(|s| EvalInput {
+            args: (0..3).map(|buf| Arg::Buf { buf, off: 0 }).collect(),
+            bufs: vec![(0..n).flat_map(|k| lane(s + k)).collect(), (0..n).flat_map(|k| lane(5 * s + 7 * k + 3)).collect(), vec![0; 32]],
+            ro: Vec::new(),
+        }).collect()
+    }
+
+    #[test]
+    fn eight_f32_or_four_f64_fields_are_one_256_bit_store_with_avx2() {
+        let mut avx = avx2();
+        avx.cpu.avx2 = false;
+        for double in [false, true] {
+            let scalar = vec8_map(double, FOp::Add);
+            let mut f = scalar.clone();
+            assert!(pack_field_stores(&avx2(), &mut f));
+            f.verify().unwrap();
+            let y = |v: VReg| f.vregs[v.0 as usize] == Cls::V256;
+            assert_eq!(count(&f, |i| matches!(*i, Inst::VStore(_, _, v) if y(v))), 1, "{}", f.dump());
+            assert_eq!(count(&f, |i| matches!(*i, Inst::VLoad(d, ..) if y(d))), 2, "{}", f.dump());
+            assert_eq!(count(&f, |i| matches!(i, Inst::Load(..) | Inst::Store(..) | Inst::FBin(..))), 0, "{}", f.dump());
+            same_outcomes(&host_all(), &scalar, &f, &vec8_inputs(double));
+            // without AVX2, or with an op the back end has no 256-bit form of (minNum): 16 bytes
+            // at a time
+            for (o, op) in [(&avx, FOp::Add), (&avx2(), FOp::Min)] {
+                let scalar = vec8_map(double, op);
+                let mut g = scalar.clone();
+                assert!(pack_field_stores(o, &mut g));
+                g.verify().unwrap();
+                assert!(!g.vregs.contains(&Cls::V256), "{}", g.dump());
+                assert_eq!(count(&g, |i| matches!(i, Inst::VStore(..))), 2, "{}", g.dump());
+                assert_eq!(count(&g, |i| matches!(i, Inst::Store(..))), 0, "{}", g.dump());
+                // (minNum's zero sign is unspecified, `VX::FMinNum`: Add's halves give the outcome)
+                if op == FOp::Add {
+                    same_outcomes(&host_all(), &scalar, &g, &vec8_inputs(double));
+                }
+            }
+            // a lower half that copies `a`'s fields (nothing to pack): the upper half's vector
+            // after the first field's own store
+            let lanes = if double { 4 } else { 8 };
+            for o in [&avx, &avx2()] {
+                let mut scalar = vec8_map(double, FOp::Add);
+                for k in 0..lanes / 2 {
+                    let Inst::Load(_, x, ..) = scalar.blocks[0].insts[3 * k] else { unreachable!() };
+                    let Inst::Store(_, _, _, r) = &mut scalar.blocks[0].insts[3 * lanes + k] else { unreachable!() };
+                    *r = x;
+                }
+                let mut g = scalar.clone();
+                assert!(pack_field_stores(o, &mut g));
+                g.verify().unwrap();
+                assert!(!g.vregs.contains(&Cls::V256), "{}", g.dump());
+                assert_eq!(count(&g, |i| matches!(i, Inst::VStore(..))), 1, "{}", g.dump());
+                assert_eq!(count(&g, |i| matches!(i, Inst::Store(..))), lanes / 2, "{}", g.dump());
+                same_outcomes(&host_all(), &scalar, &g, &vec8_inputs(double));
             }
         }
     }
