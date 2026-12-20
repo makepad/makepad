@@ -249,6 +249,7 @@ fn build_request(node: &Node, domain: Domain, inputs: &[(String, Value)]) -> Res
     request.audio = (bool_param(node, "audio")).or(request.audio);
     request.interpolate = (u32_param(node, "interpolate")).or(request.interpolate);
     request.upscale = (u32_param(node, "upscale").or_else(|| u32_param(node, "factor"))).or(request.upscale);
+    request.creativity = u32_param(node, "creativity").or(request.creativity);
     request.flow_map = (bool_param(node, "flow_map")).or(request.flow_map);
     request.delay_ms = (u64_param(node, "delay_ms")).or(request.delay_ms);
     request.pull_only = (bool_param(node, "pull_only")).or(request.pull_only);
@@ -290,7 +291,7 @@ pub(crate) fn unsupported_params(node: &Node) -> Vec<String> {
     const SUPPORTED: &[&str] = &[
         "model", "negative", "negative_prompt", "width", "height", "seed", "steps",
         "guidance", "queue_policy", "strength", "frames", "codec", "audio", "interpolate",
-        "upscale", "factor", "flow_map", "delay_ms", "pull_only", "target_domain",
+        "upscale", "factor", "creativity", "flow_map", "delay_ms", "pull_only", "target_domain",
         "identity_anchor", "style", "max_tokens", "temperature", "variants", "chat_session",
         "request_domain", "chat_system", "chat_messages", "voice", "speed", "language",
         "emotion", "seconds", "lyrics", "score", "score_mode", "score_only", "remesh_resolution", "texture", "decimation_target", "texture_size",
@@ -581,12 +582,31 @@ mod seed_tests {
 
 #[cfg(test)]
 mod graph_tests {
-    use super::graph_problems;
+    use super::{build_request, graph_problems, unsupported_params};
     use makepad_ai_hub::registry::{embedded_registry, Domain};
 
     fn problems(source: &str) -> Vec<String> {
         let graph = crate::graph::evaluate(source, "test.splash").unwrap();
         graph_problems(&graph, &|model| embedded_registry().find(model).map(|spec| spec.domain))
+    }
+
+    #[test]
+    fn upscale_preserves_the_model_factor_and_creativity_after_saving() {
+        let template = crate::templates::template("image-upscale-sr").unwrap();
+        for (factor, creativity) in [(4, 4), (1, 0), (2, 8)] {
+            let source = template.source
+                .replace("factor: 4", &format!("factor: {factor}"))
+                .replace("creativity: 4", &format!("creativity: {creativity}"));
+            let graph = crate::graph::evaluate(&source, template.name).unwrap();
+            let saved = crate::graph::write(&graph).unwrap();
+            let graph = crate::graph::evaluate(&saved, template.name).unwrap();
+            let upscale = graph.nodes.iter().find(|node| node.type_name == "Upscale").unwrap();
+            assert!(unsupported_params(upscale).is_empty());
+            let request = build_request(upscale, Domain::Upscale, &[]).unwrap();
+            assert_eq!(request.model, "kandinsky-imagesr-2");
+            assert_eq!(request.upscale, Some(factor));
+            assert_eq!(request.creativity, Some(creativity));
+        }
     }
 
     #[test]

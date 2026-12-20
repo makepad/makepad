@@ -48,6 +48,7 @@ pub const TEMPLATES: &[Template] = &[
     template!("image-edit", "Image"),
     template!("image-enhance", "Image"),
     template!("image-upscale", "Image"),
+    template!("image-upscale-sr", "Image"),
     template!("inpaint", "Image"),
     template!("matte", "Image"),
     template!("prompt-to-cutout", "Image"),

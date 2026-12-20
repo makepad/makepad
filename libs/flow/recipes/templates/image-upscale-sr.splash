@@ -1,0 +1,21 @@
+use mod.flow.*
+
+/** The image to enlarge. */
+let image = Input{ type: @image  at: vec2(40, 120) }
+
+let upscale = Upscale{
+    image: image.image()
+    factor: 4
+    creativity: 4
+    model: "kandinsky-imagesr-2"
+    at: vec2(360, 120)
+}
+
+/** The enhanced image. */
+let picture = Output{ type: @image  value: upscale.out(@image)  at: vec2(680, 120) }
+
+Flow{
+    label: "Image upscale · Kandinsky ImageSR"
+    brief: "Enlarges an image with Kandinsky ImageSR 2.0. Adjust creativity to control how much detail it adds."
+    image, upscale, picture
+}

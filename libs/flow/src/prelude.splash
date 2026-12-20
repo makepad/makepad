@@ -299,8 +299,10 @@ mod.flow.Image = mod.flow.Gen{
 mod.flow.Upscale = mod.flow.Gen{
     type_name: "Upscale"
     domain: "upscale"
-    /** Upscale multiplier; the current RealESRGAN recipe produces 4x. */
+    /** Kandinsky ImageSR accepts 1x, 2x or 4x. RealESRGAN always produces 4x. */
     factor: 2
+    /** 0..8 step 1. Higher values let Kandinsky ImageSR invent more detail. */
+    creativity: 4
     /** Model name; empty lets the hub choose. */
     model: ""
     ports: {in: {image: @image} out: {image: @image}}

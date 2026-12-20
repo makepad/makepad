@@ -7,10 +7,10 @@
 - `src/splash_math.rs` (`ln`, `atan`): the f64 constants are fdlibm's, the ones of the portable kernels
   (`platform/script/compute/src/lower/portable.rs`, `p_ln` and `p_atan`; see `platform/script/compute/CREDITS.md`):
   `LG`, `LN2_HI`, `LN2_LO` (`ln`) and `ATANHI`, `ATANLO`, `AT` (`atan`). The same values are in the
-  vendored libm in `libs/rapier/vendor/libm/src/math/` (`log.rs`, `atan.rs`), marked there "origin: FreeBSD
+  vendored libm in `libs/libm/src/math/` (`log.rs`, `atan.rs`), marked there "origin: FreeBSD
   /usr/src/lib/msun/src/..." and carrying the notice below.
 
-  The notice the fdlibm sources carry, copied from `libs/rapier/vendor/libm/src/math/log.rs`:
+  The notice the fdlibm sources carry, copied from `libs/libm/src/math/log.rs`:
 
   ```text
   /*

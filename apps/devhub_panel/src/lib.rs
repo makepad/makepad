@@ -5,7 +5,7 @@
 //! `inbox`, `bucket`, `job`, `lanes`) and never writes, serves or takes a lease.
 //! `DEVHUB_PANEL_DEMO=1` shows a synthetic fleet instead.
 //!
-//! A library: devhub's app (apps/devhub) shows it in a window, opened from its menu-bar item. The
+//! A library: devhub's app (apps/devhub) shows it as its menu-bar item's dropdown and in a window. The
 //! views are widgets (`DevhubPanel`, and its `FleetTimeline`, `NeedsList`, `DetailPane`,
 //! `FleetQueue`, `LandStrip`): register them with [`script_mod`].
 

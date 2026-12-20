@@ -1,0 +1,15 @@
+[package]
+name = "makepad-msh-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Structured shell grammar, worker pipelines and file commands"
+
+[dependencies]
+makepad-file-trash = { path = "../file_trash" }
+makepad-regex = { path = "../regex" }
+makepad-strict-json = { path = "../strict_json" }
+makepad-micro-serde = { path = "../micro_serde" }
+makepad-toml-parser = { path = "../toml_parser" }
+makepad-bounded-http = { path = "../bounded_http" }
+makepad-image-decode = { path = "../image_decode" }

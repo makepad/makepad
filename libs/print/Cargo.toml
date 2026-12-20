@@ -1,0 +1,19 @@
+[package]
+name = "makepad-print"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Driverless IPP printing, printer discovery and streaming raster conversion"
+
+[dependencies]
+makepad-core-util = { path = "../core_util" }
+makepad-network = { path = "../../platform/network" }
+makepad-pdf-write = { path = "../pdf_write" }
+makepad-pdf-parse = { path = "../pdf_parse" }
+makepad-image-decode = { path = "../image_decode" }
+makepad-toml-parser = { path = "../toml_parser" }
+ttf-parser = { path = "../ttf-parser" }
+ab_glyph_rasterizer = { path = "../ab_glyph_rasterizer" }
+
+[dev-dependencies]
+makepad-os-net = { path = "../../os/net" }

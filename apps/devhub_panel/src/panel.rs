@@ -1,8 +1,9 @@
 //! The control panel: a header (how the master is reached, the fleet in numbers, the window
 //! and follow controls), the occupancy timeline, and at the right what needs a look, the
 //! detail of what was picked, and the queue; the landing strip at the bottom. It judges each new
-//! fleet's needs once and hands the fleet and its needs to its views; apps/devhub shows it in a
-//! window of its own (its menu-bar item's Open panel).
+//! fleet's needs once and hands the fleet and its needs to its views; apps/devhub shows it as its
+//! menu-bar item's dropdown (`card: true`: a flyout card, with Open in window in its header) and in
+//! a window of its own.
 //!
 //! A pick (a need, or a lease clicked on the timeline) frames its lease on the timeline, opens
 //! its detail, and asks the master for its job's output while the detail stays open.
@@ -41,22 +42,48 @@ script_mod! {
     mod.widgets.DevhubPanelBase = #(DevhubPanel::register_widget(vm))
     mod.widgets.DevhubPanel = set_type_default() do mod.widgets.DevhubPanelBase{
         width: Fill height: Fill flow: Down spacing: 0
+        /** drawn as the tray dropdown's flyout card: a rounded surface in a 1px edge, its content
+         * inset clear of the corners, and Open in window in its header */
+        card: false
+        /** the card's corner radius (the AI Hub dropdown's card on the Mac), in points 0..24 step 0.5 */
+        card_radius: 12.0
         show_bg: true
-        draw_bg +: {color: theme.color_chart_ground}
+        draw_bg +: {
+            color: instance(theme.color_chart_ground)
+            /** the card's edge */
+            edge: instance(mix(theme.color_chart_ground, theme.color_chart_ink, 0.2))
+            // (kept in step with the widget's `card` and `card_radius`)
+            card: instance(0.0)
+            radius: instance(0.0)
+            pixel: fn() {
+                if self.card < 0.5 {
+                    return Pal.premul(self.color)
+                }
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius)
+                sdf.fill_keep(self.color)
+                sdf.stroke(self.edge, 1.0)
+                return sdf.result
+            }
+        }
         View{
             width: Fill height: 32 flow: Right spacing: 2 align: Align{y: 0.5} padding: Inset{left: 10 right: 8}
-            panel_title := Label{
-                padding: Inset{right: 8}
-                text: "Fleet"
-                draw_text +: {color: theme.color_chart_ink text_style: theme.font_bold{font_size: 10}}
+            // what the master says takes the room the controls leave: cut short on a narrow card,
+            // the controls stay whole
+            View{
+                width: Fill height: Fit flow: Right align: Align{y: 0.5}
+                panel_title := Label{
+                    padding: Inset{right: 8}
+                    text: "Fleet"
+                    draw_text +: {color: theme.color_chart_ink text_style: theme.font_bold{font_size: 10}}
+                }
+                panel_link := Label{
+                    padding: Inset{right: 6}
+                    text: "connecting to the master\u{2026}"
+                    draw_text +: {color: theme.color_chart_ink text_style: theme.font_regular{font_size: 8.5}}
+                }
+                panel_counts := HeadText{width: Fill text: "" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
             }
-            panel_link := Label{
-                padding: Inset{right: 6}
-                text: "connecting to the master\u{2026}"
-                draw_text +: {color: theme.color_chart_ink text_style: theme.font_regular{font_size: 8.5}}
-            }
-            panel_counts := HeadText{text: ""}
-            View{width: Fill height: 1}
             win_15 := HeadButton{text: "15 min"}
             win_60 := HeadButton{text: "1 h"}
             win_180 := HeadButton{text: "3 h"}
@@ -64,6 +91,8 @@ script_mod! {
             win_week := HeadButton{text: "1 w"}
             View{width: 6 height: 1}
             panel_follow := HeadButton{text: "Following now"}
+            // the card's: the panel in its window, the dropdown closed
+            panel_pop := HeadButton{text: "Open in window" visible: false margin: Inset{left: 6}}
         }
         Rule{}
         View{
@@ -81,12 +110,32 @@ script_mod! {
     }
 }
 
+/// What the panel asks of the app that shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DevhubPanelAction {
+    /// the card's Open in window: the panel in its window, the dropdown closed
+    OpenInWindow,
+    #[default]
+    None,
+}
+
+/// The content's inset in a card of corner `radius` with a 1px edge: its square corners stay
+/// inside the rounded edge, a point clear of it.
+fn card_inset(radius: f64) -> f64 {
+    (1.0 + radius.max(0.0) * (1.0 - std::f64::consts::FRAC_1_SQRT_2)).ceil() + 1.0
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct DevhubPanel {
     #[source]
     source: ScriptObjectRef,
     #[deref]
     view: View,
+    /// drawn as the tray dropdown's flyout card
+    #[live]
+    card: bool,
+    #[live(12.0)]
+    card_radius: f64,
     #[rust]
     data: Option<Source>,
     #[rust]
@@ -236,6 +285,16 @@ fn wall_ms() -> u64 {
 
 impl Widget for DevhubPanel {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.card {
+            let inset = card_inset(self.card_radius);
+            self.view.layout.padding = Inset { left: inset, top: inset, right: inset, bottom: inset };
+        }
+        self.view.draw_bg.draw_vars.set_dyn_instance(cx, id!(card), &[self.card as u8 as f32]);
+        self.view.draw_bg.draw_vars.set_dyn_instance(cx, id!(radius), &[self.card_radius as f32]);
+        let pop = self.view.widget(cx, ids!(panel_pop));
+        if pop.visible() != self.card {
+            pop.set_visible(cx, self.card);
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 
@@ -300,5 +359,75 @@ impl WidgetMatchEvent for DevhubPanel {
             self.timeline(cx, |t, cx| t.set_follow(cx, true));
             self.header(cx);
         }
+        if self.view.button(cx, ids!(panel_pop)).clicked(actions) {
+            cx.widget_action(self.widget_uid(), DevhubPanelAction::OpenInWindow);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The card's content keeps its square corners inside the rounded edge at any radius.
+    #[test]
+    fn a_cards_content_stays_inside_its_rounded_edge() {
+        for radius in [0.0, 6.0, 8.0, 12.0, 20.0] {
+            let inset = card_inset(radius);
+            assert!(inset >= 2.0, "radius {radius}: the content is clear of the 1px edge");
+            // the content's corner, from the centre of the edge's corner arc
+            let from_centre = (radius - inset).max(0.0) * std::f64::consts::SQRT_2;
+            assert!(inset >= radius || from_centre <= radius - 1.5, "radius {radius}: inset {inset} reaches the edge");
+        }
+        assert_eq!(card_inset(12.0), 6.0);
+    }
+
+    /// The dropdown's card insets its content and offers Open in window, which asks the app for
+    /// the window; the window's panel offers neither.
+    #[test]
+    fn the_card_offers_open_in_window_and_the_window_does_not() {
+        makepad_widgets::test_cx::on_test_cx(|| {
+            let mut pool = makepad_widgets::test_cx::checkout_test_cx(|vm| {
+                makepad_widgets::script_mod(vm);
+                crate::script_mod(vm);
+            });
+            let cx = &mut *pool;
+            let size = dvec2(1220.0, 720.0);
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, size);
+            let mut draw_list = DrawList2d::new(cx);
+            // the overlay a window keeps, which the panel's popups hang off
+            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+            for card in [false, true] {
+                let mut panel = cx.with_vm(DevhubPanel::script_new_with_default);
+                panel.card = card;
+                cx.new_draw_event = DrawEvent::default();
+                {
+                    let event = DrawEvent::default();
+                    let mut draw = CxDraw::new(cx, &event);
+                    let mut frame = Cx2d::new(&mut draw);
+                    frame.begin_pass(&pass, None);
+                    draw_list.begin_always(&mut frame);
+                    overlay.begin(&mut frame);
+                    frame.begin_root_turtle(size, Layout::flow_down());
+                    let _ = panel.draw_walk(&mut frame, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+                    frame.end_pass_sized_turtle();
+                    overlay.end(&mut frame);
+                    draw_list.end(&mut frame);
+                    frame.end_pass(&pass);
+                }
+                let pop = panel.view.button(cx, ids!(panel_pop));
+                assert_eq!(pop.visible(), card, "Open in window shows on the card only");
+                assert_eq!(panel.view.layout.padding.left, if card { 6.0 } else { 0.0 });
+                assert!(!panel.has_fleet(), "a panel never shown asks nothing and shows no fleet");
+                if card {
+                    let clicked = cx.capture_actions(|cx| cx.widget_action(pop.widget_uid(), ButtonAction::Clicked(KeyModifiers::default())));
+                    let asked = cx.capture_actions(|cx| panel.handle_actions(cx, &clicked, &mut Scope::empty()));
+                    let uid = panel.widget_uid();
+                    let open = asked.iter().filter_map(|a| a.as_widget_action()).filter(|a| a.widget_uid == uid).map(|a| a.cast::<DevhubPanelAction>()).collect::<Vec<_>>();
+                    assert_eq!(open, vec![DevhubPanelAction::OpenInWindow]);
+                }
+            }
+        });
     }
 }

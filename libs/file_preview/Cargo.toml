@@ -1,0 +1,22 @@
+[package]
+name = "makepad-file-preview"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "In-process Quick Look panels, bounded file readers and shared thumbnails"
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-image-decode = { path = "../image_decode" }
+makepad-audio-decode = { path = "../audio_decode" }
+makepad-zip-file = { path = "../zip_file" }
+makepad-strict-json = { path = "../strict_json" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
+# A small standalone host for inspecting the widgets on a real backend.
+[[bin]]
+name = "makepad-quick-look"
+path = "src/inspect.rs"
+test = false

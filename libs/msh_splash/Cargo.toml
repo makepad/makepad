@@ -1,0 +1,10 @@
+[package]
+name = "makepad-msh-splash"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded Splash expressions and programs for msh"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-msh-core = { path = "../msh_core", version = "0.1.0" }
+makepad-script = { path = "../../platform/script", version = "1.0.0" }

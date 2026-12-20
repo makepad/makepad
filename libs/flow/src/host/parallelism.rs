@@ -85,6 +85,9 @@ fn resolve_domain_model(snapshot: &ModelsResponse, domain: &str) -> String {
     let mut chosen = String::new();
     let mut chosen_score = (0u8, 0u64);
     for model in ids {
+        if makepad_ai_hub::registry::explicit_only(&model) {
+            continue;
+        }
         let rows: Vec<_> = snapshot
             .models
             .iter()
@@ -191,6 +194,25 @@ mod tests {
             vram_gb: None,
             note: None,
         }
+    }
+
+    #[test]
+    fn unpinned_upscale_ignores_loaded_explicit_only_models() {
+        let graph = crate::graph::evaluate(
+            "use mod.flow.*\nlet auto = Upscale{}\nlet sr = Upscale{model: \"kandinsky-imagesr-2\"}\nFlow{auto, sr}\n",
+            "upscale.splash",
+        ).unwrap();
+        let snapshot = ModelsResponse {
+            nodes: vec![node("n1", None, None)],
+            models: vec![
+                model("kandinsky-imagesr-2", "upscale", "n1", "loaded"),
+                model("realesrgan-x4plus", "upscale", "n1", "ready"),
+            ],
+            snapshot_ms: 1,
+        };
+        let estimate = estimate_parallelism(&graph, &snapshot);
+        assert_eq!(estimate.per_node[0].model, "realesrgan-x4plus");
+        assert_eq!(estimate.per_node[1].model, "kandinsky-imagesr-2");
     }
 
     #[test]

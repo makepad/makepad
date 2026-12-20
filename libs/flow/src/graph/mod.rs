@@ -357,11 +357,11 @@ const IMAGE_PARAMS: &[ParamSpec] = &[
     ParamSpec::new("negative", ParamType::String, DefaultValue::Str("")),
     ParamSpec::new("model", ParamType::String, DefaultValue::Str("")),
 ];
-const UPSCALE_PARAMS: &[ParamSpec] = &[ParamSpec::new(
-    "factor",
-    ParamType::Number,
-    DefaultValue::Num(2.0),
-)];
+const UPSCALE_PARAMS: &[ParamSpec] = &[
+    ParamSpec::new("factor", ParamType::Number, DefaultValue::Num(2.0)),
+    ParamSpec::new("creativity", ParamType::NonNegativeInteger, DefaultValue::Num(4.0)),
+    ParamSpec::new("model", ParamType::String, DefaultValue::Str("")),
+];
 
 const LLM_INPUTS: &[InputSpec] = &[InputSpec::new(
     "prompt",
@@ -533,7 +533,7 @@ pub(crate) fn builtin_descriptors(types: &TypeRegistry) -> Result<Vec<TypeDescri
             "Map" => vec![p("type", true), p("many", true), i("body", true), i("over", true), p("bind", true), p("concurrency", false)],
             "Choose" => vec![p("type", true), p("many", true), i("from", true), i("pick", false), p("question", false), p("timeout", false)],
             "Image" => vec![WriteField::Ports, WriteField::Inputs, p("width", true), p("height", true), p("steps", false), p("seed", false), p("negative", false), p("model", false)],
-            "Upscale" => vec![WriteField::Ports, WriteField::Inputs, p("factor", false)],
+            "Upscale" => vec![WriteField::Ports, WriteField::Inputs, p("factor", false), p("creativity", false), p("model", false)],
             _ => vec![WriteField::Domain, WriteField::Ports, WriteField::Params, WriteField::Inputs],
         };
         out.push(TypeDescriptor {

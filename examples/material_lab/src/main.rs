@@ -1020,7 +1020,7 @@ impl TraceLab {
             }
         }
         lab.draw_bg.draw_vars.set_texture(0, &lab.color_texture);
-        lab.renderer.bind_composite(&mut lab.draw_bg, vec2f(PASS_W as f32, PASS_H as f32));
+        lab.renderer.bind_composite(cx, &mut lab.draw_bg, vec2f(PASS_W as f32, PASS_H as f32));
         lab.draw_bg.draw_abs(cx, rect);
         lab.area = lab.draw_bg.area();
         let rejected = program.is_some_and(|name| lab.renderer.traced_surface_failure(name).is_some());

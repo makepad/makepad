@@ -1,0 +1,11 @@
+[package]
+name = "makepad-print-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The shared Print sheet: page preview, printer choice, options and Save as PDF"
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-print = { path = "../print" }
+makepad-pdf-parse = { path = "../pdf_parse" }

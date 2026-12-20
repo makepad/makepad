@@ -1,0 +1,12 @@
+[package]
+name = "makepad-file-trash"
+version = "0.1.0"
+edition = "2021"
+description = "Reversible same-volume file trash and restore"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-micro-serde = { path = "../micro_serde", version = "1.0.0" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
