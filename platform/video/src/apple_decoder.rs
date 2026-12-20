@@ -147,19 +147,23 @@ pub(super) unsafe fn pack_pixel_buffer(
         let layout = PlaneLayout::read(image);
         let (w, h) = (width as usize, height as usize);
         layout.validate(w, h).map_err(VideoFileError::new)?;
-        if layout.uv.width < w / 2 {
-            return Err(VideoFileError::new("UV plane has too few chroma samples"));
-        }
+        let p010 = layout.format == crate::nv12_plane_layout::P010;
+        let row_bytes = if p010 { w * 2 } else { w };
         let bytes = |plane: crate::nv12_plane_layout::Plane, rows: usize| {
-            let len = plane.bytes_per_row.checked_mul(rows - 1)?.checked_add(w)?;
+            let len = plane.bytes_per_row.checked_mul(rows - 1)?.checked_add(row_bytes)?;
             if len > isize::MAX as usize { return None }
-            // The layout check established a non-null base and enough rows and row bytes.
+            // SAFETY: Layout validation checked non-null bases, row counts
+            // and strides for this format. Both planes are locked until return.
             Some(std::slice::from_raw_parts(plane.base, len))
         };
         let planes = bytes(layout.y, h).zip(bytes(layout.uv, h / 2));
-        planes.and_then(|(y, uv)| crate::nv12::tight_nv12_into(
-            y, layout.y.bytes_per_row, uv, layout.uv.bytes_per_row, width, height, out,
-        )).ok_or_else(|| VideoFileError::new("cannot pack the decoded NV12 pixel buffer"))
+        planes.and_then(|(y, uv)| {
+            if p010 {
+                layout.p010_to_nv12(y, uv, w, h, out).map(|()| (width, height))
+            } else {
+                crate::nv12::tight_nv12_into(y, layout.y.bytes_per_row, uv, layout.uv.bytes_per_row, width, height, out)
+            }
+        }).ok_or_else(|| VideoFileError::new("cannot pack the decoded biplanar pixel buffer"))
     })();
     CVPixelBufferUnlockBaseAddress(image, READ_ONLY);
     result

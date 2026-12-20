@@ -10,7 +10,8 @@ pub use crate::stream_encoder::StreamVideoCodec;
 
 /// One decoded frame: tightly packed NV12, stride == width (same layout as
 /// [`crate::DecodedVideoFrame`]), or, from a decoder made with
-/// [`VideoStreamDecoder::new_gpu`] on a backend that has one, the decoder's own GPU picture
+/// [`VideoStreamDecoder::new_gpu`] or [`VideoStreamDecoder::new_low_latency_gpu`] on a backend
+/// that has one, the decoder's own GPU picture
 /// (`gpu`, and `nv12` is empty).
 #[derive(Clone, Debug)]
 pub struct DecodedFrame {
@@ -68,6 +69,10 @@ pub enum PicturePlane {
 /// The backing store keeps a decoded GPU picture alive and provides readback where available.
 pub trait PictureStore: Send + Sync {
     fn read_rgb8(&self) -> Result<Vec<u8>, VideoFileError>;
+
+    fn read_nv12(&self) -> Result<Vec<u8>, VideoFileError> {
+        Err(VideoFileError::new("this picture does not support NV12 readback"))
+    }
 }
 
 /// A picture in the decoder's own GPU memory. Its colour is the frame's `color`.
@@ -79,17 +84,25 @@ pub struct DecodedPicture {
     pub handle: u64,
     /// 4:4:4: the chroma plane is full size (else half each way).
     pub full_chroma: bool,
+    /// Two 10-bit planes, each component in the high bits of a little-endian word.
+    pub p010: bool,
     store: std::sync::Arc<dyn PictureStore>,
 }
 
 impl DecodedPicture {
     pub fn new(handle: u64, full_chroma: bool, store: std::sync::Arc<dyn PictureStore>) -> Self {
-        Self { handle, full_chroma, store }
+        Self { handle, full_chroma, p010: false, store }
     }
 
     /// Read tightly packed RGB8 in the frame's colour. This can wait on the GPU.
     pub fn read_rgb8(&self) -> Result<Vec<u8>, VideoFileError> {
         self.store.read_rgb8()
+    }
+
+    /// For an 8-bit consumer that cannot import a 10-bit picture. This preserves
+    /// YUV range, primaries and transfer function, including PQ and HLG.
+    pub fn read_nv12(&self) -> Result<Vec<u8>, VideoFileError> {
+        self.store.read_nv12()
     }
 }
 
@@ -110,14 +123,14 @@ impl DecodedFrame {
 
 /// A stream decoder's spare NV12 picture buffers, given back by its caller with `recycle`. A CPU
 /// picture takes a spare when there is one, and a new buffer (counted in `allocated`) when not.
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux", makepad_os, feature = "makepados-sw-codec"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux", makepad_os, feature = "makepados-bridge"))]
 #[derive(Default)]
 pub(crate) struct PictureBuffers {
     spares: Vec<Vec<u8>>,
     pub(crate) allocated: u64,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux", makepad_os, feature = "makepados-sw-codec"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux", makepad_os, feature = "makepados-bridge"))]
 impl PictureBuffers {
     pub(crate) fn take(&mut self) -> Vec<u8> {
         self.spares.pop().unwrap_or_else(|| {
@@ -164,6 +177,61 @@ pub struct VideoStreamDecoder {
 }
 
 impl VideoStreamDecoder {
+    /// Low-latency decoder taking one raw VP8 picture per packet.
+    pub fn new_vp8() -> Result<Self, VideoFileError> {
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        return Ok(Self { os: OsStreamDecoder::new_vp8()? });
+        #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+        Err(VideoFileError::new("VP8 decoding is unavailable on this platform"))
+    }
+
+    /// Whether a hardware path for the codec is available. The selected engine
+    /// for a particular size/profile is reported separately by `hardware`.
+    /// A platform without a hardware probe gives the conservative answer.
+    pub fn decodes_hardware(codec: StreamVideoCodec) -> bool {
+        #[cfg(all(target_vendor = "apple", not(makepad_os)))]
+        return OsStreamDecoder::decodes(codec);
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        return OsStreamDecoder::decodes_hardware(codec);
+        #[cfg(makepad_os)]
+        return Self::new(codec).ok().and_then(|d| d.hardware()) == Some(true);
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "linux")))]
+        {
+            let _ = codec;
+            false
+        }
+    }
+
+    /// Whether the GPU stream path can return 10-bit P010 pictures. Run on a
+    /// worker. The first call per codec may decode a small reference picture.
+    pub fn decodes_p010(codec: StreamVideoCodec) -> bool {
+        #[cfg(all(target_vendor = "apple", not(makepad_os)))]
+        {
+            use crate::web_video_format::{AV1_10, HEVC_10, VP9_10};
+            use std::sync::OnceLock;
+            static VP9: OnceLock<bool> = OnceLock::new();
+            static AV1: OnceLock<bool> = OnceLock::new();
+            static HEVC: OnceLock<bool> = OnceLock::new();
+            let (cached, key) = match codec {
+                StreamVideoCodec::H264 => return false,
+                StreamVideoCodec::Hevc => (&HEVC, HEVC_10),
+                StreamVideoCodec::Vp9 => (&VP9, VP9_10),
+                StreamVideoCodec::Av1 => (&AV1, AV1_10),
+            };
+            *cached.get_or_init(|| {
+                let Ok(mut decoder) = Self::new_gpu(codec) else { return false };
+                let Ok(mut frames) = decoder.push_packet(key, 0) else { return false };
+                decoder.flush_into(&mut frames).is_ok() && decoder.hardware() == Some(true)
+                    && frames.len() == 1 && frames[0].gpu.as_ref().is_some_and(|pic| pic.handle != 0 && pic.p010)
+            })
+        }
+        #[cfg(not(all(target_vendor = "apple", not(makepad_os))))]
+        {
+            let _ = codec;
+            false
+        }
+    }
+
     /// Whether this computer supports opening a low-latency decoder for live use.
     /// The probe may load the platform's media runtime. Call it off the UI thread.
     pub fn decodes(codec: StreamVideoCodec) -> bool {
@@ -282,17 +350,34 @@ impl VideoStreamDecoder {
     }
 
     /// A live decoder for streams that need each picture as soon as it is decoded.
+    /// Apple decodes each access unit synchronously: `push_packet` returns that unit's
+    /// own picture, with no `ready_into` or `flush_into` needed.
     /// Linux tries the codec's installed GStreamer decoders in their measured order (H.264:
     /// libav, then hardware; H.265: hardware, then libav). Until the first
     /// picture arrives, a decoder that refuses the stream gives way to the next one,
     /// which receives the same access units. Each push waits up to 20 ms per decoder
-    /// submission and later pictures can be polled.
+    /// submission for its own picture; a later one can be polled with `ready_into`.
     /// Other platforms use the same decoder as [`Self::new`].
     pub fn new_low_latency(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
         #[cfg(all(target_os = "linux", not(makepad_os)))]
         return Ok(Self { os: OsStreamDecoder::new_low_latency(codec)? });
-        #[cfg(any(not(target_os = "linux"), makepad_os))]
+        #[cfg(all(target_vendor = "apple", not(makepad_os)))]
+        return Ok(Self { os: OsStreamDecoder::new_low_latency(codec, false)? });
+        #[cfg(not(all(any(target_os = "linux", target_vendor = "apple"), not(makepad_os))))]
         return Self::new(codec);
+    }
+
+    /// [`Self::new_low_latency`] whose frames stay on the GPU (`DecodedFrame::gpu`) where
+    /// the backend can. Apple decodes each access unit synchronously into IOSurface-backed
+    /// pictures; Linux returns CPU NV12 from the live decoder, as [`Self::new_low_latency`];
+    /// other platforms use the same decoder as [`Self::new_gpu`].
+    pub fn new_low_latency_gpu(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
+        #[cfg(all(target_vendor = "apple", not(makepad_os)))]
+        return Ok(Self { os: OsStreamDecoder::new_low_latency(codec, true)? });
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        return Self::new_low_latency(codec);
+        #[cfg(not(all(any(target_os = "linux", target_vendor = "apple"), not(makepad_os))))]
+        return Self::new_gpu(codec);
     }
 
     /// Opens one of the codec's live GStreamer decoder entries for measuring its latency.
@@ -303,7 +388,7 @@ impl VideoStreamDecoder {
     }
 
     /// A decoder whose frames stay on the GPU (`DecodedFrame::gpu`) where the backend can
-    /// (macOS); elsewhere its frames are CPU NV12 as from [`Self::new`].
+    /// (macOS and Android). Other backends return CPU NV12 as from [`Self::new`].
     pub fn new_gpu(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
         Self::with_output(codec, true)
     }
@@ -359,8 +444,7 @@ impl VideoStreamDecoder {
         }
         #[cfg(all(target_os = "android", not(makepad_os)))]
         {
-            let _ = gpu;
-            return Ok(Self { os: OsStreamDecoder::new(codec, [1920, 1080])? });
+            return Ok(Self { os: OsStreamDecoder::new_with(codec, [1920, 1080], gpu)? });
         }
         #[cfg(all(target_os = "linux", not(makepad_os)))]
         {
@@ -374,13 +458,9 @@ impl VideoStreamDecoder {
         }
     }
 
-    /// Pushes one Annex-B access unit (as produced by [`crate::stream_
-    /// encoder::VideoStreamEncoder`] — one or more start-code-delimited NAL
-    /// units; a keyframe packet's SPS/PPS (re)initializes the decoder).
-    /// Returns whatever frames the decoder produced for it — 0 or 1 in the
-    /// synchronous single-frame-in/single-frame-out steady state; SPS/PPS-
-    /// only packets or a mid-GOP decoder (re)initialization boundary
-    /// legitimately produce 0.
+    /// Pushes an Annex-B H.264/HEVC access unit, raw VP8 or VP9 frame/superframe
+    /// or AV1 temporal unit in low-overhead OBU format. Returns any pictures
+    /// available now. Collect later output with `ready_into` and `flush_into`.
     pub fn push_packet(&mut self, annex_b: &[u8], pts_100ns: i64) -> Result<Vec<DecodedFrame>, VideoFileError> {
         let mut out = Vec::new();
         self.push_packet_into(annex_b, pts_100ns, &mut out)?;
@@ -435,15 +515,15 @@ impl VideoStreamDecoder {
         #[cfg(all(target_vendor = "apple", not(makepad_os)))]
         return self.os.hardware();
         #[cfg(all(target_os = "linux", not(makepad_os)))]
-        return Some(self.os.hardware());
+        return self.os.hardware();
         #[cfg(not(any(makepad_os, target_vendor = "apple", all(target_os = "linux", not(makepad_os)))))]
         return None;
     }
 
     /// Drains any frames still buffered inside the decoder (call at stream
-    /// end; the synchronous push/flush-per-packet design used here means
-    /// this is normally empty, but it is not a promise every backend keeps
-    /// zero-latency).
+    /// end; a decoder that reorders pictures holds some until then). Input
+    /// after a flush has to start at a key picture: the Linux decoder starts
+    /// over, without the earlier pictures to predict from.
     pub fn flush(&mut self) -> Result<Vec<DecodedFrame>, VideoFileError> {
         let mut out = Vec::new();
         self.flush_into(&mut out)?;

@@ -385,6 +385,8 @@ pub enum AppToStudio {
     InputRefused { req: u64, reason: String },
     /// The child finished dispatching the text for this request.
     A11yTypeDone { req: u64 },
+    /// A focused child window asks its host to capture or release the pointer.
+    PointerLock { window_id: usize, locked: bool },
 }
 
 #[derive(SerBin, DeBin, SerJson, DeJson, Debug, Clone)]
@@ -512,6 +514,8 @@ pub enum StudioToApp {
     A11yLookup { req: u64, query: String },
     /// Names the sender of the following injected input in this batch. None ends the bracket.
     InputOrigin { by: Option<String> },
+    /// Motion about a captured position, in window points.
+    MouseMoveRelative { motion: RemoteMouseMove, dx: f64, dy: f64 },
 }
 
 /// A batch of host messages. On the wire every message is framed with its
@@ -597,7 +601,7 @@ impl AppToStudio {
 impl StudioToApp {
     /// Whether a host can forward this message as the sender's input.
     pub fn is_forwarded_input(&self) -> bool {
-        matches!(self, Self::MouseDown(_) | Self::MouseUp(_) | Self::MouseMove(_) | Self::MouseCancel(_)
+        matches!(self, Self::MouseDown(_) | Self::MouseUp(_) | Self::MouseMove(_) | Self::MouseMoveRelative { .. } | Self::MouseCancel(_)
             | Self::Scroll(_) | Self::Pinch(_) | Self::KeyDown(_) | Self::KeyUp(_) | Self::TextInput(_)
             | Self::TextCopy | Self::TextCut | Self::DropFiles(_) | Self::TweakRay(_))
     }

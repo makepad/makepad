@@ -15,6 +15,30 @@ use crate::{
 use super::{DialogKind, PendingDialog};
 use makepad_hal::{buffers::Wire, cursor, menu_kind as menu, mobile_ui, pointer_lock as pointer, selection_handles, window_kind, window_state, Id, MenuItem};
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) enum AppIcon {
+    New,
+    Loading(crate::thread::TaskHandle<Option<(u32, u32, Vec<u8>)>>),
+    Done,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl AppIcon {
+    fn load() -> Option<(u32, u32, Vec<u8>)> {
+        let icon = crate::app_icon::window_icon();
+        // Windows takes the smallest of its sizes for the title bar.
+        #[cfg(target_os = "windows")]
+        return icon.buffers.into_iter().next().map(|b| (b.width, b.height, b.data));
+        #[cfg(not(target_os = "windows"))]
+        app_icon_buffer(&icon.buffers).map(|(w, h, rgba)| (w, h, rgba.into_owned()))
+    }
+
+    fn finish(&mut self, writer: &mut makepad_hal::CmdWriter, icon: Option<(u32, u32, Vec<u8>)>) {
+        *self = Self::Done;
+        if let Some((w, h, rgba)) = icon { writer.app_icon(w, h, &rgba); }
+    }
+}
+
 /// The largest side of the application icon sent to the HAL: the Dock draws it at most 128
 /// points, 256 pixels on a 2x screen. A 1024 px icon would cost 4 MB here and, drawn at its
 /// size, a 16 MB backing store per copy in AppKit.
@@ -252,24 +276,26 @@ impl Cx {
         if let Some(state) = state {
             fb.w.window_state(id, state);
         }
+        if let Some(token) = window.create_activation_token.take() {
+            fb.w.activate_window(id, token.as_bytes());
+        }
         fb.w.window_visuals(id, visuals.transparent as u32 | (visuals.backdrop as u32) << 8, [visuals.backdrop_intensity, 0.0, 0.0, 0.0]);
         self.hal.windows.insert(window_id.0, super::HalWindow::default());
         // the OS-drawn parts of a new window look like the others'
         if let Some(appearance) = self.display_context.native_appearance {
             self.hal_native_appearance(appearance);
         }
-        // the application icon, once (the Dock's; none in a bundled app, which has its own)
+        // Decoding and filtering a full-size icon can outlast the first
+        // frame. The pool wakes the event loop when its pixels are ready.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        if !self.hal.icon_sent {
-            self.hal.icon_sent = true;
-            let icon = crate::app_icon::window_icon();
-            // Windows takes the smallest of its sizes, as the title bar shows it
-            #[cfg(target_os = "windows")]
-            let buf = icon.buffers.first().map(|b| (b.width, b.height, std::borrow::Cow::Borrowed(&b.data[..])));
-            #[cfg(not(target_os = "windows"))]
-            let buf = app_icon_buffer(&icon.buffers);
-            if let Some((w, h, rgba)) = buf {
-                self.hal.frames.w.app_icon(w, h, &rgba);
+        if matches!(self.hal.icon, AppIcon::New) {
+            if crate::app_meta::package_dir().is_some() {
+                self.hal.icon = AppIcon::Done;
+            } else {
+                match self.task_pool().submit_internal(crate::thread::Class::Background, AppIcon::load) {
+                    Ok(task) => self.hal.icon = AppIcon::Loading(task),
+                    Err(_) => self.hal.icon.finish(&mut self.hal.frames.w, AppIcon::load()),
+                }
             }
         }
     }
@@ -336,6 +362,12 @@ impl Cx {
     /// Drains the platform ops into HAL commands. False when the app asked to quit.
     pub(crate) fn hal_handle_platform_ops(&mut self) -> bool {
         let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PlatformOps);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let AppIcon::Loading(task) = &mut self.hal.icon {
+            if let Some(icon) = task.try_take() {
+                self.hal.icon.finish(&mut self.hal.frames.w, icon.ok().flatten());
+            }
+        }
         self.native_layer_retire();
         let mut tray_shown = false;
         while let Some(op) = self.platform_ops.pop_front() {
@@ -556,9 +588,21 @@ impl Cx {
                 CxOsOp::ActivateApp => {
                     if self.hal.hosted.is_none() { self.hal.frames.w.activate_app(); }
                 }
+                // a hosted app's windows are the host's to activate
+                CxOsOp::ActivateWindow { window_id, activation_token } => {
+                    if self.hal.hosted.is_none() && self.windows[window_id].is_created {
+                        self.hal.frames.w.activate_window(hal_window_id(window_id), activation_token.as_deref().unwrap_or_default().as_bytes());
+                    }
+                }
                 CxOsOp::LockMousePointer(lock) => {
-                    let w = self.hal_target_window();
-                    self.hal.frames.w.pointer_lock(w, if lock { pointer::LOCK } else { pointer::UNLOCK })
+                    if self.hal.hosted.is_some() {
+                        if let Some(window) = self.hal_target() {
+                            Self::send_studio_message(crate::studio::AppToStudio::PointerLock { window_id: window.id(), locked: lock });
+                        }
+                    } else {
+                        let w = self.hal_target_window();
+                        self.hal.frames.w.pointer_lock(w, if lock { pointer::LOCK } else { pointer::UNLOCK });
+                    }
                 }
                 CxOsOp::PinMousePointer(on) => {
                     let w = self.hal_target_window();
@@ -606,10 +650,12 @@ impl Cx {
                     self.hal.frames.w.ime_sync(w, selection.start.0 as u32, selection.end.0 as u32, cs, ce, text.as_bytes());
                 }
                 CxOsOp::SetCursor(cursor) => {
+                    // the direct display's cursor is the window's own quad: a next-frame event lets
+                    // the window patch its shape in place, so nothing draws again
                     #[cfg(target_os = "linux")]
                     if matches!(self.os_type, crate::cx::OsType::LinuxDirect) && self.hal.direct_cursor != cursor {
                         self.hal.direct_cursor = cursor;
-                        self.redraw_all();
+                        self.new_next_frame();
                     }
                     if self.hal.hosted.is_some() {
                         Self::send_studio_message(crate::studio::AppToStudio::SetCursor(cursor.into()));
@@ -1050,6 +1096,28 @@ mod tests {
         assert_eq!(px(100, 100), [0, 0, 0, 255], "inside: black");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn the_app_icon_goes_to_the_hal_once_even_without_workers() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.use_closed_task_pool();
+        let _first = WindowHandle::new(&mut cx);
+        cx.hal_handle_platform_ops();
+        assert!(matches!(cx.hal.icon, super::AppIcon::Done));
+        let _second = WindowHandle::new(&mut cx);
+        cx.hal_handle_platform_ops();
+        let w = &cx.hal.frames.w;
+        let icons = w.cmds().iter().filter_map(|c| match c.decode(w.arena()) {
+            Some(HalCmd::AppIcon { w, h, rgba }) => {
+                assert!(w != 0 && h != 0);
+                assert_eq!(rgba.len(), w as usize * h as usize * 4);
+                Some(())
+            }
+            _ => None,
+        }).count();
+        assert_eq!(icons, usize::from(crate::app_meta::package_dir().is_none()));
+    }
+
     #[test]
     fn notice_kind_reaches_the_hal() {
         use crate::{CxOsOp, NoticePlace, ScreenCorner};
@@ -1077,6 +1145,32 @@ mod tests {
         })), "the HAL receives the requested corner, size and margin");
         assert!(!w.cmds().iter().any(|c| matches!(c.decode(w.arena()), Some(HalCmd::ActivateApp {}))),
             "the show must leave the foreground app alone");
+    }
+
+    /// On the direct display a new cursor shape asks for one next-frame event, in which the
+    /// window patches its cursor quad in place: nothing redraws, and the HAL hears each shape.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_direct_display_cursor_change_redraws_nothing() {
+        use crate::{cursor::MouseCursor, CxOsOp};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let _window = WindowHandle::new(&mut cx);
+        cx.hal_handle_platform_ops();
+        cx.os_type = crate::cx::OsType::LinuxDirect;
+        cx.new_draw_event.redraw_all = false;
+        let looks = cx.new_next_frames.len();
+        let shapes = |cx: &Cx| {
+            let w = &cx.hal.frames.w;
+            w.cmds().iter().filter(|c| matches!(c.decode(w.arena()), Some(HalCmd::Cursor { .. }))).count()
+        };
+        let sent = shapes(&cx);
+        for cursor in [MouseCursor::Hand, MouseCursor::Text, MouseCursor::Text] {
+            cx.platform_ops.push_back(CxOsOp::SetCursor(cursor));
+            cx.hal_handle_platform_ops();
+        }
+        assert!(!cx.new_draw_event.redraw_all, "a cursor shape redrew every window");
+        assert_eq!(cx.new_next_frames.len(), looks + 2, "one next frame per new shape");
+        assert_eq!(shapes(&cx), sent + 3);
     }
 
     /// A restart in place reopens a window as the window system showed it, through the restart

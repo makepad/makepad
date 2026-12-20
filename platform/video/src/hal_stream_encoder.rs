@@ -133,6 +133,9 @@ impl StreamEncoderOs for HalStreamEncoder {
     }
 
     fn max_size(codec: StreamVideoCodec, full_chroma: bool) -> Option<[u32; 2]> {
+        if matches!(codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
             let v = hal::hal_stream_encoder_max_size(if full_chroma { hal::FULL_CHROMA } else { 0 } | if codec == StreamVideoCodec::Hevc { hal::HEVC } else { 0 });

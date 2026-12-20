@@ -59,6 +59,12 @@ impl Cx {
         self.hal.info.is_some_and(|i| i.flags & makepad_hal::info_flags::PRIVILEGED != 0)
     }
 
+    /// Window hosting is a property of this session. A parent and its
+    /// children can share the same process, including its initial environment.
+    pub fn hal_window_manager_client(&self) -> Option<bool> {
+        self.hal.info.map(|i| i.flags & makepad_hal::info_flags::WM_HOSTED != 0)
+    }
+
     pub fn hal_is_embedded(&self) -> bool {
         self.hal.info.is_some_and(|i| i.flags & makepad_hal::info_flags::EMBEDDED != 0)
     }

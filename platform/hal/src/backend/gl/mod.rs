@@ -44,6 +44,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// Slot in one of the render thread's object tables. Zero is the absent attachment.
 pub(crate) type GlKey = u32;
 
+/// A pass's attachments: (texture key, layer) per colour slot, then the depth's at
+/// [`MAX_COLOR_ATTACHMENTS`].
+/// A framebuffer's attachments: per colour slot then depth, `(texture, layer, mip)`.
+pub(crate) type FboKey = [(GlKey, u32, u32); MAX_COLOR_ATTACHMENTS + 1];
+
 pub(crate) struct KeyPool {
     next: GlKey,
     recycled: Arc<Mutex<Vec<GlKey>>>,
@@ -114,6 +119,9 @@ pub(crate) struct PipeState {
     failure: OnceLock<String>,
     name: String,
     epoch: AtomicU64,
+    /// a frame has asked for this program (set once, never cleared)
+    #[cfg(target_os = "android")]
+    wanted: std::sync::atomic::AtomicBool,
     queue: Queue,
 }
 
@@ -227,7 +235,7 @@ impl GlBackend {
         let (queue, caps, thread) = render::start(source, mailbox.clone(), pools.clone(), tex_recycled, buf_recycled, prog_recycled)?;
         // offscreen too: a badge layer is composed into the retained image's copy either way
         let mut info = HalInfo { backend: backend_id::GL, dialect: dialect::GLSL, formats: caps.formats, msaa: 1, dpi: 1.0,
-            flags: info_flags::WINDOW_BADGES | info_flags::WINDOW_LAYERS | info_flags::PARTIAL_REPAINT
+            flags: info_flags::WINDOW_BADGES | info_flags::WINDOW_LAYERS | info_flags::PARTIAL_REPAINT | info_flags::SHADER_CONST_TABLE
                 | if caps.gpu_timer { info_flags::GPU_TIMESTAMPS } else { 0 } | if caps.program_cache_cold { info_flags::PIPELINE_CACHE_COLD } else { 0 },
             uniform_align: (caps.ubo_align as u32).max(16).next_power_of_two(), max_uniform_block: (caps.max_ubo as u32).max(16_384),
             max_texture: caps.max_texture, max_window: [caps.max_texture; 2],
@@ -284,7 +292,7 @@ impl GlBackend {
         }
         desc.bytes = exec::texture_bytes(desc.format, desc.w, desc.h, desc.depth, desc.mips);
         desc.imported = false;
-        let swizzled = desc.format == format::BGRA8 && desc.usage & usage::RENDER_TARGET == 0;
+        let swizzled = matches!(desc.format, format::BGRA8 | format::BGRA8_SRGB) && desc.usage & usage::RENDER_TARGET == 0;
         let key = self.tex_keys.alloc();
         let made = desc.clone();
         self.queue.push(move |r| r.create_texture(key, made, swizzled));
@@ -646,7 +654,7 @@ impl Gpu for GlBackend {
     }
     fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
         let Some(t) = self.resolve(s, id) else { s.bad(); return };
-        if t.desc.mips <= 1 || format::is_depth(t.desc.format) || format::is_block(t.desc.format) { return; }
+        if !t.desc.can_generate_mips() { return; }
         self.queue.push(move |r| { let _hold = &t; r.generate_texture_mips(t.key); });
     }
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, _: Attr) -> PipeStatus {
@@ -668,7 +676,7 @@ impl Gpu for GlBackend {
         for v in [blob.desc.blend, blob.desc.instance_stride, blob.desc.outputs, texture_slots] { key.extend_from_slice(&v.to_le_bytes()); }
         for f in blob.desc.color_formats { key.extend_from_slice(&f.to_le_bytes()); }
         let state = self.programs.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let state = Arc::new(PipeState { key: self.prog_keys.alloc(), texture_slots: texture_slots as usize, code, desc: blob.desc, render_state: blob.render_state, linked: OnceLock::new(), failure: OnceLock::new(), name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), epoch: AtomicU64::new(0), queue: self.queue.clone() });
+            let state = Arc::new(PipeState { key: self.prog_keys.alloc(), texture_slots: texture_slots as usize, code, desc: blob.desc, render_state: blob.render_state, linked: OnceLock::new(), failure: OnceLock::new(), name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), epoch: AtomicU64::new(0), #[cfg(target_os = "android")] wanted: Default::default(), queue: self.queue.clone() });
             let job = state.clone();
             self.queue.push(move |r| r.compile(&job));
             self.programs.insert(key, Arc::downgrade(&state));
@@ -677,6 +685,14 @@ impl Gpu for GlBackend {
         // a program linked for an earlier pipeline is announced at the next drain like a new one
         self.pipe.insert(s.id, id.index, Pipe { gen: id.gen, state, epoch: 0, announced: false });
         PipeStatus::Pending
+    }
+    // The program a frame waits for compiles ahead of the held and queued ones.
+    #[cfg(target_os = "android")]
+    fn pipeline_wanted(&mut self, sid: u32, id: Id) {
+        let Some(p) = self.pipe.get(sid, id.index).filter(|p| p.gen == id.gen) else { return };
+        if self.caps.parallel_compile || p.state.linked.get().is_some() || p.state.wanted.swap(true, Ordering::Relaxed) { return; }
+        let state = Arc::downgrade(&p.state);
+        self.queue.push_urgent(move |r| if let Some(state) = state.upgrade() { r.want(&state) });
     }
     fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool {
         if self.pipe.get(sid, id.index).is_some_and(|p| p.gen <= id.gen) {

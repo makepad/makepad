@@ -26,18 +26,64 @@ fn finish_rows(fmt: u32, bytes: &mut Vec<u8>) -> u32 {
     }
 }
 
-/// The tightly packed rows of the staging buffer.
-fn unpack(staging: ObjcId, stride: u64, row: u64, rows: u64) -> Option<Vec<u8>> {
-    let src: *const u8 = unsafe { msg_send![staging, contents] };
-    if src.is_null() {
+/// The tightly packed rows of a plane of the staging buffer.
+fn unpack(staging: ObjcId, plane: &Plane) -> Option<Vec<u8>> {
+    // SAFETY: `staging` is a live shared-storage MTLBuffer the completion handler retains
+    let (src, length): (*const u8, u64) = unsafe { (msg_send![staging, contents], msg_send![staging, length]) };
+    // the plane's last row must end inside the buffer
+    let end = plane.rows.checked_sub(1).map_or(Some(0), |last| {
+        last.checked_mul(plane.stride)?.checked_add(plane.offset)?.checked_add(plane.row)
+    })?;
+    if src.is_null() || plane.row > plane.stride || end > length {
         return None;
     }
-    let mut out = Vec::with_capacity((row * rows) as usize);
-    for r in 0..rows {
-        // SAFETY: the buffer holds `rows` rows of `stride` bytes, `row` <= `stride` of them used
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add((r * stride) as usize), row as usize) });
+    let mut out = Vec::with_capacity(usize::try_from(plane.row.checked_mul(plane.rows)?).ok()?);
+    for r in 0..plane.rows {
+        // SAFETY: row `r` starts at `offset + r * stride` and its `row` bytes end at or before
+        // `end`, which lies within the buffer's `length` bytes (checked above)
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(src.add((plane.offset + r * plane.stride) as usize), plane.row as usize) });
     }
     Some(out)
+}
+
+/// One blit of a readback into the staging buffer: `rows` rows of `row` bytes, `stride` apart
+/// from `offset`; `option` the `MTLBlitOption` that picks a depth-stencil texture's plane.
+struct Plane {
+    option: u64,
+    row: u64,
+    rows: u64,
+    stride: u64,
+    offset: u64,
+}
+
+/// The planes a `w` x `h` readback of `fmt` blits. Metal keeps both depth-stencil formats as
+/// Depth32Float_Stencil8, whose f32 depth and u8 stencil blit apart.
+fn planes(fmt: u32, w: u32, h: u32) -> Vec<Plane> {
+    let shapes = if format::has_stencil(fmt) {
+        vec![(BLIT_DEPTH_FROM_DEPTH_STENCIL, w as u64 * 4, h as u64), (BLIT_STENCIL_FROM_DEPTH_STENCIL, w as u64, h as u64)]
+    } else {
+        let (row, rows) = row_layout(fmt, w, h);
+        vec![(0, row, rows)]
+    };
+    let mut offset = 0;
+    shapes.into_iter().map(|(option, row, rows)| {
+        let stride = (row + 255) & !255;
+        let plane = Plane { option, row, rows, stride, offset };
+        offset += stride * rows;
+        plane
+    }).collect()
+}
+
+/// Depth32Float_Stencil8's planes as texels of `fmt`: DEPTH24_STENCIL8 24-bit unorm depth in the
+/// low bits under the stencil byte, DEPTH32F_STENCIL8 its f32 depth and stencil byte.
+fn pack_depth_stencil(fmt: u32, depth: &[u8], stencil: &[u8]) -> Option<Vec<u8>> {
+    if fmt != format::DEPTH24_STENCIL8 {
+        return format::join_depth_stencil(fmt, depth, stencil);
+    }
+    Some(depth.chunks_exact(4).zip(stencil).flat_map(|(d, &s)| {
+        let d = f32::from_le_bytes([d[0], d[1], d[2], d[3]]).clamp(0.0, 1.0);
+        ((d * 16_777_215.0).round() as u32 | (u32::from(s) << 24)).to_le_bytes()
+    }).collect())
 }
 
 impl Metal {
@@ -85,9 +131,8 @@ impl Metal {
     /// buffer; `finish(status, bytes)` runs when that buffer completes (on a Metal thread).
     fn queue_copy(&mut self, tex: ObjcId, fmt: u32, rect: [u32; 4], finish: impl FnOnce(u32, Vec<u8>) + Send + 'static) {
         let [x, y, w, h] = rect;
-        let (row, rows) = row_layout(fmt, w, h);
-        let stride = (row + 255) & !255;
-        let length = stride * rows;
+        let planes = planes(fmt, w, h);
+        let length = planes.iter().map(|p| p.stride * p.rows).sum();
         let Some(staging) = self.dev.pool_buffer(crate::ledger::Pool::Staging, length) else {
             finish(readback::FAILED, Vec::new());
             return;
@@ -98,7 +143,10 @@ impl Metal {
             let blit: ObjcId = msg_send![cb, blitCommandEncoder];
             let origin = MTLOrigin { x: x as u64, y: y as u64, z: 0 };
             let size = MTLSize { width: w as u64, height: h as u64, depth: 1 };
-            let _: () = msg_send![blit, copyFromTexture: tex sourceSlice: 0u64 sourceLevel: 0u64 sourceOrigin: origin sourceSize: size toBuffer: staging.as_id() destinationOffset: 0u64 destinationBytesPerRow: stride destinationBytesPerImage: length];
+            for p in &planes {
+                let image = p.stride * p.rows;
+                let _: () = msg_send![blit, copyFromTexture: tex sourceSlice: 0u64 sourceLevel: 0u64 sourceOrigin: origin sourceSize: size toBuffer: staging.as_id() destinationOffset: p.offset destinationBytesPerRow: p.stride destinationBytesPerImage: image options: p.option];
+            }
             let _: () = msg_send![blit, endEncoding];
         }
         // callback-owned: the UI never takes it. Both the source allocation and the staging
@@ -110,7 +158,12 @@ impl Metal {
                 if let Some((_source, staging, finish)) = capture.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let status: u64 = unsafe { msg_send![cb, status] };
                     // MTLCommandBufferStatusCompleted
-                    match (status == 4).then(|| unpack(staging.as_id(), stride, row, rows)).flatten() {
+                    let bytes = (status == 4).then(|| match &planes[..] {
+                        [depth, stencil] => pack_depth_stencil(fmt, &unpack(staging.as_id(), depth)?, &unpack(staging.as_id(), stencil)?),
+                        [plane] => unpack(staging.as_id(), plane),
+                        _ => None,
+                    }).flatten();
+                    match bytes {
                         Some(mut bytes) => {
                             let status = finish_rows(fmt, &mut bytes);
                             finish(status, bytes)
@@ -208,8 +261,7 @@ impl Metal {
             return;
         };
         let t = entry.val.clone();
-        let blocks = format::is_block(t.format) || format::is_depth(t.format);
-        let Some(rect) = Self::clamp(rect, t.w, t.h).filter(|_| !blocks) else {
+        let Some(rect) = Self::clamp(rect, t.w, t.h).filter(|_| !format::is_block(t.format)) else {
             s.bad();
             s.events.readback(req, readback::FAILED, rect, None);
             return;
@@ -264,7 +316,7 @@ impl Metal {
             let _: () = msg_send![cb, commit];
             let _: () = msg_send![cb, waitUntilCompleted];
         }
-        let mut rgba = unpack(staging.as_id(), stride, row, rows)?;
+        let mut rgba = unpack(staging.as_id(), &Plane { option: 0, row, rows, stride, offset: 0 })?;
         finish_rows(format::BGRA8, &mut rgba);
         Some(Pixels { w, h, rgba })
     }

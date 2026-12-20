@@ -10,7 +10,7 @@ use super::submit::{Batch, Placed, Ticket};
 use super::{window_row, Texture, Vulkan};
 use crate::backend::exec::{self, LentState};
 use crate::backend::log_enabled;
-use crate::buffers::{id_at, read_ids, read_pairs, read_rects, CmdView};
+use crate::buffers::{id_at, pair_at, pass_colors, read_ids, read_pairs, read_rects, read_samplers, CmdView};
 use crate::gpu_prof::{self, ShaderFacts, SplitRuns};
 use crate::ledger::{Kind, Pool};
 use crate::session::{LentRef, Session, TextureObj, HOST};
@@ -18,6 +18,10 @@ use crate::types::*;
 use makepad_gpu_trace::kind as pass_kind;
 use makepad_vulkan::vk;
 use std::sync::{Arc, Weak};
+
+relax_api::option_layouts! {
+    (Id, u32),
+}
 
 /// A cached framebuffer's key: the render pass, the attachment views in order, the size.
 pub(super) type FbKey = (vk::RenderPass, Vec<vk::ImageView>, u32, u32);
@@ -59,12 +63,14 @@ pub(super) struct DrawMemo {
     /// the instance buffer: a run of draws from one slab looks it up, holds it and touches it once
     inst: Option<(Id, Arc<Buffer>)>,
     images: Option<ImageMemo>,
+    /// the images the pass's draws store to, in the GENERAL layout until the pass ends
+    stored: Vec<Arc<Image>>,
 }
 
 /// A draw's pipeline id, flags and render pass, and the pipeline variant they named.
 struct PipelineMemo { key: (Id, u32, vk::RenderPass), pipeline: Arc<Pipeline> }
 
-/// A draw's program, pick mode and texture and pick-twin ids (as the arena holds them), and the
+/// A draw's program, pick mode, texture ids and levels and pick-twin ids (as the arena holds them), and the
 /// image descriptors they gave: the textures', the depth fallback's and the samplers'.
 #[derive(Default)]
 struct ImageMemo {
@@ -72,8 +78,20 @@ struct ImageMemo {
     pick: bool,
     pick_mask: u32,
     tex: Vec<u8>,
+    levels: Vec<u8>,
     pick_tex: Vec<u8>,
     images: Vec<ImageBinding>,
+}
+
+/// A colour attachment's clear value: integer formats carry their values' bits (`ColorSlot::clear`).
+fn clear_color(f: u32, c: [f32; 4]) -> vk::ClearColorValue {
+    if format::is_sint(f) {
+        vk::ClearColorValue { int32: c.map(|v| v.to_bits() as i32) }
+    } else if format::is_integer(f) {
+        vk::ClearColorValue { uint32: c.map(f32::to_bits) }
+    } else {
+        vk::ClearColorValue { float32: c }
+    }
 }
 
 /// The bytes of an id range of the arena (see [`id_at`]).
@@ -105,6 +123,12 @@ struct Prepared {
     pass_offset: Option<usize>,
     first_instance: u32,
     ext: Option<DrawExt>,
+}
+impl Prepared {
+    /// The occlusion query the draw counts into: its set and index.
+    fn query(&self) -> Option<(Id, u32)> {
+        self.ext.filter(|e| e.flags & draw_ext_flags::HAS_OCCLUSION_QUERY != 0).map(|e| (e.occlusion_set, e.occlusion_query))
+    }
 }
 
 #[derive(Default)]
@@ -234,7 +258,7 @@ impl Vulkan {
             source.transition(batch.cb, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             image.transition(batch.cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // every common layer (a multiview frame's views)
-            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(source.desc.depth.min(image.desc.depth));
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(source.aspect).layer_count(source.desc.depth.min(image.desc.depth));
             let copy = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(vk::Extent3D { width: w, height: h, depth: 1 });
             unsafe { self.dev.raw.cmd_copy_image(batch.cb, source.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 image.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]); }
@@ -448,6 +472,10 @@ impl Vulkan {
         #[cfg(target_os = "android")]
         let mut native_frame = self.native_layers.frame.take();
         #[cfg(target_os = "android")]
+        let layers = if kind & !target::FLAGS == target::WINDOW {
+            self.xr_layers.get_mut(&(sid, target)).and_then(|state| state.pending.take())
+        } else { None };
+        #[cfg(target_os = "android")]
         let composited = native_frame.as_ref().is_some_and(|f| f.composited);
         #[cfg(not(target_os = "android"))]
         let composited = false;
@@ -461,7 +489,7 @@ impl Vulkan {
             let sampled_depth = Some(pass.depth).filter(|id| {
                 !id.is_none() && s.textures.get(sid, *id).is_ok_and(|t| t.val.usage & usage::SAMPLED != 0)
             });
-            pass.color.into_iter().filter(|id| !id.is_none()).chain(sampled_depth)
+            pass_colors(view.arena, pass).into_iter().map(|c| c.id).filter(|id| !id.is_none()).chain(sampled_depth)
         };
         // A dropped frame still declares which pictures a draw pass is meant to paint.
         if !pick {
@@ -702,7 +730,17 @@ impl Vulkan {
                                     // the timeline value this frame will publish (`Timeline::submitted`): the host's PresentableDraw names it
                                     eprintln!("[hal-stamp] frame {} ({}) {}x{} seq {}", packet.frame, packet.frame & 0xffff, self.window_px[0], self.window_px[1], image.hosted_sequence().map_or(0, |s| s + 2));
                                 }
-                                presenter.scheduled(key.0, key.1);
+                                #[cfg(target_os = "android")]
+                                let inputs = if let Some(layers) = layers {
+                                    let mut copies = self.xr_layers.remove(&(sid, target)).unwrap_or_default();
+                                    let inputs = copies.capture(self, s, layers, &mut batch);
+                                    self.xr_layers.insert((sid, target), copies);
+                                    Some(inputs)
+                                } else {
+                                    self.xr_layers.remove(&(sid, target));
+                                    None
+                                };
+                                presenter.scheduled(key.0, key.1, #[cfg(target_os = "android")] inputs);
                                 // a scanout copy is immutable while held: a frame tap may read it
                                 // after the fence (a shell's own target goes back to its host)
                                 if !self.windows.source.is_target(&image) && crate::frame_tap::wanted(key.0, key.1) {
@@ -792,12 +830,15 @@ impl Vulkan {
     /// `transient`: it lives for the pass alone (`exec::twins_kept` false), lazily allocated
     /// memory where the device offers it. The other class goes: a frame that keeps its images (a
     /// profiled one) leaves no memory behind once the passes are transient again.
-    fn msaa_image(&mut self, target: &Arc<Image>, samples: u8, transient: bool) -> Result<Arc<Image>, String> {
+    /// The multisampled twin of level `mip` of `target` (its size, all its layers).
+    fn msaa_image(&mut self, target: &Arc<Image>, mip: u32, samples: u8, transient: bool) -> Result<Arc<Image>, String> {
         self.msaa.retain(|_, (t, _)| t.strong_count() > 0);
-        let key = (target.image.as_raw(), samples, transient);
+        let key = (target.image.as_raw(), mip, samples, transient);
         if let Some((_, ms)) = self.msaa.get(&key) { return Ok(ms.clone()); }
-        self.msaa.remove(&(key.0, samples, !transient));
-        let ms = Image::multisampled(self.dev.clone(), &target.desc, samples as u32, transient)?.in_pool(Pool::Multisample);
+        self.msaa.remove(&(key.0, mip, samples, !transient));
+        let [w, h] = target.desc.mip_size(mip);
+        let like = TextureObj { w, h, ..target.desc.clone() };
+        let ms = Image::multisampled(self.dev.clone(), &like, samples as u32, transient)?.in_pool(Pool::Multisample);
         self.msaa.insert(key, (Arc::downgrade(target), ms.clone()));
         Ok(ms)
     }
@@ -826,9 +867,10 @@ impl Vulkan {
         // whether the window renders into the image we keep for it from frame to frame
         let mut retained = false;
         let skipped_before = s.stats.skipped_draws;
-        for (i, id) in pass.color.iter().enumerate().filter(|(_, id)| !id.is_none()) {
-            let image = self.resolve(s, *id).ok_or("missing pass color texture")?;
-            if s.textures.get(s.id, *id).is_ok_and(|t| t.val.lent.is_some()) { return Err("cannot render into a lent texture".into()); }
+        let slots = pass_colors(view.arena, pass);
+        for (i, id) in slots.iter().map(|c| c.id).enumerate().filter(|(_, id)| !id.is_none()) {
+            let image = self.resolve(s, id).ok_or("missing pass color texture")?;
+            if s.textures.get(s.id, id).is_ok_and(|t| t.val.lent.is_some()) { return Err("cannot render into a lent texture".into()); }
             s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now); colors.push((i, image));
         }
         let hosted = is_window && !pick && s.windows.get(s.id, target).is_ok_and(|w| w.val.is_hosted());
@@ -876,15 +918,17 @@ impl Vulkan {
         let depth = if pass.depth.is_none() { None } else { Some(self.resolve(s, pass.depth).ok_or("missing depth texture")?) };
         if colors.is_empty() && depth.is_none() { return Err("pass has no attachments".into()); }
         for (i, color) in &colors {
-            if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || pass.layer[*i] >= color.desc.depth
+            if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || slots[*i].layer >= color.desc.depth
+                || u32::from(slots[*i].mip) >= color.desc.mips
                 || (views > 1 && (color.desc.depth != views as u32 || color.desc.mips != 1)) {
-                return Err(format!("invalid color attachment {i}: pass size {size:?} viewport {v:?} dpi {} layer {} target {}x{}x{} format {} usage {:#x}", pass.dpi, pass.layer[*i], color.desc.w, color.desc.h, color.desc.depth, color.desc.format, color.desc.usage));
+                return Err(format!("invalid color attachment {i}: pass size {size:?} viewport {v:?} dpi {} layer {} target {}x{}x{} format {} usage {:#x}", pass.dpi, slots[*i].layer, color.desc.w, color.desc.h, color.desc.depth, color.desc.format, color.desc.usage));
             }
             if pick && !matches!(color.desc.format, format::RGBA8 | format::BGRA8) { return Err("pick targets require RGBA8/BGRA8".into()); }
         }
-        if depth.as_ref().is_some_and(|d| !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || (views > 1 && d.desc.depth != views as u32)) {
+        if depth.as_ref().is_some_and(|d| !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || pass.depth_layer >= d.desc.depth
+            || u32::from(pass.depth_mip) >= d.desc.mips || (views > 1 && d.desc.depth != views as u32)) {
             let d = depth.as_ref().unwrap();
-            return Err(format!("invalid depth attachment: format {} usage {:#x} size {}x{} for a {}x{} pass", d.desc.format, d.desc.usage, d.desc.w, d.desc.h, size[0], size[1]));
+            return Err(format!("invalid depth attachment: format {} usage {:#x} size {}x{}x{} layer {} for a {}x{} pass", d.desc.format, d.desc.usage, d.desc.w, d.desc.h, d.desc.depth, pass.depth_layer, size[0], size[1]));
         }
         // (a target with a registered density map renders with it: an XR runtime's foveation)
         let density = if self.dev.fdm { colors.first().and_then(|(_, c)| super::resources::density_map(c.image)) } else { None };
@@ -893,7 +937,7 @@ impl Vulkan {
         let base = { let (sid, id) = self.window_key(s.id, target); (sid, id.index) };
         // The kept image still holds the frame the pass's damage is measured from, so we only repaint the damage.
         let partial = retained && views == 1 && !viewed && samples == 1 && density.is_none() && colors.len() == 1
-            && pass.load[0] == pass_load::CLEAR && (depth.is_none() || pass.load[4] != pass_load::LOAD)
+            && slots[0].load == pass_load::CLEAR && (depth.is_none() || pass.load[4] != pass_load::LOAD)
             && pass.damage_since != 0 && pass.damage.len <= 32
             && self.damage_base.get(&base).is_some_and(|(sid, image, frame)| *sid == s.id && *frame == pass.damage_since && image.as_ptr() == Arc::as_ptr(&colors[0].1));
         // a depth nothing reads later stays in tile memory, as on Metal; a profiled pass keeps it, since
@@ -902,17 +946,20 @@ impl Vulkan {
         // an MSAA pass's multisampled images outlive it when a pass continues them; a profiled
         // pass keeps them too, since its split runs each load what the one before stored
         let ms_kept = samples > 1 && (batch.prof.is_some() || exec::twins_kept(pass, view));
-        let mut key = PassKey { colors: [ABSENT; 4], depth: depth.as_ref().map_or(ABSENT, |d| d.desc.format), load: pass.load, stencil_load: pass.effective_stencil_load(), views, fdm: density.is_some(), samples, depth_kept, ms_kept };
+        let mut key = PassKey { colors: [ABSENT; MAX_COLOR_ATTACHMENTS], depth: depth.as_ref().map_or(ABSENT, |d| d.desc.format), color_load: slots.map(|c| c.load), depth_load: pass.load[4], stencil_load: pass.effective_stencil_load(), views, fdm: density.is_some(), samples, depth_kept, ms_kept };
         for (i, c) in &colors { key.colors[*i] = c.desc.format; }
-        if partial { key.load[0] = pass_load::LOAD; }
+        if partial { key.color_load[0] = pass_load::LOAD; }
         let render_pass = if let Some(pass) = self.passes.get(&key) { pass.clone() } else {
             let pass = RenderPass::new(self.dev.clone(), key)?; self.passes.insert(key, pass.clone()); pass
         };
         let mut prepared = Vec::new();
         let attachments: Vec<_> = colors.iter().map(|(_, c)| c.clone()).chain(depth.iter().cloned()).collect();
-        let target_size = [attachments.iter().map(|a| a.desc.w).min().unwrap(), attachments.iter().map(|a| a.desc.h).min().unwrap()];
+        // each attachment at its level's size
+        let sizes: Vec<[u32; 2]> = colors.iter().map(|(i, c)| c.desc.mip_size(u32::from(slots[*i].mip)))
+            .chain(depth.iter().map(|d| d.desc.mip_size(u32::from(pass.depth_mip)))).collect();
+        let target_size = [sizes.iter().map(|a| a[0]).min().unwrap(), sizes.iter().map(|a| a[1]).min().unwrap()];
         if segment.is_none() && (size[0] > target_size[0] || size[1] > target_size[1]) {
-            let id = pass.color.iter().copied().find(|id| !id.is_none()).unwrap_or(pass.depth);
+            let id = slots.iter().map(|c| c.id).find(|id| !id.is_none()).unwrap_or(pass.depth);
             exec::clamped_pass(s, if id.is_none() { target } else { id }, size, target_size, pass.dpi);
         }
         let prof_key = batch.prof.as_ref().map(|p| p.key);
@@ -974,7 +1021,8 @@ impl Vulkan {
                 }
             }
             let stale_before = s.stats.stale_ids;
-            match self.prepare(s, pass, d, ext, view.arena, pick, &render_pass, &attachments, uniforms, batch, now, deps) {
+            let levels = pair_at(view.arena, pass.texture_mip_ranges, draw_idx).map_or(Range::default(), |[off, len]| Range { off, len });
+            match self.prepare(s, pass, d, levels, ext, view.arena, pick, &render_pass, &attachments, uniforms, batch, now, deps) {
                 Ok(Some(p)) => prepared.push((d, p)),
                 Ok(None) => {
                     s.stats.skipped_draws += 1;
@@ -999,15 +1047,15 @@ impl Vulkan {
         let mut msaa_depth = None;
         if samples > 1 {
             for (i, color) in &colors {
-                let ms = self.msaa_image(color, samples, !ms_kept)?;
+                let ms = self.msaa_image(color, u32::from(slots[*i].mip), samples, !ms_kept)?;
                 ms.transition(batch.cb, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                attachment_views.push(view_of(&ms, pass.layer[*i]));
-                clear.push(vk::ClearValue { color: vk::ClearColorValue { float32: pass.clear[*i] } });
+                attachment_views.push(view_of(&ms, slots[*i].layer));
+                clear.push(vk::ClearValue { color: clear_color(color.desc.format, slots[*i].clear) });
                 named.push(Arc::downgrade(&ms));
                 batch.images.push(ms);
             }
             if let Some(depth) = &depth {
-                let ms = self.msaa_image(depth, samples, !ms_kept)?;
+                let ms = self.msaa_image(depth, u32::from(pass.depth_mip), samples, !ms_kept)?;
                 ms.transition(batch.cb, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 msaa_depth = Some(ms);
             }
@@ -1015,9 +1063,8 @@ impl Vulkan {
         for (i, color) in &colors {
             color.transition(batch.cb, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             // a multiview pass renders into every layer: the attachment is the whole array
-            attachment_views.push(if views > 1 { color.array_view() } else { color.layers[pass.layer[*i] as usize] });
-            clear.push(vk::ClearValue { color: if color.desc.format == format::R32UINT { vk::ClearColorValue { uint32: pass.clear[*i].map(|f| f as u32) } }
-                else { vk::ClearColorValue { float32: pass.clear[*i] } } });
+            attachment_views.push(if views > 1 { color.array_view() } else { color.target_view(u32::from(slots[*i].mip), slots[*i].layer)? });
+            clear.push(vk::ClearValue { color: clear_color(color.desc.format, slots[*i].clear) });
         }
         if let Some(ms) = msaa_depth {
             attachment_views.push(view_of(&ms, 0));
@@ -1027,7 +1074,7 @@ impl Vulkan {
         }
         if let Some(depth) = &depth {
             depth.transition(batch.cb, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-            attachment_views.push(if views > 1 { depth.array_view() } else { depth.layers[0] });
+            attachment_views.push(if views > 1 { depth.array_view() } else { depth.target_view(u32::from(pass.depth_mip), pass.depth_layer)? });
             clear.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: pass.clear_depth, stencil: pass.clear_stencil as u32 } });
             s.ledger.touch(Kind::Texture, pass.depth.index, pass.depth.gen, s.frame, now);
         }
@@ -1086,13 +1133,23 @@ impl Vulkan {
         // depend on load operations), after an empty render pass that loads and stores the
         // attachments (the baseline): those give each shader's share of the pass. A split pass
         // whose queries do not fit the batch's pool is timed whole.
-        let runs = gpu_prof::split_runs(prof_key, pick, &prepared, |(d, _)| d.pipeline);
+        let counting = prepared.iter().filter_map(|(_, p)| p.query()).map(|(set, _)| set);
+        let mut occlusion = match (counting.clone().next(), counting.count() as u32) {
+            // (a query of a multiview pass takes a slot per view)
+            (Some(set), draws) if !pick && views == 1 => {
+                let set = self.buf.get(s.id, set.index).filter(|b| b.gen == set.gen).ok_or("stale occlusion query set")?.buffer.clone();
+                Some(super::occlusion::Counting::new(&self.dev, set, draws, batch)?)
+            }
+            _ => None,
+        };
+        // a query lies within one render pass: a pass that counts is timed whole
+        let runs = if occlusion.is_some() { Vec::new() } else { gpu_prof::split_runs(prof_key, pick, &prepared, |(d, _)| d.pipeline) };
         let split_q = if runs.is_empty() { None } else { batch.prof.as_mut().and_then(|p| p.reserve(runs.len() as u32 + 1)) };
         let runs = if split_q.is_some() { runs } else { Vec::new() };
         let whole_q = if prof_key.is_some() && split_q.is_none() { batch.prof.as_mut().and_then(|p| p.reserve(1)) } else { None };
         let load_pass = match split_q {
             Some(_) => {
-                let key = PassKey { load: [pass_load::LOAD; 5], stencil_load: pass_load::LOAD, ..key };
+                let key = PassKey { color_load: [pass_load::LOAD; MAX_COLOR_ATTACHMENTS], depth_load: pass_load::LOAD, stencil_load: pass_load::LOAD, ..key };
                 Some(if let Some(pass) = self.passes.get(&key) { pass.clone() } else {
                     let pass = RenderPass::new(self.dev.clone(), key)?; self.passes.insert(key, pass.clone()); pass
                 })
@@ -1137,6 +1194,7 @@ impl Vulkan {
             // The state the last draw bound in this render pass: a draw binds only what changed
             // (a run of one model's copies or layers shares the pipeline and often the buffers).
             let mut bound = Bound::default();
+            let mut writes_storage = false;
             let mut scissors: Vec<(usize, vk::Rect2D)> = Vec::new();
             for (di, (d, p)) in prepared.into_iter().enumerate() {
                 if let (Some(q), Some(lp), Some(g)) = (split_q, &load_pass, runs.iter().position(|r| *r == di).filter(|g| *g > 0)) {
@@ -1242,6 +1300,7 @@ impl Vulkan {
                     s.stats.binds += 1;
                 }
                 let storage = &p.pipeline.program.storage;
+                writes_storage |= storage.iter().any(|b| b.writable != 0);
                 if d.storage_buffers.len as usize != storage.len() { s.bad(); s.stats.skipped_draws += 1; continue; }
                 let mut push = vec![0u8; p.pipeline.program.desc.storage_push_size as usize];
                 let mut valid = true;
@@ -1259,6 +1318,9 @@ impl Vulkan {
                     s.stats.binds += 1;
                 }
                 if d.inst_ranges.len != 0 && read_pairs(view.arena, d.inst_ranges).count() != d.inst_ranges.len as usize { s.bad(); s.stats.skipped_draws += 1; continue; }
+                if let Some(o) = &mut occlusion {
+                    if !o.count(&self.dev, batch.cb, p.query().map(|(_, query)| query)) { s.bad(); }
+                }
                 let bad_before = s.stats.bad_args;
                 let mut drew = false;
                 for (vi, scissor) in &scissors {
@@ -1302,13 +1364,18 @@ impl Vulkan {
                     if let Some(counts) = pick_draws.as_deref_mut() { counts.issued += 1; }
                 }
             }
+            if let Some(o) = &mut occlusion { o.stop(&self.dev, batch.cb); }
             self.dev.raw.cmd_end_render_pass(batch.cb);
+            if let Some(o) = occlusion { o.store(batch); }
+            // whatever reads those buffers next (a draw, a dispatch, a copy) sees the writes
+            if writes_storage { super::compute::barrier(batch); }
+            for image in std::mem::take(&mut self.draw_memo.stored) { image.transition(batch.cb, image.sampled_layout()); }
             if let Some(q) = split_q { batch.stamp(q + 2 + 2 * runs.len() as u32 - 1); }
             if let Some(q) = whole_q { batch.stamp(q + 1); }
         }
         split_runs.close(records.len() as u32);
         if let Some(key) = prof_key {
-            let formats: Vec<(usize, u32)> = colors.iter().map(|(i, c)| (*i, c.desc.format)).collect();
+            let formats: Vec<(u8, u32)> = colors.iter().map(|(i, c)| (slots[*i].load, c.desc.format)).collect();
             let (attach, bytes) = prof::describe_attachments(pass, &formats, depth.as_ref().map(|d| d.desc.format), v[2] as u64 * v[3] as u64);
             let timed = split_q.is_some() || whole_q.is_some();
             let pi = gpu_prof::record_pass(key, s, s.id, pass.name, pick, v[2] as u32, v[3] as u32, &attach, bytes, &records, timed, |pipeline| {
@@ -1327,7 +1394,7 @@ impl Vulkan {
             }
         }
         for (i, color) in colors {
-            if !pick && pass.color_mip[i] == 0 && color.desc.mips > 1 { self.generate_mips(&color, pass.layer[i], batch); }
+            if !pick && slots[i].mip == 0 && color.desc.auto_mips() { self.generate_mips(&color, slots[i].layer, batch); }
             color.transition(batch.cb, color.sampled_layout());
             batch.rendered(&color);
         }
@@ -1429,23 +1496,23 @@ impl Vulkan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, ext: Option<DrawExt>, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
+    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, levels: Range, ext: Option<DrawExt>, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
         uniforms: PacketUniforms<'_>, batch: &mut Batch, now: u64, deps: &mut Vec<LentRef>) -> Result<Option<Prepared>, String> {
         let (mut bins, mut images) = (std::mem::take(&mut self.draw_bins), std::mem::take(&mut self.draw_images));
         bins.clear(); images.clear();
-        let prepared = self.prepare_with(s, pass, d, ext, arena, pick, render_pass, attachments, uniforms, batch, now, deps, &mut bins, &mut images);
+        let prepared = self.prepare_with(s, pass, d, levels, ext, arena, pick, render_pass, attachments, uniforms, batch, now, deps, &mut bins, &mut images);
         (self.draw_bins, self.draw_images) = (bins, images);
         prepared
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_with(&mut self, s: &mut Session, pass: &Pass, d: &Draw, ext: Option<DrawExt>, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
+    fn prepare_with(&mut self, s: &mut Session, pass: &Pass, d: &Draw, levels: Range, ext: Option<DrawExt>, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
         uniforms: PacketUniforms<'_>, batch: &mut Batch, now: u64, deps: &mut Vec<LentRef>, bins: &mut Vec<BufferBinding>,
         images: &mut Vec<ImageBinding>) -> Result<Option<Prepared>, String> {
-        let (tex_ids, pick_ids) = (id_bytes(arena, d.tex), id_bytes(arena, d.pick_tex));
+        let (tex_ids, tex_levels, pick_ids) = (id_bytes(arena, d.tex), id_bytes(arena, levels), id_bytes(arena, d.pick_tex));
         // an earlier draw of the pass named the same textures: their lent state is known and
         // their parents' frames are among the deps
-        let same_textures = self.draw_memo.images.as_ref().is_some_and(|m| m.tex == tex_ids && m.pick_tex == pick_ids);
+        let same_textures = self.draw_memo.images.as_ref().is_some_and(|m| m.tex == tex_ids && m.levels == tex_levels && m.pick_tex == pick_ids);
         if !same_textures {
             for id in read_ids(arena, d.tex).chain(read_ids(arena, d.pick_tex)) {
                 match exec::lent_state(s, s.id, id) {
@@ -1579,6 +1646,13 @@ impl Vulkan {
             let (mut unfiltered, mut high) = (0u32, false);
             for (i, shape) in p.code.textures.iter().enumerate() {
                 let id = id_at(arena, d.tex, i);
+                let levels = pair_at(arena, levels, i).unwrap_or_default();
+                let slot = p.code.texture_base + i as u32;
+                if *shape == TEXTURE_SHAPE_STORAGE {
+                    let image = self.resolve(s, id).ok_or("missing storage image")?;
+                    self.bind_storage_image(s, id, image, levels[0], slot, attachments, batch, now, images)?;
+                    continue;
+                }
                 // An imported texture without storage yet (a video/camera target before its first
                 // frame, or its RGBA target while the frames come as YUV planes) samples the
                 // fallback, as on Metal; failing the draw blanked the whole video.
@@ -1601,28 +1675,35 @@ impl Vulkan {
                 if sampler.is_none() && !super::resources::format_features(&self.dev, image.desc.format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
                     if i < 32 { unfiltered |= 1 << i } else { high = true }
                 }
-                self.bind_image(s, id, image, *shape, p.code.texture_base + i as u32, attachments, batch, now, images, sampler)?;
+                self.bind_image(s, id, image, (*shape, levels), slot, attachments, batch, now, images, sampler)?;
                 if pick && p.code.pick_texture_base != ABSENT {
                     let twin_id = id_at(arena, d.pick_tex, i);
                     let twin = self.resolve(s, twin_id);
                     if twin.is_some() { pick_mask |= 1 << i; }
                     let twin = match twin { Some(t) => t, None => self.fallback_image(0, batch)? };
                     if !matches!(twin.desc.format, format::RGBA8 | format::BGRA8) { return Err("pick twins require RGBA8/BGRA8".into()); }
-                    self.bind_image(s, twin_id, twin, 0, p.code.pick_texture_base + i as u32, attachments, batch, now, images, None)?;
+                    self.bind_image(s, twin_id, twin, (0, [0; 2]), p.code.pick_texture_base + i as u32, attachments, batch, now, images, None)?;
                 }
             }
             if p.code.depth_binding != ABSENT {
                 // the multiview stages declare the XR depth as an array (a layer per view)
                 let shape = if pass_views(pass) > 1 { 4 } else { 3 };
                 let image = self.fallback_image(shape, batch)?;
-                images.push((p.code.depth_binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo::default().image_view(image.sample_view(shape)?).image_layout(image.sampled_layout()), image.serial));
+                images.push((p.code.depth_binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo::default().image_view(image.sample_view(shape, [0; 2])?).image_layout(image.sampled_layout()), image.serial));
                 batch.images.push(image);
             }
+            // a draw that names its samplers (a web page's) binds those in place of the program's
+            let mut own = ext.map(|e| read_samplers(arena, e.samplers));
             for (i, sampler) in p.samplers.iter().enumerate() {
                 let reads = p.code.sampler_textures.get(i).copied().unwrap_or(u32::MAX);
-                let sampler = match &p.code.samplers[i] {
-                    desc if (reads & unfiltered != 0 || (high && reads == u32::MAX)) && super::pipeline::blends(desc) => self.dev.unfiltered_sampler(desc)?,
-                    _ => *sampler,
+                let reads_unfiltered = reads & unfiltered != 0 || (high && reads == u32::MAX);
+                let sampler = match (own.as_mut().and_then(Iterator::next), &p.code.samplers[i]) {
+                    (Some(desc), code) => {
+                        let desc = super::pipeline::draw_sampler_for(desc, code);
+                        self.dev.draw_sampler(desc, reads_unfiltered && super::pipeline::draw_sampler_blends(&desc))?
+                    }
+                    (None, desc) if reads_unfiltered && super::pipeline::blends(desc) => self.dev.unfiltered_sampler(desc)?,
+                    (None, _) => *sampler,
                 };
                 images.push((p.code.sampler_base + i as u32, vk::DescriptorType::SAMPLER, vk::DescriptorImageInfo::default().sampler(sampler), 0));
             }
@@ -1653,6 +1734,7 @@ impl Vulkan {
                 let m = memo.images.get_or_insert_with(ImageMemo::default);
                 (m.program, m.pick, m.pick_mask) = (program, pick, pick_mask);
                 m.tex.clear(); m.tex.extend_from_slice(tex_ids);
+                m.levels.clear(); m.levels.extend_from_slice(tex_levels);
                 m.pick_tex.clear(); m.pick_tex.extend_from_slice(pick_ids);
                 m.images.clear(); m.images.extend_from_slice(images);
             }
@@ -1687,10 +1769,11 @@ impl Vulkan {
 
     /// `sampler`: a video slot's (a combined image sampler), else a plain sampled image.
     #[allow(clippy::too_many_arguments)]
-    fn bind_image(&self, s: &mut Session, id: Id, image: Arc<Image>, shape: u32, slot: u32, attachments: &[Arc<Image>], batch: &mut Batch, now: u64,
+    fn bind_image(&self, s: &mut Session, id: Id, image: Arc<Image>, (shape, levels): (u32, [u32; 2]), slot: u32, attachments: &[Arc<Image>], batch: &mut Batch, now: u64,
         images: &mut Vec<ImageBinding>, sampler: Option<vk::Sampler>) -> Result<(), String> {
         if attachments.iter().any(|a| Arc::ptr_eq(a, &image)) { return Err("attachment feedback requires a separate pass".into()); }
-        let view = image.sample_view(shape)?;
+        if self.draw_memo.stored.iter().any(|i| Arc::ptr_eq(i, &image)) { return Err("a pass samples an image it stores to".into()); }
+        let view = image.sample_view(shape, levels)?;
         image.to_sampled(batch.cb);
         let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(image.sampled_layout());
         match sampler {
@@ -1699,6 +1782,22 @@ impl Vulkan {
         }
         batch.images.push(image);
         if !id.is_none() { s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now); }
+        Ok(())
+    }
+
+    /// Readies `level` of `image` for the pass's fragment stages to store into.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_storage_image(&mut self, s: &mut Session, id: Id, image: Arc<Image>, level: u32, slot: u32, attachments: &[Arc<Image>], batch: &mut Batch, now: u64,
+        images: &mut Vec<ImageBinding>) -> Result<(), String> {
+        if attachments.iter().any(|a| Arc::ptr_eq(a, &image)) { return Err("a pass stores to its own attachment".into()); }
+        let view = image.storage_view(level)?;
+        if !self.draw_memo.stored.iter().any(|i| Arc::ptr_eq(i, &image)) {
+            image.transition(batch.cb, vk::ImageLayout::GENERAL);
+            self.draw_memo.stored.push(image.clone());
+        }
+        images.push((slot, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL), image.serial));
+        batch.images.push(image);
+        s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
         Ok(())
     }
 
@@ -1746,4 +1845,75 @@ fn damage_check() -> bool {
 fn frame_stamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| relax_api::env::var_os("MAKEPAD_FRAME_STAMP").is_some_and(|v| v == "1"))
+}
+
+/// Immutable pictures of the same submission as the eyes. Later draws can change a
+/// texture or its layout before the presentation thread consumes this frame.
+#[cfg(target_os = "android")]
+pub struct XrImages {
+    pub layers: crate::xr_layers::Layers,
+    pub quads: [Option<Arc<Image>>; crate::xr_layers::MAX_XR_QUADS],
+    pub depth: Option<Arc<Image>>,
+    pub motion: Option<Arc<Image>>,
+    pub warp_depth: Option<Arc<Image>>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Default)]
+pub(super) struct XrCopies {
+    pub pending: Option<crate::xr_layers::Layers>,
+    // A cached copy survives a dropped frame: the next frame still brings its pixels.
+    quads: [Option<(Id, u64, Arc<Image>)>; crate::xr_layers::MAX_XR_QUADS],
+    pools: [Vec<Arc<Image>>; crate::xr_layers::MAX_XR_QUADS + 3],
+}
+
+#[cfg(target_os = "android")]
+impl XrCopies {
+    fn capture(&mut self, gpu: &mut Vulkan, s: &mut Session, layers: crate::xr_layers::Layers, batch: &mut Batch) -> XrImages {
+        use crate::xr_layers::{valid_planes, valid_pose, MAX_XR_QUADS};
+        let mut snapshot = |slot: usize, id: Id, format: u32| -> Option<Arc<Image>> {
+            let pool = &mut self.pools[slot];
+            if id.is_none() { pool.clear(); return None; }
+            let source = gpu.resolve(s, id)?;
+            let t = &source.desc;
+            if t.format != format || t.imported || t.usage & usage::RENDER_TARGET == 0
+                || t.usage & usage::SAMPLED == 0 || t.depth > 2 || (slot < MAX_XR_QUADS && t.depth != 1) { return None; }
+            pool.retain(|image| (image.desc.w, image.desc.h, image.desc.depth) == (t.w, t.h, t.depth));
+            let image = if let Some(free) = pool.iter().find(|image| Arc::strong_count(image) == 1) {
+                free.clone()
+            } else {
+                let image = Image::new(gpu.dev.clone(), TextureObj { format, w: t.w, h: t.h,
+                    depth: t.depth, mips: 1, usage: usage::RENDER_TARGET | usage::SAMPLED, bytes: 0,
+                    imported: false, uploaded: 0, lent: None }).map_err(|e| eprintln!("[hal-vulkan] XR image: {e}")).ok()?.in_pool(Pool::WindowCopies);
+                pool.push(image.clone());
+                image
+            };
+            trim_spares(pool, &image, SCANOUT_SPARES);
+            gpu.copy_image("XR compositor copy", &source, &image, batch);
+            Some(image)
+        };
+        let quads = std::array::from_fn(|i| {
+            let q = layers.quads[i];
+            let cached = &mut self.quads[i];
+            if !valid_pose(q.pose) || !q.size_m.iter().all(|m| m.is_finite() && *m > 0.) || q.texture.is_none() {
+                *cached = None;
+                return snapshot(i, Id::NONE, format::BGRA8);
+            }
+            if let Some((id, revision, image)) = cached {
+                if (*id, *revision) == (q.texture, q.revision) { return Some(image.clone()); }
+            }
+            let image = snapshot(i, q.texture, format::BGRA8)?;
+            *cached = Some((q.texture, q.revision, image.clone()));
+            Some(image)
+        });
+        let warp = valid_planes(layers.warp_planes) && valid_pose(layers.delta_pose) && !layers.warp_depth.is_none() && !layers.motion.is_none();
+        let depth = snapshot(MAX_XR_QUADS, if valid_planes(layers.planes) { layers.depth } else { Id::NONE }, format::DEPTH32F);
+        let motion = snapshot(MAX_XR_QUADS + 1, if warp { layers.motion } else { Id::NONE }, format::RGBA16F);
+        let warp_depth = if warp && layers.warp_depth == layers.depth && depth.is_some() {
+            depth.clone()
+        } else {
+            snapshot(MAX_XR_QUADS + 2, if warp { layers.warp_depth } else { Id::NONE }, format::DEPTH32F)
+        };
+        XrImages { layers, quads, depth, motion, warp_depth }
+    }
 }

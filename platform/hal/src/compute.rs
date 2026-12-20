@@ -126,11 +126,12 @@ impl KernelLayout {
         for id in &sampled {
             // a texture is never read and written by one dispatch (D3D11 would null the view)
             if textures.contains(id) { return Err("a dispatch samples a texture it writes".into()); }
-            // the session's own single-layer 2D textures of a float format, made to be sampled
-            // (a child's lent window would need the child's frame ordered before the kernel)
+            // the session's own single-layer 2D textures, made to be sampled, of a format whose
+            // texels are the kernel's image type (a child's lent window would need the child's
+            // frame ordered before the kernel)
             if !s.textures.get(s.id, *id).is_ok_and(|t| t.val.depth <= 1 && t.val.usage & usage::SAMPLED != 0 && t.val.usage & (usage::ARRAY | usage::VOLUME) == 0
-                && t.val.lent.is_none() && t.val.format < format::COUNT && t.val.format != format::R32UINT) {
-                return Err("invalid sampled texture: a kernel samples its session's own single-layer float textures".into());
+                && t.val.lent.is_none() && t.val.format != format::NV12) {
+                return Err("invalid sampled texture: a kernel samples its session's own single-layer textures".into());
             }
         }
         for id in buffers {

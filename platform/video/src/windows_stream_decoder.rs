@@ -1,4 +1,4 @@
-//! Windows H.264 stream and file decoder and HEVC file decoder. Both use
+//! Windows H.264 and HEVC stream and file decoder. Both use
 //! synchronous Media Foundation transforms, driven directly via
 //! `IMFTransform::ProcessInput`/`ProcessOutput` (see [`crate::windows_
 //! mft`]).
@@ -275,11 +275,18 @@ pub struct WindowsStreamDecoder {
 
 impl WindowsStreamDecoder {
     pub fn decodes(codec: StreamVideoCodec) -> bool {
-        codec == StreamVideoCodec::H264
+        static H264: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static HEVC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cached = match codec {
+            StreamVideoCodec::H264 => &H264,
+            StreamVideoCodec::Hevc => &HEVC,
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => return false,
+        };
+        *cached.get_or_init(|| Self::new(codec).is_ok())
     }
 
     pub fn decodes_file(codec: StreamVideoCodec) -> bool {
-        if codec == StreamVideoCodec::H264 { return true; }
+        if codec == StreamVideoCodec::H264 { return Self::decodes(codec); }
         if codec != StreamVideoCodec::Hevc { return false; }
         static HEVC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *HEVC.get_or_init(|| unsafe {
@@ -293,11 +300,6 @@ impl WindowsStreamDecoder {
     }
 
     pub fn new(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
-        if !Self::decodes(codec) {
-            return Err(VideoFileError::new(
-                "windows stream decoder: only H264 is implemented",
-            ));
-        }
         Self::open(codec, None)
     }
 
@@ -482,7 +484,11 @@ impl WindowsStreamDecoder {
             return Ok(());
         }
         self.packets_in += 1;
-        let low_delay = annex_b::with_sps_level_idc(annex_b_data, LOW_DELAY_LEVEL_IDC);
+        let low_delay = if self.codec == StreamVideoCodec::H264 {
+            annex_b::with_sps_level_idc(annex_b_data, LOW_DELAY_LEVEL_IDC)
+        } else {
+            None
+        };
         let annex_b_data = low_delay.as_deref().unwrap_or(annex_b_data);
         let sample = make_input_sample(annex_b_data, pts_100ns)?;
         let mut hr = unsafe {

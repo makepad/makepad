@@ -1,6 +1,6 @@
 use crate::event::game_input::GameInputState;
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)))))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux")))]
 use crate::cx::Cx;
 
 pub trait CxGameInputApi {
@@ -12,8 +12,7 @@ pub trait CxGameInputApi {
     fn game_input_infos(&mut self) -> Vec<crate::event::game_input::GameInputInfo> {
         Vec::new()
     }
-    /// An output-report handle for the device with `id`, when the platform
-    /// drives it over raw HID (a force-feedback wheel). None elsewhere.
+    /// The device's output channel, for raw HID reports or platform force effects.
     fn game_input_output(
         &mut self,
         _id: crate::makepad_live_id::LiveId,
@@ -39,7 +38,7 @@ pub trait CxGameInputApi {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)))))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux")))]
 /// These platforms have no native game-input backend, but an app hosted by
 /// Studio still gets controllers: Studio reads them and forwards the state, so
 /// a Linux app run from Studio on a machine whose Studio can see a pad works

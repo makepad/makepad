@@ -1185,6 +1185,10 @@ impl Cx {
     ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let _origin = if msg.is_forwarded_input() { self.hosted_input_scope() } else { None };
+        let lock_delta = match &msg {
+            StudioToApp::MouseMoveRelative { dx, dy, .. } => crate::makepad_math::dvec2(*dx, *dy),
+            _ => Default::default(),
+        };
         match msg {
             StudioToApp::InputOrigin { by } => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1206,6 +1210,7 @@ impl Cx {
                     } else {
                         Event::WindowLostFocus(window)
                     });
+                    self.app_activity_focus(window, focused);
                 }
             }
             StudioToApp::MouseDown(e) => {
@@ -1226,9 +1231,9 @@ impl Cx {
                 self.call_event_handler(&Event::MouseDown(event));
                 self.update_pointer_capture_pacing();
             }
-            StudioToApp::MouseMove(e) => {
+            StudioToApp::MouseMove(e) | StudioToApp::MouseMoveRelative { motion: e, .. } => {
                 self.call_event_handler(&Event::MouseMove(crate::event::MouseMoveEvent {
-                lock_delta: Default::default(),
+                    lock_delta,
                     abs: self.stdin_pointer_abs(crate::makepad_math::dvec2(e.x, e.y), pos, window_id),
                     window_id,
                     modifiers: e.modifiers.into_key_modifiers(),
@@ -2000,6 +2005,12 @@ impl Cx {
         if let Event::VirtualKeyboard(keyboard_event) = event {
             self.keyboard.note_virtual_keyboard_event(keyboard_event);
         }
+        match event {
+            Event::MousePointerLockChanged(locked) => self.mouse_pointer_locked = *locked,
+            // A window that loses the focus loses the lock with it.
+            Event::WindowLostFocus(_) => self.mouse_pointer_locked = false,
+            _ => {}
+        }
         crate::remote::note_user_event(self, event);
         match event {
             Event::Signal => crate::frame_sources::signal(),
@@ -2050,6 +2061,9 @@ impl Cx {
             return;
         }
         if matches!(event, Event::Startup) {
+            // what other threads posted so far (`Cx::post_action`) reaches the app after this
+            self.started = true;
+            crate::thread::SignalToUI::set_action_signal();
             // Tries the in-app soft keyboard on a desktop: it becomes the input path and, as on a
             // phone, shows for every text field (the desktop's keyboard counts as none).
             #[cfg(not(target_arch = "wasm32"))]
@@ -2277,7 +2291,10 @@ impl Cx {
         }
     }
 
-    pub(crate) fn call_next_frame_event(&mut self, time: f64) {
+    /// One beat's NextFrame dispatch, as the event loop makes it (public for the widget
+    /// crates' tests, which drive a bare `Cx` the way the loop does).
+    #[doc(hidden)]
+    pub fn call_next_frame_event(&mut self, time: f64) {
         #[cfg(target_arch = "wasm32")]
         self.dispatch_clipboard_reads();
         // Under the virtual clock a NextFrame is a frame of `/step`, never
@@ -2288,6 +2305,12 @@ impl Cx {
         let time = crate::remote::app_clock::now().unwrap_or(time);
         let mut set = HashSet::default();
         std::mem::swap(&mut set, &mut self.new_next_frames);
+        // Frames for some widgets alone go down their branches only while no frame for every
+        // widget is pending; with one, they all go out with it. The buffer is the last
+        // dispatch's, so a steady stream of them allocates nothing.
+        let targeted = self.next_frame_route.take_requests(&mut self.new_next_frames_targeted);
+        let targets_alone = set.is_empty() && !targeted.is_empty();
+        set.extend(targeted.iter().map(|(_, frame)| *frame));
 
         self.performance_stats.process_frame_data(time);
 
@@ -2301,7 +2324,7 @@ impl Cx {
             }
         }
 
-        self.call_event_handler(&Event::NextFrame(NextFrameEvent {
+        let event = Event::NextFrame(NextFrameEvent {
             set,
             time: time,
             frame: if crate::remote::app_clock::enabled() {
@@ -2309,7 +2332,23 @@ impl Cx {
             } else {
                 self.repaint_id
             },
-        }));
+        });
+        match &event {
+            Event::NextFrame(frame) if targets_alone => {
+                let guard = self.next_frame_route.begin(frame, targeted);
+                self.call_event_handler(&event);
+                drop(guard);
+                // A target the widgets didn't hand its frame gets it with every widget next.
+                let pending = &mut self.new_next_frames;
+                self.next_frame_route.finish(|frame| {
+                    pending.insert(frame);
+                });
+            }
+            _ => {
+                self.next_frame_route.recycle(targeted);
+                self.call_event_handler(&event);
+            }
+        }
     }
 }
 
@@ -2514,6 +2553,64 @@ mod tests {
     use super::*;
     use crate::{draw_list::{DrawList, DrawListId}, draw_pass::DrawPass};
     use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn a_frame_for_some_widgets_alone_goes_to_them_and_one_they_miss_goes_to_all_next() {
+        type Seen = Rc<std::cell::RefCell<Vec<(Option<Vec<u64>>, Vec<u64>)>>>;
+        let seen: Seen = Default::default();
+        let reach = Rc::new(Cell::new(0u64));
+        let (log, reach_in) = (seen.clone(), reach.clone());
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            if let Event::NextFrame(ne) = event {
+                let mut ids: Vec<u64> = ne.set.iter().map(|frame| frame.0).collect();
+                ids.sort();
+                log.borrow_mut().push((cx.next_frame_targets(ne).map(<[u64]>::to_vec), ids));
+                if reach_in.get() != 0 {
+                    cx.note_next_frame_reached(reach_in.get());
+                }
+            }
+        }));
+        let frame = |cx: &mut Cx| {
+            seen.borrow_mut().clear();
+            cx.call_next_frame_event(0.0);
+            seen.borrow().clone()
+        };
+
+        let a = cx.new_next_frame_for(7);
+        assert!(cx.has_pending_next_frames() && cx.next_frame_is_pending(a), "a targeted request wakes the loop");
+        reach.set(7);
+        assert_eq!(frame(&mut cx), [(Some(vec![7]), vec![a.0])], "it goes to its target alone");
+        assert!(!cx.has_pending_next_frames(), "reached, it is done");
+
+        let b = cx.new_next_frame_for(9);
+        reach.set(0);
+        assert_eq!(frame(&mut cx), [(Some(vec![9]), vec![b.0])]);
+        assert!(cx.next_frame_is_pending(b), "missed, it is asked for again");
+        assert_eq!(frame(&mut cx), [(None, vec![b.0])], "and goes to every widget");
+
+        let app = cx.new_next_frame_app();
+        assert_eq!(frame(&mut cx), [(Some(vec![]), vec![app.0])], "a frame for the app alone has no widget to reach");
+        assert!(!cx.has_pending_next_frames());
+
+        let all = cx.new_next_frame();
+        let c = cx.new_next_frame_for(9);
+        assert_eq!(frame(&mut cx), [(None, vec![all.0, c.0])], "with a frame for every widget pending, all go out together");
+        assert!(!cx.has_pending_next_frames());
+
+        let event = Event::NextFrame(NextFrameEvent { set: [c].into_iter().collect(), time: 0.0, frame: 1 });
+        cx.call_event_handler(&event);
+        assert_eq!(seen.borrow().last(), Some(&(None, vec![c.0])), "a frame event not sent by the route goes everywhere");
+    }
+
+    #[test]
+    fn the_pointer_lock_follows_the_platform() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        assert!(!cx.is_mouse_pointer_locked());
+        cx.call_event_handler(&Event::MousePointerLockChanged(true));
+        assert!(cx.is_mouse_pointer_locked(), "the browser granted it");
+        cx.call_event_handler(&Event::WindowLostFocus(crate::window::CxWindowPool::id_zero()));
+        assert!(!cx.is_mouse_pointer_locked(), "a window that loses the focus loses the lock");
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -3933,7 +4030,7 @@ impl Cx {
     /// the earliest timer says in how long. Nothing pending says nothing.
     pub(crate) fn stdin_announce_demand(&self, timers: &crate::os::shared_framebuf::PollTimers) {
         // As in call_next_frame_event, a virtual clock advances callbacks only on /step.
-        let next_frames_due = !self.new_next_frames.is_empty() && !crate::remote::app_clock::enabled();
+        let next_frames_due = self.has_pending_next_frames() && !crate::remote::app_clock::enabled();
         if !self.frames_held() && (next_frames_due || self.need_redrawing()) {
             self.stdin_request_frame();
         } else if let Some(delay) = timers.next_due_in() {

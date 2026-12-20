@@ -11,6 +11,7 @@ use crate::types::*;
 use makepad_apple_sys::*;
 use std::cell::Cell;
 use std::os::raw::c_void;
+use std::sync::atomic::AtomicBool;
 
 relax_api::option_layouts! {
     DefaultWindowButtons,
@@ -66,6 +67,10 @@ pub struct Win {
     effect_view: Cell<ObjcId>,
     /// the display link of the window and whether the app asked for a frame
     pub link: Cell<ObjcId>,
+    /// CoreVideo's display link, for a view that has none of its own (before macOS 14), and
+    /// whether a tick of it is on its way to the main thread (set on CoreVideo's thread)
+    pub cv_link: Cell<*mut c_void>,
+    pub cv_tick: AtomicBool,
     pub want_frame: Cell<bool>,
     /// Display link callbacks in a row that found no frame asked for (it pauses at `LINK_IDLE`).
     pub link_idle: Cell<u8>,
@@ -153,6 +158,8 @@ impl Win {
                 close_sent: Cell::new(false),
                 effect_view: Cell::new(nil),
                 link: Cell::new(nil),
+                cv_link: Cell::new(std::ptr::null_mut()),
+                cv_tick: AtomicBool::new(false),
                 want_frame: Cell::new(false),
                 link_idle: Cell::new(0),
                 fallback: Cell::new(nil),
@@ -849,8 +856,8 @@ impl Win {
     /// The app's answer to the drag query of the last press. A caption starts the window drag
     /// while the button is still down (the app has seen the press, the shell ends it with a
     /// synthesized up). A double click on the caption does what Desktop & Dock says, unless the
-    /// window declares its own double click (`fullscreen`): then the app toggles it and AppKit
-    /// does nothing.
+    /// window declares its own double click (`fullscreen`): then it toggles fullscreen here, as
+    /// the app never sees a press the caption took.
     pub fn caption_answer(&self, answer: u32, fullscreen: bool) {
         let event = self.caption_event.replace(nil);
         if event == nil {
@@ -860,7 +867,9 @@ impl Win {
             if answer == input::drag_query::CAPTION {
                 let clicks: i64 = msg_send![event, clickCount];
                 if clicks == 2 {
-                    if !fullscreen {
+                    if fullscreen {
+                        self.set_state(if self.fullscreen.get() { window_state::RESTORE } else { window_state::FULLSCREEN });
+                    } else {
                         let defaults: ObjcId = msg_send![class!(NSUserDefaults), standardUserDefaults];
                         let action: ObjcId = msg_send![defaults, stringForKey: str_to_nsstring("AppleActionOnDoubleClick")];
                         let action = if action == nil { String::new() } else { nsstring_to_string(action) };
@@ -1094,6 +1103,32 @@ impl Win {
             let () = msg_send![self.window, setTitle: str_to_nsstring(title)];
         }
         self.send_geom();
+    }
+
+    /// Brings this window to the front with the keyboard (`ActivateWindow`; the caller checked
+    /// `focus_allowed`): out of the Dock, and out of a hidden app, then the app activates as
+    /// `ActivateApp` does. A window the app hid stays hidden; a panel that does not activate
+    /// the app only becomes key.
+    pub fn activate(&self) {
+        // SAFETY: on the main thread (`command`); `self.window` is this live window's NSWindow
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let app_hidden: BOOL = msg_send![ns_app, isHidden];
+            if app_hidden != NO {
+                let () = msg_send![ns_app, unhideWithoutActivation];
+            }
+            let miniaturized: BOOL = msg_send![self.window, isMiniaturized];
+            let visible: BOOL = msg_send![self.window, isVisible];
+            if miniaturized != NO {
+                let () = msg_send![self.window, deminiaturize: nil];
+            } else if visible == NO {
+                return;
+            }
+            let () = msg_send![self.window, makeKeyAndOrderFront: nil];
+        }
+        if !self.nonactivating_panel() {
+            super::app::activate_app();
+        }
     }
 
     pub fn set_state(&self, state: u32) {
@@ -1392,7 +1427,7 @@ fn event_is_press_motion(event: ObjcId) -> bool {
 }
 
 /// Explicit native Metal runs can keep AppKit windows alive without showing them.
-fn windows_hidden() -> bool {
+pub(super) fn windows_hidden() -> bool {
     static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HIDDEN.get_or_init(|| std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some())
 }

@@ -275,7 +275,9 @@ use mod.shader
         // The HAL also admits raw writers. Reject malformed boxes before a blit, even for
         // an allocated volume, and preserve its untouched texels for the probe below.
         let bad_before = hal.with_world(|world| world.session(info.session).unwrap().stats.bad_args);
-        fb.w.texture_update(red_id, 0, [0, 0, 1, 1], 0, &[255]);
+        // A 2D update addresses a single volume slice. Exercise both sides of the Z bound.
+        fb.w.texture_update(red_id, 0, [0, 0, 1, 1], DEPTH as u32 - 1, &[255]);
+        fb.w.texture_update(red_id, 0, [0, 0, 1, 1], DEPTH as u32, &[255]);
         fb.w.texture_update_3d(red_id, [0, 0, 2, 1], [0, 1], &[255]);
         fb.w.texture_update_3d(red_id, [0, 0, 1, 1], [DEPTH as u16, 1], &[255]);
         hal.submit(&fb.w.buf());
@@ -305,7 +307,7 @@ use mod.shader
             for i in 0..r8.len() {
                 let (x, y, z) = (i % SIDE, i / SIDE % SIDE, i / (SIDE * SIDE));
                 let edited = (1..4).contains(&x) && (2..4).contains(&y) && (3..5).contains(&z);
-                let r = if edited { 254 } else { r8[i] };
+                let r = if edited { 254 } else if (x, y, z) == (0, 0, DEPTH - 1) { 255 } else { r8[i] };
                 let output = ((z * SIDE + y) * width + x) * 4;
                 assert_eq!(pixels[output..output + 4], [r, r, r, 255], "R8 ({x},{y},{z})");
                 let output = output + SIDE * 4;
@@ -1356,6 +1358,57 @@ use mod.shader
         assert_eq!(cx.passes[id].painted_serial, 4, "the paint left a draw out");
         assert!(cx.passes[id].incomplete);
         assert!(cx.passes[id].paint_dirty, "and paints again");
+    }
+
+    #[test]
+    fn compositor_inputs_follow_the_stereo_pass() {
+        use crate::texture::{TextureFormat, TextureSize};
+        use makepad_hal::{buffers::Wire, cmds::HalCmd, xr_layers::Layers};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut fb = FrameBuilder::default();
+        cx.hal.info = Some(makepad_hal::HalInfo { flags: makepad_hal::info_flags::XR | makepad_hal::info_flags::MULTIVIEW, ..Default::default() });
+        cx.hal_xr_start();
+        let window = cx.hal.xr.as_ref().unwrap().window;
+        cx.windows[window].window_geom.inner_size = crate::makepad_math::dvec2(16.0, 8.0);
+        cx.hal.xr.as_mut().unwrap().frame = Some(makepad_hal::XrFrame::default());
+        let (card, _card_list, texture) = texture_pass(&mut cx);
+        let (pass, _list, _target) = texture_pass(&mut cx);
+        let depth = Texture::new_with_format(&mut cx, TextureFormat::DepthD32Sampled { size: TextureSize::Auto, initial: true });
+        pass.set_depth_texture(&mut cx, &depth, DrawPassClearDepth::ClearWith(1.0));
+        let id = pass.draw_pass_id();
+        cx.passes[id].parent = CxDrawPassParent::Xr;
+        let mut pose = [0., 0., -1., 0., 0., 0., 1.];
+        cx.xr_present_depth(&depth, 0.02, 50.);
+        cx.xr_set_quad(7, &texture, pose, [0.2, 0.1], true, true);
+        let inputs = |fb: &FrameBuilder| fb.w.cmds().iter().find_map(|cmd| match cmd.decode(fb.w.arena()) {
+            Some(HalCmd::XrLayers { layers, .. }) => Some(Layers::read(layers)),
+            _ => None,
+        });
+        cx.repaint_id = 3;
+        assert!(cx.fb_pass(&mut fb, card.draw_pass_id(), 0).is_some());
+        assert!(inputs(&fb).is_none());
+        let submit = |cx: &mut Cx, fb: &mut FrameBuilder| {
+            let hw = cx.hal.windows.get_mut(&window.0).unwrap();
+            (hw.confirmed, hw.credit) = (true, true);
+            cx.repaint_id += 1;
+            assert!(cx.fb_pass(fb, id, 0).is_some());
+            let frame = inputs(fb);
+            fb.submitted();
+            frame
+        };
+        let first = submit(&mut cx, &mut fb).unwrap();
+        assert_eq!(first.planes, [0.02, 50.]);
+        assert!(!first.depth.is_none() && !first.quads[7].texture.is_none());
+        pose[1] = 0.25;
+        cx.xr_set_quad(7, &texture, pose, [0.2, 0.1], true, false);
+        let moved = submit(&mut cx, &mut fb).unwrap();
+        assert!(moved.depth.is_none());
+        assert_eq!(moved.quads[7].pose, pose);
+        assert_eq!(first.quads[7].revision, moved.quads[7].revision);
+        cx.xr_set_quad(7, &texture, pose, [0.2, 0.1], true, true);
+        assert_ne!(submit(&mut cx, &mut fb).unwrap().quads[7].revision, first.quads[7].revision);
+        cx.xr_hide_quad(7);
+        assert!(submit(&mut cx, &mut fb).is_none());
     }
 
     /// An offscreen XR display's pass (both eyes side by side in one target) is one pass with two

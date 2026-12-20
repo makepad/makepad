@@ -133,6 +133,78 @@ export function makepad_compute_webgl_size(
 export const MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT = 3;
 export const MAKEPAD_GPU_HUNG_FRAME_MS = 1000;
 
+// Pages draw with WebGPU where it starts, else with WebGL2 (init_gpu).
+export const MAKEPAD_WEBGPU_BY_DEFAULT = true;
+
+// The GPU APIs a build draws with, as the bits `wasm_gpu_backends` returns (to_wasm.rs
+// WebGpuBackend::bit).
+export const MAKEPAD_GPU_BACKEND_WEBGL2 = 1;
+export const MAKEPAD_GPU_BACKEND_WEBGPU = 2;
+
+const makepad_gpu_backend_names = ["webgl2", "webgpu"];
+
+// Which GPU API a page draws with: `{ backend: "webgl2" | "webgpu", reason }`. The build decides
+// first (`drawable`, its `wasm_gpu_backends`: one without a shader compiler whose shader pack is
+// not WGSL throughout draws WebGL2 only), then the URL (`?backend=webgl2`, `?backend=webgpu`;
+// `?gpu=` too), then the page (`window.makepadWebBackend`, which `MAKEPAD_WEB_BACKEND` writes at
+// build time, or a `webgl2` attribute on its canvas), then WebXR, whose layers are WebGL: a page
+// that can present or is presenting draws with WebGL2, then this tab session (`fell_back`: the
+// browser rejected the page's WGSL earlier in it, makepad_webgpu_record_fallback). Otherwise
+// WebGPU, and WebGL2 where WebGPU does not start.
+export function makepad_gpu_choice({
+    search = "",
+    drawable = MAKEPAD_GPU_BACKEND_WEBGL2 | MAKEPAD_GPU_BACKEND_WEBGPU,
+    page_backend = null,
+    canvas_webgl2 = false,
+    xr = false,
+    fell_back = false,
+} = {}) {
+    if (!(drawable & MAKEPAD_GPU_BACKEND_WEBGPU)) return { backend: "webgl2", reason: "build" };
+    const query = new URLSearchParams(search);
+    const asked = [query.get("backend"), query.get("gpu")].find((name) => makepad_gpu_backend_names.includes(name));
+    if (asked) return { backend: asked, reason: "url" };
+    if (makepad_gpu_backend_names.includes(page_backend)) return { backend: page_backend, reason: "page" };
+    if (canvas_webgl2) return { backend: "webgl2", reason: "page" };
+    if (xr) return { backend: "webgl2", reason: "xr" };
+    if (fell_back) return { backend: "webgl2", reason: "session" };
+    return { backend: MAKEPAD_WEBGPU_BY_DEFAULT ? "webgpu" : "webgl2", reason: "default" };
+}
+
+// The sessionStorage key of a tab session's one fallback from WebGPU to WebGL2 (its value: why).
+export const MAKEPAD_WEBGPU_FALLBACK_KEY = "makepad_webgpu_fallback";
+
+// The page's sessionStorage, or null where it has none or may not read it (a sandboxed frame
+// throws on the property itself).
+export function makepad_session_storage() {
+    try {
+        return window.sessionStorage || null;
+    } catch (_error) {
+        return null;
+    }
+}
+
+// Whether this tab session fell back to WebGL2 before (makepad_webgpu_record_fallback).
+export function makepad_webgpu_fell_back(storage) {
+    try {
+        return !!storage && storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null;
+    } catch (_error) {
+        return false;
+    }
+}
+
+// Records this tab session's one fallback to WebGL2; false when it fell back before, or when
+// the record cannot be kept (no sessionStorage, a sandboxed frame, a full quota): a page that
+// reloaded without it would start WebGPU again.
+export function makepad_webgpu_record_fallback(storage, reason) {
+    try {
+        if (!storage || storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null) return false;
+        storage.setItem(MAKEPAD_WEBGPU_FALLBACK_KEY, String(reason).slice(0, 500));
+        return storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null;
+    } catch (_error) {
+        return false;
+    }
+}
+
 export function makepad_create_gpu_watchdog() {
     return {
         in_flight: [],
@@ -198,10 +270,21 @@ export function makepad_create_gpu_ledger() {
         window_start: -1,
         window_frames: 0,
         window_textures: 0,
+        first_texture_batch: 0,
+        image_frame: -1,
+        batched_images: 0,
         window_sizes: new Map(),
         warned_churn: false,
         warned_oom: false,
+        buffers: makepad_gpu_buffer_bindings(),
     };
+}
+
+// The buffer bound to each target, kept from the context's own bind calls
+// (makepad_install_gpu_ledger). ELEMENT_ARRAY_BUFFER belongs to the bound
+// vertex array, so it is kept per vertex array (null: the default one).
+function makepad_gpu_buffer_bindings() {
+    return { targets: new Map(), vertex_array: null, elements: new Map() };
 }
 
 export function makepad_gpu_ledger_total(ledger) {
@@ -210,7 +293,7 @@ export function makepad_gpu_ledger_total(ledger) {
 
 // Sets the bytes `object` (of `kind`) holds under `part` (a cube face or
 // mip level of a texture; 0 for buffers and renderbuffers).
-export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes) {
+export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes, has_pixels = false) {
     if (!object || !Number.isFinite(bytes) || bytes < 0) {
         return;
     }
@@ -230,6 +313,12 @@ export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes) {
     }
     if (kind === "texture") {
         ledger.window_textures += 1;
+        // A set of new images arriving together is one upload batch for
+        // churn. Count every storage allocation and redefinition separately.
+        if (has_pixels && !old) {
+            if (ledger.image_frame === ledger.window_frames) ledger.batched_images += 1;
+            ledger.image_frame = ledger.window_frames;
+        }
         const size_key = `${Math.round(bytes / 1024)} KB`;
         ledger.window_sizes.set(size_key, (ledger.window_sizes.get(size_key) || 0) + 1);
     }
@@ -242,10 +331,13 @@ export function makepad_gpu_ledger_frame(ledger, now, gl_error, out_of_memory, r
         ledger.window_start = now;
     }
     ledger.window_frames += 1;
-    if (now - ledger.window_start >= 1000) {
-        // Two whole seconds in a row: a plate loading its targets in one
-        // burst (a few slow frames) is not a frame that allocates.
-        const churning = ledger.window_textures >= ledger.window_frames;
+    // A single load can span two windows when the first paint compiles
+    // shaders. Require repeated allocations within each window, even
+    // when one frame alone took a second.
+    if (!ledger.first_texture_batch) ledger.first_texture_batch = ledger.window_textures;
+    if (now - ledger.window_start >= 1000 && ledger.window_frames > 1) {
+        const churning = ledger.window_textures - ledger.batched_images >= ledger.window_frames &&
+            ledger.window_textures > ledger.first_texture_batch;
         ledger.churn_seconds = churning ? (ledger.churn_seconds || 0) + 1 : 0;
         if (!ledger.warned_churn && ledger.churn_seconds >= 2) {
             ledger.warned_churn = true;
@@ -256,6 +348,9 @@ export function makepad_gpu_ledger_frame(ledger, now, gl_error, out_of_memory, r
         ledger.window_start = now;
         ledger.window_frames = 0;
         ledger.window_textures = 0;
+        ledger.first_texture_batch = 0;
+        ledger.image_frame = -1;
+        ledger.batched_images = 0;
         ledger.window_sizes.clear();
     }
     if (gl_error === out_of_memory && out_of_memory !== undefined && !ledger.warned_oom) {
@@ -281,6 +376,7 @@ export function makepad_gpu_ledger_forget_all(ledger) {
     ledger.bytes.texture = 0;
     ledger.bytes.buffer = 0;
     ledger.bytes.renderbuffer = 0;
+    ledger.buffers = makepad_gpu_buffer_bindings();
 }
 
 export function makepad_gpu_ledger_stats(ledger) {
@@ -329,16 +425,31 @@ export function makepad_install_gpu_ledger(gl, ledger) {
         }
         return null;
     };
-    const buffer_binding = (target) => {
-        if (target === gl.ARRAY_BUFFER) return gl.getParameter(gl.ARRAY_BUFFER_BINDING);
-        if (target === gl.ELEMENT_ARRAY_BUFFER) return gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
-        if (target === gl.UNIFORM_BUFFER) return gl.getParameter(gl.UNIFORM_BUFFER_BINDING);
-        if (target === gl.PIXEL_PACK_BUFFER) return gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
-        if (target === gl.PIXEL_UNPACK_BUFFER) return gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
-        if (target === gl.COPY_READ_BUFFER) return gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
-        if (target === gl.COPY_WRITE_BUFFER) return gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING);
-        return null;
+    // Buffer allocations come every frame (the orphaned uniform stream), so
+    // their target's binding is followed from the bind calls instead of
+    // asked of the context with gl.getParameter on each one.
+    const buffer_binding = (target) => target === gl.ELEMENT_ARRAY_BUFFER
+        ? ledger.buffers.elements.get(ledger.buffers.vertex_array) ?? null
+        : ledger.buffers.targets.get(target) ?? null;
+    const bind_buffer = (target, buffer) => {
+        if (target === gl.ELEMENT_ARRAY_BUFFER) {
+            ledger.buffers.elements.set(ledger.buffers.vertex_array, buffer ?? null);
+        } else {
+            ledger.buffers.targets.set(target, buffer ?? null);
+        }
     };
+    wrap("bindBuffer", ([target, buffer]) => bind_buffer(target, buffer));
+    // An indexed binding also binds the target's generic binding point.
+    wrap("bindBufferBase", ([target, _index, buffer]) => bind_buffer(target, buffer));
+    wrap("bindBufferRange", ([target, _index, buffer]) => bind_buffer(target, buffer));
+    wrap("bindVertexArray", ([vertex_array]) => {
+        ledger.buffers.vertex_array = vertex_array ?? null;
+    });
+    wrap("deleteVertexArray", ([vertex_array]) => {
+        if (!vertex_array) return;
+        ledger.buffers.elements.delete(vertex_array);
+        if (ledger.buffers.vertex_array === vertex_array) ledger.buffers.vertex_array = null;
+    });
     // Mip levels below the base add a third (texStorage) or their own size.
     wrap("texStorage2D", ([target, levels, format, width, height]) => {
         const bytes = width * height * makepad_gpu_texel_bytes(gl, format, 0) * (levels > 1 ? 4 / 3 : 1);
@@ -364,14 +475,25 @@ export function makepad_install_gpu_ledger(gl, ledger) {
             return;
         }
         const bytes = width * height * makepad_gpu_texel_bytes(gl, format, type);
-        makepad_gpu_ledger_set(ledger, "texture", texture_binding(target), `${target}:${level}`, bytes);
+        const pixels = args.length === 6 ? args[5] : args[8];
+        makepad_gpu_ledger_set(ledger, "texture", texture_binding(target), `${target}:${level}`, bytes, pixels != null);
     });
     wrap("deleteTexture", ([texture]) => makepad_gpu_ledger_free(ledger, texture));
     wrap("bufferData", ([target, data_or_size]) => {
         const bytes = typeof data_or_size === "number" ? data_or_size : (data_or_size ? data_or_size.byteLength : 0);
         makepad_gpu_ledger_set(ledger, "buffer", buffer_binding(target), 0, bytes);
     });
-    wrap("deleteBuffer", ([buffer]) => makepad_gpu_ledger_free(ledger, buffer));
+    // Deleting a bound buffer unbinds it from the context's targets and the
+    // bound vertex array (another vertex array keeps it, as GL does).
+    wrap("deleteBuffer", ([buffer]) => {
+        makepad_gpu_ledger_free(ledger, buffer);
+        if (!buffer) return;
+        for (const [target, bound] of ledger.buffers.targets) {
+            if (bound === buffer) ledger.buffers.targets.set(target, null);
+        }
+        const elements = ledger.buffers.elements;
+        if (elements.get(ledger.buffers.vertex_array) === buffer) elements.set(ledger.buffers.vertex_array, null);
+    });
     wrap("renderbufferStorage", ([_target, format, width, height]) => {
         const bytes = width * height * makepad_gpu_texel_bytes(gl, format, 0);
         makepad_gpu_ledger_set(ledger, "renderbuffer", gl.getParameter(gl.RENDERBUFFER_BINDING), 0, bytes);
@@ -386,7 +508,7 @@ export function makepad_install_gpu_ledger(gl, ledger) {
 const MAKEPAD_CRASH_MAX_REPORTS = 20;
 const MAKEPAD_CRASH_POST_BYTES = 64 * 1024;
 const MAKEPAD_CRASH_GET_BYTES = 8 * 1024;
-const makepad_page_console = {};
+export const makepad_page_console = {};
 for (const level of ["log", "warn", "error"]) {
     const method = typeof console !== "undefined" ? console[level] : undefined;
     makepad_page_console[level] = typeof method === "function" ? method.bind(console) : () => {};
@@ -857,6 +979,8 @@ export function makepad_audio_fifo_worklet() {
             this.starved = false;
             this.underruns = 0;
             this.underrun_frames = 0;
+            // postMessage snapshots this object before returning.
+            this.report = { consumed: 0, frame: 0, underruns: 0, underrun_frames: 0 };
             this.quanta = 0;
             this.stopped = false;
             this.port.onmessage = e => {
@@ -880,7 +1004,9 @@ export function makepad_audio_fifo_worklet() {
                 for (let c = 0; c < out.length; c++) {
                     if (c < 2) {
                         const from = c === 0 ? chunk.left : chunk.right;
-                        out[c].set(from.subarray(this.read, this.read + take), at);
+                        // A subarray would allocate a view per channel per quantum.
+                        const to = out[c];
+                        for (let i = 0; i < take; i++) to[at + i] = from[this.read + i];
                     } else {
                         out[c].fill(0, at, at + take);
                     }
@@ -908,12 +1034,11 @@ export function makepad_audio_fifo_worklet() {
             this.starved = short > 0 && this.fed;
             this.quanta += 1;
             if (this.fed && (starts_starving || this.quanta % REPORT_QUANTA === 0)) {
-                this.port.postMessage({
-                    consumed: this.consumed,
-                    frame: currentFrame + frames,
-                    underruns: this.underruns,
-                    underrun_frames: this.underrun_frames,
-                });
+                this.report.consumed = this.consumed;
+                this.report.frame = currentFrame + frames;
+                this.report.underruns = this.underruns;
+                this.report.underrun_frames = this.underrun_frames;
+                this.port.postMessage(this.report);
             }
             return !this.stopped;
         }
@@ -1076,6 +1201,9 @@ export class WasmWebBrowser extends WasmBridge {
         this.mouse_down_on_canvas = false;
         this.mouse_buttons_down = new Map();
         this.last_mouse_state = null;
+        this.pointer_lock_point = null;
+        this._pending_mouse_dx = 0;
+        this._pending_mouse_dy = 0;
         this.mouse_press_gen = 0;
         this.active_mouse_pointer_id = null;
         this.defer_focus_sync = false;
@@ -1122,7 +1250,13 @@ export class WasmWebBrowser extends WasmBridge {
         this.window_info = {}
         this.physical_device_dpi = makepad_device_pixel_ratio(window.devicePixelRatio);
         this.render_quality = null;
-        this.webgl_context_lost = false;
+        // The GPU driver (init_gpu): what the browser asks of whichever API draws, why that one
+        // (makepad_gpu_choice), whether WebGPU was chosen and did not start, and whether the page
+        // reloads to draw with WebGL2 (webgpu_rejected_wgsl).
+        this.gpu = null;
+        this.gpu_choice = null;
+        this.gpu_fallback = false;
+        this.gpu_reloading = false;
         this.xr_capabilities = {
             vr_supported: false,
             ar_supported: false
@@ -1132,6 +1266,7 @@ export class WasmWebBrowser extends WasmBridge {
         // @end xr
         this.signal_timeout = null;
         this.workers = new Map();
+        this.thread_isolation_reported = false;
         this.worker_console_recent = new Map();
         this.thread_stack_arena = [];
         this.thread_stack_size = 2 * 1024 * 1024;
@@ -1316,6 +1451,12 @@ export class WasmWebBrowser extends WasmBridge {
 
     js_spawn_thread(request_id, context_ptr, stack_size, name_ptr, name_len) {
         if (!this.wasm._has_thread_support) {
+            // Only a threaded build spawns: its memory is shared, and a page that is not
+            // cross-origin isolated has no SharedArrayBuffer to hand it to a worker.
+            if (!this.thread_isolation_reported) {
+                this.thread_isolation_reported = true;
+                console.error("makepad: this app is built with WebAssembly threads, but the page is not cross-origin isolated, so its work runs without worker threads. Serve the page with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp (a frame also needs allow=\"cross-origin-isolated\").");
+            }
             return 0;
         }
         const name = this.u8_to_string(name_ptr, name_len);
@@ -1357,6 +1498,7 @@ export class WasmWebBrowser extends WasmBridge {
             return;
         }
         this.lifecycle_is_visible = false;
+        this.gpu_timer_reset();
         this.emit_app_lifecycle(2);
         this.emit_app_lifecycle(1);
     }
@@ -1439,13 +1581,14 @@ export class WasmWebBrowser extends WasmBridge {
 
     async load_deps() {
         this.to_wasm = this.new_to_wasm();
-        // @section live-reload
-        this.install_live_reload_bridge();
-        // @end live-reload
-
         // @section xr
         await this.query_xr_capabilities();
         // @end xr
+        // Without a GPU the page says why (the driver did) and the app never starts.
+        if (!await this.init_gpu()) return;
+        // @section live-reload
+        this.install_live_reload_bridge();
+        // @end live-reload
         this.update_window_info();
 
         // Pages may opt out before startup with makepadA11yEnabled = false, or ?a11y=0.
@@ -1460,7 +1603,7 @@ export class WasmWebBrowser extends WasmBridge {
         this.provide_peer_resources();
         this.to_wasm.ToWasmInit({
             a11y_enabled: this.a11y.enabled,
-            gpu_info: this.gpu_info,
+            gpu_info: this.gpu.gpu_info,
             cpu_cores: hardware_concurrency,
             wasm_memory_max_pages: this.wasm._memory_max_pages || 16384,
             xr_capabilities: this.xr_capabilities,
@@ -1509,6 +1652,121 @@ export class WasmWebBrowser extends WasmBridge {
         this.to_wasm.ToWasmRedrawAll();
         this.do_wasm_pump();
         this.schedule_loader_fallback();
+    }
+
+    // The GPU driver contract (`this.gpu`), what the browser asks of the API that draws:
+    //   backend                          "webgl2" | "webgpu"
+    //   gpu_info                         ToWasmInit's WGpuInfo (to_wasm.rs), every field named
+    //   context_lost / is_context_lost() the device is gone (is_context_lost also asks the API)
+    //   on_context_lost()                a batch failed because the device went away
+    //   on_canvas_resized(w, h)          the canvas backing changed size
+    //   on_pump_begin() / on_pump_end()  around each Wasm message batch
+    //   timer_begin() / timer_end(entry) / timer_poll(in_a_row) / timer_reset()   frame GPU time
+    //   watchdog_hold() / watchdog_submit()   frames in flight (makepad_create_gpu_watchdog)
+    //   ledger_stats()                   live GPU bytes (makepad_gpu_ledger_stats), or null
+    //   forget_lost_gpu_state()          a restored device starts without the lost one's queries
+    //   compile_webgpu_shader(args)      FromWasmCompileWebGpuShader (WebGPU drivers)
+    // A WebGPU driver registers `WasmWebBrowser.webgpu_driver_factory = (browser, choice) =>
+    // driver | null` (async allowed); null, or a throw, falls back to WebGL2. A driver that took
+    // the canvas's WebGPU context and then failed replaces the canvas (replace_canvas).
+    static webgpu_driver_factory = null;
+
+    // Picks and creates the driver (makepad_gpu_choice) before ToWasmInit; null without a GPU.
+    async init_gpu() {
+        let xr = this.xr_capabilities.vr_supported || this.xr_capabilities.ar_supported;
+        // @section xr
+        try {
+            xr = xr || window.localStorage.getItem("xr_presenting") === "true";
+        } catch (_storage_error) {
+        }
+        // @end xr
+        const canvas = this.canvas;
+        const choice = makepad_gpu_choice({
+            search: location.search,
+            drawable: this.gpu_backends_drawn(),
+            page_backend: window.makepadWebBackend,
+            canvas_webgl2: !!(canvas && typeof canvas.hasAttribute === "function" && canvas.hasAttribute("webgl2")),
+            xr,
+            fell_back: makepad_webgpu_fell_back(makepad_session_storage()),
+        });
+        this.gpu_choice = choice;
+        if (choice.reason === "session") {
+            makepad_page_console.log("makepad: this browser rejected the page's WGSL earlier in this tab: drawing with WebGL2");
+        }
+        let gpu = null;
+        if (choice.backend === "webgpu") {
+            gpu = await this.try_create_webgpu_driver(choice);
+            if (!gpu) {
+                // Asked for by name it is worth a warning; by default it is the usual fallback.
+                const say = choice.reason === "default" ? makepad_page_console.log : makepad_page_console.warn;
+                say("makepad: WebGPU is unavailable here: drawing with WebGL2");
+                this.gpu_fallback = true;
+            }
+        }
+        this.gpu = gpu || this.create_webgl2_driver();
+        return this.gpu;
+    }
+
+    // The GPU APIs the app's build draws with (`wasm_gpu_backends`, MAKEPAD_GPU_BACKEND_*): its
+    // app made, so a build without the compiler says whether its shader pack is WGSL throughout.
+    // A module that does not say (a peer's, built before WebGPU) draws WebGL2.
+    gpu_backends_drawn() {
+        return typeof this.exports.wasm_gpu_backends === "function"
+            ? this.exports.wasm_gpu_backends(this.wasm_app)
+            : MAKEPAD_GPU_BACKEND_WEBGL2;
+    }
+
+    // The WebGPU driver's word that the browser rejected a WGSL module (`message`) before any
+    // frame drew. A page on WebGPU by default (neither the URL nor the page asked for it) records
+    // that for the tab session and reloads, drawing with WebGL2 from then on (makepad_gpu_choice
+    // `fell_back`): once a session at most, and never where the record cannot be kept. True when
+    // it reloads.
+    webgpu_rejected_wgsl(message) {
+        if (!this.gpu_choice || this.gpu_choice.reason !== "default" || this.gpu_reloading) return false;
+        if (!makepad_webgpu_record_fallback(makepad_session_storage(), message)) return false;
+        this.gpu_reloading = true;
+        makepad_page_console.warn(`makepad: this browser rejected the page's WGSL (${message}): reloading to draw with WebGL2 for this tab`);
+        this.reload_page();
+        return true;
+    }
+
+    reload_page() {
+        location.reload();
+    }
+
+    // A fresh canvas in this one's place (its attributes, style and position in the page): a
+    // canvas that ever had a WebGPU context never gives a WebGL2 one. Before ToWasmInit only:
+    // nothing is bound to the canvas yet.
+    replace_canvas() {
+        const old = this.canvas;
+        const fresh = old.cloneNode(false);
+        if (old.parentNode) old.parentNode.replaceChild(fresh, old);
+        this.canvas = fresh;
+        return fresh;
+    }
+
+    async try_create_webgpu_driver(choice) {
+        const factory = WasmWebBrowser.webgpu_driver_factory;
+        if (typeof factory !== "function") return null;
+        try {
+            return (await factory(this, choice)) || null;
+        } catch (error) {
+            makepad_page_console.warn("makepad: the WebGPU driver failed to start:", error);
+            return null;
+        }
+    }
+
+    // The WebGL2 driver (web_gl.js WasmWebGL), or null when the page has no WebGL2.
+    create_webgl2_driver() {
+        return null;
+    }
+
+    get gpu_context_lost() {
+        return !!(this.gpu && this.gpu.context_lost);
+    }
+
+    FromWasmCompileWebGpuShader(args) {
+        this.gpu.compile_webgpu_shader(args);
     }
 
     // The page's resources in hand (`resources`, `offlineResourcesOnly`), ahead of
@@ -1837,6 +2095,42 @@ export class WasmWebBrowser extends WasmBridge {
     }
     // @end geolocation
 
+    // `pump` false: the change goes with the batch the caller pumps next.
+    notify_pointer_lock(locked, pump = true) {
+        if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+        this.to_wasm.ToWasmPointerLockChanged({ locked });
+        if (pump) this.do_wasm_pump();
+    }
+
+    // Runs inside the pump of the mouse or key event that asked, which keeps the
+    // user gesture the browser requires. A request the browser's state already
+    // answers is answered again (after this pump): the app asks only when it thinks
+    // otherwise, and would wait for a change that never comes.
+    FromWasmLockMousePointer(args) {
+        if (!args.lock) {
+            if (document.pointerLockElement) {
+                if (document.exitPointerLock) document.exitPointerLock();
+                return;
+            }
+            // The browser ended the lock without a pointerlockchange.
+            if (!this.pointer_lock_point) return;
+            this.pointer_lock_point = null;
+            queueMicrotask(() => this.notify_pointer_lock(false));
+            return;
+        }
+        if (document.pointerLockElement === this.canvas) {
+            this.pointer_lock_point ??= { x: this.last_mouse_state?.x ?? 0, y: this.last_mouse_state?.y ?? 0 };
+            queueMicrotask(() => this.notify_pointer_lock(true));
+            return;
+        }
+        if (!this.canvas.requestPointerLock) return;
+        // Pre-promise browsers return nothing and report a refusal through pointerlockerror.
+        const request = this.canvas.requestPointerLock();
+        if (request && typeof request.catch === "function") {
+            request.catch(() => this.handlers.on_pointer_lock_error());
+        }
+    }
+
     FromWasmFullScreen() {
         if (document.body.requestFullscreen) {
             document.body.requestFullscreen();
@@ -1879,9 +2173,15 @@ export class WasmWebBrowser extends WasmBridge {
         // Order the two retained samples by their last arrival, even when
         // the browser gives them the same timestamp.
         if (wheel && this._mouse_move_last) this.to_wasm.ToWasmScroll(wheel);
-        if (move) this.to_wasm.ToWasmMouseMove({ was_out: false, mouse: move });
+        if (move) {
+            this.to_wasm.ToWasmMouseMove({
+                was_out: false, mouse: move, dx: this._pending_mouse_dx, dy: this._pending_mouse_dy,
+            });
+        }
         if (wheel && !this._mouse_move_last) this.to_wasm.ToWasmScroll(wheel);
         this._pending_mouse_move = null;
+        this._pending_mouse_dx = 0;
+        this._pending_mouse_dy = 0;
         this._pending_wheel = null;
     }
 
@@ -1890,7 +2190,7 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     request_animation_frame() {
-        if (this.req_anim_frame_id || (this.webgl_context_lost
+        if (this.req_anim_frame_id || (this.gpu_context_lost
             ? !this._pending_mouse_move && !this._pending_wheel : this.xr !== undefined)) {
             return;
         }
@@ -1899,7 +2199,7 @@ export class WasmWebBrowser extends WasmBridge {
         this.req_anim_frame_id = window.requestAnimationFrame(time => {
             this.req_anim_frame_id = 0;
             if (this.wasm == null) return;
-            if (this.webgl_context_lost) {
+            if (this.gpu_context_lost) {
                 // Input can still reach the app while rendering is paused.
                 this.flush_coalesced_input();
                 const flags = this.exports.wasm_check_signal();
@@ -1931,7 +2231,7 @@ export class WasmWebBrowser extends WasmBridge {
             if (flags !== 0) {
                 this.to_wasm.ToWasmSignal({ flags });
             }
-            this.gpu_timer_poll();
+            this.gpu_timer_poll(in_a_row);
             const gpu_query = this.gpu_timer_begin();
             this.to_wasm.ToWasmAnimationFrame({ time: time / 1000.0, in_a_row });
             this.in_animation_frame = true;
@@ -1961,76 +2261,14 @@ export class WasmWebBrowser extends WasmBridge {
         }
     }
 
-    // GPU watchdog (see makepad_create_gpu_watchdog): polls the frames in
-    // flight; true while too many are, so this animation frame waits.
+    // GPU watchdog (see makepad_create_gpu_watchdog): the driver polls the
+    // frames in flight; true while too many are, so this animation frame waits.
     gpu_watchdog_hold() {
-        const gl = this.gl;
-        if (!gl || this.webgl_context_lost || typeof gl.fenceSync !== "function") {
-            return false;
-        }
-        if (!this.gpu_watchdog) {
-            this.gpu_watchdog = makepad_create_gpu_watchdog();
-        }
-        const watchdog = this.gpu_watchdog;
-        const now = performance.now();
-        // A frame's latency is what was SEEN: the last poll that found it
-        // still running, minus its submission. An idle page (no animation
-        // frames for a while) therefore never reads as a slow GPU.
-        while (watchdog.in_flight.length > 0) {
-            const frame = watchdog.in_flight[0];
-            const signalled = gl.getSyncParameter(frame.sync, gl.SYNC_STATUS) === gl.SIGNALED;
-            if (!signalled) {
-                for (const queued of watchdog.in_flight) {
-                    queued.seen_running = now;
-                }
-                break;
-            }
-            watchdog.in_flight.shift();
-            gl.deleteSync(frame.sync);
-            const latency = frame.seen_running > 0 ? frame.seen_running - frame.submitted : 0;
-            if (makepad_gpu_watchdog_complete(watchdog, latency)) {
-                makepad_page_console.error(`makepad: a GPU frame ran ${Math.round(latency)} ms, over the ${MAKEPAD_GPU_HUNG_FRAME_MS} ms that keeps clear of the operating systems' GPU reset`);
-            }
-        }
-        if (watchdog.in_flight.length >= MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT) {
-            watchdog.held_frames += 1;
-            return true;
-        }
-        return false;
+        return this.gpu ? this.gpu.watchdog_hold() : false;
     }
 
     gpu_watchdog_submit() {
-        const gl = this.gl;
-        const watchdog = this.gpu_watchdog;
-        if (!gl || this.webgl_context_lost) {
-            return;
-        }
-        if (!watchdog) {
-            // No fences: nothing says when the GPU is idle.
-            this.check_allocations(true, false);
-            return;
-        }
-        const now = performance.now();
-        // getError waits for the GPU process, which behind a busy GPU is a
-        // 25-100 ms stall of this thread: with checks on (gl_checks, never
-        // in a shipped page) the frame's allocations are checked (see
-        // check_allocations) and the driver's own allocation failure read
-        // (at most once a second) only while no earlier frame is still on
-        // the GPU.
-        const idle = watchdog.in_flight.length === 0;
-        let error = this.check_allocations(false, idle);
-        if (this.gpu_ledger) {
-            if (this.gl_checks && !error && idle && !(now - (this.gpu_ledger_error_checked || 0) < 1000)) {
-                this.gpu_ledger_error_checked = now;
-                error = gl.getError();
-            }
-            makepad_gpu_ledger_frame(this.gpu_ledger, now, error, gl.OUT_OF_MEMORY, (message) => makepad_page_console.error(message));
-        }
-        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        if (sync) {
-            gl.flush();
-            watchdog.in_flight.push({ sync, submitted: now, seen_running: 0 });
-        }
+        if (this.gpu) this.gpu.watchdog_submit();
     }
 
     // Follows the context's live GPU bytes from its creation on (see
@@ -2041,6 +2279,11 @@ export class WasmWebBrowser extends WasmBridge {
         }
         this.gpu_ledger = makepad_create_gpu_ledger();
         makepad_install_gpu_ledger(gl, this.gpu_ledger);
+        this.publish_gpu_stats();
+    }
+
+    // `makepad_gpu_stats()` and `makepad_gpu_inventory()` on the page, whichever driver draws.
+    publish_gpu_stats() {
         if (typeof window !== "undefined" && window && !window.makepad_gpu_stats) {
             window.makepad_gpu_stats = () => this.gpu_safety_stats();
         }
@@ -2061,13 +2304,12 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     // A restored context starts without the old one's fences, timer queries
-    // (their extension is enabled again on first use) and objects.
+    // (the driver's) and objects.
     forget_lost_gpu_state() {
         if (this.gpu_watchdog) {
             this.gpu_watchdog.in_flight = [];
         }
-        this.gpu_timer_ext = undefined;
-        this.gpu_timer_pending = [];
+        if (this.gpu) this.gpu.forget_lost_gpu_state();
         if (this.gpu_ledger) {
             makepad_gpu_ledger_forget_all(this.gpu_ledger);
         }
@@ -2078,70 +2320,43 @@ export class WasmWebBrowser extends WasmBridge {
     gpu_safety_stats() {
         const watchdog = this.gpu_watchdog || makepad_create_gpu_watchdog();
         return {
+            backend: this.gpu ? this.gpu.backend : null,
+            // Why it draws with that API (makepad_gpu_choice), and whether WebGPU was chosen
+            // and did not start.
+            backend_reason: this.gpu_choice ? this.gpu_choice.reason : null,
+            backend_fallback: this.gpu_fallback,
             frames: watchdog.frames,
             held_frames: watchdog.held_frames,
             hung_frames: watchdog.hung_frames,
             worst_frame_ms: Math.round(watchdog.worst_ms),
             // null: no budget (the device's limits only).
             pixel_budget: Number.isFinite(this.ensure_render_quality().pixel_budget) ? this.ensure_render_quality().pixel_budget : null,
-            ledger: this.gpu_ledger ? makepad_gpu_ledger_stats(this.gpu_ledger) : null,
+            ledger: this.gpu ? this.gpu.ledger_stats() : null,
         };
     }
 
-    // Frame GPU time (gpu_frame_timer): one TIME_ELAPSED query around each
-    // animation frame's GL work, read when the GPU has it (a few frames
-    // later). Browsers without EXT_disjoint_timer_query_webgl2 (Safari,
-    // Firefox by default) report nothing.
+    // Frame GPU time (gpu_frame_timer): the driver measures each animation
+    // frame's GPU work and reports it (ToWasmGpuFrameTimes) when the GPU has
+    // it, a few frames later; a driver without timer queries reports nothing.
     FromWasmGpuFrameTimer(args) {
         this.gpu_timer_on = args.on;
+        if (!args.on) this.gpu_timer_reset();
+    }
+
+    gpu_timer_reset() {
+        if (this.gpu) this.gpu.timer_reset();
     }
 
     gpu_timer_begin() {
-        const gl = this.gl;
-        if (!this.gpu_timer_on || !gl || this.webgl_context_lost) {
-            return null;
-        }
-        if (this.gpu_timer_ext === undefined) {
-            this.gpu_timer_ext = gl.getExtension("EXT_disjoint_timer_query_webgl2") || null;
-            this.gpu_timer_pending = [];
-        }
-        if (!this.gpu_timer_ext || this.gpu_timer_pending.length >= 4) {
-            return null;
-        }
-        const query = gl.createQuery();
-        gl.beginQuery(this.gpu_timer_ext.TIME_ELAPSED_EXT, query);
-        return { query, start: performance.now() };
+        return this.gpu ? this.gpu.timer_begin() : null;
     }
 
     gpu_timer_end(entry) {
-        if (!entry || this.webgl_context_lost) {
-            return;
-        }
-        this.gl.endQuery(this.gpu_timer_ext.TIME_ELAPSED_EXT);
-        this.gpu_timer_pending.push(entry);
+        if (this.gpu) this.gpu.timer_end(entry);
     }
 
-    gpu_timer_poll() {
-        const gl = this.gl;
-        const pending = this.gpu_timer_pending;
-        if (!pending || pending.length === 0 || this.webgl_context_lost) {
-            return;
-        }
-        const disjoint = gl.getParameter(this.gpu_timer_ext.GPU_DISJOINT_EXT);
-        const starts = [];
-        const times = [];
-        while (pending.length > 0 && gl.getQueryParameter(pending[0].query, gl.QUERY_RESULT_AVAILABLE)) {
-            const entry = pending.shift();
-            const ns = gl.getQueryParameter(entry.query, gl.QUERY_RESULT);
-            gl.deleteQuery(entry.query);
-            if (!disjoint) {
-                starts.push(entry.start);
-                times.push(ns / 1e6);
-            }
-        }
-        if (starts.length > 0) {
-            this.to_wasm.ToWasmGpuFrameTimes({ starts, times });
-        }
+    gpu_timer_poll(in_a_row) {
+        if (this.gpu) this.gpu.timer_poll(in_a_row);
     }
 
     FromWasmSetDocumentTitle(args) {
@@ -3247,43 +3462,45 @@ export class WasmWebBrowser extends WasmBridge {
             memory: this.wasm._memory,
             context_ptr
         };
+        // @section bindgen
         if (typeof this.exports.__wbindgen_start !== 'undefined') {
             if (requested_stack_size && requested_stack_size !== this.thread_stack_size) {
                 console.warn("custom worker stack size is unavailable for wasm-bindgen workers");
                 return null;
             }
             ret.wasm_bindgen = true;
-        } else {
-            if (this.exports.__tls_size === undefined) {
-                console.warn("alloc_thread_stack unavailable: missing __tls_size export");
-                return null;
-            }
-            if (typeof this.exports.wasm_thread_alloc_tls_and_stack !== "function") {
-                console.warn("alloc_thread_stack unavailable: missing wasm_thread_alloc_tls_and_stack export");
-                return null;
-            }
-            const raw_tls_size = this.exports.__tls_size.value;
-            const tls_size = (raw_tls_size + 7) & ~7;
-            // Manual workers use a real 2 MiB default. A validated Rust
-            // ThreadOptions::stack_size can override it per worker.
-            const stack_size = requested_stack_size || this.thread_stack_size;
-            if (((tls_size + stack_size) & 7) !== 0) {
-                console.warn("alloc_thread_stack unavailable: stack size is not 8-byte aligned");
-                return null;
-            }
-            const alloc_words = (tls_size + stack_size) >> 3;
-            const arena_index = this.thread_stack_arena.findIndex(block => block.words === alloc_words);
-            if (arena_index >= 0) {
-                const block = this.thread_stack_arena.splice(arena_index, 1)[0];
-                ret.tls_ptr = block.ptr;
-            } else {
-                ret.tls_ptr = this.exports.wasm_thread_alloc_tls_and_stack(alloc_words);
-                this.update_array_buffer_refs();
-            }
-            ret.alloc_words = alloc_words;
-            ret.stack_ptr = ret.tls_ptr + tls_size + stack_size - 8;
-            ret.wasm_bindgen = false;
+            return ret;
         }
+        // @end bindgen
+        if (this.exports.__tls_size === undefined) {
+            console.warn("alloc_thread_stack unavailable: missing __tls_size export");
+            return null;
+        }
+        if (typeof this.exports.wasm_thread_alloc_tls_and_stack !== "function") {
+            console.warn("alloc_thread_stack unavailable: missing wasm_thread_alloc_tls_and_stack export");
+            return null;
+        }
+        const raw_tls_size = this.exports.__tls_size.value;
+        const tls_size = (raw_tls_size + 7) & ~7;
+        // Manual workers use a real 2 MiB default. A validated Rust
+        // ThreadOptions::stack_size can override it per worker.
+        const stack_size = requested_stack_size || this.thread_stack_size;
+        if (((tls_size + stack_size) & 7) !== 0) {
+            console.warn("alloc_thread_stack unavailable: stack size is not 8-byte aligned");
+            return null;
+        }
+        const alloc_words = (tls_size + stack_size) >> 3;
+        const arena_index = this.thread_stack_arena.findIndex(block => block.words === alloc_words);
+        if (arena_index >= 0) {
+            const block = this.thread_stack_arena.splice(arena_index, 1)[0];
+            ret.tls_ptr = block.ptr;
+        } else {
+            ret.tls_ptr = this.exports.wasm_thread_alloc_tls_and_stack(alloc_words);
+            this.update_array_buffer_refs();
+        }
+        ret.alloc_words = alloc_words;
+        ret.stack_ptr = ret.tls_ptr + tls_size + stack_size - 8;
+        ret.wasm_bindgen = false;
         return ret;
     }
 
@@ -3307,9 +3524,16 @@ export class WasmWebBrowser extends WasmBridge {
                 throw new Error("thread stack allocation prerequisites are missing");
             }
             allocated_thread_info = thread_info;
+            // A classic worker (web_worker.js imports nothing): an opaque-origin,
+            // cross-origin-isolated frame refuses a module worker from a blob.
+            const worker_options = { name: args.name || `makepad-worker-${args.request_id}` };
+            // @section bindgen
+            // wasm-bindgen's worker imports its glue (cargo-makepad --bindgen).
+            if (thread_info.wasm_bindgen) worker_options.type = 'module';
+            // @end bindgen
             let worker = new Worker(
                 globalThis.makepad_web_worker_url || './makepad_platform/web_worker.js',
-                { type: 'module', name: args.name || `makepad-worker-${args.request_id}` }
+                worker_options
             );
             const record = { worker, thread_info, started: false, closed: false };
             this.workers.set(args.request_id, record);
@@ -4306,10 +4530,12 @@ export class WasmWebBrowser extends WasmBridge {
         }
         let started = performance.now();
         let from_wasm = null;
+        const gpu = this.gpu;
         try {
             this.buffer_upload_serial += 1;
             let to_wasm = this.to_wasm;
             this.to_wasm = this.new_to_wasm();
+            if (gpu) gpu.on_pump_begin();
             from_wasm = this.wasm_process_msg(to_wasm);
             // The reply says when the next `time_fps` frame wants its animation frame, if it does.
             this.frame_at = NaN;
@@ -4317,8 +4543,9 @@ export class WasmWebBrowser extends WasmBridge {
             const dispatched = from_wasm;
             from_wasm = null;
             dispatched.free();
+            if (gpu) gpu.on_pump_end();
             const at = this.frame_at;
-            if (!Number.isFinite(at) || this.req_anim_frame_id || this.xr !== undefined || this.webgl_context_lost) {
+            if (!Number.isFinite(at) || this.req_anim_frame_id || this.xr !== undefined || this.gpu_context_lost) {
                 this.clear_frame_timer();
             } else if (!this.frame_timer || this.frame_timer_at !== at) {
                 this.clear_frame_timer();
@@ -4337,22 +4564,13 @@ export class WasmWebBrowser extends WasmBridge {
             }
             this.update_startup_loader(performance.now() - started);
         } catch (error) {
-            let context_lost = this.webgl_context_lost;
-            if (!context_lost && this.gl && typeof this.gl.isContextLost === "function") {
-                try {
-                    context_lost = this.gl.isContextLost();
-                } catch (_query_error) {
-                }
-            }
-            if (context_lost) {
+            if (gpu && gpu.is_context_lost()) {
                 // The context went away under this batch: the rest of it is
                 // dropped (the restore repaints) and the app runs on.
                 if (from_wasm) {
                     from_wasm.free();
                 }
-                if (typeof this.handle_webgl_context_lost === "function") {
-                    this.handle_webgl_context_lost();
-                }
+                gpu.on_context_lost();
                 return;
             }
             makepad_crash_reporter.mark_wasm_dead(error);
@@ -4457,6 +4675,9 @@ export class WasmWebBrowser extends WasmBridge {
             left,
             top,
         );
+        if (canvas.width !== size.width || canvas.height !== size.height) {
+            this.gpu_timer_reset();
+        }
         if (canvas.width !== size.width) {
             canvas.width = size.width;
         }
@@ -4464,9 +4685,7 @@ export class WasmWebBrowser extends WasmBridge {
             canvas.height = size.height;
         }
 
-        if (this.gl && !this.webgl_context_lost) {
-            this.gl.viewport(0, 0, size.width, size.height);
-        }
+        if (this.gpu) this.gpu.on_canvas_resized(size.width, size.height);
 
         this.dpi_factor = size.scale;
         this.window_info.dpi_factor = size.scale;
@@ -4555,6 +4774,9 @@ export class WasmWebBrowser extends WasmBridge {
         this.mouse_down_on_canvas = false;
         this.mouse_buttons_down = new Map();
         this.last_mouse_state = null;
+        this.pointer_lock_point = null;
+        this._pending_mouse_dx = 0;
+        this._pending_mouse_dy = 0;
         this.mouse_press_gen = 0;
         this.active_mouse_pointer_id = null;
 
@@ -4645,15 +4867,17 @@ export class WasmWebBrowser extends WasmBridge {
             return mf
         }*/
 
-        function mouse_to_wasm_wmouse(e) {
+        const mouse_to_wasm_wmouse = e => {
+            // While the pointer is locked the app sees it pinned at the lock point.
+            const pin = this.pointer_lock_point;
             return {
-                x: e.pageX,
-                y: e.pageY,
+                x: pin ? pin.x : e.pageX,
+                y: pin ? pin.y : e.pageY,
                 button: e.button,
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e)
             }
-        }
+        };
         function normalize_mouse_button(e) {
             return Number.isFinite(e?.button) ? e.button : 0;
         }
@@ -4769,6 +4993,12 @@ export class WasmWebBrowser extends WasmBridge {
             this.defer_focus_sync = true;
             try {
                 this.flush_coalesced_input();
+                // A lock the browser ended without a pointerlockchange: the app hears of it
+                // before the press, which is where a game asks for the lock again.
+                if (this.pointer_lock_point && document.pointerLockElement !== canvas) {
+                    this.pointer_lock_point = null;
+                    this.notify_pointer_lock(false, false);
+                }
                 emit_mouse_ups(stale, e, true);
                 record_last_mouse(e);
                 this.to_wasm.ToWasmMouseDown({mouse: mouse_to_wasm_wmouse(e)});
@@ -4808,8 +5038,13 @@ export class WasmWebBrowser extends WasmBridge {
                 emit_mouse_ups(released, e, true);
                 this.do_wasm_pump();
             }
-            record_last_mouse(e);
+            if (!this.pointer_lock_point) record_last_mouse(e);
             this._pending_mouse_move = mouse_to_wasm_wmouse(e);
+            // Coalesced moves add up; the browser reports movement only while locked.
+            if (this.pointer_lock_point) {
+                this._pending_mouse_dx += Number.isFinite(e.movementX) ? e.movementX : 0;
+                this._pending_mouse_dy += Number.isFinite(e.movementY) ? e.movementY : 0;
+            }
             this._mouse_move_last = true;
             this.request_animation_frame();
         }
@@ -4821,7 +5056,7 @@ export class WasmWebBrowser extends WasmBridge {
             this.flush_coalesced_input();
             emit_mouse_ups(released, e, true);
             record_last_mouse(e);
-            this.to_wasm.ToWasmMouseMove({ was_out: true, mouse: mouse_to_wasm_wmouse(e) });
+            this.to_wasm.ToWasmMouseMove({ was_out: true, mouse: mouse_to_wasm_wmouse(e), dx: 0, dy: 0 });
             this.do_wasm_pump();
         }
 
@@ -4860,6 +5095,29 @@ export class WasmWebBrowser extends WasmBridge {
         window.addEventListener('mouseup', e => this.handlers.on_mouse_up(e))
         window.addEventListener('mousemove', e => this.handlers.on_mouse_move(e));
         window.addEventListener('mouseout', e => this.handlers.on_mouse_out(e));
+
+        // The browser grants, refuses or ends the pointer lock (Esc, focus loss) on its own.
+        this.handlers.on_pointer_lock_change = () => {
+            const locked = document.pointerLockElement === canvas;
+            if (locked) {
+                this.flush_coalesced_input();
+                this.pointer_lock_point = {
+                    x: this.last_mouse_state?.x ?? 0,
+                    y: this.last_mouse_state?.y ?? 0,
+                };
+            } else {
+                if (!this.pointer_lock_point) return;
+                this.flush_coalesced_input();
+                this.pointer_lock_point = null;
+            }
+            this.notify_pointer_lock(locked);
+        };
+        this.handlers.on_pointer_lock_error = () => {
+            this.pointer_lock_point = null;
+            this.notify_pointer_lock(false);
+        };
+        document.addEventListener('pointerlockchange', () => this.handlers.on_pointer_lock_change());
+        document.addEventListener('pointerlockerror', () => this.handlers.on_pointer_lock_error());
 
         // Semantic inputs handle their own keys and may stop propagation.
         for (const type of ["keydown", "keyup", "mouseleave"]) {

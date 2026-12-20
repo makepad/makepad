@@ -33,7 +33,66 @@ pub struct XrDepthTexels {
     pub texels: std::sync::Arc<[u16]>,
 }
 
+use crate::{frame_build::FrameBuilder, texture::Texture};
+use makepad_hal::xr_layers::{Layers, Quad, MAX_XR_QUADS};
+
+const _: () = assert!(Cx::MAX_XR_QUADS == MAX_XR_QUADS);
+
+#[derive(Default)]
+pub(crate) struct FrameLayers {
+    quads: [Option<(Texture, Quad)>; MAX_XR_QUADS],
+    revision: u64,
+    pub(crate) depth: Option<(Texture, [f32; 2])>,
+    pub(crate) warp: Option<(Texture, Texture, [f32; 2], [f32; 7])>,
+    bytes: Vec<u8>,
+}
+
+impl FrameLayers {
+    pub(crate) fn set_quad(&mut self, slot: usize, texture: &Texture, pose: [f32; 7], size_m: [f32; 2], alpha_blend: bool, dirty: bool) {
+        let Some(entry) = self.quads.get_mut(slot) else { return };
+        let revision = match entry {
+            Some((prev, q)) if !dirty && prev.texture_id() == texture.texture_id() => q.revision,
+            _ => { self.revision = self.revision.wrapping_add(1); self.revision }
+        };
+        *entry = Some((texture.clone(), Quad { texture: Id::NONE, revision, pose, size_m, alpha_blend }));
+    }
+
+    pub(crate) fn hide_quad(&mut self, slot: usize) {
+        if let Some(entry) = self.quads.get_mut(slot) { *entry = None; }
+    }
+
+    /// Resolve IDs only once every preceding offscreen pass and this frame's attachments
+    /// have been allocated. Omitting the command means no extra layers this frame.
+    pub(crate) fn submit(&mut self, fb: &mut FrameBuilder, window: Id) {
+        if self.depth.is_none() && self.warp.is_none() && self.quads.iter().all(Option::is_none) { return; }
+        let resolve = |texture: &Texture| {
+            let id = texture.texture_id();
+            fb.texture_hal_id(id.0, id.generation()).unwrap_or(Id::NONE)
+        };
+        let mut layers = Layers::default();
+        for (src, dst) in self.quads.iter().zip(&mut layers.quads) {
+            if let Some((texture, quad)) = src {
+                *dst = Quad { texture: resolve(texture), ..*quad };
+            }
+        }
+        if let Some((depth, planes)) = self.depth.take() {
+            layers.depth = resolve(&depth);
+            layers.planes = planes;
+        }
+        if let Some((motion, depth, planes, pose)) = self.warp.take() {
+            layers.motion = resolve(&motion);
+            layers.warp_depth = resolve(&depth);
+            layers.warp_planes = planes;
+            layers.delta_pose = pose;
+        }
+        self.bytes.clear();
+        layers.write(&mut self.bytes);
+        fb.w.xr_layers(window, &self.bytes);
+    }
+}
+
 pub(crate) struct HalXr {
+    pub(crate) layers: FrameLayers,
     /// the Cx window standing for the HAL's XR window
     pub(crate) window: WindowId,
     views: usize,
@@ -146,7 +205,7 @@ impl Cx {
         self.hal.windows.insert(window.0, super::HalWindow::default());
         // the HAL sizes it (its first Geom confirms it)
         self.hal.frames.w.window_create(hal_window_id(window), window_kind::XR, Id::NONE, [0.0; 4], false);
-        self.hal.xr = Some(HalXr { window, views: 2, display_kind: xr_display_kind::WORN, frame: None, display_ns: 0, clock_offset_ns: 0, last: Rc::new(XrState::default()), eye_uniforms: Default::default(), depth_writer: None, env_depth: None, hand_check_at: None, env_images: Vec::new(), env_depth_ns: 0, scene_to_room: Mat4f::identity(), supersample: SUPERSAMPLE.with(|s| s.get()), msaa: MSAA.with(|m| m.get()), space: 0 });
+        self.hal.xr = Some(HalXr { layers: Default::default(), window, views: 2, display_kind: xr_display_kind::WORN, frame: None, display_ns: 0, clock_offset_ns: 0, last: Rc::new(XrState::default()), eye_uniforms: Default::default(), depth_writer: None, env_depth: None, hand_check_at: None, env_images: Vec::new(), env_depth_ns: 0, scene_to_room: Mat4f::identity(), supersample: SUPERSAMPLE.with(|s| s.get()), msaa: MSAA.with(|m| m.get()), space: 0 });
         if SEE_THROUGH.with(|s| s.get()) { self.hal_xr_see_through(true); }
         let refresh = REFRESH_MHZ.with(|r| r.get());
         if refresh != 0 { self.hal_xr_refresh_rate(refresh); }

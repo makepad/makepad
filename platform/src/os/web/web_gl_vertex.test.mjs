@@ -12,11 +12,11 @@ const load = new Function(
   "document",
   "performance",
   "console",
-  `${source}\nreturn { WasmWebGL };`,
+  `${source}\nreturn { WasmWebGL, makepad_std140_metal_repacked };`,
 );
 const messages = [];
 const logs = [];
-const { WasmWebGL } = load(
+const { WasmWebGL, makepad_std140_metal_repacked } = load(
   2 * 1024 * 1024,
   class {},
   () => ({ width: 1, height: 1, scale: 1 }),
@@ -289,6 +289,7 @@ function instance_rows(s, ptr, byte_len) {
     s.FromWasmCreateInstanceSlab({ ...fixture_slab, capacity_bytes: Math.max(64, byte_len) });
   }
   s.FromWasmWriteInstanceRegion({ ...fixture_rows(byte_len), parts: [{ ptr, len: byte_len }] });
+  s.FromWasmFlushInstanceUploads();
 }
 
 function alloc_vao(s, shader_id = 1, byte_len = 8) {
@@ -404,6 +405,92 @@ test("web_uniform_stream_single_upload_and_bind_cache", () => {
   args.custom_uniforms[0].generation_lo++;
   s.FromWasmDrawCall(args);
   assert.deepEqual(bindings(5), [[5, bufA, 0, 8]], "a shorter custom payload cannot expose the old buffer tail");
+});
+
+const FLOAT = 0x1406, VEC2 = 0x8b50, VEC3 = 0x8b51, VEC4 = 0x8b52, MAT2 = 0x8b5a, MAT3 = 0x8b5b, MAT4 = 0x8b5c, BOOL = 0x8b56;
+// Members as [type, offset, array size, array stride, matrix stride].
+const metal_repacked = members => makepad_std140_metal_repacked(...[0, 1, 2, 3, 4].map(k => members.map(m => m[k])));
+
+test("std140 blocks Metal cannot lay out as they are: a scalar in a vec3's last lane, padded arrays, two-row columns", () => {
+  // Rift Riot's DrawScenePbr userUniforms: fog_density at 188 is inside fog_color's sixteen Metal bytes.
+  assert.equal(metal_repacked([[VEC3, 160, 1, 0, 0], [VEC3, 176, 1, 0, 0], [FLOAT, 188, 1, 0, 0], [VEC3, 192, 1, 0, 0]]), true);
+  assert.equal(metal_repacked([[FLOAT, 188, 1, 0, 0], [VEC3, 176, 1, 0, 0]]), true, "members come in any order");
+  // DrawSceneSkinnedGpu's: the scalar first, each vec3 on sixteen bytes of its own.
+  assert.equal(metal_repacked([[FLOAT, 156, 1, 0, 0], [VEC3, 160, 1, 0, 0], [VEC3, 176, 1, 0, 0], [VEC2, 192, 1, 0, 0], [FLOAT, 200, 1, 0, 0]]), false);
+  assert.equal(metal_repacked([[FLOAT, 0, 1, 0, 0], [VEC4, 16, 1, 0, 0], [MAT4, 32, 2, 64, 16], [MAT3, 160, 1, 0, 16], [VEC3, 208, 4, 16, 0]]), false,
+    "gaps, mat4 arrays, a mat3 and vec3 arrays sit where Metal puts them");
+  assert.equal(metal_repacked([[FLOAT, 0, 4, 16, 0]]), true, "a float array strides sixteen bytes in std140, four in Metal");
+  assert.equal(metal_repacked([[VEC2, 0, 2, 16, 0]]), true);
+  assert.equal(metal_repacked([[MAT2, 0, 1, 0, 16]]), true, "a mat2's columns are sixteen bytes apart in std140, eight in Metal");
+  assert.equal(metal_repacked([[BOOL, 0, 1, 0, 0]]), true, "a Metal bool is one byte");
+  assert.equal(metal_repacked([[0x8b5e, 0, 1, 0, 0]]), true, "a type it does not know counts as misplaced");
+  assert.equal(metal_repacked([]), false);
+});
+
+test("a block Metal must repack binds from a copy of its own bytes, never from inside the uniform stream", () => {
+  const s = subject(false);
+  const gl = s.gl;
+  const fields = { 0x8a37: 0, 0x8a3b: 1, 0x8a38: 2, 0x8a3c: 3, 0x8a3d: 4 };
+  Object.assign(gl, {
+    INVALID_INDEX: 0xffff_ffff,
+    UNIFORM_BLOCK_DATA_SIZE: 0x8a40,
+    UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: 0x8a43,
+    UNIFORM_TYPE: 0x8a37, UNIFORM_SIZE: 0x8a38, UNIFORM_OFFSET: 0x8a3b, UNIFORM_ARRAY_STRIDE: 0x8a3c, UNIFORM_MATRIX_STRIDE: 0x8a3d,
+    getShaderParameter: () => true,
+    getProgramParameter: () => true,
+    getAttribLocation: (_, name) => name === "packed_geometry_0" ? 0 : 1,
+    getUniformLocation: () => null,
+    deleteShader() {},
+    uniformBlockBinding() {},
+    getUniformBlockIndex: (program, name) => program.blocks.indexOf(name) >>> 0,
+    getActiveUniformBlockParameter(program, index, parameter) {
+      if (parameter === gl.UNIFORM_BLOCK_DATA_SIZE) return 32;
+      assert.equal(parameter, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES);
+      return new Uint32Array(program.layouts[index].map((_, member) => index * 8 + member));
+    },
+    getActiveUniforms: (program, indices, pname) => indices.map(u => program.layouts[u >> 3][u & 7][fields[pname]]),
+  });
+  s.to_wasm = { ToWasmWebGLShadersDone() {} };
+  s.schedule_webgl_shader_summary = () => {};
+  s.gpu_info = { uniform_buffer_offset_alignment: 16 };
+  prepare_triangle(s, [attr(gl, 0, 2, 8, 0)], [attr(gl, 1, 2, 8, 0)]);
+  const plain = [[VEC4, 0, 1, 0, 0], [VEC4, 16, 1, 0, 0]];
+  const packed = [[VEC3, 0, 1, 0, 0], [FLOAT, 12, 1, 0, 0], [VEC4, 16, 1, 0, 0]];
+  assert.equal(s.finish_webgl_shader({
+    shader_id: 1, program: { id: 1, blocks: ["draw_listUniforms", "userUniforms"], layouts: [plain, packed] },
+    vsh: {}, fsh: {}, status_ms: 0, geometry_slots: 2, instance_slots: 2, textures: [],
+  }), true);
+  assert.deepEqual(s.draw_shaders[1].metal_repacked, [false, false, false, true, false]);
+
+  const uploads = [], ranges = [], bases = [];
+  gl.bufferData = (target, data) => uploads.push([target, typeof data === "number" ? data : Array.from(data)]);
+  gl.bindBufferRange = (_, binding, buf, off, len) => ranges.push([binding, buf, off, len]);
+  gl.bindBufferBase = (_, binding, buf) => bases.push([binding, buf]);
+  const stream_bytes = new Uint8Array(s.memory.buffer, 512, 128);
+  const upload = first => {
+    stream_bytes.forEach((_, i) => { stream_bytes[i] = first + i; });
+    s.FromWasmUploadUniformStream({ data: { ptr: 512, len: 128 } });
+    uploads.length = 0;
+  };
+  const bytes = (first, off) => Array.from({ length: 32 }, (_, i) => first + off + i);
+  const draw = off => s.FromWasmDrawCall({ ...draw_args(), draw_list_uniforms: { off: 0, len: 32 }, user_uniforms: { off, len: 32 } });
+
+  upload(0);
+  const stream = s.uniform_stream_buf;
+  draw(32);
+  draw(32);
+  draw(96);
+  assert.equal(gl.calls.draws.length, 3);
+  assert.deepEqual(ranges, [[1, stream, 0, 32]], "the block Metal lays out as std140 binds its range of the stream");
+  const copy = s.uniform_copies[3].buf;
+  assert.notEqual(copy, stream);
+  assert.deepEqual(bases, [[3, copy]], "the repacked block binds its copy, which each new range refills");
+  assert.deepEqual(uploads, [[gl.UNIFORM_BUFFER, bytes(0, 32)], [gl.UNIFORM_BUFFER, bytes(0, 96)]],
+    "only the bound range's bytes go up, once per range");
+
+  upload(100);
+  draw(96);
+  assert.deepEqual(uploads, [[gl.UNIFORM_BUFFER, bytes(100, 96)]], "a new stream refills a copy at the same offset");
 });
 
 test("web_uniform_stream_short_block_empty_range_and_align_sanitization", () => {
@@ -653,6 +740,63 @@ test("active sampler feedback rejects before draw and canvas reset permits sampl
   assert.equal(s.gl.calls.draws.length, 3);
 });
 
+test("texture and sampler bindings are skipped while unchanged and redone after anything else binds", () => {
+  const s = subject();
+  const gl = s.gl;
+  const log = [];
+  gl.activeTexture = unit => log.push(["unit", unit]);
+  gl.bindSampler = (unit, sampler) => log.push(["sampler", unit, sampler]);
+  gl.deleteSampler = () => {};
+  const bind_texture = gl.bindTexture;
+  gl.bindTexture = (target, texture) => { log.push(["texture", target, texture]); bind_texture(target, texture); };
+  const draw_shader = prepare_triangle(s, [attr(gl, 0, 2, 8, 0)], [attr(gl, 1, 2, 8, 0)]);
+  draw_shader.texture_locs = [
+    linked_texture("tex_a", 0, "sampler2D", gl.TEXTURE_2D),
+    linked_texture("tex_b", 1, "sampler2D", gl.TEXTURE_2D),
+  ];
+  const a = { id: "a", _texture_target: gl.TEXTURE_2D, _filterable: true };
+  const b = { id: "b", _texture_target: gl.TEXTURE_2D, _filterable: true };
+  s.textures[10] = a;
+  s.textures[11] = b;
+  const args = draw_args();
+  args.textures = [10, 11];
+  const [loc_a, loc_b] = draw_shader.texture_locs;
+
+  s.FromWasmDrawCall(args);
+  assert.equal(log.length, 6, "first draw: two units, each a unit select, a texture and a sampler");
+  log.length = 0;
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(log, [], "an identical draw makes no binding call");
+
+  // An upload binds on whichever unit is active, which is unit 1 now.
+  const other = { id: "other" };
+  s.bind_texture(gl.TEXTURE_2D, other);
+  log.length = 0;
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(log, [["texture", gl.TEXTURE_2D, b]], "only the clobbered unit rebinds, without a unit select");
+
+  log.length = 0;
+  s.delete_texture(a);
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(log, [["unit", gl.TEXTURE0], ["texture", gl.TEXTURE_2D, a]], "a deleted texture is bound again");
+
+  log.length = 0;
+  a._filterable = false;
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(log, [["sampler", 0, loc_a.nearest]], "a sampler switch rebinds only the sampler");
+
+  log.length = 0;
+  s.delete_sampler(loc_b.sampler);
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(log, [["sampler", 1, loc_b.sampler]]);
+
+  log.length = 0;
+  s.reset_draw_state();
+  s.FromWasmDrawCall(args);
+  assert.equal(log.filter(([kind]) => kind === "texture").length, 2, "a new pass binds from scratch");
+  assert.equal(log.filter(([kind]) => kind === "sampler").length, 2);
+});
+
 test("mixed text samplers use one cached fallback and recover when the atlas arrives", () => {
   const s = subject();
   const draw_shader = prepare_triangle(
@@ -670,7 +814,9 @@ test("mixed text samplers use one cached fallback and recover when the atlas arr
   args.textures = [10, 11, 21, 21, 21];
 
   s.FromWasmDrawCall(args);
+  const first_binds = s.gl.calls.texture_binds.length;
   s.FromWasmDrawCall(args);
+  assert.equal(s.gl.calls.texture_binds.length, first_binds, "an identical draw rebinds nothing");
   assert.equal(s.gl.calls.draws.length, 2);
   assert.equal(s._vertex_submission_reports.size, 0);
   assert.equal(s.gl.calls.created_textures.length, 1);
@@ -687,8 +833,9 @@ test("mixed text samplers use one cached fallback and recover when the atlas arr
   s.FromWasmDrawCall(args);
   assert.equal(s.gl.calls.draws.length, 3);
   assert.deepEqual(
-    s.gl.calls.texture_binds.slice(-5).map(([, texture]) => texture),
-    [curve, band, loaded, loaded, loaded],
+    s.gl.calls.texture_binds.slice(first_binds).map(([, texture]) => texture),
+    [loaded, loaded, loaded],
+    "only the units whose texture changed rebind",
   );
   assert.equal(s.gl.calls.created_textures.length, 1);
 
@@ -1066,6 +1213,51 @@ test("pending shaders preserve async readiness and VAO allocation failures skip 
 });
 
 
+test("ten adjacent regions upload once with all tokens and packed bytes intact", () => {
+  const s = subject();
+  const { gl } = mirror_gl(s, new Uint32Array(0));
+  s.FromWasmCreateInstanceSlab({ ...fixture_slab, capacity_bytes: 128 });
+  const slab = s.instance_slabs.get(0);
+  const expected = new Uint32Array(32);
+  for (let index = 0; index < 10; index++) {
+    const ptr = 512 - index * 16;
+    const words = [0x7fc00001 + index, index + 10];
+    new Uint32Array(s.memory.buffer, ptr, 2).set(words);
+    expected.set(words, 2 + index * 2);
+    s.FromWasmWriteInstanceRegion({
+      ...fixture_slab, region: { index, gen: index + 1 }, byte_off: 8 + index * 8, byte_len: 8,
+      parts: [{ ptr, len: 4 }, empty(), { ptr: ptr + 4, len: 4 }],
+    });
+  }
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(gl.calls.buffer_sub_data, [[gl.ARRAY_BUFFER, 8, 80]]);
+  assert.deepEqual([...slab.gl_buf.bytes], [...new Uint8Array(expected.buffer)]);
+  assert.equal(slab.regions.size, 10);
+  for (let index = 0; index < 10; index++) {
+    assert.deepEqual(slab.regions.get(index), { gen: index + 1, byte_off: 8 + index * 8, byte_len: 8 });
+  }
+});
+
+test("a failed batch reports each region and retired backings drop pending writes", () => {
+  const s = subject();
+  const failures = [];
+  s.to_wasm = { ToWasmInstanceUploadFailed: msg => failures.push(msg) };
+  s.FromWasmCreateInstanceSlab({ ...fixture_slab, capacity_bytes: 64 });
+  const write = (slab, index) => s.FromWasmWriteInstanceRegion({
+    ...slab, region: { index, gen: 1 }, byte_off: index * 4, byte_len: 4, parts: [{ ptr: 64, len: 4 }],
+  });
+  write(fixture_slab, 0);
+  s.FromWasmFreeWebGLResources({ instance_slabs: [fixture_slab] });
+  const next = { ...fixture_slab, backing_generation: 2 };
+  s.FromWasmCreateInstanceSlab({ ...next, capacity_bytes: 64 });
+  write(next, 0);
+  write(next, 1);
+  s.gl.bufferSubData = () => { throw new Error("upload failed"); };
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(failures, [0, 1].map(index => ({ ...next, scope: 1, region: { index, gen: 1 } })));
+  assert.equal(s.instance_slabs.get(0).regions.size, 0);
+});
+
 test("slab writes preserve packed words and reject a bad segment before any part is written", () => {
   const s = subject();
   const gl = s.gl;
@@ -1088,9 +1280,10 @@ test("slab writes preserve packed words and reject a bad segment before any part
   s.FromWasmCreateInstanceSlab({ ...identity, capacity_bytes: 64 });
   s.FromWasmWriteInstanceRegion({ ...first, parts: [{ ptr: 64, len: 8 }] });
   s.FromWasmWriteInstanceRegion({ ...next, parts: [{ ptr: 72, len: 8 }, empty(), { ptr: 64, len: 8 }] });
+  s.FromWasmFlushInstanceUploads();
   assert.deepEqual(allocations, [[gl.ARRAY_BUFFER, 64, gl.DYNAMIC_DRAW]], "one capacity allocation serves both regions");
-  assert.deepEqual(uploads, [[0, 0x7fc00001, 3], [16, 9, 2], [24, 0x7fc00001, 3]],
-    "parts advance the destination in bytes and preserve packed NaN payloads");
+  assert.deepEqual(uploads, [[0, 0x7fc00001, 3, 0, 0, 9, 2, 0x7fc00001, 3]],
+    "one upload across the padding: parts advance the destination in bytes and preserve packed NaN payloads");
   bind(first, 1);
   bind(next, 2);
   s.FromWasmDrawCall(draw_args());
@@ -1102,7 +1295,7 @@ test("slab writes preserve packed words and reject a bad segment before any part
     { byte_off: 60, parts: [{ ptr: 64, len: 8 }] },
   ]) {
     s.FromWasmWriteInstanceRegion({ ...first, ...bad });
-    assert.equal(uploads.length, 3, "a bad source, total length or destination writes no part");
+    assert.equal(uploads.length, 1, "a bad source, total length or destination writes no part");
     assert.deepEqual(failures.at(-1), { ...identity, scope: 1, region: first.region }, "the rejection identifies only the failed token");
     s.FromWasmDrawCall(draw_args());
   }
@@ -1114,7 +1307,7 @@ test("slab writes preserve packed words and reject a bad segment before any part
   s.FromWasmDrawCall({ ...draw_args(4, [{ first: 2, count: 1 }]), vao_id: 2 });
   assert.equal(gl.calls.draws.length, 2, "a range inside the slab but past its region cannot draw");
   assert.equal(gl.calls.created_textures.length, 0, "attribute-only draws never allocate a mirror");
-  assert.equal(s.instance_slabs.get(identity.slab_slot).dirty.size, 0, "an attribute-only slab keeps no dirty intervals");
+  assert.equal(s.instance_slabs.get(identity.slab_slot).mirror, null, "an attribute-only slab keeps no texture copy");
 
   const new_token = { index: next.region.index, gen: next.region.gen + 1 };
   s.FromWasmWriteInstanceRegion({ ...next, region: new_token, byte_off: 32, parts: [{ ptr: 4096, len: 16 }] });
@@ -1136,6 +1329,7 @@ test("slab writes preserve packed words and reject a bad segment before any part
   assert.ok(gl.calls.deleted_vaos.includes(old_vao), "Destroy deletes the configured GL VAO");
   const fresh = { ...next, ...replacement };
   s.FromWasmWriteInstanceRegion({ ...fresh, parts: [{ ptr: 64, len: 16 }] });
+  s.FromWasmFlushInstanceUploads();
   bind(fresh, 2);
   const reports = failures.length;
   gl.next_error = gl.OUT_OF_MEMORY;
@@ -1151,6 +1345,7 @@ test("slab writes preserve packed words and reject a bad segment before any part
   const kept = s.vaos[2], kept_gl = kept.gl_vao, created = gl.calls.created_vaos.length;
   const moved = { ...replacement, region: { index: 4, gen: 2 }, byte_off: 40, byte_len: 16 };
   s.FromWasmWriteInstanceRegion({ ...moved, parts: [{ ptr: 64, len: 16 }] });
+  s.FromWasmFlushInstanceUploads();
   bind(moved, 2);
   s.FromWasmDrawCall({ ...draw_args(), vao_id: 2 });
   assert.equal(gl.calls.draws.length, 4, "the moved rows draw");
@@ -1199,8 +1394,10 @@ function mirror_gl(s, mirror_words) {
     texImage3D(...args) { this.calls.texture_images.push(args); },
     texSubImage3D(...args) {
       this.sub_images.push(args);
-      const [, , x, y, z, w, h, , , , offset] = args;
-      mirror_words.set(new Uint32Array(this.unpack_bytes.buffer, offset, w * h), z * WINDOW_WORDS + y * WORD_ROW + x);
+      const [, , x, y, z, w, h, , , , source, from] = args;
+      if (typeof source !== "number") assert.equal(this.unpack_bytes, undefined, "client words upload with no unpack buffer bound");
+      const words = typeof source === "number" ? new Uint32Array(this.unpack_bytes.buffer, source, w * h) : source.subarray(from, from + w * h);
+      mirror_words.set(words, z * WINDOW_WORDS + y * WORD_ROW + x);
     },
     bindBuffer(target, buffer) {
       if (target === this.ARRAY_BUFFER) this.array = buffer;
@@ -1277,7 +1474,8 @@ test("slab regions share a word texture and transfer only dirty words", () => {
     ...identity, region: { index: 3, gen: 0 }, byte_off: 176, byte_len: 4, parts: [{ ptr: 512, len: 4 }],
   });
   s.FromWasmWriteInstanceRegion({ ...first, parts: [{ ptr: 512, len: 168 }] });
-  assert.equal(s.instance_slabs.get(identity.slab_slot).dirty.size, 0, "writes before the first sampling draw retain no dirty intervals");
+  s.FromWasmFlushInstanceUploads();
+  assert.equal(gl.sub_images.length, 0, "writes before the first sampling draw transfer no words");
   s.FromWasmAllocIndexBuffer(u32_indices(1, 256, 3));
   bind(first);
   s.FromWasmDrawCall(draw_args(4, [{ first: 0, count: 2 }]));
@@ -1341,14 +1539,16 @@ test("slab regions share a word texture and transfer only dirty words", () => {
   const second = { ...identity, region: { index: 1, gen: 4 }, byte_off: 180, byte_len: 72 };
   new Uint32Array(s.memory.buffer, 720, 18).set(Array.from({ length: 18 }, (_, i) => i + 200));
   s.FromWasmWriteInstanceRegion({ ...second, parts: [{ ptr: 720, len: 72 }] });
+  s.FromWasmFlushInstanceUploads();
+  assert.equal(gl.sub_images.length, 2, "a write to a sampled slab reaches its texture at once, ahead of the draws");
   const narrow = link_mirror_shader(s, 3, true);
   bind(second, second.byte_off + 12);
   const slice = draw_args(4, [{ first: 1, count: 1 }]);
   s.FromWasmDrawCall(slice);
   assert.equal(gl.created.length, 1, "different record strides share one R32UI texture");
-  assert.deepEqual(gl.sub_images.slice(1).map(a => [a[2], a[3], a[4], a[5], a[6], a[10]]),
-    [[45, 0, 0, 18, 1, 180]],
-    "a later write transfers only its own words from the matching PBO offset");
+  assert.deepEqual(gl.sub_images.slice(1).map(a => [a[2], a[3], a[4], a[5], a[6], a[10].buffer === s.memory.buffer, a[11]]),
+    [[45, 0, 0, 18, 1, true, 180]],
+    "a later write transfers only its own words, from its Wasm part");
   const selected = fetched_ranges.at(-1);
   assert.equal(selected.offset, 204, "attribute fetch adds the effective byte offset to the range start");
   assert.equal(selected.base, 17, "texture fetch uses the same absolute offset in three-word records");
@@ -1365,6 +1565,7 @@ test("slab regions share a word texture and transfer only dirty words", () => {
   s.FromWasmWriteInstanceRegion({ ...old, parts: [{ ptr: 720, len: 4 }] });
   const outside = { ...identity, region: { index: 2, gen: 1 }, byte_off: 252, byte_len: 12 };
   s.FromWasmWriteInstanceRegion({ ...outside, parts: [{ ptr: 720, len: 12 }] });
+  s.FromWasmFlushInstanceUploads();
   bind(outside);
   const draws = gl.calls.draws.length;
   s.FromWasmDrawCall(draw_args());
@@ -1381,6 +1582,7 @@ test("slab regions share a word texture and transfer only dirty words", () => {
   s.to_wasm = { ToWasmInstanceUploadFailed: msg => failures.push(msg) };
   s.FromWasmCreateInstanceSlab({ ...fresh, capacity_bytes: 256 });
   s.FromWasmWriteInstanceRegion({ ...fresh, parts: [{ ptr: 720, len: 72 }] });
+  s.FromWasmFlushInstanceUploads();
   bind(fresh);
   gl.createTexture = () => null;
   const before_failure = gl.calls.draws.length;
@@ -1389,8 +1591,10 @@ test("slab regions share a word texture and transfer only dirty words", () => {
   assert.deepEqual(failures, [{ slab_slot: fresh.slab_slot, backing_generation: 10, scope: 2, region: undefined }],
     "a failed mirror reports once for its backing");
   assert.equal(gl.calls.draws.length, before_failure, "sampling draws are suppressed immediately after mirror failure");
+  const transfers = gl.sub_images.length;
   s.FromWasmWriteInstanceRegion({ ...fresh, parts: [{ ptr: 720, len: 72 }] });
-  assert.equal(s.instance_slabs.get(fresh.slab_slot).dirty.size, 0, "writes after mirror failure retain no dirty intervals");
+  s.FromWasmFlushInstanceUploads();
+  assert.equal(gl.sub_images.length, transfers, "writes after mirror failure transfer no words");
   s.draw_shaders[1] = shader(gl, narrow.geom_attribs, narrow.inst_attribs, 4);
   s.FromWasmDrawCall(slice);
   assert.equal(gl.calls.draws.length, before_failure + 1, "the same region remains drawable through attributes");
@@ -1420,6 +1624,7 @@ test("a draw just past one texture window draws every instance, its words read f
   const logged = logs.length;
   s.FromWasmCreateInstanceSlab({ ...identity, capacity_bytes: start + words * 4 });
   s.FromWasmWriteInstanceRegion({ ...region, parts: [{ ptr: 4096, len: words * 4 }] });
+  s.FromWasmFlushInstanceUploads();
   const bind = (r) => s.FromWasmAllocVao({ ...r, instance_byte_offset: start, vao_id: 1, shader_id: 1, geom_ib_id: 1, geom_vb_id: 1 });
   bind(region);
   s.FromWasmDrawCall(draw_args(4, [{ first: 0, count }]));
@@ -1447,14 +1652,136 @@ test("a draw just past one texture window draws every instance, its words read f
   const before = gl.sub_images.length;
   const rewritten = { ...region, region: { index: 0, gen: 1 } };
   s.FromWasmWriteInstanceRegion({ ...rewritten, parts: [{ ptr: 4096, len: words * 4 }] });
+  s.FromWasmFlushInstanceUploads();
   bind(rewritten);
   s.FromWasmDrawCall(draw_args(4, [{ first: 0, count }]));
   const first = start / 4;
-  assert.deepEqual(gl.sub_images.slice(before).map(a => [a[2], a[3], a[4], a[5], a[6], a[10]]), [
-    [first, 0, 0, WORD_ROW - first, 1, first * 4],
-    [0, 1, 0, WORD_ROW, WORD_ROW - 1, WORD_ROW * 4],
-    [0, 0, 1, first + words - WINDOW_WORDS, 1, WINDOW_WORDS * 4],
-  ], "each layer the rewrite crosses takes its own transfers from the matching PBO offsets");
+  const from = 4096 / 4;
+  assert.deepEqual(gl.sub_images.slice(before).map(a => [a[2], a[3], a[4], a[5], a[6], a[11]]), [
+    [first, 0, 0, WORD_ROW - first, 1, from],
+    [0, 1, 0, WORD_ROW, WORD_ROW - 1, from + WORD_ROW - first],
+    [0, 0, 1, first + words - WINDOW_WORDS, 1, from + WINDOW_WORDS - first],
+  ], "each layer the rewrite crosses takes its own transfers from the matching Wasm words");
   assert.equal(gl.calls.draws.length, 2, "the redraw takes every instance in one draw again");
   assert.equal(misread(), null, "every instance reads its rewritten words");
+});
+
+// One draw's four rows (two ranges of two) re-recorded each frame at a new place in a
+// young bump slab; the last but one frame binds them off the attribute stride.
+function moving_rows_frames(with_extension) {
+  const s = subject(false);
+  const gl = s.gl;
+  const draws = [];
+  let pointed = null;
+  gl.vertexAttribPointer = (...args) => {
+    gl.calls.pointers.push(args);
+    if (args[0] === 1) pointed = args[5];
+  };
+  gl.drawElementsInstanced = (...args) => draws.push({ args, start: pointed });
+  if (with_extension) {
+    s.base_instance_ext = {
+      drawElementsInstancedBaseVertexBaseInstanceWEBGL(...args) {
+        draws.push({ args, start: pointed + args[6] * 16 });
+      },
+    };
+  }
+  new Uint8Array(s.memory.buffer, 64, 24).fill(1);
+  new Uint32Array(s.memory.buffer, 256, 3).set([0, 1, 2]);
+  new Uint8Array(s.memory.buffer, 512, 72).fill(2);
+  const draw_shader = shader(gl, [attr(gl, 0, 2, 8, 0)], [attr(gl, 1, 2, 16, 0), attr(gl, 2, 2, 16, 8)]);
+  s.draw_shaders[1] = draw_shader;
+  s.FromWasmAllocArrayBuffer(byte_upload(1, 64, 24));
+  s.FromWasmAllocIndexBuffer(u32_indices(1, 256, 3));
+  s.FromWasmCreateInstanceSlab({ ...fixture_slab, capacity_bytes: 1024 });
+  const pointers_per_frame = [];
+  [[0, 0], [64, 0], [160, 0], [208, 8], [288, 0]].forEach(([byte_off, lead], frame) => {
+    const rows = { ...fixture_slab, region: { index: frame, gen: 1 }, byte_off, byte_len: 64 + lead };
+    s.FromWasmWriteInstanceRegion({ ...rows, parts: [{ ptr: 512, len: 64 + lead }] });
+    s.FromWasmFlushInstanceUploads();
+    s.FromWasmAllocVao({ ...rows, instance_byte_offset: byte_off + lead, vao_id: 1, shader_id: 1, geom_ib_id: 1, geom_vb_id: 1 });
+    const before = gl.calls.pointers.length;
+    s.FromWasmDrawCall(draw_args(4, [{ first: 0, count: 2 }, { first: 2, count: 2 }]));
+    pointers_per_frame.push(gl.calls.pointers.slice(before).filter(([loc]) => loc !== 0).length);
+    if (frame === 0) {
+      // Moved rows are checked alone: the static layout is never scanned again.
+      draw_shader.attrib_layout.geometry.active = new Proxy([], {
+        get() { throw new Error("a moved region rescanned the static attribute bounds"); },
+      });
+    }
+  });
+  assert.equal(gl.calls.created_vaos.length, 1, "every frame draws through the one GL VAO");
+  return { draws, pointers_per_frame };
+}
+
+test("base-instance draws keep moving rows' VAO untouched and draw the rows the fallback re-points to", () => {
+  const fast = moving_rows_frames(true);
+  const fallback = moving_rows_frames(false);
+  const rows = [0, 32, 64, 96, 160, 192, 216, 248, 288, 320];
+  for (const { draws } of [fast, fallback]) {
+    assert.deepEqual(draws.map(d => [d.start, d.args[4]]), rows.map(start => [start, 2]),
+      "each range draws two instances from its own rows");
+    for (const { args } of draws) assert.deepEqual(args.slice(0, 4), [20, 3, 16, 0]);
+  }
+  assert.deepEqual(fast.pointers_per_frame, [2, 0, 0, 4, 2],
+    "instance attributes are set when the VAO is made, again only for rows off the stride and once back to the slab start");
+  assert.deepEqual(fallback.pointers_per_frame, [4, 4, 4, 4, 4], "without the extension every range re-points");
+  assert.deepEqual(fast.draws.map(d => d.args.length === 7 ? d.args[6] : 0), [0, 2, 4, 6, 10, 12, 0, 0, 18, 20],
+    "the base instance is the range's first row in the slab");
+});
+
+test("a slab's writes go up in one run across alignment padding, never over bytes an earlier run wrote", () => {
+  const s = subject();
+  const { gl } = mirror_gl(s, new Uint32Array(0));
+  s.memory = { buffer: new ArrayBuffer(1024 * 1024) };
+  const memory = new Uint8Array(s.memory.buffer);
+  s.FromWasmCreateInstanceSlab({ ...fixture_slab, capacity_bytes: 512 * 1024 });
+  const slab = s.instance_slabs.get(0);
+  let index = 0;
+  const write = (byte_off, byte_len, fill) => {
+    const ptr = 4096 + byte_off;
+    memory.fill(fill, ptr, ptr + byte_len);
+    s.FromWasmWriteInstanceRegion({
+      ...fixture_slab, region: { index: index++, gen: 1 }, byte_off, byte_len, parts: [{ ptr, len: byte_len }],
+    });
+  };
+  const uploads = () => gl.calls.buffer_sub_data.splice(0).map(([, offset, len]) => [offset, len]);
+  // Leaves the scratch buffer full of 0x55: padding must not take it over.
+  write(1024, 48, 0x55);
+  write(1072, 48, 0x55);
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(uploads(), [[1024, 96]]);
+  // Strides 12, 16 and 8: the 16-byte rows round up from 36 to 48.
+  write(0, 36, 1);
+  write(48, 32, 2);
+  write(80, 16, 3);
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(uploads(), [[0, 96]], "one upload across the padding");
+  assert.deepEqual([...slab.gl_buf.bytes.subarray(0, 96)],
+    [...Array(36).fill(1), ...Array(12).fill(0), ...Array(32).fill(2), ...Array(16).fill(3)]);
+  // More than the bridged padding apart: two uploads.
+  write(2048, 16, 4);
+  write(2064 + 4100, 16, 4);
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(uploads(), [[2048, 16], [2064 + 4100, 16]]);
+  // Out of address order: the gap from 116 to 220 holds the earlier run's rows at 200.
+  write(200, 16, 5);
+  write(100, 16, 6);
+  write(220, 16, 7);
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(uploads(), [[200, 16], [100, 16], [220, 16]]);
+  assert.deepEqual([...slab.gl_buf.bytes.subarray(200, 216)], Array(16).fill(5), "the earlier run's rows survive");
+  // That bound is per batch: the next one bridges padding below it again.
+  write(300, 4, 8);
+  write(308, 4, 8);
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(uploads(), [[300, 12]]);
+  // A run is copied in at most 256 KiB; a single write longer than that is not copied.
+  write(16384, 100 * 1024, 9);
+  write(16384 + 100 * 1024, 100 * 1024, 9);
+  write(16384 + 200 * 1024, 100 * 1024, 9);
+  write(16384 + 300 * 1024, 4, 9);
+  s.FromWasmFlushInstanceUploads();
+  assert.deepEqual(uploads(), [[16384, 200 * 1024], [16384 + 200 * 1024, 100 * 1024 + 4]]);
+  assert.ok(s.instance_scratch.length <= 256 * 1024, "the scratch buffer stays within one run");
+  assert.equal(slab.regions.size, index);
 });

@@ -88,6 +88,7 @@ makepad-math = { path = "../../libs/math", version = "1.0.0" }
 
 # The D3D11 backend and the Win32 shell (Windows): generated Win32/COM bindings
 [target.'cfg(windows)'.dependencies]
+makepad-shader = { path = "../shader", version = "1.0.0" }
 makepad-windows-sys = { path = "../../libs/windows/sys", version = "0.1.0" }
 
 # Shows a window and clicks its close button: macOS, with a screen (a main loop of its own).

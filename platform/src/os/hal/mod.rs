@@ -21,6 +21,7 @@ mod hosted;
 pub(crate) mod linux;
 pub(crate) mod loop_watch;
 mod media;
+pub use media::PictureImports;
 mod ops;
 mod query;
 mod readback;
@@ -156,6 +157,10 @@ pub struct HalClient {
     /// a window drag started by the app (`CxOsOp::StartDragging`): the in-window drag protocol
     /// synthesises Drag / Drop events from mouse move and up
     pub(crate) internal_drag_items: Option<Arc<Vec<DragItem>>>,
+    /// The last drag query the app answered as a caption, `(window, x, y)` as the shell sent it.
+    pub(crate) caption_query: Option<(makepad_hal::Id, f64, f64)>,
+    /// The window whose primary press the caption took; its release is dropped too.
+    pub(crate) caption_press: Option<makepad_hal::Id>,
     /// the color last given to the Activity to show in place of its surface
     #[cfg(target_os = "android")]
     pub(crate) app_background_argb: Option<u32>,
@@ -183,6 +188,9 @@ pub struct HalClient {
     pub(crate) no_surface: bool,
     #[cfg(target_os = "android")]
     pub(crate) activity_paused: bool,
+    /// The last middle press landed on the area with key focus: the primary selection the
+    /// HAL pastes for it (`input::text::PRIMARY_PASTE`) goes there, else nowhere.
+    pub(crate) middle_press_on_key_focus: bool,
     /// a window announced a frame (`FrameReady`)
     pub(crate) beat: bool,
     /// the flip (HAL ns, 0: unknown) the last `FrameReady` aims at, until a beat takes it
@@ -219,7 +227,7 @@ pub struct HalClient {
     /// start to the last one's end, the next beat's `gpu-wait` phase
     pub(crate) gpu_waited: [u64; 2],
     /// the submission serial and time after each beat that submitted frames, until the GPU
-    /// completed them: a beat waits while `FRAMES_IN_FLIGHT` are (`Cx::hal_frames_room`)
+    /// completed them: a beat waits while `Cx::hal_frames_in_flight` are (`Cx::hal_frames_room`)
     pub(crate) in_flight: std::collections::VecDeque<(u64, std::time::Instant)>,
     /// the HAL said the GPU device is lost and has not reset it yet: no frames are built
     pub(crate) device_lost: bool,
@@ -241,9 +249,9 @@ pub struct HalClient {
     pub(crate) next_print: u32,
     /// request ids of `hal_start_domain` / `hal_list_domains`
     pub(crate) next_domain_request: u32,
-    /// the application icon went to the HAL
+    /// One icon for all the session's windows.
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    pub(crate) icon_sent: bool,
+    icon: ops::AppIcon,
     /// the `MidiInput` handles: each gets every message, with the HAL's time stamp (ns)
     pub(crate) midi_senders: Vec<crate::makepad_network::mpsc::Sender<(MidiPortId, MidiData, u64)>>,
     /// the registered audio entries' state (input, output), by slot
@@ -253,7 +261,7 @@ pub struct HalClient {
     /// entries whose real-time code Relax still compiles: they go to the HAL once it is ready
     #[cfg(relax)]
     pub(crate) audio_waiting: Vec<media::AudioWaiting>,
-    #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
+    #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
     pub(crate) game: media::GameClient,
     pub(crate) camera: camera::CameraClient,
     /// videos the app's own decoder plays, and the ones the HAL's native player plays
@@ -267,6 +275,9 @@ pub struct HalClient {
     pub(crate) font_events: Vec<HalFontEvent>,
     /// The app is in the background: font answers wait for the draw when it's back.
     pub(crate) in_background: bool,
+    /// The HAL's `Startup` came and the app has not heard `Event::Startup` yet (a background
+    /// launch, `Cx::hal_try_start_ui`).
+    pub(crate) startup_held: bool,
     pub(crate) glyph_wait: fonts::GlyphWait,
     /// the GLES backend's share group and the Cx thread's GL context (`Cx::with_gl`)
     #[cfg(not(target_os = "android"))]
@@ -300,6 +311,8 @@ impl Default for HalClient {
             xr_remote_seen: false,
             sources_seen: 0,
             internal_drag_items: None,
+            caption_query: None,
+            caption_press: None,
             #[cfg(target_os = "android")]
             app_background_argb: None,
             #[cfg(target_os = "android")]
@@ -316,6 +329,7 @@ impl Default for HalClient {
             no_surface: false,
             #[cfg(target_os = "android")]
             activity_paused: false,
+            middle_press_on_key_focus: false,
             beat: false,
             ready_flip: None,
             frame_trace: crate::frame_trace::FrameTrace::new(),
@@ -344,13 +358,13 @@ impl Default for HalClient {
             next_print: 0,
             next_domain_request: 0,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            icon_sent: false,
+            icon: ops::AppIcon::New,
             midi_senders: Vec::new(),
             audio_ctx: [Vec::new(), Vec::new()],
             retired_ctx: Vec::new(),
             #[cfg(relax)]
             audio_waiting: Vec::new(),
-            #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
+            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
             game: Default::default(),
             camera: Default::default(),
             software_videos: HashMap::new(),
@@ -360,6 +374,7 @@ impl Default for HalClient {
             event_arena: Default::default(),
             font_events: Vec::new(),
             in_background: false,
+            startup_held: false,
             glyph_wait: Default::default(),
             #[cfg(not(target_os = "android"))]
             gl: Default::default(),
@@ -581,6 +596,8 @@ impl CxMediaApi for Cx {
 mod android_socket;
 #[cfg(target_os = "android")]
 pub(crate) mod android_fleet;
+#[cfg(all(target_os = "android", not(relax)))]
+pub(crate) mod android_background;
 
 impl crate::cx_api::CxOsApi for Cx {
     fn xr_eye_matrices(&self) -> Option<[(crate::makepad_math::Mat4f, crate::makepad_math::Mat4f); 2]> {
@@ -616,6 +633,8 @@ impl crate::cx_api::CxOsApi for Cx {
         #[cfg(not(any(target_os = "android", all(any(target_os = "ios", target_os = "tvos"), not(apple_sim)))))]
         {
             if let Some(item) = crate::app_meta::package_dir() {
+                #[cfg(not(any(target_os = "ios", target_os = "tvos", all(target_os = "macos", apple_bundle))))]
+                let item = &crate::os::cx_native::resolve_package_root(item, crate::os::cx_native::exe_dir(), std::env::current_dir().ok().as_deref());
                 self.package_root = Some(item.to_string());
             }
             self.native_load_dependencies();

@@ -15,20 +15,38 @@ pub struct MtlFmt(pub u64);
 impl MtlFmt {
     pub const INVALID: Self = Self(0);
     pub const R8_UNORM: Self = Self(10);
+    pub const R8_SNORM: Self = Self(12);
+    pub const R8_UINT: Self = Self(13);
+    pub const R8_SINT: Self = Self(14);
+    pub const R16_UINT: Self = Self(23);
+    pub const R16_SINT: Self = Self(24);
     pub const R16_FLOAT: Self = Self(25);
     pub const RG8_UNORM: Self = Self(30);
+    pub const RG8_SNORM: Self = Self(32);
+    pub const RG8_UINT: Self = Self(33);
+    pub const RG8_SINT: Self = Self(34);
     pub const R32_UINT: Self = Self(53);
     pub const R32_SINT: Self = Self(54);
     pub const R32_FLOAT: Self = Self(55);
+    pub const RG16_UINT: Self = Self(63);
+    pub const RG16_SINT: Self = Self(64);
     pub const RG16_FLOAT: Self = Self(65);
     pub const RGBA8_UNORM: Self = Self(70);
     pub const RGBA8_UNORM_SRGB: Self = Self(71);
     pub const RGBA8_SNORM: Self = Self(72);
+    pub const RGBA8_UINT: Self = Self(73);
+    pub const RGBA8_SINT: Self = Self(74);
     pub const BGRA8_UNORM: Self = Self(80);
     pub const BGRA8_UNORM_SRGB: Self = Self(81);
     pub const RGB10A2_UNORM: Self = Self(90);
+    pub const RGB10A2_UINT: Self = Self(91);
     pub const RG11B10_FLOAT: Self = Self(92);
+    pub const RGB9E5_FLOAT: Self = Self(93);
+    pub const RG32_UINT: Self = Self(103);
+    pub const RG32_SINT: Self = Self(104);
     pub const RG32_FLOAT: Self = Self(105);
+    pub const RGBA16_UINT: Self = Self(113);
+    pub const RGBA16_SINT: Self = Self(114);
     pub const RGBA16_FLOAT: Self = Self(115);
     pub const RGBA32_UINT: Self = Self(123);
     pub const RGBA32_SINT: Self = Self(124);
@@ -50,6 +68,24 @@ impl std::fmt::Debug for MtlFmt {
         let name = match *self {
             Self::INVALID => "Invalid",
             Self::R8_UNORM => "R8Unorm",
+            Self::R8_SNORM => "R8Snorm",
+            Self::R8_UINT => "R8Uint",
+            Self::R8_SINT => "R8Sint",
+            Self::R16_UINT => "R16Uint",
+            Self::R16_SINT => "R16Sint",
+            Self::RG8_SNORM => "RG8Snorm",
+            Self::RG8_UINT => "RG8Uint",
+            Self::RG8_SINT => "RG8Sint",
+            Self::RG16_UINT => "RG16Uint",
+            Self::RG16_SINT => "RG16Sint",
+            Self::RGBA8_UINT => "RGBA8Uint",
+            Self::RGBA8_SINT => "RGBA8Sint",
+            Self::RGB10A2_UINT => "RGB10A2Uint",
+            Self::RGB9E5_FLOAT => "RGB9E5Float",
+            Self::RG32_UINT => "RG32Uint",
+            Self::RG32_SINT => "RG32Sint",
+            Self::RGBA16_UINT => "RGBA16Uint",
+            Self::RGBA16_SINT => "RGBA16Sint",
             Self::R16_FLOAT => "R16Float",
             Self::RG8_UNORM => "RG8Unorm",
             Self::R32_UINT => "R32Uint",
@@ -93,7 +129,7 @@ pub fn mtl_format(f: u32) -> Option<MtlFmt> {
         format::RGBA16F => MtlFmt::RGBA16_FLOAT,
         format::RGBA32F => MtlFmt::RGBA32_FLOAT,
         format::DEPTH32F => MtlFmt::DEPTH32_FLOAT,
-        format::DEPTH24_STENCIL8 => MtlFmt::DEPTH32_FLOAT_STENCIL8,
+        format::DEPTH24_STENCIL8 | format::DEPTH32F_STENCIL8 => MtlFmt::DEPTH32_FLOAT_STENCIL8,
         format::DEPTH16 => MtlFmt::DEPTH16_UNORM,
         format::R32F => MtlFmt::R32_FLOAT,
         format::RG16F => MtlFmt::RG16_FLOAT,
@@ -109,6 +145,25 @@ pub fn mtl_format(f: u32) -> Option<MtlFmt> {
         format::BC7 => MtlFmt::BC7_RGBA_UNORM,
         format::BC5 => MtlFmt::BC5_RG_UNORM,
         format::ASTC4X4 => MtlFmt::ASTC_4X4_LDR,
+        format::R8_SNORM => MtlFmt::R8_SNORM,
+        format::R8_UINT => MtlFmt::R8_UINT,
+        format::R8_SINT => MtlFmt::R8_SINT,
+        format::RG8_SNORM => MtlFmt::RG8_SNORM,
+        format::RG8_UINT => MtlFmt::RG8_UINT,
+        format::RG8_SINT => MtlFmt::RG8_SINT,
+        format::R16_UINT => MtlFmt::R16_UINT,
+        format::R16_SINT => MtlFmt::R16_SINT,
+        format::RG16_UINT => MtlFmt::RG16_UINT,
+        format::RG16_SINT => MtlFmt::RG16_SINT,
+        format::RGBA8_UINT => MtlFmt::RGBA8_UINT,
+        format::RGBA8_SINT => MtlFmt::RGBA8_SINT,
+        format::RGBA16_UINT => MtlFmt::RGBA16_UINT,
+        format::RGBA16_SINT => MtlFmt::RGBA16_SINT,
+        format::RG32_UINT => MtlFmt::RG32_UINT,
+        format::RG32_SINT => MtlFmt::RG32_SINT,
+        format::RGB10A2_UINT => MtlFmt::RGB10A2_UINT,
+        format::RGB9E5_FLOAT => MtlFmt::RGB9E5_FLOAT,
+        format::BGRA8_SRGB => MtlFmt::BGRA8_UNORM_SRGB,
         _ => return None,
     })
 }
@@ -128,6 +183,32 @@ pub struct Tex {
     pub _keep: Option<Box<dyn std::any::Any + Send>>,
     /// the multisampled image an MSAA pass into it draws in ([`twin`]): goes with it
     pub msaa: Option<Twin>,
+    pub mip_views: crate::FastMap<[u32; 2], RcObjcId>,
+}
+
+impl Tex {
+    pub fn mip_view(&mut self, range: [u32; 2]) -> Option<ObjcId> {
+        if let Some(view) = self.mip_views.get(&range) { return Some(view.as_id()); }
+        let obj = self.obj.as_id();
+        let [base, count] = range.map(u64::from);
+        // SAFETY: obj is the owned MTLTexture. Both ranges are within its levels and slices.
+        let view = unsafe {
+            let levels: u64 = msg_send![obj, mipmapLevelCount];
+            if count == 0 || base + count > levels { return None; }
+            if base == 0 && count == levels { return Some(obj); }
+            let pixel: u64 = msg_send![obj, pixelFormat];
+            let kind: u64 = msg_send![obj, textureType];
+            let layers: u64 = msg_send![obj, arrayLength];
+            let slices = if kind == MTLTextureType::Cube as u64 { layers * 6 } else { layers };
+            let levels = NSRange { location: base, length: count };
+            let slices = NSRange { location: 0, length: slices };
+            msg_send![obj, newTextureViewWithPixelFormat: pixel textureType: kind levels: levels slices: slices]
+        };
+        let view = RcObjcId::from_owned(NonNull::new(view)?);
+        let id = view.as_id();
+        self.mip_views.insert(range, view);
+        Some(id)
+    }
 }
 
 /// The multisampled image of an attachment an MSAA pass (`Pass::samples`) draws in and resolves
@@ -139,23 +220,24 @@ pub struct Tex {
 /// take that.
 pub struct Twin {
     samples: u8,
-    /// the attachment's width, height, pixel format and slices it was made for
-    shape: [u64; 4],
+    /// the attachment level's width and height, the pixel format, slices and level it was made for
+    shape: [u64; 5],
     obj: RcObjcId,
     /// it holds what was last drawn into the attachment (an MSAA pass stored it); a pass drawn
     /// single sampled into the attachment, or a new twin, does not
     pub kept: bool,
 }
 
-/// The twin of attachment `of` at `samples` per pixel, kept in `slot`: made there when the slot
-/// has none of that shape (the attachment's size, format and slices, the samples). Answers the
-/// twin and, when it was made now, its bytes (else 0).
-pub fn twin(device: ObjcId, of: ObjcId, samples: u8, slot: &mut Option<Twin>) -> Option<(ObjcId, u64)> {
+/// The twin of level `mip` of attachment `of` at `samples` per pixel, kept in `slot`: made there
+/// when the slot has none of that shape (the level's size, the format, slices and level, the
+/// samples). Answers the twin and, when it was made now, its bytes (else 0).
+pub fn twin(device: ObjcId, of: ObjcId, samples: u8, mip: u64, slot: &mut Option<Twin>) -> Option<(ObjcId, u64)> {
     let (w, h, pixel, kind, layers): (u64, u64, u64, u64, u64) =
         unsafe { (msg_send![of, width], msg_send![of, height], msg_send![of, pixelFormat], msg_send![of, textureType], msg_send![of, arrayLength]) };
+    let (w, h) = (w.checked_shr(mip as u32).unwrap_or(0).max(1), h.checked_shr(mip as u32).unwrap_or(0).max(1));
     // a cube's faces are the twin's slices; a pass draws in one slice and resolves into its own
     let slices = if kind == MTLTextureType::Cube as u64 { 6 } else { layers.max(1) };
-    let shape = [w, h, pixel, slices];
+    let shape = [w, h, pixel, slices, mip];
     if let Some(t) = slot.as_ref().filter(|t| t.samples == samples && t.shape == shape) {
         return Some((t.obj.as_id(), 0));
     }
@@ -229,7 +311,7 @@ pub fn create_texture(device: ObjcId, t: &TextureObj, gen: u32, label: &str) -> 
         }
         // a mip chain of 8-bit (display-encoded) pixels is built through an sRGB view of the
         // target, so its levels average light
-        if t.mips > 1 {
+        if t.auto_mips() {
             usage_bits |= MTLTextureUsage::PixelFormatView as u64;
         }
     } else {
@@ -298,7 +380,7 @@ pub fn create_texture(device: ObjcId, t: &TextureObj, gen: u32, label: &str) -> 
     unsafe {
         let _: () = msg_send![texture, setLabel: str_to_nsstring(label)];
     }
-    Ok(Tex { gen, painted: 0, obj: RcObjcId::from_owned(NonNull::new(texture).expect("checked")), surface, surface_id, last_bound: 0, _keep: None, msaa: None })
+    Ok(Tex { gen, painted: 0, obj: RcObjcId::from_owned(NonNull::new(texture).expect("checked")), surface, surface_id, last_bound: 0, _keep: None, msaa: None, mip_views: Default::default() })
 }
 
 /// A texture over an IOSurface another process (or the host) owns, found by its global id:
@@ -351,7 +433,7 @@ pub fn import_surface(device: ObjcId, id: IOSurfaceID, gen: u32, kind: u32) -> O
         unsafe { CFRelease(surface) };
         return None;
     };
-    Some((Tex { gen, painted: 0, obj: RcObjcId::from_owned(texture), surface: Some(surface), surface_id: id, last_bound: 0, _keep: None, msaa: None }, w as u32, h as u32, fmt))
+    Some((Tex { gen, painted: 0, obj: RcObjcId::from_owned(texture), surface: Some(surface), surface_id: id, last_bound: 0, _keep: None, msaa: None, mip_views: Default::default() }, w as u32, h as u32, fmt))
 }
 
 /// What the device holds for a texture.
@@ -427,6 +509,10 @@ pub fn row_layout(fmt: u32, w: u32, h: u32) -> (u64, u64) {
     }
 }
 
+/// `MTLBlitOption`s that pick the depth or the stencil plane of a depth-stencil texture.
+pub const BLIT_DEPTH_FROM_DEPTH_STENCIL: u64 = 1;
+pub const BLIT_STENCIL_FROM_DEPTH_STENCIL: u64 = 2;
+
 /// An upload waiting for the next blit encoder.
 pub struct Upload {
     pub texture: RcObjcId,
@@ -438,6 +524,8 @@ pub struct Upload {
     pub mip: u64,
     pub layer: u64,
     pub origin: [u64; 3],
+    /// the `MTLBlitOption` that picks a depth-stencil texture's plane (0: the whole texel)
+    pub option: u64,
 }
 
 /// Encodes uploads on one blit encoder of `cb`.
@@ -459,7 +547,8 @@ pub fn encode_uploads(cb: ObjcId, uploads: &mut Vec<Upload>) {
                 toTexture: u.texture.as_id()
                 destinationSlice: u.layer
                 destinationLevel: u.mip
-                destinationOrigin: origin];
+                destinationOrigin: origin
+                options: u.option];
         }
         let _: () = msg_send![blit, endEncoding];
     }

@@ -43,8 +43,15 @@ pub const DRAW_CALL_DYN_INSTANCES: usize = 32;
 /// shifts every one of those fields by a lane. On wasm32 (4-byte pointers and
 /// usize) the 8-byte-aligned struct ended 4 bytes past the array: the shader
 /// read `char_index` where `texture_index` was, and web text drew as boxes.
-/// With the fields before it as they are, no target needs a lane (the
-/// assert below names a layout change that does).
+/// With the fields before it as they are, a 32-bit native target takes one
+/// lane: `storage_buffers`, which wasm32 leaves out, is three 4-byte words
+/// there, so where u64 aligns to 8 bytes (armv7 Android) the array would end
+/// 4 bytes short of the struct. Where u64 aligns to 4 (32-bit x86) the struct
+/// ends with the array either way. No other target takes one (the assert
+/// below names a layout change that does).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "wasm32")))]
+const DRAW_VARS_TAIL_PAD: usize = 1;
+#[cfg(not(all(target_pointer_width = "32", not(target_arch = "wasm32"))))]
 const DRAW_VARS_TAIL_PAD: usize = 0;
 
 #[derive(Clone, Script, Debug)]
@@ -73,10 +80,9 @@ pub struct DrawVars {
     /// a later walk checks whether this object's type default moved (`refresh_after_reload`).
     #[rust]
     pub shader_gen: u32,
-    /// The type default the shader was compiled from, when that is what this object was made
-    /// from (`script_new_with_default`): such an object held outside the tree no reload reaches.
+    /// One root shared by deferred compilation and type-default reloads.
     #[rust]
-    pub shader_default: Option<Box<ShaderDefault>>,
+    pub shader_default: Option<Box<DrawShaderSource>>,
     /// The shader's dyn-uniform block, `mapping.dyn_uniforms.total_slots`
     /// lanes (sized when the shader is bound).
     #[rust]
@@ -111,39 +117,6 @@ impl ScriptHook for DrawVars {
         _scope: &mut Scope,
         value: ScriptValue,
     ) {
-        DrawVars::prune_stale_object_shader_cache(vm);
-
-        if !apply.is_default() && !apply.is_animate() {
-            // Pack keys include more than the shared shader functions. Record
-            // each applied key even when compilation reuses a cached program.
-            #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
-            if vm.host.cx().draw_shaders.packs.is_recording() {
-                if let Some(io_self) = value.as_object() {
-                    DrawVars::record_shader_pack_entry(vm, io_self);
-                }
-            }
-            if let Some(io_self) = value.as_object() {
-                self.note_shader_source(vm, io_self);
-            }
-            // what the object compiles to; a compile that fails keeps what was drawing
-            let drawing = self.draw_shader_id.take();
-            self.compile_shader(vm, apply, value);
-            match self.draw_shader_id {
-                None => self.draw_shader_id = drawing,
-                Some(id) => {
-                    // a live edit's walk, or a draw made from its type's default taking the new
-                    // default (`rebuild_from_default`): the same code is the same shader, so another
-                    // shader is an edited one
-                    if matches!(apply, Apply::Reload) && self.own_shader_id.is_some_and(|own| own != id) {
-                        if let Some(io_self) = value.as_object() {
-                            Self::note_shader_switch(vm, io_self);
-                        }
-                    }
-                    self.own_shader_id = Some(id);
-                }
-            }
-        }
-
         // Read draw-call level options from the shader object.
         if let Some(io_self) = value.as_object() {
             let group_value = vm.value(io_self, id!(draw_call_group));
@@ -189,7 +162,47 @@ impl ScriptHook for DrawVars {
                 self.options.time_fps = if v > 0.0 && v.is_finite() { v } else { 0.0 };
             }
         }
-        // lets fill our values
+        if apply.is_animate() || apply.is_eval() {
+            self.compile_pending(vm);
+        }
+        // An eval patch can contain just values, with no shader prototype.
+        // Such a patch updates the bound shader's inputs in place.
+        let values_only = apply.is_eval() && value.as_object().is_some_and(|obj|
+            !vm.object_method(obj, id!(vertex)).is_object() && !vm.object_method(obj, id!(fragment)).is_object());
+        let mut overrides = None;
+        if !apply.is_default() && !apply.is_animate() && !values_only {
+            let Some(obj) = value.as_object() else { return };
+            Self::prune_stale_object_shader_cache(vm);
+            let recording = vm.host.cx().draw_shaders.packs.is_recording();
+            #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
+            if recording {
+                // A pack needs every applied key, including cache hits.
+                Self::record_shader_pack_entry(vm, obj);
+            }
+            let drawing = self.draw_shader_id.take();
+            if drawing.is_none() && !recording && !apply.is_eval() {
+                if let Some((_, geometry)) = self.bind_cached_shader(vm, obj) {
+                    self.geometry_id = geometry;
+                    self.note_shader_source(vm, obj, true);
+                    return;
+                }
+            } else {
+                self.compile_shader(vm, apply, value);
+            }
+            // Another draw may have populated the cache while we were
+            // pending. A reapply must still replay our buffered values.
+            overrides = self.shader_default.as_mut().and_then(|src| src.pending.take());
+            self.note_shader_source(vm, obj, false);
+            if let Some(id) = self.draw_shader_id {
+                if matches!(apply, Apply::Reload) && self.own_shader_id.is_some_and(|own| own != id) {
+                    Self::note_shader_switch(vm, obj);
+                }
+                self.own_shader_id = Some(id);
+            } else {
+                self.draw_shader_id = drawing;
+            }
+        }
+
         if self.draw_shader_id.is_some() {
             if let Some(io_self) = value.as_object() {
                 let (mut host, heap) = vm.host_heap();
@@ -199,6 +212,7 @@ impl ScriptHook for DrawVars {
                 let shallow = apply.is_eval();
                 self.fill_dyn_instances(cx, heap, io_self, shallow);
                 self.fill_dyn_uniforms(cx, heap, io_self, shallow);
+                if let Some(pending) = overrides { pending.replay(self, cx); }
             }
         }
         // Update areas for animated properties only
@@ -278,21 +292,91 @@ impl Cx {
     }
 }
 
-/// The registered default a [`DrawVars`] compiled its shader from (held: a reload compares it
-/// with the type's default then, and reads its values to see what the edit changed).
+/// Keep the same single pointer in DrawVars on every target. Once compiled,
+/// only objects made from a registered type default need to keep their root.
 #[derive(Clone)]
-pub struct ShaderDefault {
-    ty: ScriptTypeId,
+pub struct DrawShaderSource {
     object: ScriptObjectRef,
+    default_ty: Option<ScriptTypeId>,
+    pending: Option<PendingShader>,
 }
 
-impl std::fmt::Debug for ShaderDefault {
+#[derive(Clone, Default)]
+struct PendingShader {
+    uniforms: Vec<(LiveId, Vec<f32>)>,
+    instances: Vec<(LiveId, Vec<f32>)>,
+}
+
+impl PendingShader {
+    fn replay(self, vars: &mut DrawVars, cx: &Cx) {
+        for (id, value) in self.uniforms { vars.set_uniform(cx, id, &value); }
+        for (id, value) in self.instances { vars.set_dyn_instance(cx, id, &value); }
+    }
+
+    // Setters update a prefix. A shorter second write leaves the rest intact.
+    fn write(values: &mut Vec<(LiveId, Vec<f32>)>, id: LiveId, value: &[f32]) {
+        if let Some((_, old)) = values.iter_mut().find(|(key, _)| *key == id) {
+            if old.len() < value.len() { old.resize(value.len(), 0.0); }
+            old[..value.len()].copy_from_slice(value);
+        } else {
+            values.push((id, value.to_vec()));
+        }
+    }
+}
+
+impl std::fmt::Debug for DrawShaderSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ShaderDefault({})", self.object.as_object().index())
+        write!(f, "DrawShaderSource({})", self.object.as_object().index())
     }
 }
 
 impl DrawVars {
+    /// Resolve the draw's mapping before inspecting its instance window.
+    #[inline]
+    pub fn ensure_shader_ready(&mut self, cx: &mut Cx) {
+        if self.draw_shader_id.is_some() && self.shader_gen == cx.reload_generation as u32 {
+            return;
+        }
+        self.resolve_shader(cx);
+    }
+
+    /// Materialize a shader for inspection without submitting a draw.
+    pub fn ensure_compiled(&mut self, cx: &mut Cx) {
+        self.ensure_shader_ready(cx);
+    }
+
+    #[inline]
+    pub fn refresh_after_reload(&mut self, cx: &mut Cx) {
+        self.ensure_shader_ready(cx);
+    }
+
+    /// Inspect a freshly applied shader while its VM is already borrowed.
+    pub fn shader_id_in(&mut self, vm: &mut ScriptVm) -> Option<DrawShaderId> {
+        self.compile_pending(vm);
+        self.draw_shader_id
+    }
+
+    fn compile_pending(&mut self, vm: &mut ScriptVm) {
+        let Some(src) = self.shader_default.as_mut() else { return };
+        if src.object.heap_key() != vm.heap_key() { return; }
+        let Some(pending) = src.pending.take() else { return };
+        let obj = src.object.as_object();
+        let keep_default = src.default_ty.is_some();
+        let geometry = self.geometry_id;
+        Self::prune_stale_object_shader_cache(vm);
+        self.compile_shader(vm, &Apply::New, obj.into());
+        self.geometry_id = geometry;
+        self.own_shader_id = self.draw_shader_id;
+        if self.draw_shader_id.is_some() {
+            let (mut host, heap) = vm.host_heap();
+            let cx = host.cx_mut();
+            self.fill_dyn_instances(cx, heap, obj, false);
+            self.fill_dyn_uniforms(cx, heap, obj, false);
+            pending.replay(self, cx);
+        }
+        if !keep_default { self.shader_default = None; }
+    }
+
     /// A draw object made from its type's registered default and kept outside the tree a live
     /// edit re-applies (a lazily made draw held in a `#[rust]` field) takes the edit here, on its
     /// first draw after the reload walk: one compare when nothing was reloaded. The shader is
@@ -302,29 +386,29 @@ impl DrawVars {
     /// the struct's instance fields), the holder's data cannot follow: the edit is a failed hot
     /// load (`std::relax::hot_load_failed`, the restart with the app's state) and the old shader
     /// draws until then.
-    #[inline]
-    pub fn refresh_after_reload(&mut self, cx: &mut Cx) {
-        if self.shader_gen != cx.reload_generation as u32 {
-            self.refresh_after_reload_slow(cx);
-        }
-    }
-
     #[cold]
     #[inline(never)]
-    fn refresh_after_reload_slow(&mut self, cx: &mut Cx) {
-        self.shader_gen = cx.reload_generation as u32;
-        let Some(heap) = self.shader_default.as_ref().map(|src| src.object.heap_key()) else { return };
-        if cx.script_vm.is_none() {
+    fn resolve_shader(&mut self, cx: &mut Cx) {
+        let Some(src) = &self.shader_default else {
+            self.shader_gen = cx.reload_generation as u32;
             return;
-        }
-        // In the VM whose heap holds the default it was made from: a draw an isolate made takes
-        // its isolate's new default, never the installed VM's.
-        cx.with_vm_of_heap(heap, &mut |vm| self.rebuild_from_default(vm));
+        };
+        let heap = src.object.heap_key();
+        // Leave the pending root intact if its VM is temporarily unavailable.
+        cx.with_vm_of_heap(heap, &mut |vm| {
+            self.compile_pending(vm);
+            let generation = vm.host.cx().reload_generation as u32;
+            if self.shader_gen != generation {
+                self.shader_gen = generation;
+                self.rebuild_from_default(vm);
+            }
+        });
     }
 
     fn rebuild_from_default(&mut self, vm: &mut ScriptVm) {
-        let Some(src) = self.shader_default.as_deref().cloned() else { return };
-        let Some(new_obj) = vm.heap().type_default_for_id(src.ty) else { return };
+        let Some(src) = self.shader_default.as_deref() else { return };
+        let Some(ty) = src.default_ty else { return };
+        let Some(new_obj) = vm.heap().type_default_for_id(ty) else { return };
         let old_obj = src.object.as_object();
         if new_obj == old_obj {
             return;
@@ -406,17 +490,24 @@ impl DrawVars {
         cx.live_shader_switches.note(generation, name);
     }
 
-    /// The reload walk this shader is bound at, and whether `io_self` is its type's registered
-    /// default (then held, for `refresh_after_reload`).
-    fn note_shader_source(&mut self, vm: &mut ScriptVm, io_self: ScriptObject) {
+    fn note_shader_source(&mut self, vm: &mut ScriptVm, obj: ScriptObject, defer: bool) {
         self.shader_gen = vm.host.cx().reload_generation as u32;
         let heap = vm.heap();
-        let ty = heap.object_type_id(io_self).filter(|&t| heap.type_default_for_id(t) == Some(io_self));
-        self.shader_default = match ty {
-            None => None,
-            Some(ty) if self.shader_default.as_ref().is_some_and(|d| d.ty == ty && d.object.as_object() == io_self) => self.shader_default.take(),
-            Some(ty) => Some(Box::new(ShaderDefault { ty, object: vm.heap_mut().new_object_ref(io_self) })),
-        };
+        let default_ty = heap.object_type_id(obj).filter(|&t| heap.type_default_for_id(t) == Some(obj));
+        if !defer && default_ty.is_none() {
+            self.shader_default = None;
+            return;
+        }
+        let src = self.shader_default.get_or_insert_with(|| Box::new(DrawShaderSource {
+            object: vm.new_object_ref(obj), default_ty, pending: None,
+        }));
+        if src.object.as_object() != obj || src.object.heap_key() != vm.heap_key() {
+            src.object = vm.new_object_ref(obj);
+        }
+        src.default_ty = default_ty;
+        if defer {
+            src.pending.get_or_insert_with(PendingShader::default);
+        }
     }
 
     /// What of a shader a holder binds by position differs between `old` and `new`: the
@@ -449,11 +540,14 @@ impl DrawVars {
         io_self: ScriptObject,
         output: &crate::makepad_script::shader_compile::CompiledShader,
     ) {
+        Self::log_shader_compile_report(vm, io_self, output.error_report());
+    }
+
+    fn log_shader_compile_report(vm: &ScriptVm, io_self: ScriptObject, report: &str) {
         let name = vm.heap()
             .object_type_name_in_chain(io_self)
             .map(|id| format!("{}", id))
             .unwrap_or_else(|| format!("<script object {}>", io_self.index()));
-        let report = output.error_report();
         crate::shader_error::note(format!("{name}: {report}"));
         crate::error!(
             "draw shader '{}' failed to compile and will NOT be drawn:\n{}",
@@ -469,6 +563,12 @@ impl DrawVars {
             cx.draw_shaders.cache_object_id_to_shader.clear();
             cx.draw_shaders.cache_object_reuse_epoch_seen = object_reuse_epoch;
         }
+    }
+
+    /// Resolve a named binding against this shader's layout, even before its first draw.
+    pub fn texture_slot(&mut self, cx: &mut Cx, name: LiveId) -> Option<usize> {
+        self.ensure_compiled(cx);
+        cx.draw_shaders[self.draw_shader_id?.index].mapping.textures.iter().position(|t| t.id == name)
     }
 
     pub fn set_texture(&mut self, slot: usize, texture: &Texture) {
@@ -497,27 +597,19 @@ impl DrawVars {
     }
 
     pub fn can_instance(&self) -> bool {
-        self.draw_shader_id.is_some()
+        self.draw_shader_id.is_some() || self.shader_default.as_ref().is_some_and(|s| s.pending.is_some())
     }
 
-    pub fn as_slice<'a>(&'a self) -> &'a [f32] {
-        debug_assert!(
-            self.dyn_instance_start <= self.dyn_instances.len(),
-            "dyn instance start out of bounds: start={} len={}",
-            self.dyn_instance_start,
-            self.dyn_instances.len()
-        );
+    pub fn as_slice(&self) -> &[f32] {
+        self.instance_slice(self.dyn_instance_start, self.dyn_instance_slots)
+    }
+
+    fn instance_slice(&self, start: usize, slots: usize) -> &[f32] {
+        debug_assert!(start <= self.dyn_instances.len());
+        // SAFETY: the reflected window starts in dyn_instances and ends
+        // in the trailing live fields of the enclosing repr(C) draw.
         unsafe {
-            // NOTE:
-            // Instance layout intentionally spans beyond `dyn_instances` into trailing
-            // live instance fields in repr(C) draw shader structs.
-            std::slice::from_raw_parts(
-                self.dyn_instances
-                    .as_ptr()
-                    .add(self.dyn_instance_start)
-                    .cast::<f32>(),
-                self.dyn_instance_slots,
-            )
+            std::slice::from_raw_parts(self.dyn_instances.as_ptr().add(start), slots)
         }
     }
 
@@ -711,18 +803,26 @@ impl DrawVars {
     }
 
     pub fn get_instance(&self, cx: &mut Cx, inst: LiveId, value: &mut [f32]) {
-        if let Some(draw_shader_id) = self.draw_shader_id {
-            let sh = &cx.draw_shaders[draw_shader_id.index];
-            let self_slice = self.as_slice();
-            for input in &sh.mapping.instances.inputs {
-                let offset = input.offset;
-                let slots = input.slots;
-                if input.id == inst {
-                    for i in 0..value.len().min(slots) {
-                        value[i] = self_slice[offset + i]
-                    }
-                }
-            }
+        // An immutable inspection can populate the shader cache. Only the
+        // original draw has the live fields following its DrawVars.
+        let mut probe;
+        let vars = if self.draw_shader_id.is_none() && self.can_instance() {
+            probe = self.clone();
+            probe.ensure_compiled(cx);
+            &probe
+        } else {
+            self
+        };
+        let Some(id) = vars.draw_shader_id else { return };
+        let mapping = &cx.draw_shaders[id.index].mapping;
+        if let Some(input) = mapping.instances.find(inst) {
+            let data = if input.offset < mapping.dyn_instances.total_slots {
+                &vars.dyn_instances[vars.dyn_instance_start..]
+            } else {
+                self.instance_slice(vars.dyn_instance_start, vars.dyn_instance_slots)
+            };
+            let n = value.len().min(input.slots);
+            value[..n].copy_from_slice(&data[input.offset..input.offset + n]);
         }
     }
 
@@ -774,7 +874,8 @@ impl DrawVars {
     }
 
     /// Set a script-declared instance field (`name: instance(..)`) by name
-    /// for the next draw. False when the shader has no such field.
+    /// for the next draw. Pending shaders accept writes before reflection
+    /// is available. Bound shaders return false for an unknown field.
     pub fn set_dyn_instance(&mut self, cx: &Cx, instance: LiveId, value: &[f32]) -> bool {
         let mut found = false;
         if let Some(draw_shader_id) = self.draw_shader_id {
@@ -790,6 +891,9 @@ impl DrawVars {
                     found = true;
                 }
             }
+        } else if let Some(pending) = self.shader_default.as_mut().and_then(|s| s.pending.as_mut()) {
+            PendingShader::write(&mut pending.instances, instance, value);
+            return true;
         }
         found
     }
@@ -810,6 +914,19 @@ impl DrawVars {
                     value[i] = self.dyn_uniforms.get(input.offset + i).copied().unwrap_or(0.0);
                 }
             }
+        } else if let Some(src) = self.shader_default.as_ref() {
+            let Some(pending) = &src.pending else { return };
+            let obj = src.object.as_object();
+            cx.with_vm_of_heap(src.object.heap_key(), &mut |vm| {
+                let v = Self::extract_shader_io_value(vm.heap(), obj, uniform, SHADER_IO_DYN_UNIFORM, false);
+                if !v.is_nil() && !v.is_err() {
+                    Self::write_value_to_f32_slots(vm.heap(), v, value, 0, value.len(), DrawShaderAttrFormat::Float);
+                }
+            });
+            if let Some((_, data)) = pending.uniforms.iter().find(|(id, _)| *id == uniform) {
+                let n = data.len().min(value.len());
+                value[..n].copy_from_slice(&data[..n]);
+            }
         }
     }
 
@@ -821,6 +938,8 @@ impl DrawVars {
                 let n = value.len().min(input.slots);
                 self.dyn_uniforms[input.offset..input.offset + n].copy_from_slice(&value[..n]);
             }
+        } else if let Some(pending) = self.shader_default.as_mut().and_then(|s| s.pending.as_mut()) {
+            PendingShader::write(&mut pending.uniforms, uniform, value);
         }
     }
 
@@ -1463,55 +1582,89 @@ impl DrawVars {
         }
     }
 
+    /// Bind a RAM hit, or return the keys the compiler needs on a miss.
+    pub(crate) fn bind_cached_shader(&mut self, vm: &mut ScriptVm, obj: ScriptObject) -> Option<(LiveId, Option<GeometryId>)> {
+        let key = (vm.heap_key(), obj);
+        let (id, geometry) = if let Some(&cached) = vm.host.cx().draw_shaders.cache_object_id_to_shader.get(&key) {
+            #[cfg(not(target_arch = "wasm32"))]
+            { vm.host.cx_mut().draw_shaders.compile_stats.object_hits += 1; }
+            cached
+        } else {
+            let geometry = Self::object_geometry(vm, obj);
+            let hash = crate::makepad_script::shader_compile::shader_functions_hash(vm.heap(), vm.bx.code_ref(), obj);
+            let Some(id) = vm.host.cx().draw_shaders.fn_cached(vm.bx.code_ref(), hash) else {
+                return Some((hash, geometry));
+            };
+            let shaders = &mut vm.host.cx_mut().draw_shaders;
+            #[cfg(not(target_arch = "wasm32"))]
+            { shaders.compile_stats.function_hits += 1; }
+            shaders.cache_object_id_to_shader.insert(key, (id, geometry));
+            (id, geometry)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            vm.host.cx_mut().draw_shaders.compile_stats.compile_calls += 1;
+            crate::startup_acc("shader ram hits", 0.0);
+        }
+        self.finalize_cached_shader(vm, id, geometry);
+        None
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn compile_shader(&mut self, vm: &mut ScriptVm, _apply: &Apply, value: ScriptValue) {
         if let Some(io_self) = value.as_object() {
-            // The object cache is keyed by HEAP as well as object: a splash
-            // isolate has its own heap, and an object index there says
-            // nothing about the same index in the app heap.
+            let Some((fnhash, geometry_id)) = self.bind_cached_shader(vm, io_self) else { return };
             let heap_key = vm.heap_key();
-            {
-                let cx = vm.host.cx();
-                if let Some(&(shader_id, geometry_id)) = cx.draw_shaders.cache_object_id_to_shader.get(&(heap_key, io_self)) {
-                    self.finalize_cached_shader(vm, shader_id, geometry_id);
-                    return;
-                }
-            }
-
-            // the object's own geometry: a shader of the same functions or code may draw another
-            let geometry_id = Self::object_geometry(vm, io_self);
-            let fnhash = crate::makepad_script::shader_compile::shader_functions_hash(vm.heap(), vm.bx.code_ref(), io_self);
             let pipe = DrawVars::pipeline_state_hash(vm.heap(), io_self);
-            {
-                let cx = vm.host.cx();
-                if let Some(shader_id) = cx.draw_shaders.fn_cached(vm.bx.code_ref(), fnhash) {
-                    let cx = vm.host.cx_mut();
-                    cx.draw_shaders
-                        .cache_object_id_to_shader
-                        .insert((heap_key, io_self), (shader_id, geometry_id));
-                    self.finalize_cached_shader(vm, shader_id, geometry_id);
-                    return;
-                }
-            }
-
-            let const_table = vm.host.cx().shader_const_table_mode();
-            // A shader pack entry binds the shader without a compile.
+            // A WebGPU page draws WGSL, compiled without the const table; a WebGL2 page GLSL.
+            let webgpu = vm.host.cx().os.gpu_backend == crate::os::web::to_wasm::WebGpuBackend::WebGpu;
+            let const_table = !webgpu && vm.host.cx().shader_const_table_mode();
+            // A shader pack entry binds the shader without a compile: its GLSL or its WGSL.
             if !vm.host.cx().draw_shaders.packs.is_empty() || cfg!(makepad_precompiled_shaders) {
                 let key = crate::makepad_script::shader_pack::shader_pack_key(vm, io_self, const_table);
                 let lookup = vm.host.cx().draw_shaders.packs.lookup(key);
-                if let Some(entry) = lookup.entry() {
-                    let desc = entry.to_desc(vm.heap(), io_self);
-                    let code = CxDrawShaderCode::Separate { vertex: entry.vertex().to_owned(), fragment: entry.fragment().to_owned() };
-                    self.register_compiled_shader(vm, io_self, code, &desc, (heap_key, geometry_id), (fnhash, None), pipe);
-                    return;
+                match lookup.entry() {
+                    Some(entry) if !webgpu => {
+                        let desc = entry.to_desc(vm.heap(), io_self);
+                        let code = CxDrawShaderCode::Separate { vertex: entry.vertex().to_owned(), fragment: entry.fragment().to_owned() };
+                        self.register_compiled_shader(vm, io_self, code, &desc, (heap_key, geometry_id), (fnhash, None), pipe);
+                        return;
+                    }
+                    Some(entry) => match entry.wgsl() {
+                        Some(wgsl) => {
+                            let desc = entry.to_wgsl_desc(vm.heap(), io_self);
+                            // Recorded without `f16`: any WebGPU device runs it.
+                            let layout = crate::os::web::WgslShaderLayout {
+                                uses_f16: false,
+                                texture_binding_base: wgsl.texture_binding_base,
+                                geometry_slots: wgsl.geometry_slots as usize,
+                                instance_slots: wgsl.instance_slots as usize,
+                                bindings: wgsl.bindings.clone(),
+                            };
+                            let code = wgsl.code.clone();
+                            self.register_wgsl_shader(vm, io_self, code, layout, &desc, (heap_key, geometry_id), (fnhash, None), pipe);
+                            return;
+                        }
+                        None => {
+                            Self::log_shader_pack_miss(vm, io_self, key, true);
+                            #[cfg(makepad_precompiled_shaders)]
+                            return;
+                        }
+                    },
+                    None => {
+                        Self::log_shader_pack_miss(vm, io_self, key, false);
+                        #[cfg(makepad_precompiled_shaders)]
+                        return;
+                    }
                 }
-                Self::log_shader_pack_miss(vm, io_self, key);
-                #[cfg(makepad_precompiled_shaders)]
-                return;
             }
 
             #[cfg(not(makepad_precompiled_shaders))]
             {
+                if webgpu {
+                    self.compile_wgsl(vm, io_self, (heap_key, geometry_id), fnhash, pipe);
+                    return;
+                }
                 let Some((output, code)) = Self::compile_glsl(vm, io_self, const_table) else {
                     return;
                 };
@@ -1522,12 +1675,13 @@ impl DrawVars {
         }
     }
 
-    /// A shader the shader pack does not hold: say which, and where it is
-    /// written (the collect run never applied it: a widget that creates it
-    /// from data needs a `scan:` entry). Without a compiler it is not
-    /// drawn; with one it is compiled now. Once per shader object.
+    /// A shader the shader pack does not hold (the collect run never applied
+    /// it: a widget that creates it from data needs a `scan:` entry), or holds
+    /// without the WGSL a WebGPU page draws (`without_wgsl`: the collect run
+    /// warned why): say which, and where it is written. Without a compiler it
+    /// is not drawn; with one it is compiled now. Once per shader object.
     #[cfg(target_arch = "wasm32")]
-    fn log_shader_pack_miss(vm: &ScriptVm, io_self: ScriptObject, key: u64) {
+    fn log_shader_pack_miss(vm: &ScriptVm, io_self: ScriptObject, key: u64, without_wgsl: bool) {
         let name = vm.heap()
             .object_type_name_in_chain(io_self)
             .map(|id| format!("{}", id))
@@ -1542,22 +1696,30 @@ impl DrawVars {
                 None => None,
             })
             .unwrap_or_else(|| "unknown".to_string());
+        let (what, fix) = match without_wgsl {
+            true => ("no WGSL in", "The collect run warned why it has none"),
+            false => ("not in", "Add the widget that creates it to a `scan:` list"),
+        };
         #[cfg(makepad_precompiled_shaders)]
         {
-            crate::shader_error::note(format!("{name}: not in the shader pack"));
+            crate::shader_error::note(format!("{name}: {what} the shader pack"));
             crate::error!(
-                "not in pack: draw shader '{}' ({}, key {:016x}); this build has no shader compiler: it will NOT be drawn. Add the widget that creates it to a `scan:` list",
+                "{} pack: draw shader '{}' ({}, key {:016x}); this build has no shader compiler: it will NOT be drawn. {}",
+                what,
                 name,
                 at,
-                key
+                key,
+                fix
             );
         }
         #[cfg(not(makepad_precompiled_shaders))]
         crate::log!(
-            "not in pack: draw shader '{}' ({}, key {:016x}), compiled at run time. Add the widget that creates it to a `scan:` list",
+            "{} pack: draw shader '{}' ({}, key {:016x}), compiled at run time. {}",
+            what,
             name,
             at,
-            key
+            key,
+            fix
         );
     }
 
@@ -1582,6 +1744,63 @@ impl DrawVars {
         Some((output, CxDrawShaderCode::Separate { vertex, fragment }))
     }
 
+    /// The WGSL compile of a draw shader for a WebGPU page: its module and bindings
+    /// (`WgslShaderLayout`), mapped by the reflection of the same IR. Logged when it does not
+    /// compile. WebXR pages draw with WebGL2, so the module has no XR variant.
+    #[cfg(all(target_arch = "wasm32", not(makepad_precompiled_shaders)))]
+    fn compile_wgsl(
+        &mut self,
+        vm: &mut ScriptVm,
+        io_self: ScriptObject,
+        keys: (usize, Option<GeometryId>),
+        fnhash: LiveId,
+        pipe: LiveId,
+    ) {
+        let allow_f16 = vm.host.cx().os.gpu_caps.shader_f16;
+        let (output, source) = match crate::makepad_script::shader_pack::compile_webgpu_draw_shader(vm, io_self, allow_f16) {
+            Ok(compiled) => compiled,
+            Err(report) => {
+                Self::log_shader_compile_report(vm, io_self, &report);
+                return;
+            }
+        };
+        let desc = DrawShaderDesc::from_output(vm.heap(), &output);
+        let reached = crate::draw_shader::FnCachedShader::reached(vm, &output);
+        let layout = crate::os::web::WgslShaderLayout {
+            uses_f16: source.uses_f16,
+            texture_binding_base: source.texture_binding_base,
+            geometry_slots: source.geometry_slots,
+            instance_slots: source.instance_slots,
+            bindings: source.bindings,
+        };
+        self.register_wgsl_shader(vm, io_self, source.wgsl, layout, &desc, keys, (fnhash, Some(reached)), pipe);
+    }
+
+    /// Bind a WGSL draw shader (compiled, or a shader pack's) as
+    /// [`Self::register_compiled_shader`] does, with the bindings its WebGPU
+    /// pipeline takes.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    fn register_wgsl_shader(
+        &mut self,
+        vm: &mut ScriptVm,
+        io_self: ScriptObject,
+        wgsl: String,
+        layout: crate::os::web::WgslShaderLayout,
+        desc: &DrawShaderDesc,
+        keys: (usize, Option<GeometryId>),
+        reached: (LiveId, Option<(Box<[crate::makepad_script::value::ScriptIp]>, u64)>),
+        pipe: LiveId,
+    ) {
+        let registered = vm.host.cx().draw_shaders.shaders.len();
+        self.register_compiled_shader(vm, io_self, CxDrawShaderCode::Combined { code: wgsl }, desc, keys, reached, pipe);
+        // a new draw shader takes the next index; one of the same code already has its layout
+        let cx = vm.host.cx_mut();
+        if cx.draw_shaders.shaders.len() > registered {
+            cx.os.set_wgsl_layout(registered, layout);
+        }
+    }
+
     /// Bind a compiled (or shader pack) draw shader: reuse the shader of the
     /// same code and pipeline state, or build its mapping and register it.
     #[cfg(target_arch = "wasm32")]
@@ -1598,7 +1817,7 @@ impl DrawVars {
     ) {
         {
             let cx = vm.host.cx();
-            if let Some(shader_id) = cx.draw_shaders.code_hit(&code, pipe, desc.table_consts()) {
+            if let Some(shader_id) = cx.draw_shaders.code_hit(&CxDrawShaderKey::Source(code.clone()), pipe, desc.table_consts()) {
                 let cx = vm.host.cx_mut();
                 cx.draw_shaders
                     .cache_object_id_to_shader
@@ -1638,7 +1857,7 @@ impl DrawVars {
         cx.draw_shaders
             .cache_functions_to_shader
             .insert(fnhash, crate::draw_shader::FnCachedShader { shader: shader_id, reached });
-        cx.draw_shaders.cache_code_to_shader.insert((code, pipe), shader_id);
+        cx.draw_shaders.cache_code_to_shader.insert((CxDrawShaderKey::Source(code), pipe), shader_id);
         cx.draw_shaders.compile_set.insert(index);
 
         self.draw_shader_id = Some(shader_id);
@@ -1750,6 +1969,140 @@ mod tests {
         area::InstanceArea,
         draw_list::{CxDrawCall, CxDrawKind, DrawList},
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const LAZY: &str = r#"
+use mod.pod.*
+use mod.math.*
+use mod.shader
+{
+    depth_write: false
+    time_fps: 24.0
+    geom: shader.vertex_buffer(vec2f, nil)
+    gain: shader.uniform(0.5)
+    tint: shader.instance(vec4(1.0, 0.5, 0.25, 1.0))
+    vertex_pos: shader.vertex_position(vec4f)
+    pixel: shader.fragment_output(0, vec4f)
+    vertex: fn() { self.vertex_pos = vec4(self.geom, 0.0, 1.0) }
+    fragment: fn() { self.pixel = self.tint * self.gain }
+}
+"#;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn lazy_vars(cx: &mut Cx, source: &str) -> DrawVars {
+        cx.with_vm(|vm| {
+            let value = vm.eval(ScriptMod::new("", "", "lazy", 0, 0, source, &[]));
+            assert!(value.is_object());
+            DrawVars::script_from_value(vm, value)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn texture_lookup_resolves_a_pending_shader_once() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let source = LAZY.replace("gain: shader.uniform", "image: shader.texture_2d(float)\n    gain: shader.uniform")
+            .replace("self.tint * self.gain", "self.image.sample(vec2(0.5, 0.5)) * self.tint * self.gain");
+        let mut vars = lazy_vars(&mut cx, &source);
+        assert!(vars.draw_shader_id.is_none());
+        assert_eq!(vars.texture_slot(&mut cx, id!(image)), Some(0));
+        assert_eq!(vars.texture_slot(&mut cx, id!(other)), None);
+        assert_eq!(cx.hal_shader_compile_stats().frontend_compiles, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn undrawn_shader_is_lazy_and_replays_prefix_writes_once() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut vars = lazy_vars(&mut cx, LAZY);
+        let mut twin = vars.clone();
+        let mut reapplied = vars.clone();
+        reapplied.set_uniform(&cx, id!(gain), &[0.9]);
+        assert!(vars.can_instance() && vars.draw_shader_id.is_none());
+        assert!(!vars.options.depth_write);
+        assert_eq!(vars.options.time_fps, 24.0);
+        let mut gain = [0.0];
+        vars.get_uniform(&mut cx, id!(gain), &mut gain);
+        assert_eq!(gain, [0.5]);
+        vars.set_uniform(&cx, id!(gain), &[0.2]);
+        vars.set_uniform(&cx, id!(gain), &[0.8]);
+        vars.get_uniform(&mut cx, id!(gain), &mut gain);
+        assert_eq!(gain, [0.8]);
+        assert!(vars.set_dyn_instance(&cx, id!(tint), &[0.2, 0.3]));
+        assert!(vars.set_dyn_instance(&cx, id!(tint), &[0.4]));
+        assert_eq!(cx.hal_shader_compile_stats().frontend_compiles, 0);
+        cx.with_vm(|vm| vm.gc());
+        vars.ensure_shader_ready(&mut cx);
+        assert!(vars.draw_shader_id.is_some());
+        assert_eq!(vars.own_shader_id, vars.draw_shader_id);
+        let mut gain = [0.0];
+        let mut tint = [0.0; 4];
+        vars.get_uniform(&mut cx, id!(gain), &mut gain);
+        vars.get_instance(&mut cx, id!(tint), &mut tint);
+        assert_eq!(gain, [0.8]);
+        assert_eq!(tint, [0.4, 0.3, 0.25, 1.0]);
+        vars.ensure_shader_ready(&mut cx);
+        twin.ensure_compiled(&mut cx);
+        twin.get_uniform(&mut cx, id!(gain), &mut gain);
+        assert_eq!(gain, [0.5]);
+        assert_eq!(twin.draw_shader_id, vars.draw_shader_id);
+        let stats = cx.hal_shader_compile_stats();
+        assert_eq!((stats.frontend_compiles, stats.object_hits), (1, 1));
+        cx.with_vm(|vm| {
+            let obj = reapplied.shader_default.as_ref().unwrap().object.as_object();
+            reapplied.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), obj.into());
+        });
+        assert_eq!(reapplied.draw_shader_id, vars.draw_shader_id);
+        reapplied.get_uniform(&mut cx, id!(gain), &mut gain);
+        assert_eq!(gain, [0.9]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lazy_shader_reload_switches_and_compile_errors_are_reported() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut vars = lazy_vars(&mut cx, LAZY);
+        vars.ensure_compiled(&mut cx);
+        let first = vars.draw_shader_id.unwrap();
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            let changed = LAZY.replace("self.tint * self.gain", "self.tint + self.tint");
+            let value = vm.eval(ScriptMod::new("", "", "changed", 0, 0, &changed, &[]));
+            vars.script_apply(vm, &Apply::Reload, &mut Scope::empty(), value);
+            vars.script_apply(vm, &Apply::Reload, &mut Scope::empty(), value);
+        });
+        assert_ne!(vars.draw_shader_id.unwrap(), first);
+        assert_eq!(cx.live_shader_switches().len(), 1);
+        assert_eq!(cx.live_shader_switches()[0].1, 1);
+
+        let broken = LAZY.replace("self.tint * self.gain", "self.missing_tint");
+        let mut vars = lazy_vars(&mut cx, &broken);
+        assert!(vars.can_instance() && vars.draw_shader_id.is_none());
+        vars.ensure_compiled(&mut cx);
+        assert!(!vars.can_instance());
+        let error = crate::shader_error::take().expect("failed shader surfaced");
+        assert!(error.contains("missing_tint"), "{error}");
+        let count = cx.hal_shader_compile_stats().frontend_compiles;
+        vars.ensure_compiled(&mut cx);
+        assert_eq!(cx.hal_shader_compile_stats().frontend_compiles, count);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn animation_and_eval_resolve_pending_shaders_in_the_active_vm() {
+        for apply in [Apply::Animate, Apply::Eval] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut vars = lazy_vars(&mut cx, LAZY);
+            cx.with_vm(|vm| {
+                let value = vm.eval(ScriptMod::new("", "", "patch", 0, 0, "{gain: 0.75}", &[]));
+                vars.script_apply(vm, &apply, &mut Scope::empty(), value);
+            });
+            assert!(vars.draw_shader_id.is_some());
+            let mut gain = [0.0];
+            vars.get_uniform(&mut cx, id!(gain), &mut gain);
+            assert_eq!(gain, [0.75]);
+        }
+    }
 
     #[test]
     fn splash_cull_mode_parses_none_back_front() {

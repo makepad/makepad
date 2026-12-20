@@ -14,16 +14,12 @@ use crate::thread::SignalToUI;
 use crate::ui_progress::{hold, GLOBAL_UI_PROGRESS};
 use crate::pass_load::UiTime;
 use super::loop_watch;
+use relax_attr::relax;
 use std::{cell::RefCell, rc::Rc};
 
 /// Time between beats while the app animates or waits for a frame: 60 Hz. The headless backend
 /// has no display to pace it; a window system's `FrameReady` takes this place.
 pub(crate) const BEAT: std::time::Duration = std::time::Duration::from_nanos(16_666_667);
-/// Frames a session keeps in flight on the GPU at once before a beat waits for the oldest
-/// to complete (`FrameDone`), on every path that beats (`Cx::hal_frames_room`): the one bound
-/// that keeps a producer from running ahead of the GPU. The wait is the pump's (`PumpWait::Gpu`),
-/// never a submit's: the backend records a beat's batches without waiting for room.
-const FRAMES_IN_FLIGHT: usize = 2;
 /// Backstop for an in-flight frame whose `FrameDone` has not arrived after this long: the
 /// stalled serial is logged and retired so the event loop never freezes permanently.
 const FRAME_STALL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -96,7 +92,7 @@ enum ArenaResize {
 /// `MAKEPAD_PAINT_INTERVAL` (seconds): a process whose windows are hidden
 /// (`MAKEPAD_HIDE_WINDOWS`) and draw offscreen work only (a batch renderer:
 /// Stage's export parts) beats at this interval instead of 60 times a second,
-/// as fast as the GPU completes frames ([`FRAMES_IN_FLIGHT`] bound the
+/// as fast as the GPU completes frames (`Cx::hal_frames_in_flight` bound the
 /// beats ahead of it). Ignored for windows on a display, which pace on it.
 fn batch_interval() -> Option<std::time::Duration> {
     static INTERVAL: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
@@ -188,6 +184,12 @@ impl Cx {
             self.enable_pick_variants();
         }
         self.hal.frames.open(info.session, info);
+        // MakepadOS delivers controllers to attached and app-owned sessions.
+        // Desktop embedders continue to manage their own controller subscriptions.
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+        if cfg!(makepad_os) || !self.hal.externally_driven {
+            self.hal.frames.w.game_out(0, makepad_hal::media::game_op::ENABLE, 0, 0, 0, 0, &[]);
+        }
         self.register_async_load_probe("glyph", Cx::hal_glyph_loads);
         self.hal.events = Some(EventStore::new(info.session, 512, self.hal.event_arena.room()));
         super::register_wake_session(info.session);
@@ -201,6 +203,7 @@ impl Cx {
         self.gpu_info.float16_blend_targets = supports(makepad_hal::format::RGBA16F);
         self.gpu_info.mixed_output_passes = info.backend != makepad_hal::backend_id::VULKAN
             || info.flags & info_flags::MIXED_OUTPUT_PASSES != 0;
+        self.gpu_info.prefer_sdf_text = info.flags & info_flags::PREFER_SDF_TEXT != 0;
         self.gpu_info.volume = Some(crate::texture::VolumeCaps {
             max_dimension: info.max_volume_dimension,
             r8_unorm: info.volume_formats & (1 << makepad_hal::format::R8) != 0,
@@ -225,10 +228,18 @@ impl Cx {
             makepad_hal::device_kind::INTEGRATED | makepad_hal::device_kind::SOFTWARE | makepad_hal::device_kind::VIRTUAL => Some(false),
             _ => None,
         };
+        self.gpu_info.device_kind = match info.device_kind {
+            makepad_hal::device_kind::INTEGRATED => crate::gpu_info::GpuDeviceKind::Integrated,
+            makepad_hal::device_kind::DISCRETE => crate::gpu_info::GpuDeviceKind::Discrete,
+            makepad_hal::device_kind::VIRTUAL => crate::gpu_info::GpuDeviceKind::Virtual,
+            makepad_hal::device_kind::SOFTWARE => crate::gpu_info::GpuDeviceKind::Software,
+            _ => crate::gpu_info::GpuDeviceKind::Unknown,
+        };
         crate::gpu_info::set_max_gpu_buffer_bytes(info.max_buffer);
         crate::gpu_info::set_gpu_working_set_bytes(info.working_set);
+        self.gpu_info.classify(crate::gpu_info::gpu_working_set_bytes());
         if info.working_set != 0 {
-            self.gpu_admission.set_device_bytes(info.working_set);
+            self.gpu_admission.follow_hardware(&self.hardware_budgets());
             let envelope = crate::retained_instances::retained_device_envelope(
                 info.working_set,
                 info.working_set,
@@ -356,7 +367,7 @@ impl Cx {
         let (dry, beats, live_edits, patches, events) = self.first_draw.counts();
         let state = format!(
             "no window painted: redraw {} dirty {} next {} draws {} hosted {} clock {} lost {}; windows {} ready {} paused {} shown {}; LiveEdit {} patch {}",
-            b(self.need_redrawing()), b(self.any_passes_dirty()), b(!self.new_next_frames.is_empty()), b(self.app_draws_now()),
+            b(self.need_redrawing()), b(self.any_passes_dirty()), b(self.has_pending_next_frames()), b(self.app_draws_now()),
             b(self.hal.hosted.is_some()), b(display_clock), b(self.hal.device_lost), ids.len(), ready, paused, shown, live_edits, patches,
         );
         // (the events first: the state's mark has the recording written)
@@ -374,7 +385,7 @@ impl Cx {
     /// (`hal_frame_work`) and for NextFrame requests to dispatch.
     pub(super) fn hal_has_work(&self) -> bool {
         self.hal_frame_work()
-            || (!self.frames_held() && !self.new_next_frames.is_empty() && !crate::remote::app_clock::enabled())
+            || (!self.frames_held() && self.has_pending_next_frames() && !crate::remote::app_clock::enabled())
     }
 
     /// The work a beat has for a frame, NextFrame requests aside: those ask for a beat, which
@@ -486,6 +497,9 @@ impl Cx {
         if crate::app_main::is_window_manager() {
             windows |= open_flags::WINDOW_MANAGER;
         }
+        if crate::background_launch::background_launch_allowed() {
+            windows |= open_flags::BACKGROUND_LAUNCH;
+        }
         let req = OpenReq::from_env(app_key(), windows, dpi_hint);
         let mut info = hal_open(&req);
         // a service (it outlives the window manager) never depends on a desktop session: with
@@ -500,9 +514,6 @@ impl Cx {
             return;
         }
         self.hal_init_session(info);
-        // Controllers wake the pump. Linux hosted apps own an evdev reader too.
-        #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
-        self.hal.frames.w.game_out(0, makepad_hal::media::game_op::ENABLE, 0, 0, 0, 0, &[]);
         let display_clock = info.flags & info_flags::DISPLAY_CLOCK != 0;
         // a batch renderer beats as the GPU completes frames, not 60 times a second
         let batch = batch_interval().filter(|_| !display_clock && !hosted);
@@ -554,7 +565,7 @@ impl Cx {
                 }
             } else if let Some(wait) = self.hal_frames_wait_ns() {
                 gpu_wait = true;
-                // When `FRAMES_IN_FLIGHT` frames are already on the GPU, the pump waits for the
+                // When `hal_frames_in_flight` frames are already on the GPU, the pump waits for the
                 // oldest fence's `FrameDone` before starting another beat, bounded by `FRAME_STALL`.
                 makepad_hal::profile::count("beat waited: frames on the GPU");
                 wait
@@ -724,8 +735,13 @@ impl Cx {
                     self.hal.frames.w.frame_request(hal_window_id(id));
                 }
                 reasked = asked && requested.is_some();
-                requested = Some(std::time::Instant::now());
-                if asked { loop_watch::requested(requested.unwrap()); }
+                // only a request made waits out REREQUEST: a window that gets ready after a turn
+                // that had none to ask is asked on the turn its readiness wakes
+                if asked {
+                    let now = std::time::Instant::now();
+                    requested = Some(now);
+                    loop_watch::requested(now);
+                }
             }
             self.hal_run_tasks();
             self.hal_submit_batch();
@@ -733,14 +749,14 @@ impl Cx {
             self.first_draw_round(display_clock, reasked);
             // what this turn leaves the loop waiting for, read by `loop` without the UI thread
             loop_watch::publish(display_clock && self.hal_has_work(), self.hal.beat,
-                self.hal.in_flight.len(), self.hal.in_flight.front().map(|&(_, at)| at), FRAMES_IN_FLIGHT);
+                self.hal.in_flight.len(), self.hal.in_flight.front().map(|&(_, at)| at), self.hal_frames_in_flight());
             #[cfg(target_os = "android")]
             if let Some(hint) = performance_hint.as_mut() {
                 hint.finish_frame(self.repaint_id);
             }
         }
         GLOBAL_UI_PROGRESS.set_hold(hold::GPU_FLIGHT, false);
-        loop_watch::publish(false, false, 0, None, FRAMES_IN_FLIGHT);
+        loop_watch::publish(false, false, 0, None, self.hal_frames_in_flight());
         // the session ends: Quit in the last batch makes the HAL free what it owns (textures,
         // buffers, pipelines, windows)
         self.hal.frames.w.quit();
@@ -925,6 +941,8 @@ impl Cx {
     /// ops served): `None` when the app quits, else whether the app heard
     /// `Event::DrawShadersReady` in it. Never a partial first frame: the frame goes on only once
     /// nothing it draws is pending, and a drawing that may hold a fallback is drawn again.
+    // A slow launch finds its pipelines ready by the first frame, a fast one often does not.
+    #[relax(keep_reachable)]
     pub(crate) fn first_frame_pipeline_wait(&mut self, end: std::time::Instant, mut turn: impl FnMut(&mut Cx, u64) -> Option<bool>) -> PipelineHold {
         let mut redraw = false;
         loop {
@@ -1021,8 +1039,17 @@ impl Cx {
         }
     }
 
+    /// Frames this session keeps in flight on the GPU at once before a beat waits for the oldest
+    /// to complete (`FrameDone`), on every path that beats (`Cx::hal_frames_room`): the one bound
+    /// that keeps a producer from running ahead of the GPU, as deep as the backend's swapchain
+    /// queues (`HalInfo::frames_in_flight`). The wait is the pump's (`PumpWait::Gpu`), never a
+    /// submit's: the backend records a beat's batches without waiting for room.
+    pub(super) fn hal_frames_in_flight(&self) -> usize {
+        self.hal.info.map_or(2, |info| info.frames_in_flight())
+    }
+
     /// Retires the beats whose frames the GPU completed (and, past `FRAME_STALL`, a stalled
-    /// oldest one) and says whether another beat may start: fewer than `FRAMES_IN_FLIGHT` of
+    /// oldest one) and says whether another beat may start: fewer than `hal_frames_in_flight` of
     /// them on the GPU. Every path that beats asks first (the loop's display or clock beat, a
     /// host's Tick, a hosted XR frame, an externally driven turn), so a producer is held in its
     /// pump, not in a submit.
@@ -1032,15 +1059,16 @@ impl Cx {
             return true;
         }
         let completed = self.frame_completed_serial();
+        let depth = self.hal_frames_in_flight();
         let in_flight = &mut self.hal.in_flight;
         while in_flight.front().is_some_and(|&(s, _)| completed >= s) {
             in_flight.pop_front();
         }
-        while in_flight.len() >= FRAMES_IN_FLIGHT && in_flight.front().is_some_and(|&(_, at)| at.elapsed() >= FRAME_STALL) {
+        while in_flight.len() >= depth && in_flight.front().is_some_and(|&(_, at)| at.elapsed() >= FRAME_STALL) {
             let (serial, _) = in_flight.pop_front().unwrap();
             crate::warning!("hal: frame serial {serial} did not complete within {:?}; retiring stalled in-flight slot", FRAME_STALL);
         }
-        in_flight.len() < FRAMES_IN_FLIGHT
+        in_flight.len() < depth
     }
 
     /// With no room for another beat (`hal_frames_room`): how long the pump may wait for the
@@ -1085,7 +1113,7 @@ impl Cx {
             let count = makepad_hal::profile::count;
             if self.any_passes_dirty() { count("beat: dirty pass"); }
             if self.need_redrawing() { count("beat: redraw"); }
-            if !self.new_next_frames.is_empty() { count("beat: next frame"); }
+            if self.has_pending_next_frames() { count("beat: next frame"); }
             if self.demo_time_repaint { count("beat: demo repaint"); }
             if self.pending_script_reapply || self.pending_live_edit_request || self.has_pending_live_edit_reload() { count("beat: live edit"); }
             if !self.screenshot_requests.is_empty() { count("beat: screenshot"); }
@@ -1224,11 +1252,11 @@ impl Cx {
         let draw_start = makepad_hal::profile::on().then(makepad_hal::clock_ns);
         let next_start = makepad_hal::clock_ns();
         self.hal.beat_phases[0][1] = next_start;
-        if !self.new_next_frames.is_empty() {
+        if self.has_pending_next_frames() {
             self.hal.frame_trace.next_frame(time_now);
             self.call_next_frame_event(time_now);
             // the frame saw this beat's game input taps (held for it); later frames see them released
-            #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os))))]
+            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
             self.hal.game.frame_end();
             self.hal.beat_phases[1] = [next_start, makepad_hal::clock_ns()];
         }

@@ -3,9 +3,11 @@
 use super::{shell::{lock, AndroidParams, Shared}, state::{self, Pointer}, surface::Window};
 use crate::{backend::exec::OsCmd, buffers::Wire, clipboard::ClipboardData, clock_ns, input, lifecycle};
 use makepad_jni_sys::{registration as reg, *};
-use std::{ffi::{c_long, c_void, CStr}, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Mutex, OnceLock}, time::Duration};
+use std::{ffi::{c_long, c_void, CStr}, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Condvar, Mutex, OnceLock}, time::Duration};
 
 static ACTIVITY: Mutex<usize> = Mutex::new(0);
+/// Signalled when `create` stores an Activity in `ACTIVITY`.
+static ACTIVITY_CREATED: Condvar = Condvar::new();
 static VM: AtomicUsize = AtomicUsize::new(0);
 static CHOREOGRAPHER: AtomicUsize = AtomicUsize::new(0);
 static FRAME_POSTED: AtomicBool = AtomicBool::new(false);
@@ -215,6 +217,19 @@ unsafe fn void(env: *mut JNIEnv, object: jobject, name: &CStr, sig: &CStr, args:
 /// The app's Android state, which gets each new Activity (a global reference it keeps). The host
 /// sets it before the first Activity exists.
 pub(super) static ACTIVITY_READY: std::sync::OnceLock<unsafe fn(jobject)> = std::sync::OnceLock::new();
+/// The app's process start, given the application Context: whichever component Android started
+/// first (the Activity, a receiver, a job) calls it. Unset under a host, where it does nothing.
+pub(super) static PROCESS_START: std::sync::OnceLock<unsafe fn(*mut JNIEnv, jobject)> = std::sync::OnceLock::new();
+unsafe extern "system" fn process_start(env: *mut JNIEnv, _: jclass, context: jobject) {
+    if let Some(start) = PROCESS_START.get() {
+        // SAFETY: ART calls this native with the calling thread's live `env` and a local reference
+        // to the application Context, which is what `start` asks for
+        // a panic must not unwind into the Java frame that called us
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(env, context))).is_err() {
+            eprintln!("[hal-android] the process start panicked");
+        }
+    }
+}
 unsafe extern "system" fn create(env: *mut JNIEnv, _: jclass, activity: jobject) {
     let mut vm = std::ptr::null_mut();
     ((**env).GetJavaVM.unwrap())(env, &mut vm);
@@ -222,6 +237,7 @@ unsafe extern "system" fn create(env: *mut JNIEnv, _: jclass, activity: jobject)
     let new = ((**env).NewGlobalRef.unwrap())(env, activity);
     if new.is_null() { return; }
     let old = std::mem::replace(&mut *lock(&ACTIVITY), new as usize);
+    ACTIVITY_CREATED.notify_all();
     if old != 0 { ((**env).DeleteGlobalRef.unwrap())(env, old as _); }
     if let Some(ready) = ACTIVITY_READY.get() { ready(((**env).NewGlobalRef.unwrap())(env, activity)); }
     emit_lifecycle(lifecycle::FOREGROUND);
@@ -462,6 +478,14 @@ unsafe extern "system" fn clipboard_paste(env: *mut JNIEnv, _: jclass, content: 
     let text = reg::string(env, content);
     if !text.is_empty() { Shared::global().emit(clock_ns(), |q, id| q.text(id, input::text::PASTE, text.as_bytes(), 0)); }
 }
+/// What a VIEW or SEND intent asks the app to open (`deliverAppOpenIntent`): a `file:` URI's
+/// path, else the URI or the shared text. `AppOpen` has no word for the intent that started the app.
+unsafe extern "system" fn app_open(env: *mut JNIEnv, _: jclass, item: jstring, is_path: jboolean, _at_launch: jboolean) {
+    // SAFETY: the JVM calls this with its live `env` and a local String reference; `reg::string` reads
+    // a null one as empty and copies the text out within its length.
+    let kind = if is_path != 0 { input::drag_item::FILE } else { input::drag_item::STRING };
+    Shared::global().app_open(kind, reg::string(env, item));
+}
 
 /// The config of the soft keyboard last asked for, while it is up: a focused text input re-sends
 /// its show on every draw, and each one reaches Android's IME tracker (a show/cancel loop).
@@ -528,6 +552,36 @@ pub(super) fn with_activity<R>(f: impl FnOnce(*mut JNIEnv, jobject) -> R) -> Opt
         };
         out
     }).flatten()
+}
+
+/// Runs `f` with a JNI environment and the Activity, waiting until `create` stored one (a process a
+/// background component started has none until the person opens the app). `None`: no JNI
+/// environment for this thread ([`on_java`] failed), which waiting does not change.
+pub(super) fn when_activity<R>(f: impl FnOnce(*mut JNIEnv, jobject) -> R) -> Option<R> {
+    let mut f = Some(f);
+    loop {
+        {
+            let mut activity = lock(&ACTIVITY);
+            while *activity == 0 {
+                activity = ACTIVITY_CREATED.wait(activity).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        // `Some(None)`: the Activity was destroyed between the wait and the call; wait for the next
+        // SAFETY: `env` is this JNI thread's own; the `ACTIVITY` lock is held until the local
+        // reference exists, so `create`/`destroy` cannot delete the global one under it, and the
+        // local one keeps the Activity alive through `f` and is deleted once
+        let ran = on_java(|env| unsafe {
+            let global = lock(&ACTIVITY);
+            if *global == 0 { return None; }
+            let f = f.take()?;
+            let activity = ((**env).NewLocalRef.unwrap())(env, *global as _);
+            drop(global);
+            let r = f(env, activity);
+            ((**env).DeleteLocalRef.unwrap())(env, activity);
+            Some(r)
+        })?;
+        if ran.is_some() { return ran; }
+    }
 }
 
 /// Ends the process once the app returned. If an Activity was destroyed since the app started (`destroyed`
@@ -775,6 +829,8 @@ pub unsafe fn register_natives(env: *mut JNIEnv, class: jclass) -> Result<Vec<St
 /// Names and ABI checks, never a second source of Java's reflected registration descriptors.
 pub fn native_methods() -> Vec<(&'static str, &'static str, *mut c_void)> {
     let mut methods = vec![
+        // SAFETY: `process_start` has the JNI signature of a static `(Context)V` native
+        ("onProcessStart", "(Landroid/content/Context;)V", process_start as *mut c_void),
         ("activityOnCreate", "(Ljava/lang/Object;)V", create as *mut c_void),
         ("activityOnStart", "()V", start as *mut c_void),
         ("activityOnResume", "()V", resume as *mut c_void),
@@ -807,6 +863,7 @@ pub fn native_methods() -> Vec<(&'static str, &'static str, *mut c_void)> {
         ("onSelectionHandleDrag", "(IIFFJ)V", selection_handle as *mut c_void),
         ("onClipboardAction", "(Ljava/lang/String;)V", clipboard_action as *mut c_void),
         ("onClipboardPaste", "(Ljava/lang/String;)V", clipboard_paste as *mut c_void),
+        ("onAppOpen", "(Ljava/lang/String;ZZ)V", app_open as *mut c_void),
     ];
     methods.extend(super::a11y::native_methods());
     methods

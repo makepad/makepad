@@ -171,6 +171,11 @@ pub enum Event {
     ///
     /// [`onPause`]: https://developer.android.com/reference/android/app/Activity#onPause()
     Pause,
+    /// The app became the one the person works in (`true`) or stopped being it (`false`), as
+    /// [`Cx::is_app_active`](crate::cx::Cx::is_app_active) now reads: on a desktop when one of
+    /// its windows has the focus (focus moving between its own windows is no change), on
+    /// Android and iOS while it is resumed with its window focused.
+    AppActiveChanged(bool),
 
     Draw(DrawEvent),
     LiveEdit,
@@ -307,6 +312,10 @@ pub enum Event {
     /// Acceptance/error from a queued direct-display control request.
     #[cfg(target_os = "linux")]
     LinuxDisplayResult(crate::linux_display::LinuxDisplayResultEvent),
+    /// The direct displays' inventory changed (`Cx::linux_display_snapshot`): a monitor came
+    /// or went, its modes were read, or a mode, arrangement or pacing took.
+    #[cfg(target_os = "linux")]
+    LinuxDisplays,
     TextRangeReplace(TextRangeReplaceEvent),
     TextCopy(TextClipboardEvent),
     TextCut(TextClipboardEvent),
@@ -400,6 +409,10 @@ pub enum Event {
     /// Bytes from the page that hosts this web app, on one of its channels (see
     /// [`WebHostBytesEvent`]). Web only: a peer-shipped app's `hostBridge`.
     WebHostBytes(WebHostBytesEvent),
+    /// The mouse pointer lock (`Cx::lock_mouse_pointer`) started or ended; `true` while locked.
+    /// A platform that can end the lock on its own (the web browser on Esc or focus loss) emits
+    /// it, and a refused request arrives as `false`. Other platforms never emit it.
+    MousePointerLockChanged(bool),
 
     #[cfg(target_arch = "wasm32")]
     ToWasmMsg(ToWasmMsgEvent),
@@ -445,6 +458,7 @@ impl Event {
 
             5 => "Resume",
             6 => "Pause",
+            106 => "AppActiveChanged",
 
             7 => "Draw",
             8 => "LiveEdit",
@@ -488,6 +502,8 @@ impl Event {
             34 => "TextInput",
             85 => "Clipboard",
             86 => "LinuxDisplayResult",
+            104 => "LinuxDisplays",
+            105 => "MousePointerLockChanged",
             35 => "TextRangeReplace",
             36 => "TextCopy",
             37 => "TextCut",
@@ -565,6 +581,7 @@ impl Event {
 
             Self::Resume => 5,
             Self::Pause => 6,
+            Self::AppActiveChanged(_) => 106,
 
             Self::Draw(_) => 7,
             Self::LiveEdit => 8,
@@ -610,6 +627,9 @@ impl Event {
             Self::Clipboard(_) => 85,
             #[cfg(target_os = "linux")]
             Self::LinuxDisplayResult(_) => 86,
+            #[cfg(target_os = "linux")]
+            Self::LinuxDisplays => 104,
+            Self::MousePointerLockChanged(_) => 105,
             Self::TextRangeReplace(_) => 35,
             Self::TextCopy(_) => 36,
             Self::TextCut(_) => 37,

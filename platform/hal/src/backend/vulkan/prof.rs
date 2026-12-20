@@ -94,15 +94,15 @@ impl BatchProf {
 }
 
 /// A pass's attachments for the GPU profiler: "bgra8 clear/store, depth32f load/store", and the
-/// bytes they load and store (every Vulkan attachment here is stored).
-pub(super) fn describe_attachments(pass: &Pass, colors: &[(usize, u32)], depth: Option<u32>, pixels: u64) -> (String, u64) {
+/// bytes they load and store (every Vulkan attachment here is stored). `colors`: each colour
+/// attachment's `pass_load` and format.
+pub(super) fn describe_attachments(pass: &Pass, colors: &[(u8, u32)], depth: Option<u32>, pixels: u64) -> (String, u64) {
     let load_name = |l: u8| match l { pass_load::LOAD => "load", pass_load::CLEAR => "clear", _ => "dontcare" };
     let mut parts = Vec::new();
     let mut bytes = 0u64;
-    for (i, f) in colors {
-        let load = pass.load[*i];
-        bytes += pixels * format::texel_bytes(*f) * ((load == pass_load::LOAD) as u64 + 1);
-        parts.push(format!("{} {}/store", format::name(*f).to_lowercase(), load_name(load)));
+    for &(load, f) in colors {
+        bytes += pixels * format::texel_bytes(f) * ((load == pass_load::LOAD) as u64 + 1);
+        parts.push(format!("{} {}/store", format::name(f).to_lowercase(), load_name(load)));
     }
     if let Some(f) = depth {
         let load = pass.load[4];

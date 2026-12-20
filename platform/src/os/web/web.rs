@@ -34,6 +34,10 @@ use {
     },
 };
 
+/// The most cores a phone-class browser sizes from: its many slow cores share a tab heap of
+/// `PHONE_WEB_MEMORY_BUDGET_BYTES`, where each web worker costs an isolate and a wasm stack.
+const PHONE_WEB_CPU_CORES: usize = 3;
+
 impl Cx {
     pub(crate) fn poll_texture_readbacks(&mut self) {
         if !self.textures.1.readbacks.slots.is_empty() {
@@ -312,6 +316,7 @@ impl Cx {
         let mut network_responses = Vec::new();
         let mut storage_responses = Vec::new();
         self.os.from_wasm = Some(FromWasmMsg::new());
+        self.os.window_gpu_time.begin_turn();
         let mut to_wasm = to_wasm_msg.as_ref();
         let mut is_animation_frame = None;
         while !to_wasm.was_last_block() {
@@ -324,7 +329,8 @@ impl Cx {
                     self.set_web_a11y_enabled(tw.a11y_enabled);
                     #[cfg(target_feature = "atomics")]
                     crate::web_alloc::prefill_main_thread_cache();
-                    self.cpu_cores = (tw.cpu_cores as usize).max(1);
+                    let cores = (tw.cpu_cores as usize).max(1);
+                    self.cpu_cores = if tw.browser_info.is_phone { cores.min(PHONE_WEB_CPU_CORES) } else { cores };
                     // A browser may accept a 4 GiB wasm maximum, but elastic
                     // caches must still target the 1 GiB deployment class; a
                     // phone gets the fixed phone budget regardless of what the
@@ -336,7 +342,8 @@ impl Cx {
                             .saturating_mul(64 * 1024)
                             .clamp(64 * 1024 * 1024, 1024 * 1024 * 1024)
                     };
-                    crate::thread::set_web_available_parallelism(self.cpu_cores);
+                    // Before anything sizes from them: the budget and the pool (`Event::Startup`).
+                    makepad_cpu_budget::set_web_machine_cores(self.cpu_cores);
                     let max_block = if tw.gpu_info.max_uniform_block_size == 0 {
                         65_536
                     } else {
@@ -344,7 +351,34 @@ impl Cx {
                     };
                     self.os.uniforms.configure(tw.gpu_info.uniform_buffer_offset_alignment, max_block);
                     self.gpu_info.float_color_targets = tw.gpu_info.float_color_targets;
+                    self.gpu_info.float16_blend_targets = tw.gpu_info.float16_blend_targets;
                     self.gpu_info.max_texture_size = tw.gpu_info.max_texture_size as usize;
+                    self.gpu_info.max_renderbuffer_size = tw.gpu_info.max_renderbuffer_size as usize;
+                    self.gpu_info.unmasked_gpu = tw.gpu_info.unmasked_gpu;
+                    let backend = tw.gpu_info.backend();
+                    if backend.is_none() {
+                        crate::error!("the page draws with GPU backend '{}', which this build does not know: compiling for WebGL2", tw.gpu_info.backend);
+                    }
+                    self.os.gpu_backend = backend.unwrap_or_default();
+                    self.os.gpu_caps = tw.gpu_info.caps();
+                    self.gpu_backend().publish_web();
+                    let webgpu = self.os.gpu_backend == WebGpuBackend::WebGpu;
+                    self.gpu_info.mixed_output_passes = webgpu;
+                    // Compressed and volume textures upload to WebGPU only (web_gl.rs).
+                    self.gpu_info.texture_bc7 = webgpu && tw.gpu_info.texture_bc7;
+                    self.gpu_info.texture_astc4x4 = webgpu && tw.gpu_info.texture_astc4x4;
+                    let volumes = webgpu && tw.gpu_info.max_texture_3d_size > 0;
+                    self.gpu_info.volume = Some(crate::texture::VolumeCaps {
+                        max_dimension: if volumes { tw.gpu_info.max_texture_3d_size } else { 0 },
+                        r8_unorm: volumes,
+                        rgba8_unorm: volumes,
+                    });
+                    // The page reads `wasm_gpu_backends` and starts WebGL2 for a build whose
+                    // packs are not all WGSL; a host that does not ask says WebGPU here.
+                    #[cfg(makepad_precompiled_shaders)]
+                    if self.os.gpu_backend == WebGpuBackend::WebGpu && !self.draw_shaders.packs.has_wgsl() {
+                        crate::error!("this build's shader pack has no WGSL for some shaders and it has no shader compiler: a WebGPU page does not draw them (its host did not read wasm_gpu_backends; load it with ?backend=webgl2)");
+                    }
                     self.gpu_info.init_from_info(
                         tw.gpu_info.min_uniform_vectors,
                         tw.gpu_info.vendor,
@@ -420,7 +454,7 @@ impl Cx {
                         self.os.animation_frame_ticks.pause();
                     }
                     self.os.animation_frame_ticks.tick(tw.time);
-                    if self.new_next_frames.len() != 0 {
+                    if self.has_pending_next_frames() {
                         self.call_next_frame_event(tw.time);
                     }
                 }
@@ -545,6 +579,7 @@ impl Cx {
 
                 live_id!(ToWasmGpuFrameTimes) => {
                     let tw = ToWasmGpuFrameTimes::read_to_wasm(&mut to_wasm);
+                    self.os.window_gpu_time.completed(&tw.times);
                     for (start, ms) in tw.starts.iter().zip(&tw.times) {
                         self.os.gpu_timer_frame += 1;
                         let frame = self.os.gpu_timer_frame;
@@ -1072,6 +1107,10 @@ impl Cx {
                         bytes: tw.bytes.into_vec_u8(),
                     }));
                 }
+                live_id!(ToWasmPointerLockChanged) => {
+                    let tw = ToWasmPointerLockChanged::read_to_wasm(&mut to_wasm);
+                    self.call_event_handler(&Event::MousePointerLockChanged(tw.locked));
+                }
                 live_id!(ToWasmPeerResourceMode) => {
                     let tw = ToWasmPeerResourceMode::read_to_wasm(&mut to_wasm);
                     self.os.offline_resources_only = tw.offline_only;
@@ -1134,7 +1173,7 @@ impl Cx {
             // draw was refused from then on). Once before the repaint, so this
             // frame's collection sees the last completion, and once after, so
             // this frame's fence is issued at once.
-            let timing = crate::gpu_frame_timer::enabled();
+            let timing = self.os.window_gpu_time.requested.get() || crate::gpu_frame_timer::enabled();
             if timing != self.os.gpu_timer_on {
                 self.os.gpu_timer_on = timing;
                 self.os.from_wasm(FromWasmGpuFrameTimer { on: timing });
@@ -1176,13 +1215,15 @@ impl Cx {
             self.os.from_wasm(FromWasmKeyFocusTakesText { takes_text });
         }
         self.handle_media_signals();
-        // Non-animation events can also drop the last owning handles. This is
-        // a cheap empty-queue check and bounded when work is pending.
-        self.retire_webgl_resources();
+        // Animation frames already retired before repaint. Their uploads still
+        // borrow CPU texture data until JS consumes this batch.
+        if is_animation_frame.is_none() {
+            self.retire_webgl_resources();
+        }
 
         let wants_animation_frame = self.any_passes_dirty()
             || self.need_redrawing()
-            || self.new_next_frames.len() != 0
+            || self.has_pending_next_frames()
             || self.demo_time_repaint
             || self.has_pending_webgl_resource_retirements()
             || self.staged_uploads_pending();
@@ -1241,6 +1282,10 @@ impl Cx {
         if !self.os.uniforms.is_empty() {
             let data = WasmPtrU8::new(self.os.uniforms.as_bytes());
             self.os.from_wasm(FromWasmUploadUniformStream { data });
+        }
+        if self.os.pre_pass_uploads.data_len() > 1 {
+            self.os.flush_pre_pass_uploads();
+            self.os.from_wasm(FromWasmFlushInstanceUploads {});
         }
         self.os.from_wasm.as_mut().unwrap().append_from(&self.os.frame_cmds);
         self.os.frame_cmds.clear();
@@ -1331,6 +1376,9 @@ impl Cx {
                     window.popup_size = Some(size);
                     window.popup_grab_keyboard = grab_keyboard;
                     window.is_created = true;
+                }
+                CxOsOp::LockMousePointer(lock) => {
+                    self.os.from_wasm(FromWasmLockMousePointer { lock });
                 }
                 CxOsOp::FullscreenWindow(_window_id) => {
                     self.os.from_wasm(FromWasmFullScreen {});
@@ -1806,6 +1854,7 @@ impl CxOsApi for Cx {
             ToWasmInit::to_js_code(),
             ToWasmA11yState::to_js_code(),
             ToWasmHostBytes::to_js_code(),
+            ToWasmPointerLockChanged::to_js_code(),
             ToWasmProvideDependency::to_js_code(),
             ToWasmPeerResourceMode::to_js_code(),
             ToWasmA11yAction::to_js_code(),
@@ -1877,6 +1926,7 @@ impl CxOsApi for Cx {
             FromWasmStopTimer::to_js_code(),
             FromWasmFullScreen::to_js_code(),
             FromWasmNormalScreen::to_js_code(),
+            FromWasmLockMousePointer::to_js_code(),
             FromWasmRequestAnimationFrame::to_js_code(),
             FromWasmRequestAnimationFrameAt::to_js_code(),
             FromWasmSetDocumentTitle::to_js_code(),
@@ -1912,9 +1962,11 @@ impl CxOsApi for Cx {
             FromWasmXrStopPresenting::to_js_code(),
             FromWasmSpreadFirstDraws::to_js_code(),
             FromWasmCompileWebGLShader::to_js_code(),
+            FromWasmCompileWebGpuShader::to_js_code(),
             FromWasmAllocArrayBuffer::to_js_code(),
             FromWasmCreateInstanceSlab::to_js_code(),
             FromWasmWriteInstanceRegion::to_js_code(),
+            FromWasmFlushInstanceUploads::to_js_code(),
             FromWasmAllocIndexBuffer::to_js_code(),
             FromWasmAllocVao::to_js_code(),
             FromWasmFreeWebGLResources::to_js_code(),
@@ -1925,6 +1977,9 @@ impl CxOsApi for Cx {
             FromWasmAllocTextureImage2D_RGBAf32::to_js_code(),
             FromWasmAllocTextureCube_BGRAu8_32::to_js_code(),
             FromWasmAllocTextureArray_BGRAu8_32::to_js_code(),
+            FromWasmAllocTextureCompressed2D::to_js_code(),
+            FromWasmAllocTextureCompressedArray::to_js_code(),
+            FromWasmAllocTextureVolume::to_js_code(),
             FromWasmBeginRenderTexture::to_js_code(),
             FromWasmRequestRenderTextureCapture::to_js_code(),
             FromWasmBeginRenderCanvas::to_js_code(),
@@ -2036,6 +2091,7 @@ pub struct CxOs {
 
     pub from_wasm: Option<FromWasmMsg>,
     pub(crate) frame_cmds: FromWasmMsg,
+    pub(crate) pre_pass_uploads: FromWasmMsg,
     pub(crate) uniforms: UniformStream,
 
     pub(crate) vertex_buffers: usize,
@@ -2048,7 +2104,13 @@ pub struct CxOs {
     /// Of those, the ones linked and waiting for their first draw
     /// (`ToWasmWebGLShadersLinked`, first draws spread).
     pub(crate) webgl_shaders_waiting: usize,
-    /// The page measures frames' GPU time (`gpu_frame_timer` is on).
+    /// The API the page draws with (`ToWasmInit`): which shader language draw shaders compile to.
+    pub(crate) gpu_backend: WebGpuBackend,
+    pub(crate) gpu_caps: WebGpuCaps,
+    /// By draw shader index: the bindings of a WGSL draw shader (`WgslShaderLayout`).
+    pub(crate) wgsl_layouts: Vec<Option<super::web_gl::WgslShaderLayout>>,
+    pub(crate) window_gpu_time: crate::cx_api::WebWindowGpuTime,
+    /// The page measures frames for the window or the profiler.
     pub(crate) gpu_timer_on: bool,
     pub(crate) gpu_timer_frame: u64,
     pub(crate) completion_pending: u64,
@@ -2097,6 +2159,7 @@ impl Default for CxOs {
 
             from_wasm: Some(FromWasmMsg::new()),
             frame_cmds: FromWasmMsg::new(),
+            pre_pass_uploads: FromWasmMsg::new(),
             uniforms: UniformStream::new(256, 65_536),
 
             vertex_buffers: 0,
@@ -2104,6 +2167,10 @@ impl Default for CxOs {
             vaos: 0,
             webgl_shaders_pending: 0,
             webgl_shaders_waiting: 0,
+            gpu_backend: WebGpuBackend::default(),
+            gpu_caps: WebGpuCaps::default(),
+            wgsl_layouts: Vec::new(),
+            window_gpu_time: Default::default(),
             gpu_timer_on: false,
             gpu_timer_frame: 0,
             completion_pending: 0,
@@ -2165,6 +2232,20 @@ pub unsafe extern "C" fn wasm_get_js_message_bridge(cx_ptr: u32) -> u32 {
     out.push_str("}");
     msg.push_str(&out);
     msg.release_ownership()
+}
+
+/// The GPU APIs this build draws with, as `WebGpuBackend::bit`s: the page picks its API by them
+/// before it starts one (web.js `makepad_gpu_choice`), after `wasm_create_app` installed the
+/// embedded shader pack. Without a Cx (`cx_ptr` 0: a page that does not pass it) a build without
+/// the compiler says WebGL2 alone.
+///
+/// # Safety
+/// `cx_ptr` is 0 or the Cx `wasm_create_app` returned.
+#[export_name = "wasm_gpu_backends"]
+#[cfg(target_arch = "wasm32")]
+pub unsafe extern "C" fn wasm_gpu_backends(cx_ptr: u32) -> u32 {
+    let pack_has_wgsl = cx_ptr != 0 && (*(cx_ptr as *const Cx)).draw_shaders.packs.has_wgsl();
+    WebGpuBackend::drawable(cfg!(makepad_precompiled_shaders), pack_has_wgsl)
 }
 
 #[export_name = "wasm_check_signal"]

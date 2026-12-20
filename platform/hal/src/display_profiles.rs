@@ -23,7 +23,7 @@
 //! `screen` starts the next screen of the profile (left to right; `main` marks the main
 //! screen), `output` adds an output to it (`mode=` its mode, `optimise` the output the screen
 //! is optimised for), `off` lists an output that is not driven, `pace` is `auto`, `slowest`,
-//! `fastest` or `output <key>`. An output's key is its card's PCI address, its connector name
+//! `fastest` or `output <key>`. An output's key is its stable bus token, its connector name
 //! without the `cardN-` prefix and its monitor's fingerprint; a monitor that moved to another
 //! connector is still found by its fingerprint. Lines before the first `profile`, unknown
 //! keywords and malformed lines are skipped.
@@ -51,7 +51,7 @@ fn layout_path_from(pinned: Option<PathBuf>, config: Option<PathBuf>, home: Opti
     Some(root.join("makepad").join("wm").join("display-layout"))
 }
 
-/// One output across boots: the card's PCI address, the connector without its `cardN-`
+/// One output across boots: the PCI address or SoC bus token, the connector without its `cardN-`
 /// prefix, and the monitor's fingerprint.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OutputKey {
@@ -65,9 +65,11 @@ impl OutputKey {
     pub fn new(pci: &str, name: &str, fingerprint: u64) -> Self {
         Self { pci: pci.to_owned(), connector: connector_suffix(name).to_owned(), fingerprint }
     }
-    /// `None` when the output's card has no PCI address (it could never be found again).
+    /// A bus identifier occupies one word in the profile.
     pub fn of(output: &LinuxDisplayOutput) -> Option<Self> {
-        Some(Self::new(output.pci.as_deref()?, &output.name, output.fingerprint))
+        let bus = output.pci.as_deref()?;
+        if bus.is_empty() || bus.contains(char::is_whitespace) { return None; }
+        Some(Self::new(bus, &output.name, output.fingerprint))
     }
     fn text(&self) -> String {
         format!("{} {} {:016x}", self.pci, self.connector, self.fingerprint)
@@ -330,6 +332,32 @@ impl DisplayProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pci_soc_and_virtual_bus_tokens_restore_the_same_connector_and_mode() {
+        let mut output = LinuxDisplayOutput { name: "HDMI-A-1".into(), fingerprint: 42, ..Default::default() };
+        assert_eq!(OutputKey::of(&output), None);
+        for bus in ["", "soc:a b", "a\nb"] {
+            output.pci = Some(bus.into());
+            assert_eq!(OutputKey::of(&output), None);
+        }
+        for bus in ["0000:01:00.0", "soc:apple-dcp", "soc:rk3399-display", "soc:bcm2712-disp", "virtio:gpu0"] {
+            output.pci = Some(bus.into());
+            let key = OutputKey::of(&output).unwrap();
+            assert_eq!(key.text(), format!("{bus} HDMI-A-1 000000000000002a"));
+            let now = [(output.name.clone(), key)];
+            let settings = ProfileSettings {
+                arrangement: DisplayArrangement::extended(&[&output.name]),
+                modes: vec![(output.name.clone(), Some("3840x2160@120".into()))],
+                main: Some(output.name.clone()), pacing: DisplayPacing::Screen(output.name.clone()),
+            };
+            let mut profiles = DisplayProfiles::default();
+            profiles.set(DisplayProfile::capture(&settings, &now));
+            let restored = DisplayProfiles::parse(&profiles.text());
+            assert_eq!(restored, profiles);
+            assert_eq!(restored.find(&[42]).unwrap().resolve(&now), settings);
+        }
+    }
 
     #[test]
     fn the_layout_lives_in_the_window_managers_config_dir_unless_a_test_names_another() {

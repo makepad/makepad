@@ -177,8 +177,14 @@ pub fn normalize(ip: IpAddr) -> IpAddr {
 
 /// Signs a message with P-256/SHA-256 and returns the raw 64-byte signature.
 pub fn sign(key: &[u8; X963_KEY_LEN], msg: &[u8]) -> io::Result<[u8; 64]> {
-    let der = tls::sign_p256_sha256(key, msg)?;
-    tls::ecdsa_raw_from_der(&der).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ECDSA signature is not DER"))
+    // Fleet proofs require a fresh r even when signing the same timestamp.
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    { crate::p256_verify::sign_randomized(key[65..].try_into().unwrap(), msg) }
+    #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+    {
+        let der = tls::sign_p256_sha256(key, msg)?;
+        tls::ecdsa_raw_from_der(&der).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ECDSA signature is not DER"))
+    }
 }
 
 /// Verifies a raw P-256/SHA-256 signature with an uncompressed public point.

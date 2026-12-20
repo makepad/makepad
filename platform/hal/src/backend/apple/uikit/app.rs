@@ -11,6 +11,7 @@ use makepad_apple_sys::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -35,6 +36,26 @@ unsafe impl Encode for CAFrameRateRange {
 
 /// The system appearance as the main thread last read it: 0 unknown, 1 light, 2 dark.
 static APPEARANCE: AtomicU8 = AtomicU8::new(0);
+
+/// `UIApplicationStateBackground`.
+const UI_APPLICATION_STATE_BACKGROUND: i64 = 2;
+
+/// What runs in `application:willFinishLaunchingWithOptions:` ([`set_will_finish_launching`]).
+static WILL_FINISH_LAUNCHING: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `f` runs on the main thread in `application:willFinishLaunchingWithOptions:`, before UIKit
+/// hands the app its launch options (the app's once-per-process setup: what it registers there,
+/// a notification delegate, hears about the launch). Set before [`run_main_loop`]; the first
+/// setting stays.
+pub fn set_will_finish_launching(f: fn()) {
+    let _ = WILL_FINISH_LAUNCHING.set(f);
+}
+
+pub(super) fn will_finish_launching() {
+    if let Some(f) = WILL_FINISH_LAUNCHING.get() {
+        f();
+    }
+}
 
 /// Whether the system is in dark mode, as of the last look the main thread took (at launch and
 /// whenever the trait collection changed); `None` before the window system is up.
@@ -76,6 +97,9 @@ pub struct App {
     pub pulse: Cell<ObjcId>,
     /// the app is active (between `didBecomeActive` and `willResignActive`): the GPU may be used
     active: Cell<bool>,
+    /// the UIKit background task that keeps the process running while sessions handle the
+    /// background event, 0 when none
+    background_task: Cell<usize>,
 }
 
 /// SAFETY: the app is only ever touched on the main thread.
@@ -95,6 +119,7 @@ pub fn app() -> &'static App {
             root: Cell::new(nil),
             pulse: Cell::new(nil),
             active: Cell::new(false),
+            background_task: Cell::new(0),
         })
     })
     .0
@@ -298,8 +323,14 @@ impl App {
         let mut sids: Vec<u32> = self.live_windows().iter().map(|w| w.sid.get()).collect();
         sids.sort();
         sids.dedup();
+        // the OS may suspend or end the process once these callbacks return
+        let held = matches!(kind, lifecycle::BACKGROUND | lifecycle::DESTROYED);
         for sid in sids {
-            Shared::global().push(sid, |q| q.lifecycle(kind));
+            if held {
+                Shared::global().push_held(sid, kind);
+            } else {
+                Shared::global().push(sid, |q| q.lifecycle(kind));
+            }
         }
     }
 
@@ -314,29 +345,72 @@ impl App {
 
 /// `applicationWillEnterForeground:` and the others: `lifecycle::*`. The GPU may only be used
 /// while the app is active: windows that asked for a frame meanwhile get it on activation.
+/// Resigning active (Control Center, the app switcher, a call, a system alert) is no focus
+/// change: the windows keep the focus (`Win::focus`), so the key focus and the soft keyboard
+/// are where they were when the app comes back.
 pub(super) fn lifecycle(kind: u32) {
     let a = app();
     match kind {
         lifecycle::RESUME => {
             a.active.set(true);
             for win in a.live_windows() {
-                win.focus(true);
                 if win.want_frame.get() {
                     request_frame(win);
                 }
             }
         }
-        lifecycle::PAUSE => {
-            a.active.set(false);
-            for win in a.live_windows() {
-                win.focus(false);
-            }
-        }
+        lifecycle::PAUSE => a.active.set(false),
         // nothing draws in the background, so the Metal backend gives back what it can right away
         lifecycle::BACKGROUND => Shared::global().backgrounded.store(true, Ordering::Release),
         _ => {}
     }
     a.broadcast(kind);
+    match kind {
+        lifecycle::BACKGROUND => begin_background_task(),
+        // the session threads handle it; the main thread never waits on a hop to itself
+        lifecycle::DESTROYED => Shared::global().wait_handled(TERMINATE_WAIT),
+        _ => {}
+    }
+}
+
+/// How long the OS's terminate callback waits for the sessions to handle the destroyed event.
+const TERMINATE_WAIT: Duration = Duration::from_secs(4);
+
+/// Asks UIKit for time to let the sessions handle the background event.
+fn begin_background_task() {
+    let a = app();
+    if a.background_task.get() != 0 || !Shared::global().holding() {
+        return;
+    }
+    // SAFETY: main thread; the expiration handler is a block UIKit copies and calls on the main
+    // thread, and the identifier is the NSUInteger UIKit returns.
+    unsafe {
+        let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+        let expired = objc_block!(move || {
+            end_background_task(true);
+        });
+        let task: usize = msg_send![ui_app, beginBackgroundTaskWithExpirationHandler: &expired];
+        a.background_task.set(task);
+    }
+}
+
+/// Ends the background task once every held event is handled, or when UIKit says its time is up
+/// (`expired`), which also drops what was still held.
+pub(super) fn end_background_task(expired: bool) {
+    let a = app();
+    let task = a.background_task.get();
+    if task == 0 || (!expired && Shared::global().holding()) {
+        return;
+    }
+    if expired {
+        Shared::global().abandon_held();
+    }
+    a.background_task.set(0);
+    // SAFETY: main thread; `task` is the identifier `beginBackgroundTask` returned and is ended once.
+    unsafe {
+        let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+        let () = msg_send![ui_app, endBackgroundTask: task];
+    }
 }
 
 // ------------------------------------------------------------------ ops
@@ -375,14 +449,20 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
             let parent = if parent.is_none() { None } else { window_of(parent) };
             let win = Win::create(sid, id, kind, parent, geom);
             win.send_geom();
-            win.focus(a.active());
-            // the app is in the foreground while windows are made (a cold launch has no
-            // `willEnterForeground`), and UIKit may have announced the activation before the
-            // session had a window to hear it: the session's first window tells it
+            win.focus();
+            // a cold launch has no `willEnterForeground`, and UIKit may have announced the
+            // activation before the session had a window to hear it: the session's first window
+            // tells where the app is (in the background when the system launched it for work)
             if !win.popup && !a.live_windows().iter().any(|w| w.sid.get() == sid && !std::ptr::eq(*w, win)) {
                 let active = a.active();
+                // SAFETY: `command` runs on the main thread; `applicationState` returns an NSInteger
+                let state: i64 = unsafe {
+                    let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+                    msg_send![ui_app, applicationState]
+                };
+                let place = if state == UI_APPLICATION_STATE_BACKGROUND { lifecycle::BACKGROUND } else { lifecycle::FOREGROUND };
                 Shared::global().push(sid, |q| {
-                    q.lifecycle(lifecycle::FOREGROUND);
+                    q.lifecycle(place);
                     if active {
                         q.lifecycle(lifecycle::RESUME);
                     }
@@ -491,9 +571,12 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
         | OsCmd::WindowButtonsCenter { .. }
         | OsCmd::ChromelessWhenMax { .. }
         | OsCmd::Cursor { .. }
+        | OsCmd::CursorImage { .. }
+        | OsCmd::CursorMove { .. }
         | OsCmd::PointerLock { .. }
         | OsCmd::ShowInDock { .. }
         | OsCmd::ActivateApp
+        | OsCmd::ActivateWindow { .. }
         | OsCmd::BackUnhandled
         | OsCmd::AppIcon { .. }
         | OsCmd::MenuSet { .. }

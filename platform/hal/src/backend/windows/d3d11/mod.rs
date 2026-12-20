@@ -153,10 +153,11 @@ impl D3d11 {
             msaa: 1,
             dpi: shell.map_or_else(win32::system_dpi, |s| s.dpi()),
             // offscreen too: a badge layer is composed into the retained image's copy either way
-            flags: info_flags::GPU_TIMESTAMPS | info_flags::WINDOW_BADGES | info_flags::WINDOW_LAYERS | info_flags::COMPUTE | info_flags::DRAW_STORAGE_BUFFERS | info_flags::DEVICE_RESET,
+            flags: info_flags::GPU_TIMESTAMPS | info_flags::WINDOW_BADGES | info_flags::WINDOW_LAYERS | info_flags::COMPUTE | info_flags::DRAW_STORAGE_BUFFERS | info_flags::DEPTH_CLAMP | info_flags::DEVICE_RESET | info_flags::SHADER_CONST_TABLE,
             max_workgroup_size: [1024, 1024, 64],
             max_workgroup_invocations: 1024,
-            storage_formats: (0..format::COUNT).filter(|f| device::dxgi(*f).is_some_and(|fmt| unsafe { dev.device.CheckFormatSupport(fmt.resource) }.unwrap_or(0) & 0x02000000 != 0)).fold(0, |bits, f| bits | (1u64 << f)),
+            // SAFETY: a format query on the live device; a failed query is no support
+            storage_formats: format::all().filter(|f| device::dxgi(*f).is_some_and(|fmt| unsafe { dev.device.CheckFormatSupport(fmt.resource) }.unwrap_or(0) & 0x02000000 != 0)).fold(0, |bits, f| bits | (1u64 << f)),
             max_texture: 16384,
             max_window: [16384, 16384],
             max_buffer: (u32::MAX as u64) & !15,
@@ -240,7 +241,7 @@ impl D3d11 {
             if win32::log_enabled() {
                 eprintln!("[hal-d3d11] compiling `{}` ({} bytes of HLSL)", src.name, src.code.source.len());
             }
-            let program = pipeline::build(&dev, &src.code, src.desc, src.render_state, src.bindings.clone(), src.layout.clone(), src.storage.clone(), &src.name);
+            let program = pipeline::build(&dev, src);
             if win32::log_enabled() || t0.elapsed() > std::time::Duration::from_secs(2) {
                 eprintln!("[hal-d3d11] compiled `{}` in {:.0} ms", src.name, t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -774,26 +775,33 @@ impl Gpu for D3d11 {
         use makepad_windows_sys::Win32::Graphics::Direct3D11::D3D11_BOX;
         if p.extent[0] == 0 || p.extent[1] == 0 { return; }
         let (Some(st), Some(dt)) = (self.resolve(s, src), self.resolve(s, dst)) else { s.bad(); return };
-        if st.desc.format != dt.desc.format || p.src_mip >= st.desc.mips || p.dst_mip >= dt.desc.mips
+        if format::linear(st.desc.format) != format::linear(dt.desc.format) || p.src_mip >= st.desc.mips || p.dst_mip >= dt.desc.mips
             || p.src_layer >= st.desc.depth || p.dst_layer >= dt.desc.depth { s.bad(); return; }
+        // a depth-stencil copy is of whole subresources, which D3D11 takes without a box only
+        let depth = format::is_depth(st.desc.format);
+        if depth && (p.src_origin != [0; 3] || p.dst_origin != [0; 3] || st.desc.mip_size(p.src_mip) != [p.extent[0], p.extent[1]]
+            || dt.desc.mip_size(p.dst_mip) != [p.extent[0], p.extent[1]]) { s.bad(); return; }
         let bx = D3D11_BOX {
             left: p.src_origin[0], top: p.src_origin[1], front: 0,
             right: p.src_origin[0] + p.extent[0], bottom: p.src_origin[1] + p.extent[1], back: 1,
         };
+        // SAFETY: both resources are live textures of this device, the subresources were checked
+        // against their levels and layers above and the box against the source level by `exec`.
         unsafe {
             self.dev.ctx.CopySubresourceRegion(
                 dt.res.as_ID3D11Resource(), dt.sub(p.dst_mip, p.dst_layer),
                 p.dst_origin[0], p.dst_origin[1], 0,
                 st.res.as_ID3D11Resource(), st.sub(p.src_mip, p.src_layer),
-                Some(&bx),
+                if depth { None } else { Some(&bx) },
             );
         }
     }
     fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
         let Some(t) = self.resolve(s, id) else { s.bad(); return };
-        if t.desc.mips <= 1 || format::is_depth(t.desc.format) || format::is_block(t.desc.format) { return; }
+        if !t.desc.can_generate_mips() { return; }
         let shp = if t.desc.depth > 1 { resources::shape::ARRAY } else { resources::shape::TEX2D };
         if let Ok(view) = t.view(shp) {
+            // SAFETY: `view` is a live shader-resource view of a texture made with GENERATE_MIPS.
             unsafe { self.dev.ctx.GenerateMips(&view) };
         }
     }
@@ -802,7 +810,7 @@ impl Gpu for D3d11 {
             return PipeStatus::Failed("D3D11 takes the HLSL payload".into());
         }
         if blob.desc.compute.len != 0 { return self.create_compute(s, id, blob); }
-        let code = match HlslPipeline::decode(blob.code) {
+        let (code, stages) = match HlslPipeline::decode_with_dxbc(blob.code) {
             Ok(c) => c,
             Err(e) => return PipeStatus::Failed(e),
         };
@@ -810,6 +818,7 @@ impl Gpu for D3d11 {
             return failure;
         }
         let src = PipeSrc {
+            stages: stages.map(<[u8]>::to_vec),
             code,
             desc: blob.desc,
             render_state: blob.render_state,

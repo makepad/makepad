@@ -29,7 +29,7 @@ mod text;
 mod test_rotate;
 mod window;
 
-pub use app::{host_dark, run_main_loop, stop_main_loop};
+pub use app::{host_dark, run_main_loop, set_will_finish_launching, stop_main_loop};
 use super::shell::{lock, log_enabled, Op, Shared};
 
 /// What `super::shell` needs of UIKit.
@@ -47,6 +47,11 @@ pub(super) mod native {
 
     pub fn wake_event_loop() {
         super::app::wake_event_loop()
+    }
+
+    /// Every held lifecycle event was handled: the background task may end.
+    pub fn lifecycle_handled() {
+        super::app::run_on_main(|| super::app::end_background_task(false))
     }
 
     pub fn window_view(sid: u32, id: Id) -> Option<ObjcId> {

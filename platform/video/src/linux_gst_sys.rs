@@ -18,8 +18,25 @@
 
 #![allow(non_camel_case_types)]
 
+use crate::VideoFileError;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// A state change or drain without progress after this interval is a
+/// stalled codec. A drain resets the interval for each delivered sample.
+pub(crate) const CODEC_STALL: Duration = Duration::from_secs(2);
+
+/// VP8 has a dedicated packet API. It is not a file or tiled surface codec.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PacketCodec {
+    Stream(crate::StreamVideoCodec),
+    Vp8,
+}
+
+impl From<crate::StreamVideoCodec> for PacketCodec {
+    fn from(codec: crate::StreamVideoCodec) -> Self { Self::Stream(codec) }
+}
 
 pub type GstElement = c_void;
 pub type GstBus = c_void;
@@ -99,7 +116,8 @@ pub struct GValue {
     pub data: [u64; 2],
 }
 
-/// `G_TYPE_UINT`: fundamental type 7, shifted by `G_TYPE_FUNDAMENTAL_SHIFT`.
+/// GLib fundamental types shifted by G_TYPE_FUNDAMENTAL_SHIFT.
+const G_TYPE_INT: usize = 6 << 2;
 pub const G_TYPE_UINT: usize = 7 << 2;
 
 /// The head of `GParamSpec` (public struct): the class pointer every instance
@@ -292,6 +310,8 @@ gst_fns! {
     gst.gst_parse_launch: fn(*const c_char, *mut *mut GError) -> *mut GstElement;
     gst.gst_bin_get_by_name: fn(*mut GstElement, *const c_char) -> *mut GstElement;
     gst.gst_element_set_state: fn(*mut GstElement, c_uint) -> c_int;
+    gst.gst_event_new_flush_start: fn() -> *mut c_void;
+    gst.gst_element_send_event: fn(*mut GstElement, *mut c_void) -> c_int;
     gst.gst_element_set_locked_state: fn(*mut GstElement, c_int) -> c_int;
     gst.gst_element_get_state: fn(*mut GstElement, *mut c_uint, *mut c_uint, u64) -> c_int;
     gst.gst_element_get_static_pad: fn(*mut GstElement, *const c_char) -> *mut c_void;
@@ -343,6 +363,7 @@ gst_fns! {
     gstapp.gst_app_sink_try_pull_preroll: fn(*mut GstElement, u64) -> *mut GstSample;
     gstapp.gst_app_sink_try_pull_sample: fn(*mut GstElement, u64) -> *mut GstSample;
     gstapp.gst_app_sink_is_eos: fn(*mut GstElement) -> c_int;
+    gstapp.gst_app_sink_set_drop: fn(*mut GstElement, c_int);
     gstvideo.gst_video_meta_api_get_type: fn() -> usize;
     gstvideo.gst_video_info_new: fn() -> *mut GstVideoInfoRepr;
     gstvideo.gst_video_info_free: fn(*mut GstVideoInfoRepr);
@@ -355,6 +376,8 @@ gst_fns! {
     gobject.g_value_init: fn(*mut GValue, usize) -> *mut GValue;
     gobject.g_value_set_uint: fn(*mut GValue, c_uint);
     gobject.g_value_get_uint: fn(*const GValue) -> c_uint;
+    gobject.g_value_set_int: fn(*mut GValue, c_int);
+    gobject.g_value_get_int: fn(*const GValue) -> c_int;
     gobject.g_object_class_find_property: fn(*mut c_void, *const c_char) -> *mut c_void;
     gobject.g_param_value_validate: fn(*mut c_void, *mut GValue) -> c_int;
     gobject.g_object_set_property: fn(*mut c_void, *const c_char, *const GValue);
@@ -394,25 +417,29 @@ impl LibGst {
         }
     }
 
-    /// Sets `element`'s unsigned integer property `name` to `value`, brought
+    /// Sets `element`'s numeric property `name` to a nonnegative integer, brought
     /// into the range the element declares for it: GObject refuses a value
     /// outside that range, and the property quietly keeps its default (an
     /// encoder asked for more bitrate than it takes would run at its
     /// default). Returns the value set; None when the element has no
-    /// unsigned integer property of that name.
+    /// signed or unsigned integer property of that name.
     pub unsafe fn set_uint_in_range(&self, element: *mut GstElement, name: &str, value: u32) -> Option<u32> {
         let name = CString::new(name).ok()?;
         // An instance starts with its class (G_OBJECT_GET_CLASS).
         let class = *(element as *mut *mut c_void);
         let pspec = (self.g_object_class_find_property)(class, name.as_ptr());
-        if pspec.is_null() || (*(pspec as *const GParamSpecHead)).value_type != G_TYPE_UINT {
-            return None;
-        }
+        if pspec.is_null() { return None; }
+        let kind = (*(pspec as *const GParamSpecHead)).value_type;
+        if !matches!(kind, G_TYPE_INT | G_TYPE_UINT) { return None; }
         let mut v = GValue::default();
-        (self.g_value_init)(&mut v, G_TYPE_UINT);
-        (self.g_value_set_uint)(&mut v, value);
+        (self.g_value_init)(&mut v, kind);
+        if kind == G_TYPE_INT {
+            (self.g_value_set_int)(&mut v, value.min(i32::MAX as u32) as i32);
+        } else {
+            (self.g_value_set_uint)(&mut v, value);
+        }
         (self.g_param_value_validate)(pspec, &mut v);
-        let set = (self.g_value_get_uint)(&v);
+        let set = if kind == G_TYPE_INT { (self.g_value_get_int)(&v).max(0) as u32 } else { (self.g_value_get_uint)(&v) };
         (self.g_object_set_property)(element, name.as_ptr(), &v);
         (self.g_value_unset)(&mut v);
         Some(set)
@@ -448,6 +475,47 @@ impl LibGst {
         layout
     }
 
+    /// The first answer `look` gives for an element of the picture pipeline, its bins walked.
+    pub unsafe fn find_element<T>(&self, pipeline: *mut GstElement, mut look: impl FnMut(*mut GstElement) -> Option<T>) -> Option<T> {
+        let gst = self;
+        if pipeline.is_null() {
+            return None;
+        }
+        let elements = (gst.gst_bin_iterate_recurse)(pipeline);
+        if elements.is_null() {
+            return None;
+        }
+        let mut found = None;
+        let mut value = GValue::default();
+        loop {
+            match (gst.gst_iterator_next)(elements, &mut value) {
+                GST_ITERATOR_OK => {
+                    found = look((gst.g_value_get_object)(&value));
+                    (gst.g_value_unset)(&mut value);
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                // The bin changed while it was walked: walk it again.
+                GST_ITERATOR_RESYNC => (gst.gst_iterator_resync)(elements),
+                _ => break,
+            }
+        }
+        (gst.gst_iterator_free)(elements);
+        found
+    }
+
+    /// Hardware classification of a video decoder factory. Other
+    /// elements (including converters) give no answer.
+    pub unsafe fn video_hardware(&self, factory: *mut c_void) -> Option<bool> {
+        if factory.is_null() { return None; }
+        let klass = (self.gst_element_factory_get_metadata)(factory, c"klass".as_ptr());
+        if klass.is_null() { return None; }
+        let klass = std::ffi::CStr::from_ptr(klass).to_string_lossy();
+        let has = |name| klass.split('/').any(|part| part == name);
+        (has("Decoder") && has("Video")).then(|| has("Hardware"))
+    }
+
     /// The video decoder `decodebin` would plug for a stream of `caps` (a caps
     /// string): the highest ranked one whose input takes them (a hardware
     /// decoder's size range included), the name breaking a tie. Its name, and
@@ -476,11 +544,7 @@ impl LibGst {
                 }
                 node = (*node).next;
             }
-            let best = best.map(|(_, name, factory)| {
-                let klass = (self.gst_element_factory_get_metadata)(factory, c"klass".as_ptr());
-                let hardware = !klass.is_null() && std::ffi::CStr::from_ptr(klass).to_string_lossy().split('/').any(|c| c == "Hardware");
-                (name, hardware)
-            });
+            let best = best.map(|(_, name, factory)| (name, self.video_hardware(factory).unwrap_or(false)));
             (self.gst_plugin_feature_list_free)(fit);
             (self.gst_plugin_feature_list_free)(all);
             (self.gst_mini_object_unref)(caps);
@@ -585,6 +649,78 @@ impl LibGst {
                 (self.g_free)(debug as *mut c_void);
             }
             text
+        }
+    }
+}
+
+/// An owned appsrc-to-appsink pipeline shared by stream encoders and decoders.
+pub(crate) struct AppPipeline {
+    pub gst: &'static LibGst,
+    pub pipeline: *mut GstElement,
+    pub appsrc: *mut GstElement,
+    pub appsink: *mut GstElement,
+    pub bus: *mut GstBus,
+}
+
+// SAFETY: Each element has an owning reference. Access and teardown are
+// exclusive to the pipeline owner, and GStreamer permits changing the calling thread.
+unsafe impl Send for AppPipeline {}
+
+impl AppPipeline {
+    pub fn open(gst: &'static LibGst, launch: &str, live: bool) -> Result<Self, VideoFileError> {
+        // SAFETY: parse a NUL-terminated pipeline description and own each
+        // returned reference through Drop, including partial startup failure.
+        unsafe {
+            let launch_c = CString::new(launch).map_err(|_| VideoFileError::new("pipeline string contains NUL"))?;
+            let mut err: *mut GError = std::ptr::null_mut();
+            let pipeline = (gst.gst_parse_launch)(launch_c.as_ptr(), &mut err);
+            if !err.is_null() {
+                // a missing element leaves a pipeline that never decodes: refuse it too
+                let text = std::ffi::CStr::from_ptr((*err).message).to_string_lossy().into_owned();
+                (gst.g_error_free)(err);
+                if !pipeline.is_null() { (gst.gst_object_unref)(pipeline as *mut c_void); }
+                return Err(VideoFileError::new(format!("codec pipeline: {text}")));
+            }
+            if pipeline.is_null() { return Err(VideoFileError::new("codec pipeline failed")); }
+            let appsrc = (gst.gst_bin_get_by_name)(pipeline, c"src".as_ptr());
+            let appsink = (gst.gst_bin_get_by_name)(pipeline, c"sink".as_ptr());
+            let bus = (gst.gst_element_get_bus)(pipeline);
+            gst.give_shared_contexts(pipeline);
+            let this = Self { gst, pipeline, appsrc, appsink, bus };
+            if appsrc.is_null() || appsink.is_null() { return Err(VideoFileError::new("codec pipeline lacks its ends")); }
+            let mut state = (gst.gst_element_set_state)(pipeline, GST_STATE_PLAYING);
+            if live && state == GST_STATE_CHANGE_ASYNC {
+                state = (gst.gst_element_get_state)(pipeline, std::ptr::null_mut(), std::ptr::null_mut(), CODEC_STALL.as_nanos() as u64);
+                if state == GST_STATE_CHANGE_ASYNC {
+                    return Err(VideoFileError::new("codec stalled starting PLAYING"));
+                }
+            }
+            if state == GST_STATE_CHANGE_FAILURE {
+                let text = gst.bus_error(bus).unwrap_or_else(|| "pipeline refused PLAYING".into());
+                return Err(VideoFileError::new(format!("codec start: {text}")));
+            }
+            Ok(this)
+        }
+    }
+}
+
+impl Drop for AppPipeline {
+    fn drop(&mut self) {
+        // SAFETY: the pipeline and both end elements are owned here. Sending
+        // the non-serialized flush transfers the event to the pipeline.
+        unsafe {
+            self.gst.keep_shared_contexts(self.pipeline);
+            // Wake appsrc's empty-queue wait and release blocked downstream
+            // writers before NULL tries to join the source pad's task.
+            if !self.appsrc.is_null() {
+                (self.gst.gst_app_src_end_of_stream)(self.appsrc);
+            }
+            (self.gst.gst_element_send_event)(self.pipeline, (self.gst.gst_event_new_flush_start)());
+            (self.gst.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
+            if !self.appsrc.is_null() { (self.gst.gst_object_unref)(self.appsrc as *mut c_void); }
+            if !self.appsink.is_null() { (self.gst.gst_object_unref)(self.appsink as *mut c_void); }
+            (self.gst.gst_object_unref)(self.bus as *mut c_void);
+            (self.gst.gst_object_unref)(self.pipeline as *mut c_void);
         }
     }
 }

@@ -669,6 +669,14 @@ pub(crate) fn tls12_client(previous: Option<&TlsEngine>) -> TlsEngine {
 }
 
 #[cfg(test)]
+pub(crate) fn p256_client() -> TlsEngine {
+    let native = NativeEngine::strict_client().unwrap();
+    // SAFETY: this live SSL owns the handshake. OpenSSL parses the static group list immediately.
+    assert_eq!(unsafe { SSL_ctrl(native.ssl, SET_GROUPS_LIST, 0, c"P-256".as_ptr() as *mut c_void) }, 1);
+    TlsEngine::start(native, None, true, None).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::engine::tests::{deliver, handshake, identity};

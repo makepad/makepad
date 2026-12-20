@@ -1,34 +1,44 @@
 //! Dependency-free blocking HTTP/1.1 client.
 //!
 //! One hop only: redirects are never followed. HTTPS is required except for
-//! loopback cleartext (test fixtures). Native `SocketStream` TLS is used on
-//! non-Windows; Windows talks through synchronous WinHTTP with redirects
-//! disabled and a hard cap on raw header allocation.
+//! loopback cleartext (test fixtures). Native builds use verified TLS 1.3
+//! by default. Opting out selects the platform TLS stack (WinHTTP on Windows).
 //!
 //! Responses can be collected or streamed to a writer (no SSE). Secrets must never appear in
 //! `Error` text; [`Request`] deliberately does not implement `Debug`.
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-use std::sync::{Condvar, Mutex};
 use std::time::Duration;
-#[cfg(any(all(not(target_os = "windows"), not(target_arch = "wasm32")), all(test, not(target_os = "windows"))))]
-use std::time::Instant;
-
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-use std::net::TcpStream;
-
-
 
 #[cfg(not(target_arch = "wasm32"))]
 const USER_AGENT: &str = "makepad-network/1.0";
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-const IO_SLICE: Duration = Duration::from_millis(200);
 
 // ----------------------------------------------------------------- public
+
+/// Draw cryptographic bytes. MakepadOS also offers a general-purpose RNG
+/// before hardware seeding, which must never supply protocol secrets.
+pub fn secure_random(buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(makepad_os)]
+    {
+        extern "C" {
+            fn mkp_getrandom_crypto(dst: *mut u8, len: usize) -> u32;
+        }
+        // SAFETY: the host synchronously writes at most len bytes into our exclusive slice.
+        if unsafe { mkp_getrandom_crypto(buf.as_mut_ptr(), buf.len()) } != 1 {
+            buf.fill(0);
+            return Err(std::io::Error::other("hardware entropy unavailable"));
+        }
+        Ok(())
+    }
+    #[cfg(all(not(makepad_os), not(target_arch = "wasm32")))]
+    { crate::tls::os_random(buf) }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = buf;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
 
 /// Cooperative cancel flag shared with a blocked request. Flipping it
 /// makes the request return [`Error::Cancelled`] at the next I/O slice;
@@ -344,14 +354,7 @@ pub fn request_to_writer_no_redirect(
         if !url.https && !cleartext_host_permitted(&url.host) {
             return Err(Error::CleartextForbidden);
         }
-        #[cfg(target_os = "windows")]
-        {
-            winhttp_fetch(&req, &url, writer)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            socket_fetch(&req, &url, writer)
-        }
+        native::fetch(&req, &url, writer)
     }
 }
 
@@ -497,21 +500,6 @@ fn classify_watchdog_failure(kind: u8, cancelled: bool, timed_out: bool) -> Erro
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-fn host_header(url: &ParsedUrl) -> String {
-    let default = if url.https { 443 } else { 80 };
-    let host = if url.host.contains(':') {
-        format!("[{}]", url.host)
-    } else {
-        url.host.clone()
-    };
-    if url.port == default {
-        host
-    } else {
-        format!("{}:{}", host, url.port)
-    }
-}
-
 // ----------------------------------------------------------- header rules
 
 fn validate_header_pair(name: &str, value: &str) -> Result<(), Error> {
@@ -651,7 +639,68 @@ fn validate_response_headers(
     Ok(ValidatedHeaders { headers, content_length, chunked })
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn parse_header_block(head: &str, limits: &Limits) -> Result<Vec<(String, String)>, Error> {
+    let mut lines = head.split("\r\n");
+    let _status = lines.next().ok_or(Error::InvalidResponse)?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() > limits.max_header_line_bytes {
+            return Err(Error::ResponseTooLarge);
+        }
+        let (name, value) = split_header_line(line).ok_or(Error::InvalidResponse)?;
+        if value.bytes().any(is_forbidden_header_byte) {
+            return Err(Error::InvalidResponse);
+        }
+        headers.push((name.to_ascii_lowercase(), value.to_string()));
+        if headers.len() > limits.max_header_count {
+            return Err(Error::ResponseTooLarge);
+        }
+    }
+    Ok(headers)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn capped_read_len(max_body: usize, received: usize, buffer_len: usize) -> usize {
+    max_body
+        .saturating_sub(received)
+        .saturating_add(1)
+        .min(buffer_len)
+        .max(1)
+}
+
+// ----------------------------------------------------------- socket path
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(not(windows), makepad_os, feature = "pure-rust-tls", feature = "makepados")
+))]
+mod native {
+use super::*;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+const IO_SLICE: Duration = Duration::from_millis(200);
+
+fn host_header(url: &ParsedUrl) -> String {
+    let default = if url.https { 443 } else { 80 };
+    let host = if url.host.contains(':') {
+        format!("[{}]", url.host)
+    } else {
+        url.host.clone()
+    };
+    if url.port == default {
+        host
+    } else {
+        format!("{}:{}", host, url.port)
+    }
+}
+
 fn parse_status_line(line: &str) -> Result<u16, Error> {
     let mut parts = line.split_whitespace();
     let ver = parts.next().ok_or(Error::InvalidResponse)?;
@@ -665,151 +714,225 @@ fn parse_status_line(line: &str) -> Result<u16, Error> {
     code.parse::<u16>().map_err(|_| Error::InvalidResponse)
 }
 
-// ----------------------------------------------------------- socket path
+trait Transport: Read + Write {
+    fn tcp(&self) -> &TcpStream;
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-enum Transport {
-    Plain(TcpStream),
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
-    Tls(LinuxTls),
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-    Tls(apple_tls::AppleTls),
+    /// Wire activity renews the idle timer even for a partial TLS record.
+    fn activity(&self) -> u64 { 0 }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-impl Read for Transport {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Transport::Plain(s) => s.read(buf),
-            #[cfg(any(
-                all(target_os = "linux", not(makepad_os)),
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos"
-            ))]
-            Transport::Tls(s) => s.read(buf),
-        }
-    }
+impl Transport for TcpStream {
+    fn tcp(&self) -> &TcpStream { self }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-impl Write for Transport {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Transport::Plain(s) => s.write(buf),
-            #[cfg(any(
-                all(target_os = "linux", not(makepad_os)),
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos"
-            ))]
-            Transport::Tls(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Transport::Plain(s) => s.flush(),
-            #[cfg(any(
-                all(target_os = "linux", not(makepad_os)),
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos"
-            ))]
-            Transport::Tls(s) => s.flush(),
-        }
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-impl Transport {
-    fn activity(&self) -> u64 {
-        match self {
-            Transport::Plain(_) => 0,
-            #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "ios", target_os = "tvos"))]
-            Transport::Tls(s) => s.activity(),
-        }
-    }
-
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        match self {
-            Transport::Plain(s) => s.set_read_timeout(timeout),
-            #[cfg(any(
-                all(target_os = "linux", not(makepad_os)),
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos"
-            ))]
-            Transport::Tls(s) => s.set_read_timeout(timeout),
-        }
-    }
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        match self {
-            Transport::Plain(s) => s.set_write_timeout(timeout),
-            #[cfg(any(
-                all(target_os = "linux", not(makepad_os)),
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "tvos"
-            ))]
-            Transport::Tls(s) => s.set_write_timeout(timeout),
-        }
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-fn socket_fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn Write) -> Result<Response, Error> {
+pub(super) fn fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn Write) -> Result<Response, Error> {
     let deadline = Instant::now().checked_add(req.limits.connect_timeout).ok_or(Error::Timeout)?;
-    let mut transport = connect(url, &req.cancel, deadline)?;
-    write_request(&mut transport, req, url, req.limits.idle_timeout)?;
-    read_response(&mut transport, req, req.limits.idle_timeout, writer)
-}
-
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-fn connect(url: &ParsedUrl, cancel: &CancelToken, deadline: Instant) -> Result<Transport, Error> {
-    if url.https {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
-        {
-            return linux_tls_connect(url, cancel, deadline);
-        }
+    let mut exchange = |transport: &mut dyn Transport| {
+        write_request(transport, req, url, req.limits.idle_timeout)?;
+        read_response(transport, req, req.limits.idle_timeout, writer)
+    };
+    if !url.https {
+        return exchange(&mut tcp_connect(url, &req.cancel, deadline)?);
+    }
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    {
+        let mut tls = pure_tls::connect(url, &req.cancel, deadline, secure_random)?;
+        let result = exchange(&mut tls);
+        let _ = tls.close();
+        result
+    }
+    #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+    {
+        #[cfg(target_os = "linux")]
+        use linux_tls::LinuxTls as Tls;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        use apple_tls::AppleTls as Tls;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
-            return apple_tls_connect(url, cancel, deadline);
+            let tcp = tcp_connect(url, &req.cancel, deadline)?;
+            exchange(&mut Tls::handshake(tcp, &url.host, &req.cancel, deadline)?)
         }
-        #[cfg(not(any(
-            all(target_os = "linux", not(makepad_os)),
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos"
-        )))]
-        {
-            let _ = (url, cancel, deadline);
-            return Err(Error::Unsupported);
-        }
-    } else {
-        Ok(Transport::Plain(tcp_connect_plain(url, cancel, deadline)?))
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        Err(Error::Unsupported)
     }
 }
 
-#[cfg(all(target_os = "linux", not(makepad_os), not(target_arch = "wasm32")))]
-fn linux_tls_connect(
-    url: &ParsedUrl,
-    cancel: &CancelToken,
-    deadline: Instant,
-) -> Result<Transport, Error> {
-    let tcp = tcp_connect_plain(url, cancel, deadline)?;
-    let tls = LinuxTls::handshake(tcp, &url.host, cancel, deadline)?;
-    Ok(Transport::Tls(tls))
-}
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+mod pure_tls {
+    use super::*;
+    use makepad_os_net::tls13::{TlsClientConfig, TlsStream};
+    use std::io::{self, ErrorKind};
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-fn apple_tls_connect(
-    url: &ParsedUrl,
-    cancel: &CancelToken,
-    deadline: Instant,
-) -> Result<Transport, Error> {
-    let tcp = tcp_connect_plain(url, cancel, deadline)?;
-    let tls = apple_tls::AppleTls::handshake(tcp, &url.host, cancel, deadline)?;
-    Ok(Transport::Tls(tls))
+    pub(super) struct WatchedSocket {
+        tcp: TcpStream,
+        cancel: CancelToken,
+        handshake_deadline: Option<Instant>,
+        activity: u64,
+    }
+
+    impl WatchedSocket {
+        // The TLS constructor consumes the socket. Retry handshake slices here
+        // so an idle slice never discards a partially received handshake.
+        fn transfer(&mut self, mut op: impl FnMut(&mut TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+            loop {
+                if self.cancel.is_cancelled() {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                if let Some(deadline) = self.handshake_deadline {
+                    let wait = remaining(deadline).map_err(|_| ErrorKind::TimedOut)?.min(IO_SLICE);
+                    self.tcp.set_read_timeout(Some(wait))?;
+                    self.tcp.set_write_timeout(Some(wait))?;
+                }
+                match op(&mut self.tcp) {
+                    Ok(n) => {
+                        self.activity = self.activity.wrapping_add(n as u64);
+                        return Ok(n);
+                    }
+                    Err(e) if self.handshake_deadline.is_some()
+                        && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    impl Read for WatchedSocket {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.transfer(|tcp| tcp.read(buf))?;
+            // Only close_notify may end a close-delimited response. A bare
+            // TCP EOF is acceptable only after complete HTTP framing.
+            if n == 0 && !buf.is_empty() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for WatchedSocket {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.transfer(|tcp| tcp.write(buf))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.tcp.flush()
+        }
+    }
+
+    impl Transport for TlsStream<WatchedSocket> {
+        fn tcp(&self) -> &TcpStream { &self.get_ref().tcp }
+        fn activity(&self) -> u64 { self.get_ref().activity }
+    }
+
+    pub(super) fn connect(
+        url: &ParsedUrl,
+        cancel: &CancelToken,
+        deadline: Instant,
+        entropy: fn(&mut [u8]) -> io::Result<()>,
+    ) -> Result<TlsStream<WatchedSocket>, Error> {
+        check_watch(cancel, deadline)?;
+        let mut random = [0; 96];
+        entropy(&mut random).map_err(|_| Error::Connect)?;
+        let tcp = tcp_connect(url, cancel, deadline)?;
+        let config = TlsClientConfig::webpki(&url.host);
+        handshake(tcp, cancel, deadline, config, &random)
+    }
+
+    fn handshake(
+        tcp: TcpStream,
+        cancel: &CancelToken,
+        deadline: Instant,
+        mut config: TlsClientConfig,
+        random: &[u8; 96],
+    ) -> Result<TlsStream<WatchedSocket>, Error> {
+        config.alpn.push(b"http/1.1".to_vec());
+        let socket = WatchedSocket {
+            tcp,
+            cancel: cancel.clone(),
+            handshake_deadline: Some(deadline),
+            activity: 0,
+        };
+        let result = TlsStream::connect(socket, config, random);
+        check_watch(cancel, deadline)?;
+        let mut tls = result.map_err(|_| Error::Connect)?;
+        if tls.conn().negotiated_alpn().is_some_and(|p| p != b"http/1.1") {
+            return Err(Error::Connect);
+        }
+        tls.get_mut().handshake_deadline = None;
+        if let Some(backend) = crate::tls::aes128_gcm_backend() {
+            tls.set_aes128_gcm_backend(backend);
+        }
+        Ok(tls)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use makepad_os_net::{crypto, tls13::TlsServerConfig};
+        use std::net::TcpListener;
+
+        fn response(records: &'static [&'static [u8]], notify: bool) -> Result<Vec<u8>, Error> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key_x963 = crypto::p256_key_from_secret(&[3; 32]).unwrap();
+            let cert_der = crypto::build_p256_x509_cert(&key_x963, "localhost", None);
+            let client = TlsClientConfig::pinned(Some("localhost".into()), crate::tls::fingerprint(&cert_der));
+            let timeout = Duration::from_secs(2);
+            let server = std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(timeout)).unwrap();
+                let config = TlsServerConfig { key_x963, cert_der };
+                let mut tls = TlsStream::accept_alpn(tcp, config, &[7; 96], &[b"http/1.1"]).unwrap();
+                assert_eq!(tls.conn().negotiated_alpn(), Some(&b"http/1.1"[..]));
+                for record in records {
+                    tls.write_all(record).unwrap();
+                }
+                if notify {
+                    tls.close().unwrap();
+                }
+            });
+            let req = Request::get("https://localhost/");
+            let tcp = TcpStream::connect(addr).unwrap();
+            let mut tls = handshake(tcp, &req.cancel, Instant::now() + timeout, client, &[5; 96]).unwrap();
+            let mut body = Vec::new();
+            let result = read_response(&mut tls, &req, timeout, &mut body);
+            server.join().unwrap();
+            result.map(|_| body)
+        }
+
+        #[test]
+        fn chunk_terminator_allows_tcp_eof_but_no_extra_record() {
+            const CHUNKS: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+            assert_eq!(response(&[CHUNKS], false).unwrap(), b"ok");
+            assert_eq!(response(&[CHUNKS, b"extra"], false), Err(Error::InvalidResponse));
+        }
+
+        #[test]
+        fn close_delimited_response_needs_close_notify() {
+            const BODY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nok";
+            assert_eq!(response(&[BODY], true).unwrap(), b"ok");
+            assert_eq!(response(&[BODY], false), Err(Error::InvalidResponse));
+        }
+
+        #[test]
+        fn cancellation_interrupts_a_stalled_handshake() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let req = Request::get(format!("https://{}/", listener.local_addr().unwrap()));
+            let cancel = req.cancel.clone();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                socket.read_exact(&mut [0]).unwrap();
+                cancel.cancel();
+                // Keep the handshake stalled until the client abandons it.
+                if let Err(e) = io::copy(&mut socket, &mut io::sink()) {
+                    assert_eq!(e.kind(), ErrorKind::ConnectionReset);
+                }
+            });
+            let result = request_no_redirect(req);
+            server.join().unwrap();
+            assert_eq!(result.err(), Some(Error::Cancelled));
+        }
+    }
 }
 
 /// How many connects — a DNS lookup and a TCP handshake, each on a thread
@@ -818,10 +941,8 @@ fn apple_tls_connect(
 /// one at a time turned a gigabit line into a queue, because every request
 /// closes its connection and so every request pays a fresh connect. Raise it
 /// with `MAKEPAD_HTTP_MAX_CONNECTS` for a crawl that wants the whole pipe.
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 const CONNECT_SLOTS_DEFAULT: usize = 64;
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn connect_slots() -> &'static (Mutex<usize>, Condvar) {
     static SLOTS: std::sync::OnceLock<(Mutex<usize>, Condvar)> = std::sync::OnceLock::new();
     SLOTS.get_or_init(|| {
@@ -837,12 +958,10 @@ fn connect_slots() -> &'static (Mutex<usize>, Condvar) {
 /// One acquired connect permit. The permit goes back exactly once, whether
 /// the connect finished or the caller gave up on it first — whoever gets
 /// there first wins the swap, and the loser's call does nothing.
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[derive(Clone)]
 struct ConnectSlot(Arc<AtomicBool>);
 
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn acquire_connect_slot(cancel: &CancelToken, deadline: Instant) -> Result<ConnectSlot, Error> {
     let (lock, cv) = connect_slots();
     let mut free = lock.lock().map_err(|_| Error::Io)?;
@@ -858,7 +977,6 @@ fn acquire_connect_slot(cancel: &CancelToken, deadline: Instant) -> Result<Conne
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn return_connect_slot(slot: &ConnectSlot) {
     if slot.0.swap(true, Ordering::AcqRel) {
         return;
@@ -870,7 +988,6 @@ fn return_connect_slot(slot: &ConnectSlot) {
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn try_connect_addrs(
     addrs: impl IntoIterator<Item = std::net::SocketAddr>,
     deadline: Instant,
@@ -891,8 +1008,7 @@ fn try_connect_addrs(
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-fn tcp_connect_plain(
+fn tcp_connect(
     url: &ParsedUrl,
     cancel: &CancelToken,
     deadline: Instant,
@@ -917,7 +1033,11 @@ fn tcp_connect_plain(
                 if !https && !cleartext_addrs_are_loopback(&addrs) {
                     return Err(Error::CleartextForbidden);
                 }
-                try_connect_addrs(addrs, worker_deadline)
+                let stream = try_connect_addrs(addrs, worker_deadline)?;
+                stream.set_nodelay(true).map_err(|_| Error::Connect)?;
+                stream.set_read_timeout(Some(IO_SLICE)).map_err(|_| Error::Io)?;
+                stream.set_write_timeout(Some(IO_SLICE)).map_err(|_| Error::Io)?;
+                Ok(stream)
             })();
             let _ = tx.send(result);
             return_connect_slot(&worker_slot);
@@ -944,20 +1064,17 @@ fn tcp_connect_plain(
             }
         };
         match rx.recv_timeout(wait) {
-            Ok(Ok(stream)) => {
-                stream.set_nodelay(true).map_err(|_| Error::Connect)?;
-                stream.set_read_timeout(Some(IO_SLICE)).map_err(|_| Error::Io)?;
-                stream.set_write_timeout(Some(IO_SLICE)).map_err(|_| Error::Io)?;
-                return Ok(stream);
+            Ok(result) => {
+                check_watch(cancel, deadline)?;
+                return result;
             }
-            Ok(Err(e)) => return Err(e),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Connect),
         }
     }
 }
 
-#[cfg(all(target_os = "linux", not(makepad_os), not(target_arch = "wasm32")))]
+#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 mod linux_tls {
     use super::{check_watch, remaining, Error, IO_SLICE};
     use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
@@ -989,8 +1106,8 @@ mod linux_tls {
         _private: [u8; 0],
     }
 
-    #[cfg_attr(not(feature = "makepados"), link(name = "ssl"))]
-    #[cfg_attr(not(feature = "makepados"), link(name = "crypto"))]
+    #[link(name = "ssl")]
+    #[link(name = "crypto")]
     unsafe extern "C" {
         fn TLS_client_method() -> *const SSL_METHOD;
         fn SSL_CTX_new(method: *const SSL_METHOD) -> *mut SSL_CTX;
@@ -1047,14 +1164,18 @@ mod linux_tls {
 
     unsafe impl Send for LinuxTls {}
 
-    impl LinuxTls {
-        pub fn activity(&self) -> u64 {
+    impl super::Transport for LinuxTls {
+        fn tcp(&self) -> &TcpStream { &self.tcp }
+
+        fn activity(&self) -> u64 {
             unsafe {
                 BIO_number_read(SSL_get_rbio(self.ssl))
                     .wrapping_add(BIO_number_written(SSL_get_wbio(self.ssl)))
             }
         }
+    }
 
+    impl LinuxTls {
         pub fn handshake(
             tcp: TcpStream,
             host: &str,
@@ -1144,13 +1265,6 @@ mod linux_tls {
             ssl.0 = ptr::null_mut();
             Ok(out)
         }
-
-        pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
-            self.tcp.set_read_timeout(timeout)
-        }
-        pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
-            self.tcp.set_write_timeout(timeout)
-        }
     }
 
     impl Drop for LinuxTls {
@@ -1229,10 +1343,10 @@ mod linux_tls {
     }
 }
 
-#[cfg(all(target_os = "linux", not(makepad_os), not(target_arch = "wasm32")))]
-use linux_tls::LinuxTls;
-
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+    not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))
+))]
 mod apple_tls {
     use super::{check_watch, remaining, Error, IO_SLICE};
     use makepad_apple_sys::{
@@ -1246,6 +1360,7 @@ mod apple_tls {
     use std::time::Instant;
 
     const SSL_OK: OSStatus = 0;
+    const ERR_SSL_CLOSED_NO_NOTIFY: OSStatus = -9816;
 
     struct AppleIo {
         tcp: TcpStream,
@@ -1372,6 +1487,7 @@ mod apple_tls {
     pub struct AppleTls {
         io: Box<AppleIo>,
         ctx: SSLContextRef,
+        pending_err: Option<OSStatus>,
     }
     unsafe impl Send for AppleTls {}
 
@@ -1423,17 +1539,13 @@ mod apple_tls {
             io.deadline = None;
             let ctx = guard.0;
             guard.0 = ptr::null_mut();
-            Ok(AppleTls { io, ctx })
+            Ok(AppleTls { io, ctx, pending_err: None })
         }
+    }
 
-        pub fn activity(&self) -> u64 { self.io.activity }
-
-        pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
-            self.io.tcp.set_read_timeout(timeout)
-        }
-        pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
-            self.io.tcp.set_write_timeout(timeout)
-        }
+    impl super::Transport for AppleTls {
+        fn tcp(&self) -> &TcpStream { &self.io.tcp }
+        fn activity(&self) -> u64 { self.io.activity }
     }
 
     impl Drop for AppleTls {
@@ -1453,6 +1565,9 @@ mod apple_tls {
             if buf.is_empty() {
                 return Ok(0);
             }
+            if let Some(status) = self.pending_err.take() {
+                return map_apple_read(status, 0);
+            }
             let mut processed = 0usize;
             let status = unsafe {
                 SSLRead(
@@ -1462,8 +1577,22 @@ mod apple_tls {
                     &mut processed,
                 )
             };
-            map_apple_read(status, processed)
+            map_apple_read_with_pending(status, processed, &mut self.pending_err)
         }
+    }
+
+    pub(super) fn map_apple_read_with_pending(
+        status: OSStatus,
+        processed: usize,
+        pending_err: &mut Option<OSStatus>,
+    ) -> std::io::Result<usize> {
+        if processed > 0 {
+            if status != SSL_OK && status != errSSLWouldBlock {
+                *pending_err = Some(status);
+            }
+            return Ok(processed);
+        }
+        map_apple_read(status, 0)
     }
 
     pub(super) fn map_apple_read(status: OSStatus, processed: usize) -> std::io::Result<usize> {
@@ -1475,6 +1604,10 @@ mod apple_tls {
                 "ssl would block",
             )),
             s if s == errSSLClosedGraceful => Ok(processed),
+            s if s == ERR_SSL_CLOSED_NO_NOTIFY => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "ssl closed without notify",
+            )),
             s if s == errSSLClosedAbort => Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "ssl abort",
@@ -1519,9 +1652,8 @@ mod apple_tls {
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn write_request(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     req: &Request,
     url: &ParsedUrl,
     idle_timeout: Duration,
@@ -1554,9 +1686,8 @@ fn write_request(
     write_flush_watch(transport, &req.cancel, idle_timeout)
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn read_response(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     req: &Request,
     idle_timeout: Duration,
     writer: &mut dyn Write,
@@ -1596,9 +1727,8 @@ fn read_response(
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn read_head(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     req: &Request,
     idle_timeout: Duration,
     carry: Vec<u8>,
@@ -1631,38 +1761,12 @@ fn read_head(
     Ok((status, head.to_string(), prefix))
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
-fn parse_header_block(head: &str, limits: &Limits) -> Result<Vec<(String, String)>, Error> {
-    let mut lines = head.split("\r\n");
-    let _status = lines.next().ok_or(Error::InvalidResponse)?;
-    let mut headers = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if line.len() > limits.max_header_line_bytes {
-            return Err(Error::ResponseTooLarge);
-        }
-        let (name, value) = split_header_line(line).ok_or(Error::InvalidResponse)?;
-        if value.bytes().any(is_forbidden_header_byte) {
-            return Err(Error::InvalidResponse);
-        }
-        headers.push((name.to_ascii_lowercase(), value.to_string()));
-        if headers.len() > limits.max_header_count {
-            return Err(Error::ResponseTooLarge);
-        }
-    }
-    Ok(headers)
-}
-
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn read_sized(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     prefix: Vec<u8>,
     len: u64,
     req: &Request,
@@ -1697,9 +1801,8 @@ fn read_sized(
     Ok(received as u64)
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn read_until_close(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     prefix: Vec<u8>,
     req: &Request,
     idle_timeout: Duration,
@@ -1730,9 +1833,8 @@ fn read_until_close(
     Ok(received as u64)
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn read_chunked(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     prefix: Vec<u8>,
     req: &Request,
     idle_timeout: Duration,
@@ -1797,14 +1899,12 @@ fn read_chunked(
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 struct ChunkSrc<'a> {
-    transport: &'a mut Transport,
+    transport: &'a mut dyn Transport,
     prefix: Vec<u8>,
     pos: usize,
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 impl ChunkSrc<'_> {
     fn read_byte(&mut self, cancel: &CancelToken, idle_timeout: Duration) -> Result<u8, Error> {
         if self.pos < self.prefix.len() {
@@ -1864,7 +1964,6 @@ impl ChunkSrc<'_> {
 
 // ----------------------------------------------------------- watch / i/o
 
-#[cfg(any(all(not(target_os = "windows"), not(target_arch = "wasm32")), all(test, not(target_os = "windows"))))]
 fn check_watch(cancel: &CancelToken, deadline: Instant) -> Result<(), Error> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -1875,38 +1974,29 @@ fn check_watch(cancel: &CancelToken, deadline: Instant) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn capped_read_len(max_body: usize, received: usize, buffer_len: usize) -> usize {
-    max_body
-        .saturating_sub(received)
-        .saturating_add(1)
-        .min(buffer_len)
-        .max(1)
-}
-
-#[cfg(any(all(not(target_os = "windows"), not(target_arch = "wasm32")), all(test, not(target_os = "windows"))))]
 fn remaining(deadline: Instant) -> Result<Duration, Error> {
     deadline.checked_duration_since(Instant::now()).ok_or(Error::Timeout)
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn expect_eof(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     cancel: &CancelToken,
     idle_timeout: Duration,
 ) -> Result<(), Error> {
     let mut tmp = [0u8; 32];
     match read_watch(transport, &mut tmp, cancel, idle_timeout) {
-        Ok(0) => Ok(()),
+        // After a complete chunked terminator (`0\r\n...\r\n`), any peer close
+        // (clean EOF, TCP RST, or TLS close without close_notify which read_watch
+        // reports as InvalidResponse) ends the response cleanly; trailing bytes
+        // are still rejected.
+        Ok(0) | Err(Error::Reset) | Err(Error::InvalidResponse) => Ok(()),
         Ok(_) => Err(Error::InvalidResponse),
-        Err(Error::Reset) => Err(Error::Reset),
         Err(e) => Err(e),
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn read_watch(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     buf: &mut [u8],
     cancel: &CancelToken,
     idle_timeout: Duration,
@@ -1915,7 +2005,7 @@ fn read_watch(
     loop {
         check_watch(cancel, deadline)?;
         let slice = remaining(deadline)?.min(IO_SLICE);
-        transport.set_read_timeout(Some(slice)).map_err(|_| Error::Io)?;
+        transport.tcp().set_read_timeout(Some(slice)).map_err(|_| Error::Io)?;
         let activity = transport.activity();
         let result = transport.read(buf);
         if transport.activity() != activity {
@@ -1944,9 +2034,8 @@ fn read_watch(
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn write_all_watch(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     mut buf: &[u8],
     cancel: &CancelToken,
     idle_timeout: Duration,
@@ -1955,7 +2044,7 @@ fn write_all_watch(
     while !buf.is_empty() {
         check_watch(cancel, deadline)?;
         let slice = remaining(deadline)?.min(IO_SLICE);
-        transport.set_write_timeout(Some(slice)).map_err(|_| Error::Io)?;
+        transport.tcp().set_write_timeout(Some(slice)).map_err(|_| Error::Io)?;
         let activity = transport.activity();
         let result = transport.write(buf);
         if transport.activity() != activity {
@@ -1980,17 +2069,17 @@ fn write_all_watch(
     Ok(())
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 fn write_flush_watch(
-    transport: &mut Transport,
+    transport: &mut dyn Transport,
     cancel: &CancelToken,
     idle_timeout: Duration,
 ) -> Result<(), Error> {
-    let deadline = Instant::now().checked_add(idle_timeout).ok_or(Error::Timeout)?;
+    let mut deadline = Instant::now().checked_add(idle_timeout).ok_or(Error::Timeout)?;
     loop {
         check_watch(cancel, deadline)?;
         let slice = remaining(deadline)?.min(IO_SLICE);
-        transport.set_write_timeout(Some(slice)).map_err(|_| Error::Io)?;
+        transport.tcp().set_write_timeout(Some(slice)).map_err(|_| Error::Io)?;
+        let activity = transport.activity();
         match transport.flush() {
             Ok(()) => return Ok(()),
             Err(e)
@@ -1998,6 +2087,9 @@ fn write_flush_watch(
                     || e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::Interrupted =>
             {
+                if transport.activity() != activity {
+                    deadline = Instant::now().checked_add(idle_timeout).ok_or(Error::Timeout)?;
+                }
                 continue;
             }
             Err(_) => return Err(Error::Io),
@@ -2005,30 +2097,109 @@ fn write_flush_watch(
     }
 }
 
+#[cfg(test)]
+mod connect_addr_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    #[test]
+    fn pure_tls_checks_entropy_and_deadline_before_dial() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = parse_url(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let token = CancelToken::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(pure_tls::connect(&url, &token, deadline, |_| Err(std::io::ErrorKind::Other.into())).err(), Some(Error::Connect));
+        assert_eq!(pure_tls::connect(&url, &token, Instant::now(), |_| unreachable!()).err(), Some(Error::Timeout));
+        token.cancel();
+        assert_eq!(pure_tls::connect(&url, &token, deadline, |_| unreachable!()).err(), Some(Error::Cancelled));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    #[test]
+    fn pure_tls_refuses_an_untrusted_loopback_peer() {
+        use makepad_os_net::{crypto, tls13::{TlsStream, TlsServerConfig}};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let req = Request::get(format!("https://{}/", listener.local_addr().unwrap()));
+        let key_x963 = crypto::p256_key_from_secret(&[3; 32]).unwrap();
+        let cert_der = crypto::build_p256_x509_cert(&key_x963, "loopback.invalid", None);
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+            let config = TlsServerConfig { key_x963, cert_der };
+            assert!(TlsStream::accept(socket, config, &[7; 96]).is_err());
+        });
+        assert_eq!(request_no_redirect(req).err(), Some(Error::Connect));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn try_connect_addrs_uses_later_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok = listener.local_addr().unwrap();
+        let refused = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = try_connect_addrs([refused, ok], deadline).expect("second addr");
+        drop(stream);
+    }
+}
+
+#[cfg(all(
+    test, any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+    not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))
+))]
+mod apple_read_tests {
+    use super::apple_tls::{map_apple_read, map_apple_read_with_pending};
+    use makepad_apple_sys::{errSSLClosedAbort, errSSLClosedGraceful};
+
+    #[test]
+    fn graceful_close_keeps_processed_bytes() {
+        let n = map_apple_read(errSSLClosedGraceful, 7).expect("bytes");
+        assert_eq!(n, 7);
+        let eof = map_apple_read(errSSLClosedGraceful, 0).expect("eof");
+        assert_eq!(eof, 0);
+    }
+
+    #[test]
+    fn abort_and_no_notify_deliver_decrypted_bytes_before_surfacing_error() {
+        let mut pending = None;
+        assert_eq!(map_apple_read_with_pending(errSSLClosedAbort, 42, &mut pending).unwrap(), 42);
+        assert_eq!(pending, Some(errSSLClosedAbort));
+        let err = map_apple_read(pending.take().unwrap(), 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+
+        assert_eq!(map_apple_read_with_pending(-9816, 19, &mut pending).unwrap(), 19);
+        assert_eq!(pending, Some(-9816));
+        let err = map_apple_read(pending.take().unwrap(), 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}
+
+}
+
 // -------------------------------------------------------------- WinHTTP
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+#[cfg(all(
+    windows, not(target_arch = "wasm32"),
+    not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))
+))]
+mod native {
+use super::*;
+
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WINHTTP_QUERY_FLAG_TRAILERS: u32 = 0x0200_0000;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150;
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 #[link(name = "winhttp")]
 unsafe extern "system" {
     fn WinHttpOpen(
@@ -2096,23 +2267,19 @@ unsafe extern "system" {
     fn WinHttpCloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 struct OnceHandle {
     ptr: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 impl OnceHandle {
     fn new(ptr: *mut std::ffi::c_void) -> OnceHandle {
         OnceHandle { ptr: std::sync::atomic::AtomicPtr::new(ptr) }
@@ -2133,27 +2300,21 @@ impl OnceHandle {
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 impl Drop for OnceHandle {
     fn drop(&mut self) {
         self.close_once();
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WATCH_NONE: u8 = 0;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const WATCH_CANCEL: u8 = 1;
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 struct SharedRequest {
     ptr: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
     kind: std::sync::atomic::AtomicU8,
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 impl SharedRequest {
     fn new(ptr: *mut std::ffi::c_void) -> Arc<SharedRequest> {
         Arc::new(SharedRequest {
@@ -2202,14 +2363,12 @@ impl SharedRequest {
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 impl Drop for SharedRequest {
     fn drop(&mut self) {
         self.close(WATCH_NONE);
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 fn timeout_ms(timeout: Duration) -> Result<i32, Error> {
     let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
     if ms <= 0 {
@@ -2219,8 +2378,7 @@ fn timeout_ms(timeout: Duration) -> Result<i32, Error> {
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
-fn winhttp_fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn std::io::Write) -> Result<Response, Error> {
+pub(super) fn fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn std::io::Write) -> Result<Response, Error> {
     if req.cancel.is_cancelled() { return Err(Error::Cancelled); }
     // Windows cleartext: only literal loopback IPs. No sync DNS before the
     // watchdog covers the hop — `localhost` must be spelled as 127.0.0.1/::1.
@@ -2367,7 +2525,6 @@ fn winhttp_fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn std::io::Write
     Ok(Response { status, headers, body: Vec::new() })
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 fn winhttp_validate_trailers(
     request: &SharedRequest,
     cancel: &CancelToken,
@@ -2440,13 +2597,11 @@ fn winhttp_validate_trailers(
     Ok(())
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 struct WinHttpWatchdog {
     stop: std::sync::Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 impl WinHttpWatchdog {
     fn start(
         request: Arc<SharedRequest>,
@@ -2470,7 +2625,6 @@ impl WinHttpWatchdog {
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 impl Drop for WinHttpWatchdog {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -2480,7 +2634,6 @@ impl Drop for WinHttpWatchdog {
     }
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 fn winhttp_raw_headers(
     request: &SharedRequest,
     cancel: &CancelToken,
@@ -2539,7 +2692,6 @@ fn winhttp_raw_headers(
     Ok(String::from_utf16_lossy(&wide[..used]))
 }
 
-#[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
 fn winhttp_read_body(
     request: &SharedRequest,
     req: &Request,
@@ -2580,6 +2732,8 @@ fn winhttp_read_body(
     }
 }
 
+}
+
 #[cfg(test)]
 mod once_close {
     use super::*;
@@ -2613,37 +2767,6 @@ mod once_close {
         assert_eq!(classify_watchdog_failure(0, true, false), Error::Cancelled);
         assert_eq!(classify_watchdog_failure(0, false, true), Error::Timeout);
         assert_eq!(classify_watchdog_failure(0, false, false), Error::Io);
-    }
-}
-
-#[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
-mod connect_addr_tests {
-    use super::*;
-    use std::net::TcpListener;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn try_connect_addrs_uses_later_loopback() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let ok = listener.local_addr().unwrap();
-        let refused: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let stream = try_connect_addrs([refused, ok], deadline).expect("second addr");
-        drop(stream);
-    }
-}
-
-#[cfg(all(test, any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-mod apple_read_tests {
-    use super::apple_tls::map_apple_read;
-    use makepad_apple_sys::errSSLClosedGraceful;
-
-    #[test]
-    fn graceful_close_keeps_processed_bytes() {
-        let n = map_apple_read(errSSLClosedGraceful, 7).expect("bytes");
-        assert_eq!(n, 7);
-        let eof = map_apple_read(errSSLClosedGraceful, 0).expect("eof");
-        assert_eq!(eof, 0);
     }
 }
 

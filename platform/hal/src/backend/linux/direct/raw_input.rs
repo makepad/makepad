@@ -10,6 +10,7 @@ use std::{collections::HashSet, fs::{File, OpenOptions}, io::{self, Read},
 relax_api::option_layouts! {
     AbsInfo,
     [AbsInfo; 2],
+    (u64, f64),
 }
 
 #[allow(non_snake_case)]
@@ -540,8 +541,10 @@ struct InputDevice {
     touchpad: Option<Touchpad>,
     absolute_axes: Option<[AbsInfo; 2]>,
     absolute_mt: bool,
-    /// Its wheel takes the mouse natural scrolling setting (`wheel_follows_setting`).
-    wheel_natural_setting: bool,
+    /// Desk Link's injected pointer (`wheel_follows_setting` false): its wheel and relative
+    /// motion are the viewer's already (that OS's direction, speed and acceleration), so neither
+    /// takes this desktop's mouse settings; its motion counts `DESK_LINK_REL_PER_POINT` a point.
+    desk_link_pointer: bool,
     /// Its reports are a person's input (`crate::user_input`): a physical device or Desk
     /// Link's; None for other virtual devices and accelerometers.
     presence: Option<crate::user_input::Origin>,
@@ -568,6 +571,9 @@ pub struct RawInput {
     height: f64,
     dpi_factor: f64,
     abs: Vec2d,
+    pointer_locked: bool,
+    /// Last absolute device sample per axis while the desktop cursor is captured.
+    absolute_samples: [Option<(u64, f64)>; 2],
     /// The wide desktop's screens, as `[x, y, width, height]` in raw input's own
     /// coordinates: relative pointer motion stays on them, so screens of
     /// different heights leave no reachable dead corners.
@@ -602,6 +608,8 @@ impl RawInput {
             dpi_factor,
             abs: dvec2(0.0, 0.0),
             screen_rects: Vec::new(),
+            pointer_locked: false,
+            absolute_samples: [None; 2],
             hires_wheels: HashSet::new(),
             modifiers: Default::default(),
         }
@@ -684,16 +692,16 @@ impl RawInput {
                             .map(|(x, y)| [x, y])
                     } else { None };
                     let id = input_id(&file);
-                    let wheel_natural_setting = wheel_follows_setting(&id);
+                    let desk_link_pointer = !wheel_follows_setting(&id);
                     // INPUT_PROP_ACCELEROMETER (6): a sensor's stream is no person
                     let presence = crate::user_input::origin_of(id.bustype, id.vendor).filter(|_| !has_bit(&props, 6));
                     eprintln!("Direct input: opened {}{}{}", path.display(),
                         if touchpad.is_some() { " (relative touchpad, two-finger scroll)" } else { "" },
-                        if wheel_natural_setting { "" } else { " (Desk Link: wheel in the viewer's direction)" });
+                        if desk_link_pointer { " (Desk Link: wheel and motion as the viewer's)" } else { "" });
                     self.next_device_id += 1;
                     self.devices.push(InputDevice { id: self.next_device_id, path, file,
                         pending: Vec::new(), dropped: false, reported_input: false, touchpad, absolute_axes, absolute_mt,
-                        wheel_natural_setting, presence, button_down: false });
+                        desk_link_pointer, presence, button_down: false });
                 }
                 Err(error) => {
                     if self.denied.insert(path.clone()) {
@@ -716,7 +724,15 @@ impl RawInput {
         }).collect());
     }
 
+    pub fn set_pointer_locked(&mut self, locked: bool) {
+        if self.pointer_locked != locked {
+            self.pointer_locked = locked;
+            self.absolute_samples = [None; 2];
+        }
+    }
+
     pub fn suspend(&mut self) {
+        self.set_pointer_locked(false);
         self.devices.clear();
         self.publish_open();
         self.modifier_keys.clear();
@@ -843,10 +859,7 @@ impl RawInput {
                 DeviceEvent::Raw(evt) => evt,
                 DeviceEvent::Touchpad(PadOutput::Pointer(millimeters)) => {
                     let delta = millimeters * (20.0 * super::preferences::pointer_speed(true) as f64 / 100.0 / self.dpi_factor);
-                    self.abs.x = (self.abs.x + delta.x).clamp(0.0, self.width.max(0.0));
-                    self.abs.y = (self.abs.y + delta.y).clamp(0.0, self.height.max(0.0));
-                    self.clamp_to_screens();
-                    dir_evts.mouse_move(window_id, self.abs.x, self.abs.y, 0.0, 0.0, self.modifiers.bits());
+                    self.pointer_motion(delta, dir_evts, window_id);
                     continue;
                 }
                 DeviceEvent::Touchpad(PadOutput::Scroll { delta, phase }) => {
@@ -893,25 +906,17 @@ impl RawInput {
     ) {
         let code = evt.code;
         match code {
-            EvRelCodes::REL_X => {
-                self.abs.x += evt.value as f64 * super::preferences::pointer_speed(false) as f64 / 100.0 / self.dpi_factor;
-                if self.abs.x < 0.0 {
-                    self.abs.x = 0.0
-                }
-                if self.abs.x > self.width {
-                    self.abs.x = self.width
-                }
-                self.clamp_to_screens();
-            }
-            EvRelCodes::REL_Y => {
-                self.abs.y += evt.value as f64 * super::preferences::pointer_speed(false) as f64 / 100.0 / self.dpi_factor;
-                if self.abs.y < 0.0 {
-                    self.abs.y = 0.0
-                }
-                if self.abs.y > self.height {
-                    self.abs.y = self.height
-                }
-                self.clamp_to_screens();
+            EvRelCodes::REL_X | EvRelCodes::REL_Y => {
+                // a mouse here: a count a pixel, at the mouse speed setting; Desk Link's pointer:
+                // its viewer's motion, already at that machine's speed, in parts of a point
+                let viewer = self.devices.iter().any(|d| d.id == device_id && d.desk_link_pointer);
+                let travel = if viewer {
+                    evt.value as f64 / crate::direct::DESK_LINK_REL_PER_POINT as f64
+                } else {
+                    evt.value as f64 * super::preferences::pointer_speed(false) as f64 / 100.0 / self.dpi_factor
+                };
+                let delta = if code == EvRelCodes::REL_X { dvec2(travel, 0.0) } else { dvec2(0.0, travel) };
+                self.pointer_motion(delta, dir_evts, window_id);
             }
             EvRelCodes::REL_WHEEL | EvRelCodes::REL_HWHEEL | EvRelCodes::REL_WHEEL_HI_RES | EvRelCodes::REL_HWHEEL_HI_RES => {
                 let hires = matches!(code, EvRelCodes::REL_WHEEL_HI_RES | EvRelCodes::REL_HWHEEL_HI_RES);
@@ -922,14 +927,24 @@ impl RawInput {
                 }
                 let horizontal = matches!(code, EvRelCodes::REL_HWHEEL | EvRelCodes::REL_HWHEEL_HI_RES);
                 let natural = self.devices.iter().find(|d| d.id == device_id)
-                    .is_some_and(|d| d.wheel_natural_setting) && super::preferences::natural_scroll(false);
+                    .is_some_and(|d| !d.desk_link_pointer) && super::preferences::natural_scroll(false);
                 let (x, y) = wheel_scroll(evt.value, hires, horizontal, natural);
                 dir_evts.scroll(window_id, self.abs.x, self.abs.y, x, y, self.modifiers.bits(), false, input::scroll::NONE);
                 return;
             }
             _ => return (),
         }
-        dir_evts.mouse_move(window_id, self.abs.x, self.abs.y, 0.0, 0.0, self.modifiers.bits())
+    }
+
+    fn pointer_motion(&mut self, delta: Vec2d, events: &mut EventQueue, window_id: Id) {
+        if self.pointer_locked {
+            events.mouse_move(window_id, self.abs.x, self.abs.y, delta.x, delta.y, self.modifiers.bits());
+        } else {
+            self.abs.x = (self.abs.x + delta.x).clamp(0.0, self.width.max(0.0));
+            self.abs.y = (self.abs.y + delta.y).clamp(0.0, self.height.max(0.0));
+            self.clamp_to_screens();
+            events.mouse_move(window_id, self.abs.x, self.abs.y, 0.0, 0.0, self.modifiers.bits());
+        }
     }
 
     fn process_abs_event(
@@ -951,16 +966,22 @@ impl RawInput {
         let normalized = |axis: AbsInfo| {
             ((evt.value as f64 - axis.minimum as f64) / (axis.maximum as f64 - axis.minimum as f64)).clamp(0.0, 1.0)
         };
-        match (evt.code, mt) {
-            (EvAbsCodes::ABS_X, false) | (EvAbsCodes::ABS_MT_POSITION_X, true) => {
-                self.abs.x = normalized(axes[0]) * self.width;
+        let axis = match (evt.code, mt) {
+            (EvAbsCodes::ABS_X, false) | (EvAbsCodes::ABS_MT_POSITION_X, true) => 0,
+            (EvAbsCodes::ABS_Y, false) | (EvAbsCodes::ABS_MT_POSITION_Y, true) => 1,
+            _ => return,
+        };
+        let pos = normalized(axes[axis]) * if axis == 0 { self.width } else { self.height };
+        if self.pointer_locked {
+            let previous = self.absolute_samples[axis].replace((device_id, pos));
+            if let Some((_, last)) = previous.filter(|(id, _)| *id == device_id) {
+                let delta = if axis == 0 { dvec2(pos - last, 0.0) } else { dvec2(0.0, pos - last) };
+                self.pointer_motion(delta, dir_evts, window_id);
             }
-            (EvAbsCodes::ABS_Y, false) | (EvAbsCodes::ABS_MT_POSITION_Y, true) => {
-                self.abs.y = normalized(axes[1]) * self.height;
-            }
-            _ => return (),
+        } else {
+            if axis == 0 { self.abs.x = pos; } else { self.abs.y = pos; }
+            dir_evts.mouse_move(window_id, self.abs.x, self.abs.y, 0.0, 0.0, self.modifiers.bits());
         }
-        dir_evts.mouse_move(window_id, self.abs.x, self.abs.y, 0.0, 0.0, self.modifiers.bits())
     }
 
     /// A press: what another device holds goes up first, so this one is the pointer's only
@@ -1449,6 +1470,73 @@ mod button_tests {
             _ => {}
         });
         out
+    }
+
+    #[test]
+    fn captured_mouse_reports_travel_beyond_the_edge_and_releases_at_the_anchor() {
+        let mut input = RawInput::without_devices(100.0, 80.0, 1.0);
+        let mut q = EventQueue::default();
+        input.abs = dvec2(100.0, 0.0);
+        input.set_pointer_locked(true);
+        for (code, value) in [(EvRelCodes::REL_X, 300), (EvRelCodes::REL_Y, -200)] {
+            let event = InputEvent { ty: InputEventType::EV_REL, code, value, ..Default::default() };
+            input.process_rel_event(MOUSE, event, &mut q, 0.0, Default::default());
+        }
+        let speed = super::super::preferences::pointer_speed(false) as f64 / 100.0;
+        input.set_pointer_locked(false);
+        input.pointer_motion(dvec2(-7.0, 15.0), &mut q, Default::default());
+        let mut seen = Vec::new();
+        q.drain_with(|e, payload| {
+            if let Some(HalEvent::MouseMove { x, y, dx, dy, .. }) = e.decode(payload) {
+                seen.push((x, y, dx, dy));
+            }
+        });
+        assert_eq!(seen, [(100.0, 0.0, 300.0 * speed, 0.0), (100.0, 0.0, 0.0, -200.0 * speed), (93.0, 15.0, 0.0, 0.0)]);
+    }
+
+    /// Desk Link's pointer (absolute position, wheel and relative motion on one device): while
+    /// the desktop holds the pointer captured its viewer's motion arrives as the lock delta,
+    /// unscaled by this desktop's dpi or mouse speed, in sixteenths of a point, and never
+    /// moves the frozen pointer; released, the same motion moves the pointer again.
+    #[test]
+    fn desk_link_motion_drives_a_captured_pointer_one_to_one() {
+        let mut input = RawInput::without_devices(1000.0, 800.0, 2.0);
+        let axis = AbsInfo { maximum: 65535, ..Default::default() };
+        input.devices.push(InputDevice {
+            id: VIEWER, path: "/dev/input/event99".into(), file: File::open("/dev/null").unwrap(), pending: Vec::new(),
+            dropped: false, reported_input: true, touchpad: None, absolute_axes: Some([axis; 2]), absolute_mt: false,
+            desk_link_pointer: true, presence: Some(crate::user_input::Origin::DeskLink), button_down: false,
+        });
+        let mut q = EventQueue::default();
+        let event = |ty, code, value| InputEvent { ty, code, value, ..Default::default() };
+        // the viewer's position, then the desktop captures the pointer there
+        for (code, value) in [(EvAbsCodes::ABS_X, 32768), (EvAbsCodes::ABS_Y, 16384)] {
+            input.process_abs_event(VIEWER, event(InputEventType::EV_ABS, code, value), &mut q, 0.0, Default::default());
+        }
+        let at = input.abs;
+        input.set_pointer_locked(true);
+        let per = crate::direct::DESK_LINK_REL_PER_POINT;
+        // far past the screen's edge: 3000 points right, half a point up
+        for (code, value) in [(EvRelCodes::REL_X, 3000 * per), (EvRelCodes::REL_Y, -per / 2)] {
+            input.process_rel_event(VIEWER, event(InputEventType::EV_REL, code, value), &mut q, 0.0, Default::default());
+        }
+        // a mouse plugged in here still moves at its own scale (a count a pixel at 2x)
+        input.process_rel_event(MOUSE, event(InputEventType::EV_REL, EvRelCodes::REL_X, 10), &mut q, 0.0, Default::default());
+        let speed = super::super::preferences::pointer_speed(false) as f64 / 100.0;
+        input.set_pointer_locked(false);
+        input.process_rel_event(VIEWER, event(InputEventType::EV_REL, EvRelCodes::REL_X, -4 * per), &mut q, 0.0, Default::default());
+        let mut seen = Vec::new();
+        q.drain_with(|e, payload| {
+            if let Some(HalEvent::MouseMove { x, y, dx, dy, .. }) = e.decode(payload) {
+                seen.push((x, y, dx, dy));
+            }
+        });
+        assert_eq!(seen[2..], [
+            (at.x, at.y, 3000.0, 0.0),
+            (at.x, at.y, 0.0, -0.5),
+            (at.x, at.y, 10.0 * speed / 2.0, 0.0),
+            (at.x - 4.0, at.y, 0.0, 0.0),
+        ], "{seen:?}");
     }
 
     #[test]

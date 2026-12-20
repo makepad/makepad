@@ -8,20 +8,24 @@ license = "MIT OR Apache-2.0"
 [package.metadata.makepad.fuzz]
 "test:fuzz" = { targets = ["annex_b", "hevc_config"], minutes = 5 }
 
+[package.metadata.makepad.macos-tests]
+lib = "AudioToolbox AAC packet decoding, ADTS and reset"
+"test:stream_codec" = "AAC tone round trip through AVFoundation and AudioToolbox"
+
 [lib]
 name = "makepad_video"
 path = "src/lib.rs"
 
 [dependencies]
 makepad-mp4-index = { path = "../../libs/mp4_index", version = "0.1.0" }
-makepad-os-video-codec = { path = "../../os/makepad_os/video_codec", optional = true }
+makepad-os-video-codec = { path = "../../os/video_codec", optional = true }
 
 [features]
 default = []
-makepados-sw-codec = ["dep:makepad-os-video-codec"]
+makepados-bridge = ["dep:makepad-os-video-codec"]
 
 [target.'cfg(makepad_os)'.dependencies]
-makepad-os-video-codec = { path = "../../os/makepad_os/video_codec" }
+makepad-os-video-codec = { path = "../../os/video_codec" }
 
 [dev-dependencies]
 # tests/fuzz.rs: the video parameter-set fuzz targets. Path only, so publishing drops it.

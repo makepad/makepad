@@ -19,18 +19,19 @@ impl CloseRequest {
 
 pub use backend::AudioStreamDecoder;
 
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", test))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos", test))]
 use crate::VideoFileError;
 
+pub(crate) const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
 /// Whether a stream whose format so far is `previous` may produce PCM in `next`.
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", test))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos", test))]
 pub(crate) fn admit_format(previous: Option<(u32, u8)>, next: (u32, u8)) -> Result<(), VideoFileError> {
     if let Some(previous) = previous {
         if previous != next {
             return Err(VideoFileError::new(format!("AAC output format changed from {previous:?} to {next:?}")));
         }
     } else {
-        const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
         let (rate, channels) = next;
         if !(1..=8).contains(&channels) || !AAC_RATES.contains(&rate) {
             return Err(VideoFileError::new(format!("unsupported AAC output format {next:?}")));
@@ -391,11 +392,11 @@ mod backend {
 
 // A recorded stream (found by the lane's decoder fuzzing) declared as AAC LC, 48 kHz stereo,
 // with an explicit SBR extension: frame 0 decodes as stereo, frame 2 as 56 channels.
-#[cfg(all(test, any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+#[cfg(all(test, any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos")))]
 pub(crate) const RECORDED_CONFIG: &[u8] = &[
     0x11, 0x90, 0x56, 0xe5, 0x00,
 ];
-#[cfg(all(test, any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+#[cfg(all(test, any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos")))]
 pub(crate) const RECORDED_FRAME_0: &[u8] = &[
     0xdc, 0x00, 0x4c, 0x61, 0x76, 0x63, 0x36, 0x33, 0x2e, 0x31, 0x2e, 0x31, 0x30, 0x31, 0x00, 0x42, 0x50, 0x1f, 0xff, 0xff, 0xe0, 0x0a, 0x66, 0xbe,
     0x99, 0x83, 0xa2, 0x37, 0xcf, 0xcc, 0xf6, 0xe3, 0x57, 0x77, 0x26, 0x61, 0x22, 0x3c, 0xc8, 0x9f, 0x48, 0x1e, 0x69, 0x26, 0xa9, 0xa5, 0xa5, 0x6e,
@@ -458,12 +459,15 @@ pub(crate) const RECORDED_FRAME_2: &[u8] = &[
 #[cfg(target_os = "windows")]
 use crate::windows_audio_stream_decoder as backend;
 
-#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+#[cfg(target_os = "macos")]
+use crate::apple_audio_stream_decoder as backend;
+
+#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows", target_os = "macos")))]
 mod backend {
     use super::CloseRequest;
     use crate::VideoFileError;
 
-    /// Raw AAC stream decoding is available on Linux and Windows.
+    /// Raw AAC stream decoding is unavailable on this platform.
     pub struct AudioStreamDecoder {
         _private: (),
     }

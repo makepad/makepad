@@ -132,21 +132,26 @@ test("uniform_stream_reuses_capacity_via_bufferSubData_without_getParameter", ()
     UNIFORM_BUFFER: 22, UNIFORM_BUFFER_BINDING: 23, STREAM_DRAW: 24,
     bindBuffer(target, buffer) { bound = buffer; },
     getParameter(key) { calls.push(["query", key]); return bound; },
-    bufferData(target, data, usage) { calls.push(["allocate", data.byteLength, usage]); },
+    bufferData(target, data, usage) {
+      calls.push(typeof data === "number" ? ["orphan", data, usage] : ["allocate", data.byteLength, usage]);
+    },
     bufferSubData(target, off, data) { calls.push(["update", off, data.byteLength]); },
   });
   install_ledger(gl);
   const upload = len => s.FromWasmUploadUniformStream({ data: { ptr: 4, len } });
   for (const len of [32, 32, 8, 48, 16]) upload(len);
   assert.deepEqual(calls.splice(0), [
-    ["query", 23], ["allocate", 32, gl.STREAM_DRAW], ["update", 0, 32], ["update", 0, 8],
-    ["query", 23], ["allocate", 48, gl.STREAM_DRAW], ["update", 0, 16],
-  ]);
+    ["allocate", 32, gl.STREAM_DRAW],
+    ["orphan", 32, gl.STREAM_DRAW], ["update", 0, 32],
+    ["orphan", 32, gl.STREAM_DRAW], ["update", 0, 8],
+    ["allocate", 48, gl.STREAM_DRAW],
+    ["orphan", 48, gl.STREAM_DRAW], ["update", 0, 16],
+  ], "the ledger follows the stream's binding from bindBuffer, never asking the context");
   assert.equal(s.uniform_stream_len, 16, "only the latest upload is addressable");
   s.forget_lost_gpu_state = () => {};
   s.reset_webgl_objects();
   upload(8);
-  assert.deepEqual(calls, [["query", 23], ["allocate", 8, gl.STREAM_DRAW]], "a restored buffer has no old capacity");
+  assert.deepEqual(calls, [["allocate", 8, gl.STREAM_DRAW]], "a restored buffer has no old capacity");
 });
 
 test("WebGL retirement is idempotent, dependency-safe, and bounded across slot reuse", () => {

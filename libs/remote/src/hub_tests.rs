@@ -223,6 +223,28 @@ fn requests_to_an_unreachable_fleet_host_leave_no_route_threads() {
 }
 
 #[test]
+fn a_fleet_host_that_moved_is_dialled_at_its_new_address() {
+    let hub = Hub::new(&Hosts::default());
+    let dialled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let d = dialled.clone();
+    hub.set_fleet(std::sync::Arc::new(move |addr: &str| {
+        d.lock().unwrap().push(addr.to_string());
+        Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "down"))
+    }));
+    let c = client(&hub);
+    for addr in ["192.0.2.1:1", "192.0.2.2:1"] {
+        hub.sync(&Hosts { hosts: vec![Host { name: "m".into(), via: Via::Fleet { addr: addr.into() } }] });
+        let ch = c.open("route", "m peers").unwrap();
+        let _ = ch.send(b"peers".to_vec());
+        match ch.recv_timeout(WAIT) {
+            Ok(Event::Closed(_, why)) => assert!(why.contains("down"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(dialled.lock().unwrap().iter().any(|a| a == addr), "{addr} never dialled: {:?}", dialled.lock().unwrap());
+    }
+}
+
+#[test]
 fn hosts_report_shows_state_and_rtt() {
     let hub = Hub::new(&hosts());
     let c = client(&hub);

@@ -42,6 +42,13 @@ impl InputPeer {
     /// Encodes the batch for the connection that will actually receive it.
     pub(crate) fn encode(peer: Option<&Self>, mut msgs: Vec<StudioToApp>) -> Option<Vec<u8>> {
         let version = peer.map_or(0, |peer| peer.version);
+        if version < makepad_studio_protocol::POINTER_LOCK_VERSION {
+            for msg in &mut msgs {
+                if let StudioToApp::MouseMoveRelative { motion, .. } = msg {
+                    *msg = StudioToApp::MouseMove(std::mem::take(motion));
+                }
+            }
+        }
         if version < makepad_studio_protocol::A11Y_TYPE_DONE_VERSION {
             let before_origins = version < makepad_studio_protocol::INPUT_ORIGIN_VERSION;
             let mut injected = false;
@@ -340,6 +347,25 @@ mod tests {
         assert!(matches!(admit("/app?build=4&proto=2"), Some(Ok((4, 2)))));
         let unsupported = format!("/app?build=5&wire={WIRE:016x}&proto=9");
         assert!(matches!(admit(&unsupported), Some(Err(HubEvent::Mismatch { client: 5, wire: Some(WIRE) }))));
+    }
+
+    #[test]
+    fn captured_moves_follow_the_negotiated_version() {
+        let version = makepad_studio_protocol::POINTER_LOCK_VERSION;
+        for v in [version - 1, version] {
+            let peer = InputPeer::new(1, v, Default::default());
+            let request = format!("/app?build=1&wire={:016x}&proto={v}", WIRE ^ 1);
+            assert!(matches!(admit(&request), Some(Ok((1, admitted))) if admitted == v));
+            let motion = makepad_studio_protocol::RemoteMouseMove { x: 42.0, ..Default::default() };
+            let bytes = InputPeer::encode(Some(&peer), vec![StudioToApp::MouseMoveRelative { motion, dx: 9.0, dy: -2.0 }]).unwrap();
+            let (batch, errors) = StudioToAppVec::decode_bin(&bytes).unwrap();
+            assert!(errors.is_empty());
+            match batch.0.as_slice() {
+                [StudioToApp::MouseMove(e)] => assert!(v < version && e.x == 42.0),
+                [StudioToApp::MouseMoveRelative { motion, dx, dy }] => assert!(v == version && motion.x == 42.0 && (*dx, *dy) == (9.0, -2.0)),
+                _ => panic!("missing pointer motion"),
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

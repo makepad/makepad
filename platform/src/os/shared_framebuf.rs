@@ -246,6 +246,14 @@ pub fn export_host_swapchain(host: &mut HostSwapchain, cx: &mut Cx)
 // ============================================================================
 // Fallback for unsupported platforms
 // ============================================================================
+#[cfg(all(target_os = "linux", makepad_os))]
+pub fn shared_swapchain_from_host_swapchain(
+    _host: &HostSwapchain,
+    _cx: &mut crate::cx::Cx,
+) -> Option<SharedSwapchain> {
+    None
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn shared_swapchain_from_host_swapchain(
     host: &HostSwapchain,

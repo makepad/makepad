@@ -8,6 +8,8 @@
 //! (a decoder with frame threads holds a few frames: tens of milliseconds of
 //! latency, fine for a camera view; not for a sub-frame realtime stream).
 //! The low-latency decoder waits briefly in each push. Later pictures can be polled.
+//! A flush ends the stream, so a decoder that reorders gives up every picture; the next
+//! access unit opens a new pipeline and has to be a key picture.
 //! Planes are read where the buffer's layout puts them and repacked tight.
 
 use crate::annex_b::without_end_nals;
@@ -16,7 +18,9 @@ use crate::linux_gst_sys::*;
 use crate::mp4_first_frame::FirstAccessUnit;
 use crate::stream_decoder::{DecodedFrame, PictureBuffers, StreamVideoCodec};
 use crate::{CloseRequest, VideoColor, VideoFileError};
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
+#[cfg(test)]
+use std::ffi::CString;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -29,33 +33,52 @@ enum Mode {
 }
 
 pub(crate) struct LinuxStreamDecoder {
-    gst: &'static LibGst,
+    io: AppPipeline,
     element: String,
     mode: Mode,
-    codec: StreamVideoCodec,
+    codec: PacketCodec,
     fallback: &'static [&'static str],
     restarted: bool,
     input_ended: bool,
     eos_sent: bool,
-    pipeline: *mut GstElement,
-    appsrc: *mut GstElement,
-    appsink: *mut GstElement,
-    bus: *mut GstBus,
+    /// Input went into this pipeline, so ending it has pictures to give up.
+    fed: bool,
+    /// A picture came out of this pipeline.
+    pictured: bool,
     /// How long a push waits for a picture when none is out yet (0: it doesn't).
     wait_ns: u64,
     buffers: PictureBuffers,
 }
 
-unsafe impl Send for LinuxStreamDecoder {}
-
 /// How long a low-latency decoder's push waits for its picture: decoding takes about a
 /// millisecond. A busy decoder can deliver the picture later through `ready_into`.
+/// A pipeline's first picture waits up to [`CODEC_STALL`] instead (see `submit`).
 const PICTURE_WAIT_NS: u64 = 20_000_000;
+
+/// Whether the decoder can start from `annex_b`: it carries an H.264 IDR or an HEVC IRAP
+/// picture. Other codecs are not inspected.
+fn starts_decoding(codec: PacketCodec, annex_b: &[u8]) -> bool {
+    use crate::annex_b::{hevc_nal_unit_type, nal_unit_type, split_annex_b, NAL_TYPE_IDR};
+    match codec {
+        PacketCodec::Stream(StreamVideoCodec::H264) => split_annex_b(annex_b).iter().any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR),
+        PacketCodec::Stream(StreamVideoCodec::Hevc) => split_annex_b(annex_b).iter().any(|nal| (16..=23).contains(&hevc_nal_unit_type(nal))),
+        _ => false,
+    }
+}
 
 const GST_RUNTIME_MISSING: &str =
     "GStreamer runtime not found (install gstreamer1.0-plugins-base, -plugins-good, -plugins-bad and -libav)";
 
 impl LinuxStreamDecoder {
+    fn input(codec: StreamVideoCodec) -> (&'static str, &'static str) {
+        match codec {
+            StreamVideoCodec::H264 => ("video/x-h264,stream-format=byte-stream,alignment=au", "h264parse"),
+            StreamVideoCodec::Hevc => ("video/x-h265,stream-format=byte-stream,alignment=au", "h265parse"),
+            StreamVideoCodec::Vp9 => ("video/x-vp9", "vp9parse"),
+            StreamVideoCodec::Av1 => ("video/x-av1,stream-format=obu-stream,alignment=tu", "av1parse"),
+        }
+    }
+
     pub(crate) fn live_elements(codec: StreamVideoCodec) -> &'static [&'static str] {
         match codec {
             // Measured on a Linux node with an NVIDIA GPU (GStreamer 1.28, 1080p and 1440p, 30 fps):
@@ -63,29 +86,49 @@ impl LinuxStreamDecoder {
             // 7-8 ms), so H.264 decodes in software first. nvh265dec with no display delay beat
             // avdec_h265 (p95 1.7 against 6.3 ms at 1080p, 4.4 against 10.1 ms at 1440p), so H.265
             // decodes in hardware first.
-            StreamVideoCodec::H264 => &["avdec_h264", "nvh264dec max-display-delay=0", "nvh264dec", "vah264dec"],
-            StreamVideoCodec::Hevc => &["nvh265dec max-display-delay=0", "nvh265dec", "vah265dec", "avdec_h265"],
-            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => &[],
+            StreamVideoCodec::H264 => &["avdec_h264", "nvh264dec max-display-delay=0", "nvh264dec", "vah264dec", "vulkanh264dec ! vulkandownload"],
+            StreamVideoCodec::Hevc => &["nvh265dec max-display-delay=0", "nvh265dec", "vah265dec", "vulkanh265dec ! vulkandownload", "avdec_h265"],
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => Self::file_elements(codec),
         }
     }
 
     fn has_element(gst: &LibGst, entry: &str) -> bool {
-        entry.split_ascii_whitespace().next().is_some_and(|name| gst.has_element(name))
+        entry.split('!').all(|part| part.split_ascii_whitespace().next().is_some_and(|name| gst.has_element(name)))
     }
 
     pub fn decodes(codec: StreamVideoCodec) -> bool {
-        LibGst::get().is_some_and(|gst| Self::live_elements(codec).iter().any(|entry| Self::has_element(gst, entry)))
+        Self::decodes_file(codec) && LibGst::get().is_some_and(|gst| {
+            // decodebin can only autoplug ranked factories. Parsers can change
+            // alignment (e.g. AV1 temporal units to frames) before negotiation.
+            let media_type = Self::input(codec).0.split(',').next().unwrap();
+            gst.has_element("decodebin") && gst.best_decoder(media_type).is_some()
+        })
+    }
+
+    pub fn decodes_hardware(codec: StreamVideoCodec) -> bool {
+        Self::decodes(codec) && LibGst::get().is_some_and(|gst| {
+            let media_type = Self::input(codec).0.split(',').next().unwrap();
+            gst.best_decoder(media_type).is_some_and(|(_, hardware)| hardware)
+        })
     }
 
     pub fn new(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
+        if !Self::decodes(codec) {
+            return Err(VideoFileError::new(format!("no GStreamer pipeline for {codec:?}")));
+        }
         Self::with_decoder(codec, "decodebin", Mode::Stream)
+    }
+
+    pub fn new_vp8() -> Result<Self, VideoFileError> {
+        Self::with_decoder(PacketCodec::Vp8, "vp8dec", Mode::Live)
     }
 
     pub(crate) fn file_elements(codec: StreamVideoCodec) -> &'static [&'static str] {
         match codec {
-            StreamVideoCodec::H264 => &["avdec_h264", "nvh264dec", "vah264dec"],
-            StreamVideoCodec::Hevc => &["nvh265dec", "vah265dec", "avdec_h265"],
-            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => &[],
+            StreamVideoCodec::H264 => &["avdec_h264", "nvh264dec", "vah264dec", "vulkanh264dec ! vulkandownload"],
+            StreamVideoCodec::Hevc => &["nvh265dec", "vah265dec", "vulkanh265dec ! vulkandownload", "avdec_h265"],
+            StreamVideoCodec::Vp9 => &["nvvp9dec", "vavp9dec", "vp9dec", "avdec_vp9"],
+            StreamVideoCodec::Av1 => &["nvav1dec", "vaav1dec", "vulkanav1dec ! vulkandownload", "dav1ddec", "av1dec", "avdec_av1"],
         }
     }
 
@@ -97,12 +140,16 @@ impl LinuxStreamDecoder {
         use std::sync::OnceLock;
         static H264: OnceLock<bool> = OnceLock::new();
         static HEVC: OnceLock<bool> = OnceLock::new();
+        static VP9: OnceLock<bool> = OnceLock::new();
+        static AV1: OnceLock<bool> = OnceLock::new();
         let cached = match codec {
             StreamVideoCodec::H264 => &H264,
             StreamVideoCodec::Hevc => &HEVC,
-            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => return false,
+            StreamVideoCodec::Vp9 => &VP9,
+            StreamVideoCodec::Av1 => &AV1,
         };
         *cached.get_or_init(|| LibGst::get().is_some_and(|gst|
+            ["appsrc", Self::input(codec).1, "videoconvert", "appsink"].iter().all(|name| gst.has_element(name)) &&
             Self::file_elements(codec).iter().any(|entry| Self::has_element(gst, entry))))
     }
 
@@ -110,7 +157,8 @@ impl LinuxStreamDecoder {
         Self::from_elements(codec, Self::live_elements(codec), Mode::Live)
     }
 
-    fn from_elements(codec: StreamVideoCodec, elements: &'static [&'static str], mode: Mode) -> Result<Self, VideoFileError> {
+    fn from_elements(codec: impl Into<PacketCodec>, elements: &'static [&'static str], mode: Mode) -> Result<Self, VideoFileError> {
+        let codec = codec.into();
         let gst = LibGst::get().ok_or_else(|| VideoFileError::new(GST_RUNTIME_MISSING))?;
         let mut errors = Vec::new();
         for (i, &entry) in elements.iter().enumerate() {
@@ -159,72 +207,52 @@ impl LinuxStreamDecoder {
         self.element.to_owned()
     }
 
-    pub fn hardware(&self) -> bool {
-        self.mode != Mode::Stream && !self.element.starts_with("avdec_")
+    pub fn hardware(&self) -> Option<bool> {
+        // SAFETY: the decoder owns the pipeline throughout this walk. The
+        // iterator holds each element through the factory metadata lookup.
+        unsafe {
+            self.io.gst.find_element(self.io.pipeline, |e| self.io.gst.video_hardware((self.io.gst.gst_element_get_factory)(e)))
+        }
     }
 
     /// A stream decoder through the `decoder` element (`decodebin`: the one it plugs).
-    fn with_decoder(codec: StreamVideoCodec, decoder: &str, mode: Mode) -> Result<Self, VideoFileError> {
+    fn with_decoder(codec: impl Into<PacketCodec>, decoder: &str, mode: Mode) -> Result<Self, VideoFileError> {
         let gst = LibGst::get().ok_or_else(|| VideoFileError::new(GST_RUNTIME_MISSING))?;
-        let caps = match codec {
-            StreamVideoCodec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au",
-            StreamVideoCodec::Hevc => "video/x-h265,stream-format=byte-stream,alignment=au",
-            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
-                return Err(VideoFileError::new(format!("Linux GStreamer stream decoder does not support {codec:?}")));
+        let codec = codec.into();
+        let (caps, parse) = match codec {
+            PacketCodec::Vp8 => ("video/x-vp8", String::new()),
+            PacketCodec::Stream(codec) => {
+                let (caps, parser) = Self::input(codec);
+                (caps, format!("{parser} !"))
             }
-        };
-        let parse = match codec {
-            StreamVideoCodec::H264 => "h264parse",
-            StreamVideoCodec::Hevc => "h265parse",
-            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => unreachable!(),
         };
         // A live opener must reach PLAYING before it receives its first access unit.
         let sink_state = if mode == Mode::Live { "async=false" } else { "" };
-        let drop = mode != Mode::File;
+        // Inter-frame parallelism delays the first picture and can create
+        // a full CPU's worth of frame workers for each live stream.
+        let decode = if mode == Mode::Live && decoder == "avdec_h264" {
+            "avdec_h264 thread-type=slice"
+        } else {
+            decoder
+        };
+        // Packet clients must receive every frame, even when decode runs
+        // ahead of a busy consumer. Only low-latency preview may shed frames.
+        let drop = mode == Mode::Live;
         let launch = format!(
-            "appsrc name=src is-live=true format=time block=false max-bytes=8000000 caps=\"{caps}\" ! {parse} ! \
-             {decoder} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false {sink_state} max-buffers=4 drop={drop}"
+            "appsrc name=src is-live=true format=time block=false max-bytes=8000000 caps=\"{caps}\" ! {parse} \
+             {decode} ! videoconvert ! video/x-raw,format=NV12 ! appsink name=sink sync=false wait-on-eos=false {sink_state} max-buffers=4 drop={drop}"
         );
         Self::open(gst, codec, decoder, mode, &launch)
     }
 
-    fn open(gst: &'static LibGst, codec: StreamVideoCodec, decoder: &str, mode: Mode, launch: &str) -> Result<Self, VideoFileError> {
-        unsafe {
-            let launch_c = CString::new(launch).map_err(|_| VideoFileError::new("pipeline string contains NUL"))?;
-            let mut err: *mut GError = std::ptr::null_mut();
-            let pipeline = (gst.gst_parse_launch)(launch_c.as_ptr(), &mut err);
-            if !err.is_null() {
-                // a missing element leaves a pipeline that never decodes: refuse it too
-                let text = std::ffi::CStr::from_ptr((*err).message).to_string_lossy().into_owned();
-                (gst.g_error_free)(err);
-                if !pipeline.is_null() { (gst.gst_object_unref)(pipeline as *mut c_void); }
-                return Err(VideoFileError::new(format!("stream decoder pipeline: {text}")));
-            }
-            if pipeline.is_null() { return Err(VideoFileError::new("stream decoder pipeline failed")); }
-            let src_name = CString::new("src").unwrap();
-            let sink_name = CString::new("sink").unwrap();
-            let appsrc = (gst.gst_bin_get_by_name)(pipeline, src_name.as_ptr());
-            let appsink = (gst.gst_bin_get_by_name)(pipeline, sink_name.as_ptr());
-            let bus = (gst.gst_element_get_bus)(pipeline);
-            gst.give_shared_contexts(pipeline);
-            let this = Self {
-                gst, pipeline, appsrc, appsink, bus, element: decoder.to_owned(), mode,
-                codec, fallback: &[],
-                restarted: false, input_ended: false, eos_sent: false,
-                wait_ns: if mode == Mode::Live { PICTURE_WAIT_NS } else { 0 },
-                buffers: PictureBuffers::default(),
-            };
-            if appsrc.is_null() || appsink.is_null() { return Err(VideoFileError::new("stream decoder pipeline lacks its ends")); }
-            let mut state = (gst.gst_element_set_state)(pipeline, GST_STATE_PLAYING);
-            if mode == Mode::Live && state == GST_STATE_CHANGE_ASYNC {
-                state = (gst.gst_element_get_state)(pipeline, std::ptr::null_mut(), std::ptr::null_mut(), GST_CLOCK_TIME_NONE);
-            }
-            if state == GST_STATE_CHANGE_FAILURE {
-                let text = gst.bus_error(bus).unwrap_or_else(|| "pipeline refused PLAYING".into());
-                return Err(VideoFileError::new(format!("stream decoder start: {text}")));
-            }
-            Ok(this)
-        }
+    fn open(gst: &'static LibGst, codec: impl Into<PacketCodec>, decoder: &str, mode: Mode, launch: &str) -> Result<Self, VideoFileError> {
+        let io = AppPipeline::open(gst, launch, mode == Mode::Live)?;
+        Ok(Self {
+            io, element: decoder.to_owned(), mode, codec: codec.into(), fallback: &[],
+            restarted: false, input_ended: false, eos_sent: false, fed: false, pictured: false,
+            wait_ns: if mode == Mode::Live { PICTURE_WAIT_NS } else { 0 },
+            buffers: PictureBuffers::default(),
+        })
     }
 
     pub fn push_packet_into(&mut self, annex_b: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
@@ -237,8 +265,8 @@ impl LinuxStreamDecoder {
     fn submit(&mut self, annex_b: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         // h264parse dies on an end NAL with bytes after it (`without_end_nals`); none reach it.
         let rewritten = match self.codec {
-            StreamVideoCodec::H264 => without_end_nals(annex_b),
-            StreamVideoCodec::Hevc | StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => None,
+            PacketCodec::Stream(StreamVideoCodec::H264) => without_end_nals(annex_b),
+            _ => None,
         };
         let annex_b = rewritten.as_deref().unwrap_or(annex_b);
         if annex_b.is_empty() {
@@ -247,24 +275,29 @@ impl LinuxStreamDecoder {
         }
         let pts_ns = (pts_100ns.max(0) as u64).checked_mul(100)
             .ok_or_else(|| VideoFileError::new("video timestamp exceeds the decoder clock"))?;
+        // A drained pipeline takes no more input.
+        if self.eos_sent {
+            self.reopen()?;
+        }
         unsafe {
-            if let Some(text) = self.gst.bus_drain(self.bus, false) {
+            if let Some(text) = self.io.gst.bus_drain(self.io.bus, false) {
                 return self.stream_refused(VideoFileError::new(format!("stream decoder: {text}")));
             }
-            let buffer = (self.gst.gst_buffer_new_allocate)(std::ptr::null_mut(), annex_b.len(), std::ptr::null_mut());
+            let buffer = (self.io.gst.gst_buffer_new_allocate)(std::ptr::null_mut(), annex_b.len(), std::ptr::null_mut());
             if buffer.is_null() {
                 return Err(VideoFileError::new("gst_buffer_new_allocate failed"));
             }
-            (self.gst.gst_buffer_fill)(buffer, 0, annex_b.as_ptr() as *const c_void, annex_b.len());
+            (self.io.gst.gst_buffer_fill)(buffer, 0, annex_b.as_ptr() as *const c_void, annex_b.len());
             let repr = buffer as *mut GstBufferRepr;
             (*repr).pts = pts_ns;
             (*repr).dts = GST_CLOCK_TIME_NONE;
             (*repr).duration = GST_CLOCK_TIME_NONE;
             // push_buffer takes ownership either way.
-            if (self.gst.gst_app_src_push_buffer)(self.appsrc, buffer) != GST_FLOW_OK {
+            if (self.io.gst.gst_app_src_push_buffer)(self.io.appsrc, buffer) != GST_FLOW_OK {
                 return self.stream_refused(VideoFileError::new("stream decoder refused the packet"));
             }
         }
+        self.fed = true;
         if self.mode == Mode::File {
             // Output is pulled separately so a slow consumer controls back-pressure.
             return Ok(());
@@ -276,16 +309,28 @@ impl LinuxStreamDecoder {
             // wait (a slow first picture after a rebuild) is ready now, and returning with only
             // it would leave every later picture one push late.
             let own = |frames: &[DecodedFrame]| frames.iter().any(|f| f.pts_100ns == pts_100ns.max(0));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_nanos(self.wait_ns);
+            // Until a live pipeline's first picture is out (after an open, a reopen or a
+            // fallback), a key picture may take as long as a stalled codec: a slow first IDR (4K)
+            // missing the short wait would show only with the next push, and a still screen sends
+            // none. The bus is read between looks, so a decoder that refuses it hands over at once.
+            let first = self.mode == Mode::Live && !self.pictured && starts_decoding(self.codec, annex_b);
+            let wait = if first { CODEC_STALL } else { Duration::from_nanos(self.wait_ns) };
+            let deadline = std::time::Instant::now() + wait;
             while !own(&out[start..]) {
                 let left = deadline.saturating_duration_since(std::time::Instant::now()).as_nanos() as u64;
                 if left == 0 {
                     break;
                 }
                 let before = out.len();
-                self.drain_into(left, out)?;
-                if out.len() == before {
+                self.drain_into(left.min(BUS_LOOK_NS), out)?;
+                if out.len() > before {
+                    continue;
+                }
+                if !first {
                     break;
+                }
+                if let Some(text) = self.io.gst.bus_drain(self.io.bus, false) {
+                    return self.stream_refused(VideoFileError::new(format!("stream decoder: {text}")));
                 }
             }
         }
@@ -293,7 +338,7 @@ impl LinuxStreamDecoder {
     }
 
     pub fn ready_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
-        if let Some(text) = self.gst.bus_drain(self.bus, false) {
+        if let Some(text) = self.io.gst.bus_drain(self.io.bus, false) {
             return self.stream_refused(VideoFileError::new(format!("stream decoder: {text}")));
         }
         self.drain_into(0, out)
@@ -304,7 +349,7 @@ impl LinuxStreamDecoder {
     }
 
     fn level_empty(&self) -> bool {
-        unsafe { (self.gst.gst_app_src_get_current_level_bytes)(self.appsrc) == 0 }
+        unsafe { (self.io.gst.gst_app_src_get_current_level_bytes)(self.io.appsrc) == 0 }
     }
 
     pub fn wants_input(&self) -> bool {
@@ -313,7 +358,7 @@ impl LinuxStreamDecoder {
 
     fn send_eos(&mut self) -> Result<(), VideoFileError> {
         if !self.eos_sent {
-            if unsafe { (self.gst.gst_app_src_end_of_stream)(self.appsrc) } != GST_FLOW_OK {
+            if unsafe { (self.io.gst.gst_app_src_end_of_stream)(self.io.appsrc) } != GST_FLOW_OK {
                 return Err(VideoFileError::new("video decoder refused end of stream"));
             }
             self.eos_sent = true;
@@ -330,7 +375,7 @@ impl LinuxStreamDecoder {
     }
 
     pub fn finished(&self) -> bool {
-        self.eos_sent && unsafe { (self.gst.gst_app_sink_is_eos)(self.appsink) != 0 }
+        self.eos_sent && unsafe { (self.io.gst.gst_app_sink_is_eos)(self.io.appsink) != 0 }
     }
 
     fn stream_refused(&mut self, error: VideoFileError) -> Result<(), VideoFileError> {
@@ -351,12 +396,13 @@ impl LinuxStreamDecoder {
         let mut wait = wait_ns;
         let start = out.len();
         loop {
-            let sample = unsafe { (self.gst.gst_app_sink_try_pull_sample)(self.appsink, wait) };
+            let sample = unsafe { (self.io.gst.gst_app_sink_try_pull_sample)(self.io.appsink, wait) };
             if sample.is_null() { break; }
             wait = 0;
             let frame = unsafe { self.frame(sample) };
-            unsafe { (self.gst.gst_mini_object_unref)(sample as *mut c_void) };
+            unsafe { (self.io.gst.gst_mini_object_unref)(sample as *mut c_void) };
             out.push(frame?);
+            self.pictured = true;
             if !self.fallback.is_empty() {
                 self.fallback = &[];
             }
@@ -368,19 +414,19 @@ impl LinuxStreamDecoder {
     }
 
     unsafe fn frame(&mut self, sample: *mut GstSample) -> Result<DecodedFrame, VideoFileError> {
-        let caps = (self.gst.gst_sample_get_caps)(sample);
+        let caps = (self.io.gst.gst_sample_get_caps)(sample);
         let caps_text = if caps.is_null() { String::new() } else {
-            let s = (self.gst.gst_caps_to_string)(caps);
+            let s = (self.io.gst.gst_caps_to_string)(caps);
             let text = std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
-            (self.gst.g_free)(s as *mut c_void);
+            (self.io.gst.g_free)(s as *mut c_void);
             text
         };
         let width: u32 = caps_field(&caps_text, "width").and_then(|v| v.parse().ok()).unwrap_or(0);
         let height: u32 = caps_field(&caps_text, "height").and_then(|v| v.parse().ok()).unwrap_or(0);
         let color: VideoColor = colorimetry_to_color(caps_field(&caps_text, "colorimetry").unwrap_or(""), width, height);
         let mut nv12 = self.buffers.take();
-        let (width, height) = sample_nv12_into(self.gst, sample, width, height, &mut nv12)?;
-        let pts = (*((self.gst.gst_sample_get_buffer)(sample) as *const GstBufferRepr)).pts;
+        let (width, height) = sample_nv12_into(self.io.gst, sample, width, height, &mut nv12)?;
+        let pts = (*((self.io.gst.gst_sample_get_buffer)(sample) as *const GstBufferRepr)).pts;
         Ok(DecodedFrame { width, height, nv12, pts_100ns: if pts == GST_CLOCK_TIME_NONE { 0 } else { (pts / 100) as i64 }, gpu: None, color })
     }
 
@@ -389,7 +435,41 @@ impl LinuxStreamDecoder {
             self.end_input()?;
             return self.ready_into(out);
         }
-        self.drain_into(20_000_000, out)
+        self.drain_to_end(out)
+    }
+
+    /// Ends the stream and appends every picture the decoder still holds.
+    fn drain_to_end(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+        if !self.fed || self.eos_sent {
+            return self.ready_into(out);
+        }
+        // The sink drops its oldest picture when full, which is right for a live view only.
+        unsafe { (self.io.gst.gst_app_sink_set_drop)(self.io.appsink, 0) };
+        self.send_eos()?;
+        let mut deadline = std::time::Instant::now() + CODEC_STALL;
+        loop {
+            let before = out.len();
+            self.drain_into(BUS_LOOK_NS, out)?;
+            if let Some(text) = self.io.gst.bus_drain(self.io.bus, false) {
+                return self.stream_refused(VideoFileError::new(format!("stream decoder: {text}")));
+            }
+            if out.len() > before {
+                deadline = std::time::Instant::now() + CODEC_STALL;
+            } else if unsafe { (self.io.gst.gst_app_sink_is_eos)(self.io.appsink) } != 0 {
+                return Ok(());
+            } else if std::time::Instant::now() >= deadline {
+                return Err(VideoFileError::new(format!("decoder {} did not reach end of stream", self.element)));
+            }
+        }
+    }
+
+    /// Replaces a drained pipeline with a new one of the same element.
+    fn reopen(&mut self) -> Result<(), VideoFileError> {
+        let mut next = Self::with_decoder(self.codec, &self.element, self.mode)?;
+        next.buffers = std::mem::take(&mut self.buffers);
+        (next.fallback, next.wait_ns, next.restarted) = (self.fallback, self.wait_ns, self.restarted);
+        *self = next;
+        Ok(())
     }
 
     pub fn recycle(&mut self, nv12: Vec<u8>) {
@@ -414,33 +494,20 @@ impl LinuxStreamDecoder {
             if let Some(i) = frames.iter().position(|f| f.pts_100ns == pts_100ns) {
                 return Ok((frames.swap_remove(i), (!draining).then_some(self)));
             }
-            if let Some(text) = self.gst.bus_drain(self.bus, true) {
+            if let Some(text) = self.io.gst.bus_drain(self.io.bus, true) {
                 return Err(VideoFileError::new(format!("stream decoder: {text}")));
             }
-            if unsafe { (self.gst.gst_app_sink_is_eos)(self.appsink) } != 0 {
+            if unsafe { (self.io.gst.gst_app_sink_is_eos)(self.io.appsink) } != 0 {
                 return Err(VideoFileError::new("stream decoder ended with no picture for the access unit"));
             }
             if !draining {
-                if unsafe { (self.gst.gst_app_src_end_of_stream)(self.appsrc) } != GST_FLOW_OK {
+                if unsafe { (self.io.gst.gst_app_src_end_of_stream)(self.io.appsrc) } != GST_FLOW_OK {
                     return Err(VideoFileError::new("stream decoder refused end of stream"));
                 }
                 draining = true;
             }
             frames.clear();
             self.drain_into(BUS_LOOK_NS, &mut frames)?;
-        }
-    }
-}
-
-impl Drop for LinuxStreamDecoder {
-    fn drop(&mut self) {
-        unsafe {
-            self.gst.keep_shared_contexts(self.pipeline);
-            (self.gst.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
-            if !self.appsrc.is_null() { (self.gst.gst_object_unref)(self.appsrc as *mut c_void); }
-            if !self.appsink.is_null() { (self.gst.gst_object_unref)(self.appsink as *mut c_void); }
-            (self.gst.gst_object_unref)(self.bus as *mut c_void);
-            (self.gst.gst_object_unref)(self.pipeline as *mut c_void);
         }
     }
 }
@@ -559,11 +626,17 @@ pub(crate) mod tests {
     fn encode_units(gst: &'static LibGst, frames: u32, settings: &str) -> Option<Vec<(Vec<u8>, i64)>> {
         let launch = format!("videotestsrc num-buffers={frames} ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! \
             x264enc {settings} ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink sync=false");
+        // SAFETY: Each successful parse owns a pipeline and a named appsink.
+        // Mapped sample data is copied before unmapping and unreferencing.
         unsafe {
             let launch_c = CString::new(launch).unwrap();
             let mut err: *mut GError = std::ptr::null_mut();
             let pipeline = (gst.gst_parse_launch)(launch_c.as_ptr(), &mut err);
-            if !err.is_null() { (gst.g_error_free)(err); }
+            if !err.is_null() {
+                (gst.g_error_free)(err);
+                if !pipeline.is_null() { (gst.gst_object_unref)(pipeline); }
+                return None;
+            }
             if pipeline.is_null() { return None; }
             let name = CString::new("sink").unwrap();
             let sink = (gst.gst_bin_get_by_name)(pipeline, name.as_ptr());
@@ -586,6 +659,23 @@ pub(crate) mod tests {
             (gst.gst_object_unref)(pipeline as *mut c_void);
             Some(units)
         }
+    }
+
+    #[test]
+    fn dropping_a_starved_pipeline_releases_the_source_task() {
+        let gst = LibGst::get().expect("GStreamer runtime");
+        let (done, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let decoder = LinuxStreamDecoder::open(gst, StreamVideoCodec::H264, "identity", Mode::Live,
+                    "appsrc name=src is-live=true ! identity ! appsink name=sink async=false sync=false").unwrap();
+                assert!(decoder.wants_input());
+                drop(decoder);
+            }
+            done.send(()).unwrap();
+        });
+        completion.recv_timeout(Duration::from_secs(1)).expect("drop stalled waiting for appsrc data");
+        worker.join().unwrap();
     }
 
     pub(crate) fn b_frame_units(count: u32) -> Vec<(Vec<u8>, i64)> {
@@ -654,6 +744,30 @@ pub(crate) mod tests {
             }
             assert_eq!(out.len(), 1, "each push produces exactly one picture");
             assert_eq!((out[0].pts_100ns, out[0].width, out[0].height), (pts, 320, 240), "the picture matches this unit");
+        }
+    }
+
+    /// A live pipeline's first picture can take longer than a push's usual wait (a 4K IDR on a
+    /// cold decoder). The push carrying it waits for it, after an open and after a reopen, so a
+    /// still screen shows at once; later pushes keep the short wait.
+    #[test]
+    fn a_live_decoder_waits_for_a_slow_first_picture() {
+        let gst = LibGst::get().expect("GStreamer runtime");
+        let units = encoded_test_units(gst, 2).expect("GStreamer test-source and x264 encoder pipeline");
+        assert_eq!(units.len(), 2, "the encoder supplies an IDR followed by a delta");
+        // Each picture takes 60 ms, three times a push's usual wait.
+        let slow = "avdec_h264 thread-type=slice ! identity sleep-time=60000";
+        let mut decoder = LinuxStreamDecoder::with_decoder(StreamVideoCodec::H264, slow, Mode::Live).expect("slow live decoder");
+        let mut out = Vec::new();
+        for key_pts in [0, 1_000_000] {
+            decoder.push_packet_into(&units[0], key_pts, &mut out).expect("push the key picture");
+            assert_eq!(out.iter().map(|f| f.pts_100ns).collect::<Vec<_>>(), [key_pts], "the first picture comes out of its own push");
+            out.clear();
+            decoder.push_packet_into(&units[1], key_pts + 333_333, &mut out).expect("push the delta");
+            assert!(out.iter().all(|f| f.pts_100ns != key_pts + 333_333), "a later push keeps the short wait");
+            // Ending the stream drains it; the next push reopens the pipeline.
+            decoder.flush_into(&mut out).expect("drain");
+            out.clear();
         }
     }
 
@@ -732,6 +846,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_flush_gives_up_a_lone_key_picture_and_the_decoder_takes_a_new_stream() {
+        let gst = LibGst::get().expect("GStreamer runtime");
+        // Reordering makes the decoder hold its first picture until more input or the end.
+        let units = encode_units(gst, 1, "bframes=2 b-adapt=false").expect("encode one key picture");
+        assert_eq!(units.len(), 1);
+        let mut decoder = LinuxStreamDecoder::new(StreamVideoCodec::H264).expect("stream decoder");
+        for pts in [0, 333_333] {
+            let mut out = Vec::new();
+            decoder.push_packet_into(&units[0].0, pts, &mut out).expect("push the key picture");
+            decoder.flush_into(&mut out).expect("drain");
+            assert_eq!(out.iter().map(|f| (f.pts_100ns, f.width, f.height)).collect::<Vec<_>>(), [(pts, 320, 240)]);
+            out.clear();
+            decoder.flush_into(&mut out).expect("a second flush has nothing to do");
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
     fn a_file_decoder_that_refuses_keeps_nothing_and_is_fed_again() {
         let units = b_frame_units(6);
         assert_eq!(units.len(), 6, "the encoder supplies all six pictures");
@@ -790,27 +922,13 @@ pub(crate) mod tests {
         assert_eq!(units.len(), 30);
         let mut decoder = crate::VideoStreamDecoder::new(StreamVideoCodec::H264).expect("stream decoder");
         let mut frames = Vec::new();
-        // paced: a unit goes in while fewer than 4 of the pictures pushed are still to come out.
-        // The live sink keeps 4 and drops the oldest, so the 30 pushed at once lost pictures
-        // whenever a loaded box kept this thread from pulling (11-07); paced, none is lost however
-        // slow the box. (A decoder still holding 4 after 10 s quiet takes the next one anyway.)
+        // Burst well beyond the sink capacity, then drain without pacing.
         for (i, unit) in units.iter().enumerate() {
-            let mut quiet = 0;
-            while i.saturating_sub(frames.len()) >= 4 && quiet < 500 {
-                let more = decoder.flush().expect("flush");
-                quiet = if more.is_empty() { quiet + 1 } else { 0 };
-                frames.extend(more);
-            }
             frames.extend(decoder.push_packet(unit, i as i64 * 333_333).expect("push"));
         }
-        // every picture, until the decoder has gone 10 s (500 flushes of 20 ms) without one
-        let mut quiet = 0;
-        while frames.len() < units.len() && quiet < 500 {
-            let more = decoder.flush().expect("flush");
-            quiet = if more.is_empty() { quiet + 1 } else { 0 };
-            frames.extend(more);
-        }
-        assert!(frames.len() >= 25, "decoded {} of {} pictures", frames.len(), units.len());
+        // every picture: the flush ends the stream
+        frames.extend(decoder.flush().expect("flush"));
+        assert_eq!(frames.len(), units.len());
         let f = &frames[0];
         assert_eq!((f.width, f.height), (320, 240));
         assert_eq!(f.nv12.len(), 320 * 240 * 3 / 2);

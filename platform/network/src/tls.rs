@@ -1,29 +1,20 @@
-//! TLS servers use the OS TLS stack with a self-signed P-256 [`TlsIdentity`]
-//! or a certificate and matching PEM key loaded through [`CertifiedKey`].
-//! Every target can parse RSA certified keys. Serving them requires Linux.
-//!
-//! - macOS: SecureTransport in server mode with an in-memory SecIdentity
-//!   (no keychain).
-//! - Linux: OpenSSL (`TLS_server_method`), already linked for the client.
-//! - Windows: Schannel through SSPI (`AcceptSecurityContext`); the key is
-//!   imported into the account's own CNG key store, where Schannel reads it.
+//! Native TLS uses makepad-os-net by default. Its client prefers TLS 1.3
+//! and accepts TLS 1.2 with ECDHE and AES-GCM or ChaCha20-Poly1305.
+//! Its server accepts P-256 identities, including PEM chains, and supports
+//! TLS 1.2 ECDHE-ECDSA clients. With default features disabled the platform
+//! provides TLS (SecureTransport, OpenSSL or Schannel). Serving RSA private
+//! keys requires the OpenSSL backend.
 //!
 //! The identity is three files in one directory: `tls-key.x963` (the P-256
 //! key as 04||X||Y||d, readable only by its owner), `tls-cert.der` (the
 //! self-signed certificate built by [`x509`]) and `tls-fingerprint.txt`
 //! (lowercase hex SHA-256 of the certificate: the pin clients record).
-//! The OS generates the key and signs the certificate; this crate only
-//! writes the DER around them.
 //!
 //! Clients connect with [`crate::SocketStream::connect_capture`], which runs
-//! the OS client stack without CA validation and returns the server
+//! the client stack without CA validation and returns the server
 //! certificate (DER). Fleet clients check it against the fleet root
 //! (`crate::fleet::id`); the remote tunnel pins it ssh-style with
-//! [`KnownHosts`] (first contact; a change is refused). TLS 1.2 is the
-//! floor everywhere;
-//! TLS 1.3 is used where both stacks have it (OpenSSL, Schannel on recent
-//! Windows). SecureTransport stops at TLS 1.2, with ECDHE AEAD suites only
-//! (RSA or ECDSA certificates).
+//! [`KnownHosts`] (first contact; a change is refused).
 //!
 //! [`crate::SocketStream::connect_capture_resuming`] opens a second
 //! connection that resumes an earlier one's TLS session (FTPS data
@@ -40,18 +31,22 @@ use std::time::{Duration, Instant};
 use crate::digest::sha256_hash;
 
 #[cfg(any(
-    all(target_os = "linux", not(makepad_os)),
-    target_os = "macos", target_os = "ios", target_os = "tvos",
+    makepad_os, feature = "pure-rust-tls", feature = "makepados",
+    target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos",
     target_os = "windows",
 ))]
 #[path = "tls_engine.rs"]
 pub(crate) mod engine;
 #[cfg(any(
-    all(target_os = "linux", not(makepad_os)),
-    target_os = "macos", target_os = "ios", target_os = "tvos",
+    makepad_os, feature = "pure-rust-tls", feature = "makepados",
+    target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos",
     target_os = "windows",
 ))]
 pub use engine::TlsEngine;
+
+#[cfg(all(test, not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[path = "tls_interop.rs"]
+mod interop;
 
 pub const KEY_FILE: &str = "tls-key.x963";
 pub const CERT_FILE: &str = "tls-cert.der";
@@ -189,9 +184,26 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// OS randomness: `/dev/urandom` on unix, `ProcessPrng` on Windows.
+/// OS randomness: `getrandom` on MakepadOS, `/dev/urandom` on unix, `ProcessPrng` on Windows.
 pub fn os_random(buf: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(makepad_os)]
+    {
+        extern "C" {
+            fn getrandom(buf: *mut core::ffi::c_void, len: usize, flags: u32) -> isize;
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            // SAFETY: `buf[done..]` is valid writable memory; MakepadOS `std_shim` exports
+            // `getrandom` returning filled bytes or `-errno`.
+            let n = unsafe { getrandom(buf[done..].as_mut_ptr().cast(), buf.len() - done, 0) };
+            if n <= 0 {
+                return Err(io::Error::new(io::ErrorKind::Other, "getrandom failed"));
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(makepad_os)))]
     {
         fs::File::open("/dev/urandom")?.read_exact(buf)
     }
@@ -350,8 +362,33 @@ pub fn is_fleet_endpoint(host_port: &str) -> bool {
 
 /// The process's one OpenSSL setup (no exit handler): what code outside this crate that calls
 /// OpenSSL itself calls first.
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 pub use crate::backend::linux::socket_stream::init_openssl;
+
+/// Compatibility for callers which link their own OpenSSL on Linux. Resolve
+/// only the library the caller already loaded, without a link dependency here.
+/// The Rust TLS stack never calls this.
+#[cfg(all(target_os = "linux", not(makepad_os), any(feature = "pure-rust-tls", feature = "makepados")))]
+pub fn init_openssl() -> io::Result<()> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    type Init = unsafe extern "C" fn(u64, *const c_void) -> c_int;
+    // SAFETY: RTLD_DEFAULT searches the process. OPENSSL_init_ssl has
+    // this ABI in the caller's linked libssl.
+    unsafe {
+        let symbol = dlsym(std::ptr::null_mut(), c"OPENSSL_init_ssl".as_ptr());
+        if symbol.is_null() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "OpenSSL is not linked"));
+        }
+        let init = std::mem::transmute::<*mut c_void, Init>(symbol);
+        if init(0x0008_0000, std::ptr::null()) != 1 { // OPENSSL_INIT_NO_ATEXIT
+            return Err(io::Error::other("OpenSSL init failed"));
+        }
+    }
+    Ok(())
+}
 
 /// MakepadOS links no OpenSSL: there is none to set up, and a caller's TLS stops here.
 #[cfg(all(target_os = "linux", makepad_os))]
@@ -359,12 +396,12 @@ pub fn init_openssl() -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "MakepadOS links no OpenSSL"))
 }
 
-/// A fresh P-256 key (X9.63) from the OS.
+/// A fresh P-256 key (X9.63).
 pub fn generate_p256() -> io::Result<[u8; X963_KEY_LEN]> {
     platform::generate_p256()
 }
 
-/// Raw P-256 ECDH shared secret (the 32-byte big-endian x coordinate), using the OS.
+/// Raw P-256 ECDH shared secret (the 32-byte big-endian x coordinate).
 /// `key` is an X9.63 private key; `peer_point` must be an uncompressed P-256
 /// point (65 bytes, 0x04 || X || Y) on the curve. No KDF is applied.
 pub fn ecdh_p256(key: &[u8; X963_KEY_LEN], peer_point: &[u8]) -> io::Result<[u8; 32]> {
@@ -376,7 +413,7 @@ pub fn ecdh_p256(key: &[u8; X963_KEY_LEN], peer_point: &[u8]) -> io::Result<[u8;
 
 macro_rules! aes_ecb {
     ($name:ident, $native:ident, $key_bytes:literal) => {
-        /// The operating system's keyed AES block cipher in ECB mode.
+        /// Keyed AES block cipher in ECB mode.
         pub struct $name(platform::$native);
 
         impl $name {
@@ -402,13 +439,13 @@ macro_rules! aes_ecb {
 aes_ecb!(Aes128Ecb, NativeAes128Ecb, 16);
 aes_ecb!(Aes256Ecb, NativeAes256Ecb, 32);
 
-/// DER ECDSA-SHA256 signature by an X9.63 P-256 key, made by the OS.
+/// DER ECDSA-SHA256 signature by an X9.63 P-256 key.
 pub fn sign_p256_sha256(key: &[u8; X963_KEY_LEN], msg: &[u8]) -> io::Result<Vec<u8>> {
     platform::sign_p256_sha256(key, msg)
 }
 
 /// Checks a DER ECDSA-SHA256 signature against an uncompressed P-256
-/// public point (65 bytes, 0x04 || X || Y), using the OS.
+/// public point (65 bytes, 0x04 || X || Y).
 pub fn verify_p256_sha256(point: &[u8], msg: &[u8], sig_der: &[u8]) -> bool {
     if point.len() != 65 || point[0] != 0x04 {
         return false;
@@ -721,7 +758,7 @@ pub mod x509 {
         test_tbs(issuer, dns, spki, &san)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows"), any(target_os = "linux", feature = "pure-rust-tls", feature = "makepados")))]
     pub(crate) fn ca_tbs(issuer: &str, point: &[u8]) -> Vec<u8> {
         let yes = [1, 1, 0xff];
         let ca = seq(&[OID_BASIC_CONSTRAINTS, &yes, &tlv(4, &seq(&[&yes]))]);
@@ -752,9 +789,10 @@ impl Drop for ServerKey {
     }
 }
 
-/// A single PEM leaf and its matching private key, ready for a TLS server.
+/// A PEM leaf, optional issuer certificates and the matching private key.
 pub struct CertifiedKey {
     cert_der: Vec<u8>,
+    intermediates: Vec<Vec<u8>>,
     key: ServerKey,
     fingerprint: [u8; 32],
 }
@@ -910,16 +948,22 @@ fn pkcs8_inner(der: &[u8]) -> io::Result<(KeyType, &[u8])> {
 }
 
 impl CertifiedKey {
-    fn certificate(pem: &[u8]) -> io::Result<Vec<u8>> {
-        let mut leaf = None;
+    fn certificate(pem: &[u8]) -> io::Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        let mut chain = Vec::new();
         pem::blocks(pem, |label, der| {
             if label == "CERTIFICATE" {
-                if leaf.is_some() { return Err(invalid_data("certificate chains are not supported; give the leaf alone")); }
-                leaf = Some(std::mem::take(der));
+                if chain.contains(der) { return Err(invalid_data("duplicate certificate in chain")); }
+                chain.push(std::mem::take(der));
             }
             Ok(())
         })?;
-        leaf.ok_or_else(|| invalid_data("no certificate"))
+        let mut chain = chain.into_iter();
+        let leaf = chain.next().ok_or_else(|| invalid_data("no certificate"))?;
+        let intermediates = chain.collect::<Vec<_>>();
+        if !intermediates.is_empty() && !cfg!(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")) {
+            return Err(invalid_data("certificate chains are not supported; give the leaf alone"));
+        }
+        Ok((leaf, intermediates))
     }
 
     fn private_key(pem: &[u8], (leaf_type, public): (KeyType, &[u8])) -> io::Result<ServerKey> {
@@ -946,19 +990,19 @@ impl CertifiedKey {
     }
 
     pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
-        let cert_der = Self::certificate(cert_pem)?;
+        let (cert_der, intermediates) = Self::certificate(cert_pem)?;
         let key = Self::private_key(key_pem, leaf_public_key(&cert_der)?)?;
-        Ok(Self { fingerprint: fingerprint(&cert_der), cert_der, key })
+        Ok(Self { fingerprint: fingerprint(&cert_der), cert_der, intermediates, key })
     }
 
     /// Read the key through the same handle whose permissions we checked.
     pub fn load(cert_path: &Path, key_path: &Path) -> io::Result<Self> {
         let at = |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-        let cert_der = fs::read(cert_path).and_then(|pem| Self::certificate(&pem)).map_err(|e| at(cert_path, e))?;
+        let (cert_der, intermediates) = fs::read(cert_path).and_then(|pem| Self::certificate(&pem)).map_err(|e| at(cert_path, e))?;
         let public = leaf_public_key(&cert_der).map_err(|e| at(cert_path, e))?;
         let read_key = || {
             let mut file = fs::File::open(key_path)?;
-            #[cfg(unix)]
+            #[cfg(all(unix, not(makepad_os)))]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let service_credential = std::env::var_os("CREDENTIALS_DIRECTORY")
@@ -970,14 +1014,14 @@ impl CertifiedKey {
             Self::private_key(&pem.0, public)
         };
         let key = read_key().map_err(|e| at(key_path, e))?;
-        Ok(Self { fingerprint: fingerprint(&cert_der), cert_der, key })
+        Ok(Self { fingerprint: fingerprint(&cert_der), cert_der, intermediates, key })
     }
 
     pub fn leaf_der(&self) -> &[u8] { &self.cert_der }
     pub fn fingerprint(&self) -> [u8; 32] { self.fingerprint }
 
     pub(crate) fn from_identity(id: &TlsIdentity) -> Self {
-        Self { cert_der: id.cert_der.clone(), fingerprint: id.fingerprint, key: ServerKey::P256(id.key) }
+        Self { cert_der: id.cert_der.clone(), intermediates: Vec::new(), fingerprint: id.fingerprint, key: ServerKey::P256(id.key) }
     }
 }
 
@@ -1169,9 +1213,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Refuses a secret file that others can read (unix); no-op elsewhere.
+/// Refuses a secret file that others can read (multi-user unix); no-op on single-user MakepadOS and elsewhere.
 pub fn check_private_file(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(makepad_os)))]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(path)?.permissions().mode();
@@ -1181,7 +1225,7 @@ pub fn check_private_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(makepad_os)))]
 fn check_private_mode(mode: u32) -> io::Result<()> {
     if mode & 0o077 != 0 {
         Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("is readable by others (mode {:o}); chmod 600 it", mode & 0o777)))
@@ -1193,12 +1237,12 @@ fn check_private_mode(mode: u32) -> io::Result<()> {
 /// The key is one the service manager handed this unit: a file directly in
 /// its credentials directory. Access there is the manager's, by ACL, so the
 /// group bits show the ACL's mask and not a group that can read the key.
-#[cfg(unix)]
+#[cfg(all(unix, not(makepad_os)))]
 fn is_service_credential(key_path: &Path, credentials_dir: &Path) -> bool {
     credentials_dir.is_absolute() && key_path.parent() == Some(credentials_dir)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(makepad_os)))]
 fn check_key_mode(mode: u32, service_credential: bool) -> io::Result<()> {
     if service_credential && mode & 0o007 == 0 {
         Ok(())
@@ -1208,7 +1252,7 @@ fn check_key_mode(mode: u32, service_credential: bool) -> io::Result<()> {
 }
 
 fn restrict_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(makepad_os)))]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(dir)?.permissions().mode();
@@ -1235,8 +1279,14 @@ impl TlsServer {
     }
 
     pub fn from_certified_key(certified: CertifiedKey) -> io::Result<Self> {
-        let CertifiedKey { cert_der, key, fingerprint } = certified;
-        let config = platform::ServerConfig::new(&cert_der, &key)?;
+        let CertifiedKey { cert_der, key, intermediates, fingerprint } = certified;
+        #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+        let config = platform::ServerConfig::new(&cert_der, &key, intermediates)?;
+        #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+        let config = {
+            debug_assert!(intermediates.is_empty());
+            platform::ServerConfig::new(&cert_der, &key)?
+        };
         Ok(Self { cert_der, fingerprint, config })
     }
 
@@ -1272,6 +1322,30 @@ impl TlsStream {
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.tcp().set_read_timeout(timeout)
+    }
+
+    /// Check for plaintext without waiting, even if a record arrived only in
+    /// part. The caller owns a blocking socket and any clones must be idle.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.buffered() != 0 {
+            return self.inner.read(buf);
+        }
+        // On Winsock a timed TLS control write would wait and put the socket
+        // back into blocking mode before the next read of a partial record.
+        #[cfg(windows)]
+        let timeout = self.inner.tcp().write_timeout()?;
+        self.inner.tcp().set_nonblocking(true)?;
+        #[cfg(windows)]
+        if let Err(e) = self.inner.tcp().set_write_timeout(None) {
+            self.inner.tcp().set_nonblocking(false)?;
+            return Err(e);
+        }
+        let result = self.inner.read(buf);
+        let restored = self.inner.tcp().set_nonblocking(false);
+        #[cfg(windows)]
+        self.inner.tcp().set_write_timeout(timeout)?;
+        restored?;
+        result
     }
 
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -1320,20 +1394,23 @@ impl Write for TlsStream {
     }
 }
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 #[path = "backend/apple/tls_server.rs"]
 pub(crate) mod platform;
 
-// MakepadOS links no OpenSSL: its TLS is the unsupported platform below.
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+#[cfg(target_os = "linux")]
 #[path = "backend/linux/tls_server.rs"]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub(crate) mod platform;
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 #[cfg(target_os = "windows")]
 #[path = "backend/windows/tls_server.rs"]
 pub(crate) mod platform;
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
 mod unsupported_aes {
     use std::{cell::Cell, io};
@@ -1356,6 +1433,7 @@ mod unsupported_aes {
     }
 }
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 #[cfg(target_os = "android")]
 mod platform {
     //! The JIT host's registered provider (Java security on the device: backend/android.rs).
@@ -1471,14 +1549,214 @@ mod platform {
     }
 }
 
-#[cfg(all(target_os = "linux", makepad_os))]
-mod platform {
+// The OS stack forbids unsafe code. Keep the CPU and symbol boundaries here
+// and pass safe, connection-local callbacks to the record layer.
+#[cfg(all(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"), not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[path = "../../../os/jit_host/src/apple_aes.rs"]
+mod native_gcm;
+
+/// Optional whole-record AES-128-GCM for pure-Rust TLS and QUIC. The
+/// portable implementation remains in charge when hardware is unavailable.
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+pub fn aes128_gcm_backend() -> Option<makepad_os_net::crypto::Aes128GcmBackend> {
+    #[cfg(all(makepad_os, target_os = "linux"))]
+    if let Some(backend) = record_crypto::backend() { return Some(backend); }
+    #[cfg(all(not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if native_gcm::available() {
+        return Some(makepad_os_net::crypto::Aes128GcmBackend { seal: native_gcm::seal, open: native_gcm::open });
+    }
+    None
+}
+
+#[cfg(all(test, feature = "pure-rust-tls", not(makepad_os), not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[path = "../../../os/jit_host/src/hw_aes.rs"]
+mod hw_aes;
+
+#[cfg(any(all(target_os = "linux", makepad_os),
+          all(test, feature = "pure-rust-tls", not(relax), any(target_arch = "aarch64", target_arch = "x86_64"))))]
+mod record_crypto {
+    use makepad_os_net::crypto::Aes128GcmBackend;
+
+    type Seal = unsafe extern "C" fn(*const u8, *const u8, *const u8, usize, *mut u8, usize, *mut u8) -> i32;
+    type Open = unsafe extern "C" fn(*const u8, *const u8, *const u8, usize, *mut u8, usize, *const u8) -> i32;
+
+    #[cfg(makepad_os)]
+    fn resident() -> Option<(Seal, Open)> {
+        use std::ffi::{c_char, c_void};
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        static SYMBOLS: std::sync::OnceLock<Option<(Seal, Open)>> = std::sync::OnceLock::new();
+        // SAFETY: the resident owns these versioned functions for its lifetime.
+        *SYMBOLS.get_or_init(|| unsafe {
+            let seal = dlsym(std::ptr::null_mut(), c"mkp_aes128_gcm_seal_v1".as_ptr());
+            let open = dlsym(std::ptr::null_mut(), c"mkp_aes128_gcm_open_v1".as_ptr());
+            if seal.is_null() || open.is_null() {
+                return None;
+            }
+            Some((std::mem::transmute::<*mut c_void, Seal>(seal), std::mem::transmute::<*mut c_void, Open>(open)))
+        })
+    }
+
+    #[cfg(not(makepad_os))]
+    fn resident() -> Option<(Seal, Open)> {
+        Some((super::hw_aes::mkp_aes128_gcm_seal_v1, super::hw_aes::mkp_aes128_gcm_open_v1))
+    }
+
+    pub(super) fn backend() -> Option<Aes128GcmBackend> {
+        resident().map(|_| Aes128GcmBackend { seal, open })
+    }
+
+    fn seal(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &mut [u8; 16]) -> bool {
+        let Some((seal, _)) = resident() else { return false };
+        // SAFETY: disjoint borrows lend all buffers for this call only.
+        unsafe { seal(keys.as_ptr().cast(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_mut_ptr()) == 1 }
+    }
+
+    fn open(keys: &[u128; 11], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Option<bool> {
+        let (_, open) = resident()?;
+        // SAFETY: only the payload is writable, all borrows live through this call.
+        let result = unsafe { open(keys.as_ptr().cast(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_ptr()) };
+        match result {
+            0 => None,
+            1 => Some(true),
+            _ => Some(false),
+        }
+    }
+
+    #[cfg(all(test, not(makepad_os)))]
+    mod tests {
+        use super::backend;
+        use makepad_os_net::crypto::Aes128Gcm;
+
+        fn accelerated(key: &[u8; 16]) -> Aes128Gcm {
+            let mut gcm = Aes128Gcm::new(key);
+            gcm.set_backend(backend().unwrap());
+            gcm
+        }
+
+        #[test]
+        fn nist_gcm_full_and_empty() {
+            let gcm = accelerated(&[0; 16]);
+            let mut out = Vec::new();
+            gcm.seal(&[0; 12], &[], &[], &mut out);
+            assert_eq!(out, 0x58e2fccefa7e3061367f1d57a4e7455au128.to_be_bytes());
+            out.clear();
+            gcm.seal(&[0; 12], &[], &[0; 16], &mut out);
+            assert_eq!(out[..16], 0x0388dace60b6a392f328c2b971b2fe78u128.to_be_bytes());
+            assert_eq!(out[16..], 0xab6e47d42cec13bdf53a67b21257bddfu128.to_be_bytes());
+        }
+
+        #[test]
+        fn gcm_unaligned_differential() {
+            let mut state = 0xb420_94c6_d07f_8c31u64;
+            let mut random = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            };
+            let mut lengths = (0..=17).collect::<Vec<_>>();
+            lengths.extend([31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4063, 4064, 4065, 16384, 16385, 65536]);
+            for _ in 0..6 {
+                lengths.push(u16::from_be_bytes([random(), random()]) as usize);
+            }
+            for len in lengths {
+                let key = core::array::from_fn(|_| random());
+                let nonce = core::array::from_fn(|_| random());
+                let mut aad = vec![0; 1 + random() as usize % 113];
+                let mut plain = vec![0; len];
+                for b in aad.iter_mut().chain(&mut plain) {
+                    *b = random();
+                }
+                let slow = Aes128Gcm::new(&key);
+                let fast = accelerated(&key);
+                let mut sealed = vec![0xa7; 3];
+                let mut expected = sealed.clone();
+                slow.seal(&nonce, &aad, &plain, &mut expected);
+                fast.seal(&nonce, &aad, &plain, &mut sealed);
+                assert_eq!(sealed, expected, "seal {len}");
+                let mut opened = vec![0xc7];
+                assert!(fast.open(&nonce, &aad, &sealed[3..], &mut opened));
+                assert_eq!(&opened[1..], plain);
+                opened.truncate(1);
+                aad[0] ^= 1;
+                assert!(!fast.open(&nonce, &aad, &sealed[3..], &mut opened));
+                aad[0] ^= 1;
+                *sealed.last_mut().unwrap() ^= 1;
+                assert!(!fast.open(&nonce, &aad, &sealed[3..], &mut opened));
+                assert_eq!(opened, [0xc7]);
+            }
+        }
+
+        #[test]
+        fn aes128_gcm_throughput() {
+            if std::env::var_os("MAKEPAD_AES_BENCH").is_none() {
+                return;
+            }
+            assert!(super::super::hw_aes::available(), "benchmark requires hardware AES-GCM");
+            let gcm = accelerated(&[0x76; 16]);
+            let plain = vec![0x4a; 16385];
+            let mut sealed = Vec::with_capacity(plain.len() + 16);
+            let mut opened = Vec::with_capacity(plain.len());
+            let aad = [23, 3, 3, 64, 17];
+            for open in [false, true] {
+                let start = std::time::Instant::now();
+                let mut count = 0u64;
+                while start.elapsed().as_millis() < 250 {
+                    if open {
+                        opened.clear();
+                        assert!(gcm.open(&[0; 12], &aad, &sealed, &mut opened));
+                        std::hint::black_box(&opened);
+                    } else {
+                        sealed.clear();
+                        gcm.seal(&[0; 12], &aad, &plain, &mut sealed);
+                        std::hint::black_box(&sealed);
+                    }
+                    count += 1;
+                }
+                let rate = plain.len() as f64 * count as f64 / start.elapsed().as_secs_f64() / 1e6;
+                eprintln!("AES-128-GCM {} {rate:.1} MB/s", if open { "open" } else { "seal" });
+            }
+            assert_eq!(opened, plain);
+        }
+    }
+}
+
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+pub(crate) mod platform {
     use makepad_os_net::aead_ext::Aes256;
     use makepad_os_net::crypto::{self, Aes128};
-    use makepad_os_net::tls13::{TlsServerConfig, TlsStream as NetTlsStream};
-    use std::io::{self, Read, Write};
-    use std::net::{Shutdown, TcpStream};
+    use makepad_os_net::tls13::{NegotiatedVersion, TlsCipherSuite, TlsClientConfig, TlsConn, TlsHelloProfile, TlsServerConfig};
+    use super::{engine::SocketPump, TlsEngine, TlsIdentity};
+    use std::io;
+    use std::net::TcpStream;
     use std::time::Instant;
+
+    #[cfg(all(makepad_os, target_arch = "aarch64"))]
+    fn resident_ctr(keys: &[u128; 11], nonce: &[u8; 12], data: &mut [u8]) -> bool {
+        use std::ffi::{c_char, c_void};
+        type Ctr = unsafe extern "C" fn(*const u8, *const u8, *mut u8, usize) -> i32;
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        static BACKEND: std::sync::OnceLock<Option<Ctr>> = std::sync::OnceLock::new();
+        let Some(ctr) = BACKEND.get_or_init(|| {
+            // SAFETY: this versioned symbol belongs to the resident for its lifetime.
+            // Older hosts return null and use the portable implementation.
+            unsafe {
+                let sym = dlsym(std::ptr::null_mut(), c"mkp_aes128_gcm_ctr_v1".as_ptr());
+                if sym.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, Ctr>(sym)) }
+            }
+        }) else {
+            #[cfg(not(relax))]
+            return super::native_gcm::xor(keys, nonce, data);
+            #[cfg(relax)]
+            return false;
+        };
+        // SAFETY: the three buffers are disjoint, live and borrowed only for this call.
+        unsafe { ctr(keys.as_ptr().cast(), nonce.as_ptr(), data.as_mut_ptr(), data.len()) == 1 }
+    }
 
     pub(super) struct NativeAes128Ecb(Aes128);
     impl NativeAes128Ecb {
@@ -1506,7 +1784,7 @@ mod platform {
 
     pub fn generate_p256() -> io::Result<[u8; 97]> {
         let mut seed = [0u8; 32];
-        super::os_random(&mut seed)?;
+        crate::blocking_http::secure_random(&mut seed)?;
         let secret = crypto::p256_secret_from(|d| {
             *d = seed;
             seed = crypto::sha256(&seed);
@@ -1534,74 +1812,110 @@ mod platform {
         crypto::p256_verify(pt, msg, &raw)
     }
 
-    pub struct ServerConfig {
+    pub(crate) struct NativeEngine {
+        pub(crate) conn: TlsConn,
+    }
+
+    impl NativeEngine {
+        fn random() -> io::Result<[[u8; 32]; 3]> {
+            let mut bytes = [[0; 32]; 3];
+            crate::blocking_http::secure_random(bytes.as_flattened_mut())?;
+            Ok(bytes)
+        }
+
+        pub(crate) fn client(cfg: TlsClientConfig) -> io::Result<Self> {
+            let [hello, x25519, p256] = Self::random()?;
+            let conn = TlsConn::new_client(cfg, hello, x25519, p256)?;
+            Ok(Self { conn })
+        }
+
+        pub(crate) fn strict_client() -> io::Result<Self> {
+            // In-band authentication requires a fresh handshake signature
+            // (CertificateVerify or TLS 1.2 ServerKeyExchange).
+            let mut cfg = TlsClientConfig::insecure(None);
+            cfg.hello_profile = TlsHelloProfile::Chromium;
+            Self::client(cfg)
+        }
+
+        fn server(cfg: TlsServerConfig) -> io::Result<Self> {
+            let [hello, x25519, p256] = Self::random()?;
+            let conn = TlsConn::new_server(cfg, hello, x25519, p256)?;
+            Ok(Self { conn })
+        }
+
+        pub(crate) fn strict_server(id: &TlsIdentity) -> io::Result<Self> {
+            let mut engine = Self::server(TlsServerConfig { key_x963: id.key, cert_der: id.cert_der.clone() })?;
+            engine.conn.prefer_server_suite(TlsCipherSuite::Aes256GcmSha384);
+            Ok(engine)
+        }
+
+        pub(crate) fn handshake(&mut self) -> io::Result<bool> {
+            if !self.conn.handshake_done() { return Ok(false); }
+            if let Some(backend) = super::aes128_gcm_backend() {
+                self.conn.set_aes128_gcm_backend(backend);
+            }
+            #[cfg(all(makepad_os, target_arch = "aarch64"))]
+            self.conn.set_aes128_ctr(resident_ctr);
+            #[cfg(all(not(makepad_os), not(relax), target_arch = "aarch64"))]
+            self.conn.set_aes128_ctr(super::native_gcm::xor);
+            Ok(true)
+        }
+
+        pub(crate) fn is_tls12(&self) -> io::Result<bool> {
+            Ok(self.conn.version() == Some(NegotiatedVersion::Tls12Compat))
+        }
+
+        pub(crate) fn peer_leaf_der(&self) -> io::Result<Vec<u8>> {
+            self.conn.peer_cert_der().map(<[u8]>::to_vec).ok_or_else(|| super::invalid_data("missing TLS server certificate"))
+        }
+
+        pub(crate) fn feed(&mut self, bytes: &[u8]) -> io::Result<()> {
+            Ok(self.conn.feed_wire(bytes)?)
+        }
+
+        pub(crate) fn take(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+            self.conn.take_wire(out);
+            Ok(())
+        }
+
+        pub(crate) fn read_plain(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.conn.read_app(buf)?;
+            if n == 0 && !self.conn.peer_closed() { return Err(io::ErrorKind::WouldBlock.into()); }
+            Ok(n)
+        }
+
+        pub(crate) fn write_plain(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(self.conn.write_app(bytes)?)
+        }
+
+        pub(crate) fn close(&mut self) { self.conn.close_notify(); }
+    }
+
+    pub(super) struct ServerConfig {
         cfg: TlsServerConfig,
+        intermediates: Vec<Vec<u8>>,
     }
 
     impl ServerConfig {
-        pub fn new(cert: &[u8], key: &super::ServerKey) -> io::Result<Self> {
+        pub(super) fn new(cert: &[u8], key: &super::ServerKey, intermediates: Vec<Vec<u8>>) -> io::Result<Self> {
             let super::ServerKey::P256(key_x963) = key else {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys require Linux OpenSSL"));
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys require the Linux OpenSSL backend"));
             };
-            Ok(Self { cfg: TlsServerConfig { key_x963: *key_x963, cert_der: cert.to_vec() } })
+            Ok(Self { cfg: TlsServerConfig { key_x963: *key_x963, cert_der: cert.to_vec() }, intermediates })
         }
 
-        pub fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
-            let prev = if let Some(end) = deadline {
-                let rem = end.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"));
-                }
-                let prev = tcp.read_timeout()?;
-                tcp.set_read_timeout(Some(rem))?;
-                Some(prev)
-            } else {
-                None
-            };
-            let mut rnd = [0u8; 96];
-            super::os_random(&mut rnd)?;
-            let stream = NetTlsStream::accept(tcp, self.cfg.clone(), &rnd)?;
-            if let Some(t) = prev {
-                let _ = stream.get_ref().set_read_timeout(t);
-            }
-            Ok(ServerStream { inner: stream, write_finished: false })
+        pub(super) fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
+            let mut native = NativeEngine::server(self.cfg.clone())?;
+            native.conn.set_server_intermediates(&self.intermediates)?;
+            let engine = TlsEngine::start(native, None, false, None)?;
+            SocketPump::handshake(tcp, engine, deadline)
         }
     }
 
-    pub struct ServerStream {
-        inner: NetTlsStream<TcpStream>,
-        write_finished: bool,
-    }
-
-    impl ServerStream {
-        pub fn tcp(&self) -> &TcpStream { self.inner.get_ref() }
-        pub fn buffered(&self) -> usize { self.inner.buffered() }
-        pub fn finish_write(&mut self) {
-            if !self.write_finished {
-                let _ = self.inner.close();
-                let _ = self.inner.get_ref().shutdown(Shutdown::Write);
-                self.write_finished = true;
-            }
-        }
-        pub fn shutdown(&mut self) {
-            if !self.write_finished {
-                let _ = self.inner.close();
-                self.write_finished = true;
-            }
-            let _ = self.inner.get_ref().shutdown(Shutdown::Both);
-        }
-    }
-
-    impl Read for ServerStream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.inner.read(buf) }
-    }
-
-    impl Write for ServerStream {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.inner.write(buf) }
-        fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
-    }
+    pub(super) type ServerStream = SocketPump;
 }
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -1680,7 +1994,10 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             let mut peer = server.accept_until(tcp, Instant::now() + timeout).unwrap();
+            #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
             assert_eq!(peer.inner.engine.native.negotiated_cipher_suite(), 0x1302);
+            #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+            assert_eq!(peer.inner.engine.native.conn.cipher_suite(), Some(makepad_os_net::tls13::TlsCipherSuite::Aes128GcmSha256));
             peer.write_all(b"ok").unwrap();
             peer.flush().unwrap();
         });
@@ -1759,6 +2076,131 @@ mod server_tests {
         dir
     }
 
+    #[cfg(all(target_os = "linux", feature = "pure-rust-tls", not(makepad_os)))]
+    #[test]
+    fn rust_clients_to_tls12_only_openssl_server() -> io::Result<()> {
+        use crate::blocking_http::{self, Request};
+        use makepad_os_net::roots::RootStore;
+        use makepad_os_net::tls13::{NegotiatedVersion, TlsClientConfig, TlsStream, TlsVerifyMode};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        struct Server {
+            dir: PathBuf,
+            child: Option<Child>,
+        }
+        impl Drop for Server {
+            fn drop(&mut self) {
+                if let Some(child) = &mut self.child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let mut server = Server { dir: temp_dir("tls12"), child: None };
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let host = addr.ip().to_string();
+        let id = TlsIdentity::load_or_create_for_names(&server.dir, "localhost", &[SubjectName::Ip(addr.ip())])?;
+        let private = x509::sec1_private_key(&id.key[65..], &id.key[..65]);
+        write_private(&server.dir.join("key.pem"), pem::encode("EC PRIVATE KEY", &private).as_bytes())?;
+        fs::write(server.dir.join("cert.pem"), pem::encode("CERTIFICATE", &id.cert_der))?;
+        let log = server.dir.join("server.log");
+        drop(listener);
+        let child = Command::new("openssl").current_dir(&server.dir)
+            .args(["s_server", "-accept", &addr.to_string(), "-naccept", "4", "-tls1_2", "-www", "-state",
+                "-cert", "cert.pem", "-key", "key.pem", "-alpn", "http/1.1",
+                "-groups", "P-256", "-cipher", "ECDHE-ECDSA-AES256-GCM-SHA384"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(fs::File::create(&log)?).spawn();
+        if matches!(&child, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            eprintln!("openssl unavailable for TLS 1.2 interop");
+            return Ok(());
+        }
+        let mut output = BufReader::new(server.child.insert(child?).stdout.take().unwrap());
+        assert!(output.by_ref().lines().map_while(Result::ok).any(|s| s.starts_with("ACCEPT")),
+            "OpenSSL did not start: {}", fs::read_to_string(&log)?);
+
+        // The public HTTP client uses the embedded roots. Require unknown_ca
+        // from the certificate check to prove it reached TLS 1.2 Certificate.
+        let timeout = Duration::from_secs(5);
+        let req = Request::get(format!("https://{addr}/")).limits(blocking_http::Limits {
+            connect_timeout: timeout, idle_timeout: timeout, ..Default::default()
+        });
+        assert_eq!(blocking_http::request_no_redirect(req).unwrap_err(), blocking_http::Error::Connect);
+
+        fn exchange(mut stream: impl Read + Write) -> io::Result<()> {
+            stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            stream.flush()?;
+            let mut page = String::new();
+            stream.read_to_string(&mut page)?;
+            assert!(page.starts_with("HTTP/1.0 200") && page.contains("TLSv1.2"));
+            Ok(())
+        }
+        let connect = || -> io::Result<TcpStream> {
+            let tcp = TcpStream::connect_timeout(&addr, timeout)?;
+            tcp.set_read_timeout(Some(timeout))?;
+            tcp.set_write_timeout(Some(timeout))?;
+            Ok(tcp)
+        };
+        let client = TlsEngine::client(engine::tests::identity(), Some(id.fingerprint))?;
+        let mut pump = engine::SocketPump::handshake(connect()?, client, Some(Instant::now() + timeout))?;
+        assert!(pump.engine.native.is_tls12()?);
+        assert_eq!(pump.engine.server_certificate_der(), Some(id.cert_der.as_slice()));
+        exchange(&mut pump)?;
+        assert_eq!(pump.engine.feed_ciphertext(&[22]).unwrap_err().to_string(), "TLS renegotiation refused");
+        drop(pump);
+
+        let (socket, leaf) = crate::SocketStream::connect_capture(&host, &addr.port().to_string())?;
+        assert_eq!(leaf, id.cert_der);
+        socket.set_read_timeout(Some(timeout))?;
+        exchange(socket)?;
+
+        // Exercise the HTTP client's TLS stream with a per-connection test root.
+        let mut roots = RootStore::empty();
+        roots.add_cert_der(&id.cert_der).unwrap();
+        let mut cfg = TlsClientConfig::webpki(host);
+        cfg.verify = TlsVerifyMode::WebPki { roots: roots.into(), now_utc_secs: None };
+        cfg.alpn.push(b"http/1.1".to_vec());
+        let mut random = [0; 96];
+        os_random(&mut random)?;
+        let tls = TlsStream::connect(connect()?, cfg, &random)?;
+        assert_eq!(tls.conn().version(), Some(NegotiatedVersion::Tls12Compat));
+        assert_eq!(tls.conn().negotiated_alpn(), Some(&b"http/1.1"[..]));
+        exchange(tls)?;
+        let log = fs::read_to_string(log)?;
+        assert!(log.contains("alert number 48") || log.contains("alert read:fatal:unknown CA"), "{log}");
+        Ok(())
+    }
+
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    #[test]
+    fn pem_chain_is_served_leaf_first() -> io::Result<()> {
+        let issuer = generate_p256()?;
+        let key = generate_p256()?;
+        let sign = |tbs: Vec<u8>| -> io::Result<Vec<u8>> {
+            Ok(x509::certificate(&tbs, &sign_p256_sha256(&issuer, &tbs)?))
+        };
+        let ca = sign(x509::ca_tbs("issuer", &issuer[..65]))?;
+        let leaf = sign(x509::issued_tbs("issuer", "leaf.example", &x509::p256_spki(&key[..65])))?;
+        let chain = pem::encode("CERTIFICATE", &leaf) + &pem::encode("CERTIFICATE", &ca);
+        let private = pem::encode("EC PRIVATE KEY", &x509::sec1_private_key(&key[65..], &key[..65]));
+        let server = TlsServer::from_certified_key(CertifiedKey::from_pem(chain.as_bytes(), private.as_bytes())?)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port().to_string();
+        let peer = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept()?;
+            server.accept_until(tcp, Instant::now() + Duration::from_secs(5))?.write_all(b"ok")
+        });
+        let (mut client, chain) = crate::SocketStream::connect_capture_chain("127.0.0.1", &port)?;
+        assert_eq!(chain, [leaf, ca]);
+        let mut bytes = [0; 2];
+        client.read_exact(&mut bytes)?;
+        assert_eq!(&bytes, b"ok");
+        peer.join().unwrap()
+    }
+
     #[test]
     fn certified_key_p256_forms_and_pairs() {
         let key = generate_p256().unwrap();
@@ -1781,7 +2223,7 @@ mod server_tests {
         for wrong in [pem::encode("PRIVATE KEY", &x509::pkcs8(false, &other_sec1)), pem::encode("EC PRIVATE KEY", &without_point(&other[65..]))] {
             assert_eq!(refused(&cert, &wrong).to_string(), "the key does not belong to this certificate", "reject a different pair with or without its public point");
         }
-        assert_eq!(refused(&format!("{cert}{cert}"), &pkcs8).to_string(), "certificate chains are not supported; give the leaf alone", "refuse chains");
+        assert_eq!(refused(&format!("{cert}{cert}"), &pkcs8).to_string(), "duplicate certificate in chain", "refuse duplicate leaves");
         assert_eq!(refused("", &pkcs8).to_string(), "no certificate", "require a leaf");
         assert_eq!(refused(&cert, &pem::encode("ENCRYPTED PRIVATE KEY", &[])).to_string(), "encrypted keys are not supported", "diagnose an encrypted key");
         assert!(refused(&cert, &pem::encode("OTHER", &[])).to_string().contains("OTHER"), "name unknown labels");
@@ -1791,15 +2233,18 @@ mod server_tests {
         let rsa_leaf = x509::certificate(&tbs, &sign_p256_sha256(&key, &tbs).unwrap());
         let rsa_cert = pem::encode("CERTIFICATE", &rsa_leaf);
         assert_eq!(refused(&rsa_cert, &pkcs8).to_string(), "the key is P-256, the certificate names RSA", "the subject key type comes from SPKI");
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
         {
             let rsa = pem::encode("RSA PRIVATE KEY", &x509::placeholder_pkcs1(n, &e));
             let parsed = CertifiedKey::from_pem(rsa_cert.as_bytes(), rsa.as_bytes()).expect("RSA pairs on every OS");
             let err = TlsServer::from_certified_key(parsed).err().expect("RSA serving requires Linux");
             assert_eq!(err.kind(), io::ErrorKind::Unsupported, "RSA parsed and was refused at server creation");
+            #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+            assert_eq!(err.to_string(), "RSA server keys require the Linux OpenSSL backend");
+            #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
             assert_eq!(err.to_string(), "RSA server keys are served on Linux only", "diagnose the backend limitation");
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(makepad_os)))]
         {
             use std::os::unix::fs::PermissionsExt;
             let dir = temp_dir("pem");
@@ -1815,7 +2260,7 @@ mod server_tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(makepad_os)))]
     #[test]
     fn service_credentials_pass_the_key_check() {
         for mode in [0o600, 0o400] {
@@ -2012,6 +2457,7 @@ mod server_tests {
             tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let mut s = server.accept(tcp).unwrap();
             s.set_write_timeout(Some(Duration::from_millis(1))).unwrap();
+            assert_eq!(s.try_read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
             let chunk: Vec<u8> = (0..TOTAL).map(pattern).collect();
             let (mut done, mut stalls) = (0usize, 0u64);
             while done < TOTAL {

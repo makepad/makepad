@@ -469,6 +469,7 @@ pub(super) struct Batch {
     pub compute_descriptors: Vec<super::compute::Descriptors>,
     pub passes: Vec<Arc<RenderPass>>,
     pub framebuffers: Vec<vk::Framebuffer>,
+    pub query_pools: Vec<super::occlusion::Pool>,
     /// The kept descriptor sets' pools this batch bound sets of (`sets::KeptSets::set`): they go
     /// once the GPU is done with it.
     pub generations: Vec<Arc<super::sets::Generation>>,
@@ -599,7 +600,7 @@ impl Batch {
         if slot_made { crate::profile::count("vk batch slot made"); }
         let mut b = Self { dev, spares: spares.clone(), reusable: false, pool: vk::CommandPool::null(), cb: vk::CommandBuffer::null(), fence: vk::Fence::null(),
             query: (vk::QueryPool::null(), 0), idle_query: (vk::QueryPool::null(), 0), prof: None, prof_key: None, dispatch_query: 2, dispatch_times: Vec::new(),
-            images: Vec::new(), buffers: Vec::new(), pipelines: Vec::new(), compute_pipelines: Vec::new(), compute_descriptors: Vec::new(), passes: Vec::new(), framebuffers: Vec::new(),
+            images: Vec::new(), buffers: Vec::new(), pipelines: Vec::new(), compute_pipelines: Vec::new(), compute_descriptors: Vec::new(), passes: Vec::new(), framebuffers: Vec::new(), query_pools: Vec::new(),
             generations: Vec::new(), tickets: Vec::new(), scanout: None, present: None, tap: None, arena: None, arenas: Vec::new(), affinity: 0, keep: Weak::new(), reserve, allocs: 0, slot_made, grew: (0, 0, 0),
             arena_owner: None, counts: Default::default(), frame_owner: None, copy_arena: 0, frame: false, append_copies: Default::default(), append_ends: Default::default(), append_other_uses: false,
             #[cfg(target_os = "android")] native_frame: None,
@@ -1260,16 +1261,18 @@ impl Batch {
                     let _ = reply.try_send(pixels);
                 }
                 Ticket::Read { token, req, rect, format: fmt, staging, stencil } => {
-                    let pixels = if failed { Err("GPU submission failed".into()) } else {
-                        staging.read(format::level_bytes(fmt, rect[2], rect[3]) as usize)
-                    };
+                    // a depth-stencil readback holds the depth plane (4 bytes a texel) here and
+                    // the stencil plane apart
+                    let texels = rect[2] as usize * rect[3] as usize;
+                    let len = if stencil.is_some() { texels * 4 } else { format::level_bytes(fmt, rect[2], rect[3]) as usize };
+                    let pixels = if failed { Err("GPU submission failed".into()) } else { staging.read(len) };
                     if !failed { self.spares.readback_read(staging); }
                     match pixels {
                         Ok(mut pixels) => {
                             if let Some(stencil) = stencil {
-                                match stencil.read(rect[2] as usize * rect[3] as usize) {
-                                    Ok(values) => { for (p, s) in pixels.chunks_exact_mut(4).zip(values) { p[3] = s; } }
-                                    Err(_) => { push(token, Event::Readback { req, rect, status: readback::FAILED, lease: None }); continue; }
+                                match stencil.read(texels).ok().and_then(|values| format::join_depth_stencil(fmt, &pixels, &values)) {
+                                    Some(joined) => pixels = joined,
+                                    None => { push(token, Event::Readback { req, rect, status: readback::FAILED, lease: None }); continue; }
                                 }
                             }
                             if fmt == format::BGRA8 { for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); } }

@@ -20,8 +20,9 @@ pub fn image_cache_use_mipmaps() -> bool {
     if let Ok(v) = std::env::var("MAKEPAD_IMAGE_MIPMAPS") {
         return matches!(v.trim(), "1" | "true" | "on" | "yes");
     }
-    // The Linux HAL builds the mip chain on its Vulkan queue.
-    cfg!(target_os = "linux")
+    // The Linux desktop HAL builds the mip chain on its Vulkan queue; MakepadOS
+    // drivers (AGX/NV/V3D) accept single-level 2D image textures only.
+    cfg!(all(target_os = "linux", not(makepad_os)))
 }
 
 /// A shared, reusable texture handle. GPU storage is allocated lazily by rendering.
@@ -2229,5 +2230,15 @@ mod tests {
             .wrap(),
             TextureWrap::ClampToEdge
         );
+    }
+
+    #[test]
+    fn image_cache_mipmaps_default_excludes_makepados() {
+        if std::env::var_os("MAKEPAD_IMAGE_MIPMAPS").is_none() {
+            assert_eq!(
+                super::image_cache_use_mipmaps(),
+                cfg!(all(target_os = "linux", not(makepad_os)))
+            );
+        }
     }
 }

@@ -53,11 +53,11 @@ impl Vulkan {
         let allocs = batch.allocs;
         batch.images.push(image.clone());
         image.transition(batch.cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        // a depth-stencil image takes its depth and its stencil plane apart
         let mut copies: Vec<(vk::ImageAspectFlags, Vec<u8>)> = Vec::new();
-        if image.desc.format == format::DEPTH24_STENCIL8 {
-            let mut depth = data.to_vec(); for px in depth.chunks_exact_mut(4) { px[3] = 0; }
+        if let Some((depth, stencil)) = format::split_depth_stencil(image.desc.format, data) {
             copies.push((vk::ImageAspectFlags::DEPTH, depth));
-            copies.push((vk::ImageAspectFlags::STENCIL, data.chunks_exact(4).map(|p| p[3]).collect()));
+            copies.push((vk::ImageAspectFlags::STENCIL, stencil));
         }
         if copies.is_empty() {
             // a row is one texel row, or one row of 4x4 blocks; NV12's two planes go whole
@@ -77,7 +77,7 @@ impl Vulkan {
         batch.may_read(&image)?;
         let size = format::level_bytes(image.desc.format, rect[2], rect[3]);
         let staging = batch.readback_staging(size)?;
-        let packed_depth = image.desc.format == format::DEPTH24_STENCIL8;
+        let packed_depth = format::has_stencil(image.desc.format);
         let stencil = if packed_depth { Some(Buffer::scratch(batch.dev.clone(), crate::ledger::Pool::Staging, rect[2] as u64 * rect[3] as u64, STAGING)?) } else { None };
         image.transition(batch.cb, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let aspect = if packed_depth { vk::ImageAspectFlags::DEPTH } else { image.aspect };

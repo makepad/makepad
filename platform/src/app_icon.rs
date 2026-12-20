@@ -34,53 +34,34 @@ pub fn window_icon() -> WindowIcon {
         None if !own.is_empty() => if slot == 5 { decode_png(&own, scale) } else { None },
         None => decode_png(found, scale),
     };
-    let icon32 = slot(0, CUSTOM_ICON_PNG_32, 1);
-    let icon64 = slot(1, CUSTOM_ICON_PNG_64, 1);
-    let icon128 = slot(2, CUSTOM_ICON_PNG_128, 2);
-    let icon256 = slot(3, CUSTOM_ICON_PNG_256, 2);
-    let icon512 = slot(4, CUSTOM_ICON_PNG_512, 4);
-    let icon1024 = slot(5, CUSTOM_ICON_PNG_1024, 8);
-
+    let sizes = [
+        (CUSTOM_ICON_PNG_32, 1),
+        (CUSTOM_ICON_PNG_64, 1),
+        (CUSTOM_ICON_PNG_128, 2),
+        (CUSTOM_ICON_PNG_256, 2),
+        (CUSTOM_ICON_PNG_512, 4),
+        (CUSTOM_ICON_PNG_1024, 8),
+    ];
+    let decode = |index: usize| {
+        let (png, scale) = sizes[index];
+        slot(index, png, scale)
+    };
     #[cfg(target_os = "windows")]
     {
-        let buffers: Vec<_> = [icon32, icon64, icon128, icon256, icon512, icon1024]
-            .into_iter()
-            .flatten()
-            .collect();
+        let buffers: Vec<_> = (0..sizes.len()).filter_map(decode).collect();
         if !buffers.is_empty() {
-            return WindowIcon {
-                name: None,
-                buffers,
-            };
+            return WindowIcon { name: None, buffers };
         }
     }
 
+    // Only decode as far as the first usable size on a single-icon backend.
     #[cfg(target_os = "macos")]
-    if let Some(buf) = icon1024
-        .or(icon512)
-        .or(icon256)
-        .or(icon128)
-        .or(icon64)
-        .or(icon32)
-    {
-        return WindowIcon {
-            name: None,
-            buffers: vec![buf],
-        };
-    }
-
+    let order = [5, 4, 3, 2, 1, 0];
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    if let Some(buf) = icon256
-        .or(icon128)
-        .or(icon64)
-        .or(icon512)
-        .or(icon1024)
-        .or(icon32)
-    {
-        return WindowIcon {
-            name: None,
-            buffers: vec![buf],
-        };
+    let order = [3, 2, 1, 4, 5, 0];
+    #[cfg(not(target_os = "windows"))]
+    if let Some(buf) = order.into_iter().find_map(decode) {
+        return WindowIcon { name: None, buffers: vec![buf] };
     }
 
     builtin_makepad_icon()
@@ -100,14 +81,18 @@ fn decode_png(png: &[u8], scale: u32) -> Option<WindowIconBuffer> {
     let pixels = width.checked_mul(height).filter(|&p| p <= MAX_ICON_PIXELS)?;
     let components = cs.num_components();
     let decoded = dec.decode().ok()?;
-    let src = decoded.u8()?;
+    let mut src = decoded.u8()?;
     if src.len() < pixels.checked_mul(components)? {
         return None;
     }
 
-    let mut rgba = Vec::with_capacity(pixels * 4);
+    let mut rgba = Vec::new();
+    if components != 4 { rgba.reserve_exact(pixels * 4); }
     match components {
-        4 => rgba.extend_from_slice(&src[..pixels * 4]),
+        4 => {
+            src.truncate(pixels * 4);
+            rgba = src;
+        }
         3 => {
             for c in src.chunks_exact(3).take(pixels) {
                 rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);

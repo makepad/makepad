@@ -143,14 +143,14 @@ impl Vulkan {
                     let image = self.resolve(s, *id).ok_or("stale storage image")?;
                     if image.desc.format != binding.format || image.desc.usage & crate::usage::STORAGE == 0 { return Err("storage image format/usage mismatch".into()); }
                     image.transition(batch.cb, vk::ImageLayout::GENERAL);
-                    images.push((binding.index, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorImageInfo::default().image_view(image.view).image_layout(vk::ImageLayout::GENERAL)));
+                    images.push((binding.index, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorImageInfo::default().image_view(image.storage_view(0)?).image_layout(vk::ImageLayout::GENERAL)));
                     batch.images.push(image);
                 }
                 // what a draw samples is readied the same way: its layout changes only after a
                 // write, and that barrier orders the write before this dispatch's reads
                 for (id, binding) in sampled.iter().zip(&p.layout.sampled) {
                     let image = self.resolve(s, *id).ok_or("missing sampled texture")?;
-                    let view = image.sample_view(0)?;
+                    let view = image.sample_view(0, [0; 2])?;
                     image.to_sampled(batch.cb);
                     images.push((binding.index, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo::default().image_view(view).image_layout(image.sampled_layout())));
                     batch.images.push(image);

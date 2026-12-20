@@ -2,11 +2,11 @@
 //! synchronous callers drive the same state machine with a TCP socket.
 
 use super::{fingerprint, TlsIdentity};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
 use super::platform::NativeEngine;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 use crate::backend::linux::socket_stream::NativeEngine;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios", target_os = "tvos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 use crate::socket_stream::apple_impl::NativeEngine;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -238,7 +238,7 @@ fn wait_writable(socket: &TcpStream, deadline: Instant) -> io::Result<bool> {
 }
 
 impl SocketPump {
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), feature = "pure-rust-tls", feature = "makepados"))]
     pub(crate) fn handshake_deadline(timeout: Option<std::time::Duration>) -> io::Result<Option<Instant>> {
         let Some(limit) = timeout else { return Ok(None) };
         Instant::now().checked_add(limit).map(Some).ok_or_else(|| {
@@ -252,12 +252,23 @@ impl SocketPump {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"));
         }
         let previous_read_timeout = deadline.map(|_| tcp.read_timeout()).transpose()?;
+        let previous_write_timeout = deadline.map(|_| tcp.write_timeout()).transpose()?;
         let mut pump = Self { tcp, engine, output: Vec::new(), sent: 0, control_pending: false, shut_down: false, write_finished: false };
         loop {
+            if let Some(end) = deadline {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"));
+                }
+                pump.tcp.set_write_timeout(Some(left))?;
+            }
             pump.flush()?;
             if pump.engine.handshake_done() {
                 if let Some(previous) = previous_read_timeout {
                     pump.tcp.set_read_timeout(previous)?;
+                }
+                if let Some(previous) = previous_write_timeout {
+                    pump.tcp.set_write_timeout(previous)?;
                 }
                 return Ok(pump);
             }
@@ -427,7 +438,7 @@ pub(crate) mod tests {
     #[test]
     fn strict_tls_prefers_256_bit_suite_and_pq_group_if_supported() {
         let server_id = identity();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         {
             use crate::backend::linux::socket_stream::{ERR_clear_error, ERR_peek_error};
             // start() drives the handshake, which clears errors before each SSL call.
@@ -444,7 +455,7 @@ pub(crate) mod tests {
         server.take_ciphertext(&mut flight).unwrap();
         client.feed_ciphertext(&flight).unwrap();
         handshake(&mut client, &mut server);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         assert_eq!(unsafe { crate::backend::linux::socket_stream::ERR_peek_error() }, 0);
 
         fn word(bytes: &[u8]) -> u16 { u16::from_be_bytes([bytes[0], bytes[1]]) }
@@ -461,11 +472,11 @@ pub(crate) mod tests {
         let hello = &messages[4..4+len];
         let suite_pos = 35 + usize::from(hello[34]);
         let suite = word(&hello[suite_pos..]);
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios", target_os = "tvos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         assert_eq!(suite, 0xC02C);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         assert!(matches!(suite, 0x1301..=0x1303 | 0xC02B | 0xC02C | 0xCCA9));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
         {
             assert_eq!(suite, 0x1302);
             let mut extensions = &hello[suite_pos+5..];
@@ -477,15 +488,23 @@ pub(crate) mod tests {
                 if kind == 0x0033 { selected_group = Some(word(data)); }
                 extensions = rest;
             }
+            #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+            let expected = makepad_os_net::tls13::GROUP_X25519MLKEM768;
+            #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
             let expected = if NativeEngine::pq_group_supported() { 0x11EC } else { 0x001D };
             assert_eq!(selected_group, Some(expected), "negotiated key share");
         }
     }
 
+    #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+    pub(crate) fn tls12_server(id: TlsIdentity) -> TlsEngine {
+        TlsEngine::start(NativeEngine::tls12_server(&id).unwrap(), Some(id.cert_der), false, None).unwrap()
+    }
+
+    #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
     #[test]
     fn tls12_refuses_post_handshake_records_on_both_peers() {
-        let id = identity();
-        let mut server = TlsEngine::start(NativeEngine::tls12_server(&id).unwrap(), Some(id.cert_der), false, None).unwrap();
+        let mut server = tls12_server(identity());
         let mut client = TlsEngine::client(identity(), None).unwrap();
         // A full TLS 1.2 server completes first. Put a new handshake header
         // immediately after its Finished in the same feed to the client.
@@ -535,7 +554,7 @@ pub(crate) mod tests {
         // the container the certificate names, so there the relay keeps a
         // whole key of its own behind A's certificate.
         let other = generate_p256().unwrap();
-        let key = if cfg!(windows) {
+        let key = if cfg!(any(windows, makepad_os, feature = "pure-rust-tls", feature = "makepados")) {
             other
         } else {
             let mut forged = real.key;
@@ -545,8 +564,15 @@ pub(crate) mod tests {
         assert_ne!(key[65..], real.key[65..]);
         let relay = TlsIdentity { key, cert_der: real.cert_der.clone(), fingerprint: real.fingerprint, dir: real.dir.clone() };
 
-        for (version, tls12) in [("TLS 1.2", true), ("TLS 1.3", false)] {
+        #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+        let versions = [("TLS 1.2", true), ("TLS 1.3", false)];
+        #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+        let versions = [("TLS 1.3", false)];
+        for (version, tls12) in versions {
             let server = |id: &TlsIdentity| {
+                #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+                let native = NativeEngine::strict_server(id).unwrap();
+                #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
                 let native = if tls12 { NativeEngine::tls12_server(id) } else { NativeEngine::strict_server(id) }.unwrap();
                 TlsEngine::start(native, Some(id.cert_der.clone()), false, None).unwrap()
             };
@@ -556,7 +582,7 @@ pub(crate) mod tests {
             let mut honest = server(&real);
             handshake(&mut client, &mut honest);
             assert_eq!(client.server_certificate_der(), Some(&real.cert_der[..]), "{version}: control did not capture the certificate");
-            let secure_transport = cfg!(any(target_os = "macos", target_os = "ios", target_os = "tvos"));
+            let secure_transport = cfg!(all(target_vendor = "apple", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))));
             assert_eq!(client.tls12, tls12 || secure_transport, "{version}: control negotiated another version");
 
             // The relay: the same certificate, another signer.

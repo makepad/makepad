@@ -1335,6 +1335,61 @@ fn a_retained_buffer_reads_zero_where_it_was_not_written() {
     assert!(hal.close(sid));
 }
 
+/// The draws of a pass that name an occlusion query count their samples into it, however the
+/// queries are ordered; a query no draw names keeps what its buffer held.
+#[test]
+fn occlusion_queries_count_the_samples_of_their_draws() {
+    let (hal, info) = open();
+    let sid = info.session;
+    resources(&hal, sid);
+    let set = Id::new(4, 1);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut frame = 1;
+    loop {
+        assert!(Instant::now() < deadline, "pipeline variant did not become drawable");
+        let before = hal.with_world(|w| w.session(sid).unwrap().stats);
+        let mut w = CmdWriter::new(sid);
+        if frame == 1 { w.buffer_create(set, buffer_kind::STORAGE, 32, Attr::default()); }
+        w.buffer_update(set, 0, &[0xee; 32]);
+        w.frame_begin(frame, FrameMeta::default());
+        w.pass(pass(TEX, 32, 32, [0.0; 4]));
+        let mut count = |query: Option<u32>, scissor: [f32; 4]| {
+            let flags = if query.is_some() { draw_ext_flags::HAS_OCCLUSION_QUERY } else { 0 };
+            w.draw_ext(Draw { scissor, ..draw() }, DrawExt { flags, occlusion_set: set, occlusion_query: query.unwrap_or(0), ..Default::default() });
+        };
+        count(Some(3), [14.0, 24.0, 4.0, 4.0]); // two draws inside the triangle
+        count(Some(3), [14.0, 24.0, 4.0, 4.0]);
+        count(None, [f32::NAN; 4]);
+        count(Some(0), [0.0, 0.0, 2.0, 2.0]); // a corner the triangle leaves clear
+        count(Some(1), [14.0, 24.0, 4.0, 4.0]);
+        w.frame_end(TEX, target::TEXTURE);
+        hal.submit(&w.buf());
+        frame_done(&hal, sid, frame);
+        let after = hal.with_world(|w| w.session(sid).unwrap().stats);
+        assert_eq!(after.bad_args, 0);
+        if before.skipped_draws == after.skipped_draws { break; }
+        frame += 1;
+    }
+    let mut w = CmdWriter::new(sid);
+    w.read_buffers(1, &[BufferReadRange { id: set, offset: 0, len: 32 }]);
+    hal.submit(&w.buf());
+    let mut counts = Vec::new();
+    until(&hal, sid, |e| {
+        let HalEvent::BufferLeases { req: 1, status, records } = e else { return false };
+        assert_eq!(status, readback::OK);
+        use makepad_hal::buffers::Wire;
+        let record = makepad_hal::lease::Record::read(records);
+        // SAFETY: the lease keeps its bytes until the release below.
+        let bytes = unsafe { std::slice::from_raw_parts(record.ptr as *const u8, record.len as usize) };
+        counts.extend(bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
+        hal_lease_release(record.token);
+        true
+    });
+    // (a device without precise queries may count any number of the samples that pass)
+    assert!(matches!(counts[..], [0, 1..=16, 0xeeee_eeee_eeee_eeee, 1..=32]), "{counts:?}");
+    assert!(hal.close(sid));
+}
+
 /// An upload from a temporary (`&vec![..]`: freed at the end of its statement, its block handed
 /// out again before the submit) lands the bytes of the call: the writer copied them at the call.
 #[test]

@@ -53,6 +53,7 @@
 
 pub mod annex_b;
 mod audio_stream_decoder;
+mod audio_stream_encoder;
 pub mod color;
 pub mod hevc_config;
 pub mod mp4_first_frame;
@@ -61,18 +62,35 @@ pub mod nv12;
 mod nv12_plane_layout;
 // The avcC writer reads the H.264 SPS's format fields.
 mod sps;
+#[cfg(any(test, all(target_vendor = "apple", not(makepad_os))))]
+mod web_video_format;
 pub mod stream_debug;
 pub mod stream_decoder;
 pub mod stream_encoder;
 pub mod surface;
 
 pub use audio_stream_decoder::{AudioStreamDecoder, CloseRequest};
+pub use audio_stream_encoder::AacStreamEncoder;
 pub use color::{VideoColor, VideoColorUniforms, VideoMatrix, VideoPrimaries, VideoRange, VideoTransfer};
 pub use stream_decoder::{DecodedFrame, DecodedPicture, PicturePlane, VideoStreamDecoder};
 pub use stream_encoder::{EncodeTimings, EncodedPacket, EncoderCaps, QpGrid, StreamTile, StreamTuning, StreamVideoCodec, VideoStreamEncoder, VideoStreamEncoderOptions};
 pub use surface::{completion_notified, CompletionSource, GpuCompletion, SurfaceFormat, SurfaceHandle, SurfaceKind, SyncFile};
 
 use std::fmt;
+
+/// Whether both VP8 packet directions are installed. The first call loads
+/// the codec runtime, so prime the cache on a worker before negotiation.
+pub fn vp8_available() -> bool {
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| linux_gst_sys::LibGst::get().is_some_and(|gst| {
+            ["appsrc", "videoconvert", "vp8enc", "vp8dec", "appsink"].iter().all(|name| gst.has_element(name))
+        }))
+    }
+    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+    { false }
+}
 
 /// Codec for the encoded video stream. H.265/HEVC is the primary target
 /// (hardware-decodable on Quest-class devices, ~40% smaller); H.264 is the
@@ -212,6 +230,8 @@ use windows_encoder::WindowsVideoFileEncoder as OsVideoFileEncoder;
 
 #[cfg(target_vendor = "apple")]
 mod apple_decoder;
+#[cfg(target_os = "macos")]
+mod apple_audio_stream_decoder;
 #[cfg(target_vendor = "apple")]
 mod apple_encoder;
 #[cfg(target_vendor = "apple")]
@@ -248,6 +268,8 @@ mod linux_decoder;
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 mod linux_stream_decoder;
 #[cfg(all(target_os = "linux", not(makepad_os)))]
+mod linux_stream_encoder;
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 use linux_decoder::LinuxVideoFileDecoder as OsVideoFileDecoder;
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 use linux_encoder::LinuxVideoFileEncoder as OsVideoFileEncoder;
@@ -258,9 +280,13 @@ mod hal_stream_encoder;
 #[cfg(target_os = "android")]
 mod hal_stream_decoder;
 
-#[cfg(any(makepad_os, feature = "makepados-sw-codec"))]
+#[cfg(any(makepad_os, all(test, feature = "makepados-bridge")))]
+mod makepados_hwenc;
+#[cfg(any(makepad_os, feature = "makepados-bridge"))]
+mod makepados_hwdec;
+#[cfg(any(makepad_os, feature = "makepados-bridge"))]
 pub mod makepados_stream_decoder;
-#[cfg(any(makepad_os, feature = "makepados-sw-codec"))]
+#[cfg(any(makepad_os, feature = "makepados-bridge"))]
 pub mod makepados_stream_encoder;
 
 // Android arm: NDK MediaExtractor + MediaCodec in the HAL host, reached through its ops.

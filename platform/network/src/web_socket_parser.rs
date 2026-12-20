@@ -180,12 +180,16 @@ impl WebSocketParser {
     }
 
 
-    pub fn create_upgrade_response(key: &str) -> String {
+    pub(crate) fn accept_key(key: &str) -> String {
         let to_hash = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
         let mut sha1 = Sha1::new();
         sha1.update(to_hash.as_bytes());
         let out_bytes = sha1.finalise();
-        let base64 = base64_encode(&out_bytes);
+        base64_encode(&out_bytes)
+    }
+
+    pub fn create_upgrade_response(key: &str) -> String {
+        let base64 = Self::accept_key(key);
         let response_ack = format!(
             "HTTP/1.1 101 Switching Protocols\r\n{}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
             crate::utils::LOW_LEVEL_SECURITY_HEADERS,

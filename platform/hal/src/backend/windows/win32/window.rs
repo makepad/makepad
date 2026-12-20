@@ -40,7 +40,9 @@ const CLASS: &str = "MakepadHalWindow";
 const DISPATCH_CLASS: &str = "MakepadHalDispatch";
 /// the resize band of a client-sized window, in points
 const RESIZE_EDGE: f64 = 8.0;
-const WM_ENDSESSION: u32 = 0x0016;
+pub(super) const WM_ENDSESSION: u32 = 0x0016;
+/// how long a session's end waits for the app thread to stop before Windows ends the process
+const END_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(super) struct Press {
@@ -86,6 +88,9 @@ pub(super) struct Win {
     pub(super) drop_target: RefCell<Option<IDropTarget>>,
     /// a maximized window keeps no frame inset and covers its monitor
     chromeless_when_max: Cell<bool>,
+    /// the window buttons the app draws in its caption (x, y, w, h in window points; zero:
+    /// none): presses there are the app's even inside the resize band
+    caption_buttons: Cell<[f32; 4]>,
     /// fullscreen: maximized over the whole monitor (taskbar covered) with no frame inset;
     /// a restore puts back the rect it had before
     fullscreen: Cell<bool>,
@@ -130,6 +135,8 @@ thread_local! {
     static OLE: Cell<bool> = const { Cell::new(false) };
     /// the app is the active one (popups are dismissed once when it stops being)
     static APP_ACTIVE: Cell<bool> = const { Cell::new(true) };
+    /// when the wait of the session's end is over; set by the first WM_ENDSESSION
+    static END_SESSION_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 pub(super) fn win_of(hwnd: HWND) -> Option<Rc<Win>> {
@@ -239,11 +246,19 @@ pub(super) fn start(s: &'static Shared) -> Result<(), String> {
         let dpi = super::system_dpi();
         let instance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let class = wide(CLASS);
+        // The app's own icon resource is ordinal 1 (where resource compilers put it); the class
+        // takes it at the big and small sizes. Without one the class has no icon, as before.
+        let exe_icon = |w, h| {
+            LoadImageW(Some(HINSTANCE(instance.0)), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), LR_DEFAULTCOLOR)
+                .map_or(HICON::default(), |icon| HICON(icon.0))
+        };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: WNDCLASS_STYLES(0),
             lpfnWndProc: Some(window_proc),
             hInstance: HINSTANCE(instance.0),
+            hIcon: exe_icon(SM_CXICON, SM_CYICON),
+            hIconSm: exe_icon(SM_CXSMICON, SM_CYSMICON),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
@@ -471,6 +486,7 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
         drag_answer: Cell::new(input::drag_response::NONE),
         drop_target: RefCell::new(None),
         chromeless_when_max: Cell::new(false),
+        caption_buttons: Cell::new([0.0; 4]),
         fullscreen: Cell::new(false),
         alt_tap: Cell::new(false),
         forwarded: Cell::new([0; 4]),
@@ -687,6 +703,23 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
                 }
             }
         }
+        // the rules ActivateApp follows, for one window: a no-focus or hidden-windows process
+        // never takes the foreground, a window the app hid stays hidden, a minimised one comes
+        // back (Windows may still refuse the foreground and flash the taskbar button instead)
+        OsCmd::ActivateWindow { id, .. } => {
+            if let Some(w) = target(id).filter(|w| !w.hidden && !w.no_focus) {
+                let hwnd = w.hwnd.get();
+                // SAFETY: plain Win32 calls on this live window's handle, from the thread that owns it
+                unsafe {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else if !IsWindowVisible(hwnd).as_bool() {
+                        return;
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
         OsCmd::DragReply { id, to, answer, fullscreen } => {
             if let Some(w) = target(id) {
                 match to {
@@ -754,6 +787,11 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
                 }
             }
         }
+        OsCmd::WindowCaption { id, caption } => {
+            if let Some(w) = target(id) {
+                w.caption_buttons.set(if caption.height > 0.0 { caption.buttons } else { [0.0; 4] });
+            }
+        }
         OsCmd::NativeAppearance { value } => {
             appearance::set_app_appearance(value);
             // WM_THEMECHANGED re-themes an open window menu
@@ -767,7 +805,7 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
             }
         }
         // the taskbar shows every app window; the primary selection is X11's
-        OsCmd::ShowInDock { .. } | OsCmd::SelectionSet { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled | OsCmd::SelectionHandles { .. } => {}
+        OsCmd::ShowInDock { .. } | OsCmd::SelectionSet { .. } | OsCmd::MobileUi { .. } | OsCmd::BackUnhandled | OsCmd::SelectionHandles { .. } | OsCmd::CursorImage { .. } | OsCmd::CursorMove { .. } => {}
         // The app scales its own caption buttons; only AppKit positions native ones.
         OsCmd::WindowDpiOverride { .. } => {}
         other => {
@@ -797,9 +835,11 @@ pub(super) fn handles(cmd: &OsCmd) -> bool {
             | OsCmd::WindowVisuals { .. }
             | OsCmd::WindowDpiOverride { .. }
             | OsCmd::ChromelessWhenMax { .. }
+            | OsCmd::WindowCaption { .. }
             | OsCmd::Cursor { .. }
             | OsCmd::PointerLock { .. }
             | OsCmd::ActivateApp
+            | OsCmd::ActivateWindow { .. }
             | OsCmd::ShowInDock { .. }
             | OsCmd::NativeAppearance { .. }
             | OsCmd::DragReply { .. }
@@ -1213,6 +1253,59 @@ unsafe fn route_to_layer(w: &Rc<Win>, msg: u32, wparam: WPARAM, lparam: LPARAM) 
     Some(LRESULT(if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) { 1 } else { 0 }))
 }
 
+/// The session ends: Windows ends this process once the proc returns, skipping the exit handlers
+/// that remove the makepad-remote endpoint's files. Every session is told to shut down, and the
+/// messages go on being dispatched until the app thread has stopped or the wait is over. A second
+/// call from inside that dispatch only waits out the first one's deadline.
+pub(super) fn end_session() {
+    let s = Shared::global();
+    let deadline = match END_SESSION_DEADLINE.get() {
+        Some(deadline) => deadline,
+        None => {
+            let deadline = std::time::Instant::now() + END_SESSION_WAIT;
+            END_SESSION_DEADLINE.set(Some(deadline));
+            makepad_remote_core::carrier::unix::withdraw();
+            // no borrow is held past these lists: the dispatch below can reach every window proc
+            let mut sids: Vec<u32> = APP.with(|a| match a.try_borrow() {
+                Ok(a) => a.wins.values().flat_map(|w| [w.own.0, w.recipient.get().0]).collect(),
+                Err(_) => {
+                    eprintln!("[hal-win32] window list busy: its sessions are not told the session ends");
+                    Vec::new()
+                }
+            });
+            sids.extend(tray::sessions());
+            sids.sort_unstable();
+            sids.dedup();
+            for sid in sids {
+                s.push((sid, Id::NONE), |q, _| q.lifecycle(lifecycle::SHUTDOWN));
+            }
+            deadline
+        }
+    };
+    let mut quit = None;
+    loop {
+        let stopped = lock(&s.run).stopped;
+        if stopped {
+            break;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            eprintln!("[hal-win32] the session ends: the app did not stop in time");
+            break;
+        }
+        // the app thread stops through a posted message of the dispatch window
+        if !super::wait_and_dispatch(None, left.as_millis().max(1) as u32, &mut quit) {
+            eprintln!("[hal-win32] the session ends: the wait could not dispatch: it waits without");
+            let _ = s.ready.wait_timeout_while(lock(&s.run), left, |run| !run.stopped);
+            break;
+        }
+    }
+    if let Some(code) = quit {
+        // SAFETY: plain Win32 call; hands back the WM_QUIT taken during the wait
+        unsafe { PostQuitMessage(code) };
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
@@ -1273,7 +1366,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let (sx, sy) = lparam_point(lparam);
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
-            let edge = (RESIZE_EDGE * w.dpi.get()) as i32;
+            // the client covers the restored window, so its points start at the window's corner
+            let dpi = w.dpi.get();
+            let (px, py) = ((sx - r.left) as f64 / dpi, (sy - r.top) as f64 / dpi);
+            let [bx, by, bw, bh] = w.caption_buttons.get().map(f64::from);
+            if bw > 0.0 && bh > 0.0 && px >= bx && px < bx + bw && py >= by && py < by + bh {
+                return LRESULT(HTCLIENT as isize);
+            }
+            let edge = (RESIZE_EDGE * dpi) as i32;
             let (l, rt, t, b) = (sx < r.left + edge, sx >= r.right - edge, sy < r.top + edge, sy >= r.bottom - edge);
             let hit = match (l, rt, t, b) {
                 (true, _, true, _) => HTTOPLEFT,
@@ -1415,9 +1515,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             w.push(|q, id| q.close_requested(id));
             return LRESULT(0);
         }
-        // the session ends: Windows ends this process once we return, skipping the exit handlers
-        // that remove the makepad-remote endpoint's files
-        WM_ENDSESSION if wparam.0 != 0 => makepad_remote_core::carrier::unix::withdraw(),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            end_session();
+            return LRESULT(0);
+        }
         WM_DESTROY => {
             let key = w.recipient.get();
             a11y::unregister(crate::a11y::window_key(key.0, key.1.index));

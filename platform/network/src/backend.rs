@@ -6,9 +6,16 @@ use makepad_live_id::LiveId;
 use crate::types::{HttpRequest, NetworkError, NetworkResponse, WsSend};
 use crate::ui_signal::SignalToUI;
 
+// The socket worker uses SocketStream for WSS, including on Apple and
+// Windows when the application selects the Rust TLS stack.
+#[cfg(all(any(target_os = "macos", target_os = "ios", target_os = "tvos", windows), any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+#[path = "backend/linux/web_socket.rs"]
+mod socket_web_socket;
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 pub(crate) use self::android::{connect_platform_socket_stream, platform_crypto};
 #[cfg(target_os = "android")]
 pub use self::android::{

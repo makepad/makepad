@@ -85,6 +85,7 @@ impl SocketStream {
         use_tls: bool,
         ignore_ssl_cert: bool,
         timeout: Option<Duration>,
+        _protocols: &[&[u8]],
     ) -> io::Result<Self> {
         if timeout.is_some() {
             crate::lan::check_host("socket stream", host)?;
@@ -189,7 +190,9 @@ impl SocketStream {
         }
     }
 
-    pub fn into_tls(self, _host: &str, _ignore_ssl_cert: bool) -> io::Result<Self> {
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> { None }
+
+    pub fn into_tls(self, _host: &str, _ignore_ssl_cert: bool, _timeout: Option<Duration>) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "socket stream TLS upgrade is not supported on windows yet",

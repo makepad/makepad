@@ -8,7 +8,7 @@ use super::pipeline::{PipeState, Select};
 use super::resources::*;
 use super::timing::*;
 use super::{window_row, LayerSize, Metal};
-use crate::buffers::{draw_ext_for, id_at, read_ids, read_pairs, read_samplers, CmdView, Wire};
+use crate::buffers::{draw_ext_for, id_at, pass_colors, read_ids, read_pairs, read_samplers, CmdView, Wire};
 use crate::cmds::HalCmd;
 use crate::ledger::Kind;
 use crate::session::{LentRef, Session, TextureObj, World, HOST};
@@ -51,7 +51,7 @@ fn intern_name(names: &mut HashSet<Arc<str>>, name: &str) -> Arc<str> {
 pub(super) struct FrameScratch {
     indices: Vec<usize>,
     views: Vec<exec::PassView>,
-    colors: Vec<(usize, Id, ObjcId)>,
+    colors: Vec<(usize, ColorSlot, ObjcId)>,
     formats: Vec<MtlFmt>,
     twin_textures: Vec<ObjcId>,
     shaders: Vec<Arc<str>>,
@@ -81,12 +81,11 @@ pub(super) fn embedded_target(s: &Session, window: Id) -> Option<Id> {
     s.windows.get(s.id, window).ok()?.val.embedded.map(|em| em.tex)
 }
 
-fn depth_only_candidate(is_window: bool, pick: bool, pass: &Pass) -> bool {
+fn depth_only_candidate(is_window: bool, pick: bool, pass: &Pass, slots: &[ColorSlot]) -> bool {
     if is_window || pick || pass.depth.is_none() { return false; }
     let mut any = false;
-    for (i, id) in pass.color.iter().enumerate() {
-        if id.is_none() { continue; }
-        if pass.load[i] != pass_load::DONT_CARE { return false; }
+    for c in slots.iter().filter(|c| !c.id.is_none()) {
+        if c.load != pass_load::DONT_CARE { return false; }
         any = true;
     }
     any
@@ -295,6 +294,8 @@ struct Encoder {
     depth_bias: (f32, f32, f32),
     blend_color: [f32; 4],
     stencil_ref: u32,
+    /// MTLVisibilityResultMode and offset: 0 off, else the draw's occlusion query counting
+    visibility: (u64, u64),
     /// MTLTriangleFillMode: 0 fill, 1 lines (`Draw::WIREFRAME`)
     fill: u64,
     scissor: Option<[u32; 4]>,
@@ -323,6 +324,7 @@ impl Encoder {
             depth_bias: (0.0, 0.0, 0.0),
             blend_color: [0.0; 4],
             stencil_ref: 0,
+            visibility: (0, 0),
             fill: 0,
             scissor: None,
             viewport,
@@ -473,6 +475,19 @@ fn attachment_store(has_twin: bool, transient: bool, last: bool, kept: bool) -> 
     }
 }
 
+/// A colour attachment's clear colour: integer formats carry their values' bits (`ColorSlot::clear`).
+fn clear_color(pixel: u64, c: [f32; 4]) -> MTLClearColor {
+    let of = |is: fn(u32) -> bool| format::all().filter(|f| is(*f)).filter_map(mtl_format).any(|m| m.0 == pixel);
+    let v = if of(format::is_sint) {
+        c.map(|v| f64::from(v.to_bits() as i32))
+    } else if of(format::is_integer) {
+        c.map(|v| f64::from(v.to_bits()))
+    } else {
+        c.map(f64::from)
+    };
+    MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] }
+}
+
 /// Sets the reused render pass descriptor for one encoder of `pass`. `first`: the pass's own
 /// load actions (else every attachment loads what the encoder before left); `last`: its own
 /// store actions (else every attachment is stored for the encoder after). `sample`: stage-boundary
@@ -481,68 +496,106 @@ fn attachment_store(has_twin: bool, transient: bool, last: bool, kept: bool) -> 
 /// `twins`: an MSAA pass's multisampled images (one per colour, and the depth's) it draws in,
 /// resolved into kept attachments at its end. A non-transient twin of a kept attachment is also stored.
 #[allow(clippy::too_many_arguments)]
-fn configure_pass(descriptor: ObjcId, pass: &Pass, colors: &[(usize, Id, ObjcId)], depth: Option<ObjcId>, depth_kept: bool, first: bool, last: bool, sample: Option<(ObjcId, usize)>, twins: Option<&Twins<'_>>) {
+fn configure_pass(descriptor: ObjcId, pass: &Pass, colors: &[(usize, ColorSlot, ObjcId)], depth: Option<ObjcId>, depth_kept: bool, first: bool, last: bool, sample: Option<(ObjcId, usize)>, twins: Option<&Twins<'_>>) {
     let transient = twins.is_some_and(|t| t.transient);
     unsafe {
         let attachments: ObjcId = msg_send![descriptor, colorAttachments];
-        for i in 0..4u64 {
+        for i in 0..MAX_COLOR_ATTACHMENTS as u64 {
             let a: ObjcId = msg_send![attachments, objectAtIndexedSubscript: i];
             let _: () = msg_send![a, setTexture: nil];
             let _: () = msg_send![a, setResolveTexture: nil];
             let _: () = msg_send![a, setLevel: 0u64];
             let _: () = msg_send![a, setSlice: 0u64];
+            let _: () = msg_send![a, setDepthPlane: 0u64];
             let _: () = msg_send![a, setResolveSlice: 0u64];
             let _: () = msg_send![a, setLoadAction: MTLLoadAction::DontCare];
             let _: () = msg_send![a, setStoreAction: MTLStoreAction::Store];
         }
         let d: ObjcId = msg_send![descriptor, depthAttachment];
-        let _: () = msg_send![d, setTexture: nil];
-        let _: () = msg_send![d, setResolveTexture: nil];
-        let _: () = msg_send![d, setLoadAction: MTLLoadAction::DontCare];
-        let _: () = msg_send![d, setStoreAction: MTLStoreAction::DontCare];
         let st: ObjcId = msg_send![descriptor, stencilAttachment];
-        let _: () = msg_send![st, setTexture: nil];
-        let _: () = msg_send![st, setResolveTexture: nil];
-        let _: () = msg_send![st, setLoadAction: MTLLoadAction::DontCare];
-        let _: () = msg_send![st, setStoreAction: MTLStoreAction::DontCare];
-        for (k, (i, _, obj)) in colors.iter().enumerate() {
+        for a in [d, st] {
+            let _: () = msg_send![a, setTexture: nil];
+            let _: () = msg_send![a, setResolveTexture: nil];
+            let _: () = msg_send![a, setLevel: 0u64];
+            let _: () = msg_send![a, setSlice: 0u64];
+            let _: () = msg_send![a, setDepthPlane: 0u64];
+            let _: () = msg_send![a, setResolveLevel: 0u64];
+            let _: () = msg_send![a, setResolveSlice: 0u64];
+            let _: () = msg_send![a, setResolveDepthPlane: 0u64];
+            let _: () = msg_send![a, setLoadAction: MTLLoadAction::DontCare];
+            let _: () = msg_send![a, setStoreAction: MTLStoreAction::DontCare];
+        }
+        for i in 0..MAX_COLOR_ATTACHMENTS as u64 {
+            let a: ObjcId = msg_send![attachments, objectAtIndexedSubscript: i];
+            let _: () = msg_send![a, setResolveLevel: 0u64];
+            let _: () = msg_send![a, setResolveDepthPlane: 0u64];
+        }
+        for (k, (i, slot, obj)) in colors.iter().enumerate() {
             let a: ObjcId = msg_send![attachments, objectAtIndexedSubscript: *i as u64];
-            let load = pass.load[*i];
-            let mip = pass.color_mip[*i] as u64;
-            let (store, resolve) = attachment_store(twins.is_some(), transient, last, load != pass_load::DONT_CARE);
+            let load = slot.load;
+            let mip = slot.mip as u64;
+            let (store, resolve) = attachment_store(twins.is_some(), transient, last, exec::color_kept(pass, *i, load));
+            let kind: u64 = msg_send![*obj, textureType];
+            let is_3d = kind == MTLTextureType::D3 as u64;
             if let Some(t) = twins {
                 let _: () = msg_send![a, setTexture: t.colors[k]];
+                let twin_kind: u64 = msg_send![t.colors[k], textureType];
+                if twin_kind != MTLTextureType::D3 as u64 && slot.layer != 0 {
+                    let _: () = msg_send![a, setSlice: slot.layer as u64];
+                }
                 if resolve {
                     let _: () = msg_send![a, setResolveTexture: *obj];
                     let _: () = msg_send![a, setResolveLevel: mip];
-                    let _: () = msg_send![a, setResolveSlice: pass.layer[*i] as u64];
+                    if is_3d {
+                        let _: () = msg_send![a, setResolveDepthPlane: slot.layer as u64];
+                    } else if slot.layer != 0 {
+                        let _: () = msg_send![a, setResolveSlice: slot.layer as u64];
+                    }
                 }
             } else {
                 let _: () = msg_send![a, setTexture: *obj];
                 let _: () = msg_send![a, setLevel: mip];
-            }
-            if pass.layer[*i] != 0 {
-                let _: () = msg_send![a, setSlice: pass.layer[*i] as u64];
+                if is_3d {
+                    if slot.layer != 0 {
+                        let _: () = msg_send![a, setDepthPlane: slot.layer as u64];
+                    }
+                } else if slot.layer != 0 {
+                    let _: () = msg_send![a, setSlice: slot.layer as u64];
+                }
             }
             let _: () = msg_send![a, setStoreAction: store];
             let _: () = msg_send![a, setLoadAction: if first { load_action(load) } else { MTLLoadAction::Load }];
             if first && load == pass_load::CLEAR {
-                let c = pass.clear[*i];
-                let _: () = msg_send![a, setClearColor: MTLClearColor { red: c[0] as f64, green: c[1] as f64, blue: c[2] as f64, alpha: c[3] as f64 }];
+                let pixel: u64 = msg_send![*obj, pixelFormat];
+                let _: () = msg_send![a, setClearColor: clear_color(pixel, slot.clear)];
             }
         }
         if let Some(obj) = depth {
             let depth_twin = twins.and_then(|t| t.depth);
             let (store, resolve) = attachment_store(depth_twin.is_some(), transient, last, depth_kept);
-            if let Some(twin) = depth_twin {
-                let _: () = msg_send![d, setTexture: twin];
-                if resolve {
-                    let _: () = msg_send![d, setResolveTexture: obj];
-                    // MTLMultisampleDepthResolveFilterSample0: the depth of sample 0, as on Vulkan
-                    let _: () = msg_send![d, setDepthResolveFilter: 0u64];
+            // The pass's subresource of the attachment: rendered into, or resolved into from the twin.
+            let (level, slice) = (u64::from(pass.depth_mip), u64::from(pass.depth_layer));
+            let place = |a: ObjcId| match depth_twin {
+                Some(twin) => {
+                    // the twin holds every slice of its level, as the attachment does
+                    let _: () = msg_send![a, setTexture: twin];
+                    let _: () = msg_send![a, setSlice: slice];
+                    if resolve {
+                        let _: () = msg_send![a, setResolveTexture: obj];
+                        let _: () = msg_send![a, setResolveLevel: level];
+                        let _: () = msg_send![a, setResolveSlice: slice];
+                    }
                 }
-            } else {
-                let _: () = msg_send![d, setTexture: obj];
+                None => {
+                    let _: () = msg_send![a, setTexture: obj];
+                    let _: () = msg_send![a, setLevel: level];
+                    let _: () = msg_send![a, setSlice: slice];
+                }
+            };
+            place(d);
+            if resolve && depth_twin.is_some() {
+                // MTLMultisampleDepthResolveFilterSample0: the depth of sample 0, as on Vulkan
+                let _: () = msg_send![d, setDepthResolveFilter: 0u64];
             }
             let _: () = msg_send![d, setStoreAction: store.clone()];
             let _: () = msg_send![d, setLoadAction: if first { load_action(pass.load[4]) } else { MTLLoadAction::Load }];
@@ -552,14 +605,9 @@ fn configure_pass(descriptor: ObjcId, pass: &Pass, colors: &[(usize, Id, ObjcId)
             let pixel: u64 = msg_send![obj, pixelFormat];
             if pixel == MtlFmt::DEPTH32_FLOAT_STENCIL8.0 {
                 let s_load = pass.effective_stencil_load();
-                if let Some(twin) = depth_twin {
-                    let _: () = msg_send![st, setTexture: twin];
-                    if resolve {
-                        let _: () = msg_send![st, setResolveTexture: obj];
-                        let _: () = msg_send![st, setStencilResolveFilter: 0u64];
-                    }
-                } else {
-                    let _: () = msg_send![st, setTexture: obj];
+                place(st);
+                if resolve && depth_twin.is_some() {
+                    let _: () = msg_send![st, setStencilResolveFilter: 0u64];
                 }
                 let _: () = msg_send![st, setStoreAction: store];
                 let _: () = msg_send![st, setLoadAction: if first { load_action(s_load) } else { MTLLoadAction::Load }];
@@ -635,16 +683,16 @@ fn close_encoder(id: ObjcId, sample: Option<(ObjcId, usize)>) {
 /// A pass's attachments for the GPU profiler: "bgra8 clear/store, d32f load/store", and the
 /// bytes they load and store (tile memory in and out).
 #[allow(clippy::too_many_arguments)]
-fn describe_attachments(s: &Session, sid: u32, pass: &Pass, colors: &[(usize, Id, ObjcId)], formats: &[MtlFmt], depth_kept: Option<bool>, depth_only: bool, pixels: u64) -> (String, u64) {
+fn describe_attachments(s: &Session, sid: u32, pass: &Pass, colors: &[(usize, ColorSlot, ObjcId)], formats: &[MtlFmt], depth_kept: Option<bool>, depth_only: bool, pixels: u64) -> (String, u64) {
     let load_name = |l: u8| match l { pass_load::LOAD => "load", pass_load::CLEAR => "clear", _ => "dontcare" };
     let mut parts = Vec::new();
     let mut bytes = 0u64;
-    for (k, (i, id, _)) in colors.iter().enumerate() {
+    for (k, (i, slot, _)) in colors.iter().enumerate() {
         let (name, bpp) = format_name(formats.get(k).copied().unwrap_or(MtlFmt::BGRA8_UNORM));
-        let load = pass.load[*i];
-        let store = load != pass_load::DONT_CARE;
+        let (id, load) = (slot.id, slot.load);
+        let store = exec::color_kept(pass, *i, load);
         bytes += pixels * bpp * ((load == pass_load::LOAD) as u64 + store as u64);
-        let mips = (!id.is_none()).then(|| s.textures.get(sid, *id).ok().map(|e| e.val.mips)).flatten().unwrap_or(1);
+        let mips = (!id.is_none()).then(|| s.textures.get(sid, id).ok().map(|e| e.val.mips)).flatten().unwrap_or(1);
         parts.push(format!("{name} {}/{}{}", load_name(load), if store { "store" } else { "dontcare" }, if mips > 1 { " +mips" } else { "" }));
     }
     if let Some(kept) = depth_kept {
@@ -1243,21 +1291,24 @@ impl Metal {
                 let pipelines = self.work_ahead_seen.iter().filter_map(|&(id, blend)| {
                     self.pipe.get(sid, id.index).filter(|p| p.gen == id.gen).map(|p| (&p.state, blend))
                 });
-                if depth_only_candidate(is_window, pick, pass) && pipelines.clone().all(|(state, blend)| state.has_ready(&[], depth, blend, 1)) {
+                let slots = pass_colors(view.arena, pass);
+                if depth_only_candidate(is_window, pick, pass, &slots) && pipelines.clone().all(|(state, blend)| state.has_ready(&[], depth, blend, 1)) {
                     continue;
                 }
 
-                let mut formats = [MtlFmt::BGRA8_UNORM; 4];
+                // by attachment slot, as the pass encodes them (a pick draws into 8-bit twins)
+                let mut formats = [MtlFmt::INVALID; MAX_COLOR_ATTACHMENTS];
                 let mut nfmt = 0;
-                for &id in pass.color.iter().filter(|id| !id.is_none()) {
-                    if !pick {
+                for (i, id) in slots.iter().map(|c| c.id).enumerate().filter(|(_, id)| !id.is_none()) {
+                    formats[i] = if pick { MtlFmt::BGRA8_UNORM } else {
                         let Some(format) = color_format(id) else { continue 'pass };
-                        formats[nfmt] = format;
-                    }
-                    nfmt += 1;
+                        format
+                    };
+                    nfmt = i + 1;
                 }
                 if nfmt == 0 {
                     if !is_window { continue; }
+                    formats[0] = MtlFmt::BGRA8_UNORM;
                     if !pick {
                         if let Some(id) = embedded_target(s, target) {
                             let Some(format) = color_format(id) else { continue 'pass };
@@ -1271,11 +1322,14 @@ impl Metal {
                     && pipelines.clone().all(|(state, blend)| state.has_ready(formats, depth, blend, pass.samples as u8)) {
                     continue;
                 }
+                let samples = if pass.store_samples == 1 && supports_pass_msaa(pick, pass.samples, self.info.msaa) {
+                    pass.samples as u8
+                } else { 1 };
                 for (state, blend) in pipelines {
-                    if !state.lacks(formats, depth, blend, 1) { continue; }
+                    if !state.lacks(formats, depth, blend, samples) { continue; }
                     let blend = blend && state.can_blend();
-                    if !needed.iter().any(|(p, colors, d, b, _)| Arc::ptr_eq(p, state) && colors.as_slice() == formats && *d == depth && *b == blend) {
-                        needed.push((state.clone(), formats.to_vec(), depth, blend, 1));
+                    if !needed.iter().any(|(p, colors, d, b, n)| Arc::ptr_eq(p, state) && colors.as_slice() == formats && *d == depth && *b == blend && *n == samples) {
+                        needed.push((state.clone(), formats.to_vec(), depth, blend, samples));
                     }
                 }
             }
@@ -1299,7 +1353,7 @@ impl Metal {
             let sampled_depth = Some(pass.depth).filter(|id| {
                 !id.is_none() && s.textures.get(sid, *id).is_ok_and(|t| t.val.usage & usage::SAMPLED != 0)
             });
-            pass.color.into_iter().filter(|id| !id.is_none()).chain(sampled_depth)
+            pass_colors(view.arena, pass).into_iter().map(|c| c.id).filter(|id| !id.is_none()).chain(sampled_depth)
         };
         // A dropped frame still declares which pictures a draw pass is meant to paint.
         if !pick {
@@ -1322,7 +1376,7 @@ impl Metal {
             }
             if let Some(p) = packet {
                 for pass in view.passes.iter().skip(p.passes.off as usize).take(p.passes.len as usize) {
-                    pending.extend(pass.color.into_iter().filter(|id| !id.is_none()).map(|id| (sid, id)));
+                    pending.extend(pass_colors(view.arena, pass).into_iter().map(|c| c.id).filter(|id| !id.is_none()).map(|id| (sid, id)));
                 }
             }
         };
@@ -1428,7 +1482,7 @@ impl Metal {
         let mut native = None;
         if native_frame {
             self.native_windows.discard_pending(sid, target);
-            if let Some(pass) = view.passes[passes.clone()].iter().find(|p| p.kind == crate::types::pass_kind::DRAW && p.color.iter().all(|id| id.is_none())) {
+            if let Some(pass) = view.passes[passes.clone()].iter().find(|p| p.kind == crate::types::pass_kind::DRAW && pass_colors(view.arena, p).iter().all(|c| c.id.is_none())) {
                 let placement = self.media.native_frame(s, target, pass.dpi, records, view);
                 native = self.native_windows.prepare(s, target, (owner, physical), self.dev.device, pass, records, view, placement, fallback);
                 if native.is_none() {
@@ -1482,7 +1536,7 @@ impl Metal {
             let Some(dr) = slice(pass.draws, view.draws.len()) else {
                 s.stats.bad_args += 1;
                 if pick {
-                    self.pick_pending.extend(pass.color.into_iter().filter(|id| !id.is_none()).map(|id| (sid, id)));
+                    self.pick_pending.extend(pass_colors(view.arena, pass).into_iter().map(|c| c.id).filter(|id| !id.is_none()).map(|id| (sid, id)));
                     let total = pass.draws.len;
                     eprintln!("[metal] a pick pass left out {total} of {total} draws: 0 sampled pictures absent, 0 unpainted, 1 bad arguments, 0 pipelines not ready");
                 }
@@ -1493,7 +1547,7 @@ impl Metal {
             let bad_before = s.stats.bad_args;
             let pending_before = self.pending_draws;
             let missing_input = pick && view.draws[dr.clone()].iter().any(|draw| read_ids(view.arena, draw.pick_tex).any(|id| self.pick_pending.contains(&(sid, id))));
-            let split = native.as_ref().filter(|_| !fallback && pass.color.iter().all(|id| id.is_none()));
+            let split = native.as_ref().filter(|_| !fallback && pass_colors(view.arena, pass).iter().all(|c| c.id.is_none()));
             let pick_counts = if let Some(native) = split {
                 // seg0 keeps the original window viewport and target; each upper segment
                 // clears transparent colour and depth, with the same uniforms and zbias.
@@ -1538,9 +1592,9 @@ impl Metal {
                     eprintln!("[metal] a pick pass left out {left_out} of {total} draws: {absent} sampled pictures absent, {unpainted} unpainted, {bad} bad arguments, {pending} pipelines not ready");
                 }
                 let incomplete = missing_input || !encoded || s.stats.skipped_draws != before;
-                for id in pass.color.iter().filter(|id| !id.is_none()) {
-                    if incomplete { self.pick_pending.insert((sid, *id)); }
-                    else { self.pick_pending.remove(&(sid, *id)); }
+                for id in pass_colors(view.arena, pass).iter().map(|c| c.id).filter(|id| !id.is_none()) {
+                    if incomplete { self.pick_pending.insert((sid, id)); }
+                    else { self.pick_pending.remove(&(sid, id)); }
                 }
             }
             if encoded {
@@ -1552,7 +1606,7 @@ impl Metal {
                         }
                     }
                 }
-                window_encoded |= is_window && pass.color.iter().all(|id| id.is_none());
+                window_encoded |= is_window && pass_colors(view.arena, pass).iter().all(|c| c.id.is_none());
                 s.stats.passes += 1;
                 if let Some(i) = index {
                     scratch.indices.push(i);
@@ -1568,7 +1622,7 @@ impl Metal {
             // A retained window image must contain all Makepad segments, including transparent
             // draws above native content. Upper layers are framebuffer-only: replay the existing
             // draws into `win` rather than reading their drawables. Native pixels are unavailable.
-            if let Some(pass) = view.passes[slice(p.passes, view.passes.len())?].iter().find(|p| p.kind == crate::types::pass_kind::DRAW && p.color.iter().all(|id| id.is_none())) {
+            if let Some(pass) = view.passes[slice(p.passes, view.passes.len())?].iter().find(|p| p.kind == crate::types::pass_kind::DRAW && pass_colors(view.arena, p).iter().all(|c| c.id.is_none())) {
                 let w = pass.viewport[2].max(1.0) as u32;
                 let h = pass.viewport[3].max(1.0) as u32;
                 if let (Some(texture), Some(drawable)) = (self.offscreen_target(s, sid, target, w, h, now), self.frame_drawable.as_ref().and_then(|f| f.drawable.clone())) {
@@ -1642,8 +1696,8 @@ impl Metal {
     /// depth) is a depth-only pass: no colour tile memory, and pipelines that cannot discard run
     /// no fragment stage at all. Only once every draw's depth-only state is ready (they are
     /// queued here); until then the pass is drawn as declared, so no draw is ever left out.
-    fn depth_only(&mut self, sid: u32, is_window: bool, pick: bool, pass: &Pass, draws: &[Draw], depth_format: MtlFmt) -> bool {
-        if !depth_only_candidate(is_window, pick, pass) {
+    fn depth_only(&mut self, sid: u32, is_window: bool, pick: bool, pass: &Pass, slots: &[ColorSlot], draws: &[Draw], depth_format: MtlFmt) -> bool {
+        if !depth_only_candidate(is_window, pick, pass, slots) {
             return false;
         }
         self.depth_only_seen.clear();
@@ -1697,14 +1751,14 @@ impl Metal {
     /// pass's samples past its end (`exec::twins_kept`, or a split frame); else they are
     /// transient (resolved, never stored) and hold nothing after it.
     #[allow(clippy::too_many_arguments)]
-    fn twins<'a>(&mut self, s: &mut Session, sid: u32, target: Id, samples: u8, segment: bool, pass: &Pass, colors: &[(usize, Id, ObjcId)], depth: Option<(Id, ObjcId)>, depth_kept: bool, keep: bool, made: &'a mut Vec<ObjcId>) -> Option<Twins<'a>> {
+    fn twins<'a>(&mut self, s: &mut Session, sid: u32, target: Id, samples: u8, segment: bool, pass: &Pass, colors: &[(usize, ColorSlot, ObjcId)], depth: Option<(Id, ObjcId)>, depth_kept: bool, keep: bool, made: &'a mut Vec<ObjcId>) -> Option<Twins<'a>> {
         let device = self.dev.device;
         let window = self.window_key(sid, target);
-        // (attachment, its storage, whether the pass loads it, whether the pass keeps it)
-        let attachments = colors.iter().map(|(i, id, obj)| (*id, *obj, pass.load[*i] == pass_load::LOAD, pass.load[*i] != pass_load::DONT_CARE))
-            .chain(depth.map(|(id, obj)| (id, obj, pass.load[4] == pass_load::LOAD, depth_kept)));
+        // (attachment, its storage, its level, whether the pass loads it, whether the pass keeps it)
+        let attachments = colors.iter().map(|(i, c, obj)| (c.id, *obj, u64::from(c.mip), c.load == pass_load::LOAD, exec::color_kept(pass, *i, c.load)))
+            .chain(depth.map(|(id, obj)| (id, obj, u64::from(pass.depth_mip), pass.load[4] == pass_load::LOAD, depth_kept)));
         made.clear();
-        for (id, obj, loads, _) in attachments.clone() {
+        for (id, obj, mip, loads, _) in attachments.clone() {
             let Some(slot) = twin_slot(&mut self.tex, &mut self.win, s, sid, window, id).filter(|_| !segment) else {
                 if !self.segment_msaa_said {
                     self.segment_msaa_said = true;
@@ -1712,7 +1766,7 @@ impl Metal {
                 }
                 return None;
             };
-            let (ms, bytes) = twin(device, obj, samples, slot)?;
+            let (ms, bytes) = twin(device, obj, samples, mip, slot)?;
             self.twinned = true;
             if bytes > 0 && !id.is_none() {
                 // the twin's memory is its attachment's from when it is made, whether or not
@@ -1727,7 +1781,7 @@ impl Metal {
             made.push(ms);
         }
         // once the pass ends its twins hold its picture (a scratch colour and an unkept depth go)
-        for (id, _, _, keeps) in attachments {
+        for (id, _, _, _, keeps) in attachments {
             if let Some(t) = twin_slot(&mut self.tex, &mut self.win, s, sid, window, id).and_then(|slot| slot.as_mut()) {
                 t.kept = keeps && keep;
             }
@@ -1738,9 +1792,9 @@ impl Metal {
 
     /// A pass drawn single sampled into attachments an MSAA pass has twins of: the twins no longer
     /// hold their pictures.
-    fn unkeep(&mut self, s: &Session, sid: u32, target: Id, colors: &[(usize, Id, ObjcId)], depth: Option<Id>) {
+    fn unkeep(&mut self, s: &Session, sid: u32, target: Id, colors: &[(usize, ColorSlot, ObjcId)], depth: Option<Id>) {
         let window = self.window_key(sid, target);
-        for id in colors.iter().map(|(_, id, _)| *id).chain(depth) {
+        for id in colors.iter().map(|(_, c, _)| c.id).chain(depth) {
             if let Some(t) = twin_slot(&mut self.tex, &mut self.win, s, sid, window, id).and_then(|slot| slot.as_mut()) {
                 t.kept = false;
             }
@@ -1797,20 +1851,22 @@ impl Metal {
         let scissor_size = if viewed && segment.is_none() { [(viewport[0] + vw) as u64, (viewport[1] + vh) as u64] } else { [vw as u64, vh as u64] };
         // ---- attachments
         let depth_format = depth_attachment_format(s, pass.depth);
-        let depth_only = self.depth_only(sid, is_window, pick, pass, draws, depth_format);
+        let slots = pass_colors(view.arena, pass);
+        let depth_only = self.depth_only(sid, is_window, pick, pass, &slots, draws, depth_format);
         let colors = &mut scratch.colors;
         colors.clear();
-        if let Some(segment) = segment { colors.push((0, Id::NONE, segment.texture)); }
-        for (i, id) in pass.color.iter().enumerate() {
-            if id.is_none() || depth_only {
+        // a pass naming no colour attachment draws into the window's own, in slot 0
+        let window_slot = ColorSlot { id: Id::NONE, ..slots[0] };
+        if let Some(segment) = segment { colors.push((0, window_slot, segment.texture)); }
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.id.is_none() || depth_only {
                 continue;
             }
-            if s.textures.get(sid, *id).is_ok_and(|t| t.val.is_volume()) { s.bad(); return None; }
-            let Some(obj) = texture_obj(&mut self.tex, self.dev.device, s, *id, seq) else {
+            let Some(obj) = texture_obj(&mut self.tex, self.dev.device, s, slot.id, seq) else {
                 s.stale();
                 return None;
             };
-            colors.push((i, *id, obj));
+            colors.push((i, *slot, obj));
         }
         if is_window && s.windows.get(sid, target).is_ok_and(|w| w.val.is_hosted()) {
             let (_, _, texture) = colors.iter().find(|(i, _, _)| *i == 0)?;
@@ -1821,7 +1877,8 @@ impl Metal {
                 w: vw.round() as u32, h: vh.round() as u32,
             });
         }
-        if colors.is_empty() && !depth_only {
+        // a texture pass naming no colour attachment renders into its depth alone
+        if colors.is_empty() && !depth_only && (is_window || pass.depth.is_none()) {
             if !is_window {
                 return None;
             }
@@ -1831,14 +1888,14 @@ impl Metal {
                     s.stale();
                     return None;
                 };
-                colors.push((0, tex, obj));
+                colors.push((0, ColorSlot { id: tex, ..window_slot }, obj));
             } else {
                 let obj = self.window_target(s, sid, target, vw.round() as u32, vh.round() as u32, now)?;
                 let (owner, physical) = self.window_key(sid, target);
                 if let Some(w) = self.win.get_mut(owner, physical.index) {
                     w.tex.last_bound = seq;
                 }
-                colors.push((0, Id::NONE, obj));
+                colors.push((0, window_slot, obj));
             }
         }
         let depth = if pass.depth.is_none() {
@@ -1857,15 +1914,25 @@ impl Metal {
         };
         debug_assert_eq!(depth.is_some(), depth_format != MtlFmt::INVALID);
         // the formats every draw's pipeline state is built for (a pick draws into 8-bit twins)
+        // by attachment slot: a slot the pass leaves empty has no format
         let formats = &mut scratch.formats;
         formats.clear();
-        formats.extend(colors.iter().map(|(_, id, _)| attachment_format(s, if pick { Id::NONE } else { *id }, format::WINDOW_TARGET)));
+        formats.resize(colors.iter().map(|(i, _, _)| i + 1).max().unwrap_or(0), MtlFmt::INVALID);
+        for (i, c, _) in colors.iter() {
+            formats[*i] = attachment_format(s, if pick { Id::NONE } else { c.id }, format::WINDOW_TARGET);
+        }
         // an MSAA pass draws in multisampled twins of its attachments, resolved into them at its end
 
         // ---- the encoders. Normally one. A split frame of the GPU profiler cuts the pass into
         // one encoder per run of draws of one pipeline, each timed alone, after an empty encoder
         // with the same attachments (the baseline): those give each shader's share of the pass.
         let descriptor = self.dev.descriptor.as_id();
+        // the pass's occlusion queries count into the buffer its draws name (nil: none)
+        let visibility = crate::buffers::read_draw_exts(view.arena, pass.draw_exts)
+            .find(|e| e.flags & draw_ext_flags::HAS_OCCLUSION_QUERY != 0)
+            .and_then(|e| self.buf.get(sid, e.occlusion_set.index).filter(|b| b.gen == e.occlusion_set.gen).map(|b| (e.occlusion_set, b.buffer.as_id(), b.size)));
+        // SAFETY: the reused descriptor of this thread, and a live buffer or nil
+        unsafe { let _: () = msg_send![descriptor, setVisibilityResultBuffer: visibility.map_or(nil, |v| v.1)]; }
         let runs = gpu_prof::split_runs(prof_key, pick, draws, |d| d.pipeline);
         let split = if runs.is_empty() { None } else { self.dev.pass_clock().and_then(PassSamples::new) };
         let runs = if split.is_some() { runs } else { Vec::new() };
@@ -1919,9 +1986,9 @@ impl Metal {
         // Native segments append to the same pass list, with names unique within each segment.
         let shaders = &mut scratch.shaders;
         let first_shader = shaders.len();
-        for (_, id, _) in colors.iter() {
-            if !id.is_none() {
-                s.ledger.touch(Kind::Texture, id.index, id.gen, frame, now);
+        for (_, c, _) in colors.iter() {
+            if !c.id.is_none() {
+                s.ledger.touch(Kind::Texture, c.id.index, c.id.gen, frame, now);
             }
         }
         if let Some((id, _)) = &depth {
@@ -1930,6 +1997,11 @@ impl Metal {
 
         // ---- the draws
         let mut buf_map = self.buf.session_mut(sid);
+        if let Some((id, _, _)) = visibility {
+            if let Some(b) = buf_map.as_deref_mut().and_then(|m| m.get_mut(id.index)).filter(|b| b.gen == id.gen) {
+                b.last_bound = seq;
+            }
+        }
         let zeros = self.dev.zero_uniforms.as_ref().map_or(nil, |z| z.as_id());
         let (mut issued, mut absent, mut unpainted) = (0, 0, 0);
         for (di, d) in draws.iter().enumerate() {
@@ -2120,6 +2192,22 @@ impl Metal {
                     let _: () = msg_send![enc.id, setCullMode: cull];
                 }
             }
+            // MTLVisibilityResultModeCounting (2) at the draw's query, else off (0)
+            let query = ext.filter(|e| e.flags & draw_ext_flags::HAS_OCCLUSION_QUERY != 0).map(|e| u64::from(e.occlusion_query) * 8);
+            let visible = match (query, visibility) {
+                (Some(at), Some((_, _, size))) if at.checked_add(8).is_some_and(|end| end <= size) => (2, at),
+                (Some(_), _) => {
+                    s.bad();
+                    (0, 0)
+                }
+                (None, _) => (0, 0),
+            };
+            if enc.visibility != visible {
+                enc.visibility = visible;
+                // SAFETY: `enc.id` is the live render encoder; counting is set only at an 8-byte
+                // query inside the pass's visibility buffer, checked above
+                unsafe { let _: () = msg_send![enc.id, setVisibilityResultMode: visible.0 offset: visible.1]; }
+            }
             if let Some(ext) = &ext {
                 if ext.flags & draw_ext_flags::HAS_BLEND_COLOR != 0 && enc.blend_color != ext.blend_color {
                     enc.blend_color = ext.blend_color;
@@ -2190,7 +2278,7 @@ impl Metal {
                 }
             }
             let extra_ubufs = ext.as_ref().map_or(Range::default(), |e| e.ubufs_extra);
-            for i in 0..b.len().saturating_sub(pipeline_binding::BUFFERS).min(8) {
+            for i in 0..b.len().saturating_sub(pipeline_binding::BUFFERS) {
                 let index = b[pipeline_binding::BUFFERS + i] as u64;
                 if index == pipeline_binding::NONE as u64 {
                     continue;
@@ -2254,9 +2342,20 @@ impl Metal {
                     continue;
                 }
             }
+            let mip_range = crate::buffers::pair_at(view.arena, pass.texture_mip_ranges, di)
+                .map_or(Range::default(), |[off, len]| Range { off, len });
+            let mut mip_ranges = crate::buffers::read_pairs(view.arena, mip_range);
             for i in 0..ntex {
                 let id = id_at(view.arena, d.tex, i);
                 let obj = if id.is_none() { None } else { texture_obj(&mut self.tex, self.dev.device, s, id, seq) };
+                let obj = match mip_ranges.next() {
+                    Some(range) if range[1] != 0 && obj.is_some() => {
+                        let (owner, texture) = s.textures.get(sid, id).ok().and_then(|e| e.val.lent)
+                            .map_or((sid, id), |l| (l.child, l.tex));
+                        self.tex.get_mut(owner, texture.index).filter(|t| t.gen == texture.gen).and_then(|t| t.mip_view(range))
+                    }
+                    _ => obj,
+                };
                 if obj.is_some() {
                     s.ledger.touch(Kind::Texture, id.index, id.gen, frame, now);
                 }
@@ -2389,8 +2488,8 @@ impl Metal {
         // render targets with a mip chain: the levels again from what this pass drew into
         // level 0 (in order on this command buffer, so every later reader sees them)
         if !pick {
-            for (slot_i, id, obj) in colors.iter() {
-                if id.is_none() || pass.color_mip[*slot_i] != 0 || s.textures.get(sid, *id).map_or(true, |e| e.val.mips <= 1) {
+            for (_, c, obj) in colors.iter() {
+                if c.id.is_none() || c.mip != 0 || s.textures.get(sid, c.id).map_or(true, |e| !e.val.auto_mips()) {
                     continue;
                 }
                 unsafe {
@@ -2445,6 +2544,21 @@ mod tests {
     }
 
     #[test]
+    fn sampled_mip_range_rebases_texture_dimensions_and_reuses_the_view() {
+        let _pool = super::super::Pool::new();
+        let device = RcObjcId::from_owned(NonNull::new(unsafe { MTLCreateSystemDefaultDevice() }).expect("Metal device"));
+        let desc = TextureObj { format: format::RGBA8, w: 31, h: 17, depth: 1, mips: 4, usage: usage::SAMPLED,
+            bytes: 0, imported: false, uploaded: 0, lent: None };
+        let mut texture = create_texture(device.as_id(), &desc, 1, "mip view").expect("texture");
+        let view = texture.mip_view([1, 3]).expect("mip view");
+        // SAFETY: texture retains the Metal view throughout the queries.
+        let (w, h, levels): (u64, u64, u64) = unsafe { (msg_send![view, width], msg_send![view, height], msg_send![view, mipmapLevelCount]) };
+        assert_eq!((w, h, levels), (15, 8, 3));
+        assert_eq!(texture.mip_view([1, 3]), Some(view));
+        assert!(texture.mip_view([3, 2]).is_none());
+    }
+
+    #[test]
     fn configure_pass_sets_valid_resolve_and_store_actions_including_split_encoders() {
         let _pool = super::super::Pool::new();
         let device = RcObjcId::from_owned(NonNull::new(unsafe { MTLCreateSystemDefaultDevice() }).expect("Metal device"));
@@ -2460,11 +2574,11 @@ mod tests {
         let mut depth = target(format::DEPTH32F, "depth");
         let color_obj = color.obj.as_id();
         let depth_obj = depth.obj.as_id();
-        let (color_msaa, _) = twin(device.as_id(), color_obj, 4, &mut color.msaa).expect("4x MSAA colour");
-        let (depth_msaa, _) = twin(device.as_id(), depth_obj, 4, &mut depth.msaa).expect("4x MSAA depth");
+        let (color_msaa, _) = twin(device.as_id(), color_obj, 4, 0, &mut color.msaa).expect("4x MSAA colour");
+        let (depth_msaa, _) = twin(device.as_id(), depth_obj, 4, 0, &mut depth.msaa).expect("4x MSAA depth");
         let mut twins = Twins { colors: &[color_msaa], depth: Some(depth_msaa), transient: false };
-        let colors = [(0, Id::new(0, 1), color_obj)];
-        let mut pass = Pass {
+        let mut colors = [(0, ColorSlot { id: Id::new(0, 1), load: pass_load::CLEAR, ..ColorSlot::default() }, color_obj)];
+        let pass = Pass {
             load: [pass_load::CLEAR; 5], clear_depth: 1.0, samples: 4,
             viewport: [0.0, 0.0, 4.0, 4.0], ..Pass::default()
         };
@@ -2499,7 +2613,7 @@ mod tests {
         assert_eq!(actions(c), (color_obj, MultisampleResolve as u64), "transient colour resolves");
         assert_eq!(actions(d), (nil, DontCare as u64), "unkept depth is discarded");
 
-        pass.load[0] = pass_load::DONT_CARE;
+        colors[0].1.load = pass_load::DONT_CARE;
         configure_pass(descriptor, &pass, &colors, Some(depth_obj), true, true, true, None, Some(&twins));
         assert_eq!(actions(c), (nil, DontCare as u64), "scratch colour is discarded");
         assert_eq!(actions(d), (depth_obj, MultisampleResolve as u64), "kept depth resolves");

@@ -44,3 +44,7 @@ pub mod performance_hint;
 pub(crate) mod a11y;
 #[cfg(target_os = "android")]
 pub(crate) mod native_layer;
+
+#[cfg(all(test, target_os = "linux", not(makepad_os)))]
+#[path = "xr/abi_tests.rs"]
+mod xr_abi_tests;

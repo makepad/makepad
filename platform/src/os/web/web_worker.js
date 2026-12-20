@@ -89,9 +89,13 @@ onmessage = async function (e) {
         return out
     }
 
+    // @section websocket
     let web_sockets = {}
     let network_web_sockets = {}
+    // @end websocket
+    // @section worker-http
     let network_http_requests = new Map();
+    // @end worker-http
     let worker_wait_word = new Int32Array(new SharedArrayBuffer(4));
 
     function id_to_key(lo, hi) {
@@ -153,6 +157,7 @@ onmessage = async function (e) {
             console.log(u8_to_string(str_ptr, str_len))
         },
 
+        // @section websocket
         js_web_socket_send_string(id, str_ptr, str_len) {
             let str = u8_to_string(str_ptr, str_len);
             let web_socket = web_sockets[id];
@@ -178,6 +183,7 @@ onmessage = async function (e) {
                 }
             }
         },
+        // @end websocket
 
         js_time_now() {
             return Date.now() / 1000.0;
@@ -187,6 +193,7 @@ onmessage = async function (e) {
             return performance.now() / 1000.0;
         },
 
+        // @section websocket
         js_open_web_socket: (id, url_ptr, url_len) => {
             let url = u8_to_string(url_ptr, url_len);
             let web_socket = new WebSocket(url);
@@ -220,7 +227,9 @@ onmessage = async function (e) {
             }
             web_socket._queue = []
         },
+        // @end websocket
 
+        // @section worker-http
         js_network_http_request(
             request_id_lo,
             request_id_hi,
@@ -346,7 +355,9 @@ onmessage = async function (e) {
                 network_http_requests.delete(request_key);
             }
         },
+        // @end worker-http
 
+        // @section websocket
         js_network_ws_open(socket_id_lo, socket_id_hi, url_ptr, url_len, _headers_ptr, _headers_len) {
             let socket_key = id_to_key(socket_id_lo, socket_id_hi);
             let url = u8_to_string(url_ptr, url_len);
@@ -412,8 +423,27 @@ onmessage = async function (e) {
                 socket.close();
                 delete network_web_sockets[socket_key];
             }
-        }
+        },
+        // @end websocket
     };
+
+    // The module declares every import the platform links against (the UI thread's
+    // and the network's among them), and WebAssembly.instantiate refuses the whole
+    // module when one is missing: one a worker does not provide (a runtime built
+    // without its sockets or HTTP) reports and returns.
+    // A split build can import functions only in the secondary.
+    let imports = WebAssembly.Module.imports(thread_info.module);
+    if (thread_info.secondary_module) {
+        imports = imports.concat(WebAssembly.Module.imports(thread_info.secondary_module));
+    }
+    for (const imp of imports) {
+        if (imp.module !== "env" || imp.kind !== "function" || env[imp.name] !== undefined) continue;
+        const name = imp.name;
+        env[name] = (..._args) => {
+            console.error("worker thread: " + name + " is not available on this worker");
+            return 0;
+        };
+    }
 
     function string_to_u8(s) {
         const encoder = new TextEncoder();
@@ -456,11 +486,14 @@ onmessage = async function (e) {
     const doit = async inner_wasm => {
         wasm = inner_wasm;
         await instantiate_secondary(wasm, env);
+        // @section bindgen
+        if (thread_info.wasm_bindgen) {
+            wasm.exports.__wbindgen_start();
+        }
+        // @end bindgen
         if (!thread_info.wasm_bindgen) {
             wasm.exports.__stack_pointer.value = thread_info.stack_ptr;
             wasm.exports.__wasm_init_tls(thread_info.tls_ptr);
-        } else {
-            wasm.exports.__wbindgen_start();
         }
         postMessage({ kind: 'started', request_id: thread_info.request_id });
         entry_started = true;
@@ -468,13 +501,15 @@ onmessage = async function (e) {
         postMessage({ kind: 'finished', request_id: thread_info.request_id });
     };
     try {
+        // @section bindgen
         if (thread_info.wasm_bindgen) {
             let inner_wasm = await init({ module_or_path: thread_info.module, memory: env.memory }, env);
             await doit(inner_wasm);
-        } else {
-            const result = await WebAssembly.instantiate(thread_info.module, { env });
-            await doit(result.instance || result);
+            return;
         }
+        // @end bindgen
+        const result = await WebAssembly.instantiate(thread_info.module, { env });
+        await doit(result.instance || result);
     } catch (error) {
         console.error("Makepad worker failed", error);
         postMessage({

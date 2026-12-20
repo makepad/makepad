@@ -86,6 +86,7 @@ impl Sink for MetalSink<'_> {
             last_bound: 0,
             _keep: keep,
             msaa: None,
+            mip_views: Default::default(),
         };
         if let Some(old) = self.tex.insert(s.id, id.index, tex) {
             self.dev.retire(Box::new(old));

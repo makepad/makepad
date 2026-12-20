@@ -14,7 +14,7 @@ use makepad_apple_sys::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -36,6 +36,34 @@ unsafe impl Encode for CAFrameRateRange {
     fn encode() -> Encoding {
         unsafe { Encoding::from_str("{CAFrameRateRange=fff}") }
     }
+}
+
+/// The head of CoreVideo's `CVTimeStamp`, as far as it is read here.
+#[repr(C)]
+struct CVTimeStamp {
+    _version: u32,
+    _video_time_scale: i32,
+    _video_time: i64,
+    host_time: u64,
+}
+
+type CVDisplayLinkOutputCallback = extern "C" fn(*mut c_void, *const CVTimeStamp, *const CVTimeStamp, u64, *mut u64, *mut c_void) -> i32;
+
+// SAFETY: CoreVideo's prototypes (CVDisplayLink.h, CVHostTime.h). A link is used only between its
+// create in `request_frame` and its one release in `window_gone`, on the main thread but for the
+// output callback.
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    fn CVDisplayLinkCreateWithCGDisplay(display: u32, link: *mut *mut c_void) -> i32;
+    fn CVDisplayLinkSetOutputCallback(link: *mut c_void, callback: CVDisplayLinkOutputCallback, context: *mut c_void) -> i32;
+    fn CVDisplayLinkSetCurrentCGDisplay(link: *mut c_void, display: u32) -> i32;
+    fn CVDisplayLinkStart(link: *mut c_void) -> i32;
+    fn CVDisplayLinkStop(link: *mut c_void) -> i32;
+    fn CVDisplayLinkIsRunning(link: *mut c_void) -> u8;
+    fn CVDisplayLinkRelease(link: *mut c_void);
+    fn CVGetHostClockFrequency() -> f64;
+    #[cfg(test)]
+    fn CVGetCurrentHostTime() -> u64;
 }
 
 /// How long a requested frame may wait for the display link before it is delivered anyway (a
@@ -99,6 +127,9 @@ static EXIT_REQUESTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync:
 /// ([`ask_if_quit_held`]).
 static TERMINATE_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// How the OS launched this process (`launch::*`): `PENDING` until AppKit finished launching.
+static LAUNCH: AtomicU32 = AtomicU32::new(launch::PENDING);
+
 /// What only the main thread touches.
 pub struct App {
     classes: OnceCell<Classes>,
@@ -135,6 +166,8 @@ pub struct App {
     pin_restore: Cell<Option<[f64; 2]>>,
     start: Cell<f64>,
     focus_hack_ran: Cell<bool>,
+    /// A background launch took the Dock icon away: the first window brings it back.
+    restore_dock: Cell<bool>,
 }
 
 /// SAFETY: the app is only ever touched on the main thread.
@@ -170,6 +203,7 @@ pub fn app() -> &'static App {
             pin_restore: Cell::new(None),
             start: Cell::new(0.0),
             focus_hack_ran: Cell::new(false),
+            restore_dock: Cell::new(false),
         })
     })
     .0
@@ -244,6 +278,10 @@ pub fn run_main_loop() {
             ];
             if event != nil {
                 process_ns_event(event);
+            }
+            // SAFETY: the main thread's run loop
+            if LAUNCH.load(Ordering::Acquire) == launch::PENDING {
+                launch_done_unannounced();
             }
             let () = msg_send![pool, release];
         }
@@ -395,6 +433,107 @@ fn stopping() -> bool {
     run.stop && run.keep_alive == 0
 }
 
+/// [`crate::hal_launch`]: a session that holds no UI back (no `open_flags::BACKGROUND_LAUNCH`)
+/// and a run without AppKit's app (offscreen) launch normally.
+pub fn launch() -> u32 {
+    let shared = Shared::global();
+    if shared.flags() & open_flags::BACKGROUND_LAUNCH == 0 || !lock(&shared.run).wanted {
+        return launch::NORMAL;
+    }
+    LAUNCH.load(Ordering::Acquire)
+}
+
+/// `applicationDidFinishLaunching:`. A launch by a notification's action button (not by the
+/// notification itself, which asks to see the app) is a background launch.
+pub(super) fn launch_finished(notification: ObjcId) {
+    // SAFETY: AppKit hands its delegate the launch notification, on the main thread
+    decide_launch(unsafe { launched_by_notification_action(notification) });
+}
+
+/// # Safety
+/// On the main thread, with `notification` the `NSNotification` of `applicationDidFinishLaunching:`.
+unsafe fn launched_by_notification_action(notification: ObjcId) -> bool {
+    // SAFETY: AppKit's exported `NSString *const` (NSApplication.h), alive for the process; each
+    // object below is checked for nil, and the response's class before `actionIdentifier`
+    extern "C" {
+        static NSApplicationLaunchUserNotificationKey: ObjcId;
+    }
+    let Some(response_class) = Class::get("UNNotificationResponse") else {
+        return false;
+    };
+    let info: ObjcId = msg_send![notification, userInfo];
+    if info == nil {
+        return false;
+    }
+    let response: ObjcId = msg_send![info, objectForKey: NSApplicationLaunchUserNotificationKey];
+    if response == nil {
+        return false;
+    }
+    let is_response: BOOL = msg_send![response, isKindOfClass: response_class];
+    if is_response == NO {
+        return false;
+    }
+    let action: ObjcId = msg_send![response, actionIdentifier];
+    action != nil && nsstring_to_string(action) != "com.apple.UNNotificationDefaultActionIdentifier"
+}
+
+/// AppKit finished launching without `applicationDidFinishLaunching:` reaching the delegate:
+/// a normal launch, so a session holding its UI back never waits for a call that is not coming.
+/// # Safety
+/// On the main thread.
+unsafe fn launch_done_unannounced() {
+    let current: ObjcId = msg_send![class!(NSRunningApplication), currentApplication];
+    let finished: BOOL = msg_send![current, isFinishedLaunching];
+    if finished != NO {
+        decide_launch(false);
+    }
+}
+
+/// The launch is known (once): a background one, for a session that may hold its UI back,
+/// runs without Dock icon and menu bar until its first window. The sessions hear of it.
+fn decide_launch(background: bool) {
+    let background = background && Shared::global().flags() & open_flags::BACKGROUND_LAUNCH != 0;
+    let kind = if background { launch::BACKGROUND } else { launch::NORMAL };
+    if LAUNCH.compare_exchange(launch::PENDING, kind, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    if background {
+        // SAFETY: on the main thread (the launch delegate, the run loop), which `app()` and the
+        // shared NSApplication need
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let policy: i64 = msg_send![ns_app, activationPolicy];
+            if policy == NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular as i64 {
+                let () = msg_send![ns_app, setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyAccessory as i64];
+                app().restore_dock.set(true);
+            }
+        }
+    }
+    crate::Hal::global().wake();
+}
+
+/// The person opened the app again (Finder, Spotlight) during a background launch: it is a
+/// normal launch from now on, and the sessions hear of it. False when it was none.
+pub(super) fn reopen_background_launch() -> bool {
+    if LAUNCH.compare_exchange(launch::BACKGROUND, launch::NORMAL, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    crate::Hal::global().wake();
+    true
+}
+
+/// The app makes a window: a background launch has its UI now, and its Dock icon back.
+fn launch_ui_started() {
+    let _ = LAUNCH.compare_exchange(launch::BACKGROUND, launch::NORMAL, Ordering::AcqRel, Ordering::Acquire);
+    if app().restore_dock.take() {
+        // SAFETY: `command` runs on the main thread; the shared NSApplication
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![ns_app, setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular as i64];
+        }
+    }
+}
+
 /// Posts an application-defined event, which ends the wait for the next event.
 pub(super) fn wake_event_loop() {
     unsafe {
@@ -476,6 +615,10 @@ unsafe fn init() {
     a.pasteboard.set(msg_send![class!(NSPasteboard), generalPasteboard]);
     let _ = a.classes.set(classes);
     let () = msg_send![ns_app, finishLaunching];
+    // SAFETY: `init` runs on the main thread
+    if LAUNCH.load(Ordering::Acquire) == launch::PENDING {
+        launch_done_unannounced();
+    }
     // a minimal app menu (About, Quit with Cmd+Q) named after the bundle; an app's own menu
     // (`MenuSet`) replaces it
     install_app_menu();
@@ -775,6 +918,13 @@ impl App {
             if link != nil {
                 let () = msg_send![link, invalidate];
                 let () = msg_send![link, release];
+            }
+            // SAFETY: swapped out before its one release; a tick still on its way finds no window
+            // with this link, and its context (`cv_tick`) lives as long as the leaked `Win`
+            let cv_link = win.cv_link.replace(std::ptr::null_mut());
+            if !cv_link.is_null() {
+                CVDisplayLinkStop(cv_link);
+                CVDisplayLinkRelease(cv_link);
             }
             let timer = win.fallback.replace(nil);
             if timer != nil {
@@ -1223,6 +1373,7 @@ fn command(sid: u32, cmd: OsCmd) {
     let window_of = |id: Id| a.find(sid, id);
     match cmd {
         OsCmd::WindowCreate { id, kind, parent, geom } => {
+            launch_ui_started();
             let parent = if parent.is_none() { None } else { window_of(parent) };
             let win = Win::create(sid, id, kind, parent, geom);
             // the window exists: the app hears of its geometry, and may ask for frames
@@ -1332,12 +1483,7 @@ fn command(sid: u32, cmd: OsCmd) {
                 return;
             }
             a.focus_hack_done();
-            if shown_for_person() {
-                activate_through_dock();
-            } else {
-                let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-                let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
-            }
+            activate_app();
             // its windows on screen, a minimised one back; a hidden one stays hidden (a tray app's
             // closed window, its dismissed dropdown)
             let windows: Vec<&'static Win> = a.windows.borrow().iter().copied().filter(|w| !w.retired.get()).collect();
@@ -1351,6 +1497,16 @@ fn command(sid: u32, cmd: OsCmd) {
                 }
             }
         },
+        // ActivateApp's rules, for one window (`Win::activate`)
+        OsCmd::ActivateWindow { id, .. } => {
+            if !focus_allowed() {
+                return;
+            }
+            if let Some(win) = window_of(id) {
+                a.focus_hack_done();
+                win.activate();
+            }
+        }
         OsCmd::ImeShow { id, area, .. } => {
             if let Some(win) = window_of(id) {
                 win.set_ime(true, area.map(|v| v as f64));
@@ -1432,6 +1588,8 @@ fn command(sid: u32, cmd: OsCmd) {
                 request_frame(win);
             }
         }
+        // AppKit draws the system cursor (`Cursor`): no cursor plane
+        OsCmd::CursorImage { .. } | OsCmd::CursorMove { .. } => {}
     }
 }
 
@@ -1551,12 +1709,27 @@ fn request_frame(win: &'static Win) {
         }
         if link != nil {
             let () = msg_send![link, setPaused: NO];
+        } else {
+            // a view without a display link of its own (before macOS 14) takes CoreVideo's, on
+            // the window's display
+            // SAFETY: the context is this window's `cv_tick`, which lives as long as the leaked
+            // `Win`; `cv_link_output` reads it only as that `AtomicBool`
+            let mut cv_link = win.cv_link.get();
+            if cv_link.is_null() && CVDisplayLinkCreateWithCGDisplay(window_display(win), &mut cv_link) == 0 {
+                CVDisplayLinkSetOutputCallback(cv_link, cv_link_output, &win.cv_tick as *const AtomicBool as *mut c_void);
+                win.cv_link.set(cv_link);
+            }
+            if !cv_link.is_null() && CVDisplayLinkIsRunning(cv_link) == 0 {
+                CVDisplayLinkStart(cv_link);
+            }
         }
-        // a window that gets no vsync (occluded, in the Dock) is announced anyway
+        // a window that gets no vsync (occluded, in the Dock) is announced anyway; one kept off
+        // the display (`MAKEPAD_HIDE_WINDOWS`) never gets one, so it is announced at a display's rate
         if win.fallback.get() == nil {
+            let vsync = link != nil || !win.cv_link.get().is_null();
             let timer: ObjcId = msg_send![
                 class!(NSTimer),
-                timerWithTimeInterval: if link != nil { FALLBACK_SECS } else { 1.0 / 60.0 }
+                timerWithTimeInterval: if vsync && !window::windows_hidden() { FALLBACK_SECS } else { 1.0 / 60.0 }
                 target: app().pulse.get()
                 selector: sel!(receivedFallback:)
                 userInfo: nil
@@ -1567,6 +1740,52 @@ fn request_frame(win: &'static Win) {
             win.fallback.set(timer);
         }
     }
+}
+
+/// A CoreVideo host time in seconds on the media clock (`time_now`).
+fn cv_media_time(host_time: u64) -> f64 {
+    // SAFETY: takes nothing
+    host_time as f64 / unsafe { CVGetHostClockFrequency() }
+}
+
+/// The output callback of a window's `cv_link`, on a CoreVideo thread: the main thread hears of
+/// the vsync and the time its frame is shown at. `tick` is the window's `cv_tick`; while the
+/// main thread has not taken a tick, no second one is sent after it.
+extern "C" fn cv_link_output(link: *mut c_void, _: *const CVTimeStamp, out: *const CVTimeStamp, _: u64, _: *mut u64, tick: *mut c_void) -> i32 {
+    // SAFETY: the context a link is made with is a field of its `Win`, which is never freed, and
+    // CoreVideo's `out` stamp is valid for the length of the call
+    let tick: &'static AtomicBool = unsafe { &*(tick as *const AtomicBool) };
+    if tick.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
+    let target = cv_media_time(unsafe { (*out).host_time });
+    let link = link as usize;
+    run_on_main(move || {
+        tick.store(false, Ordering::Release);
+        super::classes::shielded("display-link", std::panic::AssertUnwindSafe(|| {
+            let win = app().windows.borrow().iter().copied().find(|w| w.cv_link.get() as usize == link);
+            if let Some(win) = win {
+                link_fired(win, target);
+            }
+        }));
+    });
+    0
+}
+
+/// The CoreGraphics id of the display the window is on; the main display's for a window on none.
+///
+/// # Safety
+/// On the main thread, with `win.window` not yet released (`window_gone` has not run).
+unsafe fn window_display(win: &Win) -> u32 {
+    let screen: ObjcId = msg_send![win.window, screen];
+    if screen != nil {
+        let description: ObjcId = msg_send![screen, deviceDescription];
+        let number: ObjcId = msg_send![description, objectForKey: str_to_nsstring("NSScreenNumber")];
+        if number != nil {
+            return msg_send![number, unsignedIntValue];
+        }
+    }
+    CGMainDisplayID()
 }
 
 /// Announces the frame the window asked for.
@@ -1592,17 +1811,34 @@ fn deliver_frame(win: &Win, next_ns: u64) {
 pub fn display_link_fired(link: ObjcId) {
     let win = app().windows.borrow().iter().copied().find(|w| w.link.get() == link);
     let Some(win) = win else { return };
+    // SAFETY: the window's own CADisplayLink, firing on the main thread
+    let target: f64 = unsafe { msg_send![link, targetTimestamp] };
+    link_fired(win, target);
+}
+
+/// A vsync of the window's display link, whichever kind it has; `target` is when the frame drawn
+/// now is shown, on the media clock.
+fn link_fired(win: &Win, target: f64) {
     if !win.want_frame.get() {
         let idle = win.link_idle.get().saturating_add(1);
         win.link_idle.set(idle);
         if idle >= LINK_IDLE {
+            // SAFETY: both links are live until `window_gone` swaps them out (main thread)
             unsafe {
-                let () = msg_send![link, setPaused: YES];
+                let link = win.link.get();
+                if link != nil {
+                    let () = msg_send![link, setPaused: YES];
+                }
+                let cv_link = win.cv_link.get();
+                if !cv_link.is_null() {
+                    CVDisplayLinkStop(cv_link);
+                }
             }
         }
         return;
     }
-    let (target, media): (f64, f64) = unsafe { (msg_send![link, targetTimestamp], CACurrentMediaTime()) };
+    // SAFETY: takes nothing
+    let media = unsafe { CACurrentMediaTime() };
     let next_ns = crate::clock_ns() + ((target - media).clamp(0.0, 0.1) * 1e9) as u64;
     deliver_frame(win, next_ns);
 }
@@ -1619,6 +1855,15 @@ pub fn display_links_changed() {
     let windows: Vec<&'static Win> = app().windows.borrow().iter().copied().filter(|w| !w.retired.get() && w.want_frame.get()).collect();
     for win in windows {
         request_frame(win);
+    }
+}
+
+/// The window is on another display: its CoreVideo link follows it there.
+pub fn window_changed_screen(win: &Win) {
+    let cv_link = win.cv_link.get();
+    if !cv_link.is_null() {
+        // SAFETY: the window's live link and window, from its delegate on the main thread
+        unsafe { CVDisplayLinkSetCurrentCGDisplay(cv_link, window_display(win)) };
     }
 }
 
@@ -2029,6 +2274,20 @@ pub(super) fn shown_for_person() -> bool {
     *SHOWN.get_or_init(|| std::env::var_os("MAKEPAD_SHOW").is_some_and(|v| v == "1"))
 }
 
+/// Activates the app: a launch the person asked to see through the Dock
+/// ([`activate_through_dock`]), any other as AppKit's own activation.
+pub(super) fn activate_app() {
+    if shown_for_person() {
+        activate_through_dock();
+    } else {
+        // SAFETY: called from `command` on the main thread; the shared NSApplication
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+        }
+    }
+}
+
 /// Brings this app to the front from wherever it was launched (a background process, a terminal,
 /// an agent): through the Dock, which macOS lets take the focus from another app, as a plain
 /// `activateIgnoringOtherApps` from a process the person did not start is refused. Nothing when
@@ -2054,7 +2313,16 @@ fn activate_through_dock() {
 
 #[cfg(test)]
 mod tests {
-    use super::{premultiply, rgba_len};
+    use super::{cv_media_time, premultiply, rgba_len};
+
+    /// A CoreVideo link stamps its vsync in host time, and the frame it announces is timed
+    /// against the media clock: both count the same seconds.
+    #[test]
+    fn a_core_video_host_time_is_on_the_media_clock() {
+        // SAFETY: both take nothing
+        let (host, media) = unsafe { (super::CVGetCurrentHostTime(), super::CACurrentMediaTime()) };
+        assert!((cv_media_time(host) - media).abs() < 0.05, "host {} s, media {media} s", cv_media_time(host));
+    }
 
     /// AppKit takes a premultiplied bitmap: the straight-alpha Dock icon (as PNGs decode and the
     /// platform's box filter writes it) is premultiplied on its way in, and a size whose byte

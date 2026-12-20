@@ -704,9 +704,10 @@ impl D3d11 {
         }
         let mut colors: Vec<(usize, Arc<Texture>)> = Vec::new();
         let mut window = None;
-        for (i, id) in pass.color.iter().enumerate().filter(|(_, id)| !id.is_none()) {
-            let tex = self.resolve(s, *id).ok_or("missing pass color texture")?;
-            if s.textures.get(s.id, *id).is_ok_and(|t| t.val.lent.is_some()) {
+        let slots = crate::buffers::pass_colors(view.arena, pass);
+        for (i, id) in slots.iter().map(|c| c.id).enumerate().filter(|(_, id)| !id.is_none()) {
+            let tex = self.resolve(s, id).ok_or("missing pass color texture")?;
+            if s.textures.get(s.id, id).is_ok_and(|t| t.val.lent.is_some()) {
                 return Err("cannot render into a lent texture".into());
             }
             s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
@@ -741,14 +742,16 @@ impl D3d11 {
             return Err("pass has no attachments".into());
         }
         for (i, color) in &colors {
-            let [w, h] = plane_size(color, pass.layer[*i]);
-            if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || pass.layer[*i] >= color.desc.depth.max(1).max(format::planes(color.desc.format))
-                || size[0] > w || size[1] > h {
+            let [w, h] = plane_size(color, slots[*i].layer, slots[*i].mip);
+            if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || slots[*i].layer >= color.desc.depth.max(1).max(format::planes(color.desc.format))
+                || u32::from(slots[*i].mip) >= color.desc.mips.max(1) || size[0] > w || size[1] > h {
                 return Err(format!("invalid color attachment {i}: pass {size:?} target {}x{}", color.desc.w, color.desc.h));
             }
         }
         if let Some(d) = &depth {
-            if !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || size[0] > d.desc.w || size[1] > d.desc.h {
+            let [w, h] = plane_size(d, 0, pass.depth_mip);
+            if !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || pass.depth_layer >= d.desc.depth.max(1)
+                || u32::from(pass.depth_mip) >= d.desc.mips.max(1) || size[0] > w || size[1] > h {
                 return Err("invalid depth attachment".into());
             }
             s.ledger.touch(Kind::Texture, pass.depth.index, pass.depth.gen, s.frame, now);
@@ -760,15 +763,16 @@ impl D3d11 {
                 return Err("a shared image is in use by the other process; the frame is retried".into());
             }
         }
-        let target_size = [colors.iter().map(|(i, c)| plane_size(c, pass.layer[*i])[0]).chain(depth.iter().map(|d| d.desc.w)).min().unwrap(),
-            colors.iter().map(|(i, c)| plane_size(c, pass.layer[*i])[1]).chain(depth.iter().map(|d| d.desc.h)).min().unwrap()];
+        let sizes: Vec<[u32; 2]> = colors.iter().map(|(i, c)| plane_size(c, slots[*i].layer, slots[*i].mip))
+            .chain(depth.iter().map(|d| plane_size(d, 0, pass.depth_mip))).collect();
+        let target_size = [sizes.iter().map(|a| a[0]).min().unwrap(), sizes.iter().map(|a| a[1]).min().unwrap()];
 
         if let Some(rec) = self.prof.as_mut() {
             let pixels = v[2] as u64 * v[3] as u64;
             let load = |l: u8| match l { pass_load::LOAD => "load", pass_load::CLEAR => "clear", _ => "dontcare" };
             let mut parts = Vec::new();
             for (i, c) in &colors {
-                let l = pass.load[*i];
+                let l = slots[*i].load;
                 rec.bytes += pixels * format::texel_bytes(c.desc.format) * ((l == pass_load::LOAD) as u64 + 1);
                 parts.push(format!("{} {}/store", format::name(c.desc.format).to_lowercase(), load(l)));
             }
@@ -827,20 +831,25 @@ impl D3d11 {
             let n = colors.iter().map(|(i, _)| *i + 1).max().unwrap_or(0);
             let mut v = vec![None; n];
             for (i, c) in &colors {
-                v[*i] = c.rtv.get(pass.layer[*i] as usize).cloned();
+                v[*i] = c.rtv.get(c.target_view(u32::from(slots[*i].mip), slots[*i].layer)).cloned();
             }
             v
         };
-        let dsv = depth.as_ref().and_then(|d| d.dsv.first().cloned());
+        let dsv = depth.as_ref().and_then(|d| d.dsv.get(d.target_view(u32::from(pass.depth_mip), pass.depth_layer)).cloned());
         unsafe {
             // nothing still bound for sampling may be a target of this pass
             ctx.PSSetShaderResources(0, Some(&NO_SRVS));
             ctx.VSSetShaderResources(0, Some(&NO_SRVS));
             ctx.OMSetRenderTargets(Some(&rtvs), dsv.as_ref());
             for (i, c) in &colors {
-                if pass.load[*i] == pass_load::CLEAR {
-                    if let Some(rtv) = c.rtv.get(pass.layer[*i] as usize) {
-                        ctx.ClearRenderTargetView(rtv, &pass.clear[*i]);
+                if slots[*i].load == pass_load::CLEAR {
+                    if let Some(rtv) = &rtvs[*i] {
+                        // integer formats carry their values' bits; D3D11 converts the floats
+                        let (f, v) = (c.desc.format, slots[*i].clear);
+                        let v = if format::is_sint(f) { v.map(|v| v.to_bits() as i32 as f32) }
+                            else if format::is_integer(f) { v.map(|v| v.to_bits() as f32) }
+                            else { v };
+                        ctx.ClearRenderTargetView(rtv, &v);
                     }
                 }
             }
@@ -886,7 +895,7 @@ impl D3d11 {
                     ctx.IASetPrimitiveTopology(p.topology);
                     cur_topo = p.topology;
                 }
-                ctx.OMSetBlendState(p.blend.as_ref(), Some(&p.blend_color), 0xffff_ffff);
+                ctx.OMSetBlendState(p.blend.as_ref(), Some(&p.blend_color), p.program.render_state.map_or(u32::MAX, |r| r.sample_mask));
                 let ds = p.depth_ext.as_ref().unwrap_or(&self.dev.states.depth[p.depth_state]);
                 ctx.OMSetDepthStencilState(Some(ds), p.stencil_ref);
                 let rs = p.raster_ext.as_ref().unwrap_or(&self.dev.states.raster[p.cull]);
@@ -996,7 +1005,7 @@ impl D3d11 {
         self.give_back_shared();
         // render targets with a mip chain: the levels again from what this pass drew
         for (i, color) in &colors {
-            if !pick && pass.color_mip[*i] == 0 && color.desc.mips > 1 {
+            if !pick && slots[*i].mip == 0 && color.desc.auto_mips() {
                 if let Ok(view) = color.view(if color.desc.depth > 1 { shape::ARRAY } else { shape::TEX2D }) {
                     unsafe { ctx.GenerateMips(&view) };
                 }
@@ -1260,10 +1269,10 @@ impl D3d11 {
 
 /// The size of the plane a pass renders into: an NV12 texture's chroma (layer 1) is half its
 /// size both ways; any other layer is the texture's size.
-fn plane_size(t: &Texture, layer: u32) -> [u32; 2] {
+fn plane_size(t: &Texture, layer: u32, mip: u16) -> [u32; 2] {
     if t.desc.format == format::NV12 && layer == 1 {
         [t.desc.w / 2, t.desc.h / 2]
     } else {
-        [t.desc.w, t.desc.h]
+        t.desc.mip_size(u32::from(mip))
     }
 }

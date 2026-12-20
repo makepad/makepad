@@ -6,7 +6,7 @@
 use super::egl::{lock_context_lifecycle, Context};
 use super::surface::EglSurfaceSource;
 use super::sys::{self, GLenum, GLsync, GLuint};
-use super::{GlKey, PipeState, TexObj};
+use super::{FboKey, GlKey, PipeState, TexObj};
 use crate::font::FrameProgress;
 use crate::ledger::{Charge, Pool, Pools};
 use crate::session::TextureObj;
@@ -64,6 +64,9 @@ pub(super) struct Caps {
     /// KHR_parallel_shader_compile: links finish on the driver's threads. EGL may hand out its
     /// entry point on a driver without the extension, so the extension list decides.
     pub parallel_compile: bool,
+    /// Blend state and write mask per draw buffer (`Gl::indexed`): GL 4.0, GLES 3.2 or
+    /// `OES_` / `EXT_draw_buffers_indexed`, decided as `parallel_compile` is.
+    pub indexed_blend: bool,
     pub renderer: String,
     /// a software rasterizer: the default selection prefers hardware Vulkan and GL to it
     pub software: bool,
@@ -136,12 +139,16 @@ pub(super) struct ReadFormat {
 impl ReadFormat {
     pub fn of(t: &TexObj) -> Result<Self, String> {
         let (format, ty, texel) = match t.desc.format {
-            format::RGBA8 | format::RGBA8_SRGB | format::BGRA8 | format::R8 | format::RG8 => (sys::RGBA, sys::UNSIGNED_BYTE, 4),
+            format::RGBA8 | format::RGBA8_SRGB | format::BGRA8 | format::BGRA8_SRGB | format::R8 | format::RG8 => (sys::RGBA, sys::UNSIGNED_BYTE, 4),
             format::RGBA16F | format::RGBA32F | format::R32F | format::RG32F | format::RG16F | format::R16F => (sys::RGBA, sys::FLOAT, 16),
-            format::R32UINT | format::RGBA32UINT => (sys::RGBA_INTEGER, sys::UNSIGNED_INT, 16),
-            format::R32SINT | format::RGBA32SINT => (sys::RGBA_INTEGER, sys::INT, 16),
+            format::RGBA8_SNORM | format::R8_SNORM | format::RG8_SNORM => (sys::RGBA, sys::BYTE, 4),
+            format::RGB10A2UNORM => (sys::RGBA, sys::UNSIGNED_INT_2_10_10_10_REV, 4),
+            f if format::is_sint(f) => (sys::RGBA_INTEGER, sys::INT, 16),
+            f if format::is_integer(f) => (sys::RGBA_INTEGER, sys::UNSIGNED_INT, 16),
             f if format::is_depth(f) => return Err("GLES cannot read depth texels back".into()),
-            _ => return Err("GLES cannot read compressed texels back".into()),
+            f if format::is_block(f) => return Err("GLES cannot read compressed texels back".into()),
+            // shared-exponent and packed float formats are not colour-renderable: no framebuffer reads them
+            f => return Err(format!("GLES cannot read {} texels back", format::name(f))),
         };
         Ok(Self { format, ty, texel, hal: t.desc.format, swap_rb: t.swizzled })
     }
@@ -150,15 +157,29 @@ impl ReadFormat {
     pub fn convert(&self, read: &[u8]) -> (u32, Vec<u8>) {
         let texels = read.chunks_exact(self.texel);
         match self.hal {
-            format::RGBA8 | format::RGBA8_SRGB | format::BGRA8 => {
+            format::RGBA8 | format::RGBA8_SRGB | format::BGRA8 | format::BGRA8_SRGB => {
                 let mut out = read.to_vec();
                 if self.swap_rb { for p in out.chunks_exact_mut(4) { p.swap(0, 2); } }
                 (readback::OK, out)
             }
-            format::R8 => (readback::NATIVE, texels.map(|p| p[0]).collect()),
-            format::RG8 => (readback::NATIVE, texels.flat_map(|p| [p[0], p[1]]).collect()),
-            format::RGBA32F => (readback::NATIVE, read.to_vec()),
-            format::R32F | format::R32UINT => (readback::NATIVE, texels.flat_map(|p| [p[0], p[1], p[2], p[3]]).collect()),
+            format::R8 | format::R8_SNORM => (readback::NATIVE, texels.map(|p| p[0]).collect()),
+            format::RG8 | format::RG8_SNORM => (readback::NATIVE, texels.flat_map(|p| [p[0], p[1]]).collect()),
+            format::RGBA8_SNORM | format::RGB10A2UNORM => (readback::NATIVE, read.to_vec()),
+            format::RG32F => (readback::NATIVE, texels.flat_map(|p| p[..8].to_vec()).collect()),
+            format::RGBA32F | format::RGBA32UINT | format::RGBA32SINT => (readback::NATIVE, read.to_vec()),
+            format::R32F | format::R32UINT | format::R32SINT => (readback::NATIVE, texels.flat_map(|p| [p[0], p[1], p[2], p[3]]).collect()),
+            format::RGB10A2_UINT => (readback::NATIVE, texels.flat_map(|p| {
+                let c = |i: usize| u32::from_le_bytes([p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]]);
+                ((c(0) & 0x3ff) | (c(1) & 0x3ff) << 10 | (c(2) & 0x3ff) << 20 | (c(3) & 3) << 30).to_le_bytes()
+            }).collect()),
+            f if format::is_integer(f) => {
+                // RGBA 32-bit words narrowed to the format's channels and width
+                let texel = format::texel_bytes(f) as usize;
+                let channels = match f { format::R8_UINT | format::R8_SINT | format::R16_UINT | format::R16_SINT => 1,
+                    format::RG8_UINT | format::RG8_SINT | format::RG16_UINT | format::RG16_SINT | format::RG32_UINT | format::RG32_SINT => 2, _ => 4 };
+                let width = texel / channels;
+                (readback::NATIVE, texels.flat_map(|p| (0..channels).flat_map(move |c| p[c * 4..c * 4 + width].to_vec())).collect())
+            }
             format::RGBA16F => (readback::NATIVE, texels.flat_map(|p| (0..4).flat_map(move |c| half(&p[c * 4..c * 4 + 4]))).collect()),
             format::R16F => (readback::NATIVE, texels.flat_map(|p| half(&p[0..4])).collect()),
             _ => (readback::NATIVE, texels.flat_map(|p| (0..2).flat_map(move |c| half(&p[c * 4..c * 4 + 4]))).collect()),
@@ -246,7 +267,7 @@ pub(super) struct Renderer {
     pub programs: Vec<Option<super::program::GlProgram>>,
     pub(super) prog_recycled: Arc<Mutex<Vec<GlKey>>>,
     pub linking: Vec<(Weak<PipeState>, super::program::Linking)>,
-    pub fbos: HashMap<[(GlKey, u32); 5], GLuint>,
+    pub fbos: HashMap<FboKey, GLuint>,
     pub read_fbo: GLuint,
     pub copy_fbo: GLuint,
     /// 1x1 textures per sampled shape for a draw that names no texture
@@ -272,6 +293,9 @@ pub(super) struct Renderer {
     pub presented: bool,
     #[cfg(target_os = "android")]
     pub worker: super::worker::WorkerState,
+    /// programs no frame has asked for, compiled once a window frame is up or the thread is idle
+    #[cfg(target_os = "android")]
+    pub held: VecDeque<(Weak<PipeState>, super::cache::Key)>,
     /// made with the context, since the Activity's params (the app's cache dir) come before the app starts
     pub cache: super::cache::ProgramCache,
     pub timer: Option<super::timer::GpuTimer>,
@@ -293,6 +317,9 @@ pub(super) fn start(source: Box<dyn EglSurfaceSource>, mailbox: Mailbox, pools: 
     let own = queue.clone();
     let (ready, made) = mpsc::sync_channel(1);
     let thread = std::thread::Builder::new().name("makepad-gl-render".into()).spawn(move || {
+        // the frames it renders are part of what the drawing thread's performance hints time
+        #[cfg(target_os = "android")]
+        let _frame_helper = crate::backend::android::performance_hint::FrameHelper::register();
         match Renderer::new(source, mailbox, pools, tex_recycled, buf_recycled, prog_recycled, #[cfg(target_os = "android")] own) {
             Ok(r) => {
                 let _ = ready.send(Ok(r.caps.clone()));
@@ -349,7 +376,8 @@ impl Renderer {
         let mut formats = [format::RGBA8, format::RGBA8_SRGB, format::BGRA8, format::R8, format::RG8, format::RGBA16F, format::RGBA32F,
             format::DEPTH32F, format::DEPTH24_STENCIL8, format::DEPTH16, format::R32F, format::RG32F, format::RG16F, format::R16F,
             format::R32UINT, format::R32SINT, format::RGBA32UINT, format::RGBA32SINT, format::RGBA8_SNORM, format::RGB10A2UNORM, format::RG11B10F]
-            .iter().fold(0u64, |b, f| b | 1 << f);
+            .into_iter().chain(format::EXT_FIRST..format::EXT_END)
+            .fold(0u64, |b, f| b | 1 << f);
         if has("GL_EXT_texture_compression_bptc") { formats |= 1 << format::BC7; }
         if has("GL_EXT_texture_compression_rgtc") { formats |= 1 << format::BC5; }
         if has("GL_KHR_texture_compression_astc_ldr") { formats |= 1 << format::ASTC4X4; }
@@ -361,6 +389,10 @@ impl Renderer {
         if let Some(threads) = gl.glMaxShaderCompilerThreadsKHR.filter(|_| parallel_compile) {
             COMPILER_THREADS.call_once(|| unsafe { threads(u32::MAX) })
         }
+        let es = version.starts_with("OpenGL ES");
+        let gl_version = (gl.integer(sys::MAJOR_VERSION), gl.integer(sys::MINOR_VERSION));
+        let indexed_blend = gl.indexed.is_some() && (gl_version >= if es { (3, 2) } else { (4, 0) }
+            || has("GL_OES_draw_buffers_indexed") || has("GL_EXT_draw_buffers_indexed"));
         let timer = super::timer::GpuTimer::new(gl, &ext);
         let cache = super::cache::ProgramCache::new(gl);
         let caps = Arc::new(Caps {
@@ -377,6 +409,7 @@ impl Renderer {
             float_linear: has("GL_OES_texture_float_linear"),
             max_anisotropy,
             parallel_compile,
+            indexed_blend,
             renderer: format!("{} ({version})", gl.string(sys::RENDERER)),
             software: ctx.software(),
             gpu_timer: timer.is_some(),
@@ -424,7 +457,7 @@ impl Renderer {
             uniform_arena: names[2], zero_uniform: (0, 0), zero_uniform_charge: None, pools, arena_charge: None,
             _fallback_charges: fallback_charges, pending: VecDeque::new(), mailbox,
             #[cfg(target_os = "android")] queue, #[cfg(target_os = "android")] presented: false,
-            #[cfg(target_os = "android")] worker: super::worker::WorkerState::Unstarted, cache, timer, exit: false })
+            #[cfg(target_os = "android")] worker: super::worker::WorkerState::Unstarted, #[cfg(target_os = "android")] held: VecDeque::new(), cache, timer, exit: false })
     }
 
     pub fn exit(&mut self) {
@@ -469,10 +502,15 @@ impl Renderer {
             let next = match next {
                 Ok(job) => Some(job),
                 Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) if self.pending.is_empty() && self.linking.is_empty() => match rx.recv() {
-                    Ok(job) => Some(job),
-                    Err(_) => break,
-                },
+                Err(TryRecvError::Empty) if self.pending.is_empty() && self.linking.is_empty() => {
+                    // idle: a held program compiles before the thread sleeps
+                    #[cfg(target_os = "android")]
+                    if self.compile_held() { continue; }
+                    match rx.recv() {
+                        Ok(job) => Some(job),
+                        Err(_) => break,
+                    }
+                }
                 Err(TryRecvError::Empty) => match self.pending.front() {
                     Some((fence, _)) => {
                         unsafe { (self.ctx.gl.glClientWaitSync)(*fence, sys::SYNC_FLUSH_COMMANDS_BIT, 1_000_000) };
@@ -582,7 +620,7 @@ impl Renderer {
     fn free_texture(&mut self, t: GlTex, key: GlKey) {
         let gl = &self.ctx.gl;
         self.fbos.retain(|k, fbo| {
-            let used = k.iter().any(|(tex, _)| *tex == key);
+            let used = k.iter().any(|(tex, _, _)| *tex == key);
             if used { unsafe { (gl.glDeleteFramebuffers)(1, fbo) } }
             !used
         });
@@ -622,7 +660,7 @@ impl Renderer {
         let gl = &self.ctx.gl;
         let (_, fmt, ty) = gl_format(t.desc.format);
         let data = match t.desc.format {
-            format::BGRA8 if swap_rb => { let mut d = data; for p in d.chunks_exact_mut(4) { p.swap(0, 2); } d }
+            format::BGRA8 | format::BGRA8_SRGB if swap_rb => { let mut d = data; for p in d.chunks_exact_mut(4) { p.swap(0, 2); } d }
             // HAL: depth in the low 24 bits, stencil in the high byte; GL: depth << 8 | stencil
             format::DEPTH24_STENCIL8 => data.chunks_exact(4).flat_map(|p| {
                 let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
@@ -862,8 +900,8 @@ impl Renderer {
         }
     }
 
-    /// The framebuffer of a pass's attachments ((texture key, layer) per colour slot, then depth).
-    pub fn framebuffer(&mut self, key: [(GlKey, u32); 5]) -> Result<GLuint, String> {
+    /// The framebuffer of a pass's attachments.
+    pub fn framebuffer(&mut self, key: FboKey) -> Result<GLuint, String> {
         if let Some(fbo) = self.fbos.get(&key) { return Ok(*fbo); }
         let gl = &self.ctx.gl;
         let mut fbo = 0;
@@ -871,12 +909,12 @@ impl Renderer {
             (gl.glGenFramebuffers)(1, &mut fbo);
             (gl.glBindFramebuffer)(sys::FRAMEBUFFER, fbo);
         }
-        for (slot, (tex, layer)) in key.iter().enumerate() {
+        for (slot, (tex, layer, mip)) in key.iter().enumerate() {
             if *tex == 0 { continue; }
             let t = self.textures.get(*tex as usize).and_then(Option::as_ref).ok_or("a pass attachment has no storage")?;
-            let attachment = if slot < 4 { sys::COLOR_ATTACHMENT0 + slot as u32 }
-                else if t.desc.format == format::DEPTH24_STENCIL8 { sys::DEPTH_STENCIL_ATTACHMENT } else { sys::DEPTH_ATTACHMENT };
-            attach(gl, sys::FRAMEBUFFER, attachment, t, *layer);
+            let attachment = if slot < MAX_COLOR_ATTACHMENTS { sys::COLOR_ATTACHMENT0 + slot as u32 }
+                else if format::has_stencil(t.desc.format) { sys::DEPTH_STENCIL_ATTACHMENT } else { sys::DEPTH_ATTACHMENT };
+            attach(gl, sys::FRAMEBUFFER, attachment, t, *layer, *mip);
         }
         let status = unsafe { (gl.glCheckFramebufferStatus)(sys::FRAMEBUFFER) };
         if status != sys::FRAMEBUFFER_COMPLETE {
@@ -892,7 +930,7 @@ impl Renderer {
         let gl = &self.ctx.gl;
         unsafe {
             (gl.glBindFramebuffer)(sys::READ_FRAMEBUFFER, self.read_fbo);
-            attach(gl, sys::READ_FRAMEBUFFER, sys::COLOR_ATTACHMENT0, tex, 0);
+            attach(gl, sys::READ_FRAMEBUFFER, sys::COLOR_ATTACHMENT0, tex, 0, 0);
             (gl.glReadBuffer)(sys::COLOR_ATTACHMENT0);
         }
     }
@@ -951,7 +989,7 @@ impl Renderer {
         let gl = &self.ctx.gl;
         unsafe {
             (gl.glBindFramebuffer)(sys::DRAW_FRAMEBUFFER, self.copy_fbo);
-            attach(gl, sys::DRAW_FRAMEBUFFER, sys::COLOR_ATTACHMENT0, dst, 0);
+            attach(gl, sys::DRAW_FRAMEBUFFER, sys::COLOR_ATTACHMENT0, dst, 0, 0);
             (gl.glDrawBuffers)(1, &sys::COLOR_ATTACHMENT0);
             (gl.glDisable)(sys::SCISSOR_TEST);
             let (w, h) = (size[0] as i32, size[1] as i32);
@@ -973,7 +1011,7 @@ impl Renderer {
         let gl = &self.ctx.gl;
         unsafe {
             (gl.glBindFramebuffer)(sys::FRAMEBUFFER, self.read_fbo);
-            attach(gl, sys::FRAMEBUFFER, sys::COLOR_ATTACHMENT0, t, 0);
+            attach(gl, sys::FRAMEBUFFER, sys::COLOR_ATTACHMENT0, t, 0, 0);
             (gl.glBindFramebuffer)(sys::FRAMEBUFFER, 0);
         }
         self.ctx.present(window, self.read_fbo, size, damage)
@@ -1007,12 +1045,14 @@ fn fallback(gl: &sys::Gl, shape: u32) -> (GLuint, u64) {
     (name, 4 * layers as u64)
 }
 
-fn attach(gl: &sys::Gl, fb: GLenum, attachment: GLenum, t: &GlTex, layer: u32) {
+/// Attaches level `mip` of layer `layer` (a cube's face) of `t` to `attachment` of `fb`.
+fn attach(gl: &sys::Gl, fb: GLenum, attachment: GLenum, t: &GlTex, layer: u32, mip: u32) {
+    // SAFETY: `fb` is bound on this context's thread and `t.name` is a live texture of it.
     unsafe {
         if t.target == sys::TEXTURE_2D_ARRAY {
-            (gl.glFramebufferTextureLayer)(fb, attachment, t.name, 0, layer as i32);
+            (gl.glFramebufferTextureLayer)(fb, attachment, t.name, mip as i32, layer as i32);
         } else {
-            (gl.glFramebufferTexture2D)(fb, attachment, face(t.target, layer), t.name, 0);
+            (gl.glFramebufferTexture2D)(fb, attachment, face(t.target, layer), t.name, mip as i32);
         }
     }
 }
@@ -1051,7 +1091,7 @@ pub(super) fn wrap(address: u32, border_clamp: bool) -> GLenum {
 pub(super) fn filterable(caps: &Caps, format: u32, compare: bool) -> bool {
     match format {
         format::RGBA32F | format::RG32F | format::R32F => caps.float_linear,
-        format::R32UINT | format::R32SINT | format::RGBA32UINT | format::RGBA32SINT => false,
+        f if format::is_integer(f) => false,
         f => compare || !format::is_depth(f),
     }
 }
@@ -1062,7 +1102,25 @@ pub(super) fn filterable(caps: &Caps, format: u32, compare: bool) -> bool {
 pub(super) fn gl_format(f: u32) -> (GLenum, GLenum, GLenum) {
     match f {
         format::RGBA8 | format::BGRA8 => (sys::RGBA8, sys::RGBA, sys::UNSIGNED_BYTE),
-        format::RGBA8_SRGB => (sys::SRGB8_ALPHA8, sys::RGBA, sys::UNSIGNED_BYTE),
+        format::RGBA8_SRGB | format::BGRA8_SRGB => (sys::SRGB8_ALPHA8, sys::RGBA, sys::UNSIGNED_BYTE),
+        format::R8_SNORM => (sys::R8_SNORM, sys::RED, sys::BYTE),
+        format::RG8_SNORM => (sys::RG8_SNORM, sys::RG, sys::BYTE),
+        format::R8_UINT => (sys::R8UI, sys::RED_INTEGER, sys::UNSIGNED_BYTE),
+        format::R8_SINT => (sys::R8I, sys::RED_INTEGER, sys::BYTE),
+        format::RG8_UINT => (sys::RG8UI, sys::RG_INTEGER, sys::UNSIGNED_BYTE),
+        format::RG8_SINT => (sys::RG8I, sys::RG_INTEGER, sys::BYTE),
+        format::R16_UINT => (sys::R16UI, sys::RED_INTEGER, sys::UNSIGNED_SHORT),
+        format::R16_SINT => (sys::R16I, sys::RED_INTEGER, sys::SHORT),
+        format::RG16_UINT => (sys::RG16UI, sys::RG_INTEGER, sys::UNSIGNED_SHORT),
+        format::RG16_SINT => (sys::RG16I, sys::RG_INTEGER, sys::SHORT),
+        format::RGBA8_UINT => (sys::RGBA8UI, sys::RGBA_INTEGER, sys::UNSIGNED_BYTE),
+        format::RGBA8_SINT => (sys::RGBA8I, sys::RGBA_INTEGER, sys::BYTE),
+        format::RGBA16_UINT => (sys::RGBA16UI, sys::RGBA_INTEGER, sys::UNSIGNED_SHORT),
+        format::RGBA16_SINT => (sys::RGBA16I, sys::RGBA_INTEGER, sys::SHORT),
+        format::RG32_UINT => (sys::RG32UI, sys::RG_INTEGER, sys::UNSIGNED_INT),
+        format::RG32_SINT => (sys::RG32I, sys::RG_INTEGER, sys::INT),
+        format::RGB10A2_UINT => (sys::RGB10_A2UI, sys::RGBA_INTEGER, sys::UNSIGNED_INT_2_10_10_10_REV),
+        format::RGB9E5_FLOAT => (sys::RGB9_E5, sys::RGB, sys::UNSIGNED_INT_5_9_9_9_REV),
         format::RGBA8_SNORM => (sys::RGBA8_SNORM, sys::RGBA, sys::BYTE),
         format::RGB10A2UNORM => (sys::RGB10_A2, sys::RGBA, sys::UNSIGNED_INT_2_10_10_10_REV),
         format::RG11B10F => (sys::R11F_G11F_B10F, sys::RGB, sys::UNSIGNED_INT_10F_11F_11F_REV),
@@ -1072,6 +1130,7 @@ pub(super) fn gl_format(f: u32) -> (GLenum, GLenum, GLenum) {
         format::RGBA32F => (sys::RGBA32F, sys::RGBA, sys::FLOAT),
         format::DEPTH32F => (sys::DEPTH_COMPONENT32F, sys::DEPTH_COMPONENT, sys::FLOAT),
         format::DEPTH24_STENCIL8 => (sys::DEPTH24_STENCIL8, sys::DEPTH_STENCIL, sys::UNSIGNED_INT_24_8),
+        format::DEPTH32F_STENCIL8 => (sys::DEPTH32F_STENCIL8, sys::DEPTH_STENCIL, sys::FLOAT_32_UNSIGNED_INT_24_8_REV),
         format::DEPTH16 => (sys::DEPTH_COMPONENT16, sys::DEPTH_COMPONENT, sys::UNSIGNED_SHORT),
         format::R32F => (sys::R32F, sys::RED, sys::FLOAT),
         format::RG32F => (sys::RG32F, sys::RG, sys::FLOAT),

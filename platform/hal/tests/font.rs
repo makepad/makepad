@@ -3,7 +3,7 @@
 //! one that can't grow gives slots back.
 
 use makepad_font_core::geom::Size;
-use makepad_font_core::rustybuzz::ttf_parser::Face;
+use makepad_font_core::ttf_parser::Face;
 use makepad_hal::font::wire::{self, atlas, glyph, kind};
 use makepad_hal::font::{FontSource, GlyphEntry};
 use makepad_hal::*;

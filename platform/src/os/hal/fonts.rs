@@ -27,6 +27,12 @@ pub(crate) struct GlyphWait {
     /// The lists that redraw once `background` empties, with the recording that drew each one's
     /// stand-ins: a list recorded again since then already drew whatever had arrived.
     pub(crate) lists_awaiting_background: HashMap<DrawListId, u64>,
+    /// The lists that drew a glyph still on its way (blank or as a stand-in), with the recording
+    /// that drew it: the next answer redraws them unless they were recorded again, which marked
+    /// them anew if they still wait.
+    lists_awaiting_answers: HashMap<DrawListId, u64>,
+    /// A glyph on its way was looked up outside any list: the next answer redraws everything.
+    redraw_all_on_answer: bool,
     pub(crate) presented: HashSet<makepad_hal::Id>,
     pub(crate) timed_out: bool,
     /// Glyphs the current draw shows blank (reported, answered or not).
@@ -42,14 +48,14 @@ impl GlyphWait {
         self.pending.extend(glyphs.iter().copied());
     }
 
-    /// The host answered these glyphs of `font` (any answer: an image or none). True when the
-    /// text should draw again now: an answer to a background request waits for the last of them.
-    pub(crate) fn answered(&mut self, font: u32, entries: &[HalGlyphEntry]) -> bool {
-        let mut redraw = false;
+    /// The host answered these glyphs of `font` (any answer: an image or none). Says what should
+    /// draw again now: an answer to a background request waits for the last of them.
+    pub(crate) fn answered(&mut self, font: u32, entries: &[HalGlyphEntry]) -> GlyphRedraw {
+        let mut redraw = GlyphRedraw::Nothing;
         for entry in entries {
             // an upgrade answers no request, but the text that uses it still draws again
             if entry.replaces != 0 {
-                redraw = true;
+                redraw = GlyphRedraw::All;
                 continue;
             }
             let key = (font, entry.glyph, entry.kind, entry.dpxs_bits);
@@ -57,10 +63,21 @@ impl GlyphWait {
             self.answers_received += 1;
             let was_pending = self.pending.remove(&key);
             let was_background = self.background.remove(&key);
-            redraw |= was_pending || !was_background;
+            if was_pending || !was_background {
+                redraw = redraw.max(GlyphRedraw::WaitingLists);
+            }
         }
         redraw
     }
+}
+
+/// How much of the app an answer from the font service redraws, least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GlyphRedraw {
+    Nothing,
+    /// The lists that drew a glyph still on its way.
+    WaitingLists,
+    All,
 }
 
 /// What the font service told this session.
@@ -151,6 +168,33 @@ impl Cx {
         self.hal.glyph_wait.lists_awaiting_background.insert(list, recording_gen);
     }
 
+    /// The list being recorded drew a glyph still on its way, so the next answer redraws it
+    /// unless it is recorded again first.
+    pub fn hal_redraw_list_on_glyph_answer(&mut self, list: DrawListId) {
+        let recording_gen = self.draw_lists[list].recording_gen;
+        self.hal.glyph_wait.lists_awaiting_answers.insert(list, recording_gen);
+    }
+
+    /// A glyph still on its way was looked up outside any list: the next answer redraws everything.
+    pub fn hal_redraw_all_on_glyph_answer(&mut self) {
+        self.hal.glyph_wait.redraw_all_on_answer = true;
+    }
+
+    /// Redraws what waits for an answer: everything when a lookup had no list, else each list
+    /// not recorded again since it drew the glyph.
+    fn redraw_lists_awaiting_answers(&mut self) {
+        let lists = std::mem::take(&mut self.hal.glyph_wait.lists_awaiting_answers);
+        if std::mem::take(&mut self.hal.glyph_wait.redraw_all_on_answer) {
+            self.redraw_all();
+            return;
+        }
+        for (list, recording_gen) in lists {
+            if self.draw_lists.checked_index(list).is_some_and(|draw_list| draw_list.recording_gen == recording_gen) {
+                self.redraw_list(list);
+            }
+        }
+    }
+
     /// Marks unresolved requests used by this draw: (font, glyph, kind, size bits).
     /// Repeated references are folded together; requests from older draws count only if used.
     pub fn hal_glyphs_pending(&mut self, glyphs: &[(u32, u32, u32, u32)]) {
@@ -188,14 +232,16 @@ impl Cx {
             _ => return,
         };
         let had_background_requests = !self.hal.glyph_wait.background.is_empty();
-        let mut redraw_all = true;
+        let mut redraw = GlyphRedraw::All;
         match &event {
             HalFontEvent::Opened { font, status, .. } if *status != hal_font_wire::font_status::OPENED => {
                 self.hal.glyph_wait.unanswered.retain(|(f, _, _, _)| f != font);
                 self.hal.glyph_wait.pending.retain(|(f, _, _, _)| f != font);
                 self.hal.glyph_wait.background.retain(|(f, _, _, _)| f != font);
             }
-            HalFontEvent::Ready { font, entries } => redraw_all = self.hal.glyph_wait.answered(*font, entries),
+            // an open that worked changes nothing a draw shows: its glyphs are asked for after it
+            HalFontEvent::Opened { .. } => redraw = GlyphRedraw::Nothing,
+            HalFontEvent::Ready { font, entries } => redraw = self.hal.glyph_wait.answered(*font, entries),
             _ => {}
         }
         self.hal.font_events.push(event);
@@ -205,8 +251,10 @@ impl Cx {
             return;
         }
         // the text draws again: it takes the answers before it lays out glyphs
-        if redraw_all {
-            self.redraw_all();
+        match redraw {
+            GlyphRedraw::Nothing => {}
+            GlyphRedraw::WaitingLists => self.redraw_lists_awaiting_answers(),
+            GlyphRedraw::All => self.redraw_all(),
         }
         if had_background_requests && self.hal.glyph_wait.background.is_empty() {
             let mut redrew_a_list = false;
@@ -233,6 +281,23 @@ mod tests {
             glyph, dpxs_bits: size.to_bits(), kind: 1, atlas_kind: 1, plane: 0, rect: [0; 4], padding: 0,
             origin: [0.0; 2], scale: size, size_h: 0.0, slot: 3, slot_gen: 1, replaces: 0, replaces_gen: 0,
         }
+    }
+
+    /// An answer redraws the lists waiting on a glyph, everything for an upgrade, and a background
+    /// answer nothing until the last of them.
+    #[test]
+    fn answers_say_how_much_to_redraw() {
+        let mut wait = GlyphWait::default();
+        let key = (7, 44, 1, 14.0f32.to_bits());
+        wait.note(&[key]);
+        assert_eq!(wait.answered(7, &[answer(44, 14.0)]), GlyphRedraw::WaitingLists);
+        let mut upgrade = answer(44, 14.0);
+        upgrade.replaces = 3;
+        assert_eq!(wait.answered(7, &[answer(45, 14.0), upgrade]), GlyphRedraw::All);
+        let background = (7, 46, 1, 14.0f32.to_bits());
+        wait.background.insert(background);
+        assert_eq!(wait.answered(7, &[answer(46, 14.0)]), GlyphRedraw::Nothing);
+        assert!(GlyphRedraw::Nothing < GlyphRedraw::WaitingLists && GlyphRedraw::WaitingLists < GlyphRedraw::All);
     }
 
     /// A glyph answered once can be drawn blank again later (its slot was released after it

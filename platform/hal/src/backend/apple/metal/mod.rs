@@ -217,7 +217,7 @@ impl Metal {
             let has: bool = unsafe { msg_send![dev.device, supportsTextureSampleCount: n as u64] };
             if has { m | n } else { m }
         });
-        let mut formats = ((1u64 << format::COUNT) - 1) | (1u64 << format::RGBA8_SRGB);
+        let mut formats = format::all().fold(0u64, |bits, f| bits | 1 << f);
         if !texture_compression.0 {
             formats &= !(1 << format::BC7 | 1 << format::BC5);
         }
@@ -230,7 +230,7 @@ impl Metal {
             session: 0,
             backend: backend_id::METAL,
             dialect: dialect::MSL,
-            flags: info_flags::WINDOW_LAYERS | info_flags::COMPUTE | info_flags::DRAW_STORAGE_BUFFERS | info_flags::DEVICE_RESET
+            flags: info_flags::STENCIL_PLANE_UPLOAD | info_flags::WINDOW_LAYERS | info_flags::COMPUTE | info_flags::DRAW_STORAGE_BUFFERS | info_flags::FRAGMENT_STORAGE_WRITES | info_flags::DEPTH_CLAMP | info_flags::DEVICE_RESET | info_flags::SHADER_CONST_TABLE
                 | if shell.is_some() { info_flags::DISPLAY_CLOCK } else { 0 }
                 | if shell.is_some() && cfg!(target_os = "macos") { info_flags::WINDOW_BADGES } else { 0 },
             formats,
@@ -239,8 +239,12 @@ impl Metal {
             max_texture: 16384,
             // The supported Apple and Mac Metal GPU families share this 3D texture limit.
             max_volume_dimension: 2048,
-            volume_formats: (1 << format::R8) | (1 << format::RGBA8),
+            volume_formats: formats & !((1 << format::DEPTH32F) | (1 << format::DEPTH24_STENCIL8)
+                | (1 << format::DEPTH16) | (1 << format::DEPTH32F_STENCIL8) | (1 << format::NV12)
+                | (1 << format::BC7) | (1 << format::BC5) | (1 << format::ASTC4X4)),
             max_window: [16384, 16384],
+            // the client's two: a third drawable would add a frame of latency
+            max_frames_in_flight: 0,
             max_buffer: crate::gpu_limits::max_gpu_buffer_bytes(),
             working_set: crate::gpu_limits::gpu_working_set_bytes(),
             vendor_id: 0x106b,
@@ -724,17 +728,49 @@ impl Gpu for Metal {
         let (row, rows) = row_layout(t.format, w, h);
         let (_, seq) = self.ensure_batch();
         self.batch.as_mut().unwrap().owner.get_or_insert(s.id);
-        // uploads come from host buffers freed right after the call (the font service's atlas
-        // rectangles): same address and length is not same content
-        let Some(loc) = self.dev.arena_put_transient(data, seq) else {
-            s.stats.skipped_draws += 1;
-            return;
+        // a depth-stencil texture takes its depth (f32, as Metal keeps it) and its stencil apart
+        let planes = match format::split_depth_stencil(t.format, data) {
+            Some((mut depth, stencil)) => {
+                if t.format == format::DEPTH24_STENCIL8 {
+                    for d in depth.chunks_exact_mut(4) {
+                        let unorm = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                        d.copy_from_slice(&(unorm as f32 / 16_777_215.0).to_le_bytes());
+                    }
+                }
+                vec![(std::borrow::Cow::Owned(depth), w as u64 * 4, BLIT_DEPTH_FROM_DEPTH_STENCIL), (std::borrow::Cow::Owned(stencil), w as u64, BLIT_STENCIL_FROM_DEPTH_STENCIL)]
+            }
+            None => vec![(std::borrow::Cow::Borrowed(data), row, 0)],
         };
-        self.uploads.push(Upload { texture, staging: loc.buffer, offset: loc.offset, bytes_per_row: row, rows, size: [w as u64, h as u64, 1], mip: mip as u64, layer: layer as u64, origin: [x as u64, y as u64, 0] });
+        for (bytes, bytes_per_row, option) in planes {
+            // uploads come from host buffers freed right after the call (the font service's atlas
+            // rectangles): same address and length is not same content
+            let Some(loc) = self.dev.arena_put_transient(&bytes, seq) else {
+                s.stats.skipped_draws += 1;
+                return;
+            };
+            let (origin, dst_layer) = if t.is_volume() {
+                ([x as u64, y as u64, layer as u64], 0)
+            } else {
+                ([x as u64, y as u64, 0], layer as u64)
+            };
+            self.uploads.push(Upload { texture: texture.clone(), staging: loc.buffer, offset: loc.offset, bytes_per_row, rows, size: [w as u64, h as u64, 1], mip: mip as u64, layer: dst_layer, origin, option });
+        }
+    }
+
+    fn texture_update_stencil(&mut self, s: &mut Session, id: Id, mip: u16, rect: [u32; 4], layer: u32, data: &[u8]) {
+        let Some(tex) = self.tex.get(s.id, id.index).filter(|t| t.gen == id.gen) else { return };
+        let texture = tex.obj.clone();
+        let (_, seq) = self.ensure_batch();
+        self.batch.as_mut().unwrap().owner.get_or_insert(s.id);
+        let Some(loc) = self.dev.arena_put_transient(data, seq) else { s.stats.skipped_draws += 1; return };
+        let [x, y, w, h] = rect.map(u64::from);
+        self.uploads.push(Upload { texture, staging: loc.buffer, offset: loc.offset, bytes_per_row: w,
+            rows: h, size: [w, h, 1], mip: u64::from(mip), layer: u64::from(layer),
+            origin: [x, y, 0], option: BLIT_STENCIL_FROM_DEPTH_STENCIL });
     }
 
     fn volume_limit(&self, fmt: u32) -> u32 {
-        if fmt < format::COUNT && self.info.volume_formats & (1u64 << fmt) != 0 { self.info.max_volume_dimension } else { 0 }
+        if fmt < 64 && self.info.volume_formats & (1u64 << fmt) != 0 { self.info.max_volume_dimension } else { 0 }
     }
 
     fn texture_update_3d(&mut self, s: &mut Session, id: Id, t: &TextureObj,
@@ -746,7 +782,7 @@ impl Gpu for Metal {
         let loc = self.dev.arena_put_volume(data, seq).ok_or("Metal staging allocation failed")?;
         let (bytes_per_row, rows) = row_layout(t.format, extent[0], extent[1]);
         self.uploads.push(Upload { texture, staging: loc.buffer, offset: loc.offset, bytes_per_row, rows,
-            size: extent.map(u64::from), mip: 0, layer: 0, origin: origin.map(u64::from) });
+            size: extent.map(u64::from), mip: 0, layer: 0, origin: origin.map(u64::from), option: 0 });
         Ok(())
     }
 

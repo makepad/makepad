@@ -159,11 +159,11 @@ struct RingShared {
     holds: Vec<AtomicU32>,
     leases: AtomicUsize,
     /// Linux: the slots' DMA-BUFs as this process registered them.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     local: Vec<u64>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 impl Drop for RingShared {
     fn drop(&mut self) {
         for handle in &self.local {
@@ -284,7 +284,7 @@ pub fn read_shared_bgra(handle: u64, width: usize, height: usize) -> Option<Vec<
 }
 
 /// Linux: `handle` is a DMA-BUF this process registered (a ring slot).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub fn read_shared_bgra(handle: u64, width: usize, height: usize) -> Option<Vec<u32>> {
     let mut bytes = vec![0u8; width * height * 4];
     let region = [0, 0, width as u32, height as u32];
@@ -307,7 +307,7 @@ pub fn read_shared_bgra(handle: u64, width: usize, height: usize) -> Option<Vec<
     Some(bytes.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), windows)))]
 pub fn read_shared_bgra(_handle: u64, _width: usize, _height: usize) -> Option<Vec<u32>> {
     None
 }
@@ -405,7 +405,7 @@ impl HostRing {
                     _ => return None,
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             let exports = match self.textures.iter().map(|texture| cx.shared_texture_dmabuf(texture)).collect::<Result<Vec<_>, _>>() {
                 Ok(exports) => exports,
                 Err(error) => {
@@ -414,7 +414,7 @@ impl HostRing {
                     return None;
                 }
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             let slots = match linux::local_slots(slots, &exports) {
                 Ok(slots) => slots,
                 Err(error) => {
@@ -423,7 +423,7 @@ impl HostRing {
                     return None;
                 }
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             let slots = match linux::serve_fds(cx, self.id, exports) {
                 Ok(path) => {
                     self.fds = path;
@@ -485,7 +485,7 @@ impl HostRing {
             probes,
             holds: (0..slots.len()).map(|_| AtomicU32::new(0)).collect(),
             leases: AtomicUsize::new(0),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             local: slots.iter().map(|slot| slot.handle).collect(),
         }));
         Ok(setup)
@@ -676,7 +676,7 @@ impl ProducerRing {
         let ready = Semaphore::open(&setup.ready_sem)?;
         #[allow(unused_mut)]
         let mut setup = setup;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         let local = linux::receive_slots(&mut setup)?;
         Ok(ProducerRing {
             shared: RingShared {
@@ -687,7 +687,7 @@ impl ProducerRing {
                 probes,
                 holds: Vec::new(),
                 leases: AtomicUsize::new(0),
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(makepad_os)))]
                 local,
             },
             setup,
@@ -763,7 +763,7 @@ impl ProducerRing {
 }
 
 /// Linux: the slots' DMA-BUFs between host and child.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 mod linux {
     use super::RingSlot;
     use makepad_platform::makepad_hal::dmabuf::{copy, hal_dmabuf_register};
@@ -907,7 +907,7 @@ mod tests {
             probes: 2,
             holds: (0..slots).map(|_| AtomicU32::new(0)).collect(),
             leases: AtomicUsize::new(0),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             local: Vec::new(),
         });
         let producer = ProducerRing::open(setup).unwrap();

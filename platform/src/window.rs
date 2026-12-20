@@ -384,6 +384,7 @@ impl Cx {
             Event::WindowLostFocus(window_id)
         };
         self.call_event_handler(&event);
+        self.app_activity_focus(window_id, focused);
     }
 }
 
@@ -799,6 +800,27 @@ impl WindowHandle {
         cx.push_unique_platform_op(CxOsOp::MinimizeWindow(self.window_id()));
     }
 
+    /// Brings the window to the front with the keyboard, the app with it, out of the Dock or
+    /// taskbar, under the rules the app's own activation follows (a `--remote`, no-focus or
+    /// hidden-windows instance never takes the focus; a window the app hid stays hidden).
+    /// `activation_token`: the token another process handed this one for the window system's
+    /// focus-stealing prevention (a Wayland `XDG_ACTIVATION_TOKEN`, an X11 `DESKTOP_STARTUP_ID`,
+    /// say from a single-instance app's second launch); `None` asks with the app's own last
+    /// input. A window not created yet is activated with the token when it is.
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        let window_id = self.window_id();
+        let window = &mut cx.windows[window_id];
+        if !window.is_created && !cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CreateWindow(id) if *id == window_id)) {
+            window.create_activation_token = activation_token;
+            return;
+        }
+        cx.platform_ops.retain(|op| !matches!(op, CxOsOp::ActivateWindow { window_id: id, .. } if *id == window_id));
+        cx.platform_ops.push_back(CxOsOp::ActivateWindow { window_id, activation_token });
+    }
+
     pub fn maximize(&mut self, cx: &mut Cx) {
         if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
             return;
@@ -1035,6 +1057,9 @@ pub struct CxWindow {
     /// Startup-only, beside `is_fullscreen`: the window opens maximized (a restart in place
     /// reopens a maximized window so).
     pub(crate) create_maximized: bool,
+    /// The activation token [`WindowHandle::activate`] was given before the window existed: the
+    /// window's create activates it with that token.
+    pub(crate) create_activation_token: Option<String>,
     pub is_popup: bool,
     /// a tray app's dropdown (`WindowHandle::configure_dropdown`)
     pub dropdown: bool,
@@ -1093,6 +1118,7 @@ impl Default for CxWindow {
             paint_once: false,
             is_fullscreen: false,
             create_maximized: false,
+            create_activation_token: None,
             is_popup: false,
             dropdown: false,
             notice: false,

@@ -220,6 +220,14 @@ impl Cx {
                 if !self.window_accepts_input(window_id) {
                     return true;
                 }
+                if button == MouseButton::PRIMARY.bits() {
+                    // the shell's caption press, whose drag query came first, is the window system's
+                    self.hal.caption_press = None;
+                    if self.hal.caption_query.take() == Some((window, x, y)) {
+                        self.hal.caption_press = Some(window);
+                        return true;
+                    }
+                }
                 self.activate_window_on_pointer_down(window_id);
                 let mut abs = dvec2(x, y);
                 if mods & input::MOD_LAYOUT_POINTS == 0 { self.dpi_override_scale(&mut abs, window_id); }
@@ -234,6 +242,10 @@ impl Cx {
                     handled: Cell::new(Default::default()),
                     time,
                 }));
+                // the press took its area by now, and any key focus it gave is queued
+                if button == MouseButton::MIDDLE {
+                    self.hal.middle_press_on_key_focus = self.fingers.is_area_captured(self.keyboard.next_key_focus());
+                }
                 self.update_pointer_capture_pacing();
             }
             HalEvent::MouseMove { window, x, y, dx, dy, mods } => {
@@ -283,6 +295,9 @@ impl Cx {
             HalEvent::MouseUp { window, x, y, button, mods } => {
                 let window_id = window_id(window);
                 if !self.window_accepts_input(window_id) {
+                    return true;
+                }
+                if button == MouseButton::PRIMARY.bits() && self.hal.caption_press.take() == Some(window) {
                     return true;
                 }
                 let mut abs = dvec2(x, y);
@@ -475,8 +490,11 @@ impl Cx {
                 self.call_event_handler(&Event::KeyUp(e));
             }
             HalEvent::Text { kind, text, .. } => {
+                if kind == input::text::PRIMARY_PASTE && !self.hal.middle_press_on_key_focus {
+                    return true;
+                }
                 let input = String::from_utf8_lossy(text).into_owned();
-                let was_paste = kind == input::text::PASTE;
+                let was_paste = kind == input::text::PASTE || kind == input::text::PRIMARY_PASTE;
                 self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last: false, was_paste, ..Default::default() }));
             }
             HalEvent::PayloadSize { bytes } => {
@@ -664,6 +682,7 @@ impl Cx {
                     self.hal_cancel_internal_drag();
                     self.call_event_handler(&Event::WindowLostFocus(window_id));
                 }
+                self.app_activity_focus(window_id, focused);
             }
             HalEvent::Geom { window, x, y, w, h, dpi, state } => self.hal_window_geom(window_id(window), dvec2(x, y), dvec2(w, h), dpi as f64, state),
             HalEvent::Display { window, dpi, refresh: _ } => {
@@ -728,6 +747,7 @@ impl Cx {
                 self.a11y.close_window(window_id);
                 self.hal_cancel_internal_drag();
                 self.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id }));
+                self.app_activity_focus(window_id, false);
                 self.windows[window_id].is_created = false;
                 if user_closed {
                     crate::remote::note_user_closed_window(window_id.id(), &title);
@@ -755,10 +775,16 @@ impl Cx {
                 }
             }
             HalEvent::PopupDismissed { window } => {
-                self.call_event_handler(&Event::PopupDismissed(PopupDismissedEvent { window_id: window_id(window), reason: PopupDismissReason::FocusLost }));
+                let window_id = window_id(window);
+                self.call_event_handler(&Event::PopupDismissed(PopupDismissedEvent { window_id, reason: PopupDismissReason::FocusLost }));
+                // a dismissed popup may hear of no focus loss of its own
+                self.app_activity_focus(window_id, false);
             }
             HalEvent::DragQuery { window, x, y } => {
-                if let Some(answer) = self.hal_drag_query(window, x, y) {
+                let answer = self.hal_drag_query(window, x, y);
+                // only AppKit sends the press after the query was asked and before it is answered
+                self.hal.caption_query = (cfg!(target_os = "macos") && answer == Some(input::drag_query::CAPTION)).then_some((window, x, y));
+                if let Some(answer) = answer {
                     // what a double click there does: the window's own declaration (a host WM reads it)
                     let fullscreen = self.windows[window_id(window)].double_click_fullscreen;
                     self.hal.frames.w.drag_reply(window, input::reply::QUERY, answer, fullscreen);
@@ -848,28 +874,10 @@ impl Cx {
             HalEvent::NotifyClick { id } => self.call_event_handler(&Event::NotificationClick(crate::notification::NotificationClickEvent { id: LiveId(id) })),
 
             // ---- app
-            // (every backend paints its windows once after the app started)
+            // (a background launch holds it until the app asks for its UI)
             HalEvent::Startup {} => {
-                #[cfg(target_os = "android")]
-                self.hal_update_android_os_type();
-                if self.hal.hosted.is_some() {
-                    Self::send_studio_message(crate::studio::AppToStudio::BeforeStartup);
-                    self.set_physical_keyboard_state(true);
-                }
-                self.call_event_handler(&Event::Startup);
-                // (their pipelines compile while the windows open and the first frame is drawn)
-                self.hal_startup_shaders();
-                self.redraw_all();
-                if crate::app_open::shown_for_person() {
-                    self.open_for_shown_launch();
-                }
-                if self.hal.hosted.is_some() {
-                    use crate::studio::AppToStudio;
-                    Self::send_studio_message(AppToStudio::AfterStartup);
-                    for json in crate::ime::connect_announcements() {
-                        Self::send_studio_message(AppToStudio::Custom(json));
-                    }
-                }
+                self.hal.startup_held = true;
+                self.hal_try_start_ui();
             }
             HalEvent::Lifecycle { kind } => match kind {
                 makepad_hal::lifecycle::FOREGROUND => {
@@ -883,8 +891,14 @@ impl Cx {
                     self.hal.in_background = true;
                     self.call_event_handler(&Event::Background);
                 }
-                makepad_hal::lifecycle::PAUSE => self.call_event_handler(&Event::Pause),
+                makepad_hal::lifecycle::PAUSE => {
+                    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                    self.app_activity_resumed(false);
+                    self.call_event_handler(&Event::Pause);
+                }
                 makepad_hal::lifecycle::RESUME => {
+                    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                    self.app_activity_resumed(true);
                     // Java may cover the surface across a pause, and only a present lifts that.
                     #[cfg(target_os = "android")]
                     self.redraw_all();
@@ -901,6 +915,11 @@ impl Cx {
                 makepad_hal::lifecycle::SURFACE_AVAILABLE => {
                     self.hal.surface_lost = false;
                     self.hal_repaint_all(RepaintAll::SurfaceBack);
+                }
+                makepad_hal::lifecycle::SHUTDOWN => {
+                    crate::log!("hal: the app ends: the system is ending the session");
+                    self.call_event_handler(&Event::Shutdown);
+                    return false;
                 }
                 _ => {
                     self.request_quit(QuitReason::App);
@@ -1124,16 +1143,16 @@ impl Cx {
                 }
                 // (the first frame the HAL finished is the first one on the glass; once per app)
                 crate::startup_trace_first_present();
-                // the JIT's fps (devhub, `jit`): under XR the frames on the glass are the stereo
-                // window's; the panel's and offscreen frames do not count
+                // The FPS and frame-gap clocks follow window presentations. A single
+                // presentation can finish many texture passes. XR counts its stereo window.
                 if self.hal.xr.as_ref().map_or(true, |xr| hal_window_id(xr.window) == window) {
                     // the patches the frame on the glass was built with: a tool's "→ frame" of a
                     // live edit is the first one that has it (an animating app's frame count says
                     // nothing about the edit)
                     if let Some(patches) = presented {
                         crate::cx::relax_frame_patch(patches);
+                        crate::cx::relax_frame_done();
                     }
-                    crate::cx::relax_frame_done();
                 }
             }
             HalEvent::PipelineReady { pipeline } => {
@@ -1231,6 +1250,16 @@ impl Cx {
             #[cfg(target_os = "android")]
             HalEvent::GlShare { .. } => {}
             HalEvent::TextureImported { texture, ok } => {
+                // Forget the failed binding so a cached plane is imported again.
+                // A late reply must not invalidate a new occupant of the slot.
+                if !ok {
+                    if let Some(id) = self.hal.frames.texture_pool_id(texture) {
+                        if self.textures.0.is_live_generation(id.0, id.generation())
+                            && matches!(self.textures[id].format, crate::TextureFormat::VideoYuvPlane) {
+                            self.release_texture_allocation(id);
+                        }
+                    }
+                }
                 if let Some(draw) = self.hal.hosted.as_mut().and_then(|hosted| hosted.imported(texture, ok)) {
                     Self::send_studio_message(crate::studio::AppToStudio::DrawCompleteAndFlip(draw));
                 }
@@ -1510,9 +1539,12 @@ impl Cx {
         if internal_signal || ui_signal {
             #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
             self.handle_termination_signal();
+            self.settle_app_activity();
             self.handle_script_signals();
             did = true;
         }
+        // a held Startup: the app asked for its UI, or the window system told the launch
+        self.hal_try_start_ui();
         if ui_signal {
             // the signal hooks run first in it
             self.call_event_handler(&Event::Signal);
@@ -1539,6 +1571,30 @@ impl Cx {
         self.poll_texture_readbacks();
         self.handle_actions();
         did
+    }
+
+    /// The app starts: `Event::Startup`, then every backend paints its windows once.
+    pub(crate) fn hal_start_ui(&mut self) {
+        #[cfg(target_os = "android")]
+        self.hal_update_android_os_type();
+        if self.hal.hosted.is_some() {
+            Self::send_studio_message(crate::studio::AppToStudio::BeforeStartup);
+            self.set_physical_keyboard_state(true);
+        }
+        self.call_event_handler(&Event::Startup);
+        // (their pipelines compile while the windows open and the first frame is drawn)
+        self.hal_startup_shaders();
+        self.redraw_all();
+        if crate::app_open::shown_for_person() {
+            self.open_for_shown_launch();
+        }
+        if self.hal.hosted.is_some() {
+            use crate::studio::AppToStudio;
+            Self::send_studio_message(AppToStudio::AfterStartup);
+            for json in crate::ime::connect_announcements() {
+                Self::send_studio_message(AppToStudio::Custom(json));
+            }
+        }
     }
 
     /// The time the app clock reads, for events the loop makes itself.
@@ -1626,6 +1682,36 @@ mod tests {
             cx.hal_intake(0, moved(hal_window_id(other.window_id())));
             assert_eq!(&*events.borrow(), &["end", "move"], "the next move reaches the app without a drag");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_caption_press_is_not_delivered_as_a_click() {
+        use crate::window::WindowHandle;
+        use std::cell::RefCell;
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| match event {
+            Event::WindowDragQuery(query) if query.abs.y < 10.0 => query.response.set(WindowDragQueryResponse::Caption),
+            Event::MouseDown(_) => log.borrow_mut().push("down"),
+            Event::MouseUp(_) => log.borrow_mut().push("up"),
+            _ => {}
+        }));
+        let handle = WindowHandle::new(&mut cx);
+        cx.windows[handle.window_id()].is_created = true;
+        let window = hal_window_id(handle.window_id());
+        let press = |cx: &mut Cx, y: f64| {
+            cx.hal_intake(0, HalEvent::DragQuery { window, x: 5.0, y });
+            cx.hal_intake(0, HalEvent::MouseDown { window, x: 5.0, y, button: MouseButton::PRIMARY.bits(), mods: 0 });
+            cx.hal_intake(0, HalEvent::MouseUp { window, x: 5.0, y, button: MouseButton::PRIMARY.bits(), mods: 0 });
+        };
+        press(&mut cx, 3.0);
+        assert!(seen.borrow().is_empty(), "the caption took the press and its release");
+        press(&mut cx, 50.0);
+        assert_eq!(&*seen.borrow(), &["down", "up"], "a press below the caption reaches the app");
+        press(&mut cx, 3.0);
+        assert_eq!(seen.borrow().len(), 2, "a later caption press is taken again");
     }
 
     #[test]

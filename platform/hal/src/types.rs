@@ -268,6 +268,10 @@ pub mod open_flags {
     /// implies `OFFSCREEN_WINDOWS`, never adopts `LAUNCH` or `CAPS`, never attaches an automation
     /// runner or held AppKit termination, and cannot create/adopt windows or cancel app quit.
     pub const AUXILIARY: u32 = 32;
+    /// The app may run without UI when the OS launched it for background work alone (a
+    /// notification's action button on macOS, COM activation on Windows): [`crate::hal_launch`]
+    /// tells such a launch, and macOS keeps the Dock icon away until the app's first window.
+    pub const BACKGROUND_LAUNCH: u32 = 64;
 }
 
 /// `HalInfo::flags` bits.
@@ -292,7 +296,7 @@ pub mod info_flags {
     /// Session 0 may put badges on its windows (`window_kind::BADGE`, `target::BADGES`): the
     /// backend composes a window's badge layer into every frame it presents.
     pub const WINDOW_BADGES: u32 = 128;
-    /// A makepad window manager hosts the windows (the Linux WM shell): they are its tiles,
+    /// A window manager hosts the windows (a domain or the Linux WM shell). They are its tiles,
     /// which draw their own caption in the WM's style; the WM's messages arrive as `AppMessage`.
     pub const WM_HOSTED: u32 = 256;
     /// A head-mounted display runs the session: `window_kind::XR` windows show in it, and the
@@ -319,10 +323,26 @@ pub mod info_flags {
     /// Draws in one pass may write different subsets of its colour attachments.
     /// Vulkan reports this when independent blend is enabled on the device.
     pub const MIXED_OUTPUT_PASSES: u32 = 131072;
+    /// The backend can upload the stencil plane while preserving native depth precision.
+    pub const STENCIL_PLANE_UPLOAD: u32 = 262144;
+    /// The backend prefers SDF atlas text over per-pixel Slug Bezier evaluation (for
+    /// constrained GPUs where SDF atlas sampling is faster or simpler to compile).
+    pub const PREFER_SDF_TEXT: u32 = 524288;
+    /// The backend's shader dialect consumes a packed shader constant table uniform buffer.
+    pub const SHADER_CONST_TABLE: u32 = 1048576;
+    /// A draw's fragment stage may write its storage buffers (`StorageBinding::writable`) and
+    /// storage images (`TEXTURE_SHAPE_STORAGE`).
+    pub const FRAGMENT_STORAGE_WRITES: u32 = 2097152;
+    /// A pipeline may clamp depth instead of clipping it (`render_state_flags::UNCLIPPED_DEPTH`).
+    pub const DEPTH_CLAMP: u32 = 4194304;
+    /// The display shows the pointer on a cursor plane of its own: `CursorImage` sets its picture,
+    /// the backend moves it with the pointer input it delivers (`CursorMove` warps or hides it).
+    /// An app draws no cursor into its window, and a pointer move repaints nothing.
+    pub const HW_CURSOR: u32 = 8388608;
 
     #[test]
     fn the_flags_are_distinct_bits() {
-        let all = [PRIVILEGED, EMBEDDED, DISPLAY_CLOCK, GPU_TIMESTAMPS, CLIENT_CHROME, DIRECT_DISPLAY, WINDOW_LAYERS, WINDOW_BADGES, WM_HOSTED, XR, MULTIVIEW, XR_OFFSCREEN, COMPUTE, DRAW_STORAGE_BUFFERS, DEVICE_RESET, PIPELINE_CACHE_COLD, PARTIAL_REPAINT, MIXED_OUTPUT_PASSES];
+        let all = [PRIVILEGED, EMBEDDED, DISPLAY_CLOCK, GPU_TIMESTAMPS, CLIENT_CHROME, DIRECT_DISPLAY, WINDOW_LAYERS, WINDOW_BADGES, WM_HOSTED, XR, MULTIVIEW, XR_OFFSCREEN, COMPUTE, DRAW_STORAGE_BUFFERS, DEVICE_RESET, PIPELINE_CACHE_COLD, PARTIAL_REPAINT, MIXED_OUTPUT_PASSES, STENCIL_PLANE_UPLOAD, PREFER_SDF_TEXT, SHADER_CONST_TABLE, FRAGMENT_STORAGE_WRITES, DEPTH_CLAMP, HW_CURSOR];
         for (i, a) in all.iter().enumerate() {
             assert!(a.is_power_of_two());
             assert!(all[i + 1..].iter().all(|b| a & b == 0), "flag {a} shares a bit");
@@ -419,7 +439,12 @@ impl OpenReq {
     /// Native apps and their host choose the same device and window mode.
     pub fn from_env(app_key: u64, window_flags: u32, dpi_hint: f32) -> Self {
         let hidden = std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some();
-        let (backend, flags) = match std::env::var("MAKEPAD_HAL_BACKEND").as_deref() {
+        let (backend, flags) = Self::select_backend(std::env::var("MAKEPAD_HAL_BACKEND").as_deref(), window_flags, hidden);
+        Self { backend, flags, app_key, dpi_hint, parent: 0 }
+    }
+
+    fn select_backend(name: Result<&str, &std::env::VarError>, window_flags: u32, hidden: bool) -> (u32, u32) {
+        match name {
             Ok("headless") => (backend_id::HEADLESS, 0),
             Ok("offscreen") if cfg!(target_vendor = "apple") => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
             Ok("offscreen") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
@@ -429,9 +454,11 @@ impl OpenReq {
             Ok("d3d11") if cfg!(windows) => (backend_id::D3D11, window_flags),
             Ok("offscreen") => (backend_id::HEADLESS, 0),
             Ok("metal") => (backend_id::METAL, window_flags),
+            Ok("nvchannel") => (backend_id::NVCHANNEL, window_flags),
             Ok("mali") => (backend_id::MALI, window_flags),
             Ok("amd") => (backend_id::AMD, window_flags),
             Ok("intel") => (backend_id::INTEL, window_flags),
+            Ok("agx") => (backend_id::AGX, window_flags),
             Ok("gl") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
             Ok("gl") if cfg!(target_os = "android") => (backend_id::GL, window_flags),
             Ok("vulkan") if cfg!(all(target_os = "linux", not(makepad_os))) && !hidden => (backend_id::VULKAN, window_flags),
@@ -445,9 +472,14 @@ impl OpenReq {
             _ if cfg!(windows) => (backend_id::D3D11, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
             _ if cfg!(makepad_os) => (backend_id::AUTO, window_flags),
             _ => (backend_id::HEADLESS, 0),
-        };
-        Self { backend, flags, app_key, dpi_hint, parent: 0 }
+        }
     }
+}
+
+#[test]
+fn explicit_nvchannel_keeps_window_flags() {
+    let flags = open_flags::OFFSCREEN_WINDOWS;
+    assert_eq!(OpenReq::select_backend(Ok("nvchannel"), flags, false), (backend_id::NVCHANNEL, flags));
 }
 
 /// What `hal_open` answers: the session id (0 = refused) and the capabilities that select the
@@ -492,6 +524,10 @@ pub struct HalInfo {
     pub uniform_align: u32,
     /// Maximum single uniform block in bytes. Zero selects 65536 bytes.
     pub max_uniform_block: u32,
+    /// Frames of a window the backend queues before a present waits (its swapchain's images
+    /// less the one on screen): how many a session keeps on the GPU at once
+    /// ([`HalInfo::frames_in_flight`]). Zero selects two.
+    pub max_frames_in_flight: u32,
 }
 
 /// What kind of GPU a backend runs on (`HalInfo::device_kind`).
@@ -510,6 +546,12 @@ impl HalInfo {
 
     pub fn effective_max_uniform_block(&self) -> u32 {
         if self.max_uniform_block == 0 { 65_536 } else { self.max_uniform_block.max(16_384) }
+    }
+
+    /// The frames a session keeps in flight before its next beat waits for the oldest
+    /// (`max_frames_in_flight`, two when the backend does not say; one to eight).
+    pub fn frames_in_flight(&self) -> usize {
+        if self.max_frames_in_flight == 0 { 2 } else { self.max_frames_in_flight.clamp(1, 8) as usize }
     }
 
     /// Whether this device accepts a pipeline that samples a 3D texture.
@@ -544,24 +586,26 @@ impl HalInfo {
     /// Every field is named, so a new one can't be left out of the payload.
     pub fn to_bytes(&self) -> Vec<u8> {
         let Self { session, backend, dialect, flags, formats, storage_formats, volume_formats, max_volume_dimension, uniform_align, max_uniform_block, max_workgroup_size, max_workgroup_invocations,
-            msaa, dpi, max_texture, max_window, max_buffer, working_set, vendor_id, device_kind, device_name } = *self;
+            msaa, dpi, max_texture, max_window, max_buffer, working_set, vendor_id, device_kind, device_name, max_frames_in_flight } = *self;
         let words = [session, backend, dialect, flags, max_workgroup_size[0], max_workgroup_size[1], max_workgroup_size[2],
             max_workgroup_invocations, msaa, dpi.to_bits(), max_texture, max_window[0], max_window[1], vendor_id, device_kind];
         let longs = [formats, storage_formats, max_buffer, working_set].into_iter().chain(device_name);
         words.iter().flat_map(|w| w.to_le_bytes()).chain(longs.flat_map(u64::to_le_bytes))
-            .chain(volume_formats.to_le_bytes()).chain(max_volume_dimension.to_le_bytes()).chain(uniform_align.to_le_bytes()).chain(max_uniform_block.to_le_bytes()).collect()
+            .chain(volume_formats.to_le_bytes()).chain(max_volume_dimension.to_le_bytes()).chain(uniform_align.to_le_bytes()).chain(max_uniform_block.to_le_bytes())
+            .chain(max_frames_in_flight.to_le_bytes()).collect()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         // 15 u32 words, then 12 u64s (4 fields and the 8 of `device_name`), as `to_bytes` writes them
         const WORDS: usize = 15;
         const VOLUME: usize = WORDS * 4 + 12 * 8;
-        let (volume_formats, max_volume_dimension, uniform_align, max_uniform_block) = match bytes.get(VOLUME..)? {
-            [] => (0, 0, 256, 65_536),
-            tail if matches!(tail.len(), 12 | 20) => {
+        let (volume_formats, max_volume_dimension, uniform_align, max_uniform_block, max_frames_in_flight) = match bytes.get(VOLUME..)? {
+            [] => (0, 0, 256, 65_536, 0),
+            tail if matches!(tail.len(), 12 | 20 | 24) => {
                 let word = |i| u32::from_le_bytes(tail[i..i + 4].try_into().unwrap());
-                let (align, max) = if tail.len() == 20 { (word(12), word(16)) } else { (256, 65_536) };
-                (u64::from_le_bytes(tail[..8].try_into().ok()?), word(8), align, max)
+                let (align, max) = if tail.len() >= 20 { (word(12), word(16)) } else { (256, 65_536) };
+                let frames = if tail.len() == 24 { word(20) } else { 0 };
+                (u64::from_le_bytes(tail[..8].try_into().ok()?), word(8), align, max, frames)
             }
             _ => return None,
         };
@@ -569,8 +613,25 @@ impl HalInfo {
         let l = |i: usize| u64::from_le_bytes(bytes[WORDS * 4 + i * 8..WORDS * 4 + i * 8 + 8].try_into().unwrap());
         Some(Self { session: w(0), backend: w(1), dialect: w(2), flags: w(3), max_workgroup_size: [w(4), w(5), w(6)],
             max_workgroup_invocations: w(7), msaa: w(8), dpi: f32::from_bits(w(9)), max_texture: w(10), max_window: [w(11), w(12)],
-            volume_formats, max_volume_dimension, uniform_align, max_uniform_block, vendor_id: w(13), device_kind: w(14), formats: l(0), storage_formats: l(1), max_buffer: l(2), working_set: l(3),
+            volume_formats, max_volume_dimension, uniform_align, max_uniform_block, max_frames_in_flight, vendor_id: w(13), device_kind: w(14), formats: l(0), storage_formats: l(1), max_buffer: l(2), working_set: l(3),
             device_name: std::array::from_fn(|i| l(4 + i)) })
+    }
+}
+
+#[cfg(test)]
+mod hal_info_tests {
+    use super::*;
+
+    #[test]
+    fn frames_in_flight_travel_with_the_info_and_default_to_two() {
+        assert_eq!(HalInfo::default().frames_in_flight(), 2, "a backend that does not say");
+        let info = HalInfo { max_frames_in_flight: 3, flags: info_flags::HW_CURSOR, ..Default::default() };
+        assert_eq!(info.frames_in_flight(), 3);
+        assert_eq!(HalInfo { max_frames_in_flight: 99, ..Default::default() }.frames_in_flight(), 8);
+        let back = HalInfo::from_bytes(&info.to_bytes()).unwrap();
+        assert_eq!((back.max_frames_in_flight, back.flags), (3, info_flags::HW_CURSOR));
+        let older = &info.to_bytes()[..info.to_bytes().len() - 4];
+        assert_eq!(HalInfo::from_bytes(older).unwrap().frames_in_flight(), 2, "a payload without the field");
     }
 }
 
@@ -602,6 +663,8 @@ pub mod backend_id {
     pub const AMD: u32 = 7;
     /// Intel Gen12 / Xe-LP / Xe-HPG / Xe-LPG / Xe2 hardware GPU backend registered by MakepadOS (`Hal::register_backend`).
     pub const INTEL: u32 = 8;
+    /// Apple Silicon AGX (`G13`/`G14`/`G16G`) hardware GPU backend registered by MakepadOS (`Hal::register_backend`).
+    pub const AGX: u32 = 9;
     /// Request Vulkan first, then GLES. HalInfo always returns the selected backend.
     pub const AUTO: u32 = u32::MAX - 1;
     pub const NONE: u32 = u32::MAX;
@@ -622,6 +685,8 @@ pub mod dialect {
     pub const AMDGPU: u32 = 7;
     /// Intel Gen12 / Xe-HPG / Xe2 compiled EU/XVE shader container (`MKPINT1`).
     pub const INTEL_XE: u32 = 8;
+    /// Apple Silicon AGX (`AGX2` / `Apple9`) compiled shader container (`MKPAGX1`).
+    pub const AGX: u32 = 9;
 }
 
 /// Texture formats and their size.
@@ -671,22 +736,72 @@ pub mod format {
     /// R8 target of the texture's size), 1 chroma (RG8, half the size). Outside `COUNT`: D3D11
     /// alone maps it (a shared texture an encoder reads where it lies).
     pub const NV12: u32 = 33;
+    /// The formats from here to `EXT_END` complete the WebGPU core set: integer, signed
+    /// normalized, packed and sRGB variants of the formats above.
+    pub const EXT_FIRST: u32 = 34;
+    pub const R8_SNORM: u32 = 34;
+    pub const R8_UINT: u32 = 35;
+    pub const R8_SINT: u32 = 36;
+    pub const RG8_SNORM: u32 = 37;
+    pub const RG8_UINT: u32 = 38;
+    pub const RG8_SINT: u32 = 39;
+    pub const R16_UINT: u32 = 40;
+    pub const R16_SINT: u32 = 41;
+    pub const RG16_UINT: u32 = 42;
+    pub const RG16_SINT: u32 = 43;
+    pub const RGBA8_UINT: u32 = 44;
+    pub const RGBA8_SINT: u32 = 45;
+    pub const RGBA16_UINT: u32 = 46;
+    pub const RGBA16_SINT: u32 = 47;
+    pub const RG32_UINT: u32 = 48;
+    pub const RG32_SINT: u32 = 49;
+    /// packed 10-10-10-2 unsigned integer colour
+    pub const RGB10A2_UINT: u32 = 50;
+    /// shared-exponent 9-9-9-5 unsigned float, sampled only
+    pub const RGB9E5_FLOAT: u32 = 51;
+    /// BGRA8 with sRGB encoding on write
+    pub const BGRA8_SRGB: u32 = 52;
+    /// f32 depth with an 8-bit stencil. Uploads and readbacks take 8 bytes a texel: the f32
+    /// depth, the stencil byte, 3 zero bytes (GL's `FLOAT_32_UNSIGNED_INT_24_8_REV`).
+    pub const DEPTH32F_STENCIL8: u32 = 53;
+    pub const EXT_END: u32 = 54;
     /// Symbolic colour attachment zero in a pipeline layout. The HAL resolves it to the
     /// render-target format it selected for that layout's window when building the state.
     pub const WINDOW_TARGET: u32 = u32::MAX - 1;
+
+    /// Every format: the Makepad set, `RGBA8_SRGB` and the WebGPU completions (not `NV12`).
+    pub fn all() -> impl Iterator<Item = u32> {
+        (0..COUNT).chain([RGBA8_SRGB]).chain(EXT_FIRST..EXT_END)
+    }
 
     /// Bytes per texel; 0 for an unknown format.
     pub const fn texel_bytes(f: u32) -> u64 {
         match f {
             RGBA8 | BGRA8 | DEPTH32F | DEPTH24_STENCIL8 | R32F | RG16F | R32UINT | RGBA8_SRGB
-            | RGBA8_SNORM | RGB10A2UNORM | RG11B10F | R32SINT => 4,
+            | RGBA8_SNORM | RGB10A2UNORM | RG11B10F | R32SINT | RG16_UINT | RG16_SINT | RGBA8_UINT
+            | RGBA8_SINT | RGB10A2_UINT | RGB9E5_FLOAT | BGRA8_SRGB => 4,
             // 16 bytes per 4x4 texels; NV12: its luma plane's (the chroma adds half: `level_bytes`)
-            R8 | BC7 | BC5 | ASTC4X4 | NV12 => 1,
-            RG8 | R16F | DEPTH16 => 2,
-            RGBA16F | RG32F => 8,
+            R8 | BC7 | BC5 | ASTC4X4 | NV12 | R8_SNORM | R8_UINT | R8_SINT => 1,
+            RG8 | R16F | DEPTH16 | RG8_SNORM | RG8_UINT | RG8_SINT | R16_UINT | R16_SINT => 2,
+            RGBA16F | RG32F | RGBA16_UINT | RGBA16_SINT | RG32_UINT | RG32_SINT | DEPTH32F_STENCIL8 => 8,
             RGBA32F | RGBA32UINT | RGBA32SINT => 16,
             _ => 0,
         }
+    }
+
+    /// Signed integer texels (a subset of [`is_integer`]).
+    pub const fn is_sint(f: u32) -> bool {
+        matches!(f, R32SINT | RGBA32SINT | R8_SINT | RG8_SINT | R16_SINT | RG16_SINT | RGBA8_SINT | RGBA16_SINT | RG32_SINT)
+    }
+
+    /// Unsigned or signed integer texels: never filtered, blended or averaged into mips.
+    pub const fn is_integer(f: u32) -> bool {
+        matches!(
+            f,
+            R32UINT | R32SINT | RGBA32UINT | RGBA32SINT | R8_UINT | R8_SINT | RG8_UINT | RG8_SINT | R16_UINT
+                | R16_SINT | RG16_UINT | RG16_SINT | RGBA8_UINT | RGBA8_SINT | RGBA16_UINT | RGBA16_SINT
+                | RG32_UINT | RG32_SINT | RGB10A2_UINT
+        )
     }
 
     pub const fn name(f: u32) -> &'static str {
@@ -701,6 +816,7 @@ pub mod format {
             RGBA32F => "Rgba32F",
             DEPTH32F => "Depth32F",
             DEPTH24_STENCIL8 => "Depth24Stencil8",
+            DEPTH32F_STENCIL8 => "Depth32FStencil8",
             DEPTH16 => "Depth16",
             R32F => "R32F",
             RG16F => "Rg16F",
@@ -716,12 +832,76 @@ pub mod format {
             BC7 => "Bc7",
             BC5 => "Bc5",
             ASTC4X4 => "Astc4x4",
+            R8_SNORM => "R8Snorm",
+            R8_UINT => "R8Uint",
+            R8_SINT => "R8Sint",
+            RG8_SNORM => "Rg8Snorm",
+            RG8_UINT => "Rg8Uint",
+            RG8_SINT => "Rg8Sint",
+            R16_UINT => "R16Uint",
+            R16_SINT => "R16Sint",
+            RG16_UINT => "Rg16Uint",
+            RG16_SINT => "Rg16Sint",
+            RGBA8_UINT => "Rgba8Uint",
+            RGBA8_SINT => "Rgba8Sint",
+            RGBA16_UINT => "Rgba16Uint",
+            RGBA16_SINT => "Rgba16Sint",
+            RG32_UINT => "Rg32Uint",
+            RG32_SINT => "Rg32Sint",
+            RGB10A2_UINT => "Rgb10A2Uint",
+            RGB9E5_FLOAT => "Rgb9E5Float",
+            BGRA8_SRGB => "Bgra8Srgb",
             _ => "unknown",
         }
     }
 
     pub const fn is_depth(f: u32) -> bool {
-        f == DEPTH32F || f == DEPTH24_STENCIL8 || f == DEPTH16
+        f == DEPTH32F || f == DEPTH24_STENCIL8 || f == DEPTH16 || f == DEPTH32F_STENCIL8
+    }
+
+    /// A depth format with a stencil aspect.
+    pub const fn has_stencil(f: u32) -> bool {
+        f == DEPTH24_STENCIL8 || f == DEPTH32F_STENCIL8
+    }
+
+    /// A depth-stencil texel's bytes and the offset of its stencil byte in them.
+    pub const fn stencil_byte(f: u32) -> Option<(usize, usize)> {
+        match f {
+            DEPTH24_STENCIL8 => Some((4, 3)),
+            DEPTH32F_STENCIL8 => Some((8, 4)),
+            _ => None,
+        }
+    }
+
+    /// The planes a depth-stencil format's texels copy as: depth, 4 bytes a texel
+    /// (DEPTH24_STENCIL8's 24-bit unorm in the low bits, DEPTH32F_STENCIL8's f32), and stencil,
+    /// a byte a texel.
+    pub fn split_depth_stencil(f: u32, texels: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (stride, at) = stencil_byte(f)?;
+        let low24 = f == DEPTH24_STENCIL8;
+        let depth = texels.chunks_exact(stride).flat_map(|p| [p[0], p[1], p[2], if low24 { 0 } else { p[3] }]).collect();
+        let stencil = texels.chunks_exact(stride).map(|p| p[at]).collect();
+        Some((depth, stencil))
+    }
+
+    /// A depth-stencil format's texels from its planes ([`split_depth_stencil`]).
+    pub fn join_depth_stencil(f: u32, depth: &[u8], stencil: &[u8]) -> Option<Vec<u8>> {
+        let (stride, at) = stencil_byte(f)?;
+        let mut texels = vec![0u8; stencil.len() * stride];
+        for ((p, d), s) in texels.chunks_exact_mut(stride).zip(depth.chunks_exact(4)).zip(stencil) {
+            p[..4].copy_from_slice(d);
+            p[at] = *s;
+        }
+        Some(texels)
+    }
+
+    /// `f` without sRGB encoding: a copy between the two moves the bytes as they are.
+    pub const fn linear(f: u32) -> u32 {
+        match f {
+            RGBA8_SRGB => RGBA8,
+            BGRA8_SRGB => BGRA8,
+            f => f,
+        }
     }
 
     /// The render-target planes of `f` (a pass's layer picks one): 2 for NV12, else 1.
@@ -758,6 +938,18 @@ pub mod usage {
     pub const STORAGE: u16 = 32;
     /// Spatial z slices of a sampled 3D image. Mutually exclusive with ARRAY.
     pub const VOLUME: u16 = 64;
+    /// A pass into level 0 keeps the other levels (a Web3D texture's levels are its own);
+    /// without it a pass rebuilds them from level 0 ([`crate::session::TextureObj::auto_mips`]).
+    pub const NO_AUTO_MIPS: u16 = 128;
+    /// A display controller scans it out (a swapchain image, a cursor plane's picture): the
+    /// backend lays it out the way its display reads, which may be tiled or compressed.
+    pub const SCANOUT: u16 = 256;
+    /// The CPU reads it back (`TextureReadback`, a capture): the backend may keep it where a
+    /// copy out is cheap. Without it a readback still works, through a detiling copy.
+    pub const READBACK: u16 = 512;
+    /// Row-major linear texels, never tiled or compressed (a texture another device or the CPU
+    /// maps as rows). Without it the backend picks the GPU's native layout.
+    pub const LINEAR: u16 = 1024;
 }
 
 /// What each entry of [`Draw::uniforms`] holds.
@@ -790,6 +982,16 @@ pub mod buffer_kind {
 pub mod pass_load {
     pub const LOAD: u8 = 0;
     pub const CLEAR: u8 = 1;
+    pub const DONT_CARE: u8 = 2;
+}
+
+/// `Pass::store` values.
+pub mod pass_store {
+    /// The backend's rule: a colour attachment is stored, a depth attachment when something
+    /// may read it later (`exec::depth_kept`).
+    pub const AUTO: u8 = 0;
+    pub const STORE: u8 = 1;
+    /// Nothing reads it after the pass: a tile GPU never writes it out.
     pub const DONT_CARE: u8 = 2;
 }
 
@@ -861,6 +1063,9 @@ pub mod input {
         pub const TYPED: u32 = 0;
         /// the text of the pasteboard, made by the HAL on the paste chord
         pub const PASTE: u32 = 1;
+        /// the primary selection, made by the HAL on a middle press (X11, Wayland): the
+        /// client takes it only where that press landed on the input with key focus
+        pub const PRIMARY_PASTE: u32 = 2;
     }
 
     /// `Pinch::phase`
@@ -1138,6 +1343,10 @@ pub mod target {
 
 /// Sampled volume shape in GL, HLSL and SPIR-V reflection and the Metal binding table.
 pub const TEXTURE_SHAPE_3D: u32 = 7;
+/// Storage image shape in SPIR-V reflection: a draw's fragment stage writes the first level its
+/// `Pass::texture_mip_ranges` pair names (`info_flags::FRAGMENT_STORAGE_WRITES`). A pass neither
+/// samples nor renders into an image its draws store to.
+pub const TEXTURE_SHAPE_STORAGE: u32 = 8;
 
 /// Layout of `PipelineDesc::bindings` (the blob's `[u32]` binding table): the buffer slot of each
 /// uniform block (`NONE`: the shader has none), then the texture count and the custom uniform
@@ -1151,7 +1360,20 @@ pub mod pipeline_binding {
     pub const TEXTURES: usize = 5;
     /// the custom uniform buffer slots follow
     pub const BUFFERS: usize = 6;
+    /// The most custom uniform buffers a pipeline binds: four in `Draw::ubufs`, the rest in its
+    /// `DrawExt::ubufs_extra`.
+    pub const MAX_CUSTOM_BUFFERS: usize = 32;
     pub const NONE: u32 = u32::MAX;
+}
+
+/// How the OS launched this process ([`crate::hal_launch`]).
+pub mod launch {
+    /// The window system has not said yet (macOS until `applicationDidFinishLaunching:`).
+    pub const PENDING: u32 = 0;
+    /// A launch the person sees: the app starts with its UI.
+    pub const NORMAL: u32 = 1;
+    /// A launch for background work alone (`open_flags::BACKGROUND_LAUNCH`).
+    pub const BACKGROUND: u32 = 2;
 }
 
 /// `Lifecycle` event kinds.
@@ -1166,6 +1388,9 @@ pub mod lifecycle {
     pub const FOCUS_LOST: u32 = 7;
     pub const SURFACE_LOST: u32 = 8;
     pub const SURFACE_AVAILABLE: u32 = 9;
+    /// The system ends the session (Windows logoff or shutdown): the app stops now, with no
+    /// quit request to answer or veto.
+    pub const SHUTDOWN: u32 = 10;
 }
 
 /// One range of a grouped buffer read, in request order.
@@ -1281,7 +1506,10 @@ pub mod readback {
     /// headless: this backend has no raster, `pixels` is empty
     pub const NO_RASTER: u32 = 2;
     /// A format that is not 8-bit colour: `pixels` are the texels in the texture's own layout
-    /// (rows of the rect, tightly packed). 8-bit colour comes back as RGBA8 with `OK`.
+    /// (rows of the rect, tightly packed), depth as uploads take it: DEPTH16 a u16 unorm,
+    /// DEPTH32F an f32, DEPTH24_STENCIL8 a u32 of 24-bit unorm depth under the stencil byte,
+    /// DEPTH32F_STENCIL8 its 8-byte texel.
+    /// 8-bit colour comes back as RGBA8 with `OK`.
     pub const NATIVE: u32 = 3;
     /// The GPU could not deliver the pixels (device lost, allocation refused).
     pub const FAILED: u32 = 4;
@@ -1537,7 +1765,8 @@ pub struct Pass {
     pub depth: Id,
     /// per colour attachment, then depth: [`pass_load`]
     pub load: [u8; 5],
-    /// per colour attachment: the clear colour (used when its `load` is CLEAR)
+    /// per colour attachment: the clear colour (used when its `load` is CLEAR). An integer
+    /// format's channels hold the bits of their exact `u32`/`i32` values (`f32::from_bits`).
     pub clear: [[f32; 4]; 4],
     pub clear_depth: f32,
     /// per colour attachment: the cube face / array slice it renders into
@@ -1588,6 +1817,20 @@ pub struct Pass {
     pub color_mip: [u16; 4],
     /// Optional byte range in the arena holding [`DrawExt`] wire records for draws in this pass.
     pub draw_exts: Range,
+    /// Optional byte range in the arena holding one [`PassColorExtra`] wire record: colour
+    /// attachments 4.. of a pass with more than four (`buffers::pass_colors` reads them all).
+    pub color_extra: Range,
+    /// The array slice (cube face) and mip level `depth` renders into (default 0), as a colour
+    /// attachment's `layer` and `color_mip`.
+    pub depth_layer: u32,
+    pub depth_mip: u16,
+    /// Keep multisample attachment contents for a load in a subsequent submit.
+    pub store_samples: u8,
+    /// One pair (offset, length) per draw, pointing to its sampled textures' (base mip,
+    /// mip count) pairs in binding order. Empty ranges and zero counts bind the full image.
+    pub texture_mip_ranges: Range,
+    /// per colour attachment, then depth: [`pass_store`], what is written out at the pass's end
+    pub store: [u8; 5],
 }
 
 impl Pass {
@@ -1603,6 +1846,37 @@ impl Pass {
 }
 
 unsafe impl Plain for Pass {}
+
+/// The most colour attachments a pass renders into: four in [`Pass::color`], the rest in its
+/// [`Pass::color_extra`] record.
+pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+
+/// Colour attachments 4..[`MAX_COLOR_ATTACHMENTS`] of a pass ([`Pass::color_extra`], a 124-byte
+/// `Wire` record), each field as its [`Pass`] namesake.
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PassColorExtra {
+    pub color: [Id; 4],
+    pub load: [u8; 4],
+    pub clear: [[f32; 4]; 4],
+    pub layer: [u32; 4],
+    pub color_mip: [u16; 4],
+}
+
+/// One colour attachment of a pass with its [`Pass`] per-attachment state (`buffers::pass_colors`).
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColorSlot {
+    pub id: Id,
+    /// [`pass_load`]
+    pub load: u8,
+    /// As [`Pass::clear`]: integer formats carry their values' bits.
+    pub clear: [f32; 4],
+    pub layer: u32,
+    pub mip: u16,
+}
 
 /// A draw reads `count` rows from an instance buffer starting at row `off`.
 /// [`Inst::none`] draws `count` instances without a buffer when the pipeline reads no instance inputs;
@@ -1857,6 +2131,15 @@ pub struct PipelineDesc {
     pub render_state: Range,
 }
 
+impl PipelineDesc {
+    /// Every colour attachment's [`format`]: `color_formats`, then `render_state`'s
+    /// `color_formats_extra` (zero without one).
+    pub fn all_color_formats(&self, render_state: Option<&RenderStateDesc>) -> [u32; MAX_COLOR_ATTACHMENTS] {
+        let extra = render_state.map_or([0; MAX_COLOR_ATTACHMENTS - 4], |rs| rs.color_formats_extra);
+        std::array::from_fn(|i| if i < 4 { self.color_formats[i] } else { extra[i - 4] })
+    }
+}
+
 /// `PipelineDesc::flags` bits.
 pub mod pipeline_flags {
     /// precise math (`precise_math: true`): the backend compiles the program without fast
@@ -1879,7 +2162,7 @@ pub mod render_state_flags {
     pub const ALPHA_TO_COVERAGE: u8 = 1 << 4;
 }
 
-/// Extended per-pipeline 3D fixed-function state (`pipeline_flags::EXTENDED_STATE`, 72-byte `Wire`).
+/// Extended per-pipeline 3D fixed-function state (`pipeline_flags::EXTENDED_STATE`, 112-byte `Wire`).
 #[relax_api(plain)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1905,16 +2188,19 @@ pub struct RenderStateDesc {
     pub depth_bias_slope_bits: u32,
     pub depth_bias_clamp_bits: u32,
     /// Per-attachment RGBA write mask (bits 0..3 = R, G, B, A).
-    pub color_write_mask: [u8; 4],
+    pub color_write_mask: [u8; MAX_COLOR_ATTACHMENTS],
     /// Per-attachment blend enable (0 = off, non-zero = on).
-    pub blend_enable: [u8; 4],
+    pub blend_enable: [u8; MAX_COLOR_ATTACHMENTS],
     /// Per-attachment `[src_color, dst_color, op_color, src_alpha, dst_alpha, op_alpha]`.
     /// Factors 0..12: Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst,
     ///   DstAlpha, OneMinusDstAlpha, SrcAlphaSaturated, Constant, OneMinusConstant.
     /// Ops 0..4: Add, Subtract, ReverseSubtract, Min, Max.
-    pub blend_params: [[u8; 6]; 4],
+    pub blend_params: [[u8; 6]; MAX_COLOR_ATTACHMENTS],
+    /// The samples a draw may write (bit i: sample i). Metal has no such pipeline state: there the
+    /// fragment stage writes the mask itself.
     pub sample_mask: u32,
-    pub _pad1: [u32; 2],
+    /// The [`format`]s of colour attachments 4.., past `PipelineDesc::color_formats`.
+    pub color_formats_extra: [u32; MAX_COLOR_ATTACHMENTS - 4],
 }
 
 impl Default for RenderStateDesc {
@@ -1933,11 +2219,11 @@ impl Default for RenderStateDesc {
             depth_bias: 0,
             depth_bias_slope_bits: 0,
             depth_bias_clamp_bits: 0,
-            color_write_mask: [0x0F; 4],
-            blend_enable: [0; 4],
-            blend_params: [[1, 0, 0, 1, 0, 0]; 4],
+            color_write_mask: [0x0F; MAX_COLOR_ATTACHMENTS],
+            blend_enable: [0; MAX_COLOR_ATTACHMENTS],
+            blend_params: [[1, 0, 0, 1, 0, 0]; MAX_COLOR_ATTACHMENTS],
             sample_mask: u32::MAX,
-            _pad1: [0; 2],
+            color_formats_extra: [0; MAX_COLOR_ATTACHMENTS - 4],
         }
     }
 }
@@ -1984,9 +2270,11 @@ pub mod draw_ext_flags {
     pub const HAS_VIEWPORT: u32 = 1 << 2;
     pub const HAS_DEPTH_RANGE: u32 = 1 << 3;
     pub const HAS_BASE_VERTEX: u32 = 1 << 4;
+    /// The draw's passing samples count into `DrawExt::occlusion_query` of `occlusion_set`.
+    pub const HAS_OCCLUSION_QUERY: u32 = 1 << 5;
 }
 
-/// Extended per-draw 3D state stored in the command arena via `Pass::draw_exts` (72-byte `Wire`).
+/// Extended per-draw 3D state stored in the command arena via `Pass::draw_exts` (84-byte `Wire`).
 #[relax_api(plain)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1995,7 +2283,7 @@ pub struct DrawExt {
     pub draw_index: u32,
     /// [`draw_ext_flags`] bits.
     pub flags: u32,
-    /// Extra uniform buffer ids for custom slots 4..8 (`CmdWriter::put_ids` element range).
+    /// Extra uniform buffer ids for custom slots 4.. (`CmdWriter::put_ids` element range).
     pub ubufs_extra: Range,
     /// Dynamic [`HalSamplerDesc`] records in binding order (byte range in arena).
     pub samplers: Range,
@@ -2004,6 +2292,12 @@ pub struct DrawExt {
     pub viewport_override: [f32; 4],
     pub depth_range: [f32; 2],
     pub base_vertex: i32,
+    /// With `HAS_OCCLUSION_QUERY`: the buffer of the pass's occlusion queries (a u64 each; every
+    /// such draw of a pass names the same one) and the query this draw counts into. The draws of
+    /// one query follow one another. A backend without occlusion queries, or a multiview pass,
+    /// leaves the buffer as it is.
+    pub occlusion_set: Id,
+    pub occlusion_query: u32,
 }
 
 impl Default for DrawExt {
@@ -2018,6 +2312,8 @@ impl Default for DrawExt {
             viewport_override: [0.0; 4],
             depth_range: [0.0, 1.0],
             base_vertex: 0,
+            occlusion_set: Id::NONE,
+            occlusion_query: 0,
         }
     }
 }

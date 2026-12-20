@@ -1,7 +1,15 @@
+import { WebGpuDriver } from "./web_gpu.js"; // registers WasmWebBrowser.webgpu_driver_factory
 import {
   WasmWebBrowser,
   makepad_compute_webgl_size,
   makepad_device_pixel_ratio,
+  MAKEPAD_GPU_HUNG_FRAME_MS,
+  MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT,
+  makepad_create_gpu_watchdog,
+  makepad_gpu_ledger_frame,
+  makepad_gpu_ledger_stats,
+  makepad_gpu_watchdog_complete,
+  makepad_page_console,
 } from "./web.js";
 
 const UBO_BINDING_PASS = 0;
@@ -25,14 +33,18 @@ const MAKEPAD_WEBGL_MAX_ATTRIB_STRIDE = 255;
 // shader emitter's INSTANCE_WORD_ROW_SHIFT addresses the same row and layer.
 const MAKEPAD_INSTANCE_WORD_ROW = 2048;
 const MAKEPAD_INSTANCE_WINDOW_WORDS = MAKEPAD_INSTANCE_WORD_ROW * MAKEPAD_INSTANCE_WORD_ROW;
+// One bufferSubData carries a slab's run of region writes across alignment
+// padding of up to this many bytes (a stride change rounds the next region up
+// to a whole record). A run is copied through a scratch buffer of at most
+// MAKEPAD_INSTANCE_RUN_BYTES; a longer run continues in the next call.
+const MAKEPAD_INSTANCE_RUN_GAP = 4096;
+const MAKEPAD_INSTANCE_RUN_BYTES = 256 * 1024;
 // No byte or triangle caps of the runtime's own (GPU-SAFETY.md): sizes are
 // bounded by the device's reported limits and by the wasm memory a slice
 // must lie in; a driver that cannot allocate says so (GL_OUT_OF_MEMORY,
 // checked where textures and buffers are allocated).
 const MAKEPAD_WEBGL_MAX_SUBMISSION_REPORTS = 64;
-// @section video-playback
 const MAKEPAD_WEBGL_VIDEO_UPLOAD_FORMAT = "video-rgba8";
-// @end video-playback
 // With checks on (see gl_checks), an allocation's GL error is read at the
 // latest this long after it: getError waits for the GPU process, so it runs
 // when no earlier frame is still on the GPU, else at most this often.
@@ -84,18 +96,21 @@ function makepad_instance_region_valid(region) {
   return makepad_is_u32(region?.index) && makepad_is_u32(region.gen);
 }
 
-// Source offsets for PIXEL_UNPACK_BUFFER are in bytes, texture coordinates in words.
-// Words [first, end) of the bound slab's unpack buffer into its array texture:
-// per layer they cross, a partial head row, whole rows and a partial tail row.
-// Pixel-unpack state is assumed at its defaults (UNPACK_ROW_LENGTH,
+// Slab words [first, end) into the slab's array texture: per layer they cross, a
+// partial head row, whole rows and a partial tail row. The words come from the
+// bound slab's PIXEL_UNPACK_BUFFER (source offsets in bytes) or, given `words`,
+// from that Uint32Array starting at element `from`. Texture coordinates are in
+// words. Pixel-unpack state is assumed at its defaults (UNPACK_ROW_LENGTH,
 // UNPACK_IMAGE_HEIGHT and UNPACK_SKIP_* 0): any other uploader that changes it
 // restores it.
-function makepad_copy_instance_words(gl, first, end) {
+function makepad_copy_instance_words(gl, first, end, words = null, from = 0) {
   const row = MAKEPAD_INSTANCE_WORD_ROW;
+  const start = first;
   const put = (word, w, h) => {
     const at = word % MAKEPAD_INSTANCE_WINDOW_WORDS;
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, at % row, Math.floor(at / row), Math.floor(word / MAKEPAD_INSTANCE_WINDOW_WORDS),
-      w, h, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, word * 4);
+    const x = at % row, y = Math.floor(at / row), layer = Math.floor(word / MAKEPAD_INSTANCE_WINDOW_WORDS);
+    if (words) gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, x, y, layer, w, h, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, words, from + word - start);
+    else gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, x, y, layer, w, h, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, word * 4);
   };
   while (first < end) {
     const stop = Math.min(end, (Math.floor(first / MAKEPAD_INSTANCE_WINDOW_WORDS) + 1) * MAKEPAD_INSTANCE_WINDOW_WORDS);
@@ -152,8 +167,66 @@ function makepad_webgl_attrib_pointer(gl, attr, byte_offset) {
   }
 }
 
+// The [rows, columns] of each GL uniform type a block can hold (a vector is one
+// column). Bools are absent: Metal's take one byte, std140's four.
+const MAKEPAD_UNIFORM_SHAPES = new Map([
+  [0x1406, [1, 1]], [0x8b50, [2, 1]], [0x8b51, [3, 1]], [0x8b52, [4, 1]],
+  [0x1404, [1, 1]], [0x8b53, [2, 1]], [0x8b54, [3, 1]], [0x8b55, [4, 1]],
+  [0x1405, [1, 1]], [0x8dc6, [2, 1]], [0x8dc7, [3, 1]], [0x8dc8, [4, 1]],
+  [0x8b5a, [2, 2]], [0x8b5b, [3, 3]], [0x8b5c, [4, 4]],
+  [0x8b65, [3, 2]], [0x8b66, [4, 2]], [0x8b67, [2, 3]],
+  [0x8b68, [4, 3]], [0x8b69, [2, 4]], [0x8b6a, [3, 4]],
+]);
+
+// Whether a std140 block puts a member where Metal's own layout cannot: inside
+// the sixteen bytes a three-component vector takes there (std140 packs a scalar
+// into a vec3's last lane), or at an array or matrix-column stride other than
+// the element's Metal size (std140 rounds scalars, two-component vectors and
+// their columns up to sixteen bytes). Gaps are fine: Metal pads to an offset.
+// The members are getActiveUniforms' parallel arrays of type, offset, array
+// size, array stride and matrix stride; an unknown type counts as misplaced.
+function makepad_std140_metal_repacked(types, offsets, sizes, array_strides, matrix_strides) {
+  const order = Array.from(types, (_, i) => i).sort((a, b) => offsets[a] - offsets[b]);
+  let end = 0;
+  for (const i of order) {
+    const shape = MAKEPAD_UNIFORM_SHAPES.get(types[i]);
+    if (!shape) return true;
+    const [rows, columns] = shape;
+    const column = rows === 1 ? 4 : rows === 2 ? 8 : 16;
+    const element = column * columns;
+    if (offsets[i] < Math.ceil(end / column) * column) return true;
+    if (columns > 1 && matrix_strides[i] !== column) return true;
+    if (sizes[i] > 1 && array_strides[i] !== element) return true;
+    end = offsets[i] + element * Math.max(1, sizes[i]);
+  }
+  return false;
+}
+
 function makepad_swap_red_blue(value) {
   return ((value & 0xff) << 16) | (value & 0xff00ff00) | ((value >>> 16) & 0xff);
+}
+
+// RENDERER values browsers report instead of the GPU's name.
+export function makepad_gpu_name_is_masked(renderer) {
+  return /^(|unknown|webkit webgl|webgl|webgl 2\.0|mozilla)$/i.test(String(renderer ?? "").trim());
+}
+
+// The GPU as a WebGL2 context names it: `{ vendor, renderer, unmasked_gpu }`. Firefox reports
+// the real (sanitized) GPU through RENDERER and warns that WEBGL_debug_renderer_info is
+// deprecated, so the extension is only asked for when RENDERER is a placeholder (Chrome,
+// Safari); Safari's bare "Apple GPU" names no chip, so it counts as masked too.
+export function makepad_webgl_gpu_identity(gl) {
+  let vendor = gl.getParameter(gl.VENDOR) || "unknown";
+  let renderer = gl.getParameter(gl.RENDERER) || "unknown";
+  if (makepad_gpu_name_is_masked(renderer)) {
+    const debug_info = gl.getExtension("WEBGL_debug_renderer_info");
+    if (debug_info) {
+      vendor = gl.getParameter(debug_info.UNMASKED_VENDOR_WEBGL);
+      renderer = gl.getParameter(debug_info.UNMASKED_RENDERER_WEBGL);
+    }
+  }
+  const unmasked_gpu = !makepad_gpu_name_is_masked(renderer) && !/^apple gpu$/i.test(String(renderer).trim());
+  return { vendor, renderer, unmasked_gpu };
 }
 
 export function makepad_query_webgl_limits(gl) {
@@ -172,6 +245,7 @@ export function makepad_query_webgl_limits(gl) {
   const max_viewport_height = makepad_webgl_limit(viewport && viewport[1]);
   return {
     max_texture_size,
+    max_renderbuffer_size,
     max_cube_map_texture_size,
     max_vertex_texture_units: gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS),
     max_fragment_texture_units: gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS),
@@ -218,17 +292,216 @@ export function makepad_render_target_size(width, height, limits) {
   };
 }
 
+// The WebGL2 driver (web.js `this.gpu`, the driver contract there) over the page's context: the
+// page (WasmWebGL) holds the context, its tables and the state below, as it always has.
+export class WebGl2Driver {
+  constructor(page) {
+    this.page = page;
+    this.backend = "webgl2";
+  }
+
+  get gpu_info() {
+    return this.page.gpu_info;
+  }
+
+  get context_lost() {
+    return !!this.page.webgl_context_lost;
+  }
+
+  is_context_lost() {
+    const page = this.page;
+    if (page.webgl_context_lost) return true;
+    try {
+      return !!(page.gl && typeof page.gl.isContextLost === "function" && page.gl.isContextLost());
+    } catch (_query_error) {
+      return false;
+    }
+  }
+
+  on_context_lost() {
+    this.page.handle_webgl_context_lost();
+  }
+
+  on_canvas_resized(width, height) {
+    const page = this.page;
+    if (page.gl && !page.webgl_context_lost) {
+      page.gl.viewport(0, 0, width, height);
+    }
+  }
+
+  // GL takes each command as it comes: nothing opens or closes around a batch.
+  on_pump_begin() {}
+  on_pump_end() {}
+
+  // Polls the frames in flight by their fences; true while too many are.
+  watchdog_hold() {
+    const page = this.page;
+    const gl = page.gl;
+    if (!gl || page.webgl_context_lost || typeof gl.fenceSync !== "function") {
+      return false;
+    }
+    if (!page.gpu_watchdog) {
+      page.gpu_watchdog = makepad_create_gpu_watchdog();
+    }
+    const watchdog = page.gpu_watchdog;
+    const now = performance.now();
+    // A frame's latency is what was SEEN: the last poll that found it
+    // still running, minus its submission. An idle page (no animation
+    // frames for a while) therefore never reads as a slow GPU.
+    while (watchdog.in_flight.length > 0) {
+      const frame = watchdog.in_flight[0];
+      const signalled = gl.getSyncParameter(frame.sync, gl.SYNC_STATUS) === gl.SIGNALED;
+      if (!signalled) {
+        for (const queued of watchdog.in_flight) {
+          queued.seen_running = now;
+        }
+        break;
+      }
+      watchdog.in_flight.shift();
+      gl.deleteSync(frame.sync);
+      const latency = frame.seen_running > 0 ? frame.seen_running - frame.submitted : 0;
+      if (makepad_gpu_watchdog_complete(watchdog, latency)) {
+        makepad_page_console.error(`makepad: a GPU frame ran ${Math.round(latency)} ms, over the ${MAKEPAD_GPU_HUNG_FRAME_MS} ms that keeps clear of the operating systems' GPU reset`);
+      }
+    }
+    if (watchdog.in_flight.length >= MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT) {
+      watchdog.held_frames += 1;
+      return true;
+    }
+    return false;
+  }
+
+  watchdog_submit() {
+    const page = this.page;
+    const gl = page.gl;
+    const watchdog = page.gpu_watchdog;
+    if (!gl || page.webgl_context_lost) {
+      return;
+    }
+    if (!watchdog) {
+      // No fences: nothing says when the GPU is idle.
+      page.check_allocations(true, false);
+      return;
+    }
+    const now = performance.now();
+    // getError waits for the GPU process, which behind a busy GPU is a
+    // 25-100 ms stall of this thread: with checks on (gl_checks, never
+    // in a shipped page) the frame's allocations are checked (see
+    // check_allocations) and the driver's own allocation failure read
+    // (at most once a second) only while no earlier frame is still on
+    // the GPU.
+    const idle = watchdog.in_flight.length === 0;
+    let error = page.check_allocations(false, idle);
+    if (page.gpu_ledger) {
+      if (page.gl_checks && !error && idle && !(now - (page.gpu_ledger_error_checked || 0) < 1000)) {
+        page.gpu_ledger_error_checked = now;
+        error = gl.getError();
+      }
+      makepad_gpu_ledger_frame(page.gpu_ledger, now, error, gl.OUT_OF_MEMORY, (message) => makepad_page_console.error(message));
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (sync) {
+      gl.flush();
+      watchdog.in_flight.push({ sync, submitted: now, seen_running: 0 });
+    }
+  }
+
+  ledger_stats() {
+    return this.page.gpu_ledger ? makepad_gpu_ledger_stats(this.page.gpu_ledger) : null;
+  }
+
+  // A restored context has no timer queries (the extension is enabled again on first use).
+  forget_lost_gpu_state() {
+    this.page.gpu_timer_ext = undefined;
+    this.page.gpu_timer_pending = [];
+  }
+
+  // Frame GPU time: one TIME_ELAPSED query around each animation frame's GL
+  // work, read when the GPU has it (a few frames later). Browsers without
+  // EXT_disjoint_timer_query_webgl2 (Safari, Firefox by default) report nothing.
+  timer_reset() {
+    const page = this.page;
+    if (!page.gpu_timer_ext) return;
+    if (!page.webgl_context_lost) {
+      for (const { query } of page.gpu_timer_pending) page.gl.deleteQuery(query);
+    }
+    page.gpu_timer_pending = [];
+    page.to_wasm.ToWasmGpuFrameTimes({ starts: [], times: [] });
+  }
+
+  timer_begin() {
+    const page = this.page;
+    const gl = page.gl;
+    if (!page.gpu_timer_on || !gl || page.webgl_context_lost || page.lifecycle_is_visible === false) {
+      return null;
+    }
+    if (page.gpu_timer_ext === undefined) {
+      page.gpu_timer_ext = gl.getExtension("EXT_disjoint_timer_query_webgl2") || null;
+      page.gpu_timer_pending = [];
+    }
+    if (!page.gpu_timer_ext || page.gpu_timer_pending.length >= 4) {
+      return null;
+    }
+    const query = gl.createQuery();
+    if (!query) return null;
+    gl.beginQuery(page.gpu_timer_ext.TIME_ELAPSED_EXT, query);
+    return { query, start: performance.now(), pending: page.gpu_timer_pending };
+  }
+
+  timer_end(entry) {
+    const page = this.page;
+    if (!entry || page.webgl_context_lost) {
+      return;
+    }
+    page.gl.endQuery(page.gpu_timer_ext.TIME_ELAPSED_EXT);
+    if (entry.pending === page.gpu_timer_pending) page.gpu_timer_pending.push(entry);
+    else page.gl.deleteQuery(entry.query);
+  }
+
+  timer_poll(in_a_row) {
+    const page = this.page;
+    const gl = page.gl;
+    const pending = page.gpu_timer_pending;
+    if (!page.gpu_timer_on || !page.gpu_timer_ext || page.webgl_context_lost) return;
+    // A new animation chain must not consume results from before idle.
+    if (!in_a_row) {
+      this.timer_reset();
+      return;
+    }
+    if (!pending.length) return;
+    const starts = [];
+    const times = [];
+    while (pending.length > 0 && gl.getQueryParameter(pending[0].query, gl.QUERY_RESULT_AVAILABLE)) {
+      const entry = pending.shift();
+      const ns = gl.getQueryParameter(entry.query, gl.QUERY_RESULT);
+      gl.deleteQuery(entry.query);
+      if (Number.isFinite(ns) && ns > 0) {
+        starts.push(entry.start);
+        times.push(ns / 1e6);
+      }
+    }
+    // A disjoint invalidates every outstanding query, even those not ready yet.
+    if (gl.getParameter(page.gpu_timer_ext.GPU_DISJOINT_EXT)) {
+      this.timer_reset();
+    } else if (starts.length > 0) {
+      page.to_wasm.ToWasmGpuFrameTimes({ starts, times });
+    }
+  }
+}
+
 export class WasmWebGL extends WasmWebBrowser {
   constructor(wasm, dispatch, canvas, options) {
     super(wasm, dispatch, canvas, options);
     if (wasm === undefined) {
       return;
     }
+    this.webgl_context_lost = false;
     this.uniform_stream_buf = null;
     this.zero_uniform_buf = null;
     this.uniform_stream_len = 0;
     this.uniform_stream_ptr = 0;
     this.bound_ubo = [];
+    this.uniform_copies = [];
     this.xr_pass_uniform_buf = null;
     this.xr_pass_words = null;
     this.draw_shaders = [];
@@ -267,9 +540,31 @@ export class WasmWebGL extends WasmWebBrowser {
     // @end video-playback
     this.pending_render_texture_captures = new Set();
     this.bgra_upload_scratch = new Uint32Array(0);
-    if (this.init_webgl_context()) {
-      this.load_deps();
+    // The GPU starts in load_deps (init_gpu): WebGL2 unless the page draws with WebGPU.
+    this.load_deps();
+  }
+
+  create_webgl2_driver() {
+    return this.init_webgl_context() ? this.gpu : null;
+  }
+
+  // A WebGPU page (WebGpuDriver) follows the device pixel ratio too: init_webgl_context
+  // binds it for WebGL2. Its adapter keeps the GPU's name to itself in Chrome, so a scratch
+  // WebGL2 context names it (the app ranks its quality tier by it) and is let go.
+  async init_gpu() {
+    const gpu = await super.init_gpu();
+    if (gpu && gpu.backend === "webgpu") {
+      this.bind_device_pixel_ratio_change();
+      if (typeof gpu.identify === "function" && typeof document !== "undefined") {
+        const gl = document.createElement("canvas").getContext("webgl2");
+        if (gl) {
+          gpu.identify(makepad_webgl_gpu_identity(gl));
+          const lose = gl.getExtension("WEBGL_lose_context");
+          if (lose) lose.loseContext();
+        }
+      }
     }
+    return gpu;
   }
 
   // webGL API
@@ -449,7 +744,7 @@ export class WasmWebGL extends WasmWebBrowser {
   FromWasmXrStopPresenting() {}
   // @end xr
 
-  get_uniform_block_binding(program, name, binding, block_sizes) {
+  get_uniform_block_binding(program, name, binding, block_sizes, metal_repacked) {
     const gl = this.gl;
     const index = gl.getUniformBlockIndex(program, name);
     if (index === gl.INVALID_INDEX) return null;
@@ -460,8 +755,21 @@ export class WasmWebGL extends WasmWebBrowser {
     gl.uniformBlockBinding(program, index, binding);
     if (block_sizes && typeof gl.getActiveUniformBlockParameter === "function") {
       block_sizes[binding] = gl.getActiveUniformBlockParameter(program, index, gl.UNIFORM_BLOCK_DATA_SIZE) || 0;
+      if (metal_repacked) metal_repacked[binding] = this.uniform_block_metal_repacked(program, index);
     }
     return binding;
+  }
+
+  // See makepad_std140_metal_repacked.
+  uniform_block_metal_repacked(program, index) {
+    const gl = this.gl;
+    if (typeof gl.getActiveUniforms !== "function") return false;
+    const indices = gl.getActiveUniformBlockParameter(program, index, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES);
+    if (!indices || indices.length === 0) return false;
+    const list = Array.from(indices);
+    const field = pname => gl.getActiveUniforms(program, list, pname);
+    return makepad_std140_metal_repacked(field(gl.UNIFORM_TYPE), field(gl.UNIFORM_OFFSET),
+      field(gl.UNIFORM_SIZE), field(gl.UNIFORM_ARRAY_STRIDE), field(gl.UNIFORM_MATRIX_STRIDE));
   }
 
   FromWasmUploadUniformStream({ data }) {
@@ -483,12 +791,16 @@ export class WasmWebGL extends WasmWebBrowser {
     // where the stream sits in wasm memory: a view is made at use, as memory may grow meanwhile
     this.uniform_stream_ptr = data.ptr;
     this.uniform_stream_len = data.len;
+    this.uniform_stream_serial = (this.uniform_stream_serial || 0) + 1;
   }
 
   upload_uniform_buffer_data(gl, gl_buf, data, usage = gl.DYNAMIC_DRAW) {
     if (!gl_buf || !data) return;
     gl.bindBuffer(gl.UNIFORM_BUFFER, gl_buf);
     if (data.byteLength <= gl_buf._capacity) {
+      // A stream buffer is rewritten every frame: orphaning the old storage
+      // keeps the upload from waiting on draws still reading it.
+      if (usage === gl.STREAM_DRAW) gl.bufferData(gl.UNIFORM_BUFFER, gl_buf._capacity, gl.STREAM_DRAW);
       gl.bufferSubData(gl.UNIFORM_BUFFER, 0, data);
     } else {
       gl.bufferData(gl.UNIFORM_BUFFER, data, usage);
@@ -570,7 +882,36 @@ export class WasmWebGL extends WasmWebBrowser {
     const max_block = this.effective_max_uniform_block();
     const stride = Math.min(Math.ceil(Math.max(range.len, 16) / align) * align, max_block);
     const len = Math.min(stride, this.uniform_stream_len - range.off);
+    if (shader.metal_repacked?.[binding]) {
+      this.bind_uniform_copy(gl, binding, range.off, len);
+      return;
+    }
     this.bind_uniform_block(gl, binding, this.uniform_stream_buf, range.off, len);
+  }
+
+  // A block Metal cannot lay out as std140 does (makepad_std140_metal_repacked)
+  // is bound from a buffer holding its bytes alone. ANGLE on Metal repacks such
+  // a block at each draw from the bound offset to the END of the bound buffer:
+  // bound inside the frame's uniform stream, every draw repacked up to the whole
+  // stream (a megabyte, 10-20 ms of the GPU process per frame in Rift Riot).
+  bind_uniform_copy(gl, binding, off, len) {
+    const copies = this.uniform_copies || (this.uniform_copies = []);
+    let copy = copies[binding];
+    if (!copy) {
+      const buf = gl.createBuffer();
+      if (!buf) throw new Error("uniform copy buffer allocation failed");
+      copy = copies[binding] = { buf, off: -1, len: 0, stream: 0 };
+    }
+    if (copy.off !== off || copy.len !== len || copy.stream !== this.uniform_stream_serial) {
+      gl.bindBuffer(gl.UNIFORM_BUFFER, copy.buf);
+      // A new store each time: the draws already queued keep the bytes they were given.
+      gl.bufferData(gl.UNIFORM_BUFFER, new Uint8Array(this.memory.buffer, this.uniform_stream_ptr + off, len), gl.STREAM_DRAW);
+      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+      copy.off = off;
+      copy.len = len;
+      copy.stream = this.uniform_stream_serial;
+    }
+    this.bind_uniform_block(gl, binding, copy.buf);
   }
 
   // With checks on (gl_checks), allocations are checked for a GL error
@@ -1005,12 +1346,12 @@ export class WasmWebGL extends WasmWebBrowser {
     };
   }
 
-  make_texture_source_view(admission, Type) {
+  make_texture_source_view(admission, Type, length = admission.required_elements) {
     try {
       return new Type(
         admission.memory,
         admission.args.data.ptr,
-        admission.required_elements,
+        length,
       );
     } catch (error) {
       return this.reject_texture_upload(
@@ -1034,14 +1375,25 @@ export class WasmWebGL extends WasmWebBrowser {
   }
 
   make_bgra_upload_view(admission) {
-    const source = this.make_texture_source_view(admission, Uint32Array);
+    // Each array layer starts with its full image followed by its smaller mips.
+    // Skip those mips while swizzling, keeping the upload contiguous at level 0.
+    const length = admission.options.array ? admission.args.data.len : admission.required_elements;
+    const stride = length / admission.options.faces;
+    if (!Number.isSafeInteger(stride)) {
+      return this.reject_texture_upload(admission.args, "invalid-stride", "array layers must have equal texel counts");
+    }
+    const source = this.make_texture_source_view(admission, Uint32Array, length);
     if (!source) {
       return null;
     }
     try {
       const converted = this.get_bgra_upload_scratch(admission.required_elements);
-      for (let i = 0; i < admission.required_elements; i++) {
-        converted[i] = makepad_swap_red_blue(source[i]);
+      let out = 0;
+      for (let layer = 0; layer < admission.options.faces; layer++) {
+        const start = layer * stride;
+        for (let i = 0; i < admission.face_texels; i++) {
+          converted[out++] = makepad_swap_red_blue(source[start + i]);
+        }
       }
       return new Uint8Array(
         converted.buffer,
@@ -1066,16 +1418,17 @@ export class WasmWebGL extends WasmWebBrowser {
     return gl.TEXTURE_2D;
   }
 
-  // All current mutable uploads supply level zero, including images with CPU-side mips.
+  // Mutable uploads supply level zero; a mip texture gets its chain from
+  // generateMipmap, anything else keeps a single level.
   set_texture_storage_info(target, texture, filterable, levels = 1) {
     this.gl.texParameteri(target, this.gl.TEXTURE_MAX_LEVEL, levels - 1);
     texture._filterable = !!filterable;
   }
 
-  configure_texture_parameters(gl, target, nearest, cube) {
+  configure_texture_parameters(gl, target, nearest, cube, mipmapped = false) {
     const filter = nearest ? gl.NEAREST : gl.LINEAR;
     gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
-    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, mipmapped ? gl.LINEAR_MIPMAP_LINEAR : filter);
     gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     if (cube) {
@@ -1111,7 +1464,7 @@ export class WasmWebGL extends WasmWebBrowser {
         throw new Error("WebGL sampler fallback allocation returned null");
       }
       const cube = target === gl.TEXTURE_CUBE_MAP;
-      gl.bindTexture(target, texture);
+      this.bind_texture(target, texture);
       this.set_texture_storage_info(target, texture, !shadow);
       texture._depth = shadow;
       this.configure_texture_parameters(gl, target, false, cube);
@@ -1163,7 +1516,7 @@ export class WasmWebGL extends WasmWebBrowser {
       failures.add(key);
       if (texture) {
         try {
-          gl.deleteTexture(texture);
+          this.delete_texture(texture);
         } catch (_delete_error) {
         }
       }
@@ -1232,23 +1585,27 @@ export class WasmWebGL extends WasmWebBrowser {
     }
     texture._render_target_valid = false;
     try {
-      gl.bindTexture(target, texture);
-      this.set_texture_storage_info(target, texture, upload_format !== "rgba32f" || this.float_linear);
+      this.bind_texture(target, texture);
+      const mipmapped = !!admission.options.mipmaps;
+      const levels = mipmapped ? Math.floor(Math.log2(Math.max(args.width, args.height))) + 1 : 1;
+      this.set_texture_storage_info(target, texture, upload_format !== "rgba32f" || this.float_linear, levels);
       if (allocation_changed) {
         this.configure_texture_parameters(
           gl,
           target,
           admission.options.nearest,
           admission.options.faces === 6 && !admission.options.array,
+          mipmapped,
         );
       }
       upload(gl, target, allocation_changed, source, admission);
+      if (mipmapped) gl.generateMipmap(target);
       if (allocation_changed) {
         this.defer_allocation_check((allocation_error) => {
           const current = this.textures[args.texture_id] === texture;
           if (created && current) {
             try {
-              gl.deleteTexture(texture);
+              this.delete_texture(texture);
             } catch (_delete_error) {
             }
             this.textures[args.texture_id] = undefined;
@@ -1262,7 +1619,7 @@ export class WasmWebGL extends WasmWebBrowser {
     } catch (error) {
       if (created) {
         try {
-          gl.deleteTexture(texture);
+          this.delete_texture(texture);
         } catch (_delete_error) {
         }
       }
@@ -1291,7 +1648,7 @@ export class WasmWebGL extends WasmWebBrowser {
       // deleting it prevents an attached FBO from retaining stale storage.
       this.invalidate_texture_dependencies(old_texture);
       try {
-        gl.deleteTexture(old_texture);
+        this.delete_texture(old_texture);
       } catch (error) {
         this.report_texture_upload_once(
           "delete-replaced-texture",
@@ -1649,7 +2006,7 @@ export class WasmWebGL extends WasmWebBrowser {
     if (shader.vsh) gl.deleteShader(shader.vsh);
     if (shader.fsh) gl.deleteShader(shader.fsh);
     for (const binding of shader.texture_locs || []) {
-      if (binding.sampler) gl.deleteSampler(binding.sampler);
+      if (binding.sampler) this.delete_sampler(binding.sampler);
     }
     if (shader.program) gl.deleteProgram(shader.program);
     for (const entry of shader.custom_uniform_buffers || []) {
@@ -1727,6 +2084,7 @@ export class WasmWebGL extends WasmWebBrowser {
     if (inst_data_unit !== null) gl.uniform1i(inst_data_loc, inst_data_unit);
 
     const block_sizes = [0, 0, 0, 0, 0];
+    const metal_repacked = [false, false, false, false, false];
     const finished_shader = {
       shader_id: shader.shader_id,
       shader_name: shader.shader_name,
@@ -1759,27 +2117,28 @@ export class WasmWebGL extends WasmWebBrowser {
       inst_base_loc: gl.getUniformLocation(shader.program, "mp_inst_base"),
       pass_uniforms_binding: this.get_uniform_block_binding(
         shader.program,
-        "passUniforms", UBO_BINDING_PASS, block_sizes,
+        "passUniforms", UBO_BINDING_PASS, block_sizes, metal_repacked,
       ),
       draw_list_uniforms_binding: this.get_uniform_block_binding(
         shader.program,
-        "draw_listUniforms", UBO_BINDING_DRAW_LIST, block_sizes,
+        "draw_listUniforms", UBO_BINDING_DRAW_LIST, block_sizes, metal_repacked,
       ),
       draw_call_uniforms_binding: this.get_uniform_block_binding(
         shader.program,
-        "draw_callUniforms", UBO_BINDING_DRAW_CALL, block_sizes,
+        "draw_callUniforms", UBO_BINDING_DRAW_CALL, block_sizes, metal_repacked,
       ),
       user_uniforms_binding: this.get_uniform_block_binding(
         shader.program,
-        "userUniforms", UBO_BINDING_USER, block_sizes,
+        "userUniforms", UBO_BINDING_USER, block_sizes, metal_repacked,
       ),
       live_uniforms_binding: this.get_uniform_block_binding(
         shader.program,
-        "liveUniforms", UBO_BINDING_LIVE, block_sizes,
+        "liveUniforms", UBO_BINDING_LIVE, block_sizes, metal_repacked,
       ),
       clip_y_flip_loc: gl.getUniformLocation(shader.program, "mp_clip_y_flip"),
       frag_y_loc: gl.getUniformLocation(shader.program, "mp_frag_y"),
       block_sizes,
+      metal_repacked,
       texture_locs: texture_locs,
       geometry_slots: shader.geometry_slots,
       instance_slots: shader.instance_slots,
@@ -2089,8 +2448,8 @@ export class WasmWebGL extends WasmWebBrowser {
     }
     const slab = {
       slab_slot: args.slab_slot, backing_generation: args.backing_generation,
-      capacity_bytes: args.capacity_bytes, written_end: 0, valid: false, gl_buf: null,
-      regions: new Map(), dirty: new Map(), mirror: null, mirror_failed: false,
+      capacity_bytes: args.capacity_bytes, written_end: 0, batch_end: 0, valid: false, gl_buf: null,
+      regions: new Map(), writes: [], mirror: null, mirror_failed: false,
     };
     this.instance_slabs.set(slab.slab_slot, slab);
     const fail = (reason) => {
@@ -2143,30 +2502,121 @@ export class WasmWebGL extends WasmWebBrowser {
     for (const part of parts) {
       const checked = this.validate_wasm_slice(part, 1, true, "instance region part");
       if (!checked.ok) { fail(checked.reason); return; }
+      if (part.ptr % 4 || part.len % 4) { fail("instance region part is not whole words"); return; }
       size += checked.byte_length;
       if (size > byte_len) break;
     }
     if (size !== byte_len) { fail("instance region parts do not fill the destination"); return; }
+    // Keep one run per backing. Writes to a slab in one batch come in the order
+    // of their bump allocation (instance_store.rs), so the bytes between two
+    // of them are alignment padding no region holds, unless an earlier run of
+    // this batch reached past them. Young and old slabs' writes interleave.
+    if (byte_len) {
+      const last = slab.writes.at(-1);
+      if (last) {
+        const run_end = last.byte_off + last.byte_len;
+        const gap = byte_off - run_end;
+        if (gap < 0 || gap > MAKEPAD_INSTANCE_RUN_GAP || (gap > 0 && run_end < slab.batch_end) ||
+            end - slab.writes[0].byte_off > MAKEPAD_INSTANCE_RUN_BYTES) {
+          this.flush_instance_run(slab);
+        }
+      } else {
+        if (!this.pending_instance_slabs) this.pending_instance_slabs = new Set();
+        this.pending_instance_slabs.add(slab);
+      }
+      slab.writes.push(args);
+    }
+    slab.regions.set(region.index, { gen: region.gen, byte_off, byte_len });
+  }
+
+  // The source slices are borrowed only until this repaint's pre-pass flush.
+  FromWasmFlushInstanceUploads() {
+    if (!this.pending_instance_slabs) return;
+    for (const slab of this.pending_instance_slabs) {
+      this.flush_instance_run(slab);
+      slab.batch_end = 0;
+    }
+    this.pending_instance_slabs.clear();
+  }
+
+  flush_instance_run(slab) {
+    const writes = slab.writes;
+    const start = writes[0].byte_off;
+    const last = writes.at(-1);
+    const end = last.byte_off + last.byte_len;
+    slab.batch_end = Math.max(slab.batch_end, end);
     try {
       const gl = this.gl;
       const bytes = new Uint8Array(this.memory.buffer);
       gl.bindBuffer(gl.ARRAY_BUFFER, slab.gl_buf);
-      let offset = byte_off;
-      for (const part of parts) {
-        // The WebGL2 overload reads directly from Wasm. A zero length means
-        // "to the end of the view" to GL, so omit empty segments.
-        if (part.len) gl.bufferSubData(gl.ARRAY_BUFFER, offset, bytes, part.ptr, part.len);
-        offset += part.len;
+      if (writes.length === 1) {
+        // Keep single regions (including large publications) zero-copy.
+        // A zero length means "to the end of the view" to GL.
+        let offset = start;
+        for (const { ptr, len } of last.parts) {
+          if (len) gl.bufferSubData(gl.ARRAY_BUFFER, offset, bytes, ptr, len);
+          offset += len;
+        }
+      } else {
+        const size = end - start;
+        if (!this.instance_scratch || this.instance_scratch.length < size) {
+          this.instance_scratch = new Uint8Array(2 ** Math.ceil(Math.log2(size)));
+        }
+        // Padding between regions goes up as zeros.
+        let offset = 0;
+        for (const write of writes) {
+          const at = write.byte_off - start;
+          if (at > offset) this.instance_scratch.fill(0, offset, at);
+          offset = at;
+          for (const { ptr, len } of write.parts) {
+            this.instance_scratch.set(bytes.subarray(ptr, ptr + len), offset);
+            offset += len;
+          }
+        }
+        gl.bufferSubData(gl.ARRAY_BUFFER, start, this.instance_scratch, 0, size);
       }
     } catch (error) {
-      fail(`instance region write failed: ${error.message || error}`);
+      for (const { region } of writes) {
+        if (slab.regions.get(region.index)?.gen === region.gen) slab.regions.delete(region.index);
+        this.report_instance_upload_failed(slab, INSTANCE_FAILURE_REGION, `instance region write failed: ${error.message || error}`, region);
+      }
+      writes.length = 0;
       return;
     }
-    const written = { gen: region.gen, byte_off, byte_len };
-    slab.regions.set(region.index, written);
-    if (!byte_len || slab.mirror_failed) return;
     slab.written_end = Math.max(slab.written_end, end);
-    if (slab.mirror && byte_len > (slab.dirty.get(byte_off)?.byte_len || 0)) slab.dirty.set(byte_off, written);
+    for (const { byte_off, parts } of writes) {
+      if (!slab.mirror) break;
+      this.write_instance_mirror(slab, byte_off, parts);
+    }
+    writes.length = 0;
+  }
+
+  // A sampled slab's texture takes a region's words from Wasm as they are written,
+  // ahead of the passes that read them. Copied from the slab buffer at each draw
+  // instead, every sampling draw would make the browser end its render pass for
+  // the copy.
+  write_instance_mirror(slab, byte_off, parts) {
+    const gl = this.gl;
+    try {
+      const words = new Uint32Array(this.memory.buffer);
+      this.bind_texture(gl.TEXTURE_2D_ARRAY, slab.mirror);
+      let word = byte_off / 4;
+      for (const part of parts) {
+        const count = part.len / 4;
+        if (count) makepad_copy_instance_words(gl, word, word + count, words, part.ptr / 4);
+        word += count;
+      }
+    } catch (error) {
+      this.fail_instance_mirror(slab, `instance slab mirror upload failed: ${error.message || error}`);
+    }
+  }
+
+  fail_instance_mirror(slab, reason) {
+    if (this.instance_slabs.get(slab.slab_slot) !== slab || slab.mirror_failed) return;
+    slab.mirror_failed = true;
+    if (slab.mirror) this.delete_texture(slab.mirror);
+    slab.mirror = null;
+    this.report_instance_upload_failed(slab, INSTANCE_FAILURE_MIRROR, reason);
   }
 
   FromWasmAllocArrayBuffer(args) {
@@ -2263,7 +2713,18 @@ export class WasmWebGL extends WasmWebBrowser {
     if (vao.ready && vao.shader_version === shader.version && cached?.shader === shader &&
         cached.geometry_buffer.valid && cached.geometry_version === cached.geometry_buffer.upload_version &&
         cached.index_buffer.valid && cached.index_version === cached.index_buffer.upload_version &&
-        cached.instance_buffer.valid && vao._preflight_gen === cached.instance_buffer.regions.get(vao.region.index)) {
+        cached.instance_buffer.valid && cached.instance_buffer === this.instance_slabs.get(vao.slab_slot)) {
+      const written = cached.instance_buffer.regions.get(vao.region.index);
+      if (vao._preflight_gen === written) return cached;
+      // Only the rows moved inside the same backing (FromWasmAllocVao): the
+      // new region alone is checked.
+      if (!this.webgl_region_current(vao, written)) {
+        return { ok: false, reason: "instance region is missing or has a different extent" };
+      }
+      const rows = this.webgl_resident_rows(vao, shader, written, cached.instance_stride);
+      if (typeof rows === "string") return { ok: false, reason: rows };
+      vao._preflight_gen = written;
+      cached.resident_rows = rows;
       return cached;
     }
     const geometry_buffer = this.array_buffers[vao.geom_vb_id];
@@ -2272,11 +2733,9 @@ export class WasmWebGL extends WasmWebBrowser {
       return { ok: false, reason: "instance slab backing is missing or invalid" };
     }
     const written = instance_buffer.regions.get(vao.region.index);
-    if (!written || written.gen !== vao.region.gen || written.byte_off !== vao.byte_off ||
-        written.byte_len !== vao.byte_len) {
+    if (!this.webgl_region_current(vao, written)) {
       return { ok: false, reason: "instance region is missing or has a different extent" };
     }
-    const instance_bytes = written.byte_off + written.byte_len - vao.instance_start;
     const index_buffer = this.index_buffers[vao.geom_ib_id];
     if (!geometry_buffer || !geometry_buffer.valid || !geometry_buffer.gl_buf) {
       return { ok: false, reason: "geometry buffer is missing or invalid" };
@@ -2333,22 +2792,9 @@ export class WasmWebGL extends WasmWebBrowser {
     const instance_stride = shader.inst_data_loc
       ? shader.instance_slots * 4
       : layout.instance.stride;
-    let resident_rows = 0;
-    if (instance_stride === 0) {
-      if (instance_bytes !== 0) {
-        return {
-          ok: false,
-          reason: "instance buffer has data but no physical attribute stride",
-        };
-      }
-    } else {
-      if (instance_bytes % instance_stride !== 0 || (shader.inst_data_loc && vao.instance_start % instance_stride)) {
-        return { ok: false, reason: "instance buffer contains a partial record" };
-      }
-      resident_rows = instance_bytes / instance_stride;
-      if (!Number.isSafeInteger(resident_rows)) {
-        return { ok: false, reason: "instance count is not a safe integer" };
-      }
+    const resident_rows = this.webgl_resident_rows(vao, shader, written, instance_stride);
+    if (typeof resident_rows === "string") {
+      return { ok: false, reason: resident_rows };
     }
     vao._preflight_gen = written;
     vao._preflight = {
@@ -2357,6 +2803,26 @@ export class WasmWebGL extends WasmWebBrowser {
       indices: index_buffer.length, instance_stride, resident_rows,
     };
     return vao._preflight;
+  }
+
+  // Whether the slab still holds the VAO's region as it was bound.
+  webgl_region_current(vao, written) {
+    return !!written && written.gen === vao.region.gen && written.byte_off === vao.byte_off &&
+      written.byte_len === vao.byte_len;
+  }
+
+  // The whole records from the VAO's instance start to its region's end, or
+  // why there are none (a string).
+  webgl_resident_rows(vao, shader, written, instance_stride) {
+    const instance_bytes = written.byte_off + written.byte_len - vao.instance_start;
+    if (instance_stride === 0) {
+      return instance_bytes === 0 ? 0 : "instance buffer has data but no physical attribute stride";
+    }
+    if (instance_bytes % instance_stride !== 0 || (shader.inst_data_loc && vao.instance_start % instance_stride)) {
+      return "instance buffer contains a partial record";
+    }
+    const rows = instance_bytes / instance_stride;
+    return Number.isSafeInteger(rows) ? rows : "instance count is not a safe integer";
   }
 
   preflight_webgl_draw(args, vao, shader) {
@@ -2514,62 +2980,42 @@ export class WasmWebGL extends WasmWebBrowser {
 
   // The slab's words as an R32UI array texture of MAKEPAD_INSTANCE_WORD_ROW-word
   // rows: a slab past one window of words takes as many layers as it needs, so
-  // every draw reads its records whole, wherever they sit in the slab.
+  // every draw reads its records whole, wherever they sit in the slab. Made at the
+  // slab's first sampling draw from what the slab holds; region writes keep it
+  // current from then on (`write_instance_mirror`).
   instance_slab_texture(slab, max_layers) {
-    if (slab.mirror_failed || (slab.mirror && slab.dirty.size === 0)) return slab.mirror;
+    if (slab.mirror || slab.mirror_failed) return slab.mirror;
     const gl = this.gl;
     const row = MAKEPAD_INSTANCE_WORD_ROW;
     const words = slab.capacity_bytes / 4;
     const rows = Math.max(1, Math.ceil(words / row));
     const layers = Math.ceil(rows / row);
     const fail = (reason) => {
-      if (this.instance_slabs.get(slab.slab_slot) !== slab || slab.mirror_failed) return;
-      slab.mirror_failed = true;
-      slab.dirty.clear();
-      if (slab.mirror) gl.deleteTexture(slab.mirror);
-      slab.mirror = null;
-      this.report_instance_upload_failed(slab, INSTANCE_FAILURE_MIRROR, reason);
+      this.fail_instance_mirror(slab, reason);
+      return null;
     };
+    if (layers > max_layers) {
+      return fail(`instance slab of ${words} words needs ${layers} texture windows and the device takes ${max_layers}`);
+    }
+    if (layers > 1) {
+      console.log(`makepad: instance slab ${slab.slab_slot} of ${words} words spans ${layers} texture windows of ${MAKEPAD_INSTANCE_WINDOW_WORDS} words`);
+    }
     try {
-      let first = 0, end = 0;
-      if (!slab.mirror) {
-        if (layers > max_layers) {
-          fail(`instance slab of ${words} words needs ${layers} texture windows and the device takes ${max_layers}`);
-          return null;
-        }
-        if (layers > 1) {
-          console.log(`makepad: instance slab ${slab.slab_slot} of ${words} words spans ${layers} texture windows of ${MAKEPAD_INSTANCE_WINDOW_WORDS} words`);
-        }
-        slab.mirror = gl.createTexture();
-        if (!slab.mirror) { fail("instance slab mirror allocation returned null"); return null; }
-        slab.mirror._instance_ledger_role = "mirror";
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, slab.mirror);
-        this.set_texture_storage_info(gl.TEXTURE_2D_ARRAY, slab.mirror, false);
-        gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.R32UI, row, layers > 1 ? row : rows, layers, 0, gl.RED_INTEGER, gl.UNSIGNED_INT, null);
-        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        this.defer_allocation_check(() => fail("instance slab mirror allocation failed"));
-        // Seed one contiguous prefix, including gaps between aligned regions.
-        end = Math.min(words, slab.written_end / 4);
-      } else {
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, slab.mirror);
-      }
+      slab.mirror = gl.createTexture();
+      if (!slab.mirror) return fail("instance slab mirror allocation returned null");
+      slab.mirror._instance_ledger_role = "mirror";
+      this.bind_texture(gl.TEXTURE_2D_ARRAY, slab.mirror);
+      this.set_texture_storage_info(gl.TEXTURE_2D_ARRAY, slab.mirror, false);
+      gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.R32UI, row, layers > 1 ? row : rows, layers, 0, gl.RED_INTEGER, gl.UNSIGNED_INT, null);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      this.defer_allocation_check(() => fail("instance slab mirror allocation failed"));
+      // Seed one contiguous prefix, including gaps between aligned regions.
       gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, slab.gl_buf);
-      for (const range of slab.dirty.values()) {
-        const start = range.byte_off / 4;
-        if (start >= words || !range.byte_len) continue;
-        if (start !== end) {
-          makepad_copy_instance_words(gl, first, end);
-          first = start;
-        }
-        end = Math.min(words, start + range.byte_len / 4);
-      }
-      makepad_copy_instance_words(gl, first, end);
-      slab.dirty.clear();
+      makepad_copy_instance_words(gl, 0, Math.min(words, slab.written_end / 4));
       return slab.mirror;
     } catch (error) {
-      fail(`instance slab mirror upload failed: ${error.message || error}`);
-      return null;
+      return fail(`instance slab mirror upload failed: ${error.message || error}`);
     } finally {
       gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
     }
@@ -2582,18 +3028,109 @@ export class WasmWebGL extends WasmWebBrowser {
     }
   }
 
+  // Texture and sampler bindings the draw path last made, per unit, so an
+  // unchanged binding costs no GL call. Every other bind or delete goes
+  // through these helpers to keep the record true; undefined means unknown.
+  reset_texture_binding_cache() {
+    this.active_tex_unit = undefined;
+    this.bound_textures = [];
+    this.bound_samplers = [];
+  }
+
+  bind_texture_unit(unit, target, texture) {
+    const gl = this.gl;
+    const units = this.bound_textures || (this.bound_textures = []);
+    const bound = units[unit] || (units[unit] = {});
+    if (bound[target] === texture) return;
+    if (this.active_tex_unit !== unit) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      this.active_tex_unit = unit;
+    }
+    gl.bindTexture(target, texture);
+    bound[target] = texture;
+  }
+
+  bind_sampler_unit(unit, sampler) {
+    const samplers = this.bound_samplers || (this.bound_samplers = []);
+    if (samplers[unit] === sampler) return;
+    this.gl.bindSampler(unit, sampler);
+    samplers[unit] = sampler;
+  }
+
+  // Binds on whichever unit is active, as uploads and allocation do.
+  bind_texture(target, texture) {
+    this.gl.bindTexture(target, texture);
+    if (this.active_tex_unit === undefined) {
+      this.bound_textures = [];
+      return;
+    }
+    const units = this.bound_textures || (this.bound_textures = []);
+    (units[this.active_tex_unit] || (units[this.active_tex_unit] = {}))[target] = texture;
+  }
+
+  // Deleting a texture or sampler unbinds it everywhere.
+  delete_texture(texture) {
+    for (const bound of this.bound_textures || []) {
+      if (!bound) continue;
+      for (const target of Object.keys(bound)) {
+        if (bound[target] === texture) bound[target] = undefined;
+      }
+    }
+    this.gl.deleteTexture(texture);
+  }
+
+  delete_sampler(sampler) {
+    const samplers = this.bound_samplers || [];
+    for (let unit = 0; unit < samplers.length; unit++) {
+      if (samplers[unit] === sampler) samplers[unit] = undefined;
+    }
+    this.gl.deleteSampler(sampler);
+  }
+
+  // Blend state is lazy: "off" only disables blending and leaves the
+  // function and equation of the mode it came from in place.
+  set_blend_mode(gl, mode) {
+    const current = this.bound_blend_mode;
+    if (current === mode) return;
+    if (mode === "off") {
+      this.blend_base_mode = current;
+      gl.disable(gl.BLEND);
+      this.bound_blend_mode = mode;
+      return;
+    }
+    const base = current === "off" ? this.blend_base_mode : current;
+    if (current === undefined || current === "off") gl.enable(gl.BLEND);
+    const func = mode === "add" ? "add" : "over";
+    const base_func = base === undefined ? undefined : base === "add" ? "add" : "over";
+    if (func !== base_func) {
+      if (func === "add") gl.blendFunc(gl.ONE, gl.ONE);
+      else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    const max = mode === "max";
+    if (base === undefined || max !== (base === "max")) {
+      const equation = max ? gl.MAX : gl.FUNC_ADD;
+      gl.blendEquationSeparate(equation, equation);
+    }
+    this.blend_base_mode = undefined;
+    this.bound_blend_mode = mode;
+  }
+
   reset_draw_state() {
     this.bound_program = undefined;
     this.bound_depth_mask = undefined;
     this.bound_depth_func = undefined;
     this.bound_front_face = undefined;
     this.bound_vao = undefined;
+    this.bound_blend_mode = undefined;
+    this.blend_base_mode = undefined;
+    this.reset_texture_binding_cache();
   }
 
   configure_webgl_vao(vao, shader, preflight, first) {
     const gl = this.gl;
     const layout = preflight.layout;
-    const instance_byte_offset = vao.instance_start + first * preflight.instance_stride;
+    const range_offset = vao.instance_start + first * preflight.instance_stride;
+    const instance_byte_offset = this.webgl_base_instance(preflight, range_offset) < 0 ? range_offset : 0;
     let new_vao = null;
     try {
       new_vao = gl.createVertexArray();
@@ -2678,9 +3215,9 @@ export class WasmWebGL extends WasmWebBrowser {
         old_vao.geom_ib_id === args.geom_ib_id && old_vao.geom_vb_id === args.geom_vb_id &&
         old_vao.slab_slot === args.slab_slot && old_vao.backing_generation === args.backing_generation) {
       // The rows moved inside the same backing (a rewritten recording, an evacuation):
-      // the GL VAO stays, and the draw re-points the instance
-      // attributes at the new offset. A replaced GL buffer is still caught at the draw.
-      old_vao._preflight_gen = null;
+      // the GL VAO and its checked layout stay, the draw checks the new region alone and
+      // starts at the new rows (base instance, or re-pointed instance attributes).
+      // A replaced GL buffer is still caught at the draw.
       old_vao.region = args.region;
       old_vao.byte_off = args.byte_off;
       old_vao.byte_len = args.byte_len;
@@ -2760,7 +3297,8 @@ export class WasmWebGL extends WasmWebBrowser {
       this.array_buffers[id] = undefined;
     }
     for (const slab of retired_slabs.values()) {
-      if (slab.mirror) gl.deleteTexture(slab.mirror);
+      this.pending_instance_slabs?.delete(slab);
+      if (slab.mirror) this.delete_texture(slab.mirror);
       if (slab.gl_buf) gl.deleteBuffer(slab.gl_buf);
       this.instance_slabs.delete(slab.slab_slot);
     }
@@ -2776,7 +3314,7 @@ export class WasmWebGL extends WasmWebBrowser {
       }
       const texture = this.textures[id];
       if (!texture) continue;
-      gl.deleteTexture(texture);
+      this.delete_texture(texture);
       this.textures[id] = undefined;
     }
     for (const id of new Set(args.framebuffer_ids || [])) {
@@ -2801,20 +3339,35 @@ export class WasmWebGL extends WasmWebBrowser {
     }
   }
 
+  // The base instance that starts a draw at the rows at `byte_offset`, or -1.
+  // With WEBGL_draw_instanced_base_vertex_base_instance the instance attributes
+  // stay at the slab's start and each range passes its first row instead:
+  // rows that move inside the slab (each re-recorded frame) leave the VAO as
+  // it is. Without it, or for rows off the attribute stride, the attributes
+  // are pointed at the rows.
+  webgl_base_instance(preflight, byte_offset) {
+    const { active, stride } = preflight.layout.instance;
+    return this.base_instance_ext && active.length && stride > 0 && byte_offset % stride === 0
+      ? byte_offset / stride : -1;
+  }
+
   draw_webgl_instance_ranges(vao, shader, preflight, ranges) {
     const gl = this.gl;
     const attributes = preflight.layout.instance.active;
     for (const { first, count } of ranges) {
       const byte_offset = vao.instance_start + first * preflight.instance_stride;
-      if (attributes.length && vao.instance_byte_offset !== byte_offset) {
+      const base_instance = this.webgl_base_instance(preflight, byte_offset);
+      const attrib_offset = base_instance < 0 ? byte_offset : 0;
+      if (attributes.length && vao.instance_byte_offset !== attrib_offset) {
         gl.bindBuffer(gl.ARRAY_BUFFER, preflight.instance_buffer.gl_buf);
         // If a pointer call throws, the next range must set every pointer again.
         vao.instance_byte_offset = null;
         for (const attr of attributes) {
-          makepad_webgl_attrib_pointer(gl, attr, byte_offset);
+          makepad_webgl_attrib_pointer(gl, attr, attrib_offset);
         }
-        vao.instance_byte_offset = byte_offset;
+        vao.instance_byte_offset = attrib_offset;
       }
+      // `mp_inst_base` counts from gl_InstanceID, which a base instance never moves.
       if (shader.inst_base_loc != null) {
         const base = byte_offset / preflight.instance_stride;
         if (shader._inst_base !== base) {
@@ -2822,7 +3375,12 @@ export class WasmWebGL extends WasmWebBrowser {
           shader._inst_base = base;
         }
       }
-      gl.drawElementsInstanced(gl.TRIANGLES, preflight.indices, preflight.index_buffer.index_type, 0, count);
+      if (base_instance > 0) {
+        this.base_instance_ext.drawElementsInstancedBaseVertexBaseInstanceWEBGL(
+          gl.TRIANGLES, preflight.indices, preflight.index_buffer.index_type, 0, count, 0, base_instance);
+      } else {
+        gl.drawElementsInstanced(gl.TRIANGLES, preflight.indices, preflight.index_buffer.index_type, 0, count);
+      }
     }
   }
 
@@ -2958,17 +3516,12 @@ export class WasmWebGL extends WasmWebBrowser {
         gl.depthFunc(depth_func);
         this.bound_depth_func = depth_func;
       }
-      // Blending is the pass default (FromWasmSetDefaultDepthAndBlendMode);
-      // Add/Max override that state, and alpha_blend=false turns it off.
-      // The finally block restores Over; its default path needs no extra calls.
-      if (!args.alpha_blend) {
-        gl.disable(gl.BLEND);
-      } else if (args.blend_add) {
-        gl.blendFunc(gl.ONE, gl.ONE);
-        gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-      } else if (args.blend_max) {
-        gl.blendEquationSeparate(gl.MAX, gl.MAX);
-      }
+      // Over is the pass default (FromWasmSetDefaultDepthAndBlendMode); each
+      // draw switches only when its mode differs from the one in effect.
+      this.set_blend_mode(
+        gl,
+        !args.alpha_blend ? "off" : args.blend_add ? "add" : args.blend_max ? "max" : "over",
+      );
       const cull_mode = args.cull_mode || 0;
       if (cull_mode === 0) {
         if (this.bound_cull_enabled !== false) {
@@ -3044,14 +3597,12 @@ export class WasmWebGL extends WasmWebBrowser {
 
       for (const b of shader.texture_locs) {
         const texture = preflight.sampler_textures[b.slot];
-        gl.activeTexture(gl.TEXTURE0 + b.unit);
-        gl.bindTexture(b.target, texture);
-        gl.bindSampler(b.unit, texture._filterable || (texture._depth && b.compare) ? b.sampler : b.nearest);
+        this.bind_texture_unit(b.unit, b.target, texture);
+        this.bind_sampler_unit(b.unit, texture._filterable || (texture._depth && b.compare) ? b.sampler : b.nearest);
       }
       if (shader.inst_data_loc) {
-        gl.activeTexture(gl.TEXTURE0 + shader.inst_data_unit);
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, preflight.instance_data_texture);
-        gl.bindSampler(shader.inst_data_unit, null);
+        this.bind_texture_unit(shader.inst_data_unit, gl.TEXTURE_2D_ARRAY, preflight.instance_data_texture);
+        this.bind_sampler_unit(shader.inst_data_unit, null);
       }
 
       if (args.scissor) gl.enable(gl.SCISSOR_TEST);
@@ -3094,6 +3645,8 @@ export class WasmWebGL extends WasmWebBrowser {
         this.draw_webgl_instance_ranges(vao, shader, preflight, args.instance_ranges);
       }
     } catch (error) {
+      // A call that threw may have left the blend state half changed.
+      this.bound_blend_mode = undefined;
       this.report_vertex_submission_once(
         `draw:${args.vao_id}:exception`,
         `draw setup failed: ${error && error.message ? error.message : String(error)}`,
@@ -3102,29 +3655,21 @@ export class WasmWebGL extends WasmWebBrowser {
     } finally {
       // The next pass can clear before it makes its first draw.
       if (args.scissor) gl.disable(gl.SCISSOR_TEST);
-      if (!args.alpha_blend) {
-        try {
-          gl.enable(gl.BLEND);
-        } catch (_error) {
-        }
-      } else if (args.blend_add || args.blend_max) {
-        try {
-          if (args.blend_add) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-          gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
-        } catch (_error) {
-        }
-      }
     }
   }
 
   FromWasmAllocTextureImage2D_BGRAu8_32(args) {
-    const admission = this.admit_texture_upload(args, MAKEPAD_WEBGL_BGRA_IMAGE_UPLOAD);
+    const mipmaps = !!(args && args.generate_mipmaps);
+    const admission = this.admit_texture_upload(
+      args,
+      mipmaps ? { ...MAKEPAD_WEBGL_BGRA_IMAGE_UPLOAD, mipmaps } : MAKEPAD_WEBGL_BGRA_IMAGE_UPLOAD,
+    );
     if (!admission) return;
     const source = this.make_bgra_upload_view(admission);
     if (!source) return;
     this.upload_admitted_texture(
       admission,
-      "bgra8",
+      mipmaps ? "bgra8-mip" : "bgra8",
       source,
       (gl, target, allocate, data, checked) => {
         if (allocate) {
@@ -3197,7 +3742,7 @@ export class WasmWebGL extends WasmWebBrowser {
           converted[out++] = makepad_swap_red_blue(source[row + x]);
         }
       }
-      gl.bindTexture(gl.TEXTURE_2D, texture);
+      this.bind_texture(gl.TEXTURE_2D, texture);
       this.set_texture_storage_info(gl.TEXTURE_2D, texture, true);
       gl.texSubImage2D(
         gl.TEXTURE_2D,
@@ -3383,14 +3928,15 @@ export class WasmWebGL extends WasmWebBrowser {
       elements_per_texel: 1,
       element_size: 4,
       nearest: false,
+      mipmaps: !!args.generate_mipmaps,
     });
     if (!admission) return;
     const source = this.make_bgra_upload_view(admission);
     if (!source) return;
     this.upload_admitted_texture(
       admission,
-      // the layer count is part of the allocation
-      `array-bgra8x${args.layers}`,
+      // the layer count and the mip chain are part of the allocation
+      `array-bgra8x${args.layers}${args.generate_mipmaps ? "-mip" : ""}`,
       source,
       (gl, target, allocate, data, checked) => {
         const w = checked.args.width;
@@ -3404,7 +3950,22 @@ export class WasmWebGL extends WasmWebBrowser {
     );
   }
 
+  // A pass that declared its color targets scratch has finished once the next
+  // pass begins; their contents are dead, and its framebuffer is still bound.
+  // Depth is never invalidated: nothing says whether a later pass samples it.
+  discard_scratch_pass() {
+    const pass = this.scratch_pass;
+    if (!pass) return;
+    this.scratch_pass = undefined;
+    const gl = this.gl;
+    if (!gl || this.webgl_context_lost || typeof gl.invalidateFramebuffer !== "function") return;
+    const attachments = [];
+    for (let i = 0; i < pass.color_count; i++) attachments.push(gl.COLOR_ATTACHMENT0 + i);
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, attachments);
+  }
+
   FromWasmBeginRenderTexture(args) {
+    this.discard_scratch_pass();
     this.reset_draw_state();
     if (this.xr !== undefined) {
       this.xr.in_xr_pass = false;
@@ -3499,6 +4060,10 @@ export class WasmWebGL extends WasmWebBrowser {
     let clear_color = { r: 0, g: 0, b: 0, a: 0 };
     let allocation_changed = false;
     const color_attachments = [];
+    // Undefined once a pass failed midway: the attachments are then unknown.
+    const previous_attachments = Array.isArray(gl_framebuffer._color_attachments)
+      ? gl_framebuffer._color_attachments
+      : undefined;
     // Several color targets (MRT): each clears to its own color.
     const color_clears = [];
 
@@ -3521,7 +4086,7 @@ export class WasmWebGL extends WasmWebBrowser {
         gl_tex._render_target_valid === false
       ) {
         gl_tex._texture_target = gl.TEXTURE_2D;
-        gl.bindTexture(gl.TEXTURE_2D, gl_tex);
+        this.bind_texture(gl.TEXTURE_2D, gl_tex);
         allocation_changed = true;
         this.clear_texture_upload_allocation(gl_tex);
 
@@ -3582,22 +4147,25 @@ export class WasmWebGL extends WasmWebBrowser {
         color_clears.push(i);
       }
 
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0 + i,
-        gl.TEXTURE_2D,
-        gl_tex,
-        0,
-      );
+      // The framebuffer keeps its attachments between passes, so only a
+      // changed one is attached again.
+      if (!previous_attachments || previous_attachments[i] !== gl_tex) {
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0 + i,
+          gl.TEXTURE_2D,
+          gl_tex,
+          0,
+        );
+      }
     }
     // Attachments a previous use of this framebuffer had beyond this pass's.
-    const previous_count = Array.isArray(gl_framebuffer._color_attachments)
-      ? gl_framebuffer._color_attachments.length
-      : 0;
+    const previous_count = previous_attachments ? previous_attachments.length : 0;
     for (let i = args.color_targets.length; i < previous_count; i++) {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, null, 0);
     }
-    if (args.color_targets.length !== 1 || previous_count > 1) {
+    const draw_buffers_known = previous_count === args.color_targets.length && !!previous_attachments;
+    if (!draw_buffers_known && (args.color_targets.length !== 1 || previous_count > 1)) {
       gl.drawBuffers(args.color_targets.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
     }
     // Depth target: a real depth/stencil texture, so a texture pass
@@ -3621,7 +4189,7 @@ export class WasmWebGL extends WasmWebBrowser {
         gl_dtex._render_target_valid === false
       ) {
         gl_dtex._texture_target = gl.TEXTURE_2D;
-        gl.bindTexture(gl.TEXTURE_2D, gl_dtex);
+        this.bind_texture(gl.TEXTURE_2D, gl_dtex);
         allocation_changed = true;
         this.clear_texture_upload_allocation(gl_dtex);
         gl_dtex._width = render_width;
@@ -3651,14 +4219,16 @@ export class WasmWebGL extends WasmWebBrowser {
         clear_flags |= gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT;
       }
       clear_depth = dt.clear_depth;
-      gl.framebufferTexture2D(
-        gl.FRAMEBUFFER,
-        gl.DEPTH_STENCIL_ATTACHMENT,
-        gl.TEXTURE_2D,
-        gl_dtex,
-        0,
-      );
-    } else {
+      if (!previous_attachments || gl_framebuffer._depth_attachment !== gl_dtex) {
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.DEPTH_STENCIL_ATTACHMENT,
+          gl.TEXTURE_2D,
+          gl_dtex,
+          0,
+        );
+      }
+    } else if (!previous_attachments || gl_framebuffer._depth_attachment !== null) {
       gl.framebufferTexture2D(
         gl.FRAMEBUFFER,
         gl.DEPTH_STENCIL_ATTACHMENT,
@@ -3739,7 +4309,16 @@ export class WasmWebGL extends WasmWebBrowser {
         gl.clear(clear_flags);
       }
     }
+      if (args.color_scratch) {
+        this.scratch_pass = { color_count: args.color_targets.length };
+      }
     } catch (error) {
+      // The attachments are unknown after a pass that failed midway.
+      const failed = this.framebuffers[args.pass_id];
+      if (failed) {
+        failed._color_attachments = undefined;
+        failed._depth_attachment = undefined;
+      }
       this.reject_render_target(
         error && error.message ? error.message : String(error),
         args,
@@ -3923,6 +4502,7 @@ export class WasmWebGL extends WasmWebBrowser {
   }
 
   FromWasmBeginRenderCanvas(args) {
+    this.discard_scratch_pass();
     this.reset_draw_state();
     this.render_color_targets = undefined;
     this.reset_active_render_target_textures();
@@ -3960,6 +4540,8 @@ export class WasmWebGL extends WasmWebBrowser {
       gl.ONE_MINUS_SRC_ALPHA,
     );
     gl.enable(gl.BLEND);
+    this.bound_blend_mode = "over";
+    this.blend_base_mode = undefined;
   }
 
   // Video Playback API
@@ -4173,8 +4755,55 @@ export class WasmWebGL extends WasmWebBrowser {
     });
   }
 
+  // The app hears where a player's frame came from (its texture holds that frame now).
+  send_video_texture_updated(player) {
+    const ms = Math.round(player.video.currentTime * 1000);
+    this.to_wasm.ToWasmVideoTextureUpdated({
+      video_id_lo: player.video_id_lo,
+      video_id_hi: player.video_id_hi,
+      current_position_lo: ms & 0xFFFFFFFF,
+      current_position_hi: Math.floor(ms / 0x100000000),
+    });
+  }
+
+  // A WebGPU page's video frames: each player's frame copied into its texture by the driver
+  // (WebGpuDriver.upload_external_image), as the GL path below uploads it.
+  update_video_textures_webgpu(gpu) {
+    let any_playing = false;
+    let any_updated = false;
+    for (const key in this.video_players) {
+      const player = this.video_players[key];
+      if (!player.playing && !player.needs_upload) continue;
+      if (player.playing) any_playing = true;
+      const video = player.video;
+      if (video.readyState < 2) continue;
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      if (!(width > 0 && height > 0)) {
+        // Metadata can become ready before the decoder exposes dimensions.
+        if (player.audio_only) {
+          this.send_video_texture_updated(player);
+          any_updated = true;
+        }
+        continue;
+      }
+      if (!gpu.upload_external_image(player.texture_id, video, width, height)) continue;
+      player.texture_initialized = true;
+      player.needs_upload = false;
+      any_updated = true;
+      this.send_video_texture_updated(player);
+    }
+    if (any_updated) this.do_wasm_pump();
+    if (any_playing) this.ensure_video_animation_frame();
+  }
+
   update_video_textures() {
-    if (this.webgl_context_lost) {
+    const gpu = this.gpu;
+    if (gpu && gpu.backend === "webgpu") {
+      this.update_video_textures_webgpu(gpu);
+      return;
+    }
+    if (this.webgl_context_lost || !this.gl) {
       return;
     }
     let gl = this.gl;
@@ -4212,13 +4841,7 @@ export class WasmWebGL extends WasmWebBrowser {
         (width === 0 || height === 0)
       ) {
         if (player.audio_only) {
-          const ms = Math.round(video.currentTime * 1000);
-          this.to_wasm.ToWasmVideoTextureUpdated({
-            video_id_lo: player.video_id_lo,
-            video_id_hi: player.video_id_hi,
-            current_position_lo: ms & 0xFFFFFFFF,
-            current_position_hi: Math.floor(ms / 0x100000000),
-          });
+          this.send_video_texture_updated(player);
           any_updated = true;
         }
         // Metadata can become ready before the decoder exposes dimensions.
@@ -4320,7 +4943,7 @@ export class WasmWebGL extends WasmWebBrowser {
 
       try {
         gl_tex._texture_target = gl.TEXTURE_2D;
-        gl.bindTexture(gl.TEXTURE_2D, gl_tex);
+        this.bind_texture(gl.TEXTURE_2D, gl_tex);
         this.set_texture_storage_info(gl.TEXTURE_2D, gl_tex, true);
 
         if (allocation_changed) {
@@ -4366,7 +4989,7 @@ export class WasmWebGL extends WasmWebBrowser {
       } catch (error) {
         if (created) {
           try {
-            gl.deleteTexture(gl_tex);
+            this.delete_texture(gl_tex);
           } catch (_delete_error) {
           }
         }
@@ -4379,14 +5002,7 @@ export class WasmWebGL extends WasmWebBrowser {
       }
 
       any_updated = true;
-
-      let current_ms = Math.round(video.currentTime * 1000);
-      this.to_wasm.ToWasmVideoTextureUpdated({
-        video_id_lo: player.video_id_lo,
-        video_id_hi: player.video_id_hi,
-        current_position_lo: current_ms & 0xFFFFFFFF,
-        current_position_hi: Math.floor(current_ms / 0x100000000),
-      });
+      this.send_video_texture_updated(player);
     }
 
     if (any_updated) {
@@ -4470,6 +5086,16 @@ export class WasmWebGL extends WasmWebBrowser {
       return;
     }
     frames.delete(args.slot);
+    const gpu = this.gpu;
+    if (gpu && gpu.backend === "webgpu") {
+      try {
+        gpu.upload_external_image(args.texture_id, entry.frame, entry.width, entry.height);
+      } finally {
+        // Always: an unclosed frame stalls the page's decoder and keeps its memory.
+        this.finish_external_video_frame(args.slot, entry);
+      }
+      return;
+    }
     const gl = this.gl;
     let gl_tex = this.textures[args.texture_id];
     try {
@@ -4503,7 +5129,7 @@ export class WasmWebGL extends WasmWebBrowser {
         this.invalidate_texture_dependencies(gl_tex);
       }
       gl_tex._texture_target = gl.TEXTURE_2D;
-      gl.bindTexture(gl.TEXTURE_2D, gl_tex);
+      this.bind_texture(gl.TEXTURE_2D, gl_tex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       if (same_size) {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, entry.frame);
@@ -4625,7 +5251,9 @@ export class WasmWebGL extends WasmWebBrowser {
   // the old context's objects is emptied and the app is told
   // (ToWasmGpuReset): it uploads again what it keeps on the CPU side and
   // repaints, so the picture goes on from where the app is.
-  show_webgl_context_lost_message() {
+  show_webgl_context_lost_message(
+    reason = "Graphics paused: the WebGL context was lost. They come back when the browser restores it.",
+  ) {
     if (this._webgl_context_lost_message || typeof document === "undefined") {
       return;
     }
@@ -4637,8 +5265,7 @@ export class WasmWebGL extends WasmWebBrowser {
       "position:absolute;inset:0;display:flex;gap:12px;align-items:center;" +
       "justify-content:center;padding:24px;background:#181818;color:white;" +
       "font:14px sans-serif;text-align:center;z-index:2147483647";
-    text.textContent =
-      "Graphics paused: the WebGL context was lost. They come back when the browser restores it.";
+    text.textContent = reason;
     reload.type = "button";
     reload.textContent = "Reload";
     reload.addEventListener("click", () => {
@@ -4672,6 +5299,8 @@ export class WasmWebGL extends WasmWebBrowser {
       return;
     }
     this.webgl_context_lost = true;
+    this.gpu_timer_reset();
+    this.pending_instance_slabs?.clear();
     const had_anim_frame = !!this.req_anim_frame_id;
     for (const field of [
       "req_anim_frame_id",
@@ -4737,11 +5366,13 @@ export class WasmWebGL extends WasmWebBrowser {
     this.bound_cull_enabled = undefined;
     this.bound_cull_face = undefined;
     this.render_color_targets = undefined;
+    this.scratch_pass = undefined;
     this.uniform_stream_buf = null;
     this.zero_uniform_buf = null;
     this.uniform_stream_len = 0;
     this.uniform_stream_ptr = 0;
     this.bound_ubo = [];
+    this.uniform_copies = [];
     this.xr_pass_uniform_buf = null;
     this.xr_pass_words = null;
     this.draw_shaders = [];
@@ -4803,7 +5434,7 @@ export class WasmWebGL extends WasmWebBrowser {
       antialias: has_attribute("antialias") && !has_attribute("noantialias"),
       premultipliedAlpha: has_attribute("premultipliedAlpha"),
       preserveDrawingBuffer: has_attribute("preserveDrawingBuffer"),
-      powerPreference: "default",
+      powerPreference: has_attribute("lowpower") ? "low-power" : "high-performance",
       //xrCompatible: true
     };
 
@@ -4817,6 +5448,7 @@ export class WasmWebGL extends WasmWebBrowser {
         "Sorry, makepad needs browser support for WebGL2 to run.<br/>Please update your browser or GPU drivers and try again.";
       return false;
     }
+    this.gpu = new WebGl2Driver(this);
 
     canvas.addEventListener(
       "webglcontextlost",
@@ -4871,6 +5503,8 @@ export class WasmWebGL extends WasmWebBrowser {
     this.ext_float_blend = gl.getExtension("EXT_float_blend");
     this.float_linear = !!gl.getExtension("OES_texture_float_linear");
     this.anisotropy_ext = gl.getExtension("EXT_texture_filter_anisotropic");
+    // Draws start at their rows as a base instance (draw_webgl_instance_ranges).
+    this.base_instance_ext = gl.getExtension("WEBGL_draw_instanced_base_vertex_base_instance") || null;
     this.max_anisotropy = this.anisotropy_ext
       ? gl.getParameter(this.anisotropy_ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT) : 1;
     this.nearest_samplers = Array.from({ length: 8 }, (_, i) =>
@@ -4896,23 +5530,27 @@ export class WasmWebGL extends WasmWebBrowser {
       min_uniforms: Math.min(max_vertex_uniforms, max_fragment_uniforms),
       min_uniform_vectors: Math.min(max_vertex_uniforms, max_fragment_uniforms),
       float_color_targets: !!this.ext_color_buffer_float,
+      // RGBA16F renders and blends with either float colour extension.
+      float16_blend_targets: this.float_target_renderable(3),
       max_texture_size: this.webgl_limits.max_texture_size,
-      vendor: gl.getParameter(gl.VENDOR) || "unknown",
-      renderer: gl.getParameter(gl.RENDERER) || "unknown",
+      max_renderbuffer_size: this.webgl_limits.max_renderbuffer_size,
+      ...makepad_webgl_gpu_identity(gl),
+      backend: "webgl2",
+      // WebGPU's features and limits as WebGL2 has them (false or 0 where it has none).
+      shader_f16: false,
+      float32_filterable: this.float_linear,
+      float32_blendable: !!this.ext_float_blend,
+      texture_bc7: false,
+      texture_astc4x4: false,
+      texture_etc2: false,
+      timestamp_query: false,
+      max_color_attachment_bytes: 0,
+      // WebGL 2's minimum when the context does not say
+      max_sampled_textures_per_stage: this.webgl_limits.max_fragment_texture_units || 16,
+      max_inter_stage_vars: 0,
+      max_storage_buffers_vertex: 0,
+      max_texture_3d_size: 0,
     };
-    // Firefox reports the real (sanitized) GPU through RENDERER and warns
-    // that WEBGL_debug_renderer_info is deprecated, so the extension is only
-    // asked for when RENDERER is the masked "WebKit WebGL" placeholder
-    // (Chrome, Safari).
-    if (/^(webkit webgl|unknown)$/i.test(this.gpu_info.renderer)) {
-      let debug_info = gl.getExtension("WEBGL_debug_renderer_info");
-      if (debug_info) {
-        this.gpu_info.vendor = gl.getParameter(debug_info.UNMASKED_VENDOR_WEBGL);
-        this.gpu_info.renderer = gl.getParameter(
-          debug_info.UNMASKED_RENDERER_WEBGL,
-        );
-      }
-    }
   }
 }
 
@@ -4926,6 +5564,7 @@ const MAKEPAD_WEBGL_COMMANDS = [
   "FromWasmAllocIndexBuffer",
   "FromWasmCreateInstanceSlab",
   "FromWasmWriteInstanceRegion",
+  "FromWasmFlushInstanceUploads",
   "FromWasmAllocArrayBuffer",
   "FromWasmAllocVao",
   "FromWasmFreeWebGLResources",
@@ -4944,6 +5583,10 @@ const MAKEPAD_WEBGL_COMMANDS = [
 for (const name of MAKEPAD_WEBGL_COMMANDS) {
   const command = WasmWebGL.prototype[name];
   WasmWebGL.prototype[name] = function (args) {
+    const gpu = this.gpu;
+    if (gpu && gpu.backend === "webgpu") {
+      return gpu[name](args);
+    }
     if (this.webgl_context_lost) {
       return;
     }
@@ -4956,6 +5599,35 @@ for (const name of MAKEPAD_WEBGL_COMMANDS) {
       }
       throw error;
     }
+  };
+}
+
+// The texture uploads web_gl.rs sends a WebGPU page only (compressed and volume textures: the
+// WebGL2 driver reports neither, so the app makes none there).
+const MAKEPAD_WEBGPU_ONLY_COMMANDS = [
+  "FromWasmAllocTextureCompressed2D",
+  "FromWasmAllocTextureCompressedArray",
+  "FromWasmAllocTextureVolume",
+];
+for (const name of MAKEPAD_WEBGPU_ONLY_COMMANDS) {
+  WasmWebGL.prototype[name] = function (args) {
+    const gpu = this.gpu;
+    if (gpu && gpu.backend === "webgpu") gpu[name](args);
+  };
+}
+
+// The GPU commands that also run while the context is lost (they answer the app): a WebGPU
+// page's driver takes them as it takes MAKEPAD_WEBGL_COMMANDS.
+const MAKEPAD_GPU_DRIVER_COMMANDS = [
+  "FromWasmPollGpuCompletion",
+  "FromWasmSpreadFirstDraws",
+  "FromWasmRequestRenderTextureCapture",
+];
+for (const name of MAKEPAD_GPU_DRIVER_COMMANDS) {
+  const command = WasmWebGL.prototype[name];
+  WasmWebGL.prototype[name] = function (args) {
+    const gpu = this.gpu;
+    return gpu && gpu.backend === "webgpu" ? gpu[name](args) : command.call(this, args);
   };
 }
 

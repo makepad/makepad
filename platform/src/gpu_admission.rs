@@ -24,10 +24,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::hardware_budgets::HardwareBudgets;
 
-/// The limits the ledger admits against. Host settings; the device budget
-/// is set from the device when the backend knows it (Metal's recommended
-/// working set).
+/// The limits the ledger admits against. Until a host sets its own, they follow the hardware
+/// ([`GpuBudget::from_hardware`]: the device's working set, its per-document and per-submission
+/// shares); the device budget is set from the device when the backend knows it (Metal's
+/// recommended working set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuBudget {
     /// All documents together.
@@ -40,6 +42,7 @@ pub struct GpuBudget {
     pub submission_draws: u64,
 }
 
+/// The budget of a device that has not reported its size.
 impl Default for GpuBudget {
     fn default() -> Self {
         Self {
@@ -47,6 +50,18 @@ impl Default for GpuBudget {
             document_bytes: 1 << 30,
             submission_bytes: 2 << 30,
             submission_draws: 1 << 20,
+        }
+    }
+}
+
+impl GpuBudget {
+    /// The admission limits of [`HardwareBudgets`].
+    pub fn from_hardware(budgets: &HardwareBudgets) -> Self {
+        Self {
+            device_bytes: budgets.gpu_device_bytes,
+            document_bytes: budgets.gpu_document_bytes,
+            submission_bytes: budgets.gpu_submission_bytes,
+            submission_draws: budgets.gpu_submission_draws,
         }
     }
 }
@@ -145,6 +160,9 @@ struct DocEntry {
 #[derive(Debug)]
 struct LedgerState {
     budget: GpuBudget,
+    /// The host set the budget ([`GpuLedger::set_budget`]): from then on only the device's size
+    /// follows the hardware.
+    explicit: bool,
     next_id: u64,
     docs: BTreeMap<u64, DocEntry>,
     reserved: u64,
@@ -248,6 +266,7 @@ impl GpuLedger {
         Self {
             state: Rc::new(RefCell::new(LedgerState {
                 budget,
+                explicit: false,
                 next_id: 0,
                 docs: BTreeMap::new(),
                 reserved: 0,
@@ -304,11 +323,23 @@ impl GpuLedger {
         self.state.borrow().budget
     }
 
-    /// Replace the limits (host settings, or the device's real size once the
-    /// backend knows it). Existing reservations stay; new ones see the new
-    /// limits.
+    /// Replace the limits with the host's own: from then on the hardware moves only the device
+    /// budget. Existing reservations stay; new ones see the new limits.
     pub fn set_budget(&self, budget: GpuBudget) {
-        self.state.borrow_mut().budget = budget;
+        let mut state = self.state.borrow_mut();
+        state.budget = budget;
+        state.explicit = true;
+    }
+
+    /// Takes the hardware's admission limits: all of them while the host set none, else only the
+    /// device's size.
+    pub(crate) fn follow_hardware(&self, budgets: &HardwareBudgets) {
+        let mut state = self.state.borrow_mut();
+        if state.explicit {
+            state.budget.device_bytes = budgets.gpu_device_bytes;
+        } else {
+            state.budget = GpuBudget::from_hardware(budgets);
+        }
     }
 
     /// Whether the person is interacting with what this GPU draws (a drag, an edit, a study
@@ -498,11 +529,47 @@ impl Default for GpuLedger {
 }
 
 impl crate::cx::Cx {
+    /// The admission ledger, its limits following the device once the backend reported its size
+    /// ([`crate::Cx::hardware_budgets`]).
     pub fn gpu_admission(&self) -> &GpuLedger {
-        let bytes = crate::gpu_info::gpu_working_set_bytes();
-        if bytes != 0 {
-            self.gpu_admission.set_device_bytes(bytes);
+        if crate::gpu_info::gpu_working_set_bytes() != 0 {
+            self.gpu_admission.follow_hardware(&self.hardware_budgets());
         }
         &self.gpu_admission
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware_budgets::{HardwareCaps, PlatformClass};
+
+    fn budgets_for(working_set: u64) -> HardwareBudgets {
+        let caps = HardwareCaps { gpu_working_set_bytes: working_set, cpu_cores: 8, ..HardwareCaps::unknown(PlatformClass::Desktop) };
+        HardwareBudgets::from_caps(&caps)
+    }
+
+    #[test]
+    fn the_budget_follows_the_device_until_the_host_sets_its_own() {
+        const MIB: u64 = 1 << 20;
+        let ledger = GpuLedger::default();
+        ledger.follow_hardware(&budgets_for(512 * MIB));
+        let small = GpuBudget { device_bytes: 512 * MIB, document_bytes: 128 * MIB, submission_bytes: 256 * MIB, submission_draws: 1 << 20 };
+        assert_eq!(ledger.budget(), small, "a 512 MiB GPU kept the flat 1 GiB document and 2 GiB submission caps");
+        let doc = ledger.register("deck");
+        assert!(matches!(doc.admit(129 * MIB), Err(GpuRefusal::Document { limit, .. }) if limit == 128 * MIB));
+        ledger.follow_hardware(&budgets_for(64 << 30));
+        assert_eq!((ledger.budget().document_bytes, ledger.budget().submission_bytes), (16 << 30, 32 << 30));
+        // An unmeasured device keeps the long-standing defaults.
+        ledger.follow_hardware(&budgets_for(0));
+        assert_eq!(ledger.budget(), GpuBudget::default());
+
+        // The host's own limits win; the hardware still moves the device's size.
+        let host = GpuBudget { device_bytes: 1 << 30, document_bytes: 100 * MIB, submission_bytes: 50 * MIB, submission_draws: 64 };
+        ledger.set_budget(host);
+        ledger.follow_hardware(&budgets_for(8 << 30));
+        assert_eq!(ledger.budget(), GpuBudget { device_bytes: 8 << 30, ..host });
+        ledger.set_device_bytes(3 << 30);
+        assert_eq!(ledger.budget(), GpuBudget { device_bytes: 3 << 30, ..host }, "set_device_bytes moves only the device budget");
     }
 }

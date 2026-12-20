@@ -66,8 +66,9 @@ pub struct PipeState {
     name: String,
     /// whether the declared layout opts into blending (BGRA8 or Add, never RAW)
     can_blend: bool,
-    /// the fragment stage can discard: a layout without colour attachments still runs it
-    discards: bool,
+    /// the fragment stage does more than colour (`fragment_has_effects`): a layout without
+    /// colour attachments still runs it
+    fragment_effects: bool,
     declared: Vec<MtlFmt>,
     /// Extended 3D fixed-function state (`pipeline_flags::EXTENDED_STATE`), if any.
     pub render_state: Option<RenderStateDesc>,
@@ -204,8 +205,13 @@ unsafe fn describe_attachments(
     for (index, format) in formats.iter().enumerate() {
         let attachment: ObjcId = msg_send![color_attachments, objectAtIndexedSubscript: index as u64];
         let () = msg_send![attachment, setPixelFormat: format.0];
+        // a slot the pass leaves empty: no attachment to write or blend
+        if *format == MtlFmt::INVALID {
+            let () = msg_send![attachment, setBlendingEnabled: NO];
+            continue;
+        }
         if let Some(rs) = render_state {
-            if index >= 4 || written & (1 << index) == 0 {
+            if index >= MAX_COLOR_ATTACHMENTS || written & (1 << index) == 0 {
                 let () = msg_send![attachment, setBlendingEnabled: NO];
                 let () = msg_send![attachment, setWriteMask: 0u64];
             } else {
@@ -234,18 +240,32 @@ unsafe fn describe_attachments(
     }
 }
 
+/// Whether an MSL program's fragment stage does more than shade colour: it discards, writes
+/// depth or a sample mask, or takes writable storage (a buffer or texture it may write).
+fn fragment_has_effects(source: &str) -> bool {
+    let params = source.find("fragment_main(").map_or("", |at| {
+        let rest = &source[at..];
+        &rest[..rest.find('{').unwrap_or(rest.len())]
+    });
+    source.contains("discard_fragment") || source.contains("[[depth(") || source.contains("[[sample_mask]]")
+        || params.split(',').any(|p| {
+            let p = p.trim_start();
+            p.starts_with("device ") || p.contains("access::write") || p.contains("access::read_write")
+        })
+}
+
 /// Describes the attachments and shader stages for a base state or a pass-specific variant.
 #[allow(clippy::too_many_arguments)]
 fn build_descriptor(
     vertex: ObjcId, fragment: ObjcId, formats: &[MtlFmt], depth: MtlFmt,
-    written: u8, blend: bool, blend_max: bool, blend_add: bool, discards: bool, samples: u8,
+    written: u8, blend: bool, blend_max: bool, blend_add: bool, fragment_effects: bool, samples: u8,
     render_state: Option<&RenderStateDesc>,
 ) -> RcObjcId {
     let descriptor = RcObjcId::from_owned(NonNull::new(unsafe { msg_send![class!(MTLRenderPipelineDescriptor), new] }).expect("descriptor"));
     unsafe {
         let _: () = msg_send![descriptor.as_id(), setVertexFunction: vertex];
-        // A depth-only pass can skip the fragment stage when the shader cannot discard.
-        if !formats.is_empty() || discards {
+        // A depth-only pass skips the fragment stage when it only shades colour.
+        if !formats.is_empty() || fragment_effects {
             let _: () = msg_send![descriptor.as_id(), setFragmentFunction: fragment];
         }
         describe_attachments(descriptor.as_id(), formats, written, blend, blend_max, blend_add, render_state);
@@ -269,6 +289,27 @@ pub(super) fn describe_error(error: ObjcId, none: &str) -> String {
     } else {
         nsstring_to_string(unsafe { msg_send![error, localizedDescription] })
     }
+}
+
+/// A failed library compile's log with its warnings (and their notes) left out, so the error
+/// leads; a log without an error diagnostic stays whole.
+fn library_errors(log: String) -> String {
+    let kind = |line: &str| ["error", "warning", "note"].into_iter()
+        .find(|k| line.starts_with("program_source:") && line.contains(&format!(": {k}: ")));
+    let mut out = String::with_capacity(log.len());
+    let mut keep = true;
+    for line in log.lines() {
+        match kind(line) {
+            Some("error") => keep = true,
+            Some("warning") => keep = false,
+            _ => {}
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.contains(": error: ") { out.truncate(out.trim_end().len()); out } else { log }
 }
 
 impl PipeState {
@@ -480,7 +521,7 @@ impl PipeState {
         }
         Ok(build_descriptor(
             vertex.as_id(), fragment.as_id(), &variant.formats, variant.depth,
-            self.written, variant.blend, self.blend_max, self.blend_add, self.discards, variant.samples,
+            self.written, variant.blend, self.blend_max, self.blend_add, self.fragment_effects, variant.samples,
             self.render_state.as_ref(),
         ))
     }
@@ -597,9 +638,9 @@ pub(super) fn create(
         blend_add: desc.blend & pipeline_blend::ADD != 0,
         name: name.to_owned(),
         can_blend: render_state.is_none() && (declared == MtlFmt::BGRA8_UNORM || desc.blend & pipeline_blend::ADD != 0) && !raw,
-        discards: source.contains("discard_fragment"),
+        fragment_effects: fragment_has_effects(source),
         // RGBA8 is format zero, so the output mask determines the attachment span.
-        declared: desc.color_formats.iter().copied().take((u32::BITS - desc.outputs.leading_zeros()) as usize).filter_map(mtl_format).collect(),
+        declared: desc.all_color_formats(render_state.as_ref()).into_iter().take((u32::BITS - desc.outputs.leading_zeros()) as usize).filter_map(mtl_format).collect(),
         render_state,
         base_depth,
         failed: AtomicBool::new(false),
@@ -629,6 +670,40 @@ pub(super) fn create(
     let precise = desc.flags & pipeline_flags::PRECISE != 0;
     dev.compile(Box::new(move || compile(device, job, precise)));
     state
+}
+
+/// A process's first compile starts the system's shader compiler and opens its cache: hundreds
+/// of ms on a Mac, which a window's first frame would wait on behind its first pipelines. The
+/// job builds one small pipeline as the device opens, ahead of them, and drops it.
+pub(super) fn warm_up(device: ObjcId) -> Option<Box<dyn FnOnce() + Send>> {
+    const MSL: &str = "#include <metal_stdlib>
+using namespace metal;
+struct Vertex { float4 pos [[position]]; };
+vertex Vertex vertex_main() { return Vertex{float4(0.0, 0.0, 0.0, 1.0)}; }
+fragment float4 fragment_main() { return float4(1.0); }";
+    let device = RcObjcId::from_unowned(NonNull::new(device)?);
+    Some(Box::new(move || {
+        let options = compile_options(false);
+        let callback_device = device.clone();
+        let completion = objc_block!(move |library: ObjcId, _error: ObjcId| {
+            if library == nil { return; }
+            let pool: ObjcId = unsafe { msg_send![class!(NSAutoreleasePool), new] };
+            let function = |name: &str| NonNull::new(unsafe { msg_send![library, newFunctionWithName: str_to_nsstring(name)] }).map(RcObjcId::from_owned);
+            if let (Some(vertex), Some(fragment)) = (function("vertex_main"), function("fragment_main")) {
+                let descriptor = build_descriptor(vertex.as_id(), fragment.as_id(), &[MtlFmt::BGRA8_UNORM], MtlFmt::INVALID, 1, true, false, false, false, 1, None);
+                let done = objc_block!(move |_pipeline: ObjcId, _error: ObjcId| {});
+                unsafe {
+                    let _: () = msg_send![callback_device.as_id(), newRenderPipelineStateWithDescriptor: descriptor.as_id() completionHandler: &done];
+                }
+            }
+            unsafe {
+                let _: () = msg_send![pool, release];
+            }
+        });
+        unsafe {
+            let _: () = msg_send![device.as_id(), newLibraryWithSource: str_to_nsstring(MSL) options: options.as_id() completionHandler: &completion];
+        }
+    }))
 }
 
 /// The options a pipeline's MSL is compiled with: fast math, or for a precise-math pipeline
@@ -669,7 +744,7 @@ pub fn compile_msl(source: &str) -> Result<(), String> {
     let mut error: ObjcId = nil;
     let library: ObjcId = unsafe { msg_send![device.as_id(), newLibraryWithSource: str_to_nsstring(source) options: options.as_id() error: &mut error] };
     let result = match NonNull::new(library).map(RcObjcId::from_owned) {
-        None => Err(describe_error(error, "Metal returned no library")),
+        None => Err(library_errors(describe_error(error, "Metal returned no library"))),
         Some(library) => {
             let has = |name: &str| NonNull::new(unsafe { msg_send![library.as_id(), newFunctionWithName: str_to_nsstring(name)] }).map(RcObjcId::from_owned).is_some();
             match (has("vertex_main"), has("fragment_main")) {
@@ -700,7 +775,7 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
     let callback_source = source.clone();
     let completion = objc_block!(move |library: ObjcId, error: ObjcId| {
         if library == nil {
-            let description = describe_error(error, "Metal returned no library");
+            let description = library_errors(describe_error(error, "Metal returned no library"));
             ready.failure(format!("{description}\n{callback_source}"));
             return;
         }
@@ -716,7 +791,7 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
             // solid draw of a blending shader is rare (built on its first use, as a variant).
             let descriptor = build_descriptor(
                 vertex.as_id(), fragment.as_id(), &ready.declared, ready.base_depth,
-                ready.written, ready.can_blend, ready.blend_max, ready.blend_add, ready.discards, 1,
+                ready.written, ready.can_blend, ready.blend_max, ready.blend_add, ready.fragment_effects, 1,
                 ready.render_state.as_ref(),
             );
             let ready = ready.clone();
@@ -766,6 +841,20 @@ fragment float4 fragment_main() { return float4(1.0); }";
             RcObjcId::from_owned(NonNull::new(f).unwrap_or_else(|| panic!("missing {name}")))
         };
         (function("vertex_main"), function("fragment_main"))
+    }
+
+    #[test]
+    fn library_errors_lead_without_warnings() {
+        let log = "program_source:3:9: warning: unused variable 'a'\n    int a = 0;\n        ^\n\
+program_source:7:5: error: no viable overloaded '='\n    s = T{1.0};\n\
+program_source:2:8: note: candidate not viable\n\
+program_source:9:1: warning: unused variable 'b'\n    int b;";
+        assert_eq!(
+            library_errors(log.into()),
+            "program_source:7:5: error: no viable overloaded '='\n    s = T{1.0};\nprogram_source:2:8: note: candidate not viable"
+        );
+        let warnings_only = "program_source:3:9: warning: unused variable 'a'";
+        assert_eq!(library_errors(warnings_only.into()), warnings_only);
     }
 
     #[test]
@@ -882,7 +971,7 @@ fragment float4 fragment_main() { return float4(1.0); }";
         PipeState {
             functions: OnceLock::new(), base: OnceLock::new(),
             variants: Mutex::new(Vec::new()), wanted: Mutex::new(Vec::new()), written: 1,
-            blend_max: false, blend_add: false, can_blend: true, discards: false,
+            blend_max: false, blend_add: false, can_blend: true, fragment_effects: false,
             name: "pending".into(), declared: formats.to_vec(), render_state: None, base_depth: depth,
             failed: AtomicBool::new(false),
             sid: 1, id: Id::new(0, 1), incarnation: Arc::default(), mailbox: dev.mailbox.clone(), source: MSL.into(),

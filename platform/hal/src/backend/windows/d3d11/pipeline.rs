@@ -46,6 +46,7 @@ impl Program {
 /// What a program is compiled from, kept so a device reset can build it again on the new device.
 pub struct PipeSrc {
     pub code: HlslPipeline,
+    pub stages: [Vec<u8>; 2],
     pub desc: PipelineDesc,
     pub render_state: Option<RenderStateDesc>,
     pub bindings: Vec<u32>,
@@ -58,6 +59,7 @@ impl PipeSrc {
     /// Pipelines that compile to the same program share it (the desc fields the program reads).
     pub fn same_program(&self, o: &PipeSrc) -> bool {
         self.code == o.code
+            && self.stages == o.stages
             && self.bindings == o.bindings
             && self.layout == o.layout
             && self.storage == o.storage
@@ -68,12 +70,12 @@ impl PipeSrc {
     /// The program map's key (collisions are told apart by `same_program`).
     pub fn hash_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        use crate::buffers::Wire;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.code.hash(&mut h);
+        self.stages.hash(&mut h);
         self.bindings.hash(&mut h);
         self.layout.hash(&mut h);
-        if let Some(rs) = self.render_state { rs.wire_bytes().hash(&mut h); }
+        self.render_state.hash(&mut h);
         self.desc.color_formats.hash(&mut h);
         (self.desc.blend, self.desc.flags, self.desc.instance_stride, self.desc.outputs).hash(&mut h);
         h.finish()
@@ -313,12 +315,19 @@ fn dump(hlsl: &str) {
 
 /// Compiles and creates a compute kernel's shader (any thread: no immediate-context work), its
 /// bytecode cached as a draw pipeline's stages are.
-pub fn build_compute(dev: &Device, hlsl: &str, precise: bool, name: &str) -> Result<ID3D11ComputeShader, String> {
+pub fn build_compute(dev: &Device, hlsl: &str, dxbc: &[u8], precise: bool, name: &str) -> Result<ID3D11ComputeShader, String> {
     dump(hlsl);
     let create = |bytes: &[u8]| unsafe {
         let mut cs = None;
         dev.device.CreateComputeShader(bytes, None, Some(&mut cs)).map(|_| cs)
     };
+    if !dxbc.is_empty() {
+        match create(dxbc) {
+            Ok(Some(cs)) => return Ok(cs),
+            Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => return Err(hr("CreateComputeShader", e)),
+            _ => {}
+        }
+    }
     let bytes = stage_bytes("cs_5_0", "kernel_main", hlsl, precise).map_err(|e| format!("compute kernel `{name}`:\n{e}"))?;
     let cs = match create(&bytes) {
         Ok(cs) => cs,
@@ -331,49 +340,29 @@ pub fn build_compute(dev: &Device, hlsl: &str, precise: bool, name: &str) -> Res
                 let _ = std::fs::remove_file(path);
             }
             let bytes = compile_stage("cs_5_0", "kernel_main", hlsl, precise).map_err(|e| format!("compute kernel `{name}`:\n{e}"))?;
-            create(&bytes).map_err(|e| hr("CreateComputeShader of freshly compiled bytecode", e))?
+            let cs = create(&bytes).map_err(|e| hr("CreateComputeShader of freshly compiled bytecode", e))?;
+            if let Some(path) = cache_path("cs_5_0", "kernel_main", hlsl, precise) { publish(&path, &bytes); }
+            cs
         }
     };
     cs.ok_or_else(|| format!("compute kernel `{name}`: CreateComputeShader returned nothing"))
 }
 
 /// Compiles and creates a pipeline (any thread: no immediate-context work).
-#[allow(clippy::too_many_arguments)]
-pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, render_state: Option<RenderStateDesc>, bindings: Vec<u32>, vertex_layout: Vec<u32>, storage: Vec<StorageBinding>, name: &str) -> Result<Arc<Program>, String> {
+pub fn build(dev: &Device, src: &PipeSrc) -> Result<Arc<Program>, String> {
+    let (desc, render_state, name) = (src.desc, src.render_state, &src.name);
+    let vertex_layout = &src.layout;
     if desc.blend & (pipeline_blend::ADD | pipeline_blend::RAW) == pipeline_blend::ADD {
-        for (i, f) in desc.color_formats.iter().enumerate() {
-            if desc.outputs & (1 << i) != 0 && dev.blendable & (1u64.checked_shl(*f).unwrap_or(0)) == 0 {
+        for (i, f) in desc.all_color_formats(render_state.as_ref()).into_iter().enumerate() {
+            if desc.outputs & (1 << i) != 0 && dev.blendable & (1u64.checked_shl(f).unwrap_or(0)) == 0 {
                 return Err(format!("shader `{name}`: blend_op: @Add requires D3D11_FORMAT_SUPPORT_BLENDABLE for target format {f}"));
             }
         }
     }
+    let code = &src.code;
     let hlsl = &code.source;
     let precise = desc.flags & pipeline_flags::PRECISE != 0;
     dump(hlsl);
-    let mut vs_bytes = stage_bytes("vs_5_0", "vertex_main", hlsl, precise).map_err(|e| format!("vertex shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-    let mut ps_bytes = stage_bytes("ps_5_0", "pixel_main", hlsl, precise).map_err(|e| format!("pixel shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-    let create = |vs_bytes: &[u8], ps_bytes: &[u8]| unsafe {
-        let (mut vs, mut ps) = (None, None);
-        dev.device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).and_then(|_| dev.device.CreatePixelShader(ps_bytes, None, Some(&mut ps))).map(|_| (vs, ps))
-    };
-    let (vs, ps) = match create(&vs_bytes, &ps_bytes) {
-        Ok(made) => made,
-        // a removed device or exhausted memory is not the bytecode's fault
-        Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => return Err(hr("CreateVertexShader/CreatePixelShader", e)),
-        Err(e) => {
-            // a live device rejected the bytecode itself (a stale or foreign cache entry):
-            // drop the entries and compile once more without the cache
-            eprintln!("[hal-d3d11] the device rejected cached bytecode of `{name}` ({e}); recompiling");
-            for (target, entry) in [("vs_5_0", "vertex_main"), ("ps_5_0", "pixel_main")] {
-                if let Some(path) = cache_path(target, entry, hlsl, precise) {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            vs_bytes = compile_stage("vs_5_0", "vertex_main", hlsl, precise).map_err(|e| format!("vertex shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-            ps_bytes = compile_stage("ps_5_0", "pixel_main", hlsl, precise).map_err(|e| format!("pixel shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-            create(&vs_bytes, &ps_bytes).map_err(|e| hr("CreateVertexShader/CreatePixelShader of freshly compiled bytecode", e))?
-        }
-    };
     // geometry inputs: stride in bytes, then (byte offset, format, lane count) each
     let stride = vertex_layout.first().copied().unwrap_or(0);
     let mut names: Vec<Vec<u8>> = Vec::new();
@@ -400,13 +389,43 @@ pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, render_state
             InstanceDataStepRate: 0,
         })
         .collect();
-    let layout = if layout_desc.is_empty() {
-        None
-    } else {
-        let mut out = None;
-        unsafe { dev.device.CreateInputLayout(&layout_desc, &vs_bytes, Some(&mut out)) }
-            .map_err(|e| format!("CreateInputLayout `{name}` ({} elements, stride {stride}): {e}", layout_desc.len()))?;
-        out
+    let create = |vs_bytes: &[u8], ps_bytes: &[u8]| unsafe {
+        // SAFETY: names live through CreateInputLayout and all slices span their bytecode.
+        let (mut vs, mut ps, mut layout) = (None, None, None);
+        dev.device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
+        dev.device.CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+        if !layout_desc.is_empty() {
+            dev.device.CreateInputLayout(&layout_desc, vs_bytes, Some(&mut layout))?;
+        }
+        Ok::<_, makepad_windows_sys::core::HRESULT>((vs, ps, layout))
+    };
+    let try_bytes = |vs: &[u8], ps: &[u8]| match create(vs, ps) {
+        Ok(program) => Ok(Some(program)),
+        Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => Err(hr("create D3D11 program", e)),
+        Err(_) => Ok(None),
+    };
+    let direct = if src.stages.iter().all(|s| !s.is_empty()) {
+        try_bytes(&src.stages[0], &src.stages[1])?
+    } else { None };
+    let (vs, ps, layout) = if let Some(program) = direct { program } else {
+        let stages = [("vs_5_0", "vertex_main"), ("ps_5_0", "pixel_main")];
+        let cached = |(target, entry)| stage_bytes(target, entry, hlsl, precise)
+            .map_err(|e| format!("shader `{name}` ({target}):\n{e}\n{}", numbered(hlsl)));
+        let vs = cached(stages[0])?;
+        let ps = cached(stages[1])?;
+        if let Some(program) = try_bytes(&vs, &ps)? { program } else {
+            // Recover from a complete but stale cache entry on a live device.
+            for (target, entry) in stages {
+                if let Some(path) = cache_path(target, entry, hlsl, precise) { let _ = std::fs::remove_file(path); }
+            }
+            let vs = compile_stage("vs_5_0", "vertex_main", hlsl, precise)?;
+            let ps = compile_stage("ps_5_0", "pixel_main", hlsl, precise)?;
+            let program = create(&vs, &ps).map_err(|e| hr("create FXC program and input layout", e))?;
+            for ((target, entry), bytes) in stages.into_iter().zip([vs, ps]) {
+                if let Some(path) = cache_path(target, entry, hlsl, precise) { publish(&path, &bytes); }
+            }
+            program
+        }
     };
     let mut samplers = Vec::new();
     for s in &code.samplers {
@@ -424,8 +443,8 @@ pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, render_state
         layout,
         samplers,
         textures: code.textures.clone(),
-        storage,
-        bindings,
+        storage: src.storage.clone(),
+        bindings: src.bindings.clone(),
         stride,
         desc,
         render_state,

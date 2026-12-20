@@ -9,8 +9,9 @@
 //! - the web font set (`app_main!`'s wasm choice), so the faces laid out
 //!   are the faces the web build ships;
 //! - the web shader compiler beside the native one: every draw shader that
-//!   is applied is also compiled to GLSL ES with its reflection
-//!   ([`crate::shader_pack`]), from before the app's first script module.
+//!   is applied is also compiled to GLSL ES and to WGSL with their one
+//!   reflection ([`crate::shader_pack`]), from before the app's first script
+//!   module.
 //!
 //! The run: a few frames draw; then ONE [`Event::Scan`] goes through the
 //! app and its widget tree. Every widget forwards it to its children;
@@ -434,14 +435,18 @@ impl Cx {
         let dir = collect_dir();
         let mut manifest = manifest_of(&scan.state.borrow(), shaders, entries, frames);
         manifest.shader_list = shader_list;
+        // The entries a WebGPU page draws from the pack (`cargo makepad wasm --pack` says so).
+        let wgsl = (0..pack.len()).filter_map(|i| pack.entry(i)).filter(|e| e.wgsl().is_some()).count();
+        manifest.summary.insert("shaders_wgsl".into(), wgsl.to_string());
         manifest.summary.insert("modules_used".into(), format!("{} of {}", modules.used.len(), modules.registered.len()));
         manifest.modules = modules.used;
         manifest.modules_registered = modules.registered;
         match manifest.write(&dir) {
             Ok(()) => crate::log!(
-                "collect-web: wrote {} ({} shaders, {} fonts, {} glyphs, {} widget types)",
+                "collect-web: wrote {} ({} shaders, {} with WGSL, {} fonts, {} glyphs, {} widget types)",
                 dir.display(),
                 entries,
+                wgsl,
                 manifest.glyphs.len(),
                 manifest.glyphs.values().map(|g| g.len()).sum::<usize>(),
                 manifest.widgets.len()

@@ -7,51 +7,25 @@
 
 use makepad_hal::{buffers::EventQueue, input, Id};
 
-/// `WmInputEvent::kind` constants mirroring `os/makepad_os/wm/src/surface.rs`.
-pub const WM_EV_KEY: u32 = 3;
-pub const WM_EV_FOCUS: u32 = 5;
-pub const WM_EV_TEXT_UTF8: u32 = 8;
-pub const WM_EV_IME_PREEDIT: u32 = 9;
-pub const WM_EV_IME_COMMIT: u32 = 10;
-pub const WM_EV_IME_CANCEL: u32 = 11;
-pub const WM_EV_CLIPBOARD_READY: u32 = 12;
-
-/// `WmInputEvent::mods` bits mirroring `os/makepad_os/wm/src/surface.rs::mods`.
-pub const WM_MOD_SHIFT: u32 = 1;
-pub const WM_MOD_CONTROL: u32 = 2;
-pub const WM_MOD_ALT: u32 = 4;
-pub const WM_MOD_LOGO: u32 = 8;
-pub const WM_MOD_ALTGR: u32 = 16;
-pub const WM_MOD_CAPS_LOCK: u32 = 32;
-pub const WM_MOD_NUM_LOCK: u32 = 64;
-pub const WM_MOD_REPEAT: u32 = 128;
-
-/// 24-byte `#[repr(C)]` event matching `os/makepad_os/wm/src/surface.rs::WmInputEvent`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WmRawEvent {
-    pub kind: u32,
-    pub a: i32,
-    pub b: i32,
-    pub mods: u32,
-    pub timestamp_ns: u64,
-}
-
-const _: () = assert!(core::mem::size_of::<WmRawEvent>() == 24);
+pub use makepad_os_abi::wm::{
+    WmInputEvent as WmRawEvent, WM_EV_KEY, WM_EV_FOCUS, WM_EV_TEXT_UTF8, WM_EV_IME_PREEDIT,
+    WM_EV_IME_COMMIT, WM_EV_IME_CANCEL, WM_EV_CLIPBOARD_READY,
+};
+use makepad_os_abi::wm::mods;
 
 /// Map `WmInputEvent::mods` into `makepad_hal::input::MOD_*` bits.
 pub const fn wm_mods_to_hal_mods(wm_mods: u32) -> u32 {
     let mut out = 0u32;
-    if wm_mods & WM_MOD_SHIFT != 0 {
+    if wm_mods & mods::SHIFT != 0 {
         out |= input::MOD_SHIFT;
     }
-    if wm_mods & WM_MOD_CONTROL != 0 {
+    if wm_mods & mods::CONTROL != 0 {
         out |= input::MOD_CONTROL;
     }
-    if wm_mods & WM_MOD_ALT != 0 {
+    if wm_mods & mods::ALT != 0 {
         out |= input::MOD_ALT;
     }
-    if wm_mods & WM_MOD_LOGO != 0 {
+    if wm_mods & mods::LOGO != 0 {
         out |= input::MOD_LOGO;
     }
     out
@@ -59,8 +33,8 @@ pub const fn wm_mods_to_hal_mods(wm_mods: u32) -> u32 {
 
 /// Unpack IME highlight `(start, end)` byte range from `WM_EV_IME_PREEDIT`'s `b` field.
 pub const fn unpack_ime_highlight(b: i32) -> (u32, u32) {
-    let bits = b as u32;
-    ((bits >> 16) & 0xFFFF, bits & 0xFFFF)
+    let (start, end) = makepad_os_abi::wm::unpack_ime_highlight(b);
+    (start as u32, end as u32)
 }
 
 /// Translate one MakepadOS WM event into the HAL `EventQueue`.
@@ -78,7 +52,7 @@ pub fn translate_wm_event(
             let hal_mods = wm_mods_to_hal_mods(ev.mods);
             let key = ev.a as u32;
             if ev.b != 0 {
-                let repeat = (ev.mods & WM_MOD_REPEAT) != 0;
+                let repeat = (ev.mods & mods::REPEAT) != 0;
                 queue.key_down(window, key, repeat, hal_mods);
             } else {
                 queue.key_up(window, key, hal_mods);
@@ -158,7 +132,7 @@ mod tests {
                 kind: WM_EV_KEY,
                 a: 30,
                 b: 1,
-                mods: WM_MOD_SHIFT | WM_MOD_REPEAT,
+                mods: mods::SHIFT | mods::REPEAT,
                 timestamp_ns: 1,
             },
             &mut |_| None,

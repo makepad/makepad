@@ -14,7 +14,7 @@ pub(crate) struct AvcFormat {
 pub(crate) fn avc_format(sps_nal: &[u8]) -> Option<AvcFormat> {
     let data = h264_rbsp(sps_nal)?;
     // The format only needs the prefix, even if the rest of the SPS is unavailable.
-    let mut b = Bits { data: &data, at: 0, end: data.len().checked_mul(8)? };
+    let mut b = Bits::bytes(&data)?;
     let (format, _) = h264_format_fields(&mut b)?;
     Some(format)
 }
@@ -47,14 +47,18 @@ pub fn reorder_limits(codec: StreamVideoCodec, sps_nal: &[u8]) -> Option<Reorder
     hevc(&mut Bits::new(&data)?)
 }
 
-struct Bits<'a> {
+pub(crate) struct Bits<'a> {
     data: &'a [u8],
     at: usize,
     end: usize,
 }
 
 impl<'a> Bits<'a> {
-    #[cfg(test)]
+    pub(crate) fn bytes(data: &'a [u8]) -> Option<Self> {
+        Some(Self { data, at: 0, end: data.len().checked_mul(8)? })
+    }
+
+    #[cfg(any(test, all(target_vendor = "apple", not(makepad_os))))]
     fn new(data: &'a [u8]) -> Option<Self> {
         // Keep the RBSP stop bit and alignment padding out of the syntax fields.
         let last = data.iter().rposition(|b| *b != 0)?;
@@ -62,7 +66,7 @@ impl<'a> Bits<'a> {
         Some(Self { data, at: 0, end })
     }
 
-    fn skip(&mut self, n: usize) -> Option<()> {
+    pub(crate) fn skip(&mut self, n: usize) -> Option<()> {
         if n > self.end - self.at {
             return None;
         }
@@ -70,13 +74,13 @@ impl<'a> Bits<'a> {
         Some(())
     }
 
-    fn flag(&mut self) -> Option<bool> {
+    pub(crate) fn flag(&mut self) -> Option<bool> {
         let i = self.at;
         self.skip(1)?;
         Some(self.data[i / 8] & (0x80 >> (i % 8)) != 0)
     }
 
-    fn read(&mut self, n: usize) -> Option<u32> {
+    pub(crate) fn read(&mut self, n: usize) -> Option<u32> {
         let mut v = 0;
         for _ in 0..n {
             v = (v << 1) | u32::from(self.flag()?);
@@ -84,7 +88,7 @@ impl<'a> Bits<'a> {
         Some(v)
     }
 
-    fn ue(&mut self) -> Option<u32> {
+    pub(crate) fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while !self.flag()? {
             zeros += 1;
@@ -95,7 +99,7 @@ impl<'a> Bits<'a> {
         u32::try_from((1u64 << zeros) - 1 + u64::from(self.read(zeros)?)).ok()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(target_vendor = "apple", not(makepad_os))))]
     fn skip_codes(&mut self, count: u32) -> Option<()> {
         for _ in 0..count {
             self.ue()?; // signed and unsigned Exp-Golomb codes occupy the same bits
@@ -237,9 +241,9 @@ fn h264_restriction_present(b: &mut Bits<'_>) -> Option<bool> {
     b.flag()
 }
 
-// H.265 7.3.2.2.1. When only one ordering entry is present it belongs to the highest layer.
-#[cfg(test)]
-fn hevc(b: &mut Bits<'_>) -> Option<ReorderLimits> {
+// H.265 7.3.2.2.1. Return the highest layer and both sample depths.
+#[cfg(any(test, all(target_vendor = "apple", not(makepad_os))))]
+fn hevc_format(b: &mut Bits<'_>) -> Option<(u32, u32, u32)> {
     b.skip(4)?; // VPS id
     let highest = b.read(3)?;
     if highest > 6 {
@@ -268,7 +272,21 @@ fn hevc(b: &mut Bits<'_>) -> Option<ReorderLimits> {
     if b.flag()? {
         b.skip_codes(4)?; // conformance window
     }
-    b.skip_codes(3)?; // luma and chroma bit depths, POC LSB width
+    Some((highest, b.ue()?.checked_add(8)?, b.ue()?.checked_add(8)?))
+}
+
+#[cfg(any(test, all(target_vendor = "apple", not(makepad_os))))]
+pub(crate) fn hevc_ten_bit(sps: &[u8]) -> bool {
+    let Some(payload) = sps.get(2..) else { return false };
+    let data = hevc_config::rbsp(payload);
+    matches!(Bits::new(&data).and_then(|mut b| hevc_format(&mut b)), Some((_, 10, 10)))
+}
+
+// When only one ordering entry is present it belongs to the highest layer.
+#[cfg(test)]
+fn hevc(b: &mut Bits<'_>) -> Option<ReorderLimits> {
+    let (highest, _, _) = hevc_format(b)?;
+    b.ue()?; // POC LSB width
     if b.flag()? {
         for _ in 0..highest {
             b.skip_codes(3)?; // lower layers' buffering, reordering and latency
@@ -325,6 +343,7 @@ pub(crate) mod tests {
             0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3c, 0xa0, 0x08, 0x08,
             0x06, 0x01, 0xe5, 0x96, 0x56, 0x69, 0x24, 0xca, 0xe0, 0x10, 0x00,
             0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x80];
+        assert!(!hevc_ten_bit(&sps));
         assert_eq!(reorder_limits(StreamVideoCodec::Hevc, &sps), Some(ReorderLimits {
             max_num_reorder: 0, max_dec_buffering: 5, signalled: true, poc_type: None,
         }));

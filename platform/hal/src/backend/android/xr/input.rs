@@ -27,6 +27,7 @@ impl CxOpenXrInputs {
             ..Default::default()
         };
 
+        // SAFETY: sync_info points to exactly one live action set attached to this session.
         if unsafe { (xr.xrSyncActions)(session, &sync_info) } != XrResult::SUCCESS {
             return None;
         };
@@ -49,6 +50,7 @@ impl CxOpenXrInputs {
             frequency: 0.0,
             amplitude: amplitude.clamp(0.0, 1.0),
         };
+        // SAFETY: The attached output action and tagged vibration are valid for this call.
         unsafe { (xr.xrApplyHapticFeedback)(session, &info, &buzz) }.log_error("xrApplyHapticFeedback");
     }
 
@@ -66,6 +68,7 @@ impl CxOpenXrInputs {
         [&self.left_hand, &self.right_hand].map(|h| {
             let mut velocity = XrSpaceVelocity::default();
             let mut location = XrSpaceLocation { next: &mut velocity as *mut _ as *mut _, ..Default::default() };
+            // SAFETY: The hand and base spaces share a session. The velocity output stays on the stack.
             unsafe { (xr.xrLocateSpace)(h.grip_space, local_space, time, &mut location) }.log_error("xrLocateSpace hand grip");
             let v = |a: XrVector3f| [a.x, a.y, a.z];
             (xr_pose(location.pose), v(velocity.linear_velocity), v(velocity.angular_velocity), [XrSpaceLocationFlags::ORIENTATION_VALID, XrSpaceLocationFlags::POSITION_VALID, XrSpaceLocationFlags::ORIENTATION_TRACKED, XrSpaceLocationFlags::POSITION_TRACKED].iter().enumerate().map(|(i, f)| (location.location_flags.contains(*f) as u32) << i).sum::<u32>() | (velocity.velocity_flags as u32) << 8)
@@ -134,7 +137,10 @@ pub struct CxOpenXrHand {
 
 impl CxOpenXrHand {
     fn destroy(&self, xr: &LibOpenXr) {
-        unsafe { (xr.xrDestroyHandTrackerEXT)(self.tracker) }.log_error("xrDestroyHandTrackerEXT");
+        if self.tracker.0 != 0 {
+            // SAFETY: The tracking thread has joined and this hand alone owns the tracker.
+            unsafe { (xr.xrDestroyHandTrackerEXT)(self.tracker) }.log_error("xrDestroyHandTrackerEXT");
+        }
         self.grip_space.destroy(xr);
     }
 
@@ -146,6 +152,9 @@ impl CxOpenXrHand {
         time: XrTime,
         actions: &CxOpenXrInputActions,
     ) -> XrHand {
+        if self.tracker.0 == 0 {
+            return XrHand::default();
+        }
         let mut scale = XrHandTrackingScaleFB {
             sensor_output: 1.0,
             current_output: 1.0,
@@ -168,6 +177,7 @@ impl CxOpenXrHand {
             time,
             ..Default::default()
         };
+        // SAFETY: The joint count matches the exclusive array and the chained aim and scale outputs stay live.
         unsafe { (xr.xrLocateHandJointsEXT)(self.tracker, &locate_info, &mut locations) }
             .log_error("xrLocateHandJointsEXT");
         // alrighty lets convert the joints to our XrHand
@@ -331,6 +341,7 @@ impl CxOpenXrController {
         spaces.map(|space| {
             let mut velocity = XrSpaceVelocity::default();
             let mut location = XrSpaceLocation { next: &mut velocity as *mut _ as *mut _, ..Default::default() };
+            // SAFETY: Both spaces share a session and location chains a distinct writable velocity.
             unsafe { (xr.xrLocateSpace)(space, local_space, time, &mut location) }.log_error("xrLocateSpace controller");
             let v = |a: XrVector3f| [a.x, a.y, a.z];
             (xr_pose(location.pose), v(velocity.linear_velocity), v(velocity.angular_velocity), [XrSpaceLocationFlags::ORIENTATION_VALID, XrSpaceLocationFlags::POSITION_VALID, XrSpaceLocationFlags::ORIENTATION_TRACKED, XrSpaceLocationFlags::POSITION_TRACKED].iter().enumerate().map(|(i, f)| (location.location_flags.contains(*f) as u32) << i).sum::<u32>() | (velocity.velocity_flags as u32) << 8)
@@ -511,16 +522,22 @@ impl CxOpenXrInputs {
             ..Default::default()
         };
         let mut left_hand_track = XrHandTrackerEXT(0);
-        unsafe { (xr.xrCreateHandTrackerEXT)(session, &left_hand_info, &mut left_hand_track) }
-            .log_error("xrCreateHandTrackerEXT");
+        // SAFETY: The left-hand create info and fresh output handle outlive this session call.
+        if unsafe { (xr.xrCreateHandTrackerEXT)(session, &left_hand_info, &mut left_hand_track) }
+            .log_error("xrCreateHandTrackerEXT") {
+            left_hand_track = XrHandTrackerEXT(0);
+        }
 
         let right_hand_info = XrHandTrackerCreateInfoEXT {
             hand: XrHandEXT::RIGHT,
             ..Default::default()
         };
         let mut right_hand_track = XrHandTrackerEXT(0);
-        unsafe { (xr.xrCreateHandTrackerEXT)(session, &right_hand_info, &mut right_hand_track) }
-            .log_error("xrCreateHandTrackerEXT");
+        // SAFETY: The right-hand create info and fresh output handle outlive this session call.
+        if unsafe { (xr.xrCreateHandTrackerEXT)(session, &right_hand_info, &mut right_hand_track) }
+            .log_error("xrCreateHandTrackerEXT") {
+            right_hand_track = XrHandTrackerEXT(0);
+        }
 
         let action_set =
             XrActionSet::new(xr, instance, 1, "makepad_action_set", "Main action set")?;
@@ -979,6 +996,7 @@ impl CxOpenXrInputs {
             ..Default::default()
         };
 
+        // SAFETY: The binding count names the entire live controller binding array.
         unsafe { (xr.xrSuggestInteractionProfileBindings)(instance, &suggested_bindings) }
             .to_result("xrSuggestInteractionProfileBindings")?;
 
@@ -989,6 +1007,7 @@ impl CxOpenXrInputs {
             ..Default::default()
         };
 
+        // SAFETY: The hand binding array stays allocated for the advertised count.
         unsafe { (xr.xrSuggestInteractionProfileBindings)(instance, &hand_suggested_bindings) }
             .to_result("xrSuggestInteractionProfileBindings hand_interaction_ext")?;
 
@@ -998,12 +1017,14 @@ impl CxOpenXrInputs {
             ..Default::default()
         };
 
+        // SAFETY: attach_info references a single live action set from the session's instance.
         unsafe { (xr.xrAttachSessionActionSets)(session, &attach_info) }
             .to_result("xrAttachSessionActionSets")?;
         let mut pose = XrPosef::default();
         pose.orientation.w = 1.0;
 
         let resume_info = XrSimultaneousHandsAndControllersTrackingResumeInfoMETA::default();
+        // SAFETY: The session is live and resume_info has the extension's tag and a null next.
         unsafe { (xr.xrResumeSimultaneousHandsAndControllersTrackingMETA)(session, &resume_info) }
             .log_error("xrResumeSimultaneousHandsAndControllersTrackingMETA");
 
@@ -1120,6 +1141,7 @@ impl CxOpenXrInputs {
         self.right_controller.destroy(xr);
         self.left_hand.destroy(xr);
         self.right_hand.destroy(xr);
+        // SAFETY: Tracking has stopped and all action spaces were destroyed above.
         unsafe { (xr.xrDestroyActionSet)(self.action_set) }.log_error("xrDestroyActionSet");
     }
 }

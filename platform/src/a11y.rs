@@ -12,6 +12,7 @@ use makepad_a11y::{
     ActionRequest, ActionResult, Actions, Live, Node, NodeId, Notification, Role, States,
     TreeUpdate,
 };
+use relax_attr::relax;
 use std::collections::{HashMap, HashSet};
 
 type WindowKey = (usize, u64);
@@ -1032,6 +1033,8 @@ fn reuse_node(to: &mut Node, from: &Node) {
 fn emits(n: &Node) -> bool {
     n.role != Role::Generic || !n.name.is_empty() || !n.actions.is_empty()
 }
+// A slow launch's first frames see a settled tree, a fast one's see it still change.
+#[relax(keep_reachable)]
 fn notifications(old: &Node, new: &Node, out: &mut Vec<Notification>) {
     let id = new.id;
     let name = old.name != new.name;
@@ -1229,7 +1232,7 @@ impl Cx {
     #[cfg(not(target_arch = "wasm32"))]
     fn a11y_redraw_for_request(&mut self) {
         let alone = self.a11y_answer_frame == Some(self.frame_requests)
-            || !(self.need_redrawing() || !self.new_next_frames.is_empty());
+            || !(self.need_redrawing() || self.has_pending_next_frames());
         self.redraw_all();
         self.a11y_answer_frame = alone.then_some(self.frame_requests);
     }

@@ -72,3 +72,49 @@ pub fn hex_hr(hr: i32) -> String {
 pub fn head(bytes: &[u8]) -> String {
     bytes.iter().take(6).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
+
+/// Copies tightly packed rows from a single-plane IOSurface for a diagnostic
+/// readback. The producer must have completed rendering to see the new frame.
+#[cfg(target_os = "macos")]
+pub fn read_iosurface_rows(id: u64, row_bytes: usize, rows: usize) -> Option<Vec<u8>> {
+    use makepad_apple_sys::{CFRelease, IOSurfaceGetHeight, IOSurfaceGetPlaneCount, IOSurfaceLookup, IOSurfaceRef};
+    #[link(name = "IOSurface", kind = "framework")]
+    unsafe extern "C" {
+        fn IOSurfaceLock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceUnlock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceGetBaseAddress(surface: IOSurfaceRef) -> *mut std::ffi::c_void;
+        fn IOSurfaceGetBytesPerRow(surface: IOSurfaceRef) -> usize;
+        fn IOSurfaceGetAllocSize(surface: IOSurfaceRef) -> usize;
+    }
+    const READ_ONLY: u32 = 1;
+    let len = row_bytes.checked_mul(rows)?;
+    if len == 0 || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: Lookup retains the surface. While locked read-only, copy only
+    // complete rows within the allocation. No borrowed data survives unlock.
+    unsafe {
+        let surface = IOSurfaceLookup(u32::try_from(id).ok()?);
+        if surface.is_null() {
+            return None;
+        }
+        let mut out = None;
+        if IOSurfaceLock(surface, READ_ONLY, std::ptr::null_mut()) == 0 {
+            let base = IOSurfaceGetBaseAddress(surface).cast::<u8>();
+            let stride = IOSurfaceGetBytesPerRow(surface);
+            let size = IOSurfaceGetAllocSize(surface).min(isize::MAX as usize);
+            if !base.is_null() && IOSurfaceGetPlaneCount(surface) == 0 && rows <= IOSurfaceGetHeight(surface)
+                && row_bytes <= stride && rows <= size / stride
+            {
+                let mut bytes = Vec::with_capacity(len);
+                for y in 0..rows {
+                    bytes.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), row_bytes));
+                }
+                out = Some(bytes);
+            }
+            IOSurfaceUnlock(surface, READ_ONLY, std::ptr::null_mut());
+        }
+        CFRelease(surface);
+        out
+    }
+}

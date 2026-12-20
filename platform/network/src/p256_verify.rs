@@ -1,5 +1,6 @@
 //! Synchronous ECDSA verification for uncompressed SEC1 P-256 keys and DER signatures.
-//! Arithmetic is variable-time. All operands in verification are public.
+//! Point arithmetic here is variable-time and only for public verification inputs.
+//! Signing uses the fixed-schedule scalar operations and makepad-os-net's generator multiplication.
 use crate::digest::sha256_hash;
 
 // Little-endian limbs. Field coordinates and scalars use different prime moduli.
@@ -54,7 +55,8 @@ impl Modulus {
     // The input (carry * R + value) is below 2m. One subtraction suffices.
     fn reduce(&self, value: Uint, carry: bool) -> Uint {
         let (diff, borrow) = subtract(value, self.m);
-        if carry || !borrow { diff } else { value }
+        let mask = 0u64.wrapping_sub(u64::from(carry | !borrow));
+        std::array::from_fn(|i| (diff[i] & mask) | (value[i] & !mask))
     }
 
     fn add(&self, a: Uint, b: Uint) -> Uint {
@@ -92,7 +94,6 @@ impl Modulus {
                 let v = u128::from(*limb) + carry;
                 *limb = v as u64;
                 carry = v >> 64;
-                if carry == 0 { break }
             }
         }
         self.reduce(t[4..8].try_into().unwrap(), t[8] != 0)
@@ -187,6 +188,33 @@ fn scalar(input: &mut &[u8]) -> Option<Uint> {
     (value != [0;4] && subtract(value, N.m).1).then_some(value)
 }
 
+/// Fleet proof IDs include the ECDSA r value. Two connections in the same
+/// second sign identical messages and must use fresh nonces (FIPS 186-5 §6).
+#[cfg(all(not(target_arch = "wasm32"), any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
+pub(crate) fn sign_randomized(d: &[u8; 32], msg: &[u8]) -> std::io::Result<[u8; 64]> {
+    use makepad_os_net::crypto;
+    let secret = uint(d);
+    let zero = |x: Uint| x.into_iter().fold(0, |a, b| a | b) == 0;
+    if zero(secret) || !subtract(secret, N.m).1 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid P-256 private key"));
+    }
+    let e = N.reduce(uint(&crypto::sha256(msg)), false);
+    loop {
+        let mut nonce = [0; 32];
+        crate::blocking_http::secure_random(&mut nonce)?;
+        let Some(point) = crypto::p256_public_from_secret(&nonce) else { continue };
+        let r = N.reduce(uint(point[1..33].try_into().unwrap()), false);
+        let inv = N.inverse(N.mont(uint(&nonce)));
+        let s = N.mul(inv, N.add(e, N.mul(N.mont(r), secret)));
+        if zero(r) || zero(s) { continue; }
+        let mut sig = [0; 64];
+        for (out, limb) in sig.chunks_exact_mut(8).zip(r.iter().rev().chain(s.iter().rev())) {
+            out.copy_from_slice(&limb.to_be_bytes());
+        }
+        return Ok(sig);
+    }
+}
+
 /// Verify a canonical DER ECDSA-SHA256 signature with an uncompressed P-256 public key.
 pub fn verify_p256_sha256(public_point: &[u8], msg: &[u8], sig_der: &[u8]) -> bool {
     let Some((&4, coords)) = public_point.split_first() else { return false };
@@ -222,6 +250,21 @@ pub fn verify_p256_sha256(public_point: &[u8], msg: &[u8], sig_der: &[u8]) -> bo
 mod tests {
     use super::*;
     use crate::{digest::hmac_sha256, tls};
+
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+    #[test]
+    fn fresh_fleet_signatures_verify_in_both_implementations() {
+        let key = tls::generate_p256().unwrap();
+        let point = key[..65].try_into().unwrap();
+        let sign = || crate::fleet::id::sign(&key, b"same second").unwrap();
+        let pair = [sign(), sign()];
+        assert_ne!(pair[0][..32], pair[1][..32]);
+        for sig in pair {
+            assert!(makepad_os_net::crypto::p256_verify(point, b"same second", &sig));
+            assert!(verify_p256_sha256(point, b"same second", &tls::x509::ecdsa_sig_from_raw(&sig)));
+        }
+        assert!(sign_randomized(&[0; 32], b"bad key").is_err());
+    }
 
     #[test]
     fn p256_verify_matches_os_crypto_500_rounds() {

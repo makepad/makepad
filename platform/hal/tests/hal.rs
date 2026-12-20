@@ -679,12 +679,13 @@ fn ledger_totals_and_idle() {
 #[test]
 fn hal_uniform_stream_shared_blocks_and_validation() {
     let info = HalInfo { volume_formats: 17, max_volume_dimension: 1024, uniform_align: 64,
-        max_uniform_block: 32_768, ..Default::default() };
+        max_uniform_block: 32_768, max_frames_in_flight: 3, ..Default::default() };
     let wire = info.to_bytes();
     assert_eq!(HalInfo::from_bytes(&wire), Some(info));
-    let legacy = HalInfo { uniform_align: 256, max_uniform_block: 65_536, ..info };
-    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 8]), Some(legacy));
-    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 20]),
+    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 4]), Some(HalInfo { max_frames_in_flight: 0, ..info }));
+    let legacy = HalInfo { uniform_align: 256, max_uniform_block: 65_536, max_frames_in_flight: 0, ..info };
+    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 12]), Some(legacy));
+    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 24]),
         Some(HalInfo { volume_formats: 0, max_volume_dimension: 0, ..legacy }));
 
     let hal = Hal::new();

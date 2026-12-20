@@ -16,7 +16,9 @@ pub type EGLContext = *mut c_void;
 
 /// `libopenxr_loader.so` from the APK, kept open for the life of the process.
 pub struct ModuleLoader(*mut c_void);
+// SAFETY: The Android loader handle has process lifetime and no thread affinity.
 unsafe impl Send for ModuleLoader {}
+// SAFETY: The handle is immutable and dlsym supports concurrent lookups.
 unsafe impl Sync for ModuleLoader {}
 extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
@@ -25,13 +27,16 @@ extern "C" {
 impl ModuleLoader {
     pub fn load(name: &str) -> Result<Self, ()> {
         let name = CString::new(name).map_err(|_| ())?;
+        // SAFETY: The NUL-terminated library name lives through dlopen.
         let lib = unsafe { dlopen(name.as_ptr(), 2) }; // RTLD_NOW
         if lib.is_null() { Err(()) } else { Ok(Self(lib)) }
     }
     pub fn get_symbol<F: Copy>(&self, name: &str) -> Result<F, ()> {
         let name = CString::new(name).map_err(|_| ())?;
+        // SAFETY: The module stays open and name is a live C string.
         let sym = unsafe { dlsym(self.0, name.as_ptr()) };
         if sym.is_null() { return Err(()); }
+        // SAFETY: The sole lookup pairs xrGetInstanceProcAddr with its pointer-sized C ABI type.
         Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&sym) })
     }
 }
@@ -69,6 +74,8 @@ pub const UUID_SIZE: usize = 16usize;
 
 macro_rules! get_proc_addr {
     ($get_addr:expr, $inst:expr,  $ty:ident) => {
+        // SAFETY: Each Txr type names its matching symbol. The static C string and
+        // writable function pointer slot live through the loader call.
         unsafe {
             let mut f: *mut c_void = 0 as *mut _;
             let res = $get_addr(
@@ -81,6 +88,7 @@ macro_rules! get_proc_addr {
             if f.is_null() {
                 Err(format!("Cannot find symbol {} {:?}", stringify!($ty), res))
             } else {
+                // SAFETY: The non-null result has the requested Android function pointer ABI.
                 Ok({ std::mem::transmute_copy::<_, $ty>(&f) })
             }
         }
@@ -89,6 +97,8 @@ macro_rules! get_proc_addr {
 
 macro_rules! get_optional_proc_addr {
     ($get_addr:expr, $inst:expr, $ty:ident) => {
+        // SAFETY: The symbol comes from its Txr type and the loader writes one
+        // pointer to the local slot while the static name is valid.
         unsafe {
             let mut f: *mut c_void = 0 as *mut _;
             let _ = $get_addr(
@@ -101,6 +111,7 @@ macro_rules! get_optional_proc_addr {
             if f.is_null() {
                 None
             } else {
+                // SAFETY: The extension symbol matches the requested function pointer type.
                 Some(std::mem::transmute_copy::<_, $ty>(&f))
             }
         }
@@ -165,6 +176,7 @@ impl LibOpenXrLoader {
     pub fn destroy_instance(&self, instance: XrInstance) {
         match get_proc_addr!(self.xrGetInstanceProcAddr, instance, TxrDestroyInstance) {
             Ok(xr_destroy_instance) => {
+                // SAFETY: Cleanup owns the instance and resolved its destructor on that instance.
                 unsafe { (xr_destroy_instance)(instance) }.log_error("xrDestroyInstance");
             }
             Err(err) => {
@@ -1077,6 +1089,7 @@ impl XrAction {
                 0 as *const _
             },
         };
+        // SAFETY: The path count matches the borrowed slice and the output handle is exclusive.
         unsafe { (xr.xrCreateAction)(set, &info, &mut action) }.to_result("xrCreateAction")?;
         Ok(action)
     }
@@ -1102,6 +1115,7 @@ impl XrActionSet {
             localized_action_set_name: xr_to_string(local),
             priority: prio as _,
         };
+        // SAFETY: Both names are inline in the live create info and set is writable.
         unsafe { (xr.xrCreateActionSet)(instance, &info, &mut set) }
             .to_result("xrCreateActionSet")?;
         Ok(set)
@@ -1115,6 +1129,7 @@ pub struct XrPath(pub u64);
 impl XrPath {
     pub fn new(xr: &LibOpenXr, instance: XrInstance, value: &str) -> Result<Self, String> {
         let mut path = XrPath(0);
+        // SAFETY: The temporary CString lives through the call and path is an exclusive output.
         unsafe { (xr.xrStringToPath)(instance, CString::new(value).unwrap().as_ptr(), &mut path) }
             .to_result("xrStringToPath")?;
         Ok(path)
@@ -1169,12 +1184,14 @@ impl XrSpace {
             subaction_path,
             pose_in_action_space,
         };
+        // SAFETY: The session owns this action binding and the space output is writable.
         unsafe { (xr.xrCreateActionSpace)(session, &info, &mut space) }
             .to_result("xrCreateActionSpace")?;
         Ok(space)
     }
 
     pub fn destroy(self, xr: &LibOpenXr) {
+        // SAFETY: Input teardown releases each space once after tracking stops.
         unsafe { (xr.xrDestroySpace)(self) };
     }
 }
@@ -1964,6 +1981,7 @@ impl XrActionStateBoolean {
             ..Default::default()
         };
         let mut state = XrActionStateBoolean::default();
+        // SAFETY: The synced action's query and tagged boolean output live through the call.
         unsafe { (xr.xrGetActionStateBoolean)(session, &info, &mut state) }
             .log_error("xrGetActionStateBoolean");
         state
@@ -2007,6 +2025,7 @@ impl XrActionStateFloat {
             ..Default::default()
         };
         let mut state = XrActionStateFloat::default();
+        // SAFETY: The synced action's query and tagged float output live through the call.
         unsafe { (xr.xrGetActionStateFloat)(session, &info, &mut state) }
             .log_error("xrGetActionStateFloat");
         state
@@ -2050,6 +2069,7 @@ impl XrActionStateVector2f {
             ..Default::default()
         };
         let mut state = XrActionStateVector2f::default();
+        // SAFETY: The synced action's query and tagged vector output live through the call.
         unsafe { (xr.xrGetActionStateVector2f)(session, &info, &mut state) }
             .log_error("xrGetActionStateVector2f");
         state
@@ -2087,6 +2107,7 @@ impl XrActionStatePose {
             ..Default::default()
         };
         let mut state = XrActionStatePose::default();
+        // SAFETY: The synced action's query and tagged pose output live through the call.
         unsafe { (xr.xrGetActionStatePose)(session, &info, &mut state) }
             .log_error("xrGetActionStatePose");
         state
@@ -2239,6 +2260,30 @@ pub struct XrSwapchainSubImage {
     pub image_array_index: u32,
 }
 
+/// XR_FB_space_warp, chained to XrSystemProperties when querying the display.
+#[repr(C)]
+pub struct XrSystemSpaceWarpPropertiesFB {
+    pub ty: XrStructureType,
+    pub next: *mut c_void,
+    pub recommended_motion_vector_image_rect_width: u32,
+    pub recommended_motion_vector_image_rect_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XrCompositionLayerSpaceWarpInfoFB {
+    pub ty: XrStructureType,
+    pub next: *const c_void,
+    pub layer_flags: u64,
+    pub motion_vector_sub_image: XrSwapchainSubImage,
+    pub app_space_delta_pose: XrPosef,
+    pub depth_sub_image: XrSwapchainSubImage,
+    pub min_depth: f32,
+    pub max_depth: f32,
+    pub near_z: f32,
+    pub far_z: f32,
+}
+
 /// XR_KHR_composition_layer_depth: a projection view's depth (chained to its `next`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -2260,6 +2305,19 @@ pub struct XrCompositionLayerProjectionView {
     pub pose: XrPosef,
     pub fov: XrFovf,
     pub sub_image: XrSwapchainSubImage,
+}
+
+/// Link caller-owned storage in place. Keep both arrays stationary through xrEndFrame.
+pub fn projection_next(
+    depth: Option<&mut [XrCompositionLayerDepthInfoKHR; 2]>,
+    warp: Option<&[XrCompositionLayerSpaceWarpInfoFB; 2]>,
+) -> [*const c_void; 2] {
+    let next = [0, 1].map(|i| warp.map_or(std::ptr::null(), |w| std::ptr::from_ref(&w[i]).cast()));
+    let Some(depth) = depth else { return next };
+    [0, 1].map(|i| {
+        depth[i].next = next[i];
+        std::ptr::from_ref(&depth[i]).cast()
+    })
 }
 
 impl Default for XrCompositionLayerProjectionView {
@@ -2535,6 +2593,7 @@ impl Default for XrSpaceVelocity {
 impl XrSpaceLocation {
     pub fn locate(xr: &LibOpenXr, local_space: XrSpace, time: XrTime, space: XrSpace) -> Self {
         let mut location = XrSpaceLocation::default();
+        // SAFETY: Both spaces belong to the same session and location is a tagged output.
         unsafe { (xr.xrLocateSpace)(space, local_space, time, &mut location) }
             .log_error("xrLocateSpace");
         location
@@ -3343,14 +3402,14 @@ impl Default for XrFrameState {
 
 pub fn xr_string(slc: &[c_char]) -> &str {
     let slc_end = slc.iter().position(|v| *v == 0).unwrap();
-    // `c_char` is platform-dependent (`i8` or `u8`), reinterpret as bytes for UTF-8 decoding.
+    // SAFETY: c_char has byte layout and the located NUL bounds the borrowed prefix.
     let bytes = unsafe { std::slice::from_raw_parts(slc.as_ptr() as *const u8, slc_end) };
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
 pub fn xr_string_zero_terminated(slc: &[c_char]) -> &str {
     let slc_end = slc.iter().position(|v| *v == 0).unwrap();
-    // Keep the trailing NUL to match existing extension-name comparisons.
+    // SAFETY: c_char has byte layout and the prefix including the NUL lies within slc.
     let bytes = unsafe { std::slice::from_raw_parts(slc.as_ptr() as *const u8, slc_end + 1) };
     std::str::from_utf8(bytes).unwrap_or("")
 }

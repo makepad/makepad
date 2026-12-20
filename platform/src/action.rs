@@ -11,7 +11,39 @@ use std::fmt::Debug;
 
 use std::sync::{Mutex};
 
-pub(crate) static ACTION_SENDER_GLOBAL: Mutex<Option<Sender<ActionSend>>> = Mutex::new(None);
+/// Where [`Cx::post_action`] puts an action: the live `Cx`'s channel, or until the process's
+/// first `Cx` exists a queue that `Cx` takes over.
+pub(crate) enum ActionSink {
+    Early(Vec<ActionSend>),
+    Live(Sender<ActionSend>),
+}
+
+pub(crate) static ACTION_SINK: Mutex<ActionSink> = Mutex::new(ActionSink::Early(Vec::new()));
+
+impl ActionSink {
+    /// A new `Cx`'s channel becomes the sink; what was posted before the first `Cx` goes into
+    /// it first, in order.
+    pub(crate) fn install(&mut self, sender: Sender<ActionSend>) {
+        if let ActionSink::Early(early) = self {
+            for action in early.drain(..) {
+                let _ = sender.send(action);
+            }
+        }
+        *self = ActionSink::Live(sender);
+    }
+
+    /// Queues `action`, or sends it to the live `Cx`: true when the `Cx` has it to handle (`send`
+    /// fails once the `Cx`'s receiver has been dropped at shutdown).
+    fn post(&mut self, action: ActionSend) -> bool {
+        match self {
+            ActionSink::Early(early) => {
+                early.push(action);
+                false
+            }
+            ActionSink::Live(sender) => sender.send(action).is_ok(),
+        }
+    }
+}
 
 pub trait ActionTrait: 'static {
     fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
@@ -108,6 +140,11 @@ impl<T: ActionTrait + ActionDefaultRef> ActionCastRef<T>
 
 impl Cx {
     pub fn handle_action_receiver(&mut self) {
+        // what other threads posted waits for `Event::Startup` (which a background launch holds
+        // back); its delivery signals the actions then
+        if !self.started {
+            return;
+        }
         let mut app_opens = Vec::new();
         while let Ok(action) = self.action_receiver.try_recv() {
             if let Some(open) = (&*action as &dyn ActionTrait).downcast_ref::<AppOpenPosted>() {
@@ -178,25 +215,22 @@ impl Cx {
     /// This will produce a bare action, *not* a widget action,
     /// so you cannot use `as_widget_action()` when handling this action.
     ///
-    /// If there is no live `Cx` to receive the action — because one has not
-    /// been created yet, or (commonly on mobile) because the app is shutting
-    /// down or being backgrounded and the `Cx` was already dropped — the
-    /// action is silently discarded. A background thread (a tokio task, a
+    /// Actions reach the app in the order they were posted, and only after
+    /// `Event::Startup`: one posted earlier (from `AppMain::init_process`, a
+    /// worker started before the `Cx`, during a background launch) is kept
+    /// until then, also when no `Cx` exists yet. Once the app's `Cx` was
+    /// dropped (it shuts down; on mobile, it is torn down in the background)
+    /// the action is discarded: a background thread (a tokio task, a
     /// `robius-*` crate callback, etc.) racing app teardown is normal and
     /// must not panic the whole process.
     pub fn post_action(action: impl ActionTrait + Send) {
-        let Ok(mut sender_guard) = ACTION_SENDER_GLOBAL.lock() else {
+        let Ok(mut sink) = ACTION_SINK.lock() else {
             // The mutex is poisoned (a thread panicked while holding it).
             // Nothing useful we can do — drop the action.
             return;
         };
-        let Some(sender) = sender_guard.as_mut() else {
-            // No `Cx` has installed an action sender (yet / anymore).
-            return;
-        };
-        // `send` fails once the `Cx`'s receiver has been dropped at shutdown.
-        // Only signal the UI when the action was actually enqueued.
-        if sender.send(Box::new(action)).is_ok() {
+        // Only signal the UI when a live `Cx` actually has the action.
+        if sink.post(Box::new(action)) {
             SignalToUI::set_action_signal();
         }
     }
@@ -262,5 +296,30 @@ impl Cx {
         f(self);
         std::mem::swap(&mut self.new_actions, &mut actions);
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::makepad_network::mpsc::channel;
+
+    /// Actions posted before the first `Cx` wait, reach its channel first and in order when it
+    /// arrives, and once its receiver is gone a post is discarded without a signal.
+    #[test]
+    fn early_actions_reach_the_first_cx_in_order_and_late_ones_are_discarded() {
+        let mut sink = ActionSink::Early(Vec::new());
+        for n in 0..3u32 {
+            assert!(!sink.post(Box::new(n)), "no Cx to signal yet");
+        }
+        let (sender, receiver) = channel::<ActionSend>();
+        sink.install(sender);
+        assert!(sink.post(Box::new(3u32)));
+        let received: Vec<u32> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|action| *(&*action as &dyn ActionTrait).downcast_ref::<u32>().expect("a u32 action"))
+            .collect();
+        assert_eq!(received, [0, 1, 2, 3]);
+        drop(receiver);
+        assert!(!sink.post(Box::new(4u32)), "the Cx is gone");
     }
 }

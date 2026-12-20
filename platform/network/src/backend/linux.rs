@@ -10,7 +10,7 @@ use crate::types::{
 };
 
 pub mod http;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 pub(crate) mod socket_stream;
 pub mod web_socket;
 
@@ -88,7 +88,9 @@ impl NetworkBackend for LinuxBackend {
             sockets.insert(socket_id, socket);
         }
 
-        let _ = sink.emit(NetworkResponse::WsOpened { socket_id });
+        if use_plain {
+            let _ = sink.emit(NetworkResponse::WsOpened { socket_id });
+        }
         std::thread::spawn(move || {
             while let Ok(message) = receiver.recv() {
                 if sink.emit(map_ws_event(socket_id, message)).is_err() {

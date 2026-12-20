@@ -26,6 +26,8 @@ pub enum SurfaceKind {
     IoSurface,
     /// Windows: the wire key of a keyed-mutex shared texture (`makepad_hal::shared_texture`).
     D3d11Keyed,
+    /// MakepadOS: zero-copy linear scanout surface handle resolved by the host's hardware encoder.
+    DirectScanout,
 }
 
 /// A GPU picture an encoder may read: the producer keeps the surface alive while the handle

@@ -1,16 +1,14 @@
-//! macOS backend for the low-latency stream decoder: `VTDecompressionSession`
-//! driven directly from Annex-B access units. H.264 and HEVC.
-//!
-//! The decoder (re)builds its `CMFormatDescription`/`VTDecompressionSession`
-//! whenever it sees SPS/PPS NALs (every keyframe packet carries them, per
-//! [`crate::stream_encoder`]'s contract) — this both bootstraps the very
-//! first session and transparently handles a mid-stream parameter change
-//! (e.g. the encoder side resizing). Driven synchronously, mirroring the
-//! encoder: `push_packet` waits for the decode callback before returning.
+//! VideoToolbox decode. A change to the stream's parameter sets (H.264/HEVC),
+//! VP9 key header or AV1 sequence opens a new session.
+//! The default decoder submits asynchronously: only a drain, reconfiguration or
+//! teardown waits for outstanding callbacks. A low-latency decoder submits
+//! synchronously, so each push returns its own access unit's picture.
 
 use crate::annex_b;
 use crate::stream_decoder::{DecodedFrame, DecodedPicture, PictureBuffers, PictureStore};
 use crate::stream_encoder::StreamVideoCodec;
+use crate::nv12_plane_layout::P010;
+use crate::web_video_format::{self, VideoFormat};
 use crate::{VideoColor, VideoFileError};
 use makepad_apple_sys::*;
 use std::os::raw::c_void;
@@ -55,9 +53,29 @@ extern "C" {
 
 /// kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ('444v'): luma, then CbCr at every pixel.
 const PIXEL_444V: u32 = u32::from_be_bytes(*b"444v");
+const DECODE_ASYNC: u32 = 1;
+
+fn codec_type(codec: StreamVideoCodec) -> u32 {
+    match codec {
+        StreamVideoCodec::H264 => kCMVideoCodecType_H264,
+        StreamVideoCodec::Hevc => kCMVideoCodecType_HEVC,
+        StreamVideoCodec::Vp9 => u32::from_be_bytes(*b"vp09"),
+        StreamVideoCodec::Av1 => u32::from_be_bytes(*b"av01"),
+    }
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMVideoFormatDescriptionCreate(allocator: CFAllocatorRef, codec: u32, width: i32, height: i32,
+        extensions: CFDictionaryRef, result: *mut CMFormatDescriptionRef) -> OSStatus;
+}
 
 #[link(name = "VideoToolbox", kind = "framework")]
 extern "C" {
+    #[cfg(target_os = "macos")]
+    fn VTRegisterSupplementalVideoDecoderIfAvailable(codec: u32);
+    #[cfg(target_os = "macos")]
+    static kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: CFStringRef;
     fn VTSessionCopyProperty(session: *mut c_void, key: *const c_void, allocator: *const c_void, value_out: *mut *const c_void) -> OSStatus;
     static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: *const c_void;
 }
@@ -80,7 +98,21 @@ impl Drop for HeldPixelBuffer {
 }
 
 impl PictureStore for HeldPixelBuffer {
+    fn read_nv12(&self) -> Result<Vec<u8>, VideoFileError> {
+        let mut pixels = Vec::new();
+        // SAFETY: this lease retains the buffer. The packer locks both planes
+        // read-only and validates their dimensions, sample type and strides.
+        unsafe { crate::apple_decoder::pack_pixel_buffer(self.buffer, self.size.0, self.size.1, &mut pixels)? };
+        Ok(pixels)
+    }
+
     fn read_rgb8(&self) -> Result<Vec<u8>, VideoFileError> {
+        // SAFETY: the retained buffer has immutable format and dimensions.
+        if unsafe { CVPixelBufferGetPixelFormatType(self.buffer) } == P010 {
+            let mut rgb = Vec::new();
+            crate::nv12::nv12_to_rgb8(&self.read_nv12()?, self.size.0, self.size.1, self.color, &mut rgb);
+            return Ok(rgb);
+        }
         const READ_ONLY: CVPixelBufferLockFlags = 1;
         struct ReadLock(CVPixelBufferRef);
         impl Drop for ReadLock {
@@ -126,6 +158,9 @@ impl PictureStore for HeldPixelBuffer {
     }
 }
 
+// SAFETY: AppleStreamDecoder keeps the boxed mutex at a stable address until
+// the session has completed all callbacks. The image is borrowed for this call
+// and explicitly retained if handed out as a surface.
 unsafe extern "C" fn decode_output_callback(
     decompression_output_ref_con: *mut c_void,
     _source_frame_ref_con: *mut c_void,
@@ -160,8 +195,10 @@ unsafe extern "C" fn decode_output_callback(
         if !surface.is_null() {
             let handle = IOSurfaceGetID(surface) as u64;
             let held = HeldPixelBuffer { buffer: CVPixelBufferRetain(image_buffer), size: (width, height), color };
-            let full_chroma = CVPixelBufferGetPixelFormatType(image_buffer) == PIXEL_444V;
-            let gpu = Some(DecodedPicture::new(handle, full_chroma, std::sync::Arc::new(held)));
+            let format = CVPixelBufferGetPixelFormatType(image_buffer);
+            let mut picture = DecodedPicture::new(handle, format == PIXEL_444V, std::sync::Arc::new(held));
+            picture.p010 = format == P010;
+            let gpu = Some(picture);
             guard.frames.push(DecodedFrame { width, height, nv12: Vec::new(), pts_100ns, gpu, color });
             return;
         }
@@ -182,7 +219,11 @@ pub struct AppleStreamDecoder {
     format_desc: CMFormatDescriptionRef,
     shared: Box<Mutex<DecoderShared>>,
     gpu: bool,
+    /// Decode each access unit before `push_packet_into` returns, for live
+    /// callers that show every unit's picture as soon as it arrives.
+    low_latency: bool,
     codec: StreamVideoCodec,
+    raw: Option<VideoFormat>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     /// HEVC only; H.264 has no VPS.
@@ -191,46 +232,76 @@ pub struct AppleStreamDecoder {
 
 impl AppleStreamDecoder {
     pub fn decodes(codec: StreamVideoCodec) -> bool {
-        match codec {
-            StreamVideoCodec::H264 => true,
-            StreamVideoCodec::Hevc => unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) == YES },
-            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => false,
+        // SAFETY: these VideoToolbox queries take a FourCC by value.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            if codec == StreamVideoCodec::Vp9 {
+                static REGISTER: std::sync::Once = std::sync::Once::new();
+                REGISTER.call_once(|| VTRegisterSupplementalVideoDecoderIfAvailable(codec_type(codec)));
+            }
+            VTIsHardwareDecodeSupported(codec_type(codec)) == YES
         }
     }
 
     /// `gpu`: frames stay IOSurface-backed pixel buffers (`DecodedFrame::gpu`), no CPU copy.
+    /// Decodes asynchronously: pictures can arrive after a later push, `ready_into` or `flush_into`.
     pub fn new(codec: StreamVideoCodec, gpu: bool) -> Result<Self, VideoFileError> {
-        if matches!(codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+        Self::with_mode(codec, gpu, false)
+    }
+
+    /// As [`Self::new`], but each push decodes its access unit before returning,
+    /// so `push_packet_into` appends that unit's own picture.
+    pub fn new_low_latency(codec: StreamVideoCodec, gpu: bool) -> Result<Self, VideoFileError> {
+        Self::with_mode(codec, gpu, true)
+    }
+
+    fn with_mode(codec: StreamVideoCodec, gpu: bool, low_latency: bool) -> Result<Self, VideoFileError> {
+        if !Self::decodes(codec) {
             return Err(VideoFileError::new(format!("Apple stream decoder does not support {codec:?}")));
         }
         Ok(Self {
             session: std::ptr::null_mut(),
             format_desc: std::ptr::null_mut(),
             gpu,
+            low_latency,
             shared: Box::new(Mutex::new(DecoderShared { gpu, frames: Vec::new(), buffers: PictureBuffers::default(), failed: None, stream_color: VideoColor::BT709 })),
             codec,
+            raw: None,
             sps: None,
             pps: None,
             vps: None,
         })
     }
 
+    fn close_session(&mut self) -> Result<(), VideoFileError> {
+        let result = self.wait_for_frames();
+        // SAFETY: the decoder owns both +1 references and the callback
+        // context remains alive through the final wait and invalidation.
+        unsafe {
+            if !self.session.is_null() {
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session as *const c_void);
+                self.session = std::ptr::null_mut();
+            }
+            if !self.format_desc.is_null() {
+                CFRelease(self.format_desc as *const c_void);
+                self.format_desc = std::ptr::null_mut();
+            }
+        }
+        result
+    }
+
+    // SAFETY: the arrays and sample bytes below live through the synchronous
+    // format/session construction calls, which copy or retain their inputs.
     unsafe fn recreate_session(&mut self) -> Result<(), VideoFileError> {
-        let (Some(sps), Some(pps)) = (&self.sps, &self.pps) else {
-            return Ok(());
-        };
-        if matches!(self.codec, StreamVideoCodec::Hevc) && self.vps.is_none() {
+        if self.raw.is_none() && (self.sps.is_none() || self.pps.is_none()
+            || (self.codec == StreamVideoCodec::Hevc && self.vps.is_none())) {
             return Ok(());
         }
-        if !self.session.is_null() {
-            VTDecompressionSessionInvalidate(self.session);
-            CFRelease(self.session as *const c_void);
-            self.session = std::ptr::null_mut();
-        }
-        if !self.format_desc.is_null() {
-            CFRelease(self.format_desc as *const c_void);
-            self.format_desc = std::ptr::null_mut();
-        }
+        self.close_session()?;
+        let _pool = crate::apple_decoder::AutoreleasePool::new();
+        let sps = self.sps.as_deref().unwrap_or_default();
+        let pps = self.pps.as_deref().unwrap_or_default();
         let mut format_desc: CMFormatDescriptionRef = std::ptr::null_mut();
         let status = match self.codec {
             StreamVideoCodec::H264 => {
@@ -260,12 +331,35 @@ impl AppleStreamDecoder {
                 )
             }
             StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
-                return Err(VideoFileError::new("unsupported codec in Apple stream decoder"));
+                let raw = self.raw.as_ref().ok_or_else(|| VideoFileError::new("missing video sequence header"))?;
+                let name = if self.codec == StreamVideoCodec::Vp9 { c"vpcC" } else { c"av1C" };
+                let atom_key: ObjcId = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+                let data: ObjcId = msg_send![class!(NSData), dataWithBytes: raw.config.as_ptr() length: raw.config.len()];
+                let atoms: ObjcId = msg_send![class!(NSDictionary), dictionaryWithObject: data forKey: atom_key];
+                let key = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as ObjcId;
+                // Without explicit colour extensions VideoToolbox can attach
+                // default SDR tags even to a BT.2100 PQ sequence.
+                let ext: ObjcId = msg_send![class!(NSMutableDictionary), dictionaryWithObject: atoms forKey: key];
+                let (p, t, m, full) = raw.color.h273();
+                for (key, value) in [
+                    (kCVImageBufferColorPrimariesKey, CVColorPrimariesGetStringForIntegerCodePoint(p.into())),
+                    (kCVImageBufferTransferFunctionKey, CVTransferFunctionGetStringForIntegerCodePoint(t.into())),
+                    (kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetStringForIntegerCodePoint(m.into())),
+                ] {
+                    if !value.is_null() {
+                        let _: () = msg_send![ext, setObject: value as ObjcId forKey: key as ObjcId];
+                    }
+                }
+                if full {
+                    let _: () = msg_send![ext, setObject: kCFBooleanTrue as ObjcId forKey: kCMFormatDescriptionExtension_FullRangeVideo as ObjcId];
+                }
+                CMVideoFormatDescriptionCreate(std::ptr::null(), codec_type(self.codec), raw.width as i32, raw.height as i32,
+                    ext as CFDictionaryRef, &mut format_desc)
             }
         };
         if status != 0 || format_desc.is_null() {
             return Err(VideoFileError::with_code(
-                "CMVideoFormatDescriptionCreateFromParameterSets",
+                "CMVideoFormatDescriptionCreate",
                 status,
             ));
         }
@@ -273,7 +367,7 @@ impl AppleStreamDecoder {
         let dims = CMVideoFormatDescriptionGetDimensions(format_desc);
         let stream_color = crate::apple_decoder::format_color(format_desc, dims.width as u32, dims.height as u32);
         if let Ok(mut guard) = self.shared.lock() {
-            guard.stream_color = stream_color;
+            guard.stream_color = self.raw.as_ref().map_or(stream_color, |raw| raw.color);
         }
 
         let callback_record = VTDecompressionOutputCallbackRecord {
@@ -281,33 +375,46 @@ impl AppleStreamDecoder {
             decompressionOutputRefCon: self.shared.as_ref() as *const Mutex<DecoderShared> as *mut c_void,
         };
         let mut session: VTDecompressionSessionRef = std::ptr::null_mut();
-        // GPU output: 420v pixel buffers on global IOSurfaces (the HAL imports them by id) that
-        // Metal can sample, plane by plane
-        // a 4:4:4 stream (H.264 High 4:4:4 Predictive, profile_idc 244; H.265 chroma_format_idc 3)
-        // stays 4:4:4 on the GPU; the CPU
-        // form is always tight NV12
+        // Keep 4:4:4 or 10-bit samples on the GPU. The CPU path requests
+        // 8-bit 4:2:0 matching the NV12 contract.
         let full_chroma = match self.codec {
             StreamVideoCodec::H264 => sps.get(1) == Some(&244),
             StreamVideoCodec::Hevc => crate::hevc_config::sps_chroma_format_idc(sps) == Some(3),
             StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => false,
         };
+        let ten_bit = self.raw.as_ref().map_or_else(
+            || self.codec == StreamVideoCodec::Hevc && crate::sps::hevc_ten_bit(sps),
+            |raw| raw.ten_bit,
+        );
+        let pixel = if full_chroma { PIXEL_444V } else if ten_bit { P010 } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange };
         let number = |v: u32| -> ObjcId { msg_send![class!(NSNumber), numberWithUnsignedInt: v] };
         let destination: ObjcId = if self.gpu {
             let yes: ObjcId = msg_send![class!(NSNumber), numberWithBool: YES];
             let global_key: ObjcId = msg_send![class!(NSString), stringWithUTF8String: c"IOSurfaceIsGlobal".as_ptr()];
             let surface_props: ObjcId = msg_send![class!(NSDictionary), dictionaryWithObject: yes forKey: global_key];
             let keys = [kCVPixelBufferPixelFormatTypeKey as ObjcId, kCVPixelBufferIOSurfacePropertiesKey as ObjcId, kCVPixelBufferMetalCompatibilityKey as ObjcId];
-            let values = [number(if full_chroma { PIXEL_444V } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }), surface_props, yes];
+            let values = [number(pixel), surface_props, yes];
             msg_send![class!(NSDictionary), dictionaryWithObjects: values.as_ptr() forKeys: keys.as_ptr() count: keys.len()]
         } else {
             let keys = [kCVPixelBufferPixelFormatTypeKey as ObjcId];
             let values = [number(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)];
             msg_send![class!(NSDictionary), dictionaryWithObjects: values.as_ptr() forKeys: keys.as_ptr() count: keys.len()]
         };
+        #[cfg(target_os = "macos")]
+        let specification = if self.raw.is_some() {
+            let key = kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as ObjcId;
+            let require = kCFBooleanTrue as ObjcId;
+            let dict: ObjcId = msg_send![class!(NSDictionary), dictionaryWithObject: require forKey: key];
+            dict as *const c_void
+        } else {
+            std::ptr::null()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let specification = std::ptr::null();
         let create_status = VTDecompressionSessionCreate(
             std::ptr::null(),
             format_desc,
-            std::ptr::null(),
+            specification,
             destination as *const c_void,
             &callback_record,
             &mut session,
@@ -320,41 +427,51 @@ impl AppleStreamDecoder {
     }
 
     pub fn push_packet_into(&mut self, annex_b_data: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+        if matches!(self.codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            let format = if self.codec == StreamVideoCodec::Vp9 {
+                web_video_format::vp9(annex_b_data)
+            } else {
+                web_video_format::av1(annex_b_data)
+            };
+            if let Some(format) = format {
+                if self.raw.as_ref() != Some(&format) || self.session.is_null() {
+                    self.raw = Some(format);
+                    // SAFETY: the sequence bytes are owned by the decoder.
+                    unsafe { self.recreate_session()? };
+                }
+            }
+            if self.session.is_null() {
+                return Err(VideoFileError::new(format!("missing or unsupported {:?} sequence header", self.codec)));
+            }
+            return self.submit(annex_b_data, pts_100ns, out);
+        }
         let nals = annex_b::split_annex_b(annex_b_data);
         let mut vcl_nals: Vec<&[u8]> = Vec::new();
         let mut params_updated = false;
-        for nal in &nals {
-            match self.codec {
+        for &nal in &nals {
+            let slot = match self.codec {
                 StreamVideoCodec::H264 => match annex_b::nal_unit_type(nal) {
-                    annex_b::NAL_TYPE_SPS => {
-                        self.sps = Some(nal.to_vec());
-                        params_updated = true;
-                    }
-                    annex_b::NAL_TYPE_PPS => {
-                        self.pps = Some(nal.to_vec());
-                        params_updated = true;
-                    }
-                    _ => vcl_nals.push(nal),
+                    annex_b::NAL_TYPE_SPS => &mut self.sps,
+                    annex_b::NAL_TYPE_PPS => &mut self.pps,
+                    _ => { vcl_nals.push(nal); continue; }
                 },
                 StreamVideoCodec::Hevc => match annex_b::hevc_nal_unit_type(nal) {
-                    annex_b::HEVC_NAL_TYPE_VPS => {
-                        self.vps = Some(nal.to_vec());
-                        params_updated = true;
-                    }
-                    annex_b::HEVC_NAL_TYPE_SPS => {
-                        self.sps = Some(nal.to_vec());
-                        params_updated = true;
-                    }
-                    annex_b::HEVC_NAL_TYPE_PPS => {
-                        self.pps = Some(nal.to_vec());
-                        params_updated = true;
-                    }
-                    _ => vcl_nals.push(nal),
+                    annex_b::HEVC_NAL_TYPE_VPS => &mut self.vps,
+                    annex_b::HEVC_NAL_TYPE_SPS => &mut self.sps,
+                    annex_b::HEVC_NAL_TYPE_PPS => &mut self.pps,
+                    _ => { vcl_nals.push(nal); continue; }
                 },
-                StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {}
+                StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => continue,
+            };
+            // Keyframes often repeat the active parameter sets. Preserve
+            // the decoder and its pending pictures across identical headers.
+            if slot.as_deref() != Some(nal) {
+                *slot = Some(nal.to_vec());
+                params_updated = true;
             }
         }
-        if params_updated {
+        if params_updated || self.session.is_null() {
+            // SAFETY: every parameter set used by the session is owned here.
             unsafe { self.recreate_session()? };
         }
         if vcl_nals.is_empty() {
@@ -365,17 +482,22 @@ impl AppleStreamDecoder {
                 "apple stream decoder: no SPS/PPS seen yet — cannot decode a VCL NAL",
             ));
         }
-        let avcc = annex_b::annex_b_to_avcc(&vcl_nals);
+        self.submit(&annex_b::annex_b_to_avcc(&vcl_nals), pts_100ns, out)
+    }
+
+    fn submit(&mut self, bytes: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+        // SAFETY: copy the packet into a CoreMedia-owned block. The sample
+        // owns the block and VideoToolbox holds the sample through decode.
         unsafe {
             let mut block: CMBlockBufferRef = std::ptr::null_mut();
             let status = CMBlockBufferCreateWithMemoryBlock(
                 std::ptr::null(),
                 std::ptr::null_mut(),
-                avcc.len(),
+                bytes.len(),
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
-                avcc.len(),
+                bytes.len(),
                 0,
                 &mut block,
             );
@@ -387,7 +509,7 @@ impl AppleStreamDecoder {
                 CFRelease(block as *const c_void);
                 return Err(VideoFileError::with_code("CMBlockBufferAssureBlockMemory", assure_status));
             }
-            let replace_status = CMBlockBufferReplaceDataBytes(avcc.as_ptr() as *const c_void, block, 0, avcc.len());
+            let replace_status = CMBlockBufferReplaceDataBytes(bytes.as_ptr() as *const c_void, block, 0, bytes.len());
             if replace_status != 0 {
                 CFRelease(block as *const c_void);
                 return Err(VideoFileError::with_code("CMBlockBufferReplaceDataBytes", replace_status));
@@ -399,7 +521,7 @@ impl AppleStreamDecoder {
                 presentationTimeStamp: pts,
                 decodeTimeStamp: kCMTimeInvalid,
             };
-            let sample_size: usize = avcc.len();
+            let sample_size: usize = bytes.len();
             let mut sample: CMSampleBufferRef = std::ptr::null_mut();
             let sb_status = CMSampleBufferCreateReady(
                 std::ptr::null(),
@@ -417,14 +539,16 @@ impl AppleStreamDecoder {
                 return Err(VideoFileError::with_code("CMSampleBufferCreateReady", sb_status));
             }
 
+            // Without the asynchronous and temporal-processing flags VideoToolbox
+            // delivers the picture through the callback before this call returns.
+            let decode_flags = if self.low_latency { 0 } else { DECODE_ASYNC };
             let mut info_flags: VTDecodeInfoFlags = 0;
             let decode_status =
-                VTDecompressionSessionDecodeFrame(self.session, sample, 0, std::ptr::null_mut(), &mut info_flags);
+                VTDecompressionSessionDecodeFrame(self.session, sample, decode_flags, std::ptr::null_mut(), &mut info_flags);
             CFRelease(sample as *const c_void);
             if decode_status != 0 {
                 return Err(VideoFileError::with_code("VTDecompressionSessionDecodeFrame", decode_status));
             }
-            VTDecompressionSessionWaitForAsynchronousFrames(self.session);
         }
         self.drain_into(out)
     }
@@ -470,12 +594,19 @@ impl AppleStreamDecoder {
         self.drain_into(out)
     }
 
-    pub fn flush_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
-        unsafe {
-            if !self.session.is_null() {
-                VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+    fn wait_for_frames(&self) -> Result<(), VideoFileError> {
+        if !self.session.is_null() {
+            // SAFETY: the decoder retains this session and its callback state.
+            let status = unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
+            if status != 0 {
+                return Err(VideoFileError::with_code("VTDecompressionSessionWaitForAsynchronousFrames", status));
             }
         }
+        Ok(())
+    }
+
+    pub fn flush_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+        self.wait_for_frames()?;
         self.drain_into(out)
     }
 }
@@ -487,14 +618,6 @@ unsafe impl Send for AppleStreamDecoder {}
 
 impl Drop for AppleStreamDecoder {
     fn drop(&mut self) {
-        unsafe {
-            if !self.session.is_null() {
-                VTDecompressionSessionInvalidate(self.session);
-                CFRelease(self.session as *const c_void);
-            }
-            if !self.format_desc.is_null() {
-                CFRelease(self.format_desc as *const c_void);
-            }
-        }
+        let _ = self.close_session();
     }
 }

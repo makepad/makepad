@@ -19,6 +19,8 @@
 //!   FrameReady, waits for that frame within the display frame, and copies each eye into its
 //!   layer of the projection swapchain, submitted with the eyes it was drawn with.
 mod input;
+mod layers;
+use layers::Compositor;
 pub(crate) mod sys;
 mod vulkan;
 
@@ -26,7 +28,7 @@ use self::input::CxOpenXrInputs;
 use self::sys::*;
 use super::{jni, shell::{lock, Shared}};
 use crate::backend::vulkan::surface::{FramePresenter, SurfaceState, VkCreator, VkSurfaceSource};
-use crate::backend::vulkan::{Device, Image};
+use crate::backend::vulkan::{Device, Image, XrImages};
 use crate::{clock_ns, lifecycle, session::HOST, window_state, xr_controller, xr_hand, Id, XrController, XrEye, XrFrame, XrHand, XrPose};
 use makepad_vulkan::{commands::PfnGetInstanceProcAddr, vk};
 use std::ffi::{c_void, CStr};
@@ -46,8 +48,7 @@ relax_api::option_layouts! {
 }
 
 /// The old backend's options (`CxOpenXrOptions`). The eye buffers are the recommended size
-/// (the old default scaled them by 1.4 for a light scene; Sandbox under the JIT renders whole
-/// games). Multisampling and foveation apply where the swapchain is rendered into directly,
+/// (the display scale starts at one). Multisampling and foveation apply where the swapchain is rendered into directly,
 /// which the HAL does not do yet (it copies finished frames).
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // multisamples and foveation: with rendering straight into the swapchain
@@ -83,6 +84,13 @@ const STEREO_MARGIN_NS: i64 = 4_000_000;
 /// A stereo frame asked for and not delivered within this is asked again.
 const STEREO_REASK: Duration = Duration::from_millis(250);
 
+static QUAD_LIMIT: AtomicU64 = AtomicU64::new(0);
+static WARP_SIZE: AtomicU64 = AtomicU64::new(0);
+
+pub fn layer_extent(space_warp: bool) -> u64 {
+    if space_warp { WARP_SIZE.load(Ordering::Acquire) } else { QUAD_LIMIT.load(Ordering::Acquire) }
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The eye size (pixels): an XR window is twice as wide.
 static EYE_PX: OnceLock<[u32; 2]> = OnceLock::new();
@@ -91,13 +99,16 @@ static EYE_PX: OnceLock<[u32; 2]> = OnceLock::new();
 /// focus are not used).
 /// The eyes the XR window's frame being encoded was drawn for when they are not its XrFrame's
 /// (`HalCmd::XrFrameEyes`: a streamed picture's render eyes). They go with that frame: its
-/// presenter's `scheduled` moves them to `SCHEDULED_EYES`, its `submit` hands them on with the
+/// presenter's `scheduled` queues them with the layer images, its `submit` hands them on with the
 /// image. (One global taken when a frame was shown gave a frame the eyes of the next one, which
 /// the render thread had already encoded: the picture shown a frame off its pose, a swim.)
 /// With them the depth of what the frame shows (metres; 0 none: no depth layer).
 static FRAME_EYES: Mutex<Option<([Eye; 2], f32)>> = Mutex::new(None);
-/// The scheduled XR window frames' eyes, oldest first (frames complete in order).
-static SCHEDULED_EYES: Mutex<std::collections::VecDeque<Option<([Eye; 2], f32)>>> = Mutex::new(std::collections::VecDeque::new());
+#[derive(Default)]
+struct Scheduled {
+    eyes: Option<([Eye; 2], f32)>,
+    layers: Option<XrImages>,
+}
 
 /// The XR window's next frame shows with `eyes` (the projection views' poses and fields).
 pub(super) fn frame_eyes(eyes: [XrEye; 2], focus_m: f32) {
@@ -268,6 +279,7 @@ pub fn locate_head(time_ns: u64) -> Option<crate::types::XrHeadAt> {
     let (rt, local_space, head_space) = locator.as_ref()?;
     let mut velocity = XrSpaceVelocity::default();
     let mut location = XrSpaceLocation { next: &mut velocity as *mut _ as *mut _, ..Default::default() };
+    // SAFETY: HEAD_LOCATOR guards both spaces against destruction throughout the locate.
     unsafe { (rt.xr.xrLocateSpace)(*head_space, *local_space, XrTime::from_nanos(time_ns as i64), &mut location) }.log_error("xrLocateSpace head");
     if !location.location_flags.contains(XrSpaceLocationFlags::ORIENTATION_VALID | XrSpaceLocationFlags::POSITION_VALID) { return None; }
     // XR_SPACE_VELOCITY_LINEAR_VALID_BIT 1, ANGULAR 2
@@ -282,6 +294,7 @@ pub(super) fn eye_px() -> Option<[u32; 2]> { EYE_PX.get().filter(|_| active()).m
 /// XR lines go straight to logcat (tag `hal-xr`), live, whatever stderr is redirected to.
 pub(crate) fn log(text: &str) {
     extern "C" { fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32; }
+    // SAFETY: Both strings are NUL-terminated and remain alive for the log call.
     if let Ok(t) = std::ffi::CString::new(text.replace('\0', " ")) { unsafe { __android_log_write(4, c"hal-xr".as_ptr(), t.as_ptr()) }; }
 }
 macro_rules! xr_log { ($($t:tt)*) => { log(&format!($($t)*)) } }
@@ -313,8 +326,10 @@ pub(super) fn create_window(sid: u32, id: Id) -> bool {
 }
 
 /// The loader, the instance and its system (the old `CxOpenXr`).
-struct Runtime { _loader: LibOpenXrLoader, xr: LibOpenXr, instance: XrInstance, system: XrSystemId, app_thread: u32 }
+struct Runtime { _loader: LibOpenXrLoader, xr: LibOpenXr, instance: XrInstance, system: XrSystemId, app_thread: u32, graphics: XrSystemGraphicsProperties, depth: bool, warp: [u32; 2] }
+// SAFETY: Runtime owns the loader and immutable dispatch table for the lifetime of the instance.
 unsafe impl Send for Runtime {}
+// SAFETY: OpenXR allows concurrent instance calls, session operations use their own synchronization.
 unsafe impl Sync for Runtime {}
 
 extern "C" { fn gettid() -> i32; }
@@ -326,9 +341,11 @@ impl Runtime {
     fn create_instance(vm: *mut c_void, activity: *mut c_void) -> Result<Runtime, String> {
         let loader = LibOpenXrLoader::try_load()?;
         let loader_info = XrLoaderInitInfoAndroidKHR { ty: XrStructureType::LOADER_INIT_INFO_ANDROID_KHR, next: ptr::null(), application_vm: vm, application_context: activity };
+        // SAFETY: The Activity owns both JNI handles for the duration of loader initialization.
         unsafe { (loader.xrInitializeLoaderKHR)(&loader_info as *const _ as _) }.to_result("xrInitializeLoaderKHR")?;
 
         let exts = xr_array_fetch(XrExtensionProperties::default(), |cap, len, buf| {
+            // SAFETY: xr_array_fetch supplies capacity-matched extension records and a live count.
             unsafe { (loader.xrEnumerateInstanceExtensionProperties)(ptr::null(), cap, len, buf) }.to_result("xrEnumerateInstanceExtensionProperties")
         })?;
         let has_extension = |name: &'static str| exts.iter().any(|e| xr_string_zero_terminated(&e.extension_name) == name);
@@ -364,7 +381,10 @@ impl Runtime {
         // the runtime's app GPU frame time (the dynamic eye scale)
         if has_extension("XR_META_performance_metrics\0") { exts_needed.push("XR_META_performance_metrics\0"); }
         // the projection layer's depth (positional reprojection)
-        if has_extension("XR_KHR_composition_layer_depth\0") { exts_needed.push("XR_KHR_composition_layer_depth\0"); }
+        let depth = has_extension("XR_KHR_composition_layer_depth\0");
+        let space_warp = has_extension("XR_FB_space_warp\0");
+        if space_warp { exts_needed.push("XR_FB_space_warp\0"); }
+        if depth { exts_needed.push("XR_KHR_composition_layer_depth\0"); }
         let display_refresh_rate_ext = "XR_FB_display_refresh_rate\0";
         if has_extension(display_refresh_rate_ext) {
             exts_needed.push(display_refresh_rate_ext);
@@ -401,6 +421,7 @@ impl Runtime {
             enabled_extension_names: ext_name_ptrs.as_ptr(),
         };
         let mut instance = XrInstance(0);
+        // SAFETY: The extension strings and pointer array outlive creation, instance is writable.
         unsafe { (loader.xrCreateInstance)(&create_info, &mut instance) }.to_result("xrCreateInstance")?;
 
         let xr = match LibOpenXr::try_load(&loader, instance) {
@@ -409,17 +430,27 @@ impl Runtime {
         };
         let system = (|| {
             let mut instance_props = XrInstanceProperties::default();
+            // SAFETY: The live instance fills a tagged properties record.
             unsafe { (xr.xrGetInstanceProperties)(instance, &mut instance_props) }.to_result("xrGetInstanceProperties")?;
             let mut sys_info = XrSystemGetInfo::default();
             sys_info.form_factor = XrFormFactor::HEAD_MOUNTED_DISPLAY;
             let mut sys_id = XrSystemId(0);
+            // SAFETY: The HMD query and system ID output belong to this live instance.
             unsafe { (xr.xrGetSystem)(instance, &mut sys_info, &mut sys_id) }.to_result("xrGetSystem")?;
             let mut sys_props = XrSystemProperties::default();
+            let mut warp = XrSystemSpaceWarpPropertiesFB {
+                ty: XrStructureType::SYSTEM_SPACE_WARP_PROPERTIES_FB, next: ptr::null_mut(),
+                recommended_motion_vector_image_rect_width: 0, recommended_motion_vector_image_rect_height: 0,
+            };
+            if space_warp { sys_props.next = ptr::from_mut(&mut warp).cast(); }
+            // SAFETY: sys_id belongs to instance, both typed output records live for the call.
             unsafe { (xr.xrGetSystemProperties)(instance, sys_id, &mut sys_props) }.to_result("xrGetSystemProperties")?;
             // required before the runtime makes a Vulkan device
             let mut req = XrGraphicsRequirementsVulkanKHR::default();
+            // SAFETY: Vulkan enable2 is enabled and req is the tagged output for this system.
             unsafe { (xr.xrGetVulkanGraphicsRequirements2KHR)(instance, sys_id, &mut req) }.to_result("xrGetVulkanGraphicsRequirements2KHR")?;
             let config_views = xr_array_fetch(XrViewConfigurationView::default(), |cap, len, buf| {
+                // SAFETY: xr_array_fetch supplies cap writable, initialized view records or a zero-size query.
                 unsafe { (xr.xrEnumerateViewConfigurationViews)(instance, sys_id, XrViewConfigurationType::PRIMARY_STEREO, cap, len, buf) }.to_result("xrEnumerateViewConfigurationViews")
             })?;
             let view = config_views.first().ok_or("no PRIMARY_STEREO views")?;
@@ -431,10 +462,13 @@ impl Runtime {
             let _ = EYE_PX.set(eye);
             xr_log!("instance {instance:?} system {sys_id:?} runtime {} {:?}; extensions {:?}; eye {}x{} px", xr_string_zero_terminated(&instance_props.runtime_name).trim_end_matches(char::from(0)),
                 instance_props.runtime_version, exts_needed.iter().map(|e| e.trim_end_matches('\0')).collect::<Vec<_>>(), eye[0], eye[1]);
-            Ok::<_, String>(sys_id)
+            Ok::<_, String>((sys_id, sys_props.graphics_properties,
+                [warp.recommended_motion_vector_image_rect_width, warp.recommended_motion_vector_image_rect_height]))
         })();
         match system {
-            Ok(system) => Ok(Runtime { _loader: loader, xr, instance, system, app_thread: unsafe { gettid() } as u32 }),
+            // SAFETY: gettid takes no pointers and returns the calling thread ID.
+            Ok((system, graphics, warp)) => Ok(Runtime { _loader: loader, xr, instance, system, graphics, depth, warp, app_thread: unsafe { gettid() } as u32 }),
+            // SAFETY: No child objects escaped the failed instance setup.
             Err(e) => { unsafe { (xr.xrDestroyInstance)(instance) }.log_error("xrDestroyInstance"); Err(e) }
         }
     }
@@ -443,9 +477,11 @@ impl Runtime {
 impl VkCreator for Runtime {
     unsafe fn create_instance(&self, gipa: PfnGetInstanceProcAddr, info: &vk::InstanceCreateInfo) -> Result<vk::Instance, String> {
         let ci = XrVulkanInstanceCreateInfoKHR { ty: XrStructureType::VULKAN_INSTANCE_CREATE_INFO_KHR, next: ptr::null(), system_id: self.system, create_flags: XrVulkanInstanceCreateFlagsKHR(0),
+            // SAFETY: Both proc-address types use the Vulkan system ABI and pointer-sized handles.
             pfn_get_instance_proc_addr: Some(std::mem::transmute::<PfnGetInstanceProcAddr, VkGetInstanceProcAddr>(gipa)),
             vulkan_create_info: info as *const _ as *const c_void, vulkan_allocator: ptr::null() };
         let (mut handle, mut result): (VkInstance, VkResult) = (ptr::null(), 0);
+        // SAFETY: VkCreator keeps the instance info chain live, both outputs have Vulkan ABI types.
         (self.xr.xrCreateVulkanInstanceKHR)(self.instance, &ci, &mut handle, &mut result).to_result("xrCreateVulkanInstanceKHR")?;
         if result != 0 { return Err(format!("vkCreateInstance (through OpenXR): {:?}", vk::Result::from_raw(result))); }
         Ok(vk::Instance(handle as usize))
@@ -453,14 +489,17 @@ impl VkCreator for Runtime {
     unsafe fn physical_device(&self, instance: vk::Instance) -> Result<vk::PhysicalDevice, String> {
         let info = XrVulkanGraphicsDeviceGetInfoKHR { ty: XrStructureType::VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR, next: ptr::null(), system_id: self.system, vulkan_instance: instance.0 as VkInstance };
         let mut physical: VkPhysicalDevice = ptr::null();
+        // SAFETY: The Vulkan instance was created for this XR system and physical is writable.
         (self.xr.xrGetVulkanGraphicsDevice2KHR)(self.instance, &info, &mut physical).to_result("xrGetVulkanGraphicsDevice2KHR")?;
         Ok(vk::PhysicalDevice(physical as usize))
     }
     unsafe fn create_device(&self, gipa: PfnGetInstanceProcAddr, physical: vk::PhysicalDevice, info: &vk::DeviceCreateInfo) -> Result<vk::Device, vk::Result> {
         let ci = XrVulkanDeviceCreateInfoKHR { ty: XrStructureType::VULKAN_DEVICE_CREATE_INFO_KHR, next: ptr::null(), system_id: self.system, create_flags: XrVulkanDeviceCreateFlagsKHR(0),
+            // SAFETY: Both proc-address types use the Vulkan system ABI and pointer-sized handles.
             pfn_get_instance_proc_addr: Some(std::mem::transmute::<PfnGetInstanceProcAddr, VkGetInstanceProcAddr>(gipa)),
             vulkan_physical_device: physical.0 as VkPhysicalDevice, vulkan_create_info: info as *const _ as *const c_void, vulkan_allocator: ptr::null() };
         let (mut handle, mut result): (VkDevice, VkResult) = (ptr::null(), 0);
+        // SAFETY: The physical device belongs to this system, VkCreator keeps the device info live.
         if (self.xr.xrCreateVulkanDeviceKHR)(self.instance, &ci, &mut handle, &mut result).log_error("xrCreateVulkanDeviceKHR") { return Err(vk::Result::ERROR_INITIALIZATION_FAILED); }
         if result != 0 { return Err(vk::Result::from_raw(result)); }
         Ok(vk::Device(handle as usize))
@@ -468,7 +507,7 @@ impl VkCreator for Runtime {
 }
 
 /// A finished frame waiting for the XR thread, and what to call when it is shown.
-type Pending = (Arc<Image>, Box<dyn FnOnce(u64) + Send>, Option<([Eye; 2], f32)>);
+type Pending = (Arc<Image>, Box<dyn FnOnce(u64) + Send>, Scheduled);
 /// The newest panel frame and the stereo window's frame in flight; `arrived` wakes the XR
 /// thread waiting for a stereo frame.
 #[derive(Default)]
@@ -476,7 +515,7 @@ type Pending = (Arc<Image>, Box<dyn FnOnce(u64) + Send>, Option<([Eye; 2], f32)>
 /// made RGBA8 and copy into them as they are (a swizzling blit cost ~16 ms of CPU per frame on
 /// Quest 3 to record).
 /// `stereo_targets`: the projection chain's images the app renders into ([`Targets`]).
-struct Frames { panel: Mutex<Option<Pending>>, stereo: Mutex<Option<Pending>>, arrived: Condvar, rgba: AtomicBool, stereo_targets: Mutex<Option<Targets>> }
+struct Frames { scheduled: Mutex<std::collections::VecDeque<Scheduled>>, panel: Mutex<Option<Pending>>, stereo: Mutex<Option<Pending>>, arrived: Condvar, rgba: AtomicBool, stereo_targets: Mutex<Option<Targets>> }
 
 /// A chain's images as the app's render targets (`XrSurfaces::target`): the render thread
 /// acquires one per frame (acquire + wait) and renders the frame straight into it; the XR
@@ -495,6 +534,7 @@ struct Frames { panel: Mutex<Option<Pending>>, stereo: Mutex<Option<Pending>>, a
 /// A pair of projection chains of one eye size and their render targets, kept while another
 /// size is in use (`CxOpenXrSession::chain_spare`), and since when it is unused.
 struct ChainSet { size: [u32; 2], a: Chain, b: Chain, targets: Targets, unused_since: Instant }
+// SAFETY: The builder transfers exclusive ownership of all chains to the XR thread on join.
 unsafe impl Send for ChainSet {}
 
 impl ChainSet {
@@ -506,6 +546,7 @@ impl ChainSet {
 
 /// A session handle moved to the chain builder (creating swapchains needs no external sync).
 struct SendSession(XrSession);
+// SAFETY: The session outlives the joined builder, which only creates independent swapchains.
 unsafe impl Send for SendSession {}
 
 struct Targets { handles: Vec<XrSwapchain>, images: Vec<Arc<Image>>, owner: Vec<usize>, base: Vec<usize>, next: usize, acquired: std::collections::VecDeque<usize>, submitted: bool }
@@ -522,6 +563,7 @@ impl Targets {
             base.push(images.len());
             handles.push(chain.handle);
             for image in &chain.images {
+                // SAFETY: The chain owns these images until every borrowed target has been retired.
                 images.push(unsafe { Image::borrowed(dev.clone(), desc.clone(), *image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL) }?);
                 owner.push(c);
             }
@@ -556,10 +598,12 @@ impl Targets {
         let handle = self.handles[c];
         let mut index = 0;
         let started = clock_ns();
+        // SAFETY: The targets lock serializes acquisition on this live swapchain.
         unsafe { (xr.xrAcquireSwapchainImage)(handle, &XrSwapchainImageAcquireInfo::default(), &mut index) }.to_result("xrAcquireSwapchainImage")
             .map_err(|e| xr_log!("{e}")).ok()?;
         let wait_info = XrSwapchainImageWaitInfo { timeout: XrDuration(1000000000), ..Default::default() };
         loop {
+            // SAFETY: The matching acquire succeeded and no other thread waits on this chain.
             let r = unsafe { (xr.xrWaitSwapchainImage)(handle, &wait_info) };
             if r == XrResult::TIMEOUT_EXPIRED { xr_log!("retry xrWaitSwapchainImage"); continue; }
             // (acquired and not waited: released all the same, so the chain stays in step)
@@ -578,6 +622,7 @@ impl Targets {
         self.submitted = false;
         for _ in 0..=at {
             let Some(i) = self.acquired.pop_front() else { break };
+            // SAFETY: The deque contains waited images in acquisition order under the targets lock.
             if let Err(e) = unsafe { (xr.xrReleaseSwapchainImage)(self.handles[self.owner[i]], &XrSwapchainImageReleaseInfo::default()) }.to_result("xrReleaseSwapchainImage") {
                 return Some(Err(e));
             }
@@ -590,23 +635,23 @@ struct Presenter { frames: Arc<Frames>, stereo: bool }
 impl FramePresenter for Presenter {
     fn submit(&self, _: u32, _: Id, _from: u32, image: Arc<Image>, presented: Box<dyn FnOnce(u64) + Send>) {
         let slot = if self.stereo { &self.frames.stereo } else { &self.frames.panel };
-        let eyes = if self.stereo { lock(&SCHEDULED_EYES).pop_front().flatten() } else { None };
+        let scheduled = if self.stereo { lock(&self.frames.scheduled).pop_front().unwrap_or_default() } else { Scheduled::default() };
         if self.stereo {
             if let Some(t) = lock(&self.frames.stereo_targets).as_mut() {
                 if t.acquired.back().is_some_and(|i| Arc::ptr_eq(&t.images[*i], &image)) { t.submitted = true; }
             }
         }
         if self.stereo { STEREO_ARRIVED_NS.store(clock_ns(), Ordering::Release); }
-        let replaced = lock(slot).replace((image, presented, eyes));
+        let replaced = lock(slot).replace((image, presented, scheduled));
         self.frames.arrived.notify_all();
         // a frame the XR thread never copied: it is over all the same (the app's frames in
         // flight are counted down)
         if let Some((_, done, _)) = replaced { done(clock_ns()); }
     }
-    fn scheduled(&self, _: u32, _: Id) {
+    fn scheduled(&self, _: u32, _: Id, layers: Option<XrImages>) {
         if self.stereo {
             STEREO_SCHEDULED_NS.store(clock_ns(), Ordering::Release);
-            lock(&SCHEDULED_EYES).push_back(lock(&FRAME_EYES).take());
+            lock(&self.frames.scheduled).push_back(Scheduled { eyes: lock(&FRAME_EYES).take(), layers });
         }
     }
     /// The runtime waits for the work submitted before an image's release, and the panel's copy
@@ -614,7 +659,7 @@ impl FramePresenter for Presenter {
     /// finish it put the GPU's time into the frame's deadline: frames late with the GPU idle)
     fn at_queue(&self) -> bool { true }
     fn dropped(&self, _: u32, _: Id) {
-        if self.stereo { lock(&SCHEDULED_EYES).pop_front(); }
+        if self.stereo { lock(&self.frames.scheduled).pop_front(); }
     }
 }
 
@@ -681,112 +726,13 @@ impl VkSurfaceSource for XrSurfaces {
 /// The copy of a frame into one image of a chain: its command buffer and fence, and the frame
 /// image read until that fence.
 /// `lock_ns`, `submit_ns`: summed waits for the queue lock and vkQueueSubmit times.
-struct Slot { pool: vk::CommandPool, cb: vk::CommandBuffer, fence: vk::Fence, keep: Option<Arc<Image>>, lock_ns: u64, submit_ns: u64, steps: [u64; 4] }
-
-/// The projection layer's depth (XR_KHR_composition_layer_depth): a two-layer D16 swapchain
-/// the size of the colour one, each image cleared to the depth of what the frame shows (its
-/// focus: the compositor corrects the head's movement since the picture's render pose at that
-/// depth). An image is cleared again only when its depth changes.
-struct DepthChain { handle: XrSwapchain, images: Vec<vk::Image>, slots: Vec<(vk::CommandPool, vk::CommandBuffer, vk::Fence)>, cleared: Vec<f32>, size: [u32; 2] }
-
-/// The depth chain's projection: Vulkan's 0..1 depth with these planes (metres).
-const DEPTH_NEAR_M: f32 = 0.1;
-const DEPTH_FAR_M: f32 = 100.0;
-
-impl DepthChain {
-    fn new(xr: &LibOpenXr, dev: &Device, session: XrSession, size: [u32; 2]) -> Result<DepthChain, String> {
-        let usage = XrSwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT | XrSwapchainUsageFlags::TRANSFER_DST;
-        let (handle, images) = vulkan::create_swapchain_for(xr, session, vk::Format::D16_UNORM, size[0], size[1], 2, XrSwapchainCreateFlags(0), usage)?;
-        let mut slots = Vec::new();
-        for _ in &images {
-            unsafe {
-                let pool = dev.raw.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(dev.family)
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("XR depth layer pool: {e:?}"))?;
-                let cb = dev.raw.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| format!("XR depth layer command buffer: {e:?}"))?[0];
-                let fence = dev.raw.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("XR depth layer fence: {e:?}"))?;
-                slots.push((pool, cb, fence));
-            }
-        }
-        let cleared = vec![f32::NAN; images.len()];
-        xr_log!("projection depth layer: {}x{} D16, {} images", size[0], size[1], images.len());
-        Ok(DepthChain { handle, images, slots, cleared, size })
-    }
-
-    /// The depth value of `metres` along the view.
-    fn depth_of(metres: f32) -> f32 {
-        let z = metres.clamp(DEPTH_NEAR_M * 1.01, DEPTH_FAR_M * 0.99);
-        DEPTH_FAR_M * (z - DEPTH_NEAR_M) / (z * (DEPTH_FAR_M - DEPTH_NEAR_M))
-    }
-
-    /// The next image, holding `metres` (cleared when it held another depth), released.
-    fn write(&mut self, xr: &LibOpenXr, dev: &Device, metres: f32) -> Result<(), String> {
-        let d = Self::depth_of(metres);
-        let mut index = 0;
-        {
-            let _queue = lock(&dev.queue_lock);
-            unsafe { (xr.xrAcquireSwapchainImage)(self.handle, &XrSwapchainImageAcquireInfo::default(), &mut index) }.to_result("xrAcquireSwapchainImage (depth)")?;
-        }
-        let wait_info = XrSwapchainImageWaitInfo { timeout: XrDuration(1000000000), ..Default::default() };
-        while unsafe { (xr.xrWaitSwapchainImage)(self.handle, &wait_info) } == XrResult::TIMEOUT_EXPIRED {}
-        let i = index as usize;
-        let recorded = if self.cleared[i] != d {
-            let (_, cb, fence) = self.slots[i];
-            let image = self.images[i];
-            unsafe {
-                (|| -> Result<(), vk::Result> {
-                    dev.raw.wait_for_fences(&[fence], true, u64::MAX)?;
-                    dev.raw.reset_fences(&[fence])?;
-                    dev.raw.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
-                    dev.raw.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-                    let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(2);
-                    let barrier = |old, new, from, to| vk::ImageMemoryBarrier::default().image(image).old_layout(old).new_layout(new)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).src_access_mask(from).dst_access_mask(to).subresource_range(range);
-                    dev.raw.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
-                        &[barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)]);
-                    dev.raw.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: d, stencil: 0 }, &[range]);
-                    dev.raw.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[],
-                        &[barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())]);
-                    dev.raw.end_command_buffer(cb)?;
-                    let cbs = [cb];
-                    let _queue = lock(&dev.queue_lock);
-                    dev.raw.queue_submit(dev.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)
-                })()
-            }.map_err(|e| format!("XR depth layer clear: {e:?}"))
-        } else { Ok(()) };
-        if recorded.is_ok() { self.cleared[i] = d; } else { self.cleared[i] = f32::NAN; }
-        let released = { let _queue = lock(&dev.queue_lock); unsafe { (xr.xrReleaseSwapchainImage)(self.handle, &XrSwapchainImageReleaseInfo::default()) } };
-        recorded?;
-        released.to_result("xrReleaseSwapchainImage (depth)")
-    }
-
-    /// Eye `eye`'s depth for a colour layer of `size` (the chain is the start size; a smaller
-    /// eye scale takes its top left)
-    fn info(&self, eye: u32, size: [u32; 2]) -> XrCompositionLayerDepthInfoKHR {
-        let size = [size[0].min(self.size[0]), size[1].min(self.size[1])];
-        XrCompositionLayerDepthInfoKHR { ty: XrStructureType::COMPOSITION_LAYER_DEPTH_INFO_KHR, next: ptr::null(),
-            sub_image: XrSwapchainSubImage { swapchain: self.handle, image_rect: XrRect2Di { offset: XrOffset2Di { x: 0, y: 0 },
-                extent: XrExtent2Di { width: size[0] as i32, height: size[1] as i32 } }, image_array_index: eye },
-            min_depth: 0.0, max_depth: 1.0, near_z: DEPTH_NEAR_M, far_z: DEPTH_FAR_M }
-    }
-
-    fn destroy(&mut self, xr: &LibOpenXr, dev: &Device) {
-        for (pool, _, fence) in self.slots.drain(..) {
-            unsafe {
-                let _ = dev.raw.wait_for_fences(&[fence], true, u64::MAX);
-                dev.raw.destroy_fence(fence, None);
-                dev.raw.destroy_command_pool(pool, None);
-            }
-        }
-        unsafe { (xr.xrDestroySwapchain)(self.handle) }.log_error("xrDestroySwapchain (depth)");
-    }
-}
+struct Slot { pool: vk::CommandPool, cb: vk::CommandBuffer, fence: vk::Fence, pending: bool, keep: Option<Arc<Image>>, lock_ns: u64, submit_ns: u64, steps: [u64; 4] }
 
 /// An XR swapchain, its Vulkan images, a copy slot per image, its size and layers.
 /// `times`: summed ns in `write` for acquire, wait for the image, the slot's fence, record + submit.
 /// `densities`: each image's fragment density map view (a foveated chain; registered with the
 /// GPU backend for its image: passes into it shade coarser where the runtime's profile says).
-struct Chain { handle: XrSwapchain, images: Vec<vk::Image>, slots: Vec<Slot>, size: [u32; 2], layers: u32, staging: Option<Arc<Image>>, times: [u64; 5], densities: Vec<vk::ImageView> }
+struct Chain { depth: bool, handle: XrSwapchain, images: Vec<vk::Image>, slots: Vec<Slot>, size: [u32; 2], layers: u32, staging: Option<Arc<Image>>, times: [u64; 5], densities: Vec<vk::ImageView> }
 
 impl Chain {
     /// `swizzle`: the format is RGBA ordered, the frames BGRA: copies go through a staging image
@@ -805,14 +751,24 @@ impl Chain {
         for (image, (map, _, _)) in images.iter().zip(maps.iter()) {
             let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(layers);
             let info = vk::ImageViewCreateInfo::default().image(*map).format(vk::Format::R8G8_UNORM).view_type(vk::ImageViewType::TYPE_2D_ARRAY).subresource_range(range);
+            // SAFETY: The density map belongs to this swapchain and covers all requested array layers.
             match unsafe { dev.raw.create_image_view(&info, None) } {
                 Ok(view) => { crate::backend::vulkan::resources::set_density_map(*image, Some(view)); densities.push(view); }
                 Err(e) => { xr_log!("density map view: {e:?}"); break; }
             }
         }
-        let slots = images.iter().map(|_| Slot::new(dev)).collect::<Result<_, _>>()?;
-        let staging = if swizzle { Some(Self::staging(dev, size, layers, false)?) } else { None };
-        Ok(Chain { handle, images, slots, size, layers, staging, times: [0; 5], densities })
+        let mut chain = Chain { depth: matches!(format, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT),
+            handle, images, slots: Vec::new(), size, layers, staging: None, times: [0; 5], densities };
+        let setup = (|| {
+            for _ in &chain.images { chain.slots.push(Slot::new(dev)?); }
+            if swizzle { chain.staging = Some(Self::staging(dev, size, layers, false)?); }
+            Ok::<(), String>(())
+        })();
+        if let Err(e) = setup {
+            chain.destroy(xr, dev);
+            return Err(e);
+        }
+        Ok(chain)
     }
 
     /// The swizzle staging image for frames of this chain: `layers` side by side, or (a
@@ -832,6 +788,7 @@ impl Chain {
         if (staging.desc.depth > 1) != layered {
             // (once, when the frames change layout: the copies in flight still read the old one)
             let _queue = lock(&dev.queue_lock);
+            // SAFETY: The queue lock excludes submissions while retiring the old staging allocation.
             unsafe { let _ = dev.raw.device_wait_idle(); }
             self.staging = Some(Self::staging(dev, self.size, self.layers, layered)?);
         }
@@ -839,20 +796,26 @@ impl Chain {
     }
 
     /// Acquires the chain's next image, records `body` into it (between the barriers that make it
-    /// a transfer destination and give it back in COLOR_ATTACHMENT_OPTIMAL), submits and releases
+    /// a transfer destination and restore its attachment layout), submits and releases
     /// it. `keep` is read by the commands until their fence.
     fn write(&mut self, xr: &LibOpenXr, dev: &Device, keep: Option<Arc<Image>>, body: impl FnOnce(&Device, vk::CommandBuffer, vk::Image)) -> Result<(), String> {
         let mut index = 0;
         let mut mark = Instant::now();
         {
             let _queue = lock(&dev.queue_lock);
+            // SAFETY: The XR thread owns this live chain, and index is writable.
             unsafe { (xr.xrAcquireSwapchainImage)(self.handle, &XrSwapchainImageAcquireInfo::default(), &mut index) }.to_result("xrAcquireSwapchainImage")?;
         }
         self.times[0] += mark.elapsed().as_nanos() as u64;
         mark = Instant::now();
         let wait_info = XrSwapchainImageWaitInfo { timeout: XrDuration(1000000000), ..Default::default() };
         loop {
-            if unsafe { (xr.xrWaitSwapchainImage)(self.handle, &wait_info) } != XrResult::TIMEOUT_EXPIRED { break; }
+            // SAFETY: this chain has one acquired image and the wait record is initialized.
+            let result = unsafe { (xr.xrWaitSwapchainImage)(self.handle, &wait_info) };
+            if result != XrResult::TIMEOUT_EXPIRED {
+                result.to_result("xrWaitSwapchainImage")?;
+                break;
+            }
             xr_log!("retry xrWaitSwapchainImage");
         }
         self.times[1] += mark.elapsed().as_nanos() as u64;
@@ -862,12 +825,13 @@ impl Chain {
         let fence_ns = slot.wait(dev);
         if fence_ns != u64::MAX { self.times[2] += fence_ns; }
         mark = Instant::now();
-        let recorded = fence_ns_ok(fence_ns).and_then(|_| slot.record(dev, dst, layers, |dev, cb| body(dev, cb, dst)));
+        let recorded = fence_ns_ok(fence_ns).and_then(|_| slot.record(dev, dst, layers, self.depth, |dev, cb| body(dev, cb, dst)));
         if recorded.is_ok() { slot.keep = keep; }
         self.times[3] += mark.elapsed().as_nanos() as u64;
         mark = Instant::now();
         let released = {
             let _queue = lock(&dev.queue_lock);
+            // SAFETY: The image was acquired and waited, queue access is serialized through release.
             unsafe { (xr.xrReleaseSwapchainImage)(self.handle, &XrSwapchainImageReleaseInfo::default()) }
         };
         self.times[4] += mark.elapsed().as_nanos() as u64;
@@ -889,14 +853,17 @@ impl Chain {
 
     fn destroy(&mut self, xr: &LibOpenXr, dev: &Device) {
         for image in &self.images { crate::backend::vulkan::resources::set_density_map(*image, None); }
+        // SAFETY: These views belong to this retiring chain and are no longer used for rendering.
         for view in self.densities.drain(..) { unsafe { dev.raw.destroy_image_view(view, None) }; }
         for slot in self.slots.drain(..) {
+            // SAFETY: The slot owns the pool and fence, whose last submission completes before teardown.
             unsafe {
-                let _ = dev.raw.wait_for_fences(&[slot.fence], true, u64::MAX);
+                if slot.pending { let _ = dev.raw.wait_for_fences(&[slot.fence], true, u64::MAX); }
                 dev.raw.destroy_fence(slot.fence, None);
                 dev.raw.destroy_command_pool(slot.pool, None);
             }
         }
+        // SAFETY: All copy work is retired and the chain is destroyed once by its owner.
         unsafe { (xr.xrDestroySwapchain)(self.handle) }.log_error("xrDestroySwapchain");
     }
 
@@ -909,36 +876,55 @@ impl Chain {
 
 impl Slot {
     fn new(dev: &Device) -> Result<Slot, String> {
+        // SAFETY: The command pool belongs to this queue family, its buffer and fence stay in this slot.
         unsafe {
             let pool = dev.raw.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(dev.family)
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("XR command pool: {e:?}"))?;
             let cb = dev.raw.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| format!("XR command buffer: {e:?}"))?[0];
-            let fence = dev.raw.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("XR fence: {e:?}"))?;
-            Ok(Slot { pool, cb, fence, keep: None, lock_ns: 0, submit_ns: 0, steps: [0; 4] })
+                .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| {
+                    dev.raw.destroy_command_pool(pool, None);
+                    format!("XR command buffer: {e:?}")
+                })?[0];
+            let fence = dev.raw.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| {
+                dev.raw.destroy_command_pool(pool, None);
+                format!("XR fence: {e:?}")
+            })?;
+            Ok(Slot { pool, cb, fence, pending: false, keep: None, lock_ns: 0, submit_ns: 0, steps: [0; 4] })
         }
     }
 
     /// Waits for the slot's last copy (its fence), then drops what it kept; the wait in ns
     /// (`u64::MAX`: the wait failed).
     fn wait(&mut self, dev: &Device) -> u64 {
+        if !self.pending { return 0; }
         let at = Instant::now();
+        // SAFETY: The fence belongs to this slot and no other thread can reset it.
         if unsafe { dev.raw.wait_for_fences(&[self.fence], true, u64::MAX) }.is_err() { return u64::MAX; }
+        self.pending = false;
         self.keep = None;
         at.elapsed().as_nanos() as u64
     }
 
     /// Records `body` between the barriers that take `dst` (an acquired XR image of `layers`
-    /// layers, in COLOR_ATTACHMENT_OPTIMAL) to a transfer destination and back, and submits it
+    /// layers) to a transfer destination and then the required attachment layout, and submits it
     /// with this slot's fence. Earlier submissions on the queue (the app's frame) are ordered
     /// before it.
-    fn record(&mut self, dev: &Device, dst: vk::Image, layers: u32, body: impl FnOnce(&Device, vk::CommandBuffer)) -> Result<(), String> {
-        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(layers);
+    fn record(&mut self, dev: &Device, dst: vk::Image, layers: u32, depth: bool, body: impl FnOnce(&Device, vk::CommandBuffer)) -> Result<(), String> {
+        let (aspect, layout, access, stage) = if depth {
+            (vk::ImageAspectFlags::DEPTH, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+        } else {
+            (vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        };
+        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(layers);
         let barrier = |old, new, src, dest| vk::ImageMemoryBarrier::default().image(dst).old_layout(old).new_layout(new)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .src_access_mask(src).dst_access_mask(dest).subresource_range(range);
         let mut at = Instant::now();
         let mut step = |i: usize, steps: &mut [u64; 4]| { steps[i] += at.elapsed().as_nanos() as u64; at = Instant::now(); };
+        // SAFETY: The prior fence completed, this slot owns its buffer and writes only the acquired image. The queue lock serializes submission.
         unsafe {
             dev.raw.reset_fences(&[self.fence]).map_err(|e| format!("XR copy fence reset: {e:?}"))?;
             dev.raw.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("XR copy reset: {e:?}"))?;
@@ -946,12 +932,12 @@ impl Slot {
             step(0, &mut self.steps);
             dev.raw.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)], &[],
-                &[barrier(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::TRANSFER_WRITE)]);
+                &[barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)]);
             step(1, &mut self.steps);
             body(dev, self.cb);
             step(2, &mut self.steps);
-            dev.raw.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[],
-                &[barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)]);
+            dev.raw.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::TRANSFER, stage, vk::DependencyFlags::empty(), &[], &[],
+                &[barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL, layout, vk::AccessFlags::TRANSFER_WRITE, access)]);
             dev.raw.end_command_buffer(self.cb).map_err(|e| format!("XR copy end: {e:?}"))?;
             step(3, &mut self.steps);
             let cbs = [self.cb];
@@ -960,6 +946,7 @@ impl Slot {
             self.lock_ns += at.elapsed().as_nanos() as u64;
             let at = Instant::now();
             dev.raw.queue_submit(dev.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fence).map_err(|e| format!("XR copy submit: {e:?}"))?;
+            self.pending = true;
             self.submit_ns += at.elapsed().as_nanos() as u64;
         }
         Ok(())
@@ -970,24 +957,26 @@ fn fence_ns_ok(ns: u64) -> Result<(), String> {
     if ns == u64::MAX { Err("XR copy fence wait failed".into()) } else { Ok(()) }
 }
 
-/// Copies a frame image (BGRA8 UNORM in TRANSFER_SRC_OPTIMAL, as the core hands it over) into
+/// Copies immutable colour, motion or depth in TRANSFER_SRC_OPTIMAL into
 /// `dst` bit for bit: `layers` regions of `size` side by side in the frame go to layers
 /// 0..layers (the eyes of a stereo frame; the whole frame for a one-layer chain). The frames
 /// hold sRGB-encoded colour and the swapchain is sRGB. A swapchain in RGBA order goes through
 /// `staging` (RGBA8 UNORM): a blit there only swaps the channels, then the copy.
 fn copy_frame(dev: &Device, cb: vk::CommandBuffer, src: &Image, dst: vk::Image, size: [u32; 2], layers: u32, staging: Option<&Image>) {
-    let sub = |layer| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_array_layer(layer).layer_count(1);
+    let sub = |layer| vk::ImageSubresourceLayers::default().aspect_mask(src.aspect).base_array_layer(layer).layer_count(1);
     // a multiview frame holds the views as layers, else side by side in layer 0
     let layered = src.desc.depth >= layers && layers > 1;
-    let copies: Vec<vk::ImageCopy> = (0..layers).map(|l| if layered {
+    let copies = [0, 1].map(|l| if layered {
         vk::ImageCopy::default().src_subresource(sub(l)).dst_subresource(sub(l)).extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
     } else {
         vk::ImageCopy::default().src_subresource(sub(0)).dst_subresource(sub(l))
             .src_offset(vk::Offset3D { x: (l * size[0]) as i32, y: 0, z: 0 }).extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
-    }).collect();
+    });
+    let copies = &copies[..layers as usize];
+    // SAFETY: The immutable source is transfer-readable and the waited destination has matching extent and aspect. The slot holds the source until its fence.
     unsafe {
         let Some(staging) = staging else {
-            dev.raw.cmd_copy_image(cb, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies);
+            dev.raw.cmd_copy_image(cb, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, copies);
             return;
         };
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(staging.desc.depth);
@@ -1004,7 +993,7 @@ fn copy_frame(dev: &Device, cb: vk::CommandBuffer, src: &Image, dst: vk::Image, 
         dev.raw.cmd_blit_image(cb, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
         dev.raw.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
             &[barrier(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ)]);
-        dev.raw.cmd_copy_image(cb, staging.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies);
+        dev.raw.cmd_copy_image(cb, staging.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, copies);
     }
 }
 
@@ -1063,8 +1052,8 @@ struct CxOpenXrSession {
     stereo_shown: Option<[Eye; 2]>,
     /// the depth of what the shown stereo frame shows (metres; 0: no depth layer)
     stereo_focus: f32,
-    /// the projection layer's depth swapchain
-    depth_layer: Option<DepthChain>,
+    /// Displayed depth, motion and spatial quads for this exact stereo frame.
+    compositor: Compositor,
     stereo_asked_at: Instant,
     /// counters for the periodic timing line: display frames, stereo frames shown, frames
     /// whose stereo frame came too late, and the summed wait for stereo frames (ns)
@@ -1134,6 +1123,7 @@ impl EyeScale {
             let set = xr.xrSetPerformanceMetricsStateMETA?;
             xr.xrQueryPerformanceMetricsCounterMETA?;
             let state = XrPerformanceMetricsStateMETA { ty: XrStructureType::PERFORMANCE_METRICS_STATE_META, next: ptr::null(), enabled: XrBool32::from_bool(true) };
+            // SAFETY: The enabled extension owns set and the session outlives its tagged input.
             unsafe { set(session, &state) }.to_result("xrSetPerformanceMetricsStateMETA").map_err(|e| xr_log!("{e}")).ok()?;
             XrPath::new(xr, instance, "/perfmetrics_meta/app/gpu_frametime").map_err(|e| xr_log!("{e}")).ok()
         })();
@@ -1154,6 +1144,7 @@ impl EyeScale {
     fn sample(&mut self, xr: &LibOpenXr, session: XrSession, period_ms: f64) -> Option<u32> {
         let (counter, query) = (self.counter?, xr.xrQueryPerformanceMetricsCounterMETA?);
         let mut c = XrPerformanceMetricsCounterMETA { ty: XrStructureType::PERFORMANCE_METRICS_COUNTER_META, next: ptr::null(), counter_flags: 0, counter_unit: 0, uint_value: 0, float_value: 0.0 };
+        // SAFETY: The live session owns the counter path, c is initialized with its output tag.
         if unsafe { query(session, counter, &mut c) }.to_result("xrQueryPerformanceMetricsCounterMETA").is_ok() {
             // (milliseconds as a float, else an integer in µs)
             let ms = if c.counter_flags & 4 != 0 { c.float_value as f64 } else if c.counter_flags & 2 != 0 { c.uint_value as f64 / 1000.0 } else { 0.0 };
@@ -1207,6 +1198,7 @@ impl EyeScale {
     }
 }
 
+// SAFETY: The XR thread takes exclusive session ownership, shared inputs are locked.
 unsafe impl Send for CxOpenXrSession {}
 
 impl CxOpenXrSession {
@@ -1215,6 +1207,7 @@ impl CxOpenXrSession {
             return Ok(self.active_display_refresh_rate_hz);
         };
         let mut refresh_rate_hz = 0.0f32;
+        // SAFETY: The extension is loaded and the session writes one f32.
         unsafe { (get_display_refresh_rate)(self.handle, &mut refresh_rate_hz) }.to_result("xrGetDisplayRefreshRateFB")?;
         self.active_display_refresh_rate_hz = (refresh_rate_hz.is_finite() && refresh_rate_hz > 0.0).then_some(refresh_rate_hz);
         Ok(self.active_display_refresh_rate_hz)
@@ -1225,6 +1218,7 @@ impl CxOpenXrSession {
         for &space_type in candidates {
             let create_info = XrReferenceSpaceCreateInfo { reference_space_type: space_type, ..Default::default() };
             let mut space = XrSpace(0);
+            // SAFETY: The live session creates a space from a typed input into an exclusive output.
             let result = unsafe { (xr.xrCreateReferenceSpace)(session, &create_info, &mut space) };
             if result == XrResult::SUCCESS {
                 return Ok((space, space_type));
@@ -1238,16 +1232,19 @@ impl CxOpenXrSession {
     /// space and the local space (LOCAL_FLOOR, else STAGE, else LOCAL).
     fn describe_primary_stereo_session(xr: &LibOpenXr, instance: XrInstance, system_id: XrSystemId, session: XrSession) -> Result<(XrSpace, XrSpace, XrReferenceSpaceType), String> {
         let configs = xr_array_fetch(XrViewConfigurationType::default(), |cap, len, buf| {
+            // SAFETY: xr_array_fetch owns the count and cap elements for this system query.
             unsafe { (xr.xrEnumerateViewConfigurations)(instance, system_id, cap, len, buf) }.to_result("xrEnumerateViewConfigurations")
         })?;
         if !configs.iter().any(|v| *v == XrViewConfigurationType::PRIMARY_STEREO) {
             return Err("Could not find PRIMARY STEREO viewconfiguration".to_string());
         }
         let mut config_props = XrViewConfigurationProperties::default();
+        // SAFETY: The queried configuration is supported and the output has its required type tag.
         unsafe { (xr.xrGetViewConfigurationProperties)(instance, system_id, XrViewConfigurationType::PRIMARY_STEREO, &mut config_props) }.to_result("xrGetViewConfigurationProperties")?;
 
         let mut head_space = XrSpace(0);
         let head_space_info = XrReferenceSpaceCreateInfo { reference_space_type: XrReferenceSpaceType::VIEW, ..Default::default() };
+        // SAFETY: The head-space description and output remain live through creation.
         unsafe { (xr.xrCreateReferenceSpace)(session, &head_space_info, &mut head_space) }.to_result("xrCreateReferenceSpace")?;
 
         let (local_space, local_space_type) = Self::create_reference_space_with_fallback(xr, session,
@@ -1261,12 +1258,16 @@ impl CxOpenXrSession {
         -> Result<(XrPassthroughFB, XrPassthroughLayerFB, XrEnvironmentDepthProviderMETA, XrEnvironmentDepthSwapchainMETA), String> {
         let mut passthrough = XrPassthroughFB(0);
         let ptci = XrPassthroughCreateInfoFB { flags: XrPassthroughFlagsFB(0), ..Default::default() };
+        // SAFETY: The session owns the new passthrough handle and ptci has the required tag.
         unsafe { (xr.xrCreatePassthroughFB)(session, &ptci, &mut passthrough) }.to_result("xrCreatePassthroughFB")?;
 
         let plci = XrPassthroughLayerCreateInfoFB { passthrough, purpose: XrPassthroughLayerPurposeFB::RECONSTRUCTION, ..Default::default() };
         let mut passthrough_layer = XrPassthroughLayerFB(0);
+        // SAFETY: The layer refers to the live passthrough just created for this session.
         unsafe { (xr.xrCreatePassthroughLayerFB)(session, &plci, &mut passthrough_layer) }.to_result("xrCreatePassthroughLayerFB")?;
+        // SAFETY: Creation succeeded and the session still owns passthrough.
         unsafe { (xr.xrPassthroughStartFB)(passthrough) }.to_result("xrPassthroughStartFB")?;
+        // SAFETY: The layer and its running parent passthrough are live.
         unsafe { (xr.xrPassthroughLayerResumeFB)(passthrough_layer) }.to_result("xrPassthroughLayerResumeFB")?;
 
         // Environment depth needs the USE_SCENE permission granted: without it the session
@@ -1274,18 +1275,22 @@ impl CxOpenXrSession {
         let depth = (|| {
             let edpci = XrEnvironmentDepthProviderCreateInfoMETA { create_flags: XrEnvironmentDepthProviderCreateFlagsMETA(0), ..Default::default() };
             let mut depth_provider = XrEnvironmentDepthProviderMETA(0);
+            // SAFETY: The provider output belongs to the live session and edpci is initialized.
             unsafe { (xr.xrCreateEnvironmentDepthProviderMETA)(session, &edpci, &mut depth_provider) }.to_result("xrCreateEnvironmentDepthProviderMETA")?;
 
             let edhrsi = XrEnvironmentDepthHandRemovalSetInfoMETA { enabled: XrBool32::from_bool(options.remove_hands_from_depth), ..Default::default() };
+            // SAFETY: The created provider remains live throughout this configuration call.
             let r = unsafe { (xr.xrSetEnvironmentDepthHandRemovalMETA)(depth_provider, &edhrsi) };
             xr_log!("environment depth provider {:#x} created; hand removal {}: {r:?}", depth_provider.0, options.remove_hands_from_depth);
             r.to_result("xrSetEnvironmentDepthHandRemovalMETA")?;
 
             let edsci = XrEnvironmentDepthSwapchainCreateInfoMETA { ty: XrStructureType::ENVIRONMENT_DEPTH_SWAPCHAIN_CREATE_INFO_META, next: ptr::null(), create_flags: XrEnvironmentDepthSwapchainCreateFlagsMETA(0) };
             let mut depth_swap_chain = XrEnvironmentDepthSwapchainMETA(0);
+            // SAFETY: The provider owns the new chain and the output handle is writable.
             unsafe { (xr.xrCreateEnvironmentDepthSwapchainMETA)(depth_provider, &edsci, &mut depth_swap_chain) }.to_result("xrCreateEnvironmentDepthSwapchainMETA")?;
 
             let mut edss = XrEnvironmentDepthSwapchainStateMETA { ty: XrStructureType::ENVIRONMENT_DEPTH_SWAPCHAIN_STATE_META, next: ptr::null_mut(), width: 0, height: 0 };
+            // SAFETY: The live chain fills a tagged state record.
             unsafe { (xr.xrGetEnvironmentDepthSwapchainStateMETA)(depth_swap_chain, &mut edss) }.to_result("xrGetEnvironmentDepthSwapchainStateMETA")?;
             Ok::<_, String>((depth_provider, depth_swap_chain))
         })();
@@ -1303,12 +1308,15 @@ impl CxOpenXrSession {
             physical_device: dev.physical.0 as VkPhysicalDevice, device: dev.raw.handle().0 as VkDevice, queue_family_index: dev.family, queue_index: 0 };
         let info = XrSessionCreateInfo { ty: XrStructureType::SESSION_CREATE_INFO, next: &binding as *const _ as *const c_void, create_flags: XrSessionCreateFlags(0), system_id: rt.system };
         let mut handle = XrSession(0);
+        // SAFETY: The Vulkan binding and all referenced device handles outlive session creation.
         unsafe { (xr.xrCreateSession)(rt.instance, &info, &mut handle) }.to_result("xrCreateSession")?;
         let (head_space, local_space, local_space_type) = Self::describe_primary_stereo_session(xr, rt.instance, rt.system, handle)?;
         let mut panel_space = XrSpace(0);
         let panel_info = XrReferenceSpaceCreateInfo { reference_space_type: XrReferenceSpaceType::LOCAL, ..Default::default() };
+        // SAFETY: The panel space is created under the new live session.
         unsafe { (xr.xrCreateReferenceSpace)(handle, &panel_info, &mut panel_space) }.to_result("xrCreateReferenceSpace")?;
 
+        // SAFETY: xr_array_fetch supplies cap writable format entries or a zero-size query.
         let formats = xr_array_fetch(0i64, |cap, len, buf| unsafe { (xr.xrEnumerateSwapchainFormats)(handle, cap, len, buf) }.to_result("xrEnumerateSwapchainFormats"))?;
         // The frames are BGRA8 UNORM holding sRGB-encoded colour: copied bit for bit into an
         // sRGB image the compositor shows them as on a phone (`copy_frame`; Quest 3 offers
@@ -1329,7 +1337,7 @@ impl CxOpenXrSession {
         let (stereo, stereo_b, targets) = stereo_chains(xr, &dev, handle, format, eye, blit, linear)?;
         LINEAR_ACTIVE.store(linear, Ordering::Release);
         *lock(&frames.stereo_targets) = Some(targets);
-        let depth_layer = DepthChain::new(xr, &dev, handle, eye).map_err(|e| xr_log!("no projection depth layer: {e}")).ok();
+        let compositor = Compositor::new(&rt, &formats);
         let cursor = Chain::new(xr, &dev, handle, format, [CURSOR_PX; 2], 1, XrSwapchainCreateFlags::STATIC_IMAGE, false)?;
         let depth = depth::DepthSource::new(xr, &dev, depth_provider, depth_swap_chain).unwrap_or_else(|e| {
             xr_log!("environment depth readback unavailable: {e}");
@@ -1338,7 +1346,7 @@ impl CxOpenXrSession {
         let mut session = Self { depth, rt: rt.clone(), dev, frames, handle, head_space, local_space, panel_space, passthrough, passthrough_layer, depth_provider, depth_swap_chain,
             inputs: inputs.clone(), tracker: None, active: false, focused: false, active_display_refresh_rate_hz: None, panel, cursor, stereo: Some(stereo),
             pointer: Pointer { hand: 1, ..Default::default() }, controllers: Default::default(), hands: Default::default(),
-            panel_shown: None, panel_visible: true, panel_over_stereo: false, panel_follow: None, cursor_ready: false, stereo_asked: None, stereo_shown: None, stereo_focus: 0.0, depth_layer, stereo_asked_at: Instant::now(),
+            panel_shown: None, panel_visible: true, panel_over_stereo: false, panel_follow: None, cursor_ready: false, stereo_asked: None, stereo_shown: None, stereo_focus: 0.0, compositor, stereo_asked_at: Instant::now(),
             stats: [0; 4], frame_us: Vec::new(), stereo_asked_ns: 0, space: 0, requested_refresh_mhz: 0, eyes_own: 0, eyes_asked: 0, paths: [0; 3], phases: [0; 7], stats_at: Instant::now(), stereo_b: Some(stereo_b), stereo_shown_chain: None,
             stereo_base_format: format, stereo_blit: blit, linear_ok, foveation_applied: u32::MAX, eye_scale: EyeScale::new(xr, rt.instance, handle), chain_spare: Vec::new(), chain_build: None, hands_and_controllers: true, environment_depth: true };
         let _ = session.update_active_display_refresh_rate();
@@ -1358,15 +1366,20 @@ impl CxOpenXrSession {
     fn begin_session(&mut self) {
         let xr = &self.rt.xr;
         let session_begin_info = XrSessionBeginInfo { ty: XrStructureType::SESSION_BEGIN_INFO, next: ptr::null(), primary_view_configuration_type: XrViewConfigurationType::PRIMARY_STEREO };
+        // SAFETY: The runtime signaled READY and the stereo configuration was enumerated.
         let begin_result = unsafe { (xr.xrBeginSession)(self.handle, &session_begin_info) };
         if begin_result != XrResult::SUCCESS {
             xr_log!("OpenXR begin_session failed: {:?}", begin_result);
             return;
         }
         self.active = true;
+        // SAFETY: The active session supports the performance settings entry point and CPU domain.
         unsafe { (xr.xrPerfSettingsSetPerformanceLevelEXT)(self.handle, XrPerfSettingsDomainEXT::CPU, XrPerfSettingsLevelEXT::SUSTAINED_HIGH) }.log_error("xrPerfSettingsSetPerformanceLevelEXT CPU");
+        // SAFETY: The active session supports the performance settings entry point and GPU domain.
         unsafe { (xr.xrPerfSettingsSetPerformanceLevelEXT)(self.handle, XrPerfSettingsDomainEXT::GPU, XrPerfSettingsLevelEXT::SUSTAINED_HIGH) }.log_error("xrPerfSettingsSetPerformanceLevelEXT GPU");
+        // SAFETY: The application thread ID was recorded when this runtime was created.
         unsafe { (xr.xrSetAndroidApplicationThreadKHR)(self.handle, XrAndroidThreadTypeKHR::APPLICATION_MAIN, self.rt.app_thread) }.log_error("xrSetAndroidApplicationThreadKHR");
+        // SAFETY: This thread owns the live session and registers its own Linux thread ID.
         unsafe { (xr.xrSetAndroidApplicationThreadKHR)(self.handle, XrAndroidThreadTypeKHR::RENDERER_MAIN, gettid() as u32) }.log_error("xrSetAndroidApplicationThreadKHR");
         if let Err(err) = self.update_active_display_refresh_rate() {
             xr_log!("OpenXR failed to query active display refresh rate: {err}");
@@ -1378,6 +1391,7 @@ impl CxOpenXrSession {
 
     fn end_session(&mut self) {
         xr_log!("OpenXR end_session handle={:?} active={}", self.handle, self.active);
+        // SAFETY: This active session is ending on its owning XR thread.
         unsafe { (self.rt.xr.xrEndSession)(self.handle) }.log_error("xrEndSession");
         self.active = false;
     }
@@ -1401,9 +1415,11 @@ impl CxOpenXrSession {
         let xr = &rt.xr;
         loop {
             let mut event_buffer = XrEventDataBuffer { ty: XrStructureType::EVENT_DATA_BUFFER, next: ptr::null(), varying: [0; 4000] };
+            // SAFETY: The instance is live and event_buffer is the full tagged OpenXR event storage.
             if unsafe { (xr.xrPollEvent)(rt.instance, &mut event_buffer) } != XrResult::SUCCESS { return true; }
             match event_buffer.ty {
                 XrStructureType::EVENT_DATA_SESSION_STATE_CHANGED => {
+                    // SAFETY: The event tag identifies this payload, which fits the aligned event buffer.
                     let edssc = unsafe { *(&event_buffer as *const _ as *const XrEventDataSessionStateChanged) };
                     xr_log!("session state {:?}", edssc.state);
                     match edssc.state {
@@ -1423,6 +1439,7 @@ impl CxOpenXrSession {
                     }
                 }
                 XrStructureType::EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB => {
+                    // SAFETY: The event tag identifies this payload, which fits the aligned event buffer.
                     let event = unsafe { *(&event_buffer as *const _ as *const XrEventDataDisplayRefreshRateChangedFB) };
                     if event.to_display_refresh_rate.is_finite() && event.to_display_refresh_rate > 0.0 {
                         self.active_display_refresh_rate_hz = Some(event.to_display_refresh_rate);
@@ -1458,8 +1475,10 @@ impl CxOpenXrSession {
             return;
         };
         let mut n = 0u32;
+        // SAFETY: The zero-capacity query writes only the count for the live session.
         unsafe { (enumerate)(self.handle, 0, &mut n, ptr::null_mut()) };
         let mut rates = vec![0.0f32; n as usize];
+        // SAFETY: The rates allocation contains n writable floats for this session.
         unsafe { (enumerate)(self.handle, n, &mut n, rates.as_mut_ptr()) };
         rates.truncate(n as usize);
         // 0: the runtime picks (a request of 0 asks for its default)
@@ -1467,6 +1486,7 @@ impl CxOpenXrSession {
             let w = want as f32 / 1000.0;
             rates.iter().copied().min_by(|a, b| (a - w).abs().total_cmp(&(b - w).abs())).unwrap_or(0.0)
         };
+        // SAFETY: The session is live and hz was selected from its enumerated rates.
         match unsafe { (request)(self.handle, hz) }.to_result("xrRequestDisplayRefreshRateFB") {
             Ok(()) => xr_log!("display refresh rate {hz:.1} Hz requested (asked {:.1}; supported {rates:?})", want as f32 / 1000.0),
             Err(e) => xr_log!("{e}"),
@@ -1481,6 +1501,7 @@ impl CxOpenXrSession {
         let mut frame_state = XrFrameState::default();
         let mut mark = Instant::now();
         let mut phase = |i: usize, phases: &mut [u64; 7]| { phases[i] += mark.elapsed().as_nanos() as u64; mark = Instant::now(); };
+        // SAFETY: The frame thread serializes waits with the live session and owns the state output.
         unsafe { (xr.xrWaitFrame)(self.handle, &mut fi, &mut frame_state) }.to_result("xrWaitFrame")?;
         phase(0, &mut self.phases);
         let time = frame_state.predicted_display_time;
@@ -1499,6 +1520,7 @@ impl CxOpenXrSession {
         {
             let _queue = lock(&self.dev.queue_lock);
             // FRAME_DISCARDED is a success: the frame before was not ended (it is dropped)
+            // SAFETY: This thread waited for the session frame and begins it exactly once.
             let begun = unsafe { (xr.xrBeginFrame)(self.handle, &XrFrameBeginInfo::default()) };
             if begun == XrResult::FRAME_DISCARDED { crate::profile::count("xr frame discarded"); } else { begun.to_result("xrBeginFrame")?; }
         }
@@ -1597,30 +1619,37 @@ impl CxOpenXrSession {
         });
         // the old end_frame: passthrough under a projection that blends with its alpha
         let comp_passthrough = XrCompositionLayerPassthroughFB { layer_handle: self.passthrough_layer, flags: XrCompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA, ..Default::default() };
-        // the depth of what the frame shows, for the compositor's positional correction
-        let focus = self.stereo_focus;
-        if focus > 0.0 && render {
-            if let Some(depth) = self.depth_layer.as_mut() {
-                if let Err(e) = depth.write(xr, &self.dev, focus) { xr_log!("{e}"); }
-            }
-        }
-        let colour_size = self.stereo.as_ref().map_or([1, 1], |c| c.size);
-        let depth_infos = self.depth_layer.as_ref().filter(|_| focus > 0.0).map(|d| [d.info(0, colour_size), d.info(1, colour_size)]);
+        let mut depth_infos = self.compositor.depth_infos();
+        let warp_infos = self.compositor.warp_infos();
+        let next = projection_next(depth_infos.as_mut(), warp_infos.as_ref());
         let proj_views = match (&self.stereo, self.stereo_shown) {
             (Some(chain), Some(eyes)) => Some([0, 1].map(|eye| XrCompositionLayerProjectionView { pose: eyes[eye].pose, fov: eyes[eye].fov,
                 sub_image: XrSwapchainSubImage { swapchain: self.stereo_shown_chain.unwrap_or(chain.handle), ..chain.sub_image(eye as u32) },
-                next: depth_infos.as_ref().map_or(ptr::null(), |d| &d[eye] as *const _ as *const c_void), ..Default::default() })),
+                next: next[eye], ..Default::default() })),
             _ => None,
         };
         let comp_proj = proj_views.as_ref().map(|views| XrCompositionLayerProjection { space: self.local_space, view_count: 2, views: views as *const _,
             layer_flags: XrCompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA | XrCompositionLayerFlags::CORRECT_CHROMATIC_ABERRATION, ..Default::default() });
-        let mut layers: Vec<*const XrCompositionLayerBaseHeader> = vec![&comp_passthrough as *const _ as *const XrCompositionLayerBaseHeader];
+        let quads = self.compositor.quad_layers(self.local_space);
+        let mut layers = [ptr::null::<XrCompositionLayerBaseHeader>(); 4 + crate::xr_layers::MAX_XR_QUADS];
+        let mut count = 0;
+        let mut push = |layer: *const XrCompositionLayerBaseHeader| {
+            if count < self.rt.graphics.max_layer_count as usize {
+                layers[count] = layer;
+                count += 1;
+            }
+        };
+        push(ptr::from_ref(&comp_passthrough).cast());
         if render {
-            if let Some(l) = &comp_proj { layers.push(l as *const _ as *const XrCompositionLayerBaseHeader); }
-            if let Some(l) = &panel { layers.push(l as *const _ as *const XrCompositionLayerBaseHeader); }
-            if let Some(l) = &cursor { layers.push(l as *const _ as *const XrCompositionLayerBaseHeader); }
+            if let Some(l) = &comp_proj { push(ptr::from_ref(l).cast()); }
+            if let Some(l) = &panel { push(ptr::from_ref(l).cast()); }
+            if let Some(l) = &cursor { push(ptr::from_ref(l).cast()); }
+            if comp_proj.is_some() && xr_window.is_some() {
+                for q in quads.iter().flatten() { push(ptr::from_ref(q).cast()); }
+            }
         }
-        let fei = XrFrameEndInfo { display_time: time, environment_blend_mode: XrEnvironmentBlendMode::OPAQUE, layer_count: layers.len() as _, layers: layers.as_ptr(), ..Default::default() };
+        let fei = XrFrameEndInfo { display_time: time, environment_blend_mode: XrEnvironmentBlendMode::OPAQUE, layer_count: count as _, layers: layers.as_ptr(), ..Default::default() };
+        // SAFETY: All layer records, projection arrays and next chains stay in place through this call under the queue lock.
         let r = { let _queue = lock(&self.dev.queue_lock); unsafe { (xr.xrEndFrame)(self.handle, &fei) } };
         phase(6, &mut self.phases);
 
@@ -1790,6 +1819,7 @@ impl CxOpenXrSession {
         if on == self.environment_depth || self.depth_provider.0 == 0 { return; }
         self.environment_depth = on;
         let xr = &self.rt.xr;
+        // SAFETY: The non-null depth provider is session-owned and only this thread changes its state.
         let r = if on { unsafe { (xr.xrStartEnvironmentDepthProviderMETA)(self.depth_provider) } } else { unsafe { (xr.xrStopEnvironmentDepthProviderMETA)(self.depth_provider) } };
         match r.to_result("environment depth provider") {
             Ok(()) => xr_log!("environment depth provider {}", if on { "started" } else { "stopped" }),
@@ -1805,8 +1835,10 @@ impl CxOpenXrSession {
         self.hands_and_controllers = on;
         let xr = &self.rt.xr;
         let r = if on {
+            // SAFETY: The running session owns simultaneous tracking and the resume input is tagged.
             unsafe { (xr.xrResumeSimultaneousHandsAndControllersTrackingMETA)(self.handle, &XrSimultaneousHandsAndControllersTrackingResumeInfoMETA::default()) }
         } else {
+            // SAFETY: The running session owns simultaneous tracking and the pause input is tagged.
             unsafe { (xr.xrPauseSimultaneousHandsAndControllersTrackingMETA)(self.handle, &XrSimultaneousHandsAndControllersTrackingPauseInfoMETA::default()) }
         };
         match r.to_result("simultaneous hands and controllers") {
@@ -1878,7 +1910,7 @@ impl CxOpenXrSession {
             if slot.is_some() || left.is_zero() { break; }
             slot = self.frames.arrived.wait_timeout(slot, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-        let Some((image, done, eyes)) = slot.take() else { self.stats[2] += 1; return Ok(None) };
+        let Some((image, done, Scheduled { eyes, layers })) = slot.take() else { self.stats[2] += 1; return Ok(None) };
         drop(slot);
         {
             let (asked, scheduled, arrived) = (self.stereo_asked_ns, STEREO_SCHEDULED_NS.load(Ordering::Acquire), STEREO_ARRIVED_NS.load(Ordering::Acquire));
@@ -1947,6 +1979,7 @@ impl CxOpenXrSession {
         self.stereo_focus = eyes.map_or(0.0, |(_, f)| f);
         if eyes.is_some() { self.eyes_own += 1 } else { self.eyes_asked += 1 }
         self.stereo_shown = eyes.map(|(e, _)| e).or(asked);
+        self.compositor.update(&self.rt, &self.dev, self.handle, layers, self.stereo_focus, size, self.stereo_base_format, self.stereo_blit);
         Ok(Some(done))
     }
 
@@ -2085,6 +2118,7 @@ impl CxOpenXrSession {
     /// The pointer dot's one (static) image: opaque white.
     fn fill_cursor(&mut self) -> Result<(), String> {
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        // SAFETY: Chain::write supplies a recording buffer and the acquired transfer destination.
         self.cursor.write(&self.rt.xr, &self.dev, None, |dev, cb, dst| unsafe {
             dev.raw.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [1., 1., 1., 1.] }, &[range]);
         })?;
@@ -2099,7 +2133,13 @@ impl Drop for CxOpenXrSession {
         let rt = self.rt.clone();
         let xr = &rt.xr;
         let dev = self.dev.clone();
+        // the action spaces and hand trackers belong to the session: they go first
+        if let Some((thread, stop)) = self.tracker.take() {
+            stop.store(true, Ordering::Release);
+            let _ = thread.join();
+        }
         if self.active {
+            // SAFETY: The session owner ends an active session before releasing its resources.
             unsafe { (xr.xrEndSession)(self.handle) }.log_error("xrEndSession");
             self.active = false;
         }
@@ -2109,26 +2149,30 @@ impl Drop for CxOpenXrSession {
         if let Some(stereo) = &mut self.stereo_b { stereo.destroy(xr, &dev); }
         if let Some((_, build)) = self.chain_build.take() { if let Ok(Ok(set)) = build.join() { self.chain_spare.push(set); } }
         for mut set in self.chain_spare.drain(..) { set.destroy(xr, &dev); }
-        if let Some(depth) = &mut self.depth_layer { depth.destroy(xr, &dev); }
+        self.compositor.destroy(xr, &dev);
         if let Some(depth) = &mut self.depth { depth.destroy(&dev); }
         if self.depth_provider.0 != 0 {
+            // SAFETY: No more frames can acquire images from this session-owned provider.
             unsafe { (xr.xrStopEnvironmentDepthProviderMETA)(self.depth_provider) }.log_error("xrStopEnvironmentDepthProviderMETA");
+            // SAFETY: The provider is no longer used for acquisitions and is destroyed once.
             unsafe { (xr.xrDestroyEnvironmentDepthProviderMETA)(self.depth_provider) }.log_error("xrDestroyEnvironmentDepthProviderMETA");
         }
+        // SAFETY: The session no longer submits passthrough layers.
         unsafe { (xr.xrPassthroughPauseFB)(self.passthrough) }.log_error("xrPassthroughPauseFB");
+        // SAFETY: No outstanding layer submissions reference this session-owned passthrough.
         unsafe { (xr.xrDestroyPassthroughFB)(self.passthrough) }.log_error("xrDestroyPassthroughFB");
+        // SAFETY: All environment depth image loans and readback work have ended.
         if self.depth_swap_chain.0 != 0 { unsafe { (xr.xrDestroyEnvironmentDepthSwapchainMETA)(self.depth_swap_chain) }.log_error("xrDestroyEnvironmentDepthSwapchainMETA"); }
         // (no head locate runs into the spaces from here: one in flight is waited for)
         *lock(&HEAD_LOCATOR) = None;
+        // SAFETY: The tracking thread and any external head locate have finished.
         unsafe { (xr.xrDestroySpace)(self.head_space) }.log_error("xrDestroySpace");
+        // SAFETY: All users of the local tracking space have stopped.
         unsafe { (xr.xrDestroySpace)(self.local_space) }.log_error("xrDestroySpace");
+        // SAFETY: No further panel locate or layer submission can use this space.
         unsafe { (xr.xrDestroySpace)(self.panel_space) }.log_error("xrDestroySpace");
-        // the action spaces and hand trackers belong to the session: they go first
-        if let Some((thread, stop)) = self.tracker.take() {
-            stop.store(true, Ordering::Release);
-            let _ = thread.join();
-        }
         lock(&self.inputs).0.destroy_input(xr);
+        // SAFETY: All session threads have joined and child resources have been retired.
         unsafe { (xr.xrDestroySession)(self.handle) }.log_error("xrDestroySession");
     }
 }
@@ -2143,6 +2187,7 @@ fn locate_views(xr: &LibOpenXr, session: XrSession, local_space: XrSpace, head_s
     let mut view_state = XrViewState::default();
     let mut projections = [XrView::default(); 2];
     let mut num_views = 0;
+    // SAFETY: The tagged view array holds both stereo outputs and all referenced spaces are live.
     unsafe { (xr.xrLocateViews)(session, &projection_info, &mut view_state, 2, &mut num_views, &mut projections as *mut _) }.to_result("xrLocateViews").ok()?;
     if num_views != 2 { return None; }
     let eyes = [0, 1].map(|eye| Eye { pose: XrPosef::multiply(&local_from_head.pose, &projections[eye].pose), fov: projections[eye].fov });
@@ -2152,6 +2197,7 @@ fn locate_views(xr: &LibOpenXr, session: XrSession, local_space: XrSpace, head_s
 /// The session's input (actions, hand trackers), polled by the XR thread for its frames, or by
 /// the tracking thread while a renderer elsewhere takes the uplink.
 struct SharedInputs(CxOpenXrInputs);
+// SAFETY: The input state moves with the session and every shared access holds its mutex.
 unsafe impl Send for SharedInputs {}
 
 /// The tracking thread (while `hal_xr_uplink_next` is called, i.e. a renderer elsewhere takes
@@ -2456,6 +2502,7 @@ pub fn system_property(name: &str) -> Option<String> {
     extern "C" { fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32; }
     let name = std::ffi::CString::new(name).ok()?;
     let mut value = [0 as std::ffi::c_char; 92];
+    // SAFETY: The property name is NUL-terminated and value holds PROP_VALUE_MAX bytes.
     let n = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
     (n > 0).then(|| value[..n as usize].iter().map(|c| *c as u8 as char).collect())
 }

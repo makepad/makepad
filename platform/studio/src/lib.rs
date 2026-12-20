@@ -28,7 +28,7 @@ pub use native_app::*;
 /// In version 5, a child that refuses an injected action sends `InputRefused` with that action's
 /// request id just before its `A11yActionDone`.
 /// In version 6, hosted typing carries a request id and the child answers with `A11yTypeDone`.
-pub const HOSTED_VERSIONS: (u32, u32) = (1, A11Y_TYPE_DONE_VERSION);
+pub const HOSTED_VERSIONS: (u32, u32) = (1, POINTER_LOCK_VERSION);
 
 /// The first hosted protocol that keeps the origin of forwarded input.
 pub const INPUT_ORIGIN_VERSION: u32 = 4;
@@ -38,6 +38,9 @@ pub const INPUT_REFUSED_VERSION: u32 = 5;
 
 /// The first hosted protocol that acknowledges typing.
 pub const A11Y_TYPE_DONE_VERSION: u32 = 6;
+
+/// The first hosted protocol that forwards captured pointer motion.
+pub const POINTER_LOCK_VERSION: u32 = 7;
 
 /// The hosted wire's fingerprint: every source file whose types travel
 /// between a host and its `--stdin-loop` children (binary, by ordinal), and

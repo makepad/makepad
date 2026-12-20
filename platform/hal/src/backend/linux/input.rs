@@ -55,6 +55,8 @@ pub(super) struct Keyboard {
     keymap: *mut c_void,
     state: *mut c_void,
     compose: *mut c_void,
+    // Held keys with the KeyCode they went down with.
+    down: Vec<(u32, KeyCode)>,
     pub mods: u32,
     pub repeat: Option<(u32, Instant)>,
     pub rate: i32,
@@ -85,6 +87,7 @@ impl Keyboard {
                 keymap: ptr::null_mut(),
                 state: ptr::null_mut(),
                 compose,
+                down: Vec::new(),
                 mods: 0,
                 repeat: None,
                 rate: 25,
@@ -147,7 +150,17 @@ impl Keyboard {
             unsafe { xkb_state_key_get_one_sym(self.state, key) }
         }
     }
+    /// KeyCode for a key event: the code recorded at press while held, else from the current keysym.
+    pub fn code(&self, key: u32) -> KeyCode {
+        match self.down.iter().find(|&&(k, _)| k == key) {
+            Some(&(_, code)) => code,
+            None => keycode(self.sym(key)),
+        }
+    }
     pub fn pressed(&mut self, key: u32) {
+        let code = keycode(self.sym(key));
+        self.down.retain(|&(k, _)| k != key);
+        self.down.push((key, code));
         if self.rate > 0
             && !self.keymap.is_null()
             && unsafe { xkb_keymap_key_repeats(self.keymap, key) } != 0
@@ -159,6 +172,7 @@ impl Keyboard {
         }
     }
     pub fn released(&mut self, key: u32) {
+        self.down.retain(|&(k, _)| k != key);
         if self.repeat.is_some_and(|(k, _)| k == key) {
             self.repeat = None;
         }
@@ -181,6 +195,7 @@ impl Keyboard {
     }
     pub fn reset(&mut self) {
         self.repeat = None;
+        self.down.clear();
         if !self.compose.is_null() {
             unsafe {
                 xkb_compose_state_reset(self.compose);
@@ -268,43 +283,39 @@ pub(super) fn button(code: u32) -> u32 {
     }
 }
 
-fn cursor_name(cursor: u32) -> &'static CStr {
-    match cursor {
-        2 => c"crosshair",
-        3 => c"pointer",
-        5 => c"move",
-        6 => c"text",
-        7 => c"wait",
-        8 => c"help",
-        9 => c"not-allowed",
-        10 => c"grab",
-        11 => c"grabbing",
-        12 => c"n-resize",
-        13 => c"ne-resize",
-        14 => c"e-resize",
-        15 => c"se-resize",
-        16 => c"s-resize",
-        17 => c"sw-resize",
-        18 => c"w-resize",
-        19 => c"nw-resize",
-        20 => c"ns-resize",
-        21 => c"nesw-resize",
-        22 => c"ew-resize",
-        23 => c"nwse-resize",
-        24 => c"col-resize",
-        25 => c"row-resize",
-        _ => c"default",
-    }
-}
-
+/// The theme names cursor `cursor` goes by, best first: its CSS name, then the legacy X
+/// names of themes without CSS names (`fleur` and the other core X cursors always load on
+/// X11), then the arrow, so a cursor never goes missing.
 pub(super) fn cursor_names(cursor: u32) -> impl Iterator<Item = &'static CStr> {
-    // `closedhand` is the Qt/KDE name; `fleur` is a core X cursor, so on X11 it always loads.
-    let fallbacks: &[&CStr] = if cursor == crate::types::cursor::GRABBING {
-        &[c"closedhand", c"fleur"]
-    } else {
-        &[]
+    use crate::types::cursor::*;
+    let names: &[&CStr] = match cursor {
+        CROSSHAIR => &[c"crosshair", c"cross"],
+        HAND => &[c"pointer", c"hand2"],
+        MOVE => &[c"move", c"fleur"],
+        TEXT => &[c"text", c"xterm"],
+        WAIT => &[c"wait", c"watch"],
+        HELP => &[c"help", c"question_arrow"],
+        NOT_ALLOWED => &[c"not-allowed", c"crossed_circle"],
+        // `openhand` and `closedhand` are the Qt/KDE names
+        GRAB => &[c"grab", c"openhand", c"hand1"],
+        GRABBING => &[c"grabbing", c"closedhand", c"fleur"],
+        N_RESIZE => &[c"n-resize", c"top_side"],
+        NE_RESIZE => &[c"ne-resize", c"top_right_corner"],
+        E_RESIZE => &[c"e-resize", c"right_side"],
+        SE_RESIZE => &[c"se-resize", c"bottom_right_corner"],
+        S_RESIZE => &[c"s-resize", c"bottom_side"],
+        SW_RESIZE => &[c"sw-resize", c"bottom_left_corner"],
+        W_RESIZE => &[c"w-resize", c"left_side"],
+        NW_RESIZE => &[c"nw-resize", c"top_left_corner"],
+        NS_RESIZE => &[c"ns-resize", c"sb_v_double_arrow"],
+        NESW_RESIZE => &[c"nesw-resize", c"fd_double_arrow"],
+        EW_RESIZE => &[c"ew-resize", c"sb_h_double_arrow"],
+        NWSE_RESIZE => &[c"nwse-resize", c"bd_double_arrow"],
+        COL_RESIZE => &[c"col-resize", c"sb_h_double_arrow"],
+        ROW_RESIZE => &[c"row-resize", c"sb_v_double_arrow"],
+        _ => &[c"default"],
     };
-    std::iter::once(cursor_name(cursor)).chain(fallbacks.iter().copied())
+    names.iter().copied().chain([c"left_ptr"])
 }
 
 pub(super) const TEXT_MIMES: [&str; 4] = [
@@ -783,6 +794,23 @@ mod tests {
         assert!(decode_items(GNOME_FILES_MIME, b"copy\nhttps://example.org/image").is_empty());
     }
 
+    /// Every cursor asks for its CSS name first and ends on the arrow; the ones themes
+    /// often lack CSS names for also go by their legacy X names.
+    #[test]
+    fn cursor_names_run_from_the_css_name_to_the_arrow() {
+        use crate::types::cursor::*;
+        let names = |cursor| cursor_names(cursor).map(|n| n.to_str().unwrap()).collect::<Vec<_>>();
+        for cursor in DEFAULT..=ROW_RESIZE {
+            let list = names(cursor);
+            assert_eq!(list.last(), Some(&"left_ptr"), "{cursor}: {list:?}");
+            assert!(list.len() >= 2 && list[0] != "left_ptr", "{cursor}: {list:?}");
+        }
+        assert_eq!(names(HAND), ["pointer", "hand2", "left_ptr"]);
+        assert_eq!(names(TEXT), ["text", "xterm", "left_ptr"]);
+        assert_eq!(names(NWSE_RESIZE), ["nwse-resize", "bd_double_arrow", "left_ptr"]);
+        assert_eq!(names(HIDDEN), ["default", "left_ptr"]);
+    }
+
     #[test]
     fn preferred_drag_mime_orders_uri_gnome_image_text() {
         let ordered = [
@@ -930,5 +958,46 @@ mod tests {
         assert!(!closes_caption_double(350, 0.0, 0.0), "350 ms is outside the time bound");
         assert!(!closes_caption_double(0, 5.0, 0.0), "5 points is outside the horizontal bound");
         assert!(!closes_caption_double(0, 0.0, -5.0), "-5 points is outside the vertical bound");
+    }
+
+    const TWO_KEY_KEYMAP: &str = concat!(
+        "xkb_keymap {\n",
+        "xkb_keycodes \"k\" { minimum = 8; maximum = 255; <MINS> = 20; <LFSH> = 50; };\n",
+        "xkb_types \"t\" {\n",
+        "  virtual_modifiers NumLock;\n",
+        "  type \"ONE_LEVEL\" { modifiers = none; map[none] = Level1; };\n",
+        "  type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; };\n",
+        "};\n",
+        "xkb_compat \"c\" { interpret Any + AnyOf(all) { action = SetMods(modifiers = modMapMods, clearLocks); }; };\n",
+        "xkb_symbols \"s\" {\n",
+        "  key <MINS> { type = \"TWO_LEVEL\", [ minus, underscore ] };\n",
+        "  key <LFSH> { type = \"ONE_LEVEL\", [ Shift_L ] };\n",
+        "  modifier_map Shift { <LFSH> };\n",
+        "};\n",
+        "};\n",
+    );
+
+    #[test]
+    fn key_up_uses_the_code_from_key_down() {
+        const MINUS: u32 = 20;
+        const SHIFT_KEY: u32 = 50;
+        const SHIFT_BIT: u32 = 1;
+        let mut keyboard = Keyboard::new().unwrap();
+        keyboard.keymap(TWO_KEY_KEYMAP.as_bytes()).unwrap();
+        keyboard.mask(SHIFT_BIT, 0, 0, 0);
+        keyboard.pressed(SHIFT_KEY);
+        keyboard.pressed(MINUS);
+        assert_eq!(keyboard.code(MINUS), KeyCode::Unknown);
+        keyboard.mask(0, 0, 0, 0);
+        keyboard.released(SHIFT_KEY);
+        assert_eq!(keyboard.sym(MINUS), 0x002d);
+        assert_eq!(keyboard.code(MINUS), KeyCode::Unknown);
+        keyboard.released(MINUS);
+        assert_eq!(keyboard.code(MINUS), KeyCode::Minus);
+        keyboard.mask(SHIFT_BIT, 0, 0, 0);
+        keyboard.pressed(MINUS);
+        keyboard.reset();
+        keyboard.mask(0, 0, 0, 0);
+        assert_eq!(keyboard.code(MINUS), KeyCode::Minus);
     }
 }

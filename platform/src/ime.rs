@@ -92,8 +92,7 @@ impl HostedPointerCaps {
 // Compact forms: the window manager <-> app contract for a window that is
 // parked small. Everything travels as JSON envelopes on the existing custom
 // channel (`AppToStudio::Custom` up, `StudioToApp::Custom` down, which the
-// app sees as `Event::Custom`). The host side is `apps/wm/src/spacewarp/compact.rs`,
-// which has the same sequence from the window manager's point of view.
+// app sees as `Event::Custom`).
 //
 // An app that can show itself in a small fixed layout (a strip, a tile)
 // declares those forms once; an app that declares nothing is never sent

@@ -24,6 +24,7 @@ function makeMockGl() {
     binds: [],
     parameters: [],
     images: [],
+    mipmaps: [],
     sub_images: [],
     pixel_store: [],
     get_errors: 0,
@@ -61,6 +62,9 @@ function makeMockGl() {
     COLOR_ATTACHMENT0: 25,
     DEPTH_STENCIL_ATTACHMENT: 26,
     FRAMEBUFFER_COMPLETE: 27,
+    TEXTURE_2D_ARRAY: 28,
+    TEXTURE_MAX_LEVEL: 29,
+    LINEAR_MIPMAP_LINEAR: 30,
     COLOR_BUFFER_BIT: 1,
     DEPTH_BUFFER_BIT: 2,
     STENCIL_BUFFER_BIT: 4,
@@ -82,6 +86,12 @@ function makeMockGl() {
     texImage2D(...args) {
       calls.images.push(args);
       if (this.image_throws) throw new Error("image failed");
+    },
+    texImage3D(...args) {
+      calls.images.push(args);
+    },
+    generateMipmap(target) {
+      calls.mipmaps.push(target);
     },
     texSubImage2D(...args) {
       calls.sub_images.push(args);
@@ -233,6 +243,17 @@ test("valid BGRA, odd-width R8, RGBA32F, and cube uploads preserve their formats
     ],
   );
   assert.equal(cube.textures[4]._texture_target, cube.gl.TEXTURE_CUBE_MAP);
+});
+
+test("a BGRA array uploads each layer's base image and skips its smaller mips", () => {
+  const s = subject();
+  const upload = len => s.FromWasmAllocTextureArray_BGRAu8_32({ ...upload_args(1, 2, 1, 4, len), layers: 2 });
+  new Uint32Array(s.memory.buffer, 4, 6).set([0xff010203, 0xff040506, 0, 0xff070809, 0xff0a0b0c, 0]);
+  upload(5);
+  assert.equal(s.gl.calls.create, 0, "a partial layer is rejected");
+  upload(6);
+  assert.equal(s.textures[1]._texture_target, s.gl.TEXTURE_2D_ARRAY);
+  assert.deepEqual([...s.gl.calls.images[0].at(-1)], [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
 });
 
 test("format and cube byte accounting, with no byte cap of the runtime's own", () => {
@@ -807,4 +828,127 @@ test("allocation checks wait for an idle GPU or run at most every two seconds", 
   s.pending_allocation_since = performance.now() - 2500;
   s.check_allocations(false, false);
   assert.equal(s.gl.calls.get_errors, 2);
+});
+
+test("mip textures get a full chain from generateMipmap and regenerate on every upload", () => {
+  const s = subject();
+  const gl = s.gl;
+  const max_level = () => gl.calls.parameters.filter(([, key]) => key === gl.TEXTURE_MAX_LEVEL).map(([, , value]) => value);
+  const min_filter = () => gl.calls.parameters.filter(([, key]) => key === gl.TEXTURE_MIN_FILTER).map(([, , value]) => value);
+
+  s.FromWasmAllocTextureImage2D_BGRAu8_32({ ...upload_args(1, 4, 2, 4, 8), generate_mipmaps: true });
+  assert.deepEqual(max_level(), [2], "4x2 has three levels");
+  assert.deepEqual(min_filter(), [gl.LINEAR_MIPMAP_LINEAR]);
+  assert.deepEqual(gl.calls.mipmaps, [gl.TEXTURE_2D]);
+  assert.equal(gl.calls.images.length, 1);
+
+  s.FromWasmAllocTextureImage2D_BGRAu8_32({ ...upload_args(1, 4, 2, 4, 8), generate_mipmaps: true });
+  assert.equal(gl.calls.images.length, 1, "the same size uploads in place");
+  assert.equal(gl.calls.sub_images.length, 1);
+  assert.deepEqual(gl.calls.mipmaps, [gl.TEXTURE_2D, gl.TEXTURE_2D], "a re-upload rebuilds the chain");
+  assert.deepEqual(max_level(), [2, 2]);
+
+  s.FromWasmAllocTextureImage2D_BGRAu8_32({ ...upload_args(1, 4, 2, 4, 8), generate_mipmaps: false });
+  assert.equal(gl.calls.images.length, 2, "losing the chain reallocates");
+  assert.deepEqual(max_level(), [2, 2, 0]);
+  assert.equal(min_filter().at(-1), gl.LINEAR);
+  assert.equal(gl.calls.mipmaps.length, 2);
+
+  s.FromWasmAllocTextureImage2D_BGRAu8_32({ ...upload_args(2, 4, 2, 4, 8) });
+  assert.deepEqual(max_level().at(-1), 0);
+  assert.equal(gl.calls.mipmaps.length, 2, "a plain texture never generates mips");
+
+  s.FromWasmAllocTextureImage2D_BGRAu8_32({ ...upload_args(3, 1, 1, 4, 1), generate_mipmaps: true });
+  assert.equal(max_level().at(-1), 0, "one texel is one level");
+});
+
+test("mip array textures generate the chain on the array target", () => {
+  const s = subject();
+  const gl = s.gl;
+  gl.texImage3D = (...args) => gl.calls.images.push(args);
+  gl.texSubImage3D = (...args) => gl.calls.sub_images.push(args);
+  s.FromWasmAllocTextureArray_BGRAu8_32({ ...upload_args(5, 4, 4, 4, 48), layers: 3, generate_mipmaps: true });
+  const level = () => gl.calls.parameters.filter(([, key]) => key === gl.TEXTURE_MAX_LEVEL).map(([, , value]) => value);
+  assert.deepEqual(level(), [2]);
+  assert.deepEqual(gl.calls.mipmaps, [gl.TEXTURE_2D_ARRAY]);
+  s.FromWasmAllocTextureArray_BGRAu8_32({ ...upload_args(5, 4, 4, 4, 48), layers: 3, generate_mipmaps: true });
+  assert.equal(gl.calls.sub_images.length, 1);
+  assert.deepEqual(gl.calls.mipmaps, [gl.TEXTURE_2D_ARRAY, gl.TEXTURE_2D_ARRAY]);
+  s.FromWasmAllocTextureArray_BGRAu8_32({ ...upload_args(6, 4, 4, 4, 48), layers: 3 });
+  assert.equal(level().at(-1), 0);
+  assert.equal(gl.calls.mipmaps.length, 2);
+});
+
+test("a second identical render pass begin attaches and selects nothing again", () => {
+  const s = subject();
+  const gl = s.gl;
+  let attached = 0;
+  let draw_buffers = 0;
+  gl.framebufferTexture2D = () => { attached++; };
+  gl.drawBuffers = () => { draw_buffers++; };
+  const args = {
+    ...render_target_args(1, 4, 4),
+    depth_target: { attached: true, texture_id: 2, init_only: false, clear_depth: 1 },
+  };
+  gl.DEPTH24_STENCIL8 = 31;
+  s.FromWasmBeginRenderTexture(args);
+  assert.equal(attached, 2, "color and depth attach on first use");
+  s.FromWasmBeginRenderTexture(args);
+  assert.equal(attached, 2);
+  assert.equal(draw_buffers, 0);
+
+  s.FromWasmBeginRenderTexture({ ...args, depth_target: { attached: false } });
+  assert.equal(attached, 3, "a depth detach is a change");
+  s.FromWasmBeginRenderTexture({ ...args, depth_target: { attached: false } });
+  assert.equal(attached, 3);
+
+  s.FromWasmBeginRenderTexture(args);
+  assert.equal(attached, 4, "re-attaching depth is a change");
+  s.FromWasmBeginRenderTexture(render_target_args(3, 4, 4));
+  assert.equal(attached, 6, "another color texture and a depth detach");
+  s.FromWasmBeginRenderTexture(render_target_args(3, 4, 4));
+  assert.equal(attached, 6);
+});
+
+test("a failed pass begin re-attaches everything on the next one", () => {
+  const s = subject();
+  const gl = s.gl;
+  let attached = 0;
+  gl.framebufferTexture2D = () => { attached++; };
+  const args = render_target_args(1, 4, 4);
+  s.FromWasmBeginRenderTexture(args);
+  assert.equal(attached, 2);
+  gl.texImage2D = () => { throw new Error("allocation failed"); };
+  s.FromWasmBeginRenderTexture({ ...args, width: 8, color_targets: [{ ...args.color_targets[0], texture_id: 9 }] });
+  assert.equal(s.render_target_rejected, true);
+  gl.texImage2D = () => {};
+  s.FromWasmBeginRenderTexture(args);
+  assert.equal(attached, 4, "the attachments after a failure are unknown");
+});
+
+test("only scratch color attachments are invalidated, after their pass, while its framebuffer is bound", () => {
+  const s = subject();
+  const gl = s.gl;
+  const events = [];
+  gl.invalidateFramebuffer = (target, list) => events.push(["invalidate", target, list]);
+  gl.bindFramebuffer = (target, fb) => events.push(["bind", fb && fb.id]);
+  const plain = render_target_args(1, 4, 4, 1);
+  const scratch = {
+    ...render_target_args(2, 4, 4, 2),
+    depth_target: { attached: true, texture_id: 3, init_only: false, clear_depth: 1 },
+    color_scratch: true,
+  };
+  s.FromWasmBeginRenderTexture(plain);
+  s.FromWasmBeginRenderTexture(scratch);
+  assert.deepEqual(events.filter(([kind]) => kind === "invalidate"), []);
+  s.FromWasmBeginRenderTexture(plain);
+  assert.deepEqual(events.filter(([kind]) => kind === "invalidate"), [["invalidate", gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]]]);
+  const at = events.findIndex(([kind]) => kind === "invalidate");
+  assert.deepEqual(events[at - 1], ["bind", "framebuffer-2"], "the scratch pass's framebuffer is still bound");
+  s.FromWasmBeginRenderTexture(plain);
+  assert.equal(events.filter(([kind]) => kind === "invalidate").length, 1, "each pass is discarded once");
+
+  s.FromWasmBeginRenderTexture(scratch);
+  delete gl.invalidateFramebuffer;
+  assert.doesNotThrow(() => s.FromWasmBeginRenderTexture(plain));
 });

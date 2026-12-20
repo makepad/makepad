@@ -613,12 +613,14 @@ export class MakepadA11y {
         return req;
     }
 
+    // What activating a node does (Enter, Space, a click): nothing on a node that is no control.
+    activation(node) { return ["press", "toggle", "select"].find(name => this.supports(node, name)); }
     activate(id) {
         const node = this.nodes.get(id);
         if (!node) return;
         this.app.resume_audio_from_gesture();
         this.suppressTextFocus = false;
-        const action = ["press", "toggle", "select"].find(name => this.supports(node, name));
+        const action = this.activation(node);
         if (action) this.act(id, action);
     }
 
@@ -654,7 +656,10 @@ export class MakepadA11y {
             return;
         }
         const text = this.isText(node), modifier = event.ctrlKey || event.metaKey || event.altKey;
-        if (!text && !modifier && ["Enter", " "].includes(event.key)) {
+        // Enter and Space activate a control. On anything else (a window, a container), and on
+        // any node while the pointer is locked (a game's jump), they are the app's keys.
+        if (!text && !modifier && ["Enter", " "].includes(event.key) && !document.pointerLockElement
+            && this.activation(node)) {
             event.preventDefault();
             if (down && !event.repeat) this.activate(id);
             return;

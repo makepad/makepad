@@ -2749,6 +2749,14 @@ impl CxDrawList {
         }
     }
 
+    /// Where an overlay sits among the overlays of its frame: its tier first, then the order
+    /// it was begun in. `Overlay::end` paints in this order, and a sweep lock lets a press
+    /// through to an overlay that sorts above the lock's (`Cx::sweep_lock_turns_away`), so what
+    /// paints on top is also what hears the pointer.
+    pub fn overlay_sort_key(&self) -> u64 {
+        (u64::from(self.overlay_tier) << 56) | self.overlay_order
+    }
+
     fn append_trace_enabled() -> bool {
         crate::makepad_error_log::trace_enabled("draw.append")
     }

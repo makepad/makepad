@@ -50,6 +50,14 @@ pub trait Shell: Send {
 /// window frames (its parent, the host: `World::listeners`).
 pub type SessionNotify = std::sync::Arc<dyn Fn(u32, bool) + Send + Sync>;
 
+/// Brackets a window's present so a display server can pace on it: `before` runs right ahead of
+/// the swap or queue present, `after` with whether the present went through.
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+pub trait PresentHook: Send + Sync {
+    fn before(&self);
+    fn after(&self, presented: bool);
+}
+
 /// A frame of `kind` that is a window's (not a texture, pick, capture or snapshot pass): its
 /// completion is news for the window's compositor.
 #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
@@ -99,6 +107,11 @@ pub trait Backend: Send {
     }
     /// The capabilities `hal_open` answers with (session id filled in by the caller).
     fn info(&self) -> HalInfo;
+    /// Optional per-session capability override (e.g. a composite backend routing each session
+    /// to a different adapter/shader dialect). `None` keeps [`Backend::info`].
+    fn session_info(&self, _world: &World, _session: u32) -> Option<HalInfo> {
+        None
+    }
     /// Executes one batch of commands. Borrowed slices in `view` are valid for this call only.
     fn submit(&mut self, world: &mut World, session: u32, view: &CmdView);
     /// Long driver work the batch's frames will need that can be done before it runs and
@@ -122,6 +135,12 @@ pub trait Backend: Send {
     /// to session 0): the hooks the executor uses for a session's commands, for the HAL itself.
     fn host_gpu(&mut self) -> Option<&mut dyn exec::Gpu> {
         None
+    }
+    /// How children's embedded windows' render targets are made: how many per window (a ring
+    /// lets a child draw while its parent samples its last frame) and in which colour format.
+    /// The default, one RGBA8 target, suits a backend that keeps one storage per window.
+    fn embedded_surfaces(&self) -> crate::session::SurfaceSpec {
+        crate::session::SurfaceSpec::default()
     }
     /// A session was opened: the backend sets up per-session state (the world has the session).
     fn session_opened(&mut self, _world: &mut World, _session: u32) {}

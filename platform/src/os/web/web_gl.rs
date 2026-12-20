@@ -8,11 +8,12 @@ use crate::{
     makepad_wasm_bridge::*,
     os::cx_shared::{sampled_picture, PassPaintOutcome},
     os::web::from_wasm::*,
-    os::web::{to_wasm::ToWasmInstanceUploadFailed, CxOs, SlabBacking},
+    os::web::{to_wasm::{ToWasmInstanceUploadFailed, WebGpuBackend}, CxOs, SlabBacking},
+    makepad_script::{shader::ShaderSampler, shader_ir_wgsl::WgslBindingTable},
     draw_list::{draw_scissor, CxDrawItems, ItemRegion},
     instance_store::{RegionRef, RegionUse, SlabEvent},
     retained_instances::RetainedAllocationBudget,
-    texture::{CxTexturePool, TextureFormat, TextureId, TextureUpdated},
+    texture::{CompressedTextureFormat, CxTexturePool, TextureFormat, TextureId, TextureUpdated, VolumeFormat, VolumeRegion},
 };
 use std::collections::BTreeSet;
 
@@ -463,14 +464,14 @@ impl Cx {
                     }
                     match &geometry.vertices {
                         crate::geometry::VertexData::F32(v) => {
-                            self.os.from_wasm(FromWasmAllocArrayBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer {
                                 buffer_id: geometry.os.vb_id.unwrap(),
                                 data: WasmPtrF32::new(v),
                                 byte_data: WasmPtrU8::new(&[]),
                             });
                         }
                         crate::geometry::VertexData::Bytes(v) => {
-                            self.os.from_wasm(FromWasmAllocArrayBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer {
                                 buffer_id: geometry.os.vb_id.unwrap(),
                                 data: WasmPtrF32::new(&[]),
                                 byte_data: WasmPtrU8::new(v),
@@ -494,7 +495,7 @@ impl Cx {
                                 );
                                 continue;
                             };
-                            self.os.from_wasm(FromWasmAllocIndexBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocIndexBuffer {
                                 buffer_id: geometry.os.ib_id.unwrap(),
                                 data: WasmPtrU32::new(v),
                                 byte_data: WasmPtrU8::new(&[]),
@@ -508,7 +509,7 @@ impl Cx {
                                 );
                                 continue;
                             };
-                            self.os.from_wasm(FromWasmAllocIndexBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocIndexBuffer {
                                 buffer_id: geometry.os.ib_id.unwrap(),
                                 data: WasmPtrU32::new(&[]),
                                 byte_data: WasmPtrU8::new(unsafe {
@@ -708,6 +709,10 @@ impl Cx {
             if let TextureFormat::VecBGRAu8_32 { data: None, .. } = cxtexture.format {
                 return;
             }
+            if let TextureFormat::VecVolume(_) = cxtexture.format {
+                Self::webgl_upload_volume(textures, os, texture_id);
+                return;
+            }
             let updated = cxtexture.take_updated();
             if !updated.is_empty() {
                 // An empty update mustn't use up a size change,
@@ -721,7 +726,7 @@ impl Cx {
                         ..
                     } => {
                         if let (TextureUpdated::Partial(rect), false) = (updated, is_new_allocation) {
-                            os.from_wasm(FromWasmUpdateTextureRect_BGRAu8_32 {
+                            os.pre_pass_uploads.from_wasm(FromWasmUpdateTextureRect_BGRAu8_32 {
                                 texture_id: texture_id.0,
                                 image_width: *width,
                                 image_height: *height,
@@ -733,29 +738,73 @@ impl Cx {
                             });
                             return;
                         }
-                        os.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
                             texture_id: texture_id.0,
                             width: *width,
                             height: *height,
+                            generate_mipmaps: false,
+                            mip_levels: 1,
                             data: WasmPtrU32::new(data),
                         });
                     }
-                    // VecMipBGRAu8_32: level 0 only for now (safe, no mip chain).
-                    // Real mips (gl.generateMipmap) are a TODO for the web backend.
+                    // The CPU levels go up where the driver takes them (WebGPU), else level 0
+                    // does and the GPU makes the chain.
                     TextureFormat::VecMipBGRAu8_32 {
                         width,
                         height,
                         data,
+                        max_level,
                         ..
                     } => {
-                        os.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
+                        let Some(data) = data else { return };
+                        let data = data.as_slice();
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
                             texture_id: texture_id.0,
                             width: *width,
                             height: *height,
-                            data: WasmPtrU32::new(match data {
-                                Some(data) => data.as_slice(),
-                                None => return,
-                            }),
+                            generate_mipmaps: true,
+                            mip_levels: web_mip_levels(*width, *height, *max_level, data.len(), |w, h| w * h),
+                            data: WasmPtrU32::new(data),
+                        });
+                    }
+                    // Block-compressed chains go up as they are, to a driver that reports the
+                    // format (GpuInfo::texture_bc7 / texture_astc4x4 are WebGPU's only).
+                    TextureFormat::VecMipCompressed {
+                        width,
+                        height,
+                        format,
+                        data: Some(data),
+                        max_level,
+                        ..
+                    } if os.gpu_backend == WebGpuBackend::WebGpu => {
+                        let data = data.as_slice();
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCompressed2D {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            format: web_compressed_format_code(*format),
+                            mip_levels: web_mip_levels(*width, *height, *max_level, data.len(), CompressedTextureFormat::level_bytes),
+                            data: WasmPtrU8::new(data),
+                        });
+                    }
+                    // An array's layers sit at a fixed stride: their chains are complete.
+                    TextureFormat::VecArrayMipCompressed {
+                        width,
+                        height,
+                        layers,
+                        format,
+                        data: Some(data),
+                        max_level,
+                        ..
+                    } if os.gpu_backend == WebGpuBackend::WebGpu => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCompressedArray {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            layers: *layers,
+                            format: web_compressed_format_code(*format),
+                            mip_levels: max_level.unwrap_or(0) + 1,
+                            data: WasmPtrU8::new(data.as_slice()),
                         });
                     }
                     TextureFormat::VecRu8 {
@@ -764,7 +813,7 @@ impl Cx {
                         data,
                         ..
                     } => {
-                        os.from_wasm(FromWasmAllocTextureImage2D_Ru8 {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_Ru8 {
                             texture_id: texture_id.0,
                             width: *width,
                             height: *height,
@@ -780,7 +829,7 @@ impl Cx {
                         data,
                         ..
                     } => {
-                        os.from_wasm(FromWasmAllocTextureImage2D_RGBAf32 {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_RGBAf32 {
                             texture_id: texture_id.0,
                             width: *width,
                             height: *height,
@@ -790,8 +839,8 @@ impl Cx {
                             }),
                         });
                     }
-                    // Level 0 only, as VecMipBGRAu8_32 above: the layers'
-                    // level 0s must be contiguous (no mip chain in the data).
+                    // Each layer's complete chain (fixed stride) goes up where the driver takes
+                    // the levels, else level 0 of each and the GPU makes the rest.
                     TextureFormat::VecArrayMipBGRAu8_32 {
                         width,
                         height,
@@ -800,15 +849,13 @@ impl Cx {
                         max_level,
                         ..
                     } => {
-                        if max_level.unwrap_or(0) > 0 {
-                            crate::error!("web: a 2D-array texture with mips is not uploaded (give max_level 0)");
-                            return;
-                        }
-                        os.from_wasm(FromWasmAllocTextureArray_BGRAu8_32 {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureArray_BGRAu8_32 {
                             texture_id: texture_id.0,
                             width: *width,
                             height: *height,
                             layers: *layers,
+                            generate_mipmaps: true,
+                            mip_levels: max_level.unwrap_or(0) + 1,
                             data: WasmPtrU32::new(match data {
                                 Some(data) => data.as_slice(),
                                 None => return,
@@ -821,7 +868,7 @@ impl Cx {
                         data,
                         ..
                     } => {
-                        os.from_wasm(FromWasmAllocTextureCube_BGRAu8_32 {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCube_BGRAu8_32 {
                             texture_id: texture_id.0,
                             width: *width,
                             height: *height,
@@ -837,6 +884,53 @@ impl Cx {
                     textures.1.post_upload_discard.push(texture_id);
                 }
             }
+        }
+    }
+
+    /// A volume's dirty regions (all of it when newly allocated), read before `take_updated`
+    /// clears them; only a driver with volumes gets them (WebGL2 reports none, so the app makes
+    /// none there).
+    fn webgl_upload_volume(textures: &mut CxTexturePool, os: &mut CxOs, texture_id: TextureId) {
+        let cxtexture = &mut textures[texture_id];
+        if cxtexture.updated().is_empty() {
+            return;
+        }
+        let is_new_allocation = cxtexture.alloc_vec();
+        let mut sent = false;
+        if let (TextureFormat::VecVolume(volume), WebGpuBackend::WebGpu) = (&cxtexture.format, os.gpu_backend) {
+            if let Some(data) = &volume.data {
+                let [width, height, depth] = volume.desc.extent.map(|n| n as usize);
+                let format = match volume.desc.format {
+                    VolumeFormat::R8Unorm => 0,
+                    VolumeFormat::Rgba8Unorm => 1,
+                };
+                let mut send = |region: &VolumeRegion| {
+                    os.pre_pass_uploads.from_wasm(FromWasmAllocTextureVolume {
+                        texture_id: texture_id.0,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        x: region.origin[0] as usize,
+                        y: region.origin[1] as usize,
+                        z: region.origin[2] as usize,
+                        region_width: region.extent[0] as usize,
+                        region_height: region.extent[1] as usize,
+                        region_depth: region.extent[2] as usize,
+                        data: WasmPtrU8::new(data),
+                    })
+                };
+                if is_new_allocation {
+                    send(&volume.full());
+                } else {
+                    volume.dirty.iter().for_each(&mut send);
+                }
+                sent = true;
+            }
+        }
+        cxtexture.take_updated();
+        if sent && cxtexture.discard_cpu_after_upload {
+            textures.1.post_upload_discard.push(texture_id);
         }
     }
 
@@ -1028,6 +1122,7 @@ impl Cx {
             height,
             color_targets,
             depth_target,
+            color_scratch: self.passes[draw_pass_id].color_scratch,
         });
 
         // set the default depth and blendmode
@@ -1110,8 +1205,9 @@ impl Cx {
                     CxDrawShaderCode::Separate { vertex, fragment } => {
                         (vertex.clone(), fragment.clone())
                     }
-                    CxDrawShaderCode::Combined { .. } => {
-                        crate::error!("Combined shader code is not supported on wasm webgl");
+                    CxDrawShaderCode::Combined { code } => {
+                        let wgsl = code.clone();
+                        self.webgpu_compile_draw_shader(draw_shader_id, wgsl);
                         self.draw_shaders.compile_set.remove(&draw_shader_id);
                         continue;
                     }
@@ -1162,7 +1258,9 @@ impl Cx {
             let mut pipeline_id = shader.pipeline_id;
             if pipeline_id.is_none() {
                 for (index, ds) in self.draw_shaders.os_shaders.iter().enumerate() {
-                    if ds.in_vertex == vertex && ds.in_pixel == pixel && ds.color_format == color_format && ds.blend_op == blend_op && ds.textures == textures {
+                    let same = matches!(&ds.source, WebShaderSource::Glsl { in_vertex, in_pixel, textures: t }
+                        if *in_vertex == vertex && *in_pixel == pixel && *t == textures);
+                    if same && ds.color_format == color_format && ds.blend_op == blend_op {
                         pipeline_id = Some(index);
                         break;
                     }
@@ -1170,30 +1268,27 @@ impl Cx {
             }
 
             if pipeline_id.is_none() {
-                let shp = CxOsDrawShader::new(vertex, pixel, color_format, blend_op, textures);
+                let (vertex_es, pixel_es) = CxOsDrawShader::glsl_es_stages(&vertex, &pixel);
                 let shader_id = self.draw_shaders.os_shaders.len();
                 self.os.from_wasm(FromWasmCompileWebGLShader {
                     shader_id,
                     shader_name,
-                    color_format: match color_format {
-                        DrawShaderColorFormat::Rf32 => 1,
-                        DrawShaderColorFormat::Rgba32F => 2,
-                        DrawShaderColorFormat::Rgba16F => 3,
-                        DrawShaderColorFormat::Rf16 => 4,
-                        DrawShaderColorFormat::Ru8 => 5,
-                        DrawShaderColorFormat::Bgra8Unorm | DrawShaderColorFormat::Bgra8NoBlend => 0,
-                    },
+                    color_format: web_color_format_code(color_format),
                     blend_add: blend_op == DrawShaderBlendOp::Add,
                     outputs,
-                    vertex: shp.vertex.clone(),
-                    pixel: shp.pixel.clone(),
+                    vertex: vertex_es,
+                    pixel: pixel_es,
                     geometry_slots,
                     instance_slots,
-                    textures: shp.textures.clone(),
+                    textures: textures.clone(),
                     geom_attribs,
                     inst_attribs,
                 });
-                self.draw_shaders.os_shaders.push(shp);
+                self.draw_shaders.os_shaders.push(CxOsDrawShader {
+                    color_format,
+                    blend_op,
+                    source: WebShaderSource::Glsl { in_vertex: vertex, in_pixel: pixel, textures },
+                });
                 self.os.webgl_shaders_pending += 1;
                 pipeline_id = Some(shader_id);
             }
@@ -1201,6 +1296,70 @@ impl Cx {
             self.draw_shaders.shaders[draw_shader_id].pipeline_id = pipeline_id;
             self.draw_shaders.compile_set.remove(&draw_shader_id);
         }
+    }
+
+    /// A WGSL draw shader's pipeline for the page's WebGPU driver (`FromWasmCompileWebGpuShader`),
+    /// shared with an earlier draw shader of the same module, target and sampler state.
+    fn webgpu_compile_draw_shader(&mut self, draw_shader_id: usize, wgsl: String) {
+        let shader = &self.draw_shaders.shaders[draw_shader_id];
+        let layout = match self.os.wgsl_layouts.get(draw_shader_id).and_then(Option::as_ref) {
+            Some(layout) if self.os.gpu_backend == WebGpuBackend::WebGpu => layout,
+            _ => {
+                crate::error!("draw shader {}: WGSL draws only on the page's WebGPU driver", shader.debug_id);
+                return;
+            }
+        };
+        let textures = layout.bindings.textures.len();
+        let max_textures = self.os.gpu_caps.max_sampled_textures_per_stage as usize;
+        if textures > max_textures {
+            crate::error!("WebGPU shader {}: {} textures, over the device's {} a stage", shader.debug_id, textures, max_textures);
+            return;
+        }
+        let mapping = &shader.mapping;
+        let (color_format, blend_op) = (mapping.color_format, mapping.blend_op);
+        let reuse = self.draw_shaders.os_shaders.iter().position(|ds| {
+            ds.color_format == color_format && ds.blend_op == blend_op && matches!(&ds.source,
+                WebShaderSource::Wgsl { wgsl: w, samplers } if *w == wgsl && *samplers == mapping.samplers)
+        });
+        if let Some(index) = reuse {
+            self.draw_shaders.shaders[draw_shader_id].pipeline_id = Some(index);
+            return;
+        }
+        let bindings = match WWgslBindingTable::from_table(&layout.bindings, layout.texture_binding_base, &mapping.samplers) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                crate::error!("WebGPU shader {}: {}", shader.debug_id, error);
+                return;
+            }
+        };
+        if mapping.flags.debug_code {
+            crate::log!("{}", wgsl);
+        }
+        let geometries = &mapping.geometries;
+        let stride = if geometries.stride_bytes != 0 { geometries.stride_bytes } else { geometries.total_slots * 4 };
+        let shader_id = self.draw_shaders.os_shaders.len();
+        let source = WebShaderSource::Wgsl { wgsl: wgsl.clone(), samplers: mapping.samplers.clone() };
+        let msg = FromWasmCompileWebGpuShader {
+            shader_id,
+            name: shader.debug_id.to_string(),
+            wgsl,
+            uses_f16: layout.uses_f16,
+            color_format: web_color_format_code(color_format),
+            blend_op: match blend_op {
+                DrawShaderBlendOp::Over => 0,
+                DrawShaderBlendOp::Max => 1,
+                DrawShaderBlendOp::Add => 2,
+            },
+            outputs: mapping.fragment_outputs as u32,
+            geometry_slots: layout.geometry_slots,
+            instance_slots: layout.instance_slots,
+            geom_attribs: wgsl_geometry_attribs(layout.geometry_slots, stride),
+            bindings,
+        };
+        self.os.from_wasm(msg);
+        self.draw_shaders.os_shaders.push(CxOsDrawShader { color_format, blend_op, source });
+        self.os.webgl_shaders_pending += 1;
+        self.draw_shaders.shaders[draw_shader_id].pipeline_id = Some(shader_id);
     }
 
     fn webgl_typed_attribs(prefix: &str, inputs: &DrawShaderInputs) -> Vec<WVertexAttrib> {
@@ -1264,7 +1423,7 @@ impl CxOs {
                         self.slab_backings.resize_with(at + 1, Default::default);
                     }
                     self.slab_backings[at] = SlabBacking { generation, charge: Some(budget.reserve_physical(bytes)) };
-                    self.from_wasm(FromWasmCreateInstanceSlab {
+                    self.pre_pass_uploads.from_wasm(FromWasmCreateInstanceSlab {
                         slab_slot: slab,
                         backing_generation: generation,
                         capacity_bytes: bytes as f64,
@@ -1287,7 +1446,7 @@ impl CxOs {
         if slabs.is_empty() {
             return;
         }
-        self.from_wasm(FromWasmFreeWebGLResources {
+        self.pre_pass_uploads.from_wasm(FromWasmFreeWebGLResources {
             instance_slabs: std::mem::take(slabs),
             array_buffer_ids: Vec::new(),
             index_buffer_ids: Vec::new(),
@@ -1299,7 +1458,7 @@ impl CxOs {
 
     fn write_region(&mut self, held: ItemRegion, byte_off: u64, bytes: u64, parts: Vec<WasmPtrU8>) {
         let generation = self.slab_backings.get(held.slab as usize).map_or(0, |b| b.generation);
-        self.from_wasm(FromWasmWriteInstanceRegion {
+        self.pre_pass_uploads.from_wasm(FromWasmWriteInstanceRegion {
             slab_slot: held.slab,
             backing_generation: generation,
             region: WInstanceRegion { index: held.region.index, gen: held.region.gen },
@@ -1307,6 +1466,13 @@ impl CxOs {
             byte_len: bytes as usize,
             parts,
         });
+    }
+
+    /// Only CPU data and instance storage go ahead of the passes. Render targets
+    /// and readbacks stay in the command stream in producer/consumer order.
+    pub(crate) fn flush_pre_pass_uploads(&mut self) {
+        self.from_wasm.as_mut().unwrap().append_from(&self.pre_pass_uploads);
+        self.pre_pass_uploads.clear();
     }
 
     /// The region and its backing's charge stay until this draw's serial completes.
@@ -1399,6 +1565,7 @@ impl Cx {
         let completed = self.textures.1.serials.completed.load(std::sync::atomic::Ordering::Acquire);
         self.os.regions.store.end_frame(submitted, completed);
         self.os.apply_slab_events(&mut self.draw_lists.1.allocations);
+        self.os.flush_pre_pass_uploads();
     }
 
     fn webgl_instance_user(&mut self, list: usize, index: usize) -> Option<&mut crate::draw_list::CxDrawItem> {
@@ -1459,6 +1626,7 @@ impl Cx {
         // regions are written again into a new backing on their users' next draw.
         let users = self.os.regions.evict_slab(failed.slab_slot);
         self.os.apply_slab_events(&mut self.draw_lists.1.allocations);
+        self.os.flush_pre_pass_uploads();
         for (list, index) in users {
             if let Some(item) = self.webgl_instance_user(list, index) {
                 item.retained_gpu_evicted = true;
@@ -1487,7 +1655,8 @@ impl Cx {
 }
 
 impl CxOsDrawShader {
-    pub fn new(in_vertex: String, in_pixel: String, color_format: DrawShaderColorFormat, blend_op: DrawShaderBlendOp, textures: Vec<WTextureInput>) -> Self {
+    /// The GLSL ES 3.0 stages WebGL2 compiles: the draw shader's stages after the web prelude.
+    fn glsl_es_stages(in_vertex: &str, in_pixel: &str) -> (String, String) {
         let vertex = format!(
             "#version 300 es
 #define VIEW_ID 0
@@ -1522,15 +1691,7 @@ vec4 depth_clip(vec4 w, vec4 c, float clip){{return c;}}
             in_pixel
         );
 
-        Self {
-            textures,
-            in_vertex,
-            in_pixel,
-            vertex,
-            pixel,
-            color_format,
-            blend_op,
-        }
+        (vertex, pixel)
     }
 }
 
@@ -1571,15 +1732,41 @@ pub struct CxOsDrawCall {
     pub retained_failed: u64,
 }
 
+/// A program the page compiled; a later draw shader of the same source and target reuses it.
 #[derive(Clone)]
 pub struct CxOsDrawShader {
-    pub textures: Vec<WTextureInput>,
     pub color_format: DrawShaderColorFormat,
     pub blend_op: DrawShaderBlendOp,
-    pub in_vertex: String,
-    pub in_pixel: String,
-    pub vertex: String,
-    pub pixel: String,
+    pub source: WebShaderSource,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum WebShaderSource {
+    /// WebGL2: the draw shader's GLSL stages (before the prelude) and the textures they sample.
+    Glsl { in_vertex: String, in_pixel: String, textures: Vec<WTextureInput> },
+    /// WebGPU: the WGSL module and the sampler state its bindings take.
+    Wgsl { wgsl: String, samplers: Vec<ShaderSampler> },
+}
+
+/// What the WebGPU driver needs of a WGSL draw shader besides its module (the mapping's
+/// `CxDrawShaderCode::Combined`): set when draw_vars registers the shader (compiled, or from a
+/// shader pack entry's WGSL), kept across a GPU reset (the draw shader outlives its pipeline).
+pub struct WgslShaderLayout {
+    pub uses_f16: bool,
+    /// The binding of the draw's texture slot 0.
+    pub texture_binding_base: u32,
+    pub geometry_slots: usize,
+    pub instance_slots: usize,
+    pub bindings: WgslBindingTable,
+}
+
+impl CxOs {
+    pub(crate) fn set_wgsl_layout(&mut self, draw_shader_index: usize, layout: WgslShaderLayout) {
+        if self.wgsl_layouts.len() <= draw_shader_index {
+            self.wgsl_layouts.resize_with(draw_shader_index + 1, || None);
+        }
+        self.wgsl_layouts[draw_shader_index] = Some(layout);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1685,4 +1872,68 @@ impl Cx {
             .retired
             .retain(|retired| retired.serial > completed);
     }
+}
+
+#[test]
+fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
+    use crate::{
+        draw_list::DrawList,
+        draw_pass::{CxDrawPassRect, DrawPass},
+        draw_shader::{CxDrawShader, DrawShaderId, DrawShaderTextureInput},
+        geometry::Geometry,
+        makepad_live_id::LiveId,
+        makepad_script::{shader::TextureType, ScriptNew},
+        texture::Texture,
+    };
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.os.from_wasm = Some(FromWasmMsg::new());
+    let pass = DrawPass::new(&mut cx);
+    let list = DrawList::new(&mut cx);
+    let target = &mut cx.passes[pass.draw_pass_id()];
+    target.main_draw_list_id = Some(list.id());
+    target.dpi_factor = Some(1.0);
+    target.pass_rect = Some(CxDrawPassRect::Size(dvec2(4.0, 4.0)));
+    target.paint_dirty = true;
+
+    let mut mapping = cx.with_vm(|vm| {
+        let object = vm.new_object();
+        CxDrawShaderMapping::from_desc(vm.new_object_ref(object),
+            CxDrawShaderCode::Combined { code: String::new() }, vm, &Default::default())
+    });
+    mapping.instances.total_slots = 1;
+    mapping.textures.push(DrawShaderTextureInput { id: LiveId(1), tex_type: TextureType::Texture2d });
+    let index = cx.draw_shaders.shaders.len();
+    cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: Some(0), mapping });
+    let geometry = Geometry::new(&mut cx);
+    geometry.update(&mut cx, vec![0, 1, 2], vec![0.0, 1.0, 2.0]);
+    let texture = Texture::new_with_format(&mut cx, TextureFormat::VecRGBAf32 {
+        width: 1, height: 1, data: Some(vec![1.0; 4]), updated: TextureUpdated::Full,
+    });
+    let mut vars = cx.with_vm(|vm| crate::DrawVars::script_new(vm));
+    vars.draw_shader_id = Some(DrawShaderId { index });
+    vars.geometry_id = Some(geometry.geometry_id());
+    vars.set_texture(0, &texture);
+    let gen = cx.next_uniform_gen();
+    let item = cx.draw_lists[list.id()].append_draw_call(cx.redraw_id, &cx.draw_shaders[index], &vars, 0.0, gen);
+    item.instances.as_mut().unwrap().push(1.0);
+    cx.draw_lists[list.id()].draw_items.finish_recording();
+
+    cx.handle_repaint(1.0);
+    let batch = ToWasmMsg::take_ownership(cx.os.from_wasm.take().unwrap().release_ownership());
+    let mut reader = batch.as_ref();
+    let mut ids = Vec::new();
+    while !reader.was_last_block() {
+        let start = reader.u32_offset;
+        ids.push(LiveId(reader.read_u64()));
+        // FromWasm message lengths are relative, in u64 words.
+        reader.u32_offset = start + reader.read_u32() as usize * 2;
+    }
+    let position = |id| ids.iter().position(|&x| x == id).unwrap();
+    let begin = position(FromWasmBeginRenderTexture::live_id());
+    assert!(position(FromWasmAllocTextureImage2D_RGBAf32::live_id()) < begin);
+    assert!(position(FromWasmAllocArrayBuffer::live_id()) < begin);
+    assert!(position(FromWasmAllocIndexBuffer::live_id()) < begin);
+    let flush = position(FromWasmFlushInstanceUploads::live_id());
+    assert!(position(FromWasmWriteInstanceRegion::live_id()) < flush && flush < begin);
+    assert!(begin < position(FromWasmDrawCall::live_id()));
 }

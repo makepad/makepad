@@ -33,6 +33,7 @@ const web = new Function(
     makepad_create_gpu_ledger,
     makepad_gpu_ledger_set,
     makepad_gpu_ledger_free,
+    makepad_gpu_ledger_forget_all,
     makepad_gpu_ledger_frame,
     makepad_gpu_ledger_stats,
     makepad_install_gpu_ledger,
@@ -123,6 +124,54 @@ test("a texture per frame on average over a second is reported once; steady fram
   assert.equal(reports.length, before);
 });
 
+test("slow first paints are distinct from recurring texture allocations", () => {
+  const ledger = web.makepad_create_gpu_ledger(), reports = [];
+  function frame(at, count) {
+    for (let i = 0; i < count; i++) web.makepad_gpu_ledger_set(ledger, "texture", {}, "0", 4096);
+    web.makepad_gpu_ledger_frame(ledger, at, 0, 1285, m => reports.push(m));
+  }
+  frame(0, 0);
+  frame(1700, 100);
+  frame(2200, 0);
+  frame(2900, 6);
+  assert.deepEqual(reports, [], "one upload batch per window");
+  assert.equal(web.makepad_gpu_ledger_stats(ledger).live_textures, 106);
+  // Even well below one frame per second, repeated allocations still report.
+  for (let i = 1; i <= 6; i++) frame(2900 + i * 1200, 1);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0], /textures allocated/);
+});
+
+test("staged image uploads keep their bytes and only recurring allocations report churn", () => {
+  function measure(pixels, repeat, every) {
+    const ledger = web.makepad_create_gpu_ledger(), reports = [];
+    let bound;
+    const gl = {
+      TEXTURE_2D: 1, TEXTURE_BINDING_2D: 2, RGBA: 3, UNSIGNED_BYTE: 4,
+      getParameter() { return bound; }, texImage2D() {},
+    };
+    web.makepad_install_gpu_ledger(gl, ledger);
+    for (let frame = 0; frame < 24; frame++) {
+      if (frame % every === 0) {
+        for (let i = 0; i < 6; i++) {
+          if (!bound || !repeat) bound = {};
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        }
+      }
+      web.makepad_gpu_ledger_frame(ledger, frame * 200, 0, 1285, m => reports.push(m));
+    }
+    const stats = web.makepad_gpu_ledger_stats(ledger);
+    assert.equal(stats.allocations, 6 * 24 / every);
+    assert.equal(stats.texture_bytes, 256 * 256 * 4 * (repeat ? 1 : stats.allocations));
+    return reports.length;
+  }
+  const pixels = new Uint8Array(256 * 256 * 4);
+  assert.equal(measure(pixels, false, 2), 0, "fresh image batches on alternate frames");
+  assert.equal(measure(null, false, 2), 1, "the same pattern with empty render targets");
+  assert.equal(measure(pixels, true, 2), 1, "an existing image repeatedly redefined");
+  assert.equal(measure(pixels, false, 1), 1, "a new batch every frame");
+});
+
 test("GL_OUT_OF_MEMORY is reported once with the live bytes", () => {
   const OOM = 1285;
   const reports = [];
@@ -142,7 +191,8 @@ test("the installed ledger follows a context's calls and never changes them", ()
   const gl = {
     TEXTURE_2D: 1, TEXTURE_BINDING_2D: 2, ARRAY_BUFFER: 3, ARRAY_BUFFER_BINDING: 4,
     RGBA16F: 5, RGBA: 6, UNSIGNED_BYTE: 7, HALF_FLOAT: 8, FLOAT: 9,
-    getParameter(p) { return p === 2 ? bound_texture : p === 4 ? bound_buffer : null; },
+    getParameter(p) { return p === 2 ? bound_texture : null; },
+    bindBuffer(_target, buffer) { bound_buffer = buffer; },
     texImage2D(...a) { calls.push(["texImage2D", a.length]); return "t"; },
     texStorage2D(...a) { calls.push(["texStorage2D", a.length]); },
     deleteTexture() { calls.push(["deleteTexture"]); },
@@ -156,7 +206,7 @@ test("the installed ledger follows a context's calls and never changes them", ()
   const t2 = { name: "t2" };
   bound_texture = t2;
   gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, 10, 10);
-  bound_buffer = { name: "b" };
+  gl.bindBuffer(gl.ARRAY_BUFFER, { name: "b" });
   gl.bufferData(gl.ARRAY_BUFFER, 4096, 0);
   let s = web.makepad_gpu_ledger_stats(l);
   assert.equal(s.texture_bytes, 100 * 50 * 4 + 10 * 10 * 8);
@@ -168,4 +218,58 @@ test("the installed ledger follows a context's calls and never changes them", ()
   assert.equal(s.buffer_bytes, 0);
   assert.deepEqual(calls.map((c) => c[0]), ["texImage2D", "texStorage2D", "bufferData", "deleteTexture", "deleteBuffer"]);
   assert.equal(calls[0][1], 9);
+});
+
+test("buffer allocations follow the bind calls and never query the context", () => {
+  let get_parameters = 0;
+  const gl = {
+    ARRAY_BUFFER: 1, ELEMENT_ARRAY_BUFFER: 2, UNIFORM_BUFFER: 3, STREAM_DRAW: 4,
+    getParameter() { get_parameters += 1; return null; },
+    bindBuffer() {}, bindBufferBase() {}, bindBufferRange() {}, bindVertexArray() {},
+    deleteVertexArray() {}, bufferData() {}, deleteBuffer() {},
+  };
+  const l = web.makepad_create_gpu_ledger();
+  web.makepad_install_gpu_ledger(gl, l);
+  const stream = {}, slab = {}, indices_a = {}, indices_b = {}, vao_a = {}, vao_b = {};
+  // The per-frame uniform stream: orphaned to its capacity every frame.
+  gl.bindBuffer(gl.UNIFORM_BUFFER, stream);
+  for (let frame = 0; frame < 3; frame++) gl.bufferData(gl.UNIFORM_BUFFER, 65536, gl.STREAM_DRAW);
+  gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+  gl.bufferData(gl.UNIFORM_BUFFER, 999, gl.STREAM_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, slab);
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(4096), gl.STREAM_DRAW);
+  // Index buffers are bound per vertex array.
+  gl.bindVertexArray(vao_a);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices_a);
+  gl.bindVertexArray(vao_b);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices_b);
+  gl.bindVertexArray(vao_a);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 600, gl.STREAM_DRAW);
+  gl.bindVertexArray(vao_b);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 60, gl.STREAM_DRAW);
+  gl.bindVertexArray(null);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 7, gl.STREAM_DRAW);
+  // An indexed uniform binding binds the generic target too.
+  const block = {};
+  gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, block, 0, 256);
+  gl.bufferData(gl.UNIFORM_BUFFER, 256, gl.STREAM_DRAW);
+  let s = web.makepad_gpu_ledger_stats(l);
+  assert.equal(get_parameters, 0);
+  assert.equal(s.buffer_bytes, 65536 + 4096 + 600 + 60 + 256);
+  // Deleting a bound buffer unbinds it: a later allocation goes nowhere.
+  gl.deleteBuffer(block);
+  gl.bufferData(gl.UNIFORM_BUFFER, 512, gl.STREAM_DRAW);
+  gl.bindVertexArray(vao_b);
+  gl.deleteBuffer(indices_b);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 512, gl.STREAM_DRAW);
+  gl.bindVertexArray(vao_a);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 800, gl.STREAM_DRAW);
+  s = web.makepad_gpu_ledger_stats(l);
+  assert.equal(get_parameters, 0);
+  assert.equal(s.buffer_bytes, 65536 + 4096 + 800);
+  // A lost context forgets its bindings with its objects.
+  web.makepad_gpu_ledger_forget_all(l);
+  gl.bufferData(gl.ARRAY_BUFFER, 64, gl.STREAM_DRAW);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 64, gl.STREAM_DRAW);
+  assert.equal(web.makepad_gpu_ledger_stats(l).buffer_bytes, 0);
 });

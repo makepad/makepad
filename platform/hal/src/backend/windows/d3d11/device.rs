@@ -154,6 +154,25 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
         format::R32SINT => plain(DXGI_FORMAT_R32_SINT),
         format::RGBA32UINT => plain(DXGI_FORMAT_R32G32B32A32_UINT),
         format::RGBA32SINT => plain(DXGI_FORMAT_R32G32B32A32_SINT),
+        format::R8_SNORM => plain(DXGI_FORMAT(63)),     // DXGI_FORMAT_R8_SNORM
+        format::R8_UINT => plain(DXGI_FORMAT(62)),      // DXGI_FORMAT_R8_UINT
+        format::R8_SINT => plain(DXGI_FORMAT(64)),      // DXGI_FORMAT_R8_SINT
+        format::RG8_SNORM => plain(DXGI_FORMAT(51)),    // DXGI_FORMAT_R8G8_SNORM
+        format::RG8_UINT => plain(DXGI_FORMAT(50)),     // DXGI_FORMAT_R8G8_UINT
+        format::RG8_SINT => plain(DXGI_FORMAT(52)),     // DXGI_FORMAT_R8G8_SINT
+        format::R16_UINT => plain(DXGI_FORMAT(57)),     // DXGI_FORMAT_R16_UINT
+        format::R16_SINT => plain(DXGI_FORMAT(59)),     // DXGI_FORMAT_R16_SINT
+        format::RG16_UINT => plain(DXGI_FORMAT(36)),    // DXGI_FORMAT_R16G16_UINT
+        format::RG16_SINT => plain(DXGI_FORMAT(38)),    // DXGI_FORMAT_R16G16_SINT
+        format::RGBA8_UINT => plain(DXGI_FORMAT(30)),   // DXGI_FORMAT_R8G8B8A8_UINT
+        format::RGBA8_SINT => plain(DXGI_FORMAT(32)),   // DXGI_FORMAT_R8G8B8A8_SINT
+        format::RGBA16_UINT => plain(DXGI_FORMAT(12)),  // DXGI_FORMAT_R16G16B16A16_UINT
+        format::RGBA16_SINT => plain(DXGI_FORMAT(14)),  // DXGI_FORMAT_R16G16B16A16_SINT
+        format::RG32_UINT => plain(DXGI_FORMAT(17)),    // DXGI_FORMAT_R32G32_UINT
+        format::RG32_SINT => plain(DXGI_FORMAT(18)),    // DXGI_FORMAT_R32G32_SINT
+        format::RGB10A2_UINT => plain(DXGI_FORMAT(25)), // DXGI_FORMAT_R10G10B10A2_UINT
+        format::RGB9E5_FLOAT => plain(DXGI_FORMAT(67)), // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        format::BGRA8_SRGB => plain(DXGI_FORMAT(91)),   // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
         // sampled and rendered by plane: R8 views are its luma, RG8 views its chroma
         format::NV12 => Some(Fmt { resource: DXGI_FORMAT_NV12, srv: DXGI_FORMAT_R8_UNORM, rtv: DXGI_FORMAT_R8_UNORM, dsv: DXGI_FORMAT_UNKNOWN }),
         format::DEPTH32F => Some(Fmt { resource: DXGI_FORMAT_R32_TYPELESS, srv: DXGI_FORMAT_R32_FLOAT, rtv: DXGI_FORMAT_UNKNOWN, dsv: DXGI_FORMAT_D32_FLOAT }),
@@ -162,6 +181,12 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
             srv: DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
             rtv: DXGI_FORMAT_UNKNOWN,
             dsv: DXGI_FORMAT_D24_UNORM_S8_UINT,
+        }),
+        format::DEPTH32F_STENCIL8 => Some(Fmt {
+            resource: DXGI_FORMAT(19), // DXGI_FORMAT_R32G8X24_TYPELESS
+            srv: DXGI_FORMAT(21),      // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            rtv: DXGI_FORMAT_UNKNOWN,
+            dsv: DXGI_FORMAT(20),      // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
         }),
         format::DEPTH16 => Some(Fmt {
             resource: DXGI_FORMAT(53), // DXGI_FORMAT_R16_TYPELESS
@@ -183,7 +208,8 @@ pub struct States {
     pub blend: Mutex<HashMap<u32, ID3D11BlendState>>,
     pub raster_ext: Mutex<HashMap<(u8, u8, i32, u32, u32, bool), ID3D11RasterizerState>>,
     pub depth_ext: Mutex<HashMap<(bool, bool, u8, bool, u8, u8, [u8; 4], [u8; 4]), ID3D11DepthStencilState>>,
-    pub blend_ext: Mutex<HashMap<[u8; 36], ID3D11BlendState>>,
+    /// keyed by the colour write masks, blend enables, blend params and alpha to coverage
+    pub blend_ext: Mutex<HashMap<([u8; MAX_COLOR_ATTACHMENTS], [u8; MAX_COLOR_ATTACHMENTS], [[u8; 6]; MAX_COLOR_ATTACHMENTS], bool), ID3D11BlendState>>,
 }
 
 pub struct Device {
@@ -215,6 +241,7 @@ fn process_pools() -> Arc<crate::ledger::Pools> {
 
 impl Device {
     pub fn new() -> Result<Arc<Device>, String> {
+        // SAFETY: COM calls on objects this function creates, each checked before its next use
         unsafe {
             let factory = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0), &IDXGIFactory2::IID)
                 .and_then(|raw| IDXGIFactory2::from_raw(raw))
@@ -312,11 +339,14 @@ impl Device {
             };
 
             let (mut formats, mut renderable, mut blendable) = (0u64, 0u64, 0u64);
-            for f in (0..format::COUNT).chain(std::iter::once(format::RGBA8_SRGB)) {
+            for f in format::all() {
                 let Some(fmt) = dxgi(f) else { continue };
-                let support = device.CheckFormatSupport(fmt.resource).unwrap_or(0);
+                // a format counts only as far as the device reports it: sampled, or (depth and
+                // integer texels, read unfiltered) a 2D texture of it
+                let Ok(support) = device.CheckFormatSupport(fmt.resource) else { continue };
                 let srv = if fmt.srv == fmt.resource { support } else { device.CheckFormatSupport(fmt.srv).unwrap_or(0) };
-                if srv & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32 != 0 || (format::is_depth(f) && srv & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 != 0) || f == format::R32UINT {
+                if srv & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32 != 0
+                    || ((format::is_depth(f) || format::is_integer(f)) && srv & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 != 0) {
                     formats |= 1 << f;
                 }
                 let target = if format::is_depth(f) { device.CheckFormatSupport(fmt.dsv).unwrap_or(0) & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL.0 as u32 }
@@ -467,13 +497,7 @@ impl Device {
     }
 
     pub fn blend_state_ext(&self, rs: &RenderStateDesc) -> Option<ID3D11BlendState> {
-        let mut key = [0u8; 36];
-        key[0..4].copy_from_slice(&rs.color_write_mask);
-        key[4..8].copy_from_slice(&rs.blend_enable);
-        for i in 0..4 {
-            key[8 + i * 6..8 + (i + 1) * 6].copy_from_slice(&rs.blend_params[i]);
-        }
-        key[32] = (rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0) as u8;
+        let key = (rs.color_write_mask, rs.blend_enable, rs.blend_params, rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0);
         let mut cache = lock(&self.states.blend_ext);
         if let Some(b) = cache.get(&key) { return Some(b.clone()); }
         let factor = |f: u8| D3D11_BLEND(match f {
@@ -486,7 +510,7 @@ impl Device {
             IndependentBlendEnable: b(true),
             ..Default::default()
         };
-        for i in 0..4 {
+        for i in 0..MAX_COLOR_ATTACHMENTS {
             let [sc, dc, oc, sa, da, oa] = rs.blend_params[i];
             desc.RenderTarget[i] = D3D11_RENDER_TARGET_BLEND_DESC {
                 BlendEnable: b(rs.blend_enable[i] != 0),

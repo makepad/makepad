@@ -51,7 +51,9 @@ function browser() {
         },
         to_wasm: {
             ToWasmMouseDown: ({mouse}) => batch.push(["down", mouse.button, mouse.x, mouse.y]),
-            ToWasmMouseMove: ({mouse, was_out}) => batch.push([was_out ? "out" : "move", mouse.x, mouse.y]),
+            ToWasmMouseMove: ({mouse, was_out, dx, dy}) => batch.push(
+                dx || dy ? ["move", mouse.x, mouse.y, dx, dy] : [was_out ? "out" : "move", mouse.x, mouse.y]),
+            ToWasmPointerLockChanged: ({locked}) => batch.push(["lock", locked]),
             ToWasmMouseUp: ({mouse}) => {
                 assert.ok(Number.isFinite(mouse.time), "release time is finite");
                 batch.push(["up", mouse.button, mouse.x, mouse.y, mouse.modifiers]);
@@ -197,4 +199,100 @@ test("pointer_capture_cancel_and_lostpointercapture_race_safety", async () => {
     fire(win, "blur");
     assert.deepEqual(take(), [[["up", 0, 80, 90, 0]]]);
     assert.deepEqual(capture.at(-1), ["release", 7]);
+});
+
+test("pointer lock request runs in the gesture pump, sums coalesced movement and reports its end", () => {
+    const {app, canvas, win, doc, take, press, move, frame} = browser();
+    const requests = [];
+    let exits = 0, reject;
+    canvas.requestPointerLock = () => { requests.push("request"); return new Promise((_, r) => { reject = r; }); };
+    doc.exitPointerLock = () => { exits += 1; };
+
+    move(15, 25, 0, {movementX: 4, movementY: 5});
+    assert.equal(app._pending_mouse_dx, 0, "unlocked moves carry no delta");
+    frame();
+    assert.deepEqual(take(), [[["move", 15, 25], ["frame"]]]);
+
+    app.FromWasmLockMousePointer({lock: true});
+    assert.deepEqual(requests, ["request"]);
+    doc.pointerLockElement = canvas;
+    fire(doc, "pointerlockchange");
+    assert.deepEqual(take(), [[["lock", true]]]);
+
+    move(500, 400, 0, {movementX: 3, movementY: -2});
+    move(520, 410, 0, {movementX: 4, movementY: 6});
+    frame();
+    assert.deepEqual(take(), [[["move", 15, 25, 7, 4], ["frame"]]], "pinned at the lock point, deltas summed");
+    move(530, 420, 0, {movementX: 1, movementY: 1});
+    frame();
+    assert.deepEqual(take(), [[["move", 15, 25, 1, 1], ["frame"]]], "a flush starts the next sum");
+
+    move(540, 430, 0, {movementX: 2, movementY: 3});
+    doc.pointerLockElement = null;
+    fire(doc, "pointerlockchange");
+    assert.deepEqual(take(), [[["move", 15, 25, 2, 3], ["lock", false]]], "the pending delta is delivered before the lock ends");
+    move(100, 110, 0, {movementX: 9, movementY: 9});
+    frame();
+    assert.deepEqual(take(), [[["move", 100, 110], ["frame"]]], "unlocked again: real position, zero delta");
+    fire(doc, "pointerlockchange");
+    assert.deepEqual(take(), [], "no notification without a lock to end");
+
+    app.FromWasmLockMousePointer({lock: false});
+    assert.equal(exits, 0, "nothing to release");
+    doc.pointerLockElement = canvas;
+    app.FromWasmLockMousePointer({lock: false});
+    assert.equal(exits, 1);
+});
+
+test("a refused pointer lock reports unlocked, by event or by promise rejection", async () => {
+    const {app, canvas, doc, take} = browser();
+    let reject;
+    canvas.requestPointerLock = () => new Promise((_, r) => { reject = r; });
+    app.FromWasmLockMousePointer({lock: true});
+    reject(new Error("denied"));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(take(), [[["lock", false]]]);
+    canvas.requestPointerLock = () => {};
+    app.FromWasmLockMousePointer({lock: true});
+    fire(doc, "pointerlockerror");
+    assert.deepEqual(take(), [[["lock", false]]]);
+});
+
+test("a pointer lock the app and the browser disagree on is told to the app again", async () => {
+    const {app, canvas, win, doc, take, down} = browser();
+    const requests = [];
+    let exits = 0;
+    canvas.requestPointerLock = () => { requests.push("request"); };
+    doc.exitPointerLock = () => { exits += 1; };
+
+    // The browser still holds the lock the app asks for (it heard of an end that never came):
+    // no second request, and the app hears of the lock after the pump that asked.
+    doc.pointerLockElement = canvas;
+    app.FromWasmLockMousePointer({lock: true});
+    assert.deepEqual([requests, take()], [[], []]);
+    await Promise.resolve();
+    assert.deepEqual(take(), [[["lock", true]]]);
+    assert.ok(app.pointer_lock_point, "moves are deltas again");
+
+    // The browser ended the lock without a pointerlockchange: the next press tells the app,
+    // before the press itself, which is not pinned at the lock point.
+    doc.pointerLockElement = null;
+    down(0, 1);
+    assert.deepEqual(take(), ["defer", [["lock", false], ["down", 0, 10, 20]], "focus"]);
+    assert.equal(app.pointer_lock_point, null);
+    fire(win, "mouseup", {pageX: 10, pageY: 20, button: 0, buttons: 0});
+    assert.deepEqual(take(), ["defer", [["up", 0, 10, 20, 0]], "focus"]);
+
+    // The app releases a lock the browser ended unseen: nothing to exit, and it hears of the end.
+    doc.pointerLockElement = canvas;
+    fire(doc, "pointerlockchange");
+    assert.deepEqual(take(), [[["lock", true]]]);
+    doc.pointerLockElement = null;
+    app.FromWasmLockMousePointer({lock: false});
+    await Promise.resolve();
+    assert.deepEqual([exits, take(), app.pointer_lock_point], [0, [[["lock", false]]], null]);
+    app.FromWasmLockMousePointer({lock: false});
+    await Promise.resolve();
+    assert.deepEqual(take(), [], "no lock, nothing to tell");
 });

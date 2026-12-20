@@ -1290,38 +1290,44 @@ impl AudioUnit {
             x => panic!("cannot call set_input_handler on this device {:?}", x),
         }
         if let Some(render_block) = self.render_block {
+            // SAFETY: the unit copies the handler and retains its render block until hardware stops.
+            // The serial IO callback lends a non-null timestamp for this call, if present. Each
+            // output plane points into exclusive scratch for at most `most` frames during render.
             unsafe {
                 let input_channels = self.input_channels.max(1);
                 // The captured block lives here between calls, allocated now for the most the unit
                 // renders at once (its contract): a block only changes `frames`, never allocates.
-                // Only the unit's IO thread takes this lock.
+                // Only the unit's IO thread uses it, one block at a time.
                 let most: u32 = msg_send![self.au_audio_unit, maximumFramesToRender];
-                let scratch = Mutex::new(Planar::new((most as usize).max(4096), input_channels));
+                let most = (most as usize).max(4096);
+                let scratch = makepad_lock_free::Slot::new(Some(Planar::new(most, input_channels)));
                 let input_handler = objc_block!(move |_flags: *mut u32, time_stamp: *const AudioTimeStamp, frame_count: u32, _input_bus_number: u64| {
-                    let mut buffer = scratch.lock().unwrap_or_else(|e| e.into_inner());
                     let frames = frame_count as usize;
-                    if frames * input_channels > buffer.data.len() {
-                        // past the unit's own maximum: grow rather than lose the block
-                        buffer.data.resize(frames * input_channels, 0.0);
-                    }
-                    buffer.frames = frames;
-                    let mut flags = 0u32;
-                    let mut buffer_list = AudioBufferList { mNumberBuffers: input_channels.min(MAX_AUDIO_BUFFERS) as u32, mBuffers: [_AudioBuffer { mNumberChannels: 0, mDataByteSize: 0, mData: 0 as *mut ::std::os::raw::c_void }; MAX_AUDIO_BUFFERS] };
-                    for i in 0..input_channels.min(MAX_AUDIO_BUFFERS) {
-                        buffer_list.mBuffers[i] = _AudioBuffer { mNumberChannels: 0, mDataByteSize: (frames * 4) as u32, mData: buffer.channel_mut(i).as_mut_ptr() as *mut ::std::os::raw::c_void };
-                    }
-                    // For RemoteIO/VoiceProcessingIO input, use bus 1
-                    let bus_index = 1u64;
-                    objc_block_invoke!(render_block, invoke(
-                        (&mut flags as *mut u32): *mut u32,
-                        (time_stamp): *const AudioTimeStamp,
-                        (frame_count): u32,
-                        (bus_index): u64,
-                        (&mut buffer_list as *mut AudioBufferList): *mut AudioBufferList,
-                        (nil): ObjcId
-                    ) -> i32);
-                    let time = Some(((*time_stamp).mSampleTime, (*time_stamp).mHostTime, (*time_stamp).mRateScalar));
-                    call_input(&slot, device, time, sample_rate, &buffer);
+                    // past its own maximum the unit renders nothing
+                    if frames > most { return }
+                    scratch.with(|buffer| {
+                        buffer.frames = frames;
+                        let mut flags = 0u32;
+                        let mut buffer_list = AudioBufferList { mNumberBuffers: input_channels.min(MAX_AUDIO_BUFFERS) as u32, mBuffers: [_AudioBuffer { mNumberChannels: 0, mDataByteSize: 0, mData: 0 as *mut ::std::os::raw::c_void }; MAX_AUDIO_BUFFERS] };
+                        for i in 0..input_channels.min(MAX_AUDIO_BUFFERS) {
+                            buffer_list.mBuffers[i] = _AudioBuffer { mNumberChannels: 0, mDataByteSize: (frames * 4) as u32, mData: buffer.channel_mut(i).as_mut_ptr() as *mut ::std::os::raw::c_void };
+                        }
+                        // For RemoteIO/VoiceProcessingIO input, use bus 1
+                        let bus_index = 1u64;
+                        let status = objc_block_invoke!(render_block, invoke(
+                            (&mut flags as *mut u32): *mut u32,
+                            (time_stamp): *const AudioTimeStamp,
+                            (frame_count): u32,
+                            (bus_index): u64,
+                            (&mut buffer_list as *mut AudioBufferList): *mut AudioBufferList,
+                            (nil): ObjcId
+                        ) -> i32);
+                        if status != 0 { return; }
+                        let time = (!time_stamp.is_null()).then(|| {
+                            ((*time_stamp).mSampleTime, (*time_stamp).mHostTime, (*time_stamp).mRateScalar)
+                        });
+                        call_input(&slot, device, time, sample_rate, buffer);
+                    });
                 });
                 let () = msg_send![self.au_audio_unit, setInputHandler: &input_handler];
             }

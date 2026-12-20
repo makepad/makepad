@@ -47,24 +47,20 @@ pub fn try_enable_fixed_foveation(xr: &LibOpenXr, session: XrSession, swapchain:
     let level_info = XrFoveationLevelProfileCreateInfoFB { level, verticalOffset: 0.0, dynamic: XrFoveationDynamicFB::DISABLED, ..Default::default() };
     let profile_info = XrFoveationProfileCreateInfoFB { next: &level_info as *const _ as *const _, ..Default::default() };
     let mut profile = XrFoveationProfileFB(0);
+    // SAFETY: The tagged level chain and writable handle live through profile creation.
     unsafe { (create_profile)(session, &profile_info, &mut profile) }.to_result("xrCreateFoveationProfileFB")?;
 
     let state = XrSwapchainStateFoveationFB { profile, ..Default::default() };
+    // SAFETY: The foveation state starts with the base header and references this session's profile.
     let update_result = unsafe { (update_swapchain)(swapchain, &state as *const _ as *const XrSwapchainStateBaseHeaderFB) }.to_result("xrUpdateSwapchainFB");
+    // SAFETY: The update has consumed the profile settings and this call owns the handle.
     unsafe { (destroy_profile)(profile) }.log_error("xrDestroyFoveationProfileFB");
     update_result
 }
 
-/// A swapchain of `array_size` layers with the given usage (a depth swapchain: the layer's depth).
-#[allow(clippy::too_many_arguments)]
-pub fn create_swapchain_for(xr: &LibOpenXr, session: XrSession, format: vk::Format, width: u32, height: u32, array_size: u32, create_flags: XrSwapchainCreateFlags,
-    usage_flags: XrSwapchainUsageFlags) -> Result<(XrSwapchain, Vec<vk::Image>), String> {
-    create_swapchain_foveated(xr, session, format, width, height, array_size, create_flags, usage_flags, false).map(|(h, i, _)| (h, i))
-}
-
-/// `create_swapchain_for`, `foveated`: with a fragment density map per image
-/// (XR_FB_foveation_vulkan: the runtime's foveation profile writes them, `try_enable_fixed_foveation`):
-/// each image's density map image and its size.
+/// Create an `array_size`-layer swapchain with the requested format and usage.
+/// For a foveated swapchain the runtime also supplies a fragment density map
+/// and its extent for each image (XR_FB_foveation_vulkan).
 #[allow(clippy::too_many_arguments)]
 pub fn create_swapchain_foveated(xr: &LibOpenXr, session: XrSession, format: vk::Format, width: u32, height: u32, array_size: u32, create_flags: XrSwapchainCreateFlags,
     usage_flags: XrSwapchainUsageFlags, foveated: bool) -> Result<(XrSwapchain, Vec<vk::Image>, Vec<(vk::Image, u32, u32)>), String> {
@@ -83,15 +79,18 @@ pub fn create_swapchain_foveated(xr: &LibOpenXr, session: XrSession, format: vk:
         ..Default::default()
     };
     let mut swap_chain = XrSwapchain(0);
+    // SAFETY: Optional foveation info stays live and swap_chain is the only output.
     unsafe { (xr.xrCreateSwapchain)(session, &swap_chain_create_info, &mut swap_chain) }.to_result("xrCreateSwapchain")?;
     let images = (|| {
         let mut len = 0u32;
+        // SAFETY: A zero capacity requests only the count and accepts a null image pointer.
         unsafe { (xr.xrEnumerateSwapchainImages)(swap_chain, 0, &mut len, std::ptr::null_mut()) }.to_result("xrEnumerateSwapchainImages")?;
         let mut maps = vec![XrSwapchainImageFoveationVulkanFB::default(); len as usize];
         let mut images = vec![XrSwapchainImageVulkanKHR::default(); len as usize];
         if foveated {
             for (i, m) in images.iter_mut().zip(maps.iter_mut()) { i.next = m as *mut _ as *mut std::ffi::c_void; }
         }
+        // SAFETY: Both arrays contain len tagged outputs and stay fixed while their next pointers are used.
         unsafe { (xr.xrEnumerateSwapchainImages)(swap_chain, len, &mut len, images.as_mut_ptr() as *mut std::ffi::c_void) }.to_result("xrEnumerateSwapchainImages")?;
         let maps: Vec<(vk::Image, u32, u32)> = if foveated { maps.iter().map(|m| (vk::Image::from_raw(m.image), m.width, m.height)).collect() } else { Vec::new() };
         Ok::<_, String>((images.iter().map(|image| vk::Image::from_raw(image.image)).collect::<Vec<_>>(), maps))
@@ -99,6 +98,7 @@ pub fn create_swapchain_foveated(xr: &LibOpenXr, session: XrSession, format: vk:
     match images {
         Ok((images, maps)) => Ok((swap_chain, images, maps)),
         Err(e) => {
+            // SAFETY: The fresh swapchain has no acquired images and never escaped this function.
             unsafe { (xr.xrDestroySwapchain)(swap_chain) }.log_error("xrDestroySwapchain");
             Err(e)
         }

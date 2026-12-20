@@ -138,6 +138,49 @@ pub struct CxDrawShaderItem {
     pub options: CxDrawShaderOptions
 }*/
 
+/// What making a context's draw shaders cost: the draw objects that asked for one, those the
+/// in-RAM caches answered, and the compiles behind the rest, each with its count and wall time
+/// on the HAL's clock: the Splash frontend (parse, types, IR and the shader's MSL, GLSL or HLSL
+/// text) and the backend payload of the HAL's dialect (SPIR-V, or the GPU binary of a compiler
+/// a backend registered). A driver's own compile of a `PipelineCreate` runs HAL-side and is
+/// not in it. The HAL path counts; the web counts nothing. `Display` is one summary line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HalShaderCompileStats {
+    /// Draw objects that asked for a shader (`DrawVars::compile_shader`).
+    pub compile_calls: u64,
+    /// Answered by the object cache: the same draw object again.
+    pub object_hits: u64,
+    /// Answered by the function cache: another object of the same functions and fields.
+    pub function_hits: u64,
+    /// Answered by the generated-code cache after a frontend compile: other functions whose
+    /// text came out the same, so no backend compile.
+    pub code_hits: u64,
+    /// Frontend compiles, the in-place recompiles of a sampler clamp or backend change
+    /// included, and their time.
+    pub frontend_compiles: u64,
+    pub frontend_ns: u64,
+    /// Backend payload compiles (SPIR-V, a registered dialect's compiler) and their time.
+    pub backend_compiles: u64,
+    pub backend_ns: u64,
+}
+
+impl HalShaderCompileStats {
+    /// The calls the in-RAM caches answered: the object and function caches before any
+    /// compile, the code cache after the frontend's.
+    pub fn ram_cache_hits(&self) -> u64 {
+        self.object_hits + self.function_hits + self.code_hits
+    }
+}
+
+impl std::fmt::Display for HalShaderCompileStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        write!(f, "shaders: calls={} ram_hits={} (object={} functions={} code={}) frontend={}({:.2}ms) backend={}({:.2}ms)",
+            self.compile_calls, self.ram_cache_hits(), self.object_hits, self.function_hits, self.code_hits,
+            self.frontend_compiles, ms(self.frontend_ns), self.backend_compiles, ms(self.backend_ns))
+    }
+}
+
 #[derive(Default)]
 pub struct CxDrawShaders {
     pub shaders: Vec<CxDrawShader>,
@@ -163,10 +206,12 @@ pub struct CxDrawShaders {
     /// (`DrawVars::pipeline_state_hash`): one code with another colour
     /// format or blend op is another shader.
     // Every lookup hashes whole generated shader sources, so use a fast hasher.
-    pub cache_code_to_shader: HashMap<(CxDrawShaderCode, LiveId), DrawShaderId, foldhash::fast::RandomState>,
+    pub cache_code_to_shader: HashMap<(CxDrawShaderKey, LiveId), DrawShaderId, foldhash::fast::RandomState>,
     /// Installed shader packs and, on native, a recording
     /// ([`crate::shader_pack`]).
     pub packs: crate::makepad_script::shader_pack::ShaderPacks,
+    /// What making this context's draw shaders cost (`Cx::hal_shader_compile_stats`).
+    pub(crate) compile_stats: HalShaderCompileStats,
     //pub ptr_to_item: HashMap<DrawShaderPtr, CxDrawShaderItem>,
     //pub fingerprints: Vec<DrawShaderFingerprint>,
     //pub error_set: HashSet<DrawShaderPtr>,
@@ -202,6 +247,16 @@ impl CxDrawShaders {
 }
 
 impl Cx {
+    /// What making this context's draw shaders has cost since it was made or last taken.
+    pub fn hal_shader_compile_stats(&self) -> HalShaderCompileStats {
+        self.draw_shaders.compile_stats
+    }
+
+    /// The stats so far, counting again from zero: a host's measure of one stretch (a boot).
+    pub fn take_hal_shader_compile_stats(&mut self) -> HalShaderCompileStats {
+        std::mem::take(&mut self.draw_shaders.compile_stats)
+    }
+
     pub fn max_sampler_anisotropy(&self) -> u8 {
         self.draw_shaders.max_sampler_anisotropy.unwrap_or(16)
     }
@@ -254,11 +309,11 @@ impl Cx {
         let shaders = &mut self.draw_shaders;
         let shader = &mut shaders.shaders[id.index];
         let old = std::mem::replace(&mut shader.mapping, mapping);
-        let old_key = (old.code, pipe);
+        let old_key = (old.cache_key(), pipe);
         if shaders.cache_code_to_shader.get(&old_key) == Some(&id) {
             shaders.cache_code_to_shader.remove(&old_key);
         }
-        shaders.cache_code_to_shader.insert((shader.mapping.code.clone(), pipe), id);
+        shaders.cache_code_to_shader.insert((shader.mapping.cache_key(), pipe), id);
         shader.pipeline_id = None;
         shaders.compile_set.insert(id.index);
     }
@@ -430,7 +485,7 @@ impl CxDrawShaders {
     /// compile whose table holds other values or sites is a shader of its
     /// own: it gets its own mapping, and the backend reuses the GPU
     /// program by its source.
-    pub fn code_hit(&self, code: &CxDrawShaderCode, pipe: LiveId, table: &[ShaderTableConst]) -> Option<DrawShaderId> {
+    pub fn code_hit(&self, code: &CxDrawShaderKey, pipe: LiveId, table: &[ShaderTableConst]) -> Option<DrawShaderId> {
         let id = *self.cache_code_to_shader.get(&(code.clone(), pipe))?;
         let have = &self.shaders.get(id.index)?.mapping.table_consts;
         let same = have.len() == table.len()
@@ -998,6 +1053,14 @@ pub struct DrawShaderFlags {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+pub enum CxDrawShaderKey {
+    Source(CxDrawShaderCode),
+    /// A registered native backend consumes IR directly and supplies a HAL payload.
+    #[cfg(not(target_arch = "wasm32"))]
+    DialectIr { dialect: u32, digest: [u8; 32] },
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub enum CxDrawShaderCode {
     Separate { vertex: String, fragment: String },
     Combined { code: String },
@@ -1076,6 +1139,8 @@ pub struct CxDrawShaderMapping {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) anisotropic_clamp: Option<u8>,
     pub code: CxDrawShaderCode,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) dialect_ir: Option<(u32, [u8; 32])>,
     /// The pick variant's source (`Cx::enable_pick_variants`).
     pub pick_code: Option<String>,
     /// The `PipelineCreate` code payload of the HAL's dialect when it is not the plain combined
@@ -1279,6 +1344,14 @@ impl CxDrawShaderMapping {
                 inst_idx,
                 parts.join(" ")
             );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cache_key(&self) -> CxDrawShaderKey {
+        match self.dialect_ir {
+            Some((dialect, digest)) => CxDrawShaderKey::DialectIr { dialect, digest },
+            None => CxDrawShaderKey::Source(self.code.clone()),
         }
     }
 
@@ -1689,6 +1762,8 @@ impl CxDrawShaderMapping {
             source,
             #[cfg(not(target_arch = "wasm32"))]
             anisotropic_clamp: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            dialect_ir: None,
             code,
             pick_code: None,
             #[cfg(not(target_arch = "wasm32"))]

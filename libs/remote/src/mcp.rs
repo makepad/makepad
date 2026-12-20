@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
 //! `makepad-remote mcp <target>`: an app's tools as an MCP server on stdio, generated from its
 //! `app` service. One implementation for every app: no listening socket, no token, no discovery
 //! file of its own. Newline-delimited JSON-RPC in, one line out per request (anything else goes
-//! to stderr). `initialize`, `ping` and notifications are answered here; `tools/list` is the
+//! to stderr). `initialize` may read service briefs from a running app; `tools/list` is the
 //! target's manifests (its AI services and the built-in ui/edit/logs/inspect, unless
 //! `--no-builtins`) as `<service>__<tool>`; `tools/call` is one `app` call. The client-side
 //! commands (`ui__grab`, `ui__gseq`, `edit__tweak_grab`) run here and return the PNG as an
@@ -9,6 +10,8 @@
 //!
 //! `--caller-env NAME` passes the capability in that environment variable with every call (an
 //! agent lane's `MAKEPAD_SCOPE_MCP_TOKEN`); the app checks it.
+//! `--webmcp` additionally lists up to 32 page tools from the active browser tab. Each alias
+//! is bound to the exact document returned by the browser until its tool list changes.
 //!
 //! The target is a pid, an app name, `<host>:<pid>` (through the hub) or an endpoint file an app
 //! published in a directory it owns (`discovery::publish`): the instance of that home, found again
@@ -18,8 +21,10 @@
 use crate::conn::{ChannelTx, Event, CLOSE_LINK_LOST, CLOSE_NORMAL};
 use crate::link::{Client, Error};
 use makepad_strict_json::{self as json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 /// Protocol versions spoken, newest first.
@@ -38,6 +43,8 @@ const CLIENT_SIDE: [(&str, &str); 4] = [("ui", "grab"), ("ui", "gseq"), ("ui", "
 pub struct Options {
     pub target: String,
     pub builtins: bool,
+    /// Opt in to projecting page tools into MCP's global namespace.
+    pub expose_webmcp: bool,
     pub launch: Vec<String>,
     /// A capability passed with every call (`caller=` of the `app` request): the app that
     /// issued it (an app, per agent lane) decides what the caller may do.
@@ -65,6 +72,102 @@ struct Adapter {
     active: Option<Arc<Mutex<Cancellation>>>,
     /// The (service, tool) pairs this server last listed. A call dispatches only one of these.
     advertised: Vec<(String, String)>,
+    projection: Option<Projection>,
+}
+
+/// One held browser request reports list changes as progress. It does not share the
+/// active tool's cancellation token. Only the dispatcher writes to stdout.
+struct Projection {
+    events: mpsc::Sender<Input>,
+    watch: Option<ChannelTx>,
+    changed: Arc<AtomicBool>,
+    bindings: HashMap<String, Value>,
+}
+
+impl Drop for Projection {
+    fn drop(&mut self) {
+        if let Some(ch) = self.watch.take() { ch.close(CLOSE_NORMAL, "MCP ended"); }
+    }
+}
+
+impl Projection {
+    fn subscribe(&mut self, client: &Client, caller: &str) -> Result<(), String> {
+        if self.watch.is_some() { return Ok(()) }
+        let channel = client.open("app", &format!("call browser.webmcp_list{caller}\n{{\"watch\":true}}"))
+            .map_err(|e| e.to_string())?;
+        let watch = channel.tx();
+        let events = self.events.clone();
+        let changed = self.changed.clone();
+        std::thread::Builder::new().name("mcp-webmcp".into()).spawn(move || {
+            while let Some(event) = channel.recv() {
+                let bytes = match event {
+                    Event::Data(bytes) => bytes,
+                    Event::Closed(..) => break,
+                    Event::Opened(_) => continue,
+                };
+                let Ok(message) = json::parse_depth(&bytes, DEPTH) else { continue };
+                let note = message.get("Progress").and_then(|p| p.get("note")).and_then(Value::as_str);
+                if note == Some("WebMcpToolsChanged") && !changed.swap(true, Ordering::AcqRel)
+                    && events.send(Input::Changed).is_err() { return }
+            }
+            let _ = events.send(Input::WatchEnded);
+        }).map_err(|e| e.to_string())?;
+        self.watch = Some(watch);
+        Ok(())
+    }
+
+    fn append(&mut self, list: &Value, tools: &mut Vec<Tool>) {
+        let (Some(context), Some(tab), Some(entries)) = (
+            list.get("context_id").filter(|v| v.as_u64().is_some()),
+            list.get("tab_id").and_then(Value::as_u64),
+            list.get("tools").and_then(Value::as_arr),
+        ) else { return };
+        if list.get("private_sign_in").is_some_and(|v| v.as_bool() != Some(false)) { return }
+        for entry in entries {
+            if self.bindings.len() == 32 { break }
+            let (Some(frame), Some(doc), Some(origin), Some(name), Some(desc), Some(schema)) = (
+                entry.get("frame_id").and_then(Value::as_u64),
+                entry.get("doc_incarnation").filter(|v| v.as_u64().is_some()),
+                entry.get("origin").and_then(Value::as_str),
+                entry.get("name").and_then(Value::as_str),
+                entry.get("description").and_then(Value::as_str),
+                entry.get("inputSchema"),
+            ) else { continue };
+            if name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                || origin.is_empty() || origin.chars().any(|c| c.is_whitespace() || c.is_control())
+                || desc.len() > 512 || schema.get("type").and_then(Value::as_str) != Some("object") { continue }
+            let parameters = schema.to_json();
+            if parameters.len() > 16 * 1024 || json::nesting_depth(parameters.as_bytes()) > 16 { continue }
+            let risk = match entry.get("effective_risk").and_then(Value::as_str) {
+                Some("Act") => "Act",
+                Some("Destructive") => "Destructive",
+                _ => continue,
+            };
+            let description: String = desc.chars().filter(|c| !c.is_control() && !('\u{e0000}'..='\u{e007f}').contains(c)).collect();
+            let tool = Tool {
+                service: "webmcp".into(),
+                name: format!("t{tab}_f{frame}__{name}"),
+                description: format!("[WebMCP origin={origin} risk={risk}] {description}"),
+                parameters,
+                risk: risk.into(),
+            };
+            let alias = tool.mcp_name();
+            if self.bindings.contains_key(&alias) { continue }
+            self.bindings.insert(alias, json::obj(vec![
+                ("context_id", context.clone()), ("tab_id", Value::Int(tab as i64)), ("frame_id", Value::Int(frame as i64)),
+                ("expected_origin", json::s(origin)), ("expected_doc_incarnation", doc.clone()), ("name", json::s(name)),
+            ]));
+            tools.push(tool);
+        }
+    }
+
+    fn invocation(&self, alias: &str, args: &str) -> Option<String> {
+        if self.changed.load(Ordering::Acquire) || !self.watch.as_ref()?.conn().is_usable() { return None }
+        let Value::Obj(mut fields) = self.bindings.get(alias)?.clone() else { return None };
+        let arguments @ Value::Obj(_) = json::parse_depth(args.as_bytes(), DEPTH).ok()? else { return None };
+        fields.push(("arguments".into(), arguments));
+        Some(Value::Obj(fields).to_json())
+    }
 }
 
 #[derive(Default)]
@@ -84,11 +187,16 @@ impl Cancellation {
     }
 }
 
-type RequestLine = (String, Option<Arc<Mutex<Cancellation>>>);
+enum Input {
+    Request(String, Option<Arc<Mutex<Cancellation>>>),
+    Changed,
+    WatchEnded,
+    Eof,
+}
 
 // Only this reader touches stdin. A cancellation can close its own channel while the
 // dispatcher is waiting. Ordinary requests keep their input order, including queued calls.
-fn read_requests(input: impl BufRead, tx: mpsc::Sender<RequestLine>) {
+fn read_requests(input: impl BufRead, tx: mpsc::Sender<Input>) {
     let mut calls: Vec<(Value, Weak<Mutex<Cancellation>>)> = Vec::new();
     for line in input.lines().map_while(Result::ok) {
         if line.trim().is_empty() { continue }
@@ -108,11 +216,45 @@ fn read_requests(input: impl BufRead, tx: mpsc::Sender<RequestLine>) {
             calls.push((id.clone(), Arc::downgrade(&token)));
             token
         });
-        if tx.send((line, token)).is_err() { break }
+        if tx.send(Input::Request(line, token)).is_err() { break }
     }
     for (_, token) in calls {
         if let Some(token) = token.upgrade() { Cancellation::cancel(&token); }
     }
+    let _ = tx.send(Input::Eof);
+}
+
+/// The command line after `mcp` (`makepad-remote mcp ...` or `makepad remote mcp ...`):
+/// `<target> [--no-builtins] [--webmcp] [--caller-env NAME] [--launch <program> [args...]]`.
+/// Serves on stdio; returns the exit code.
+pub fn run_command_line(args: &[String]) -> i32 {
+    match parse_command_line(args, |name| std::env::var(name).ok()) {
+        Ok(opts) => serve(opts),
+        Err(why) => {
+            eprintln!("makepad-remote mcp: {why}");
+            1
+        }
+    }
+}
+
+/// `env` reads the variable `--caller-env` names.
+fn parse_command_line(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Options, String> {
+    let (target, rest) = args.split_first().ok_or("needs a target: a pid, app name, <host>:<pid> or endpoint file")?;
+    let mut opts = Options { target: target.clone(), builtins: true, expose_webmcp: false, launch: Vec::new(), caller: None };
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--no-builtins" => opts.builtins = false,
+            "--webmcp" => opts.expose_webmcp = true,
+            "--caller-env" => match rest.next().and_then(|name| env(name)) {
+                Some(token) if !token.trim().is_empty() && !token.contains(char::is_whitespace) => opts.caller = Some(token),
+                _ => return Err("--caller-env NAME needs NAME set to one token".into()),
+            },
+            "--launch" => opts.launch = rest.by_ref().cloned().collect(),
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(opts)
 }
 
 pub fn serve(opts: Options) -> i32 {
@@ -122,20 +264,41 @@ pub fn serve(opts: Options) -> i32 {
 /// Serves newline-delimited MCP requests from the input and writes each reply to the output.
 pub fn serve_with(opts: Options, input: impl BufRead + Send + 'static, mut out: impl Write) -> i32 {
     let (tx, rx) = mpsc::channel();
+    let projection = opts.expose_webmcp.then(|| Projection {
+        events: tx.clone(), watch: None, changed: Arc::default(), bindings: HashMap::new(),
+    });
     if let Err(err) = std::thread::Builder::new().name("mcp-stdin".into())
         .spawn(move || read_requests(input, tx)) {
         eprintln!("cannot read MCP requests: {err}");
         return 1;
     }
-    let mut adapter = Adapter { opts, client: None, active: None, advertised: Vec::new() };
-    for (line, token) in rx {
-        adapter.active = token;
-        let reply = adapter.handle(&line);
-        adapter.active = None;
+    let mut adapter = Adapter { opts, client: None, active: None, advertised: Vec::new(), projection };
+    for event in rx {
+        let reply = match event {
+            Input::Request(line, token) => {
+                adapter.active = token;
+                let reply = adapter.handle(&line);
+                adapter.active = None;
+                reply
+            }
+            Input::Changed | Input::WatchEnded => {
+                let Some(projection) = adapter.projection.as_mut() else { continue };
+                if matches!(event, Input::WatchEnded) {
+                    projection.watch = None;
+                    if projection.bindings.is_empty() { continue }
+                }
+                projection.bindings.clear();
+                projection.changed.store(false, Ordering::Release);
+                Some(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#.into())
+            }
+            Input::Eof => break,
+        };
         if let Some(reply) = reply {
             if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() { break }
         }
     }
+    // Cancel the held call before dropping the client's connection.
+    drop(adapter.projection.take());
     0
 }
 
@@ -161,9 +324,10 @@ impl Adapter {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
+                let tools = if self.opts.expose_webmcp { json::obj(vec![("listChanged", Value::Bool(true))]) } else { json::obj(vec![]) };
                 let mut fields = vec![
                     ("protocolVersion", json::s(version)),
-                    ("capabilities", json::obj(vec![("tools", json::obj(vec![]))])),
+                    ("capabilities", json::obj(vec![("tools", tools)])),
                     ("serverInfo", json::obj(vec![("name", json::s(format!("makepad-remote {}", self.opts.target))), ("version", json::s(env!("CARGO_PKG_VERSION")))])),
                 ];
                 if let Some(instructions) = self.instructions() {
@@ -172,12 +336,15 @@ impl Adapter {
                 rpc_result(&id, json::obj(fields))
             }
             "ping" => rpc_result(&id, json::obj(vec![])),
-            "tools/list" => match self.tools() {
+            "tools/list" => match self.list() {
                 Ok(tools) => rpc_result(&id, json::obj(vec![("tools", Value::Arr(tools.iter().map(tool_json).collect()))])),
                 Err(e) => rpc_error(&id, -32603, &e),
             },
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if name == "browser__webmcp_list" && params.get("arguments").and_then(|a| a.get("watch")).is_some() {
+                    return Some(rpc_error(&id, -32602, "watch is reserved for MCP list changes"));
+                }
                 let args = params.get("arguments").map(Value::to_json).unwrap_or_else(|| "{}".into());
                 match self.call(&name, &args) {
                     Ok(result) => rpc_result(&id, result),
@@ -225,6 +392,34 @@ impl Adapter {
         Ok(c)
     }
 
+    fn caller(&self) -> String {
+        self.opts.caller.as_ref().map(|c| format!(" caller={c}")).unwrap_or_default()
+    }
+
+    fn list(&mut self) -> Result<Vec<Tool>, String> {
+        if let Some(p) = self.projection.as_mut() { p.bindings.clear(); }
+        let mut tools = self.tools()?;
+        if self.projection.is_some() && self.advertised_route("browser__webmcp_list").is_some()
+            && self.advertised_route("browser__webmcp_call").is_some() {
+            let client = self.client()?;
+            let caller = self.caller();
+            let projection = self.projection.as_mut().unwrap();
+            if let Err(why) = projection.subscribe(&client, &caller) {
+                eprintln!("WebMCP list changes unavailable: {why}");
+                return Ok(tools);
+            }
+            // A private tab or a declined list leaves just the closed browser tools.
+            let result = self.call_app("browser", "webmcp_list", "{}", true)?;
+            if result.get("outcome").and_then(|v| v.get("Ok")).is_some() {
+                if let Some(list) = result.get("data").and_then(Value::as_str)
+                    .and_then(|s| json::parse_depth(s.as_bytes(), DEPTH).ok()) {
+                    self.projection.as_mut().unwrap().append(&list, &mut tools);
+                }
+            }
+        }
+        Ok(tools)
+    }
+
     /// Collect non-empty service briefs for the MCP `initialize` `instructions` field when the
     /// target app is already connected or reachable without launching a new process.
     fn instructions(&mut self) -> Option<String> {
@@ -238,13 +433,14 @@ impl Adapter {
                 return None;
             }
         }
-        let lines = self.app("list").ok()?;
+        let lines = self.app("list", false).ok()?;
         let mut seen = Vec::new();
         let mut out = Vec::new();
         for l in lines {
             let Some(manifest) = l.get("Instance").and_then(|i| i.get("manifest")) else { continue };
             let service = manifest.get("id").and_then(Value::as_str).unwrap_or("");
-            if service.is_empty() || (!self.opts.builtins && BUILT_IN.contains(&service)) || seen.iter().any(|s| s == service) {
+            if service.is_empty() || service == "webmcp" || service.starts_with("webmcp__")
+                || (!self.opts.builtins && BUILT_IN.contains(&service)) || seen.iter().any(|s| s == service) {
                 continue;
             }
             seen.push(service.to_string());
@@ -256,13 +452,12 @@ impl Adapter {
     }
 
     fn tools(&mut self) -> Result<Vec<Tool>, String> {
-        let client = self.client()?;
-        drop(client);
-        let lines = self.app("list")?;
+        let lines = self.app("list", true)?;
         let mut tools: Vec<Tool> = Vec::new();
         for l in lines {
             let Some(manifest) = l.get("Instance").and_then(|i| i.get("manifest")) else { continue };
             let service = manifest.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if service == "webmcp" || service.starts_with("webmcp__") { continue }
             if !self.opts.builtins && BUILT_IN.contains(&service.as_str()) {
                 continue;
             }
@@ -297,6 +492,14 @@ impl Adapter {
     }
 
     fn call(&mut self, name: &str, args: &str) -> Result<Value, String> {
+        if name.starts_with("webmcp__") {
+            // Never refresh a stale alias here. A page at the new location may have
+            // registered an identically named tool in the very same frame.
+            let bound = self.projection.as_ref().and_then(|p| p.invocation(name, args))
+                .ok_or_else(|| format!("unknown tool `{name}`"))?;
+            let result = self.call_app("browser", "webmcp_call", &bound, false)?;
+            return Self::content(result);
+        }
         // Only a name this server listed is dispatched. A name missing from the last list is
         // checked once against a fresh list, so a tool the app added since stays callable.
         let route = match self.advertised_route(name) {
@@ -307,16 +510,18 @@ impl Adapter {
         if CLIENT_SIDE.contains(&(service, tool)) {
             return client_side(&self.client()?, &tool.replace('_', " "), args);
         }
-        let caller = match &self.opts.caller {
-            Some(c) => format!(" caller={c}"),
-            None => String::new(),
-        };
-        let lines = self.app(&format!("call {service}.{tool}{caller}\n{args}"))?;
-        let result = lines.iter().find_map(|l| l.get("Result").and_then(|r| match r {
+        Self::content(self.call_app(service, tool, args, true)?)
+    }
+
+    fn call_app(&mut self, service: &str, tool: &str, args: &str, reconnect: bool) -> Result<Value, String> {
+        let lines = self.app(&format!("call {service}.{tool}{}\n{args}", self.caller()), reconnect)?;
+        lines.iter().find_map(|l| l.get("Result").and_then(|r| match r {
             Value::Arr(a) => a.first().cloned(),
             other => Some(other.clone()),
-        }));
-        let Some(r) = result else { return Err("the app ended the call without a result".into()) };
+        })).ok_or_else(|| "the app ended the call without a result".into())
+    }
+
+    fn content(r: Value) -> Result<Value, String> {
         let outcome = match r.get("outcome") {
             Some(Value::Obj(pairs)) => pairs.first().map(|(k, _)| k.clone()).unwrap_or_default(),
             _ => String::new(),
@@ -423,7 +628,7 @@ impl Adapter {
     /// again, once: an app name or an endpoint file then reaches the instance that runs now (an
     /// app restarted in place). A request cut off mid-way is not repeated, since it may have run;
     /// the next request reconnects.
-    fn app(&mut self, args: &str) -> Result<Vec<Value>, String> {
+    fn app(&mut self, args: &str, reconnect: bool) -> Result<Vec<Value>, String> {
         let client = self.client()?;
         let failure = match app_request(&client, args, self.active.as_deref()) {
             Ok(lines) => return Ok(lines),
@@ -431,6 +636,7 @@ impl Adapter {
         };
         match failure {
             Failure::Other(why) => Err(why),
+            Failure::LinkLost(why) | Failure::NotOpened(why) if !reconnect => Err(format!("link lost: {why}")),
             Failure::LinkLost(why) => {
                 self.client = None;
                 Err(format!("link lost: {why}"))
@@ -549,7 +755,7 @@ mod tests {
 
     #[test]
     fn the_handshake_and_errors_need_no_app() {
-        let mut a = Adapter { opts: Options { target: "nobody-runs-this-app".into(), builtins: true, launch: Vec::new(), caller: None }, client: None, active: None, advertised: Vec::new() };
+        let mut a = Adapter { opts: Options { expose_webmcp: false, target: "nobody-runs-this-app".into(), builtins: true, launch: Vec::new(), caller: None }, client: None, active: None, advertised: Vec::new(), projection: None };
         let init = a.handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).unwrap();
         assert!(init.contains(r#""protocolVersion":"2025-03-26""#) && init.contains(r#""tools":{}"#), "{init}");
         assert!(a.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
@@ -573,8 +779,9 @@ mod tests {
             let answer = if open.args == "list" {
                 listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let name = *current.lock().unwrap();
-                ["ui", "edit", "logs", "inspect", "notes", "notes__archive"].map(|service| {
+                ["ui", "edit", "logs", "inspect", "notes", "notes__archive", "webmcp"].map(|service| {
                     json::obj(vec![("Instance", json::obj(vec![("manifest", json::obj(vec![
+                        ("brief", json::s(format!(" {service} help "))),
                         ("id", json::s(service)), ("tools", Value::Arr(vec![json::obj(vec![("name", json::s(name))])])),
                     ]))]))]).to_json()
                 }).join("\n")
@@ -589,8 +796,12 @@ mod tests {
         let key = crate::carrier::loopback::new_token().unwrap();
         let addr = crate::carrier::loopback::serve(&endpoint, &key).unwrap().to_string();
         let client = Client::new(Target::Loopback(addr, key), "test");
-        let mut adapter = Adapter { opts: Options { target: String::new(), builtins: false, launch: vec![],
-            caller: None }, client: Some(client.clone()), active: None, advertised: Vec::new() };
+        let mut adapter = Adapter { opts: Options { expose_webmcp: false, target: String::new(), builtins: false, launch: vec![],
+            caller: None }, client: Some(client.clone()), active: None, advertised: Vec::new(), projection: None };
+        adapter.opts.expose_webmcp = true;
+        let init = adapter.handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+        assert!(init.contains(r#""listChanged":true"#), "{init}");
+        assert!(init.contains(r#""instructions":"[notes] notes help\n\n[notes__archive] notes__archive help""#), "{init}");
         let refused = |adapter: &mut Adapter, name: &str| {
             assert_eq!(adapter.call(name, "{}"), Err(format!("unknown tool `{name}`")));
             assert!(calls.try_recv().is_err(), "a refused call must not reach the endpoint");
@@ -642,10 +853,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let read = thread::spawn(move || read_requests(BufReader::new(reader), tx));
         writeln!(input, r#"{{"id":1,"method":"tools/call","params":{{"name":"example__change"}}}}"#).unwrap();
-        let (line, token) = rx.recv().unwrap();
+        let Input::Request(line, token) = rx.recv().unwrap() else { panic!("expected request") };
         let call = thread::spawn(move || {
-            let mut adapter = Adapter { opts: Options { target: String::new(), builtins: false,
-                launch: vec![], caller: None }, client: Some(client), active: token, advertised: Vec::new() };
+            let mut adapter = Adapter { opts: Options { expose_webmcp: false, target: String::new(), builtins: false,
+                launch: vec![], caller: None }, client: Some(client), active: token, advertised: Vec::new(), projection: None };
             let reply = adapter.handle(&line).unwrap();
             adapter.active = None;
             (adapter, reply)
@@ -659,10 +870,31 @@ mod tests {
         assert!(matches!(&end, Some(Event::Closed(_, why)) if why == "the caller cancelled"), "app saw {end:?}");
         let (mut adapter, reply) = call.join().unwrap();
         assert!(reply.contains("the caller cancelled"));
-        let (next, _) = rx.recv().unwrap();
+        let Input::Request(next, _) = rx.recv().unwrap() else { panic!("expected ping") };
         assert!(adapter.handle(&next).unwrap().contains(r#""id":"next","result":{}"#));
         drop(input);
         read.join().unwrap();
+    }
+
+    #[test]
+    fn the_command_line_sets_every_option() {
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let env = |name: &str| match name {
+            "LANE_TOKEN" => Some("cap-1".to_string()),
+            "SPACED" => Some("two words".to_string()),
+            _ => None,
+        };
+        let plain = parse_command_line(&args("work/endpoint"), env).unwrap();
+        assert!(plain.target == "work/endpoint" && plain.builtins && !plain.expose_webmcp && plain.launch.is_empty() && plain.caller.is_none());
+        let all = parse_command_line(&args("town --no-builtins --webmcp --caller-env LANE_TOKEN --launch app --no-builtins x"), env).unwrap();
+        assert!(all.target == "town" && !all.builtins && all.expose_webmcp && all.caller.as_deref() == Some("cap-1"));
+        assert_eq!(all.launch, ["app", "--no-builtins", "x"], "everything after --launch is the program's own command line");
+        for (line, why) in [("town --caller-env SPACED", "one token"), ("town --caller-env UNSET", "one token"),
+            ("town --caller-env", "one token"), ("town --bogus", "unknown option --bogus")] {
+            let err = parse_command_line(&args(line), env).err().unwrap_or_else(|| panic!("`{line}` must be refused"));
+            assert!(err.contains(why), "`{line}`: {err}");
+        }
+        assert!(parse_command_line(&[], env).is_err(), "a target is required");
     }
 
     #[test]

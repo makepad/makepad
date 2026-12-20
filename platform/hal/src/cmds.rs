@@ -147,6 +147,15 @@ hal_commands! {
     WindowButtons = 17, window_buttons { id: obj, show: bool };
     ChromelessWhenMax = 18, chromeless_when_max { id: obj, on: bool };
     Cursor = 19, cursor { id: obj, cursor: u32 };
+    /// The picture of the display's cursor plane (`info_flags::HW_CURSOR`) over window `id`:
+    /// `texture`, a colour texture of this session at most 256 x 256 pixels, as the frames before
+    /// this command leave it (the backend takes a copy: the app may draw into it again), with
+    /// its hot spot `hotspot` pixels from its top left. `texture` NONE: the plane shows nothing.
+    CursorImage = 183, cursor_image { id: obj, texture: id, hotspot: v2 };
+    /// Places the cursor plane over window `id` at `pos` (window points) and shows or hides
+    /// it. The backend moves the plane with the pointer input it delivers itself: an app sends
+    /// this only to warp the cursor or to hide it (while typing, during a pointer lock).
+    CursorMove = 184, cursor_move { id: obj, pos: v2, visible: bool };
     /// lock / pin / re-pin the pointer
     PointerLock = 20, pointer_lock { id: obj, mode: u32 };
     ShowInDock = 21, show_in_dock { on: bool };
@@ -155,6 +164,10 @@ hal_commands! {
     /// Asks the OS for the user's attention once.
     RequestAttention = 177, request_attention {};
     ActivateApp = 22, activate_app {};
+    /// Brings window `id` to the front with the keyboard, under the focus rules `ActivateApp`
+    /// follows. `token`: the UTF-8 activation token another process handed this one (a Wayland
+    /// xdg-activation token, an X11 startup id); empty: none.
+    ActivateWindow = 186, activate_window { id: obj, token: rng };
     /// Geometry supplied by the compositor of a HOSTED window. The client consumes the
     /// host's geometry event itself; this updates HAL state without an OS request or echo.
     WindowHostedGeom = 23, window_hosted_geom { id: obj, geom: rect, dpi: f32 };
@@ -275,6 +288,8 @@ hal_commands! {
     BufferClear = 179, buffer_clear { id: obj, off: u64, len: u64 };
     /// GPU texture-to-texture subregion copy (`params` holds one wire `TextureCopyParams`).
     TextureCopy = 180, texture_copy { src: obj, dst: id, params: rng };
+    /// One byte per texel for the stencil plane of a combined depth/stencil texture.
+    TextureUpdateStencil = 182, texture_update_stencil { id: obj, mip: flags, rect: urect, layer: u32, bytes: slice32 };
     /// Generate full mipmap chain for texture `id` from level 0 on the GPU.
     TextureGenerateMips = 181, texture_generate_mips { id: obj };
 
@@ -472,6 +487,8 @@ hal_commands! {
     /// there. The shell gives them to the display (the runtime reprojects from them to the
     /// display's pose, positionally at that depth).
     XrFrameEyes = 155, xr_frame_eyes { id: obj, eyes: rng };
+    /// Compositor inputs for the next XR frame (one xr_layers::Layers record).
+    XrLayers = 185, xr_layers { id: obj, layers: rng };
     /// XR window `id`'s `XrFrame`s are located `lead_ns` past their display time (head, eyes,
     /// hands, controllers): a picture rendered elsewhere from them shows that much later (a
     /// stream's measured latency). 0: at the display time.

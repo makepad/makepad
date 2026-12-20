@@ -77,7 +77,12 @@ class AudioWorklet extends AudioWorkletProcessor {
         // through the port, and everything else (spawning, sockets, HTTP) is not something
         // the audio thread does, so those stubs report and return.
         const report = (text) => this.port.postMessage({ message_type: "console_error", value: text });
-        for (const imp of WebAssembly.Module.imports(thread_info.module)) {
+        // A split build can import the clocks and other functions only in the secondary.
+        let imports = WebAssembly.Module.imports(thread_info.module);
+        if (thread_info.secondary_module) {
+            imports = imports.concat(WebAssembly.Module.imports(thread_info.secondary_module));
+        }
+        for (const imp of imports) {
             if (imp.module !== "env" || imp.kind !== "function" || env[imp.name] !== undefined) continue;
             const name = imp.name;
             if (name === "js_time_now") {
@@ -107,9 +112,11 @@ class AudioWorklet extends AudioWorkletProcessor {
             this._context = {
                 exports: wasm.exports,
                 memory: env.memory,
+                f32: new Float32Array(env.memory.buffer),
+                started: { message_type: "audio_callback_started", sample_rate: 0, frames: 0, channels: 0 },
                 context_ptr: thread_info.context_ptr,
             }
-        }, error => {
+        }).catch(error => {
             this.port.postMessage({
                 message_type: "console_error",
                 value: "Cannot instantiate wasm" + error
@@ -152,22 +159,20 @@ class AudioWorklet extends AudioWorkletProcessor {
                 NaN,
             );
 
-            if (!this._callback_started) {
-                this._callback_started = true;
-                this.port.postMessage({
-                    message_type: "audio_callback_started",
-                    sample_rate: sampleRate,
-                    frames,
-                    channels,
-                });
+            if (context.started) {
+                context.started.sample_rate = sampleRate;
+                context.started.frames = frames;
+                context.started.channels = channels;
+                this.port.postMessage(context.started);
+                context.started = null;
             }
 
-            if (context.buffer_ref_len_check != context.memory.buffer.byteLength) {
+            // A shared memory view still covers the original pages after growth.
+            // Refresh only if the output buffer itself moved past those pages.
+            const ptr_f32 = output_ptr >>> 2;
+            if (ptr_f32 + frames * channels > context.f32.length) {
                 context.f32 = new Float32Array(context.memory.buffer);
-                context.buffer_ref_len_check = context.memory.buffer.byteLength;
             }
-
-            let ptr_f32 = output_ptr >> 2;
             let f32 = context.f32;
             // lets copy the values from wasm to the output buffer
             for (let c = 0; c < channels; c++) {

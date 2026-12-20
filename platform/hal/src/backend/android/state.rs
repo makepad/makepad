@@ -1,5 +1,6 @@
 //! JNI-free surface identity and MotionEvent translation, shared by the device and host tests.
 use crate::{input, TouchPoint};
+use std::sync::{atomic::{AtomicU32, Ordering}, Mutex};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SurfaceStatus { Lost, Native { generation: u64, size: [u32; 2] } }
@@ -33,6 +34,43 @@ pub fn report_changed<T: PartialEq>(last: &mut T, value: T) -> bool {
     if *last == value { return false; }
     *last = value;
     true
+}
+
+/// What intents asked the app to open (`drag_item` kind, then the path or URL) and no app took
+/// yet: the intent that starts the app comes before any app has the Activity's window.
+#[derive(Debug, Default)]
+pub struct AppOpens(Vec<(u32, String)>);
+impl AppOpens {
+    pub fn push(&mut self, kind: u32, item: String) { self.0.push((kind, item)); }
+    /// Every waiting item, oldest first, as the count and payload of one `AppOpen` for `app`,
+    /// the one that has the Activity's window; with none (`None`) they wait on.
+    pub fn take_for<T>(&mut self, app: Option<T>) -> Option<(T, u32, Vec<u8>)> {
+        let app = app.filter(|_| !self.0.is_empty())?;
+        let items = std::mem::take(&mut self.0);
+        let list: Vec<(u32, &str)> = items.iter().map(|(kind, item)| (*kind, item.as_str())).collect();
+        Some((app, items.len() as u32, crate::buffers::pack_drag_items(&list)))
+    }
+}
+
+/// The threads that work on each frame besides the one that draws, as (thread id, CPU clock
+/// id). `changes` moves with every arrival and departure, so the drawing thread takes the lock
+/// to read the list only when it has another one than the last it read.
+#[derive(Debug, Default)]
+pub struct FrameHelpers { threads: Mutex<Vec<(i32, i32)>>, changes: AtomicU32 }
+impl FrameHelpers {
+    pub const fn new() -> Self { Self { threads: Mutex::new(Vec::new()), changes: AtomicU32::new(0) } }
+    fn changed(&self, change: impl FnOnce(&mut Vec<(i32, i32)>)) {
+        change(&mut self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+    pub fn add(&self, thread: i32, clock: i32) { self.changed(|threads| threads.push((thread, clock))); }
+    pub fn remove(&self, thread: i32) { self.changed(|threads| threads.retain(|(t, _)| *t != thread)); }
+    pub fn changes(&self) -> u32 { self.changes.load(Ordering::Acquire) }
+    /// The list, and the `changes` it is the list of.
+    pub fn list(&self) -> (u32, Vec<(i32, i32)>) {
+        let threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        (self.changes(), threads.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,5 +153,32 @@ mod tests {
         assert!(!report_changed(&mut ime, Some((0, false))));
         assert!(report_changed(&mut ime, Some((300, true))));
         assert_eq!(ime, Some((300, true)));
+    }
+    #[test]
+    fn frame_helpers_say_when_their_list_is_another_one() {
+        let helpers = FrameHelpers::new();
+        let (seen, list) = helpers.list();
+        assert!(list.is_empty() && helpers.changes() == seen);
+        helpers.add(41, 7);
+        assert_ne!(helpers.changes(), seen);
+        let (seen, list) = helpers.list();
+        assert_eq!((list, helpers.changes()), (vec![(41, 7)], seen));
+        helpers.add(42, 8);
+        helpers.remove(41);
+        assert_ne!(helpers.changes(), seen);
+        assert_eq!(helpers.list().1, [(42, 8)]);
+    }
+    #[test]
+    fn what_an_intent_opens_waits_for_an_app_to_attach() {
+        use crate::{buffers::read_drag_items, input::drag_item::{FILE, STRING}};
+        let mut opens = AppOpens::default();
+        assert!(opens.take_for(Some(7)).is_none());
+        opens.push(FILE, "/sdcard/notes.md".into());
+        opens.push(STRING, "https://example.com/a?b=1".into());
+        assert!(opens.take_for(None::<u32>).is_none());
+        let (app, count, payload) = opens.take_for(Some(7)).unwrap();
+        assert_eq!((app, count), (7, 2));
+        assert_eq!(read_drag_items(&payload, count), [(FILE, "/sdcard/notes.md".to_string()), (STRING, "https://example.com/a?b=1".to_string())]);
+        assert!(opens.take_for(Some(7)).is_none());
     }
 }

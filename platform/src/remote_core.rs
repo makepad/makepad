@@ -835,8 +835,21 @@ pub enum Reply {
 /// by the one rule a native build and `makepad run` share ([`makepad_remote::ask::request_from`]):
 /// off by default; `--remote`, `MAKEPAD_REMOTE=1` or `MAKEPAD_INSPECT=1` for an agent;
 /// `MAKEPAD_REMOTE=local` or the per-user setting (`~/.makepad/remote`: `local`) as an ordinary
-/// launch; `MAKEPAD_REMOTE=0` off.
+/// launch; `MAKEPAD_REMOTE=0` off. The app's [`RemoteEndpoint`] may narrow it.
 pub use makepad_remote::ask::Request;
+
+use crate::app_main::RemoteEndpoint;
+
+impl RemoteEndpoint {
+    /// What this policy leaves of `request`: an ask it does not honour is off, and a form
+    /// `request` refuses is no reason to end an app that honours no ask.
+    fn narrow(self, request: Request) -> Request {
+        match (self, request) {
+            (RemoteEndpoint::Never, _) | (RemoteEndpoint::AgentOnly, Request::Local) => Request::Off,
+            (_, request) => request,
+        }
+    }
+}
 
 pub fn request() -> Request {
     let asked = std::env::var("MAKEPAD_REMOTE").ok();
@@ -851,18 +864,20 @@ pub fn request() -> Request {
         }
         Some(value)
     });
-    match makepad_remote::ask::request_with(asked.as_deref()) {
+    let request = match makepad_remote::ask::request_with(asked.as_deref()) {
         // nothing outside a release Android or iOS app can reach its socket, and the system kills such
         // an app without running exit handlers, so its socket and discovery file would only pile up
         Request::Local if cfg!(all(any(target_os = "android", target_os = "ios", target_os = "tvos"), not(debug_assertions), not(relax))) => Request::Off,
         request => request,
-    }
+    };
+    crate::app_main::remote_endpoint().narrow(request)
 }
 
 /// True when this process was launched for an agent or a test (`--remote`,
 /// `MAKEPAD_REMOTE=1` or `MAKEPAD_INSPECT=1`); the endpoint itself is open also as an ordinary
 /// launch on a developer computer ([`Request::Local`]: `MAKEPAD_REMOTE=local` or the per-user
-/// setting), and off otherwise (a release Android or iOS app opens it only when asked).
+/// setting), and off otherwise (a release Android or iOS app opens it only when asked), all as
+/// far as the app's [`RemoteEndpoint`] honours them.
 /// Argv, env and the per-user setting, usable before the endpoint itself is up: the platform's focus policy reads
 /// it while the first window is being created.
 pub fn requested() -> bool {
@@ -2605,7 +2620,7 @@ fn h_box_span_exact(vrow: &[u16], spans: &[HSpanBox], w_full: u32, sw: u32, out:
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(relax)))]
+#[cfg(all(target_arch = "x86_64", not(relax), not(makepad_os)))]
 #[target_feature(enable = "avx2")]
 unsafe fn h_three_tap_avx2(vrow: &[u16], taps: &[HSpan3], out: &mut [u8]) {
     use std::arch::x86_64::*;
@@ -2694,7 +2709,7 @@ unsafe fn h_three_tap_neon(vrow: &[u16], taps: &[HSpan3], out: &mut [u8]) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(relax)))]
+#[cfg(all(target_arch = "x86_64", not(relax), not(makepad_os)))]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn h_box_pixel_avx2(
@@ -2724,7 +2739,7 @@ unsafe fn h_box_pixel_avx2(
     _mm_srli_epi32::<23>(sum)
 }
 
-#[cfg(all(target_arch = "x86_64", not(relax)))]
+#[cfg(all(target_arch = "x86_64", not(relax), not(makepad_os)))]
 #[target_feature(enable = "avx2")]
 unsafe fn h_box_span_avx2(vrow: &[u16], spans: &[HSpanBox], w_full: u32, m_lo: usize, out: &mut [u8]) {
     use std::arch::x86_64::*;
@@ -2815,7 +2830,7 @@ impl HorizontalPlan {
             }
             Self::ThreeTap(taps) => {
                 // Each span starts at or before sw - 2; the zero sentinel covers its third load.
-                #[cfg(all(target_arch = "x86_64", not(relax)))]
+                #[cfg(all(target_arch = "x86_64", not(relax), not(makepad_os)))]
                 if use_simd && vrow.len() >= (sw as usize + 1) * 4 && std::arch::is_x86_feature_detected!("avx2") {
                     unsafe { h_three_tap_avx2(vrow, taps, out) };
                     return;
@@ -2834,7 +2849,7 @@ impl HorizontalPlan {
                     return;
                 }
                 // The optional interior load is within the span even when it reads the last pixel.
-                #[cfg(all(target_arch = "x86_64", not(relax)))]
+                #[cfg(all(target_arch = "x86_64", not(relax), not(makepad_os)))]
                 if use_simd && *m_lo >= 1 && vrow.len() >= sw as usize * 4 && std::arch::is_x86_feature_detected!("avx2") {
                     unsafe { h_box_span_avx2(vrow, spans, *w_full, *m_lo as usize, out) };
                     return;

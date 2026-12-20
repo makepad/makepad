@@ -77,6 +77,8 @@ macro_rules! hal_events {
         }
 
         impl EventQueue {
+            /// The tags whose pending sample a newer one replaces (`@latest`).
+            pub(crate) const LATEST_TAGS: &'static [u16] = &[$( $wtag ),*];
             $( $(#[doc = $wdoc])* pub fn $wctor(&mut self, frame: &$record) {
                 self.push_latest_with_payload(RawEvent::$wctor(Range::default()), &frame.wire_bytes());
             } )*

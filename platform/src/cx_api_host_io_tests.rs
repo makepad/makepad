@@ -244,3 +244,44 @@
         cx.prepare_audio_playback(LiveId::unique(), VideoSource::Filesystem("/etc/passwd".into()), false, false);
         assert_eq!(cx.platform_ops.len(), before);
     }
+
+    /// The primary selection a middle press pastes goes only to the focused input that press
+    /// landed on; the paste chord's text goes to the focused input wherever the pointer is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_middle_press_pastes_the_primary_selection_only_on_the_focused_input() {
+        use crate::{area::RectArea, draw_list::{CxRectArea, DrawList}, event::MouseButton, window::WindowHandle};
+        use makepad_hal::{input, HalEvent, Id};
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+        let input_area = Rc::new(Cell::new(Area::Empty));
+        let pasted = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = Cx::new(Box::new({
+            let (input_area, pasted) = (input_area.clone(), pasted.clone());
+            move |cx, event| match event {
+                // the focused input covers the window's left half
+                Event::MouseDown(e) if e.abs.x < 100.0 => {
+                    cx.fingers.capture_digit(live_id!(mouse).into(), input_area.get(), Area::Empty, e.time, e.abs)
+                }
+                Event::TextInput(e) => pasted.borrow_mut().push((e.input.clone(), e.was_paste)),
+                _ => {}
+            }
+        }));
+        let list = DrawList::new(&mut cx);
+        let draw_list = &mut cx.draw_lists[list.id()];
+        draw_list.rect_areas.push(CxRectArea { rect: Rect::default(), draw_clip: Default::default() });
+        input_area.set(Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: draw_list.redraw_id }));
+        cx.set_key_focus(input_area.get());
+        cx.keyboard.cycle_key_focus_changed();
+        let window = WindowHandle::new(&mut cx);
+        let wid = window.window_id();
+        cx.windows[wid].is_created = true;
+        let window = Id::new(wid.0 as u32, wid.1 as u32);
+        let middle = MouseButton::MIDDLE.bits();
+        for (x, text) in [(50.0, "on the input"), (150.0, "beside it")] {
+            cx.hal_intake(0, HalEvent::MouseDown { window, x, y: 10.0, button: middle, mods: 0 });
+            cx.hal_intake(0, HalEvent::MouseUp { window, x, y: 10.0, button: middle, mods: 0 });
+            cx.hal_intake(0, HalEvent::Text { window, kind: input::text::PRIMARY_PASTE, text: text.as_bytes(), flags: 0 });
+        }
+        cx.hal_intake(0, HalEvent::Text { window, kind: input::text::PASTE, text: b"chord", flags: 0 });
+        assert_eq!(*pasted.borrow(), [("on the input".to_string(), true), ("chord".to_string(), true)]);
+    }

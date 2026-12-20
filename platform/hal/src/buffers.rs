@@ -316,7 +316,7 @@ impl Wire for PipelineDesc {
 }
 
 impl Wire for RenderStateDesc {
-    const SIZE: usize = 72;
+    const SIZE: usize = 112;
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&[
             self.topology, self.front_face, self.cull, self.state_flags,
@@ -333,14 +333,9 @@ impl Wire for RenderStateDesc {
             out.extend_from_slice(p);
         }
         w32(out, self.sample_mask);
-        w32(out, self._pad1[0]);
-        w32(out, self._pad1[1]);
+        for f in self.color_formats_extra { w32(out, f); }
     }
     fn read(b: &[u8]) -> Self {
-        let mut blend_params = [[0u8; 6]; 4];
-        for (i, slot) in blend_params.iter_mut().enumerate() {
-            slot.copy_from_slice(&b[36 + i * 6..42 + i * 6]);
-        }
         Self {
             topology: b[0],
             front_face: b[1],
@@ -355,13 +350,74 @@ impl Wire for RenderStateDesc {
             depth_bias: r32(b, 16) as i32,
             depth_bias_slope_bits: r32(b, 20),
             depth_bias_clamp_bits: r32(b, 24),
-            color_write_mask: [b[28], b[29], b[30], b[31]],
-            blend_enable: [b[32], b[33], b[34], b[35]],
-            blend_params,
-            sample_mask: r32(b, 60),
-            _pad1: [r32(b, 64), r32(b, 68)],
+            color_write_mask: std::array::from_fn(|i| b[28 + i]),
+            blend_enable: std::array::from_fn(|i| b[36 + i]),
+            blend_params: std::array::from_fn(|i| std::array::from_fn(|k| b[44 + i * 6 + k])),
+            sample_mask: r32(b, 92),
+            color_formats_extra: std::array::from_fn(|i| r32(b, 96 + i * 4)),
         }
     }
+}
+
+impl RenderStateDesc {
+    /// The size of the record before eight colour targets: four write masks, blend enables and
+    /// blend parameters, the sample mask and eight bytes of padding.
+    pub const LEGACY_SIZE: usize = 72;
+
+    /// A record of [`Self::LEGACY_SIZE`] (older captures' pipelines): its four targets as the
+    /// first four, the rest unused.
+    pub fn read_legacy(b: &[u8]) -> Self {
+        let mut wide = [0u8; Self::SIZE];
+        wide[..28].copy_from_slice(&b[..28]);
+        wide[28..32].copy_from_slice(&b[28..32]);
+        wide[36..40].copy_from_slice(&b[32..36]);
+        wide[44..68].copy_from_slice(&b[36..60]);
+        wide[92..96].copy_from_slice(&b[60..64]);
+        Self::read(&wide)
+    }
+}
+
+impl Wire for PassColorExtra {
+    const SIZE: usize = 124;
+    fn write(&self, out: &mut Vec<u8>) {
+        for id in self.color { w32(out, id.index); w32(out, id.gen); }
+        out.extend_from_slice(&self.load);
+        for c in self.clear { for v in c { w32(out, v.to_bits()); } }
+        for l in self.layer { w32(out, l); }
+        for m in self.color_mip { out.extend_from_slice(&m.to_le_bytes()); }
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            color: std::array::from_fn(|i| Id { index: r32(b, i * 8), gen: r32(b, i * 8 + 4) }),
+            load: [b[32], b[33], b[34], b[35]],
+            clear: std::array::from_fn(|i| std::array::from_fn(|k| f32::from_bits(r32(b, 36 + i * 16 + k * 4)))),
+            layer: std::array::from_fn(|i| r32(b, 100 + i * 4)),
+            color_mip: std::array::from_fn(|i| u16::from_le_bytes([b[116 + i * 2], b[117 + i * 2]])),
+        }
+    }
+}
+
+/// Every colour attachment slot of `pass`: its four, then its [`Pass::color_extra`] record's
+/// ([`Id::NONE`] when it has none, or the record leaves `arena`).
+pub fn pass_colors(arena: &[u8], pass: &Pass) -> [ColorSlot; MAX_COLOR_ATTACHMENTS] {
+    let extra = pass_color_extra(arena, pass).map_or_else(PassColorExtra::default, PassColorExtra::read);
+    std::array::from_fn(|i| match i.checked_sub(4) {
+        None => ColorSlot { id: pass.color[i], load: pass.load[i], clear: pass.clear[i], layer: pass.layer[i], mip: pass.color_mip[i] },
+        Some(k) => ColorSlot { id: extra.color[k], load: extra.load[k], clear: extra.clear[k], layer: extra.layer[k], mip: extra.color_mip[k] },
+    })
+}
+
+/// The bytes of a pass's [`PassColorExtra`] record: none without one, or when its range is not
+/// one whole record inside `arena`.
+fn pass_color_extra<'a>(arena: &'a [u8], pass: &Pass) -> Option<&'a [u8]> {
+    let r = pass.color_extra;
+    let start = r.off as usize;
+    (r.len as usize == PassColorExtra::SIZE).then(|| arena.get(start..start.checked_add(PassColorExtra::SIZE)?)).flatten()
+}
+
+/// Whether a pass's colour attachments read as written: no record, or one whole record.
+pub fn pass_colors_valid(arena: &[u8], pass: &Pass) -> bool {
+    pass.color_extra.len == 0 || pass_color_extra(arena, pass).is_some()
 }
 
 impl Wire for HalSamplerDesc {
@@ -387,7 +443,7 @@ impl Wire for HalSamplerDesc {
 }
 
 impl Wire for DrawExt {
-    const SIZE: usize = 72;
+    const SIZE: usize = 84;
     fn write(&self, out: &mut Vec<u8>) {
         w32(out, self.draw_index);
         w32(out, self.flags);
@@ -400,6 +456,9 @@ impl Wire for DrawExt {
         for v in self.viewport_override { w32(out, v.to_bits()); }
         for v in self.depth_range { w32(out, v.to_bits()); }
         w32(out, self.base_vertex as u32);
+        w32(out, self.occlusion_set.index);
+        w32(out, self.occlusion_set.gen);
+        w32(out, self.occlusion_query);
     }
     fn read(b: &[u8]) -> Self {
         Self {
@@ -418,6 +477,8 @@ impl Wire for DrawExt {
             ],
             depth_range: [f32::from_bits(r32(b, 60)), f32::from_bits(r32(b, 64))],
             base_vertex: r32(b, 68) as i32,
+            occlusion_set: Id { index: r32(b, 72), gen: r32(b, 76) },
+            occlusion_query: r32(b, 80),
         }
     }
 }
@@ -509,17 +570,16 @@ pub fn read_ids(arena: &[u8], r: Range) -> impl Iterator<Item = Id> + '_ {
 
 /// Element `i` of an id range (see [`CmdWriter::put_ids`]); [`Id::NONE`] past its end.
 pub fn id_at(arena: &[u8], r: Range, i: usize) -> Id {
+    pair_at(arena, r, i).map_or(Id::NONE, |[index, gen]| Id { index, gen })
+}
+
+/// Element `i` of a pair range (see [`CmdWriter::put_pairs`]); `None` past its end.
+pub fn pair_at(arena: &[u8], r: Range, i: usize) -> Option<[u32; 2]> {
     if i >= r.len as usize {
-        return Id::NONE;
+        return None;
     }
     let at = (r.off as usize).saturating_add(i).saturating_mul(8);
-    match arena.get(at..at + 8) {
-        Some(b) => {
-            let [index, gen] = <[u32; 2]>::read(b);
-            Id { index, gen }
-        }
-        None => Id::NONE,
-    }
+    at.checked_add(8).and_then(|end| arena.get(at..end)).map(<[u32; 2]>::read)
 }
 
 /// The payload of an event that carries dragged items: the `DragItem`s, then each item's string
@@ -662,10 +722,12 @@ impl<'a> PipelineBlob<'a> {
         };
         let words = |r: Range| part(r).map(|b| b.chunks_exact(4).map(|c| r32(c, 0)).collect::<Vec<u32>>());
         let render_state = if desc.flags & pipeline_flags::EXTENDED_STATE != 0 {
-            if desc.render_state.len as usize != RenderStateDesc::SIZE {
-                return None;
+            let b = part(desc.render_state)?;
+            match b.len() {
+                RenderStateDesc::SIZE => Some(RenderStateDesc::read(b)),
+                RenderStateDesc::LEGACY_SIZE => Some(RenderStateDesc::read_legacy(b)),
+                _ => return None,
             }
-            Some(RenderStateDesc::read(part(desc.render_state)?))
         } else {
             None
         };
@@ -940,6 +1002,25 @@ impl CmdWriter {
             i.write(&mut self.arena);
         }
         self.range_from(off)
+    }
+
+    /// Sets the colour attachments of `pass` to `slots` (at most [`MAX_COLOR_ATTACHMENTS`]): the
+    /// first four in the pass, the rest in a [`PassColorExtra`] record in the arena (what
+    /// [`pass_colors`] reads back).
+    pub fn put_pass_colors(&mut self, pass: &mut Pass, slots: &[ColorSlot]) {
+        assert!(slots.len() <= MAX_COLOR_ATTACHMENTS, "CmdWriter: {} colour attachments", slots.len());
+        let mut extra = PassColorExtra::default();
+        // the inline slots past `slots` are cleared: a pass written again keeps none of before
+        for i in slots.len()..4 {
+            (pass.color[i], pass.load[i], pass.clear[i], pass.layer[i], pass.color_mip[i]) = (Id::NONE, 0, [0.0; 4], 0, 0);
+        }
+        for (i, c) in slots.iter().enumerate() {
+            match i.checked_sub(4) {
+                None => (pass.color[i], pass.load[i], pass.clear[i], pass.layer[i], pass.color_mip[i]) = (c.id, c.load, c.clear, c.layer, c.mip),
+                Some(k) => (extra.color[k], extra.load[k], extra.clear[k], extra.layer[k], extra.color_mip[k]) = (c.id, c.load, c.clear, c.layer, c.mip),
+            }
+        }
+        pass.color_extra = if slots.len() > 4 { self.put_items(&[extra]) } else { Range::default() };
     }
 
     /// Copies (first, count) pairs into the arena at an 8-aligned offset and returns their
@@ -1375,6 +1456,8 @@ pub struct EventQueue {
     leases: std::collections::HashSet<u64>,
     /// the front event (tag, payload range) `drain_into` announced with `PayloadSize`
     announced: Option<(u16, u32, u32)>,
+    /// the display beat the newest `FrameReady` predicted (HAL ns), 0 before one did
+    beat_ns: u64,
 }
 
 #[relax_api::relax_api(marked)]
@@ -1419,6 +1502,11 @@ impl EventQueue {
     pub fn push(&mut self, mut e: RawEvent) {
         if e.time_ns == 0 {
             e.time_ns = self.now_ns;
+        }
+        if e.tag == crate::events::event_tag::FrameReady {
+            if let Some(HalEvent::FrameReady { next_ns, .. }) = e.decode(&[]) {
+                if next_ns != 0 { self.beat_ns = next_ns; }
+            }
         }
         if e.tag == crate::events::event_tag::ChildFrame {
             // Append the replacement after intervening surface announcements, so a resize's
@@ -1466,6 +1554,12 @@ impl EventQueue {
         self.push_with_payload(event, payload);
     }
 
+    /// The display beat the newest `FrameReady` of this queue predicted (HAL ns), 0 before one
+    /// did: the phase of the session's display clock.
+    pub fn beat_ns(&self) -> u64 {
+        self.beat_ns
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -1503,10 +1597,45 @@ impl EventQueue {
         other.arena.clear();
     }
 
+    /// Moves every event of `other` behind this queue's as [`EventQueue::push`] queues them: a
+    /// newer `ChildFrame` of a child window replaces the older one and an `@latest` sample the
+    /// older sample. A `PayloadSize` announcement of `other`'s front event holds when that event
+    /// becomes this queue's front; events pushed from now on take the newer of the two times.
+    pub(crate) fn merge(&mut self, other: &mut EventQueue) {
+        if self.events.is_empty() {
+            self.arena.clear();
+            self.announced = None;
+        }
+        let front = self.events.is_empty();
+        self.now_ns = self.now_ns.max(other.now_ns);
+        let announced = other.announced.take();
+        let EventQueue { events, arena, leases, .. } = other;
+        for (i, e) in events.drain(..).enumerate() {
+            let a = e.data.off as usize;
+            let payload = a.checked_add(e.data.len as usize).and_then(|end| arena.get(a..end)).unwrap_or(&[]);
+            let held = front && i == 0 && announced == Some((e.tag, e.data.off, e.data.len));
+            if Self::LATEST_TAGS.contains(&e.tag) {
+                self.push_latest_with_payload(e, payload);
+            } else {
+                self.push_with_payload(e, payload);
+            }
+            if held {
+                self.announced = self.events.front().map(|f| (f.tag, f.data.off, f.data.len));
+            }
+        }
+        self.leases.extend(leases.drain());
+        arena.clear();
+    }
+
     /// A quit request is queued here, not yet delivered.
     pub fn quit_queued(&self) -> bool {
+        self.lifecycle_queued(lifecycle::QUIT_REQUESTED)
+    }
+
+    /// A lifecycle event of this kind is queued here, not yet delivered.
+    pub fn lifecycle_queued(&self, kind: u32) -> bool {
         self.events.iter().any(|e| e.tag == crate::events::event_tag::Lifecycle
-            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: lifecycle::QUIT_REQUESTED })))
+            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: k }) if k == kind))
     }
 
     /// Moves queued events into the caller's buffer while they fit (events and arena); returns
@@ -1723,5 +1852,21 @@ impl<'a> Iterator for EventReader<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_lifecycle_event_is_found_by_its_kind() {
+        let mut q = EventQueue::new();
+        assert!(!q.lifecycle_queued(lifecycle::BACKGROUND));
+        q.lifecycle(lifecycle::BACKGROUND);
+        assert!(q.lifecycle_queued(lifecycle::BACKGROUND));
+        assert!(!q.lifecycle_queued(lifecycle::DESTROYED) && !q.quit_queued());
+        q.lifecycle(lifecycle::QUIT_REQUESTED);
+        assert!(q.quit_queued());
     }
 }

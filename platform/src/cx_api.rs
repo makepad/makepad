@@ -19,7 +19,7 @@ use {
         event::keyboard::{CharOffset, ClipboardWrite},
         event::xr::XrAnchor,
         event::{
-            video_playback::CameraPreviewMode, DigitId, DragItem, Event, NextFrame, QuitReason,
+            video_playback::CameraPreviewMode, DigitId, DragItem, Event, NextFrame, NextFrameEvent, QuitReason,
             QuitRequestedEvent, ScrollDirection, ScrollEvent, Timer, TouchPoint, Trigger,
             VideoSource,
         },
@@ -38,10 +38,79 @@ use {
     },
     std::{
         any::{Any, TypeId},
+        cell::Cell,
         ops::Range,
         rc::Rc,
     },
 };
+
+/// A frame going out to the widgets that asked for it alone (`Cx::new_next_frame_for`).
+#[derive(Default)]
+pub(crate) struct NextFrameRoute {
+    /// The address of the `NextFrameEvent` going out to its targets alone, 0 while none is. A drop
+    /// guard clears it, so a dispatch that unwinds never leaves it set for a later event.
+    event: Rc<Cell<usize>>,
+    /// The targets' widget uids, each once. The app alone (uid 0) is no widget.
+    targets: Vec<u64>,
+    /// Whether the widgets handed the frame to each target (`Cx::note_next_frame_reached`).
+    reached: Vec<bool>,
+    /// The requests being dispatched, kept to send again the ones whose target was not reached.
+    requests: Vec<(u64, NextFrame)>,
+}
+
+/// Clears [`NextFrameRoute::event`] as the dispatch ends, however it ends.
+pub(crate) struct NextFrameRouteGuard(Rc<Cell<usize>>);
+
+impl Drop for NextFrameRouteGuard {
+    fn drop(&mut self) {
+        self.0.set(0);
+    }
+}
+
+impl NextFrameRoute {
+    /// The pending requests, leaving the last dispatch's buffer (emptied) in `pending`: a
+    /// steady stream of them allocates nothing.
+    pub(crate) fn take_requests(&mut self, pending: &mut Vec<(u64, NextFrame)>) -> Vec<(u64, NextFrame)> {
+        let mut spare = std::mem::take(&mut self.requests);
+        spare.clear();
+        std::mem::replace(pending, spare)
+    }
+
+    /// The frame `requests` asked for goes out as `frame`, to their targets alone.
+    pub(crate) fn begin(&mut self, frame: &NextFrameEvent, requests: Vec<(u64, NextFrame)>) -> NextFrameRouteGuard {
+        self.targets.clear();
+        for &(uid, _) in &requests {
+            if uid != 0 && !self.targets.contains(&uid) {
+                self.targets.push(uid);
+            }
+        }
+        self.reached.clear();
+        self.reached.resize(self.targets.len(), false);
+        self.requests = requests;
+        self.event.set(frame as *const NextFrameEvent as usize);
+        NextFrameRouteGuard(self.event.clone())
+    }
+
+    /// After the dispatch: the requests whose target the widgets didn't reach (a stale
+    /// widget tree, a target under a container that hands the frame to all its children).
+    pub(crate) fn finish(&mut self, mut unreached: impl FnMut(NextFrame)) {
+        for &(uid, frame) in &self.requests {
+            if let Some(index) = self.targets.iter().position(|target| *target == uid) {
+                if !self.reached[index] {
+                    unreached(frame);
+                }
+            }
+        }
+        self.requests.clear();
+    }
+
+    /// The requests went out with a frame for every widget: their buffer is kept for the next.
+    pub(crate) fn recycle(&mut self, mut requests: Vec<(u64, NextFrame)>) {
+        requests.clear();
+        self.requests = requests;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenUrlInPlace {
     Yes,
@@ -275,6 +344,8 @@ pub enum CxOsOp {
     CloseWindow(WindowId),
     MinimizeWindow(WindowId),
     Deminiaturize(WindowId),
+    /// [`WindowHandle::activate`](crate::window::WindowHandle::activate).
+    ActivateWindow { window_id: WindowId, activation_token: Option<String> },
     MaximizeWindow(WindowId),
     FullscreenWindow(WindowId),
     NormalizeWindow(WindowId),
@@ -558,6 +629,7 @@ impl CxOsOp {
             Self::SetWindowDpiOverride(..) => "SetWindowDpiOverride",
             Self::ShowInDock(..) => "ShowInDock",
             Self::ActivateApp => "ActivateApp",
+            Self::ActivateWindow { .. } => "ActivateWindow",
             Self::LockMousePointer(..) => "LockMousePointer",
             Self::PinMousePointer(..) => "PinMousePointer",
             Self::RepinMousePointer => "RepinMousePointer",
@@ -1271,7 +1343,13 @@ impl Cx {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        { GpuBackend::WebGl }
+        {
+            use crate::os::web::to_wasm::WebGpuBackend;
+            match self.os.gpu_backend {
+                WebGpuBackend::WebGpu => GpuBackend::WebGpu,
+                WebGpuBackend::WebGl2 => GpuBackend::WebGl,
+            }
+        }
     }
 
     /// Returns the app's writable data directory path.
@@ -1303,6 +1381,11 @@ impl Cx {
     }
     pub fn gpu_info(&self) -> &GpuInfo {
         &self.gpu_info
+    }
+
+    /// Whether the active graphics backend prefers SDF atlas text over per-pixel Slug curves.
+    pub fn prefers_sdf_text(&self) -> bool {
+        self.gpu_info.prefer_sdf_text
     }
 
     /// The device's answer for sampled 3D textures, or None when there is no native graphics session.
@@ -1528,6 +1611,72 @@ impl Cx {
         false
     }
 
+    pub const MAX_XR_QUADS: usize = 8;
+
+    /// Maximum width and height in pixels for a compositor quad, zero without a compositor.
+    pub fn xr_quad_limit(&self) -> [u32; 2] {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let extent = makepad_hal::hal_xr_layer_extent(false);
+            [(extent >> 32) as u32, extent as u32]
+        }
+        #[cfg(target_arch = "wasm32")]
+        [0; 2]
+    }
+
+    /// Show a room-space quad with a RenderBGRAu8 pass as its source. Position (metres)
+    /// followed by quaternion xyzw. Mark dirty when pixels change. The pose and physical
+    /// size can change every frame without recopying the image.
+    pub fn xr_set_quad(&mut self, slot: usize, texture: &crate::texture::Texture, pose: [f32; 7], size_m: [f32; 2], alpha_blend: bool, dirty: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(xr) = self.hal.xr.as_mut() {
+            xr.layers.set_quad(slot, texture, pose, size_m, alpha_blend, dirty);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (slot, texture, pose, size_m, alpha_blend, dirty);
+    }
+
+    /// Remove a spatial layer at the next stereo presentation.
+    pub fn xr_hide_quad(&mut self, slot: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(xr) = self.hal.xr.as_mut() { xr.layers.hide_quad(slot); }
+        #[cfg(target_arch = "wasm32")]
+        let _ = slot;
+    }
+
+    /// Per-eye size of the motion and depth inputs for XR_FB_space_warp, if available.
+    pub fn xr_space_warp_size(&self) -> Option<[u32; 2]> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let extent = makepad_hal::hal_xr_layer_extent(true);
+            (extent != 0).then_some([(extent >> 32) as u32, extent as u32])
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
+
+    /// Submit the stereo pass's DepthD32Sampled attachment (or a side-by-side pass at
+    /// eye resolution) with the next stereo frame. Supply the metres at depth 0 and 1.
+    /// Without a usable image the compositor falls back to xr_present_eyes' focus.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn xr_present_depth(&mut self, depth: &crate::texture::Texture, near_z: f32, far_z: f32) {
+        if let Some(xr) = self.hal.xr.as_mut() {
+            xr.layers.depth = Some((depth.clone(), [near_z, far_z]));
+        }
+    }
+
+    /// Next stereo frame only. RenderRGBAf16 stores current minus previous NDC xyz,
+    /// DepthD32Sampled stores its depth. Both are side by side or two layers with the
+    /// per-eye extent from xr_space_warp_size. Delta is application motion only, in
+    /// position + xyzw order (identity when stationary).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn xr_present_space_warp(&mut self, motion: &crate::texture::Texture, depth: &crate::texture::Texture, near_z: f32, far_z: f32, delta_pose: [f32; 7]) {
+        if self.xr_space_warp_size().is_none() { return; }
+        if let Some(xr) = self.hal.xr.as_mut() {
+            xr.layers.warp = Some((motion.clone(), depth.clone(), [near_z, far_z], delta_pose));
+        }
+    }
+
     /// The XR window's next frame shows with these eyes instead of its `XrFrame`'s: a picture
     /// rendered elsewhere for other eyes (a streamed one) is drawn over the whole view and the
     /// headset's compositor reprojects it from the eyes it was rendered with to the display's
@@ -1729,7 +1878,17 @@ impl Cx {
         if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
             return;
         }
+        // A desktop locks as asked; a browser answers with `MousePointerLockChanged`.
+        if !cfg!(target_arch = "wasm32") {
+            self.mouse_pointer_locked = lock;
+        }
         self.platform_ops.push_back(CxOsOp::LockMousePointer(lock));
+    }
+
+    /// The mouse pointer is locked (`lock_mouse_pointer`): its moves are deltas
+    /// (`MouseMoveEvent::lock_delta`) and the cursor stays where it was locked.
+    pub fn is_mouse_pointer_locked(&self) -> bool {
+        self.mouse_pointer_locked
     }
 
     /// Call once per frame while holding the lock — keeps the hardware
@@ -2514,7 +2673,7 @@ impl Cx {
     /// Whether `area` may scroll at all: not shut out by `block_scrolling_except_within`,
     /// or by an open popup's sweep lock (which keeps what's drawn under the popup still).
     pub fn is_scroll_area_unblocked(&mut self, area: Area) -> bool {
-        self.is_scrolling_allowed_within(&area) && !self.fingers.test_sweep_lock(area)
+        self.is_scrolling_allowed_within(&area) && !self.sweep_lock_turns_away(area, area)
     }
 
     /// Call before passing a scroll event to your children, with whether you'd take a new scroll along x and y,
@@ -3285,6 +3444,48 @@ impl Cx {
         res
     }
 
+    /// A next frame for one widget alone, by its uid: when no frame for every widget is
+    /// pending, the frame goes down that widget's branch of the widget tree and the rest of it
+    /// is not walked. For a widget that redraws every frame (a 3D viewport, a video, a scope
+    /// trace), so its frames don't walk every other widget of the app. A frame that doesn't
+    /// reach its widget (it is not in the tree the widgets know) goes out to all of them next.
+    #[track_caller]
+    pub fn new_next_frame_for(&mut self, target_uid: u64) -> NextFrame {
+        self.frame_requests += 1;
+        crate::frame_sources::note(crate::frame_sources::Kind::NextFrame, std::panic::Location::caller());
+        let res = NextFrame(self.next_frame_id);
+        self.next_frame_id += 1;
+        self.new_next_frames_targeted.push((target_uid, res));
+        res
+    }
+
+    /// A next frame for the app's own `handle_event` alone (a game loop the app drives): no
+    /// widget gets it, unless a frame for every widget is pending too.
+    #[track_caller]
+    pub fn new_next_frame_app(&mut self) -> NextFrame {
+        self.new_next_frame_for(0)
+    }
+
+    /// Some next frame is asked for, for every widget or for some alone.
+    pub fn has_pending_next_frames(&self) -> bool {
+        !self.new_next_frames.is_empty() || !self.new_next_frames_targeted.is_empty()
+    }
+
+    /// While `frame` goes out to the widgets that asked for it alone (`new_next_frame_for`):
+    /// their uids. None while it goes to every widget. An empty list is a frame for the app alone.
+    pub fn next_frame_targets(&self, frame: &NextFrameEvent) -> Option<&[u64]> {
+        let route = &self.next_frame_route;
+        (route.event.get() == frame as *const NextFrameEvent as usize).then_some(route.targets.as_slice())
+    }
+
+    /// A container handed the frame going out to some widgets alone to `target_uid`, one of them.
+    pub fn note_next_frame_reached(&mut self, target_uid: u64) {
+        let route = &mut self.next_frame_route;
+        if let Some(index) = route.targets.iter().position(|target| *target == target_uid) {
+            route.reached[index] = true;
+        }
+    }
+
     /// How many frames were asked for so far: next frames, and redraws
     /// outside a draw. Two readings around some work tell whether it asked
     /// for one (a poll that found nothing changed asks for none).
@@ -3304,6 +3505,7 @@ impl Cx {
     /// chain was cut and re-arm instead of stalling.
     pub fn next_frame_is_pending(&self, next_frame: NextFrame) -> bool {
         self.new_next_frames.contains(&next_frame)
+            || self.new_next_frames_targeted.iter().any(|(_, frame)| *frame == next_frame)
     }
 
     /// Keeps the display at its fastest refresh rate for about another second. Input already does this,
@@ -3841,6 +4043,61 @@ macro_rules! register_component_factory {
 #[path = "cx_api_tests.rs"]
 mod tests;
 
+/// WebGL delivers completed queries just before the animation event. Keep the
+/// same eight-sample window as native, but only publish on a fresh delivery.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct WebWindowGpuTime {
+    pub(crate) requested: std::cell::Cell<bool>,
+    seconds: [f64; 8],
+    fresh: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WebWindowGpuTime {
+    pub(crate) fn begin_turn(&mut self) {
+        self.fresh = false;
+    }
+
+    pub(crate) fn completed(&mut self, times_ms: &[f64]) {
+        if times_ms.is_empty() {
+            self.seconds.fill(0.0);
+            self.fresh = false;
+        }
+        for &ms in times_ms {
+            if ms.is_finite() && ms > 0.0 {
+                self.seconds.rotate_right(1);
+                self.seconds[0] = ms / 1000.0;
+                self.fresh = true;
+            }
+        }
+    }
+
+    fn read(&self) -> Option<f64> {
+        self.requested.set(true);
+        self.fresh.then(|| self.seconds.iter().copied().fold(0.0, f64::max))
+    }
+}
+
+#[test]
+fn web_window_gpu_time_requires_fresh_non_disjoint_results() {
+    let mut timer = WebWindowGpuTime::default();
+    assert_eq!(timer.read(), None);
+    assert!(timer.requested.get());
+    timer.completed(&[0.0, f64::NAN, f64::INFINITY]);
+    assert_eq!(timer.read(), None);
+    timer.completed(&[7.0, 3.0]);
+    assert_eq!(timer.read(), Some(0.007));
+    timer.begin_turn();
+    assert_eq!(timer.read(), None);
+    timer.completed(&[2.0; 7]);
+    assert_eq!(timer.read(), Some(0.003));
+    timer.completed(&[]); // Disjoint, resize, context loss or pause.
+    assert_eq!(timer.read(), None);
+    timer.completed(&[1.0]);
+    assert_eq!(timer.read(), Some(0.001));
+}
+
 /// How many asynchronous loads of one kind a subsystem still has in flight:
 /// work started on a worker or the network whose result will change what
 /// the app draws once it lands (an image decode, a glyph raster, a fetched
@@ -4091,6 +4348,8 @@ impl Cx {
     /// short of it. What is left of [`Self::display_frame_interval`] is the GPU's time for work no
     /// window frame waits for (`DrawPass::set_background`). `None` before the first such frame
     /// and where the backend reports no times: then none of the interval is known to be free.
+    /// On WebGL the first call requests asynchronous timing. Only a turn with
+    /// newly completed queries reports a value.
     pub fn window_frame_gpu_time(&self) -> Option<f64> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -4098,7 +4357,7 @@ impl Cx {
             (ns > 0).then(|| ns as f64 * 1e-9)
         }
         #[cfg(target_arch = "wasm32")]
-        { None }
+        { self.os.window_gpu_time.read() }
     }
 
     /// Last observed completed prefix, without polling the backend. Progress

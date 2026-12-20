@@ -123,6 +123,7 @@ fn gpu(out: &mut Out) {
         backend_id::MALI => "mali",
         backend_id::AMD => "amd",
         backend_id::INTEL => "intel",
+        backend_id::AGX => "agx",
         backend_id::HEADLESS => "headless",
         backend_id::NONE => "none",
         _ => "unknown",

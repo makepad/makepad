@@ -1,7 +1,7 @@
 use crate::types::{HttpRequest, WebSocketMessage};
 use crate::web_socket_parser::{
     WebSocketMessage as ParsedWebSocketMessage, WebSocketMessageFormat, WebSocketMessageHeader,
-    WebSocketParser, SERVER_WEB_SOCKET_PONG_MESSAGE,
+    WebSocketParser,
 };
 use makepad_live_id::LiveId;
 use std::{
@@ -42,69 +42,16 @@ impl LinuxWebSocket {
         request: HttpRequest,
         rx_sender: Sender<WebSocketMessage>,
     ) -> LinuxWebSocket {
-        let split = request.split_url();
-        let is_tls = match split.proto {
-            "ws" | "http" => false,
-            "wss" | "https" => true,
-            _ => {
-                let _ = rx_sender.send(WebSocketMessage::Error(format!(
-                    "unsupported websocket scheme: {}",
-                    split.proto
-                )));
-                return LinuxWebSocket { sender: None };
-            }
-        };
-
-        let mut stream =
-            match SocketStream::connect(split.host, split.port, is_tls, request.ignore_ssl_cert) {
-                Ok(stream) => stream,
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let (mut stream, leftover) = match Self::connect(&request) {
+                Ok(pair) => pair,
                 Err(err) => {
-                    let _ = rx_sender.send(WebSocketMessage::Error(format!(
-                        "Error connecting websocket stream: {err}"
-                    )));
-                    return LinuxWebSocket { sender: None };
+                    let _ = rx_sender.send(WebSocketMessage::Error(err));
+                    return;
                 }
             };
-
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-        let path = if split.file.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{}", split.file)
-        };
-        let default_port = if is_tls { "443" } else { "80" };
-        let host_header = if split.port == default_port {
-            split.host.to_string()
-        } else {
-            format!("{}:{}", split.host, split.port)
-        };
-
-        let mut http_request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: SxJdXBRtW7Q4awLDhflO0Q==\r\n"
-        );
-        http_request.push_str(&request.get_headers_string());
-        http_request.push_str("\r\n");
-
-        if write_all_no_error(&mut stream, http_request.as_bytes()) {
-            let _ = rx_sender.send(WebSocketMessage::Error(
-                "Error writing request to websocket".into(),
-            ));
-            return LinuxWebSocket { sender: None };
-        }
-
-        let leftover = match read_websocket_handshake_response(&mut stream) {
-            Ok(leftover) => leftover,
-            Err(err) => {
-                let _ = rx_sender.send(WebSocketMessage::Error(err));
-                return LinuxWebSocket { sender: None };
-            }
-        };
-
-        let (sender, receiver) = channel();
-
-        let _io_thread = std::thread::spawn(move || {
+            let _ = rx_sender.send(WebSocketMessage::Opened);
             let mut web_socket = WebSocketParser::new();
             let mut done = false;
             if !leftover.is_empty() {
@@ -174,21 +121,68 @@ impl LinuxWebSocket {
             sender: Some(sender),
         }
     }
+
+    fn connect(request: &HttpRequest) -> Result<(SocketStream, Vec<u8>), String> {
+        let split = request.split_url();
+        let is_tls = match split.proto {
+            "ws" | "http" => false,
+            "wss" | "https" => true,
+            other => return Err(format!("unsupported websocket scheme: {other}")),
+        };
+        let mut stream = SocketStream::connect(split.host, split.port, is_tls, request.ignore_ssl_cert)
+            .map_err(|e| format!("Error connecting websocket stream: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let path = if split.file.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", split.file)
+        };
+        let default_port = if is_tls { "443" } else { "80" };
+        let host_header = if split.port == default_port {
+            split.host.to_string()
+        } else {
+            format!("{}:{}", split.host, split.port)
+        };
+
+        let mut random = [0; 16];
+        crate::blocking_http::secure_random(&mut random).map_err(|e| e.to_string())?;
+        let key = crate::digest::base64_encode(&random);
+        let mut http_request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+        );
+        http_request.push_str(&request.get_headers_string());
+        http_request.push_str("\r\n");
+
+        stream.write_all(http_request.as_bytes()).and_then(|_| stream.flush()).map_err(|e| e.to_string())?;
+        let leftover = read_websocket_handshake_response(&mut stream, &key)?;
+        Ok((stream, leftover))
+    }
+}
+
+// Mask in place so the worker never copies a whole outgoing message.
+fn write_frame(stream: &mut SocketStream, opcode: u8, data: &mut [u8]) -> std::io::Result<()> {
+    let header = WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Binary, false);
+    let mut bytes = [0; 14];
+    let len = header.as_slice().len();
+    bytes[..len].copy_from_slice(header.as_slice());
+    bytes[0] = 0x80 | opcode;
+    bytes[1] |= 0x80;
+    let mask = &mut bytes[len..len + 4];
+    crate::blocking_http::secure_random(mask)?;
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
+    }
+    stream.write_all(&bytes[..len + 4])?;
+    stream.write_all(data)?;
+    stream.flush()
 }
 
 fn handle_outgoing_message(stream: &mut SocketStream, msg: WebSocketMessage) -> bool {
     match msg {
-        WebSocketMessage::Binary(data) => {
-            let header =
-                WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Binary, false);
-            write_all_no_error(stream, header.as_slice()) || write_all_no_error(stream, &data)
-        }
-        WebSocketMessage::String(data) => {
-            let header =
-                WebSocketMessageHeader::from_len(data.len(), WebSocketMessageFormat::Text, false);
-            write_all_no_error(stream, header.as_slice())
-                || write_all_no_error(stream, data.as_bytes())
-        }
+        WebSocketMessage::Binary(mut data) => write_frame(stream, 2, &mut data).is_err(),
+        WebSocketMessage::String(data) => write_frame(stream, 1, &mut data.into_bytes()).is_err(),
         WebSocketMessage::Closed => true,
         WebSocketMessage::Opened => false,
         WebSocketMessage::Error(_) => false,
@@ -203,8 +197,8 @@ fn parse_incoming(
     bytes: &[u8],
 ) {
     web_socket.parse(bytes, |result| match result {
-        Ok(ParsedWebSocketMessage::Ping(_)) => {
-            if write_all_no_error(stream, &SERVER_WEB_SOCKET_PONG_MESSAGE) {
+        Ok(ParsedWebSocketMessage::Ping(data)) => {
+            if data.len() > 125 || write_frame(stream, 10, &mut data.to_vec()).is_err() {
                 *done = true;
                 let _ = rx_sender.send(WebSocketMessage::Error("Pong message send failed".into()));
             }
@@ -238,7 +232,7 @@ fn parse_incoming(
     });
 }
 
-fn read_websocket_handshake_response(stream: &mut SocketStream) -> Result<Vec<u8>, String> {
+fn read_websocket_handshake_response(stream: &mut SocketStream, key: &str) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut data = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
@@ -253,6 +247,12 @@ fn read_websocket_handshake_response(stream: &mut SocketStream) -> Result<Vec<u8
                     "websocket upgrade rejected: {}",
                     status_line.trim()
                 ));
+            }
+            let accept = WebSocketParser::accept_key(key);
+            if !head.lines().filter_map(|line| line.split_once(':')).any(|(name, value)| {
+                name.eq_ignore_ascii_case("Sec-WebSocket-Accept") && value.trim() == accept
+            }) {
+                return Err("invalid Sec-WebSocket-Accept".into());
             }
             return Ok(data[end..].to_vec());
         }
@@ -274,28 +274,6 @@ fn read_websocket_handshake_response(stream: &mut SocketStream) -> Result<Vec<u8
             Err(err) => return Err(format!("failed to read websocket handshake: {err}")),
         }
     }
-}
-
-fn write_all_no_error(stream: &mut SocketStream, bytes: &[u8]) -> bool {
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        match stream.write(&bytes[offset..]) {
-            Ok(0) => return true,
-            Ok(n) => offset += n,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return true,
-        }
-    }
-    false
 }
 
 fn find_header_end(data: &[u8]) -> Option<usize> {

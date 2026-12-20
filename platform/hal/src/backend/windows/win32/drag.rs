@@ -26,10 +26,7 @@ use makepad_windows_sys::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON,
 use makepad_windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use makepad_windows_sys::Win32::UI::Shell::HDROP;
 use makepad_windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
-use makepad_windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
-    QS_ALLINPUT, WM_QUIT,
-};
+use makepad_windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostQuitMessage};
 use std::cell::{Cell, RefCell};
 
 type Items = Vec<(u32, String)>;
@@ -346,20 +343,9 @@ fn wait_pumping(items: Vec<(u32, String)>) -> bool {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        if unsafe { MsgWaitForMultipleObjectsEx(Some(&[event]), u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) } == WAIT_FAILED {
+        if !super::wait_and_dispatch(Some(&[event]), u32::MAX, &mut quit) {
             eprintln!("[hal-win32] drag out: the drop's wait could not dispatch: it waits without");
             break answered.recv().unwrap_or(false);
-        }
-        let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                quit = Some(msg.wParam.0 as i32);
-                continue;
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
         }
     };
     unsafe {

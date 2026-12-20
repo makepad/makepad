@@ -2,6 +2,7 @@
 //! and vulkan_linux.rs; no Cx objects or platform window handles enter this module.
 
 use super::super::log_enabled;
+use crate::types::HalSamplerDesc;
 use makepad_vulkan::{vk, Entry};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::CStr;
@@ -118,6 +119,10 @@ pub struct Device {
     /// The blend-free twins of draw samplers (`Device::unfiltered_sampler`), by the sampler
     /// they stand in for, made when a draw first needs one and destroyed with the device.
     unfiltered_samplers: Mutex<std::collections::HashMap<crate::spirv::SpirvSampler, vk::Sampler>>,
+    /// The samplers a draw names itself (`DrawExt::samplers`: a web page's sampler objects and
+    /// texture parameters), by description and whether it is the blend-free twin; made at the
+    /// first draw that needs one and destroyed with the device.
+    draw_samplers: Mutex<std::collections::HashMap<(HalSamplerDesc, bool), vk::Sampler>>,
 }
 
 /// The immutable sampler of a video texture slot: a linear clamp-to-edge one for an ordinary
@@ -287,6 +292,11 @@ impl Device {
         Ok(device)
     }
 
+    /// The queue family a logical device draws and presents with: the first that has graphics.
+    pub(crate) fn graphics_queue(queues: &[vk::QueueFamilyProperties]) -> Option<(usize, &vk::QueueFamilyProperties)> {
+        queues.iter().enumerate().find(|(_, q)| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+    }
+
     /// A logical device on `physical`; `None` when that GPU does not qualify.
     fn open(life: &Arc<InstanceLife>, physical: vk::PhysicalDevice, wanted_by: &Wanted) -> Result<Option<Arc<Self>>, String> {
         let instance = &life.0;
@@ -299,7 +309,7 @@ impl Device {
             return Ok(None);
         }
         let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let Some((family, queue)) = queues.iter().enumerate().find(|(_, q)| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS)) else {
+        let Some((family, queue)) = Self::graphics_queue(&queues) else {
             if log_enabled() { eprintln!("[hal-vulkan] skipping {name:?}: no graphics queue"); }
             return Ok(None);
         };
@@ -441,6 +451,10 @@ impl Device {
             .independent_blend(supported_features.independent_blend == vk::TRUE)
             .shader_storage_image_extended_formats(supported_features.shader_storage_image_extended_formats == vk::TRUE)
             .shader_int64(compute && supported_features.shader_int64 == vk::TRUE)
+            .fragment_stores_and_atomics(supported_features.fragment_stores_and_atomics == vk::TRUE)
+            .depth_clamp(supported_features.depth_clamp == vk::TRUE)
+            .sample_rate_shading(supported_features.sample_rate_shading == vk::TRUE)
+            .occlusion_query_precise(supported_features.occlusion_query_precise == vk::TRUE)
             .texture_compression_bc(supported_features.texture_compression_bc == vk::TRUE)
             .texture_compression_astc_ldr(supported_features.texture_compression_astc_ldr == vk::TRUE)
             // line fill: frame capture's wireframe view (`Draw::WIREFRAME`)
@@ -519,7 +533,7 @@ impl Device {
             #[cfg(target_os = "linux")]
             video_encode,
             pools: Default::default(), blocks: Default::default(), lost: AtomicBool::new(false), starved: AtomicBool::new(false), files_reported: AtomicBool::new(false), rebar_fallback_logged: AtomicBool::new(false), append_route_logged: AtomicBool::new(false), budget: Mutex::new(None),
-            ycbcr: has_ycbcr, video_samplers: Mutex::new(Default::default()), unfiltered_samplers: Mutex::new(Default::default()),
+            ycbcr: has_ycbcr, video_samplers: Mutex::new(Default::default()), unfiltered_samplers: Mutex::new(Default::default()), draw_samplers: Mutex::new(Default::default()),
             pipeline_cache, pipeline_cache_file, pipeline_cache_cold, pipelines_made: AtomicU32::new(0), pipeline_made_ns: AtomicU64::new(0),
         })))
     }
@@ -579,6 +593,17 @@ impl Device {
         let v = super::pipeline::sampler(self, s, true)?;
         eprintln!("[hal-vulkan] a texture whose format the device cannot filter is read through a blending sampler ({s:?}); it reads through a nearest twin");
         samplers.insert(*s, v);
+        Ok(v)
+    }
+
+    /// The sampler draw sampler `s` describes (`DrawExt::samplers`); `unfiltered`: its twin that
+    /// blends nothing, for a bound texture whose format the device cannot filter. Made once per
+    /// description.
+    pub fn draw_sampler(&self, s: HalSamplerDesc, unfiltered: bool) -> Result<vk::Sampler, String> {
+        let mut samplers = lock(&self.draw_samplers);
+        if let Some(v) = samplers.get(&(s, unfiltered)) { return Ok(*v); }
+        let v = super::pipeline::draw_sampler(self, &s, unfiltered)?;
+        samplers.insert((s, unfiltered), v);
         Ok(v)
     }
 
@@ -694,7 +719,7 @@ impl Device {
             #[cfg(target_os = "linux")]
             video_encode: None,
             pools: Default::default(), blocks: Default::default(), lost: AtomicBool::new(false), starved: AtomicBool::new(false), files_reported: AtomicBool::new(false), rebar_fallback_logged: AtomicBool::new(false), append_route_logged: AtomicBool::new(false), budget: Mutex::new(None),
-            ycbcr: false, video_samplers: Mutex::new(Default::default()), unfiltered_samplers: Mutex::new(Default::default()),
+            ycbcr: false, video_samplers: Mutex::new(Default::default()), unfiltered_samplers: Mutex::new(Default::default()), draw_samplers: Mutex::new(Default::default()),
             pipeline_cache, pipeline_cache_file, pipeline_cache_cold, pipelines_made: AtomicU32::new(0), pipeline_made_ns: AtomicU64::new(0) }))
     }
 }
@@ -709,6 +734,7 @@ impl Drop for Device {
                 if v.conversion != vk::SamplerYcbcrConversion::null() { self.raw.destroy_sampler_ycbcr_conversion(v.conversion, None); }
             }
             for (_, s) in lock(&self.unfiltered_samplers).drain() { self.raw.destroy_sampler(s, None); }
+            for (_, s) in lock(&self.draw_samplers).drain() { self.raw.destroy_sampler(s, None); }
             if self.pipeline_cache != vk::PipelineCache::null() { self.raw.destroy_pipeline_cache(self.pipeline_cache, None); }
             lock(&self.blocks).release(self);
             self.raw.destroy_device(None);
@@ -1193,9 +1219,23 @@ pub fn first_gpu_driver() -> Option<[u32; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::Worker;
+    use super::{vk, Device, Worker};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// A device draws and presents with one queue family, the one a display server is asked about.
+    #[test]
+    fn the_graphics_queue_is_the_first_family_with_graphics_and_a_queue() {
+        let family = |flags, count| vk::QueueFamilyProperties::default().queue_flags(flags).queue_count(count);
+        let queues = [
+            family(vk::QueueFlags::COMPUTE, 4),
+            family(vk::QueueFlags::GRAPHICS, 0),
+            family(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE, 2),
+            family(vk::QueueFlags::GRAPHICS, 1),
+        ];
+        assert_eq!(Device::graphics_queue(&queues).map(|(family, queue)| (family, queue.queue_count)), Some((2, 2)));
+        assert!(Device::graphics_queue(&queues[..2]).is_none());
+    }
 
     /// The end of the process stops a driver worker: every job queued before `stop` ran, its
     /// timed jobs ran early (closing), its thread is gone when `stop` returns, and a job pushed

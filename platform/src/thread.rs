@@ -28,6 +28,7 @@ use {
         event::{Event, Timer},
     },
     makepad_cpu_budget::BudgetHandle,
+    relax_attr::relax,
     std::{
         any::Any,
         collections::{HashMap, VecDeque},
@@ -807,16 +808,9 @@ fn map_spawn_io_error(error: std::io::Error) -> SpawnError {
 
 /// The machine's cores ([`makepad_cpu_budget::machine_cores`]: what the OS shows the process, or
 /// the machine its run was told, `MAKEPAD_MACHINE_CORES`, where a CPU quota at its start would
-/// size it for its whole life).
+/// size it for its whole life; on the web, what the page reported at `ToWasmInit`).
 pub fn available_parallelism() -> NonZeroUsize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        NonZeroUsize::new(makepad_cpu_budget::machine_cores()).unwrap_or(NonZeroUsize::new(1).unwrap())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        NonZeroUsize::new(WEB_PARALLELISM.load(Ordering::Acquire).max(1)).unwrap()
-    }
+    NonZeroUsize::new(makepad_cpu_budget::machine_cores()).unwrap_or(NonZeroUsize::new(1).unwrap())
 }
 
 pub fn worker_count(reserve_for_ui: usize, cap: usize) -> NonZeroUsize {
@@ -1074,14 +1068,6 @@ fn detect_machine_topology(logical: usize) -> MachineTopology {
 fn worker_count_from(parallelism: NonZeroUsize, reserve_for_ui: usize, cap: usize) -> NonZeroUsize {
     let available = parallelism.get().saturating_sub(reserve_for_ui).max(1);
     NonZeroUsize::new(available.min(cap.max(1))).unwrap()
-}
-
-#[cfg(target_arch = "wasm32")]
-static WEB_PARALLELISM: AtomicUsize = AtomicUsize::new(1);
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn set_web_available_parallelism(value: usize) {
-    WEB_PARALLELISM.store(value.max(1), Ordering::Release);
 }
 
 impl Cx {
@@ -2187,6 +2173,8 @@ impl PoolInner {
         Ok(())
     }
     /// Moves the job to `class` if it is still queued at a lower class.
+    // A worker can take the job before the first promotion reaches the queue.
+    #[relax(keep_reachable)]
     fn raise(&self, state: &mut PoolState, token: &CancellationToken, class: Class) -> bool {
         for from in class.budget() as usize + 1..state.queues.len() {
             if let Some(at) = state.queues[from].iter().position(|job| Arc::ptr_eq(&job.token.inner, &token.inner)) {
@@ -2270,6 +2258,8 @@ impl PoolInner {
     }
     /// Workers waiting for a permit look at the queues again ([`PoolInner::admit`]): `all`, or
     /// those whose class is below work that queues with no worker waiting for its class.
+    // An idle worker can take the job before the submitter reaches this path.
+    #[relax(keep_reachable)]
     fn wake_admitting(&self, all: bool) {
         let waiting = self.waiting.load(Ordering::SeqCst);
         let unclaimed = |h: usize| self.queued[h].load(Ordering::SeqCst) > 0 && waiting & (1 << h) == 0;
@@ -2685,13 +2675,15 @@ impl fmt::Debug for TaskPool {
 /// and the other classes `limit` of them. The reserve covers the difference. At one core
 /// there are none between, and one worker still waits for the permit, so that the lower class's
 /// next checkpoint yields it. Parked until Interactive work queues with no other worker idle,
-/// they cost nothing per frame.
+/// they cost nothing per frame. (The web keeps one of each: [`TaskPool::shared`].)
+#[cfg(not(target_arch = "wasm32"))]
 fn interactive_reserve(budget: &BudgetHandle) -> usize {
     budget.cores().saturating_sub(budget.limit()).max(1) as usize
 }
 /// Workers that take Interactive and Visible work. They give Visible a thread for each
 /// token Background leaves free, even when every general and spare worker is occupied.
 /// When the limits coincide, one worker asks for Visible so Background yields at a checkpoint.
+#[cfg(not(target_arch = "wasm32"))]
 fn visible_reserve(budget: &BudgetHandle) -> usize {
     (budget.limit() - budget.background_limit()).max(1) as usize
 }
@@ -2746,17 +2738,22 @@ impl TaskPool {
         }
         let budget = BudgetHandle::process();
         // (the budget's limit at its long-lived pools' cores, [`makepad_cpu_budget::pool_cores`]:
-        // a live test session's call charge, not its box, which its JIT keeps)
+        // a live test session's call charge, not its box, which its JIT keeps) and one spare per
+        // general worker
         #[cfg(not(target_arch = "wasm32"))]
-        let workers = (budget.pool_cores() as usize).saturating_sub(1).clamp(1, budget.limit() as usize);
+        let (general, spares, visible, interactive) = {
+            let general = (budget.pool_cores() as usize).saturating_sub(1).clamp(1, budget.limit() as usize);
+            (general, general, visible_reserve(&budget), interactive_reserve(&budget))
+        };
+        // On the web every worker is a Web Worker: a browser isolate and a 2 MiB wasm stack in
+        // the page's heap. So at most six general ones (all but the UI thread's core), two
+        // spares and one of each reserve: 10 on an 8-core desktop.
         #[cfg(target_arch = "wasm32")]
-        let workers = spawner
-            .available_parallelism()
-            .get()
-            .saturating_sub(1)
-            .clamp(3, 6);
-        // One spare per general worker on every platform (on wasm each is a web worker).
-        let pool = PoolInner::create_with(spawner, workers, workers, visible_reserve(&budget), interactive_reserve(&budget), budget)?;
+        let (general, spares, visible, interactive) = {
+            let general = spawner.available_parallelism().get().saturating_sub(1).clamp(1, 6);
+            (general, general.min(2), 1, 1)
+        };
+        let pool = PoolInner::create_with(spawner, general, spares, visible, interactive, budget)?;
         *global = Arc::downgrade(&pool.inner);
         #[cfg(not(target_arch = "wasm32"))]
         if crate::makepad_error_log::trace_enabled("pool.timeline") {

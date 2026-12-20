@@ -5,9 +5,9 @@
 use super::program::Attr;
 use super::render::{Event, Renderer, Then, Token};
 use super::sys::{self, GLenum, GLuint};
-use super::{BufObj, Composed, GlBackend, GlKey, PipeState, Tex, TexObj};
+use super::{BufObj, Composed, FboKey, GlBackend, PipeState, Tex, TexObj};
 use crate::backend::exec::{self, LentState};
-use crate::buffers::{id_at, read_ids, read_pairs, read_rects, CmdView};
+use crate::buffers::{id_at, pass_colors, read_ids, read_pairs, read_rects, CmdView};
 use crate::ledger::{Kind, Pool};
 use crate::session::{LentRef, Session, TextureObj, HOST};
 use crate::types::*;
@@ -31,15 +31,18 @@ pub(super) struct FrameJob {
 }
 
 pub(super) struct PassJob {
-    /// (texture key, layer) per colour slot, then depth; key 0 = none
-    pub attachments: [(GlKey, u32); 5],
+    /// key 0 = none
+    pub attachments: FboKey,
     /// Keeps the attachment keys live until the render thread finishes the frame.
-    pub _attachment_objs: [Option<Arc<TexObj>>; 5],
+    pub _attachment_objs: [Option<Arc<TexObj>>; MAX_COLOR_ATTACHMENTS + 1],
+    /// integer colour attachments (bit per slot), cleared by value; `sint_colors` the signed ones
     pub uint_colors: u32,
+    pub sint_colors: u32,
     pub depth_stencil: bool,
-    pub load: [u8; 5],
+    pub color_load: [u8; MAX_COLOR_ATTACHMENTS],
+    pub depth_load: u8,
     pub stencil_load: u8,
-    pub clear: [[f32; 4]; 4],
+    pub clear: [[f32; 4]; MAX_COLOR_ATTACHMENTS],
     pub clear_depth: f32,
     pub clear_stencil: u32,
     pub viewport: [i32; 4],
@@ -181,7 +184,9 @@ impl GlBackend {
         let overlap = [w.min(base.desc.w), h.min(base.desc.h)];
         self.queue.push(move |r| {
             if overlap != [w, h] {
-                let Ok(fbo) = r.framebuffer([(to, 0), (0, 0), (0, 0), (0, 0), (0, 0)]) else { return };
+                let mut key: FboKey = [(0, 0, 0); MAX_COLOR_ATTACHMENTS + 1];
+                key[0] = (to, 0, 0);
+                let Ok(fbo) = r.framebuffer(key) else { return };
                 let gl = &r.ctx.gl;
                 unsafe {
                     (gl.glBindFramebuffer)(sys::DRAW_FRAMEBUFFER, fbo);
@@ -333,9 +338,10 @@ impl GlBackend {
         let mut window = None;
         // whether the window renders into the image we keep for it from frame to frame
         let mut retained = false;
-        for (i, id) in pass.color.iter().enumerate().filter(|(_, id)| !id.is_none()) {
-            let tex = self.resolve(s, *id).ok_or("missing pass color texture")?;
-            if s.textures.get(s.id, *id).is_ok_and(|t| t.val.lent.is_some()) { return Err("cannot render into a lent texture".into()); }
+        let slots = pass_colors(view.arena, pass);
+        for (i, id) in slots.iter().map(|c| c.id).enumerate().filter(|(_, id)| !id.is_none()) {
+            let tex = self.resolve(s, id).ok_or("missing pass color texture")?;
+            if s.textures.get(s.id, id).is_ok_and(|t| t.val.lent.is_some()) { return Err("cannot render into a lent texture".into()); }
             s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
             colors.push((i, tex));
         }
@@ -361,26 +367,29 @@ impl GlBackend {
         if colors.is_empty() && depth.is_none() { return Err("pass has no attachments".into()); }
         for (i, color) in &colors {
             if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || format::is_block(color.desc.format)
-                || pass.layer[*i] >= color.desc.depth {
+                || slots[*i].layer >= color.desc.depth || u32::from(slots[*i].mip) >= color.desc.mips {
                 return Err(format!("invalid color attachment {i}: pass {size:?} target {}x{}", color.desc.w, color.desc.h));
             }
             if pick && !matches!(color.desc.format, format::RGBA8 | format::BGRA8) { return Err("pick targets require RGBA8/BGRA8".into()); }
         }
         if let Some(d) = &depth {
-            if !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 {
+            if !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || pass.depth_layer >= d.desc.depth
+                || u32::from(pass.depth_mip) >= d.desc.mips {
                 return Err("invalid depth attachment".into());
             }
             s.ledger.touch(Kind::Texture, pass.depth.index, pass.depth.gen, s.frame, now);
         }
-        let target_size = [colors.iter().map(|(_, c)| c.desc.w).chain(depth.iter().map(|d| d.desc.w)).min().unwrap(),
-            colors.iter().map(|(_, c)| c.desc.h).chain(depth.iter().map(|d| d.desc.h)).min().unwrap()];
+        // each attachment at its level's size
+        let sizes: Vec<[u32; 2]> = colors.iter().map(|(i, c)| c.desc.mip_size(u32::from(slots[*i].mip)))
+            .chain(depth.iter().map(|d| d.desc.mip_size(u32::from(pass.depth_mip)))).collect();
+        let target_size = [sizes.iter().map(|a| a[0]).min().unwrap(), sizes.iter().map(|a| a[1]).min().unwrap()];
         if size[0] > target_size[0] || size[1] > target_size[1] {
-            let id = pass.color.iter().copied().find(|id| !id.is_none()).unwrap_or(pass.depth);
+            let id = slots.iter().map(|c| c.id).find(|id| !id.is_none()).unwrap_or(pass.depth);
             exec::clamped_pass(s, if id.is_none() { target } else { id }, size, target_size, pass.dpi);
         }
         let base = { let (sid, id) = self.window_key(s.id, target); (sid, id.index) };
         // The kept image still holds the frame the pass's damage is measured from, so we only repaint the damage.
-        let partial = retained && !viewed && colors.len() == 1 && pass.load[0] == pass_load::CLEAR && (depth.is_none() || pass.load[4] != pass_load::LOAD)
+        let partial = retained && !viewed && colors.len() == 1 && slots[0].load == pass_load::CLEAR && (depth.is_none() || pass.load[4] != pass_load::LOAD)
             && pass.damage_since != 0 && pass.damage.len <= 32
             && self.damage_base.get(&base).is_some_and(|(image, frame)| *frame == pass.damage_since && image.as_ptr() == Arc::as_ptr(&colors[0].1));
         // the damaged rects inside the target, an empty one kept in its place since the draws' masks count them
@@ -428,23 +437,25 @@ impl GlBackend {
         if retained {
             if s.stats.skipped_draws == skipped_before { self.damage_base.insert(base, (Arc::downgrade(&colors[0].1), s.frame)); } else { self.damage_base.remove(&base); }
         }
-        let mips = if pick { Vec::new() } else { colors.iter().filter(|(i, c)| pass.color_mip[*i] == 0 && c.desc.mips > 1).map(|(_, c)| c.clone()).collect() };
-        let mut attachments = [(0, 0); 5];
-        let mut attachment_objs = [const { None }; 5];
-        let mut uint_colors = 0;
+        let mips = if pick { Vec::new() } else { colors.iter().filter(|(i, c)| slots[*i].mip == 0 && c.desc.auto_mips()).map(|(_, c)| c.clone()).collect() };
+        let mut attachments = [(0, 0, 0); MAX_COLOR_ATTACHMENTS + 1];
+        let mut attachment_objs = [const { None }; MAX_COLOR_ATTACHMENTS + 1];
+        let (mut uint_colors, mut sint_colors) = (0, 0);
         for (i, c) in colors {
-            attachments[i] = (c.key, pass.layer[i]);
-            if matches!(c.desc.format, format::R32UINT | format::RGBA32UINT) { uint_colors |= 1 << i; }
+            attachments[i] = (c.key, slots[i].layer, u32::from(slots[i].mip));
+            if format::is_integer(c.desc.format) { uint_colors |= 1 << i; }
+            if format::is_sint(c.desc.format) { sint_colors |= 1 << i; }
             attachment_objs[i] = Some(c);
         }
-        let depth_stencil = depth.as_ref().is_some_and(|d| d.desc.format == format::DEPTH24_STENCIL8);
-        if let Some(d) = &depth { attachments[4] = (d.key, 0); }
-        attachment_objs[4] = depth;
+        let depth_stencil = depth.as_ref().is_some_and(|d| format::has_stencil(d.desc.format));
+        if let Some(d) = &depth { attachments[MAX_COLOR_ATTACHMENTS] = (d.key, pass.depth_layer, u32::from(pass.depth_mip)); }
+        attachment_objs[MAX_COLOR_ATTACHMENTS] = depth;
         if hosted {
             self.win.insert(s.id, target.index, Tex { gen: target.gen, obj: window.as_ref().unwrap().clone() });
         }
-        Ok((PassJob { attachments, _attachment_objs: attachment_objs, uint_colors, depth_stencil,
-            load: pass.load, stencil_load: pass.effective_stencil_load(), clear: pass.clear, clear_depth: pass.clear_depth, clear_stencil: pass.clear_stencil,
+        Ok((PassJob { attachments, _attachment_objs: attachment_objs, uint_colors, sint_colors, depth_stencil,
+            color_load: slots.map(|c| c.load), depth_load: pass.load[4], stencil_load: pass.effective_stencil_load(), clear: slots.map(|c| c.clear),
+            clear_depth: pass.clear_depth, clear_stencil: pass.clear_stencil,
             viewport: [v[0] as i32, v[1] as i32, v[2].round() as i32, v[3].round() as i32],
             views: if viewed { pviews.iter().map(|pv| { let r = pv.rect; [r[0] as i32, r[1] as i32, r[2].round() as i32, r[3].round() as i32] }).collect() } else { Vec::new() },
             mips, draws: prepared, damage }, window))
@@ -653,9 +664,9 @@ unsafe fn pointer(gl: &sys::Gl, a: &Attr, stride: i32, offset: usize) {
     }
 }
 
-fn draw_buffer_list(mask: u32) -> ([GLenum; 4], i32) {
+fn draw_buffer_list(mask: u32) -> ([GLenum; MAX_COLOR_ATTACHMENTS], i32) {
     let n = 32 - mask.leading_zeros();
-    let mut list = [sys::NONE; 4];
+    let mut list = [sys::NONE; MAX_COLOR_ATTACHMENTS];
     for (i, slot) in list.iter_mut().enumerate().take(n as usize) {
         if mask & (1 << i) != 0 { *slot = sys::COLOR_ATTACHMENT0 + i as u32; }
     }
@@ -691,7 +702,7 @@ impl Renderer {
                 Ok(shown) => {
                     window = shown;
                     #[cfg(target_os = "android")]
-                    { self.presented |= shown; }
+                    if shown && !std::mem::replace(&mut self.presented, true) { self.release_held(); }
                 }
                 Err(e) => { eprintln!("[hal-gl] present: {e}"); window = false; }
             }
@@ -707,7 +718,7 @@ impl Renderer {
     fn run_pass(&mut self, p: &PassJob) -> Result<(), String> {
         let fbo = self.framebuffer(p.attachments)?;
         let gl = &self.ctx.gl;
-        let attached = (0..4).filter(|i| p.attachments[*i].0 != 0).fold(0u32, |m, i| m | 1 << i);
+        let attached = (0..MAX_COLOR_ATTACHMENTS).filter(|i| p.attachments[*i].0 != 0).fold(0u32, |m, i| m | 1 << i);
         unsafe {
             (gl.glBindFramebuffer)(sys::FRAMEBUFFER, fbo);
             let (list, n) = draw_buffer_list(attached);
@@ -715,19 +726,22 @@ impl Renderer {
             (gl.glDisable)(sys::SCISSOR_TEST);
             (gl.glColorMask)(1, 1, 1, 1);
             (gl.glDepthMask)(sys::TRUE);
-            let depth = p.attachments[4].0 != 0;
+            let depth = p.attachments[MAX_COLOR_ATTACHMENTS].0 != 0;
             let clear = || {
-                for i in 0..4 {
-                    if attached & (1 << i) == 0 || p.load[i] != pass_load::CLEAR { continue; }
-                    if p.uint_colors & (1 << i) != 0 {
-                        let v = p.clear[i].map(|f| f as u32);
+                for i in 0..MAX_COLOR_ATTACHMENTS {
+                    if attached & (1 << i) == 0 || p.color_load[i] != pass_load::CLEAR { continue; }
+                    if p.sint_colors & (1 << i) != 0 {
+                        let v = p.clear[i].map(|f| f.to_bits() as i32);
+                        (gl.glClearBufferiv)(sys::COLOR, i as i32, v.as_ptr());
+                    } else if p.uint_colors & (1 << i) != 0 {
+                        let v = p.clear[i].map(f32::to_bits);
                         (gl.glClearBufferuiv)(sys::COLOR, i as i32, v.as_ptr());
                     } else {
                         (gl.glClearBufferfv)(sys::COLOR, i as i32, p.clear[i].as_ptr());
                     }
                 }
                 if depth {
-                    let clear_d = p.load[4] == pass_load::CLEAR;
+                    let clear_d = p.depth_load == pass_load::CLEAR;
                     let clear_s = p.depth_stencil && p.stencil_load == pass_load::CLEAR;
                     if clear_d && clear_s {
                         (gl.glStencilMaskSeparate)(sys::FRONT, 0xff);
@@ -836,15 +850,35 @@ impl Renderer {
                 bound.draw_buffers = Some(d.draw_buffers);
             }
             if let Some(rs) = d.render_state {
-                let cm = rs.color_write_mask[0];
-                (gl.glColorMask)((cm & 1 != 0) as u8, (cm & 2 != 0) as u8, (cm & 4 != 0) as u8, (cm & 8 != 0) as u8);
-                if rs.blend_enable[0] != 0 {
-                    let [sc, dc, oc, sa, da, oa] = rs.blend_params[0];
-                    (gl.glEnable)(sys::BLEND);
-                    (gl.glBlendFuncSeparate)(gl_bf(sc), gl_bf(dc), gl_bf(sa), gl_bf(da));
-                    (gl.glBlendEquationSeparate)(gl_bop(oc), gl_bop(oa));
-                } else {
-                    (gl.glDisable)(sys::BLEND);
+                // attachment 0's state for every draw buffer, else each its own where they differ
+                let own = |i: usize| rs.color_write_mask[i] != rs.color_write_mask[0] || rs.blend_enable[i] != rs.blend_enable[0]
+                    || (rs.blend_enable[i] != 0 && rs.blend_params[i] != rs.blend_params[0]);
+                let differs = (1..MAX_COLOR_ATTACHMENTS).any(|i| d.draw_buffers & (1 << i) != 0 && own(i));
+                match gl.indexed.as_ref().filter(|_| differs && self.caps.indexed_blend) {
+                    Some(ix) => for i in (0..MAX_COLOR_ATTACHMENTS).filter(|i| d.draw_buffers & (1 << i) != 0) {
+                        let (cm, b) = (rs.color_write_mask[i], i as u32);
+                        (ix.glColorMaski)(b, (cm & 1 != 0) as u8, (cm & 2 != 0) as u8, (cm & 4 != 0) as u8, (cm & 8 != 0) as u8);
+                        if rs.blend_enable[i] != 0 {
+                            let [sc, dc, oc, sa, da, oa] = rs.blend_params[i];
+                            (ix.glEnablei)(sys::BLEND, b);
+                            (ix.glBlendFuncSeparatei)(b, gl_bf(sc), gl_bf(dc), gl_bf(sa), gl_bf(da));
+                            (ix.glBlendEquationSeparatei)(b, gl_bop(oc), gl_bop(oa));
+                        } else {
+                            (ix.glDisablei)(sys::BLEND, b);
+                        }
+                    },
+                    None => {
+                        let cm = rs.color_write_mask[0];
+                        (gl.glColorMask)((cm & 1 != 0) as u8, (cm & 2 != 0) as u8, (cm & 4 != 0) as u8, (cm & 8 != 0) as u8);
+                        if rs.blend_enable[0] != 0 {
+                            let [sc, dc, oc, sa, da, oa] = rs.blend_params[0];
+                            (gl.glEnable)(sys::BLEND);
+                            (gl.glBlendFuncSeparate)(gl_bf(sc), gl_bf(dc), gl_bf(sa), gl_bf(da));
+                            (gl.glBlendEquationSeparate)(gl_bop(oc), gl_bop(oa));
+                        } else {
+                            (gl.glDisable)(sys::BLEND);
+                        }
+                    }
                 }
                 if let Some(e) = d.ext.filter(|e| e.flags & draw_ext_flags::HAS_BLEND_COLOR != 0) {
                     (gl.glBlendColor)(e.blend_color[0], e.blend_color[1], e.blend_color[2], e.blend_color[3]);

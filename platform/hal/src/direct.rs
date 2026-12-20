@@ -13,7 +13,7 @@
 //! Outside the direct Vulkan backend (Wayland/X11 builds, hosted children)
 //! the snapshot is empty with `direct == false`.
 
-/// One DRM connector as the renderer currently sees it.
+/// One connector as the renderer currently sees it.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LinuxDisplayOutput {
     /// The sysfs connector name, e.g. `card1-DP-2` or `card0-eDP-1`.
@@ -54,10 +54,9 @@ pub struct LinuxDisplayOutput {
     /// (`MAKEPAD_DRM_MODES` / `linux_set_display_mode`), if any, regardless
     /// of whether the connector has started yet.
     pub mode_override: Option<String>,
-    /// The basename of `canonicalize(/sys/class/drm/<card>/device)`: the
-    /// card's PCI address, for joining this screen to a host's own GPU
-    /// list by a key that survives card renumbering. `None` when the
-    /// sysfs link cannot be resolved.
+    /// Stable bus token for saved profiles. On DRM this is the PCI address from
+    /// the card's device link. SoC and virtual backends use a whitespace-free
+    /// identifier such as `soc:display` or `virtio:gpu0`. None if unavailable.
     pub pci: Option<String>,
 }
 
@@ -87,7 +86,7 @@ pub struct LinuxDisplayScreen {
 /// Everything the renderer knows about connected displays.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LinuxDisplaySnapshot {
-    /// `true` only while the direct Vulkan backend owns the displays.
+    /// `true` while a direct backend owns the displays.
     pub direct: bool,
     /// Outputs in default order: built-in panels first, then by name.
     pub outputs: Vec<LinuxDisplayOutput>,
@@ -118,6 +117,32 @@ impl LinuxDisplaySnapshot {
     pub fn main_screen(&self) -> Option<&LinuxDisplayScreen> {
         self.screens.iter().find(|s| s.primary)
     }
+}
+
+/// One screen per active output in backend order, primary first. A virtual
+/// desktop owns the only screen, even when panels mirror its image.
+pub fn single_screen_snapshot(mut outputs: Vec<LinuxDisplayOutput>, virtual_display: Option<VirtualDisplay>) -> LinuxDisplaySnapshot {
+    if let Some(v) = virtual_display {
+        outputs.retain(|o| o.name != VIRTUAL_OUTPUT);
+        let mode = (v.width, v.height, v.refresh_hz());
+        outputs.insert(0, LinuxDisplayOutput {
+            name: VIRTUAL_OUTPUT.into(), width: v.width, height: v.height, refresh_hz: mode.2,
+            active: true, status: "active (virtual)".into(), modes: vec![mode], ..Default::default()
+        });
+    }
+    let mut screens = Vec::new();
+    let mut x = 0u32;
+    for o in &outputs {
+        if !o.active || o.width == 0 || o.height == 0 || (virtual_display.is_some() && o.name != VIRTUAL_OUTPUT) {
+            continue;
+        }
+        screens.push(LinuxDisplayScreen {
+            name: o.name.clone(), outputs: vec![o.name.clone()], optimise_for: o.name.clone(),
+            x, y: 0, width: o.width, height: o.height, primary: screens.is_empty(),
+        });
+        x = x.saturating_add(o.width);
+    }
+    LinuxDisplaySnapshot { direct: true, outputs, screens, virtual_display, ..Default::default() }
 }
 
 /// The output row name of the virtual display.
@@ -375,6 +400,10 @@ pub const POINTER_SPEED_DEFAULT: u32 = 100;
 /// the direct backend passes it through and never applies natural scrolling to it.
 pub const DESK_LINK_INPUT_VENDOR: u16 = 0x4d50;
 pub const DESK_LINK_POINTER_PRODUCT: u16 = 1;
+/// The Desk Link pointer's relative motion (REL_X / REL_Y: the viewer's motion while the
+/// desktop holds its pointer captured) counts this many a point, and is passed through
+/// unscaled: the viewer's OS applied its own speed and acceleration already.
+pub const DESK_LINK_REL_PER_POINT: i32 = 16;
 
 /// Owned arguments for a display request, also retained by Cx until its reply.
 #[derive(Clone, Debug)]
@@ -397,7 +426,7 @@ impl DisplayCommand {
         if let Self::Mode { mode: Some(mode), .. } = self {
             let mode = mode.trim();
             if !mode.is_empty() && !mode_string_is_valid(mode) {
-                return Err(format!("{mode:?} is not a display mode: use WxH, WxH@Hz or WxH-Hz with digits only"));
+                return Err(format!("{mode:?} is not a display mode: use WxH, WxH@Hz or WxH-Hz"));
             }
         }
         Ok(())
@@ -415,20 +444,47 @@ impl DisplayCommand {
     }
 }
 
-/// `WxH`, `WxH@Hz` or `WxH-Hz`, digits only: the forms `MAKEPAD_DRM_MODE(S)` take.
-pub fn mode_string_is_valid(mode: &str) -> bool {
+/// Parse `WxH`, `WxH@Hz` or the legacy `WxH-Hz`. Decimal rates select the
+/// nearest nominal Hz, just like the mode menu.
+pub fn parse_mode_string(mode: &str) -> Option<(u32, u32, Option<u32>)> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit());
-    let resolution = match mode.split_once('@').or_else(|| mode.split_once('-')) {
-        Some((resolution, rate)) => {
-            if !digits(rate) { return false; }
-            resolution
+    let number = |s: &str| digits(s).then(|| s.parse::<u32>().ok()).flatten().filter(|&n| n != 0);
+    let (size, hz) = match mode.split_once(['@', '-']) {
+        Some((size, rate)) => {
+            let hz = if let Some((whole, fraction)) = rate.split_once('.') {
+                if !digits(fraction) { return None; }
+                number(whole)?.checked_add(u32::from(fraction.as_bytes()[0] >= b'5'))?
+            } else {
+                number(rate)?
+            };
+            (size, Some(hz))
         }
-        None => mode,
+        None => (mode, None),
     };
-    match resolution.split_once('x') {
-        Some((width, height)) => digits(width) && digits(height),
-        None => false,
-    }
+    let (w, h) = size.split_once('x')?;
+    Some((number(w)?, number(h)?, hz))
+}
+
+pub fn mode_string_is_valid(mode: &str) -> bool {
+    parse_mode_string(mode).is_some()
+}
+
+/// One entry per size and nominal refresh, keeping the faster fractional
+/// variant. Equal-area sizes stay together even when their rates interleave.
+pub fn normalize_modes(modes: impl IntoIterator<Item = (u32, u32, f64)>) -> Vec<(u32, u32, f64)> {
+    let mut modes: Vec<_> = modes.into_iter().filter(|&(w, h, hz)| w != 0 && h != 0 && hz.is_finite() && hz > 0.0).collect();
+    let size = |&(w, h, _): &(u32, u32, f64)| (u64::from(w) * u64::from(h), w);
+    modes.sort_unstable_by(|a, b| size(b).cmp(&size(a)).then_with(|| b.2.total_cmp(&a.2)));
+    modes.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2.round() == b.2.round());
+    modes
+}
+
+/// Closest advertised rate at this size, or the fastest when no rate was requested.
+pub fn match_mode_rate(modes: &[(u32, u32, f64)], width: u32, height: u32, target_hz: Option<u32>) -> Option<f64> {
+    let distance = |hz: f64| target_hz.map_or(0.0, |target| (hz - f64::from(target)).abs());
+    modes.iter().filter_map(|&(w, h, hz)| {
+        (w == width && h == height && hz.is_finite() && hz > 0.0 && distance(hz) <= 1.5).then_some(hz)
+    }).min_by(|&a, &b| distance(a).total_cmp(&distance(b)).then_with(|| b.total_cmp(&a)))
 }
 
 /// Inventory payload plus the screens in desktop points, left to right.
@@ -533,6 +589,49 @@ impl DisplayInventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_requests_and_advertised_rates_share_nominal_hz() {
+        assert_eq!(parse_mode_string("1920x1080"), Some((1920, 1080, None)));
+        assert_eq!(parse_mode_string("1920x1080-120"), Some((1920, 1080, Some(120))));
+        assert_eq!(parse_mode_string("3440x1440@59.94"), Some((3440, 1440, Some(60))));
+        assert_eq!(parse_mode_string("3440x1440@240.084"), Some((3440, 1440, Some(240))));
+        for bad in ["", "0x1", "1x0", "1x2@", "1x2@0", "1x2@60.", "1x2@.1", "1x2@+60", "1x2@6e1",
+            "1x2@60@60", "1x2@60.0x", "1x2 -60", "1x2@NaN", "4294967296x2", "1x2@4294967295.5"] {
+            assert!(!mode_string_is_valid(bad), "{bad}");
+        }
+        let modes = normalize_modes([
+            (1920, 1080, 120.0), (3840, 2160, 59.94), (3840, 2160, 239.96), (3840, 2160, 60.0),
+            (1080, 1920, 144.0), (1920, 1080, 60.0), (0, 1, 120.0), (1, 0, 60.0),
+            (1, 2, f64::INFINITY), (1, 2, f64::NAN), (1, 2, 0.0), (1, 2, -60.0),
+        ]);
+        assert_eq!(modes, [(3840, 2160, 239.96), (3840, 2160, 60.0), (1920, 1080, 120.0), (1920, 1080, 60.0), (1080, 1920, 144.0)]);
+        assert_eq!(match_mode_rate(&modes, 3840, 2160, Some(240)), Some(239.96));
+        assert_eq!(match_mode_rate(&modes, 1920, 1080, None), Some(120.0));
+        assert_eq!(match_mode_rate(&modes, 1920, 1080, Some(144)), None);
+    }
+
+    #[test]
+    fn active_outputs_extend_the_desktop_until_a_virtual_screen_takes_over() {
+        let active = |name: &str, width, height| LinuxDisplayOutput {
+            name: name.into(), active: true, width, height, refresh_hz: 60.0, ..Default::default()
+        };
+        let outputs = vec![LinuxDisplayOutput::default(), active("DSI-1", 1024, 600), active("HDMI-A-1", 1920, 1080)];
+        let snapshot = single_screen_snapshot(outputs, None);
+        assert!(snapshot.direct);
+        assert_eq!(snapshot.screens.len(), 2);
+        assert_eq!(snapshot.main_screen().unwrap().name, "DSI-1");
+        let other = snapshot.screen_of("HDMI-A-1").unwrap();
+        assert_eq!((other.x, other.y, other.width, other.primary), (1024, 0, 1920, false));
+        assert_eq!(DisplayInventory::read(&snapshot.pack(1.0)).unwrap().snapshot, snapshot);
+        let v = VirtualDisplay::parse("3840x2160@59.94", "mirror").unwrap();
+        let snapshot = single_screen_snapshot(snapshot.outputs, Some(v));
+        assert_eq!(snapshot.screens.len(), 1);
+        assert_eq!(snapshot.main_screen().unwrap().name, VIRTUAL_OUTPUT);
+        assert_eq!(snapshot.output(VIRTUAL_OUTPUT).unwrap().refresh_hz, 59.94);
+        assert!(single_screen_snapshot(Vec::new(), None).main_screen().is_none());
+    }
+
     #[test]
     fn an_inventory_round_trips_with_screens_mirrors_errors_and_modes() {
         let output = |name: &str, monitor: &str, w: u32, h: u32| LinuxDisplayOutput {

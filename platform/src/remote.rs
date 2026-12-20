@@ -1920,7 +1920,7 @@ mod imp {
             cx.handle_script_timer(&event);
             cx.call_event_handler(&crate::event::Event::Timer(event));
         }
-        if !cx.new_next_frames.is_empty() {
+        if cx.has_pending_next_frames() {
             cx.app_clock.dispatching_frame = true;
             cx.call_next_frame_event(time);
             cx.app_clock.dispatching_frame = false;
@@ -2072,7 +2072,7 @@ mod imp {
     /// `/settled`: why the app would still change if time moved on.
     fn settled_json(cx: &Cx) -> String {
         let mut reasons = Vec::new();
-        if !cx.new_next_frames.is_empty() {
+        if cx.has_pending_next_frames() {
             reasons.push("next_frame");
         }
         if cx.need_redrawing() {
@@ -2597,6 +2597,9 @@ mod imp {
                             let native = cx.windows[window_id]
                                 .layout_vec2d_to_native_points(dvec2(x, y));
                             match kind {
+                                MouseKind::Move if dx != 0.0 || dy != 0.0 => StudioToApp::MouseMoveRelative {
+                                    motion: RemoteMouseMove { time, x: native.x, y: native.y, modifiers: mods }, dx, dy,
+                                },
                                 MouseKind::Move => StudioToApp::MouseMove(RemoteMouseMove {
                                     time,
                                     x: native.x,

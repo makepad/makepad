@@ -2,7 +2,7 @@
 //! Android, the realtime sibling of `hevc` (single stills). H.264 (or H.265), NV12 pictures in
 //! through ByteBuffers (COLOR_FormatYUV420SemiPlanar, at the stride and slice height the codec's
 //! input format names), Annex-B access units out with the codec's config bytes (SPS/PPS, VPS for
-//! H.265) in front of every key frame, as the Desk Link wire wants (apps/desklink/PROTOCOL.md
+//! H.265) in front of every key frame, as the Desk Link wire wants (apps/apps/desklink/PROTOCOL.md
 //! "Video").
 //!
 //! Low latency: priority 0 (realtime), `low-latency` 1, no B-frames, key frames only on request

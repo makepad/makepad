@@ -78,8 +78,8 @@ function browser(navigator = {}, {renderstack = false, a11y = true} = {}) {
     const app = Object.assign(Object.create(WasmWebBrowser.prototype), {
         canvas, handlers: {}, touch_starts: new Map(), key_focus_takes_text: false,
         use_renderstack_keyboard: renderstack,
-        msg_class: {a11y: {states: {editable: 1n}, actions: {replace_text: 1, focus: 2, set_text_selection: 4},
-            roles: {1: "textbox"}, roleNames: {1: "text_area"}, encodeAction: (...action) => action}},
+        msg_class: {a11y: {states: {editable: 1n}, actions: {replace_text: 1, focus: 2, set_text_selection: 4, press: 8},
+            roles: {1: "textbox", 2: "button"}, roleNames: {1: "text_area"}, encodeAction: (...action) => action}},
         to_wasm: new Proxy({}, {get: (_, type) => args => messages.push([type, args])}),
         do_wasm_pump() { this.onPump?.(messages.at(-1)?.[0]); },
         resume_audio_from_gesture() {},
@@ -573,6 +573,43 @@ test("desktop_a11y_keyboard_path_is_unchanged", () => {
     update(0n);
     app.FromWasmShowTextIME({x: 4, y: 8});
     assert.deepEqual([ime.style.left, ime.style.top], ["24px", "38px"], "the IME textarea follows the caret");
+});
+
+// Enter and Space activate the focused control. On a node that is no control (a window, a
+// container) and on any node while the pointer is locked (a game's jump) they are the app's keys.
+test("enter_and_space_activate_a_control_and_otherwise_reach_the_app", () => {
+    const {app, doc, canvas, messages} = browser();
+    const mirror = (id, role, actions) => {
+        const node = {id, role, states: 0n, actions, bounds: {x: 0, y: 0, w: 70, h: 40}, children: [], relations: []};
+        app.a11y.nodes.set(id, node);
+        return app.a11y.layer.appendChild(app.a11y.create(node));
+    };
+    const button = mirror(5n, 2, 8), window_root = mirror(6n, 0, 0);
+    assert.equal(button.tagName, "BUTTON");
+    const type = (el, key, keyCode) => {
+        messages.length = 0;
+        const prevented = fire(el, "keydown", {key, keyCode}).defaultPrevented;
+        fire(el, "keyup", {key, keyCode});
+        return {prevented, sent: messages.map(([type, args]) => type === "ToWasmA11yAction"
+            ? [type, args.bytes[1], args.bytes[2]] : [type, args.key.key_code])};
+    };
+    for (const [key, code] of [[" ", 32], ["Enter", 13]]) {
+        const keys = [["ToWasmKeyDown", code], ["ToWasmKeyUp", code]];
+        assert.deepEqual(type(button, key, code), {prevented: true, sent: [["ToWasmA11yAction", 5n, 8]]},
+            `${JSON.stringify(key)} presses a button, once`);
+        assert.deepEqual(type(window_root, key, code).sent, keys, `${JSON.stringify(key)} on a window reaches the app`);
+        doc.pointerLockElement = canvas;
+        assert.deepEqual(type(button, key, code).sent, keys, `${JSON.stringify(key)} under a pointer lock reaches the app`);
+        assert.deepEqual(type(window_root, key, code).sent, keys);
+        doc.pointerLockElement = null;
+    }
+    // A key that went down to the app comes up there, also when the lock ended between.
+    doc.pointerLockElement = canvas;
+    messages.length = 0;
+    fire(button, "keydown", {key: " ", keyCode: 32});
+    doc.pointerLockElement = null;
+    fire(button, "keyup", {key: " ", keyCode: 32});
+    assert.deepEqual(messages.map(([type, args]) => [type, args.key?.key_code]), [["ToWasmKeyDown", 32], ["ToWasmKeyUp", 32]]);
 });
 
 test("renderstack_keyboard_detection_by_pointer_platform_and_page_override", () => {

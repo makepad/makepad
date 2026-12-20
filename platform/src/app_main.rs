@@ -31,10 +31,11 @@ pub fn attach_parent_console() {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! android_jni_entry {
-    ($app:path) => {
+    ($app:path, $init_process:expr) => {
         #[no_mangle]
         pub unsafe extern "system" fn JNI_OnLoad(vm: *mut std::ffi::c_void, _reserved: *mut std::ffi::c_void) -> i32 {
-            $crate::android_on_load(vm, $app)
+            // SAFETY: ART calls JNI_OnLoad once per process with its JavaVM, as `android_on_load` asks
+            $crate::android_on_load(vm, $app, $init_process)
         }
     };
 }
@@ -43,7 +44,7 @@ macro_rules! android_jni_entry {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! android_jni_entry {
-    ($app:path) => {};
+    ($app:path, $init_process:expr) => {};
 }
 
 /// The process entry of a native app. Under the HAL on macOS/iOS/tvOS/Linux/Windows the HAL owns the
@@ -51,13 +52,17 @@ macro_rules! android_jni_entry {
 /// returns); the app, with its `Cx`, runs on its own thread. Elsewhere the app runs right here.
 /// JNI_OnLoad of a standalone Android app (its libmakepad.so is the app, natively compiled):
 /// the HAL shell registers its natives and runs `app` on its own thread once the Activity exists.
+/// The first component the system starts (the Activity, or a background receiver, job or
+/// intent activity) runs `init_process` ([`AppMain::init_process`]) before anything else.
 /// `app_main!` exports it; a packed app under makepad run never gets here (the host owns JNI).
 /// # Safety
 /// Called by ART with its JavaVM, once per process.
 #[cfg(all(target_os = "android", not(relax)))]
 #[doc(hidden)]
-pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn()) -> i32 {
+pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn(), init_process: fn()) -> i32 {
+    use crate::os::hal::android_background;
     makepad_android_state::jni_on_load(vm);
+    set_init_process(init_process);
     unsafe fn activity_ready(activity: makepad_jni_sys::jobject) {
         // The setter is handed out only once, and each later Activity needs it too.
         static SET_ACTIVITY: std::sync::OnceLock<Option<unsafe fn(makepad_jni_sys::jobject)>> = std::sync::OnceLock::new();
@@ -65,7 +70,22 @@ pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn()) -> i32 {
             set(activity);
         }
     }
-    makepad_hal::android::standalone::on_load(vm, app, activity_ready)
+    // SAFETY: ART's JavaVM, once per process (this fn's contract); `process_start` gets what
+    // `MakepadNative.onProcessStart` gets: the calling thread's `env` and the application Context
+    let loaded = makepad_hal::android::standalone::on_load(vm, app, activity_ready, android_background::process_start);
+    if loaded == makepad_jni_sys::JNI_ERR {
+        return loaded;
+    }
+    // the background components' natives: an APK that declares none loses nothing without them
+    // SAFETY: `vm` is ART's live JavaVM, and `env` this (JNI_OnLoad's) thread's environment
+    let vm = vm as *mut makepad_jni_sys::JavaVM;
+    let mut env: *mut makepad_jni_sys::JNIEnv = std::ptr::null_mut();
+    if ((**vm).GetEnv.unwrap())(vm, &mut env as *mut _ as _, makepad_jni_sys::JNI_VERSION_1_6) == 0 {
+        if let Err(error) = android_background::register_natives(env) {
+            crate::error!("Android background components: {error}");
+        }
+    }
+    loaded
 }
 
 /// `app` is the whole of the app's main: it creates its `Cx` itself.
@@ -97,6 +117,9 @@ pub fn run_app(app: fn()) {
                 makepad_hal::stop_main_loop();
             }
         }
+        // UIKit's launch is where an iOS app sets itself up for the launch (its notification delegate)
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        makepad_hal::set_will_finish_launching(run_init_process);
         makepad_hal::expect_main_loop();
         let thread = std::thread::Builder::new()
             .name("makepad-app".into())
@@ -167,6 +190,35 @@ pub fn set_menu_bar_app(on: bool) {
     makepad_hal::set_menu_bar_app(on);
     #[cfg(not(all(target_os = "macos", not(relax))))]
     let _ = on;
+}
+
+/// Which asks for the remote-control endpoint an app honours ([`AppMain::remote_endpoint`]).
+/// Each policy only narrows the one rule of `makepad_remote::ask`; none opens an endpoint that
+/// rule leaves off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteEndpoint {
+    /// Every ask: an agent's (`--remote`, `MAKEPAD_REMOTE=1`) and, on a developer computer, an
+    /// ordinary launch's (`MAKEPAD_REMOTE=local` or the per-user setting).
+    #[default]
+    AsAsked,
+    /// An agent's ask only: `MAKEPAD_REMOTE=local` and the per-user setting open nothing, so
+    /// the person's other processes cannot reach the app on a developer computer.
+    AgentOnly,
+    /// No ask at all: the app never opens the endpoint, not even for `--remote`.
+    Never,
+}
+
+static REMOTE_ENDPOINT: std::sync::OnceLock<RemoteEndpoint> = std::sync::OnceLock::new();
+
+/// `app_main!` records [`AppMain::remote_endpoint`] here before anything reads the remote
+/// request; the first record holds.
+pub fn set_remote_endpoint(endpoint: RemoteEndpoint) {
+    let _ = REMOTE_ENDPOINT.set(endpoint);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remote_endpoint() -> RemoteEndpoint {
+    REMOTE_ENDPOINT.get().copied().unwrap_or_default()
 }
 
 /// This process is a window manager: it never becomes a client of another one.
@@ -407,6 +459,28 @@ mod tests {
             format!("http://127.0.0.1:8001/app?crate=makepad-example-xr&{wire}")
         );
     }
+
+    /// `AppMain::init_process` runs once per process: not before `app_main!` recorded it, only
+    /// the first recorded one, and a panic in it is caught so the process goes on.
+    #[test]
+    fn init_process_runs_once_and_survives_a_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        fn init_process() {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            panic!("init_process panics in this test");
+        }
+        fn later_init_process() {
+            RUNS.fetch_add(100, Ordering::SeqCst);
+        }
+        run_init_process();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 0, "nothing recorded yet");
+        set_init_process(init_process);
+        set_init_process(later_init_process);
+        run_init_process();
+        run_init_process();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    }
 }
 
 pub trait AppMain {
@@ -427,6 +501,16 @@ pub trait AppMain {
         Self: Sized,
     {
         None
+    }
+
+    /// Which asks for the remote-control endpoint the app honours. The default honours every
+    /// ask; an app holding the person's data may refuse the developer computer's per-user
+    /// setting ([`RemoteEndpoint::AgentOnly`]) or every ask ([`RemoteEndpoint::Never`]).
+    fn remote_endpoint() -> RemoteEndpoint
+    where
+        Self: Sized,
+    {
+        RemoteEndpoint::AsAsked
     }
 
     fn script_mod(_vm: &mut ScriptVm) -> ScriptValue
@@ -525,6 +609,52 @@ pub trait AppMain {
         // This assumes there is only one `AppMain`, and that `0` is reserved for it.
         UiRunner::new(0)
     }
+
+    /// Runs once per process, before the app's UI: from the native main, on iOS in UIKit's
+    /// `willFinishLaunching`, on Android from whichever component the system starts first (also
+    /// a background receiver or job, which no `Cx` or UI follows), on the web before the `Cx`.
+    /// The place to register what the OS may call without the UI (notification delegates,
+    /// Android intent and job handlers). No `Cx` exists yet; keep it short. A panic in it is
+    /// logged and the process goes on.
+    fn init_process()
+    where
+        Self: Sized,
+    {
+    }
+
+    /// Whether the OS may launch the app for background work alone (a notification's action
+    /// button on macOS, COM activation on Windows): such a launch holds `Event::Startup`, and
+    /// with it the app's UI, until [`Cx::request_ui`]; [`Cx::quit_background_launch`] ends it.
+    /// The default: every launch starts the UI.
+    fn background_launch() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+}
+
+static INIT_PROCESS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static INIT_PROCESS_RAN: std::sync::Once = std::sync::Once::new();
+
+/// `app_main!` records [`AppMain::init_process`] here before anything of the app runs.
+#[doc(hidden)]
+pub fn set_init_process(init_process: fn()) {
+    let _ = INIT_PROCESS.set(init_process);
+}
+
+/// Runs [`AppMain::init_process`] the first time it is called in this process; later calls
+/// (another Android component, the app's own start after a receiver's) do nothing.
+#[doc(hidden)]
+pub fn run_init_process() {
+    let Some(&init_process) = INIT_PROCESS.get() else {
+        return;
+    };
+    INIT_PROCESS_RAN.call_once(|| {
+        if std::panic::catch_unwind(init_process).is_err() {
+            crate::error!("AppMain::init_process panicked; the app goes on");
+        }
+    });
 }
 
 /// Internal helper for [`app_main!`]. Emits the boxed event-handler
@@ -710,7 +840,7 @@ macro_rules! embedded_shader_pack {
 pub fn install_embedded_shader_pack(cx: &mut Cx, pack: Option<&'static [u8]>) {
     if let Some(pack) = pack {
         match cx.install_shader_pack(pack) {
-            Ok(n) => crate::log!("shader pack: {n} shaders"),
+            Ok(n) => crate::log!("shader pack: {n} shaders, {} with WGSL", cx.draw_shaders.packs.wgsl_count()),
             Err(e) => crate::error!("shader pack refused: {e}"),
         }
     }
@@ -737,39 +867,25 @@ macro_rules! app_main {
         $crate::app_main!($app, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, configure: $configure:expr ) => {
-        #[cfg(any(target_arch = "wasm32", makepad_os))]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [], $configure);
-        // iOS and tvOS draw CJK, emoji and the other scripts with the OS's fonts: an app bundle
-        // there carries the Latin faces alone
-        #[cfg(all(not(makepad_os), any(target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [], $configure);
-        #[cfg(not(any(target_arch = "wasm32", makepad_os, target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::Latin, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [], $configure);
+        $crate::app_main!($app, font_assets: [], configure: $configure);
     };
     ( $app:ident, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        #[cfg(any(target_arch = "wasm32", makepad_os))]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
-        // iOS and tvOS draw CJK, emoji and the other scripts with the OS's fonts: an app bundle
-        // there carries the Latin faces alone
-        #[cfg(all(not(makepad_os), any(target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
-        #[cfg(not(any(target_arch = "wasm32", makepad_os, target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::Latin, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::APP_DEFAULT, $crate::FontSet::Latin, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: Latin ) => {
         $crate::app_main!($app, font_set: Latin, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: Latin, configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, [], $configure);
     };
     ( $app:ident, font_set: International ) => {
         $crate::app_main!($app, font_set: International, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: International, configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, [], $configure);
     };
     // The OS draws CJK, emoji and every script the Latin faces miss; the web
     // build, which has no OS fonts to read, is `Latin`.
@@ -784,23 +900,23 @@ macro_rules! app_main {
     };
     ( $app:ident, font_set: System, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
         #[cfg(target_arch = "wasm32")]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, [$($asset),*], $configure);
         #[cfg(not(target_arch = "wasm32"))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: Latin, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_set: Latin, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: Latin, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: International, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_set: International, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: International, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, [$($asset),*], $configure);
     };
-    (@impl $app:ident, $font_set:expr, $web_font_set:expr, $manifest:expr, [$($asset:expr),*], $configure:expr) => {
+    (@impl $app:ident, $font_set:expr, $web_font_set:expr, [$($asset:expr),*], $configure:expr) => {
         // The payload is line-oriented UTF-8. Lane B reads this section from
         // freshly linked wasm before any optional custom-section stripping.
         const MAKEPAD_EXTRA_FONT_ASSETS: &[&str] = &[$($asset),*];
@@ -815,9 +931,9 @@ macro_rules! app_main {
             link_section = ".makepad.font-assets.v1"
         )]
         static MAKEPAD_FONT_ASSETS_V1: [u8; $crate::font_asset_manifest_len(
-            $manifest,
+            ($font_set).manifest_bytes(),
             MAKEPAD_EXTRA_FONT_ASSETS,
-        )] = $crate::extend_font_asset_manifest($manifest, MAKEPAD_EXTRA_FONT_ASSETS);
+        )] = $crate::extend_font_asset_manifest(($font_set).manifest_bytes(), MAKEPAD_EXTRA_FONT_ASSETS);
 
         // The executable's own Info.plist (see app_meta.rs): the application
         // menu's title of an unbundled launch. Read here, in the app crate,
@@ -849,7 +965,7 @@ macro_rules! app_main {
         }
 
         // A standalone Android app's entry (decided in this crate, which knows the `relax` cfg).
-        $crate::android_jni_entry!(app_main);
+        $crate::android_jni_entry!(app_main, <$app as AppMain>::init_process);
 
         #[cfg(not(target_arch = "wasm32"))]
         pub fn app_main() {
@@ -865,11 +981,16 @@ macro_rules! app_main {
             let _ = ::core::hint::black_box(&MAKEPAD_FONT_ASSETS_V1);
             $crate::relax_app_main();
             $crate::attach_parent_console();
+            $crate::set_remote_endpoint(<$app as AppMain>::remote_endpoint());
             if let Some(code) = <$app as AppMain>::command_line() {
                 ::std::process::exit(code);
             }
             $crate::app_meta::set_app_build_meta($crate::_app_build_meta!());
             $crate::confine::enter(<$app as AppMain>::confine());
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            // UIKit's launch runs it on iOS (`run_app`)
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+            $crate::run_init_process();
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -895,6 +1016,7 @@ macro_rules! app_main {
             $crate::set_window_manager(<$app as AppMain>::window_manager());
             $crate::set_outlives_window_manager(<$app as AppMain>::outlives_window_manager());
             $crate::set_menu_bar_app(<$app as AppMain>::menu_bar_app());
+            $crate::set_background_launch(<$app as AppMain>::background_launch());
             $crate::name_for_window_manager(env!("CARGO_PKG_NAME"));
             $crate::startup_trace("pre_start (objc classes)");
 
@@ -935,6 +1057,8 @@ macro_rules! app_main {
         #[cfg(target_arch = "wasm32")]
         pub extern "C" fn create_wasm_app() -> u32 {
             Cx::init_log();
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            $crate::run_init_process();
             let mut cx = Box::new($crate::new_cx_with_font_set(
                 $crate::_app_main_event_closure!($app, $configure),
                 $font_set,

@@ -42,6 +42,7 @@ pub fn clear_platform_socket_factory() {
     }
 }
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 pub(crate) fn connect_platform_socket_stream(
     host: &str,
     port: &str,
@@ -108,6 +109,7 @@ pub fn register_platform_crypto(crypto: Arc<dyn PlatformCrypto>) {
     }
 }
 
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 pub(crate) fn platform_crypto() -> io::Result<Arc<dyn PlatformCrypto>> {
     crypto_slot().lock().ok().and_then(|s| s.clone()).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no P-256/TLS provider registered by the Android host"))
 }

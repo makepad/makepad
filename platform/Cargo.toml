@@ -53,6 +53,8 @@ harness = false
 makepad-web-test = { path = "../libs/web_test" }
 
 [dependencies]
+# Keep the platform's ABI identical in a resident host and every hosted app.
+makepad-os-abi = { path = "../os/abi", features = ["alloc"] }
 makepad-cpu-budget = { workspace = true }
 makepad-a11y = { path = "../libs/a11y", version = "0.1.0" }
 relax-attr = { workspace = true }

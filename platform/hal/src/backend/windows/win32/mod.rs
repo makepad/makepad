@@ -847,6 +847,16 @@ pub fn host_dark() -> Option<bool> {
     window::system_dark()
 }
 
+/// COM started this process as the local server of a class it registered (`-Embedding` on the
+/// command line, `/Embedding` from older registrations): a launch for background work alone.
+pub fn launch() -> u32 {
+    static LAUNCH: OnceLock<u32> = OnceLock::new();
+    *LAUNCH.get_or_init(|| {
+        let embedding = std::env::args_os().skip(1).any(|arg| arg.eq_ignore_ascii_case("-Embedding") || arg.eq_ignore_ascii_case("/Embedding"));
+        if embedding { launch::BACKGROUND } else { launch::NORMAL }
+    })
+}
+
 pub fn stop_main_loop() {
     let s = Shared::global();
     lock(&s.run).stopped = true;
@@ -884,4 +894,28 @@ pub fn run_main_loop() {
     }
     window::message_loop(s);
     s.dispatch.store(0, Ordering::Release);
+}
+
+/// Waits up to `ms` for one of `handles` or any input message, then dispatches every queued
+/// message on this thread. A WM_QUIT taken on the way is left in `quit` for the caller to post
+/// again. False when the wait itself failed.
+fn wait_and_dispatch(handles: Option<&[HANDLE]>, ms: u32, quit: &mut Option<i32>) -> bool {
+    // SAFETY: the wait takes handles the caller owns for the call
+    if unsafe { MsgWaitForMultipleObjectsEx(handles, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) } == WAIT_FAILED {
+        return false;
+    }
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is a live MSG; the thread's own queue is read and its messages dispatched
+    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        if msg.message == WM_QUIT {
+            *quit = Some(msg.wParam.0 as i32);
+            continue;
+        }
+        // SAFETY: `msg` came from the queue just above
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
 }

@@ -9,6 +9,53 @@ use makepad_video::{StreamVideoCodec, VideoStreamDecoder};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
+
+#[test]
+fn vp8_roundtrip_or_explicit_refusal() {
+    let options = VideoStreamEncoderOptions { width: WIDTH, height: HEIGHT, ..Default::default() };
+    let encoder = VideoStreamEncoder::new_vp8(options);
+    let decoder = makepad_video::VideoStreamDecoder::new_vp8();
+    if !makepad_video::vp8_available() {
+        assert!(encoder.is_err() || decoder.is_err());
+        #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+        assert!(encoder.is_err() && decoder.is_err());
+        return;
+    }
+
+    let mut encoder = encoder.unwrap();
+    let mut decoder = decoder.unwrap();
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let mut frame = vec![128; pixels * 3 / 2];
+    let mut pictures = Vec::new();
+    for i in 0..3 {
+        if i == 1 { encoder.set_bitrate_kbps(1800); }
+        if i == 2 { encoder.request_keyframe(); }
+        let timestamp = i * 333_333;
+        for (x, y) in frame[..pixels].iter_mut().enumerate() {
+            *y = if (x % WIDTH as usize) < 160 { 32 + i as u8 } else { 216 };
+        }
+        let packets = encoder.push_frame_nv12(&frame, timestamp).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(encoder.in_flight(), 0);
+        assert!(encoder.flush().unwrap().is_empty());
+        let packet = &packets[0];
+        assert_eq!(packet.pts_100ns, timestamp);
+        assert_eq!(packet.is_key, i != 1);
+        assert_eq!(packet.data[0] & 1 == 0, packet.is_key);
+        if packet.is_key { assert_eq!(packet.data[3..6], [0x9d, 0x01, 0x2a]); }
+        decoder.push_packet_into(&packet.data, timestamp, &mut pictures).unwrap();
+    }
+    decoder.flush_into(&mut pictures).unwrap();
+    assert_eq!(pictures.len(), 3);
+    for (i, picture) in pictures.iter().enumerate() {
+        assert_eq!((picture.width, picture.height, picture.pts_100ns), (WIDTH, HEIGHT, i as i64 * 333_333));
+        assert_eq!(picture.nv12.len(), frame.len());
+        assert!(picture.nv12[20].abs_diff(32 + i as u8) < 3);
+        assert!(picture.nv12[200].abs_diff(216) < 3);
+    }
+    eprintln!("{} VP8 key/delta/forced key roundtrip", encoder.description());
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const FRAME_COUNT: usize = 30;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -190,6 +237,10 @@ fn encode_decode_round_trip_psnr_and_keyframes() {
     for packet in packets.iter().chain(&forced).map(Some).chain(std::iter::once(None)) {
         if let Some(packet) = packet {
             decoder.push_packet_into(&packet.data, packet.pts_100ns, &mut out).expect("decode into reused output");
+            // Recycle before submitting another picture. The first pass above
+            // tests pipelined submissions without a drain between them.
+            #[cfg(target_os = "macos")]
+            decoder.flush_into(&mut out).expect("complete this asynchronous decode");
         } else {
             decoder.flush_into(&mut out).expect("flush into reused output");
         }
@@ -207,6 +258,54 @@ fn encode_decode_round_trip_psnr_and_keyframes() {
         }
     }
     assert!(decoded_by_pts.is_empty(), "the recycling decoder missed {} reference pictures", decoded_by_pts.len());
+}
+
+/// A live viewer shows each access unit's picture from its own push, with no flush or poll:
+/// a key frame alone (a still screen) shows at once, and during motion no push returns the
+/// previous unit's picture.
+#[cfg(target_os = "macos")]
+#[test]
+fn low_latency_single_keyframe_returns_picture_immediately_without_flush() {
+    for codec in [StreamVideoCodec::H264, StreamVideoCodec::Hevc] {
+        let mut encoder = match VideoStreamEncoder::new(VideoStreamEncoderOptions {
+            codec,
+            width: WIDTH,
+            height: HEIGHT,
+            fps: FPS,
+            bitrate_kbps: 4_000,
+            keyint: 0,
+            low_latency: true, full_chroma: false, constrained_baseline: false,
+        }) {
+            Ok(encoder) => encoder,
+            Err(err) if codec == StreamVideoCodec::Hevc => {
+                eprintln!("no HEVC stream encoder: {}", err.context);
+                continue;
+            }
+            Err(err) => panic!("H.264 stream encoder: {}", err.context),
+        };
+        let sources: Vec<Vec<u8>> = (0..4).map(synthetic_frame_rgb8).collect();
+        let mut packets = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            packets.extend(encoder.push_frame_rgb8(source, index as i64 * HNS_PER_FRAME).expect("encode frame"));
+        }
+        assert!(packets.first().is_some_and(|p| p.is_key), "{codec:?}: the stream starts with a key frame");
+        for gpu in [false, true] {
+            let decoder = if gpu { VideoStreamDecoder::new_low_latency_gpu(codec) } else { VideoStreamDecoder::new_low_latency(codec) };
+            let mut decoder = decoder.expect("low-latency decoder");
+            for (i, packet) in packets.iter().enumerate() {
+                let frames = decoder.push_packet(&packet.data, packet.pts_100ns).expect("decode packet");
+                assert_eq!(frames.len(), 1, "{codec:?} gpu {gpu}: push {i} returned {} pictures", frames.len());
+                let frame = &frames[0];
+                assert_eq!(frame.pts_100ns, packet.pts_100ns, "{codec:?} gpu {gpu}: push {i} returned another unit's picture");
+                assert_eq!((frame.width, frame.height, frame.gpu.is_some()), (WIDTH, HEIGHT, gpu), "{codec:?} picture {i}");
+                if !gpu {
+                    let index = (packet.pts_100ns / HNS_PER_FRAME) as usize;
+                    let db = psnr(&sources[index], &frame.to_rgb8());
+                    assert!(db > 30.0, "{codec:?} picture {i}: PSNR {db:.2} dB");
+                }
+            }
+        }
+    }
 }
 
 /// The HAL's encoder is hardware the box may not have: it comes up, or says why not.
@@ -314,7 +413,7 @@ fn stream_codec_is_explicitly_unsupported_elsewhere() {
     assert!(err.context.contains("not implemented"));
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[test]
 fn aac_from_our_own_encoder_decodes() {
     use makepad_mp4_index::{aac_track, audio_edit, locate_moov};
@@ -361,6 +460,8 @@ fn aac_from_our_own_encoder_decodes() {
     eprintln!("AAC recording: edit {edit:?} in samples at {RATE} Hz, {} packets, durations in {} Hz ticks: {durations:?}", durations.len(), track.timescale);
     assert!(available, "{}", if cfg!(target_os = "linux") {
         "missing an AAC pipeline element (appsrc, aacparse, avdec_aac, audioconvert or appsink)"
+    } else if cfg!(target_os = "macos") {
+        "the AudioToolbox AAC converter cannot be created"
     } else {
         "the Microsoft AAC decoder cannot be created"
     });
@@ -447,7 +548,7 @@ fn aac_from_our_own_encoder_decodes() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[test]
 fn a_closed_request_ends_the_flush() {
     use makepad_video::{AudioStreamDecoder, CloseRequest};

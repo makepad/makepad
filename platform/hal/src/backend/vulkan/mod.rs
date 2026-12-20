@@ -18,6 +18,7 @@ mod frame;
 mod native_layer;
 mod pipeline;
 mod compute;
+mod occlusion;
 mod prof;
 mod readback;
 pub(crate) mod resources;
@@ -30,6 +31,8 @@ pub(crate) mod tap;
 pub(crate) mod video_encode;
 
 pub use device::Device;
+#[cfg(target_os = "android")]
+pub use frame::XrImages;
 #[cfg(target_os = "android")]
 pub use device::first_gpu_driver;
 #[cfg(target_os = "android")]
@@ -96,6 +99,8 @@ pub struct Vulkan {
     media: super::android::media::AndroidMedia,
     #[cfg(target_os = "android")]
     native_layers: native_layer::Layers,
+    #[cfg(target_os = "android")]
+    xr_layers: FastMap<(u32, Id), frame::XrCopies>,
     #[cfg(target_os = "linux")]
     capture_pool: FastMap<(u32, Id), Vec<Arc<Buffer>>>,
     #[cfg(target_os = "linux")]
@@ -133,7 +138,7 @@ pub struct Vulkan {
     /// The multisampled images of MSAA passes, by the attachment they resolve into (its raw
     /// image), sample count and whether they are transient; dropped with that attachment
     /// (`frame::msaa_image`).
-    msaa: FastMap<(u64, u8, bool), (std::sync::Weak<resources::Image>, Arc<resources::Image>)>,
+    msaa: FastMap<(u64, u32, u8, bool), (std::sync::Weak<resources::Image>, Arc<resources::Image>)>,
     win: SessionTable<Texture>,
     /// The session and frame a window's kept image holds all of, so that session's next pass can repaint just what changed since.
     damage_base: FastMap<(u32, u32), (u32, Weak<Image>, u64)>,
@@ -252,13 +257,9 @@ impl Vulkan {
         source.device_ready(dev.clone())?;
         #[cfg(target_os = "linux")]
         let foreign_support = share::foreign_support(&dev);
-        let mut formats = (0..format::COUNT).fold(0, |bits, f| {
-            let properties = dev.formats[f as usize];
-            if properties.optimal_tiling_features.contains(makepad_vulkan::vk::FormatFeatureFlags::SAMPLED_IMAGE) { bits | (1u64 << f) } else { bits }
+        let formats = format::all().fold(0, |bits, f| {
+            if resources::format_features(&dev, f).contains(makepad_vulkan::vk::FormatFeatureFlags::SAMPLED_IMAGE) { bits | (1u64 << f) } else { bits }
         });
-        if resources::format_features(&dev, format::RGBA8_SRGB).contains(makepad_vulkan::vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-            formats |= 1u64 << format::RGBA8_SRGB;
-        }
         let heap_bytes: u64 = dev.memory.memory_heaps[..dev.memory.memory_heap_count as usize].iter().enumerate()
             .filter(|(heap, _)| dev.memory.memory_types[..dev.memory.memory_type_count as usize].iter().any(|ty|
                 ty.heap_index as usize == *heap && ty.property_flags.contains(makepad_vulkan::vk::MemoryPropertyFlags::DEVICE_LOCAL)))
@@ -269,9 +270,10 @@ impl Vulkan {
         let unified = dev.properties.device_type == makepad_vulkan::vk::PhysicalDeviceType::INTEGRATED_GPU;
         let working_set = if unified { heap_bytes / 2 } else { heap_bytes };
         let info = HalInfo { backend: backend_id::VULKAN, dialect: dialect::SPIRV, formats, msaa: dev.msaa, dpi: 1.0,
-            flags: info_flags::DEVICE_RESET | if dev.timestamp_bits > 0 { info_flags::GPU_TIMESTAMPS } else { 0 } | if dev.multiview { info_flags::MULTIVIEW } else { 0 }
+            flags: info_flags::DEVICE_RESET | info_flags::SHADER_CONST_TABLE | if dev.timestamp_bits > 0 { info_flags::GPU_TIMESTAMPS } else { 0 } | if dev.multiview { info_flags::MULTIVIEW } else { 0 }
                 | if dev.pipeline_cache_cold { info_flags::PIPELINE_CACHE_COLD } else { 0 }
                 | if dev.features.independent_blend != makepad_vulkan::vk::FALSE { info_flags::MIXED_OUTPUT_PASSES } else { 0 }
+                | if dev.features.depth_clamp != makepad_vulkan::vk::FALSE { info_flags::DEPTH_CLAMP } else { 0 }
                 | info_flags::PARTIAL_REPAINT,
             uniform_align: (dev.properties.limits.min_uniform_buffer_offset_alignment as u32).max(16).next_power_of_two(),
             max_uniform_block: dev.properties.limits.max_uniform_buffer_range.max(16_384),
@@ -289,9 +291,10 @@ impl Vulkan {
         let mut info = info;
         if dev.compute {
             info.flags |= info_flags::COMPUTE | info_flags::DRAW_STORAGE_BUFFERS;
+            if dev.features.fragment_stores_and_atomics != 0 { info.flags |= info_flags::FRAGMENT_STORAGE_WRITES; }
             info.max_workgroup_size = dev.properties.limits.max_compute_work_group_size;
             info.max_workgroup_invocations = dev.properties.limits.max_compute_work_group_invocations;
-            info.storage_formats = (0..format::COUNT).filter(|f| dev.formats[*f as usize].optimal_tiling_features.contains(makepad_vulkan::vk::FormatFeatureFlags::STORAGE_IMAGE)
+            info.storage_formats = format::all().filter(|f| resources::format_features(&dev, *f).contains(makepad_vulkan::vk::FormatFeatureFlags::STORAGE_IMAGE)
                 && (!matches!(*f, format::R8 | format::R16F) || dev.features.shader_storage_image_extended_formats != 0)).fold(0, |bits, f| bits | (1u64 << f));
         }
         info.set_device_name(&unsafe { std::ffi::CStr::from_ptr(dev.properties.device_name.as_ptr()) }.to_string_lossy());
@@ -300,6 +303,7 @@ impl Vulkan {
         publish_ui_reserve(dev.memory_budget(true).map(|b| b.size));
         Ok(Self { #[cfg(target_os = "linux")] native_apps: Default::default(), #[cfg(any(target_os = "linux", target_os = "android"))] media: Default::default(), #[cfg(target_os = "linux")] capture_pool: FastMap::default(), #[cfg(any(target_os = "linux", target_os = "android"))] shell: None, leases: Default::default(), dev, info, tex: SessionTable::default(), buf: SessionTable::default(), zero_owed: Vec::new(), pipe: SessionTable::default(), compute: SessionTable::default(), programs: FastMap::default(), draw_bins: Vec::new(), draw_images: Vec::new(), draw_memo: Default::default(), kept: Default::default(),
             #[cfg(target_os = "android")] native_layers: Default::default(),
+            #[cfg(target_os = "android")] xr_layers: Default::default(),
             passes: FastMap::default(), fbs: FastMap::default(), dead_fbs: Vec::new(), sweep_at: 0, msaa: FastMap::default(), win: SessionTable::default(), damage_base: FastMap::default(), damage_checks: Vec::new(), hosted_sizes: FastMap::default(), scanout_images: FastMap::default(), #[cfg(target_os = "linux")] stamp: None, #[cfg(target_os = "linux")] window_px: [0, 0], badged: FastMap::default(), direct: direct::DirectFrames::new(), compose: None, aliases: FastMap::default(), frame_affinity: FastMap::default(), pick_pending: HashSet::new(),
             pass_targets: HashSet::new(), fallback: FastMap::default(), zero_uniforms: None, windows: surface::Windows::new(source), sharing,
             #[cfg(target_os = "linux")] foreign_support,
@@ -696,10 +700,12 @@ impl Backend for Vulkan {
             let is_window = kind & !target::FLAGS == target::WINDOW;
             'pass: for pass in &view.passes[passes] {
                 let samples = frame::pass_samples(pass, self.dev.msaa);
-                let mut key = PassKey { colors: [pipeline::ABSENT; 4], depth: pipeline::ABSENT, load: pass.load, stencil_load: pass.effective_stencil_load(), views: frame::pass_views(pass), fdm: false,
+                let slots = crate::buffers::pass_colors(view.arena, pass);
+                let mut key = PassKey { colors: [pipeline::ABSENT; MAX_COLOR_ATTACHMENTS], depth: pipeline::ABSENT, color_load: slots.map(|c| c.load), depth_load: pass.load[4],
+                    stencil_load: pass.effective_stencil_load(), views: frame::pass_views(pass), fdm: false,
                     samples, depth_kept: true, ms_kept: samples > 1 && exec::twins_kept(pass, view) };
-                for (i, id) in pass.color.iter().enumerate().filter(|(_, id)| !id.is_none()) {
-                    let Some(format) = format_of(*id) else { continue 'pass };
+                for (i, id) in slots.iter().map(|c| c.id).enumerate().filter(|(_, id)| !id.is_none()) {
+                    let Some(format) = format_of(id) else { continue 'pass };
                     key.colors[i] = format;
                 }
                 if key.colors.iter().all(|c| *c == pipeline::ABSENT) && is_window {
@@ -839,6 +845,8 @@ impl Backend for Vulkan {
         self.frame_affinity.remove(&sid);
         self.spares.forget_session(sid);
         self.spares.trim(world.now());
+        #[cfg(target_os = "android")]
+        self.xr_layers.retain(|k, _| k.0 != sid);
         self.scanout_images.retain(|k, _| k.0 != sid);
         self.pick_pending.retain(|k| k.0 != sid);
         self.pass_targets.retain(|k| k.0 != sid);
@@ -997,6 +1005,8 @@ impl exec::DeviceReset for Vulkan {
         self.damage_checks.clear();
         self.hosted_sizes.clear();
         for b in self.badged.values_mut() { *b = Default::default(); }
+        #[cfg(target_os = "android")]
+        self.xr_layers.clear();
         self.scanout_images.clear();
         self.fallback.clear();
         self.zero_uniforms = None;
@@ -1382,7 +1392,7 @@ impl Gpu for Vulkan {
         use makepad_vulkan::vk;
         if p.extent[0] == 0 || p.extent[1] == 0 { return; }
         let (Some(si), Some(di)) = (self.resolve(s, src), self.resolve(s, dst)) else { s.bad(); return };
-        if si.desc.format != di.desc.format || p.src_mip >= si.desc.mips || p.dst_mip >= di.desc.mips
+        if format::linear(si.desc.format) != format::linear(di.desc.format) || p.src_mip >= si.desc.mips || p.dst_mip >= di.desc.mips
             || p.src_layer >= si.desc.depth || p.dst_layer >= di.desc.depth { s.bad(); return; }
         let Ok(batch) = self.upload_batch(s) else { s.bad(); return };
         si.transition(batch.cb, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
@@ -1404,7 +1414,7 @@ impl Gpu for Vulkan {
     }
     fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
         let Some(img) = self.resolve(s, id) else { s.bad(); return };
-        if img.desc.mips <= 1 || format::is_depth(img.desc.format) || format::is_block(img.desc.format) { return; }
+        if !img.desc.can_generate_mips() { return; }
         if self.upload_batch(s).is_err() { s.bad(); return; }
         let mut batch = self.batch.take().unwrap();
         for layer in 0..img.desc.depth {
@@ -1518,7 +1528,14 @@ impl Gpu for Vulkan {
         self.read(s, image, req, rect);
     }
     fn window_copy(&mut self, s: &mut Session, window: Id, texture: Id, req: u32) { self.copy_window(s, window, texture, req); }
+    #[cfg(target_os = "android")]
+    fn xr_layers(&mut self, sid: u32, id: Id, layers: crate::xr_layers::Layers) {
+        self.xr_layers.entry((sid, id)).or_default().pending = Some(layers);
+    }
+
     fn window_closed(&mut self, sid: u32, id: Id) {
+        #[cfg(target_os = "android")]
+        self.xr_layers.remove(&(sid, id));
         self.spares.forget(Batch::affinity_of(sid, id));
         #[cfg(target_os = "android")]
         self.native_layers.close_window(sid, id);

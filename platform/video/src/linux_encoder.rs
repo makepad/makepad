@@ -81,6 +81,78 @@ pub(crate) fn color_to_colorimetry(color: VideoColor) -> String {
     format!("{range}:{matrix}:{transfer}:{primaries}")
 }
 
+impl Nv12Layout {
+    pub fn for_size(gst: &LibGst, width: u32, height: u32) -> Result<Self, VideoFileError> {
+        // The tight frames pushed are laid out as the appsrc caps say a
+        // picture is (GStreamer's default NV12 layout pads rows to 4 bytes).
+        // SAFETY: GStreamer takes the C string by borrow. Read the resulting
+        // caps while owned, and unref them after extracting the layout.
+        unsafe {
+            let text = CString::new(format!("video/x-raw,format=NV12,width={},height={}", width, height)).unwrap();
+            let caps = (gst.gst_caps_from_string)(text.as_ptr());
+            let layout = gst.caps_nv12_layout(caps);
+            if !caps.is_null() {
+                (gst.gst_mini_object_unref)(caps);
+            }
+            layout.ok_or_else(|| VideoFileError::new(format!("no NV12 layout for {}x{}", width, height)))
+        }
+    }
+
+    /// The caller holds references to source and bus. Allocate the exact
+    /// GStreamer image size and populate each plane with its negotiated stride.
+    pub unsafe fn push(&self, gst: &LibGst, source: *mut GstElement, bus: *mut GstBus,
+        [width, height]: [u32; 2], nv12_bytes: &[u8], pts_ns: u64, duration: u64,
+    ) -> Result<(), VideoFileError> {
+        // SAFETY: layout comes from the same raw caps as the input. Mapping
+        // is exclusive, and ownership transfers only after the final write.
+        unsafe {
+            if let Some(text) = gst.bus_error(bus) {
+                return Err(VideoFileError::new(format!("encoder: {text}")));
+            }
+            let (w, h) = (width as usize, height as usize);
+            let tight = nv12::nv12_frame_size(width, height);
+            if nv12_bytes.len() < tight {
+                return Err(VideoFileError::new(format!("nv12 frame of {} bytes, {w}x{h} needs {tight}", nv12_bytes.len())));
+            }
+            let size = self.size(height);
+            let buffer = (gst.gst_buffer_new_allocate)(std::ptr::null_mut(), size, std::ptr::null_mut());
+            if buffer.is_null() {
+                return Err(VideoFileError::new("gst_buffer_new_allocate failed"));
+            }
+            if *self == (Nv12Layout { luma: (0, w), chroma: (w * h, w) }) {
+                (gst.gst_buffer_fill)(buffer, 0, nv12_bytes.as_ptr() as *const c_void, tight);
+            } else {
+                let mut map = GstMapInfo::default();
+                if (gst.gst_buffer_map)(buffer, &mut map, GST_MAP_WRITE) == 0 {
+                    (gst.gst_mini_object_unref)(buffer);
+                    return Err(VideoFileError::new("buffer map failed"));
+                }
+                let dst = std::slice::from_raw_parts_mut(map.data, map.size);
+                let (luma, chroma) = nv12_bytes[..tight].split_at(w * h);
+                for (plane, (offset, stride)) in [(luma, self.luma), (chroma, self.chroma)] {
+                    for (row, src) in plane.chunks_exact(w).enumerate() {
+                        dst[offset + row * stride..][..w].copy_from_slice(src);
+                    }
+                }
+                (gst.gst_buffer_unmap)(buffer, &mut map);
+            }
+            // Public-ABI field writes (GST_BUFFER_PTS in C is this access).
+            let repr = buffer as *mut GstBufferRepr;
+            (*repr).pts = pts_ns;
+            (*repr).dts = GST_CLOCK_TIME_NONE;
+            (*repr).duration = duration;
+            // push_buffer takes ownership of the buffer either way.
+            if (gst.gst_app_src_push_buffer)(source, buffer) != GST_FLOW_OK {
+                let text = gst
+                    .bus_error(bus)
+                    .unwrap_or_else(|| "appsrc push refused".to_string());
+                return Err(VideoFileError::new(format!("encoder push: {text}")));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Frames of encoder delay at the start of an AAC-LC stream.
 const AAC_PRIMING: u64 = 1024;
 
@@ -92,17 +164,7 @@ impl LinuxVideoFileEncoder {
                  gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly)",
             )
         })?;
-        // The tight frames pushed are laid out as the appsrc caps say a
-        // picture is (GStreamer's default NV12 layout pads rows to 4 bytes).
-        let layout = unsafe {
-            let text = CString::new(format!("video/x-raw,format=NV12,width={},height={}", options.width, options.height)).unwrap();
-            let caps = (gst.gst_caps_from_string)(text.as_ptr());
-            let layout = gst.caps_nv12_layout(caps);
-            if !caps.is_null() {
-                (gst.gst_mini_object_unref)(caps);
-            }
-            layout.ok_or_else(|| VideoFileError::new(format!("no NV12 layout for {}x{}", options.width, options.height)))?
-        };
+        let layout = Nv12Layout::for_size(gst, options.width, options.height)?;
         // The bitrate is set on the element once it exists, within the range
         // it takes (x265enc tops out far below what a large still asks for).
         let kbps = (options.video_bitrate_bps / 1000).max(64);
@@ -264,51 +326,10 @@ impl LinuxVideoFileEncoder {
         let pts = pts_100ns.unwrap_or_else(|| self.frame_pts(self.frame_index));
         let duration =
             (HNS_PER_SECOND as u64 * self.fps_den as u64 / self.fps_num as u64) * 100;
-        unsafe {
-            if let Some(text) = self.gst.bus_error(self.bus) {
-                return Err(VideoFileError::new(format!("encoder: {text}")));
-            }
-            let (w, h) = (self.width as usize, self.height as usize);
-            let tight = nv12::nv12_frame_size(self.width, self.height);
-            if nv12_bytes.len() < tight {
-                return Err(VideoFileError::new(format!("nv12 frame of {} bytes, {w}x{h} needs {tight}", nv12_bytes.len())));
-            }
-            let size = self.layout.size(self.height);
-            let buffer = (self.gst.gst_buffer_new_allocate)(std::ptr::null_mut(), size, std::ptr::null_mut());
-            if buffer.is_null() {
-                return Err(VideoFileError::new("gst_buffer_new_allocate failed"));
-            }
-            if self.layout == (Nv12Layout { luma: (0, w), chroma: (w * h, w) }) {
-                (self.gst.gst_buffer_fill)(buffer, 0, nv12_bytes.as_ptr() as *const c_void, tight);
-            } else {
-                let mut map = GstMapInfo::default();
-                if (self.gst.gst_buffer_map)(buffer, &mut map, GST_MAP_WRITE) == 0 {
-                    (self.gst.gst_mini_object_unref)(buffer);
-                    return Err(VideoFileError::new("buffer map failed"));
-                }
-                let dst = std::slice::from_raw_parts_mut(map.data, map.size);
-                let (luma, chroma) = nv12_bytes[..tight].split_at(w * h);
-                for (plane, (offset, stride)) in [(luma, self.layout.luma), (chroma, self.layout.chroma)] {
-                    for (row, src) in plane.chunks_exact(w).enumerate() {
-                        dst[offset + row * stride..][..w].copy_from_slice(src);
-                    }
-                }
-                (self.gst.gst_buffer_unmap)(buffer, &mut map);
-            }
-            // Public-ABI field writes (GST_BUFFER_PTS in C is this access).
-            let repr = buffer as *mut GstBufferRepr;
-            (*repr).pts = (pts as u64) * 100;
-            (*repr).dts = GST_CLOCK_TIME_NONE;
-            (*repr).duration = duration;
-            // push_buffer takes ownership of the buffer either way.
-            if (self.gst.gst_app_src_push_buffer)(self.appsrc, buffer) != GST_FLOW_OK {
-                let text = self
-                    .gst
-                    .bus_error(self.bus)
-                    .unwrap_or_else(|| "appsrc push refused".to_string());
-                return Err(VideoFileError::new(format!("encoder push: {text}")));
-            }
-        }
+        let pts_ns = (pts.max(0) as u64).checked_mul(100)
+            .ok_or_else(|| VideoFileError::new("video timestamp exceeds the encoder clock"))?;
+        // SAFETY: the encoder holds both pipeline references for this push.
+        unsafe { self.layout.push(self.gst, self.appsrc, self.bus, [self.width, self.height], nv12_bytes, pts_ns, duration)?; }
         self.frame_index += 1;
         Ok(())
     }

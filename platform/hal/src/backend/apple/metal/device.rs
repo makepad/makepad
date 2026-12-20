@@ -297,6 +297,9 @@ impl Device {
         let in_flight: InFlightQueue = Arc::new(Mutex::new(Default::default()));
         let (submit_tx, submit_thread) = spawn_submitter(in_flight.clone(), mailbox.clone());
         let (alloc_tx, alloc_thread) = spawn_allocator(mailbox.clone());
+        if let Some(job) = super::pipeline::warm_up(device) {
+            let _ = alloc_tx.try_send(AllocJob::Compile(job));
+        }
         let watchdog_stop = Arc::new(AtomicBool::new(false));
         let watchdog_thread = spawn_hang_watchdog(in_flight.clone(), completed.clone(), watchdog_stop.clone());
         let physical: u64 = unsafe {

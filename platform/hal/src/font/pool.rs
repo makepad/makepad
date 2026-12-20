@@ -18,7 +18,7 @@ use makepad_font_core::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
@@ -158,15 +158,44 @@ struct Queue {
     shutdown: bool,
 }
 
+struct Mailbox {
+    done: Mutex<Vec<Done>>,
+    ready: AtomicBool,
+    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Mailbox {
+    fn new(notify: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self { done: Mutex::new(Vec::new()), ready: AtomicBool::new(false), notify }
+    }
+
+    fn publish(&self, result: Done) {
+        let mut done = lock(&self.done);
+        done.push(result);
+        // One wake reaches every session. Only the first result since the last
+        // drain needs it. Change readiness under the same lock as the drain.
+        if done.len() != 1 { return; }
+        self.ready.store(true, Ordering::Release);
+        drop(done);
+        if let Some(notify) = &self.notify {
+            notify();
+        }
+    }
+
+    fn take(&self) -> Vec<Done> {
+        let mut done = lock(&self.done);
+        self.ready.store(false, Ordering::Release);
+        std::mem::take(&mut *done)
+    }
+}
+
 struct Shared {
     queue: Mutex<Queue>,
     cv: Condvar,
-    done: Mutex<Vec<Done>>,
-    done_count: AtomicUsize,
+    mailbox: Mailbox,
     in_flight: AtomicUsize,
     known: Arc<RwLock<Known>>,
     settings: Settings,
-    notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     busy_ns: AtomicU64,
 }
 
@@ -184,12 +213,10 @@ impl Pool {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue { jobs: VecDeque::new(), shutdown: false }),
             cv: Condvar::new(),
-            done: Mutex::new(Vec::new()),
-            done_count: AtomicUsize::new(0),
+            mailbox: Mailbox::new(notify),
             in_flight: AtomicUsize::new(0),
             known,
             settings,
-            notify: Mutex::new(notify),
             busy_ns: AtomicU64::new(0),
         });
         let count = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
@@ -219,13 +246,11 @@ impl Pool {
 
     /// Whether a worker has finished something not taken yet.
     pub fn has_done(&self) -> bool {
-        self.shared.done_count.load(Ordering::Acquire) > 0
+        self.shared.mailbox.ready.load(Ordering::Acquire)
     }
 
     pub fn take_done(&self) -> Vec<Done> {
-        let mut done = lock(&self.shared.done);
-        self.shared.done_count.store(0, Ordering::Release);
-        let taken = std::mem::take(&mut *done);
+        let taken = self.shared.mailbox.take();
         self.shared.in_flight.fetch_sub(taken.len(), Ordering::AcqRel);
         taken
     }
@@ -297,13 +322,30 @@ fn worker(shared: Arc<Shared>) {
         if !cached {
             shared.busy_ns.fetch_add(ns, Ordering::Relaxed);
         }
-        lock(&shared.done).push(Done { job: kind, payload, claim, ns, cached });
-        shared.done_count.fetch_add(1, Ordering::AcqRel);
-        let notify = lock(&shared.notify).clone();
-        if let Some(notify) = notify {
-            notify();
-        }
+        shared.mailbox.publish(Done { job: kind, payload, claim, ns, cached });
     }
+}
+
+#[test]
+fn finished_glyphs_wake_once_until_drained() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = wakes.clone();
+    let mailbox = Mailbox::new(Some(Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); })));
+    let glyph = |glyph| {
+        let req = ReqKey { font: 1, glyph, dpxs_bits: 0, kind: super::wire::kind::SLUG };
+        Done { job: JobKind::Glyph { req }, payload: Payload::Empty, claim: None, ns: 0, cached: false }
+    };
+    mailbox.publish(glyph(1));
+    assert!(mailbox.ready.load(Ordering::Acquire));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    mailbox.publish(glyph(2));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(mailbox.take().len(), 2);
+    assert!(!mailbox.ready.load(Ordering::Acquire));
+    mailbox.publish(glyph(3));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(mailbox.take().len(), 1);
+    assert!(!mailbox.ready.load(Ordering::Acquire));
 }
 
 fn to_image_bytes(sdf: &Image<makepad_font_core::image::R>, size: Size<usize>) -> Vec<u8> {

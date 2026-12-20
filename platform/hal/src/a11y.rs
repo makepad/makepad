@@ -232,7 +232,7 @@ pub(crate) fn request_consumer(bit: u32, on: bool) {
 #[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn request_consumer_in(hal: &Hal, bit: u32, on: bool) {
     // Serialize transitions with session creation so a newly opened session cannot miss one.
-    let mut state = lock(&hal.state);
+    let mut state = hal.state();
     let holds = lock(holds());
     let sessions = request_consumer_locked(&mut state, bit, on);
     drop(holds);
@@ -259,7 +259,7 @@ fn request_consumer_locked(state: &mut crate::State, bit: u32, on: bool) -> Vec<
 /// Holds one snapshot consumer bit, returning the activation's pending frame sequence.
 pub(crate) fn hold_in(hal: &Hal, bit: u32) -> u32 {
     debug_assert!(bit.is_power_of_two());
-    let mut state = lock(&hal.state);
+    let mut state = hal.state();
     let mut holds = lock(holds());
     let was_off = consumers() == 0;
     let count = &mut holds.counts[bit.trailing_zeros() as usize];
@@ -287,7 +287,7 @@ pub(crate) fn hold_in(hal: &Hal, bit: u32) -> u32 {
 
 pub(crate) fn release_in(hal: &Hal, bit: u32) {
     debug_assert!(bit.is_power_of_two());
-    let mut state = lock(&hal.state);
+    let mut state = hal.state();
     let mut holds = lock(holds());
     let count = &mut holds.counts[bit.trailing_zeros() as usize];
     if *count == 0 {
@@ -312,7 +312,7 @@ pub(crate) fn wait_snapshot(hal: &Hal, seq: u32, timeout: Duration) {
     }) {
         return;
     }
-    let state = lock(&hal.state);
+    let state = hal.state();
     let mut holds = lock(holds());
     if holds.pending.as_ref().is_some_and(|(pending, _)| *pending == seq) {
         holds.pending = None;
@@ -335,7 +335,7 @@ pub(crate) fn wait_current(hal: &Hal, seq: u32, timeout: Duration) {
     if seq != 0 {
         return wait_snapshot(hal, seq, timeout);
     }
-    let mut state = lock(&hal.state);
+    let mut state = hal.state();
     let (seq, sessions) = request_lookup_locked(&mut state, "");
     drop(state);
     hal.sig.notify(&sessions);
@@ -383,7 +383,7 @@ pub(crate) fn request_lookup(query: &str) -> u32 {
 }
 
 pub(crate) fn request_lookup_in(hal: &Hal, query: &str) -> u32 {
-    let mut state = lock(&hal.state);
+    let mut state = hal.state();
     let (seq, sessions) = request_lookup_locked(&mut state, query);
     drop(state);
     hal.sig.notify(&sessions);
@@ -432,7 +432,7 @@ pub(crate) fn inject_action_in(hal: &Hal, window: u64, mut action: ActionRequest
     }
     let mut bytes = Vec::new();
     makepad_a11y::wire::encode_action(&action, &mut bytes);
-    let mut state = lock(&hal.state);
+    let mut state = hal.state();
     let id = state.world.session(sid).and_then(|s| {
         s.windows
             .keys_of(sid)
@@ -544,7 +544,7 @@ impl remote::Backend for Native {
         let hal = Hal::global();
         let session = (window >> 32) as u32;
         {
-            let mut state = lock(&hal.state);
+            let mut state = hal.state();
             let s = state.world.session_mut(session).ok_or("window closed")?;
             let id = s.windows.keys_of(session).into_iter().find(|id| id.index == window as u32).ok_or("window closed")?;
             s.events.text(id, crate::input::text::TYPED, text.as_bytes(), crate::input::MOD_INJECTED);
@@ -863,7 +863,7 @@ mod tests {
         assert!(!has_trees(a));
         assert!(has_trees(b));
         assert!(hal.close(b));
-        assert!(lock(&hal.state).world.session(b).is_none());
+        assert!(hal.state().world.session(b).is_none());
         assert!(!has_trees(b));
         hal.close(a);
     }

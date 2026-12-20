@@ -65,12 +65,16 @@ impl Cx {
         screens.sort_by(|a, b| a.1.bounds.pos.x.total_cmp(&b.1.bounds.pos.x));
         crate::screen::set_hal_direct_screens(Some(screens));
         let display = &mut self.hal.direct_display;
+        let changed = display.generation != generation || display.snapshot != inventory.snapshot;
         display.window = (!window.is_none()).then_some(window);
         display.generation = generation;
         display.timings = vec![None; inventory.snapshot.outputs.len()];
         display.snapshot = inventory.snapshot;
         self.hal_sync_direct_scale();
         self.hal_repaint_all(crate::event::hal_intake::RepaintAll::DisplaysChanged);
+        if changed {
+            self.call_event_handler(&Event::LinuxDisplays);
+        }
     }
 
     pub(crate) fn hal_display_timing(&mut self, window: Id, generation: u64, output: u32, last_present_ns: u64, interval: f64) {

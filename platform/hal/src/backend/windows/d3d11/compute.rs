@@ -31,14 +31,16 @@ impl D3d11 {
             return PipeStatus::Failed("D3D11 compute permits 128 shader-resource and 16 sampler slots".into());
         }
         if let Err(e) = layout.validate_device(&self.info) { return PipeStatus::Failed(e); }
-        let source = match std::str::from_utf8(blob.code) { Ok(s) => s.to_owned(), Err(e) => return PipeStatus::Failed(e.to_string()) };
+        let (source, dxbc) = match crate::hlsl::decode_compute(blob.code) {
+            Ok((s, bytes)) => (s.to_owned(), bytes.to_vec()), Err(e) => return PipeStatus::Failed(e),
+        };
         let state = Arc::new(OnceLock::new());
         self.compute.insert(s.id, id.index, Pipe { gen: id.gen, state: state.clone(), announced: false });
         let name = s.string(blob.desc.name).unwrap_or("").to_owned();
         let dev = self.dev.clone(); let wake = self.mailbox.wake.clone();
         self.compilers.push(Arc::as_ptr(&state) as usize, move || {
             let t0 = std::time::Instant::now();
-            let result = super::pipeline::build_compute(&dev, &source, layout.desc.precise_math != 0, &name).and_then(|shader| {
+            let result = super::pipeline::build_compute(&dev, &source, &dxbc, layout.desc.precise_math != 0, &name).and_then(|shader| {
                 let samplers = layout.samplers.iter().map(|s| super::pipeline::sampler_state(&dev,
                     &crate::spirv::SpirvSampler { filter: s.filter, address: s.address, compare: false, pixel: false, anisotropy: 1 })).collect::<Result<Vec<_>, _>>()?;
                 Ok(Program { layout, shader, samplers })

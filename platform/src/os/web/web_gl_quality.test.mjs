@@ -156,6 +156,7 @@ const load_web_gl = new Function(
   "console",
   `${web_gl_source}\nreturn {
     WasmWebGL,
+    WebGl2Driver,
     makepad_query_webgl_limits,
     makepad_render_target_size
   };`,
@@ -237,6 +238,7 @@ test("canvas pixels and WASM window info receive the same effective DPI", () => 
     render_quality: null,
     window_info: {},
   });
+  browser.gpu = new web_gl.WebGl2Driver(browser);
   web.WasmWebBrowser.prototype.update_window_info.call(browser);
 
   assert.equal(browser.window_info.dpi_factor, browser.dpi_factor);
@@ -532,14 +534,64 @@ function webgl_subject(attributes = {}) {
   return { subject, canvas, gl, parent };
 }
 
+test("float16 blend targets are reported apart from the full float set", () => {
+  for (const [available, full, half] of [
+    [["EXT_color_buffer_float"], true, true],
+    [["EXT_color_buffer_half_float"], false, true],
+    [[], false, false],
+  ]) {
+    const { subject, gl } = webgl_subject();
+    gl.getExtension = (name) => available.includes(name) ? {} : null;
+    const before = gl_messages.errors.length;
+    assert.equal(subject.init_webgl_context(), true);
+    assert.equal(subject.gpu_info.float_color_targets, full, available.join());
+    assert.equal(subject.gpu_info.float16_blend_targets, half, available.join());
+    assert.equal(gl_messages.errors.length, before + (full ? 0 : 1));
+  }
+});
+
+test("masked WebGL renderers are resolved through the debug extension only when generic", () => {
+  const debug = { UNMASKED_VENDOR_WEBGL: 901, UNMASKED_RENDERER_WEBGL: 902 };
+  for (const [name, renderer, unmasked, asks, expected] of [
+    ["chrome masked", "WebKit WebGL", { 901: "NVIDIA", 902: "ANGLE (NVIDIA, GeForce RTX 4070)" }, true, "ANGLE (NVIDIA, GeForce RTX 4070)"],
+    ["firefox real", "NVIDIA GeForce RTX 4070", {}, false, "NVIDIA GeForce RTX 4070"],
+    ["safari apple", "WebGL", { 901: "Apple Inc.", 902: "Apple GPU" }, true, "Apple GPU"],
+    ["masked without extension data", "Mozilla", null, true, "Mozilla"],
+  ]) {
+    const { subject, gl } = webgl_subject();
+    const base = gl.getParameter;
+    gl.VENDOR = 801;
+    gl.RENDERER = 802;
+    let asked = false;
+    gl.getExtension = (ext) => {
+      if (ext !== "WEBGL_debug_renderer_info") return null;
+      asked = true;
+      return unmasked ? debug : null;
+    };
+    gl.getParameter = function (parameter) {
+      if (parameter === 801) return "Google Inc.";
+      if (parameter === 802) return renderer;
+      if (unmasked && parameter in unmasked) return unmasked[parameter];
+      return base.call(this, parameter);
+    };
+    assert.equal(subject.init_webgl_context(), true);
+    assert.equal(asked, asks, name);
+    assert.equal(subject.gpu_info.renderer, expected, name);
+    assert.equal(subject.gpu_info.unmasked_gpu, name.startsWith("chrome") || name.startsWith("firefox"), name);
+    assert.equal(subject.gpu_info.max_renderbuffer_size, 4096, name);
+    assert.equal(gl.calls.get(gl.MAX_RENDERBUFFER_SIZE), 1, `${name}: no second MAX_RENDERBUFFER_SIZE read`);
+  }
+});
+
 test("GL limits are queried once and canvas MSAA is opt-in", () => {
   const first = webgl_subject();
   assert.equal(first.subject.init_webgl_context(), true);
   assert.equal(first.canvas.context_options.antialias, false);
-  assert.equal(first.canvas.context_options.powerPreference, "default");
+  assert.equal(first.canvas.context_options.powerPreference, "high-performance");
   assert.equal("preferLowPowerToHighPerformance" in first.canvas.context_options, false);
   assert.deepEqual(first.subject.webgl_limits, {
     max_texture_size: 8192,
+    max_renderbuffer_size: 4096,
     max_cube_map_texture_size: 4096,
     max_array_texture_layers: 2048,
     max_vertex_texture_units: 20, max_fragment_texture_units: 24, max_combined_texture_units: 40,
@@ -564,6 +616,10 @@ test("GL limits are queried once and canvas MSAA is opt-in", () => {
   const opted_in = webgl_subject({ antialias: "" });
   assert.equal(opted_in.subject.init_webgl_context(), true);
   assert.equal(opted_in.canvas.context_options.antialias, true);
+
+  const low_power = webgl_subject({ lowpower: "" });
+  assert.equal(low_power.subject.init_webgl_context(), true);
+  assert.equal(low_power.canvas.context_options.powerPreference, "low-power");
 });
 
 function render_target_subject({ float_extension = true } = {}) {
@@ -711,6 +767,81 @@ test("physical DPR listener does not loop when effective DPR is lower", () => {
   assert.equal(subject.resize_count, 1);
 });
 
+function frame_timer(available = true) {
+  const events = [], deleted = [];
+  let queries = 0;
+  const gl = {
+    QUERY_RESULT_AVAILABLE: 1, QUERY_RESULT: 2,
+    getExtension(name) {
+      assert.equal(name, "EXT_disjoint_timer_query_webgl2");
+      return available ? { TIME_ELAPSED_EXT: 3, GPU_DISJOINT_EXT: 4 } : null;
+    },
+    createQuery() { return { id: ++queries }; },
+    beginQuery(type) { assert.equal(type, 3); },
+    endQuery(type) { assert.equal(type, 3); },
+    deleteQuery(query) { deleted.push(query.id); },
+    getParameter(type) { assert.equal(type, 4); return this.disjoint; },
+    getQueryParameter(query, type) {
+      if (type === this.QUERY_RESULT_AVAILABLE) return !!query.ready;
+      assert.ok(query.ready, "never request the result of an unfinished query");
+      return query.id * 1500000;
+    },
+  };
+  const page = Object.assign(Object.create(web.WasmWebBrowser.prototype), {
+    gl, lifecycle_is_visible: true,
+    to_wasm: { ToWasmGpuFrameTimes(msg) { events.push(msg); }, ToWasmAppLifecycle() {} },
+  });
+  page.gpu = new web_gl.WebGl2Driver(page);
+  assert.equal(page.gpu_timer_begin(), null);
+  page.FromWasmGpuFrameTimer({ on: true });
+  return { page, gl, events, deleted };
+}
+
+test("GPU timing is optional, nonblocking and reports completed durations once", () => {
+  const unavailable = frame_timer(false);
+  assert.equal(unavailable.page.gpu_timer_begin(), null);
+  unavailable.page.gpu_timer_poll(true);
+  assert.deepEqual(unavailable.events, []);
+
+  const { page, events, deleted } = frame_timer();
+  for (let i = 0; i < 4; ++i) page.gpu_timer_end(page.gpu_timer_begin());
+  assert.equal(page.gpu_timer_begin(), null);
+  page.gpu_timer_poll(true);
+  assert.deepEqual(events, []);
+  for (const entry of page.gpu_timer_pending.slice(0, 2)) entry.query.ready = true;
+  page.gpu_timer_poll(true);
+  page.gpu_timer_poll(true);
+  assert.deepEqual(events, [{ starts: [0, 0], times: [1.5, 3] }]);
+  assert.deepEqual(deleted, [1, 2]);
+});
+
+test("disjoint, idle, resize and pause discard outstanding GPU queries", () => {
+  const { page, gl, events, deleted } = frame_timer();
+  page.gpu_timer_end(page.gpu_timer_begin());
+  page.gpu_timer_end(page.gpu_timer_begin());
+  page.gpu_timer_pending[0].query.ready = true;
+  gl.disjoint = true;
+  page.gpu_timer_poll(true);
+  gl.disjoint = false;
+  assert.deepEqual(deleted, [1, 2]);
+  assert.deepEqual(events, [{ starts: [], times: [] }]);
+  page.gpu_timer_end(page.gpu_timer_begin());
+  page.gpu_timer_poll(false);
+  page.gpu_timer_end(page.gpu_timer_begin());
+  Object.assign(page, {
+    canvas: { width: 1, height: 1, getAttribute() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }) },
+    window_info: {}, render_quality: null, webgl_limits: { max_width: 4096, max_height: 4096 },
+  });
+  gl.viewport = () => {};
+  page.update_window_info();
+  page.gpu_timer_end(page.gpu_timer_begin());
+  page.emit_app_inactive();
+  assert.equal(page.gpu_timer_begin(), null);
+  assert.deepEqual(deleted, [1, 2, 3, 4, 5]);
+  assert.equal(events.length, 4);
+  assert.ok(events.every(e => e.times.length === 0));
+});
+
 test("context loss pauses graphics, asks the browser to restore it and keeps the app's timers", () => {
   gl_window.devicePixelRatio = 2;
   let reloads = 0;
@@ -782,7 +913,10 @@ test("a restored context starts empty, enables its extensions again and tells th
   const to_wasm = [];
   let pumps = 0;
   Object.assign(subject, {
-    to_wasm: { ToWasmGpuReset(args) { to_wasm.push(["ToWasmGpuReset", args]); } },
+    to_wasm: {
+      ToWasmGpuFrameTimes(args) { to_wasm.push(["ToWasmGpuFrameTimes", args]); },
+      ToWasmGpuReset(args) { to_wasm.push(["ToWasmGpuReset", args]); },
+    },
     do_wasm_pump() { pumps += 1; },
     draw_shaders: [{ program: {} }, { program: {}, pending: true }],
     array_buffers: [{ gl_buf: {} }],
@@ -801,6 +935,8 @@ test("a restored context starts empty, enables its extensions again and tells th
     video_players: {},
   });
   canvas.listeners.webglcontextlost({ preventDefault() {} });
+  assert.deepEqual(subject.gpu_timer_pending, []);
+  assert.deepEqual(to_wasm.shift(), ["ToWasmGpuFrameTimes", { starts: [], times: [] }]);
   assert.equal(parent.children.length, 1);
   // Nothing of the lost context is touched while it is lost.
   assert.equal(subject.draw_shaders.length, 2);
@@ -914,6 +1050,7 @@ test("a GL command that throws on a lost context marks the loss; the rest of its
       active_render_target_textures: new Set(),
       show_webgl_context_lost_message() { overlays += 1; },
     });
+    subject.gpu = new web_gl.WebGl2Driver(subject);
 
     assert.doesNotThrow(() => subject.do_wasm_pump());
     assert.equal(subject.webgl_context_lost, true);
@@ -995,6 +1132,7 @@ test("lost context during vertex rejection frees the Wasm message and keeps the 
       reset_active_render_target_textures() {},
       show_webgl_context_lost_message() { overlays += 1; },
     });
+    subject.gpu = new web_gl.WebGl2Driver(subject);
 
     assert.doesNotThrow(() => subject.do_wasm_pump());
     assert.equal(dispatches, 1);
@@ -1446,6 +1584,7 @@ test("cull_mode Front culls CCW on both canvas and texture passes", () => {
   const row = { slab_slot: 0, backing_generation: 1, region: { index: 0, gen: 1 }, byte_off: 0, byte_len: 4 };
   subject.FromWasmCreateInstanceSlab({ ...row, capacity_bytes: 4 });
   subject.FromWasmWriteInstanceRegion({ ...row, parts: [{ ptr: 80, len: 4 }] });
+  subject.FromWasmFlushInstanceUploads();
   subject.FromWasmAllocVao({ ...row, vao_id: 0, shader_id: 0, geom_ib_id: 0, geom_vb_id: 0, instance_byte_offset: 0 });
   const range = { off: 0, len: 0 };
   const args = {
@@ -1489,14 +1628,45 @@ test("Add blends color and alpha with ONE/ONE and restores Over after the draw",
   subject.FromWasmDrawCall({ ...args, blend_add: true });
   assert.deepEqual(draws[0], { enabled: true, factors: [gl.ONE, gl.ONE, gl.ONE, gl.ONE], equation: [gl.FUNC_ADD, gl.FUNC_ADD] });
   const over = [gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA];
-  assert.deepEqual(state.factors, over);
   subject.FromWasmDrawCall({ ...args, blend_max: true });
   subject.FromWasmDrawCall(args);
   subject.FromWasmDrawCall({ ...args, blend_add: true, alpha_blend: false });
+  subject.FromWasmDrawCall(args);
   assert.deepEqual(draws[1], { enabled: true, factors: over, equation: [gl.MAX, gl.MAX] });
   assert.deepEqual(draws[2], { enabled: true, factors: over, equation: [gl.FUNC_ADD, gl.FUNC_ADD] });
   assert.equal(draws[3].enabled, false);
-  assert.equal(state.enabled, true);
+  assert.deepEqual(draws[4], { enabled: true, factors: over, equation: [gl.FUNC_ADD, gl.FUNC_ADD] });
+});
+
+test("blend state is set lazily and only when the mode changes", () => {
+  const { subject, gl, draws } = blend_subject();
+  const calls = [];
+  for (const name of ["enable", "disable", "blendFunc", "blendEquationSeparate"]) {
+    const original = gl[name];
+    gl[name] = function (...a) {
+      if (a[0] === gl.BLEND || !name.startsWith("dis") && !name.startsWith("en")) calls.push(name);
+      return original.apply(this, a);
+    };
+  }
+  const opaque = { shader_id: 1, vao_id: 1, alpha_blend: false, instance_ranges: [{ first: 0, count: 1 }] };
+  const over = { ...opaque, alpha_blend: true };
+  subject.FromWasmDrawCall(over);
+  assert.deepEqual(calls, [], "Over is the pass default");
+  for (let i = 0; i < 3; i++) subject.FromWasmDrawCall(opaque);
+  assert.deepEqual(calls, ["disable"], "consecutive opaque draws disable blending once");
+  subject.FromWasmDrawCall({ ...over, blend_max: true });
+  assert.deepEqual(calls.slice(1), ["enable", "blendEquationSeparate"], "Off to Max leaves the Over function alone");
+  assert.deepEqual(draws.at(-1).equation, [gl.MAX, gl.MAX]);
+  subject.FromWasmDrawCall({ ...over, blend_add: true });
+  assert.deepEqual(draws.at(-1), { enabled: true, factors: [gl.ONE, gl.ONE, gl.ONE, gl.ONE], equation: [gl.FUNC_ADD, gl.FUNC_ADD] });
+  subject.FromWasmDrawCall(opaque);
+  subject.FromWasmDrawCall(over);
+  assert.deepEqual(draws.at(-1), { enabled: true, factors: [gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA], equation: [gl.FUNC_ADD, gl.FUNC_ADD] },
+    "Over after Add through Off restores the function");
+  subject.reset_draw_state();
+  calls.length = 0;
+  subject.FromWasmDrawCall(opaque);
+  assert.deepEqual(calls, ["disable"]);
 });
 
 test("unsupported Add fails once with its shader name and missing float capability", () => {
@@ -1562,7 +1732,7 @@ test("webgl2_multi_sampler_same_texture_and_unit_limit", () => {
   const image = { _texture_target: gl.TEXTURE_2D, _filterable: true }, mirror = {};
   const vao = subject.vaos[1];
   const slab = { gl_buf: vao.instance_gl_buf, valid: true, backing_generation: 1, regions: new Map([[0, { gen: 1, byte_off: 0, byte_len: 4 }]]),
-    mirror, dirty: new Map() };
+    mirror };
   Object.assign(vao, { geom_vb_id: 0, geom_ib_id: 0, slab_slot: 0, backing_generation: 1, region: { index: 0, gen: 1 },
     byte_off: 0, byte_len: 4, instance_start: 0 });
   Object.assign(subject, {
@@ -1597,7 +1767,8 @@ test("webgl2_multi_sampler_same_texture_and_unit_limit", () => {
   assert.deepEqual(bound, [[0, created[0]], [1, created[1]], [2, null]]);
   image._filterable = false;
   subject.FromWasmDrawCall(args);
-  assert.deepEqual(bound.slice(3), [[0, subject.nearest_samplers[2]], [1, subject.nearest_samplers[0]], [2, null]]);
+  assert.equal(images.length, 3, "the same textures stay bound");
+  assert.deepEqual(bound.slice(3), [[0, subject.nearest_samplers[2]], [1, subject.nearest_samplers[0]]]);
   subject.webgl_limits.max_combined_texture_units = 2;
   for (const linked of [true, false]) {
     const rejected = descriptor(linked);
@@ -1654,6 +1825,7 @@ test("webgl2_multi_sampler_same_texture_and_unit_limit", () => {
   const row = { slab_slot: 0, backing_generation: 1, region: { index: 0, gen: 1 }, byte_off: 0, byte_len: 4 };
   live.FromWasmCreateInstanceSlab({ ...row, capacity_bytes: 4 });
   live.FromWasmWriteInstanceRegion({ ...row, parts: [{ ptr: 40, len: 4 }] });
+  live.FromWasmFlushInstanceUploads();
   live.FromWasmAllocVao({ ...row, vao_id: 1, shader_id: 1, geom_ib_id: 0, geom_vb_id: 0, instance_byte_offset: 0 });
   gpu.disable(gpu.DITHER);
   live.FromWasmDrawCall(args);

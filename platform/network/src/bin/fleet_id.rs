@@ -16,12 +16,24 @@
 //!
 //! The fleet dir is `MAKEPAD_FLEET_DIR`, else `~/.makepad/fleet`.
 
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    panic!("fleet-id requires native filesystem and TLS support");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    native::main();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
 use makepad_network::fleet::id::{self, Credential, Fleet, Me, Role, Root};
 use makepad_network::tls::{from_hex, to_hex};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = run(&args) {
         eprintln!("fleet-id: {e}");
@@ -148,4 +160,5 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: fleet-id init | issue | sign | revoke | keygen | install | show (see the source header)".into()),
     }
     Ok(())
+}
 }

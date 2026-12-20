@@ -96,11 +96,13 @@ pub mod linux_input;
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use makepad_hal::wide_desktop as linux_wide_desktop;
 
+mod app_activity;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod app_icon;
 pub mod app_meta;
 pub mod app_open;
 mod area;
+mod background_launch;
 pub mod component;
 mod component_list;
 mod component_map;
@@ -125,6 +127,7 @@ pub mod pass_load;
 #[cfg(not(target_arch = "wasm32"))]
 mod first_draw;
 pub mod gpu_admission;
+pub mod hardware_budgets;
 pub mod sploded;
 pub mod pick;
 pub mod permission;
@@ -214,9 +217,10 @@ pub fn host_dark() -> Option<bool> {
 }
 #[cfg(all(target_os = "android", not(relax)))]
 pub use crate::app_main::android_on_load;
+pub use crate::background_launch::set_background_launch;
 pub use crate::app_main::{
     attach_parent_console, hosted_by_window_manager, is_window_manager, launched_by_host, launched_by_window_manager, set_menu_bar_app, set_outlives_window_manager,
-    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, name_for_window_manager,
+    new_cx_with_font_set, resolve_studio_http, run_app, run_init_process, set_init_process, set_window_manager, should_run_stdin_loop_from_env, name_for_window_manager,
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{
@@ -284,7 +288,7 @@ pub use {
             extend_font_asset_manifest, font_asset_manifest_len, FontAsset, FontChain, FontPolicy,
             FontRole, FontSet, LazyFontAsset, LazyFontFamily, FONT_ASSET_MANIFEST_SECTION, LAZY_FONT_FACES, LAZY_FONT_FALLBACKS,
             INTERNATIONAL_FONT_ASSET_MANIFEST, LATIN_FONT_ASSET_MANIFEST,
-            LATIN_FONT_ASSET_PACKAGE_MANIFEST, SYSTEM_FONT_ASSET_MANIFEST, MATH_VIEW_FONT_ASSET, INTER_FONT_ASSET,
+            SYSTEM_FONT_ASSET_MANIFEST, MATH_VIEW_FONT_ASSET, INTER_FONT_ASSET,
             ROBOTO_FLEX_FONT_ASSET, UI_SYMBOL_FALLBACK,
         },
         draw_list::{CxDrawCall, CxDrawKind, CxDrawItem, CxDrawListPool, CxRectArea, DrawList, DrawListId, DrawListRecordingStorage},
@@ -407,8 +411,9 @@ pub use {
             CxDrawShaderCode, CxDrawShaderMapping, DrawShaderAttrFormat,
             DrawShaderInputPacking, DrawShaderInputs,
         },
-        gpu_info::GpuPerformance,
+        gpu_info::{GpuDeviceKind, GpuInfo, GpuPerformance},
         gpu_info::{gpu_working_set_bytes, max_gpu_buffer_bytes, set_gpu_working_set_bytes, set_max_gpu_buffer_bytes},
+        hardware_budgets::{hardware_budgets_current, HardwareBudgets, HardwareCaps, PlatformClass},
         ime::{
             AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig,
             TextInputConfig,

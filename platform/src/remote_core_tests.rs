@@ -1319,3 +1319,14 @@
         }
         assert!(wait_for_no_pending_grabs(), "every slot is released");
     }
+
+    #[test]
+    fn an_apps_remote_endpoint_only_narrows_the_request() {
+        let asks = || [Request::Off, Request::Local, Request::On, Request::Refused("a port".into())];
+        assert_eq!(asks().map(|request| RemoteEndpoint::AsAsked.narrow(request)), asks(), "the default honours every ask");
+        let agent_only = asks().map(|request| RemoteEndpoint::AgentOnly.narrow(request));
+        assert_eq!(agent_only, [Request::Off, Request::Off, Request::On, Request::Refused("a port".into())],
+            "AgentOnly drops the ordinary launch's ask and keeps the agent's");
+        assert!(asks().into_iter().all(|request| RemoteEndpoint::Never.narrow(request) == Request::Off),
+            "Never opens nothing, and a refused form does not end the app");
+    }

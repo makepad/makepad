@@ -989,16 +989,16 @@ impl LinuxVideoFileDecoder {
     /// it (`video/x-h264, stream-format=avc, ...`). None for a codec we do not
     /// name and for a file of raw pictures (no decoder).
     unsafe fn compressed_video_codec(&self) -> Option<VideoFileCodec> {
-        compressed_codec(&self.find_element(|element| self.picture_decoder_input(element))?)
+        compressed_codec(&self.gst.find_element(self.pipeline, |element| self.picture_decoder_input(element))?)
     }
 
     /// The factory name of the picture decoder the picture pipeline plugged (`nvh264dec`,
     /// `avdec_h264`), None before it plugged one.
     unsafe fn plugged_picture_decoder(&self) -> Option<String> {
         let gst = self.gst;
-        self.find_element(|element| {
+        self.gst.find_element(self.pipeline, |element| {
             let factory = (gst.gst_element_get_factory)(element);
-            if factory.is_null() || !self.is_picture_decoder(factory) {
+            if gst.video_hardware(factory).is_none() {
                 return None;
             }
             let name = (gst.gst_object_get_name)(factory);
@@ -1011,53 +1011,12 @@ impl LinuxVideoFileDecoder {
         })
     }
 
-    /// The first answer `look` gives for an element of the picture pipeline, its bins walked.
-    unsafe fn find_element<T>(&self, mut look: impl FnMut(*mut GstElement) -> Option<T>) -> Option<T> {
-        let gst = self.gst;
-        if self.pipeline.is_null() {
-            return None;
-        }
-        let elements = (gst.gst_bin_iterate_recurse)(self.pipeline);
-        if elements.is_null() {
-            return None;
-        }
-        let mut found = None;
-        let mut value = GValue::default();
-        loop {
-            match (gst.gst_iterator_next)(elements, &mut value) {
-                GST_ITERATOR_OK => {
-                    found = look((gst.g_value_get_object)(&value));
-                    (gst.g_value_unset)(&mut value);
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                // The bin changed while it was walked: walk it again.
-                GST_ITERATOR_RESYNC => (gst.gst_iterator_resync)(elements),
-                _ => break,
-            }
-        }
-        (gst.gst_iterator_free)(elements);
-        found
-    }
-
-    /// Whether element `factory`'s class names a picture decoder (`Codec/Decoder/Video`).
-    unsafe fn is_picture_decoder(&self, factory: *mut c_void) -> bool {
-        let klass = (self.gst.gst_element_factory_get_metadata)(factory, c"klass".as_ptr());
-        if klass.is_null() {
-            return false;
-        }
-        let klass = std::ffi::CStr::from_ptr(klass).to_string_lossy();
-        let class: Vec<&str> = klass.split('/').collect();
-        class.contains(&"Decoder") && class.contains(&"Video")
-    }
-
     /// The caps on `element`'s input when it is a picture decoder (its class
     /// names a video decoder), else None.
     unsafe fn picture_decoder_input(&self, element: *mut GstElement) -> Option<String> {
         let gst = self.gst;
         let factory = (gst.gst_element_get_factory)(element);
-        if factory.is_null() || !self.is_picture_decoder(factory) {
+        if gst.video_hardware(factory).is_none() {
             return None;
         }
         let name = CString::new("sink").unwrap();

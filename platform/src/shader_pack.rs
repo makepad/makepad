@@ -30,10 +30,14 @@ impl DrawVars {
     }
 }
 
+/// A draw shader goes compile -> pack entry -> bytes -> entry -> mapping and comes back equal to
+/// the compile, field by field: its GLSL as a WebGL2 page compiles it, and its WGSL as a WebGPU
+/// page compiles it without `f16` (the entry carries WGSL exactly when the shader compiles to
+/// it). Its key, or the first difference.
 #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
 pub fn verify_shader_pack_entry(vm: &mut ScriptVm, io_self: ScriptObject) -> Result<u64, String> {
     use crate::draw_shader::{CxDrawShaderCode, CxDrawShaderMapping};
-    use crate::makepad_script::shader_pack::{record_shader, inspect_shader_pack};
+    use crate::makepad_script::shader_pack::{record_shader, inspect_shader_pack, compile_webgpu_draw_shader};
     let key = shader_pack_key(vm, io_self, false);
     let (output, code) = DrawVars::compile_glsl(vm, io_self, false).ok_or("the shader does not compile")?;
     let source = vm.new_object_ref(io_self);
@@ -54,7 +58,32 @@ pub fn verify_shader_pack_entry(vm: &mut ScriptVm, io_self: ScriptObject) -> Res
     let mut live = live;
     live.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
     packed.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
-    mapping_difference(&live, &packed).map_or(Ok(key), Err)
+    if let Some(difference) = mapping_difference(&live, &packed) {
+        return Err(difference);
+    }
+    match (compile_webgpu_draw_shader(vm, io_self, false), back.wgsl()) {
+        (Err(_), None) => Ok(key),
+        (Err(report), Some(_)) => Err(format!("the pack has WGSL for a shader that does not compile to it:\n{report}")),
+        (Ok(_), None) => Err("the pack has no WGSL for a shader that compiles to it".into()),
+        (Ok((output, wgsl)), Some(packed_wgsl)) => {
+            let layout = (wgsl.texture_binding_base, wgsl.geometry_slots, wgsl.instance_slots, &wgsl.bindings, wgsl.uses_f16);
+            let packed_layout = (packed_wgsl.texture_binding_base, packed_wgsl.geometry_slots as usize, packed_wgsl.instance_slots as usize, &packed_wgsl.bindings, false);
+            if layout != packed_layout {
+                return Err(format!("the pack's WGSL bindings differ from the compile's:\n  compile: {:?}\n  pack:    {:?}", layout, packed_layout));
+            }
+            let code = CxDrawShaderCode::Combined { code: wgsl.wgsl };
+            let back_code = CxDrawShaderCode::Combined { code: packed_wgsl.code.clone() };
+            if back_code != code { return Err("the pack's WGSL differs from the compile's".into()); }
+            let source = vm.new_object_ref(io_self);
+            let mut live = CxDrawShaderMapping::from_shader_output(source, code, vm, &output);
+            let source = vm.new_object_ref(io_self);
+            let back_desc = back.to_wgsl_desc(vm.heap(), io_self);
+            let mut packed = CxDrawShaderMapping::from_desc(source, back_code, vm, &back_desc);
+            live.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
+            packed.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
+            mapping_difference(&live, &packed).map_or(Ok(key), |difference| Err(format!("WGSL: {difference}")))
+        }
+    }
 }
 /// The first field two mappings differ in (pod types compared by
 /// structure, table constants without their source position).

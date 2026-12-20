@@ -353,7 +353,10 @@ impl FontService {
                             entry.hash = table_hash(m.as_slice(), index);
                             HostSource::Mapped(m)
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                eprintln!("[hal-font] failed to open {path}: {err}");
+                            }
                             answer(world, font_status::MISSING, 0, 0, &path);
                             return;
                         }
@@ -366,8 +369,8 @@ impl FontService {
                 }
             };
             let readable = match &source {
-                HostSource::Mapped(m) => makepad_font_core::rustybuzz::ttf_parser::RawFace::parse(m.as_slice(), index).is_ok(),
-                HostSource::Inline(v) => makepad_font_core::rustybuzz::ttf_parser::RawFace::parse(v.as_slice(), index).is_ok(),
+                HostSource::Mapped(m) => makepad_font_core::ttf_parser::RawFace::parse(m.as_slice(), index).is_ok(),
+                HostSource::Inline(v) => makepad_font_core::ttf_parser::RawFace::parse(v.as_slice(), index).is_ok(),
             };
             if !readable {
                 answer(world, font_status::BAD, entry.len, 0, &path);
@@ -1162,7 +1165,7 @@ fn known_is_claimed(known: &RwLock<Known>, claim: &Claim) -> bool {
 fn table_hash(data: &[u8], index: u32) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     data.len().hash(&mut h);
-    if let Ok(face) = makepad_font_core::rustybuzz::ttf_parser::RawFace::parse(data, index) {
+    if let Ok(face) = makepad_font_core::ttf_parser::RawFace::parse(data, index) {
         for r in face.table_records {
             (r.tag.to_bytes(), r.check_sum, r.length).hash(&mut h);
         }

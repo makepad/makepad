@@ -10,6 +10,25 @@ use crate::ledger::{Charge, Pool};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Core Vulkan formats `vk::Format` leaves unnamed (values from the Vulkan registry).
+mod vk_core {
+    use makepad_vulkan::vk::Format;
+    pub const R8_SNORM: Format = Format(10);
+    pub const R8_UINT: Format = Format(13);
+    pub const R8_SINT: Format = Format(14);
+    pub const R8G8_SNORM: Format = Format(17);
+    pub const R8G8_UINT: Format = Format(20);
+    pub const R8G8_SINT: Format = Format(21);
+    pub const R8G8B8A8_UINT: Format = Format(41);
+    pub const R8G8B8A8_SINT: Format = Format(42);
+    pub const A2B10G10R10_UINT_PACK32: Format = Format(68);
+    pub const R16_UINT: Format = Format(74);
+    pub const R16_SINT: Format = Format(75);
+    pub const R16G16B16A16_UINT: Format = Format(95);
+    pub const R16G16B16A16_SINT: Format = Format(96);
+    pub const E5B9G9R9_UFLOAT_PACK32: Format = Format(123);
+}
+
 pub fn vk_format(f: u32) -> Option<vk::Format> {
     Some(match f {
         format::RGBA8 => vk::Format::R8G8B8A8_UNORM,
@@ -21,6 +40,7 @@ pub fn vk_format(f: u32) -> Option<vk::Format> {
         format::RGBA32F => vk::Format::R32G32B32A32_SFLOAT,
         format::DEPTH32F => vk::Format::D32_SFLOAT,
         format::DEPTH24_STENCIL8 => vk::Format::D24_UNORM_S8_UINT,
+        format::DEPTH32F_STENCIL8 => vk::Format::D32_SFLOAT_S8_UINT,
         format::R32F => vk::Format::R32_SFLOAT,
         format::RG16F => vk::Format::R16G16_SFLOAT,
         format::R16F => vk::Format::R16_SFLOAT,
@@ -36,6 +56,25 @@ pub fn vk_format(f: u32) -> Option<vk::Format> {
         format::RGBA32UINT => vk::Format::R32G32B32A32_UINT,
         format::RGBA32SINT => vk::Format::R32G32B32A32_SINT,
         format::DEPTH16 => vk::Format::D16_UNORM,
+        format::R8_SNORM => vk_core::R8_SNORM,
+        format::R8_UINT => vk_core::R8_UINT,
+        format::R8_SINT => vk_core::R8_SINT,
+        format::RG8_SNORM => vk_core::R8G8_SNORM,
+        format::RG8_UINT => vk_core::R8G8_UINT,
+        format::RG8_SINT => vk_core::R8G8_SINT,
+        format::R16_UINT => vk_core::R16_UINT,
+        format::R16_SINT => vk_core::R16_SINT,
+        format::RG16_UINT => vk::Format::R16G16_UINT,
+        format::RG16_SINT => vk::Format::R16G16_SINT,
+        format::RGBA8_UINT => vk_core::R8G8B8A8_UINT,
+        format::RGBA8_SINT => vk_core::R8G8B8A8_SINT,
+        format::RGBA16_UINT => vk_core::R16G16B16A16_UINT,
+        format::RGBA16_SINT => vk_core::R16G16B16A16_SINT,
+        format::RG32_UINT => vk::Format::R32G32_UINT,
+        format::RG32_SINT => vk::Format::R32G32_SINT,
+        format::RGB10A2_UINT => vk_core::A2B10G10R10_UINT_PACK32,
+        format::RGB9E5_FLOAT => vk_core::E5B9G9R9_UFLOAT_PACK32,
+        format::BGRA8_SRGB => vk::Format::B8G8R8A8_SRGB,
         _ => return None,
     })
 }
@@ -89,6 +128,10 @@ pub struct Image {
     array_view: vk::ImageView,
     cube_view: vk::ImageView,
     pub layers: Vec<vk::ImageView>,
+    /// Render-target views of the levels below 0, `((mip, layer), view)`, made on first use.
+    mip_views: Mutex<Vec<((u32, u32), vk::ImageView)>>,
+    /// The views shaders read or write some of the levels through, by kind and (base, count).
+    level_views: Mutex<Vec<((vk::ImageViewType, [u32; 2]), vk::ImageView)>>,
     pub desc: TextureObj,
     pub bytes: u64,
     pub aspect: vk::ImageAspectFlags,
@@ -169,7 +212,7 @@ impl Image {
         if format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT; }
         if desc.usage & usage::RENDER_TARGET != 0 {
             if !format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::COLOR_ATTACHMENT; }
-            if desc.mips > 1 && !format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST; }
+            if desc.can_generate_mips() { needed |= vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST; }
         }
         if !features.contains(needed) { return Err(format!("texture format {} lacks device features {needed:?}", desc.format)); }
         let info = vk::ImageCreateInfo::default()
@@ -230,7 +273,7 @@ impl Image {
             Ok(v) => v,
             Err(e) => { dev.raw.destroy_image_view(array_view, None); return Err(error(e)); }
         };
-        Ok(Arc::new(Self { dev, image, memory: vk::DeviceMemory::null(), view, array_view, cube_view: vk::ImageView::null(), layers: Vec::new(), desc, bytes: 0,
+        Ok(Arc::new(Self { dev, image, memory: vk::DeviceMemory::null(), view, array_view, cube_view: vk::ImageView::null(), layers: Vec::new(), mip_views: Mutex::default(), level_views: Mutex::default(), desc, bytes: 0,
             aspect: vk::ImageAspectFlags::DEPTH, layout: Mutex::new(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL), external_owner: AtomicBool::new(false), borrowed: true,
             video: Default::default(), external: None, #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() }))
     }
@@ -245,7 +288,7 @@ impl Image {
         let info = vk::ImageViewCreateInfo::default().next_sampler_ycbcr_conversion_info(&mut conversion).image(image).format(vk::Format::UNDEFINED)
             .view_type(vk::ImageViewType::TYPE_2D).subresource_range(range);
         let view = dev.raw.create_image_view(&info, None).map_err(error)?;
-        Ok(Arc::new(Self { dev, image, memory, view, array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(), layers: Vec::new(), desc, bytes: 0,
+        Ok(Arc::new(Self { dev, image, memory, view, array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(), layers: Vec::new(), mip_views: Mutex::default(), level_views: Mutex::default(), desc, bytes: 0,
             // (the decoder's contents, acquired from the foreign queue in GENERAL: an acquire from
             // UNDEFINED lets the driver drop them; a compressed (UBWC) picture read so was noise)
             aspect: vk::ImageAspectFlags::COLOR, layout: Mutex::new(vk::ImageLayout::GENERAL), external_owner: AtomicBool::new(false), borrowed: false, video, external,
@@ -261,10 +304,10 @@ impl Image {
     #[allow(clippy::too_many_arguments)]
     unsafe fn adopt(dev: Arc<Device>, desc: TextureObj, image: vk::Image, memory: vk::DeviceMemory,
         bytes: u64, layout: vk::ImageLayout, external: Option<Arc<dyn std::any::Any + Send + Sync>>, borrowed: bool) -> Result<Arc<Self>, String> {
-        let aspect = if desc.format == format::DEPTH24_STENCIL8 { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL }
+        let aspect = if format::has_stencil(desc.format) { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL }
             else if format::is_depth(desc.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let mut out = Self { dev, image, memory, view: vk::ImageView::null(), array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(),
-            layers: Vec::new(), desc, bytes, aspect, layout: Mutex::new(layout), external_owner: AtomicBool::new(false), borrowed, video: Default::default(), external,
+            layers: Vec::new(), mip_views: Mutex::default(), level_views: Mutex::default(), desc, bytes, aspect, layout: Mutex::new(layout), external_owner: AtomicBool::new(false), borrowed, video: Default::default(), external,
             #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() };
         let sampled_aspect = if format::is_depth(out.desc.format) { vk::ImageAspectFlags::DEPTH } else { aspect };
         let info = vk::ImageViewCreateInfo::default().image(image).format(vk_format(out.desc.format).ok_or("unknown image format")?)
@@ -325,25 +368,75 @@ impl Image {
         if format::is_depth(self.desc.format) { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }
     }
 
-    pub(super) fn sample_view(&self, shape: u32) -> Result<vk::ImageView, String> {
+    /// The view a shader samples the image through as `shape` (`SpirvPipeline::textures`), of
+    /// `levels` (base, count), or of every level when the count is zero.
+    pub(super) fn sample_view(&self, shape: u32, levels: [u32; 2]) -> Result<vk::ImageView, String> {
         // A depth target sampled as a plain 2D/array texture reads its depth in .r (what SSAO
         // and soft particles do with the scene depth, as on Metal, D3D11 and GL); only a depth
         // shape (a comparison) needs a depth image.
         let depth = format::is_depth(self.desc.format);
-        if (matches!(shape, 3 | 4) && !depth) || (matches!(shape, 1 | 5 | 6) && depth) || (shape == 5) != (self.desc.format == format::R32UINT)
+        if (matches!(shape, 3 | 4) && !depth) || (matches!(shape, 1 | 5 | 6) && depth) || (shape == 5 && self.desc.format != format::R32UINT)
             || (self.video.conversion != vk::SamplerYcbcrConversion::null() && shape != 6) {
             return Err("sampled image format differs from shader texture type".into());
         }
-        match shape {
-            0 | 3 | 5 | 6 => Ok(self.view),
-            2 | 4 => Ok(self.array_view),
-            1 if self.cube_view != vk::ImageView::null() => Ok(self.cube_view),
-            _ => Err("sampled image has no matching cube/array view".into()),
+        let (kind, whole) = match shape {
+            0 | 3 | 5 | 6 => (vk::ImageViewType::TYPE_2D, self.view),
+            2 | 4 => (vk::ImageViewType::TYPE_2D_ARRAY, self.array_view),
+            1 if self.cube_view != vk::ImageView::null() => (vk::ImageViewType::CUBE, self.cube_view),
+            _ => return Err("sampled image has no matching cube/array view".into()),
+        };
+        if levels[1] == 0 || levels == [0, self.desc.mips] { Ok(whole) } else { self.level_view(kind, levels) }
+    }
+
+    /// The view a shader stores into `level` (layer 0) through.
+    pub(super) fn storage_view(&self, level: u32) -> Result<vk::ImageView, String> {
+        if self.desc.usage & usage::STORAGE == 0 { return Err("image lacks STORAGE".into()); }
+        if self.desc.mips == 1 && level == 0 { Ok(self.view) } else { self.level_view(vk::ImageViewType::TYPE_2D, [level, 1]) }
+    }
+
+    /// The `kind` view of `count` levels from `base` on, made on first use (kept until the image
+    /// goes).
+    fn level_view(&self, kind: vk::ImageViewType, [base, count]: [u32; 2]) -> Result<vk::ImageView, String> {
+        if count == 0 || base.checked_add(count).is_none_or(|end| end > self.desc.mips) {
+            return Err(format!("no view of levels {base}+{count} of {}", self.desc.mips));
         }
+        let mut views = lock(&self.level_views);
+        if let Some(&(_, view)) = views.iter().find(|(at, _)| *at == (kind, [base, count])) { return Ok(view); }
+        let aspect = if format::is_depth(self.desc.format) { vk::ImageAspectFlags::DEPTH } else { self.aspect };
+        let info = vk::ImageViewCreateInfo::default().image(self.image).format(vk_format(self.desc.format).ok_or("unknown image format")?).view_type(kind)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(base).level_count(count)
+                .layer_count(if kind == vk::ImageViewType::TYPE_2D { 1 } else { self.desc.depth }));
+        // SAFETY: `image` is this live image and the range lies inside its levels and layers.
+        let view = unsafe { self.dev.raw.create_image_view(&info, None) }.map_err(error)?;
+        views.push(((kind, [base, count]), view));
+        Ok(view)
     }
 
     /// The view of every array layer (one mip): a multiview pass's attachment.
     pub(super) fn array_view(&self) -> vk::ImageView { self.array_view }
+
+    /// The render-target view of `(mip, layer)`: mip 0's are made with the image, a deeper
+    /// level's on first use (kept until the image goes).
+    pub(super) fn target_view(&self, mip: u32, layer: u32) -> Result<vk::ImageView, String> {
+        if mip >= self.desc.mips || layer as usize >= self.layers.len() {
+            return Err(format!("no render-target view of mip {mip} layer {layer} ({} mips, {} layers)", self.desc.mips, self.layers.len()));
+        }
+        if mip == 0 {
+            return Ok(self.layers[layer as usize]);
+        }
+        let mut views = lock(&self.mip_views);
+        if let Some(&(_, view)) = views.iter().find(|(at, _)| *at == (mip, layer)) {
+            return Ok(view);
+        }
+        let format = vk_format(self.desc.format).ok_or("unknown image format")?;
+        let info = vk::ImageViewCreateInfo::default().image(self.image).format(format).view_type(vk::ImageViewType::TYPE_2D)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(self.aspect)
+                .base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(1));
+        // SAFETY: `image` is this live image and the range lies inside its levels and layers.
+        let view = unsafe { self.dev.raw.create_image_view(&info, None) }.map_err(error)?;
+        views.push(((mip, layer), view));
+        Ok(view)
+    }
 
     pub(super) fn release_external(&self, cb: vk::CommandBuffer) {
         self.transition(cb, vk::ImageLayout::GENERAL);
@@ -370,6 +463,8 @@ impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
             for view in self.layers.drain(..) { self.dev.raw.destroy_image_view(view, None); }
+            for (_, view) in lock(&self.mip_views).drain(..) { self.dev.raw.destroy_image_view(view, None); }
+            for (_, view) in lock(&self.level_views).drain(..) { self.dev.raw.destroy_image_view(view, None); }
             if self.view != vk::ImageView::null() { self.dev.raw.destroy_image_view(self.view, None); }
             if self.array_view != vk::ImageView::null() { self.dev.raw.destroy_image_view(self.array_view, None); }
             if self.cube_view != vk::ImageView::null() { self.dev.raw.destroy_image_view(self.cube_view, None); }

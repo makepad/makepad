@@ -516,7 +516,7 @@ impl Cx {
             other => {
                 let pointer = match &other {
                     StudioToApp::MouseDown(e) => Some((dvec2(e.x, e.y), false)),
-                    StudioToApp::MouseMove(e) => Some((dvec2(e.x, e.y), true)),
+                    StudioToApp::MouseMove(e) | StudioToApp::MouseMoveRelative { motion: e, .. } => Some((dvec2(e.x, e.y), true)),
                     StudioToApp::MouseUp(e) | StudioToApp::MouseCancel(e) => Some((dvec2(e.x, e.y), true)),
                     StudioToApp::Scroll(e) => Some((dvec2(e.x, e.y), false)),
                     StudioToApp::Pinch(e) => Some((dvec2(e.x, e.y), false)),

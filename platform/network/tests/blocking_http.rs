@@ -469,6 +469,26 @@ fn close_delimited_reset_is_not_success() {
 }
 
 #[cfg(unix)]
+#[test]
+fn chunked_complete_followed_by_reset_succeeds() {
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = read_request(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nWiki\r\n0\r\n\r\n",
+        );
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(15));
+        rst_stream(stream);
+    });
+    let resp = request_no_redirect(Request::get(url(port, "/"))).expect("completed chunked body survives peer reset");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"Wiki");
+    let _ = handle.join();
+}
+
+#[cfg(unix)]
 fn rst_stream(stream: TcpStream) {
     #[repr(C)]
     struct Linger {

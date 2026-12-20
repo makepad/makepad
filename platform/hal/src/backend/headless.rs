@@ -12,6 +12,26 @@ use crate::buffers::{CmdView, PipelineBlob};
 use crate::ledger::Kind;
 use crate::session::*;
 use crate::types::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+static ON_HEADLESS_FIRST_FRAME: Mutex<Option<fn(u64)>> = Mutex::new(None);
+static ON_HEADLESS_FIRST_FRAME_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Register a one-shot callback invoked with the frame timestamp (`ns`) when the headless
+/// backend completes its first window frame.
+#[relax_api::relax_api(loader = "the MakepadOS host registers the headless first-frame handoff callback: JIT code has no use for it")]
+pub fn on_headless_first_frame_callback(cb: fn(u64)) {
+    *ON_HEADLESS_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    ON_HEADLESS_FIRST_FRAME_ARMED.store(true, Ordering::Release);
+}
+
+/// Clear any armed headless first-frame callback.
+#[relax_api::relax_api(loader = "the MakepadOS host clears the headless first-frame handoff callback: JIT code has no use for it")]
+pub fn clear_headless_first_frame_callback() {
+    ON_HEADLESS_FIRST_FRAME_ARMED.store(false, Ordering::Release);
+    *ON_HEADLESS_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 #[derive(Default)]
 pub struct Headless { buffers: crate::FastMap<(u32, Id), Vec<u8>> }
@@ -34,8 +54,8 @@ impl Backend for Headless {
             backend: backend_id::HEADLESS,
             dialect: dialect::NONE,
             // a badge layer is kept and drawn like any frame here: nothing
-            flags: info_flags::WINDOW_BADGES,
-            formats: ((1u64 << format::COUNT) - 1) | (1u64 << format::RGBA8_SRGB),
+            flags: info_flags::WINDOW_BADGES | info_flags::SHADER_CONST_TABLE,
+            formats: format::all().fold(0, |bits, f| bits | 1 << f),
             msaa: 1,
             dpi: 1.0,
             max_texture: MAX_TEXTURE,
@@ -143,9 +163,16 @@ impl Gpu for Headless {
                 start.checked_add(p.passes.len as usize).and_then(|end| view.passes.get(start..end))
                     .is_some_and(|passes| passes.iter().any(|pass| pass.color.iter().all(|id| id.is_none())))
             });
-        frame(s, sid, target, kind, packet, view, now).map(|deps| exec::SubmittedFrame {
+        let submitted = frame(s, sid, target, kind, packet, view, now).map(|deps| exec::SubmittedFrame {
             deps, window,
-        })
+        });
+        if window && submitted.is_some() && ON_HEADLESS_FIRST_FRAME_ARMED.swap(false, Ordering::AcqRel) {
+            let cb = ON_HEADLESS_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = cb {
+                cb(now);
+            }
+        }
+        submitted
     }
     fn badges(&self) -> bool { true }
     fn snapshot(&mut self, s: &mut Session, window: Id, req: u32) {
@@ -194,8 +221,9 @@ fn frame(s: &mut Session, sid: u32, _target: Id, _kind: u32, packet: u32, view: 
         if pass.kind == pass_kind::COMPUTE { crate::compute::unsupported(); continue; }
         if exec::pass_views_into(pass, view.arena, stream, 256, &mut views).is_err() { s.bad(); continue; }
         s.stats.passes += 1;
-        for id in pass.color.iter().chain(std::iter::once(&pass.depth)).filter(|i| !i.is_none()) {
-            touch(s, sid, Kind::Texture, *id, frame, now);
+        let colors = crate::buffers::pass_colors(view.arena, pass);
+        for id in colors.iter().map(|c| c.id).chain(std::iter::once(pass.depth)).filter(|i| !i.is_none()) {
+            touch(s, sid, Kind::Texture, id, frame, now);
         }
         let Some(dr) = slice(pass.draws, view.draws.len()) else {
             s.stats.bad_args += 1;

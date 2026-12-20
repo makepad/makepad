@@ -67,6 +67,11 @@ impl Cx {
 /// Queue an `Event::AppOpen` for the UI thread. Callable from any thread
 /// once the `Cx` exists.
 pub(crate) fn post(items: Vec<AppOpenItem>, source: AppOpenSource) {
+    // a later launch, or the OS opening something with the app, asks to see it: a background
+    // launch starts its UI
+    if !matches!(source, AppOpenSource::Launch) {
+        Cx::request_ui();
+    }
     Cx::post_action(AppOpenPosted(AppOpenEvent { items, source }));
 }
 

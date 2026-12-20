@@ -4,33 +4,40 @@
 //! receives the complete GLSL ES 3.00 stages with their reflection (`makepad_hal::glsl`).
 
 use crate::{
-    draw_shader::{CxDrawShader, CxDrawShaderCode, CxDrawShaderMapping, DrawShaderId, FnCachedShader},
+    draw_shader::{CxDrawShader, CxDrawShaderCode, CxDrawShaderKey, CxDrawShaderMapping, DrawShaderId, FnCachedShader, HalShaderCompileStats},
     draw_vars::DrawVars,
     makepad_live_id::*,
     makepad_script::{apply::Apply, shader_backend::ShaderBackend, shader_compile::CompiledShader, value::{ScriptObject, ScriptValue}, ScriptVm},
     script::vm::ScriptVmCx,
 };
 
+impl HalShaderCompileStats {
+    /// A frontend compile that began at `start` (`makepad_hal::clock_ns`); the startup trace
+    /// sums it too (`MAKEPAD_TRACE=startup`, printed at the first present).
+    fn frontend_since(&mut self, start: u64) {
+        let ns = makepad_hal::clock_ns().saturating_sub(start);
+        self.frontend_compiles += 1;
+        self.frontend_ns += ns;
+        crate::startup_acc("shader frontend", ns as f64 / 1e6);
+    }
+
+    /// A backend payload compile that began at `start`.
+    fn backend_since(&mut self, start: u64) {
+        let ns = makepad_hal::clock_ns().saturating_sub(start);
+        self.backend_compiles += 1;
+        self.backend_ns += ns;
+        crate::startup_acc("shader backend", ns as f64 / 1e6);
+    }
+}
+
 impl DrawVars {
     pub(crate) fn compile_shader(&mut self, vm: &mut ScriptVm, _apply: &Apply, value: ScriptValue) {
         // caches, cheapest first: this exact object, the same functions, the same generated code
         let Some(io_self) = value.as_object() else { return };
-        // the cache is keyed by heap as well as object: a splash isolate has its own heap
+        let Some((fnhash, geometry_id)) = self.bind_cached_shader(vm, io_self) else { return };
+        vm.host.cx_mut().draw_shaders.compile_stats.compile_calls += 1;
         let heap_key = vm.heap_key();
-        if let Some(&(shader_id, geometry_id)) = vm.host.cx().draw_shaders.cache_object_id_to_shader.get(&(heap_key, io_self)) {
-            self.finalize_cached_shader(vm, shader_id, geometry_id);
-            return;
-        }
-        // the object's own geometry: a shader of the same functions or code may draw another
-        let geometry_id = DrawVars::object_geometry(vm, io_self);
-        let fnhash = crate::makepad_script::shader_compile::shader_functions_hash(vm.heap(), vm.bx.code_ref(), io_self);
         let pipe = DrawVars::pipeline_state_hash(vm.heap(), io_self);
-        if let Some(shader_id) = vm.host.cx().draw_shaders.fn_cached(vm.bx.code_ref(), fnhash) {
-            vm.host.cx_mut().draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), (shader_id, geometry_id));
-            self.finalize_cached_shader(vm, shader_id, geometry_id);
-            return;
-        }
-
         let _phase = crate::thread::ui_phase(crate::thread::UiPhase::ShaderCompile);
         // MAKEPAD_TRACE=shader: why the function cache missed (a design edit that changes no
         // shader should miss none)
@@ -42,6 +49,8 @@ impl DrawVars {
         if let Some(shader_id) = vm.host.cx().draw_shaders.code_hit(&code, pipe, output.table_consts()) {
             let entry = FnCachedShader { shader: shader_id, reached: Some(FnCachedShader::reached(vm, &output)) };
             let cx = vm.host.cx_mut();
+            cx.draw_shaders.compile_stats.code_hits += 1;
+            crate::startup_acc("shader ram hits", 0.0);
             cx.draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), (shader_id, geometry_id));
             cx.draw_shaders.cache_functions_to_shader.insert(fnhash, entry);
             self.finalize_cached_shader(vm, shader_id, geometry_id);
@@ -69,7 +78,7 @@ impl DrawVars {
         self.geometry_id = geometry_id;
     }
 
-    fn compile_hal_program(vm: &mut ScriptVm, io_self: ScriptObject) -> Option<(CompiledShader, CxDrawShaderCode)> {
+    fn compile_hal_program(vm: &mut ScriptVm, io_self: ScriptObject) -> Option<(CompiledShader, CxDrawShaderKey)> {
         // not seen: compile. Uniform buffer indices start at 3 (0 = geometry, 1 = instances,
         // 2 = dyn uniforms)
         let dialect = vm.host.cx().hal.info.map_or(makepad_hal::dialect::NONE, |i| i.dialect);
@@ -80,38 +89,41 @@ impl DrawVars {
             makepad_hal::dialect::HLSL => ShaderBackend::Hlsl,
             _ => ShaderBackend::Metal,
         };
+        let supports_const_table = vm.host.cx().hal.info.map_or(
+            true,
+            |i| i.flags & makepad_hal::info_flags::SHADER_CONST_TABLE != 0,
+        );
         let mut opts = crate::makepad_script::shader_compile::ShaderCompileOptions::new(
             backend,
-            vm.host.cx().shader_const_table_mode()
-                && !matches!(
-                    dialect,
-                    makepad_hal::dialect::MIDGARD
-                        | makepad_hal::dialect::AMDGPU
-                        | makepad_hal::dialect::INTEL_XE
-                ),
+            vm.host.cx().shader_const_table_mode() && supports_const_table,
             vulkan,
             false,
             true,
         );
         opts.max_sampler_anisotropy = vm.cx().max_sampler_anisotropy();
         opts.gles_complete = gl;
+        opts.emit_source = vm.cx().draw_dialect_slot(dialect).is_none();
         opts.pick = vm.host.cx().pick_variants();
         // the GLSL is Vulkan's dedup key too, so a shader the check below finds needs no SPIR-V
         opts.defer_spirv = vulkan;
+        let start = makepad_hal::clock_ns();
         let output = crate::makepad_script::shader_compile::compile_shader(vm, io_self, &opts);
+        vm.host.cx_mut().draw_shaders.compile_stats.frontend_since(start);
         if output.has_errors() {
             DrawVars::log_shader_compile_failure(vm, io_self, &output);
             return None;
         }
-        let code = if vulkan || gl {
+        let code = if !opts.emit_source {
+            CxDrawShaderKey::DialectIr { dialect, digest: output.ir_digest() }
+        } else if vulkan || gl {
             let view = output.view();
-            CxDrawShaderCode::Separate { vertex: view.glsl_vertex.to_owned(), fragment: view.glsl_fragment.to_owned() }
-        } else { CxDrawShaderCode::Combined { code: output.combined().to_owned() } };
+            CxDrawShaderKey::Source(CxDrawShaderCode::Separate { vertex: view.glsl_vertex.to_owned(), fragment: view.glsl_fragment.to_owned() })
+        } else { CxDrawShaderKey::Source(CxDrawShaderCode::Combined { code: output.combined().to_owned() }) };
         Some((output, code))
     }
 
     fn hal_shader_mapping(
-        vm: &mut ScriptVm, io_self: ScriptObject, code: CxDrawShaderCode,
+        vm: &mut ScriptVm, io_self: ScriptObject, key: CxDrawShaderKey,
         mut output: CompiledShader, previous: Option<DrawShaderId>,
     ) -> Option<CxDrawShaderMapping> {
         let dialect = vm.cx().hal.info.map_or(makepad_hal::dialect::NONE, |i| i.dialect);
@@ -119,7 +131,13 @@ impl DrawVars {
         let hlsl = dialect == makepad_hal::dialect::HLSL;
         let gl = dialect == makepad_hal::dialect::GLSL;
         let source = vm.new_object_ref(io_self);
+        let (code, dialect_ir) = match key {
+            CxDrawShaderKey::Source(code) => (code, None),
+            CxDrawShaderKey::DialectIr { dialect, digest } =>
+                (CxDrawShaderCode::Combined { code: String::new() }, Some((dialect, digest))),
+        };
         let mut mapping = CxDrawShaderMapping::from_shader_output(source, code, vm, &output);
+        mapping.dialect_ir = dialect_ir;
         mapping.anisotropic_clamp = output.view().requests_anisotropy.then(|| vm.cx().max_sampler_anisotropy());
         mapping.pick_code = output.pick_code().map(str::to_owned);
         mapping.storage_buffers = output.view().storage_buffers.to_vec();
@@ -165,7 +183,9 @@ impl DrawVars {
             let flags = vm.host.cx().hal.info.map_or(0, |i| i.flags);
             use makepad_hal::info_flags::{MULTIVIEW, XR, XR_OFFSCREEN};
             let multiview = flags & MULTIVIEW != 0 && flags & XR != 0 && flags & XR_OFFSCREEN == 0;
+            let start = makepad_hal::clock_ns();
             output.build_spirv(vm, multiview);
+            vm.host.cx_mut().draw_shaders.compile_stats.backend_since(start);
             let Some(spirv) = output.spirv() else { return None };
             let normal = match payload(spirv, multiview) { Ok(bytes) => bytes, Err(e) => { crate::error!("Vulkan shader: {e}"); return None; } };
             let pick = match output.view().pick_spirv {
@@ -198,28 +218,32 @@ impl DrawVars {
             if let Err(e) = set_gl_payloads(&mut mapping, &output) { crate::error!("{e}"); return None; }
         }
         // a dialect whose compiler a backend registered (`Cx::register_draw_dialect`): its payload
-        // from the shader's IR; the text compiled above stays the shader's dedup key
+        // from the shader's IR, after deduplication by its digest
         if let Some(slot) = vm.cx().draw_dialect_slot(dialect) {
             // Slots identify a particular compiler registration. Replacing the compiler or
-            // changing the emitted source after a live edit retries a previous failure.
+            // changing the lowered program after a live edit retries a previous failure.
             thread_local! {
                 static FAILED: std::cell::RefCell<std::collections::HashMap<
-                    (u64, LiveId), std::collections::HashSet<CxDrawShaderCode>,
+                    (u64, LiveId), std::collections::HashSet<CxDrawShaderKey>,
                 >> = Default::default();
             }
             let key = (slot, Self::pipeline_state_hash(vm.heap(), io_self));
-            if FAILED.with(|failed| failed.borrow().get(&key).is_some_and(|codes| codes.contains(&mapping.code))) {
+            if FAILED.with(|failed| failed.borrow().get(&key).is_some_and(|codes| codes.contains(&mapping.cache_key()))) {
                 return None;
             }
+            let start = makepad_hal::clock_ns();
             output.build_dialect(vm, slot);
+            vm.host.cx_mut().draw_shaders.compile_stats.backend_since(start);
             if let Some(code) = output.dialect_code() {
                 mapping.hal_code = Some(code.to_vec());
             } else {
-                FAILED.with(|failed| failed.borrow_mut().entry(key).or_default().insert(mapping.code.clone()));
+                FAILED.with(|failed| failed.borrow_mut().entry(key).or_default().insert(mapping.cache_key()));
                 let sname = vm.heap().object_type_name_in_chain(io_self)
                     .map(|id| format!("{id}"))
                     .unwrap_or_else(|| format!("<obj {}>", io_self.index()));
-                crate::error!("draw dialect {dialect} shader ({sname}): {}", output.dialect_error());
+                let report = format!("draw dialect {dialect} shader ({sname}): {}", output.dialect_error());
+                crate::shader_error::note(report.clone());
+                crate::error!("{report}");
                 return None;
             }
         }
@@ -417,21 +441,9 @@ fn gl_payload(mapping: &CxDrawShaderMapping, sources: &crate::makepad_script::sh
         instance_texture: info.instance_fetch_from.is_some(), pick }.encode())
 }
 
-#[cfg(all(test, not(relax)))]
-mod tests {
-    use crate::{
-        cx::Cx,
-        draw_shader::CxDrawShaderCode,
-        makepad_live_id::*,
-        makepad_script::{
-            apply::Apply,
-            makepad_shader::{shader_ir::IrModule, shader_output::ShaderOutput, shader_types::ShaderTypes},
-            ScriptMod, ScriptNew,
-        },
-        DrawVars,
-    };
-
-    const QUAD: &str = r#"
+/// The tests' shader: a quad of one tint.
+#[cfg(test)]
+const QUAD: &str = r#"
 use mod.pod.*
 use mod.math.*
 use mod.shader
@@ -445,6 +457,56 @@ use mod.shader
     fragment: fn() { self.pixel = self.tint }
 }
 "#;
+
+#[cfg(test)]
+mod compile_stats_tests {
+    use super::QUAD;
+    use crate::{cx::Cx, makepad_script::{apply::Apply, ScriptMod, ScriptNew}, DrawVars};
+
+    /// Each draw object's ask counts by the cache that answered it or by the compiles behind
+    /// it, until the stats are taken.
+    #[test]
+    fn compile_stats_count_cache_hits_and_compiles_until_taken() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // Vulkan: Cx compiles its backend payload (SPIR-V) itself
+        cx.hal_take_info(makepad_hal::HalInfo { dialect: makepad_hal::dialect::SPIRV, ..Default::default() });
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            let quad = vm.eval(ScriptMod::new("", "", "stats_quad", 0, 0, QUAD, &[]));
+            let child = vm.new_with_proto(quad);
+            let twin = vm.eval(ScriptMod::new("", "", "stats_quad_twin", 0, 0, QUAD, &[]));
+            let mut vars = DrawVars::script_new(vm);
+            for value in [quad, quad, child.into(), twin] {
+                vars.compile_shader(vm, &Apply::New, value);
+            }
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        let stats = cx.hal_shader_compile_stats();
+        assert_eq!((stats.compile_calls, stats.object_hits, stats.function_hits, stats.code_hits), (4, 1, 1, 1),
+            "the quad compiles, then hits as itself, as its child's functions and as its twin's code: {stats:?}");
+        assert_eq!((stats.ram_cache_hits(), stats.frontend_compiles, stats.backend_compiles), (3, 2, 1), "{stats:?}");
+        assert!(stats.frontend_ns > 0 && stats.backend_ns > 0, "{stats:?}");
+        assert!(stats.to_string().starts_with("shaders: calls=4 ram_hits=3 (object=1 functions=1 code=1) frontend=2("), "{stats}");
+        assert_eq!(cx.take_hal_shader_compile_stats(), stats);
+        assert_eq!(cx.hal_shader_compile_stats(), Default::default(), "taken: counting starts again from zero");
+    }
+}
+
+#[cfg(all(test, not(relax)))]
+mod tests {
+    use super::QUAD;
+    use crate::{
+        cx::Cx,
+        draw_shader::{CxDrawShaderCode, CxDrawShaderKey},
+        makepad_live_id::*,
+        makepad_script::{
+            apply::Apply,
+            makepad_shader::{shader_ir::IrModule, shader_output::ShaderOutput, shader_types::ShaderTypes},
+            ScriptMod, ScriptNew,
+        },
+        DrawVars,
+    };
 
     /// What the hook saw, as its payload: a marker, the io count, the slots of the `tint`
     /// instance (read through `types`) and whether `ir` holds the shader's functions.
@@ -462,7 +524,7 @@ use mod.shader
 
     /// The quad compiled by a new Cx whose HAL names `dialect`, after `setup`: its payload and
     /// code, or None when no shader was made.
-    fn compile(dialect: u32, setup: impl FnOnce(&mut Cx)) -> Option<(Option<Vec<u8>>, CxDrawShaderCode)> {
+    fn compile(dialect: u32, setup: impl FnOnce(&mut Cx)) -> Option<(Option<Vec<u8>>, CxDrawShaderKey)> {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.hal_take_info(makepad_hal::HalInfo { dialect, ..Default::default() });
         setup(&mut cx);
@@ -476,7 +538,43 @@ use mod.shader
             vars
         });
         let mapping = &cx.draw_shaders[vars.draw_shader_id?.index].mapping;
-        Some((mapping.hal_code.clone(), mapping.code.clone()))
+        Some((mapping.hal_code.clone(), mapping.cache_key()))
+    }
+
+    #[test]
+    fn globally_registered_dialect_compiler_serves_each_new_context() {
+        use crate::makepad_script::shader_compile::register_global_draw_dialect;
+        const CUSTOM: u32 = u32::MAX;
+        let slot = register_global_draw_dialect(CUSTOM, reflect);
+        for _ in 0..2 {
+            let (payload, _) = compile(CUSTOM, |cx| assert_eq!(cx.draw_dialect_slot(CUSTOM), Some(slot))).unwrap();
+            assert_eq!(payload.unwrap()[0], b'S');
+        }
+        assert!(compile(CUSTOM, |cx| cx.register_draw_dialect(CUSTOM, refuse)).is_none());
+    }
+
+    #[test]
+    fn source_free_dialect_deduplicates_only_equal_programs_and_layouts() {
+        let dialect = makepad_hal::dialect::SASS;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.hal_take_info(makepad_hal::HalInfo { dialect, ..Default::default() });
+        cx.register_draw_dialect(dialect, reflect);
+        cx.with_vm(|vm| {
+            let value = vm.eval(ScriptMod::new("", "", "source_free", 0, 0, QUAD, &[]));
+            let (output, code) = DrawVars::compile_hal_program(vm, value.as_object().unwrap()).unwrap();
+            assert!(output.combined().is_empty() && output.pick_code().is_none() && output.glsl().is_none());
+            assert!(matches!(code, CxDrawShaderKey::DialectIr { digest, .. } if digest == output.ir_digest()));
+            let changed = QUAD.replace("= self.tint", "= self.tint * 0.5");
+            let layout = QUAD.replace("tint:", "extra: shader.uniform(vec4f)\n    tint:");
+            let mut vars = DrawVars::script_new(vm);
+            for (name, source) in [("first", QUAD), ("second", QUAD), ("changed", &changed), ("layout", &layout)] {
+                let value = vm.eval(ScriptMod::new("", "", name, 0, 0, source, &[]));
+                vars.compile_shader(vm, &Apply::New, value);
+            }
+        });
+        let stats = cx.hal_shader_compile_stats();
+        assert_eq!((stats.code_hits, stats.backend_compiles), (1, 3), "{stats:?}");
+        assert_eq!(cx.draw_shaders.cache_code_to_shader.len(), 3);
     }
 
     #[test]
@@ -484,13 +582,13 @@ use mod.shader
         use makepad_hal::dialect::{NONE, SASS, SPIRV};
         let (today_payload, today_code) = compile(NONE, |_| {}).expect("the quad compiles with no dialect");
         assert!(today_payload.is_none(), "no dialect: no payload");
-        assert!(matches!(&today_code, CxDrawShaderCode::Combined { code } if !code.is_empty()), "no dialect: the text is the shader's code");
+        assert!(matches!(&today_code, CxDrawShaderKey::Source(CxDrawShaderCode::Combined { code }) if !code.is_empty()), "no dialect: the text is the shader's code");
 
         let (payload, code) = compile(SASS, |cx| cx.register_draw_dialect(SASS, reflect)).expect("a registered dialect compiles");
         let bytes = payload.clone().expect("the hook's payload is the shader's HAL code");
         assert_eq!((bytes[0], bytes[2], bytes[3]), (b'S', 4, 1), "the hook's payload: its marker, tint's 4 slots through `types`, the shader's IR");
         assert!(bytes[1] >= 5, "the hook sees every io of the shader (geom, rect, tint, vertex_pos, pixel): {}", bytes[1]);
-        assert!(code == today_code, "the dedup key is the code an unregistered dialect makes");
+        assert!(matches!(code, CxDrawShaderKey::DialectIr { dialect: SASS, digest } if digest != [0; 32]));
 
         let (unregistered, unregistered_code) = compile(SASS, |_| {}).expect("an unregistered dialect compiles as today");
         assert!(unregistered.is_none() && unregistered_code == today_code, "an unregistered dialect behaves as today");

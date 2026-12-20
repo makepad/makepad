@@ -158,9 +158,9 @@ fn unit_limit_error<'a>(
 impl Renderer {
     pub fn compile(&mut self, state: &Arc<PipeState>) {
         if state.desc.blend & (pipeline_blend::ADD | pipeline_blend::RAW) == pipeline_blend::ADD {
-            for (i, f) in state.desc.color_formats.iter().enumerate() {
+            for (i, f) in state.desc.all_color_formats(state.render_state.as_ref()).into_iter().enumerate() {
                 if state.desc.outputs & (1 << i) == 0 { continue; }
-                if let Some(reason) = add_blend_error(*f, self.caps.float_blend) {
+                if let Some(reason) = add_blend_error(f, self.caps.float_blend) {
                     self.linked(state, Err(format!("shader `{}`: {reason}", state.name)));
                     return;
                 }
@@ -168,7 +168,7 @@ impl Renderer {
         }
         let key = Key::of(&state.code.vertex, &state.code.fragment);
         #[cfg(target_os = "android")]
-        if self.compile_on_worker(state, key) { return; }
+        if self.compile_later(state, key) { return; }
         self.compile_here(state, key);
     }
 

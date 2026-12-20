@@ -10,6 +10,7 @@ use super::{input as common, io, lock, log_enabled, Key, Op, OsCmd, Protocol, Sh
 use crate::types::{input as raw, open_flags, pointer_lock, window_kind, window_state};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, AsRawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::{
@@ -55,6 +56,7 @@ struct Window {
     shadow: Option<shadow::WaylandCsdShadow>,
     want_frame: bool,
     last_frame: Instant,
+    callbacks: Arc<FrameCallbacks>,
     locked: Option<LockedPointer>,
     locked_active: bool,
     pin: bool,
@@ -72,6 +74,8 @@ struct Window {
     pending_tiled: bool,
     active: bool,
     pending_active: bool,
+    suspended: bool,
+    pending_suspended: bool,
     configured: bool,
     closed: bool,
     retired: bool,
@@ -82,6 +86,36 @@ struct Window {
     resizable: bool,
     pending_edges: u8,
     edges: u8,
+}
+impl Window {
+    /// No new frame is due while the compositor has not shown the last one, or hides the window.
+    fn frame_held(&self) -> bool {
+        self.suspended || self.callbacks.waiting.load(Ordering::Acquire) != 0
+    }
+}
+/// A window's `wl_surface.frame` pacing, shared with the render thread through its present hook.
+struct FrameCallbacks {
+    surface: wl_surface::WlSurface,
+    qh: QueueHandle<State>,
+    key: Key,
+    presents: AtomicU64,
+    /// The present whose callback is outstanding, 0 when none.
+    waiting: AtomicU64,
+}
+impl crate::backend::PresentHook for FrameCallbacks {
+    fn before(&self) {
+        // The request precedes the swap's commit on the one connection, so the callback belongs to it.
+        let present = self.presents.fetch_add(1, Ordering::Relaxed) + 1;
+        self.waiting.store(present, Ordering::Release);
+        self.surface.frame(&self.qh, (self.key, present));
+    }
+    fn after(&self, presented: bool) {
+        if !presented {
+            // No commit happened, so no callback will answer this present.
+            let present = self.presents.load(Ordering::Relaxed);
+            let _ = self.waiting.compare_exchange(present, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
 }
 struct Output {
     proxy: wl_output::WlOutput,
@@ -368,11 +402,19 @@ impl State {
         } else {
             None
         };
+        let callbacks = Arc::new(FrameCallbacks {
+            surface: surface.clone(),
+            qh: self.qh.clone(),
+            key,
+            presents: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+        });
         let token = self.shared.register(
             key,
             Protocol::Wayland,
             self.conn.backend().display_ptr() as usize,
             surface.id().as_ptr() as usize,
+            Some(callbacks.clone()),
         );
         self.windows.insert(
             key,
@@ -392,6 +434,7 @@ impl State {
                 shadow,
                 want_frame: false,
                 last_frame: Instant::now(),
+                callbacks,
                 locked: None,
                 locked_active: false,
                 pin: false,
@@ -409,6 +452,8 @@ impl State {
                 pending_tiled: false,
                 active: false,
                 pending_active: false,
+                suspended: false,
+                pending_suspended: false,
                 configured: false,
                 closed: false,
                 retired: false,
@@ -527,10 +572,17 @@ impl State {
             }
             return;
         }
-        // Frames are paced by a refresh timer from the last FrameReady. A wl_surface.frame
-        // request committed without a new buffer carries no damage, so compositors (weston)
-        // may hold its done event until something else repaints the output; the swapchain's
-        // FIFO present already waits on the compositor, so the timer never runs ahead of it.
+        // Presents carry the compositor's frame callback; until it fires, or while the window is
+        // suspended, FrameReady waits (`want_frame` stays set so the callback or configure resumes it).
+        // Otherwise a refresh timer from the last FrameReady paces frames: a frame request
+        // committed without a new buffer carries no damage, so compositors (weston) may hold its
+        // done event until something else repaints the output.
+        if w.frame_held() {
+            if log_enabled() {
+                eprintln!("[hal-wayland] FrameRequest key={key:?}: held, suspended={} callback_pending={}", w.suspended, w.callbacks.waiting.load(Ordering::Acquire));
+            }
+            return;
+        }
         let due = *self.frame_timers.entry(key).or_insert_with(|| {
             (w.last_frame + Duration::from_secs_f64(1.0 / w.refresh as f64)).max(Instant::now())
         });
@@ -548,6 +600,10 @@ impl State {
             .filter_map(|(key, when)| (*when <= now).then_some(*key))
             .collect();
         for key in due {
+            if self.windows.get(&key).is_some_and(Window::frame_held) {
+                self.frame_timers.remove(&key);
+                continue;
+            }
             let next_ns = self.windows.get(&key).map_or(0, |w| crate::clock_ns() + (1e9 / w.refresh as f64) as u64);
             self.frame_ready(key, next_ns, "refresh timer");
         }
@@ -569,6 +625,7 @@ impl State {
             }
             w.closed = true;
             w.want_frame = false;
+            w.callbacks.waiting.store(0, Ordering::Release);
             if let Some(p) = w.locked.take() {
                 p.destroy();
             }
@@ -765,7 +822,7 @@ impl State {
                             // hiding mechanism; destroying the live WSI surface would be unsafe.
                             window_state::HIDE => t.set_minimized(),
                             window_state::SHOW => {
-                                self.activate(k);
+                                self.activate(k, None);
                             }
                             _ => {}
                         }
@@ -858,7 +915,12 @@ impl State {
                     .find(|w| !w.closed && w.recipient.0 == sid)
                     .map(|w| w.owner)
                 {
-                    self.activate(k);
+                    self.activate(k, None);
+                }
+            }
+            OsCmd::ActivateWindow { id, token } => {
+                if let Some(k) = self.resolve((sid, id)) {
+                    self.activate(k, token);
                 }
             }
             OsCmd::WindowVisuals { id, visuals, .. } => {
@@ -935,7 +997,10 @@ impl State {
             | OsCmd::ShareText { .. }
             | OsCmd::MobileUi { .. }
             | OsCmd::BackUnhandled
-            | OsCmd::SelectionHandles { .. } => {}
+            | OsCmd::SelectionHandles { .. }
+            // the compositor draws the cursor (`Cursor`): no cursor plane of our own
+            | OsCmd::CursorImage { .. }
+            | OsCmd::CursorMove { .. } => {}
             OsCmd::DirectDisplay { req, command } => self.shared.push((sid, crate::Id::NONE), |q, _| {
                 q.direct_display_result(req, command.tag() as u32, false, b"Wayland does not own direct displays");
             }),
@@ -960,19 +1025,26 @@ impl State {
             }
         }
     }
-    fn activate(&mut self, key: Key) {
+    /// Asks the compositor to activate window `key` (xdg-activation): with the token another
+    /// process handed the app (its launcher's `XDG_ACTIVATION_TOKEN`), else with one the app
+    /// asks for from its own last input. A no-focus process never asks.
+    fn activate(&mut self, key: Key, token: Option<String>) {
         if self.shared.flags() & open_flags::NO_FOCUS != 0 {
             return;
         }
-        if let (Some(manager), Some(seat), Some(w)) = (
-            self.activation.as_ref(),
-            self.seat.as_ref(),
-            self.windows.get(&key),
-        ) {
-            let token = manager.get_activation_token(&self.qh, key);
-            token.set_serial(self.input.serial, seat);
-            token.set_surface(&w.surface);
-            token.commit();
+        let (Some(manager), Some(w)) = (self.activation.as_ref(), self.windows.get(&key)) else {
+            return;
+        };
+        match token {
+            Some(token) => manager.activate(token, &w.surface),
+            None => {
+                if let Some(seat) = self.seat.as_ref() {
+                    let token = manager.get_activation_token(&self.qh, key);
+                    token.set_serial(self.input.serial, seat);
+                    token.set_surface(&w.surface);
+                    token.commit();
+                }
+            }
         }
     }
 }
@@ -1302,6 +1374,27 @@ impl Dispatch<wl_surface::WlSurface, Key> for State {
         }
     }
 }
+impl Dispatch<wl_callback::WlCallback, (Key, u64)> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_callback::WlCallback,
+        e: wl_callback::Event,
+        &(key, present): &(Key, u64),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = e {
+            let Some(w) = s.windows.get(&key) else {
+                return;
+            };
+            // A newer present's callback is still outstanding when this one is stale.
+            let shown = w.callbacks.waiting.compare_exchange(present, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            if shown && w.want_frame {
+                s.frame(key);
+            }
+        }
+    }
+}
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, Key> for State {
     fn event(
         s: &mut Self,
@@ -1352,6 +1445,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Key> for State {
                     window_state::RESTORE
                 };
                 w.pending_active = states.contains(&4);
+                w.pending_suspended = states.contains(&9);
                 w.pending_tiled = states.iter().any(|v| (5..=8).contains(v));
                 w.pending_edges = 0;
                 for (flag, bit) in [
@@ -1415,6 +1509,11 @@ impl Dispatch<xdg_surface::XdgSurface, Key> for State {
             }
             w.state = w.pending_state;
             w.active = w.pending_active;
+            if w.suspended && !w.pending_suspended {
+                // The compositor may have dropped the callback of a present made while hidden.
+                w.callbacks.waiting.store(0, Ordering::Release);
+            }
+            w.suspended = w.pending_suspended;
             w.tiled = w.pending_tiled;
             w.edges = w.pending_edges;
             w.csd = w.pending_csd;

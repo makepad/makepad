@@ -72,9 +72,9 @@ pub struct Texture {
     pub desc: TextureObj,
     pub res: ID3D11Texture2D,
     pub uav: Option<ID3D11UnorderedAccessView>,
-    /// render-target views, one per layer (colour render targets)
+    /// render-target views, one per (mip, layer) in `target_view` order (colour render targets)
     pub rtv: Vec<ID3D11RenderTargetView>,
-    /// depth views, one per layer (depth targets)
+    /// depth views, one per (mip, layer) in `target_view` order (depth targets)
     pub dsv: Vec<ID3D11DepthStencilView>,
     /// shader-resource views by shape, made on first use
     srv: Mutex<Vec<(u32, ID3D11ShaderResourceView)>>,
@@ -123,7 +123,7 @@ impl Texture {
             misc |= (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
             bind |= D3D11_BIND_RENDER_TARGET.0 as u32;
         }
-        if mips > 1 && target && !depth {
+        if desc.can_generate_mips() && target {
             misc |= D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
         }
         let td = D3D11_TEXTURE2D_DESC {
@@ -162,20 +162,24 @@ impl Texture {
                 rtv.push(v.ok_or("CreateRenderTargetView returned nothing")?);
             }
         } else if target {
-            for layer in 0..layers {
-                unsafe {
-                    if depth {
-                        let mut d = D3D11_DEPTH_STENCIL_VIEW_DESC { Format: fmt.dsv, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2DARRAY, Flags: 0, Anonymous: Default::default() };
-                        d.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: layer, ArraySize: 1 };
-                        let mut v = None;
-                        dev.device.CreateDepthStencilView(res.as_ID3D11Resource(), Some(&d), Some(&mut v)).map_err(|e| hr("CreateDepthStencilView", e))?;
-                        dsv.push(v.ok_or("CreateDepthStencilView returned nothing")?);
-                    } else {
-                        let mut d = D3D11_RENDER_TARGET_VIEW_DESC { Format: fmt.rtv, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY, Anonymous: Default::default() };
-                        d.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: layer, ArraySize: 1 };
-                        let mut v = None;
-                        dev.device.CreateRenderTargetView(res.as_ID3D11Resource(), Some(&d), Some(&mut v)).map_err(|e| hr("CreateRenderTargetView", e))?;
-                        rtv.push(v.ok_or("CreateRenderTargetView returned nothing")?);
+            for mip in 0..mips {
+                for layer in 0..layers {
+                    // SAFETY: `res` is a live texture of `dev` with `mips` levels and `layers` slices, and
+                    // each view desc names one of them in the view format of its resource format.
+                    unsafe {
+                        if depth {
+                            let mut d = D3D11_DEPTH_STENCIL_VIEW_DESC { Format: fmt.dsv, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2DARRAY, Flags: 0, Anonymous: Default::default() };
+                            d.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: layer, ArraySize: 1 };
+                            let mut v = None;
+                            dev.device.CreateDepthStencilView(res.as_ID3D11Resource(), Some(&d), Some(&mut v)).map_err(|e| hr("CreateDepthStencilView", e))?;
+                            dsv.push(v.ok_or("CreateDepthStencilView returned nothing")?);
+                        } else {
+                            let mut d = D3D11_RENDER_TARGET_VIEW_DESC { Format: fmt.rtv, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY, Anonymous: Default::default() };
+                            d.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: layer, ArraySize: 1 };
+                            let mut v = None;
+                            dev.device.CreateRenderTargetView(res.as_ID3D11Resource(), Some(&d), Some(&mut v)).map_err(|e| hr("CreateRenderTargetView", e))?;
+                            rtv.push(v.ok_or("CreateRenderTargetView returned nothing")?);
+                        }
                     }
                 }
             }
@@ -252,6 +256,11 @@ impl Texture {
     /// The subresource index of `mip` of `layer`.
     pub fn sub(&self, mip: u32, layer: u32) -> u32 {
         mip + layer * self.desc.mips.max(1)
+    }
+
+    /// The index into `rtv`/`dsv` of `mip` of `layer` (of an NV12 target, `layer` is its plane).
+    pub fn target_view(&self, mip: u32, layer: u32) -> usize {
+        mip as usize * self.desc.depth.max(1) as usize + layer as usize
     }
 }
 

@@ -34,6 +34,7 @@ use makepad_hal::{
     cmds::PipelineLayout,
     format, pass_load as load, pipeline_binding as binding, pipeline_blend, pipeline_flags, uniform_slot, usage, Attr, CmdWriter, Draw, FrameMeta, HalInfo, Id, Inst, Pass, PipelineDesc, Slice, StrId,
 };
+use relax_attr::relax;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -2198,6 +2199,11 @@ impl Cx {
         pass.name = fb.intern(&self.passes[pass_id].debug_name);
         pass.owner = self.draw_lists[list_id].owner.map_or(0, |o| fb.intern(o));
 
+        if stereo && is_window && !picking {
+            if let Some(xr) = self.hal.xr.as_mut() {
+                xr.layers.submit(fb, Id::new(xr.window.0 as u32, xr.window.1 as u32));
+            }
+        }
         fb.w.frame_begin(serial, FrameMeta { build_start_ns: build_start, input_ns, phases: self.hal.beat_phases, ..Default::default() });
         if let Some(o) = self.draw_owners.as_mut().filter(|_| !picking) {
             o.begin_packet(serial);
@@ -2454,6 +2460,8 @@ impl Cx {
     /// still compiles them. A pipeline nothing draws (a hidden panel's, a renderer lane without
     /// geometry) compiles on behind them without holding the frame. Each is wanted: it goes
     /// ahead in the HAL's compile queue.
+    // A slow launch finds its pipelines ready by the first frame, a fast one often does not.
+    #[relax(keep_reachable)]
     pub(crate) fn fb_frame_pipelines_pending(&mut self, fb: &mut FrameBuilder) -> usize {
         fb.want_probed();
         if fb.pipelines_pending() == 0 { return 0; }

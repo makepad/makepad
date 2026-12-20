@@ -35,7 +35,7 @@ impl WindowControls {
             n += 1;
         }
         match &key[..n] {
-            b"macos" | b"nextstep" => Self::Lights,
+            b"macos" => Self::Lights,
             b"windows" | b"windows2000" => Self::Buttons,
             _ => Self::None,
         }
@@ -153,13 +153,14 @@ mod tests {
     #[test]
     fn families_by_id_and_by_sheet_name() {
         assert_eq!(WindowControls::of_family("macos"), WindowControls::Lights);
-        assert_eq!(WindowControls::of_family("NextStep"), WindowControls::Lights);
+        assert_eq!(WindowControls::of_family("Macos"), WindowControls::Lights);
         assert_eq!(WindowControls::of_family("windows-2000"), WindowControls::Buttons);
         assert_eq!(WindowControls::of_family("Windows2000"), WindowControls::Buttons);
         assert_eq!(WindowControls::of_family("Windows"), WindowControls::Buttons);
         assert_eq!(WindowControls::of_family("omarchy"), WindowControls::None);
-        assert_eq!(WindowControls::of_family("BlackOrange"), WindowControls::None);
+        assert_eq!(WindowControls::of_family("Omarchy"), WindowControls::None);
         assert_eq!(WindowControls::of_family("ios"), WindowControls::None);
+        assert_eq!(WindowControls::of_family("android"), WindowControls::None);
         assert_eq!(WindowControls::of_family("a-family-name-longer-than-any"), WindowControls::None);
     }
 
@@ -167,8 +168,8 @@ mod tests {
     fn the_family_of_a_style_message() {
         let json = r#"{"makepad_style":{"name":"macos-dark","family":{"Macos":[]},"resources":"","theme":"x \"family\": {\"Windows\":[]}","widgets":"","icons":[]}}"#;
         assert_eq!(sheet_family(json), Some("Macos"));
-        let escaped_first = r#"{"makepad_style":{"name":"\"family\":\"Windows\"","family" : { "NextStep" : [] }}}"#;
-        assert_eq!(sheet_family(escaped_first), Some("NextStep"));
+        let escaped_first = r#"{"makepad_style":{"name":"\"family\":\"Windows\"","family" : { "Windows2000" : [] }}}"#;
+        assert_eq!(sheet_family(escaped_first), Some("Windows2000"));
         assert_eq!(sheet_family(r#"{"family":"windows"}"#), Some("windows"));
         assert_eq!(sheet_family(r#"{"makepad_style":{"name":"windows"}}"#), None);
     }

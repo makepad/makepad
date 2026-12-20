@@ -10,7 +10,12 @@ use crate::types::{
 };
 
 pub mod http;
+#[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 pub mod web_socket;
+#[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+pub mod web_socket {
+    pub use crate::backend::socket_web_socket::LinuxWebSocket as WindowsWebSocket;
+}
 
 enum WindowsSocket {
     Plain(crate::plain_web_socket::PlainWebSocket),
@@ -80,7 +85,9 @@ impl NetworkBackend for WindowsBackend {
             sockets.insert(socket_id, socket);
         }
 
-        let _ = sink.emit(NetworkResponse::WsOpened { socket_id });
+        if use_plain || !cfg!(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")) {
+            let _ = sink.emit(NetworkResponse::WsOpened { socket_id });
+        }
         std::thread::spawn(move || {
             while let Ok(message) = receiver.recv() {
                 if sink.emit(map_ws_event(socket_id, message)).is_err() {

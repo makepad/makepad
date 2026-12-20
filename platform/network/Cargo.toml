@@ -11,24 +11,25 @@ lib = { targets = ["punch", "stream_wire"], minutes = 5 }
 
 [lints.rust]
 # `cfg(relax)`: set when makepad run (Relax) compiles the crate (ui_signal's real-time mark)
-# `cfg(makepad_os)`: MakepadOS's resident image, a Linux target without OpenSSL: TLS is unsupported
-# there and the Linux network backend gives way to the unsupported one.
+# `cfg(makepad_os)`: MakepadOS's resident image, a Linux target without OpenSSL.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(makepad_os)"] }
 
 [dependencies]
-makepad-base64 = { path = "../../libs/base64", version = "1.0.0" }
 makepad-thread-local = { path = "../../libs/thread_local", version = "1.0.0" }
-makepad-civil-time = { path = "../../libs/civil_time", version = "0.1.0" }
 makepad-error-log = { path = "../../libs/error_log", version = "1.0.0" }
 makepad-live-id = { path = "../../libs/live_id", version = "1.0.0" }
 makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
 makepad-network-api = { path = "../network_api", version = "1.0.0" }
+makepad-os-net = { path = "../../os/net", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+makepad-base64 = { path = "../../libs/base64", version = "1.0.0" }
+makepad-civil-time = { path = "../../libs/civil_time", version = "0.1.0" }
 # The default gateways (p2p::portmap asks the router for a port).
 makepad-core-util = { path = "../../libs/core_util" }
-makepad-os-net = { path = "../../os/makepad_os/net", optional = true }
 
 [target.'cfg(makepad_os)'.dependencies]
-makepad-os-net = { path = "../../os/makepad_os/net" }
+makepad-os-net = { path = "../../os/net" }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }
@@ -39,13 +40,15 @@ path = "../../libs/windows/sys"
 version = "0.1.0"
 
 [features]
+# Native TLS uses the embedded roots and Rust record layer. Opt out for OS TLS.
+default = ["pure-rust-tls"]
 # MakepadOS's resident JIT image links no OpenSSL: uses pure-Rust makepad-os-net TLS 1.3.
-# Off everywhere else.
 makepados = ["dep:makepad-os-net"]
-# Enables the pure-Rust MakepadOS TLS bridge on host targets for unit testing.
 pure-rust-tls = ["dep:makepad-os-net"]
 
 [dev-dependencies]
+# Exercise platform TLS against a Rust peer in opt-out builds.
+makepad-os-net = { path = "../../os/net" }
 # tests/fuzz.rs: the fuzz targets. Path only, so publishing drops it.
 makepad-fuzz = { path = "../../libs/fuzz" }
 

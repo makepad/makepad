@@ -193,13 +193,25 @@ impl Hub {
         *self.0.seen.lock().unwrap() = Some(seen);
     }
 
-    /// Adds the registry's hosts that have no link yet (hosts paired while the hub runs).
+    /// Adds the registry's hosts that have no link yet (hosts paired while the hub runs) and
+    /// relinks a host whose entry changed (a device that moved to another address).
     pub fn sync(&self, hosts: &Hosts) {
         let fleet = self.0.fleet.lock().unwrap().clone();
         let mut links = self.0.links.lock().unwrap();
         for h in &hosts.hosts {
-            if !links.iter().any(|l| l.host.name == h.name) {
-                links.push(Arc::new(HostLink::new(h.clone(), fleet.as_ref())));
+            match links.iter_mut().find(|l| l.host.name == h.name) {
+                Some(l) if l.host == *h => {}
+                Some(l) => {
+                    // a dropped client does not end its connection on its own
+                    if let Some(c) = &l.client {
+                        c.close();
+                    }
+                    if let Some(d) = l.dialed.lock().unwrap().take() {
+                        d.close("the host's registry entry changed");
+                    }
+                    *l = Arc::new(HostLink::new(h.clone(), fleet.as_ref()));
+                }
+                None => links.push(Arc::new(HostLink::new(h.clone(), fleet.as_ref()))),
             }
         }
     }

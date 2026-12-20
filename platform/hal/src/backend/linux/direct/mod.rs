@@ -277,8 +277,13 @@ impl App {
         let empty = LinuxDisplaySnapshot::default().pack(self.state.dpi);
         self.state.shared.push(key, |q, _| q.direct_displays(Id::NONE, 0, &empty));
     }
-    fn close(&mut self) {
+    fn reset_pointer(&mut self) {
         self.pending_move = None;
+        if let Some(input) = &mut self.input { input.set_pointer_locked(false); }
+    }
+
+    fn close(&mut self) {
+        self.reset_pointer();
         if let Some(key) = self.window.take() {
             *lock(&self.state.window) = None;
             self.state.ready.store(0, Ordering::Release);
@@ -397,6 +402,11 @@ impl Shell for App {
                         q.direct_display_result(req, tag, result.is_ok(), result.as_ref().err().map_or(&[][..], |e| e.as_bytes()));
                     });
                 }
+                OsCmd::PointerLock { id, mode } if self.recipient == Some((sid, id)) && self.active => {
+                    if matches!(mode, crate::pointer_lock::LOCK | crate::pointer_lock::UNLOCK) {
+                        if let Some(input) = &mut self.input { input.set_pointer_locked(mode == crate::pointer_lock::LOCK); }
+                    }
+                }
                 OsCmd::DirectPointerSpeed { touchpad, hundredths } => {
                     if self.owns_display(sid) { preferences::set_pointer_speed(touchpad, hundredths); self.publish_input(); }
                     else { eprintln!("[hal-direct] session={sid} cannot set pointer speed: it does not own the desktop"); }
@@ -426,7 +436,7 @@ impl Shell for App {
             Op::CloseSession(sid) => {
                 if self.window.is_some_and(|k| k.0 == sid) { self.close(); }
                 else if self.recipient.is_some_and(|k| k.0 == sid) {
-                    self.pending_move = None;
+                    self.reset_pointer();
                     self.recipient = self.window;
                     self.publish();
                     self.publish_input();
@@ -436,7 +446,7 @@ impl Shell for App {
             Op::Lend { host, session, alias } => {
                 if self.window == Some((crate::session::HOST,host)) {
                     if let Some(previous) = self.recipient.filter(|key| *key != (session, alias)) { self.revoke_inventory(previous); }
-                    self.pending_move = None;
+                    self.reset_pointer();
                     self.recipient = Some((session,alias)); self.publish(); self.publish_input();
                 }
             }

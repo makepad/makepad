@@ -780,7 +780,7 @@ impl App {
         }
         let origin_flags = if self.input_injected { input::MOD_INJECTED } else { 0 };
         if a11y::request(&msg) { return; }
-        if log_enabled() && !matches!(msg, StudioToApp::MouseMove(_)) {
+        if log_enabled() && !matches!(msg, StudioToApp::MouseMove(_) | StudioToApp::MouseMoveRelative { .. }) {
             eprintln!("[hal-wm] host: {}", format!("{msg:?}").chars().take(160).collect::<String>());
         }
         match msg {
@@ -847,6 +847,7 @@ impl App {
                 self.state.shared.push(recipient, |q, id| q.mouse_down(id, x, y, e.button_raw_bits, mods(&e.modifiers) | origin_flags));
             }
             StudioToApp::MouseMove(e) => self.pointer_to(e.x, e.y, |q, id, x, y| q.mouse_move(id, x, y, 0.0, 0.0, mods(&e.modifiers) | origin_flags)),
+            StudioToApp::MouseMoveRelative { motion: e, dx, dy } => self.pointer_to(e.x, e.y, |q, id, x, y| q.mouse_move(id, x, y, dx, dy, mods(&e.modifiers) | origin_flags)),
             StudioToApp::MouseUp(e) | StudioToApp::MouseCancel(e) => {
                 let owner = self.held.buttons.iter_mut().find(|(_, held)| held.bits & e.button_raw_bits != 0);
                 let (recipient, x, y) = if let Some((&recipient, held)) = owner {
@@ -1591,6 +1592,11 @@ impl Shell for App {
                         HostedWindow { x: width, y: height, ..HostedWindow::new(w.window_id, hosted_window_op::RESIZE) }.to_json()
                     };
                     self.hub.send(vec![AppToStudio::Custom(ask)]);
+                }
+                OsCmd::PointerLock { id, mode } if self.hub.version >= makepad_studio_protocol::POINTER_LOCK_VERSION && matches!(mode, crate::pointer_lock::LOCK | crate::pointer_lock::UNLOCK) => {
+                    let Some(key) = self.resolve((sid, id)) else { return };
+                    let window_id = self.windows[&key].window_id;
+                    self.hub.send(vec![AppToStudio::PointerLock { window_id, locked: mode == crate::pointer_lock::LOCK }]);
                 }
                 OsCmd::Cursor { cursor, .. } => { self.hub.send(vec![AppToStudio::SetCursor(mouse_cursor(cursor))]); }
                 // the flavours go just ahead of the text the studio protocol carries

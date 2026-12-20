@@ -1922,6 +1922,33 @@ impl Cx {
         }
         self.fingers.clear_expired_sweep_locks();
     }
+
+    /// Whether the sweep lock refuses a hit on `area` (asked with `sweep_area`): every hit
+    /// the lock's owner does not claim, except one on an overlay that paints above the
+    /// owner's own overlay in the same pass. A notification opened over a modal sits above
+    /// its scrim, so it hears its presses; anything drawn under the scrim does not.
+    pub(crate) fn sweep_lock_turns_away(&mut self, area: Area, sweep_area: Area) -> bool {
+        if !self.fingers.test_sweep_lock(sweep_area) {
+            return false;
+        }
+        // The nearest overlay list an area is drawn in, through its codeflow parents.
+        let overlay_of = |area: Area| {
+            let mut id = area.draw_list_id()?;
+            loop {
+                let list = self.draw_lists.checked_index(id)?;
+                if list.overlay_z_lift > 0.0 {
+                    return Some(list);
+                }
+                id = list.codeflow_parent_id?;
+            }
+        };
+        let Some(lock) = self.fingers.sweep_lock_area().and_then(overlay_of) else {
+            return true;
+        };
+        !overlay_of(area).is_some_and(|over| {
+            over.draw_pass_id == lock.draw_pass_id && over.overlay_sort_key() > lock.overlay_sort_key()
+        })
+    }
 }
 
 impl Event {
@@ -2140,7 +2167,7 @@ impl Event {
                 }
             }
             Event::Scroll(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 if !cx.is_scrolling_allowed_within(&area) {
@@ -2167,7 +2194,7 @@ impl Event {
                 }
             }
             Event::Pinch(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 let rect = area.clipped_rect(&cx);
@@ -2184,7 +2211,7 @@ impl Event {
                 }
             }
             Event::TouchUpdate(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 for t in &e.touches {
@@ -2395,7 +2422,7 @@ impl Event {
             }
             Event::MouseMove(e) => {
                 // ok so we dont get hovers
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -2566,7 +2593,7 @@ impl Event {
                     });
                 }
 
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -2605,7 +2632,7 @@ impl Event {
                 });
             }
             Event::MouseUp(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -2648,7 +2675,7 @@ impl Event {
                 }
             }
             Event::MouseLeave(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 let device = DigitDevice::Mouse {
@@ -2673,7 +2700,7 @@ impl Event {
                 }
             }
             Event::LongPress(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 

@@ -1,5 +1,6 @@
 //! Xlib shell, ported from xlib_app/xlib_window. Vulkan uses this Display after XInitThreads;
 //! all window requests, XIM callbacks and input dispatch remain on the HAL main thread.
+mod randr;
 mod selection;
 mod sys;
 mod touch;
@@ -35,6 +36,8 @@ struct Window {
     geom: [f64; 4],
     state: u32,
     dpi: f32,
+    /// the refresh rate of the display that shows most of it, which its frames are paced at
+    refresh: f32,
     closed: bool,
     retired: bool,
     mapped: bool,
@@ -68,10 +71,21 @@ pub(super) struct App {
     keyboard: input::Keyboard,
     touch: Option<touch::Touch>,
     focus: Option<x::Window>,
+    /// the server time of the person's last key or button press, the timestamp of an
+    /// activation request (window managers refuse the focus to older ones)
+    last_user_time: x::Time,
     selection: selection::Selections,
     dpi: f32,
     /// every window's visual and depth: 32-bit TrueColor where the server has one
     visual: (*mut x::Visual, c_int),
+    randr: Option<randr::Randr>,
+    /// the CRTCs as of the last RandR event, for each window's refresh rate
+    crtcs: Vec<randr::Crtc>,
+}
+
+/// The time between two frames of a display that refreshes `refresh` times a second.
+fn frame_period(refresh: f32) -> Duration {
+    Duration::try_from_secs_f64(1.0 / refresh as f64).unwrap_or(Duration::from_nanos(16_666_667))
 }
 
 impl App {
@@ -134,10 +148,14 @@ impl App {
                 cursors: HashMap::new(),
                 keyboard,
                 focus: None,
+                last_user_time: 0,
                 touch: touch::Touch::new(display),
                 selection,
                 dpi: 1.0,
                 visual,
+                // SAFETY: the display is open, and App's drop closes it before `randr` unloads
+                randr: randr::Randr::new(display, root),
+                crtcs: Vec::new(),
             };
             x::XSelectInput(
                 display,
@@ -145,6 +163,7 @@ impl App {
                 PROPERTY_CHANGE | x::StructureNotifyMask as c_long,
             );
             app.update_display();
+            app.update_crtcs();
             Ok(app)
         }
     }
@@ -159,10 +178,13 @@ impl App {
             .find(|w| !w.closed && (w.recipient == key || w.owner == key))
             .map(|w| w.native)
     }
-    fn publish(&self, native: x::Window) {
-        let Some(w) = self.windows.get(&native).filter(|w| !w.closed) else {
+    fn publish(&mut self, native: x::Window) {
+        let refresh = self.windows.get(&native).and_then(|w| self.refresh_at(w.geom, w.dpi));
+        let Some(w) = self.windows.get_mut(&native).filter(|w| !w.closed) else {
             return;
         };
+        // it moved to another display, or its display changed its mode
+        let refresh_changed = refresh.is_some_and(|refresh| std::mem::replace(&mut w.refresh, refresh) != refresh);
         let [px, py, width, height] = w.geom;
         self.shared.geometry(
             w.owner,
@@ -173,9 +195,34 @@ impl App {
             w.mapped,
         );
         self.shared.push(w.recipient, |q, id| {
+            if refresh_changed {
+                q.display(id, w.dpi, w.refresh);
+            }
             q.chrome(id, 0.0, 0.0, 0.0, 0.0, w.topmost);
             q.geom(id, px, py, width, height, w.dpi, w.state);
         });
+    }
+    /// The refresh rate of the display that shows most of a window at `geom`; `None` where
+    /// none shows any of it (or the server tells of none).
+    fn refresh_at(&self, geom: [f64; 4], dpi: f32) -> Option<f32> {
+        randr::refresh_at(&self.crtcs, geom.map(|v| v * dpi as f64))
+    }
+    /// Reads the CRTCs again (a mode, a layout or a connection changed), and every window
+    /// takes the rate of the display it is on now.
+    fn update_crtcs(&mut self) {
+        if let Some(randr) = self.randr.as_ref() {
+            // SAFETY: the display `randr` was made on, open until App drops
+            self.crtcs = unsafe { randr.crtcs(self.display, self.root) };
+        }
+        if log_enabled() {
+            match self.randr {
+                Some(_) => eprintln!("[hal-x11] RandR CRTCs (root pixels, Hz): {:?}", self.crtcs.iter().map(|c| (c.rect, c.refresh)).collect::<Vec<_>>()),
+                None => eprintln!("[hal-x11] no RandR 1.3 (libXrandr or the server's extension): windows are paced at 60 Hz"),
+            }
+        }
+        for id in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.publish(id);
+        }
     }
     fn fit(&self, mut geom: [f64; 4]) -> [f64; 4] {
         // The native X11 path exposes one root-screen work area. Preserve already-visible
@@ -321,10 +368,11 @@ impl App {
             hints.input = (self.shared.flags() & open_flags::NO_FOCUS == 0
                 && kind & window_style::NON_ACTIVATING == 0) as c_int;
             x::XSetWMHints(self.display, native, &mut hints);
+            let refresh = self.refresh_at(geom, self.dpi).unwrap_or(60.0);
             let ic = xim::create_xim_input_context(self.font, self.xim, native);
             let token =
                 self.shared
-                    .register(key, Protocol::X11, self.display as usize, native as usize);
+                    .register(key, Protocol::X11, self.display as usize, native as usize, None);
             self.windows.insert(
                 native,
                 Window {
@@ -338,6 +386,7 @@ impl App {
                     geom,
                     state: window_state::RESTORE,
                     dpi: self.dpi,
+                    refresh,
                     closed: false,
                     retired: false,
                     mapped: true,
@@ -386,7 +435,7 @@ impl App {
             }
             self.publish(native);
             self.shared.push(key, |q, id| {
-                q.display(id, self.dpi, 60.0);
+                q.display(id, self.dpi, refresh);
                 q.frame_ready(id, 0);
             });
             x::XFlush(self.display);
@@ -608,6 +657,58 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+    /// Activates window `native` as an application asks (EWMH `_NET_ACTIVE_WINDOW`; the window
+    /// manager also brings an iconified window back, and ignores a window the app hid). A
+    /// startup id another process handed the app (startup-notification, a launcher's
+    /// `DESKTOP_STARTUP_ID`) goes on the window as `_NET_STARTUP_ID` first, its `_TIME` stamps
+    /// the request, and its `remove` message ends the launch feedback.
+    fn activate(&mut self, native: x::Window, startup_id: Option<&str>) {
+        let time = startup_id.and_then(startup_time).unwrap_or(self.last_user_time);
+        if let Some(id) = startup_id {
+            self.property(native, "_NET_STARTUP_ID", "UTF8_STRING", 8, id.as_bytes());
+        }
+        let current = self.focus.map_or(0, |w| w as c_long);
+        self.message(native, "_NET_ACTIVE_WINDOW", [1, time as c_long, current, 0, 0]);
+        if let Some(id) = startup_id {
+            self.startup_complete(id);
+        }
+        // SAFETY: `self.display` is this App's open connection
+        unsafe {
+            x::XFlush(self.display);
+        }
+    }
+    /// Sends startup-notification's `remove` for `id` to the root window: the NUL-terminated
+    /// message in 20-byte client messages, `_NET_STARTUP_INFO_BEGIN` and then
+    /// `_NET_STARTUP_INFO`, from a window made for it (receivers tell senders apart by it).
+    fn startup_complete(&mut self, id: &str) {
+        let message = startup_remove_message(id);
+        let (begin, more) = (self.atom("_NET_STARTUP_INFO_BEGIN"), self.atom("_NET_STARTUP_INFO"));
+        // SAFETY: `self.display` is this App's open connection and `self.root` its root window; each
+        // event is a fully written ClientMessage read during its send, and the sender window is
+        // destroyed once, after the last send
+        unsafe {
+            let sender = x::XCreateSimpleWindow(self.display, self.root, -100, -100, 1, 1, 0, 0, 0);
+            for (i, chunk) in message.chunks(20).enumerate() {
+                let mut bytes = [0 as std::ffi::c_char; 20];
+                for (byte, source) in bytes.iter_mut().zip(chunk) {
+                    *byte = *source as std::ffi::c_char;
+                }
+                let mut event: x::XEvent = std::mem::zeroed();
+                event.xclient = x::XClientMessageEvent {
+                    type_: x::ClientMessage as c_int,
+                    serial: 0,
+                    send_event: 1,
+                    display: self.display,
+                    window: sender,
+                    message_type: if i == 0 { begin } else { more },
+                    format: 8,
+                    data: x::XClientMessageEvent__bindgen_ty_1 { b: bytes },
+                };
+                x::XSendEvent(self.display, self.root, 0, PROPERTY_CHANGE, &mut event);
+            }
+            x::XDestroyWindow(self.display, sender);
         }
     }
     fn set_cursor(&mut self, native: x::Window, cursor: u32) {
@@ -881,7 +982,7 @@ impl App {
                 }
                 w.dpi = dpi;
                 self.shared
-                    .push(w.recipient, |q, id| q.display(id, dpi, 60.0));
+                    .push(w.recipient, |q, id| q.display(id, dpi, w.refresh));
             }
         }
         for id in self.windows.keys().copied().collect::<Vec<_>>() {
@@ -921,8 +1022,9 @@ impl App {
     }
     fn paste(&mut self, native: x::Window, primary: bool) {
         if let Some(w) = self.windows.get(&native) {
+            let text_kind = if primary { raw::text::PRIMARY_PASTE } else { raw::text::PASTE };
             self.selection
-                .read(selection::Purpose::Paste(w.recipient), primary);
+                .read(selection::Purpose::Paste(w.recipient, text_kind), primary);
         }
     }
     fn key(&mut self, mut ev: x::XKeyEvent, down: bool, repeat: bool) {
@@ -1171,7 +1273,9 @@ impl App {
                 return;
             }
             if native == self.root {
-                if kind == x::ConfigureNotify
+                if self.randr.as_ref().is_some_and(|r| r.notifies(ev.type_)) {
+                    self.update_crtcs();
+                } else if kind == x::ConfigureNotify
                     || (kind == 28
                         && ["RESOURCE_MANAGER", "_NET_WORKAREA", "_NET_CURRENT_DESKTOP"]
                             .into_iter()
@@ -1212,7 +1316,11 @@ impl App {
                 return;
             }
             match kind {
-                x::KeyPress => self.key(ev.xkey, true, false),
+                x::KeyPress => {
+                    // SAFETY: a KeyPress event is an `XKeyEvent`
+                    self.last_user_time = ev.xkey.time;
+                    self.key(ev.xkey, true, false)
+                }
                 x::KeyRelease => {
                     if x::XPending(self.display) > 0 {
                         let mut next: x::XEvent = std::mem::zeroed();
@@ -1230,6 +1338,10 @@ impl App {
                     self.key(ev.xkey, false, false);
                 }
                 x::ButtonPress | x::ButtonRelease => {
+                    if kind == x::ButtonPress {
+                        // SAFETY: a ButtonPress event is an `XButtonEvent`
+                        self.last_user_time = ev.xbutton.time;
+                    }
                     self.button(ev.xbutton, kind == x::ButtonPress)
                 }
                 x::MotionNotify => {
@@ -1559,8 +1671,9 @@ impl Shell for App {
                         let w = self.windows.get_mut(&n).unwrap();
                         if w.frame.is_none() {
                             w.frame = Some(
-                                (w.last_frame + Duration::from_nanos(16_666_667))
-                                    .max(Instant::now()),
+                                w.last_frame
+                                    .checked_add(frame_period(w.refresh))
+                                    .map_or_else(Instant::now, |due| due.max(Instant::now())),
                             );
                         }
                     } else {
@@ -1576,6 +1689,13 @@ impl Shell for App {
                                 .map(|w| w.native)
                         }) {
                             self.message(n, "_NET_ACTIVE_WINDOW", [1, 0, 0, 0, 0]);
+                        }
+                    }
+                }
+                OsCmd::ActivateWindow { id, token } => {
+                    if self.shared.flags() & open_flags::NO_FOCUS == 0 {
+                        if let Some(n) = self.find((sid, id)) {
+                            self.activate(n, token.as_deref());
                         }
                     }
                 }
@@ -1665,6 +1785,8 @@ impl Shell for App {
                         eprintln!("[hal-x11] window blur/material is unavailable");
                     }
                 }
+                // X11 draws the system cursor (`Cursor`): no cursor plane
+                OsCmd::CursorImage { .. } | OsCmd::CursorMove { .. } => {}
             },
         }
     }
@@ -1703,7 +1825,7 @@ impl Shell for App {
                 w.frame = None;
                 w.last_frame = now;
                 self.shared.push(w.recipient, |q, id| {
-                    q.frame_ready(id, crate::clock_ns() + 16_666_667)
+                    q.frame_ready(id, crate::clock_ns().saturating_add(frame_period(w.refresh).as_nanos() as u64))
                 });
             }
         }
@@ -1780,6 +1902,32 @@ unsafe extern "C" fn error_handler(_: *mut x::Display, event: *mut x::XErrorEven
     }
     0
 }
+/// The X server time a startup id was made at: the digits after its last `_TIME`, to its end
+/// (startup-notification's convention). None for an id without one, or with anything else there.
+fn startup_time(id: &str) -> Option<x::Time> {
+    let (_, digits) = id.rsplit_once("_TIME")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&time| time != 0).map(x::Time::from)
+}
+
+/// startup-notification's `remove` message for `id`, NUL-terminated: the id quoted, with `"`
+/// and `\` escaped inside the quotes.
+fn startup_remove_message(id: &str) -> Vec<u8> {
+    let mut message = String::from("remove: ID=\"");
+    for c in id.chars() {
+        if matches!(c, '"' | '\\') {
+            message.push('\\');
+        }
+        message.push(c);
+    }
+    message.push('"');
+    let mut bytes = message.into_bytes();
+    bytes.push(0);
+    bytes
+}
+
 fn send_message(
     display: *mut x::Display,
     destination: x::Window,
@@ -1801,5 +1949,31 @@ fn send_message(
             data: x::XClientMessageEvent__bindgen_ty_1 { l: words },
         };
         x::XSendEvent(display, destination, 0, mask, &mut event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{startup_remove_message, startup_time};
+
+    /// A startup id's `_TIME` is read only when digits alone end the id; anything else stamps
+    /// the request with the person's last input instead.
+    #[test]
+    fn a_startup_id_gives_its_time_only_in_the_conventional_form() {
+        assert_eq!(startup_time("launcher/app/1-2-host_TIME123456"), Some(123456));
+        assert_eq!(startup_time("a_TIMEx_TIME42"), Some(42), "the last _TIME counts");
+        assert_eq!(startup_time("app_TIME"), None);
+        assert_eq!(startup_time("app_TIME0"), None);
+        assert_eq!(startup_time("app_TIME12x"), None);
+        assert_eq!(startup_time("app_TIME+12"), None);
+        assert_eq!(startup_time("app_TIME99999999999"), None, "an X timestamp is 32 bits");
+        assert_eq!(startup_time("app-without-time"), None);
+    }
+
+    /// The `remove` message quotes the id and escapes what would end the quote, and ends in NUL.
+    #[test]
+    fn the_remove_message_quotes_the_id() {
+        assert_eq!(startup_remove_message("host_TIME5"), b"remove: ID=\"host_TIME5\"\0");
+        assert_eq!(startup_remove_message(r#"a"b\c"#), b"remove: ID=\"a\\\"b\\\\c\"\0");
     }
 }

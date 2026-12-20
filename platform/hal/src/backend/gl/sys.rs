@@ -20,6 +20,9 @@ macro_rules! gl_functions {
             pub glMaxShaderCompilerThreadsKHR: Option<unsafe extern "C" fn(GLuint)>,
             /// EXT_disjoint_timer_query's 64-bit results: a frame's GPU time.
             pub glGetQueryObjectui64vEXT: Option<unsafe extern "C" fn(GLuint, GLenum, *mut u64)>,
+            /// Per-draw-buffer blend and write mask, when the driver names its entry points (the
+            /// version or extension list decides whether they work: `Caps::indexed_blend`).
+            pub indexed: Option<GlIndexed>,
         }
         impl Gl {
             pub fn load(get: impl Fn(&CStr) -> *mut c_void) -> Result<Self, String> {
@@ -37,9 +40,43 @@ macro_rules! gl_functions {
                         let f = get(c"glGetQueryObjectui64vEXT");
                         (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(GLuint, GLenum, *mut u64)>(f) })
                     },
+                    indexed: GlIndexed::load(&get),
                 })
             }
         }
+    }
+}
+
+/// GL 4.0 / GLES 3.2 (`OES_` / `EXT_draw_buffers_indexed`) blend state and write mask per draw buffer.
+pub struct GlIndexed {
+    pub glEnablei: unsafe extern "C" fn(GLenum, GLuint),
+    pub glDisablei: unsafe extern "C" fn(GLenum, GLuint),
+    pub glColorMaski: unsafe extern "C" fn(GLuint, GLboolean, GLboolean, GLboolean, GLboolean),
+    pub glBlendFuncSeparatei: unsafe extern "C" fn(GLuint, GLenum, GLenum, GLenum, GLenum),
+    pub glBlendEquationSeparatei: unsafe extern "C" fn(GLuint, GLenum, GLenum),
+}
+
+impl GlIndexed {
+    /// The core entry points, else the extensions' suffixed ones.
+    fn load(get: &impl Fn(&CStr) -> *mut c_void) -> Option<Self> {
+        ["", "OES", "EXT"].into_iter().find_map(|suffix| {
+            let f = |name: &str| {
+                let name = std::ffi::CString::new(format!("{name}{suffix}")).ok()?;
+                let f = get(&name);
+                (!f.is_null()).then_some(f)
+            };
+            let (enable, disable, mask) = (f("glEnablei")?, f("glDisablei")?, f("glColorMaski")?);
+            let (func, equation) = (f("glBlendFuncSeparatei")?, f("glBlendEquationSeparatei")?);
+            // SAFETY: each pointer is the driver's entry point of the name whose GL signature
+            // the field declares
+            Some(unsafe { Self {
+                glEnablei: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(GLenum, GLuint)>(enable),
+                glDisablei: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(GLenum, GLuint)>(disable),
+                glColorMaski: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(GLuint, GLboolean, GLboolean, GLboolean, GLboolean)>(mask),
+                glBlendFuncSeparatei: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(GLuint, GLenum, GLenum, GLenum, GLenum)>(func),
+                glBlendEquationSeparatei: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(GLuint, GLenum, GLenum)>(equation),
+            } })
+        })
     }
 }
 
@@ -304,6 +341,26 @@ pub const RG8: GLenum = 0x822B;
 pub const RGBA8: GLenum = 0x8058;
 pub const SRGB8_ALPHA8: GLenum = 0x8C43;
 pub const RGBA8_SNORM: GLenum = 0x8F97;
+pub const R8_SNORM: GLenum = 0x8F94;
+pub const RG8_SNORM: GLenum = 0x8F95;
+pub const R8I: GLenum = 0x8231;
+pub const R8UI: GLenum = 0x8232;
+pub const R16I: GLenum = 0x8233;
+pub const R16UI: GLenum = 0x8234;
+pub const RG8I: GLenum = 0x8237;
+pub const RG8UI: GLenum = 0x8238;
+pub const RG16I: GLenum = 0x8239;
+pub const RG16UI: GLenum = 0x823A;
+pub const RG32I: GLenum = 0x823B;
+pub const RG32UI: GLenum = 0x823C;
+pub const RGBA16UI: GLenum = 0x8D76;
+pub const RGBA8UI: GLenum = 0x8D7C;
+pub const RGBA16I: GLenum = 0x8D88;
+pub const RGBA8I: GLenum = 0x8D8E;
+pub const RGB10_A2UI: GLenum = 0x906F;
+pub const RGB9_E5: GLenum = 0x8C3D;
+pub const UNSIGNED_INT_5_9_9_9_REV: GLenum = 0x8C3E;
+pub const RG_INTEGER: GLenum = 0x8228;
 pub const RGB10_A2: GLenum = 0x8059;
 pub const R11F_G11F_B10F: GLenum = 0x8C3A;
 pub const R32F: GLenum = 0x822E;
@@ -319,6 +376,8 @@ pub const RGBA32I: GLenum = 0x8D82;
 pub const DEPTH_COMPONENT16: GLenum = 0x81A5;
 pub const DEPTH_COMPONENT32F: GLenum = 0x8CAC;
 pub const DEPTH24_STENCIL8: GLenum = 0x88F0;
+pub const DEPTH32F_STENCIL8: GLenum = 0x8CAD;
+pub const FLOAT_32_UNSIGNED_INT_24_8_REV: GLenum = 0x8DAD;
 pub const RGB: GLenum = 0x1907;
 pub const COPY_READ_BUFFER: GLenum = 0x8F36;
 pub const COPY_WRITE_BUFFER: GLenum = 0x8F37;

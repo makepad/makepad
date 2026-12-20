@@ -1,7 +1,7 @@
 use {
     crate::{
         action::ActionsBuf,
-        action::{ActionSend, ACTION_SENDER_GLOBAL},
+        action::{ActionSend, ACTION_SINK},
         area::Area,
         component::ComponentRegistries,
         cx_api::CxOsOp,
@@ -192,6 +192,12 @@ pub struct Cx {
     pub(crate) pending_camera_playbacks: Vec<PendingCameraPlayback>,
 
     pub(crate) new_next_frames: HashSet<NextFrame>,
+    /// Frames asked for one widget alone (`Cx::new_next_frame_for`), with its uid (0: the app alone).
+    pub(crate) new_next_frames_targeted: Vec<(u64, NextFrame)>,
+    /// The frame for some widgets alone being dispatched (`Cx::next_frame_targets`).
+    pub(crate) next_frame_route: crate::cx_api::NextFrameRoute,
+    /// The mouse pointer is locked (`Cx::lock_mouse_pointer`): moves are deltas, the cursor stays put.
+    pub(crate) mouse_pointer_locked: bool,
     /// The textures whose uploads are staged ([`crate::Texture::set_staged_upload`]): each
     /// frame's backend sends what they wait to upload, drawn or not.
     pub(crate) staged_textures: Vec<crate::texture::TextureId>,
@@ -310,6 +316,9 @@ pub struct Cx {
     /// typing), dispatched after the event that queued them.
     pub(crate) pending_synthetic_events: VecDeque<Event>,
     pub(crate) clear_hover_queued: bool,
+    pub(crate) app_activity: crate::app_activity::AppActivity,
+    /// `Event::Startup` reached the app: actions posted from other threads reach it from now on.
+    pub(crate) started: bool,
 
     pub debug: Debug,
 
@@ -510,7 +519,7 @@ pub enum OsType {
 
 /// The GPU API this process renders with: the active HAL backend on native
 /// targets (Metal on Apple, Direct3D 11 on Windows, Vulkan or GLES on Linux),
-/// WebGL on the web. `Cx::gpu_backend` reports it.
+/// WebGPU or WebGL2 on the web. `Cx::gpu_backend` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuBackend {
     Metal,
@@ -518,6 +527,7 @@ pub enum GpuBackend {
     Vulkan,
     OpenGl,
     WebGl,
+    WebGpu,
     Headless,
 }
 
@@ -525,7 +535,11 @@ impl GpuBackend {
     /// Whether draw calls' scissor rectangles are applied
     /// (`CxDrawShaderOptions::scissor`); elsewhere they are ignored.
     pub fn honors_scissor(self) -> bool {
-        matches!(self, GpuBackend::Metal | GpuBackend::Vulkan | GpuBackend::OpenGl | GpuBackend::Direct3d11 | GpuBackend::WebGl)
+        matches!(self, GpuBackend::Metal | GpuBackend::Vulkan | GpuBackend::OpenGl | GpuBackend::Direct3d11 | GpuBackend::WebGl | GpuBackend::WebGpu)
+    }
+
+    pub fn is_webgl2(self) -> bool {
+        matches!(self, Self::WebGl)
     }
 
     pub fn name(self) -> &'static str {
@@ -534,7 +548,8 @@ impl GpuBackend {
             GpuBackend::Direct3d11 => "Direct3D 11",
             GpuBackend::Vulkan => "Vulkan",
             GpuBackend::OpenGl => "OpenGL",
-            GpuBackend::WebGl => "WebGL",
+            GpuBackend::WebGl => "WebGL2",
+            GpuBackend::WebGpu => "WebGPU",
             GpuBackend::Headless => "HAL headless",
         }
     }
@@ -1035,8 +1050,8 @@ impl Cx {
         let (executor, spawner) = executor::new_executor_and_spawner(std::sync::Arc::new(crate::thread::wake_ui_event_loop));
         //let (live_file_change_sender, live_file_change_receiver) = crate::makepad_network::mpsc::channel();
         let (action_sender, action_receiver) = crate::makepad_network::mpsc::channel();
-        if let Ok(mut sender) = ACTION_SENDER_GLOBAL.lock() {
-            *sender = Some(action_sender);
+        if let Ok(mut sink) = ACTION_SINK.lock() {
+            sink.install(action_sender);
         }
         // On platforms that use a shim backend (wasm, android), install it
         // before creating the NetworkRuntime so it picks up the real backend.
@@ -1148,6 +1163,9 @@ impl Cx {
             pending_camera_playbacks: Vec::new(),
             studio_http: "".to_string(),
             new_next_frames: Default::default(),
+            new_next_frames_targeted: Vec::new(),
+            next_frame_route: Default::default(),
+            mouse_pointer_locked: false,
             staged_textures: Vec::new(),
             frame_requests: 0,
             in_xr_update: false,
@@ -1224,6 +1242,8 @@ impl Cx {
             pending_window_geom_changes: Default::default(),
             pending_synthetic_events: Default::default(),
             clear_hover_queued: false,
+            app_activity: Default::default(),
+            started: false,
 
             widget_query_invalidation_event: None,
             app_clock: Default::default(),
@@ -1481,6 +1501,7 @@ static FIRST_PRESENT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod first_frame_hold {
     use crate::ui_progress::{hold, UiProgressState, GLOBAL_UI_PROGRESS};
+    use relax_attr::relax;
     use std::sync::{atomic::{AtomicUsize, Ordering}, OnceLock};
 
     struct Hold {
@@ -1531,6 +1552,8 @@ pub(crate) mod first_frame_hold {
 
     static GLOBAL: State = State::new();
 
+    // A slow launch finds its pipelines ready by the first frame, a fast one often does not.
+    #[relax(keep_reachable)]
     pub(crate) fn deferred(glyphs: usize, pipelines: usize) {
         GLOBAL.deferred(&GLOBAL_UI_PROGRESS, glyphs, pipelines);
     }

@@ -18,7 +18,7 @@ pub enum EventFlow {
 }
 
 /// The directory holding the running executable, queried once.
-fn exe_dir() -> Option<&'static Path> {
+pub(crate) fn exe_dir() -> Option<&'static Path> {
     static EXE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     EXE_DIR
         .get_or_init(|| {
@@ -116,23 +116,45 @@ pub(crate) fn packaged_resource_path(
     }
 }
 
+/// The package root a desktop build reads its resources under. A relative root normally sits
+/// beside the executable; a layout that keeps the executable in a sibling folder (an AppImage
+/// runs `usr/bin/<app>` with its working directory at `usr/` and resources in `usr/lib/<app>`)
+/// has it under the working directory instead, so that one is taken when only it exists.
+#[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android", all(target_os = "macos", apple_bundle))))]
+pub(crate) fn resolve_package_root(root: &str, exe_dir: Option<&Path>, cwd: Option<&Path>) -> String {
+    if Path::new(root).is_absolute() || exe_dir.is_some_and(|dir| dir.join(root).is_dir()) {
+        return root.to_owned();
+    }
+    cwd.map(|cwd| cwd.join(root))
+        .filter(|dir| dir.is_dir())
+        .and_then(|dir| dir.to_str().map(str::to_owned))
+        .unwrap_or_else(|| root.to_owned())
+}
+
 #[cfg(all(test, unix, not(any(target_os = "android", target_os = "ios", target_os = "tvos")), not(all(target_os = "macos", apple_bundle))))]
 mod tests {
     use super::*;
 
+    /// A scratch folder under the temp dir, removed on drop.
+    struct Bundle(PathBuf);
+    impl Bundle {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "makepad-package-paths-{}-{}",
+                std::process::id(),
+                crate::makepad_live_id::LiveId::unique().0,
+            )))
+        }
+    }
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
     #[test]
     fn packaged_resource_aliases_resolve_in_desktop_bundles() {
-        struct Bundle(PathBuf);
-        impl Drop for Bundle {
-            fn drop(&mut self) {
-                std::fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let bundle = Bundle(std::env::temp_dir().join(format!(
-            "makepad-package-paths-{}-{}",
-            std::process::id(),
-            crate::makepad_live_id::LiveId::unique().0,
-        )));
+        let bundle = Bundle::new();
         let macos = bundle.0.join("Contents/MacOS");
         let resources = bundle.0.join("Contents/Resources");
         std::fs::create_dir_all(&macos).unwrap();
@@ -178,6 +200,34 @@ mod tests {
         });
         assert_eq!(Path::new(&resolved), folder.join("resources/makepad_foo/resources/icons/x.svg"), "the registered path is in the package");
         assert_eq!(std::fs::read(resolved).unwrap(), bytes, "a readable checkout copy cannot shadow the package");
+    }
+
+    #[test]
+    fn package_root_falls_back_to_the_working_directory() {
+        let bundle = Bundle::new();
+        let usr = bundle.0.join("usr");
+        let bin = usr.join("bin");
+        let icon = usr.join("lib/app/foo/resources/icons/x.svg");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        std::fs::write(&icon, b"icon").unwrap();
+
+        // only the working directory holds the root: resources load from there
+        let root = resolve_package_root("lib/app", Some(&bin), Some(&usr));
+        assert_eq!(Path::new(&root), usr.join("lib/app"));
+        let path = packaged_resource_path(&Default::default(), &root, "foo/resources/icons/x.svg").unwrap();
+        assert_eq!(read_file_cwd_or_exe_relative(&Default::default(), &path).unwrap(), b"icon");
+
+        // neither holds it, or there is no working directory: the root stays as built
+        assert_eq!(resolve_package_root("lib/other", Some(&bin), Some(&usr)), "lib/other");
+        assert_eq!(resolve_package_root("lib/app", Some(&bin), None), "lib/app");
+        // an absolute root is already anchored
+        let absolute = usr.join("lib/other");
+        assert_eq!(resolve_package_root(absolute.to_str().unwrap(), Some(&bin), Some(&usr)), absolute.to_str().unwrap());
+
+        // the executable's folder wins when both hold it
+        std::fs::create_dir_all(bin.join("lib/app")).unwrap();
+        assert_eq!(resolve_package_root("lib/app", Some(&bin), Some(&usr)), "lib/app");
     }
 }
 

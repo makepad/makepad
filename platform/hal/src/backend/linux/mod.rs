@@ -100,6 +100,7 @@ struct Native {
     available: AtomicBool,
     presented: AtomicBool,
     transparent: AtomicBool,
+    present_hook: Option<Arc<dyn super::PresentHook>>,
 }
 
 impl Drop for Native {
@@ -336,7 +337,7 @@ impl Shared {
         }
         closed
     }
-    fn register(&'static self, key: Key, protocol: Protocol, display: usize, window: usize) -> u64 {
+    fn register(&'static self, key: Key, protocol: Protocol, display: usize, window: usize, present_hook: Option<Arc<dyn super::PresentHook>>) -> u64 {
         let token = self.next.fetch_add(1, Ordering::Relaxed);
         let native = Arc::new(Native {
             shared: self,
@@ -348,6 +349,7 @@ impl Shared {
             available: AtomicBool::new(false),
             presented: AtomicBool::new(false),
             transparent: AtomicBool::new(false),
+            present_hook,
         });
         let old = lock(&self.surfaces).insert(key, native);
         if log_enabled() {
@@ -395,7 +397,7 @@ impl super::gl::surface::EglSurfaceSource for EglSurfaceSource {
         let native = lock(&self.0.surfaces).get(&(sid, id)).filter(|n| n.available.load(Ordering::Acquire)).cloned();
         let Some(n) = native else { return SurfaceState::Lost };
         let size = n.pixels.load(Ordering::Acquire);
-        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], _keep: n })
+        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], present_hook: n.present_hook.clone(), _keep: n })
     }
 }
 impl VkSurfaceSource for SurfaceSource {
@@ -415,6 +417,39 @@ impl VkSurfaceSource for SurfaceSource {
             Some(Protocol::Direct) | Some(Protocol::Wm) => Vec::new(),
             None => Vec::new(),
         }
+    }
+    /// Leaves out the GPUs whose graphics queue cannot present to this display server (a second
+    /// GPU the server has no offload path to): one of those would open, and then fail every
+    /// swapchain. The rest keep their order.
+    fn order_devices(&mut self, instance: &makepad_vulkan::Instance, devices: &mut Vec<vk::PhysicalDevice>) -> Result<(), String> {
+        let Some(protocol) = lock(&self.0.run).ready.as_ref().and_then(|r| r.as_ref().ok()).copied() else { return Ok(()) };
+        let Some(display) = *lock(&self.0.egl_display) else { return Ok(()) };
+        let listed = devices.len();
+        // SAFETY: each `physical` is one this instance enumerated. The shell set `display` before `ready`:
+        // its open Xlib Display (thread-safe after XInitThreads) and its windows' visual id, or its
+        // wl_display; `instance_extensions` enabled that protocol's surface extension, so its query is
+        // loaded. Vulkan writes `device_name` NUL-terminated within its array.
+        devices.retain(|&physical| {
+            let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+            // (a GPU without a graphics queue stays: opening it says so)
+            let presents = super::vulkan::Device::graphics_queue(&queues).is_none_or(|(family, _)| unsafe {
+                match protocol {
+                    Protocol::X11 => instance.get_physical_device_xlib_presentation_support(physical, family as u32, display.native as _, display.visual as _) != vk::FALSE,
+                    Protocol::Wayland => instance.get_physical_device_wayland_presentation_support(physical, family as u32, display.native as _) != vk::FALSE,
+                    Protocol::Direct | Protocol::Wm => true,
+                }
+            });
+            // (always said: it changes which GPU renders)
+            if !presents {
+                let properties = unsafe { instance.get_physical_device_properties(physical) };
+                eprintln!("[hal-linux] skipping {:?}: it cannot present to this {protocol:?} display", unsafe { CStr::from_ptr(properties.device_name.as_ptr()) });
+            }
+            presents
+        });
+        if devices.is_empty() && listed > 0 {
+            return Err(format!("none of the {listed} Vulkan devices can present to this {protocol:?} display"));
+        }
+        Ok(())
     }
     fn state(&mut self, sid: u32, id: Id, _: [u32; 2]) -> SurfaceState {
         let registry = lock(&self.0.surfaces);
@@ -472,6 +507,7 @@ impl VkSurfaceSource for SurfaceSource {
         }
         Ok(NativeSurface {
             handle,
+            present_hook: native.present_hook.clone(),
             _keep: native,
         })
     }

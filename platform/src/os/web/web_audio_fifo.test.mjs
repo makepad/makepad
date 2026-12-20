@@ -59,7 +59,7 @@ function device({ state = "running" } = {}) {
   const to_worklet = [];
   const to_page = [];
   const page_port = { onmessage: null, postMessage: (message) => to_worklet.push(message) };
-  processor.port.postMessage = (message) => to_page.push(message);
+  processor.port.postMessage = (message) => to_page.push({ ...message });
   const d = {
     quanta: 0,
     start_ms: clock.ms,
@@ -145,6 +145,32 @@ function played(d) {
   assert.ok(first >= 0);
   return { left: d.out_left.slice(first), right: d.out_right.slice(first) };
 }
+
+test("render quanta need neither channel views nor fresh report objects", () => {
+  const Worklet = worklet_class();
+  const processor = new Worklet();
+  class Plane extends Float32Array {
+    subarray() { throw new Error("audio thread created a channel view"); }
+  }
+  const left = new Plane(16 * BLOCK).fill(0.5);
+  const right = new Plane(16 * BLOCK).fill(-0.25);
+  processor.port.onmessage({ data: { left, right } });
+  const reports = [];
+  let previous;
+  processor.port.postMessage = report => {
+    if (previous) assert.equal(report, previous);
+    previous = report;
+    reports.push(report.consumed);
+  };
+  const out = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
+  for (let i = 0; i < 16; i++) {
+    globalThis.currentFrame = i * BLOCK;
+    assert.ok(processor.process([], [out]));
+    assert.equal(out[0][0], 0.5);
+    assert.equal(out[1][BLOCK - 1], -0.25);
+  }
+  assert.deepEqual(reports, [8 * BLOCK, 16 * BLOCK]);
+});
 
 test("steady state: in order, no underrun, consumed counts and lead hold", () => {
   clock.ms = 1000;
