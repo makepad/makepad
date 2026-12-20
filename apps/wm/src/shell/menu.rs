@@ -37,8 +37,10 @@ use super::launcher;
 use super::ui::{contains, rect, DrawShellFill, Ico, ShellDraw};
 use super::{alpha, fade, MenuTokens, ShellTokens};
 
-mod nextstep;
-use nextstep::NextMenus;
+mod classic;
+mod win11;
+use classic::ClassicMenus;
+pub(super) use win11::{draw_win11_flyout, draw_win11_settings};
 
 // ======================================================================
 // The model
@@ -108,6 +110,9 @@ impl MenuItem {
 
     /// The parent id (`""` for a root entry).
     pub fn parent(&self) -> &str {
+        // App ids can themselves contain dots (foreign desktop entries).
+        if self.id.starts_with("window-menu.") { return "window-menu"; }
+        if self.id.starts_with("dock.") { return "dock"; }
         match self.id.rfind('.') {
             Some(i) => &self.id[..i],
             None => "",
@@ -414,6 +419,13 @@ fn key_items() -> Vec<MenuItem> {
         .collect()
 }
 
+#[cfg(makepad_os)]
+pub(crate) fn restart_to_startup_disk(confirmed: bool) -> i32 {
+    unsafe extern "C" { fn mkp_wm_restart_to_startup_disk(confirm: u64) -> i32; }
+    // SAFETY: the boot host accepts a scalar capability probe or WM_SWITCH_OS_MAGIC.
+    unsafe { mkp_wm_restart_to_startup_disk(if confirmed { 0x5357_4954_4348_4F53 } else { 0 }) }
+}
+
 /// One drawn row.
 #[derive(Clone, Debug)]
 pub struct MenuRow {
@@ -437,6 +449,13 @@ pub enum MenuSkin {
     Launcher,
 }
 
+pub(crate) struct DockMenu<'a> {
+    pub id: &'a str,
+    /// Only macOS has a pinned section.
+    pub pinned: Option<bool>,
+    pub launchable: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct MenuModel {
     pub open: bool,
@@ -450,6 +469,8 @@ pub struct MenuModel {
     pub rows: Vec<MenuRow>,
     pub scroll: usize,
     items: Vec<MenuItem>,
+    /// The host can restart to the Mac's configured startup disk.
+    startup_disk: bool,
     /// The card top, frozen on the first keystroke or descent.
     pub frozen_top: Option<f64>,
     /// What the `apps` provider may list (apps.rs); the host sets it from
@@ -462,10 +483,6 @@ pub struct MenuModel {
     window_menu: Vec<MenuItem>,
     /// Whether the dock hides itself (the Theme menu's check row).
     pub dock_autohide: bool,
-    /// Warp shelves on (the Warp desktop) or off (Classic).
-    pub warp_shelves: bool,
-    /// Which shelves (left, right) auto-hide.
-    pub shelf_autohide: [bool; 2],
     pub tap_to_click: bool,
     /// `Some(dark)` when the current style has a dark variant: the Theme
     /// menu then offers the appearance row.
@@ -484,18 +501,20 @@ impl Default for MenuModel {
             rows: Vec::new(),
             scroll: 0,
             items: Vec::new(),
+            startup_disk: false,
             frozen_top: None,
             launchable: Default::default(),
             dock_rest: Vec::new(),
             window_menu: Vec::new(),
             dock_autohide: false,
             tap_to_click: false,
-            warp_shelves: true,
-            shelf_autohide: [false; 2],
             dark_choice: None,
         }
     }
 }
+
+/// The path of the menu bar's menus. The caller brings their rows: there is no tree to list.
+const MENU_BAR: &str = "menubar";
 
 impl MenuModel {
     /// Every item of the tree plus the providers that are live under the
@@ -507,19 +526,6 @@ impl MenuModel {
     /// still the path's business — the search filter does that.
     fn all_items(path: &str, launchable: &crate::apps::Launchable) -> Vec<MenuItem> {
         let mut items = omarchy_tree();
-        if path.starts_with("workspace") {
-            for (id, label, kind) in [
-                ("workspace", "Workspace", MenuKind::Menu),
-                ("workspace.files", "New Viewer", MenuKind::App),
-                ("workspace.apps", "Applications", MenuKind::Menu),
-                ("workspace.tools", "Tools", MenuKind::Menu),
-                ("workspace.tools.terminal", "Console", MenuKind::App),
-                ("workspace.tools.task", "Processes", MenuKind::App),
-                ("workspace.desktop", "Appearance", MenuKind::Menu),
-            ] {
-                items.push(MenuItem::new(id, label, kind));
-            }
-        }
         if path.starts_with("start") {
             for (id,label,kind,icon) in [
                 ("start.programs","Programs",MenuKind::Menu,Ico::Menu),
@@ -532,11 +538,8 @@ impl MenuModel {
         }
         items.extend(launcher::apps(launchable));
         items.push(MenuItem::new("desktop","Theme",MenuKind::Menu));
-        // One row per sheet of the catalogue. Dark or light is the appearance toggle's to
-        // say, not a second row here, and the black-orange theme is not
-        // offered from this menu.
+        // The appearance toggle selects the dark variant of each sheet.
         for entry in makepad_widgets::desktop_style::picks() {
-            if entry.id == crate::desktop::DesktopStyle::BlackOrange.id() { continue; }
             items.push(MenuItem::new(&format!("desktop.{}",entry.id),entry.label,MenuKind::Action));
         }
         if path.starts_with("style.theme") {
@@ -550,7 +553,32 @@ impl MenuModel {
 
     /// The menu tree plus, under `dock`, the apps the dock had no room for.
     fn items_for(&self, path: &str) -> Vec<MenuItem> {
-        let mut items = Self::all_items(path, &self.launchable);
+        let mut items = match path {
+            "win11" => win11::items(&self.launchable),
+            "window-menu" => return self.window_menu.clone(),
+            MENU_BAR => return Vec::new(),
+            _ => Self::all_items(path, &self.launchable),
+        };
+        if self.startup_disk {
+            let restart = MenuItem::new("system.reboot", "Restart to Startup Disk", MenuKind::Menu)
+                .icon(Ico::Power)
+                .aliases(&["macOS", "restart"])
+                .describe("Returns to macOS if it is the default");
+            if let Some(item) = items.iter_mut().find(|i| i.id == "system.reboot") {
+                *item = restart.clone();
+            }
+            if path == "win11" {
+                items.push(restart);
+            } else if path == "apps" && self.skin == MenuSkin::Launcher {
+                items.push(MenuItem { id: "apps.startup-disk".into(), ..restart.divided() });
+            }
+            // Keep the destructive action out of the parent menus' search results.
+            if path == "system.reboot" {
+                items.push(MenuItem::new("system.reboot.cancel", "Cancel", MenuKind::Action).icon(Ico::Close));
+                items.push(MenuItem::new("system.reboot.confirm", "Restart now", MenuKind::Action)
+                    .icon(Ico::Power).describe("Unsaved work will be lost"));
+            }
+        }
         if path.starts_with("desktop") {
             if let Some(dark) = self.dark_choice {
                 let mut row = MenuItem::new("desktop.appearance", "Dark mode", MenuKind::Action);
@@ -568,15 +596,6 @@ impl MenuModel {
                 let row = MenuItem::new(id, label, MenuKind::Action);
                 items.push(if id == "desktop.window-maximise" { row.divided() } else { row });
             }
-            for (id, label, on) in [
-                ("desktop.warp-shelves", "Warp shelves", self.warp_shelves),
-                ("desktop.autohide-left-shelf", "Hide left shelf", self.shelf_autohide[0]),
-                ("desktop.autohide-right-shelf", "Hide right shelf", self.shelf_autohide[1]),
-            ] {
-                let mut row = MenuItem::new(id, label, MenuKind::Action);
-                row.checked = on;
-                items.push(row);
-            }
             // The direct backend reads the touchpad itself; elsewhere the OS owns the choice.
             // (Natural scrolling lives with the devices: Display > Mouse & touchpad.)
             if cfg!(target_os = "linux") {
@@ -589,19 +608,41 @@ impl MenuModel {
             items.push(MenuItem::new("dock", "More apps", MenuKind::Menu));
             items.extend(self.dock_rest.iter().cloned());
         }
-        if path == "window-menu" {
-            items.extend(self.window_menu.iter().cloned());
-        }
         items
     }
 
-    pub fn open_window_menu(&mut self, windows: &[(ClientId, String)]) {
-        self.window_menu = windows.iter().map(|(client, title)| {
-            MenuItem::new(&format!("window-menu.show:{client}"), title, MenuKind::Action).icon(Ico::Monitor)
-        }).collect();
-        let clients = windows.iter().map(|(client, _)| client.to_string()).collect::<Vec<_>>().join(",");
-        let label = if windows.len() == 1 { "Close" } else { "Close All Windows" };
-        self.window_menu.push(MenuItem::new(&format!("window-menu.close:{clients}"), label, MenuKind::Action).icon(Ico::Close).divided());
+    fn open_window_menu(&mut self, windows: &[(ClientId, String)], app: Option<DockMenu<'_>>) {
+        let items = &mut self.window_menu;
+        items.clear();
+        let mac = app.as_ref().is_some_and(|app| app.pinned.is_some());
+        if let Some(app) = &app {
+            if let Some(pinned) = app.pinned {
+                let (action, label) = if pinned { ("remove", "Remove from Dock") } else { ("keep", "Keep in Dock") };
+                items.push(MenuItem::new(&format!("window-menu.{action}:{}", app.id), label, MenuKind::Action));
+            }
+            if app.launchable {
+                items.push(MenuItem::new(&format!("window-menu.new:{}", app.id), "New Window", MenuKind::Action));
+            }
+        }
+        if !windows.is_empty() {
+            for (i, (client, title)) in windows.iter().enumerate() {
+                let mut row = MenuItem::new(&format!("window-menu.show:{client}"), title, MenuKind::Action);
+                if app.is_some() {
+                    row.label = if windows.len() == 1 { "Show".into() } else { format!("Show {title}") };
+                }
+                if app.is_none() { row = row.icon(Ico::Monitor); }
+                if i == 0 && !items.is_empty() { row = row.divided(); }
+                items.push(row);
+            }
+            let clients = windows.iter().map(|(client, _)| client.to_string()).collect::<Vec<_>>().join(",");
+            if mac {
+                items.push(MenuItem::new(&format!("window-menu.hide:{clients}"), "Hide", MenuKind::Action));
+            }
+            let label = if mac { "Quit" } else if windows.len() == 1 { "Close" } else { "Close All Windows" };
+            let mut row = MenuItem::new(&format!("window-menu.close:{clients}"), label, MenuKind::Action).divided();
+            if app.is_none() { row = row.icon(Ico::Close); }
+            items.push(row);
+        }
         self.open_at("window-menu", MenuSkin::Menu);
     }
 
@@ -712,26 +753,24 @@ impl MenuModel {
     pub fn rebuild(&mut self) {
         let needle = self.filter.trim().to_lowercase();
         let path = self.path.clone();
-        let items = self.items.clone();
+        let items = &self.items;
+        let start = path == "win11";
         let mut rows: Vec<MenuRow> = Vec::new();
 
         if needle.is_empty() {
             // Browse: direct children, in declared order.
-            for item in items.iter().filter(|i| i.parent() == path) {
+            for item in items.iter().filter(|i| if start { i.kind == MenuKind::App } else { i.parent() == path }) {
                 rows.push(self.row_for(item, String::new(), item.divider));
             }
         } else {
-            // Live search over the open submenu's SUBTREE, scored. A style's own top menu
-            // (NeXTSTEP's Workspace, Windows 2000's Start) stands in for the root: its
-            // submenus are the tree's own (its Applications is Apps), so typing there
-            // searches the whole tree, as typing at the root does.
-            let scope = if matches!(path.as_str(), "workspace" | "start") { "" } else { path.as_str() };
+            // Start links to the main tree, so search the whole tree from there.
+            let scope = if start || path == "start" { "" } else { path.as_str() };
             let prefix = if scope.is_empty() {
                 String::new()
             } else {
                 format!("{}.", scope)
             };
-            let mut scored: Vec<(i64, String, usize)> = Vec::new();
+            let mut scored: Vec<(i64, &str, usize)> = Vec::new();
             for (order, item) in items.iter().enumerate() {
                 if item.id.is_empty() || item.id == path || item.disabled {
                     continue;
@@ -742,9 +781,9 @@ impl MenuModel {
                 let Some(score) = search_score(item, &needle, item.depth(), order) else {
                     continue;
                 };
-                scored.push((score, item.id.clone(), order));
+                scored.push((score, &item.id, order));
             }
-            scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
             let same_parent = |id: &str| -> bool {
                 match id.rfind('.') {
                     Some(i) => id[..i] == path,
@@ -752,11 +791,9 @@ impl MenuModel {
                 }
             };
             let mut seen_deep = false;
-            for (_, id, _) in scored {
-                let Some(item) = items.iter().find(|i| i.id == id) else {
-                    continue;
-                };
-                let deep = !same_parent(&item.id);
+            for (_, _, order) in scored {
+                let item = &items[order];
+                let deep = !start && !same_parent(&item.id);
                 let divider = deep && !seen_deep && !rows.is_empty();
                 if deep {
                     seen_deep = true;
@@ -833,21 +870,16 @@ impl MenuModel {
         match row.kind {
             MenuKind::Menu => {
                 let target=match row.target.as_str() {
-                    "start.programs"|"start.search"|"start.run"|"workspace.apps"=>"apps",
+                    "start.programs"|"start.search"|"start.run"=>"apps",
                     "start.settings"=>"style",
-                    "workspace.desktop"=>"desktop",
+                    "apps.startup-disk"=>"system.reboot",
                     other=>other,
                 };
                 self.descend(target);
                 None
             }
             MenuKind::Inert | MenuKind::Link => None,
-            MenuKind::Action | MenuKind::App => Some(match row.target.as_str() {
-                "workspace.files" => "apps.files".into(),
-                "workspace.tools.terminal" => "apps.terminal".into(),
-                "workspace.tools.task" => "apps.task".into(),
-                _ => row.target,
-            }),
+            MenuKind::Action | MenuKind::App => Some(row.target),
         }
     }
 }
@@ -947,11 +979,59 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
+    // Both Start and Quick Settings sample the desk's blurred window stack.
+    mod.widgets.Win11Flyout = GlassPanel {
+        draw_bg +: {
+            corner_radius: 4.0
+            blur_level: 4.5
+            edge_blur_level: 4.5
+            lensing_strength: 0.0
+            diffraction_strength: 0.0
+            tint_alpha: 0.85
+            surface_alpha: 1.0
+            rim_alpha: 0.0
+            inner_shadow_alpha: 0.0
+            border_width: 1.0
+            shadow_radius: 32.0
+            shadow_sigma: 11.0
+            shadow_offset: vec2(0.0, 7.0)
+            shadow_color: #0005
+        }
+    }
+
     mod.widgets.ShellMenuBase = #(ShellMenu::register_widget(vm))
     mod.widgets.ShellMenu = set_type_default() do mod.widgets.ShellMenuBase {
         width: Fill
         height: Fill
         draw_bg +: {}
+        flyout: mod.widgets.Win11Flyout{}
+        gear +: {}
+        dock_highlight +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 3.0)
+                sdf.fill(self.color)
+                return sdf.result
+            }
+        }
+        dock_glass: GlassPanel {
+            draw_bg +: {
+                blur_level: 4.5
+                edge_blur_level: 4.5
+                lensing_strength: 0.0
+                diffraction_strength: 0.0
+                tint_alpha: 0.78
+                surface_alpha: 0.96
+                rim_alpha: 0.15
+                inner_shadow_alpha: 0.025
+                border_alpha: 0.18
+                border_width: 1.0
+                shadow_radius: 16.0
+                shadow_sigma: 6.0
+                shadow_offset: vec2(0.0, 4.0)
+                shadow_color: #0004
+            }
+        }
         d +: {}
         desktop_d +: {text.text_style: theme.font_regular text_bold.text_style: theme.font_bold}
     }
@@ -989,6 +1069,19 @@ impl PointerGate {
     }
 }
 
+/// Whole rows a wheel event moves the list (positive = down). A notch moves at
+/// least one row; smooth travel (touchpad) adds up in `rest` until it covers one.
+pub(crate) fn wheel_rows(rest: &mut f64, dy: f64, pitch: f64, notched: bool) -> isize {
+    if notched {
+        *rest = 0.0;
+        return (dy.abs() / pitch).round().max(1.0) as isize * dy.signum() as isize;
+    }
+    *rest += dy;
+    let rows = (*rest / pitch).trunc();
+    *rest -= rows * pitch;
+    rows as isize
+}
+
 /// What the menu card's placement depends on, besides the screen.
 pub(crate) struct MenuCardSpec<'a> {
     /// A top-bar selector's module rect (the compact dropdown).
@@ -1019,6 +1112,9 @@ pub(crate) fn rows_height_of(row_height: f64, dividers: &[bool], n: usize) -> f6
 /// rect on a multi-screen desktop), and how many rows fit in it.
 pub(crate) fn menu_card_layout(spec: &MenuCardSpec, screen: Rect) -> (Rect, usize) {
     if let Some(anchor) = spec.anchor {
+        if spec.style == DesktopStyle::Windows && anchor.pos.y > screen.pos.y + screen.size.y * 0.5 {
+            return dock_card_layout(screen, anchor, spec.row_height, spec.dividers);
+        }
         let width = 248.0f64.min((screen.size.x - 12.0).max(1.0));
         let top = (anchor.pos.y + anchor.size.y + 4.0).max(screen.pos.y + 4.0);
         let available = (screen.pos.y + screen.size.y - top - 6.0).max(1.0);
@@ -1029,8 +1125,7 @@ pub(crate) fn menu_card_layout(spec: &MenuCardSpec, screen: Rect) -> (Rect, usiz
         return (rect(left, top, width, height), visible);
     }
     let classic=spec.style==DesktopStyle::Windows2000;
-    let next=spec.style==DesktopStyle::NextStep;
-    let pad = if classic || next {3.0}else{spec.panel_padding};
+    let pad = if classic {3.0}else{spec.panel_padding};
     let header_h=if classic && spec.filter_empty {0.0}else{HEADER_HEIGHT+HEADER_GAP};
     let gaps_out = spec.gaps_out;
     let chrome = pad * 2.0 + header_h;
@@ -1057,14 +1152,29 @@ pub(crate) fn menu_card_layout(spec: &MenuCardSpec, screen: Rect) -> (Rect, usiz
             .max(screen.pos.y + gaps_out)
             .floor(),
     };
+    // Bottom-docked styles sit above their shelf; once a filter is typed the
+    // card keeps that top instead of dropping as the list shrinks.
+    let docked = |bottom: f64| spec.frozen_top.unwrap_or(screen.pos.y + screen.size.y - height - bottom);
     let (x,y)=match spec.style {
-        crate::desktop::DesktopStyle::Windows2000=>(screen.pos.x+3.0,screen.pos.y+screen.size.y-height-34.0),
-        crate::desktop::DesktopStyle::Windows=>(x,screen.pos.y+screen.size.y-height-66.0),
-        crate::desktop::DesktopStyle::Macos=>(x,screen.pos.y+screen.size.y-height-98.0),
-        DesktopStyle::NextStep=>(screen.pos.x+10.0,screen.pos.y+42.0),
+        crate::desktop::DesktopStyle::Windows2000=>(screen.pos.x+3.0,docked(34.0)),
+        crate::desktop::DesktopStyle::Windows=>(x,docked(spec.style.shelf_height()+12.0)),
+        crate::desktop::DesktopStyle::Macos=>(x,docked(98.0)),
         _=>(x,y),
     };
-    (rect(x.max(screen.pos.x),y.max(screen.pos.y+4.0),(if classic || next {244.0}else{CARD_WIDTH}).min(screen.size.x),height),visible)
+    (rect(x.max(screen.pos.x),y.max(screen.pos.y+4.0),(if classic {244.0}else{CARD_WIDTH}).min(screen.size.x),height),visible)
+}
+
+fn dock_card_layout(screen: Rect, anchor: Rect, row_height: f64, dividers: &[bool]) -> (Rect, usize) {
+    let width = 218.0f64.min((screen.size.x - 12.0).max(1.0));
+    let left = screen.pos.x + 6.0;
+    let x = (anchor.pos.x + (anchor.size.x - width) * 0.5).round()
+        .clamp(left, (screen.pos.x + screen.size.x - width - 6.0).max(left));
+    let bottom = anchor.pos.y - 8.0;
+    let available = (bottom - screen.pos.y - 6.0).max(1.0);
+    let height = (12.0 + rows_height_of(row_height, dividers, dividers.len())).min(available);
+    let lines = dividers.iter().filter(|d| **d).count() as f64;
+    let visible = ((height - 12.0 - lines * DIVIDER_HEIGHT + ROW_SPACING) / (row_height + ROW_SPACING)).floor() as usize;
+    (rect(x, bottom - height, width, height), visible.max(1))
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -1083,6 +1193,18 @@ pub struct ShellMenu {
     #[redraw]
     #[live]
     draw_bg: DrawShellFill,
+    #[live]
+    dock_glass: WidgetRef,
+    #[live]
+    flyout: WidgetRef,
+    #[live]
+    gear: DrawSvg,
+    #[live]
+    dock_highlight: DrawColor,
+    #[live]
+    dock_overlay: DrawList2d,
+    #[rust]
+    dock_selection: bool,
     #[live]
     d: ShellDraw,
     #[live]
@@ -1107,43 +1229,56 @@ pub struct ShellMenu {
     pub target: Option<Rect>,
     #[rust]
     touch_press: Option<(u64, Vec2d, Vec2d)>,
+    /// Smooth wheel travel (px) not yet worth a whole row.
+    #[rust]
+    wheel_rest: f64,
     #[rust]
     row_rects: Vec<Rect>,
     #[rust]
     gate: PointerGate,
     #[rust]
-    next: NextMenus,
+    classic: ClassicMenus,
+    #[rust]
+    start: win11::Start,
     /// Fixture mode: the gallery draws the surface without owning input.
     #[rust]
     pub inert: bool,
 }
 
 impl ShellMenu {
-    pub fn open_window_menu(&mut self, cx: &mut Cx, windows: &[(ClientId, String)], cursor: Vec2d) {
+    pub(crate) fn open_window_menu(&mut self, cx: &mut Cx, windows: &[(ClientId, String)], app: Option<DockMenu<'_>>, anchor: Rect) {
         self.touch_press = None;
-        self.model.open_window_menu(windows);
-        // Dock menus open above the pointer; the normal anchored card clamps horizontally.
-        let height = 12.0 + self.rows_height(self.model.rows.len());
-        self.anchor = Some(Rect { pos: cursor - dvec2(0.0, height + 8.0), size: dvec2(0.0, 0.0) });
-        self.next = nextstep::NextMenus::default();
+        self.model.open_window_menu(windows, app);
+        self.dock_selection = false;
+        self.anchor = Some(anchor);
+        self.row_rects.clear();
+        if self.dock_menu() {
+            gauss_view::arm_gauss_capture(cx);
+        } else {
+            let height = 12.0 + self.rows_height(self.model.rows.len());
+            self.anchor = Some(rect(anchor.pos.x, anchor.pos.y - height - 8.0, 0.0, 0.0));
+        }
+        self.classic = ClassicMenus::default();
         self.gate.reset();
         self.redraw(cx);
     }
 
+    fn dock_menu(&self) -> bool {
+        self.model.path == "window-menu" && matches!(self.desktop_style, DesktopStyle::Macos | DesktopStyle::Windows)
+    }
+
     fn skin(&self) -> MenuTokens {
         let mut skin=match self.model.skin { MenuSkin::Menu=>self.tokens.menu, MenuSkin::Launcher=>self.tokens.launcher };
-        if self.anchor.is_some() { skin.scrim_alpha = 0.0; return skin; }
+        if self.anchor.is_some() && !self.dock_menu() { skin.scrim_alpha = 0.0; return skin; }
         if self.desktop_style.floating() {
-            let classic=self.desktop_style==DesktopStyle::Windows2000;
-            let next=self.desktop_style==DesktopStyle::NextStep;
-            skin.surface.background=if next {super::rgb(170,170,170)} else {super::rgb(if classic {212}else{245},if classic {208}else{245},if classic {200}else{249})};
+            skin.surface.background=super::rgb(245,245,249);
             skin.surface.background_alpha=1.0;
             skin.surface.text=super::rgb(24,24,28);
             skin.surface.border=super::rgb(160,160,165);skin.surface.border_end=skin.surface.border;
             skin.surface.border_width=1.0;
-            skin.selected_background=if next {super::rgb(0,0,0)}else if classic {super::rgb(0,0,128)}else{super::rgb(213,228,249)};
+            skin.selected_background=super::rgb(213,228,249);
             skin.selected_background_alpha=1.0;
-            skin.selected_text=if classic || next {super::rgb(255,255,255)}else{super::rgb(24,24,28)};
+            skin.selected_text=skin.surface.text;
             skin.scrim_alpha=0.0;
             if self.desktop_style.supports_dark() && self.dark {
                 skin.surface.background=super::rgb(40,40,43);
@@ -1153,6 +1288,10 @@ impl ShellMenu {
                 skin.selected_text=super::rgb(255,255,255);
             }
         }
+        if self.dock_menu() {
+            skin.selected_background = if self.dark { super::rgb(10,132,255) } else { super::rgb(0,112,235) };
+            skin.selected_text = super::rgb(255,255,255);
+        }
         skin
     }
 
@@ -1160,7 +1299,7 @@ impl ShellMenu {
         self.anchor = None;
         self.touch_press = None;
         self.model.open_dock_rest(rest);
-        self.next = nextstep::NextMenus::default();
+        self.classic = ClassicMenus::default();
         self.gate.reset();
         self.redraw(cx);
     }
@@ -1168,21 +1307,28 @@ impl ShellMenu {
     pub fn open_at(&mut self, cx: &mut Cx, path: &str, skin: MenuSkin) {
         self.anchor = None;
         self.touch_press = None;
+        #[cfg(makepad_os)]
+        { self.model.startup_disk = path != MENU_BAR && restart_to_startup_disk(false) == 0; }
+        let path = if self.desktop_style == DesktopStyle::Windows && path == "apps" && skin == MenuSkin::Launcher {
+            self.start.open();
+            "win11"
+        } else { path };
         self.model.open_at(path, skin);
-        self.next = nextstep::NextMenus::default();
+        self.classic = ClassicMenus::default();
         self.gate.reset();
         self.redraw(cx);
     }
 
     pub fn close(&mut self, cx: &mut Cx) {
         self.model.close();
-        self.next = nextstep::NextMenus::default();
+        self.classic = ClassicMenus::default();
         self.redraw(cx);
     }
 
     fn row_height(&self) -> f64 {
+        if self.dock_menu() { return if self.desktop_style == DesktopStyle::Macos { 24.0 } else { 30.0 }; }
         if self.anchor.is_some() { return if self.desktop_style.mobile() {44.0} else {30.0}; }
-        if matches!(self.desktop_style, DesktopStyle::Windows2000 | DesktopStyle::NextStep) {return 30.0;}
+        if self.desktop_style == DesktopStyle::Windows2000 { return classic::ROW; }
         if self.model.rows.iter().any(|r| !r.detail.is_empty()) {
             ROW_HEIGHT_DETAIL
         } else {
@@ -1205,7 +1351,13 @@ impl ShellMenu {
 
     /// The card rect for a screen, and how many rows fit in it.
     fn layout_card(&self, screen: Rect) -> (Rect, usize) {
+        if self.win11_start_open() { return (self.card, self.start_visible(screen)); }
         let dividers: Vec<bool> = self.model.rows.iter().map(|r| r.divider).collect();
+        if self.dock_menu() {
+            if let Some(anchor) = self.anchor {
+                return dock_card_layout(screen, anchor, self.row_height(), &dividers);
+            }
+        }
         let spec = MenuCardSpec {
             anchor: self.anchor,
             style: self.desktop_style,
@@ -1222,10 +1374,21 @@ impl ShellMenu {
 
     /// Draw the whole surface into `screen` (scrim included).
     pub fn draw_surface(&mut self,cx:&mut Cx2d,screen:Rect) {
-        let desktop=self.desktop_style.floating() && self.anchor.is_none();
+        self.draw_surface_in(cx, screen, None);
+    }
+
+    fn draw_surface_in(&mut self, cx: &mut Cx2d, screen: Rect, state: Option<&crate::desk::WmState>) {
+        if self.win11_start_open() {
+            self.draw_win11_start(cx, screen, state);
+            return;
+        }
+        let dock = self.model.open && self.dock_menu();
+        let desktop = self.desktop_style.floating() && (self.anchor.is_none() || dock);
+        if dock { self.dock_overlay.begin_popup_overlay(cx); }
         if desktop {std::mem::swap(&mut self.d,&mut self.desktop_d);}
         self.draw_surface_inner(cx,screen);
         if desktop {std::mem::swap(&mut self.d,&mut self.desktop_d);}
+        if dock { self.dock_overlay.end(cx); }
     }
     fn draw_surface_inner(&mut self, cx: &mut Cx2d, screen: Rect) {
         self.screen = screen;
@@ -1234,16 +1397,15 @@ impl ShellMenu {
             self.row_rects.clear();
             return;
         }
-        if matches!(self.desktop_style, DesktopStyle::NextStep | DesktopStyle::Windows2000) && self.anchor.is_none() {
-            if self.desktop_style == DesktopStyle::Windows2000 {self.draw_classic_menus(cx, screen);} else {self.draw_next_menus(cx, screen);}
+        if self.desktop_style == DesktopStyle::Windows2000 && self.anchor.is_none() {
+            self.draw_classic_menus(cx, screen);
             return;
         }
         let tok = self.tokens;
         let skin = self.skin();
         let classic=self.desktop_style==DesktopStyle::Windows2000;
-        let next=self.desktop_style==DesktopStyle::NextStep;
-        let pad = if self.anchor.is_some() {6.0} else if classic || next {3.0}else{tok.spacing.panel_padding};
-        let header_h=if self.anchor.is_some() || (classic && self.model.filter.is_empty()) {0.0}else{HEADER_HEIGHT+HEADER_GAP};
+        let pad = if self.anchor.is_some() {6.0} else {tok.spacing.panel_padding};
+        let header_h=if self.anchor.is_some() {0.0}else{HEADER_HEIGHT+HEADER_GAP};
         self.screen = screen;
 
         // Full-screen scrim, then the card.
@@ -1252,8 +1414,24 @@ impl ShellMenu {
 
         let (card, visible) = self.layout_card(screen);
         self.card = card;
-        self.d.card(cx, card, &skin.surface);
-        if classic || next {
+        let dock = self.dock_menu();
+        if dock {
+            let snapshot = gauss_view::request_window_gauss(cx);
+            if let Some(mut glass) = self.dock_glass.borrow_mut::<gauss_view::GaussRoundedView>() {
+                let vars = &mut glass.draw_bg.draw_vars;
+                let radius = if self.desktop_style == DesktopStyle::Macos { 5.0 } else { 4.0 };
+                let tint = skin.surface.background;
+                let edge = if self.dark { 1.0 } else { 0.0 };
+                vars.set_dyn_instance(cx, live_id!(corner_radius), &[radius]);
+                vars.set_dyn_instance(cx, live_id!(border_color), &[edge, edge, edge, 1.0]);
+                vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+                vars.set_dyn_instance(cx, live_id!(fallback_color), &[tint.x, tint.y, tint.z, 1.0]);
+                glass.draw_surface_with_backdrop(cx, card, snapshot, 1.0);
+            }
+        } else {
+            self.d.card(cx, card, &skin.surface);
+        }
+        if classic {
             self.d.solid(cx,rect(card.pos.x,card.pos.y,card.size.x,1.0),super::rgb(255,255,255));
             self.d.solid(cx,rect(card.pos.x,card.pos.y,1.0,card.size.y),super::rgb(255,255,255));
             self.d.solid(cx,rect(card.pos.x,card.pos.y+card.size.y-1.0,card.size.x,1.0),super::rgb(64,64,64));
@@ -1269,12 +1447,7 @@ impl ShellMenu {
             card.size.x - pad * 2.0,
             HEADER_HEIGHT,
         );
-        if next {
-            self.d.solid(cx, header_rect, super::rgb(0,0,0));
-        }
-        let header_color = if next {
-            super::rgb(255,255,255)
-        } else if placeholder {
+        let header_color = if placeholder {
             fade(skin.surface.text, 0.58)
         } else {
             skin.surface.text
@@ -1368,11 +1541,17 @@ impl ShellMenu {
                 y += DIVIDER_HEIGHT;
             }
             let row_rect = rect(list.pos.x, y, list.size.x, rh);
+            if dock && y + rh > list.pos.y + list.size.y { break; }
             self.row_rects.push(row_rect);
-            let selected = i == self.model.sel;
+            let selected = i == self.model.sel && (!dock || self.dock_selection);
             let dim = if row.disabled { 0.4 } else { 1.0 };
             if selected {
-                self.d.solid(cx, row_rect, skin.selected_bg());
+                if dock {
+                    self.dock_highlight.color = skin.selected_bg();
+                    self.dock_highlight.draw_abs(cx, row_rect);
+                } else {
+                    self.d.solid(cx, row_rect, skin.selected_bg());
+                }
             }
             let text_color = fade(
                 if selected {
@@ -1385,7 +1564,7 @@ impl ShellMenu {
             // Menu.qml pulls an icon-less label left to LABEL_INSET_NO_ICON;
             // the user wants one label column, so an icon-less row keeps an
             // EMPTY icon slot and every label starts at the same x.
-            let label_x = ICON_MARGIN + ICON_COLUMN + ICON_GAP;
+            let label_x = if dock { 10.0 } else { ICON_MARGIN + ICON_COLUMN + ICON_GAP };
             if let Some(name) = row.target.strip_prefix("apps.").or_else(|| row.target.strip_prefix("dock.")) {
                 let size = if self.desktop_style == DesktopStyle::Windows2000 {16.0}else{24.0};
                 let icon_rect=rect(row_rect.pos.x+ICON_MARGIN+(ICON_COLUMN-size)*0.5,y+(rh-size)*0.5,size,size);
@@ -1399,7 +1578,7 @@ impl ShellMenu {
                     cx,
                     rect(row_rect.pos.x + label_x, y, label_w, rh),
                     false,
-                    tok.font.heading,
+                    if dock { 13.0 } else { tok.font.heading },
                     text_color,
                     super::ui::HAlign::Left,
                     &row.label,
@@ -1487,8 +1666,29 @@ impl ShellMenu {
         if !self.model.open {
             return false;
         }
-        if matches!(self.desktop_style, DesktopStyle::NextStep | DesktopStyle::Windows2000) && self.anchor.is_none() {
-            return self.next_key(cx, e);
+        if self.desktop_style == DesktopStyle::Windows2000 && self.anchor.is_none() {
+            return self.classic_key(cx, e);
+        }
+        if self.win11_start_open() && self.start_navigation(cx, e, screen) { return true; }
+        if self.dock_menu() {
+            if !self.dock_selection && e.key_code == KeyCode::ArrowDown {
+                self.dock_selection = true;
+                self.model.sel = self.model.scroll;
+                self.redraw(cx);
+                return true;
+            }
+            self.dock_selection = true;
+            match e.key_code {
+                KeyCode::ArrowLeft | KeyCode::Backspace => {
+                    self.model.close();
+                    cx.widget_action(self.uid, ShellMenuAction::Cancel);
+                    self.redraw(cx);
+                    return true;
+                }
+                KeyCode::ArrowDown | KeyCode::ArrowUp | KeyCode::PageUp | KeyCode::PageDown
+                | KeyCode::ReturnKey | KeyCode::NumpadEnter | KeyCode::Escape => {}
+                _ => return true,
+            }
         }
         let has_filter = !self.model.filter.is_empty();
         match e.key_code {
@@ -1551,6 +1751,7 @@ impl ShellMenu {
                 if self.model.frozen_top.is_none() {
                     self.model.frozen_top = Some(self.layout_card(screen).0.pos.y);
                 }
+                if self.win11_start_open() { self.start.pending_key = Some(e.key_code); }
                 self.model.filter.push(ch);
                 self.model.sel = 0;
                 self.model.scroll = 0;
@@ -1590,9 +1791,10 @@ impl ShellMenu {
         if !self.model.open {
             return false;
         }
-        if matches!(self.desktop_style, DesktopStyle::NextStep | DesktopStyle::Windows2000) && self.anchor.is_none() {
-            return self.next_pointer(cx, event);
+        if self.desktop_style == DesktopStyle::Windows2000 && self.anchor.is_none() {
+            return self.classic_pointer(cx, event);
         }
+        let start_open = self.win11_start_open();
         match event {
             // The OS took the menu's touch away: the press ends here — no row
             // activates, the menu stays as it is — and the next touch starts
@@ -1620,10 +1822,15 @@ impl ShellMenu {
                         TouchState::Move => {
                             if let Some((uid, start, last)) = self.touch_press {
                                 if uid != point.uid { continue; }
-                                let steps = ((last.y - point.abs.y) / (self.row_height() + ROW_SPACING)).trunc() as isize;
+                                let pitch = if start_open { win11::LIST_ROW } else { self.row_height() + ROW_SPACING };
+                                let steps = ((last.y - point.abs.y) / pitch).trunc() as isize;
                                 if steps != 0 {
-                                    self.model.scroll = self.model.scroll.saturating_add_signed(steps)
-                                        .min(self.model.rows.len().saturating_sub(1));
+                                    if start_open {
+                                        self.start_scroll(steps);
+                                    } else {
+                                        self.model.scroll = self.model.scroll.saturating_add_signed(steps)
+                                            .min(self.model.rows.len().saturating_sub(1));
+                                    }
                                     self.touch_press = Some((uid, start, point.abs));
                                 }
                             }
@@ -1638,6 +1845,7 @@ impl ShellMenu {
                                 if uid != point.uid { continue; }
                                 self.touch_press = None;
                                 if (point.abs - start).length() < 12.0 {
+                                    if start_open && self.start_click(cx, point.abs) { return true; }
                                     if let Some(index) = self.row_at(point.abs) {
                                         self.model.sel = index;
                                         if !self.model.rows[index].disabled { self.activate_selected(cx); }
@@ -1655,7 +1863,13 @@ impl ShellMenu {
                 if !self.gate.moved(e.abs) {
                     return true;
                 }
-                if let Some(i) = self.row_at(e.abs) {
+                let row = self.row_at(e.abs);
+                if start_open { self.start_hover(cx, e.abs, row); }
+                if self.dock_menu() && self.dock_selection != row.is_some() {
+                    self.dock_selection = row.is_some();
+                    self.redraw(cx);
+                }
+                if let Some(i) = row {
                     if !self.model.rows[i].disabled && self.model.sel != i {
                         self.model.sel = i;
                         self.redraw(cx);
@@ -1670,6 +1884,7 @@ impl ShellMenu {
                     self.redraw(cx);
                     return true;
                 }
+                if start_open && self.start_click(cx, e.abs) { return true; }
                 if let Some(i) = self.row_at(e.abs) {
                     if !self.model.rows[i].disabled {
                         self.model.sel = i;
@@ -1685,17 +1900,20 @@ impl ShellMenu {
                 if !contains(self.card, e.abs) {
                     return false;
                 }
-                if e.scroll.y.abs() > 0.5 {
-                    let max = self.model.rows.len().saturating_sub(1);
-                    if e.scroll.y > 0.0 {
-                        self.model.scroll = (self.model.scroll + 1).min(max);
+                if e.scroll.y != 0.0 {
+                    if start_open {
+                        self.start_scroll(if e.scroll.y > 0.0 { 1 } else { -1 });
                     } else {
-                        self.model.scroll = self.model.scroll.saturating_sub(1);
+                        let pitch = self.row_height() + ROW_SPACING;
+                        let notched = e.phase == makepad_widgets::makepad_platform::event::ScrollPhase::None;
+                        let rows = wheel_rows(&mut self.wheel_rest, e.scroll.y, pitch, notched);
+                        let visible = self.layout_card(screen).1;
+                        let max = self.model.rows.len().saturating_sub(visible);
+                        self.model.scroll = self.model.scroll.saturating_add_signed(rows).min(max);
                     }
                     self.gate.reset();
                     self.redraw(cx);
                 }
-                let _ = screen;
                 true
             }
             _ => false,
@@ -1721,6 +1939,7 @@ impl Widget for ShellMenu {
     }
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         if !self.model.open || self.inert { return; }
+        if self.win11_start_open() { self.start_semantics(out); }
         for (i, rect) in self.row_rects.iter().enumerate() {
             let index = self.model.scroll + i;
             let Some(row) = self.model.rows.get(index) else { continue; };
@@ -1743,6 +1962,7 @@ impl Widget for ShellMenu {
         if !self.model.open || self.inert { return R::NoSuchNode; }
         if action.action != A::PRESS && action.action != A::SELECT { return R::Unhandled; }
         let Some(key) = cx.a11y.action_part_key(action.node) else { return R::Unhandled; };
+        if self.win11_start_open() && action.action == A::PRESS && self.start_press_part(cx, key) { return R::Handled; }
         let Some(index) = self.model.rows.iter().position(|row| LiveId::from_str(&row.target).0 == key) else { return R::NoSuchNode; };
         if self.model.rows[index].disabled { return R::Disabled; }
         self.model.sel = index;
@@ -1751,15 +1971,19 @@ impl Widget for ShellMenu {
         R::Handled
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, self.layout);
         let screen = self.target.unwrap_or_else(|| cx.turtle().rect());
-        self.draw_surface(cx, screen);
+        self.draw_surface_in(cx, screen, scope.data.get::<crate::desk::WmState>());
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        // A dated icon (the Calendar) turns its page at local midnight.
+        if self.app_icons.rolled_over(event) {
+            self.redraw(cx);
+        }
         if self.inert || !self.model.open {
             return;
         }
@@ -1771,6 +1995,70 @@ impl Widget for ShellMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_docked_launcher_keeps_its_top_while_the_filter_shrinks_the_list() {
+        let screen = rect(0.0, 0.0, 1920.0, 1200.0);
+        static NO_DIVIDERS: [bool; 30] = [false; 30];
+        let spec = |rows: usize, frozen_top: Option<f64>| MenuCardSpec {
+            anchor: None, style: DesktopStyle::Macos, filter_empty: frozen_top.is_none(), row_height: ROW_HEIGHT_DETAIL,
+            dividers: &NO_DIVIDERS[..rows], empty_block_h: 50.0, panel_padding: 14.0, gaps_out: 5.0, frozen_top,
+        };
+        let (open, visible) = menu_card_layout(&spec(30, None), screen);
+        assert!(visible < 30);
+        let (typed, _) = menu_card_layout(&spec(1, Some(open.pos.y)), screen);
+        assert_eq!(typed.pos.y, open.pos.y);
+        assert!(typed.size.y < open.size.y);
+    }
+
+    #[test]
+    fn the_wheel_moves_whole_rows_and_smooth_travel_adds_up() {
+        let mut rest = 0.0;
+        // A notch of any size moves at least one row, either way.
+        assert_eq!(wheel_rows(&mut rest, 3.0, 60.0, true), 1);
+        assert_eq!(wheel_rows(&mut rest, -0.2, 60.0, true), -1);
+        assert_eq!(wheel_rows(&mut rest, 130.0, 60.0, true), 2);
+        // Smooth travel waits until it covers a row and keeps the remainder.
+        assert_eq!(wheel_rows(&mut rest, 25.0, 60.0, false), 0);
+        assert_eq!(wheel_rows(&mut rest, 25.0, 60.0, false), 0);
+        assert_eq!(wheel_rows(&mut rest, 25.0, 60.0, false), 1);
+        assert_eq!(wheel_rows(&mut rest, -80.0, 60.0, false), -1);
+    }
+
+    #[test]
+    fn dock_commands_update_the_saved_order_and_follow_window_state() {
+        let mut dock = crate::dock_layout::DockSettings::default();
+        let mut menu = MenuModel::default();
+        let id = "wl.editor";
+        let windows = [(17, "Document".to_string())];
+        for pinned in [false, true] {
+            menu.open_window_menu(&windows, Some(DockMenu { id, pinned: Some(pinned), launchable: true }));
+            let label = if pinned { "Remove from Dock" } else { "Keep in Dock" };
+            assert_eq!(menu.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+                [label, "New Window", "Show", "Hide", "Quit"]);
+            let command = menu.activate().unwrap();
+            let (app, change) = dock.menu_change(&command).unwrap();
+            dock.apply(app, change);
+            assert_eq!(dock.dock_pinned.iter().any(|a| a == id), !pinned);
+        }
+        menu.open_window_menu(&[], Some(DockMenu { id: "files", pinned: Some(true), launchable: true }));
+        assert_eq!(menu.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Remove from Dock", "New Window"]);
+        menu.open_window_menu(&windows, Some(DockMenu { id, pinned: None, launchable: false }));
+        assert_eq!(menu.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Show", "Close"]);
+    }
+
+    #[test]
+    fn dock_menu_centres_above_the_icon_and_stays_on_its_screen() {
+        let screen = rect(-1280.0, 40.0, 1280.0, 800.0);
+        for x in [-1280.0, -680.0, -56.0] {
+            let anchor = rect(x, 750.0, 56.0, 80.0);
+            let (card, visible) = dock_card_layout(screen, anchor, 24.0, &[false, false, true, false, true]);
+            assert_eq!(visible, 5);
+            assert_eq!(card.pos.y + card.size.y, anchor.pos.y - 8.0);
+            assert!(card.pos.x >= screen.pos.x && card.pos.x + card.size.x <= 0.0);
+            if x == -680.0 { assert_eq!(card.pos.x + card.size.x * 0.5, x + 28.0); }
+        }
+    }
 
     #[test]
     fn the_tree_has_the_omarchy_root_in_order() {
@@ -1855,6 +2143,28 @@ mod tests {
         assert_eq!(m.sel, 3);
         // At the root there is nowhere left to go.
         assert!(!m.back());
+    }
+
+    #[test]
+    fn restart_requires_a_separate_confirmation_and_defaults_to_cancel() {
+        let mut menu = MenuModel { startup_disk: true, ..MenuModel::default() };
+        for (path, skin) in [("", MenuSkin::Menu), ("system", MenuSkin::Menu), ("apps", MenuSkin::Launcher), ("win11", MenuSkin::Launcher)] {
+            menu.open_at(path, skin);
+            menu.filter = "restart".into();
+            menu.rebuild();
+            assert!(!menu.rows.iter().any(|r| r.target == "system.reboot.confirm"));
+            menu.sel = menu.rows.iter().position(|r| r.label == "Restart to Startup Disk").unwrap();
+            assert_eq!(menu.activate(), None);
+            assert_eq!(menu.path, "system.reboot");
+            assert_eq!(menu.activate().as_deref(), Some("system.reboot.cancel"));
+            menu.move_sel(1);
+            assert_eq!(menu.activate().as_deref(), Some("system.reboot.confirm"));
+            assert!(menu.back());
+            assert_eq!(menu.path, path);
+        }
+        let mut nested = MenuModel::default();
+        nested.open_at("system.reboot", MenuSkin::Menu);
+        assert!(nested.rows.is_empty());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //!
 //! The pixels are the WM's own readback of the composited frame (the window's
 //! screen-capture sink, taken before any selection overlay is drawn), cropped
-//! here. Encoding and writing run on a worker thread; the thumbnail appears
+//! here. Encoding and writing run on the task pool; the thumbnail appears
 //! when it is done. This file is the state, the pure geometry and the overlay
 //! widget; the keyboard and pointer belong to `screenshot_app.rs`.
 
@@ -17,6 +17,7 @@ use crate::shell::{
     ShellTokens,
 };
 use makepad_widgets::*;
+use makepad_widgets::makepad_platform::thread::TaskHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -47,7 +48,7 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// What the writer thread made.
+/// What the writer made.
 pub struct Saved {
     pub path: PathBuf,
     /// The picture's own size in pixels.
@@ -56,8 +57,6 @@ pub struct Saved {
     pub thumb: Vec<u32>,
     pub thumb_size: (usize, usize),
 }
-
-pub type SaveSlot = Arc<Mutex<Option<Result<Saved, String>>>>;
 
 pub struct Select {
     pub frame: Arc<Frame>,
@@ -96,8 +95,10 @@ pub struct Thumb {
     pub path: PathBuf,
     pub texture: Texture,
     pub thumb_size: (usize, usize),
-    /// Seconds of its life left; held while the pointer is on it.
+    /// Seconds of its life left when its clock last stopped; held while the pointer is on it.
     pub left: f64,
+    /// Since when its life runs (one timer for `left`), while nothing holds it.
+    pub counting: Option<f64>,
     pub hovered: bool,
     /// 0 = out of view, 1 = in place (the ease in and out).
     pub shown: f64,
@@ -108,9 +109,56 @@ pub struct Thumb {
     pub screen: Rect,
 }
 
+/// What the thumbnail's life asks of its timer after a change (`Thumb::clock`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThumbClock {
+    Keep,
+    /// Its life runs again: it goes in this many seconds.
+    Start(f64),
+    Stop,
+}
+
+impl Thumb {
+    /// Hovered or carried: its life stands still.
+    pub fn held(&self) -> bool {
+        self.hovered || self.drag.as_ref().is_some_and(|d| d.moved)
+    }
+    /// Its life runs while it rests unheld; a hold stops it with what is left kept.
+    pub fn clock(&mut self, now: f64) -> ThumbClock {
+        match (!self.leaving && !self.held(), self.counting) {
+            (true, None) => {
+                self.counting = Some(now);
+                ThumbClock::Start(self.left.max(0.0))
+            }
+            (false, Some(since)) => {
+                self.left -= now - since;
+                self.counting = None;
+                ThumbClock::Stop
+            }
+            _ => ThumbClock::Keep,
+        }
+    }
+    /// Sent away, opened or its life over: it eases out and goes.
+    pub fn leave(&mut self) {
+        self.leaving = true;
+        self.counting = None;
+    }
+    /// Coming in or going out.
+    pub fn easing(&self) -> bool {
+        self.leaving || self.shown < 1.0
+    }
+    /// The ease in or out, `dt` seconds on; true when it moved.
+    pub fn ease(&mut self, dt: f64) -> bool {
+        let before = self.shown;
+        let step = dt / THUMB_EASE;
+        self.shown = if self.leaving { (self.shown - step).max(0.0) } else { (self.shown + step).min(1.0) };
+        self.shown != before
+    }
+}
+
 pub struct Shot {
     pub phase: Phase,
-    pub saving: Option<SaveSlot>,
+    pub saving: Option<TaskHandle<Result<Saved, String>>>,
     pub thumb: Option<Thumb>,
 }
 
@@ -128,9 +176,11 @@ impl Shot {
     pub fn selecting(&self) -> bool {
         matches!(self.phase, Phase::Selecting(_))
     }
-    /// Something needs frames: the grab, the writer, the thumbnail's clock.
-    pub fn animating(&self) -> bool {
-        self.busy() || self.saving.is_some() || self.thumb.is_some()
+    /// Something moves by the frame: a grab waiting for its frame, a window's texture being
+    /// read back, the thumbnail easing in or out. A selection, the writer (its answer is a
+    /// signal) and a thumbnail at rest (its life is a timer) wait for events.
+    pub fn needs_frames(&self) -> bool {
+        matches!(self.phase, Phase::Grabbing { .. } | Phase::Capturing { .. }) || self.thumb.as_ref().is_some_and(Thumb::easing)
     }
 }
 
@@ -253,22 +303,17 @@ pub fn screenshots_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Screenshots"))
 }
 
-/// The writer: encodes the picture, saves it and makes the overlay's thumbnail.
-pub fn save_async(frame: Frame, slot: SaveSlot) {
-    std::thread::spawn(move || {
-        let result = (|| {
-            let dir = screenshots_dir().ok_or("no home folder")?;
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let now = makepad_civil_time::local(makepad_civil_time::now_secs()).ok_or("no local time")?;
-            let name = file_name(now.year, now.month, now.day, now.hour, now.minute, now.second);
-            let path = unique_path(&dir, &name);
-            let png = encode_png(&frame)?;
-            std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
-            let (thumb_size, thumb) = thumbnail(&frame, (THUMB_MAX.0 as usize * 2, THUMB_MAX.1 as usize * 2));
-            Ok(Saved { path, size: (frame.width, frame.height), thumb, thumb_size })
-        })();
-        *slot.lock().unwrap() = Some(result);
-    });
+/// The writer (a task-pool job): encodes the picture, saves it and makes the overlay's thumbnail.
+pub fn save(frame: Frame) -> Result<Saved, String> {
+    let dir = screenshots_dir().ok_or("no home folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let now = makepad_civil_time::local(makepad_civil_time::now_secs()).ok_or("no local time")?;
+    let name = file_name(now.year, now.month, now.day, now.hour, now.minute, now.second);
+    let path = unique_path(&dir, &name);
+    let png = encode_png(&frame)?;
+    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (thumb_size, thumb) = thumbnail(&frame, (THUMB_MAX.0 as usize * 2, THUMB_MAX.1 as usize * 2));
+    Ok(Saved { path, size: (frame.width, frame.height), thumb, thumb_size })
 }
 
 /// Where the thumbnail sits on `screen` when `shown` of the way in: its
@@ -468,6 +513,44 @@ mod tests {
             }
         }
         Frame { width: w, height: h, rgba }
+    }
+
+    /// At rest nothing ticks: a selection waits for the pointer, the writer for its signal and
+    /// a thumbnail in place for its one timer, which a hold stops and a release starts again
+    /// with what was left. Only a grab, a readback and the ease in and out take frames.
+    #[test]
+    fn a_resting_screenshot_takes_no_frames_and_the_thumbnail_lives_on_one_timer() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let screen = rect(0.0, 0.0, 1280.0, 800.0);
+        let mut shot = Shot::default();
+        assert!(!shot.needs_frames());
+        shot.phase = Phase::Selecting(Select {
+            frame: Arc::new(frame(4, 4)), scale: 1.0, screen, pick_window: false, anchor: None, cursor: dvec2(0.0, 0.0), window: None,
+        });
+        assert!(!shot.needs_frames(), "a selection waits for the pointer");
+        shot.phase = Phase::Grabbing { kind: Kind::Screen, sink: 0, slot: Arc::new(Mutex::new(None)), tries: 0, screen };
+        assert!(shot.needs_frames(), "a grab waits for a presented frame");
+        shot.phase = Phase::Idle;
+        shot.thumb = Some(Thumb {
+            path: PathBuf::from("shot.png"), texture: Texture::new_with_format(&mut cx, TextureFormat::Unknown), thumb_size: (480, 320),
+            left: THUMB_LIFE, counting: None, hovered: false, shown: 0.0, leaving: false, drag: None, screen,
+        });
+        assert_eq!(shot.thumb.as_mut().unwrap().clock(10.0), ThumbClock::Start(THUMB_LIFE));
+        assert!(shot.needs_frames(), "it eases in");
+        let thumb = shot.thumb.as_mut().unwrap();
+        assert!(thumb.ease(THUMB_EASE * 0.5) && thumb.ease(THUMB_EASE));
+        assert!(!thumb.ease(0.01), "in place, it stays");
+        assert!(!shot.needs_frames(), "a thumbnail in place waits for its timer");
+        let thumb = shot.thumb.as_mut().unwrap();
+        assert_eq!(thumb.clock(11.0), ThumbClock::Keep);
+        thumb.hovered = true;
+        assert_eq!(thumb.clock(12.0), ThumbClock::Stop);
+        assert_eq!(thumb.clock(30.0), ThumbClock::Keep, "held, its life stands still");
+        thumb.hovered = false;
+        assert_eq!(thumb.clock(31.0), ThumbClock::Start(THUMB_LIFE - 2.0));
+        thumb.leave();
+        assert_eq!(thumb.clock(32.0), ThumbClock::Keep);
+        assert!(shot.needs_frames(), "it eases out");
     }
 
     #[test]

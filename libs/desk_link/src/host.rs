@@ -4,7 +4,7 @@
 //! sends the cursor apart from the video. Everything network-facing is [`crate::server`].
 //!
 //! What it serves comes from a [`Desktop`]: the macOS / Windows Desk Host's screens
-//! (apps/deskhost, pictures as shared textures), or a JIT host's own render (its window, its XR
+//! (apps/apps/deskhost, pictures as shared textures), or a JIT host's own render (its window, its XR
 //! eye buffers; pictures as NV12 from its GPU readback), with the input injected into the app
 //! the viewer sees. Settings come in through a closure ([`HostSettings`]): a settings file, a
 //! devhub switch. The app talks to the host thread through [`HostControl`].
@@ -120,7 +120,7 @@ pub struct HostSettings {
     pub source: String,
 }
 
-/// One viewer, as the host's owner shows it (apps/deskhost maps it to the panel's row).
+/// One viewer, as the host's owner shows it (apps/apps/deskhost maps it to the panel's row).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewerRow {
     pub session: u32,
@@ -728,7 +728,9 @@ fn run(desktop: &mut dyn Desktop, settings_now: &dyn Fn() -> HostSettings, statu
                         // desktops that follow their viewer) and who drives last change nothing
                         Control::Window { .. } => {}
                         Control::Clipboard(text) => clipboard.received(v, text, log),
-                        Control::Stats { .. } | Control::Encoding { .. } => {}
+                        // a desk host never captures its pointer (it offers no
+                        // `desktop_caps::POINTER_LOCK`): nothing to let go
+                        Control::Stats { .. } | Control::Encoding { .. } | Control::ReleasePointerLock => {}
                     }
                 }
                 ToUi::Closed { session, reason } => {
@@ -922,7 +924,7 @@ fn run(desktop: &mut dyn Desktop, settings_now: &dyn Fn() -> HostSettings, statu
                     if p.is_key {
                         last_key = Instant::now();
                     }
-                    let bytes = proto::encode_video(frame_no, p.is_key, captured_ns, encoded_ns, 0, (0, 1, 0, 0), wire_codec(codec), &p.data);
+                    let picture = proto::encode_video(frame_no, p.is_key, captured_ns, encoded_ns, 0, (0, 1, 0, 0), wire_codec(codec), &p.data);
                     for v in viewers.iter_mut() {
                         if !v.feed.admit(frame_no, p.is_key) {
                             continue;
@@ -933,10 +935,12 @@ fn run(desktop: &mut dyn Desktop, settings_now: &dyn Fn() -> HostSettings, statu
                             continue;
                         }
                         v.feed.backlog.fetch_add(1, Ordering::AcqRel);
-                        v.sent.0 += 1;
-                        v.sent.1 += bytes.len() as u64;
-                        if v.out.send(Out::Video(bytes.clone())).is_err() {
+                        if v.out.send(Out::Video(picture.clone())).is_err() {
+                            v.feed.backlog.fetch_sub(1, Ordering::AcqRel);
                             v.synced = false;
+                        } else {
+                            v.sent.0 += 1;
+                            v.sent.1 += picture.len() as u64;
                         }
                     }
                 }

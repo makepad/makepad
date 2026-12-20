@@ -8,7 +8,7 @@
 //! with it, the app's own window drag query is asked where the press landed.
 //! The answer decides: `Caption` makes the desk move the window (the press is
 //! taken away from the app with a cancel), anything else was the app's press.
-use makepad_hal::window_controls::WINDOW_OP_FULLSCREEN;
+use makepad_hal::window_controls::{WindowControls, WINDOW_OP_FULLSCREEN};
 use makepad_studio_protocol::{drag_answer, drag_double, window_op, HostedDragAnswer, HostedDragQuery, HostedWindowOp};
 use makepad_widgets::*;
 
@@ -23,8 +23,7 @@ pub enum WindowAction {
     /// Back from the dock (or wherever it was), raised and focused: a tray app opening its
     /// window again.
     Show,
-    /// Maximise in place (fill the space's usable area, the centre band while
-    /// something is parked) or restore; never the whole screen.
+    /// Maximise in place to the usable area, or restore.
     Maximise(bool),
     /// Leave a fullscreen space, back to the exact rect the window had.
     LeaveFullscreen,
@@ -39,10 +38,22 @@ pub struct WindowState {
     pub fullscreen: bool,
 }
 
-/// The green button, on every window (an app-drawn caption's maximise, the desk's
-/// own): into a full-screen space of its own, or out of it again.
+// The WM routes both primary and secondary hosted window ops on its UI thread.
+// The wire op carries no family. Keep the desktop's caption policy alongside
+// the router, including when a live style switch changes it for existing apps.
+thread_local! {
+    static CAPTION_CONTROLS: std::cell::Cell<WindowControls> = const { std::cell::Cell::new(WindowControls::Lights) };
+}
+
+pub(crate) fn set_caption_style(style: crate::desktop::DesktopStyle) {
+    CAPTION_CONTROLS.set(WindowControls::of_family(style.id()));
+}
+
+/// A Windows maximise button keeps the taskbar. The green light owns a space.
 pub fn green_button(state: WindowState) -> WindowAction {
-    if state.fullscreen {
+    if CAPTION_CONTROLS.get() == WindowControls::Buttons {
+        caption_double_click(state)
+    } else if state.fullscreen {
         WindowAction::LeaveFullscreen
     } else {
         WindowAction::EnterFullscreen
@@ -72,10 +83,8 @@ pub fn drag_double_click(double_click: u8, state: WindowState) -> WindowAction {
     }
 }
 
-/// Routes an app's window op. The app cannot see the window's state, so its
-/// green button toggles full screen; its own full-screen request (`Window::fullscreen`)
-/// enters it; a restore only leaves a maximised or fullscreen window and is nothing
-/// otherwise.
+/// A caption button follows the desktop. An explicit `Window::fullscreen`
+/// request always enters full screen, and restore only leaves an enlarged window.
 pub fn route_window_op(op: &HostedWindowOp, state: WindowState) -> Option<WindowAction> {
     match op.op {
         window_op::CLOSE => Some(WindowAction::Close),
@@ -173,7 +182,24 @@ mod tests {
         HostedDragAnswer { id, response, double_click: drag_double::MAXIMISE }
     }
 
-    /// The rule on every window: the green button goes full screen (and out again), a
+    #[test]
+    fn windows_maximise_in_place_and_explicit_fullscreen_still_owns_a_space() {
+        use crate::desktop::DesktopStyle;
+        let op = |op| HostedWindowOp { op };
+        for style in [DesktopStyle::Windows2000, DesktopStyle::Windows] {
+            set_caption_style(style);
+            for maximised in [false, true] {
+                let state = WindowState { maximised, fullscreen: false };
+                assert_eq!(route_window_op(&op(window_op::MAXIMIZE), state), Some(WindowAction::Maximise(!maximised)));
+                assert_eq!(route_window_op(&op(WINDOW_OP_FULLSCREEN), state), Some(WindowAction::EnterFullscreen));
+            }
+            assert_eq!(green_button(WindowState { maximised: false, fullscreen: true }), WindowAction::LeaveFullscreen);
+        }
+        set_caption_style(DesktopStyle::Macos);
+        assert_eq!(green_button(WindowState::default()), WindowAction::EnterFullscreen);
+    }
+
+    /// The green button goes full screen (and out again), a
     /// double click on the caption maximises in place (and out of full screen).
     #[test]
     fn the_green_button_goes_full_screen_and_a_double_click_maximises() {

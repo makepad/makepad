@@ -9,8 +9,9 @@
 //! kbps = 0                # a fixed stream rate; 0 = adaptive (climbs while the link stays clean,
 //!                         # backs off when a viewer falls behind)
 //! max_mbps = 0            # kbps = 0: the whole stream (all its tiles) at most this; 0 = no cap
-//! fps = 120               # at most this many pictures a second; the stream runs at the lowest of
-//!                         # this, the streamed screen's refresh and the watching viewers' refresh
+//! fps = 240               # at most this many pictures a second (1..240); the stream runs at the
+//!                         # lowest of this, the streamed screen's refresh and the watching viewers'
+//!                         # refresh. Not set: 120, or what the deciding viewer asks for, up to 240
 //! chroma = 444           # 444 (every pixel's colour: sharp text; the default, for viewers whose
 //!                         # decoder takes it) or 420
 //! split = tiles           # a GPU with several encode engines: tiles (each picture in bands, one
@@ -30,6 +31,11 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+
+/// Pictures a second unless the settings or the deciding viewer say otherwise.
+pub const DEFAULT_FPS: u32 = 120;
+/// The most a stream runs at.
+pub const MAX_FPS: u32 = 240;
 
 /// How the streams of a GPU with several encode engines share the pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +57,8 @@ pub struct DeskLinkSettings {
     pub kbps: u32,
     /// `kbps = 0`: the whole stream's cap (Mbit/s; 0 = none).
     pub max_mbps: u32,
-    pub fps: u32,
+    /// `None`: [`DEFAULT_FPS`], or what the deciding viewer asks for.
+    pub fps: Option<u32>,
     pub split: Split,
     /// `tiles = CxR`: columns x bands of each picture (tiles only); `None`: auto.
     pub tiles: Option<(u32, u32)>,
@@ -67,6 +74,12 @@ impl DeskLinkSettings {
     pub fn ceiling_kbps(&self) -> u32 {
         if self.max_mbps == 0 { u32::MAX } else { self.max_mbps.saturating_mul(1000) }
     }
+
+    /// The most pictures a second, when the deciding viewer asks for `asked` (0: nothing of its
+    /// own). Only the settings stand above its wish.
+    pub fn fps_cap(&self, asked: u32) -> u32 {
+        self.fps.unwrap_or(asked.clamp(DEFAULT_FPS, MAX_FPS))
+    }
 }
 
 impl Default for DeskLinkSettings {
@@ -78,7 +91,7 @@ impl Default for DeskLinkSettings {
             screen: "primary".into(),
             kbps: 0,
             max_mbps: 0,
-            fps: 120,
+            fps: None,
             split: Split::Tiles,
             tiles: None,
             full_chroma: true,
@@ -132,7 +145,7 @@ impl DeskLinkSettings {
                 }
                 "kbps" => value.parse().map(|k| s.kbps = k).is_ok(),
                 "max_mbps" => value.parse().map(|m| s.max_mbps = m).is_ok(),
-                "fps" => value.parse::<u32>().ok().filter(|f| (1..=240).contains(f)).map(|f| s.fps = f).is_some(),
+                "fps" => value.parse::<u32>().ok().filter(|f| (1..=MAX_FPS).contains(f)).map(|f| s.fps = Some(f)).is_some(),
                 "codec" => match value {
                     "auto" | "hevc" | "h265" => { s.hevc = true; true }
                     "h264" => { s.hevc = false; true }
@@ -198,7 +211,17 @@ mod tests {
         assert!(!DeskLinkSettings::parse("enabled = maybe").enabled);
         let s = DeskLinkSettings::parse("enabled = on\nhost = 10.77.0.78\nport = 9000\nkbps = 30000 # LAN\nfps = 999");
         assert!(s.enabled);
-        assert_eq!((s.host.as_str(), s.port, s.kbps, s.fps), ("10.77.0.78", 9000, 30000, 120));
+        assert_eq!((s.host.as_str(), s.port, s.kbps, s.fps), ("10.77.0.78", 9000, 30000, None));
+    }
+
+    #[test]
+    fn a_viewer_may_ask_past_the_default_rate_but_not_past_the_settings() {
+        let unset = DeskLinkSettings::default();
+        assert_eq!([0, 60, 120, 144, 240, 999].map(|asked| unset.fps_cap(asked)), [120, 120, 120, 144, 240, 240]);
+        for fps in [60, 120, 240] {
+            let set = DeskLinkSettings::parse(&format!("fps = {fps}"));
+            assert_eq!([0, 240].map(|asked| set.fps_cap(asked)), [fps, fps]);
+        }
     }
 
     #[test]

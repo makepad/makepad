@@ -1,6 +1,6 @@
 //! The backdrop widget: the wallpaper layer's procedural background.
 use super::shader::DrawBackdrop;
-use super::{Kind, WarpUniforms};
+use super::Kind;
 use makepad_widgets::*;
 
 script_mod! {
@@ -62,29 +62,12 @@ impl Widget for WmBackdrop {
         cx.begin_turtle(walk, Layout::default());
         let rect = cx.turtle().rect();
         let env = scope.data.get_mut::<crate::desk::WmState>().map(|s| &s.backdrop);
-        let warp = env
-            .as_ref()
-            .and_then(|e| e.warp_shown.or(e.warp).map(|w| w.hidden(e.hide)))
-            .unwrap_or_else(|| WarpUniforms::default_for(rect.size.x, rect.size.y));
-        let focus = env.as_ref().and_then(|e| e.focus);
+        let focus = env.and_then(|e| e.focus);
         let d = &mut self.draw_bg;
         d.kind = kind as usize as f32;
         d.time = 0.0;
         d.aspect = (rect.size.x / rect.size.y.max(1.0)) as f32;
-        d.warp_on = if warp.enabled { 1.0 } else { 0.0 };
-        let wz = warp.in_rect(rect);
-        d.warp = vec4(wz[0], wz[1], wz[2], wz[3]);
         let (sx, sy) = (rect.size.x.max(1.0), rect.size.y.max(1.0));
-        if let Some(e) = env.as_ref() {
-            let r = e.drag_rect;
-            d.tgt = vec4(
-                ((r[0] as f64 - rect.pos.x) / sx) as f32,
-                ((r[1] as f64 - rect.pos.y) / sy) as f32,
-                ((r[2] as f64 - rect.pos.x) / sx) as f32,
-                ((r[3] as f64 - rect.pos.y) / sy) as f32,
-            );
-            d.drag = vec4(e.drag_level, e.drag_absorb, 0.0, 0.0);
-        }
         d.focus_on = if focus.is_some() { 1.0 } else { 0.0 };
         if let Some(f) = focus {
             d.focus = vec4(

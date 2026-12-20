@@ -204,6 +204,9 @@ mod tests {
         assert_eq!(TilePlan::new([7680, 4320], 120, false, 3, hevc, true, true, 1), TilePlan::WHOLE);
         assert_eq!(TilePlan::new([1280, 100], 120, true, 3, hevc, true, true, 1), TilePlan::WHOLE, "bands of at least 64 rows");
         assert_eq!(TilePlan::new([1280, 200], 120, true, 3, hevc, true, true, 1), TilePlan { cols: 1, rows: 3 });
+        // A 1080p single-engine whole-picture encoder (1080 is not a multiple of 16) fits without tiling.
+        assert_eq!(TilePlan::new([1920, 1080], 120, true, 1, Some([1920, 1080]), false, false, 1), TilePlan::WHOLE);
+        assert_eq!(TilePlan::new([1920, 1080], 120, false, 1, Some([1920, 1080]), false, false, 1), TilePlan::WHOLE);
     }
     #[test]
     fn tile_edges_are_whole_macroblocks_and_cover_the_picture_once() {

@@ -19,10 +19,13 @@
 #![cfg(target_os = "linux")]
 
 use makepad_widgets::makepad_platform::linux_display::{
-    ArrangedScreen, DisplayArrangement, DisplayPacing, LinuxDisplayCommand, LinuxDisplayOutput, LinuxDisplayScreen, LinuxDisplaySnapshot, VirtualDisplay, VIRTUAL_OUTPUT,
+    ArrangedScreen, DisplayArrangement, DisplayPacing, LinuxDisplayCommand, LinuxDisplayOutput, LinuxDisplayScreen, LinuxDisplaySnapshot, VirtualDisplay,
 };
+use makepad_widgets::makepad_platform::makepad_hal::direct::{normalize_modes, parse_mode_string};
+use makepad_wm_api::os_settings::DisplayRow;
 
 use super::display_layout::{connector_suffix, SavedVirtual, VirtualSize, PEER_PENDING_STATUS};
+pub use crate::display_output::{is_built_in, is_virtual, screen_kind};
 
 /// How long a change waits for Keep before it is reverted.
 pub const CONFIRM_SECONDS: f64 = 15.0;
@@ -62,21 +65,10 @@ pub fn resolutions(modes: &[(u32, u32, f64)], native: Option<(u32, u32)>) -> Vec
 
 /// The refresh rates `modes` offers at `width`×`height`, fastest first,
 /// one per whole hertz (59.94 and 60 are one rate, the renderer's mode
-/// syntax matches whole hertz): the first, fastest, of each is kept.
+/// syntax matches whole hertz): the first, fastest, of each is kept, as the
+/// renderer's `normalize_modes` keeps it.
 pub fn rates_for(modes: &[(u32, u32, f64)], width: u32, height: u32) -> Vec<f64> {
-    let mut rates: Vec<f64> = modes
-        .iter()
-        .filter(|&&(w, h, hz)| w == width && h == height && hz.is_finite() && hz > 0.0)
-        .map(|&(_, _, hz)| hz)
-        .collect();
-    rates.sort_by(|a, b| b.total_cmp(a));
-    let mut out: Vec<f64> = Vec::with_capacity(rates.len());
-    for hz in rates {
-        if !out.iter().any(|kept| kept.round() == hz.round()) {
-            out.push(hz);
-        }
-    }
-    out
+    normalize_modes(modes.iter().copied().filter(|&(w, h, _)| w == width && h == height)).into_iter().map(|(_, _, hz)| hz).collect()
 }
 
 /// The renderer's mode syntax: `3840x2160@60`, whole hertz.
@@ -103,17 +95,6 @@ pub fn mode_label(width: u32, height: u32, hz: f64) -> String {
     format!("{} \u{b7} {}", resolution_label(width, height), rate_label(hz))
 }
 
-/// `WxH`, `WxH@Hz` or `WxH-Hz` as numbers; `None` when malformed.
-pub fn parse_mode(mode: &str) -> Option<(u32, u32, Option<u32>)> {
-    let mode = mode.trim();
-    let (resolution, hz) = match mode.split_once('@').or_else(|| mode.split_once('-')) {
-        Some((resolution, hz)) => (resolution, Some(hz.parse().ok()?)),
-        None => (mode, None),
-    };
-    let (w, h) = resolution.split_once('x')?;
-    Some((w.parse().ok()?, h.parse().ok()?, hz))
-}
-
 /// Automatic: the native resolution at its fastest rate.
 fn automatic(modes: &[(u32, u32, f64)], native: Option<(u32, u32)>) -> Option<(u32, u32, f64)> {
     match native {
@@ -134,11 +115,11 @@ pub fn mode_for(modes: &[(u32, u32, f64)], native: Option<(u32, u32)>, width: u3
 
 /// What `mode` (`None` is automatic) resolves to on a screen offering
 /// `modes`: automatic is the native resolution at its fastest; a bare
-/// `WxH` is that resolution's fastest; `WxH@Hz` the offered rate of that
-/// whole hertz.
+/// `WxH` is that resolution's fastest; `WxH@Hz` (`WxH-Hz`; a decimal rate
+/// is its nearest whole hertz) the offered rate of that whole hertz.
 pub fn resolve_mode(modes: &[(u32, u32, f64)], native: Option<(u32, u32)>, mode: Option<&str>) -> Option<(u32, u32, f64)> {
     let Some(mode) = mode else { return automatic(modes, native) };
-    let (w, h, hz) = parse_mode(mode)?;
+    let (w, h, hz) = parse_mode_string(mode.trim())?;
     let rates = rates_for(modes, w, h);
     match hz {
         None => rates.first().map(|&hz| (w, h, hz)),
@@ -160,6 +141,106 @@ pub fn shown_mode(output: &LinuxDisplayOutput, mode: Option<&str>) -> Option<(u3
 pub fn rate_after_resolution(modes: &[(u32, u32, f64)], width: u32, height: u32, hz_now: f64) -> Option<f64> {
     let rates = rates_for(modes, width, height);
     rates.iter().copied().find(|r| r.round() == hz_now.round()).or_else(|| rates.first().copied())
+}
+
+/// Every mode `output` offers, as the pickers list them: each resolution
+/// (`resolutions`) at each of its rates (`rates_for`).
+pub fn offered_modes(output: &LinuxDisplayOutput) -> Vec<(u32, u32, f64)> {
+    resolutions(&output.modes, native_resolution(output))
+        .into_iter()
+        .flat_map(|r| rates_for(&output.modes, r.width, r.height).into_iter().map(move |hz| (r.width, r.height, hz)))
+        .collect()
+}
+
+/// The monitors as System Settings and the desktop's own Settings list
+/// them: each connected one (the virtual display aside), what it shows, and
+/// every mode it offers (`offered_modes`) as the renderer's mode strings.
+/// The main screen's first output is the primary one.
+pub fn display_rows(snapshot: &LinuxDisplaySnapshot) -> Vec<DisplayRow> {
+    let main = snapshot.main_screen().and_then(|s| s.outputs.first());
+    snapshot
+        .outputs
+        .iter()
+        .filter(|o| !is_virtual(o))
+        .map(|o| DisplayRow {
+            id: o.name.clone(),
+            name: monitor_label(o),
+            width: o.width,
+            height: o.height,
+            refresh_hz: o.refresh_hz.round() as u32,
+            primary: main == Some(&o.name),
+            enabled: o.active,
+            modes: offered_modes(o).into_iter().map(|(w, h, hz)| mode_string(w, h, hz)).collect(),
+        })
+        .collect()
+}
+
+/// One chip of an unfolded mode picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeChoice {
+    pub label: String,
+    /// The mode a click sets (`mode_for`: `None` is automatic).
+    pub mode: Option<String>,
+    /// What the monitor shows (or is set to) now.
+    pub current: bool,
+    /// The monitor's own resolution.
+    pub native: bool,
+}
+
+/// A monitor's Mode row: what its resolution and rate pickers read and the
+/// chips each unfolds to. A picker with no chips cannot open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModePickers {
+    /// The resolution and rate shown (`shown_mode`).
+    pub shown: Option<(u32, u32, f64)>,
+    pub resolution_text: String,
+    pub rate_text: String,
+    /// Each resolution, at the rate shown when it offers it, else at its
+    /// fastest (`rate_after_resolution`).
+    pub resolutions: Vec<ModeChoice>,
+    /// The rates of the resolution shown, fastest first.
+    pub rates: Vec<ModeChoice>,
+}
+
+/// The Mode row of `output` set to `mode` (`None` is automatic).
+pub fn mode_pickers(output: &LinuxDisplayOutput, mode: Option<&str>) -> ModePickers {
+    let native = native_resolution(output);
+    let shown = shown_mode(output, mode);
+    let (w_now, h_now, hz_now) = shown.unwrap_or_default();
+    let (resolution_text, rate_text) = match shown {
+        Some((w, h, hz)) if native == Some((w, h)) => (format!("{} \u{b7} native", resolution_label(w, h)), rate_label(hz)),
+        Some((w, h, hz)) => (resolution_label(w, h), rate_label(hz)),
+        None => (mode.unwrap_or("Automatic").to_string(), String::new()),
+    };
+    let resolutions = resolutions(&output.modes, native)
+        .into_iter()
+        .filter_map(|r| {
+            let hz = rate_after_resolution(&output.modes, r.width, r.height, hz_now)?;
+            Some(ModeChoice {
+                label: resolution_label(r.width, r.height),
+                mode: mode_for(&output.modes, native, r.width, r.height, hz),
+                current: (r.width, r.height) == (w_now, h_now),
+                native: r.native,
+            })
+        })
+        .collect();
+    let rates = rates_for(&output.modes, w_now, h_now)
+        .into_iter()
+        .map(|hz| ModeChoice {
+            label: rate_label(hz),
+            mode: mode_for(&output.modes, native, w_now, h_now, hz),
+            current: hz.round() == hz_now.round(),
+            native: false,
+        })
+        .collect();
+    ModePickers { shown, resolution_text, rate_text, resolutions, rates }
+}
+
+/// While the desktop is virtual, the rates its panels run at:
+/// `Panels: Desk 27 · 60 Hz, HDMI · 144 Hz`; `None` while none is driven.
+pub fn panel_rates_label(snapshot: &LinuxDisplaySnapshot) -> Option<String> {
+    let panels: Vec<String> = snapshot.outputs.iter().filter(|o| !is_virtual(o) && o.active).map(screen_rate_label).collect();
+    (!panels.is_empty()).then(|| format!("Panels: {}", panels.join(", ")))
 }
 
 // ------------------------------------------------------------- virtual
@@ -262,35 +343,13 @@ pub fn screen_title(output: &LinuxDisplayOutput) -> String {
     }
 }
 
-/// The virtual display's row (the desktop while Virtual is on): it has no
-/// modes to pick, no place to move and no Pace by.
-pub fn is_virtual(output: &LinuxDisplayOutput) -> bool {
-    output.name == VIRTUAL_OUTPUT
-}
-
-/// The laptop's own panel.
-pub fn is_built_in(output: &LinuxDisplayOutput) -> bool {
-    let connector = connector_suffix(&output.name);
-    let kind = connector.rsplit_once('-').map_or(connector.as_str(), |(kind, _)| kind);
-    matches!(kind, "eDP" | "LVDS" | "DSI")
-}
-
-/// `Built-in`, `HDMI`, `DisplayPort`, `DVI`, `VGA`; `None` for anything else.
-pub fn screen_kind(output: &LinuxDisplayOutput) -> Option<&'static str> {
-    if is_virtual(output) {
-        return Some("Virtual");
-    }
-    if is_built_in(output) {
-        return Some("Built-in");
-    }
-    let connector = connector_suffix(&output.name);
-    let kind = connector.rsplit_once('-').map_or(connector.as_str(), |(kind, _)| kind);
-    match kind {
-        "HDMI-A" | "HDMI-B" | "HDMI" => Some("HDMI"),
-        "DP" => Some("DisplayPort"),
-        "DVI-D" | "DVI-I" | "DVI-A" | "DVI" => Some("DVI"),
-        "VGA" => Some("VGA"),
-        _ => None,
+/// The Desktop switch's side that is not Virtual, named after the monitor it goes back to:
+/// `HDMI`, `DisplayPort`; `Panel` for a laptop's own, several monitors or none.
+pub fn physical_label(snapshot: &LinuxDisplaySnapshot) -> &'static str {
+    let mut monitors = snapshot.outputs.iter().filter(|o| !is_virtual(o));
+    match (monitors.next(), monitors.next()) {
+        (Some(only), None) if !is_built_in(only) => screen_kind(only).unwrap_or("Panel"),
+        _ => "Panel",
     }
 }
 
@@ -534,6 +593,17 @@ impl DisplayConfig {
             }
             None => false,
         }
+    }
+
+    /// Output `name` in the mode `mode` names (`WxH@Hz`, `WxH`), set as the
+    /// pickers set it (`mode_for`: the native resolution at its fastest rate
+    /// is automatic). `None` when `name` is not a connected monitor or does
+    /// not offer that mode; `Some(false)` when it is set to it already.
+    pub fn pick_mode(&mut self, snap: &LinuxDisplaySnapshot, name: &str, mode: &str) -> Option<bool> {
+        let output = snap.output(name).filter(|o| !is_virtual(o))?;
+        let native = native_resolution(output);
+        let (w, h, hz) = resolve_mode(&output.modes, native, Some(mode))?;
+        Some(self.set_mode(name, mode_for(&output.modes, native, w, h, hz)))
     }
 
     /// Output `name` in `mode` (`None` its own).
@@ -810,6 +880,7 @@ impl DisplayTrials {
 /// The gallery's Display menu: the person's four monitors as [B] [A] [C+D],
 /// left to right, the main screen in the middle and a mirror on the right
 /// (a 4K wall screen with a QHD desk monitor, optimised for the larger).
+/// The desk monitor offers seven refresh rates, two rows of rate chips.
 pub fn gallery_fixture() -> (LinuxDisplaySnapshot, DisplayTrials) {
     let monitor = |name: &str, monitor: &str, fingerprint: u64, modes: Vec<(u32, u32, f64)>| {
         let (width, height, refresh_hz) = modes[0];
@@ -833,7 +904,8 @@ pub fn gallery_fixture() -> (LinuxDisplaySnapshot, DisplayTrials) {
     let a = monitor("card0-DP-1", "Center 27", 0xa1, qhd());
     let b = monitor("card0-DP-2", "Side 24", 0xb2, vec![(1920, 1080, 60.0), (1920, 1080, 50.0), (1280, 720, 60.0)]);
     let c = monitor("card0-DP-3", "Wall 55", 0xc3, vec![(3840, 2160, 60.0), (3840, 2160, 30.0), (2560, 1440, 60.0), (1920, 1080, 60.0)]);
-    let d = monitor("card0-DP-4", "Desk 27", 0xd4, qhd());
+    let fast = [240.0, 165.0, 144.0, 120.0, 85.0, 60.0, 59.94, 50.0].map(|hz| (2560, 1440, hz));
+    let d = monitor("card0-DP-4", "Desk 27", 0xd4, [&fast[..], &qhd()[3..]].concat());
     let screen = |name: &str, outputs: &[&str], x: u32, (width, height): (u32, u32), primary: bool| LinuxDisplayScreen {
         name: name.into(),
         outputs: outputs.iter().map(|o| o.to_string()).collect(),
@@ -902,7 +974,8 @@ pub fn gallery_shows(snap: &LinuxDisplaySnapshot, config: &DisplayConfig) -> Lin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_widgets::makepad_platform::linux_display::VirtualPanels;
+    use crate::display_output::tests::published;
+    use makepad_widgets::makepad_platform::linux_display::{VirtualPanels, VIRTUAL_OUTPUT};
 
     fn saved(follow: bool, width: u32, height: u32, hz: u32) -> SavedVirtual {
         SavedVirtual {
@@ -919,6 +992,55 @@ mod tests {
         assert_eq!(screen_title(&row), "Virtual display");
         assert_eq!(screen_kind(&row), Some("Virtual"));
         assert!(!is_virtual(&LinuxDisplayOutput { name: "card0-HDMI-A-1".into(), ..Default::default() }));
+    }
+
+    /// One monitor, on Linux or MakepadOS: the switch reads `HDMI | Virtual`, whichever is up.
+    #[test]
+    fn the_desktop_switch_names_the_one_monitor_it_goes_back_to() {
+        let window = VirtualDisplay { width: 2560, height: 1440, refresh_mhz: 120_000, panels: VirtualPanels::Mirror };
+        for (connector, label) in [("card1-HDMI-A-1", "HDMI"), ("HDMI-A-1", "HDMI"), ("DP-1", "DisplayPort"), ("eDP-1", "Panel"), ("FW-1", "Panel")] {
+            for up in [None, Some(window)] {
+                let snap = published(connector, (3840, 2160, 240.0), up);
+                assert_eq!(physical_label(&snap), label, "{connector}");
+                // the virtual display is never a monitor to arrange
+                assert_eq!(DisplayConfig::running(&snap).arrangement.screens.len(), 1);
+            }
+        }
+        assert_eq!(physical_label(&gallery_fixture().0), "Panel", "four monitors");
+        assert_eq!(physical_label(&LinuxDisplaySnapshot::default()), "Panel");
+    }
+
+    /// While the desktop is virtual the Display menu still says what its
+    /// panels run at, and System Settings lists them, the virtual row aside.
+    #[test]
+    fn a_virtual_desktop_still_says_what_its_panels_run_at() {
+        let window = VirtualDisplay { width: 2560, height: 1440, refresh_mhz: 120_000, panels: VirtualPanels::Mirror };
+        let mut snap = published("HDMI-A-1", (3840, 2160, 144.0), Some(window));
+        snap.outputs[1].monitor = "Studio 32".into();
+        assert_eq!(panel_rates_label(&snap).as_deref(), Some("Panels: Studio 32 \u{b7} 144 Hz"));
+        let rows = display_rows(&snap);
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.refresh_hz)).collect::<Vec<_>>(), [("HDMI-A-1", 144)]);
+        assert_eq!(rows[0].modes, ["3840x2160@144"]);
+        snap.outputs[1].active = false;
+        assert_eq!(panel_rates_label(&snap), None, "a panel the virtual desktop does not drive runs at nothing");
+    }
+
+    /// System Settings applies a mode as the Display menu's chips set it:
+    /// the native resolution at its fastest is automatic, a mode the monitor
+    /// does not offer is refused, and the mode it is set to changes nothing.
+    #[test]
+    fn a_mode_picked_by_name_is_set_as_the_menu_sets_it() {
+        let (snap, _) = gallery_fixture();
+        let running = DisplayConfig::running(&snap);
+        let mut c = running.clone();
+        assert_eq!(c.pick_mode(&snap, D, "2560x1440@85"), Some(true));
+        assert_eq!(c.mode(D), Some("2560x1440@85"));
+        assert_eq!(c.pick_mode(&snap, D, "2560x1440@85"), Some(false));
+        assert_eq!(c.pick_mode(&snap, D, "2560x1440@240"), Some(true));
+        assert_eq!(c, running, "native at its fastest is automatic, as it ran");
+        assert_eq!(c.pick_mode(&snap, D, "2560x1440@75"), None);
+        assert_eq!(c.pick_mode(&snap, "card9-DP-9", "2560x1440@60"), None);
+        assert_eq!(c, running);
     }
 
     #[test]
@@ -1022,6 +1144,62 @@ mod tests {
         assert_eq!(resolve_mode(HDMI, None, Some("3840x2160@60")), Some((3840, 2160, 60.0)));
         assert_eq!(resolve_mode(HDMI, None, Some("3840x2160-60")), Some((3840, 2160, 60.0)));
         assert_eq!(resolve_mode(HDMI, None, Some("3840x2160@75")), None);
+    }
+
+    /// A fast ultrawide's rates as its EDID lists them: unordered, fractional, 59.94 beside 60.02.
+    const ULTRAWIDE: &[(u32, u32, f64)] = &[
+        (3440, 1440, 59.94),
+        (3440, 1440, 240.084),
+        (3440, 1440, 165.0),
+        (3440, 1440, 144.05),
+        (3440, 1440, 120.04),
+        (3440, 1440, 99.98),
+        (3440, 1440, 84.964),
+        (3440, 1440, 60.02),
+        (3440, 1440, 50.0),
+        (2560, 1080, 144.0),
+        (1920, 1080, 60.0),
+    ];
+
+    #[test]
+    fn six_and_more_rates_each_get_a_whole_hertz_chip_that_brings_its_rate_back() {
+        let native = Some((3440, 1440));
+        assert!(resolutions(ULTRAWIDE, native)[0].native);
+        let rates = rates_for(ULTRAWIDE, 3440, 1440);
+        let labels: Vec<String> = rates.iter().map(|&hz| rate_label(hz)).collect();
+        assert_eq!(labels, ["240 Hz", "165 Hz", "144 Hz", "120 Hz", "100 Hz", "85 Hz", "60 Hz", "50 Hz"]);
+        assert_eq!(rates[6], 60.02, "of 60.02 and 59.94 the faster is the 60 Hz chip");
+        assert_eq!(mode_for(ULTRAWIDE, native, 3440, 1440, rates[0]), None, "native at its fastest is automatic");
+        for &hz in &rates[1..] {
+            let mode = mode_for(ULTRAWIDE, native, 3440, 1440, hz).expect("a pinned mode");
+            assert_eq!(resolve_mode(ULTRAWIDE, native, Some(&mode)), Some((3440, 1440, hz)), "{mode}");
+        }
+        // Saved modes in the renderer's grammar: a decimal rate is its nearest whole hertz.
+        assert_eq!(resolve_mode(ULTRAWIDE, native, Some("3440x1440@84.964")), Some((3440, 1440, 84.964)));
+        assert_eq!(resolve_mode(ULTRAWIDE, native, Some(" 3440x1440@59.94 ")), Some((3440, 1440, 60.02)));
+        assert_eq!(resolve_mode(ULTRAWIDE, native, Some("3440x1440@0")), None);
+        assert_eq!(resolve_mode(ULTRAWIDE, native, Some("3440x1440@75")), None);
+    }
+
+    #[test]
+    fn a_rate_from_a_long_chip_list_is_tried_then_kept() {
+        let (snap, _) = gallery_fixture();
+        let desk = snap.output(D).unwrap();
+        let rates = rates_for(&desk.modes, 2560, 1440);
+        assert_eq!(rates, [240.0, 165.0, 144.0, 120.0, 85.0, 60.0, 50.0]);
+        let mode = mode_for(&desk.modes, native_resolution(desk), 2560, 1440, rates[4]);
+        assert_eq!(mode.as_deref(), Some("2560x1440@85"));
+        let running = DisplayConfig::running(&snap);
+        let mut c = running.clone();
+        c.set_mode(D, mode);
+        assert!(c.modesets(&running));
+        let shown = gallery_shows(&snap, &c);
+        assert_eq!(shown.output(D).map(|o| o.refresh_hz), Some(85.0));
+        let mut t = DisplayTrials::default();
+        assert_eq!(t.apply(c.clone(), running.clone(), 5, 100.0), [TrialOut::Send { to: c.clone(), from: running.clone() }]);
+        assert!(t.observe(&shown, 6, 101.0).is_empty());
+        assert_eq!(t.seconds_left(101.0), Some(CONFIRM_SECONDS as u32));
+        assert_eq!(t.keep(), [TrialOut::Save(c.clone())]);
     }
 
     #[test]

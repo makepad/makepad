@@ -85,18 +85,6 @@ impl DockAutohide {
         }
     }
 
-    /// Call the hidden thing out for a moment (the dock's icon of an app
-    /// that lives on a shelf was clicked): it slides out and, unless the
-    /// pointer is using it by then, goes back after `hold` seconds.
-    pub fn reveal(&mut self, now: f64, hold: f64) {
-        if !self.enabled {
-            return;
-        }
-        self.out = true;
-        self.slide.retarget(1.0);
-        self.pending = Some((false, now + hold));
-    }
-
     /// The pointer moved, or a fact about "busy" changed. `over` is
     /// `Zone::over` for the current pointer; `busy` is a dock menu, a
     /// "+N" menu or any drag: nothing changes while it lasts.
@@ -211,29 +199,6 @@ mod tests {
         assert!(d.out_fraction() > 0.0 && d.out_fraction() < 1.0);
         run(&mut d, 2.27, 2.6);
         assert_eq!(d.out_fraction(), 1.0);
-    }
-
-    #[test]
-    fn a_called_out_thing_slides_out_and_goes_back_after_the_hold_unless_used() {
-        let mut d = on();
-        assert_eq!(d.out_fraction(), 0.0);
-        d.reveal(2.0, 1.5);
-        // The pointer is elsewhere (it is on the dock): moving there keeps the hold.
-        d.update(2.1, false, false);
-        assert_eq!(d.deadline(), Some(3.5));
-        run(&mut d, 2.0, 3.0);
-        assert_eq!(d.out_fraction(), 1.0);
-        run(&mut d, 3.0, 4.2);
-        assert_eq!(d.out_fraction(), 0.0, "back after the hold");
-        // Used meanwhile: stays.
-        d.reveal(5.0, 1.5);
-        d.update(5.5, true, false);
-        run(&mut d, 5.0, 8.0);
-        assert_eq!(d.out_fraction(), 1.0);
-        // Off: nothing to call out.
-        let mut off = DockAutohide::default();
-        off.reveal(0.0, 1.0);
-        assert!(off.deadline().is_none());
     }
 
     #[test]

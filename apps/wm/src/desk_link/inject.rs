@@ -5,16 +5,19 @@
 //! for a keyboard, mouse or pad on the machine.
 //!
 //! - pointer: an absolute device (`INPUT_PROP_DIRECT`, ABS_X/Y 0..65535 over the whole wide
-//!   desktop, which raw input maps to the desktop), five buttons and both wheels. Its id
-//!   (`DESK_LINK_INPUT_VENDOR`, `DESK_LINK_POINTER_PRODUCT`) tells raw input that the wheel is
-//!   in the viewer's content direction already, so the WM's natural scrolling never turns it;
+//!   desktop, which raw input maps to the desktop), five buttons, both wheels, and relative
+//!   motion (REL_X/Y) for a captured pointer. Its id (`DESK_LINK_INPUT_VENDOR`,
+//!   `DESK_LINK_POINTER_PRODUCT`) tells raw input that the wheel is in the viewer's content
+//!   direction already, so the WM's natural scrolling never turns it, and that its motion is the
+//!   viewer's in parts of a point (`DESK_LINK_REL_PER_POINT`), so no mouse speed scales it;
 //! - keyboard: every key the WM's key map knows;
 //! - one gamepad per viewer pad (made on its first state, removed with `GamepadGone`).
 //!
 //! Devices live as long as the session; dropping the injector destroys them. Without write
 //! access to `/dev/uinput` (a udev rule gives the `input` group it), the session is view-only.
 
-use makepad_desk_link::{button, pad, GamepadState};
+use makepad_desk_link::{button, pad, GamepadState, POINTER_DELTA_PER_POINT};
+use makepad_hal::direct::DESK_LINK_REL_PER_POINT;
 use makepad_widgets::makepad_platform::linux_input::{DESK_LINK_INPUT_VENDOR, DESK_LINK_POINTER_PRODUCT};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -39,6 +42,8 @@ const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
 const REL_HWHEEL: u16 = 6;
 const REL_WHEEL: u16 = 8;
 const REL_WHEEL_HI_RES: u16 = 0x0b;
@@ -196,6 +201,15 @@ fn wheel_report(rest: &mut [i32; 2], dx: i32, dy: i32) -> Vec<(u16, u16, i32)> {
     events
 }
 
+// The wire's captured motion goes to raw input as it came: the same units, nothing rounded.
+const _: () = assert!(POINTER_DELTA_PER_POINT == DESK_LINK_REL_PER_POINT);
+
+/// A captured pointer's motion (`PointerDelta`, the wire's parts of a point) as one relative
+/// report of the Desk Link pointer: both axes in one report, nothing for no motion.
+fn delta_report(dx: i32, dy: i32) -> Vec<(u16, u16, i32)> {
+    [(REL_X, dx), (REL_Y, dy)].into_iter().filter(|(_, v)| *v != 0).map(|(code, v)| (EV_REL, code, v)).collect()
+}
+
 pub struct Injector {
     pointer: Device,
     keyboard: Device,
@@ -214,6 +228,8 @@ impl Injector {
             for b in 0..5 {
                 d.ioctl_int(UI_SET_KEYBIT, (BTN_LEFT + b) as i32)?;
             }
+            d.ioctl_int(UI_SET_RELBIT, REL_X as i32)?;
+            d.ioctl_int(UI_SET_RELBIT, REL_Y as i32)?;
             d.ioctl_int(UI_SET_RELBIT, REL_WHEEL as i32)?;
             d.ioctl_int(UI_SET_RELBIT, REL_HWHEEL as i32)?;
             d.ioctl_int(UI_SET_RELBIT, REL_WHEEL_HI_RES as i32)?;
@@ -234,6 +250,15 @@ impl Injector {
     /// The pointer at a desktop-normalised position (0..=65535 over the wide desktop).
     pub fn pointer(&mut self, x: u16, y: u16) {
         self.pointer.emit(&[(EV_ABS, ABS_X, x as i32), (EV_ABS, ABS_Y, y as i32)]);
+    }
+
+    /// Captured motion (`PointerDelta`): raw input passes it to the capturing app as its lock
+    /// delta, however far it goes.
+    pub fn pointer_delta(&mut self, dx: i32, dy: i32) {
+        let events = delta_report(dx, dy);
+        if !events.is_empty() {
+            self.pointer.emit(&events);
+        }
     }
 
     pub fn button(&mut self, down: bool, b: u8) {
@@ -319,6 +344,9 @@ impl makepad_desk_link::server::Input for Injector {
     fn pointer(&mut self, x: u16, y: u16) {
         Injector::pointer(self, x, y)
     }
+    fn pointer_delta(&mut self, dx: i32, dy: i32) {
+        Injector::pointer_delta(self, dx, dy)
+    }
     fn button(&mut self, down: bool, button: u8) {
         Injector::button(self, down, button)
     }
@@ -351,5 +379,14 @@ mod tests {
         // "view moves right": tilted right
         assert_eq!(wheel_report(&mut rest, 120, 0), vec![(EV_REL, REL_HWHEEL_HI_RES, 120), (EV_REL, REL_HWHEEL, 1)]);
         assert_eq!(rest, [0, 0]);
+    }
+
+    #[test]
+    fn captured_motion_goes_out_as_one_report_in_the_wires_units() {
+        // three points right and half a point up: both axes in one report, unrounded
+        assert_eq!(delta_report(48, -8), vec![(EV_REL, REL_X, 48), (EV_REL, REL_Y, -8)]);
+        // a sixteenth of a point is motion too; no motion is no report
+        assert_eq!(delta_report(0, 1), vec![(EV_REL, REL_Y, 1)]);
+        assert!(delta_report(0, 0).is_empty());
     }
 }

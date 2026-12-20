@@ -1,10 +1,10 @@
 //! `shell/plugins/notifications/` — the toast stack.
 //!
 //! `components/NotificationCard.qml`: a 380-wide card on
-//! `[notifications] background` behind a 2px `[notifications] border`, 12px
+//! the desktop's notification surface, 12px
 //! side margins, 10px top/bottom (7 for a single-line toast), a 40×40 icon
 //! slot 12px off the text column, a bold `title` (14px) summary of at most
-//! two lines and a `title` body of at most three at `darker(text, 1.15)`,
+//! two lines and a `title` body of at most three in secondary text,
 //! and an 18×18 close button 3px inside the top-right corner that only
 //! appears on hover.
 //!
@@ -21,7 +21,7 @@
 use makepad_widgets::*;
 
 use super::ui::{contains, inset, rect, DrawShellFill, Ico, ShellDraw};
-use super::{darker, fade, ShellTokens};
+use super::{fade, ShellTokens};
 
 pub const CARD_WIDTH: f64 = 380.0;
 const SIDE_MARGIN: f64 = 12.0;
@@ -228,39 +228,6 @@ impl ShellNotifications {
         self.live.is_empty()
     }
 
-    /// The height a card needs for its text.
-    fn card_height(&mut self, cx: &mut Cx2d, note: &Notification) -> f64 {
-        let tok = self.tokens;
-        let text_w = CARD_WIDTH
-            - SIDE_MARGIN * 2.0
-            - ICON_SLOT
-            - ICON_GAP
-            - TEXT_RIGHT_MARGIN
-            - tok.notifications.surface.border_width * 2.0;
-        let summary = self
-            .d
-            .wrap(cx, true, tok.font.title, &note.summary, text_w, SUMMARY_LINES)
-            .len()
-            .max(1);
-        let body = if note.body.is_empty() {
-            0
-        } else {
-            self.d
-                .wrap(cx, false, tok.font.title, &note.body, text_w, BODY_LINES)
-                .len()
-        };
-        let line = tok.font.title * 1.35;
-        let single = summary == 1 && body == 0;
-        let v = if single { V_MARGIN_TOAST } else { V_MARGIN };
-        let text_h = summary as f64 * line
-            + if body > 0 {
-                TEXT_SPACING + body as f64 * line
-            } else {
-                0.0
-            };
-        (text_h.max(ICON_SLOT) + v * 2.0 + tok.notifications.surface.border_width * 2.0).ceil()
-    }
-
     pub fn draw_surface(&mut self, cx: &mut Cx2d, screen: Rect) {
         self.card_rects.clear();
         self.screen = screen;
@@ -270,65 +237,51 @@ impl ShellNotifications {
         let tok = self.tokens;
         let gaps_out = tok.spacing.gaps_out;
         let border = tok.notifications.surface.border_width;
+        let fg = tok.notifications.surface.text;
+        let line = tok.font.title * 1.35;
         let mut y = screen.pos.y + self.bar_clearance.max(gaps_out);
         let x = screen.pos.x + screen.size.x - gaps_out - CARD_WIDTH;
 
-        for entry in self.live.clone() {
-            let note = entry.note.clone();
-            let h = self.card_height(cx, &note);
+        for entry in &self.live {
+            let note = &entry.note;
+            let icon_w = if note.icon.is_some() { ICON_SLOT + ICON_GAP } else { 0.0 };
+            let text_w = CARD_WIDTH - 2.0 * (border + SIDE_MARGIN) - icon_w - TEXT_RIGHT_MARGIN;
+            let summary = self.d.wrap(cx, true, tok.font.title, &note.summary, text_w, SUMMARY_LINES);
+            let body = self.d.wrap(cx, false, tok.font.title, &note.body, text_w, BODY_LINES);
+            let spacing = if summary.is_empty() || body.is_empty() { 0.0 } else { TEXT_SPACING };
+            let lines = summary.len() + body.len();
+            let text_h = lines as f64 * line + spacing;
+            let v = if lines <= 1 { V_MARGIN_TOAST } else { V_MARGIN };
+            let h = (text_h.max(ICON_SLOT) + 2.0 * (v + border)).ceil();
             let card = rect(x, y, CARD_WIDTH, h);
             self.d.card(cx, card, &tok.notifications.surface);
 
             let inner = inset(card, border);
-            let single = h <= ICON_SLOT + V_MARGIN_TOAST * 2.0 + border * 2.0;
-            let v = if single { V_MARGIN_TOAST } else { V_MARGIN };
-            let mut tx = inner.pos.x + SIDE_MARGIN;
             if let Some(ico) = note.icon {
                 self.d.icon_centered(
                     cx,
                     ico,
-                    rect(tx, inner.pos.y + v, ICON_SLOT, ICON_SLOT),
+                    rect(inner.pos.x + SIDE_MARGIN, inner.pos.y + v, ICON_SLOT, ICON_SLOT),
                     tok.font.display_large,
-                    tok.notifications.surface.text,
+                    fg,
                 );
-                tx += ICON_SLOT + ICON_GAP;
             }
-            let text_w = inner.pos.x + inner.size.x - SIDE_MARGIN - TEXT_RIGHT_MARGIN - tx;
-            let line = tok.font.title * 1.35;
-            let mut ty = inner.pos.y + v;
-            let summary = self
-                .d
-                .wrap(cx, true, tok.font.title, &note.summary, text_w, SUMMARY_LINES);
-            for l in &summary {
-                self.d.label(
-                    cx,
-                    rect(tx, ty, text_w, line),
-                    true,
-                    tok.font.title,
-                    tok.notifications.surface.text,
-                    super::ui::HAlign::Left,
-                    l,
-                );
-                ty += line;
-            }
-            if !note.body.is_empty() {
-                ty += TEXT_SPACING;
-                let body = self
-                    .d
-                    .wrap(cx, false, tok.font.title, &note.body, text_w, BODY_LINES);
-                let body_color = darker(tok.notifications.surface.text, 1.15);
-                for l in &body {
-                    self.d.label(
+            let tx = inner.pos.x + SIDE_MARGIN + icon_w;
+            let mut ty = inner.pos.y + (inner.size.y - text_h) * 0.5;
+            for (lines, bold, color) in [(summary, true, fg), (body, false, fade(fg, 0.88))] {
+                for l in &lines {
+                    self.d.label_elided(
                         cx,
                         rect(tx, ty, text_w, line),
-                        false,
+                        bold,
                         tok.font.title,
-                        body_color,
+                        color,
                         super::ui::HAlign::Left,
                         l,
                     );
                     ty += line;
                 }
+                ty += spacing;
             }
 
             // The ✕, visible on hover only.
@@ -344,22 +297,24 @@ impl ShellNotifications {
                     Ico::Close,
                     close,
                     CLOSE_SIZE * 0.6,
-                    darker(tok.notifications.surface.text, 1.4),
+                    fade(fg, 0.8),
                 );
             }
 
-            // The countdown, in the accent.
+            // Keep the countdown inside both the rounded corners and the bevel.
             if entry.lifetime > 0.0 {
                 let p = (entry.left / entry.lifetime).clamp(0.0, 1.0);
-                self.d.solid(
+                let edge = border.max(tok.corner_radius as f64);
+                self.d.rounded(
                     cx,
                     rect(
-                        card.pos.x,
-                        card.pos.y + card.size.y - COUNTDOWN_HEIGHT,
-                        card.size.x * p,
+                        card.pos.x + edge,
+                        inner.pos.y + inner.size.y - COUNTDOWN_HEIGHT,
+                        (card.size.x - edge * 2.0) * p,
                         COUNTDOWN_HEIGHT,
                     ),
                     fade(tok.notifications.countdown, if entry.hovered { 0.5 } else { 1.0 }),
+                    tok.control_radius,
                 );
             }
 

@@ -26,8 +26,9 @@
 //!   failure is noted under the row and the previous settings are sent
 //!   again (`shell::display_menu`).
 //! * The Desktop row chooses where the desktop's resolution comes from:
-//!   "Panel" (the monitors, as above) or "Virtual" (one fixed virtual
-//!   desktop the panels show scaled to fit, or not at all). Virtual adds
+//!   the monitors, as above (named after the one there is: "HDMI"; else
+//!   "Panel"), or "Virtual" (one virtual desktop the panels show scaled
+//!   to fit, or not at all). Virtual adds
 //!   its Size (follow the Desk Link viewer, a preset, or a custom size)
 //!   and Panels (Mirror (scaled) / Off) rows in place of the diagram; the
 //!   scale slider is then the virtual desktop's.
@@ -43,9 +44,8 @@ use super::super::ui::HAlign;
 use crate::linux_controls::ControlAction;
 use crate::shell::display_layout::{connector_suffix, screens_span_gpus};
 use crate::shell::display_menu::{
-    mode_for, monitor_label, native_resolution, output_failure, pacing_choices, pacing_label, rate_after_resolution, rate_label, rates_for,
-    resolution_label, resolutions, shown_mode, step_custom, virtual_mode_label, virtual_size_choices, virtual_size_label, CustomField, DisplayConfig, Phase,
-    Place,
+    mode_pickers, monitor_label, output_failure, pacing_choices, pacing_label, panel_rates_label, rate_label, physical_label, resolution_label, shown_mode,
+    step_custom, virtual_mode_label, virtual_size_choices, virtual_size_label, CustomField, DisplayConfig, ModeChoice, ModePickers, Phase, Place,
 };
 use crate::shell::system_linux::{Availability, BatteryStatus, GpuInfo, SystemCommand, DISPLAY_SCALE_MAX, DISPLAY_SCALE_MIN};
 use makepad_widgets::makepad_platform::linux_display::{DisplayPacing, LinuxDisplayOutput, VirtualPanels};
@@ -170,6 +170,28 @@ fn dpi_at(x: f64, x0: f64, width: f64) -> u32 {
 pub(crate) enum Chooser {
     Resolution,
     Rate,
+}
+
+impl Chooser {
+    /// The chips this picker of `pickers` unfolds to.
+    fn chips(self, pickers: &ModePickers) -> &[ModeChoice] {
+        match self {
+            Chooser::Resolution => &pickers.resolutions,
+            Chooser::Rate => &pickers.rates,
+        }
+    }
+
+    fn per_row(self) -> usize {
+        match self {
+            Chooser::Resolution => RESOLUTION_CHIPS,
+            Chooser::Rate => RATE_CHIPS,
+        }
+    }
+
+    /// The rows of chips it unfolds to.
+    fn rows(self, pickers: &ModePickers) -> usize {
+        self.chips(pickers).len().div_ceil(self.per_row())
+    }
 }
 
 /// Changes made in the Display menu and not applied yet, made from `base`
@@ -678,6 +700,12 @@ impl ShellPanel {
         self.virtual_saved.is_some() || self.display_snapshot.virtual_display.is_some()
     }
 
+    /// While the desktop is virtual, the rates its driven panels run at
+    /// (`panel_rates_label`), under the virtual display's line.
+    fn panels_line(&self) -> Option<String> {
+        (self.display_snapshot.direct && self.virtual_desktop()).then(|| panel_rates_label(&self.display_snapshot)).flatten()
+    }
+
     /// The arrangement diagram and its details show: the WM drives the
     /// monitors, the desktop is theirs (not the virtual display) and one
     /// of them is on a screen.
@@ -785,16 +813,9 @@ impl ShellPanel {
 
     /// The chips of `output`'s unfolded picker: how many rows they take.
     fn chooser_rows(&self, output: &LinuxDisplayOutput, mode: Option<&str>) -> usize {
-        if self.chooser.as_ref().is_none_or(|(name, _)| *name != output.name) {
-            return 0;
-        }
-        match self.chooser.as_ref().map(|(_, kind)| *kind) {
-            Some(Chooser::Resolution) => resolutions(&output.modes, native_resolution(output)).len().div_ceil(RESOLUTION_CHIPS),
-            Some(Chooser::Rate) => {
-                let (w, h, _) = shown_mode(output, mode).unwrap_or_default();
-                rates_for(&output.modes, w, h).len().div_ceil(RATE_CHIPS)
-            }
-            None => 0,
+        match &self.chooser {
+            Some((name, kind)) if *name == output.name => kind.rows(&mode_pickers(output, mode)),
+            _ => 0,
         }
     }
 
@@ -879,7 +900,7 @@ impl ShellPanel {
             let config = self.display_config();
             h += self.diagram_plan(&config, width).1 + self.details_height(&config);
         } else {
-            h += SCREEN_LINE_H;
+            h += SCREEN_LINE_H * if self.panels_line().is_some() { 2.0 } else { 1.0 };
         }
         h += self.apply_height() + SEP_H + self.desktop_height() + self.pace_height();
         h += SEP_H + CAPTION_H + SCALE_SLIDER_H + SEP_H + PICKER_ROW_H;
@@ -968,6 +989,11 @@ impl ShellPanel {
                 _ => "The desktop owns the screens; the scale below still applies".to_string(),
             };
             self.unavailable(cx, row, &line);
+            if let Some(panels) = self.panels_line() {
+                let (row, next) = cut_top(rest, SCREEN_LINE_H);
+                rest = next;
+                self.d.label_elided(cx, row, false, tok.font.caption, darker(fg, 1.4), HAlign::Left, &panels);
+            }
         }
         rest = self.draw_apply(cx, rest);
         let (sep, next) = cut_top(rest, SEP_H);
@@ -1293,26 +1319,17 @@ impl ShellPanel {
         rest = next;
         self.d.label(cx, rect(row.pos.x, row.pos.y, caption_w, row.size.y), false, tok.font.body_small, dim, HAlign::Left, "Mode");
         let inner = rect(row.pos.x + caption_w, row.pos.y + 2.0, (row.size.x - caption_w).max(0.0), row.size.y - 4.0);
-        let mode = config.mode(&name).map(str::to_string);
-        let shown = shown_mode(&output, mode.as_deref());
-        let enabled = !output.modes.is_empty();
+        let pickers = mode_pickers(&output, config.mode(&name));
         let res_w = (inner.size.x * 0.6).floor();
         let res = rect(inner.pos.x, inner.pos.y, res_w - 4.0, inner.size.y);
         let rate = rect(inner.pos.x + res_w, inner.pos.y, inner.size.x - res_w, inner.size.y);
-        let native = native_resolution(&output);
-        let (res_text, rate_text) = match shown {
-            Some((w, h, hz)) => (
-                if native == Some((w, h)) { format!("{} \u{b7} native", resolution_label(w, h)) } else { resolution_label(w, h) },
-                rate_label(hz),
-            ),
-            None => (mode.clone().unwrap_or_else(|| "Automatic".into()), String::new()),
-        };
         let open = |kind| self.chooser.as_ref().is_some_and(|(n, k)| *n == name && *k == kind);
         let (res_open, rate_open) = (open(Chooser::Resolution), open(Chooser::Rate));
-        self.picker_face(cx, res, enabled.then_some(Hit::OutputResolution), res_open, &res_text);
-        self.picker_face(cx, rate, (enabled && shown.is_some()).then_some(Hit::OutputRate), rate_open, &rate_text);
+        // A picker opens when it has chips: the rate one, when the resolution shown offers rates.
+        self.picker_face(cx, res, (!pickers.resolutions.is_empty()).then_some(Hit::OutputResolution), res_open, &pickers.resolution_text);
+        self.picker_face(cx, rate, (!pickers.rates.is_empty()).then_some(Hit::OutputRate), rate_open, &pickers.rate_text);
         if res_open || rate_open {
-            rest = self.draw_chooser(cx, rest, &output, shown, if res_open { Chooser::Resolution } else { Chooser::Rate });
+            rest = self.draw_chooser(cx, rest, &name, &pickers, if res_open { Chooser::Resolution } else { Chooser::Rate });
         }
 
         // Its screen: main, and in a mirror the monitor it is optimised for.
@@ -1543,38 +1560,22 @@ impl ShellPanel {
         }
     }
 
-    /// The unfolded picker of `output` as a grid of chips: its resolutions
-    /// (native marked), or the rates of the shown resolution. The change
-    /// behind each chip is bound here, so a click tries what was drawn.
-    fn draw_chooser(&mut self, cx: &mut Cx2d, rest: Rect, output: &LinuxDisplayOutput, shown: Option<(u32, u32, f64)>, kind: Chooser) -> Rect {
-        let (w_now, h_now, hz_now) = shown.unwrap_or_default();
-        // (label, mode, current, native)
-        let items: Vec<(String, Option<String>, bool, bool)> = match kind {
-            Chooser::Resolution => resolutions(&output.modes, native_resolution(output))
-                .into_iter()
-                .filter_map(|r| {
-                    let hz = rate_after_resolution(&output.modes, r.width, r.height, hz_now)?;
-                    let current = r.width == w_now && r.height == h_now;
-                    Some((resolution_label(r.width, r.height), mode_for(&output.modes, native_resolution(output), r.width, r.height, hz), current, r.native))
-                })
-                .collect(),
-            Chooser::Rate => rates_for(&output.modes, w_now, h_now)
-                .into_iter()
-                .map(|hz| (rate_label(hz), mode_for(&output.modes, native_resolution(output), w_now, h_now, hz), hz.round() == hz_now.round(), false))
-                .collect(),
-        };
-        let per_row = if kind == Chooser::Resolution { RESOLUTION_CHIPS } else { RATE_CHIPS };
-        let rows = items.len().div_ceil(per_row);
-        let (area, rest) = cut_top(rest, rows as f64 * CHIP_H);
+    /// The unfolded picker of monitor `name` as a grid of chips: its
+    /// resolutions (native marked), or the rates of the shown resolution
+    /// (`ModePickers`). The change behind each chip is bound here, so a click
+    /// tries what was drawn.
+    fn draw_chooser(&mut self, cx: &mut Cx2d, rest: Rect, name: &str, pickers: &ModePickers, kind: Chooser) -> Rect {
+        let per_row = kind.per_row();
+        let (area, rest) = cut_top(rest, kind.rows(pickers) as f64 * CHIP_H);
         let x0 = area.pos.x + 84.0;
         let gap = 4.0;
         let w = ((area.pos.x + area.size.x - x0) - gap * (per_row - 1) as f64) / per_row as f64;
-        for (i, (label, mode, current, native)) in items.into_iter().enumerate() {
+        for (i, chip) in kind.chips(pickers).iter().enumerate() {
             let r = rect(x0 + (i % per_row) as f64 * (w + gap), area.pos.y + (i / per_row) as f64 * CHIP_H + 2.0, w, CHIP_H - 4.0);
             let index = self.chooser_changes.len();
-            self.chooser_changes.push((output.name.clone(), mode));
-            self.small_button(cx, r, (!current).then_some(Hit::ChooserItem(index)), current, None, &label);
-            if native {
+            self.chooser_changes.push((name.to_string(), chip.mode.clone()));
+            self.small_button(cx, r, (!chip.current).then_some(Hit::ChooserItem(index)), chip.current, None, &chip.label);
+            if chip.native {
                 // The screen's own resolution: a dot in the chip's corner.
                 let tok = self.tokens;
                 self.d.icon_centered(cx, Ico::Dot, rect(r.pos.x + r.size.x - 10.0, r.pos.y, 8.0, r.size.y), 6.0, tok.bar.active);
@@ -1583,7 +1584,7 @@ impl ShellPanel {
         rest
     }
 
-    /// `Desktop  [Panel | Virtual]`, and while Virtual `Size  [Follow Desk
+    /// `Desktop  [HDMI | Virtual]` (`physical_label`), and while Virtual `Size  [Follow Desk
     /// Link viewer · 3840×2160 ▾]` (unfolded: Follow and the presets as
     /// chips), the Custom steppers when the size is fixed, and `Panels
     /// [Mirror (scaled) | Off]`.
@@ -1598,7 +1599,7 @@ impl ShellPanel {
         let half = (inner.size.x / 2.0).floor();
         let panel = rect(inner.pos.x, inner.pos.y, half, inner.size.y);
         let virt = rect(inner.pos.x + half, inner.pos.y, inner.size.x - half, inner.size.y);
-        self.small_button(cx, panel, virtual_.then_some(Hit::Desktop(false)), !virtual_, None, "Panel");
+        self.small_button(cx, panel, virtual_.then_some(Hit::Desktop(false)), !virtual_, None, physical_label(&self.display_snapshot));
         self.small_button(cx, virt, (!virtual_).then_some(Hit::Desktop(true)), virtual_, None, "Virtual");
         self.virtual_size_targets.clear();
         let Some(saved) = self.virtual_saved else {
@@ -2137,11 +2138,11 @@ impl ShellPanel {
         }
         for name in config.arrangement.screens.iter().flat_map(|s| s.outputs.iter()).chain(config.arrangement.off.iter()) {
             let Some(output) = d.output(name) else { continue };
-            let shown = shown_mode(output, config.mode(name));
+            let pickers = mode_pickers(output, config.mode(name));
             text.push_str(&format!(
                 "\nmonitor: {name} title={:?} gpu={} place={:?} mode={:?} shown={:?} failure={:?} resolutions={} rates_here={}",
-                monitor_label(output), self.screen_gpu_label(output), config.place_of(name), config.mode(name), shown, output_failure(output),
-                resolutions(&output.modes, native_resolution(output)).len(), shown.map_or(0, |(w, h, _)| rates_for(&output.modes, w, h).len())
+                monitor_label(output), self.screen_gpu_label(output), config.place_of(name), config.mode(name), pickers.shown, output_failure(output),
+                pickers.resolutions.len(), pickers.rates.len()
             ));
         }
         text.push_str(&format!(
@@ -2329,6 +2330,95 @@ mod tests {
         let sizes = [(1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0)];
         let (slots, _) = diagram_layout(&[(sizes[0], 1), (sizes[1], 1), (sizes[2], 2)], narrow);
         assert_to_scale(&slots, &sizes, narrow);
+    }
+
+    /// A monitor's inventory as the renderer sends it over the HAL's wire:
+    /// at boot its running mode alone; once its EDID is read, every mode,
+    /// four rates at 3840×2160 among them, still running the boot mode.
+    fn studio(edid: bool) -> LinuxDisplaySnapshot {
+        use makepad_widgets::makepad_platform::makepad_hal::direct::DisplayInventory;
+        let mut snap = crate::display_output::tests::published("HDMI-A-1", (3840, 2160, 60.0), None);
+        if edid {
+            let output = &mut snap.outputs[0];
+            output.monitor = "Studio 32".into();
+            output.native = Some((3840, 2160, 240.0));
+            output.modes = vec![(3840, 2160, 240.0), (3840, 2160, 144.0), (3840, 2160, 120.0), (3840, 2160, 60.0), (2560, 1440, 144.0), (2560, 1440, 60.0)];
+        }
+        let read = DisplayInventory::read(&snap.pack(1.0)).expect("the inventory reads back").snapshot;
+        assert_eq!(read, snap);
+        read
+    }
+
+    fn labels(chips: &[ModeChoice]) -> Vec<(&str, bool)> {
+        chips.iter().map(|c| (c.label.as_str(), c.current)).collect()
+    }
+
+    /// One inventory, two views: the Display menu's Mode row and rate chips
+    /// and System Settings' list (`display_status`) show the same monitor and
+    /// the same rates, and a rate picked in System Settings is the change the
+    /// menu's chip makes.
+    #[test]
+    fn the_display_menu_and_system_settings_show_the_same_monitor_and_rates() {
+        let snap = studio(true);
+        let output = &snap.outputs[0];
+        let config = DisplayConfig::running(&snap);
+
+        // The Display menu: the Mode row reads what runs, the rate picker opens to every rate.
+        let pickers = mode_pickers(output, config.mode(&output.name));
+        assert_eq!((pickers.resolution_text.as_str(), pickers.rate_text.as_str()), ("3840\u{d7}2160 \u{b7} native", "60 Hz"));
+        assert_eq!(labels(Chooser::Rate.chips(&pickers)), [("240 Hz", false), ("144 Hz", false), ("120 Hz", false), ("60 Hz", true)]);
+        assert_eq!(labels(Chooser::Resolution.chips(&pickers)), [("3840\u{d7}2160", true), ("2560\u{d7}1440", false)]);
+        assert_eq!(Chooser::Rate.rows(&pickers) as f64 * CHIP_H, CHIP_H, "the menu grows by one row of rate chips");
+        assert_eq!(Chooser::Resolution.rows(&pickers), 1);
+
+        // System Settings lists that monitor with every mode.
+        let rows = crate::shell::display_menu::display_rows(&snap);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id.as_str(), rows[0].name.as_str(), rows[0].width, rows[0].height, rows[0].refresh_hz), ("HDMI-A-1", "Studio 32", 3840, 2160, 60));
+        assert_eq!(rows[0].modes, ["3840x2160@240", "3840x2160@144", "3840x2160@120", "3840x2160@60", "2560x1440@144", "2560x1440@60"]);
+
+        // Its 120 Hz mode is the change the menu's 120 Hz chip makes.
+        let mut from_settings = config.clone();
+        assert_eq!(from_settings.pick_mode(&snap, &rows[0].id, &rows[0].modes[2]), Some(true));
+        let mut from_menu = config.clone();
+        from_menu.set_mode(&output.name, Chooser::Rate.chips(&pickers)[2].mode.clone());
+        assert_eq!(from_settings, from_menu);
+        assert!(from_menu.modesets(&config), "and asks to be kept");
+    }
+
+    /// The boot inventory knows one mode; the next, once the EDID is read,
+    /// every mode. A menu open across both offers the new rates at once (the
+    /// WM copies each new inventory into the panel on `Event::LinuxDisplays`),
+    /// each rate it does not show a chip to click.
+    #[test]
+    fn modes_read_late_unfold_in_the_open_rate_picker() {
+        let boot = studio(false);
+        let pickers = mode_pickers(&boot.outputs[0], None);
+        assert_eq!(labels(&pickers.rates), [("60 Hz", true)]);
+        let edid = studio(true);
+        assert_ne!(boot, edid, "a new inventory, so the platform raises Event::LinuxDisplays");
+        assert_eq!(DisplayConfig::running(&boot), DisplayConfig::running(&edid), "nothing to apply changed: a draft made at boot still stands");
+        let pickers = mode_pickers(&edid.outputs[0], None);
+        let clickable: Vec<Option<&str>> = pickers.rates.iter().filter(|c| !c.current).map(|c| c.mode.as_deref()).collect();
+        assert_eq!(clickable, [None, Some("3840x2160@144"), Some("3840x2160@120")], "240 Hz, native at its fastest, is automatic");
+        assert_eq!(Chooser::Rate.rows(&pickers), 1);
+    }
+
+    /// A monitor running a mode it does not list (the firmware's, before a
+    /// modeset) reads that mode; the rate picker does not open onto no
+    /// chips, and every listed resolution is a chip away.
+    #[test]
+    fn a_running_mode_the_monitor_does_not_list_opens_no_empty_rate_picker() {
+        let mut snap = studio(true);
+        let output = &mut snap.outputs[0];
+        (output.width, output.height) = (1920, 1080);
+        let pickers = mode_pickers(output, None);
+        assert_eq!((pickers.resolution_text.as_str(), pickers.rate_text.as_str()), ("1920\u{d7}1080", "60 Hz"));
+        assert!(pickers.rates.is_empty());
+        assert_eq!(Chooser::Rate.rows(&pickers), 0);
+        assert_eq!(labels(&pickers.resolutions), [("3840\u{d7}2160", false), ("2560\u{d7}1440", false)]);
+        let modes: Vec<Option<&str>> = pickers.resolutions.iter().map(|c| c.mode.as_deref()).collect();
+        assert_eq!(modes, [Some("3840x2160@60"), Some("2560x1440@60")], "each at the rate shown, which both offer");
     }
 
     #[test]

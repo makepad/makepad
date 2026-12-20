@@ -65,6 +65,7 @@ impl LoggingInput {
 }
 impl Input for LoggingInput {
     fn pointer(&mut self, x: u16, y: u16) { self.event(format_args!("pointer x={x} y={y}")); }
+    fn pointer_delta(&mut self, dx: i32, dy: i32) { self.event(format_args!("pointer_delta dx={dx} dy={dy}")); }
     fn button(&mut self, down: bool, button: u8) { self.event(format_args!("button down={down} button={button}")); }
     fn scroll(&mut self, dx: i32, dy: i32) { self.event(format_args!("scroll dx={dx} dy={dy}")); }
     fn key(&mut self, down: bool, keycode: u32) { self.event(format_args!("key down={down} keycode={keycode}")); }
@@ -85,7 +86,7 @@ fn serve(port: u16, name: String, width: u32, height: u32, fps: u16, bytes: usiz
     let payload = vec![0u8; bytes];
     let server = Server::start(ServerConfig {
         addr: ([0, 0, 0, 0], port).into(), tls_name: name.clone(), log: Arc::new(log), clock,
-        desktop_caps: proto::desktop_caps::CLIPBOARD,
+        desktop_caps: proto::desktop_caps::CLIPBOARD | proto::desktop_caps::POINTER_LOCK,
         input: Arc::new(|| {
             // Server names each session thread before invoking this factory.
             let thread = std::thread::current();
@@ -140,6 +141,7 @@ fn serve(port: u16, name: String, width: u32, height: u32, fps: u16, bytes: usiz
                             }
                             Control::Stats { frame, decode_us, present_us } => log(&format!("STATS session={session} frame={frame} decode_us={decode_us} present_us={present_us}")),
                             Control::Encoding { chroma, codec, preset, mbps, fps } => log(&format!("ENCODING session={session} chroma={chroma} codec={codec} preset={preset} mbps={mbps} fps={fps}")),
+                            Control::ReleasePointerLock => log(&format!("RELEASE_POINTER_LOCK session={session}")),
                         }
                     }
                 }

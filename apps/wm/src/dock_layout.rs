@@ -6,6 +6,110 @@
 //! factor, down to `MIN_SCALE`. Past that the apps that do not fit give way
 //! to one "more" slot at the end, which opens a menu of the rest.
 
+use makepad_widgets::makepad_micro_serde::*;
+use std::collections::HashSet;
+
+pub const DOCK_KEY: &str = "dock.layout";
+pub const SPLITTER: f64 = 12.0;
+pub const INSET: f64 = 2.0;
+pub const MARGIN: f64 = 4.0;
+pub const ICON_SHARE: f64 = 54.0 / 62.0;
+
+#[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
+pub struct DockSettings {
+    pub dock_pinned: Vec<String>,
+    pub dock_icon_size: f64,
+}
+
+impl Default for DockSettings {
+    fn default() -> Self {
+        Self {
+            dock_pinned: ["files", "browser", "msh", "terminal", "notes", "mail", "calendar", "calculator"]
+                .into_iter().map(String::from).collect(),
+            dock_icon_size: 52.0,
+        }
+    }
+}
+
+impl DockSettings {
+    pub fn from_document(bytes: &[u8]) -> Option<Self> {
+        let mut dock = Self::deserialize_json(std::str::from_utf8(bytes).ok()?).ok()?;
+        if !dock.dock_icon_size.is_finite() { return None; }
+        dock.dock_icon_size = dock.dock_icon_size.clamp(32.0, 72.0);
+        let mut seen = HashSet::new();
+        dock.dock_pinned.retain(|id| !id.is_empty() && seen.insert(id.clone()));
+        Some(dock)
+    }
+
+    pub fn menu_change<'a>(&self, target: &'a str) -> Option<(&'a str, DockDrop)> {
+        if let Some(app) = target.strip_prefix("window-menu.keep:") {
+            return Some((app, DockDrop::Insert(self.dock_pinned.len())));
+        }
+        target.strip_prefix("window-menu.remove:").map(|app| (app, DockDrop::Remove))
+    }
+
+    pub fn apply(&mut self, app: &str, drop: DockDrop) {
+        let pins = &mut self.dock_pinned;
+        if drop == DockDrop::Cancel { return; }
+        pins.retain(|id| id != app);
+        if let DockDrop::Insert(index) = drop {
+            pins.insert(index.min(pins.len()), app.to_string());
+        }
+    }
+
+    /// One slot per app, regardless of how many windows it has.
+    pub fn partition<'a>(&'a self, running: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut seen = HashSet::new();
+        self.dock_pinned.iter().map(String::as_str).chain(running)
+            .filter(|id| seen.insert(*id)).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockDrop {
+    Insert(usize),
+    Remove,
+    Cancel,
+}
+
+/// Keep the original cells as the reference while the ghost moves around.
+/// Otherwise the divider can run away from a drag, or oscillate under it.
+#[derive(Clone, Copy, Debug)]
+pub struct DockSlots {
+    pub top: f64,
+    pub divider: f64,
+    pub pitch: f64,
+    pub pinned: usize,
+}
+
+impl DockSlots {
+    pub fn target(self, pinned: bool, x: f64, y: f64) -> DockDrop {
+        if y < self.top - 64.0 {
+            return if pinned { DockDrop::Remove } else { DockDrop::Cancel };
+        }
+        if !pinned && x >= self.divider { return DockDrop::Cancel; }
+        let first = self.divider - SPLITTER * 0.5 - self.pitch * self.pinned as f64;
+        let slot = (x - first) / self.pitch;
+        // A reorder follows cell centres. An insertion follows the nearest gap.
+        let index = if pinned { slot.floor() } else { slot.round() };
+        DockDrop::Insert((index as usize).min(self.pinned.saturating_sub(usize::from(pinned))))
+    }
+}
+
+pub fn resized_icon(start_size: f64, delta_y: f64) -> f64 {
+    (start_size - delta_y).clamp(32.0, 72.0)
+}
+
+pub fn icon_padding(size: f64) -> f64 {
+    INSET + (size / ICON_SHARE - size) * 0.5
+}
+
+pub fn dock_height(size: f64) -> f64 {
+    // The painted tile ends at 60/64 of the canvas. Leave 4.5 points to
+    // the dot, then its four points and three points of glass below it.
+    icon_padding(size) + size * 60.0 / 64.0 + 4.5 + 4.0 + 3.0
+}
+
 /// The smallest share of the theme's icon size the dock shrinks to.
 pub const MIN_SCALE: f64 = 0.6;
 
@@ -22,6 +126,14 @@ pub struct DockPlan {
 }
 
 impl DockPlan {
+    pub fn mac(width: f64, apps: usize, size: f64) -> Self {
+        plan((width - 24.0 - 2.0 * INSET - SPLITTER).max(1.0), apps, size / ICON_SHARE)
+    }
+
+    pub fn icon_size(self) -> f64 {
+        self.pitch * ICON_SHARE
+    }
+
     /// The launcher slot, the shown apps, and the "more" slot when apps overflow.
     pub fn slots(&self) -> usize {
         1 + self.shown + usize::from(self.overflow > 0)
@@ -54,6 +166,60 @@ pub fn plan(avail: f64, apps: usize, natural_pitch: f64) -> DockPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_pins_are_launchable_registry_apps_with_the_shell_beside_the_terminal() {
+        let dock = DockSettings::default();
+        let shell = dock.dock_pinned.iter().position(|id| id == "msh").expect("Makepad Shell is pinned");
+        assert_eq!(dock.dock_pinned[shell + 1], "terminal");
+        for id in &dock.dock_pinned {
+            assert!(makepad_app_registry::find(id).is_some_and(|app| app.wm_launchable), "{id}");
+        }
+    }
+
+    #[test]
+    fn dock_order_survives_restart_including_an_empty_dock() {
+        let mut dock = DockSettings::default();
+        dock.apply("notes", DockDrop::Insert(0));
+        dock.apply("wl.editor", DockDrop::Insert(2));
+        dock.dock_icon_size = 63.5;
+        assert_eq!(DockSettings::from_document(dock.serialize_json().as_bytes()), Some(dock.clone()));
+        dock.dock_pinned.clear();
+        assert_eq!(DockSettings::from_document(dock.serialize_json().as_bytes()), Some(dock));
+        assert_eq!(DockSettings::from_document(b"invalid"), None);
+    }
+
+    #[test]
+    fn dragged_apps_reorder_pin_and_return_to_the_running_section_on_removal() {
+        let mut dock = DockSettings { dock_pinned: vec!["files".into(), "notes".into()], dock_icon_size: 52.0 };
+        let running = ["clock", "files", "clock", "mail"];
+        assert_eq!(dock.partition(running.into_iter()), ["files", "notes", "clock", "mail"]);
+        let mut slots = DockSlots { top: 600.0, divider: 226.0, pitch: 60.0, pinned: 2 };
+        assert_eq!(slots.target(false, 226.0, 620.0), DockDrop::Cancel);
+        dock.apply("clock", slots.target(false, 160.0, 620.0));
+        assert_eq!(dock.dock_pinned, ["files", "clock", "notes"]);
+        assert_eq!(dock.partition(running.into_iter()), ["files", "clock", "notes", "mail"]);
+        slots.pinned += 1;
+        slots.divider += slots.pitch;
+        dock.apply("files", slots.target(true, 249.0, 620.0));
+        assert_eq!(dock.dock_pinned, ["clock", "notes", "files"]);
+        dock.apply("files", slots.target(true, 130.0, 620.0));
+        assert_eq!(dock.dock_pinned, ["files", "clock", "notes"]);
+        assert_eq!(slots.target(true, 190.0, 536.0), DockDrop::Insert(1));
+        dock.apply("clock", slots.target(true, 190.0, 535.0));
+        assert_eq!(dock.dock_pinned, ["files", "notes"]);
+        assert_eq!(dock.partition(running.into_iter()), ["files", "notes", "clock", "mail"]);
+        dock.apply("notes", slots.target(true, 190.0, 535.0));
+        assert_eq!(dock.partition(["mail"].into_iter()), ["files", "mail"]);
+    }
+
+    #[test]
+    fn dragging_the_divider_tracks_vertical_motion_from_the_press() {
+        assert_eq!(resized_icon(52.0, -100.0), 72.0);
+        assert_eq!(resized_icon(52.0, 100.0), 32.0);
+        assert_eq!(resized_icon(52.0, -3.25), 55.25);
+        assert_eq!(resized_icon(52.0, 0.0), 52.0);
+    }
 
     const ICON: f64 = 54.0;
     const PITCH: f64 = 62.0;

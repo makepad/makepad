@@ -1,5 +1,6 @@
 use super::*;
 use crate::mobile::{self, PhoneHit, PhoneScreen};
+use makepad_widgets::gauss_view::{GaussBlurSnapshot, GAUSS_VIEW_LEVELS};
 use crate::mobile_tiles::{Face, HomeMetrics};
 use makepad_widgets::makepad_platform::event::{DigitDevice, DigitId, FingerCancelEvent, TouchPoint, TouchState, TouchUpdateEvent};
 use makepad_widgets::makepad_platform::{ReadbackError, ReadbackRequest, ReadbackTicket, TextureReadback};
@@ -7,6 +8,51 @@ use makepad_widgets::makepad_platform::{ReadbackError, ReadbackRequest, Readback
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    mod.widgets.WmTerminalGlass = GaussRoundedView {
+        width: Fill height: Fill show_bg: true
+        draw_bg +: {
+            border_width: 0.0 border_alpha: 0.0 shadow_radius: 0.0 shadow_sigma: 0.0
+            shadow_color: #0000 shadow_offset: vec2(0.0, 0.0)
+            glass_color: fn() -> vec4 {
+                let screen = self.rect_pos2 + self.pos * self.rect_size3
+                let uv = screen / max(self.source_size, vec2(1.0, 1.0))
+                let blurred = self.sample_level(3.0, uv)
+                let color = mix(self.fallback_color.rgb, blurred.rgb, self.has_gauss * (1.0 - self.opaque_surface))
+                return vec4(color, 1.0) * self.layer_opacity
+            }
+            pixel: fn() { return self.glass_color() }
+        }
+    }
+
+    // The window texture holds premultiplied chrome and app pixels. Composite
+    // over the current desktop before applying coverage at the rounded edge.
+    mod.widgets.WmTerminalSurface = mod.widgets.WmTerminalGlass {
+        draw_bg +: {
+            foreground: texture_2d(float)
+            clip_radius: instance(0.0)
+            rim: instance(vec2(0.0, 0.0))
+            window_edge: mod.draw.window_edge
+            pixel: fn() {
+                let front = self.foreground.sample(self.pos)
+                let color = front + self.glass_color() * (1.0 - front.w)
+                return self.window_edge(color, self.pos * self.rect_size3, self.rect_size3, self.clip_radius, self.rim)
+            }
+        }
+    }
+
+    // Desktop captures always show the whole texture. Keep the phone's
+    // edge-row sampling and crop controls out of their fragment program.
+    mod.draw.DrawWindowSurface = set_type_default() do #(DrawWindowSurface::script_shader(vm)) {
+        ..mod.draw.DrawQuad
+        image: texture_2d(float)
+        radius: 0.0
+        rim: vec2(0.0, 0.0)
+        window_edge: mod.draw.window_edge
+        pixel: fn() {
+            return self.window_edge(self.image.sample(self.pos), self.pos * self.rect_size, self.rect_size, self.radius, self.rim)
+        }
+    }
+
     set_type_default() do #(DrawPhoneApp::script_shader(vm)) {
         ..mod.draw.DrawQuad
         image: texture_2d(float)
@@ -54,7 +100,7 @@ script_mod! {
                     // A smooth row (a sky): its mean, flat. Never the row's
                     // pixels stretched down, nor its gradient across: either
                     // extruded whatever crossed the row (a cloud, an icon)
-                    // into vertical warp.
+                    // into vertical streaks.
                     let own=(s0+s1+s2+s3+s4+s5+s6+s7+s8+s9+s10+s11+s12+s13+s14+s15)/16.0
                     return vec4(own.xyz/max(own.w,0.001),1.0)*self.opacity
                 }
@@ -116,6 +162,14 @@ script_mod! {
 }
 #[derive(Script, ScriptHook)]
 #[repr(C)]
+pub struct DrawWindowSurface {
+    #[deref] draw_super: DrawQuad,
+    #[live] pub radius: f32,
+    #[live] pub rim: Vec2f,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
 pub struct DrawPhoneApp {
     #[deref] draw_super: DrawQuad,
     #[live] pub opacity: f32,
@@ -149,7 +203,7 @@ impl Capture {
 }
 
 /// A client's captures on the phone. The full-screen face (Recents cards,
-/// the open/close warp) and the compact home-tile face are kept apart: a
+/// the open/close animation) and the compact home-tile face are kept apart: a
 /// tile-face frame never lands in a card, and a window frame never lands in
 /// a tile, whatever the client happens to present while it switches.
 #[derive(Default)]
@@ -354,16 +408,19 @@ fn band_sample(r: &TextureReadback, inset: usize, rows: usize) -> Option<(BandRo
 }
 
 impl WmDesk {
-    pub(super) fn draw_window_surface(&mut self, cx: &mut Cx2d, frame: &WindowFrame, rect: Rect, radius: f32) {
-        self.draw_phone.draw_vars.set_texture(0, frame.texture());
-        // The shared drawer also crops (present_capture_window): show all of
-        // this frame.
-        self.draw_phone.uv_pos = vec2(0.0, 0.0);
-        self.draw_phone.uv_size = vec2(1.0, 1.0);
-        self.draw_phone.opacity = 1.0;
-        // Sdf2d.box uses half the visible corner radius.
-        self.draw_phone.radius = radius * 0.5;
-        self.draw_phone.draw_abs(cx, rect);
+    pub(super) fn draw_window_surface(&mut self, cx: &mut Cx2d, frame: &WindowFrame, rect: Rect, edge: WindowEdge, glass: Option<GaussBlurSnapshot>) {
+        if let Some(snapshot) = glass {
+            let vars = &mut self.terminal_surface.draw_bg.draw_vars;
+            vars.set_texture(GAUSS_VIEW_LEVELS + 1, frame.texture());
+            vars.set_dyn_instance(cx, live_id!(clip_radius), &[edge.radius]);
+            vars.set_dyn_instance(cx, live_id!(rim), &[edge.rim.x, edge.rim.y]);
+            self.terminal_surface.draw_surface_with_backdrop(cx, rect, Some(snapshot), 1.0);
+            return;
+        }
+        self.window_surface.draw_vars.set_texture(0, frame.texture());
+        self.window_surface.radius = edge.radius;
+        self.window_surface.rim = edge.rim;
+        self.window_surface.draw_abs(cx, rect);
     }
     /// Where the open app zooms out of and back into. Opening: the icon or
     /// tile that was tapped. Closing: its tile or home icon if the home page
@@ -813,8 +870,6 @@ impl WmDesk {
         }
         self.style=state.style.clone();
         self.title_hits.clear();self.zorder.clear();self.minimized.clear();
-        let warps: Vec<ClientId>=self.dock_warps.keys().copied().collect();
-        self.drop_dock_warps(cx,warps);
         let gone: Vec<ClientId>=self.phone_frames.keys().filter(|c|!state.clients.contains_key(c)).copied().collect();
         for c in gone {
             if let Some(frame)=self.phone_frames.remove(&c) {
@@ -1176,6 +1231,41 @@ pub(super) struct PhoneFinger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_surfaces_bind_glass_and_foreground_separately() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let surfaces = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            let _ = makepad_widgets::makepad_platform::shader_error::take();
+            crate::window_frame::script_mod(vm);
+            super::script_mod(vm);
+            let widgets = vm.module(id!(widgets));
+            [id!(WmTerminalGlass), id!(WmTerminalSurface)].map(|id| {
+                let value = vm.value(widgets, id);
+                WidgetRef::script_from_value(vm, value)
+            })
+        });
+        assert_eq!(makepad_widgets::makepad_platform::shader_error::take(), None);
+        let source = cx.with_vm(|vm| {
+            let value = script_eval!(vm, {mod.shader.test_compile_draw_source(mod.draw.DrawWindowSurface, "metal", false)});
+            vm.heap().string_with(value, |_heap, text| text.to_string()).expect("the compiler answers with source")
+        });
+        assert!(!source.starts_with("ERRORS"), "the window surface: {source}");
+        for (index, surface) in surfaces.iter().enumerate() {
+            let mut view = surface.borrow_mut::<GaussRoundedView>().unwrap();
+            view.draw_bg.draw_vars.ensure_compiled(&mut cx);
+            let shader = view.draw_bg.draw_vars.draw_shader_id.unwrap();
+            let map = &cx.draw_shaders[shader.index].mapping;
+            assert_eq!(map.textures[3].id, live_id!(mip2_texture));
+            assert_eq!(map.textures.len(), GAUSS_VIEW_LEVELS + 1 + index);
+            if index == 1 {
+                assert_eq!(map.textures[GAUSS_VIEW_LEVELS + 1].id, live_id!(foreground));
+                assert!(map.dyn_instances.find(live_id!(clip_radius)).is_some());
+                assert!(map.dyn_instances.find(live_id!(rim)).is_some());
+            }
+        }
+    }
 
     /// A readback `width` wide whose rows are `row(y)`: RGBA bytes, top first.
     fn readback(width: usize, height: usize, row: impl Fn(usize, usize) -> [u8; 3]) -> TextureReadback {

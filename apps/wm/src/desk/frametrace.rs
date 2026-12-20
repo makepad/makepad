@@ -1,8 +1,8 @@
 //! The motion recorder: always on, cheap, the last ~10 s of desk frames.
 //!
 //! Per desk frame: when it was drawn (and the gap since the last one), per
-//! display the shown space, the slide position and the shelves' hide
-//! amounts, the space captures in use and made, and per drawn window (live,
+//! display the shown space and slide position, the space captures in use
+//! and made, and per drawn window (live,
 //! or drawn into a space capture) its drawn and shown rects, what it was
 //! drawn from, its TileAnim, the client's configured and presented sizes.
 //!
@@ -34,8 +34,6 @@ pub enum Src {
     Live,
     LiveCap,
     Reuse,
-    Frozen,
-    DockWarp,
     MinGone,
 }
 
@@ -45,8 +43,6 @@ impl Src {
             Src::Live => "live",
             Src::LiveCap => "live-cap",
             Src::Reuse => "reuse",
-            Src::Frozen => "frozen",
-            Src::DockWarp => "dockwarp",
             Src::MinGone => "min-gone",
         }
     }
@@ -86,20 +82,10 @@ pub struct Win {
     pub req: Option<[f32; 2]>,
     pub anim: Option<Anim>,
     pub host: Option<Host>,
-    pub side: i8,
-    pub scale: f32,
-    pub compact: bool,
-    pub pose_shown: R4,
-    pub half: Option<R4>,
-    pub swollen: Option<R4>,
-    pub frozen: bool,
     pub hidden: bool,
-    pub dragged: bool,
     pub minimized: bool,
     /// The layout's word: 0 normal, 1 maximised, 2 fullscreen.
     pub mode: u8,
-    /// The layout has it parked on a shelf.
-    pub parked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -118,7 +104,6 @@ pub struct Disp {
     pub active: u16,
     pub slots: Vec<u16>,
     pub slide: Option<Slide>,
-    pub hide: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -127,23 +112,6 @@ pub struct Shot {
     pub off: f32,
     pub dst: R4,
     pub drawn: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Leave {
-    pub client: u64,
-    pub side: i8,
-    pub s0: f32,
-    pub from: f32,
-    pub cursor: [f32; 2],
-    pub size: [f32; 2],
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Ease {
-    pub client: u64,
-    pub t: f32,
-    pub folding: bool,
 }
 
 /// One desk frame.
@@ -158,9 +126,6 @@ pub struct Frame {
     pub disp: Vec<Disp>,
     pub active_screen: u16,
     pub dragging: Vec<u64>,
-    pub leave: Option<Leave>,
-    pub enter: Option<Ease>,
-    pub unfold: Option<Ease>,
     pub held: Vec<(u16, u16)>,
     pub made: Vec<((u16, u16), Vec<u64>)>,
     pub shots: Vec<Shot>,
@@ -189,9 +154,6 @@ impl Frame {
         self.hits.clear();
         self.dock.clear();
         self.wins.clear();
-        self.leave = None;
-        self.enter = None;
-        self.unfold = None;
     }
 }
 
@@ -337,27 +299,11 @@ fn json_frame(o: &mut String, f: &Frame, apps: &[String]) {
             }
             None => o.push_str("null"),
         }
-        let _ = write!(o, ",\"hide\":[{:.4},{:.4}],\"area\":", d.hide[0], d.hide[1]);
+        o.push_str(",\"area\":");
         jopt_r(o, &d.area);
         o.push('}');
     }
-    let _ = write!(o, "],\"active\":{},\"dragging\":{:?},\"leave\":", f.active_screen, f.dragging);
-    match f.leave {
-        Some(l) => {
-            let _ = write!(o, "{{\"c\":{},\"side\":{},\"s0\":{:.4},\"from\":{:.2},\"cursor\":[{:.1},{:.1}],\"size\":[{:.1},{:.1}]}}",
-                l.client, l.side, l.s0, l.from, l.cursor[0], l.cursor[1], l.size[0], l.size[1]);
-        }
-        None => o.push_str("null"),
-    }
-    for (name, e, key) in [("enter", f.enter, "e"), ("unfold", f.unfold, "t")] {
-        let _ = write!(o, ",\"{}\":", name);
-        match e {
-            Some(e) => {
-                let _ = write!(o, "{{\"c\":{},\"{}\":{:.4},\"fold\":{}}}", e.client, key, e.t, e.folding);
-            }
-            None => o.push_str("null"),
-        }
-    }
+    let _ = write!(o, "],\"active\":{},\"dragging\":{:?}", f.active_screen, f.dragging);
     o.push_str(",\"held\":[");
     for (i, k) in f.held.iter().enumerate() {
         let _ = write!(o, "{}[{},{}]", if i > 0 { "," } else { "" }, k.0, k.1);
@@ -448,13 +394,7 @@ fn json_frame(o: &mut String, f: &Frame, apps: &[String]) {
             }
             None => o.push_str("null"),
         }
-        let _ = write!(o, ",\"pose\":{{\"side\":{},\"k\":{:.4},\"cmp\":{},\"shown\":", w.side, w.scale, w.compact);
-        jr(o, &w.pose_shown);
-        o.push_str("},\"half\":");
-        jopt_r(o, &w.half);
-        o.push_str(",\"swl\":");
-        jopt_r(o, &w.swollen);
-        let _ = write!(o, ",\"frz\":{},\"hid\":{},\"drag\":{},\"min\":{},\"mode\":{},\"parked\":{}}}", w.frozen, w.hidden, w.dragged, w.minimized, w.mode, w.parked);
+        let _ = write!(o, ",\"hid\":{},\"min\":{},\"mode\":{}}}", w.hidden, w.minimized, w.mode);
     }
     o.push_str("]}");
 }

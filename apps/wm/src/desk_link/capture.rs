@@ -1,7 +1,7 @@
 //! The desktop as a hardware-encodable picture, drawn by the WM itself while a viewer watches.
 //!
 //! `DeskCapture` is the main window's body. With no capture wanted it draws its children as any
-//! view does. While one is wanted (`CaptureState::want`) its frame is two passes chained so
+//! view does. For texture capture (`CaptureState::want`) its frame is two passes chained so
 //! that their parent links are also their execution order and their repaint propagation:
 //!
 //! ```text
@@ -21,14 +21,17 @@
 //! was encoded sent torn pictures, the game window half of one frame and half of the next).
 //! While a viewer is behind (`CaptureState::hold`) or the encoder still reads the texture that
 //! is next, the frame draws C alone and the picture is owed, as when it is too soon.
-//! A cursor move repaints only the window pass: no picture. Colour is BT.709
+//! A cursor move repaints only the window pass. On MakepadOS the encoder reads that pass
+//! directly from scanout, so its cursor-only repaints need a picture too. Colour is BT.709
 //! limited range.
 
-use crate::dock_warp::WindowFrame;
+use crate::window_frame::WindowFrame;
 pub use makepad_desk_link::tile_plan::TilePlan;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use makepad_widgets::makepad_draw::render_target::{RenderTarget, RenderTargetFormat};
+use makepad_widgets::makepad_draw::render_target::RenderTarget;
+#[cfg(not(makepad_os))]
+use makepad_widgets::makepad_draw::render_target::RenderTargetFormat;
 use makepad_widgets::*;
 use makepad_widgets::makepad_draw::shader::draw_nv12_pack::{DrawNv12Chroma, DrawNv12Luma};
 
@@ -82,13 +85,20 @@ pub struct CaptureState {
     /// The picture drawn in the frame being made (its texture's encoder hold): once the frame
     /// is submitted, it goes to the encoder with it.
     pub painted: Option<InFlight>,
-    /// Raised with `painted`, so the WM looks right after the frame is submitted.
+    /// Ask the WM to check for a picture right after the frame is submitted.
     pub signal: Option<SignalToUI>,
+    /// Repaint count before the requested direct scanout. Cursor and body share one request.
+    #[cfg(any(makepad_os, test))]
+    scanout_pending: Option<u64>,
     /// The desktop as the window draws it: its size in device pixels and the dpi factor.
     pub desktop_px: [u32; 2],
     pub dpi: f64,
+    /// The desktop size `want` was chosen for. A direct scanout of another size (a virtual
+    /// display that just followed its viewer) is not the picture the encoder was asked for.
+    #[cfg(any(makepad_os, test))]
+    pub(super) want_desktop: [u32; 2],
     /// Pacing: at most one picture per `interval` s. A desktop change drawn sooner draws C
-    /// alone (no picture) and leaves the picture `owed`; the WM draws again when it is due.
+    /// alone and leaves the picture `owed`. When due, the WM redraws or uses the latest scanout.
     pub interval: f64,
     /// The streamed screen's frames per picture (its refresh over the stream rate, at least
     /// 1): a picture may follow the last one after this many frames whatever the clock says
@@ -114,6 +124,15 @@ pub struct CaptureState {
     pub held_encoder: u64,
 }
 
+/// Direct scanout tracks outstanding GPU fences, not ownership of the
+/// desktop's two capture textures. Two compositor frames may be on the GPU
+/// while the encoder consumes the previously presented surface.
+#[cfg(any(makepad_os, test))]
+fn scanout_has_room(in_flight: &[Arc<AtomicUsize>; 2]) -> bool {
+    let count = in_flight.iter().map(|n| n.load(Ordering::Acquire)).sum::<usize>();
+    count < 3
+}
+
 /// A picture of one texture not encoded yet: the texture is not drawn over while one lives.
 pub struct InFlight(Arc<AtomicUsize>);
 
@@ -131,6 +150,82 @@ impl Drop for InFlight {
 }
 
 impl CaptureState {
+    /// Pictures at `fps` from a screen drawn `refresh` times a second (None: as often).
+    pub(super) fn pace(&mut self, fps: u32, refresh: Option<f64>) {
+        self.interval = 1.0 / fps as f64;
+        self.every = ((refresh.unwrap_or(fps as f64) / fps as f64).round() as u32).max(1);
+    }
+
+    /// The desktop was last drawn at the size `want` was chosen for (its points times a
+    /// fractional dpi may round a pixel off).
+    #[cfg(any(makepad_os, test))]
+    pub(super) fn at_wanted_size(&self) -> bool {
+        self.desktop_px.iter().zip(self.want_desktop).all(|(drawn, wanted)| drawn.abs_diff(wanted) <= 1)
+    }
+
+    /// The encoder has had a scanout of the size it is open for: a refinement may read it again.
+    #[cfg(makepad_os)]
+    pub(super) fn has_scanout(&self) -> bool {
+        self.drawn > 0 && self.at_wanted_size()
+    }
+
+    /// An idle desktop already has a scanout. A new decoder needs that picture
+    /// even when the next frame beat has no passes to repaint.
+    #[cfg(any(makepad_os, test))]
+    pub(super) fn request_scanout_keyframe(&mut self, repaint: u64) {
+        if self.want.is_some() {
+            self.owed = true;
+            self.request_scanout(repaint);
+        }
+    }
+
+    /// Called during NextFrame for cursor motion and during draw_walk for body updates.
+    /// The signal runs after the window pass has been built, when its fence can be taken.
+    #[cfg(any(makepad_os, test))]
+    pub(super) fn request_scanout(&mut self, repaint: u64) {
+        if self.want.is_some() && self.scanout_pending.is_none() {
+            self.scanout_pending = Some(repaint);
+            if let Some(signal) = &self.signal {
+                signal.set();
+            }
+        }
+    }
+
+    #[cfg(any(makepad_os, test))]
+    pub(super) fn capture_scanout(&mut self, repaint: u64, now: f64) {
+        let Some(before) = self.scanout_pending.take() else { return };
+        let changed = repaint != before;
+        if self.want.is_none() || (!changed && !self.owed) {
+            return;
+        }
+        // A retry can use the latest scanout without redrawing. Only actual repaints
+        // advance the frame-based pacing allowance and the timeline's held counts.
+        if changed {
+            self.since = self.since.saturating_add(1);
+        }
+        if !self.at_wanted_size() {
+            self.owed = true;
+            return;
+        }
+        let behind = self.hold || !scanout_has_room(&self.in_flight);
+        let too_soon = now - self.last_picture < self.interval * 0.9 && self.since < self.every.max(1);
+        if self.drawn > 0 && (behind || too_soon) {
+            self.owed = true;
+            if changed {
+                self.held += 1;
+                self.held_behind += behind as u64;
+                self.held_encoder += (behind && !self.hold) as u64;
+            }
+            return;
+        }
+        self.last_picture = now;
+        self.since = 0;
+        self.owed = false;
+        self.painted = Some(InFlight::new(&self.in_flight[self.next]));
+        self.next = 1 - self.next;
+        self.drawn += 1;
+    }
+
     /// The texture of the last picture (shared, for the encoder).
     pub fn picture(&self) -> Option<Texture> {
         Some(self.pictures[1 - self.next].as_ref()?.texture.clone())
@@ -154,6 +249,11 @@ impl CaptureState {
         }
         self.drawn = 0;
         self.painted = None;
+        #[cfg(any(makepad_os, test))]
+        {
+            self.scanout_pending = None;
+            self.owed = false;
+        }
     }
 }
 
@@ -184,6 +284,15 @@ impl Widget for DeskCapture {
             *cx.global::<CaptureState>() = st;
             return self.view.draw_walk(cx, scope, walk);
         };
+        #[cfg(makepad_os)]
+        {
+            let _ = want;
+            st.request_scanout(cx.repaint_id());
+            *cx.global::<CaptureState>() = st;
+            return self.view.draw_walk(cx, scope, walk);
+        }
+        #[cfg(not(makepad_os))]
+        {
         let rect = cx.walk_turtle(walk);
         let [w, h] = want.stream;
         let clear = vec4(0.0, 0.0, 0.0, 0.0);
@@ -254,12 +363,164 @@ impl Widget for DeskCapture {
         }
         *cx.global::<CaptureState>() = st;
         DrawStep::done()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use makepad_widgets::*;
+
+    fn scanout() -> super::CaptureState {
+        let mut st = super::CaptureState::default();
+        st.want = Some(super::Want {
+            screen_px: [0, 0, 640, 480], stream: [640, 480], full_chroma: false,
+            plan: super::TilePlan::WHOLE, hevc: false, sharp: false,
+        });
+        st
+    }
+
+    #[test]
+    fn keyframe_delivers_the_idle_scanout_on_first_watch_and_resume() {
+        let mut st = scanout();
+        st.request_scanout_keyframe(7);
+        st.capture_scanout(7, 1.0); // first watcher, no pass or cursor update
+        assert!(st.painted.take().is_some());
+        assert!(!st.owed);
+
+        st.hold = true;
+        st.request_scanout_keyframe(7); // resumed viewer
+        st.request_scanout_keyframe(7); // explicit request in the same beat
+        st.capture_scanout(7, 2.0);
+        assert!(st.owed && st.painted.is_none());
+        st.hold = false;
+        st.request_scanout(7);
+        st.capture_scanout(7, 2.1);
+        assert!(st.painted.take().is_some());
+        assert_eq!((st.drawn, st.held, st.owed), (2, 0, false));
+
+        st.want = None;
+        st.request_scanout_keyframe(7);
+        st.capture_scanout(7, 3.0);
+        assert!(st.painted.is_none() && !st.owed);
+    }
+
+    #[test]
+    fn cursor_scanout_captures_one_picture_per_repaint_even_with_a_body_draw() {
+        let mut st = scanout();
+        st.request_scanout(1); // cursor alone, no draw_walk
+        assert!(st.painted.is_none());
+        st.capture_scanout(2, 1.0);
+        assert!(st.painted.take().is_some());
+        st.request_scanout(2); // cursor and body in the same beat
+        st.request_scanout(2);
+        st.capture_scanout(3, 1.1);
+        assert!(st.painted.take().is_some());
+        st.capture_scanout(3, 1.2); // unrelated signal
+        st.request_scanout(3);
+        st.capture_scanout(3, 1.3); // no pass repainted
+        assert_eq!((st.drawn, st.held, st.owed), (2, 0, false));
+        assert!(st.painted.is_none());
+    }
+
+    #[test]
+    fn last_cursor_scanout_waits_for_pacing_and_pressure_without_another_repaint() {
+        let mut st = scanout();
+        st.interval = 0.1;
+        st.every = 2;
+        st.request_scanout(1);
+        st.capture_scanout(2, 1.0);
+        let first = st.painted.take().unwrap();
+        st.request_scanout(2);
+        st.capture_scanout(3, 1.01);
+        assert_eq!((st.drawn, st.held, st.owed), (1, 1, true));
+        st.request_scanout(3);
+        st.capture_scanout(3, 1.02);
+        assert_eq!((st.since, st.drawn), (1, 1));
+        st.hold = true;
+        st.request_scanout(3);
+        st.capture_scanout(3, 1.2);
+        assert!(st.owed && st.painted.is_none());
+        st.hold = false;
+        let busy = [st.hold_last(), st.hold_last()];
+        st.request_scanout(3);
+        st.capture_scanout(3, 1.3);
+        assert!(st.owed && st.painted.is_none());
+        drop(first);
+        st.request_scanout(3);
+        st.capture_scanout(3, 1.4);
+        assert!(st.painted.is_some());
+        assert_eq!((st.drawn, st.held, st.owed), (2, 1, false));
+        drop(busy);
+    }
+
+    #[test]
+    fn scanout_keeps_both_gpu_frames_while_encoding_the_previous_one() {
+        use super::{scanout_has_room, InFlight};
+        let holds = <[_; 2]>::default();
+        let encoding = InFlight::new(&holds[0]);
+        let gpu = InFlight::new(&holds[1]);
+        assert!(scanout_has_room(&holds));
+        let queued = InFlight::new(&holds[0]);
+        assert!(!scanout_has_room(&holds));
+        drop(encoding);
+        assert!(scanout_has_room(&holds));
+        drop((gpu, queued));
+        assert!(scanout_has_room(&holds));
+    }
+
+    /// A resized virtual display: the stream's new size and the desktop's new drawing come in
+    /// either order, and the first picture of the stream is one of the new size.
+    #[test]
+    fn a_resized_desktop_is_captured_only_at_the_size_the_stream_has() {
+        for (from, to) in [([1920, 1080], [2560, 1440]), ([2560, 1440], [1920, 1080])] {
+            let mut st = scanout();
+            (st.desktop_px, st.want_desktop) = (from, from);
+            st.request_scanout_keyframe(1);
+            st.capture_scanout(2, 1.0);
+            assert!(st.painted.take().is_some());
+
+            // the stream first (the displays changed, the window's size follows)
+            (st.want_desktop, st.drawn) = (to, 0);
+            st.request_scanout_keyframe(2);
+            st.capture_scanout(2, 1.1);
+            assert!(st.owed && st.painted.is_none(), "the old size is still on the scanout");
+            st.desktop_px = to;
+            st.request_scanout(2);
+            st.capture_scanout(3, 1.2);
+            assert!(st.painted.take().is_some() && !st.owed);
+            assert_eq!((st.drawn, st.held), (1, 0));
+
+            // the desktop first: its new size waits for the stream to follow
+            st.desktop_px = from;
+            st.request_scanout(3);
+            st.capture_scanout(4, 1.3);
+            assert!(st.owed && st.painted.is_none());
+            st.want_desktop = from;
+            st.request_scanout(4);
+            st.capture_scanout(4, 1.4); // no repaint needed: the scanout has that size by now
+            assert!(st.painted.take().is_some() && !st.owed);
+        }
+    }
+
+    /// A second of a desktop that changes every frame, at the rates monitors and viewers have.
+    #[test]
+    fn pictures_keep_the_stream_rate_up_to_240_hz() {
+        let pictures = |refresh: u32, fps: u32| {
+            let mut st = scanout();
+            st.pace(fps, Some(refresh as f64));
+            // a frame comes up to 5% of a refresh early or late
+            let at = |n: u32| 1.0 + (n as f64 + [0.0, 0.05, -0.05][n as usize % 3]) / refresh as f64;
+            (0..refresh).filter(|&n| {
+                st.request_scanout(n as u64);
+                st.capture_scanout(n as u64 + 1, at(n));
+                st.painted.take().is_some()
+            }).count() as u32
+        };
+        for (refresh, fps) in [(60, 60), (120, 60), (120, 120), (240, 60), (240, 120), (240, 240)] {
+            assert_eq!(pictures(refresh, fps), fps, "{fps} a second of a {refresh} Hz desktop");
+        }
+    }
 
     /// The capture shaders compile on every backend: a shader that does not draws nothing, and
     /// the stream carries zero chroma (a green picture) with no error anywhere else.

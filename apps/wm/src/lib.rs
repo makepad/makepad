@@ -4,7 +4,7 @@
 //! in-process as modules (module_host.rs) where the build links them.
 //!
 //! A LIBRARY: the desktop `wm` binary (src/main.rs) and the all-in-one
-//! builds (apps/wm-all) are this one `App` with a different `WmBuild`
+//! builds (apps/apps/wm-all) are this one `App` with a different `WmBuild`
 //! (build.rs) — the binary's `app_main!` `configure:` clause sets it on
 //! `Cx` before startup.
 //!
@@ -19,10 +19,19 @@ use makepad_widgets::makepad_platform::hosted_relay::HostRelayServer;
 use makepad_widgets::makepad_platform::clipboard_read::ClipboardWrite;
 use makepad_widgets::tween::{ClockPolicy, LagSmoothing, TweenClock};
 use makepad_widgets::*;
+use makepad_wm_api::os_settings::{
+    AboutStatus, AiHubStatus, AudioStatus, BluetoothStatus, DeskLinkStatus, DisplayRow, DisplayStatus, HardwareAction, HardwareStatus,
+    JitStatus, NetworkStatus, OsSettings, OsSettingsCommand, OsSettingsPatch, PowerStatus, PrewarmControl, PrintAction, ViewerRow,
+    WallpaperFit, WallpaperSource,
+};
+use ai_wallpaper::wire::{AiAction, AiState};
+use os_settings_store::OsSettingsStore;
+use mobile::SETTINGS_APP;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod a11y;
 mod ai_bus;
+mod voice_ctrl;
 mod apps;
 mod binds;
 mod build;
@@ -46,9 +55,12 @@ mod scene;
 mod screenshot;
 mod screenshot_app;
 mod backdrop;
-mod skins;
-mod dock_warp;
+mod ai_wallpaper;
+mod os_settings_store;
+mod print_host;
 mod desk_link;
+#[cfg(not(target_arch = "wasm32"))]
+mod display_output;
 mod dock_layout;
 mod dock_autohide;
 mod hub_link;
@@ -62,6 +74,8 @@ mod deploy_build;
 pub use deploy_build::build_launched;
 mod trays;
 mod dropdown;
+#[cfg(all(not(makepad_os), any(target_os = "linux", target_os = "macos", windows)))]
+mod gpu_pacing;
 mod gpu_yield;
 mod local_use;
 mod scroll_gesture;
@@ -76,17 +90,17 @@ use gpu_yield::YieldPolicy;
 use local_use::LocalUse;
 mod motion;
 mod spaces;
-mod spacewarp;
 mod history;
 mod behind;
 mod host;
 mod layout;
 mod screens;
 mod stereo;
+mod window_frame;
 mod headset_imu;
 #[cfg(target_os = "linux")]
 mod linux_controls;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 mod adopt;
 #[cfg(not(target_arch = "wasm32"))]
 mod tiles_query;
@@ -131,8 +145,9 @@ pub use run_view::MpRunViewAction;
 pub use makepad_app_module;
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use binds::{match_bind_armed, WmAction};
+use binds::{match_bind_for_style, WmAction};
 use desk::{WmDesk, WmDeskAction, WmState};
 use clients::{closes_at_shutdown, spawn_client, ClientLine, ClientSlot, LaunchPolicy, WarmPool, WarmStatus};
 use makepad_app_registry::{BuildPolicy, LaunchEvent};
@@ -144,13 +159,19 @@ use makepad_app_host::{send_to_app, AppHub, ClientId, HubEvent};
 use layout::{Axis, Dir, DividerHit, LRect, WindowMode};
 use makepad_studio_protocol::{AppToStudio, ChildRelay, StudioToApp};
 use makepad_wm_api::{ScreenSpan, WmEvent, WmRequest};
+
+/// The print service's instance on the in-process links; apps are numbered from 1.
+const PRINT_CLIENT: ClientId = 0;
+
+/// The `settings` service's seat on the in-process links.
+const SETTINGS_CLIENT: ClientId = ClientId::MAX;
 use preview::PreviewCache;
 use run_view::MpRunView;
 use makepad_widgets::makepad_micro_serde::*;
 use shell::bar::{BarData, BarModule, SampledStatus, ShellBarAction};
 use shell::menu::{MenuSkin, ShellMenu, ShellMenuAction};
 use shell::panels::ShellPanelAction;
-use ai_bus::{AiBus, Route};
+use ai_bus::{AiBus, Route, SettingsStep};
 use apps::{AppRegistry, Hosting, Launchable};
 use mobile::{phone_size, PhoneHit};
 use makepad_ai_services::engine::ServiceRegistry;
@@ -165,27 +186,13 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    // A tray glyph: one of our own SVGs on a single quad. The icons are
-    // drawn at their natural size in one 16-unit box, so `scale` keeps
-    // their proportions honest against each other (a battery IS wider and
-    // shorter than a speaker) at roughly the reference tray's 9-10px.
-    let TrayIcon = Icon{
-        width: Fit
-        height: Fill
-        align: Align{x: 0.5 y: 0.5}
-        icon_walk: Walk{width: Fit height: Fit}
-        draw_icon +: {
-            scale: 0.9
-            color: mod.wm_theme.foreground
-        }
-    }
-
     startup() do #(App::script_component(vm)){
         ui: Root{
             main_window := Window{
                 window.inner_size: vec2(1400, 900)
                 window.title: "makepad-wm"
-                // No native caption: the Omarchy bar IS the caption. Our
+                depth_buffer: false
+                // The desktop bar doubles as the window caption. Our
                 // WindowDragQuery answers Caption over the bar strip (minus
                 // its buttons) so the window still drags.
                 show_caption_bar: false
@@ -198,15 +205,10 @@ script_mod! {
                     // on one screen, floating over the top of every screen
                     // on a multi-screen desktop (`shell::bar::bar_placement`).
                     flow: Overlay
-                    body_column := View{
-                    width: Fill
-                    height: Fill
-                    flow: Down
-                    bar_space := View{width: Fill height: 26}
                     // The wallpaper layer: the theme's image (crop-to-fill)
                     // over the theme's deep background.
                     scene := WmScene{
-                    wallpaper := CachedView{width: Fill height: Fill flow: Overlay
+                    wallpaper := CachedView{width: Fill height: Fill flow: Overlay align: Align{x: 0.5 y: 0.5}
                     bg_fill := RectView{
                         width: Fill
                         height: Fill
@@ -219,13 +221,28 @@ script_mod! {
                         }
                     }
                     wallpaper_backdrop := WmBackdrop{}
+                    // the picture before this one, while the new one fades in
+                    bg_image_prev := Image{
+                        width: Fill
+                        height: Fill
+                        fit: ImageFit.CropToFill
+                        visible: false
+                    }
                     bg_image := Image{
                         width: Fill
                         height: Fill
                         fit: ImageFit.CropToFill
                         visible: false
                     }
+                    // "Dim in Dark Mode"
+                    wallpaper_dim := SolidView{width: Fill height: Fill visible: false draw_bg.color: #x00000066}
                     }
+                    body_column := View{
+                    width: Fill
+                    height: Fill
+                    flow: Down
+                    bar_space := View{width: Fill height: 26 visible: false}
+                    desktop_body := View{width: Fill height: Fill flow: Overlay
                         desk_row := View{
                             width: Fill
                             height: Fill
@@ -253,9 +270,12 @@ script_mod! {
                         shell_menu := ShellMenu{}
                         shell_notes := ShellNotifications{a11y: {label: "Notifications"}}
                         shell_osd := ShellOsd{}
+                        voice_hud := ShellVoiceHud{}
                         shot_overlay := ShotOverlay{}
                         // Over everything: a client's file dialog (shell/file_picker.rs).
                         file_picker := ShellFilePicker{}
+                    }
+                    }
                     }
                     }
                     // `wm --gallery`: every ported omarchy surface with
@@ -270,14 +290,12 @@ script_mod! {
                         visible: false
                         shell_gallery_host := ShellGalleryHost{}
                     }
-                    }
-                    bar := SolidView{
+                    bar := View{
+                        visible: false
+                        show_bg: false
                         width: Fill
                         height: 26
                         flow: Overlay
-                        draw_bg +: {
-                            color: mod.wm_theme.background
-                        }
                         desktop_controls := View{
                             width: Fill height: Fill
                             shell_bar := ShellBar{a11y: {label: "Desktop bar"} width: Fill height: Fill}
@@ -316,7 +334,7 @@ type BarMetrics = (f64, f64);
 fn bar_metrics_for_geom(geom: &WindowGeom) -> BarMetrics {
     let buttons = geom.window_chrome_buttons;
     if buttons.size.y <= 0.0 {
-        return (BAR_HEIGHT_FALLBACK, 84.0);
+        return (BAR_HEIGHT_FALLBACK, 8.0);
     }
     let height = (buttons.pos.y * 2.0 + buttons.size.y).ceil();
     let buttons_are_on_left = buttons.pos.x + buttons.size.x <= geom.inner_size.x * 0.5;
@@ -356,6 +374,132 @@ mod bar_chrome_tests {
             ..Default::default()
         };
         assert_eq!(bar_metrics_for_geom(&geom), (29.0, 8.0));
+    }
+}
+
+const WALLPAPER_FADE: f64 = 0.65;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WallpaperFade {
+    asked: Option<f64>,
+    began: Option<f64>,
+}
+
+fn set_image_opacity(cx: &mut Cx, image: &ImageRef, opacity: f32) {
+    if let Some(mut image) = image.borrow_mut() {
+        image.draw_bg.opacity = opacity;
+        image.redraw(cx);
+    }
+}
+
+/// The picture of `WallpaperSource::Theme`: an Omarchy theme's first, else the desktop's `own`.
+fn theme_picture(omarchy: bool, backgrounds: Vec<PathBuf>, own: Option<PathBuf>) -> Option<PathBuf> {
+    backgrounds.into_iter().next().filter(|_| omarchy).or(own)
+}
+
+/// What the desk paints behind everything for `source`.
+fn wallpaper_choice(source: &WallpaperSource, theme: Option<PathBuf>) -> backdrop::Choice {
+    use backdrop::Choice;
+    match source {
+        WallpaperSource::Theme => theme.map_or(Choice::Plain, Choice::Image),
+        WallpaperSource::StyleGradient => Choice::Plain,
+        WallpaperSource::Shader(name) => backdrop::Kind::from_name(name).map_or(Choice::Plain, Choice::Procedural),
+        WallpaperSource::Image(path) | WallpaperSource::AiGenerated(path) => {
+            let path = PathBuf::from(path);
+            if path.is_file() { Choice::Image(path) } else { Choice::Plain }
+        }
+    }
+}
+
+/// The backgrounds the cycler steps through on every style: the pictures, the theme's own,
+/// the procedural ones and the gradient. Omarchy starts at its theme's, the others at the gradient.
+fn wallpaper_cycle(pictures: Vec<PathBuf>, backgrounds: Vec<PathBuf>, omarchy: bool) -> Vec<WallpaperSource> {
+    let image = |path: PathBuf| WallpaperSource::Image(path.to_string_lossy().into_owned());
+    let mut cycle: Vec<WallpaperSource> = if omarchy {
+        backgrounds.into_iter().chain(pictures).map(image).collect()
+    } else {
+        pictures.into_iter().chain(backgrounds).map(image).collect()
+    };
+    cycle.extend(backdrop::Kind::ALL.map(|kind| WallpaperSource::Shader(kind.name().to_string())));
+    cycle.insert(if omarchy { cycle.len() } else { 0 }, WallpaperSource::StyleGradient);
+    cycle
+}
+
+/// The background after the one on show. `Theme` is no entry of the cycle, so its picture is
+/// found there by name: the shipped file and its copy in the person's folder are one picture.
+fn wallpaper_after(cycle: &[WallpaperSource], current: &WallpaperSource, theme: Option<&Path>) -> WallpaperSource {
+    let shown = cycle.iter().position(|entry| match (current, entry) {
+        (WallpaperSource::Theme, WallpaperSource::Image(path)) => theme.is_some_and(|t| t.file_name() == Path::new(path).file_name()),
+        (WallpaperSource::Theme, WallpaperSource::StyleGradient) => theme.is_none(),
+        _ => entry == current,
+    });
+    cycle[shown.map_or(0, |at| (at + 1) % cycle.len())].clone()
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    use super::{theme_picture, wallpaper_after, wallpaper_choice, wallpaper_cycle, DesktopStyle, WallpaperSource};
+    use crate::backdrop::{pictures::Pictures, Choice, Kind};
+    use std::path::{Path, PathBuf};
+
+    const STYLES: [DesktopStyle; 4] =
+        [DesktopStyle::Macos, DesktopStyle::Windows, DesktopStyle::Windows2000, DesktopStyle::Omarchy];
+
+    fn image(path: &Path) -> WallpaperSource {
+        WallpaperSource::Image(path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_wallpaper_source_resolves_on_every_style() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/wallpapers");
+        let pictures = Pictures { folder: None, shipped: Some(shipped.clone()) };
+        let backgrounds = vec![PathBuf::from("/theme/1.jpg"), PathBuf::from("/theme/2.jpg")];
+        assert_eq!(WallpaperSource::default(), WallpaperSource::Theme);
+        for style in STYLES {
+            let omarchy = style == DesktopStyle::Omarchy;
+            for (dark, name) in [(true, "prism_glass.jpg"), (false, "dawn_horizon.jpg")] {
+                // a theme without pictures of its own takes the desktop's
+                let theme = theme_picture(omarchy, Vec::new(), pictures.own(dark));
+                let shown = wallpaper_choice(&WallpaperSource::Theme, theme.clone());
+                assert!(matches!(shown, Choice::Image(path) if path == shipped.join(name)), "{style:?} dark {dark}");
+                assert!(matches!(wallpaper_choice(&WallpaperSource::StyleGradient, theme.clone()), Choice::Plain));
+                let shader = WallpaperSource::Shader("flow".into());
+                assert!(matches!(wallpaper_choice(&shader, theme.clone()), Choice::Procedural(Kind::Flow)));
+                let dusk = shipped.join("alpine_dusk.jpg");
+                assert!(matches!(wallpaper_choice(&image(&dusk), theme.clone()), Choice::Image(path) if path == dusk));
+                let gone = WallpaperSource::AiGenerated("/nonexistent/wallpaper.png".into());
+                assert!(matches!(wallpaper_choice(&gone, theme), Choice::Plain));
+            }
+            let themed = theme_picture(omarchy, backgrounds.clone(), pictures.own(true)).unwrap();
+            assert_eq!(themed, if omarchy { backgrounds[0].clone() } else { shipped.join("prism_glass.jpg") });
+            assert!(matches!(wallpaper_choice(&WallpaperSource::Theme, None), Choice::Plain));
+        }
+    }
+
+    #[test]
+    fn the_cycle_holds_every_background_on_every_style() {
+        let (own, theme) = (PathBuf::from("/folder/prism_glass.jpg"), PathBuf::from("/theme/1.jpg"));
+        for style in STYLES {
+            let omarchy = style == DesktopStyle::Omarchy;
+            let cycle = wallpaper_cycle(vec![own.clone()], vec![theme.clone()], omarchy);
+            assert_eq!(cycle.len(), 3 + Kind::ALL.len(), "{style:?}");
+            assert!(cycle.contains(&image(&own)) && cycle.contains(&image(&theme)), "{style:?}");
+            assert!(cycle.contains(&WallpaperSource::Shader("crystal".into())));
+            assert_eq!(cycle[0], if omarchy { image(&theme) } else { WallpaperSource::StyleGradient });
+            // each step goes on from the last, all the way round
+            let mut at = cycle[0].clone();
+            for next in cycle.iter().cycle().skip(1).take(cycle.len()) {
+                at = wallpaper_after(&cycle, &at, None);
+                assert_eq!(at, *next, "{style:?}");
+            }
+            // from `Theme`: past the picture it shows, or past the gradient without one
+            let shipped = Path::new("/shipped/prism_glass.jpg");
+            let after = |entry: &WallpaperSource| cycle[(cycle.iter().position(|e| e == entry).unwrap() + 1) % cycle.len()].clone();
+            assert_eq!(wallpaper_after(&cycle, &WallpaperSource::Theme, Some(shipped)), after(&image(&own)));
+            assert_eq!(wallpaper_after(&cycle, &WallpaperSource::Theme, None), after(&WallpaperSource::StyleGradient));
+            let generated = WallpaperSource::AiGenerated("/ai/1.png".into());
+            assert_eq!(wallpaper_after(&cycle, &generated, None), cycle[0]);
+        }
     }
 }
 
@@ -574,6 +718,431 @@ impl App {
     }
 }
 
+// ---- System Settings: the machine ----
+
+/// What the desktop keeps to report its hardware.
+#[derive(Default)]
+struct HardwareWatch {
+    /// Settings windows with a hardware page up.
+    watchers: Vec<ClientId>,
+    /// The last report; `None` until something asked.
+    status: Option<HardwareStatus>,
+    /// Why the last action did not happen.
+    message: String,
+    /// Desk Link's file and the machine's name, read when a page opens.
+    desk_link: Option<desk_link::settings::DeskLinkSettings>,
+    board: Option<String>,
+    /// The encrypted vault, read when a page first asks.
+    vault: Option<shell::settings::vault::SystemVault>,
+}
+
+fn machine_name() -> Option<String> {
+    ["/proc/device-tree/model", "/sys/class/dmi/id/product_name"].iter().find_map(|path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        let name = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        (!name.is_empty()).then(|| name.to_string())
+    })
+}
+
+/// The refusal for a control this desktop has no way to work.
+fn cannot(what: &str) -> Result<(), String> {
+    Err(format!("This desktop cannot {what} yet."))
+}
+
+impl App {
+    /// Reads the machine again. Only what really answers goes in.
+    fn refresh_hardware(&mut self, cx: &mut Cx) {
+        use shell::settings as model;
+        let mut status = HardwareStatus {
+            message: self.hardware.message.clone(),
+            display: Some(self.display_status(cx)),
+            audio: self.audio_status(cx),
+            network: self.network_status(cx),
+            bluetooth: self.bar_sample.bluetooth.map(|on| BluetoothStatus { on, ..Default::default() }),
+            about: AboutStatus {
+                version: env!("CARGO_PKG_VERSION").into(),
+                system: if cfg!(makepad_os) { "MakepadOS" } else { std::env::consts::OS }.into(),
+                arch: std::env::consts::ARCH.into(),
+                board: self.hardware.board.clone(),
+                boot_slot: None,
+            },
+            power: PowerStatus {
+                battery_pct: self.bar_sample.battery.map(|b| b.percent),
+                charging: self.bar_sample.battery.is_some_and(|b| b.charging),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        status.desk_link = self.hardware.desk_link.as_ref().map(|settings| DeskLinkStatus {
+            enabled: settings.enabled,
+            can_toggle: false,
+            port: settings.port as u32,
+            codec: if settings.hevc { "H.265 or H.264" } else { "H.264" }.into(),
+            viewers: self.desk_link.viewers().into_iter().map(|v| ViewerRow { session: v.session, name: v.name }).collect(),
+        });
+        // only Linux has a mount table to read
+        let mounts = if cfg!(target_os = "linux") { std::fs::read_to_string("/proc/mounts").unwrap_or_default() } else { String::new() };
+        status.volumes = Some(model::mounted_volumes(&mounts));
+        let prewarm = jit_cache::prewarm_o3_status().ok().and_then(|json| model::prewarm_status(&json));
+        if jit_cache::available() || prewarm.is_some() {
+            status.jit = Some(JitStatus { cache_size: jit_cache::size_text(), prewarm });
+        }
+        let ai = &self.ai_wallpaper.status;
+        status.ai_hub = (ai.state != AiState::Unknown).then(|| AiHubStatus {
+            connected: matches!(ai.state, AiState::Ready | AiState::Generating),
+            models: ai.models.clone(),
+        });
+        let now_ms = (host::now() * 1000.0) as u64;
+        status.vault = self.hardware.vault.get_or_insert_with(model::vault::SystemVault::system).status(now_ms);
+        // the kernel harvests MakepadOS's crashes; other systems keep their own
+        status.crashes = cfg!(makepad_os).then(|| model::crashes::CrashReports::system().pending());
+        self.hardware.status = Some(status);
+    }
+
+    fn display_status(&mut self, cx: &mut Cx) -> DisplayStatus {
+        let mut status = DisplayStatus::default();
+        #[cfg(target_os = "linux")]
+        {
+            status.displays = shell::display_menu::display_rows(&cx.linux_display_snapshot());
+            status.can_scale = true;
+            status.revert_seconds = self.linux_controls.trials.seconds_left(Cx::monotonic_now());
+        }
+        if self.dpi_factor > 0.0 {
+            status.scale_pct = Some((self.dpi_factor * 100.0).round() as u32);
+        }
+        // a hosted desktop knows its own window, not the monitors behind it
+        if status.displays.is_empty() {
+            let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
+            if size.x > 0.0 && self.dpi_factor > 0.0 {
+                status.displays.push(DisplayRow {
+                    name: "Desktop window".into(),
+                    width: (size.x * self.dpi_factor).round() as u32,
+                    height: (size.y * self.dpi_factor).round() as u32,
+                    primary: true,
+                    enabled: true,
+                    ..Default::default()
+                });
+            }
+        }
+        status
+    }
+
+    fn audio_status(&mut self, cx: &mut Cx) -> Option<AudioStatus> {
+        #[cfg(target_os = "linux")]
+        {
+            use shell::system_linux::{AudioDevice, Availability};
+            use makepad_wm_api::os_settings::AudioRow;
+            let panel = self.ui.widget(cx, ids!(shell_panel));
+            let panel = panel.borrow::<shell::panels::ShellPanel>()?;
+            let audio = &panel.system.audio;
+            if audio.availability != Availability::Ready {
+                return None;
+            }
+            let row = |d: &AudioDevice| AudioRow { id: d.id.clone(), name: d.label.clone(), selected: d.is_default };
+            Some(AudioStatus {
+                outputs: audio.outputs.iter().map(row).collect(),
+                inputs: audio.inputs.iter().map(row).collect(),
+                output_volume: audio.default_output().map(|d| d.percent),
+                output_muted: audio.default_output().map(|d| d.muted),
+                input_volume: audio.default_input().map(|d| d.percent),
+                input_muted: audio.default_input().map(|d| d.muted),
+                alert_volume: None,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cx;
+            let muted = self.bar_sample.muted;
+            self.bar_sample.volume.map(|volume| AudioStatus {
+                output_volume: Some(volume),
+                output_muted: Some(muted),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn network_status(&mut self, cx: &mut Cx) -> Option<NetworkStatus> {
+        let status = NetworkStatus { online: self.bar_sample.network, ..Default::default() };
+        #[cfg(target_os = "linux")]
+        let status = self.with_wifi(cx, status);
+        #[cfg(not(target_os = "linux"))]
+        let _ = cx;
+        (status != NetworkStatus::default()).then_some(status)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_wifi(&mut self, cx: &mut Cx, mut status: NetworkStatus) -> NetworkStatus {
+        use makepad_wm_api::os_settings::InterfaceRow;
+        use shell::wifi_linux::RadioState;
+        if let Some(panel) = self.ui.widget(cx, ids!(shell_panel)).borrow::<shell::panels::ShellPanel>() {
+                let wifi = &panel.wifi.snapshot;
+                status.interfaces = wifi.addresses.iter()
+                    .map(|a| InterfaceRow { name: a.name.clone(), wireless: a.wireless, ipv4: a.ipv4.clone() })
+                    .collect();
+                if wifi.unavailable.is_none() && wifi.radio != RadioState::NoDevice {
+                    status.wifi_on = Some(wifi.radio == RadioState::On);
+                    status.ssid = wifi.connected_name().map(str::to_string);
+                    status.signal_dbm = wifi.networks.iter().find(|n| n.connected).and_then(|n| n.signal_dbm).map(i32::from);
+                }
+            }
+        status
+    }
+
+    /// Does what a settings window or the assistant asks of the hardware.
+    fn hardware_action(&mut self, cx: &mut Cx, action: HardwareAction) -> Result<(), String> {
+        use HardwareAction::*;
+        match action {
+            Watch(_) => Ok(()),
+            SetOutputVolume(level) => {
+                if !cfg!(any(target_os = "linux", target_os = "macos")) || self.audio_status(cx).is_none() {
+                    return cannot("set the volume");
+                }
+                self.set_volume(cx, level.min(100));
+                Ok(())
+            }
+            SetOutputMuted(muted) => {
+                let Some(now) = self.audio_status(cx).and_then(|a| a.output_muted) else { return cannot("mute the output") };
+                if now != muted {
+                    self.toggle_output_mute(cx);
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SelectOutput(wanted) => {
+                let outputs = self.audio_status(cx).map(|a| a.outputs).unwrap_or_default();
+                let Some(device) = outputs.into_iter().find(|d| d.id == wanted || d.name == wanted) else {
+                    return Err(format!("There is no output device {wanted}."));
+                };
+                let command = shell::system_linux::SystemCommand::SelectOutput(device.id);
+                self.linux_control(cx, linux_controls::ControlAction::Command(command));
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SelectInput(wanted) => {
+                let inputs = self.audio_status(cx).map(|a| a.inputs).unwrap_or_default();
+                let Some(device) = inputs.into_iter().find(|d| d.id == wanted || d.name == wanted) else {
+                    return Err(format!("There is no input device {wanted}."));
+                };
+                let command = shell::system_linux::SystemCommand::SelectInput(device.id);
+                self.linux_control(cx, linux_controls::ControlAction::Command(command));
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SetInputVolume(level) => {
+                self.linux_control(cx, linux_controls::ControlAction::InputVolume(level.min(100)));
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SetInputMuted(muted) => {
+                self.linux_control(cx, linux_controls::ControlAction::Command(shell::system_linux::SystemCommand::SetInputMuted(muted)));
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SetWifi(on) => {
+                self.wifi_command(cx, shell::wifi_linux::WifiCommand::SetPowered(on));
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SetDisplayScale(percent) => {
+                self.linux_control(cx, linux_controls::ControlAction::DpiScale(percent.clamp(100, 300)));
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SetDisplayMode { output, mode } => {
+                // From what the Display menu shows, as its pickers set a mode.
+                let snapshot = cx.linux_display_snapshot();
+                let mut config = self.linux_controls.trials.shown(shell::display_menu::DisplayConfig::running(&snapshot));
+                match config.pick_mode(&snapshot, &output, &mode) {
+                    None => return Err(format!("{output} cannot show {mode}.")),
+                    Some(false) => {}
+                    Some(true) => self.linux_control(cx, linux_controls::ControlAction::DisplayApply(config)),
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            KeepDisplay => {
+                self.linux_control(cx, linux_controls::ControlAction::DisplayKeep);
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            RevertDisplay => {
+                self.linux_control(cx, linux_controls::ControlAction::DisplayRevert);
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            SetDisplayScale(_) | SetDisplayMode { .. } | KeepDisplay | RevertDisplay => cannot("change the display"),
+            #[cfg(not(target_os = "linux"))]
+            SelectOutput(_) | SelectInput(_) | SetInputVolume(_) | SetInputMuted(_) => cannot("change that audio device"),
+            #[cfg(not(target_os = "linux"))]
+            SetWifi(_) => cannot("switch Wi-Fi"),
+            DisconnectViewer(session) => {
+                self.desk_link.disconnect(session);
+                Ok(())
+            }
+            Prewarm(control) => {
+                use makepad_os_abi::jit_prewarm::{PREWARM_OP_CANCEL, PREWARM_OP_PAUSE, PREWARM_OP_RESUME};
+                match control {
+                    PrewarmControl::Start => jit_cache::prewarm_o3_request("all").map(|_| ()),
+                    PrewarmControl::Pause => jit_cache::prewarm_o3_control(PREWARM_OP_PAUSE),
+                    PrewarmControl::Resume => jit_cache::prewarm_o3_control(PREWARM_OP_RESUME),
+                    PrewarmControl::Cancel => jit_cache::prewarm_o3_control(PREWARM_OP_CANCEL),
+                }
+            }
+            LockVault => {
+                self.hardware.vault.get_or_insert_with(shell::settings::vault::SystemVault::system).lock();
+                Ok(())
+            }
+            ClearCrashes => shell::settings::crashes::CrashReports::system().clear(),
+            // The passphrase is typed into System Settings, never sent (`on_hardware_request`),
+            // and the reports read there in full: asked from elsewhere, it opens on that page.
+            UnlockVault => {
+                self.open_settings(cx, Some("storage"));
+                Ok(())
+            }
+            ViewCrash => {
+                self.open_settings(cx, Some("general"));
+                Ok(())
+            }
+            SetBrightness(_) => cannot("set the brightness from here"),
+            SetNightLight(_) | SetNightWarmth(_) => cannot("set Night Light from here"),
+            SetAlertVolume(_) => cannot("set a separate alert volume"),
+            SetBluetooth(_) | ConnectBluetooth { .. } => cannot("control Bluetooth"),
+            SetDeskLink(_) => cannot("switch Desk Link while it runs"),
+            Eject(_) => cannot("eject drives"),
+            RevokeOrigin(_) => cannot("revoke permissions"),
+            CheckForUpdate => cannot("check for updates"),
+            Restart | ShutDown => cannot("restart or shut down the machine"),
+        }
+    }
+
+    fn on_hardware_request(&mut self, cx: &mut Cx, client: ClientId, action: HardwareAction) {
+        if let HardwareAction::Watch(on) = action {
+            self.hardware.watchers.retain(|c| *c != client);
+            if on {
+                self.hardware.watchers.push(client);
+                self.hardware.message.clear();
+                self.hardware.desk_link = Some(desk_link::settings::DeskLinkSettings::load());
+                self.hardware.board = machine_name();
+                jit_cache::refresh();
+                #[cfg(target_os = "linux")]
+                {
+                    self.poll_linux_controls(cx);
+                    self.wifi_panel_opened(cx);
+                }
+                self.refresh_hardware(cx);
+                self.push_os_settings();
+            }
+            return;
+        }
+        let typed = if action == HardwareAction::UnlockVault { self.settings_passphrase(client) } else { None };
+        let done = match typed {
+            Some(passphrase) => {
+                let now_ms = (host::now() * 1000.0) as u64;
+                self.hardware.vault.get_or_insert_with(shell::settings::vault::SystemVault::system).unlock(passphrase, now_ms)
+            }
+            None => self.hardware_action(cx, action),
+        };
+        self.hardware.message = done.err().unwrap_or_default();
+        self.refresh_hardware(cx);
+        self.push_os_settings();
+    }
+
+    /// The vault passphrase typed into `client`, when that is the System Settings window of
+    /// this process: taken from its field here, so the words never travel.
+    fn settings_passphrase(&mut self, client: ClientId) -> Option<String> {
+        let root = self.module_host.get(client)?.root.clone();
+        let mut view = root.borrow_mut::<makepad_app_settings::SettingsView>()?;
+        view.take_passphrase()
+    }
+
+    /// Once a second while a hardware page is up: reports what changed.
+    fn hardware_tick(&mut self, cx: &mut Cx) {
+        let open = &self.settings_watchers;
+        self.hardware.watchers.retain(|c| open.contains(c));
+        if self.hardware.watchers.is_empty() {
+            return;
+        }
+        let before = self.hardware.status.take();
+        self.refresh_hardware(cx);
+        if self.hardware.status != before {
+            self.push_os_settings();
+        }
+    }
+
+    /// One change to the saved settings, from a settings window or the
+    /// assistant.
+    fn apply_settings_command(&mut self, cx: &mut Cx, command: OsSettingsCommand) {
+        let before = self.os_settings.settings.clone();
+        // a change is pushed; an unchanged request is answered too
+        if self.apply_os_settings_command(cx, command) {
+            self.after_settings_applied(cx, &before);
+        } else {
+            self.push_os_settings();
+        }
+    }
+
+    fn settings_report(&mut self, cx: &mut Cx, section: &str) -> String {
+        if matches!(section, "hardware" | "all") {
+            self.refresh_hardware(cx);
+        }
+        let settings = &self.os_settings.settings;
+        let hardware = self.hardware.status.as_ref().map_or_else(|| "null".to_string(), |s| s.serialize_json());
+        match section {
+            "appearance" => settings.appearance.serialize_json(),
+            "menubar" => settings.menu_bar.serialize_json(),
+            "dock" => settings.desktop_dock.serialize_json(),
+            "wallpaper" => settings.wallpaper.serialize_json(),
+            "hardware" => hardware,
+            _ => format!("{{\"settings\":{},\"hardware\":{hardware}}}", settings.to_json()),
+        }
+    }
+
+    /// A call of the `settings` service, from the assistant.
+    fn settings_call(&mut self, cx: &mut Cx, call: &ServiceCall) -> ToolResult {
+        let id = &call.call_id;
+        let steps = match ai_bus::settings_steps(call, &self.os_settings.settings) {
+            Ok(steps) => steps,
+            Err(reason) => return ToolResult::refused(id, reason),
+        };
+        let mut refused = Vec::new();
+        for step in steps {
+            match step {
+                SettingsStep::Get(section) => {
+                    let mut result = ToolResult::ok(id, self.settings_report(cx, &section), format!("{section} settings"));
+                    result.bound();
+                    return result;
+                }
+                SettingsStep::Command(command) => self.apply_settings_command(cx, command),
+                SettingsStep::Hardware(action) => {
+                    if let Err(reason) = self.hardware_action(cx, action) {
+                        refused.push(reason);
+                    }
+                }
+                SettingsStep::Ai(action) => {
+                    self.on_ai_wallpaper_action(cx, action);
+                    if matches!(self.ai_wallpaper.status.state, AiState::Offline | AiState::Failed) {
+                        return ToolResult::failed(id, self.ai_wallpaper.status.message.clone());
+                    }
+                }
+                SettingsStep::Open(pane) => {
+                    self.open_settings(cx, pane.as_deref());
+                    self.drop_pending_focus("the AI pane keeps the keyboard");
+                    self.focus_pane(cx);
+                }
+            }
+        }
+        if self.hardware.status.is_some() {
+            self.refresh_hardware(cx);
+            self.push_os_settings();
+        }
+        if !refused.is_empty() {
+            return ToolResult::refused(id, refused.join(" "));
+        }
+        let done = if call.tool == "generate_wallpaper" { "generation started" } else { "done" };
+        ToolResult::ok(id, done, call.tool.clone())
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 impl App {
     fn wifi_panel_opened(&mut self, _cx: &mut Cx) {}
@@ -600,18 +1169,17 @@ pub struct App {
     /// The wake-up for the dock auto-hide's running delay.
     #[rust]
     dock_autohide_timer: Timer,
-    /// The wake-up for the shelves' auto-hide delays, and the pointer they saw last.
-    #[rust]
-    shelf_autohide_timer: Timer,
     /// SUPER + scroll: one desktop switch per gesture.
     #[rust]
     space_scroll: ScrollGesture,
-    /// The screenshot's frame clock, its last tick, the pointer it saw last and the screen
-    /// the thumbnail floats on (screenshot_app.rs).
+    /// The screenshot's frame clock, its last tick, the thumbnail's life, the pointer it saw
+    /// last and the screen the thumbnail floats on (screenshot_app.rs).
     #[rust]
     shot_next: NextFrame,
     #[rust]
     shot_last: f64,
+    #[rust]
+    shot_timer: Timer,
     #[rust]
     shot_pointer: Vec2d,
     /// Files a hosted app is dragging out of its window (`ChildRelay::StartFileDrag`): the
@@ -658,11 +1226,12 @@ pub struct App {
     /// The steps the WM takes when the GPU is short of memory for the UI (`gpu_yield`).
     #[rust]
     yield_policy: YieldPolicy,
+    #[cfg(all(not(makepad_os), any(target_os = "linux", target_os = "macos", windows)))]
+    #[rust]
+    gpu_pacing: gpu_pacing::GpuPacing,
     /// Whether a game is being played, for the AI hub's compute admission (`local_use`).
     #[rust]
     local_use: LocalUse,
-    #[rust]
-    shelf_pointer: Vec2d,
     /// The last pointer position the dock auto-hide saw.
     #[rust]
     dock_pointer: Vec2d,
@@ -710,6 +1279,11 @@ pub struct App {
     backgrounds_pending: bool,
     #[rust]
     background_task: Option<TaskHandle<usize>>,
+    #[rust]
+    pictures: backdrop::pictures::Pictures,
+    /// The shipped pictures on their way into the person's folder.
+    #[rust]
+    seed_task: Option<TaskHandle<std::io::Result<()>>>,
     /// Which bar module's flyout is open, for the accent pill.
     #[rust]
     shell_panel_open: Option<BarModule>,
@@ -755,7 +1329,7 @@ pub struct App {
     #[rust]
     hub: Option<AppHub>,
     /// The WM socket apps started elsewhere in the session find it by (adopt.rs).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     #[rust]
     adoptions: Option<adopt::Adoptions>,
     #[rust]
@@ -866,9 +1440,47 @@ pub struct App {
     /// registration, the routing (see ai_bus.rs).
     #[rust]
     ai_bus: AiBus,
-    /// Which of the theme's wallpapers is up (SUPER+CTRL+SPACE cycles).
+    /// What the assistant was last told about the desktop (ai_bus.rs).
     #[rust]
-    background_index: usize,
+    os_sync: ai_bus::OsSync,
+    /// The desktop's voice: capture, the pill and where the words go (voice_ctrl.rs).
+    #[rust]
+    voice: voice_ctrl::Voice,
+    /// Which of the theme's wallpapers is up (SUPER+CTRL+SPACE cycles).
+    /// The person cycled the background: `MAKEPAD_WM_BACKDROP` no longer
+    /// picks it.
+    #[rust]
+    background_cycled: bool,
+    /// The wallpaper picture on show, and its fade over the one before.
+    #[rust]
+    wallpaper_path: Option<std::path::PathBuf>,
+    #[rust]
+    wallpaper_fade: Option<WallpaperFade>,
+    #[rust]
+    wallpaper_frame: NextFrame,
+    #[rust]
+    os_settings: OsSettingsStore,
+    /// The windows that asked for the settings: each change goes to them.
+    #[rust]
+    settings_watchers: Vec<ClientId>,
+    #[rust]
+    hardware: HardwareWatch,
+    /// AI-made wallpapers: their worker, schedule and state.
+    #[rust]
+    ai_wallpaper: ai_wallpaper::AiWallpaper,
+    /// The desktop's one print queue: the tray, Settings and the assistant
+    /// all go through it.
+    #[rust]
+    print: print_host::PrintHost,
+    /// What a settings window seated in this process is still to be told.
+    #[rust]
+    module_events: Vec<WmEvent>,
+    /// The wallpaper's fit and dimming as last put on the layer.
+    #[rust]
+    wallpaper_look: Option<(WallpaperFit, bool)>,
+    /// Apps' notifications are kept off the screen.
+    #[rust]
+    do_not_disturb: bool,
     /// The instances this process hosts itself (module_host.rs): one
     /// isolate each, seated in a `ModuleTile`.
     #[rust]
@@ -901,9 +1513,8 @@ pub struct App {
     #[rust] phone_time: f64,
     /// The storage read of the home page's order, answered in `Event::Storage`.
     #[rust] home_order_request: Option<StorageRequestId>,
+    #[rust] dock_request: Option<StorageRequestId>,
     #[rust] shell_look_request: Option<StorageRequestId>,
-    /// The storage read of the desktop behaviour (the web's way of restoring it).
-    #[rust] desktop_mode_request: Option<StorageRequestId>,
 }
 
 /// A warm instance's own swapchain: the host end of the frames a DORMANT
@@ -973,8 +1584,6 @@ pub struct DragState {
     /// The screen whose layout holds the window: the drag moves and
     /// resizes it there, whatever screen the pointer crosses.
     screen: usize,
-    /// When the press happened (a quick press is judged by a wider slop).
-    pressed: std::time::Instant,
 }
 
 /// Hyprland's `binds:drag_threshold` (DragController.cpp:346).
@@ -1159,6 +1768,10 @@ impl App {
     /// follow the app's own arguments. A launch with arguments takes no warm instance: none was
     /// started with them.
     fn open_app(&mut self, cx: &mut Cx, app_id: &str, native: bool, by: Option<Launcher>, args: &[String]) {
+        self.open_app_with_policy(cx, app_id, native, by, args, None);
+    }
+
+    fn open_app_with_policy(&mut self, cx: &mut Cx, app_id: &str, native: bool, by: Option<Launcher>, args: &[String], policy: Option<LaunchPolicy>) {
         let by = by.unwrap_or_else(|| match cx.injected_by() {
             Some(who) => Launcher::Agent(who),
             None => Launcher::Person("at the WM".to_string()),
@@ -1195,7 +1808,7 @@ impl App {
         // launch-or-focus for non-terminal apps: `omarchy-launch-or-focus`
         // matches `\b<pattern>\b` case-insensitively against the window's
         // CLASS OR TITLE and focuses the first hit.
-        if app.policy == LaunchPolicy::OrFocus {
+        if policy.unwrap_or(app.policy) == LaunchPolicy::OrFocus {
             if let Some(client) = self.running_client(&app.id) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.domains.ended(client) { self.relaunch_domain(cx, client); }
@@ -1204,20 +1817,21 @@ impl App {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.domains.enabled && !native {
-            self.launch_domain(cx, app, args);
-            return;
-        }
-
-        // In-process hosting (aicontrol §3): a linked module the person
-        // switched on (or a dev `--module` run) becomes an instance in an
-        // isolate of its own — never a process, never the pool.
+        // In-process hosting (aicontrol §3): a desktop module (System
+        // Settings), or a linked module the person switched on (or a dev
+        // `--module` run), becomes an instance in an isolate of its own —
+        // never a process, a domain or the pool.
         if !native && self.apps.hosting(app_id) == Hosting::Module {
             if let Some(module) = self.apps.module(app_id) {
                 self.launch_module(cx, module);
                 return;
             }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.domains.enabled && !native {
+            self.launch_domain(cx, app, args);
+            return;
         }
 
         // From here it is a PROCESS: nothing a build without a process
@@ -1815,8 +2429,10 @@ impl App {
             }
             WmRequest::Notify { title, body } => {
                 log!("wm: notify from client {}: {} — {}", client, title, body);
-                let (title, body) = (title.clone(), body.clone());
-                self.notify(cx, &title, &body);
+                if !self.do_not_disturb {
+                    let (title, body) = (title.clone(), body.clone());
+                    self.notify(cx, &title, &body);
+                }
             }
             WmRequest::Close => self.request_close(cx, client),
             WmRequest::SetFloating { floating } => {
@@ -1836,6 +2452,39 @@ impl App {
                 self.set_client_span(cx, client, span);
             }
             WmRequest::SetFullscreenSpan { span } => self.set_client_span(cx, client, span.clone()),
+            WmRequest::Reveal { .. } => {}
+            WmRequest::SettingsGet => {
+                self.watch_os_settings(client);
+                self.ai_wallpaper.probe(cx, &self.os_settings.settings);
+                self.refresh_hardware(cx);
+                self.push_os_settings();
+            }
+            WmRequest::SettingsApply { patch_json } => {
+                if let Some(action) = AiAction::from_json(patch_json) {
+                    self.watch_os_settings(client);
+                    self.on_ai_wallpaper_action(cx, action);
+                } else if let Some(action) = PrintAction::from_json(patch_json) {
+                    self.watch_os_settings(client);
+                    self.print.act(action, host::now());
+                    self.print_changed(cx);
+                } else if let Some(action) = HardwareAction::from_json(patch_json) {
+                    self.watch_os_settings(client);
+                    self.on_hardware_request(cx, client, action);
+                } else if let Some(command) = OsSettingsCommand::from_json(patch_json) {
+                    self.watch_os_settings(client);
+                    self.apply_settings_command(cx, command);
+                } else {
+                    log!("wm: client {client} sent settings this WM cannot read");
+                }
+            }
+            // Only the assistant's pane opens the desktop's mic (on_pane_request).
+            WmRequest::VoiceToggle | WmRequest::VoiceConfirm { .. } => {
+                log!("wm: client {client} asked for the desktop's voice; only the assistant has it")
+            }
+            WmRequest::SettingsOpen { pane } => {
+                log!("wm: client {client} opens the settings ({})", pane.as_deref().unwrap_or("first page"));
+                self.open_settings(cx, pane.as_deref());
+            }
         }
     }
 
@@ -1992,6 +2641,25 @@ impl App {
     /// gone or has not connected yet, so a caller whose message MUST land
     /// (a Quick-Look retarget) can park it for `HubEvent::Connected`.
     fn send_wm_event(&mut self, client: ClientId, ev: WmEvent) -> bool {
+        // every settings snapshot carries the AI wallpaper's and the printers' state
+        let ev = match ev {
+            WmEvent::SettingsSnapshot { settings_json } => {
+                let settings_json = self.ai_wallpaper.status.attach(&settings_json);
+                let settings_json = self.print.status().attach(&settings_json);
+                let settings_json = match &self.hardware.status {
+                    Some(status) => status.attach(&settings_json),
+                    None => settings_json,
+                };
+                WmEvent::SettingsSnapshot { settings_json }
+            }
+            ev => ev,
+        };
+        // A module shares this process: its events go out as actions.
+        if self.module_host.get(client).is_some() {
+            self.module_events.push(ev);
+            SignalToUI::set_ui_signal();
+            return true;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.domains.owns(client) { return self.domains.send_message(client, ev.to_json()); }
         if let Some(slot) = self.state_mut().clients.get(&client) {
@@ -2389,6 +3057,7 @@ impl App {
     }
 
     fn remove_client(&mut self, cx: &mut Cx, client: ClientId) {
+        run_view::release_client_pointer(cx, client);
         clients::forget_launcher(client);
         self.native_app_owner_gone(client);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2399,7 +3068,7 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.forget_domain(client);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         adopt::forget(client);
         log!("wm: removing client {}", client);
         self.relay.forget_client(cx, client);
@@ -2536,14 +3205,19 @@ impl App {
         // once a hosted client is about to take key focus — every launch
         // path already closes it first, but force it shut here too so a
         // stray leftover state can never hijack this client's keystrokes.
+        let mut closed = false;
         {
             let menu = self.ui.widget(cx, ids!(shell_menu));
             let mut borrowed = menu.borrow_mut::<ShellMenu>();
             if let Some(m) = borrowed.as_mut() {
                 if m.is_open() {
                     m.close(cx);
+                    closed = true;
                 }
             }
+        }
+        if closed {
+            self.clear_shelf_hover(cx, false);
         }
         // A window on another screen makes that screen the active one
         // first (a click, a bar entry, move-to-screen with follow).
@@ -2567,10 +3241,8 @@ impl App {
             state.layout_mut().workspaces[ws].focus = Some(client);
             state.layout_mut().note_focus(client);
             if state.layout().desktop.enabled {state.layout_mut().raise_float(client);}
-            if let Some(registry) = self.ai_bus.registry() {
-                registry.focus(&AiBus::endpoint_of(client));
-            }
         }
+        self.announce_focus(client);
         // The tile widget only exists once the desk has drawn it, and its
         // Area only after its first draw — a focus at launch time lands on
         // nothing. Keep it pending and re-assert when the child's first
@@ -2692,7 +3364,7 @@ impl App {
             }
             // A launch whose process came to the socket and is gone, its socket closed: the
             // tile goes even when the launcher it ran under lives on.
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             if slot.socket.is_none() && slot.ready && slot.parent.is_none() && adopt::pid_of(*id).is_some_and(|pid| !makepad_app_host::launch::process_alive(pid)) {
                 log!("wm: {} (client {}, pid {}) is gone and its socket closed; removing its tile", slot.app, id, adopt::pid_of(*id).unwrap_or(0));
                 dead.push(*id);
@@ -2765,6 +3437,20 @@ impl App {
         let pane = self.ui.widget(cx, ids!(shell_ai_pane));
         let mut borrowed = pane.borrow_mut::<ShellAiPane>()?;
         Some(f(cx, &mut borrowed))
+    }
+
+    /// A Desk Link viewer let go of the captured pointer: the tile holding it ends its capture
+    /// and tells its app, so the desktop is never left captured with nobody aiming.
+    fn desk_link_pointer_release(&mut self, cx: &mut Cx) {
+        let Some(tile) = run_view::captured_tile(cx) else { return };
+        let lost = |cx: &mut Cx, view: &mut MpRunView| view.pointer_lock_lost(cx);
+        if self.ai_bus.is_pane(tile) {
+            self.with_pane_run_view(cx, lost);
+        } else if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() {
+            desk.with_run_view(cx, tile, lost);
+        }
+        // a tile that is gone lets go all the same
+        run_view::release_client_pointer(cx, tile);
     }
 
     fn with_pane_run_view<R>(
@@ -3018,6 +3704,8 @@ impl App {
         match req {
             WmRequest::Close => self.close_ai_pane(cx),
             WmRequest::Title { .. } | WmRequest::Cwd { .. } => {}
+            WmRequest::VoiceToggle => self.voice_toggle_for_pane(cx),
+            WmRequest::VoiceConfirm { call_id, title, detail } => self.voice_chat_confirm(cx, &call_id, &title, &detail),
             other => log!(
                 "wm: the AI pane asked for {:?}; a pane has no window for that",
                 other
@@ -3034,10 +3722,23 @@ impl App {
                 self.send_custom(client, json);
             }
             Route::Os(call) => {
-                let result = self.answer_os_call(cx, &call);
-                self.send_to_pane(AiBus::os_reply(result));
+                if let Some(result) = self.os_call(cx, &call, false) {
+                    self.send_to_pane(AiBus::os_reply(result));
+                }
             }
-            Route::Confirm(to, msg) => self.ai_bus.handle_pane_confirm(cx, to, msg),
+            Route::Print(call) => {
+                let result = self.print_call(cx, &call);
+                self.send_to_pane(AiBus::print_reply(result));
+            }
+            Route::Settings(call) => {
+                let result = self.settings_call(cx, &call);
+                self.send_to_pane(AiBus::settings_reply(result));
+            }
+            Route::Confirm(to, msg) => {
+                if !self.voice_confirm(cx, &to, &msg) {
+                    self.ai_bus.handle_pane_confirm(cx, to, msg);
+                }
+            }
             Route::Local(client, msg) => self.on_local_frame(cx, client, msg),
             Route::Drop => {}
         }
@@ -3070,6 +3771,10 @@ impl App {
                         None => ToolResult::refused(&call.call_id, "headset_status: no system controls here".to_string()),
                     }
                 }
+                "prewarm_o3" => match crate::jit_cache::handle_prewarm_o3_tool(&call.args) {
+                    Ok(text) => ToolResult::ok(&call.call_id, text, "prewarm_o3"),
+                    Err(reason) => ToolResult::refused(&call.call_id, reason),
+                },
                 other => match self.test_desk_call(cx, other, &call.args) {
                     Some(Ok(text)) => ToolResult::ok(&call.call_id, text, other),
                     Some(Err(reason)) => ToolResult::refused(&call.call_id, reason),
@@ -3083,9 +3788,9 @@ impl App {
 
     /// The hosted app's PID, which can differ from its launch wrapper's PID.
     pub(crate) fn client_pid(id: ClientId, slot: &ClientSlot) -> Option<u32> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         let adopted = adopt::pid_of(id);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(not(target_os = "linux"), makepad_os))]
         let adopted = {
             let _ = id;
             None
@@ -3147,7 +3852,7 @@ impl App {
             children.extend(slot.child.take());
         }
         makepad_app_host::launch::end_asked_children(&mut children, makepad_app_host::launch::CLOSE_GRACE);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         if !leave {
             adopt::stop_app_scopes();
         }
@@ -3266,7 +3971,45 @@ impl App {
         }
         let manifest = AiBus::os_manifest(&self.registry_apps());
         self.pane_links.open_os(cx, manifest);
+        self.open_print_link(cx);
+        self.open_settings_link(cx);
         true
+    }
+
+    /// The `settings` service beside `os` on the in-process links.
+    fn open_settings_link(&mut self, cx: &mut Cx) {
+        if !self.pane_links.is_instance(SETTINGS_CLIENT) {
+            self.pane_links.open_instance(cx, SETTINGS_CLIENT, AiBus::settings_manifest());
+        }
+    }
+
+    /// The `print` service beside `os` on the in-process links.
+    fn open_print_link(&mut self, cx: &mut Cx) {
+        if !self.pane_links.is_instance(PRINT_CLIENT) {
+            self.pane_links.open_instance(cx, PRINT_CLIENT, AiBus::print_manifest());
+        }
+    }
+
+    /// A call of the `print` service, from the assistant.
+    fn print_call(&mut self, cx: &mut Cx, call: &ServiceCall) -> ToolResult {
+        let result = self.print.call(call, host::now());
+        self.print_changed(cx);
+        result
+    }
+
+    /// The queue changed: the tray, the flyout, Settings and, for a new
+    /// fault, a notification.
+    fn print_changed(&mut self, cx: &mut Cx) {
+        self.update_bar(cx);
+        let status = self.print.status();
+        let fault = self.print.badge().fault;
+        if let Some(mut p) = self.ui.widget(cx, ids!(shell_panel)).borrow_mut::<shell::panels::ShellPanel>() {
+            p.print_update(cx, status.jobs, fault);
+        }
+        self.push_os_settings();
+        if let Some(fault) = self.print.take_notice() {
+            self.notify(cx, "Printing", &fault);
+        }
     }
 
     /// What the in-process assistant asked through its links: the `os`
@@ -3276,8 +4019,17 @@ impl App {
         for call in self.pane_links.drain(cx) {
             match call {
                 PaneCall::Os(call) => {
-                    let result = self.answer_os_call(cx, &call);
-                    self.pane_links.reply_os(result);
+                    if let Some(result) = self.os_call(cx, &call, true) {
+                        self.pane_links.reply_os(result);
+                    }
+                }
+                PaneCall::Instance(PRINT_CLIENT, call) => {
+                    let result = self.print_call(cx, &call);
+                    self.pane_links.reply(PRINT_CLIENT, result);
+                }
+                PaneCall::Instance(SETTINGS_CLIENT, call) => {
+                    let result = self.settings_call(cx, &call);
+                    self.pane_links.reply(SETTINGS_CLIENT, result);
                 }
                 PaneCall::Instance(client, call) => {
                     let result = match self.module_host.execute(cx, client, &call) {
@@ -3482,9 +4234,61 @@ impl App {
                     }
                 }
             },
+            "prewarm_o3" => match crate::jit_cache::handle_prewarm_o3_tool(&call.args) {
+                Ok(text) => ToolResult::ok(id, text, "prewarm_o3"),
+                Err(reason) if !crate::jit_cache::prewarm_o3_available() => {
+                    ToolResult::unavailable(id, reason)
+                }
+                Err(reason) => ToolResult::refused(id, reason),
+            },
+            "state" => ToolResult::ok(id, self.os_state(cx), "desktop state"),
+            "arrange" => match self.os_arrange(cx, call) {
+                Ok(text) => ToolResult::ok(id, text, "arranged"),
+                Err(reason) => ToolResult::refused(id, reason),
+            },
+            "clipboard" => match self.os_clipboard(cx, call) {
+                Ok(text) => ToolResult::ok(id, text, "clipboard"),
+                Err(reason) => ToolResult::refused(id, reason),
+            },
+            "notify" => match AiBus::str_arg(call, "title") {
+                None => ToolResult::refused(id, "notify needs a `title`"),
+                Some(title) => {
+                    self.notify(cx, &title, &AiBus::str_arg(call, "body").unwrap_or_default());
+                    ToolResult::ok(id, "shown", "notified")
+                }
+            },
+            "handoff" => {
+                let app = AiBus::app_arg(call);
+                let path = AiBus::str_arg(call, "path");
+                let text = AiBus::str_arg(call, "text");
+                match (app.filter(|app| clients::find_app(app).is_some()), path, text) {
+                    (None, ..) => ToolResult::refused(id, "handoff needs an `app` id from os.list"),
+                    (Some(app), Some(path), _) => {
+                        let req = WmRequest::Open { app: Some(app.clone()), path: path.clone() };
+                        match preview::OpenRequest::from_request(&req) {
+                            Some(open) => {
+                                self.open_request(cx, open);
+                                ToolResult::ok(id, format!("opening {path} in {app}"), "handed off")
+                            }
+                            None => ToolResult::refused(id, format!("{app} cannot open {path}")),
+                        }
+                    }
+                    (Some(app), None, Some(text)) => {
+                        self.set_clipboard(cx, &text);
+                        match self.client_for_app(&app) {
+                            Some(client) => self.activate_client(cx, client),
+                            None => {
+                                self.launch_app(cx, &app);
+                            }
+                        }
+                        ToolResult::ok(id, format!("the text is on the clipboard and {app} is coming up; it was not typed into it"), "handed off")
+                    }
+                    _ => ToolResult::refused(id, "handoff needs `path` or `text`"),
+                }
+            }
             other => ToolResult::refused(
                 id,
-                format!("os has no tool `{other}`; it has list, launch, run, focus, maximize, close, open"),
+                format!("os has no tool `{other}`; it has list, launch, run, focus, maximize, close, open, state, arrange, handoff, clipboard, notify, ui_inspect, ui_act, prewarm_o3"),
             ),
         };
         result.bound();
@@ -3496,7 +4300,7 @@ impl App {
     // --------------------------------------------------------------
 
     fn drain_hub(&mut self, cx: &mut Cx) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         self.drain_adoptions(cx);
         let Some(hub) = self.hub.as_ref() else {
             return;
@@ -3554,6 +4358,7 @@ impl App {
                         .find(|(_, s)| s.socket == Some(socket))
                         .map(|(id, _)| *id);
                     if let Some(client) = client {
+                        run_view::release_client_pointer(cx, client);
                         let mut adopted = false;
                         if let Some(slot) = self.state_mut().clients.get_mut(&client) {
                             #[cfg(not(target_arch = "wasm32"))]
@@ -3939,6 +4744,15 @@ impl App {
                     }
                 }
             }
+            AppToStudio::PointerLock { window_id, locked } => {
+                let tile = self.client_windows.route(client, window_id);
+                let apply = |cx: &mut Cx, view: &mut MpRunView| view.request_pointer_lock(cx, client, window_id, locked);
+                if self.ai_bus.is_pane(tile) {
+                    self.with_pane_run_view(cx, apply);
+                } else if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() {
+                    desk.with_run_view(cx, tile, apply);
+                }
+            }
             AppToStudio::SetCursor(cursor) => {
                 if self.ai_bus.is_pane(client) {
                     self.with_pane_run_view(cx, |cx, v| v.set_remote_cursor(cx, cursor.into()));
@@ -3951,6 +4765,9 @@ impl App {
                 // reply must not replace the cursor of a WM grab or menu.
                 if self.drag.is_some() {
                     self.apply_drag_cursor(cx);
+                } else if let Some(cursor) = self.ui.widget(cx, ids!(desktop_shelf)).borrow::<desktop::DesktopShelf>()
+                    .and_then(|s| s.grab.as_ref().map(desktop::DockGrab::cursor)) {
+                    cx.set_cursor(cursor);
                 } else if let Some(drag) = self.div_drag.as_ref() {
                     let axis = drag.hit.axis;
                     self.apply_divider_cursor(cx, Some(axis));
@@ -4006,6 +4823,7 @@ impl App {
                 let flavours = self.clip_flavours.take().filter(|(from, _)| *from == client).map(|(_, f)| f);
                 cx.copy_to_clipboard_flavours(ClipboardWrite::with_hosted(text.clone(), flavours));
                 self.desk_link.clipboard_changed(&text);
+                self.note_clipboard(&text);
                 // the Wayland clients (a browser) paste it too
                 wayland_host::send(wayland_host::ViewCmd::Selection { primary: false, text });
             }
@@ -4071,6 +4889,10 @@ impl App {
                 self.send_relays(answers);
             }
             AppToStudio::Custom(json) => {
+                if let Some(reply) = crate::jit_cache::handle_prewarm_o3_ipc(&json) {
+                    self.send_custom(client, crate::jit_cache::format_prewarm_ipc_reply(reply));
+                    return;
+                }
                 if let Some(flavours) = makepad_hal::window_controls::HostedClipboard::parse(&json) {
                     self.clip_flavours = Some((client, flavours));
                     return;
@@ -4167,27 +4989,6 @@ impl App {
                     }
                     return;
                 }
-                // The app's compact forms, declared at connect (spacewarp/compact.rs).
-                if let Some(declared) = makepad_platform::ime::HostedCompactForms::parse(&json) {
-                    if let Some(mut d) = self.desk(cx).borrow_mut::<WmDesk>() {
-                        d.warp.compact.declare(client, declared.forms);
-                    }
-                    return;
-                }
-                if let Some(answer) = makepad_platform::ime::HostedCompact::parse(&json) {
-                    let undo = self.desk(cx).borrow_mut::<WmDesk>().and_then(|mut d| d.warp.compact.answer(client, answer.form, host::now()));
-                    if let Some(undo) = undo {
-                        if let Some(mut d) = self.desk(cx).borrow_mut::<WmDesk>() {
-                            d.with_run_view(cx, client, |cx, v| v.send_parked(cx, &undo));
-                        }
-                    }
-                    // The slot is the compact window's size now: pack the zone again.
-                    if let Some(screen) = self.state_mut().screens.screen_of(client) {
-                        self.warp_settle(cx, screen, None);
-                    }
-                    self.redraw_all(cx);
-                    return;
-                }
                 if let Some(back) = makepad_platform::ime::HostedBack::parse(&json) {
                     if back.handled == Some(false) && self.state_mut().phone.client == Some(client) {
                         self.state_mut().phone.navigate(mobile::PhoneScreen::Home);
@@ -4235,6 +5036,13 @@ impl App {
     // Theme / background
     // --------------------------------------------------------------
 
+    fn refresh_shell_theme(&self, cx: &mut Cx, style: DesktopStyle, dark: bool, source: &str) {
+        let mut overlays = [ids!(shell_bar), ids!(desktop_shelf), ids!(shell_panel), ids!(shell_menu),
+            ids!(shell_osd), ids!(shell_notes), ids!(file_picker)]
+            .map(|path| self.ui.widget(cx, path));
+        cx.with_vm(|vm| apply_shell_theme(vm, style, dark, source, &mut overlays));
+    }
+
     fn set_theme(&mut self, cx: &mut Cx, name: &str) {
         let state = self.state_mut();
         state.theme_name = name.to_string();
@@ -4246,20 +5054,21 @@ impl App {
             state.accent = rgb;
         }
         state.borders = desk::BorderTheme::from_theme_source(&source);
-        if let Some(skin) = skins::Skin::from_theme_source(&source).filter(|_| skins::Skin::from_env().is_none()) {
-            state.skin = skin;
-        }
         // The desk theme choice outlives this run (a state file natively,
         // the desk's storage on the web). Apps keep the system stylesheet.
         host::persist_theme_choice(cx, name);
+        self.record_os_setting(OsSettingsCommand::SetOmarchyTheme(name.to_string()));
+        // another theme's picture does not stay behind a new one
+        if matches!(&self.os_settings.settings.wallpaper.source, WallpaperSource::Image(path) if std::path::Path::new(path).starts_with(theme::themes_dir())) {
+            self.record_os_setting(OsSettingsCommand::SetWallpaperSource(WallpaperSource::Theme));
+        }
         let style = self.state_mut().style.target;
         if style == desktop::DesktopStyle::Omarchy {
+            self.refresh_shell_theme(cx, style, false, &source);
             let dark = desktop_app::browser_appearance(style, false, &source);
             self.refresh_warm_browser_appearance(cx, dark);
         }
-        // Chrome DSL colors refresh fully on restart; borders, terminal
-        // palette and backgrounds apply immediately.
-        self.apply_background(cx, 0);
+        self.apply_background(cx);
         self.update_bar(cx);
         self.redraw_all(cx);
     }
@@ -4292,7 +5101,55 @@ impl App {
         }
     }
 
+    /// Finds the desktop's pictures, before the first background goes up.
+    fn find_pictures(&mut self, cx: &mut Cx) {
+        use makepad_widgets::makepad_platform::script::res::crate_resource_abs_path;
+        self.pictures = backdrop::pictures::Pictures {
+            folder: ai_wallpaper::pictures_dir(),
+            shipped: cx.with_vm(|vm| crate_resource_abs_path(vm, backdrop::pictures::RESOURCES))
+                .map(PathBuf::from)
+                .filter(|d| d.is_dir())
+                .or_else(|| clients::repo_root().map(|r| r.join("apps/wm/resources/wallpapers")).filter(|d| d.is_dir())),
+        };
+        self.tell_missing_pictures();
+    }
+
+    fn tell_missing_pictures(&mut self) {
+        self.ai_wallpaper.status.shipped =
+            self.pictures.missing().into_iter().map(|path| path.to_string_lossy().into_owned()).collect();
+    }
+
+    /// Copies the shipped pictures the person's folder lacks, on a worker.
+    fn seed_pictures(&mut self, cx: &mut Cx) {
+        if self.ai_wallpaper.status.shipped.is_empty() {
+            return;
+        }
+        let pictures = self.pictures.clone();
+        match cx.task_pool().submit(Class::Background, move || {
+            let seeded = pictures.seed();
+            SignalToUI::set_ui_signal();
+            seeded
+        }) {
+            Ok(task) => self.seed_task = Some(task),
+            Err(error) => log!("wm: could not queue the copy of the shipped wallpapers: {error}"),
+        }
+    }
+
+    fn poll_seeded_pictures(&mut self) {
+        let Some(seeded) = self.seed_task.as_mut().and_then(TaskHandle::try_take) else { return };
+        self.seed_task = None;
+        match seeded {
+            Ok(Ok(())) => {}
+            // they are still shown from where they ship
+            Ok(Err(error)) => log!("wm: the shipped wallpapers were not copied: {error}"),
+            Err(error) => log!("wm: the copy of the shipped wallpapers failed: {error}"),
+        }
+        self.tell_missing_pictures();
+        self.push_os_settings();
+    }
+
     fn poll_backgrounds(&mut self, cx: &mut Cx) {
+        self.poll_seeded_pictures();
         let Some(task) = self.background_task.as_mut() else {
             return;
         };
@@ -4302,40 +5159,55 @@ impl App {
         self.background_task = None;
         self.backgrounds_pending = false;
         match result {
-            Ok(count) if count > 0 => self.apply_background(cx, 0),
+            Ok(count) if count > 0 => self.apply_background(cx),
             Ok(_) => {}
             Err(error) => log!("wm: wallpaper fetch task failed: {error}"),
         }
     }
 
-    /// SUPER+CTRL+SPACE — the theme's next wallpaper.
-    fn next_background(&mut self, cx: &mut Cx) {
-        self.background_index += 1;
-        let idx = self.background_index;
-        self.apply_background(cx, idx);
+    /// The picture `WallpaperSource::Theme` shows on the desktop as it looks now.
+    fn theme_picture(&mut self) -> Option<PathBuf> {
+        let state = self.state_mut();
+        let (style, dark, name) = (state.style.target, state.style.dark, state.theme_name.clone());
+        if style.mobile() {
+            return None;
+        }
+        let omarchy = style == DesktopStyle::Omarchy;
+        let source = if omarchy { theme::load_theme_source(&name) } else { String::new() };
+        let dark = desktop_app::browser_appearance(style, dark, &source);
+        theme_picture(omarchy, theme::theme_backgrounds(&name), self.pictures.own(dark))
     }
 
-    fn apply_background(&mut self, cx: &mut Cx, index: usize) {
-        let name = self.state_mut().theme_name.clone();
-        let mut choices = backdrop::choices(theme::theme_backgrounds(&name));
-        let classic = self.state_mut().warp.classic();
-        // A flat desktop has the theme's own background, not the procedural ones.
-        if classic {
-            choices.retain(|c| !matches!(c, backdrop::Choice::Procedural(_)));
+    /// SUPER+CTRL+SPACE — the next wallpaper.
+    fn next_background(&mut self, cx: &mut Cx) {
+        let backgrounds = theme::theme_backgrounds(&self.state_mut().theme_name);
+        let omarchy = self.state_mut().style.target == DesktopStyle::Omarchy;
+        let cycle = wallpaper_cycle(self.pictures.all(), backgrounds, omarchy);
+        let theme = self.theme_picture();
+        let next = wallpaper_after(&cycle, &self.os_settings.settings.wallpaper.source, theme.as_deref());
+        self.background_cycled = true;
+        if !self.apply_os_settings_command(cx, OsSettingsCommand::SetWallpaperSource(next)) {
+            self.apply_background(cx);
         }
-        // MAKEPAD_WM_BACKDROP names the procedural background to start on;
-        // the warp desktop's own is the warp grid.
-        // No procedural layer on the phone: its desk paints its own wallpaper over the whole
-        // screen (mobile_surface.rs draw_wallpaper, opaque), so the layer under it is never seen,
-        // and on an Adreno 610 the warp grid alone was 44 ms of GPU a frame (13 fps; 28 without).
-        // MAKEPAD_WM_BACKDROP=plain asks for the same anywhere; a named kind still overrides.
-        let mobile = self.state_mut().style.target.mobile();
-        let plain = mobile || std::env::var("MAKEPAD_WM_BACKDROP").is_ok_and(|n| n == "plain");
-        let choice = backdrop::env_kind()
-            .filter(|_| index == 0)
-            .or_else(|| (index == 0 && !classic && !plain).then_some(backdrop::Kind::WarpGrid))
-            .map(backdrop::Choice::Procedural)
-            .unwrap_or_else(|| if plain && index == 0 { backdrop::Choice::Plain } else { choices[index % choices.len()].clone() });
+    }
+
+    fn apply_background(&mut self, cx: &mut Cx) {
+        let style = self.state_mut().style.target;
+        let theme = self.theme_picture();
+        let told = theme.as_ref().map_or(String::new(), |path| path.to_string_lossy().into_owned());
+        if self.ai_wallpaper.status.theme_picture != told {
+            self.ai_wallpaper.status.theme_picture = told;
+            self.push_os_settings();
+        }
+        let env = if self.background_cycled { None } else { std::env::var("MAKEPAD_WM_BACKDROP").ok() };
+        // The phone paints its own opaque wallpaper.
+        let choice = if let Some(kind) = env.as_deref().and_then(backdrop::Kind::from_name) {
+            backdrop::Choice::Procedural(kind)
+        } else if style.mobile() || env.as_deref() == Some("plain") {
+            backdrop::Choice::Plain
+        } else {
+            wallpaper_choice(&self.os_settings.settings.wallpaper.source, theme)
+        };
         let kind = match &choice {
             backdrop::Choice::Procedural(kind) => Some(*kind),
             _ => None,
@@ -4355,24 +5227,96 @@ impl App {
         self.state_mut().backdrop.kind = kind;
         // A procedural background replaces the gradient and the picture.
         self.ui.widget(cx, ids!(bg_fill)).set_visible(cx, kind.is_none());
-        let image = self.ui.widget(cx, ids!(bg_image));
-        match choice {
-            backdrop::Choice::Image(path) => {
-                let image_ref = self.ui.image(cx, ids!(bg_image));
-                if image_ref.load_image_file_by_path_async(cx, &path).is_ok() {
-                    image.set_visible(cx, true);
-                }
-            }
-            _ => image.set_visible(cx, false),
+        self.show_wallpaper(cx, match choice {
+            backdrop::Choice::Image(path) => Some(path),
+            _ => None,
+        });
+        self.redraw_all(cx);
+    }
+
+    /// Puts the picture at `path` on the desk (`None`: no picture), fading
+    /// it in over the one there unless motion is reduced.
+    fn show_wallpaper(&mut self, cx: &mut Cx, path: Option<std::path::PathBuf>) {
+        let image = self.ui.image(cx, ids!(bg_image));
+        let visible = |app: &Self, cx: &mut Cx, on: bool| app.ui.widget(cx, ids!(bg_image)).set_visible(cx, on);
+        let Some(path) = path else {
+            self.end_wallpaper_fade(cx);
+            self.wallpaper_path = None;
+            visible(self, cx, false);
+            return;
+        };
+        if self.wallpaper_path.as_ref() == Some(&path) {
+            visible(self, cx, true);
+            return;
+        }
+        self.end_wallpaper_fade(cx);
+        let reduce_motion = self.state_mut().accessibility.reduce_motion;
+        let old = self.wallpaper_path.take().filter(|_| !reduce_motion);
+        let previous = self.ui.image(cx, ids!(bg_image_prev));
+        let fading = old.is_some_and(|old| previous.load_image_file_in_background(cx, &old).is_ok());
+        if fading {
+            self.ui.widget(cx, ids!(bg_image_prev)).set_visible(cx, true);
+            // empty until the new picture has decoded, which starts the fade
+            image.set_texture(cx, None);
+        }
+        if let Err(e) = image.load_image_file_in_background(cx, &path) {
+            log!("wm: wallpaper {} not shown: {e}", path.display());
+            self.end_wallpaper_fade(cx);
+            visible(self, cx, false);
+            return;
+        }
+        self.wallpaper_path = Some(path);
+        visible(self, cx, true);
+        if fading {
+            set_image_opacity(cx, &image, 0.0);
+            self.wallpaper_fade = Some(WallpaperFade::default());
+            self.wallpaper_frame = cx.new_next_frame();
+        }
+    }
+
+    fn step_wallpaper_fade(&mut self, cx: &mut Cx, time: f64) {
+        let Some(mut fade) = self.wallpaper_fade else { return };
+        let image = self.ui.image(cx, ids!(bg_image));
+        let asked = *fade.asked.get_or_insert(time);
+        // A picture that never decodes must not hold the old one up for ever.
+        if fade.began.is_none() && (image.has_texture() || time - asked > 10.0) {
+            fade.began = Some(time);
+        }
+        let t = fade.began.map_or(0.0, |began| (time - began) / WALLPAPER_FADE);
+        if t >= 1.0 {
+            self.end_wallpaper_fade(cx);
+        } else {
+            set_image_opacity(cx, &image, t as f32);
+            self.wallpaper_fade = Some(fade);
+            self.wallpaper_frame = cx.new_next_frame();
         }
         self.redraw_all(cx);
     }
 
+    fn end_wallpaper_fade(&mut self, cx: &mut Cx) {
+        self.wallpaper_fade = None;
+        set_image_opacity(cx, &self.ui.image(cx, ids!(bg_image)), 1.0);
+        self.ui.widget(cx, ids!(bg_image_prev)).set_visible(cx, false);
+        self.ui.image(cx, ids!(bg_image_prev)).set_texture(cx, None);
+    }
+
+    /// The shell menu is modal, so the bar and the dock never see the pointer
+    /// leave them while it is up: drop their hover (and its tooltip) as it
+    /// opens or closes. The bar keeps the title whose menu is opening.
+    fn clear_shelf_hover(&mut self, cx: &mut Cx, keep_bar: bool) {
+        if !keep_bar {
+            if let Some(bar) = self.ui.widget(cx, ids!(shell_bar)).borrow_mut::<shell::bar::ShellBar>().as_mut() {
+                bar.clear_hover(cx);
+            }
+        }
+        if let Some(shelf) = self.ui.widget(cx, ids!(desktop_shelf)).borrow_mut::<desktop::DesktopShelf>().as_mut() {
+            shelf.clear_hover(cx);
+        }
+    }
+
     fn open_shell_menu(&mut self, cx: &mut Cx, path: &str, skin: MenuSkin) {
         cx.set_cursor(MouseCursor::Default);
-        let path = if path.is_empty() && self.state_mut().style.target == desktop::DesktopStyle::NextStep {
-            "workspace"
-        } else { path };
+        self.clear_shelf_hover(cx, path.starts_with("menubar"));
         self.menu_screen = self.state_mut().screens.active;
         let menu = self.ui.widget(cx, ids!(shell_menu));
         {
@@ -4389,6 +5333,7 @@ impl App {
 
     /// The dock's "more" slot: a menu of the apps drawn after its first `shown`.
     fn open_dock_overflow(&mut self, cx: &mut Cx, shown: usize) {
+        self.clear_shelf_hover(cx, false);
         let rest: Vec<_> = desktop::dock_items(self.state_mut()).into_iter().skip(shown).collect();
         cx.set_cursor(MouseCursor::Default);
         self.menu_screen = self.state_mut().screens.active;
@@ -4404,6 +5349,7 @@ impl App {
 
     fn close_shell_menu(&mut self, cx: &mut Cx) {
         log!("wm: shell menu closed");
+        self.clear_shelf_hover(cx, false);
         let menu = self.ui.widget(cx, ids!(shell_menu));
         {
             let mut borrowed = menu.borrow_mut::<ShellMenu>();
@@ -4426,7 +5372,9 @@ impl App {
             let mut borrowed = menu.borrow_mut::<ShellMenu>();
             if let Some(m) = borrowed.as_mut() {
                 if m.is_open() {
-                    consumed = m.key(cx, e);
+                    // Anchored command menus have no search field.
+                    consumed = (m.model.path == "menubar" && e.key_code.to_char(e.modifiers.shift).is_some_and(|c| !c.is_control()))
+                        || m.key(cx, e);
                 }
             }
         }
@@ -4473,15 +5421,23 @@ impl App {
     /// SUPER+scroll workspace cycling for no reason.
     fn shell_panel_pointer(&mut self, cx: &mut Cx, event: &Event) -> bool {
         let panel = self.ui.widget(cx, ids!(shell_panel));
-        #[cfg(target_os = "linux")]
         if let Event::MouseDown(e) = event {
-            let bar = self.ui.widget(cx, ids!(shell_bar));
-            let module = bar.borrow::<shell::bar::ShellBar>().and_then(|bar| bar.module_at(e.abs));
-            if module.and_then(shell::panels::PanelKind::for_module).is_some() {
-                // Route only to the bar. The panel must not also close on
-                // this outside click before the queued bar action toggles it.
-                bar.handle_event(cx, event, &mut Scope::empty());
-                return true;
+            // A second press toggles the same panel. Deliver it once, before
+            // the modal panel can treat it as an outside click.
+            if self.shell_bar_visible(cx) {
+                let bar = self.ui.widget(cx, ids!(shell_bar));
+                let module = bar.borrow::<shell::bar::ShellBar>().and_then(|b| b.module_at(e.abs));
+                if module.and_then(shell::panels::PanelKind::for_module).is_some() || module == Some(BarModule::ControlCenter) {
+                    bar.handle_event(cx, event, &mut Scope::empty());
+                    return true;
+                }
+            } else if let Some(state) = self.state.as_ref().filter(|s| matches!(s.style.target, DesktopStyle::Windows | DesktopStyle::Windows2000)) {
+                let shelf = self.ui.widget(cx, ids!(desktop_shelf));
+                let hit = shelf.borrow::<desktop::DesktopShelf>().and_then(|s| s.hit(e.abs));
+                if let Some(desktop::ShelfHit::Module(module)) = hit {
+                    cx.widget_action(shelf.widget_uid(), shell::bar::press_action(state.screens.main, module, e.button));
+                    return true;
+                }
             }
         }
         if let Event::Scroll(e) = event {
@@ -4509,6 +5465,26 @@ impl App {
     /// `apps.<id>` and `style.theme[.import].<name>` from the providers.
     fn shell_menu_activate(&mut self, cx: &mut Cx, target: &str) {
         log!("wm: shell menu activate {target}");
+        if let Some(command) = target.strip_prefix("menubar.") {
+            return self.menu_bar_command(cx, command);
+        }
+        if let Some((app, change)) = self.state_mut().style.dock.menu_change(target) {
+            self.close_shell_menu(cx);
+            self.edit_dock(cx, app, change);
+            return;
+        }
+        if let Some(app) = target.strip_prefix("window-menu.new:") {
+            self.close_shell_menu(cx);
+            self.open_app_with_policy(cx, app, false, None, &[], Some(LaunchPolicy::AlwaysNew));
+            return;
+        }
+        if let Some(clients) = target.strip_prefix("window-menu.hide:") {
+            self.close_shell_menu(cx);
+            for client in clients.split(',').filter_map(|id| id.parse::<ClientId>().ok()) {
+                if self.state_mut().clients.contains_key(&client) { self.minimize_desktop(cx, client); }
+            }
+            return;
+        }
         if let Some(clients) = target.strip_prefix("window-menu.close:") {
             let clients: Vec<ClientId> = clients.split(',').filter_map(|id| id.parse().ok()).collect();
             self.close_shell_menu(cx);
@@ -4524,7 +5500,7 @@ impl App {
         }
         if target=="start.documents" {self.launch_app(cx,"files");return;}
         if target=="start.power" {let seg=self.active_bar_segment();self.toggle_shell_panel(cx,seg,BarModule::Power);return;}
-        if target=="start.settings" || target=="system.settings" { self.close_shell_menu(cx); self.toggle_settings_panel(cx); return; }
+        if target=="start.settings" || target=="system.settings" { self.open_settings(cx, None); return; }
         if let Some(name) = target.strip_prefix("desktop.") {
             if let Some(entry) = desktop_style::find(name) {
                 // The appearance toggle owns dark or light; a style pick
@@ -4563,6 +5539,16 @@ impl App {
             return;
         }
         match target {
+            #[cfg(makepad_os)]
+            "system.reboot.cancel" => self.close_shell_menu(cx),
+            #[cfg(makepad_os)]
+            "system.reboot.confirm" => {
+                self.close_shell_menu(cx);
+                let result = shell::menu::restart_to_startup_disk(true);
+                if result != 0 {
+                    self.notify(cx, "Restart unavailable", &format!("The system declined the restart ({result})."));
+                }
+            }
             "desktop.window-maximise" | "desktop.window-fullscreen" | "desktop.window-restore" => {
                 self.close_shell_menu(cx);
                 if let Some(c) = self.state_mut().layout().focused_client() {
@@ -4577,21 +5563,12 @@ impl App {
                     }
                 }
             }
-            "desktop.warp-shelves" => {
-                let mode = if self.state_mut().warp.mode == spacewarp::Mode::Warp { spacewarp::Mode::Classic } else { spacewarp::Mode::Warp };
-                self.set_desktop_mode(cx, mode);
-            }
-            "desktop.autohide-left-shelf" | "desktop.autohide-right-shelf" => {
-                self.close_shell_menu(cx);
-                let side = (target == "desktop.autohide-right-shelf") as usize;
-                let on = !self.state_mut().shelf_autohide.enabled(side);
-                self.set_shelf_autohide(cx, side, on);
-            }
             "desktop.tap-to-click" => {
                 self.close_shell_menu(cx);
                 let on = !host::load_tap_to_click();
                 host::persist_tap_to_click(on);
                 host::apply_tap_to_click(on);
+                self.record_os_setting(OsSettingsCommand::SetTapToClick(on));
             }
             "desktop.autohide-dock" => {
                 self.close_shell_menu(cx);
@@ -4625,11 +5602,17 @@ impl App {
         }
     }
 
+    /// A hidden bar retains its last draw hits until the next visible draw.
+    fn shell_bar_visible(&self, cx: &mut Cx) -> bool {
+        self.state.as_ref().is_some_and(|s| s.style.target.has_top_bar())
+            && self.ui.widget(cx, ids!(bar)).visible()
+    }
+
     /// True where the shell bar has a clickable module under the point:
     /// those points answer Client to the drag query so the press reaches
     /// the widget instead of moving the OS window.
     fn shell_bar_claims(&self, cx: &mut Cx, p: Vec2d) -> bool {
-        if self.state.as_ref().is_some_and(|state| state.style.target.mobile()) {
+        if !self.shell_bar_visible(cx) {
             return false;
         }
         let bar = self.ui.widget(cx, ids!(shell_bar));
@@ -4656,28 +5639,163 @@ impl App {
         borrowed.as_ref().is_some_and(|b| b.covers(p))
     }
 
-    /// The bar floats over the scene (per-screen segments) and painted
-    /// `p`: the desk below does not own that point.
-    fn bar_floats_over(&self, cx: &mut Cx, p: Vec2d) -> bool {
-        self.bar_placed.is_some_and(|placed| placed.strip.is_none()) && self.bar_covers(cx, p)
+    /// "System Settings…" everywhere (the menus, the dock, Control Center,
+    /// Super+Comma, the assistant, an app's `SettingsOpen`): opens or
+    /// focuses the one System Settings window, a module of this process on
+    /// every platform, on `pane` when given.
+    fn open_settings(&mut self, cx: &mut Cx, pane: Option<&str>) {
+        self.close_shell_menu(cx);
+        self.close_shell_panel(cx);
+        self.open_app(cx, SETTINGS_APP, false, None, &[]);
+        if let (Some(pane), Some(client)) = (pane, self.running_client(SETTINGS_APP)) {
+            self.send_wm_event(client, WmEvent::Open { path: format!("pane:{pane}") });
+        }
+        self.update_bar(cx);
+    }
+
+    fn on_ai_wallpaper_action(&mut self, cx: &mut Cx, action: AiAction) {
+        match action {
+            AiAction::Refresh => self.ai_wallpaper.probe(cx, &self.os_settings.settings),
+            AiAction::Generate => self.generate_wallpaper(cx, false),
+            AiAction::Cancel => self.ai_wallpaper.cancel(cx),
+            AiAction::Favorite { path, on } => self.ai_wallpaper.favorite(cx, path, on),
+            AiAction::Delete { path } => self.ai_wallpaper.delete(cx, path),
+        }
+        self.push_os_settings();
+    }
+
+    fn generate_wallpaper(&mut self, cx: &mut Cx, scheduled: bool) {
+        let area = self.desk_area(cx);
+        let dpi = if self.dpi_factor > 0.0 { self.dpi_factor } else { 1.0 };
+        let size = self.ui.window(cx, ids!(main_window)).get_inner_size(cx);
+        let size = if size.x > 0.0 && size.y > 0.0 { size } else { dvec2(area.w, area.h) };
+        let display = ai_wallpaper::Display { width: size.x * dpi, height: size.y * dpi, dark: self.state_mut().style.dark };
+        self.ai_wallpaper.generate(cx, &self.os_settings.settings, &display, scheduled);
+    }
+
+    fn drain_ai_wallpaper(&mut self, cx: &mut Cx) {
+        let events = self.ai_wallpaper.take_events();
+        if events.is_empty() {
+            return;
+        }
+        let now = host::wall_now().max(0.0) as u64;
+        let mut push = false;
+        for event in events {
+            let effect = self.ai_wallpaper.on_event(event, now);
+            push |= effect.push;
+            if let Some(path) = effect.apply {
+                let mut wallpaper = self.os_settings.settings.wallpaper.clone();
+                wallpaper.source = WallpaperSource::AiGenerated(path.clone());
+                wallpaper.ai.last_generated_path = path;
+                wallpaper.ai.last_generated_unix = now;
+                let patch = OsSettingsPatch { wallpaper: Some(wallpaper), ..Default::default() };
+                self.apply_os_settings_command(cx, OsSettingsCommand::Patch(patch));
+            }
+        }
+        // a picture in use that was deleted leaves the desktop
+        if matches!(&self.os_settings.settings.wallpaper.source, WallpaperSource::AiGenerated(path) if !std::path::Path::new(path).is_file()) {
+            self.apply_background(cx);
+        }
+        if self.ai_wallpaper.status.state != AiState::Generating {
+            self.ai_wallpaper.arm(cx, &self.os_settings.settings.wallpaper.ai);
+        }
+        if push {
+            self.push_os_settings();
+        }
+    }
+
+    fn wallpaper_timer_fired(&mut self, cx: &mut Cx) {
+        let battery = self.bar_sample.battery.map(|b| (b.percent.min(100) as u8, b.charging));
+        let fullscreen = self.state.as_ref().is_some_and(|s| s.screens.main_fullscreen());
+        if self.ai_wallpaper.fired(ai_wallpaper::should_defer(battery, fullscreen)) {
+            self.generate_wallpaper(cx, true);
+        }
+        if self.ai_wallpaper.status.state != AiState::Generating {
+            self.ai_wallpaper.arm(cx, &self.os_settings.settings.wallpaper.ai);
+        }
+    }
+
+    /// What a settings window changed that `enact_os_settings` leaves alone.
+    fn after_settings_applied(&mut self, cx: &mut Cx, before: &OsSettings) {
+        let now = &self.os_settings.settings;
+        let size = now.desktop_dock.dock_icon_size;
+        let dock_changed = size != before.desktop_dock.dock_icon_size;
+        let schedule_changed = now.wallpaper.ai.schedule != before.wallpaper.ai.schedule;
+        let hubs_changed = now.privacy_ai != before.privacy_ai;
+        if schedule_changed {
+            self.ai_wallpaper.arm(cx, &self.os_settings.settings.wallpaper.ai);
+        }
+        if hubs_changed {
+            self.ai_wallpaper.probe(cx, &self.os_settings.settings);
+        }
+        if dock_changed {
+            let state = self.state_mut();
+            std::sync::Arc::make_mut(&mut state.style.dock).dock_icon_size = (size as f64).clamp(32.0, 72.0);
+            let reserve = state.shelf_reserve();
+            for screen in &mut state.screens.screens {
+                screen.layout.desktop.shelf_reserve = reserve;
+            }
+            let document = state.style.dock.serialize_json();
+            cx.storage(host::STORAGE).set(cx, dock_layout::DOCK_KEY, document.into_bytes());
+        }
+        self.sync_wallpaper_look(cx);
+        self.redraw_all(cx);
+    }
+
+    /// Puts the wallpaper's fit and dimming on its layer when they changed.
+    fn sync_wallpaper_look(&mut self, cx: &mut Cx) {
+        let Some(state) = self.state.as_ref() else { return };
+        let wallpaper = &self.os_settings.settings.wallpaper;
+        let look = (wallpaper.fit, wallpaper.dim_in_dark_mode && state.style.dark);
+        if self.wallpaper_look == Some(look) {
+            return;
+        }
+        self.wallpaper_look = Some(look);
+        let fit = match look.0 {
+            WallpaperFit::Fill => ImageFit::CropToFill,
+            WallpaperFit::Fit => ImageFit::Smallest,
+            WallpaperFit::Center => ImageFit::Size,
+        };
+        for id in [ids!(bg_image), ids!(bg_image_prev)] {
+            if let Some(mut image) = self.ui.image(cx, id).borrow_mut() {
+                image.set_fit(cx, fit);
+            }
+        }
+        self.ui.widget(cx, ids!(wallpaper_dim)).set_visible(cx, look.1);
+        self.redraw_scene_content(cx);
+    }
+
+    fn bar_module_rect(&self, cx: &mut Cx, seg: usize, module: BarModule) -> Option<Rect> {
+        let state = self.state.as_ref()?;
+        if matches!(state.style.target, DesktopStyle::Windows | DesktopStyle::Windows2000) {
+            if !desktop::dock_shown(state) { return None; }
+            return self.ui.widget(cx, ids!(desktop_shelf)).borrow::<desktop::DesktopShelf>()
+                .and_then(|shelf| shelf.anchor(&desktop::ShelfHit::Module(module)));
+        }
+        if !self.shell_bar_visible(cx) { return None; }
+        self.ui.widget(cx, ids!(shell_bar)).borrow::<shell::bar::ShellBar>()
+            .and_then(|bar| bar.module_rect(seg, module))
     }
 
     /// Toggle a bar module's flyout, anchored to the module itself.
     /// `seg` is the bar segment it was pressed in, so the flyout opens on
     /// that screen; pressed on another segment while its flyout is up, it
     /// moves there.
-    fn toggle_settings_panel(&mut self, cx: &mut Cx) {
-        let panel = self.ui.widget(cx, ids!(shell_panel));
-        if let Some(mut p) = panel.borrow_mut::<shell::panels::ShellPanel>() {
-            p.toggle(cx, shell::panels::PanelKind::Settings, Rect::default());
-            self.shell_panel_open = p.open.map(|k| k.module());
-        }
-        self.update_bar(cx);
-    }
-
     fn toggle_shell_panel(&mut self, cx: &mut Cx, seg: usize, module: BarModule) {
-        let Some(kind) = shell::panels::PanelKind::for_module(module) else {
-            return;
+        let target = self.state.as_ref().map(|s| s.style.target);
+        let kind = match module {
+            BarModule::ControlCenter => {
+                let tray = self.bar_module_rect(cx, seg, BarModule::ControlCenter).unwrap_or_default();
+                let Some(kind) = shell::panels::PanelKind::control_center(target, tray) else {
+                    self.open_settings(cx, None);
+                    return;
+                };
+                kind
+            }
+            _ => {
+                let Some(kind) = shell::panels::PanelKind::for_module(module) else { return };
+                kind
+            }
         };
         // A tray's flyout is its app's menu, as the app last set it.
         if let shell::panels::PanelKind::Tray(i) = kind {
@@ -4686,14 +5804,15 @@ impl App {
                 p.data.tray_menu = menu;
             }
         }
-        let anchor = {
-            let bar = self.ui.widget(cx, ids!(shell_bar));
-            let borrowed = bar.borrow::<shell::bar::ShellBar>();
-            borrowed
-                .as_ref()
-                .and_then(|b| b.module_rect(seg, module))
-                .unwrap_or_default()
-        };
+        // A page the bar keeps no item for opens under the Control Center.
+        let anchor = self.bar_module_rect(cx, seg, module)
+            .or_else(|| self.bar_module_rect(cx, seg, BarModule::ControlCenter))
+            .unwrap_or_default();
+        if kind == shell::panels::PanelKind::ControlCenter {
+            self.sync_control_center(cx);
+            // the desk takes its backdrop for the card
+            self.redraw_all(cx);
+        }
         let open_seg = self.shell_panel_segment;
         self.shell_panel_segment = seg;
         let panel = self.ui.widget(cx, ids!(shell_panel));
@@ -4709,11 +5828,16 @@ impl App {
                     p.toggle(cx, kind, anchor);
                     opened_network = p.open == Some(shell::panels::PanelKind::Network);
                 }
-                self.shell_panel_open = p.open.map(|k| k.module());
+                self.shell_panel_open = p.open.map(|_| module);
             }
         }
         if opened_network {
             self.wifi_panel_opened(cx);
+        }
+        // the JIT's panel shows the latest report and follows the JIT while it is up
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.shell_panel_open == Some(BarModule::Jit) {
+            self.look_at_jit(cx);
         }
         self.update_bar(cx);
     }
@@ -4788,6 +5912,7 @@ impl App {
     /// bar's tray area and an open tray menu follow.
     fn trays_changed(&mut self, cx: &mut Cx) {
         self.bar_sample.tray = self.trays.bar();
+        self.sync_control_center(cx);
         let panel = self.ui.widget(cx, ids!(shell_panel));
         if let Some(mut p) = panel.borrow_mut::<shell::panels::ShellPanel>() {
             if matches!(p.open, Some(shell::panels::PanelKind::Tray(_))) {
@@ -4983,6 +6108,8 @@ impl App {
     /// The bar follows a change of the desktop (a window, a workspace, a style): when what it
     /// shows changed, the desktop records again with it.
     fn update_bar(&mut self, cx: &mut Cx) {
+        // every change of appearance comes through here
+        self.sync_wallpaper_look(cx);
         if self.refresh_bar(cx) {
             self.redraw_all(cx);
         }
@@ -5006,7 +6133,14 @@ impl App {
                 screen: (!screen.name.is_empty()).then(|| screen.name.clone()),
                 cells,
                 cell_ws,
-                title: layout.focused_client().and_then(&client_title),
+                title: layout.focused_client().and_then(|c| {
+                    let slot = state.clients.get(&c)?;
+                    if state.style.target == DesktopStyle::Macos {
+                        return Some(makepad_app_registry::find(&slot.app)
+                            .map_or(slot.app.as_str(), |app| app.label).to_string());
+                    }
+                    client_title(c)
+                }),
                 rect: screen.rect,
                 active: i == active,
                 hidden: segmented && (screens.spanned(i).is_some() || screens.is_headset(i)),
@@ -5030,7 +6164,13 @@ impl App {
         let parts = self.bar_workspace_view();
         let segmented = parts.len() > 1;
         let mut shown = Vec::with_capacity(parts.len());
+        let control_center = self.shell_panel_open == Some(BarModule::ControlCenter);
+        self.state_mut().control_center_open = control_center;
         let mut base = self.bar_sample.clone();
+        base.menu_bar = self.os_settings.settings.menu_bar.clone();
+        base.mic_live = self.voice.ctl.mic_live();
+        base.service_trays = self.service_trays(&base.tray);
+        base.printing = self.print.badge();
         // The middle window control reads "restore" while maximized or fullscreen, as the
         // stock caption's does.
         let window = self.ui.window(cx, ids!(main_window));
@@ -5053,19 +6193,26 @@ impl App {
             }
         }
         self.bar_workspaces = shown;
-        let window_controls = shell::bar::window_controls_default()
+        let style = self.state_mut().style.target;
+        let window_controls = style == DesktopStyle::Omarchy && shell::bar::window_controls_default()
             && !matches!(cx.os_type(), OsType::LinuxDirect);
-        let launcher = self.state.as_ref().is_some_and(|s| s.style.target == desktop::DesktopStyle::Omarchy);
-        let shown = format!("{:?} {:?} {} {}", data, segments, window_controls, launcher);
+        let shown = format!("{data:?} {segments:?} {window_controls} {style:?}");
         if shown == self.bar_shown {
             return false;
         }
         self.bar_shown = shown;
         self.bar_shown_draw = self.draws;
+        if matches!(style, DesktopStyle::Windows | DesktopStyle::Windows2000) {
+            if let Some(mut shelf) = self.ui.widget(cx, ids!(desktop_shelf)).borrow_mut::<desktop::DesktopShelf>() {
+                base.open_panel = self.shell_panel_open;
+                shelf.bar_data = base;
+                shelf.redraw(cx);
+            }
+        }
         let bar = self.ui.widget(cx, ids!(shell_bar));
         let mut borrowed = bar.borrow_mut::<shell::bar::ShellBar>();
         // The direct-display session has no outer window to control.
-        let drawn = borrowed.as_mut().is_some_and(|b| b.show(cx, data, segments, window_controls, launcher));
+        let drawn = borrowed.as_mut().is_some_and(|b| b.show(cx, data, segments, window_controls, style));
         drawn
     }
 
@@ -5077,12 +6224,17 @@ impl App {
     /// (`ScreenSet::bar_top`). The bar is drawn outside the texture-cached
     /// scene, so its redraws never invalidate it. Cheap when nothing moved.
     fn sync_bar_placement(&mut self, cx: &mut Cx) {
-        if self.state.is_none() {
-            return;
-        }
+        let Some(state) = self.state.as_ref() else { return };
+        let style = state.style.target;
         let height = self.bar_metrics.map_or(BAR_HEIGHT_FALLBACK, |(h, _)| h);
-        let visible = self.ui.widget(cx, ids!(bar)).visible();
-        let placed = shell::bar::bar_placement(self.bar_segmented(), visible, height);
+        let strip = style.mobile() && state.phone.chrome.controls_strip();
+        let mut bar = self.ui.widget(cx, ids!(bar));
+        if !style.has_top_bar() {
+            self.bar_hidden_by_fullscreen = false;
+            if bar.visible() != strip { bar.set_visible(cx, strip); }
+        }
+        let visible = bar.visible();
+        let placed = shell::bar::bar_placement(style, self.bar_segmented(), visible, height);
         self.state_mut().screens.bar_top = placed.reserved_top;
         if self.bar_placed == Some(placed) {
             return;
@@ -5096,11 +6248,9 @@ impl App {
                 height: #(h)
             });
         }
-        let mut bar = self.ui.widget(cx, ids!(bar));
-        if placed.background {
-            script_apply_eval!(cx, bar, { show_bg: true });
-        } else {
-            script_apply_eval!(cx, bar, { show_bg: false });
+        if visible {
+            let height = placed.strip.unwrap_or(placed.reserved_top);
+            script_apply_eval!(cx, bar, { height: #(height) });
         }
         self.redraw_all(cx);
     }
@@ -5281,10 +6431,6 @@ impl App {
             return;
         }
         self.bar_metrics = Some((height, pad_left));
-        let mut bar = self.ui.widget(cx, ids!(bar));
-        script_apply_eval!(cx, bar, {
-            height: #(height)
-        });
         // The strip's spacer (or each screen's reservation) follows.
         self.sync_bar_placement(cx);
         // The bar's content starts after the OS window buttons.
@@ -5342,6 +6488,7 @@ impl App {
         self.status_tick = self.status_tick.wrapping_add(1);
         // the viewers' "connected for" in an open Desk Link panel
         self.sync_desk_link(cx, false);
+        self.bar_sample.gamepads = cx.game_input_infos().len();
         self.bar_sample.network = s.network;
         self.bar_sample.bluetooth = s.bluetooth;
         // Keep the flyout's own copy in step with the bar's.
@@ -5444,6 +6591,20 @@ impl App {
         if let Some(mut scene) = self.ui.widget(cx, ids!(scene)).borrow_mut::<scene::WmScene>() {
             scene.redraw_content(cx);
         }
+    }
+
+    /// Scoped drag repaint: redraws the desk, snap zones, dock/bar glass
+    /// overlays, and the scene's own draw list without invalidating the
+    /// cached wallpaper pass or its held backdrop blur pyramid.
+    #[track_caller]
+    fn redraw_drag(&mut self, cx: &mut Cx) {
+        use makepad_platform::frame_sources::{self, Kind};
+        frame_sources::note(Kind::Redraw, std::panic::Location::caller());
+        self.ui.widget(cx, ids!(desk)).redraw(cx);
+        self.ui.widget(cx, ids!(snap_overlay)).redraw(cx);
+        self.ui.widget(cx, ids!(desktop_shelf)).redraw(cx);
+        self.ui.widget(cx, ids!(shell_bar)).redraw(cx);
+        self.redraw_scene_content(cx);
     }
 
     // --------------------------------------------------------------
@@ -5636,6 +6797,10 @@ impl App {
     /// SUPER+F hides the bar with the window; anything that leaves
     /// fullscreen puts it back, unless SUPER+SHIFT+SPACE hid it.
     fn sync_bar_for_fullscreen(&mut self, cx: &mut Cx) {
+        if !self.state_mut().style.target.has_top_bar() {
+            self.sync_bar_placement(cx);
+            return;
+        }
         let fullscreen = self.state_mut().screens.one_screen_fullscreen();
         let bar = self.ui.widget(cx, ids!(bar));
         if fullscreen && bar.visible() {
@@ -5855,13 +7020,10 @@ impl App {
             }
             WmAction::ThemeMenu => self.open_shell_menu(cx, "style.theme", MenuSkin::Menu),
             WmAction::BackgroundNext => self.next_background(cx),
-            WmAction::NextSkin => {
-                let skin = self.state_mut().skin.next();
-                self.state_mut().skin = skin;
-                log!("wm: window skin -> {}", skin.name());
-                self.redraw_all(cx);
-            }
             WmAction::ToggleBar => {
+                if !self.state_mut().style.target.has_top_bar() {
+                    return;
+                }
                 let bar = self.ui.widget(cx, ids!(bar));
                 let visible = bar.visible();
                 bar.set_visible(cx, !visible);
@@ -5876,9 +7038,6 @@ impl App {
                 return;
             }
             WmAction::ToggleAi => self.toggle_ai_pane(cx),
-            WmAction::SpacewarpPark { right } => self.warp_park(cx, right),
-            WmAction::SpacewarpCycle => self.warp_cycle(cx),
-            WmAction::SpacewarpUnshelf => self.warp_unshelf(cx),
         }
         // Every action that can enter or leave a workspace's fullscreen
         // funnels through here, so the bar's fullscreen sync is done once,
@@ -5907,11 +7066,10 @@ impl App {
         let screen = self.state_mut().screen_under(abs.x, abs.y);
         let area = self.screen_area(cx, screen);
         let gap = self.state_mut().gap;
-        let parked = self.warp_window_at(cx, abs);
-        let Some(client) = parked.or_else(|| self
+        let Some(client) = self
             .state_mut()
             .layout_at(screen)
-            .client_at(abs.x, abs.y, area, gap))
+            .client_at(abs.x, abs.y, area, gap)
         else {
             return false;
         };
@@ -5957,17 +7115,13 @@ impl App {
             armed,
             shift: false,
             screen,
-            pressed: std::time::Instant::now(),
         });
-        if floating {
+        if floating && armed {
             // Hyprland moves a drag 1:1 with the pointer, not on the
             // tile's 379ms layout tween (`WmDesk::draw_walk`'s sync loop
             // reads this to skip `retarget` for this one client).
             self.state_mut().dragging = vec![client];
         }
-        let shown = self.desk(cx).borrow::<WmDesk>().and_then(|d| d.warp.swollen_pose(client)).map(|p| p.shown);
-        self.state_mut().warp.press_pose = shown.map(|r| (client, r));
-        self.state_mut().warp.armed_drag = armed.then_some(client);
         self.focus_client(cx, client);
         self.apply_drag_cursor(cx);
         true
@@ -5991,40 +7145,20 @@ impl App {
     }
 
     fn drag_move(&mut self, cx: &mut Cx, abs: Vec2d, shift: bool) {
-        self.warp_edge(cx, abs);
-        self.warp_take_out(cx, abs);
-        let mut clear_swell = false;
         let Some(drag) = self.drag.as_mut() else {
             return;
         };
         drag.shift = shift;
         // A press only becomes a drag once it clears the threshold.
         if !drag.armed {
-            // A press on a shelf item is a click until it moves the slop; any
-            // other quick press on a parked window's title is judged by a
-            // wider one (a touchpad button moves the finger by millimetres).
-            let shelf_press = self.state.as_ref().is_some_and(|s| s.warp.shelf_press.as_ref().is_some_and(|(c, _)| *c == drag.client));
-            if shelf_press {
-                if !spacewarp::shelf::press_is_drag((drag.start.x, drag.start.y), (abs.x, abs.y)) {
-                    return;
-                }
-            } else {
-                let slop = DRAG_THRESHOLD;
-                if (abs.x - drag.start.x).abs() < slop
-                    && (abs.y - drag.start.y).abs() < slop
-                {
-                    return;
-                }
-            }
-            clear_swell = true;
-            if let Some(state) = self.state.as_mut() {
-                if state.warp.shelf_press.as_ref().is_some_and(|(c, _)| *c == drag.client) {
-                    state.warp.shelf_press = None;
-                }
+            if (abs.x - drag.start.x).abs() < DRAG_THRESHOLD && (abs.y - drag.start.y).abs() < DRAG_THRESHOLD {
+                return;
             }
             drag.armed = true;
-            if let Some(s) = self.state.as_mut() {
-                s.warp.armed_drag = Some(drag.client);
+            if drag.floating {
+                if let Some(state) = self.state.as_mut() {
+                    state.dragging = vec![drag.client];
+                }
             }
             if !drag.resize {
                 if let Some(w)=self.state.as_mut().and_then(|s|s.layout_of_mut(drag.client).desktop.get_mut(drag.client)).filter(|w|w.maximized || w.snap.is_some()) {
@@ -6048,12 +7182,6 @@ impl App {
         let (resize_x,resize_y)=(drag.resize_x,drag.resize_y);
         let screen = drag.screen;
         drag.last = abs;
-        if clear_swell {
-            // The drag is on: the shelf's fish-eye goes away at once.
-            if let Some(mut d) = self.desk(cx).borrow_mut::<WmDesk>() {
-                d.warp.swell_clear();
-            }
-        }
         if screen >= self.state_mut().screens.live_count() {
             // The screen went away under the drag (a hotplug): drop it.
             self.drag = None;
@@ -6081,8 +7209,7 @@ impl App {
                 };
                 LRect::new(x, y, w, h)
             } else {
-                let plain = LRect::new(start_rect.x + d.x, start_rect.y + d.y, start_rect.w, start_rect.h);
-                self.warp_drag_rect(cx, screen, client, start_rect, start, abs, plain)
+                LRect::new(start_rect.x + d.x, start_rect.y + d.y, start_rect.w, start_rect.h)
             };
             self.state_mut().layout_at_mut(screen).set_float_rect(client, rect);
         } else if resize {
@@ -6118,21 +7245,18 @@ impl App {
             None
         };
         self.state_mut().drop_hint = hint;
-        if floating && !resize && self.snap_zones_on() {
+        if floating && !resize && snap::zones_enabled(self.state_mut().style.target) {
             // Snap zones are the edges of the screen under the pointer.
             let pointer_screen = self.state_mut().screen_under(abs.x, abs.y);
             let snap_area = self.screen_area(cx, pointer_screen);
             self.state_mut().snap.drag(client,abs,snap_area);
         }
-        let landing = if floating && !resize { self.warp_landing(cx) } else { None };
-        self.state_mut().backdrop.observe_drag(landing);
         self.apply_drag_cursor(cx);
-        self.redraw_all(cx);
+        self.redraw_drag(cx);
     }
 
     fn end_drag(&mut self, cx: &mut Cx, abs: Vec2d, shift: bool) {
         self.state_mut().dragging.clear();
-        self.state_mut().backdrop.observe_drag(None);
         self.state_mut().drop_hint = None;
         let Some(drag) = self.drag.take() else {
             return;
@@ -6152,15 +7276,10 @@ impl App {
         if drag.floating && !drag.resize && drag.armed && drag.screen < self.state_mut().screens.live_count() {
             // A float or desktop-style window whose centre lands on another
             // screen moves to that screen's layout, where it was dropped.
-            let area = self.screen_area(cx, drag.screen);
-            // A parked window's logical centre lies past the screen edge:
-            // it stays on its screen.
-            let parked = self.warp_is_parked(cx, drag.client);
             let state = self.state_mut();
             let centre = state
                 .layout_at(drag.screen)
-                .rect_of(drag.client, area, state.gap)
-                .filter(|_| !parked)
+                .float_rect(drag.client)
                 .map(|r| r.center());
             if let Some((x, y)) = centre {
                 let to = state.screen_under(x, y);
@@ -6170,7 +7289,7 @@ impl App {
                 }
             }
         }
-        if drag.floating && !drag.resize && drag.armed && self.snap_zones_on() {
+        if drag.floating && !drag.resize && drag.armed && snap::zones_enabled(self.state_mut().style.target) {
             let pointer_screen = self.state_mut().screen_under(abs.x, abs.y);
             let area=self.screen_area(cx, pointer_screen);
             self.state_mut().snap.drag(drag.client,abs,area);
@@ -6216,9 +7335,6 @@ impl App {
                 }
             }
         }
-        self.warp_end_drag(cx, &drag);
-        // The drop is over: a shelf the drag called may go back.
-        self.shelf_autohide_refresh(cx);
         self.update_bar(cx);
         self.redraw_all(cx);
     }
@@ -6411,6 +7527,18 @@ impl App {
                         i += 2;
                         continue;
                     }
+                    if name == "dark" {
+                        if !self.state_mut().style.dark {
+                            self.toggle_desktop_appearance(cx);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if name == "voice_demo" || name == "voice_demo_card" {
+                        self.voice_demo(cx, name == "voice_demo_card");
+                        i += 2;
+                        continue;
+                    }
                     match test_action(name) {
                         Some(action) => {
                             log!("wm: --test-action {} -> {:?}", name, action);
@@ -6489,7 +7617,6 @@ fn test_action(name: &str) -> Option<WmAction> {
         "keys" => Some(WmAction::Keybindings),
         "theme" => Some(WmAction::ThemeMenu),
         "background" => Some(WmAction::BackgroundNext),
-        "skin" => Some(WmAction::NextSkin),
         "ai" => Some(WmAction::ToggleAi),
         "bar" => Some(WmAction::ToggleBar),
         "layout" => Some(WmAction::ToggleWorkspaceLayout),
@@ -6559,7 +7686,7 @@ fn wm_test_manifest(test_desk: bool) -> makepad_ai_services::wire::ServiceManife
     let manifest = ServiceManifest::new("wm", "Desk", "Inspect the desktop and its motion recorder.")
         .with_tool(ToolDef::new(
             "motion_trace",
-            "Write the motion recorder's last ~10 s of desk frames (every window's drawn and shown rect, source, tween, configured and presented size, slides, shelves) as JSONL; answers the path. For apps/wm/tools/frametrace/analyze.py.",
+            "Write the motion recorder's last ~10 s of desk frames (every window's drawn and shown rect, source, tween, configured and presented size and space slides) as JSONL; answers the path. For apps/wm/tools/frametrace/analyze.py.",
             r#"{"type":"object","properties":{"path":{"type":"string","description":"absolute .jsonl path; default a new file in the temp dir"}}}"#,
             Risk::Read,
         ))
@@ -6642,7 +7769,7 @@ mod os_service_tests {
         assert_eq!(App::client_pid(id, &external), Some(42));
         assert_eq!(App::client_pid(id, &module), None);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         {
             adopt::expect(77, id);
             let module_pid = App::client_pid(id, &module);
@@ -6759,6 +7886,10 @@ fn scan_theme_color(source: &str, key: &str) -> Option<Vec4f> {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        #[cfg(all(not(makepad_os), any(target_os = "linux", target_os = "macos", windows)))]
+        if !hub_app::test_wm() {
+            self.gpu_pacing.start(cx);
+        }
         self.test_desk = test_desk::requested();
         self.next_stand_in = test_desk::FIRST_STAND_IN;
         #[cfg(not(target_arch = "wasm32"))]
@@ -6774,10 +7905,6 @@ impl MatchEvent for App {
             self.wm_port = makepad_ai_services::port::AiServicePort::open(cx, wm_test_manifest(self.test_desk));
         }
         self.load_home_order(cx);
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.desktop_mode_request = Some(cx.storage(host::STORAGE).get(cx, host::DESKTOP_MODE_KEY));
-        }
         // CLI: --import-theme <name> pulls an omarchy theme and converts
         // it to splash before the desktop appears.
         let mut args = std::env::args();
@@ -6795,20 +7922,26 @@ impl MatchEvent for App {
         let theme_name = Self::theme_name_from_env();
         let wallpaper = self.ui.widget(cx, ids!(wallpaper));
         if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() { desk.wallpaper = wallpaper; }
-        let sheet = crate::clients::with_app_artwork(desktop_style::StyleSheet::load(self.build.style.sheet(false)));
+        let look = self.build.startup_look(cx);
+        // The sheet `script_mod` loaded for this look and installed before the widgets
+        // registered: the desktop wears that one (below), not a second load of it.
+        let worn = cx.with_vm(|vm| desktop_style::current(vm));
+        let mut loaded = false;
+        let sheet = desktop_app::desktop_sheet(look.sheet, look.dark, worn, |entry| {
+            loaded = true;
+            desktop_app::load_desktop_sheet(entry)
+        });
         // Children inherit the system stylesheet at spawn; makepad_style
         // events carry subsequent sheet changes to their running windows.
         host::set_child_env("MAKEPAD_WIDGET_STYLE", std::ffi::OsStr::new(&sheet.name));
         // Its family, for what reads the WM's window controls without the sheet catalogue
         // (`makepad_hal::host_window_controls`: `makepad run`'s load screen).
         host::set_child_env("MAKEPAD_WIDGET_STYLE_FAMILY", std::ffi::OsStr::new(sheet.family.id()));
-        self.module_host.apply_style(cx, &sheet);
-        self.stylesheet = Some(sheet);
         let source = theme::load_theme_source(&theme_name);
         // The pool as this build wants it: nothing to keep warm without
         // processes (the platform's, or the build's `modules_only`).
         self.warm_pool = WarmPool::from_env(self.processes());
-        let browser_dark = desktop_app::browser_appearance(self.build.style, false, &source);
+        let browser_dark = desktop_app::browser_appearance(look.sheet.family, look.dark, &source);
         self.warm_pool.set_browser_appearance(browser_dark);
         #[cfg(target_os = "linux")]
         if std::env::var_os("MAKEPAD_WM_PORTAL").is_none_or(|v| v != "0") {
@@ -6842,11 +7975,17 @@ impl MatchEvent for App {
             log!("wm: could not bind the client hub; tiles will not start");
         }
         self.hub = hub;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         if self.hub.is_some() {
             self.adoptions = adopt::Adoptions::start(cx, hub_port);
         }
 
+        self.os_settings = OsSettingsStore::load(os_settings_store::settings_path(), &theme::makepad_home().join("wm"), look.dark);
+        let appearance = &self.os_settings.settings.appearance;
+        let accessibility = desktop::Accessibility {
+            reduce_transparency: appearance.reduce_transparency,
+            reduce_motion: appearance.reduce_motion,
+        };
         for touchpad in [false, true] {
             host::apply_natural_scroll(touchpad, host::load_natural_scroll(touchpad));
         }
@@ -6856,13 +7995,11 @@ impl MatchEvent for App {
             shot: Default::default(),
             phone: Default::default(),
             screens: crate::screens::ScreenSet::new(
-                crate::layout::WmLayout::zoned(),
+                crate::layout::WmLayout::new(),
                 LRect::new(0.0, 0.0, 1400.0, 860.0),
             ),
             screen_source: Default::default(),
-            warp: { let mut w = spacewarp::Warp::default(); w.mode = host::load_desktop_mode().unwrap_or_default(); w.half_heights = host::load_shelf_half(); w },
             dock_autohide: { let mut d = dock_autohide::DockAutohide::default(); d.set_enabled(host::load_dock_autohide(), host::now()); d },
-            shelf_autohide: crate::spacewarp::shelf::ShelfHiding::new(host::load_shelf_autohide()),
             behind: Default::default(),
             history: history::History::load(),
             spaces: spaces::Ui::default(),
@@ -6874,8 +8011,8 @@ impl MatchEvent for App {
             screens_sent: Default::default(),
             screens_dirty: false,
             dock_backdrop: None,
+            control_center_open: false,
             backdrop: Default::default(),
-            skin: skins::Skin::from_env().or_else(|| skins::Skin::from_theme_source(&source)).unwrap_or_default(),
             clients: std::collections::HashMap::new(),
             hub_port,
             theme_name: theme_name.clone(),
@@ -6885,7 +8022,7 @@ impl MatchEvent for App {
             // gaps_in 5 sits on each side of a window, so two tiles are
             // 10 apart — the same as gaps_out to the desk edge.
             gap: desk::TILE_GAP,
-            gaps_out: desk::GAPS_OUT,
+            gaps_out: desktop_app::desktop_gaps_out(self.build.style),
             dragging: Vec::new(),
             live_resize: false,
             drop_hint: None,
@@ -6893,9 +8030,13 @@ impl MatchEvent for App {
             dropdown_client: None,
             style: Default::default(),
             launchable: Launchable::default(),
-            accessibility: desktop::Accessibility::load(&theme::makepad_home().join("wm/accessibility.splash")),
+            accessibility,
         });
         self.next_id = 1;
+        self.print.start(makepad_print::config::config_dir(), std::sync::Arc::new(SignalToUI::set_ui_signal));
+        self.ai_wallpaper.start(cx, &self.os_settings.settings);
+        self.find_pictures(cx);
+        self.ai_wallpaper.arm(cx, &self.os_settings.settings.wallpaper.ai);
         // The hosting registry: the build's linked modules, the person's
         // overrides in ~/.makepad/wm/apps.splash, a dev run's `--module
         // <id>` flags. What the menus may then offer follows from it.
@@ -6903,13 +8044,14 @@ impl MatchEvent for App {
         let processes = self.processes();
         self.apps = AppRegistry::load(&theme::makepad_home().join("wm/apps.splash"), &args, &self.build, processes);
         log!(
-            "wm: modules linked: {:?}{}",
+            "wm: modules linked: {:?}, domains enabled: {}, processes enabled: {}",
             self.apps.linked_ids(),
-            if processes { "" } else { " (no processes: every app is a module)" }
+            self.domains_enabled(), processes
         );
         if self.domains_enabled() { self.apps.enable_domains(); }
         let launchable = self.apps.launchable();
         self.state_mut().launchable = launchable.clone();
+        self.load_dock(cx);
         if let Some(mut menu) = self.ui.widget(cx, ids!(shell_menu)).borrow_mut::<ShellMenu>() {
             menu.model.launchable = launchable;
         }
@@ -6917,6 +8059,8 @@ impl MatchEvent for App {
         // assistant and the process's `app` service both reach it there.
         let manifest = AiBus::os_manifest(&self.registry_apps());
         self.pane_links.open_os(cx, manifest);
+        self.open_print_link(cx);
+        self.open_settings_link(cx);
         self.tick_at = cx.seconds_since_app_start();
         self.tick = cx.start_interval(1.0);
         // The warm pool's pump runs only while a warm instance is owed a
@@ -6934,6 +8078,9 @@ impl MatchEvent for App {
         // desktop, so the port is verifiable over --remote (shell/gallery.rs).
         if shell::gallery::ShellGallery::requested() {
             self.gallery = true;
+            // No desktop wears the sheet here; the hosted modules still do.
+            self.module_host.apply_style(cx, &sheet);
+            self.stylesheet = Some(sheet);
             // Built now, not in the DSL: the fixture tree is deep and only
             // a gallery run ever looks at it (shell/gallery.rs).
             let host = self.ui.widget(cx, ids!(shell_gallery_host));
@@ -6972,15 +8119,13 @@ impl MatchEvent for App {
         } else {
             window.set_title(cx, &title);
         }
-        self.set_desktop_style(cx, style);
-        // The look the person chose last time (a desktop build only).
-        if !style.mobile() {
-            if let Some(entry) = host::load_desktop_look().and_then(|(id, dark)| {
-                self.state_mut().style.dark = dark;
-                desktop_style::find(&id)
-            }) {
-                self.set_desktop_sheet(cx, entry);
-            }
+        self.state_mut().style.dark = look.dark;
+        let applying = Cx::time_now();
+        self.wear_desktop_sheet(cx, look.sheet, sheet);
+        if makepad_widgets::makepad_platform::startup_trace_enabled() {
+            let how = if loaded { "loaded" } else { "script_mod's, not loaded again" };
+            makepad_widgets::makepad_platform::startup_trace(&format!(
+                "wm: startup style applied once in {:.2} ms ({how})", (Cx::time_now() - applying) * 1e3));
         }
 
         // The assistant starts WITH the desktop (user, 2026-09-02), the
@@ -7013,7 +8158,8 @@ impl MatchEvent for App {
         }
 
         self.history_restore();
-        self.apply_background(cx, 0);
+        self.apply_background(cx);
+        self.seed_pictures(cx);
         self.fetch_backgrounds_if_missing(cx);
         self.update_bar(cx);
         self.update_status(cx);
@@ -7054,6 +8200,19 @@ impl MatchEvent for App {
             }
         }
         for action in actions {
+            if let Some(run_view::PointerCaptured(captured)) = action.downcast_ref::<run_view::PointerCaptured>() {
+                self.desk_link.pointer_lock_changed(*captured);
+                continue;
+            }
+            // A module in this process asks as a hosted app does over its socket.
+            if let Some(request) = action.downcast_ref::<WmRequest>() {
+                if self.state.is_some() {
+                    if let Some(client) = self.running_client(SETTINGS_APP) {
+                        self.on_wm_request(cx, client, request.clone());
+                    }
+                }
+                continue;
+            }
             let Some(wa) = action.as_widget_action() else {
                 continue;
             };
@@ -7076,6 +8235,9 @@ impl MatchEvent for App {
                     BarModule::Style => {
                         self.bar_press_segment = seg;
                         self.open_style_menu(cx)
+                    }
+                    BarModule::Menu | BarModule::AppMenu(_) if self.state_mut().style.target == DesktopStyle::Macos => {
+                        self.open_menu_bar_menu(cx, seg, module)
                     }
                     BarModule::Menu => self.toggle_launcher(cx),
                     BarModule::Space(i) => self.bar_workspace(cx, seg, i),
@@ -7154,6 +8316,18 @@ impl MatchEvent for App {
                 ShellPanelAction::TrayMenu { client, tray, item } => {
                     self.send_relays(vec![(client, makepad_widgets::makepad_platform::studio::HostRelay::TrayMenu { tray, item })]);
                 }
+                ShellPanelAction::PrintCancel(job) => {
+                    self.print.act(PrintAction::Cancel { job }, host::now());
+                    self.print_changed(cx);
+                }
+                ShellPanelAction::PrintClear => {
+                    self.print.act(PrintAction::ClearFinished, host::now());
+                    self.print_changed(cx);
+                }
+                ShellPanelAction::PrintSettings => {
+                    self.open_settings(cx, Some("printers"));
+                }
+                ShellPanelAction::Prewarm(action) => self.run_prewarm(cx, action),
                 ShellPanelAction::ToggleMute => {
                     self.toggle_output_mute(cx);
                 }
@@ -7267,6 +8441,71 @@ impl App {
     }
 }
 
+fn eval_theme(vm: &mut ScriptVm, name: &str, source: &str) -> bool {
+    // Start at the first statement for parser spans. The final expression
+    // must not be the assignment that installs the theme.
+    let mut code = source.lines().skip_while(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with("//")
+    }).collect::<Vec<_>>().join("\n");
+    code.push_str("\ntrue\n");
+    let value = vm.eval(ScriptMod::new(env!("CARGO_MANIFEST_DIR"), name, "theme.splash", 0, 0, &code, &[]));
+    let errors = vm.take_errors();
+    for e in &errors { log!("wm theme: {}", e); }
+    !value.is_err() && errors.is_empty()
+}
+
+/// Patch only the live theme fields. The shell's surface sections are flat in
+/// Splash, while menus and notifications own a nested SurfaceTokens in Rust.
+fn apply_shell_theme(vm: &mut ScriptVm, style: DesktopStyle, dark: bool, source: &str, overlays: &mut [WidgetRef]) {
+    if style == DesktopStyle::Omarchy && theme::theme_defines_shell(source) {
+        if !eval_theme(vm, "wm_theme", source) { return; }
+        let parent = vm.module(id!(wm_theme));
+        let Some(shell) = vm.value(parent, id!(shell)).as_object() else { return };
+        for (key, default) in [(id!(control_radius), 0.0), (id!(bevel), 0.0), (id!(use_mono), 1.0), (id!(is_dark), 1.0)] {
+            if vm.value(shell, key).is_nil() { vm.set_value(shell, key, default); }
+        }
+    } else {
+        let block = makepad_shell_kit::shell_splash_for_style(style, dark, Some(source));
+        if !eval_theme(vm, "wm_theme_shell", &block) { return; }
+    }
+    let patch = script_eval!(vm, {
+        let s = mod.wm_theme.shell
+        let menu = fn(m) {
+            return {
+                surface: m
+                scrim: m.scrim
+                scrim_alpha: m.scrim_alpha
+                selected_background: m.selected_background
+                selected_background_alpha: m.selected_background_alpha
+                selected_text: m.selected_text
+                selected_border: m.selected_border
+                selected_border_alpha: m.selected_border_alpha
+            }
+        }
+        let draw = {
+            corner_radius: s.corner_radius control_radius: s.control_radius
+            bevel: s.bevel use_mono: s.use_mono
+        }
+        {
+            d: draw
+            desktop_d: draw
+            tokens: {
+                corner_radius: s.corner_radius control_radius: s.control_radius
+                bevel: s.bevel use_mono: s.use_mono is_dark: s.is_dark
+                bar: s.bar popups: s.popups tooltip: s.tooltip
+                controls: s.controls spacing: s.spacing font: s.font
+                notifications: {surface: s.notifications countdown: s.notifications.countdown}
+                menu: menu(s.menu)
+                launcher: menu(s.launcher)
+            }
+        }
+    });
+    for overlay in overlays {
+        overlay.script_apply(vm, &Apply::Eval, &mut Scope::empty(), patch);
+    }
+}
+
 impl AppMain for App {
     /// The WM hosts other apps' windows; it never looks for another WM to host its own.
     fn window_manager() -> bool {
@@ -7277,7 +8516,8 @@ impl AppMain for App {
         // The build the binary set on Cx (build.rs): the style the widgets
         // come up in, and whether the assistant's families are linked.
         let build = WmBuild::from_cx(vm.cx_mut());
-        desktop_style::install(vm,crate::clients::with_app_artwork(desktop_style::StyleSheet::load(build.style.sheet(false))));
+        let look = build.startup_look(vm.cx_mut());
+        desktop_style::install(vm,desktop_app::load_desktop_sheet(look.sheet));
         #[cfg(feature = "tweaker")]
         makepad_widgets_tweaker::link(vm);
         crate::makepad_widgets::script_mod(vm);
@@ -7287,53 +8527,19 @@ impl AppMain for App {
         theme::ensure_default_theme();
         let theme_name = App::theme_name_from_env();
         let source = theme::load_theme_source(&theme_name);
-        let eval_theme = |vm: &mut ScriptVm, name: &str, code: &str| -> bool {
-            let script_mod_id = ScriptMod::new(env!("CARGO_MANIFEST_DIR"), &name, "theme.splash", 0, 0, &code, &[]);
-            let value = vm.eval(script_mod_id);
-            let errors = vm.take_errors();
-            for e in &errors {
-                log!("wm theme: {}", e);
-            }
-            !value.is_err() && errors.is_empty()
+        let source = if eval_theme(vm, "wm_theme", &source) {
+            source.as_str()
+        } else {
+            let fallback = makepad_shell_kit::theme::BUNDLED_TOKYO_NIGHT_SPLASH;
+            eval_theme(vm, "wm_theme_fallback", fallback);
+            fallback
         };
-        // Leading comment lines shift the runtime parser's span tracking
-        // (the script_mod! gotcha applies to eval bodies too): start the
-        // body at the first real statement.
-        let source: String = {
-            let mut lines = source.lines().peekable();
-            while let Some(line) = lines.peek() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with("//") {
-                    lines.next();
-                } else {
-                    break;
-                }
-            }
-            let mut s = lines.collect::<Vec<_>>().join("\n");
-            // Parser quirk: the FINAL statement of an eval body is treated
-            // as its result expression — a trailing `mod.x = {...}` never
-            // commits. A benign trailing statement makes the assignment a
-            // real statement. (Same class as the splash auto-close notes.)
-            s.push_str("\ntrue\n");
-            s
-        };
-        if !eval_theme(vm, "wm_theme", &source) {
-            // Fall back to the bundled default so the DSL still evaluates.
-            let mut fallback = makepad_shell_kit::theme::BUNDLED_TOKYO_NIGHT_SPLASH.to_string();
-            fallback.push_str("\ntrue\n");
-            eval_theme(vm, "wm_theme_fallback", &fallback);
-        }
-
-        // The shell token object (`mod.wm_theme.shell`): the omarchy
-        // `shell.toml.tpl` contract, resolved from this theme's palette —
-        // unless the theme ships its own `shell: {...}` block, which
-        // replaces it wholesale.
-        if !theme::theme_defines_shell(&source) {
-            let mut block = makepad_shell_kit::theme::shell_splash_block(&source);
-            block.push_str("\ntrue\n");
+        if !theme::theme_defines_shell(source) {
+            let block = makepad_shell_kit::shell_splash_for_style(build.style, false, Some(source));
             eval_theme(vm, "wm_theme_shell", &block);
         }
 
+        window_frame::script_mod(vm);
         run_view::script_mod(vm);
         domain_view::script_mod(vm);
         module_view::script_mod(vm);
@@ -7349,11 +8555,8 @@ impl AppMain for App {
         snap::script_mod(vm);
         mobile_surface::script_mod(vm);
         desk::phone::script_mod(vm);
-        dock_warp::script_mod(vm);
         desk_link::script_mod(vm);
         backdrop::script_mod(vm);
-        spacewarp::panel::script_mod(vm);
-        skins::script_mod(vm);
         stereo::script_mod(vm);
         desk::script_mod(vm);
         scene::script_mod(vm);
@@ -7367,6 +8570,11 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let Some(frame) = self.wallpaper_frame.is_event(event) {
+            self.step_wallpaper_fade(cx, frame.time);
+        }
+        #[cfg(all(not(makepad_os), any(target_os = "linux", target_os = "macos", windows)))]
+        self.gpu_pacing.on_event(cx, event);
         if matches!(event, Event::Draw(_)) {
             self.draws += 1;
         }
@@ -7376,10 +8584,14 @@ impl AppMain for App {
         }
         self.native_app_tick(cx, event);
         self.desk_link.handle_event(cx, event);
+        if self.desk_link.take_pointer_release() {
+            self.desk_link_pointer_release(cx);
+        }
         // a virtual desktop that follows its viewer takes the window size of the viewer that connected last
         #[cfg(target_os = "linux")]
         if let Some(w) = self.desk_link.take_viewer_window() {
-            let refresh_mhz = if w.refresh_mhz != 0 { w.refresh_mhz } else { cx.linux_display_snapshot().virtual_display.map_or(60_000, |v| v.refresh_mhz) };
+            // (a viewer that has not said its refresh: the one up, else 0, the saved choice's)
+            let refresh_mhz = if w.refresh_mhz != 0 { w.refresh_mhz } else { cx.linux_display_snapshot().virtual_display.map_or(0, |v| v.refresh_mhz) };
             self.desk_link_viewer_window(cx, w.width, w.height, refresh_mhz, w.scale);
         }
         if self.state.is_some() && self.desk_link_shown != Some(self.desk_link.generation()) {
@@ -7406,7 +8618,7 @@ impl AppMain for App {
         }
         if self.history_event(cx, event) { return; }
         self.dock_autohide_event(cx, event);
-        self.shelf_autohide_event(cx, event);
+        if self.state.is_some() && self.dock_grab_event(cx, event) { return; }
         if matches!(event, Event::NetworkResponses(_) | Event::PermissionResult(_) | Event::Clipboard(_)) {
             let answers = self.relay.on_event(event);
             // a clipboard answer's flavours go just ahead of it
@@ -7461,12 +8673,8 @@ impl AppMain for App {
             self.sync_screens_events();
         }
         self.phone_animation_event(cx,event);
-        if self.state.is_some() && self.state_mut().backdrop.take_flattened() {
-            // The zones have flattened out: the plain background takes over.
-            self.apply_background(cx, 0);
-        }
         if let Event::Storage(responses) = event {
-            self.desktop_mode_response(cx, responses);
+            self.dock_response(cx, responses);
             self.home_order_response(cx, responses);
             self.shell_look_response(cx, responses);
         }
@@ -7517,8 +8725,8 @@ impl AppMain for App {
             // not bump the display generation, so this is the hook for it).
             self.sync_screens(cx);
         }
-        // The Linux controls watch the main window's geometry and their own
-        // re-anchor frame (linux_controls.rs).
+        // The Linux controls watch the main window's geometry, a new display
+        // inventory and their own re-anchor frame (linux_controls.rs).
         #[cfg(target_os = "linux")]
         if !self.gallery {
             self.linux_controls_event(cx, event);
@@ -7544,9 +8752,15 @@ impl AppMain for App {
                 dq.response.set(WindowDragQueryResponse::Client);
             }
         }
-        if self.state.is_some() && !self.state_mut().style.target.mobile() {
-            if let Event::MouseDown(e)=event {
+        if let Event::MouseDown(e) = event {
+            if self.shell_bar_visible(cx) {
                 let hit=self.ui.widget(cx,ids!(shell_bar)).borrow::<shell::bar::ShellBar>().and_then(|b|b.hit_at(e.abs));
+                if let Some((seg, module @ (BarModule::Menu | BarModule::AppMenu(_)))) = hit {
+                    if self.state_mut().style.target == DesktopStyle::Macos && e.button.contains(MouseButton::PRIMARY) {
+                        self.open_menu_bar_menu(cx, seg, module);
+                        return;
+                    }
+                }
                 if let Some((seg,BarModule::Style))=hit {
                     self.bar_press_segment=seg;
                     self.open_style_menu(cx);
@@ -7605,10 +8819,6 @@ impl AppMain for App {
         if self.state.is_some() && self.shot_event(cx, event) {return;}
         if self.state.is_some() && self.spaces_pointer(cx, event) {return;}
         if self.state.is_some() && self.snap_event(cx,event) {return;}
-        if self.state.is_some() {
-            self.warp_fold_on_press(cx, event);
-            if self.warp_unfold_resize(cx, event) {return;}
-        }
         if self.state.is_some() && self.desktop_pointer(cx,event,physical_pointer) {return;}
         // The AI pane owns the pointer inside its rect while it is open:
         // the event goes to the pane alone, so neither the WM's own drag
@@ -7624,7 +8834,7 @@ impl AppMain for App {
                 self.sync_surface_targets(cx);
                 let live = self.drag.as_ref().is_some_and(|d| d.resize && d.armed) || self.div_drag.is_some();
                 let state = self.state_mut();
-                state.live_resize = live || state.warp.unfold_resize.is_some();
+                state.live_resize = live;
             }
         }
         // SUPER + mouse:272 / mouse:273 — move and resize (tiling.lua).
@@ -7642,13 +8852,7 @@ impl AppMain for App {
                     return;
                 }
                 Event::MouseUp(e) if self.drag.is_some() => {
-                    // A press on a shelf item that never became a drag was a
-                    // click: the app gets it now.
-                    let click = self.state.as_mut().and_then(|s| s.warp.shelf_press.take());
                     self.end_drag(cx, e.abs, e.modifiers.shift);
-                    if let Some((client, _)) = click {
-                        self.warp_unfold(cx, client);
-                    }
                     return;
                 }
                 // A PLAIN press in the gap between two tiles grabs the
@@ -7673,15 +8877,19 @@ impl AppMain for App {
                     self.end_divider_drag(cx);
                     return;
                 }
-                // SUPER + wheel over the desk slides between spaces.
+                // SUPER + wheel over the desk slides between spaces (not bare Cmd+wheel in macOS style).
                 Event::Scroll(e) if super_chord(&e.modifiers) => {
                     if self.history_scroll(cx, e.scroll.y, e.abs) {
                         return;
                     }
-                    if let Some(dir) = self.space_scroll.feed(e.phase, e.scroll.y, 0.5) {
-                        self.scroll_spaces(cx, dir > 0.0, e.abs);
+                    let macos_cmd = self.state_mut().style.target == DesktopStyle::Macos
+                        && e.modifiers.logo && !e.modifiers.control && !e.modifiers.alt;
+                    if !macos_cmd {
+                        if let Some(dir) = self.space_scroll.feed(e.phase, e.scroll.y, 0.5) {
+                            self.scroll_spaces(cx, dir > 0.0, e.abs);
+                        }
+                        return;
                     }
-                    return;
                 }
                 _ => {}
             }
@@ -7693,16 +8901,12 @@ impl AppMain for App {
                 return;
             }
         }
+        if self.state.is_some() && self.voice_event(cx, event) {
+            return;
+        }
         // WM keybinds intercept before anything reaches the tiles.
         if let Event::KeyDown(e) = event {
             if self.state.is_some() {
-                // Esc folds an unfolded shelf window back to its tile.
-                if e.key_code == KeyCode::Escape && bare_key(&e.modifiers)
-                    && self.desk(cx).borrow::<WmDesk>().is_some_and(|d| d.warp.unfold.is_some_and(|u| u.open()))
-                {
-                    self.warp_fold(cx);
-                    return;
-                }
                 if self.shot_key(cx, e) { self.alt_armed = false; return; }
                 // The shell menu grabs the keyboard while it is up.
                 if self.shell_menu_key(cx, e) {
@@ -7715,7 +8919,7 @@ impl AppMain for App {
                 // focused, before the keymap and before any tile.
                 if e.key_code == KeyCode::Comma && super_chord(&e.modifiers) {
                     self.alt_armed = false;
-                    self.toggle_settings_panel(cx);
+                    self.open_settings(cx, None);
                     return;
                 }
                 if e.key_code == KeyCode::F10 && bare_key(&e.modifiers) {
@@ -7724,6 +8928,7 @@ impl AppMain for App {
                     return;
                 }
                 if self.spaces_key(cx, e) { self.alt_armed = false; return; }
+                if self.voice_key(cx, e) { self.alt_armed = false; return; }
                 // F11 is fullscreen, everywhere: the focused window gets a
                 // space of its own (or goes back to its desktop).
                 if e.key_code == KeyCode::F11 && bare_key(&e.modifiers) {
@@ -7733,7 +8938,8 @@ impl AppMain for App {
                 }
                 if self.desktop_key(cx,e) {return;}
                 let armed = self.alt_armed;
-                if let Some(action) = match_bind_armed(e.key_code, &e.modifiers, armed) {
+                let macos_style = self.state_mut().style.target == DesktopStyle::Macos;
+                if let Some(action) = match_bind_for_style(e.key_code, &e.modifiers, armed, macos_style) {
                     // Any key but the prefix itself disarms it.
                     if action != WmAction::ArmAltLayer {
                         self.alt_armed = false;
@@ -7765,12 +8971,12 @@ impl AppMain for App {
             self.devhub_link.shutdown(&pool);
             // A keeping WM restarted (a signal, the person's Restart desktop) goes away for a next
             // WM: its apps wait for it.
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(makepad_os)))]
             let leave = self.adoptions.as_ref().is_some_and(|socket| {
                 let close_flag = adopt::take_close_flag(&socket.path);
                 adopt::leaves_apps(adopt::keeping(), hub_app::host_lane().is_empty(), adopt::goes_for_next(self.quit_by_signal, self.restart_requested()), close_flag)
             });
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(any(not(target_os = "linux"), makepad_os))]
             let leave = false;
             let (left, focus) = if self.state.is_some() {
                 self.kill_warm_previews(cx);
@@ -7781,11 +8987,12 @@ impl AppMain for App {
             if leave {
                 log!("wm: going away for a next WM and leaving {} apps waiting for it (a stop meant to close them writes the final stop's flag first: <socket>.close-apps)", left.len());
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(any(not(target_os = "linux"), makepad_os))]
             let _ = focus;
             self.wifi_shutdown();
             #[cfg(target_os = "linux")]
             {
+                #[cfg(not(makepad_os))]
                 if let Some(socket) = &self.adoptions {
                     let kept = if leave { adopt::note_left(&socket.path, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64), &left, focus) } else { adopt::remove_socket_state(&socket.path) };
                     if let Err(e) = kept {
@@ -7804,6 +9011,9 @@ impl AppMain for App {
             }
         }
         if let Event::Timer(te) = event {
+            if self.ai_wallpaper.timer.is_timer(te).is_some() && self.state.is_some() {
+                self.wallpaper_timer_fired(cx);
+            }
             // A tile's own redraw does not reach the scene's cached content: without this, an app
             // that draws nothing after its first frame (an idle terminal) stays under its starting card.
             if self.arrival_tick.is_timer(te).is_some() {
@@ -7818,6 +9028,12 @@ impl AppMain for App {
                 self.tick_at = cx.seconds_since_app_start();
                 self.wayland_tick(cx);
                 self.hub_poll(cx);
+                // a settings window that went away is not looking for printers
+                if self.settings_watchers.is_empty() {
+                    self.print.act(PrintAction::Watch(false), host::now());
+                }
+                self.print.tick(host::now());
+                self.hardware_tick(cx);
                 for client in crashed_holds_due(&mut self.crashed_holds, host::now()) {
                     let foreground = self.state_mut().phone.client == Some(client);
                     self.request_close(cx, client);
@@ -7864,6 +9080,16 @@ impl AppMain for App {
         if let Event::Signal = event {
             #[cfg(not(target_arch = "wasm32"))]
             a11y::flush();
+            // the worker's channel is read on any signal, whoever cleared the flag
+            if self.state.is_some() {
+                self.drain_ai_wallpaper(cx);
+                if self.print.poll() {
+                    self.print_changed(cx);
+                }
+                for event in std::mem::take(&mut self.module_events) {
+                    cx.action(event);
+                }
+            }
             if SignalToUI::check_and_clear_ui_signal() && self.state.is_some() {
                 makepad_app_host::hosted::trace_host(host::wall_now(), "sig");
                 self.poll_backgrounds(cx);
@@ -7906,10 +9132,13 @@ impl AppMain for App {
         if let Event::TextCopy(e) | Event::TextCut(e) = event {
             if let Some(text) = e.response.borrow().clone().filter(|t| !t.is_empty()) {
                 self.desk_link.clipboard_changed(&text);
+                self.note_clipboard(&text);
                 wayland_host::send(wayland_host::ViewCmd::Selection { primary: false, text });
             }
         }
         self.sync_phone_keyboard(cx);
+        self.voice_pane_ready(cx);
+        self.sync_ai_context(cx);
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_domain_messages(cx);
         // The gap cursor, LAST: a tile hover-out inside `ui.handle_event`

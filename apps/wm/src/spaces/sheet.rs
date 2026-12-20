@@ -5,7 +5,7 @@ use crate::binds::{combo_text, keymap, Bind, WmAction};
 use makepad_widgets::KeyCode;
 
 /// The headings, in the order the sheet shows them.
-pub const GROUPS: [&str; 6] = ["Spaces and shelves", "Layout and focus", "Windows", "Groups", "Shell", "Glasses"];
+pub const GROUPS: [&str; 6] = ["Spaces", "Layout and focus", "Windows", "Groups", "Shell", "Glasses"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn the_space_keys_are_there_under_their_heading() {
         let secs = sections();
-        let spaces = secs.iter().find(|s| s.title == "Spaces and shelves").unwrap();
+        let spaces = secs.iter().find(|s| s.title == "Spaces").unwrap();
         for want in ["Slide to the previous space", "Slide to the next space", "Show or hide the space strip", "Full screen (a space of its own)"] {
             assert!(spaces.rows.iter().any(|r| r.help == want), "{want}");
         }

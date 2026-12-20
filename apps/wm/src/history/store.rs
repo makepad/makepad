@@ -41,12 +41,10 @@ pub struct Win {
     /// The live client this was taken from; None for a window read back
     /// from the file (it is matched by identity then).
     pub client: Option<ClientId>,
-    /// Its desk (logical) rect: a parked window keeps the full size here.
+    /// Its rect in logical desktop coordinates.
     pub rect: LRect,
     pub minimized: bool,
     pub maximized: bool,
-    /// Parked by spacewarp.
-    pub parked: bool,
     /// The desktop space it is on (0-based among the display's desktops; a
     /// window in a fullscreen space counts for the desktop it came from).
     pub space: usize,
@@ -86,7 +84,6 @@ impl Win {
             && same_rect(self.rect, o.rect)
             && self.minimized == o.minimized
             && self.maximized == o.maximized
-            && self.parked == o.parked
             && self.space == o.space
             && self.snap == o.snap
             && self.focus == o.focus
@@ -215,7 +212,7 @@ pub fn serialise(ring: &Ring) -> String {
         out.push_str(&format!("S {} {} {} {}\n", s.t, s.style, s.desktops, s.cur));
         for w in &s.wins {
             let mut flags = String::new();
-            for (on, c) in [(w.minimized, 'm'), (w.maximized, 'M'), (w.parked, 'p'), (w.focus, 'f')] {
+            for (on, c) in [(w.minimized, 'm'), (w.maximized, 'M'), (w.focus, 'f')] {
                 if on {
                     flags.push(c);
                 }
@@ -254,7 +251,6 @@ fn parse_win(line: &str) -> Option<Win> {
         rect: LRect::new(n[0], n[1], n[2], n[3]),
         minimized: flags.contains('m'),
         maximized: flags.contains('M'),
-        parked: flags.contains('p'),
         space,
         snap: zone.parse::<usize>().ok().and_then(|i| ZONES.get(i).copied()),
         focus: flags.contains('f'),
@@ -350,7 +346,6 @@ mod tests {
             rect: LRect::new(x, 20.0, 300.0, 200.0),
             minimized: false,
             maximized: false,
-            parked: false,
             space: 0,
             snap: None,
             focus: false,
@@ -434,7 +429,6 @@ mod tests {
         a.minimized = true;
         a.snap = Some(Zone::RightThird);
         let mut b = win("music", "Song", Some(8), -400.25);
-        b.parked = true;
         b.focus = true;
         b.maximized = true;
         b.space = 2;
@@ -463,7 +457,10 @@ mod tests {
     #[test]
     fn serialise_parse_roundtrip() {
         let r = rich_ring();
-        let back = parse(&serialise(&r));
+        let saved = serialise(&r);
+        let legacy = saved.replace("W Mf ", "W Mpf ");
+        assert_ne!(legacy, saved);
+        let back = parse(&legacy);
         assert_eq!(back.snaps.len(), 2);
         for (a, b) in r.snaps.iter().zip(&back.snaps) {
             assert_eq!((a.t, a.style), (b.t, b.style));

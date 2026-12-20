@@ -2,9 +2,8 @@
 //!
 //! `Osd.qml`: a card `space(16)` padded around a `displayLarge` (28px)
 //! glyph, a 142×6 progress bar and a bold `title` (14px) readout, centered
-//! horizontally and `space(67)` up from the bottom edge, on `background` at
-//! α .97 behind a 2px `[popups] border`. The bar's track is
-//! `popups.text` at α .45 and its fill is the accent; the fill is the one
+//! horizontally and `space(67)` up from the bottom edge. The popup surface
+//! follows the desktop sheet. The accent fill on the track is the one
 //! animated thing (140ms ease-out-cubic). It shows for 1200ms by default
 //! and never takes clicks (`mask: Region{}`).
 //!
@@ -27,7 +26,6 @@ const GAP_MESSAGE: f64 = 11.0;
 /// The longest a message-only readout gets before it is elided (a layout
 /// scrub reads "Layout 12 min ago (3/57)").
 const MESSAGE_MAX_WIDTH: f64 = 280.0;
-const CARD_ALPHA: f32 = 0.97;
 /// `hideTimer.interval` — the default `duration`.
 pub const DEFAULT_DURATION: f64 = 1.2;
 /// The fill's `Behavior on width`.
@@ -163,8 +161,9 @@ impl ShellOsd {
             GAP_MESSAGE
         };
         let text_w = if show.value.is_some() {
-            // Sized for "100%" so the digits never jitter.
+            // Reserve a stable percentage column and allow for wider labels like "Muted".
             self.d.measure(cx, true, tok.font.title, "100%")
+                .max(self.d.measure(cx, true, tok.font.title, &show.message))
         } else {
             self.d
                 .measure(cx, true, tok.font.title, &show.message)
@@ -190,10 +189,7 @@ impl ShellOsd {
         };
         let tok = self.tokens;
         let (card, text_w) = self.card_rect(cx, screen, &show);
-        // The OSD card is the popup surface at α .97.
-        let mut surface = tok.popups;
-        surface.background_alpha = CARD_ALPHA;
-        self.d.card(cx, card, &surface);
+        self.d.card(cx, card, &tok.popups);
 
         let border = tok.popups.border_width;
         let inner = rect(
@@ -223,17 +219,17 @@ impl ShellOsd {
                 BAR_WIDTH,
                 BAR_HEIGHT,
             );
-            self.d
-                .solid(cx, track, alpha(tok.popups.text, 0.45));
+            self.d.rounded(cx, track, alpha(tok.popups.text, tok.controls.selected_fill_alpha), tok.control_radius);
             let p = self.fill.clamp(0.0, 1.0);
-            self.d.solid(
+            self.d.rounded(
                 cx,
                 rect(track.pos.x, track.pos.y, BAR_WIDTH * p, BAR_HEIGHT),
                 tok.notifications.countdown,
+                tok.control_radius,
             );
             x += BAR_WIDTH + gap;
         }
-        self.d.label(
+        self.d.label_elided(
             cx,
             rect(x, inner.pos.y, text_w, inner.size.y),
             true,

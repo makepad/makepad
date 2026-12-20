@@ -2,7 +2,7 @@
 //!
 //! Shared chrome (`Ui/PopupCard.qml` / `Ui/KeyboardPanel.qml`): a card on
 //! `[popups] background` behind a 2px `[popups] border`, `popupPadding` 14
-//! all round, hard corners, no shadow and no notch, anchored under the bar
+//! all round, hard corners, no shadow and no notch, anchored to the bar
 //! module that owns it, centered on it, `gapsOut` (5) off the bar edge and
 //! clamped into the screen by the same margin. It fades in over 140ms
 //! (ease-out-cubic) and closes on a click outside.
@@ -23,15 +23,19 @@
 //! the calendar); what it cannot is drawn in the panel's own "not
 //! available" reading rather than faked.
 
+use makepad_wm_api::os_settings::OsSettingsCommand;
 use makepad_widgets::*;
 
+use crate::{desk::WmState, DesktopStyle};
 use super::bar::BarModule;
-use super::ui::{contains, cut_top, inset, rect, DrawShellFill, Ico, ShellDraw};
+use super::ui::{contains, cut_top, inset, rect, DrawShellFill, HAlign, Ico, ShellDraw};
+use super::bar::{printer_glyph, PrintBadge};
+use makepad_wm_api::os_settings::PrintJobRow;
 #[cfg(target_os = "linux")]
 use super::wifi_linux::{
     HotspotAsk, KeyOutcome, RadioState, Security, StationState, WifiCommand, WifiHit, WifiPhase, WifiUi,
 };
-use super::{alpha, darker, CtrlState, ShellTokens};
+use super::{alpha, darker, rgb, CtrlState, ShellTokens};
 #[cfg(target_os = "linux")]
 #[path = "panels_linux.rs"]
 mod linux;
@@ -148,6 +152,12 @@ pub fn today() -> (i64, u32, u32) {
     }
 }
 
+#[path = "control_center.rs"]
+mod control_center;
+/// The Relax JIT's flyout.
+#[path = "jit_panel.rs"]
+mod jit_panel;
+
 // ======================================================================
 // The panels
 // ======================================================================
@@ -170,10 +180,27 @@ pub enum PanelKind {
     DeskLink,
     /// The temperature graphs (the thermometer tray item).
     Temps,
-    Settings,
+    /// The print queue (the printer tray item).
+    Printers,
+    /// What the Relax JIT compiles: the O3 pre-warm, the apps starting, the pre-warm's buttons.
+    Jit,
+    QuickSettings,
+    /// The macOS Control Center (`control_center`).
+    ControlCenter,
 }
 
 impl PanelKind {
+    /// What the Control Center module opens on a desk of `target`: the macOS
+    /// Control Center, or Quick Settings above the Windows tray at `tray`.
+    /// `None` elsewhere, and with no tray to sit above: System Settings.
+    pub fn control_center(target: Option<DesktopStyle>, tray: Rect) -> Option<Self> {
+        match target {
+            Some(DesktopStyle::Macos) => Some(Self::ControlCenter),
+            Some(DesktopStyle::Windows) if tray.size.x > 0.0 => Some(Self::QuickSettings),
+            _ => None,
+        }
+    }
+
     pub fn for_module(module: BarModule) -> Option<Self> {
         Some(match module {
             BarModule::Clock => PanelKind::Clock,
@@ -186,6 +213,8 @@ impl PanelKind {
             BarModule::Tray(i) => PanelKind::Tray(i),
             BarModule::DeskLink => PanelKind::DeskLink,
             BarModule::Temps => PanelKind::Temps,
+            BarModule::Printers => PanelKind::Printers,
+            BarModule::Jit => PanelKind::Jit,
             _ => return None,
         })
     }
@@ -202,17 +231,26 @@ impl PanelKind {
             PanelKind::Tray(i) => BarModule::Tray(i),
             PanelKind::DeskLink => BarModule::DeskLink,
             PanelKind::Temps => BarModule::Temps,
-            PanelKind::Settings => BarModule::Menu,
+            PanelKind::Printers => BarModule::Printers,
+            PanelKind::Jit => BarModule::Jit,
+            PanelKind::QuickSettings | PanelKind::ControlCenter => BarModule::ControlCenter,
         }
+    }
+
+    /// The panel that shows the monitors from the renderer's inventory: the Display menu.
+    pub fn shows_displays(self) -> bool {
+        self == PanelKind::Monitor
     }
 
     /// `contentWidth` — 560 for the calendar and the Display menu (its arrangement
     /// diagram), 520 for the temperature graphs, 300 for a tray menu, 380 for the rest.
     pub fn content_width(self) -> f64 {
         match self {
-            PanelKind::Settings => 780.0,
+            PanelKind::QuickSettings => 360.0,
+            PanelKind::ControlCenter => control_center::Layout::WIDTH,
             PanelKind::Clock | PanelKind::Monitor => 560.0,
             PanelKind::Temps => 520.0,
+            PanelKind::Jit => jit_panel::WIDTH,
             PanelKind::Tray(_) => 300.0,
             _ => 380.0,
         }
@@ -241,6 +279,9 @@ pub struct PanelData {
     pub tray_menu: Option<TrayMenu>,
     /// Desk Link viewers connected right now.
     pub desk_link: Vec<crate::desk_link::DeskLinkViewer>,
+    /// The print queue and what is stopping it (`crate::print_host`).
+    pub print_jobs: Vec<PrintJobRow>,
+    pub print_fault: Option<String>,
 }
 
 impl Default for PanelData {
@@ -263,6 +304,8 @@ impl Default for PanelData {
             today: (y, m, d),
             tray_menu: None,
             desk_link: Vec::new(),
+            print_jobs: Vec::new(),
+            print_fault: None,
         }
     }
 }
@@ -293,6 +336,8 @@ impl PanelData {
             today: (y, m, d),
             tray_menu: None,
             desk_link: Vec::new(),
+            print_jobs: Vec::new(),
+            print_fault: None,
         }
     }
 
@@ -330,6 +375,15 @@ const TRAY_ROW: f64 = 30.0;
 const TRAY_LINE: f64 = 9.0;
 const TRAY_HEAD: f64 = 34.0;
 
+/// The print queue card: its head, rules, job rows, notices and footer.
+const PRINT_HEAD: f64 = 32.0;
+const PRINT_LINE: f64 = 9.0;
+const PRINT_ROW: f64 = 48.0;
+const PRINT_FAULT: f64 = 28.0;
+const PRINT_FOOT: f64 = 36.0;
+/// Everything but the job rows, with the bar and margins around the card.
+const PRINT_CHROME: f64 = 220.0;
+
 /// `omarchy-display-text-size`'s curated stops.
 pub const TEXT_SIZE_STOPS: [f64; 7] = [9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 20.0];
 
@@ -342,6 +396,19 @@ script_mod! {
         width: Fill
         height: Fill
         draw_bg +: {}
+        flyout: Win11Flyout{}
+        // the Dock's glass: a 16 px corner, a bright rim and a soft lift
+        control_glass: Win11Flyout{
+            draw_bg +: {
+                corner_radius: 8.0
+                rim_alpha: 0.45
+                specular_strength: 0.12
+                shadow_radius: 40.0
+                shadow_sigma: 14.0
+                shadow_offset: vec2(0.0, 10.0)
+            }
+        }
+        gear +: {}
         d +: {}
         trace +: {}
     }
@@ -357,6 +424,14 @@ pub enum ShellPanelAction {
     TrayMenu { client: u64, tray: u64, item: u64 },
     /// End this Desk Link viewer's session.
     DeskLinkDisconnect(u32),
+    /// Cancel this print job.
+    PrintCancel(u64),
+    /// Drop the finished jobs from the queue.
+    PrintClear,
+    /// Open Printers & Scanners.
+    PrintSettings,
+    /// A JIT panel button: ask the O3 pre-warm this.
+    Prewarm(crate::jit_cache::PrewarmAction),
     /// The Wi-Fi dropdown's intent (Linux). The WM turns it into a worker
     /// command; a `ConnectWithPassphrase` is completed from the panel's own
     /// field so the passphrase never rides in an action.
@@ -371,6 +446,9 @@ pub enum ShellPanelAction {
 /// A hit target inside the open panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
+    Quick(QuickAction),
+    NightLight,
+    BrightnessSlider,
     VolumeSlider,
     InputSlider,
     MuteToggle,
@@ -380,6 +458,12 @@ enum Hit {
     Today,
     /// A Desk Link viewer's Disconnect button (its session).
     DeskLinkDisconnect(u32),
+    /// The print queue: a job's Cancel, and its footer buttons.
+    PrintCancel(u64),
+    PrintClear,
+    PrintSettings,
+    /// A JIT panel button.
+    Prewarm(crate::jit_cache::PrewarmAction),
     /// An enabled item of the open tray menu (its id).
     TrayItem(u64),
     /// The temperature panel's range chip (`temps_view::RANGES`), its Live chip, a graph (pan),
@@ -479,7 +563,7 @@ enum Hit {
     PointerSpeedSlider(bool),
 }
 
-/// A flyout card `w` wide and up to `height` tall under its bar module
+/// A flyout card `w` wide and up to `height` tall opening inward from its
 /// `anchor` (the top of `screen`'s centre when it has none, `bar_h` tall),
 /// centred on it, `margin` off the bar edge and clamped into `screen` by the
 /// same margin. `screen` is the module's own screen on a multi-screen
@@ -494,8 +578,141 @@ pub(crate) fn panel_card_rect(anchor: Rect, screen: Rect, w: f64, height: f64, m
         .max(screen.pos.x + margin)
         .min(screen.pos.x + screen.size.x - w - margin)
         .floor();
-    let y = (anchor.pos.y + anchor.size.y + margin).floor();
-    rect(x, y, w, height.min(screen.pos.y + screen.size.y - y - margin))
+    let bottom = screen.pos.y + screen.size.y - margin;
+    let from_bottom = anchor.pos.y + anchor.size.y * 0.5 > screen.pos.y + screen.size.y * 0.5;
+    let (y, limit) = if from_bottom {
+        let edge = (anchor.pos.y - margin).min(bottom);
+        ((edge - height).max(screen.pos.y + margin), edge)
+    } else {
+        ((anchor.pos.y + anchor.size.y + margin).floor(), bottom)
+    };
+    rect(x, y, w, height.min(limit - y).max(0.0))
+}
+
+/// What the Control Center shows that only the WM knows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlCenterStatus {
+    pub ai_hub_running: bool,
+    pub devhub_running: bool,
+    pub do_not_disturb: bool,
+    /// The desktop's voice has the mic open.
+    pub voice_listening: bool,
+    /// The O3 pre-warm's state; `None` where there is no such service.
+    pub prewarm: Option<String>,
+    /// The apps the JIT is starting (the JIT panel).
+    pub jit_launches: Vec<crate::jit_cache::JitLaunch>,
+}
+
+#[derive(Default)]
+struct QuickSettings {
+    /// The desk is a macOS one: it shares the night light and dimming.
+    macos: bool,
+    windows: bool,
+    night_light: bool,
+    dimming: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QuickAction {
+    Panel(PanelKind),
+    Appearance,
+    Accessibility,
+    DoNotDisturb,
+    /// Speak to the assistant, or stop speaking.
+    Voice,
+    /// Start the AI Hub, or open the running one's window.
+    AiHub,
+    /// The same for devhub.
+    Devhub,
+    /// Ask for a full O3 pre-warm.
+    Prewarm,
+    /// Open System Settings.
+    Settings,
+    #[default]
+    None,
+}
+
+impl crate::App {
+    /// Keep desktop-wide changes with the WM. Only its own panel may request them.
+    pub(crate) fn quick_settings_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.shell_panel_open != Some(BarModule::ControlCenter) {
+            return;
+        }
+        let panel = self.ui.widget(cx, ids!(shell_panel));
+        for action in actions.filter_widget_actions_cast::<QuickAction>(panel.widget_uid()) {
+            match action {
+                QuickAction::Appearance => self.toggle_desktop_appearance(cx),
+                QuickAction::Accessibility => {
+                    let on = !self.state_mut().accessibility.reduce_transparency;
+                    self.apply_os_settings_command(cx, OsSettingsCommand::SetReduceTransparency(on));
+                }
+                QuickAction::DoNotDisturb => {
+                    self.do_not_disturb = !self.do_not_disturb;
+                    self.sync_control_center(cx);
+                }
+                QuickAction::Voice => {
+                    self.close_shell_panel(cx);
+                    self.voice_toggle(cx);
+                }
+                QuickAction::AiHub => {
+                    self.close_shell_panel(cx);
+                    self.launch_app(cx, crate::clients::HUB_SERVICE_APP);
+                }
+                QuickAction::Devhub => {
+                    self.close_shell_panel(cx);
+                    self.launch_app(cx, crate::clients::DEVHUB_SERVICE_APP);
+                }
+                QuickAction::Prewarm => {
+                    if let Err(e) = crate::jit_cache::prewarm_o3_request("all") {
+                        log!("wm: O3 pre-warm: {e}");
+                    }
+                    self.sync_control_center(cx);
+                }
+                QuickAction::Settings => self.open_settings(cx, None),
+                QuickAction::Panel(kind) => self.toggle_shell_panel(cx, self.shell_panel_segment, kind.module()),
+                QuickAction::None => {}
+            }
+        }
+    }
+}
+
+struct QuickLayout {
+    card: Rect,
+    tiles: [Rect; 6],
+    sliders: [Rect; 2],
+    footer: Rect,
+}
+
+impl QuickLayout {
+    const HEIGHT: f64 = 336.0;
+    const THUMB_RADIUS: f64 = 10.0;
+
+    fn card_rect(mut anchor: Rect, screen: Rect, height: f64) -> Rect {
+        let width = PanelKind::QuickSettings.content_width().min((screen.size.x - 24.0).max(0.0));
+        let shelf = DesktopStyle::Windows.shelf_height();
+        // The taskbar follows the bottom edge even during a desktop resize.
+        anchor.pos.y = screen.pos.y + screen.size.y - shelf;
+        panel_card_rect(anchor, screen, width, height, 12.0, shelf)
+    }
+
+    fn new(card: Rect) -> Self {
+        let (x, y, width) = (card.pos.x, card.pos.y, card.size.x);
+        let scale = card.size.y / Self::HEIGHT;
+        let pad = (width / 18.0).floor();
+        let gap = (pad * 0.6).round();
+        let inner = width - 2.0 * pad;
+        let pitch = (inner + gap) / 3.0;
+        let tiles = std::array::from_fn(|i| {
+            let col = (i % 3) as f64;
+            let left = (pitch * col).round();
+            let right = (pitch * (col + 1.0)).round() - gap;
+            let top = ((20.0 + (i / 3) as f64 * 82.0) * scale).round();
+            rect(x + pad + left, y + top, right - left, (72.0 * scale).round())
+        });
+        let sliders = [188.0, 232.0].map(|top| rect(x + pad, y + (top * scale).round(), inner, (40.0 * scale).round()));
+        let footer = rect(x + 1.0, y + (286.0 * scale).round(), (width - 2.0).max(0.0), (50.0 * scale).round() - 1.0);
+        Self { card, tiles, sliders, footer }
+    }
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -512,6 +729,16 @@ pub struct ShellPanel {
     #[live]
     draw_bg: DrawShellFill,
     #[live]
+    flyout: WidgetRef,
+    #[live]
+    control_glass: WidgetRef,
+    #[live]
+    gear: DrawSvg,
+    #[rust]
+    pub control: ControlCenterStatus,
+    #[rust]
+    quick: QuickSettings,
+    #[live]
     d: ShellDraw,
     #[live]
     tokens: ShellTokens,
@@ -524,8 +751,6 @@ pub struct ShellPanel {
     pub temps: Temps,
     #[rust]
     temps_view: TempsView,
-    #[rust]
-    pub settings: super::settings::SettingsView,
     #[rust]
     pub data: PanelData,
     /// Where the owning bar module sits, so the card can center on it.
@@ -739,9 +964,12 @@ impl ShellPanel {
             #[cfg(target_os = "linux")]
             {
                 self.anchor_screen = self.screen;
+                if matches!(kind, PanelKind::QuickSettings | PanelKind::ControlCenter) {
+                    cx.widget_action(self.uid, ShellPanelAction::Wifi(WifiCommand::Refresh));
+                }
                 // The outputs and compositor GPU as of this open; the WM
                 // refreshes them while the panel stays up.
-                if kind == PanelKind::Monitor {
+                if kind.shows_displays() {
                     self.display_snapshot = cx.linux_display_snapshot();
                 }
             }
@@ -782,16 +1010,31 @@ impl ShellPanel {
         }
     }
 
-    /// The Desk Link viewers now: shown when its panel is open, which closes once nobody is left.
+    /// The queue as it now stands, for the printer flyout.
+    pub fn print_update(&mut self, cx: &mut Cx, jobs: Vec<PrintJobRow>, fault: Option<String>) {
+        if self.data.print_jobs == jobs && self.data.print_fault == fault {
+            return;
+        }
+        self.data.print_jobs = jobs;
+        self.data.print_fault = fault;
+        if self.open == Some(PanelKind::Printers) {
+            self.redraw(cx);
+        }
+    }
+
+    /// The last viewer leaving closes the tray flyout. Quick Settings can
+    /// also open the panel when there were no viewers to begin with.
     pub fn desk_link_update(&mut self, cx: &mut Cx, viewers: Vec<crate::desk_link::DeskLinkViewer>) {
         let changed = self.data.desk_link != viewers;
         self.data.desk_link = viewers;
         if self.open == Some(PanelKind::DeskLink) {
-            if self.data.desk_link.is_empty() {
+            if self.data.desk_link.is_empty() && (changed || !(self.quick.windows || self.quick.macos)) {
                 self.close(cx);
             } else if changed {
                 self.redraw(cx);
             }
+        } else if matches!(self.open, Some(PanelKind::QuickSettings | PanelKind::ControlCenter)) && changed {
+            self.redraw(cx);
         }
     }
 
@@ -847,6 +1090,10 @@ impl ShellPanel {
     /// preview) goes now.
     fn left_panel(&mut self, was_open: Option<PanelKind>) {
         self.dragging = None;
+        if was_open == Some(PanelKind::QuickSettings) || self.open == Some(PanelKind::QuickSettings) {
+            self.hot = None;
+            self.hits.clear();
+        }
         self.temps_view.drag = None;
         self.temps_view.hover = None;
         self.peripheral_scroll = 0;
@@ -877,13 +1124,18 @@ impl ShellPanel {
         if was_open == Some(PanelKind::Network) && self.open != Some(PanelKind::Network) {
             self.wifi.on_close();
         }
-        if was_open == Some(PanelKind::Settings) && self.open != Some(PanelKind::Settings) { self.settings.on_close(); }
         let _ = was_open;
     }
 
-    /// The card rect: under the bar, centered on the module, `gapsOut` off
+    /// The card rect: centered on the module, `gapsOut` off
     /// the bar edge, clamped into the screen by the same margin.
     fn card_rect(&self, screen: Rect, kind: PanelKind, height: f64) -> Rect {
+        if kind == PanelKind::QuickSettings {
+            return QuickLayout::card_rect(self.anchor, screen, height);
+        }
+        if kind == PanelKind::ControlCenter {
+            return control_center::Layout::card_rect(self.anchor, screen);
+        }
         let margin = self.tokens.spacing.gaps_out;
         let w = kind.content_width() + self.tokens.spacing.popup_padding * 2.0;
         // A window narrower than the card (a small screen at a large
@@ -893,7 +1145,7 @@ impl ShellPanel {
         panel_card_rect(self.anchor, screen, w, height, margin, self.tokens.bar.size_horizontal)
     }
 
-    /// Where a tray dropdown `w` x `h` goes under the bar item `anchor`: a card placed as this
+    /// Where a tray dropdown `w` x `h` goes beside the bar item `anchor`: a card placed as this
     /// panel places its own (centred on the item, one margin off the bar, clamped into the
     /// screen by the same margin), and the screen rect it was fitted into. `target` is the item's
     /// screen on a multi-screen desktop, else the whole window as last drawn.
@@ -991,13 +1243,25 @@ impl ShellPanel {
     }
 
     pub fn draw_surface(&mut self, cx: &mut Cx2d, screen: Rect) {
-        self.draw_surface_in(cx, screen, screen);
+        self.draw_surface_in(cx, screen, screen, None);
     }
 
     /// Draw into `window` (the whole overlay) with the card clamped into
     /// `screen` (`window` itself on one screen).
-    fn draw_surface_in(&mut self, cx: &mut Cx2d, window: Rect, screen: Rect) {
+    fn draw_surface_in(&mut self, cx: &mut Cx2d, window: Rect, screen: Rect, state: Option<&WmState>) {
         self.screen = window;
+        self.quick.windows = state.is_some_and(|s| s.style.target == DesktopStyle::Windows);
+        self.quick.macos = state.is_some_and(|s| s.style.target == DesktopStyle::Macos);
+        if self.quick.windows || self.quick.macos {
+            // Apply the adjustments to this desktop, including nested sessions
+            // where the host's physical backlight is outside the WM's control.
+            if self.quick.night_light {
+                self.d.solid(cx, window, alpha(rgb(255, 142, 47), 0.16));
+            }
+            if self.quick.dimming > 0.0 {
+                self.d.solid(cx, window, alpha(rgb(0, 0, 0), 0.85 * self.quick.dimming as f32));
+            }
+        }
         let Some(kind) = self.open else {
             self.card = Rect::default();
             self.hits.clear();
@@ -1005,9 +1269,13 @@ impl ShellPanel {
         };
         self.hits.clear();
         let tok = self.tokens;
-        let pad = tok.spacing.popup_padding;
+        // these two draw their own glass sheet instead of the themed card
+        let sheet = matches!(kind, PanelKind::QuickSettings | PanelKind::ControlCenter);
+        let pad = if sheet { 0.0 } else { tok.spacing.popup_padding };
         let gap = tok.spacing.panel_gap;
         let height = match kind {
+            PanelKind::QuickSettings => QuickLayout::HEIGHT,
+            PanelKind::ControlCenter => control_center::Layout::HEIGHT,
             PanelKind::Clock => 470.0,
             PanelKind::Audio => self.audio_height(),
             PanelKind::Power => 300.0,
@@ -1025,7 +1293,8 @@ impl ShellPanel {
             PanelKind::Tray(_) => self.tray_menu_height(),
             PanelKind::DeskLink => 52.0 + makepad_desk_link_panel::VIEWER_ROW * self.data.desk_link.len().max(1) as f64,
             PanelKind::Temps => self.temps_height(),
-            PanelKind::Settings => 520.0,
+            PanelKind::Printers => self.print_height(screen.size.y),
+            PanelKind::Jit => self.jit_height(screen.size.y),
         } + pad * 2.0;
         // The body is inset by the padding AND the popup border. The
         // Display panel's plan is sized to the body, so its card asks for
@@ -1042,10 +1311,14 @@ impl ShellPanel {
         self.follow_screen(kind, window);
         let card = self.card_rect(screen, kind, height);
         self.card = card;
-        self.d.card(cx, card, &tok.popups);
+        if !sheet {
+            self.d.card(cx, card, &tok.popups);
+        }
         let body = inset(card, pad + tok.popups.border_width);
         let _ = gap;
         match kind {
+            PanelKind::QuickSettings => self.draw_quick_settings(cx, QuickLayout::new(card), state),
+            PanelKind::ControlCenter => self.draw_control_center(cx, control_center::Layout::new(card), state),
             PanelKind::Clock => self.draw_clock(cx, body),
             PanelKind::Audio => self.draw_audio(cx, body),
             PanelKind::Power => self.draw_power(cx, body),
@@ -1079,7 +1352,8 @@ impl ShellPanel {
             PanelKind::Tray(_) => self.draw_tray_menu(cx, body),
             PanelKind::DeskLink => self.draw_desk_link(cx, body),
             PanelKind::Temps => self.draw_temps(cx, body),
-            PanelKind::Settings => self.settings.draw(cx, &mut self.d, &tok, body, (crate::host::now() * 1000.0) as u64),
+            PanelKind::Printers => self.draw_printers(cx, body),
+            PanelKind::Jit => self.draw_jit(cx, body),
             PanelKind::Gamepad => self.draw_game_controllers(cx, body),
             PanelKind::Bluetooth => {
                 let (hero, rest) = cut_top(body, 40.0);
@@ -1091,13 +1365,141 @@ impl ShellPanel {
                     tok.popups.text,
                     if on { Ico::Bluetooth } else { Ico::BluetoothOff },
                     "Bluetooth",
-                    if on { "Powered on" } else { "Turned off" },
+                    match self.data.bluetooth {
+                        Some(true) => "Powered on",
+                        Some(false) => "Turned off",
+                        None => "Unavailable",
+                    },
                     0.0,
                 );
                 let (sep, rest) = cut_top(rest, tok.spacing.panel_gap);
                 self.d.separator(cx, sep, tok.popups.text, 0.12);
                 self.unavailable(cx, rest, "Device pairing needs BlueZ.");
             }
+        }
+    }
+
+    fn draw_quick_settings(&mut self, cx: &mut Cx2d, layout: QuickLayout, state: Option<&WmState>) {
+        if layout.card.size.x <= 0.0 || layout.card.size.y <= 0.0 { return; }
+        let tok = self.tokens;
+        let dark = tok.is_dark > 0.5;
+        let fg = tok.popups.text;
+        let opaque = state.is_some_and(|s| s.accessibility.reduce_transparency);
+        let backdrop = state.filter(|_| !opaque).and_then(|s| s.dock_backdrop.clone());
+        super::menu::draw_win11_flyout(cx, &self.flyout, layout.card, dark, backdrop);
+        cx.push_clip_rect(layout.card);
+
+        let open = |kind| Hit::Quick(QuickAction::Panel(kind));
+        let network = open(PanelKind::Network);
+        #[cfg(target_os = "linux")]
+        let (wifi, wifi_on) = {
+            let snap = &self.wifi.snapshot;
+            let available = self.wifi.have_snapshot && snap.unavailable.is_none() && snap.radio != RadioState::NoDevice;
+            (if available { Hit::Wifi(WifiHit::Power) } else { network }, available && snap.radio == RadioState::On)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (wifi, wifi_on) = (network, self.data.network.as_deref() == Some("Connected"));
+        let tiles = [
+            ("Wi-Fi", Ico::Wifi, wifi_on, wifi),
+            ("Bluetooth", Ico::Bluetooth, self.data.bluetooth == Some(true), open(PanelKind::Bluetooth)),
+            ("Night light", Ico::Sun, self.quick.night_light, Hit::NightLight),
+            ("Dark mode", Ico::Moon, dark, Hit::Quick(QuickAction::Appearance)),
+            ("Accessibility", Ico::Person, opaque, Hit::Quick(QuickAction::Accessibility)),
+            ("Desk Link", Ico::Monitor, !self.data.desk_link.is_empty(), open(PanelKind::DeskLink)),
+        ];
+        for (cell, (label, icon, on, hit)) in layout.tiles.into_iter().zip(tiles) {
+            let (tile, caption) = cut_top(cell, (cell.size.y * 2.0 / 3.0).round());
+            let hot = self.hot == Some(hit) || (hit == wifi && self.hot == Some(network));
+            let ink = if !on { fg } else if dark { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
+            let fill = if on {
+                if hot && dark { rgb(76, 194, 255) } else if hot { rgb(25, 117, 197) } else { tok.bar.active }
+            } else {
+                let strength = match (dark, hot) {
+                    (true, false) => 0.06, (true, true) => 0.10,
+                    (false, false) => 0.70, (false, true) => 0.48,
+                };
+                alpha(rgb(255, 255, 255), strength)
+            };
+            let edge = alpha(fg, if on { 0.0 } else { 0.10 });
+            self.d.bordered(cx, tile, fill, edge, edge, 0.0, 1.0);
+            let mut glyph = tile;
+            if hit == wifi || matches!(hit, Hit::Quick(QuickAction::Panel(_))) {
+                let arrow = (tile.size.x * 0.35).round();
+                glyph.size.x -= arrow;
+                let slot = rect(tile.pos.x + glyph.size.x, tile.pos.y, arrow, tile.size.y);
+                self.d.icon_centered(cx, Ico::ChevronRight, slot, arrow.min(14.0), ink);
+                // A powered radio can be switched independently of its network list.
+                if hit == wifi && wifi != network {
+                    self.d.solid(cx, rect(slot.pos.x, slot.pos.y + 5.0, 1.0, slot.size.y - 10.0), alpha(ink, 0.16));
+                    self.hits.push((network, slot));
+                }
+            }
+            self.d.icon_centered(cx, icon, glyph, 19.0f64.min(glyph.size.x).min(glyph.size.y), ink);
+            if caption.size.y >= 11.0 {
+                self.d.label_elided(cx, caption, false, 12.0, fg, HAlign::Center, label);
+            }
+            self.hits.push((hit, cell));
+        }
+
+        let level = self.data.volume;
+        let speaker = super::bar::volume_icon(level, self.data.muted);
+        self.quick_slider(cx, layout.sliders[0], Ico::Sun, Hit::BrightnessSlider, Some(1.0 - self.quick.dimming));
+        self.quick_slider(cx, layout.sliders[1], speaker, Hit::VolumeSlider, level.map(|v| v as f64 / 100.0));
+
+        let footer = layout.footer;
+        cx.push_clip_rect(footer);
+        let band = rect(footer.pos.x, footer.pos.y - 7.0, footer.size.x, footer.size.y + 7.0);
+        self.d.rounded(cx, band, alpha(rgb(0, 0, 0), if dark { 0.14 } else { 0.035 }), 7.0);
+        self.d.separator(cx, footer, fg, 0.08);
+        let left = layout.sliders[0].pos.x;
+        let gear = rect(footer.pos.x + footer.size.x - 50.0, footer.pos.y + (footer.size.y - 34.0) * 0.5, 34.0, 34.0);
+        let settings = Hit::Quick(QuickAction::Settings);
+        if self.hot == Some(settings) {
+            self.d.rounded(cx, gear, alpha(fg, 0.06), 4.0);
+        }
+        super::menu::draw_win11_settings(cx, &mut self.gear, gear, fg);
+        self.hits.push((settings, gear));
+        let status = rect(left, footer.pos.y, (gear.pos.x - left - 8.0).max(0.0), footer.size.y);
+        if self.hot == Some(Hit::Quick(QuickAction::Accessibility)) {
+            self.d.label_elided(cx, status, false, 12.0, fg, HAlign::Left, "Reduce transparency");
+        } else {
+            self.d.icon_centered(cx, Ico::Battery, rect(left, status.pos.y, 22.0, status.size.y), 19.0, fg);
+            let text = rect(left + 28.0, status.pos.y, status.size.x - 28.0, status.size.y);
+            let battery = match self.data.battery {
+                Some(b) if b.charging => format!("{}% · Charging", b.percent),
+                Some(b) => format!("{}%", b.percent),
+                None => "Power".to_string(),
+            };
+            self.d.label_elided(cx, text, false, 12.0, fg, HAlign::Left, &battery);
+        }
+        self.hits.push((open(PanelKind::Power), status));
+        cx.pop_clip_rect();
+        cx.pop_clip_rect();
+    }
+
+    fn quick_slider(&mut self, cx: &mut Cx2d, row: Rect, icon: Ico, hit: Hit, value: Option<f64>) {
+        let tok = self.tokens;
+        let enabled = value.is_some();
+        let hot = self.hot == Some(hit) || self.dragging == Some(hit);
+        let fg = tok.popups.text;
+        let accent = if enabled { tok.bar.active } else { alpha(fg, 0.34) };
+        let slot = rect(row.pos.x, row.pos.y, 22.0, row.size.y);
+        self.d.icon_centered(cx, icon, slot, 19.0, if enabled { fg } else { alpha(fg, 0.44) });
+        let target = rect(row.pos.x + 32.0, row.pos.y, row.size.x - 32.0, row.size.y);
+        let track = inset(target, QuickLayout::THUMB_RADIUS);
+        let x = track.pos.x;
+        let y = (row.pos.y + row.size.y * 0.5).round();
+        let fill = (track.size.x * value.unwrap_or(0.0).clamp(0.0, 1.0)).round();
+        self.d.rounded(cx, rect(x, y - 2.0, track.size.x, 4.0), alpha(fg, 0.35), 2.0);
+        self.d.rounded(cx, rect(x, y - 2.0, fill, 4.0), accent, 2.0);
+        let knob = |r: f64| rect(x + fill - r, y - r, r * 2.0, r * 2.0);
+        let face = if tok.is_dark > 0.5 { rgb(69, 69, 69) } else { rgb(255, 255, 255) };
+        self.d.rounded(cx, knob(QuickLayout::THUMB_RADIUS), alpha(fg, 0.12), QuickLayout::THUMB_RADIUS as f32);
+        self.d.rounded(cx, knob(9.0), face, 9.0);
+        self.d.rounded(cx, knob(if hot { 6.5 } else { 5.5 }), accent, 7.0);
+        if enabled {
+            self.hits.push((hit, target));
+            if hit == Hit::VolumeSlider { self.hits.push((Hit::MuteToggle, slot)); }
         }
     }
 
@@ -1567,6 +1969,113 @@ impl ShellPanel {
         self.hits.extend(hits.into_iter().map(|(session, r)| (Hit::DeskLinkDisconnect(session), r)));
     }
 
+    /// The jobs the queue card lists (all that fit on the screen), and the
+    /// height that takes.
+    fn print_rows(&self, screen_height: f64) -> usize {
+        let room = screen_height - PRINT_CHROME - PRINT_ROW;
+        let fit = (room / PRINT_ROW).floor().max(1.0) as usize;
+        self.data.print_jobs.len().min(fit)
+    }
+
+    fn print_height(&self, screen_height: f64) -> f64 {
+        let rows = self.print_rows(screen_height);
+        let more = self.data.print_jobs.len() > rows;
+        let fault = if self.data.print_fault.is_some() { PRINT_FAULT } else { 0.0 };
+        PRINT_HEAD + PRINT_LINE * 2.0 + PRINT_FOOT + fault
+            + PRINT_ROW * rows.max(1) as f64 + if more { PRINT_FAULT } else { 0.0 }
+    }
+
+    fn draw_printers(&mut self, cx: &mut Cx2d, body: Rect) {
+        let tok = self.tokens;
+        let fg = tok.popups.text;
+        let shown = self.print_rows(self.screen.size.y);
+        // what still wants attention first, then the newest
+        let mut jobs: Vec<&PrintJobRow> = self.data.print_jobs.iter().collect();
+        jobs.sort_by_key(|j| (!j.active, !j.failed, std::cmp::Reverse(j.id)));
+        let hidden = jobs.len() - shown.min(jobs.len());
+        let jobs: Vec<PrintJobRow> = jobs.into_iter().take(shown).cloned().collect();
+        let active = self.data.print_jobs.iter().filter(|j| j.active).count();
+        let finished = self.data.print_jobs.len() > active;
+        let fault = self.data.print_fault.clone();
+
+        let (head, rest) = cut_top(body, PRINT_HEAD);
+        let badge = PrintBadge { jobs: active, fault: fault.clone() };
+        printer_glyph(cx, &mut self.d, &badge, rect(head.pos.x, head.pos.y, 28.0, head.size.y), 20.0, fg);
+        let title = rect(head.pos.x + 36.0, head.pos.y, head.size.x - 36.0, head.size.y);
+        self.d.label(cx, title, true, tok.font.body, fg, HAlign::Left, "Print Queue");
+        let count = match active {
+            0 => "No active jobs".to_string(),
+            1 => "1 job".to_string(),
+            n => format!("{n} jobs"),
+        };
+        self.d.label(cx, title, false, tok.font.caption, alpha(fg, 0.6), HAlign::Right, &count);
+        let (sep, mut rest) = cut_top(rest, PRINT_LINE);
+        self.d.separator(cx, rect(sep.pos.x, sep.pos.y + 4.0, sep.size.x, 1.0), fg, 0.12);
+
+        if let Some(fault) = &fault {
+            let (row, next) = cut_top(rest, PRINT_FAULT);
+            rest = next;
+            let dot = rect(row.pos.x + 4.0, row.pos.y + (row.size.y - 8.0) * 0.5, 8.0, 8.0);
+            self.d.rounded(cx, dot, rgb(255, 149, 0), 4.0);
+            let text = rect(row.pos.x + 20.0, row.pos.y, row.size.x - 20.0, row.size.y);
+            self.d.label_elided(cx, text, true, tok.font.body_small, fg, HAlign::Left, fault);
+        }
+        if jobs.is_empty() {
+            let (row, next) = cut_top(rest, PRINT_ROW);
+            rest = next;
+            self.d.label(cx, row, false, tok.font.body_small, alpha(fg, 0.6), HAlign::Left, "Nothing is waiting to print.");
+        }
+        for job in &jobs {
+            let (row, next) = cut_top(rest, PRINT_ROW);
+            rest = next;
+            let button = if job.active { 68.0 } else { 0.0 };
+            let width = (row.size.x - button - 8.0).max(0.0);
+            let name = rect(row.pos.x + 4.0, row.pos.y + 5.0, width, 20.0);
+            self.d.label_elided(cx, name, false, tok.font.body, fg, HAlign::Left, &job.title);
+            let mut line = job.state.clone();
+            for part in [&job.printer, &job.detail] {
+                if !part.is_empty() {
+                    line.push_str(" \u{00b7} ");
+                    line.push_str(part);
+                }
+            }
+            let under = rect(row.pos.x + 4.0, row.pos.y + 25.0, width, 16.0);
+            let ink = if job.failed { rgb(255, 149, 0) } else { alpha(fg, 0.6) };
+            self.d.label_elided(cx, under, false, tok.font.caption, ink, HAlign::Left, &line);
+            if job.active {
+                let hit = Hit::PrintCancel(job.id);
+                let cell = rect(row.pos.x + row.size.x - button, row.pos.y + (row.size.y - 26.0) * 0.5, button, 26.0);
+                let state = if self.hot == Some(hit) { CtrlState::Hover } else { CtrlState::Normal };
+                self.d.button(cx, cell, &tok, state, None, "Cancel", tok.font.body_small, fg, true);
+                self.hits.push((hit, cell));
+            }
+        }
+        if hidden > 0 {
+            let (row, next) = cut_top(rest, PRINT_FAULT);
+            rest = next;
+            let more = format!("{hidden} more in Printers & Scanners");
+            self.d.label(cx, row, false, tok.font.caption, alpha(fg, 0.6), HAlign::Left, &more);
+        }
+        let (sep, rest) = cut_top(rest, PRINT_LINE);
+        self.d.separator(cx, rect(sep.pos.x, sep.pos.y + 4.0, sep.size.x, 1.0), fg, 0.12);
+        let (foot, _) = cut_top(rest, PRINT_FOOT);
+        let gap = 8.0;
+        let half = ((foot.size.x - gap) * 0.5).max(0.0);
+        let buttons = [
+            (finished, Hit::PrintClear, foot.pos.x, "Clear Finished"),
+            (true, Hit::PrintSettings, foot.pos.x + half + gap, "Printer Settings\u{2026}"),
+        ];
+        for (shown, hit, x, label) in buttons {
+            if !shown {
+                continue;
+            }
+            let cell = rect(x, foot.pos.y + (foot.size.y - 28.0) * 0.5, half, 28.0);
+            let state = if self.hot == Some(hit) { CtrlState::Hover } else { CtrlState::Normal };
+            self.d.button(cx, cell, &tok, state, None, label, tok.font.body_small, fg, true);
+            self.hits.push((hit, cell));
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn draw_power(&mut self, cx: &mut Cx2d, body: Rect) {
         let tok = self.tokens;
@@ -1754,11 +2263,33 @@ impl ShellPanel {
             .map(|(h, _)| *h)
     }
 
+    fn adjust_level(&mut self, cx: &mut Cx, hit: Hit, value: f64) {
+        if hit == Hit::BrightnessSlider {
+            self.quick.dimming = 1.0 - value;
+            self.redraw(cx);
+        } else {
+            let level = (value * 100.0).round() as u32;
+            if matches!(self.open, Some(PanelKind::QuickSettings | PanelKind::ControlCenter)) {
+                if self.data.volume == Some(level) { return; }
+                self.data.volume = Some(level);
+                self.redraw(cx);
+            }
+            cx.widget_action(self.uid, ShellPanelAction::SetVolume(level));
+        }
+    }
+
     /// Where a pointer x lands on a slider row, 0..1.
     fn slider_value(&self, hit: Hit, p: Vec2d) -> f64 {
         let Some((_, r)) = self.hits.iter().find(|(h, _)| *h == hit) else {
             return 0.0;
         };
+        if self.open == Some(PanelKind::ControlCenter) {
+            return control_center::Layout::pill_value(*r, p.x);
+        }
+        if self.open == Some(PanelKind::QuickSettings) {
+            let track = inset(*r, QuickLayout::THUMB_RADIUS);
+            return ((p.x - track.pos.x) / track.size.x.max(1.0)).clamp(0.0, 1.0);
+        }
         let track = inset(*r, 6.0);
         #[cfg(target_os = "linux")]
         return ((p.x - track.pos.x - 6.0) / (track.size.x - 12.0).max(1.0)).clamp(0.0, 1.0);
@@ -2578,7 +3109,7 @@ impl ShellPanel {
     /// The network list scrolls with the wheel once it is longer than the
     /// dropdown shows.
     pub fn wants_scroll(&self, p: Vec2d) -> bool {
-        (matches!(self.open, Some(PanelKind::Temps | PanelKind::Settings)) && contains(self.card, p))
+        (self.open == Some(PanelKind::Temps) && contains(self.card, p))
             || (self.open == Some(PanelKind::Audio) && self.device_picker.is_some() && contains(self.card, p))
             || (self.open == Some(PanelKind::Gamepad) && contains(self.card, p))
             || (self.open == Some(PanelKind::Monitor) && self.gpu_picker && self.gpu_overflow && contains(self.card, p))
@@ -2607,38 +3138,34 @@ impl ShellPanel {
     }
 
     pub fn wants_scroll(&self, p: Vec2d) -> bool {
-        matches!(self.open, Some(PanelKind::Temps | PanelKind::Settings)) && contains(self.card, p)
+        self.open == Some(PanelKind::Temps) && contains(self.card, p)
     }
 }
 
 impl ShellPanel {
+    /// Escape closes Quick Settings and the Control Center.
     pub fn settings_input(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        self.open == Some(PanelKind::Settings) && match self.settings.handle_key_overlay(event, (crate::host::now() * 1000.0) as u64) {
-            Some(true) => { self.close(cx); cx.widget_action(self.uid, ShellPanelAction::Close); true }
-            Some(false) => { self.redraw(cx); true }
-            None => false,
+        if matches!(self.open, Some(PanelKind::QuickSettings | PanelKind::ControlCenter)) && matches!(event, Event::KeyDown(e) if e.key_code == KeyCode::Escape) {
+            self.close(cx);
+            cx.widget_action(self.uid, ShellPanelAction::Close);
+            return true;
         }
+        false
     }
 }
 
 impl Widget for ShellPanel {
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, self.layout);
         let window = cx.turtle().rect();
         let screen = self.target.unwrap_or(window);
-        self.draw_surface_in(cx, window, screen);
+        self.draw_surface_in(cx, window, screen, scope.data.get::<WmState>());
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if self.inert || self.open.is_none() {
-            return;
-        }
-        if self.open == Some(PanelKind::Settings) {
-            if let Some(close) = self.settings.handle_panel_event(cx, self.card, event) {
-                if close { self.close(cx); cx.widget_action(self.uid, ShellPanelAction::Close); } else { self.redraw(cx); }
-            }
             return;
         }
         if self.open == Some(PanelKind::Temps) {
@@ -2661,10 +3188,7 @@ impl Widget for ShellPanel {
                     match hit {
                         #[cfg(target_os = "linux")]
                         Hit::InputSlider => self.system_action(cx, crate::linux_controls::ControlAction::InputVolume((v * 100.0).round() as u32)),
-                        Hit::VolumeSlider => cx.widget_action(
-                            self.uid,
-                            ShellPanelAction::SetVolume((v * 100.0).round() as u32),
-                        ),
+                        Hit::BrightnessSlider | Hit::VolumeSlider => self.adjust_level(cx, hit, v),
                         #[cfg(target_os = "linux")]
                         Hit::PointerSpeedSlider(touchpad) => {
                             self.system_action(cx, crate::linux_controls::ControlAction::PointerSpeed {
@@ -2696,13 +3220,14 @@ impl Widget for ShellPanel {
                 match self.hit_at(e.abs) {
                     #[cfg(target_os = "linux")]
                     Some(Hit::Wifi(hit)) => self.wifi_press(cx, hit),
-                    Some(Hit::VolumeSlider) => {
-                        self.dragging = Some(Hit::VolumeSlider);
-                        let v = self.slider_value(Hit::VolumeSlider, e.abs);
-                        cx.widget_action(
-                            self.uid,
-                            ShellPanelAction::SetVolume((v * 100.0).round() as u32),
-                        );
+                    Some(Hit::Quick(action)) => cx.widget_action(self.uid, action),
+                    Some(Hit::NightLight) => {
+                        self.quick.night_light = !self.quick.night_light;
+                        self.redraw(cx);
+                    }
+                    Some(hit @ (Hit::BrightnessSlider | Hit::VolumeSlider)) => {
+                        self.dragging = Some(hit);
+                        self.adjust_level(cx, hit, self.slider_value(hit, e.abs));
                     }
                     Some(Hit::TextSizeSlider) => {
                         let v = self.slider_value(Hit::TextSizeSlider, e.abs);
@@ -2753,6 +3278,14 @@ impl Widget for ShellPanel {
                     Some(hit @ (Hit::TempsRange(_) | Hit::TempsLive | Hit::TempsWarn | Hit::TempsPlot(_))) => self.temps_press(cx, hit, e.abs),
                     Some(Hit::DeskLinkDisconnect(session)) => {
                         cx.widget_action(self.uid, ShellPanelAction::DeskLinkDisconnect(session));
+                    }
+                    Some(Hit::PrintCancel(job)) => cx.widget_action(self.uid, ShellPanelAction::PrintCancel(job)),
+                    Some(Hit::PrintClear) => cx.widget_action(self.uid, ShellPanelAction::PrintClear),
+                    Some(Hit::Prewarm(action)) => cx.widget_action(self.uid, ShellPanelAction::Prewarm(action)),
+                    Some(Hit::PrintSettings) => {
+                        self.close(cx);
+                        cx.widget_action(self.uid, ShellPanelAction::PrintSettings);
+                        cx.widget_action(self.uid, ShellPanelAction::Close);
                     }
                     // A tray menu choice goes to its app, and the menu closes (as a menu does).
                     Some(Hit::TrayItem(item)) => {
@@ -2845,6 +3378,88 @@ impl Widget for ShellPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_center_is_a_flyout_only_on_macos_and_above_the_windows_tray() {
+        let tray = rect(900.0, 720.0, 80.0, 48.0);
+        assert_eq!(PanelKind::control_center(Some(DesktopStyle::Macos), Rect::default()), Some(PanelKind::ControlCenter));
+        assert_eq!(PanelKind::control_center(Some(DesktopStyle::Windows), tray), Some(PanelKind::QuickSettings));
+        // no tray to sit above, and every other desk: System Settings
+        assert_eq!(PanelKind::control_center(Some(DesktopStyle::Windows), Rect::default()), None);
+        for target in [Some(DesktopStyle::Omarchy), Some(DesktopStyle::Windows2000), None] {
+            assert_eq!(PanelKind::control_center(target, tray), None);
+        }
+        assert_eq!(PanelKind::QuickSettings.module(), BarModule::ControlCenter);
+    }
+
+    #[test]
+    fn quick_settings_fits_above_the_tray_on_displaced_and_compact_displays() {
+        for (w, h) in [(1280.0, 800.0), (320.0, 300.0)] {
+            let screen = rect(-w, 100.0, w, h);
+            let anchor = rect(-180.0, h + 52.0, 84.0, 48.0);
+            let card = QuickLayout::card_rect(anchor, screen, QuickLayout::HEIGHT);
+            assert_eq!(card.pos.x + card.size.x, -12.0);
+            assert_eq!(card.pos.y + card.size.y, anchor.pos.y - 12.0);
+            assert_eq!(card.size.x, 360.0f64.min(w - 24.0));
+            let layout = QuickLayout::new(card);
+            for (i, tile) in layout.tiles.iter().enumerate() {
+                assert!(tile.pos.x >= card.pos.x && tile.pos.x + tile.size.x <= card.pos.x + card.size.x);
+                assert!(tile.pos.y >= card.pos.y && tile.pos.y + tile.size.y <= layout.sliders[0].pos.y);
+                if i < 3 { assert!(tile.pos.y + tile.size.y < layout.tiles[i + 3].pos.y); }
+                if i % 3 < 2 { assert!(tile.pos.x + tile.size.x < layout.tiles[i + 1].pos.x); }
+            }
+            assert!(layout.sliders[1].pos.y + layout.sliders[1].size.y < layout.footer.pos.y);
+        }
+    }
+
+    #[test]
+    fn quick_settings_slider_picks_the_thumb_center_and_clamps_outside() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(ShellPanel::script_new);
+        panel.open = Some(PanelKind::QuickSettings);
+        for hit in [Hit::BrightnessSlider, Hit::VolumeSlider] {
+            panel.hits.push((hit, rect(30.0, 0.0, 120.0, 40.0)));
+            let value = |x| panel.slider_value(hit, dvec2(x, 20.0));
+            assert_eq!(value(0.0), 0.0);
+            assert_eq!(value(40.0), 0.0);
+            assert_eq!(value(65.0), 0.25);
+            assert_eq!(value(140.0), 1.0);
+            assert_eq!(value(160.0), 1.0);
+        }
+    }
+
+    #[test]
+    fn desk_link_opened_empty_stays_until_the_last_viewer_leaves() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut panel = cx.with_vm(ShellPanel::script_new);
+        panel.quick.windows = true;
+        panel.open = Some(PanelKind::DeskLink);
+        panel.desk_link_update(&mut cx, Vec::new());
+        assert_eq!(panel.open, Some(PanelKind::DeskLink));
+        panel.desk_link_update(&mut cx, vec![Default::default()]);
+        assert_eq!(panel.open, Some(PanelKind::DeskLink));
+        panel.desk_link_update(&mut cx, Vec::new());
+        assert_eq!(panel.open, None);
+    }
+
+    #[test]
+    fn panel_and_tray_flyouts_open_above_the_bottom_bar() {
+        let screen = rect(1200.0, 300.0, 800.0, 600.0);
+        let anchor = rect(1960.0, 852.0, 40.0, 48.0);
+        let card = panel_card_rect(anchor, screen, 320.0, 200.0, 8.0, 26.0);
+        assert_eq!(card, rect(1672.0, 644.0, 320.0, 200.0));
+        let tall = panel_card_rect(anchor, screen, 320.0, 900.0, 8.0, 26.0);
+        assert_eq!(tall.pos.y, screen.pos.y + 8.0);
+        assert_eq!(tall.pos.y + tall.size.y, anchor.pos.y - 8.0);
+    }
+
+    #[test]
+    fn flyout_direction_uses_the_anchor_center_on_its_own_screen() {
+        let screen = rect(0.0, 300.0, 800.0, 600.0);
+        let y = |top| panel_card_rect(rect(400.0, top, 40.0, 30.0), screen, 320.0, 200.0, 8.0, 26.0).pos.y;
+        assert_eq!(y(585.0), 623.0);
+        assert_eq!(y(586.0), 378.0);
+    }
 
     #[test]
     fn civil_dates_round_trip() {

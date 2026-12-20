@@ -31,7 +31,7 @@
 //! see the panic.
 
 use crate::desk::phone::DrawPhoneApp;
-use crate::dock_warp::WindowFrame;
+use crate::window_frame::WindowFrame;
 use makepad_app_host::ClientId;
 use crate::run_view::MpRunViewAction;
 use crate::tile::TileHost;

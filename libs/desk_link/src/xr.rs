@@ -31,6 +31,11 @@
 use crate::{In, Out};
 use std::io;
 
+mod mesh;
+mod split;
+pub use mesh::*;
+pub use split::*;
+
 /// The protocol's version, checked for equality in `Hello`. From 9 on, additions are additive:
 /// a new capability or message gets a bit in [`codecs`] (the client's, in `Hello`) or in
 /// [`server_caps`] (the server's, in `Welcome`); a side sends a new message only when the
@@ -217,6 +222,12 @@ pub mod codecs {
     /// the device maps the picture back into its view; outside it, nothing. A client without
     /// it gets its own view, as before.
     pub const REFRAME: u32 = 1 << 22;
+    /// Local overlays, meshes, lighting, UI events and split telemetry.
+    pub const SPLIT_XR: u32 = 1 << 23;
+    /// The viewer can reproject at twice the picture rate.
+    pub const SPACE_WARP: u32 = 1 << 24;
+    /// The viewer supports independent compositor quads for local panels.
+    pub const MULTI_QUAD: u32 = 1 << 25;
 }
 
 /// `Welcome::caps` bits: what the server honours beyond version 9's base. A client sends a
@@ -230,6 +241,8 @@ pub mod server_caps {
     pub const HANDHELD: u32 = 1 << 1;
     /// The server keeps links to viewers that advertise [`super::codecs::STANDBY`].
     pub const STANDBY: u32 = 1 << 2;
+    pub const SPLIT_XR: u32 = 1 << 3;
+    pub const SPACE_WARP: u32 = 1 << 4;
 }
 
 /// `XrClientMsg::Mic::state`: what the headset's microphone is doing.
@@ -281,6 +294,8 @@ pub enum XrClientMsg {
     /// The wearer recentered: the headset's tracking space moved (its origin, its forward), and
     /// the poses from here on are in the moved space.
     Recenter,
+    LocalUiEvent(LocalUiEvent),
+    SplitStats(SplitStats),
 }
 
 /// `XrClientMsg::Report`: what each value is (index) and its label.
@@ -435,6 +450,14 @@ pub enum XrServerMsg {
     /// while another streams confirms its pairing with them. A later `Welcome` and `Uplink`
     /// start a stream on this link; another `Standby` stops it.
     Standby { server: String, instance: u64, showing: String, pin_ok: Vec<u8>, app: String, test: String },
+    /// The current local overlay, replacing the previous one.
+    Overlay(LocalOverlayFrame),
+    /// One part of a compact mesh, in order per mesh on the bulk stream.
+    MeshChunk { mesh_id: u64, part: u32, parts: u32, total_bytes: u32, data: Vec<u8> },
+    /// Release any pending chunks and cached resources for these meshes.
+    MeshDrop { mesh_ids: Vec<u64> },
+    LocalInstances { seq: u64, instances: Vec<LocalMeshInstance> },
+    LightProbe(LocalLightProbe),
 }
 
 /// `Video::stages`: the desktop's durations of a picture (µs).
@@ -461,6 +484,8 @@ mod tag {
     pub const CAPTURE_C: u8 = 9;
     pub const MIC_C: u8 = 10;
     pub const RECENTER: u8 = 11;
+    pub const LOCAL_UI_EVENT: u8 = 12;
+    pub const SPLIT_STATS: u8 = 13;
     pub const WELCOME: u8 = 100;
     pub const REFUSED: u8 = 101;
     pub const VIDEO: u8 = 102;
@@ -478,6 +503,11 @@ mod tag {
     pub const CAPTURE_S: u8 = 114;
     pub const MIC_S: u8 = 115;
     pub const STANDBY: u8 = 116;
+    pub const OVERLAY: u8 = 117;
+    pub const MESH_CHUNK: u8 = 118;
+    pub const MESH_DROP: u8 = 119;
+    pub const LOCAL_INSTANCES: u8 = 120;
+    pub const LIGHT_PROBE: u8 = 121;
 }
 
 fn bad(ty: u8, side: &str) -> io::Error {
@@ -496,7 +526,7 @@ impl XrClientMsg {
         use tag::*;
         match ty {
             PING | STATE => Self::decode(ty, payload).map(Some),
-            HELLO | POSE | STATS | KEYFRAME | WORLD | REPORT | CAPTURE_C | MIC_C | RECENTER => Ok(None),
+            HELLO | POSE | STATS | KEYFRAME | WORLD | REPORT | CAPTURE_C | MIC_C | RECENTER | LOCAL_UI_EVENT | SPLIT_STATS => Ok(None),
             _ => Err(bad(ty, "client")),
         }
     }
@@ -557,6 +587,16 @@ impl XrClientMsg {
                 o.done()
             }
             XrClientMsg::Recenter => Out::new(RECENTER).done(),
+            XrClientMsg::LocalUiEvent(e) => {
+                let mut o = Out::new(LOCAL_UI_EVENT);
+                o.u32(e.panel_id).u32(e.action_id).u8(e.kind).f32(e.value).u8(e.hand);
+                o.done()
+            }
+            XrClientMsg::SplitStats(s) => {
+                let mut o = Out::new(SPLIT_STATS);
+                o.u32(s.local_gpu_us).u8(s.quad_count).u16(s.mesh_count).u16(s.shape_count).u32(s.flags);
+                o.done()
+            }
         }
     }
 
@@ -589,6 +629,12 @@ impl XrClientMsg {
             CAPTURE_C => XrClientMsg::Capture { seq: r.u32()?, part: r.u32()?, parts: r.u32()?, data: r.bytes()?.to_vec() },
             MIC_C => XrClientMsg::Mic { seq: r.u32()?, state: r.u8()?, text: r.str()?, pcm: r.bytes()?.to_vec() },
             RECENTER => XrClientMsg::Recenter,
+            LOCAL_UI_EVENT => XrClientMsg::LocalUiEvent(LocalUiEvent {
+                panel_id: r.u32()?, action_id: r.u32()?, kind: r.u8()?, value: r.f32()?, hand: r.u8()?,
+            }),
+            SPLIT_STATS => XrClientMsg::SplitStats(SplitStats {
+                local_gpu_us: r.u32()?, quad_count: r.u8()?, mesh_count: r.u16()?, shape_count: r.u16()?, flags: r.u32()?,
+            }),
             _ => return Err(bad(ty, "client")),
         })
     }
@@ -681,6 +727,37 @@ impl XrServerMsg {
                 o.u8(*on as u8);
                 o.done()
             }
+            XrServerMsg::Overlay(frame) => {
+                let mut o = Out::new(OVERLAY);
+                frame.write(&mut o);
+                o.done()
+            }
+            XrServerMsg::MeshChunk { mesh_id, part, parts, total_bytes, data } => {
+                let mut o = Out::new(MESH_CHUNK);
+                o.u64(*mesh_id).u32(*part).u32(*parts).u32(*total_bytes).bytes(data);
+                o.done()
+            }
+            XrServerMsg::MeshDrop { mesh_ids } => {
+                let mut o = Out::new(MESH_DROP);
+                o.u32(mesh_ids.len() as u32);
+                for id in mesh_ids {
+                    o.u64(*id);
+                }
+                o.done()
+            }
+            XrServerMsg::LocalInstances { seq, instances } => {
+                let mut o = Out::new(LOCAL_INSTANCES);
+                o.u64(*seq).u32(instances.len() as u32);
+                for instance in instances {
+                    instance.write(&mut o);
+                }
+                o.done()
+            }
+            XrServerMsg::LightProbe(probe) => {
+                let mut o = Out::new(LIGHT_PROBE);
+                probe.write(&mut o);
+                o.done()
+            }
         }
     }
 
@@ -731,6 +808,13 @@ impl XrServerMsg {
             HAPTIC => XrServerMsg::Haptic { hand: r.u8()?, amplitude: r.f32()?, duration_us: r.u32()? },
             CAPTURE_S => XrServerMsg::Capture { on: r.bool()?, step_deg: r.f32()?, step_m: r.f32()?, preview_hz: r.u8()? },
             MIC_S => XrServerMsg::Mic { on: r.bool()? },
+            OVERLAY => XrServerMsg::Overlay(LocalOverlayFrame::read(&mut r)?),
+            MESH_CHUNK => XrServerMsg::MeshChunk {
+                mesh_id: r.u64()?, part: r.u32()?, parts: r.u32()?, total_bytes: r.u32()?, data: r.bytes()?.to_vec(),
+            },
+            MESH_DROP => XrServerMsg::MeshDrop { mesh_ids: r.sequence(In::u64)? },
+            LOCAL_INSTANCES => XrServerMsg::LocalInstances { seq: r.u64()?, instances: r.sequence(LocalMeshInstance::read)? },
+            LIGHT_PROBE => XrServerMsg::LightProbe(LocalLightProbe::read(&mut r)?),
             _ => return Err(bad(ty, "server")),
         })
     }
@@ -1229,9 +1313,9 @@ mod tests {
             assert_eq!(XrClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            XrServerMsg::Welcome { version: XR_VERSION, server: "89".into(), instance: 7, session: 9, size: [2560, 1824], codec: CODEC_HEVC, tiles: 2, encoder: "nvidia".into(), eye: [2016, 2112], fovea: Fovea::DEFAULT, caps: server_caps::MONO | server_caps::HANDHELD, pin_ok: vec![0x5a; 16], app: "Fab".into(), test: "lane 7".into() },
+            XrServerMsg::Welcome { version: XR_VERSION, server: "89".into(), instance: 7, session: 9, size: [2560, 1824], codec: CODEC_HEVC, tiles: 2, encoder: "nvidia".into(), eye: [2016, 2112], fovea: Fovea::DEFAULT, caps: server_caps::MONO | server_caps::HANDHELD, pin_ok: vec![0x5a; 16], app: "demo".into(), test: "lane 7".into() },
             XrServerMsg::Refused { reason: "busy".into() },
-            XrServerMsg::Standby { server: "89".into(), instance: 7, showing: "headset".into(), pin_ok: vec![0xa5; 16], app: "Fab".into(), test: String::new() },
+            XrServerMsg::Standby { server: "89".into(), instance: 7, showing: "headset".into(), pin_ok: vec![0xa5; 16], app: "demo".into(), test: String::new() },
             XrServerMsg::Video {
                 seq: 9,
                 tile: 1,

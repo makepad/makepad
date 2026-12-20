@@ -2,17 +2,17 @@
 
 [app.linux]
 capture = ""
-date = "2026-12-09"
-digest = "65f5732db2c231c148a9a3f333588089400741399506f4842a3ee1385db5972a"
-main = "30e1552658b564ede4b7f479db8e06a26940a7e3"
-work = "9b367f48cd556f377aef412fbab781b85c9e331a"
+date = "2026-12-12"
+digest = "fb12975377be0fd76a2a942c582d9ffa2a9f302de4a6f92d76f41f3b33e402f2"
+main = "5f6cced81e195e0fdf95b9f534e4d2caa078cd31"
+work = "bcc9c0d3aa0939f30b452e66af46c219bd7c8c37"
 
 [app.macos]
 capture = ""
-date = "2026-12-08"
-digest = "1a61540d3e5a79018c6b3a68a2841be9225709fe0d628212161195005e22e8a7"
-main = "af4dc241cd101e8ebbe1919efcbc90a11cb213b4"
-work = "a34c6fccb3f7f865a7f029bf57ae5d66aad77c49"
+date = "2026-12-13"
+digest = "f8821e34bec1817d861f1cd1decded124b2c409b6261a2fad038741e57043909"
+main = "b7ddd0e8045207d87cde1945939ba61af2741e2f"
+work = "a4fd2557ee82a3d5257e37982e568c2ab74b261a"
 
 [ci]
 box = "whole"

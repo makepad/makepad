@@ -31,7 +31,7 @@ use crate::host;
 use makepad_widgets::makepad_platform::thread::{SignalToUI, TaskPool, ThreadSpawner, ThreadOptions};
 
 use makepad_app_host::ClientId;
-use makepad_app_registry::{AppLaunch, BuildPolicy, ChildMode, LaunchEvent, LaunchKind, ProcessOutput, Runner};
+use makepad_app_registry::{AppEntry, AppLaunch, BuildPolicy, ChildMode, LaunchEvent, LaunchKind, ProcessOutput, Runner};
 use makepad_app_registry::machine::{Launcher, LAUNCHED_BY_ENV};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,7 @@ impl AppDef {
 
 /// A shared registry entry as the WM launches it: its launch model plus the
 /// WM's own runtime defaults on top.
-fn registry_app(entry: &makepad_app_registry::AppEntry) -> AppDef {
+fn registry_app(entry: &AppEntry) -> AppDef {
     let policy = match entry.policy {
         makepad_app_registry::LaunchPolicy::AlwaysNew => LaunchPolicy::AlwaysNew,
         makepad_app_registry::LaunchPolicy::OrFocus => LaunchPolicy::OrFocus,
@@ -172,13 +172,35 @@ pub const HUB_SERVICE_APP: &str = "aihub";
 /// only (no launcher row, no dock item); its off slot in the tray area starts it after its Quit.
 pub const DEVHUB_SERVICE_APP: &str = "devhub";
 
+#[cfg(any(makepad_os, test))]
+fn image_clients(entries: &[AppEntry], root: &Path) -> Vec<AppEntry> {
+    entries.iter()
+        .filter(|entry| entry.wm_launchable && makepad_app_registry::has_sources(&entry.target(), root))
+        .copied()
+        .collect()
+}
+
+/// Domain hosting treats registry apps as linked. MakepadOS can start only the
+/// packages in its mounted source image. Check once for both menus and id lookups.
+fn client_entries() -> impl Iterator<Item = &'static AppEntry> {
+    #[cfg(makepad_os)]
+    {
+        static IMAGE: OnceLock<Vec<AppEntry>> = OnceLock::new();
+        IMAGE.get_or_init(|| {
+            let root = repo_root().unwrap_or_else(|| PathBuf::from("/src"));
+            image_clients(makepad_app_registry::apps(), &root)
+        }).iter()
+    }
+    #[cfg(not(makepad_os))]
+    makepad_app_registry::apps().iter().filter(|entry| entry.wm_launchable)
+}
+
 /// The curated applications, in menu order: the menu rows of the shared
 /// registry (`libs/app_registry/apps.json`). Every one of these is a real
 /// window we host; servers and headless tools are deliberately absent.
 fn curated() -> Vec<AppDef> {
-    makepad_app_registry::apps()
-        .iter()
-        .filter(|entry| entry.menu_visible && entry.wm_launchable)
+    client_entries()
+        .filter(|entry| entry.menu_visible)
         .map(registry_app)
         .collect()
 }
@@ -232,8 +254,8 @@ pub fn find_app(id: &str) -> Option<AppDef> {
     // which the WM seats in the pane slot through its own path, never
     // `launch_app` (AlwaysNew keeps launch-or-focus from "focusing" a
     // pane). Runner-only entries are not WM clients.
-    makepad_app_registry::find(id)
-        .filter(|entry| entry.wm_launchable && !entry.menu_visible)
+    client_entries()
+        .find(|entry| !entry.menu_visible && entry.id == id)
         .map(registry_app)
 }
 
@@ -1059,10 +1081,10 @@ fn spawn_process(
     what: &str,
     lines: Sender<ClientLine>,
 ) -> Result<Child, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     let scope = crate::adopt::KEEP_APPS.get().and_then(Option::as_deref)
         .filter(|_| kind != LaunchKind::Build).map(|epoch| app_scope(epoch, id));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     if let Some(unit) = &scope {
         cmd = scoped_command(cmd, unit);
     }
@@ -1076,7 +1098,7 @@ fn spawn_process(
     makepad_app_host::launch::lower_priority(&mut cmd, CHILD_NICE);
     host::no_console_window(&mut cmd);
     // Separate builds and unscoped clients end when the WM's spawning thread goes.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     if scope.is_none() {
         makepad_app_host::launch::exit_with_parent(&mut cmd);
     }
@@ -1098,16 +1120,16 @@ fn spawn_process(
     if follow_from.is_none() {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     let spawned = if kind == LaunchKind::Build {
         cmd.spawn()
     } else {
         crate::adopt::spawn_expected(id, || cmd.spawn())
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), makepad_os))]
     let spawned = cmd.spawn();
     let mut child = spawned.map_err(|e| format!("spawn {what}: {e}"))?;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     if let Some(unit) = scope {
         crate::adopt::record_scope(format!("{unit}.scope"));
     }
@@ -1131,7 +1153,7 @@ fn spawn_process(
         })(),
     };
     if let Err(error) = result {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         if kind != LaunchKind::Build {
             crate::adopt::forget(id);
         }
@@ -1566,6 +1588,33 @@ mod tests {
     }
 
     #[test]
+    fn image_clients_keep_sourced_apps_and_hidden_viewers_in_registry_order() {
+        let root = std::env::temp_dir().join(format!("wm-image-clients-{}", std::process::id()));
+        let install = |dir: &str| {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("Cargo.toml"), "[package]\n").unwrap();
+        };
+        let entry = |id| *makepad_app_registry::find(id).unwrap();
+        let entries = [
+            entry("browser"), entry("sandbox"), entry("files"), entry("terminal"), entry("wm"),
+            entry("sheets"), AppEntry { manifest: Some("apps/not-in-image/Cargo.toml"), ..entry("pdf") }, entry("image"),
+        ];
+        install("apps/browser");
+        install("apps/wm");
+        assert_eq!(image_clients(&entries, &root).iter().map(|app| app.id).collect::<Vec<_>>(), ["browser"]);
+
+        for dir in ["files", "terminal", "sheets", "image"] {
+            install(&format!("apps/apps/{dir}"));
+        }
+        let clients = image_clients(&entries, &root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(clients.iter().map(|app| app.id).collect::<Vec<_>>(),
+            ["browser", "files", "terminal", "sheets", "image"]);
+        assert!(!clients.last().unwrap().menu_visible);
+    }
+
+    #[test]
     fn the_curated_list_is_distinct_and_honest() {
         let apps = curated();
         let mut ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
@@ -1575,9 +1624,11 @@ mod tests {
         assert_eq!(ids.len(), len, "duplicate registry ids");
         // The terminal and the per-file viewers are the always-new ones.
         // The delisted viewers stay launchable through find_app.
-        for id in ["image", "pdf"] {
+        for id in ["image", "pdf", "video"] {
+            assert!(!ids.contains(&id), "{id} is a file viewer");
             let app = find_app(id).expect(id);
             assert_eq!(app.policy, LaunchPolicy::AlwaysNew, "{}", id);
+            assert!(!app.package.is_empty() && !app.dir.is_empty());
         }
         // Builder-only registry rows are not WM clients, and hidden entries
         // resolve by id only, never by binary.
@@ -1588,7 +1639,6 @@ mod tests {
         assert!(find_app("makepad-example-splash").is_none());
         for (id, policy) in [
             ("terminal", LaunchPolicy::AlwaysNew),
-            ("video", LaunchPolicy::AlwaysNew),
             ("fab", LaunchPolicy::OrFocus),
         ] {
             let app = apps.iter().find(|a| a.id == id).expect(id);
@@ -1625,8 +1675,7 @@ mod tests {
                 .unwrap_or_else(|| format!("{}/Cargo.toml", app.dir));
             let path = root.join(&manifest);
             if !path.exists() {
-                // Optional private clones (sandbox) may be absent; they are
-                // filtered out of the menu by is_available().
+                // is_available() filters out apps from absent repositories.
                 assert!(!app.is_available(), "{} claims to be available", app.id);
                 continue;
             }

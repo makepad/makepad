@@ -2,8 +2,8 @@
 //!
 //! A display has an ORDERED list of spaces, and shows one at a time:
 //!
-//! - a **desktop space** is a full spacewarp desktop with its own windows,
-//!   parked zones, background state and layout history. The person makes and
+//! - a **desktop space** is a desktop with its own windows,
+//!   background state and layout history. The person makes and
 //!   removes them (always at least one);
 //! - a **fullscreen space** holds exactly one window, shown 1:1 with no
 //!   chrome and no background. It exists while that window is fullscreen and

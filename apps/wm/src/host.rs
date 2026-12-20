@@ -33,10 +33,13 @@ pub const CLOCK: makepad_app_host::Clock = makepad_app_host::Clock { now, wall_n
 /// them, a spawner to start them, a shared framebuffer per tile, a pool to
 /// keep them warm. The web, iOS, tvOS and Android have none of that:
 /// those builds host their linked modules in-process and nothing else.
+/// Neither has MakepadOS (one JIT image, no fork or exec): its apps start
+/// as domains when the HAL grants it (`hal_can_host_domains`).
 /// Whether a build that could host processes WANTS to is the build's say
 /// (`WmBuild::modules_only`, asked through `App::processes`).
 pub const fn processes_available() -> bool {
     cfg!(not(any(
+        makepad_os,
         target_arch = "wasm32",
         target_os = "ios",
         target_os = "tvos",
@@ -82,14 +85,10 @@ pub const STORAGE: &str = "wm";
 
 /// The key the chosen theme's name is kept under.
 pub const THEME_KEY: &str = "theme";
-/// The key the desktop behaviour (`warp` or `classic`) is kept under.
-pub const DESKTOP_MODE_KEY: &str = "desktop.mode";
 /// The key the desktop's look (`<sheet id> <dark|light>`) is kept under.
 pub const DESKTOP_LOOK_KEY: &str = "desktop.look";
 /// The key the dock auto-hide choice (`on` or `off`) is kept under.
 pub const DOCK_AUTOHIDE_KEY: &str = "dock.autohide";
-/// The key the shelf auto-hide choice (`left`, `right`, both or empty) is kept under.
-pub const SHELF_AUTOHIDE_KEY: &str = "shelf.autohide";
 /// The key the home page's arranged icon order is kept under (mobile_tiles
 /// `HomeOrder::to_document`).
 pub const HOME_ORDER_KEY: &str = "home.order";
@@ -107,27 +106,6 @@ pub fn persist_theme_choice(cx: &mut Cx, name: &str) {
         let _ = std::fs::write(crate::theme::themes_dir().join("../current-theme"), name);
     }
     let _ = cx.storage(STORAGE).set(cx, THEME_KEY, name.as_bytes().to_vec());
-}
-
-/// Remember the desktop behaviour: a state file beside the theme's natively,
-/// and the desk's storage namespace everywhere.
-pub fn persist_desktop_mode(cx: &mut Cx, mode: crate::spacewarp::Mode) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = std::fs::write(crate::theme::themes_dir().join("../current-desktop-mode"), mode.name());
-    }
-    let _ = cx.storage(STORAGE).set(cx, DESKTOP_MODE_KEY, mode.name().as_bytes().to_vec());
-}
-
-/// The saved desktop behaviour (native; the web reads the storage when it starts).
-pub fn load_desktop_mode() -> Option<crate::spacewarp::Mode> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let text = std::fs::read_to_string(crate::theme::themes_dir().join("../current-desktop-mode")).ok()?;
-        return crate::spacewarp::Mode::from_name(&text);
-    }
-    #[cfg(target_arch = "wasm32")]
-    None
 }
 
 /// Remember the desktop's look: the style sheet the person picked and
@@ -174,17 +152,6 @@ pub fn load_dock_autohide() -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     false
-}
-
-/// Remember which shelves (left, right) auto-hide, beside the theme's state
-/// file natively and in the desk's storage namespace everywhere.
-pub fn persist_shelf_autohide(cx: &mut Cx, sides: [bool; 2]) {
-    let text = [("left", sides[0]), ("right", sides[1])].iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect::<Vec<_>>().join(" ");
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = std::fs::write(crate::theme::themes_dir().join("../current-shelf-autohide"), &text);
-    }
-    let _ = cx.storage(STORAGE).set(cx, SHELF_AUTOHIDE_KEY, text.into_bytes());
 }
 
 /// The file beside the theme's state that keeps a device class's natural scrolling choice.
@@ -249,47 +216,6 @@ pub fn apply_tap_to_click(on: bool) {
     #[cfg(target_os = "linux")]
     makepad_widgets::makepad_platform::linux_input::set_tap_to_click(on);
     let _ = on;
-}
-
-/// The saved shelf auto-hide choice (native; both off when nothing was saved).
-pub fn load_shelf_autohide() -> [bool; 2] {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let text = std::fs::read_to_string(crate::theme::themes_dir().join("../current-shelf-autohide")).unwrap_or_default();
-        return [text.split_whitespace().any(|w| w == "left"), text.split_whitespace().any(|w| w == "right")];
-    }
-    #[cfg(target_arch = "wasm32")]
-    [false, false]
-}
-
-/// Remember each app's half height on the shelf, beside the theme's state file
-/// natively and in the desk's storage namespace everywhere.
-pub fn persist_shelf_half(cx: &mut Cx, heights: &std::collections::HashMap<String, f64>) {
-    let mut rows: Vec<String> = heights.iter().map(|(app, h)| format!("{app} {:.0}", h)).collect();
-    rows.sort();
-    let text = rows.join("\n");
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = std::fs::write(crate::theme::themes_dir().join("../current-shelf-half"), &text);
-    }
-    let _ = cx.storage(STORAGE).set(cx, "shelf.half", text.into_bytes());
-}
-
-/// The saved half heights (native).
-pub fn load_shelf_half() -> std::collections::HashMap<String, f64> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let text = std::fs::read_to_string(crate::theme::themes_dir().join("../current-shelf-half")).unwrap_or_default();
-        return text
-            .lines()
-            .filter_map(|l| {
-                let (app, h) = l.rsplit_once(' ')?;
-                Some((app.to_string(), h.parse().ok()?))
-            })
-            .collect();
-    }
-    #[cfg(target_arch = "wasm32")]
-    Default::default()
 }
 
 /// The wall clock as the bar shows it when the platform's own sampler

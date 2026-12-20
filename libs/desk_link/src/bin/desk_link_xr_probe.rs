@@ -353,6 +353,8 @@ fn main() {
             XrServerMsg::Haptic { hand, amplitude, duration_us } => println!("xr-probe: haptic hand {hand} {amplitude:.2} for {duration_us} us"),
             XrServerMsg::Capture { on, .. } => println!("xr-probe: capture asked {} (this probe has no cameras)", if on { "on" } else { "off" }),
             XrServerMsg::Mic { on } => println!("xr-probe: microphone asked {} (this probe has no microphone)", if on { "on" } else { "off" }),
+            XrServerMsg::Overlay(_) | XrServerMsg::MeshChunk { .. } | XrServerMsg::MeshDrop { .. }
+            | XrServerMsg::LocalInstances { .. } | XrServerMsg::LightProbe(_) => fail("split rendering sent to a viewer without SPLIT_XR"),
             XrServerMsg::Unpaired => {
                 pairing.forget_server(&hello).unwrap_or_else(|e| fail(&format!("forget viewer server: {e}")));
                 break "the server unpaired this probe".to_string();

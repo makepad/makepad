@@ -130,8 +130,7 @@ impl SavedVirtual {
             VirtualSize::Follow => out.follow = true,
             VirtualSize::Fixed { width, height, refresh_mhz } => {
                 out.follow = false;
-                out.mode.width = clamp_even(width);
-                out.mode.height = clamp_even(height);
+                (out.mode.width, out.mode.height) = streamed_size(width, height);
                 out.mode.refresh_mhz = refresh_mhz.clamp(1000, 1_000_000);
             }
         }
@@ -140,15 +139,15 @@ impl SavedVirtual {
 
     /// The virtual display the desktop should have: the Desk Link viewer's
     /// window (`width, height, refresh_mhz`) while following and one has
-    /// reported, else the saved size. Sizes are clamped and even.
+    /// reported, else the saved size. A viewer's size is one the stream
+    /// carries whole ([`streamed_size`]).
     pub fn target(&self, viewer: Option<(u32, u32, u32)>) -> VirtualDisplay {
         match viewer.filter(|_| self.follow) {
-            Some((width, height, refresh_mhz)) => VirtualDisplay {
-                width: clamp_even(width),
-                height: clamp_even(height),
-                refresh_mhz: if (1000..=1_000_000).contains(&refresh_mhz) { refresh_mhz } else { self.mode.refresh_mhz },
-                panels: self.mode.panels,
-            },
+            Some((width, height, refresh_mhz)) => {
+                let (width, height) = streamed_size(width, height);
+                let refresh_mhz = if (1000..=1_000_000).contains(&refresh_mhz) { refresh_mhz } else { self.mode.refresh_mhz };
+                VirtualDisplay { width, height, refresh_mhz, panels: self.mode.panels }
+            }
             None => self.mode,
         }
     }
@@ -199,9 +198,13 @@ pub enum VirtualSize {
     Fixed { width: u32, height: u32, refresh_mhz: u32 },
 }
 
-/// `value` within the virtual display's limits, rounded down to even.
-fn clamp_even(value: u32) -> u32 {
-    (value.clamp(VirtualDisplay::MIN_SIZE, VirtualDisplay::MAX_SIZE)) & !1
+/// The largest virtual display within its limits and `width` x `height` that Desk Link streams
+/// whole: its pictures are 4 columns and 2 rows at a time (`DeskLink::stream_size_of`). A wider
+/// one would lose its last columns, and an encoder that reads the scanout in place takes only
+/// a picture of exactly its size.
+fn streamed_size(width: u32, height: u32) -> (u32, u32) {
+    let within = |value: u32| value.clamp(VirtualDisplay::MIN_SIZE, VirtualDisplay::MAX_SIZE);
+    (within(width) / 4 * 4, within(height) / 2 * 2)
 }
 
 /// Whether `MAKEPAD_VIRTUAL_DISPLAY` was pinned from outside: set and
@@ -280,7 +283,8 @@ impl DisplayLayout {
     }
 
     /// Saves `settings` as the profile of the monitors `snap` lists. `false`
-    /// (nothing saved) when no output's card has a PCI address, so no
+    /// (nothing saved) when no output has a bus token (its card's PCI
+    /// address, or `soc:…` / `virtio:…` where there is no PCI), so no
     /// monitor could be found again.
     pub fn save_profile(&mut self, settings: &ProfileSettings, snap: &LinuxDisplaySnapshot) -> bool {
         let connected = connected_keys(snap);
@@ -293,7 +297,7 @@ impl DisplayLayout {
 }
 
 /// Each listed output (the virtual display aside) with its key across boots;
-/// one whose card has no PCI address is left out.
+/// one without a bus token is left out.
 pub fn connected_keys(snap: &LinuxDisplaySnapshot) -> Vec<(String, OutputKey)> {
     snap.outputs.iter().filter_map(|o| Some((o.name.clone(), OutputKey::of(o)?))).collect()
 }
@@ -354,7 +358,8 @@ pub fn shown_mode(snap: &LinuxDisplaySnapshot) -> Option<(u32, u32, u32)> {
     let name = snap.main_screen().and_then(|s| s.outputs.first())?;
     let o = snap.outputs.iter().find(|o| &o.name == name && o.name != VIRTUAL_OUTPUT && o.active && o.width > 0 && o.height > 0)?;
     let refresh_mhz = (o.refresh_hz * 1000.0).round() as u32;
-    (refresh_mhz > 0).then(|| (clamp_even(o.width), clamp_even(o.height), refresh_mhz))
+    let (width, height) = streamed_size(o.width, o.height);
+    (refresh_mhz > 0).then_some((width, height, refresh_mhz))
 }
 
 /// The viewer's own desktop gives way once a monitor shows a picture again.
@@ -452,6 +457,40 @@ mod tests {
         assert_eq!(DisplayLayout::migrate(Some("nope")), DisplayLayout::default());
     }
 
+    /// Boards without PCI key their outputs by a bus token (`soc:…`, `virtio:…`): their
+    /// profiles save, read back and find the monitors again, while `render-on` stays a PCI GPU's.
+    #[test]
+    fn soc_and_virtio_bus_tokens_key_profiles_like_pci_addresses() {
+        let one = |name: &str, bus: &str, fingerprint: u64| LinuxDisplaySnapshot {
+            direct: true,
+            outputs: vec![output(name, bus, fingerprint)],
+            screens: vec![screen(name, &[name], true)],
+            arrangement: DisplayArrangement::parse(name).unwrap(),
+            ..Default::default()
+        };
+        // The scope's own panel beside an HDMI monitor pinned to a mode, both on one display controller.
+        let mut rigol = one("DSI-1", "soc:rk3399-display", 0x51);
+        let mut hdmi = output("HDMI-A-1", "soc:rk3399-display", 0x52);
+        hdmi.mode_override = Some("1920x1080@60".into());
+        rigol.outputs.push(hdmi);
+        rigol.screens.push(screen("HDMI-A-1", &["HDMI-A-1"], false));
+        rigol.arrangement = DisplayArrangement::parse("DSI-1,HDMI-A-1").unwrap();
+        let boards = [one("HDMI-A-1", "soc:apple-dcp", 0x41), rigol, one("FB-1", "soc:bcm2712-disp", (512 << 32) | 256), one("Virtual-1", "virtio:gpu0", 0x71)];
+        for snap in boards {
+            let mut layout = DisplayLayout::default();
+            assert!(layout.save_profile(&running_settings(&snap), &snap), "{:?}", snap.outputs[0].pci);
+            let text = layout.serialize();
+            for o in &snap.outputs {
+                assert!(text.contains(&format!("\noutput {} {} {:016x}", o.pci.as_deref().unwrap_or(""), o.name, o.fingerprint)), "{text}");
+            }
+            assert_eq!(DisplayLayout::parse(&text), layout);
+            assert_eq!(layout.profiles.profiles[0].resolve(&connected_keys(&snap)), running_settings(&snap), "{text}");
+        }
+        assert_eq!(DisplayLayout::parse("render-on soc:rk3399-display 1234:5678\n").render_on, None, "render-on names a PCI GPU only");
+        let unkeyed = one("FB-1", "", 1);
+        assert!(!DisplayLayout::default().save_profile(&running_settings(&unkeyed), &unkeyed), "no bus token, nothing to find it by");
+    }
+
     #[test]
     fn a_profile_saved_this_session_outlives_a_late_read() {
         let snap = users();
@@ -538,6 +577,23 @@ mod tests {
         assert_eq!(follow.target(Some((99999, 10, 0))).refresh_mhz, 144_000, "no refresh reported: the fallback's");
         // Not following: the viewer is ignored.
         assert_eq!(fixed.target(Some((3840, 2160, 60_000))), fixed.mode);
+    }
+
+    /// Every window size a live resize ends at gives a desktop the stream carries whole, at most
+    /// 3 columns and 1 row smaller than the window, at the viewer's own refresh.
+    #[test]
+    fn a_followed_window_is_streamed_whole_at_its_refresh() {
+        let follow = SavedVirtual::first_pick();
+        for (width, height) in (1277..1293).map(|w| (w, 2 * w / 3)).chain([(3441, 1413), (2880, 1755)]) {
+            for hz in [60, 120, 240] {
+                let desktop = follow.target(Some((width, height, hz * 1000)));
+                assert_eq!((desktop.width % 4, desktop.height % 2), (0, 0));
+                assert!(width - desktop.width < 4 && height - desktop.height < 2, "{width}x{height} gave {desktop:?}");
+                assert_eq!(desktop.refresh_mhz, hz * 1000, "no 60 Hz ceiling");
+                assert_eq!(desktop.validate(), Ok(()));
+            }
+        }
+        assert_eq!(follow.target(Some((2560, 1440, 0))).refresh_mhz, 120_000, "a viewer that says no refresh gets the choice's, not 60 Hz");
     }
 
     #[test]

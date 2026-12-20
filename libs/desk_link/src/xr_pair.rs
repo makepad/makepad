@@ -1194,7 +1194,7 @@ mod tests {
     #[test]
     fn viewer_probe_answers_only_a_remembered_point_or_the_typed_pin() {
         let viewer = viewer();
-        let with = HostRef { instance: 8, app: "Fab".into(), machine: "other".into(), test: "preview".into() };
+        let with = HostRef { instance: 8, app: "demo".into(), machine: "other".into(), test: "preview".into() };
         let bytes = viewer.probe([7; 32], "tablet", &with).unwrap();
         let now = id::now_secs();
         let probe = ViewerProbe::check(&bytes, now).expect("a fresh signed device probe verifies");
@@ -1237,7 +1237,7 @@ mod tests {
         let probe = ViewerProbe::check(&viewer.probe(nonce, "tablet", &HostRef::default()).unwrap(), id::now_secs()).unwrap();
         let server = machine(&Root::generate().unwrap(), "server");
         let from = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
-        let ad = HostAd { app: "Fab".into(), test: "preview".into() };
+        let ad = HostAd { app: "demo".into(), test: "preview".into() };
         let bytes = encode_viewer_answer(server, &probe, 9, &ad, 40123, AnswerKind::Pin).unwrap();
         let pin = decode_viewer_answer(&viewer.key, &nonce, &bytes, from).expect("the probing key authenticates the answer");
         assert_eq!(

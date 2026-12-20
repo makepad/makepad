@@ -5,7 +5,7 @@
 //! next settle stores it as a new layout), Escape returns to where you were.
 //!
 //! A snapshot holds the floating windows (desktop-style windows, or floats of
-//! a tiling style): desk rect, minimized, maximized, snap zone, parked state,
+//! a tiling style): desk rect, minimized, maximized, snap zone,
 //! stacking, focus, and the desktop space each is on. The tile tree of a
 //! tiling style is not recorded, so tiled windows are not moved by a scrub.
 //! Each desktop space has a history of its own: a scrub steps through the
@@ -186,7 +186,7 @@ impl App {
         for s in &state.screens.screens {
             let l = &s.layout;
             let focus = l.focused_client();
-            let mut add = |client: ClientId, rect: LRect, minimized, maximized, parked, snap| {
+            let mut add = |client: ClientId, rect: LRect, minimized, maximized, snap| {
                 let Some(slot) = state.clients.get(&client).filter(|s| !s.warm && !s.is_preview && !is_example(&s.app)) else {
                     return;
                 };
@@ -197,7 +197,6 @@ impl App {
                     rect,
                     minimized,
                     maximized,
-                    parked,
                     space: Self::desktop_of(l, client),
                     snap,
                     focus: focus == Some(client),
@@ -205,18 +204,18 @@ impl App {
             };
             if l.desktop.enabled {
                 for w in &l.desktop.windows {
-                    add(w.client, w.rect, w.minimized, w.maximized, w.warped, w.snap);
+                    add(w.client, w.rect, w.minimized, w.maximized, w.snap);
                 }
             } else {
                 for f in l.floats() {
-                    add(f.client, f.rect, false, false, false, None);
+                    add(f.client, f.rect, false, false, None);
                 }
             }
         }
         Snapshot { t: crate::host::wall_now() as u64, style, desktops, cur, wins }
     }
 
-    /// Put `w`'s state on client `c`: rect, parked, minimized, maximized, snap.
+    /// Put `w`'s state on client `c`: rect, minimized, maximized, snap.
     fn history_apply_win(&mut self, w: &Win, c: ClientId) {
         let state = self.state_mut();
         let Some(i) = state.screens.screen_of(c) else { return };
@@ -227,7 +226,6 @@ impl App {
                 d.minimized = w.minimized;
                 d.maximized = w.maximized;
                 d.snap = w.snap;
-                d.warped = w.parked;
             }
         } else if l.is_float(c) {
             l.set_float_rect(c, w.rect);
@@ -453,11 +451,8 @@ impl App {
         true
     }
 
-    /// Nothing but the desktop under `abs`: no window, parked or not.
+    /// Whether the desktop is exposed under `abs`.
     fn history_over_background(&mut self, cx: &mut Cx, abs: Vec2d) -> bool {
-        if self.warp_window_at(cx, abs).is_some() {
-            return false;
-        }
         let screen = self.state_mut().screen_under(abs.x, abs.y);
         let area = self.screen_area(cx, screen);
         let state = self.state_mut();
@@ -520,7 +515,7 @@ mod tests {
 
     fn snap(t: u64, app: &str, x: f64) -> Snapshot {
         let w = Win { app: app.into(), title: String::new(), client: None, rect: LRect::new(x, 0.0, 100.0, 100.0),
-            minimized: false, maximized: false, parked: false, space: 0, snap: None, focus: false };
+            minimized: false, maximized: false, space: 0, snap: None, focus: false };
         Snapshot { t, style: 1, desktops: 1, cur: 0, wins: vec![w] }
     }
 

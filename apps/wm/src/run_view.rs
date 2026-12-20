@@ -16,6 +16,48 @@ use makepad_app_host::{ClientId, HostedApp};
 use makepad_studio_protocol::MouseButton;
 use makepad_widgets::*;
 
+#[derive(Default)]
+struct PointerLockOwner(Option<CapturedTile>);
+
+#[derive(Clone, Copy)]
+struct CapturedTile {
+    peer: ClientId,
+    tile: ClientId,
+    widget: WidgetUid,
+}
+
+/// The desktop's pointer was captured (a hosted app locked it) or let go: Desk Link tells its
+/// viewers (`DeskLink::pointer_lock_changed`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerCaptured(pub bool);
+
+/// The one place the capture changes: the hardware lock follows it, and every change between
+/// captured and free is announced (`PointerCaptured`).
+fn set_capture(cx: &mut Cx, capture: Option<CapturedTile>) {
+    let owner = cx.global::<PointerLockOwner>();
+    let was = owner.0.map(|capture| capture.widget);
+    owner.0 = capture;
+    if was != capture.map(|capture| capture.widget) {
+        cx.lock_mouse_pointer(capture.is_some());
+    }
+    if was.is_some() != capture.is_some() {
+        cx.action(PointerCaptured(capture.is_some()));
+    }
+}
+
+/// The tile (its desk client) holding the pointer captured, if any.
+pub fn captured_tile(cx: &mut Cx) -> Option<ClientId> {
+    cx.global::<PointerLockOwner>().0.map(|capture| capture.tile)
+}
+
+/// Losing the connection releases all its windows' capture, including a later window's.
+pub fn release_client_pointer(cx: &mut Cx, client: ClientId) {
+    if cx.global::<PointerLockOwner>().0.is_some_and(|capture| capture.peer == client || capture.tile == client) {
+        set_capture(cx, None);
+        cx.set_cursor(MouseCursor::Default);
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
@@ -173,6 +215,8 @@ pub struct MpRunView {
     #[rust]
     remote_cursor: MouseCursor,
     #[rust]
+    pointer_locked: bool,
+    #[rust]
     is_hovered: bool,
     #[rust]
     ime_pos: Option<Vec2d>,
@@ -233,36 +277,12 @@ impl MpRunView {
         Some(press)
     }
 
-    /// Send the child a compact-forms message (`HostedParked`, see
-    /// `spacewarp/compact.rs`) on the existing custom channel.
-    pub fn send_parked(&mut self, cx: &mut Cx, msg: &makepad_widgets::makepad_platform::ime::HostedParked) -> bool {
-        if self.hosted.client().is_none() { return false; }
-        self.hosted.send(vec![makepad_studio_protocol::StudioToApp::Custom(msg.to_json())]);
-        self.flush(cx);
-        true
-    }
-
-    /// Did the child present a frame of `size` (points, at `dpi`)? Within two
-    /// pixels: the child's area is snapped to the device grid.
-    pub fn frame_matches(&self, size: Vec2d, dpi: f64) -> bool {
-        self.hosted.presented_px().is_some_and(|[w, h]| {
-            (w as f64 - size.x * dpi).abs() <= 2.0 && (h as f64 - size.y * dpi).abs() <= 2.0
-        })
-    }
-
     /// For `frametrace`: (the size the child was last told, the settled
     /// size requested, the presented frame's pixels, the present serial,
     /// whether it has a frame).
     pub fn trace_sizes(&self) -> (Vec2d, Option<Vec2d>, Option<[u32; 2]>, u64, bool) {
         let (cfg, tsz) = self.hosted.trace_config();
         (cfg, tsz, self.hosted.presented_px(), self.hosted.present_serial(), self.hosted.has_frame())
-    }
-
-    /// Give the child frames of `size` now (a frozen window keeps its child
-    /// configured without drawing it).
-    pub fn configure(&mut self, cx: &mut Cx, size: Vec2d, dpi: f64) {
-        self.hosted.prepare_size(cx, size, dpi);
-        self.flush(cx);
     }
 
     /// The child asked for a frame.
@@ -292,6 +312,7 @@ impl MpRunView {
     /// What a changed target resets in the tile (the protocol state reset
     /// itself in `HostedApp::set_target`).
     fn target_changed(&mut self, cx: &mut Cx, had_target: bool) {
+        self.release_pointer(cx);
         self.app_drawn = false;
         self.sent_focus = None;
         self.told_fullscreen = None;
@@ -318,9 +339,49 @@ impl MpRunView {
         self.no_fb_view.redraw(cx);
     }
 
+    pub fn request_pointer_lock(&mut self, cx: &mut Cx, peer: ClientId, window_id: usize, locked: bool) {
+        let Some(target) = self.hosted.target().filter(|target| target.window_id == window_id) else { return };
+        if !locked {
+            self.release_pointer(cx);
+        } else if self.host_focused && self.takes_key_focus && self.area.is_valid(cx) && cx.has_key_focus(self.area) {
+            if cx.global::<PointerLockOwner>().0.is_none_or(|capture| capture.widget != self.uid) {
+                log!("wm: client {peer} window {window_id} captured the pointer");
+                set_capture(cx, Some(CapturedTile { peer, tile: target.client, widget: self.uid }));
+                cx.set_cursor(MouseCursor::Hidden);
+            }
+            self.pointer_locked = true;
+        } else {
+            log!("wm: client {peer} window {window_id} asked for the pointer without the keyboard: not captured");
+        }
+    }
+
+    fn release_pointer(&mut self, cx: &mut Cx) {
+        if !std::mem::take(&mut self.pointer_locked) { return; }
+        if let Some(capture) = cx.global::<PointerLockOwner>().0.filter(|capture| capture.widget == self.uid) {
+            log!("wm: client {} released the pointer", capture.peer);
+            set_capture(cx, None);
+            cx.set_cursor(if self.is_hovered { self.remote_cursor } else { MouseCursor::Default });
+        }
+    }
+
+    /// The Desk Link viewer driving the captured pointer let go of it (its window lost the
+    /// focus, it changed tab, it left): the capture ends, and the app is told its window lost
+    /// the focus, as a desktop app is when its OS ends a pointer lock, so it lets go of its own
+    /// and captures again on its next click. The next focus sync tells it focused again.
+    pub fn pointer_lock_lost(&mut self, cx: &mut Cx) {
+        let Some(window_id) = self.hosted.target().map(|target| target.window_id) else { return };
+        if !self.pointer_locked {
+            return;
+        }
+        self.release_pointer(cx);
+        self.hosted.send(vec![makepad_studio_protocol::StudioToApp::WindowFocus { window_id, focused: false }]);
+        self.sent_focus = None;
+        self.flush(cx);
+    }
+
     pub fn set_remote_cursor(&mut self, cx: &mut Cx, cursor: MouseCursor) {
         self.remote_cursor = cursor;
-        if self.is_hovered {
+        if self.is_hovered && !self.pointer_locked {
             cx.set_cursor(self.remote_cursor);
         }
     }
@@ -433,9 +494,10 @@ impl MpRunView {
         true
     }
 
-    fn sync_focus(&mut self, cx: &Cx) {
+    fn sync_focus(&mut self, cx: &mut Cx) {
         let Some(target) = self.hosted.target() else { return; };
         let focused = self.host_focused && self.takes_key_focus && self.area.is_valid(cx) && cx.has_key_focus(self.area);
+        if !focused { self.release_pointer(cx); }
         if self.sent_focus != Some(focused) {
             self.sent_focus = Some(focused);
             let why = if focused { "" } else if !self.host_focused { ": the WM's own window is not focused" } else if !self.takes_key_focus { ": it takes no keyboard" }
@@ -450,6 +512,7 @@ impl MpRunView {
     /// Give the keyboard back if this tile holds it -- the AI pane hiding
     /// must not leave its child as the invisible key target.
     pub fn release_keyboard(&mut self, cx: &mut Cx) {
+        self.release_pointer(cx);
         if self.area != Area::Empty && cx.has_key_focus(self.area) {
             cx.set_key_focus(Area::Empty);
         }
@@ -710,6 +773,14 @@ impl MpRunView {
             return;
         };
 
+        if let Event::MouseMove(e) = event {
+            if self.pointer_locked && cx.get_global_ref::<PointerLockOwner>().is_some_and(|owner| owner.0.is_some_and(|capture| capture.widget == self.uid)) {
+                if let Some(local) = self.local_from_area(cx, e.abs) {
+                    self.hosted.relative_move(local, e.lock_delta, e.time, &e.modifiers);
+                }
+                return;
+            }
+        }
         match event.hits(cx, self.area) {
             Hit::KeyFocus(_) => {
                 self.redraw(cx);

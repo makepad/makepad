@@ -99,8 +99,9 @@ pub const ANDROID_SHELL_STRIP: f64 = 32.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PhoneScreen { #[default] Home, App, Recents, Drawer }
 
-/// The phone's Settings: an icon on the home page and in the drawer like an app's, opening the
-/// shell's own settings page (`PhoneState::settings`). No process, no registry row, no domain.
+/// System Settings' app id. On the desktop it is the in-process settings window
+/// (`apps::DESKTOP_MODULES`); the phone's icon, on the home page and in the drawer like an
+/// app's, opens the shell's own settings page (`PhoneState::settings`) instead.
 pub const SETTINGS_APP: &str = "settings";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -706,7 +707,7 @@ impl Default for PhoneState {
             keyboard: 0.0, keyboard_target: 0.0, keyboard_sent_height: 0.0, keyboard_client: None,
             search_query: String::new(), search_focused: false, search_scroll: 0.0,
             ime: HashMap::new(), shift: false, symbols: false,
-            desktop_size: None, desktop_clients: Vec::new(), desktop_style: DesktopStyle::Omarchy, viewport: Rect::default(),
+            desktop_size: None, desktop_clients: Vec::new(), desktop_style: DesktopStyle::Macos, viewport: Rect::default(),
             chrome: PhoneChrome::default(), band_from_app: false,
             tiles: HomeTiles::default(), lift: None,
             android: false, density: 1.0, open_elapsed: None, flight: None, reveal_elapsed: None,

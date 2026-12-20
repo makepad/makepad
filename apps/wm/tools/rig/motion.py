@@ -1,39 +1,27 @@
-"""Record shelf-motion scenarios headless at TRUE frame spacing (virtual clock: one pointer script
+"""Record a window resize at true frame spacing (virtual clock: one pointer script
 step and one rendered frame per 1/60 s), with a per-frame readback, an MP4, a contact sheet, a
 per-frame CSV (from the WM's MAKEPAD_WM_MOTION trace) and a plot, and judge smoothness.
-usage: python3 motion.py <root> <outdir> [scenario ...]
-scenarios: hidden visible click_out press_out resize"""
-import sys, os, re, math, time, tempfile, subprocess
+usage: python3 motion.py <root> <outdir> [resize]
+"""
+import sys, os, re, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rig_lib import Rig
 from PIL import Image, ImageDraw
-root=sys.argv[1]; outdir=sys.argv[2]; names=sys.argv[3:] or ["hidden","visible","click_out","press_out","resize"]
+root=sys.argv[1]; outdir=sys.argv[2]; names=sys.argv[3:] or ["resize"]
+if any(name != "resize" for name in names):
+    sys.exit("expected scenario: resize")
 os.makedirs(outdir,exist_ok=True)
 MOT=re.compile(r"MOTION ([\d.]+) (\d+) ([-\d.]+) ([-\d.]+) ([\d.]+) ([\d.]+) (\w+)")
 def ease(t): return t*t*(3-2*t)
 
 def run(name):
-    state=tempfile.mkdtemp(prefix="motion-")
-    if name=="hidden":
-        os.makedirs(state+"/wm",exist_ok=True); open(state+"/wm/current-shelf-autohide","w").write("left")
-    orig=tempfile.mkdtemp; tempfile.mkdtemp=lambda **k: state
-    rig=Rig(root,"motion"+name,env={"MAKEPAD_WM_MOTION":"1"},virtual=True)
-    try: rig.up()
-    finally: tempfile.mkdtemp=orig
+    rig=Rig(root,"motion"+name,env={"MAKEPAD_WM_MOTION":"1"},virtual=True).up()
     frames=[]            # per frame: (png path)
     marks=[]
     fdir=f"/tmp/motion-{name}-frames"; os.makedirs(fdir,exist_ok=True)
     for f in os.listdir(fdir): os.remove(f"{fdir}/{f}")   # literal names listed from our own dir
     def step(n=1): rig.r("step",f"frames={n}","fps=60")
     def logn(): return sum(1 for _ in open(rig.log,errors="replace"))
-    recording=[False]
-    def frame(events):
-        """send the pointer events of this frame, render one frame, read it back"""
-        for e in events: rig.m(*e)
-        m=logn(); step(1)
-        if recording[0]:
-            p=f"{fdir}/f{len(frames):04d}.png"; rig.r("grab",f"out={p}","scale=0.5")
-            frames.append(p); marks.append((m,logn()))
     def path_events(pts,nframes):
         segs=list(zip(pts,pts[1:])); lens=[math.hypot(b[0]-a[0],b[1]-a[1]) for a,b in segs]; L=sum(lens) or 1
         def at(t):
@@ -44,16 +32,13 @@ def run(name):
     def mv(p): return ("mouse","k=move",f"x={p[0]}",f"y={p[1]}")
     def down(p): return ("mouse","k=down",f"x={p[0]}",f"y={p[1]}")
     def up(p): return ("mouse","k=up",f"x={p[0]}",f"y={p[1]}")
-    def mrun(*a):
-        return rig.r(*a)
-    # the rig's m() helper only takes (k,x,y); use raw r() for events
     def ev(e): rig.r(*e)
     def frame_ev(evs):
         for e in evs: ev(e)
         m=logn(); step(1)
-        if recording[0]:
-            p=f"{fdir}/f{len(frames):04d}.png"; rig.r("grab",f"out={p}","scale=0.5")
-            frames.append(p); marks.append((m,logn()))
+        p=f"{fdir}/f{len(frames):04d}.png"; rig.r("grab",f"out={p}","scale=0.5")
+        frames.append(p); marks.append((m,logn()))
+
     def drag(pts,dur_frames,press=True,release=True,hold=0):
         pp=path_events(pts,dur_frames)
         if press: frame_ev([mv(pts[0]),down(pts[0])])
@@ -73,48 +58,11 @@ def run(name):
     try:
         rig.launch("notes"); step(150)
         tracked=2
-        park=lambda: (drag([(555,87),(300,200),(1,300)],40,hold=20),)
-        if name in ("click_out","press_out"):
-            recording[0]=False; drag([(555,87),(300,200),(1,300)],40,hold=30); settle(90)
-        if name=="hidden":
-            recording[0]=True
-            rig.r("cap","start",f"path={outdir}/{name}.mp4","fps=60","overwrite=1")
-            settle(10)
-            drag([(555,87),(300,160),(60,260),(0,300)],55,hold=40)    # to the edge, it opens, drop
-            settle(80)
-        elif name=="visible":
-            recording[0]=True
-            rig.r("cap","start",f"path={outdir}/{name}.mp4","fps=60","overwrite=1")
-            settle(10)
-            drag([(555,87),(300,160),(120,260),(40,300)],55,hold=40)
-            settle(80)
-        elif name=="click_out":
-            recording[0]=True
-            rig.r("cap","start",f"path={outdir}/{name}.mp4","fps=60","overwrite=1")
-            settle(10)
-            tile=last_rect(tracked) or (40,295,150,130)
-            cx,cy=int(tile[0]+tile[2]/2),int(tile[1]+tile[3]/2)
-            frame_ev([mv((cx,cy)),down((cx,cy))]); frame_ev([up((cx,cy))])     # click: unfold
-            settle(50)
-            half=last_rect(tracked)
-            hx,hy=int(half[0]+half[2]/2),int(half[1]+4)                       # the slim caption strip
-            drag([(hx,hy),(300,200),(560,160)],45)
-            settle(90)
-        elif name=="press_out":
-            recording[0]=True
-            rig.r("cap","start",f"path={outdir}/{name}.mp4","fps=60","overwrite=1")
-            settle(10)
-            tile=last_rect(tracked) or (40,295,150,130)
-            cx,cy=int(tile[0]+tile[2]/2),int(tile[1]+tile[3]/2)
-            drag([(cx,cy),(300,300),(600,250)],45)
-            settle(90)
-        elif name=="resize":
-            recording[0]=True
-            rig.r("cap","start",f"path={outdir}/{name}.mp4","fps=60","overwrite=1")
-            settle(10)
-            r=last_rect(tracked); rx,ry=int(r[0]+r[2]),int(r[1]+r[3]/2)
-            drag([(rx,ry),(1100,ry),(1279,ry)],50,hold=30)
-            settle(60)
+        rig.r("cap","start",f"path={outdir}/{name}.mp4","fps=60","overwrite=1")
+        settle(10)
+        r=last_rect(tracked); rx,ry=int(r[0]+r[2]),int(r[1]+r[3]/2)
+        drag([(rx,ry),(1100,ry),(1279,ry)],50,hold=30)
+        settle(60)
         cap=rig.r("cap","stop")
         lines=open(rig.log,errors="replace").readlines()
         rows=[]

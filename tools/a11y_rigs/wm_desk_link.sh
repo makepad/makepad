@@ -5,7 +5,7 @@ set -euo pipefail
 mkdir -p target/c10/runtime target/c10/config target/c10/tmp target/c10/home/wm/themes/tokyo-night/backgrounds
 chmod 700 target/c10/runtime
 # An existing repo image prevents the WM's wallpaper bootstrap from fetching anything.
-cp apps/desklink/resources/icon_1024.png target/c10/home/wm/themes/tokyo-night/backgrounds/fixture.png
+cp apps/apps/desklink/resources/icon_1024.png target/c10/home/wm/themes/tokyo-night/backgrounds/fixture.png
 export XDG_RUNTIME_DIR="$PWD/target/c10/runtime" XDG_CONFIG_HOME="$PWD/target/c10/config"
 export TMPDIR="$PWD/target/c10/tmp"
 export MAKEPAD_HOME="$PWD/target/c10/home" GSETTINGS_BACKEND=memory

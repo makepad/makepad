@@ -183,12 +183,6 @@ fn bad(what: &str) -> io::Error {
 }
 
 impl Out {
-    fn f32s(&mut self, v: &[f32]) -> &mut Self {
-        for x in v {
-            self.f32(*x);
-        }
-        self
-    }
     fn pose(&mut self, p: &CapturePose) -> &mut Self {
         self.f32s(&p.orientation).f32s(&p.position)
     }
@@ -198,13 +192,6 @@ impl Out {
 }
 
 impl<'a> In<'a> {
-    fn f32n<const N: usize>(&mut self) -> io::Result<[f32; N]> {
-        let mut v = [0.0; N];
-        for x in &mut v {
-            *x = self.f32()?;
-        }
-        Ok(v)
-    }
     fn pose(&mut self) -> io::Result<CapturePose> {
         Ok(CapturePose { orientation: self.f32n()?, position: self.f32n()? })
     }

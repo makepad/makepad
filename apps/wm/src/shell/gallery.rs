@@ -19,6 +19,7 @@ use super::menu::{MenuSkin, ShellMenu, ShellMenuAction};
 use super::notifications::{fixtures, ShellNotifications};
 use super::osd::{OsdShow, ShellOsd};
 use super::panels::{PanelData, PanelKind, ShellPanel, ShellPanelAction};
+use crate::jit_cache::{JitLaunch, JitStatusSnapshot};
 use super::ui::{cut_top, inset, rect, DrawShellFill, Ico, ShellDraw};
 use super::{alpha, CtrlState, ShellTokens};
 
@@ -51,6 +52,18 @@ script_mod! {
         bar_panel +: {}
     }
 }
+
+/// The JIT the gallery shows: the O3 pre-warm half way through an app, in the host's words
+/// (`PrewarmStatusSnapshot::to_json` and the coordinator's fields), and one app starting.
+const JIT_REPORT: &str = r#"{"state":"running","app":"browser","done":1240,"total":2950,"already_compiled":1240,"linked_from_cache":312,"compiled_o3":96,"compiled_fallback":0,"elapsed_ms":48210,"paused":false,"workers":4,"queued":["code","msh","files"],"completed":["makepad-wm","settings","terminal"],"last_error":null,"pause_reason":null,"apps_ready":3,"apps_total":7}"#;
+
+fn jit_launches() -> Vec<JitLaunch> {
+    vec![JitLaunch::compiling("Notes", 64.0, "load")]
+}
+
+/// The Panels rows' heights: clock and audio, power and monitor, then the JIT, tall enough
+/// to list every app of `JIT_REPORT`.
+const PANEL_ROWS: [f64; 3] = [446.0, 446.0, 600.0];
 
 /// A section of the gallery: a header, a description and a demo box.
 struct Section {
@@ -92,8 +105,8 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Panels",
-        body: "Bar flyouts: clock (560 wide), audio, power, monitor (380). Card on [popups] with a 2px border, 14px padding, anchored under its module.",
-        height: 900.0,
+        body: "Bar flyouts: clock (560 wide), audio, power, monitor (380), the Relax JIT (360) mid-way through an O3 pre-warm. Card on [popups] with a 2px border, 14px padding, anchored under its module.",
+        height: PANEL_ROWS[0] + PANEL_ROWS[1] + PANEL_ROWS[2] + 16.0,
     },
     Section {
         title: "OSD",
@@ -163,6 +176,7 @@ impl ShellGallery {
         self.demo_volume = 45;
         self.demo_toggle = true;
         self.bar.data = BarData::fixture();
+        self.bar.data.jit = JitStatusSnapshot::parse(JIT_REPORT).map(|status| status.badge());
         self.bar.pad_left = 8.0;
         self.bar.launcher = true;
         // The gallery shows the window controls on every platform: this is
@@ -174,6 +188,10 @@ impl ShellGallery {
         self.panel.data = PanelData::fixture();
         self.panel.open = Some(PanelKind::Clock);
         self.bar_panel.data = PanelData::fixture();
+        for panel in [&mut self.panel, &mut self.bar_panel] {
+            panel.control.prewarm = Some(JIT_REPORT.into());
+            panel.control.jit_launches = jit_launches();
+        }
         #[cfg(target_os = "linux")]
         {
             use super::wifi_linux::{WifiEvent, WifiSnapshot};
@@ -363,18 +381,19 @@ impl ShellGallery {
     }
 
     fn draw_panels_row(&mut self, cx: &mut Cx2d, r: Rect) {
-        // Two rows of two, each panel anchored to a fake bar module above
-        // it so it lands where it would under the real bar.
-        let rows: [[PanelKind; 2]; 2] = [
-            [PanelKind::Clock, PanelKind::Audio],
-            [PanelKind::Power, PanelKind::Monitor],
+        // Rows of panels, each anchored to a fake bar module above it so it
+        // lands where it would under the real bar; a row's height is the
+        // screen its panels fit themselves to.
+        let rows: [&[PanelKind]; 3] = [
+            &[PanelKind::Clock, PanelKind::Audio],
+            &[PanelKind::Power, PanelKind::Monitor],
+            &[PanelKind::Jit],
         ];
-        let row_h = (r.size.y - 8.0) * 0.5;
         let mut clock_slot = r;
-        for (ri, kinds) in rows.iter().enumerate() {
+        let mut y = r.pos.y;
+        for (kinds, row_h) in rows.iter().zip(PANEL_ROWS) {
             let mut x = r.pos.x + 8.0;
-            let y = r.pos.y + ri as f64 * (row_h + 8.0);
-            for kind in kinds {
+            for kind in kinds.iter() {
                 let w = kind.content_width() + self.tokens.spacing.popup_padding * 2.0 + 20.0;
                 let slot = rect(x, y, w, row_h);
                 if *kind == PanelKind::Clock {
@@ -385,6 +404,7 @@ impl ShellGallery {
                 self.panel.draw_surface(cx, slot);
                 x += w + 8.0;
             }
+            y += row_h + 8.0;
         }
         // The clock is the live one: draw it last so its hit rects win.
         self.panel.open = Some(PanelKind::Clock);
@@ -649,7 +669,11 @@ impl ShellGallery {
                 _ => {}
             }
             match wa.cast::<ShellPanelAction>() {
-                ShellPanelAction::TrayMenu { .. } | ShellPanelAction::DeskLinkDisconnect(_) => {}
+                // the gallery has no print queue behind its card
+                ShellPanelAction::TrayMenu { .. } | ShellPanelAction::DeskLinkDisconnect(_)
+                | ShellPanelAction::PrintCancel(_) | ShellPanelAction::PrintClear | ShellPanelAction::PrintSettings
+                // nor a JIT behind its pre-warm buttons
+                | ShellPanelAction::Prewarm(_) => {}
                 ShellPanelAction::SetVolume(v) => {
                     self.bar_panel.data.volume = Some(v);
                     self.panel.data.volume = Some(v);

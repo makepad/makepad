@@ -2,11 +2,6 @@
 //! textures. Every background is a function of a virtual-camera view ray, a
 //! screen position and a time (`bg_*(ray, uv, t) -> vec4`); `pixel` picks one
 //! by `kind` (the same for every pixel of a draw, so the branch is uniform).
-//!
-//! The ray comes from the spacewarp's *logical* position (`warp_map`), so a
-//! background bends exactly the way the windows do: the grid lines, the
-//! terrain and the stars are squeezed toward the edge zones with the same
-//! map the windows follow (`spacewarp::Zones`: the smoothstep law `s = (1-t)^2 (1+2t)`).
 use makepad_widgets::*;
 
 script_mod! {
@@ -14,25 +9,12 @@ script_mod! {
     use mod.shader.*
     mod.widgets.DrawBackdrop = set_type_default() do #(DrawBackdrop::script_shader(vm)) {
         ..mod.draw.DrawQuad
-        // The instances (see the struct): which background, seconds,
-        // width / height, spacewarp on, focus pool on, pointer (0..1, or
-        // -1 for none), focus rect (x0 y0 x1 y1, 0..1), the warp zones
-        // (centre left, centre right, zone width; 0..1 of the width; and the
-        // display's mid-height, 0..1 of the height)
-        // and the light direction (xyz).
         kind: 0.0
         time: 0.0
         aspect: 1.78
-        warp_on: 0.0
         focus_on: 0.0
         pointer: vec2(-1.0, -1.0)
         focus: vec4(0.0, 0.0, 0.0, 0.0)
-        warp: vec4(0.2, 0.8, 0.2, 0.5)
-        // The parking cue of a dragged window (warp grid only): the slot it
-        // would park in (x0 y0 x1 y1, 0..1) and the eased drag: level (0..1)
-        // and the drop's absorb (1..0).
-        tgt: vec4(0.0, 0.0, 0.0, 0.0)
-        drag: vec4(0.0, 0.0, 0.0, 0.0)
         light: vec4(0.0, 0.5, 0.85, 0.0)
         // The theme tints every background.
         col_accent: uniform(mod.wm_theme.accent)
@@ -67,32 +49,6 @@ script_mod! {
             return (a + b + c) / 0.875
         }
 
-        // The spacewarp map (the law lives in spacewarp::Zones; this is
-        // its shader mirror). xy: the logical position (what the layout
-        // space sees at this shown position), z: the scale s there.
-        //   shown distance d into a zone of width Z, s = smoothstep law (1-t)^2 (1+2t), t = d / Z,
-        //   logical distance v = Z ((2/9) ln((1+2t)/(1-t)) + t / (3 (1-t))),  y_u = mid_y + (y - mid_y) / s
-        warp_map: fn(uv: vec2) -> vec3 {
-            var s = 1.0
-            var ux = uv.x
-            if self.warp_on > 0.5 {
-                let cl = self.warp.x
-                let cr = self.warp.y
-                let z = max(self.warp.z, 0.0001)
-                if uv.x < cl {
-                    let f = min((cl - uv.x) / z, 0.998)
-                    s = (1.0 - f) * (1.0 - f) * (1.0 + 2.0 * f)
-                    ux = cl - z * (0.2222222 * log((1.0 + 2.0 * f) / (1.0 - f)) + f / (3.0 * (1.0 - f)))
-                }
-                if uv.x > cr {
-                    let f = min((uv.x - cr) / z, 0.998)
-                    s = (1.0 - f) * (1.0 - f) * (1.0 + 2.0 * f)
-                    ux = cr + z * (0.2222222 * log((1.0 + 2.0 * f) / (1.0 - f)) + f / (3.0 * (1.0 - f)))
-                }
-            }
-            return vec3(ux, self.warp.w + (uv.y - self.warp.w) / s, s)
-        }
-
         // The virtual camera's view ray for a logical position.
         view_ray: fn(lu: vec2) -> vec3 {
             return normalize(vec3((lu.x - 0.5) * self.aspect * 1.4, (0.5 - lu.y) * 1.4, -1.0))
@@ -109,48 +65,7 @@ script_mod! {
             return self.focus_on * exp(-d * 5.0)
         }
 
-        // 1. The warp grid: lines in logical space, drawn exactly through
-        // the warp, so the windows' scale and the grid agree.
-        bg_grid: fn(ray: vec3, uv: vec2, t: float) -> vec4 {
-            let m = self.warp_map(uv)
-            let g = vec2(m.x * self.aspect, m.y) / 0.07
-            let fw = max(vec2(abs(dFdx(g.x)) + abs(dFdy(g.x)), abs(dFdx(g.y)) + abs(dFdy(g.y))), vec2(0.00001, 0.00001))
-            let near = abs(fract(g - vec2(0.5, 0.5)) - vec2(0.5, 0.5))
-            let dp = near / fw
-            let gi = floor(g + vec2(0.5, 0.5))
-            let major = vec2(step(fract(gi.x * 0.25), 0.01), step(fract(gi.y * 0.25), 0.01))
-            // Lines closer than a few pixels fade instead of aliasing.
-            let gap = vec2(smoothstep(2.0, 6.0, 1.0 / fw.x), smoothstep(2.0, 6.0, 1.0 / fw.y))
-            let lx = ((1.0 - smoothstep(0.4, 1.4, dp.x)) + 0.18 * exp(-dp.x * 0.4)) * (0.5 + 0.5 * major.x) * gap.x
-            let ly = ((1.0 - smoothstep(0.4, 1.4, dp.y)) + 0.18 * exp(-dp.y * 0.4)) * (0.5 + 0.5 * major.y) * gap.y
-            var i = max(lx, ly) * 0.55
-            // The parking cue: while a dragged window is headed into a side
-            // zone, a faint line traces the slot it will park in; the drop
-            // settles it with a brief, quiet tightening along that edge.
-            let tc = (self.tgt.xy + self.tgt.zw) * 0.5
-            let th = (self.tgt.zw - self.tgt.xy) * 0.5
-            let tq = abs((uv - tc) * vec2(self.aspect, 1.0)) - th * vec2(self.aspect, 1.0)
-            let sd = length(max(tq, vec2(0.0, 0.0))) + min(max(tq.x, tq.y), 0.0)
-            let band = exp(-abs(sd) * 38.0)
-            let ab = self.drag.y
-            // The drop's flash contracts exactly onto the border and fades.
-            let flash = exp(-pow(sd - 0.02 * ab * ab, 2.0) / 0.00006) * ab
-            i = i * (1.0 + self.drag.x * 0.35 * band + 0.4 * flash)
-            let glow = self.drag.x * 0.12 * band + 0.25 * flash
-            // Depth: the compressed edges recede, so lines and cells fade
-            // and darken with the compression, and a faint vignette closes
-            // in toward the edges.
-            let s = clamp(self.warp_map(uv).z, 0.0, 1.0)
-            let recede = 1.0 - s
-            i = i * (0.3 + 0.7 * s)
-            let lc = mix(self.col_accent.rgb, vec3(0.75, 0.9, 1.0), 0.3)
-            let cell = 0.5 + 0.5 * sin(g.x * 3.14159) * sin(g.y * 3.14159)
-            var base = self.col_dark.rgb * 0.5 * (1.0 + 0.6 * ray.y) * (1.0 + 0.12 * cell)
-            base = base * (1.0 - 0.45 * recede) * (1.0 - 0.35 * recede * recede)
-            return vec4(base + lc * i + self.col_accent.rgb * glow, 1.0)
-        }
-
-        // 2. Starfield and nebula: three parallax hash-star layers over
+        // Starfield and nebula: three parallax hash-star layers over
         // three octaves of fbm dust.
         star_layer: fn(p: vec2, sc: float, speed: float, gate: float, t: float) -> vec3 {
             let q = p * sc + vec2(t * speed, 0.0)
@@ -178,7 +93,7 @@ script_mod! {
             return vec4(col * (1.0 + 0.8 * self.pool(uv)), 1.0)
         }
 
-        // 3. Terrain: a low-poly ridge heightfield, flown over, marched in
+        // Terrain: a low-poly ridge heightfield, flown over, marched in
         // at most 24 steps and shaded flat per triangle under a fog.
         tr_h: fn(c: vec2) -> float {
             let r = 1.0 - abs(sin(c.x * 0.29 + 1.9 * sin(c.y * 0.13)))
@@ -257,7 +172,7 @@ script_mod! {
             return vec4(col * (1.0 + 0.6 * self.pool(uv)), 1.0)
         }
 
-        // 4. Crystal field: a Voronoi facet floor and ceiling; each facet
+        // Crystal field: a Voronoi facet floor and ceiling; each facet
         // tilts at random and glints toward the pointer (Fresnel-weighted).
         bg_crystal: fn(ray: vec3, uv: vec2, t: float) -> vec4 {
             let rd = ray
@@ -317,7 +232,7 @@ script_mod! {
             return vec4(col * (1.0 + 0.8 * self.pool(uv)), 1.0)
         }
 
-        // 5. Flow field: the curl of an analytic potential (so no noise
+        // Flow field: the curl of an analytic potential (so no noise
         // taps for its gradient). A streamline of the curl is a contour of
         // the potential, so the lines are drawn as contours of it: the
         // exact limit of a line-integral convolution along the flow, in
@@ -359,16 +274,13 @@ script_mod! {
 
         pixel: fn() {
             let uv = self.pos
-            let m = self.warp_map(uv)
-            let ray = self.view_ray(m.xy)
+            let ray = self.view_ray(uv)
             var c = vec4(0.0, 0.0, 0.0, 1.0)
             if self.kind < 0.5 {
-                c = self.bg_grid(ray, uv, self.time)
-            } else if self.kind < 1.5 {
                 c = self.bg_stars(ray, uv, self.time)
-            } else if self.kind < 2.5 {
+            } else if self.kind < 1.5 {
                 c = self.bg_terrain(ray, uv, self.time)
-            } else if self.kind < 3.5 {
+            } else if self.kind < 2.5 {
                 c = self.bg_crystal(ray, uv, self.time)
             } else {
                 c = self.bg_flow(ray, uv, self.time)
@@ -393,19 +305,11 @@ pub struct DrawBackdrop {
     #[live]
     pub aspect: f32,
     #[live]
-    pub warp_on: f32,
-    #[live]
     pub focus_on: f32,
     #[live]
     pub pointer: Vec2f,
     #[live]
     pub focus: Vec4f,
-    #[live]
-    pub warp: Vec4f,
-    #[live]
-    pub tgt: Vec4f,
-    #[live]
-    pub drag: Vec4f,
     #[live]
     pub light: Vec4f,
 }

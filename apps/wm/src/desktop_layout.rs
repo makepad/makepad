@@ -9,9 +9,6 @@ pub struct DesktopWindow {
     pub minimized: bool,
     pub maximized: bool,
     pub snap: Option<crate::snap::Zone>,
-    /// Parked by spacewarp: its desk rect keeps the full size and may lie
-    /// outside the screen (only the shown, scaled rect is on it).
-    pub warped: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct DesktopWindows {
@@ -36,15 +33,14 @@ impl DesktopWindows {
             minimized: false,
             maximized: false,
             snap: None,
-            warped: false,
         });
     }
     /// The size the app asked for (`w` x `h`, its whole window): clamped to `area` (the
-    /// screen minus bar and dock) and centred there. A maximised, snapped or parked
+    /// screen minus bar and dock) and centred there. A maximised or snapped
     /// window keeps its place. True when the window changed.
     pub fn request_size(&mut self, client: ClientId, w: f64, h: f64, area: LRect) -> bool {
         let Some(win) = self.get_mut(client) else { return false };
-        if win.maximized || win.snap.is_some() || win.warped || !(w > 0.0 && h > 0.0) {
+        if win.maximized || win.snap.is_some() || !(w > 0.0 && h > 0.0) {
             return false;
         }
         let rect = area.centered(w.max(1.0), h.max(1.0));
@@ -54,11 +50,11 @@ impl DesktopWindows {
     }
     /// The window takes the size `w` x `h` (its whole window) now: from the rect it is shown
     /// at, so a maximised or snapped window leaves that state and shrinks from where it was
-    /// drawn (`drawn`); the top-left corner stays and the rect is kept within `area`. A
-    /// parked window keeps its place. True when the window changed.
+    /// drawn; the top-left corner stays and the rect is kept within `area`.
+    /// True when the window changed.
     pub fn resize_to(&mut self, client: ClientId, w: f64, h: f64, area: LRect) -> bool {
         let Some(win) = self.get_mut(client) else { return false };
-        if win.warped || !(w > 0.0 && h > 0.0) {
+        if !(w > 0.0 && h > 0.0) {
             return false;
         }
         let shown = if win.maximized { area } else if let Some(zone) = win.snap { zone.bounds(area) } else { win.rect };
@@ -85,14 +81,13 @@ impl DesktopWindows {
             self.windows.push(w);
         }
     }
-    /// The drawn rects. `band` is where maximize and the snap zones apply
-    /// (the display's centre band); every other window stays inside `area`.
-    pub fn rects(&self, clients: &[ClientId], area: LRect, band: LRect) -> Vec<(ClientId, LRect)> {
+    /// The drawn rects in this display's work area.
+    pub fn rects(&self, clients: &[ClientId], area: LRect) -> Vec<(ClientId, LRect)> {
         self.windows
             .iter()
             .filter(|w| clients.contains(&w.client) && !w.minimized)
             .map(|w| {
-                let r = if w.maximized { LRect::new(band.x, band.y, band.w, (band.h - self.shelf_reserve).max(1.0)) } else if let Some(zone)=w.snap {zone.bounds(band)} else if w.warped { w.rect } else { fit(w.rect, area) };
+                let r = if w.maximized { LRect::new(area.x, area.y, area.w, (area.h - self.shelf_reserve).max(1.0)) } else if let Some(zone)=w.snap {zone.bounds(area)} else { fit(w.rect, area) };
                 (w.client, r)
             })
             .collect()
@@ -152,8 +147,6 @@ mod tests {
         let w = d.get(1).unwrap();
         assert!(!w.maximized);
         assert_eq!((w.rect.w, w.rect.h), (640.0, 480.0));
-        d.get_mut(1).unwrap().warped = true;
-        assert!(!d.resize_to(1, 300.0, 300.0, area), "a parked window keeps its place");
         assert!(!d.resize_to(2, 300.0, 300.0, area), "unknown window");
     }
     #[test]
@@ -165,13 +158,13 @@ mod tests {
         d.ensure(2, area);
         let original = d.get(1).unwrap().rect;
         d.get_mut(1).unwrap().maximized = true;
-        assert_eq!(d.rects(&[1, 2], area, area)[0].1, area);
+        assert_eq!(d.rects(&[1, 2], area)[0].1, area);
         d.get_mut(1).unwrap().minimized = true;
-        assert_eq!(d.rects(&[1, 2], area, area).len(), 1);
+        assert_eq!(d.rects(&[1, 2], area).len(), 1);
         d.get_mut(1).unwrap().minimized = false;
         d.get_mut(1).unwrap().maximized = false;
         d.raise(1);
-        assert_eq!(d.rects(&[1, 2], area, area).last(), Some(&(1, original)));
+        assert_eq!(d.rects(&[1, 2], area).last(), Some(&(1, original)));
     }
     #[test]
     fn shrinking_the_workarea_keeps_windows_reachable() {
@@ -190,11 +183,11 @@ mod tests {
         d.ensure(1,area);
         let restore=d.get(1).unwrap().rect;
         d.get_mut(1).unwrap().snap=Some(crate::snap::Zone::BottomRight);
-        assert_eq!(d.rects(&[1],area,area)[0].1,LRect::new(700.,439.,690.,397.));
+        assert_eq!(d.rects(&[1],area)[0].1,LRect::new(700.,439.,690.,397.));
         let small=LRect::new(10.,42.,800.,600.);
-        assert_eq!(d.rects(&[1],small,small)[0].1,LRect::new(410.,342.,400.,300.));
+        assert_eq!(d.rects(&[1],small)[0].1,LRect::new(410.,342.,400.,300.));
         assert_eq!(d.get(1).unwrap().rect,restore);
         d.get_mut(1).unwrap().snap=None;
-        assert_eq!(d.rects(&[1],area,area)[0].1,restore);
+        assert_eq!(d.rects(&[1],area)[0].1,restore);
     }
 }

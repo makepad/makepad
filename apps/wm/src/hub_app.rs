@@ -178,7 +178,7 @@ pub fn test_wm() -> bool {
 /// the AI Hub an app of its own, so the WM keeps neither (a Dock-started WM that knows its
 /// checkout would start a second devhub beside the service).
 pub fn guest_wm() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     {
         use makepad_widgets::makepad_platform::makepad_hal::wm_socket;
         let exported = std::env::var_os(wm_socket::SOCKET_ENV).filter(|p| !p.is_empty()).map(PathBuf::from);
@@ -188,14 +188,14 @@ pub fn guest_wm() -> bool {
     {
         true
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "macos")))]
     {
         test_wm()
     }
 }
 
 /// Whether the path this WM published (`MAKEPAD_WM_SOCKET`) is not the default one in `dir`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 fn second_on_session(exported: Option<&Path>, dir: Option<&Path>) -> bool {
     use makepad_widgets::makepad_platform::makepad_hal::wm_socket;
     match (exported, dir) {
@@ -204,14 +204,14 @@ fn second_on_session(exported: Option<&Path>, dir: Option<&Path>) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 fn keep_apps(linux: bool, test: bool, second: bool, manager: Option<Manager>, opt_in: bool) -> bool {
     linux && manager == Some(Manager::Up) && if test { opt_in } else { !second }
 }
 
 /// The kind of host this WM is, as its socket notice names it: empty for the node's own WM, else
 /// the lane a test desktop runs for (`test` when it states none).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub(crate) fn host_lane() -> String {
     use makepad_widgets::makepad_platform::makepad_hal::wm_socket;
     if !test_wm() { return String::new(); }
@@ -219,7 +219,7 @@ pub(crate) fn host_lane() -> String {
 }
 
 /// MAKEPAD_WM_KEEP_APPS=1 lets a test WM on its own socket keep its apps for crash proofs.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub(crate) fn keep_apps_at_start(socket: &Path, dir: &Path) -> bool {
     let opt_in = std::env::var_os("MAKEPAD_WM_KEEP_APPS").as_deref() == Some(std::ffi::OsStr::new("1"));
     keep_apps(cfg!(target_os = "linux"), test_wm(), second_on_session(Some(socket), Some(dir)), user_manager(), opt_in)
@@ -1313,7 +1313,7 @@ impl<C: ServiceConf> Supervised<C> {
     /// The app finds this WM by its socket (`MAKEPAD_WM_SOCKET`, set once the WM publishes it):
     /// the first start waits a moment for it.
     fn socket_ready(&mut self, now: f64) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
         {
             use makepad_widgets::makepad_platform::makepad_hal::wm_socket::SOCKET_ENV;
             if std::env::var_os(SOCKET_ENV).is_none() {
@@ -1773,7 +1773,7 @@ mod tests {
     /// second gets another and keeps none. After the first goes (its file stays, as a crash leaves
     /// it), the next WM holds the default path again: the update's handover.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     fn a_second_wm_keeps_nothing_and_the_next_after_the_first_does() {
         use makepad_widgets::makepad_platform::makepad_hal::wm_socket::{self, WmSocket};
         let dir = scratch("two-wms");

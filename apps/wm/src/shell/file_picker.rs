@@ -22,7 +22,7 @@ use makepad_widgets::makepad_platform::studio::{RelayFileDialog, RelayFileDialog
 use makepad_widgets::*;
 
 use super::ui::{contains, inset, rect, DrawShellFill, HAlign, Ico, ShellDraw};
-use super::{alpha, darker, CtrlState, ShellTokens};
+use super::{alpha, CtrlState, ShellTokens};
 
 const CARD_W: f64 = 760.0;
 const CARD_H: f64 = 480.0;
@@ -702,8 +702,9 @@ impl ShellFilePicker {
         }
         let Some((_, model)) = &self.current else { return Hit::Outside };
         if contains(self.list, p) {
-            let i = model.scroll + ((p.y - self.list.pos.y - 1.0) / ROW).floor().max(0.0) as usize;
-            return if i < model.entries.len() { Hit::Row(i) } else { Hit::Card };
+            let row = ((p.y - self.list.pos.y) / ROW).floor() as usize;
+            let i = model.scroll + row;
+            return if row < self.rows && i < model.entries.len() { Hit::Row(i) } else { Hit::Card };
         }
         if let Some(i) = self.place_rects.iter().position(|r| contains(*r, p)) {
             return Hit::Place(i);
@@ -977,12 +978,11 @@ impl ShellFilePicker {
     }
 
     fn draw_picker(&mut self, cx: &mut Cx2d, screen: Rect) {
-        let Some((request, model)) = self.current.as_ref() else { return };
-        let model = model.clone();
+        let Some((request, model)) = self.current.as_mut() else { return };
         let anchor = request.anchor.filter(|a| a.size.x > 0.0 && a.size.y > 0.0).unwrap_or(screen);
         let tok = self.tokens;
         let fg = tok.popups.text;
-        let dim = darker(fg, 1.6);
+        let dim = alpha(fg, 0.8);
         let c = &tok.controls;
 
         // The desk dims; the card sits over the window that asked, inside the screen.
@@ -993,9 +993,7 @@ impl ShellFilePicker {
         let y = (anchor.pos.y + (anchor.size.y - h) * 0.5).clamp(screen.pos.y + GAP, screen.pos.y + screen.size.y - h - GAP).floor();
         let card = rect(x, y, w, h);
         self.card = card;
-        let mut surface = tok.popups;
-        surface.background_alpha = 1.0;
-        self.d.card(cx, card, &surface);
+        self.d.card(cx, card, &tok.popups);
         let inner = inset(card, tok.popups.border_width + PAD);
         let ctrl_h = tok.spacing.control_height;
         let right = inner.pos.x + inner.size.x;
@@ -1020,7 +1018,7 @@ impl ShellFilePicker {
             // Typing replaces the whole path: it reads as selected.
             let pad = tok.spacing.control_padding_x;
             let w = self.d.measure(cx, false, tok.font.body, &model.path_text).min(self.path_r.size.x - 2.0 * pad);
-            self.d.solid(cx, rect(self.path_r.pos.x + pad - 2.0, self.path_r.pos.y + 5.0, w + 4.0, ctrl_h - 10.0), alpha(fg, c.selection_fill_alpha * 0.6));
+            self.d.solid(cx, rect(self.path_r.pos.x + pad - 2.0, self.path_r.pos.y + 5.0, w + 4.0, ctrl_h - 10.0), alpha(c.selected_color, c.selection_fill_alpha * 0.6));
         }
         top += ctrl_h + GAP;
 
@@ -1058,12 +1056,21 @@ impl ShellFilePicker {
         }
         let body_bottom = foot - GAP - if model.kind == PickKind::SaveFile && !note.is_empty() { ctrl_h * 0.8 } else { 0.0 };
         let body = rect(inner.pos.x, top, inner.size.x, body_bottom - top);
+        let row_ink = |d: &mut ShellDraw, cx: &mut Cx2d, r: Rect, hot: bool, selected: bool| {
+            if selected && tok.bevel > 0.5 {
+                d.solid(cx, r, tok.menu.selected_bg());
+                (tok.menu.selected_text, tok.menu.selected_text)
+            } else {
+                d.cursor_surface(cx, r, c, hot, selected);
+                (fg, if selected { fg } else { dim })
+            }
+        };
 
         // The places.
         self.place_rects.clear();
         let mut py = body.pos.y;
         let header_h = 20.0;
-        for (i, (name, path)) in self.places.clone().iter().enumerate() {
+        for (i, (name, path)) in self.places.iter().enumerate() {
             // Section names over the recent picks and the places.
             let header = if i == 0 && self.recent_count > 0 { Some("Recent") } else if i == self.recent_count { Some("Places") } else { None };
             if let Some(header) = header {
@@ -1079,7 +1086,7 @@ impl ShellFilePicker {
             }
             let r = rect(body.pos.x, py, SIDEBAR, PLACE_ROW);
             let is_dir = i >= self.recent_count || path.is_dir();
-            self.d.cursor_surface(cx, r, c, self.hover == Some(Hit::Place(i)), *path == model.dir);
+            let (fg, _) = row_ink(&mut self.d, cx, r, self.hover == Some(Hit::Place(i)), *path == model.dir);
             self.d.icon_centered(cx, if is_dir { Ico::Folder } else { Ico::File }, rect(r.pos.x + 6.0, r.pos.y, 16.0, PLACE_ROW), 14.0, fg);
             self.d.label_elided(cx, rect(r.pos.x + 28.0, r.pos.y, SIDEBAR - 34.0, PLACE_ROW), false, tok.font.body, fg, HAlign::Left, name);
             self.place_rects.push(r);
@@ -1087,11 +1094,12 @@ impl ShellFilePicker {
         }
 
         // The listing.
-        let list = rect(body.pos.x + SIDEBAR + GAP, body.pos.y, body.size.x - SIDEBAR - GAP, body.size.y);
-        self.list = list;
+        let frame = rect(body.pos.x + SIDEBAR + GAP, body.pos.y, body.size.x - SIDEBAR - GAP, body.size.y);
         let list_state = if model.focus == Focus::List { CtrlState::Focus } else { CtrlState::Normal };
-        self.d.control(cx, list, c, list_state);
-        let rows = ((list.size.y - 2.0) / ROW).floor().max(1.0) as usize;
+        self.d.field(cx, frame, c, list_state);
+        let list = inset(frame, if tok.bevel > 0.5 { 2.0 } else { c.border_width(list_state) });
+        self.list = list;
+        let rows = (list.size.y / ROW).floor().max(1.0) as usize;
         self.rows = rows;
         if let Some(error) = &model.error {
             self.d.label_elided(cx, inset(list, 10.0), false, tok.font.body, dim, HAlign::Center, error);
@@ -1100,20 +1108,21 @@ impl ShellFilePicker {
             self.d.label(cx, list, false, tok.font.body, dim, HAlign::Center, empty);
         }
         let scroll = model.scroll.min(model.entries.len().saturating_sub(rows));
+        model.scroll = scroll;
         let bar = model.entries.len() > rows;
-        let row_w = list.size.x - 2.0 - if bar { 6.0 } else { 0.0 };
+        let row_w = list.size.x - if bar { 6.0 } else { 0.0 };
         for (k, entry) in model.entries.iter().enumerate().skip(scroll).take(rows) {
-            let r = rect(list.pos.x + 1.0, list.pos.y + 1.0 + (k - scroll) as f64 * ROW, row_w, ROW);
+            let r = rect(list.pos.x, list.pos.y + (k - scroll) as f64 * ROW, row_w, ROW);
             let selected = model.selected.contains(&k);
             // The keyboard's row shows once the listing is navigated (nothing chosen yet
             // means the folder shown, when choosing a folder).
             let cursor = model.focus == Focus::List && k == model.cursor && !selected && !model.selected.is_empty();
-            self.d.cursor_surface(cx, r, c, self.hover == Some(Hit::Row(k)) || cursor, selected);
+            let (fg, dim) = row_ink(&mut self.d, cx, r, self.hover == Some(Hit::Row(k)) || cursor, selected);
             self.d.icon_centered(cx, if entry.dir { Ico::Folder } else { Ico::File }, rect(r.pos.x + 6.0, r.pos.y, 16.0, ROW), 14.0, if entry.dir { fg } else { dim });
             let name_w = r.size.x - 34.0 - if entry.dir { 4.0 } else { SIZE_COL };
             self.d.label_elided(cx, rect(r.pos.x + 28.0, r.pos.y, name_w, ROW), false, tok.font.body, fg, HAlign::Left, &entry.name);
             if !entry.dir {
-                self.d.label(cx, rect(r.pos.x + r.size.x - SIZE_COL - 6.0, r.pos.y, SIZE_COL, ROW), false, tok.font.body_small, dim, HAlign::Right, &size_text(entry.size));
+                self.d.mono_label(cx, rect(r.pos.x + r.size.x - SIZE_COL - 6.0, r.pos.y, SIZE_COL, ROW), false, tok.font.body_small, dim, HAlign::Right, &size_text(entry.size));
             }
         }
         if bar {
@@ -1121,7 +1130,7 @@ impl ShellFilePicker {
             let n = model.entries.len() as f64;
             let thumb_h = (track.size.y * rows as f64 / n).max(16.0);
             let thumb_y = track.pos.y + (track.size.y - thumb_h) * scroll as f64 / (n - rows as f64).max(1.0);
-            self.d.solid(cx, rect(track.pos.x, thumb_y, 4.0, thumb_h), alpha(fg, 0.35));
+            self.d.rounded(cx, rect(track.pos.x, thumb_y, 4.0, thumb_h), alpha(fg, 0.45), tok.control_radius);
         }
     }
 }

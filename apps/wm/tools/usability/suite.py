@@ -6,8 +6,8 @@ timing against the real WM binary and real apps (hidden, a pool node).
 
 Each task acts like a person (pointer moves ~every 16 ms, presses, dwells),
 then checks the end state from the WM's motion recorder (window rects, mode,
-shelf membership, focus, desktop) and the motion in between with
-../frametrace/analyze.py (no size or position jumps, no shelf flash, no
+focus, desktop) and the motion in between with
+../frametrace/analyze.py (no size or position jumps, no
 blank captures, no hidden reconfigure). A screenshot ends every task.
 Prints one PASS/FAIL table; exit 1 on any FAIL.
 """
@@ -20,7 +20,7 @@ import analyze  # noqa: E402
 
 # Motion findings that fail a task. STRETCH (a stale frame shown at a new
 # size for a moment) and pacing are reported, not failed.
-BAD = {"SIZE-NO-TWEEN", "SIZE-JUMP", "POS-JUMP", "HANDOFF", "ORIGIN", "SHELF-SHOWN", "BLANK-SHOT",
+BAD = {"SIZE-NO-TWEEN", "SIZE-JUMP", "POS-JUMP", "HANDOFF", "ORIGIN", "BLANK-SHOT",
        "DEGENERATE", "CFG-HIDDEN", "NO-FRAME"}
 STEP = 0.016  # s between pointer moves
 
@@ -34,7 +34,6 @@ class T:
 
     def __init__(self, rig, out):
         self.rig, self.out = rig, out
-        self.fixups = []
 
     # ---- state -------------------------------------------------------------
     def frames(self):
@@ -166,29 +165,16 @@ class T:
         self.still()
 
     def ensure_normal(self, app):
-        """Precondition: a normal, unshelved window on top (fixes it up if not)."""
+        """Precondition: a normal window on top (fixes it up if not)."""
         w = self.win(app)
         if w is None:
             raise Fail(f"no {app} window")
-        if w.get("parked") or (w.get("pose") or {}).get("side"):
-            self.click(*self.center(w["s"]))
-            self.still()
-            self.key("ArrowDown", logo=1)
-            self.still()
-            w = self.win(app)
-            if w.get("parked") or (w.get("pose") or {}).get("side"):
-                # still on (or warped toward) a shelf: drag it to the middle
-                scr = self.screen()
-                self.drag(self.center(w["s"]), (scr[0] + scr[2] * 0.5, scr[1] + scr[3] * 0.4), speed=800)
-                self.still()
-                self.fixups.append(f"{app} had to be dragged off a shelf")
-        w = self.win(app)
         if w and w.get("mode") == 1:
             self.dclick(*self.caption(app))
             self.still()
         w = self.win(app)
-        if not w or w.get("parked") or w.get("mode") != 0:
-            raise Fail(f"precondition: {app} is not a normal window ({w and (w.get('mode'), w.get('parked'))})")
+        if not w or w.get("mode") != 0:
+            raise Fail(f"precondition: {app} is not a normal window ({w and w.get('mode')})")
         self.raise_(app)
         return self.win(app)
 
@@ -207,7 +193,6 @@ def size_of(w):
 def t_move(t):
     w = t.ensure_normal("notes")
     a = t.caption("notes")
-    # Within the centre band (a drop that overlaps a shelf zone is eased back into it).
     t.drag(a, (a[0] + 90, a[1] + 60))
     t.still()
     v = t.win("notes")
@@ -226,8 +211,8 @@ def t_move_near_edge(t):
     t.drag(a, (a[0] + dx, a[1]), dwell=0.4)
     t.still()
     v = t.win("notes")
-    if v.get("parked") or (v.get("pose") or {}).get("side") or not close(size_of(v), size_of(w), 2):
-        raise Fail(f"near the edge it changed: parked={v.get('parked')} side={v['pose']['side']} size {size_of(w)} -> {size_of(v)}")
+    if abs(v["s"][0] - (scr[0] + 24)) > 6 or not close(size_of(v), size_of(w), 2):
+        raise Fail(f"near the edge: rect {v['s']}, wanted x={scr[0]+24} and size {size_of(w)}")
     t.drag(t.caption("notes"), (scr[0] + scr[2] / 2, scr[1] + 120))
     t.still()
     return f"left edge at {v['s'][0]:.0f}"
@@ -245,8 +230,8 @@ def resize_task(edge, d):
         v = t.win("clock")
         dw, dh = v["s"][2] - w["s"][2], v["s"][3] - w["s"][3]
         want = (abs(sx) * d, abs(sy) * d)
-        if v.get("parked") or not close((dw, dh), want, 10):
-            raise Fail(f"resize {edge} by {d}: size change ({dw:.0f},{dh:.0f}) want {want}, parked={v.get('parked')}")
+        if not close((dw, dh), want, 10):
+            raise Fail(f"resize {edge} by {d}: size change ({dw:.0f},{dh:.0f}) want {want}")
         # and back
         r = t.hit("clock", edge)
         a = t.center(r)
@@ -263,8 +248,6 @@ def t_resize_to_screen_edge(t):
     t.drag(a, (scr[0], a[1]), dwell=0.6, speed=700)
     t.still()
     v = t.win("clock")
-    if v.get("parked") or (v.get("pose") or {}).get("side"):
-        raise Fail(f"resizing to the screen edge shelved it (parked={v.get('parked')} side={v['pose']['side']})")
     if v["s"][2] <= w["s"][2] + 20:
         raise Fail(f"did not grow: {w['s'][2]:.0f} -> {v['s'][2]:.0f}")
     # corner to the screen corner
@@ -272,13 +255,11 @@ def t_resize_to_screen_edge(t):
     t.drag(a, (scr[0], scr[1]), dwell=0.6, speed=700)
     t.still()
     v = t.win("clock")
-    if v.get("parked") or (v.get("pose") or {}).get("side"):
-        raise Fail("resizing to the screen corner shelved it")
     # back to a sane size
     a = t.center(t.hit("clock", "r--"))
     t.drag(a, (a[0] + 260, a[1] + 120), speed=700)
     t.still()
-    return f"width {w['s'][2]:.0f} -> {v['s'][2]:.0f}, never shelved"
+    return f"width {w['s'][2]:.0f} -> {v['s'][2]:.0f}"
 
 
 def t_maximise_restore(t):
@@ -320,108 +301,8 @@ def t_fullscreen_restore(t):
     return f"fullscreen {v['s'][2]:.0f}x{v['s'][3]:.0f} on desktop {fr['disp'][0]['cur']}, caption revealed, restored"
 
 
-def shelve(t, app):
-    scr = t.screen()
-    a = t.caption(app)
-    t.drag(a, (scr[0] + 1, a[1]), dwell=0.45, speed=900)
-    t.still()
-    v = t.win(app)
-    if not v or not v.get("parked"):
-        raise Fail(f"edge drag + dwell did not shelve {app}")
-    return v
-
-
-def t_shelve_edge(t):
-    w = t.ensure_normal("notes")
-    v = shelve(t, "notes")
-    return f"tile {v['s'][2]:.0f}x{v['s'][3]:.0f}"
-
-
-def t_tile_half_fold(t):
-    v = t.win("notes")
-    if not v or not v.get("parked"):
-        shelve(t, "notes")
-        v = t.win("notes")
-    t.click(*t.center(v["s"]))
-    t.still()
-    h = t.win("notes")
-    if not h.get("half"):
-        raise Fail("click on the tile: no half-size unfold")
-    scr = t.screen()
-    t.click(scr[0] + scr[2] * 0.6, scr[1] + scr[3] * 0.5)
-    t.still()
-    f = t.win("notes")
-    if f.get("half") or not f.get("parked"):
-        raise Fail(f"click elsewhere: half={f.get('half')} parked={f.get('parked')}")
-    return f"half {h['s'][2]:.0f}x{h['s'][3]:.0f}, folded"
-
-
-def t_pull_out_tile(t, full=None):
-    v = t.win("notes")
-    if not v or not v.get("parked"):
-        shelve(t, "notes")
-        v = t.win("notes")
-    scr = t.screen()
-    a = t.center(v["s"])
-    t.drag(a, (scr[0] + scr[2] * 0.5, scr[1] + scr[3] * 0.45), speed=800)
-    t.still()
-    u = t.win("notes")
-    if u.get("parked") or (u.get("pose") or {}).get("side") or u.get("mode") != 0:
-        raise Fail(f"pull-out: still parked={u.get('parked')} side={u['pose']['side']}")
-    return f"out at {u['s'][2]:.0f}x{u['s'][3]:.0f}"
-
-
-def t_pull_out_half(t):
-    shelve(t, "notes")
-    v = t.win("notes")
-    t.click(*t.center(v["s"]))
-    t.still()
-    h = t.win("notes")
-    if not h.get("half"):
-        raise Fail("no half unfold")
-    scr = t.screen()
-    a = t.caption("notes")
-    t.drag(a, (scr[0] + scr[2] * 0.55, scr[1] + scr[3] * 0.4), speed=800)
-    t.still()
-    u = t.win("notes")
-    if u.get("parked") or u.get("half"):
-        raise Fail(f"pull-out from half: parked={u.get('parked')} half={u.get('half')}")
-    return f"out at {u['s'][2]:.0f}x{u['s'][3]:.0f}"
-
-
-def t_esc_fold(t):
-    shelve(t, "notes")
-    v = t.win("notes")
-    t.click(*t.center(v["s"]))
-    t.still()
-    if not t.win("notes").get("half"):
-        raise Fail("no half unfold")
-    t.key("Escape")
-    t.still()
-    f = t.win("notes")
-    if f.get("half") or not f.get("parked"):
-        raise Fail(f"Esc: half={f.get('half')} parked={f.get('parked')}")
-    return "folded by Esc"
-
-
-def t_super_down(t):
-    v = t.win("notes")
-    if not v.get("parked"):
-        shelve(t, "notes")
-    v = t.win("notes")
-    t.click(*t.center(v["s"]))  # focus it (unfolds)
-    t.still()
-    t.key("ArrowDown", logo=1)
-    t.still()
-    u = t.win("notes")
-    if u.get("parked") or u.get("half"):
-        raise Fail(f"SUPER+Down: parked={u.get('parked')} half={u.get('half')}")
-    return "un-shelved"
-
-
 def t_desktops(t):
-    t.ensure_normal("notes")
-    shelve(t, "notes")
+    original = t.ensure_normal("notes")
     fr0 = t.last()
     start = fr0["disp"][0]["cur"]
     t.key("Key0", logo=1)  # a new desktop, shown
@@ -438,8 +319,8 @@ def t_desktops(t):
         time.sleep(0.08)
     t.still()
     v = t.win("notes")
-    if not v or not v.get("parked"):
-        raise Fail("the shelved window is not on its shelf after the switches")
+    if not v or not close(v["s"], original["s"]):
+        raise Fail("switching desktops changed the window placement")
     return f"{len(fr['disp'][0]['slots'])} desktops"
 
 
@@ -556,7 +437,7 @@ SETUP_SIZE = (680, 290)
 
 
 def setup(t):
-    """Two smaller windows side by side in the centre band, clear of the dock."""
+    """Two smaller windows side by side, clear of the dock."""
     for app, (x, y) in (("notes", (200, 50)), ("clock", (600, 240))):
         t.raise_(app)
         w = t.win(app)
@@ -571,17 +452,11 @@ def setup(t):
 
 TASKS = [
     ("move a window", t_move),
-    ("move near an edge (no shelve)", t_move_near_edge),
+    ("move near an edge", t_move_near_edge),
 ] + [(f"resize from {e}", resize_task(e, 60)) for e in ("r+0", "r-0", "r0+", "r0-", "r++", "r--", "r+-", "r-+")] + [
-    ("resize to the screen edge (never shelves)", t_resize_to_screen_edge),
+    ("resize to the screen edge", t_resize_to_screen_edge),
     ("maximise by double click, restore", t_maximise_restore),
     ("fullscreen (green), top caption, restore", t_fullscreen_restore),
-    ("shelve via the edge", t_shelve_edge),
-    ("tile click -> half, click elsewhere -> fold", t_tile_half_fold),
-    ("pull out from the tile", t_pull_out_tile),
-    ("pull out from the half window", t_pull_out_half),
-    ("Esc folds the half window", t_esc_fold),
-    ("SUPER+Down un-shelves", t_super_down),
     ("switch desktops back and forth", t_desktops),
     ("dock: open, close, reopen", t_dock_open_close_reopen),
     ("focus follows click", t_focus_click),
@@ -723,18 +598,9 @@ SHOT_TASKS = [
     ("screenshot: thumbnail dropped into Code", t_shot_thumbnail_into_code),
 ]
 
-AUTOHIDE_TASKS = [
-    ("auto-hide: shelve via the edge", t_shelve_edge),
-    ("auto-hide: tile click -> half -> fold", t_tile_half_fold),
-    ("auto-hide: pull out from the tile", t_pull_out_tile),
-    ("auto-hide: switch desktops", t_desktops),
-]
-
-
-def run_session(root, out, tasks, autohide, only, rows, screens, desk, shots_session=False):
-    files = {"wm/current-shelf-autohide": "left right\n"} if autohide else {}
+def run_session(root, out, tasks, only, rows, screens, desk, shots_session=False):
     env = {"MAKEPAD_WM_FAKE_SCREENS": screens} if screens else {}
-    tag = "usability-autohide" if autohide else "usability-shots" if shots_session else "usability"
+    tag = "usability-shots" if shots_session else "usability"
     apps = "notes,code" if shots_session else "notes,clock"
     if shots_session:
         # A home of its own: ~/Screenshots is the session's. The toolchain's homes stay where
@@ -745,7 +611,7 @@ def run_session(root, out, tasks, autohide, only, rows, screens, desk, shots_ses
         env["CARGO_HOME"] = os.environ.get("CARGO_HOME") or os.path.join(real, ".cargo")
         env["HOME"] = os.path.join(out, tag, "home")
         os.makedirs(env["HOME"], exist_ok=True)
-    rig = Rig(root, tag, apps=apps, files=files, env=env, size=desk, virtual=False, out=os.path.join(out, tag)).up()
+    rig = Rig(root, tag, apps=apps, env=env, size=desk, virtual=False, out=os.path.join(out, tag)).up()
     t = T(rig, out)
     try:
         # The hosted apps build before they show (a cold build takes minutes): the wait ends when
@@ -772,7 +638,6 @@ def run_session(root, out, tasks, autohide, only, rows, screens, desk, shots_ses
                 continue
             n0 = t.n()
             t0 = time.time()
-            t.fixups = []
             status, note = "PASS", ""
             try:
                 note = fn(t) or ""
@@ -797,8 +662,6 @@ def run_session(root, out, tasks, autohide, only, rows, screens, desk, shots_ses
                 rig.grab(shot)
             except Exception:
                 shot = ""
-            if t.fixups:
-                note += " [precondition fix-up: " + "; ".join(t.fixups) + "]"
             rows.append(dict(name=name, status=status, note=note, frames=(n0 + 1, n1), bad=bad, warn=warn,
                              longs=len(longs), secs=time.time() - t0, shot=shot, trace=rig.trace))
             print(f"{status} {name}: {note} {'; '.join(b['kind'] + '#' + str(b['n']) for b in bad[:4])}", flush=True)
@@ -815,7 +678,6 @@ def main():
     # (955d138a8b) -- Notes 1240x800, Code 1440x900 -- and fit on it beside each other.
     ap.add_argument("--desk", default="1920x1200", help="the WM window's size in points (the Rig's weston output)")
     ap.add_argument("--screens", default=None, help="fake per-screen desk like Linux direct ('' = nested single desk; default: one screen the size of --desk)")
-    ap.add_argument("--no-autohide", action="store_true")
     a = ap.parse_args()
     if a.screens is None:
         a.screens = "eDP-1:0,0,{},{}".format(*a.desk.split("x"))
@@ -825,11 +687,9 @@ def main():
     def wanted(tasks):
         return not only or any(o in name for name, _ in tasks for o in only)
     if wanted(TASKS):
-        run_session(a.root, a.out, TASKS, False, only, rows, a.screens, a.desk)
-    if not a.no_autohide and wanted(AUTOHIDE_TASKS):
-        run_session(a.root, a.out, AUTOHIDE_TASKS, True, only, rows, a.screens, a.desk)
+        run_session(a.root, a.out, TASKS, only, rows, a.screens, a.desk)
     if wanted(SHOT_TASKS):
-        run_session(a.root, a.out, SHOT_TASKS, False, only, rows, a.screens, a.desk, shots_session=True)
+        run_session(a.root, a.out, SHOT_TASKS, only, rows, a.screens, a.desk, shots_session=True)
     print()
     print(f"{'#':>2}  {'task':<46} {'result':<6} {'frames':<13} detail")
     for i, r in enumerate(rows, 1):

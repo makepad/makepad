@@ -928,7 +928,7 @@ impl ScreenSet {
                 Self::set_rect(&mut s, *rect, self.bar_top, rb, gaps_out);
                 self.screens.push(s);
             } else {
-                let mut layout = WmLayout::zoned();
+                let mut layout = WmLayout::new();
                 layout.set_outer(*rect);
                 self.screens.push(ScreenLayout { name: name.clone(), rect: *rect, layout });
                 added.push(self.screens.len() - 1);
@@ -1991,7 +1991,6 @@ mod tests {
             DesktopStyle::Macos,
             DesktopStyle::Windows,
             DesktopStyle::Windows2000,
-            DesktopStyle::NextStep,
         ] {
             for anchor in anchors {
                 for filter_empty in [true, false] {

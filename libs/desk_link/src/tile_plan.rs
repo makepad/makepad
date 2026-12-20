@@ -36,9 +36,14 @@ impl TilePlan {
     /// `bands`: what the viewers' measured decode asked for), and with `spread` at least a band
     /// per engine (the engines encode a picture at once). Bands are at least 64 rows.
     pub fn new(size: [u32; 2], fps: u32, tiles: bool, engines: u32, max: Option<[u32; 2]>, hevc: bool, spread: bool, bands: u32) -> TilePlan {
-        let [mw, mh] = max.map_or([u32::MAX, u32::MAX], |[w, h]| [(w / 16 * 16).max(16), (h / 16 * 16).max(16)]);
-        let min_cols = size[0].div_ceil(mw).max(1);
-        let min_rows = size[1].div_ceil(mh).max(1);
+        let (min_cols, min_rows) = match max {
+            Some([w, h]) => {
+                let cols = if size[0] <= w { 1 } else { size[0].div_ceil((w / 16 * 16).max(16)).max(1) };
+                let rows = if size[1] <= h { 1 } else { size[1].div_ceil((h / 16 * 16).max(16)).max(1) };
+                (cols, rows)
+            }
+            None => (1, 1),
+        };
         let least = TilePlan { cols: min_cols, rows: min_rows };
         if !tiles {
             return least;

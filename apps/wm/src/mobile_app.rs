@@ -464,11 +464,11 @@ impl App {
         // the phone itself the OS owns rotation and appearance and the
         // whole bar goes, so the desk is the screen.
         let strip=style.mobile() && self.state_mut().phone.chrome.controls_strip();
-        self.ui.widget(cx,ids!(desktop_controls)).set_visible(cx,!style.mobile());
+        self.ui.widget(cx,ids!(desktop_controls)).set_visible(cx,style.has_top_bar());
         self.ui.widget(cx,ids!(phone_controls)).set_visible(cx,strip);
-        self.ui.widget(cx,ids!(bar)).set_visible(cx,!style.mobile() || strip);
-        // The strip's spacer follows the bar (see `sync_bar_placement`).
-        self.sync_bar_placement(cx);
+        self.ui.widget(cx,ids!(bar)).set_visible(cx,style.has_top_bar() || strip);
+        self.bar_hidden_by_fullscreen = false;
+        self.sync_bar_for_fullscreen(cx);
         self.ui.widget(cx,ids!(shell_ai_pane)).set_visible(cx,!style.mobile());
         self.phone_time=0.0;
         if style.mobile() {self.ensure_home_order();}

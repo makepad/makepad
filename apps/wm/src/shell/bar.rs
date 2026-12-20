@@ -1,6 +1,6 @@
-//! `shell/plugins/bar/` — the top bar.
+//! The macOS menu bar and Omarchy Waybar.
 //!
-//! The module list and its order are `config/omarchy/shell.json`:
+//! The Waybar module list and its order are `config/omarchy/shell.json`:
 //! left `[menu, workspaces]`, center `[indicators, clock, keyboard-layout,
 //! weather, system-update]` with `centerAnchor: omarchy.clock`, right
 //! `[tray, agents, bluetooth, network, audio, monitor, power]`.
@@ -27,14 +27,20 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
+use crate::jit_cache::{JitBadge, JitTone};
 use super::ui::{contains, rect, DrawShellFill, Ico, ShellDraw};
 use super::{alpha, fade, ShellTokens};
 use crate::spaces::ClientId;
+use makepad_wm_api::os_settings::{MenuBarModule, MenuBarSettings};
+use crate::DesktopStyle;
+use super::ui::HAlign;
 
 /// Every clickable thing in the bar, in `shell.json` id terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BarModule {
     Menu,
+    AppMenu(AppMenu),
+    ControlCenter,
     /// The theme button: opens the Theme dropdown.
     Style,
     Space(usize),
@@ -47,8 +53,13 @@ pub enum BarModule {
     Weather,
     SystemUpdate,
     Tray(usize),
+    /// The Relax JIT: a pill while it compiles (an app starting, the O3 pre-warm), the chip
+    /// alone otherwise; its flyout follows the work (`shell/jit_panel.rs`).
+    Jit,
     /// The thermometer: the temperature graphs (`shell/temps.rs`), shown where sensors report.
     Temps,
+    /// The print queue: shown while a job waits or a printer needs someone.
+    Printers,
     Bluetooth,
     Gamepad,
     Network,
@@ -64,6 +75,29 @@ pub enum BarModule {
     WindowMin,
     WindowMax,
     WindowClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppMenu {
+    Application,
+    File,
+    Edit,
+    View,
+    Window,
+    Help,
+}
+
+impl AppMenu {
+    fn title(self, data: &BarData) -> &str {
+        match self {
+            Self::Application => data.active_window.as_deref().filter(|s| !s.is_empty()).unwrap_or("MakepadOS"),
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Window => "Window",
+            Self::Help => "Help",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,20 +142,19 @@ pub struct BarPlacement {
     /// What every screen not covered by a span reserves at its top for
     /// the bar floating over it (`ScreenSet::bar_top`).
     pub reserved_top: f64,
-    /// The bar's own background, under its segments: only in the strip,
-    /// so a hidden segment shows the scene below it.
-    pub background: bool,
 }
 
 /// One segment (or none) keeps the bar a strip above the desk, as it
 /// always was; per-screen segments float it over the top of the scene,
 /// where each screen reserves its height and a span can cover it. A
 /// hidden bar takes nothing either way.
-pub fn bar_placement(segmented: bool, visible: bool, height: f64) -> BarPlacement {
+pub fn bar_placement(style: DesktopStyle, segmented: bool, visible: bool, chrome: f64) -> BarPlacement {
+    let visible = visible && (style.has_top_bar() || style.mobile());
+    let height = chrome.max(if style == DesktopStyle::Macos { 28.0 } else { 26.0 });
     match (visible, segmented) {
-        (false, _) => BarPlacement { strip: None, reserved_top: 0.0, background: !segmented },
-        (true, false) => BarPlacement { strip: Some(height), reserved_top: 0.0, background: true },
-        (true, true) => BarPlacement { strip: None, reserved_top: height, background: false },
+        (false, _) => BarPlacement { strip: None, reserved_top: 0.0 },
+        (true, false) => BarPlacement { strip: Some(height), reserved_top: 0.0 },
+        (true, true) => BarPlacement { strip: None, reserved_top: height },
     }
 }
 
@@ -197,6 +230,8 @@ pub struct BarData {
     pub system_update: bool,
     /// The apps' tray icons (`ChildRelay::SetTray`, `crate::trays`), in the order they came.
     pub tray: Vec<BarTray>,
+    /// The print queue's jobs and trouble.
+    pub printing: PrintBadge,
     /// The thermometer's reading; `None` where no sensor reports (no item).
     pub temps: Option<super::temps::Badge>,
     /// `None` renders the module in its "unavailable" reading: the icon at
@@ -214,6 +249,66 @@ pub struct BarData {
     /// Desk Link viewers right now (`name`, address); the bar shows its item while any is
     /// connected.
     pub desk_link: Vec<(String, String)>,
+    /// What the menu bar and the taskbar show; Omarchy's bar shows all.
+    pub menu_bar: MenuBarSettings,
+    /// What the JIT is doing; `None` where there is none to ask.
+    pub jit: Option<JitBadge>,
+    /// Game controllers connected.
+    pub gamepads: usize,
+    /// Which of `tray` are the node services' own, and as which module.
+    pub service_trays: Vec<(TrayId, MenuBarModule)>,
+    /// The desktop's voice has the mic open. Its orange dot is no module:
+    /// no setting hides it.
+    pub mic_live: bool,
+}
+
+/// What the print queue's item shows (`crate::print_host`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrintBadge {
+    /// Jobs queued or printing.
+    pub jobs: usize,
+    /// A jam, empty tray or failed job, in words.
+    pub fault: Option<String>,
+}
+
+impl PrintBadge {
+    pub fn active(&self) -> bool {
+        self.jobs > 0 || self.fault.is_some()
+    }
+
+    fn tooltip(&self) -> String {
+        match (&self.fault, self.jobs) {
+            (Some(fault), _) => fault.clone(),
+            (None, 0) => "Printers".into(),
+            (None, 1) => "Printing 1 job".into(),
+            (None, n) => format!("Printing {n} jobs"),
+        }
+    }
+}
+
+/// A printer drawn from rects in a `size` square centred in `cell` (the
+/// shell's icon set has none): paper in, the body, the sheet coming out, and
+/// a dot when there are jobs (blue) or trouble (orange).
+pub(crate) fn printer_glyph(cx: &mut Cx2d, d: &mut ShellDraw, badge: &PrintBadge, cell: Rect, size: f64, color: Vec4f) {
+    let at = centered(cell, size, size);
+    let u = size / 16.0;
+    let part = |x: f64, y: f64, w: f64, h: f64| rect(at.pos.x + x * u, at.pos.y + y * u, w * u, h * u);
+    let line = 1.3;
+    // the sheet going in
+    d.solid(cx, part(4.0, 1.5, 8.0, line), color);
+    d.solid(cx, part(4.0, 1.5, line, 3.5), color);
+    d.solid(cx, part(12.0 - line, 1.5, line, 3.5), color);
+    // the body, open at the bottom for the sheet coming out
+    d.rounded(cx, part(1.5, 5.0, 13.0, 4.0), color, (1.2 * u) as f32);
+    d.solid(cx, part(1.5, 8.0, 2.5, 4.0), color);
+    d.solid(cx, part(12.0, 8.0, 2.5, 4.0), color);
+    d.solid(cx, part(4.5, 10.0, line, 4.5), color);
+    d.solid(cx, part(11.5 - line, 10.0, line, 4.5), color);
+    d.solid(cx, part(4.5, 14.5 - line, 7.0, line), color);
+    if badge.active() {
+        let dot = if badge.fault.is_some() { super::rgb(255, 149, 0) } else { super::rgb(10, 132, 255) };
+        d.rounded(cx, part(10.0, 0.0, 6.0, 6.0), dot, (3.0 * u) as f32);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -298,6 +393,12 @@ impl BarData {
             open_panel: None,
             maximized: false,
             desk_link: vec![],
+            menu_bar: Default::default(),
+            mic_live: false,
+            jit: None,
+            gamepads: 0,
+            printing: Default::default(),
+            service_trays: Vec::new(),
         }
     }
 }
@@ -639,10 +740,7 @@ pub fn segment_rects(r: Rect, spans: &[(f64, f64)]) -> Vec<Rect> {
         .collect()
 }
 
-/// The left cluster of segment `seg` drawn into `r`: with the launcher (the
-/// omarchy style) the menu button then one pill per workspace, as hit rects;
-/// without it nothing, the theme button comes first. And the x the theme
-/// button starts at. Pure, so the bar's layout is tested without a window.
+/// Waybar launcher and workspace hit rects, followed by the title's start.
 pub fn left_cluster(
     seg: usize,
     r: Rect,
@@ -693,8 +791,206 @@ script_mod! {
     mod.widgets.ShellBar = set_type_default() do mod.widgets.ShellBarBase {
         width: Fill
         height: 26
+        align: Align{y: 0.5}
         draw_bg +: {}
         d +: {}
+        emblem +: {}
+        switches +: {}
+        glass: GlassPanel{
+            draw_bg +: {
+                // The strip runs to the screen edges, without a rounded rim.
+                blur_level: 4.5
+                shadow_radius: 0.0
+                shadow_offset: vec2(0.0, 0.0)
+                pixel: fn() {
+                    let p = self.rect_pos2 + self.pos * self.rect_size3
+                    let frost = self.sample_gauss(p / max(self.source_size, vec2(1.0)))
+                    return vec4(frost.rgb.mix(self.tint_color.rgb, self.tint_alpha), 1.0)
+                }
+            }
+        }
+    }
+}
+
+fn centered(cell: Rect, width: f64, height: f64) -> Rect {
+    rect((cell.pos.x + (cell.size.x - width) * 0.5).floor(),
+        (cell.pos.y + (cell.size.y - height) * 0.5).floor(), width, height)
+}
+
+fn menu_clock(clock: &str) -> String {
+    if let Some((day, time)) = clock.split_once(' ') {
+        if time.contains(':') { return format!("{:.3} {time}", day); }
+    }
+    clock.to_string()
+}
+
+impl BarData {
+    /// Whether the menu bar or taskbar of `style` shows `module` now: the
+    /// settings' word, given what the module has to say. A service that is
+    /// off has no slot there (the launcher starts it).
+    pub(crate) fn shows(&self, module: BarModule, style: DesktopStyle) -> bool {
+        use MenuBarModule as M;
+        let (module, active) = match module {
+            BarModule::DeskLink => (M::DeskLink, !self.desk_link.is_empty()),
+            BarModule::Jit => match &self.jit {
+                Some(badge) => (M::O3Prewarm, badge.worth_showing()),
+                None => return false,
+            },
+            BarModule::Temps => (M::Temps, self.temps.as_ref().is_some_and(|t| t.heat != super::temps::Heat::Normal)),
+            BarModule::Printers => (M::Printers, self.printing.active()),
+            BarModule::Bluetooth => (M::Bluetooth, self.bluetooth == Some(true)),
+            BarModule::Gamepad => (M::Gamepad, self.gamepads > 0),
+            BarModule::Network => (M::Network, self.network == Some(true)),
+            // the Windows trays always carry the volume, a menu bar only says it is muted
+            BarModule::Audio => (M::Sound, style != DesktopStyle::Macos || self.muted),
+            BarModule::Power => (M::Battery, true),
+            BarModule::Tray(i) => {
+                let Some(tray) = self.tray.get(i) else { return false };
+                if matches!(tray.id, TrayId::Off(_)) { return false; }
+                match self.service_trays.iter().find(|(id, _)| *id == tray.id) {
+                    Some(&(_, module)) => (module, true),
+                    None => return true,
+                }
+            }
+            _ => return true,
+        };
+        self.menu_bar.is_visible(module, active)
+    }
+
+    /// The JIT's item as a pill, where it has words; else it takes an icon's slot.
+    fn jit_pill(&self) -> Option<&JitBadge> {
+        self.jit.as_ref().filter(|badge| badge.pill())
+    }
+}
+
+/// The JIT pill's height and the size of its text.
+const JIT_PILL: f64 = 18.0;
+const JIT_TEXT: f64 = 11.0;
+
+/// The room the JIT's pill takes in a bar, the same for every percentage.
+fn jit_pill_width(cx: &mut Cx2d, d: &mut ShellDraw, badge: &JitBadge) -> f64 {
+    (d.measure(cx, false, JIT_TEXT, &badge.widest()) + 32.0).ceil().min(160.0)
+}
+
+/// A chip and its label in a pill that fills as the work goes on: in the accent while the JIT
+/// compiles, quiet while the work waits. It stands still between two percents: an animation here
+/// would keep the desktop drawing, which holds the pre-warm back.
+fn draw_jit_pill(cx: &mut Cx2d, d: &mut ShellDraw, badge: &JitBadge, cell: Rect, hot: bool, fg: Vec4f, accent: Vec4f) {
+    let pill = centered(cell, (cell.size.x - 4.0).max(0.0), JIT_PILL);
+    let radius = (JIT_PILL * 0.5) as f32;
+    d.rounded(cx, pill, alpha(fg, if hot { 0.20 } else { 0.11 }), radius);
+    let (fill, ink) = if badge.active() { (alpha(accent, 0.38), fg) } else { (alpha(fg, 0.14), alpha(fg, 0.72)) };
+    let filled = match badge.percent {
+        Some(percent) => percent as f64 / 100.0,
+        None => if badge.active() { 1.0 } else { 0.0 },
+    };
+    if filled > 0.0 {
+        let width = JIT_PILL + (pill.size.x - JIT_PILL).max(0.0) * filled;
+        d.rounded(cx, rect(pill.pos.x, pill.pos.y, width, JIT_PILL), fill, radius);
+    }
+    d.icon_centered(cx, Ico::Cpu, rect(pill.pos.x + 5.0, pill.pos.y, 13.0, JIT_PILL), 12.0, ink);
+    let text = rect(pill.pos.x + 20.0, pill.pos.y, (pill.size.x - 26.0).max(0.0), JIT_PILL);
+    d.label_elided(cx, text, false, JIT_TEXT, ink, HAlign::Left, &badge.label());
+}
+
+/// The JIT's chip alone, where the item has no words or no room for them (the taskbars): in the
+/// accent while it compiles, orange when the pre-warm stopped, dimmed where none answers.
+pub(crate) fn jit_chip(cx: &mut Cx2d, d: &mut ShellDraw, badge: &JitBadge, cell: Rect, size: f64, color: Vec4f) {
+    let color = match badge.tone {
+        JitTone::Busy => super::rgb(10, 132, 255),
+        JitTone::Failed => super::rgb(255, 149, 0),
+        JitTone::Unavailable => fade(color, 0.45),
+        JitTone::Paused | JitTone::Idle => color,
+    };
+    d.icon_centered(cx, Ico::Cpu, cell, size, color);
+}
+
+/// Status items common to the menu bar and the bottom taskbar. Tray indices
+/// always address the host's tray list, including its offline service slots.
+/// The width the mic dot takes in a bar.
+pub(crate) const MIC_DOT_SLOT: f64 = 16.0;
+
+/// The privacy dot: orange `#FF9500`, centred in `slot`, the same in every style.
+pub(crate) fn mic_dot(cx: &mut Cx2d, d: &mut ShellDraw, slot: Rect) {
+    d.rounded(cx, centered(slot, 8.0, 8.0), super::rgb(255, 149, 0), 4.0);
+}
+
+fn status_icons(data: &BarData, style: DesktopStyle) -> Vec<(BarModule, Ico)> {
+    let mut icons = Vec::with_capacity(data.tray.len() + 8);
+    icons.push((BarModule::DeskLink, Ico::Record));
+    icons.extend((0..data.tray.len()).map(|i| (BarModule::Tray(i), Ico::Dot)));
+    // first after the apps' trays: a pill that grows and shrinks moves the fewest icons there
+    icons.push((BarModule::Jit, Ico::Cpu));
+    if data.temps.is_some() { icons.push((BarModule::Temps, Ico::Thermometer)); }
+    icons.push((BarModule::Printers, Ico::Dot));
+    icons.push((BarModule::Bluetooth, if data.bluetooth == Some(true) { Ico::Bluetooth } else { Ico::BluetoothOff }));
+    icons.push((BarModule::Gamepad, Ico::Gamepad));
+    icons.push((BarModule::Network, if data.network == Some(false) { Ico::WifiOff } else { Ico::Wifi }));
+    icons.push((BarModule::Audio, volume_icon(data.volume, data.muted)));
+    if data.battery.is_some() { icons.push((BarModule::Power, Ico::Battery)); }
+    if style == DesktopStyle::Macos {
+        // the Display menu (Virtual / Physical output, arrangement) next to Control Center
+        icons.push((BarModule::Monitor, Ico::Monitor));
+        icons.push((BarModule::ControlCenter, Ico::Monitor));
+    }
+    icons.retain(|(module, _)| data.shows(*module, style));
+    icons
+}
+
+fn status_icon(cx: &mut Cx2d, d: &mut ShellDraw, data: &BarData, module: BarModule, icon: Ico, cell: Rect, size: f64, color: Vec4f) {
+    if let BarModule::Tray(i) = module {
+        if let Some(glyph) = data.tray.get(i).and_then(|t| t.glyph.as_ref()) {
+            d.glyph(cx, glyph, centered(cell, size, size), color);
+            return;
+        }
+    }
+    if module == BarModule::Printers {
+        printer_glyph(cx, d, &data.printing, cell, size, color);
+        return;
+    }
+    if let (BarModule::Jit, Some(badge)) = (module, data.jit.as_ref()) {
+        jit_chip(cx, d, badge, cell, size, color);
+        return;
+    }
+    d.icon_centered(cx, icon, cell, size, color);
+}
+
+impl BarData {
+    /// The shelf reserves the trailing Show Desktop button and a leading Start.
+    pub(crate) fn taskbar_cells(&self, style: DesktopStyle, shelf: Rect) -> impl Iterator<Item = (BarModule, Ico, Rect)> {
+        let icons = status_icons(self, style);
+        let available = (shelf.size.x - 26.0 - 86.0).max(0.0);
+        let clock = 56.0f64.min(available * 0.5);
+        let pitch = if style == DesktopStyle::Windows2000 { 22.0f64 } else { 30.0 };
+        let slot = pitch.min((available - clock) / icons.len().max(1) as f64);
+        let left = shelf.pos.x + shelf.size.x - 26.0 - clock - slot * icons.len() as f64;
+        icons.into_iter().chain([(BarModule::Clock, Ico::Calendar)]).enumerate().map(move |(i, (module, icon))| {
+            let width = if module == BarModule::Clock { clock } else { slot };
+            (module, icon, rect(left + i as f64 * slot, shelf.pos.y, width, shelf.size.y))
+        })
+    }
+
+    pub(crate) fn draw_taskbar_tray(&self, cx: &mut Cx2d, d: &mut ShellDraw, shelf: Rect,
+        style: DesktopStyle, dark: bool, hover: Option<&crate::desktop::ShelfHit>, hits: &mut Vec<(Rect, crate::desktop::ShelfHit)>) -> f64 {
+        use crate::desktop::ShelfHit;
+        let classic = style == DesktopStyle::Windows2000;
+        let ink = if classic { super::rgb(0, 0, 0) } else if dark { super::rgb(255, 255, 255) } else { super::rgb(26, 26, 26) };
+        let mut left = shelf.size.x;
+        for (module, icon, cell) in self.taskbar_cells(style, shelf) {
+            left = left.min(cell.pos.x - shelf.pos.x);
+            let hit = ShelfHit::Module(module);
+            if hover == Some(&hit) || self.open_panel == Some(module) {
+                d.rounded(cx, super::ui::inset(cell, 2.0), alpha(ink, 0.10), if classic { 0.0 } else { 4.0 });
+            }
+            if module == BarModule::Clock {
+                let time = self.clock.split_whitespace().find(|s| s.contains(':')).unwrap_or(&self.clock);
+                d.label_elided(cx, cell, false, 12.0, ink, HAlign::Center, time);
+            } else {
+                status_icon(cx, d, self, module, icon, cell, 16.0f64.min(cell.size.x), ink);
+            }
+            hits.push((cell, hit));
+        }
+        left
     }
 }
 
@@ -728,7 +1024,7 @@ fn mix_color(a: Vec4f, b: Vec4f, t: f32) -> Vec4f {
     vec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t)
 }
 
-fn press_action(seg: usize, module: BarModule, button: MouseButton) -> ShellBarAction {
+pub(crate) fn press_action(seg: usize, module: BarModule, button: MouseButton) -> ShellBarAction {
     if button.contains(MouseButton::MIDDLE) {
         ShellBarAction::MiddlePress(seg, module)
     } else if button.contains(MouseButton::SECONDARY) {
@@ -830,6 +1126,12 @@ pub struct ShellBar {
     #[live]
     d: ShellDraw,
     #[live]
+    emblem: DrawSvg,
+    #[live]
+    switches: DrawSvg,
+    #[live]
+    glass: WidgetRef,
+    #[live]
     tokens: ShellTokens,
     #[rust]
     pub data: BarData,
@@ -872,8 +1174,9 @@ pub struct ShellBar {
     /// ([`window_controls_default`]; the gallery turns it on to show them).
     #[rust]
     pub window_controls: bool,
-    /// The omarchy style's left cluster (launcher button, workspaces, the
-    /// focused window's title); every other style has the theme button alone.
+    #[rust]
+    style: DesktopStyle,
+    /// The Waybar's left cluster, also used by the gallery.
     #[rust]
     pub launcher: bool,
     /// One wheel action per scroll gesture (touchpad flicks and momentum).
@@ -889,6 +1192,17 @@ pub struct ShellBar {
 }
 
 impl ShellBar {
+    /// Forgets the hovered module, for when a modal surface took the pointer
+    /// away without the bar seeing it leave.
+    pub fn clear_hover(&mut self, cx: &mut Cx) {
+        if self.hover.is_some() || self.reveal_indicators.is_some() {
+            self.hover = None;
+            self.reveal_indicators = None;
+            self.hover_time = 0.0;
+            self.redraw(cx);
+        }
+    }
+
     /// Workspace data the widget draws from, including hidden segments.
     pub(crate) fn shown(&self) -> Vec<(&BarData, bool, bool)> {
         if self.segments.is_empty() {
@@ -903,13 +1217,19 @@ impl ShellBar {
     /// pixel, and a tooltip only a hover shows (the thermometer's, a tray's) shows only while
     /// hovered: each second's reading changed the bar's data and redrew an idle desktop once a
     /// second (11-07). The data goes in either way, for the next draw and the a11y names.
-    pub fn show(&mut self, cx: &mut Cx, data: BarData, segments: Vec<BarSegment>, window_controls: bool, launcher: bool) -> bool {
+    pub fn show(&mut self, cx: &mut Cx, data: BarData, segments: Vec<BarSegment>, window_controls: bool, style: DesktopStyle) -> bool {
         let retire = {
             let old = screen_data(&self.data, &self.segments);
             let new = screen_data(&data, &segments);
             let changed = old.clone().map(|d| &d.screen).ne(new.clone().map(|d| &d.screen));
             changed && (has_unnamed(old) || has_unnamed(new))
         };
+        if self.style != style {
+            self.hits.clear();
+            self.drawn.clear();
+            self.hover = None;
+            self.reveal_indicators = None;
+        }
         if retire {
             cx.a11y.retire_parts(self.uid.0);
             self.parts.clear();
@@ -920,7 +1240,8 @@ impl ShellBar {
         self.data = data;
         self.segments = segments;
         self.window_controls = window_controls;
-        self.launcher = launcher;
+        self.style = style;
+        self.launcher = style == DesktopStyle::Omarchy;
         let after = self.drawn_key();
         let changed = retire || after != before;
         if changed {
@@ -944,7 +1265,7 @@ impl ShellBar {
         let segments: Vec<String> = self.segments.iter().enumerate()
             .map(|(i, s)| format!("{} {} {} {} {}", s.x0, s.x1, s.active, s.hidden, drawn_part(&s.data, self.column, hovered(i))))
             .collect();
-        format!("{} {segments:?} {} {}", drawn_part(&self.data, self.column, hovered(0)), self.window_controls, self.launcher)
+        format!("{} {segments:?} {} {:?}", drawn_part(&self.data, self.column, hovered(0)), self.window_controls, self.style)
     }
 
     fn icon_slot(&self) -> f64 {
@@ -965,8 +1286,16 @@ impl ShellBar {
         for i in 0..data.tray.len() {
             v.push((BarModule::Tray(i), Ico::Dot, true));
         }
+        if data.shows(BarModule::Jit, DesktopStyle::Omarchy) {
+            v.push((BarModule::Jit, Ico::Cpu, true));
+        }
+        v.push((BarModule::Style, Ico::Palette, true));
         if data.temps.is_some() {
             v.push((BarModule::Temps, Ico::Thermometer, true));
+        }
+        // no system item of omarchy's: it follows the setting like the other desktops'
+        if data.shows(BarModule::Printers, DesktopStyle::Omarchy) {
+            v.push((BarModule::Printers, Ico::Dot, true));
         }
         v.push((
             BarModule::Bluetooth,
@@ -1011,6 +1340,10 @@ impl ShellBar {
     /// or more `segments` each screen's share of it. Hit rects are recorded
     /// for the next event pass.
     pub fn draw_bar(&mut self, cx: &mut Cx2d, r: Rect) {
+        self.draw_segments(cx, r, None);
+    }
+
+    fn draw_segments(&mut self, cx: &mut Cx2d, r: Rect, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
         self.hits.clear();
         self.screen = r;
         let segments = std::mem::take(&mut self.segments);
@@ -1026,7 +1359,11 @@ impl ShellBar {
         for &(i, sr) in &drawn {
             // One segment is the whole bar and always the active one.
             let active = last == 0 || segments[i].active;
-            self.draw_segment(cx, i, &datas[i], sr, i == 0, i == last, active);
+            match self.style {
+                DesktopStyle::Macos => self.draw_macos_menu_bar(cx, i, &datas[i], sr, backdrop.clone()),
+                DesktopStyle::Omarchy => self.draw_omarchy_waybar(cx, i, &datas[i], sr, i == 0, i == last, active),
+                _ => {}
+            }
         }
         self.drawn = drawn.iter().map(|(_, r)| *r).collect();
         // The hover tooltip, once the pointer has rested 400ms, over
@@ -1044,13 +1381,118 @@ impl ShellBar {
         self.segments = segments;
     }
 
-    /// One segment: menu, workspaces, style switch and the window title on
+    fn draw_macos_menu_bar(&mut self, cx: &mut Cx2d, seg: usize, data: &BarData, r: Rect, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
+        let dark = self.tokens.is_dark > 0.5;
+        let fg = self.tokens.bar.text;
+        let (tint, opacity) = if dark { (super::rgb(28, 28, 32), 0.72) } else { (super::rgb(246, 246, 248), 0.78) };
+        if let (Some(snapshot), Some(mut glass)) = (backdrop, self.glass.borrow_mut::<gauss_view::GaussRoundedView>()) {
+            let vars = &mut glass.draw_bg.draw_vars;
+            vars.set_dyn_instance(cx, live_id!(tint_color), &[tint.x, tint.y, tint.z, 1.0]);
+            vars.set_uniform(cx, live_id!(tint_alpha), &[opacity]);
+            glass.draw_surface_with_backdrop(cx, r, Some(snapshot), 1.0);
+        } else {
+            self.d.solid(cx, r, alpha(tint, opacity));
+        }
+        let edge = rect(r.pos.x, r.pos.y + r.size.y - 1.0, r.size.x, 1.0);
+        self.d.solid(cx, edge, alpha(fg, if dark { 0.15 } else { 0.11 }));
+
+        let mut x = r.pos.x + if seg == 0 { self.pad_left.max(6.0) } else { 6.0 };
+        let menu = rect(x, r.pos.y, 36.0, r.size.y);
+        self.menu_cell(cx, seg, data, BarModule::Menu, menu);
+        if self.emblem.svg_doc.is_none() {
+            self.emblem.load_from_str(r#"<svg viewBox="0 0 30 18"><path d="M5 9L10 0L15 9Z M15 9L20 0L25 9Z M0 18L5 9L10 18Z M5 9H15L10 18Z M15 9H25L20 18Z M20 18L25 9L30 18Z"/></svg>"#);
+        }
+        self.emblem.color = fg;
+        self.emblem.draw_abs(cx, centered(menu, 21.0, 13.0));
+        x += menu.size.x;
+
+        let mut right = r.pos.x + r.size.x - 6.0;
+        let clock = menu_clock(&data.clock);
+        let width = self.d.measure(cx, false, 13.0, &clock) + 18.0;
+        if right - x >= width {
+            right -= width;
+            let cell = rect(right, r.pos.y, width, r.size.y);
+            self.menu_cell(cx, seg, data, BarModule::Clock, cell);
+            self.d.label(cx, cell, false, 13.0, fg, HAlign::Center, &clock);
+        }
+        if data.mic_live {
+            right -= MIC_DOT_SLOT;
+            mic_dot(cx, &mut self.d, rect(right, r.pos.y, MIC_DOT_SLOT, r.size.y));
+        }
+        let modules = status_icons(data, DesktopStyle::Macos);
+        let pitch = ((right - x) / modules.len() as f64).clamp(20.0, 32.0).floor();
+        for (module, icon) in modules.into_iter().rev() {
+            // a pill without the room for it shows as the chip
+            let pill = data.jit_pill().filter(|_| module == BarModule::Jit)
+                .map(|badge| (badge, jit_pill_width(cx, &mut self.d, badge)))
+                .filter(|(_, width)| right - x >= *width);
+            let width = pill.map_or(pitch, |(_, width)| width);
+            if right - x < width { break; }
+            right -= width;
+            let cell = rect(right, r.pos.y, width, r.size.y);
+            if let Some((badge, _)) = pill {
+                let hot = self.hover == Some((seg, module)) || data.open_panel == Some(module);
+                draw_jit_pill(cx, &mut self.d, badge, cell, hot, fg, super::rgb(10, 132, 255));
+                self.hits.push((seg, module, cell));
+                continue;
+            }
+            self.menu_cell(cx, seg, data, module, cell);
+            if module == BarModule::ControlCenter {
+                if self.switches.svg_doc.is_none() {
+                    self.switches.load_from_str(r#"<svg viewBox="0 0 18 16"><path fill-rule="evenodd" d="M4 1H14A3 3 0 0 1 14 7H4A3 3 0 0 1 4 1Z M4 2.4A1.6 1.6 0 1 0 4 5.6A1.6 1.6 0 1 0 4 2.4Z M4 9H14A3 3 0 0 1 14 15H4A3 3 0 0 1 4 9Z M14 10.4A1.6 1.6 0 1 0 14 13.6A1.6 1.6 0 1 0 14 10.4Z"/></svg>"#);
+                }
+                self.switches.color = fg;
+                self.switches.draw_abs(cx, centered(cell, 16.0, 14.0));
+            } else {
+                status_icon(cx, &mut self.d, data, module, icon, cell, 17.0, fg);
+            }
+        }
+        if data.workspaces.len() > 1 {
+            right -= 6.0;
+            for (i, ws) in data.workspaces.iter().enumerate().rev() {
+                let w = 22.0;
+                if right - x < w + 36.0 { break; }
+                right -= w + 2.0;
+                let cell = rect(right, r.pos.y, w, r.size.y);
+                let pill = rect(cell.pos.x + 1.0, cell.pos.y + 4.0, cell.size.x - 2.0, cell.size.y - 8.0);
+                if ws.focused {
+                    self.d.rounded(cx, pill, alpha(fg, if dark { 0.18 } else { 0.14 }), 5.0);
+                } else if self.hover == Some((seg, BarModule::Space(i))) {
+                    self.d.rounded(cx, pill, alpha(fg, 0.10), 5.0);
+                }
+                self.hits.push((seg, BarModule::Space(i), cell));
+                let color = if ws.focused { fg } else { alpha(fg, 0.62) };
+                self.d.label(cx, cell, ws.focused, 12.0, color, HAlign::Center, &ws.label);
+            }
+        }
+        for item in [AppMenu::Application, AppMenu::File, AppMenu::Edit, AppMenu::View, AppMenu::Window, AppMenu::Help] {
+            let name = item.title(data);
+            let bold = item == AppMenu::Application;
+            let width = self.d.measure(cx, bold, 13.0, name) + 19.0;
+            let room = right - x;
+            if room < 36.0 || (!bold && width > room) { break; }
+            let cell = rect(x, r.pos.y, width.min(room).min(200.0), r.size.y);
+            self.menu_cell(cx, seg, data, BarModule::AppMenu(item), cell);
+            let label = rect(x + 9.0, cell.pos.y, cell.size.x - 18.0, cell.size.y);
+            self.d.label_elided(cx, label, bold, 13.0, fg, HAlign::Center, name);
+            x += cell.size.x;
+        }
+    }
+
+    fn menu_cell(&mut self, cx: &mut Cx2d, seg: usize, data: &BarData, module: BarModule, cell: Rect) {
+        if self.hover == Some((seg, module)) || data.open_panel == Some(module) {
+            self.d.rounded(cx, super::ui::inset(cell, 2.0), alpha(self.tokens.bar.text, 0.12), 5.0);
+        }
+        self.hits.push((seg, module, cell));
+    }
+
+    /// One segment: menu, workspaces and the window title on
     /// the left, the clock centred on the segment, the status modules on
     /// the right. The OS caption inset (`pad_left`) applies to the first
     /// segment only and the window controls to the last; an inactive
     /// segment dims its focused workspace.
     #[allow(clippy::too_many_arguments)]
-    fn draw_segment(
+    fn draw_omarchy_waybar(
         &mut self,
         cx: &mut Cx2d,
         seg: usize,
@@ -1062,7 +1504,7 @@ impl ShellBar {
     ) {
         let tok = self.tokens;
         let fg = tok.bar.text;
-        let accent = tok.bar.active;
+        let accent = tok.notifications.countdown;
         let slot = self.icon_slot();
         let canvas = tok.bar.icon_canvas;
         let hit_start = self.hits.len();
@@ -1073,7 +1515,7 @@ impl ShellBar {
 
         // ---- left: menu, workspaces
         let pad_left = if first { self.pad_left } else { 0.0 };
-        let (left, mut x) = left_cluster(seg, r, pad_left, canvas, data.workspaces.len(), self.launcher);
+        let (left, x) = left_cluster(seg, r, pad_left, canvas, data.workspaces.len(), self.launcher);
         if let Some((_, _, menu_rect)) = left.first().copied() {
             self.d.icon_centered(cx, Ico::Menu, menu_rect, canvas, fg);
         }
@@ -1100,19 +1542,26 @@ impl ShellBar {
             }
         }
         self.hits.extend(left);
-        // The theme button: one icon, the left cluster's last item.
-        let style_rect = rect(x, r.pos.y, (canvas + MENU_MARGIN * 2.0).max(12.0), r.size.y);
-        self.d.icon_centered(cx, Ico::Palette, style_rect, canvas, fg);
-        self.hits.push((seg, BarModule::Style, style_rect));
-        x += style_rect.size.x + 6.0;
-
+        // ---- center: the clock is the anchor, centered on the bar itself
+        let clock_w = self
+            .d
+            .measure(cx, false, tok.font.body, &data.clock)
+            + CLOCK_MARGIN * 2.0;
+        let clock_rect = rect(
+            (r.pos.x + (r.size.x - clock_w) * 0.5).floor(),
+            r.pos.y,
+            clock_w,
+            r.size.y,
+        );
+        let visible = data.indicators.iter().filter(|i| i.active || self.reveal_indicators == Some(seg)).count();
+        let title_room = clock_rect.pos.x - self.status_slot() * visible as f64 - x - tok.spacing.control_padding_x * 2.0;
         // The active window's title: `min(280, implicitWidth) + controlPaddingX*2`,
         // `body` at α .85, elided right, with the full title in the tooltip.
-        if let Some(title) = data.active_window.as_deref().filter(|_| self.launcher) {
+        if let Some(title) = data.active_window.as_deref().filter(|_| self.launcher && title_room > 0.0) {
             let text_w = self
                 .d
                 .measure(cx, false, tok.font.body, title)
-                .min(ACTIVE_WINDOW_MAX);
+                .min(ACTIVE_WINDOW_MAX).min(title_room);
             let w = text_w + tok.spacing.control_padding_x * 2.0;
             let cell = rect(x, r.pos.y, w, r.size.y);
             self.d.label_elided(
@@ -1132,17 +1581,6 @@ impl ShellBar {
             self.hits.push((seg, BarModule::ActiveWindow, cell));
         }
 
-        // ---- center: the clock is the anchor, centered on the bar itself
-        let clock_w = self
-            .d
-            .measure(cx, false, tok.font.body, &data.clock)
-            + CLOCK_MARGIN * 2.0;
-        let clock_rect = rect(
-            (r.pos.x + (r.size.x - clock_w) * 0.5).floor(),
-            r.pos.y,
-            clock_w,
-            r.size.y,
-        );
         self.d.label(
             cx,
             clock_rect,
@@ -1153,6 +1591,12 @@ impl ShellBar {
             &data.clock,
         );
         self.hits.push((seg, BarModule::Clock, clock_rect));
+
+        if data.mic_live {
+            // just past the clock and what follows it on the right
+            let x = clock_rect.pos.x - MIC_DOT_SLOT - self.status_slot() * visible as f64;
+            mic_dot(cx, &mut self.d, rect(x, r.pos.y, MIC_DOT_SLOT, r.size.y));
+        }
 
         // Indicators sit flush against the anchor's left edge.
         let status = self.status_slot();
@@ -1213,6 +1657,7 @@ impl ShellBar {
             self.d
                 .icon_centered(cx, Ico::Refresh, cell, tok.font.caption * 1.3, accent);
             self.hits.push((seg, BarModule::SystemUpdate, cell));
+            cx_right += status;
         }
 
         // ---- right: the window controls at the very edge (where the
@@ -1255,6 +1700,21 @@ impl ShellBar {
                     self.d.label(cx, label_rect, false, tok.font.caption, fg, super::ui::HAlign::Center, &label);
                     self.hits.push((seg, *module, label_rect));
                 }
+            }
+            if let (BarModule::Jit, Some(badge)) = (*module, data.jit.as_ref()) {
+                let hot = self.hover == Some((seg, *module)) || data.open_panel == Some(*module);
+                // a pill that would run into the centre modules shows as the chip
+                let pill = data.jit_pill().map(|badge| jit_pill_width(cx, &mut self.d, badge)).filter(|width| rx - width >= cx_right);
+                let width = pill.unwrap_or(slot);
+                rx -= width;
+                let cell = rect(rx, r.pos.y, width, r.size.y);
+                if pill.is_some() {
+                    draw_jit_pill(cx, &mut self.d, badge, cell, hot, fg, accent);
+                } else {
+                    jit_chip(cx, &mut self.d, badge, cell, canvas, fg);
+                }
+                self.hits.push((seg, *module, cell));
+                continue;
             }
             if *module == BarModule::DeskLink {
                 // who is looking: the first viewer's address (+N more), then the live dot. Static:
@@ -1311,22 +1771,7 @@ impl ShellBar {
                 self.hits.push((seg, *module, cell));
                 continue;
             }
-            // An app's tray glyph, tinted like the bar's own icons (a template, as macOS
-            // shows it); a tray without a glyph shows a dot.
-            if let BarModule::Tray(i) = module {
-                if let Some(glyph) = data.tray.get(*i).and_then(|t| t.glyph.as_ref()) {
-                    let g = rect(
-                        (cell.pos.x + (cell.size.x - canvas) * 0.5).floor(),
-                        (cell.pos.y + (cell.size.y - canvas) * 0.5).floor(),
-                        canvas,
-                        canvas,
-                    );
-                    self.d.glyph(cx, glyph, g, color);
-                    self.hits.push((seg, *module, cell));
-                    continue;
-                }
-            }
-            self.d.icon_centered(cx, *ico, cell, canvas, color);
+            status_icon(cx, &mut self.d, data, *module, *ico, cell, canvas, color);
             self.hits.push((seg, *module, cell));
         }
 
@@ -1348,6 +1793,9 @@ impl ShellBar {
     /// The tooltip a module shows after 400ms of hover.
     fn tooltip_for(data: &BarData, module: BarModule) -> String {
         match module {
+            BarModule::AppMenu(menu) => menu.title(data).into(),
+            BarModule::ControlCenter => "Control Center".into(),
+            BarModule::Jit => data.jit.as_ref().map(|b| b.tooltip.clone()).unwrap_or_default(),
             BarModule::Style => "Theme".into(),
             BarModule::Menu => "Applications".into(),
             BarModule::Space(i) => format!("Space {}", i + 1),
@@ -1360,6 +1808,7 @@ impl ShellBar {
             BarModule::SystemUpdate => "Pending updates".into(),
             BarModule::Tray(i) => data.tray.get(i).map(|t| t.tooltip.clone()).unwrap_or_default(),
             BarModule::Temps => data.temps.as_ref().map(|b| b.tooltip.clone()).unwrap_or_default(),
+            BarModule::Printers => data.printing.tooltip(),
             BarModule::Bluetooth => match data.bluetooth {
                 Some(true) => "Bluetooth on".into(),
                 Some(false) => "Bluetooth off".into(),
@@ -1462,7 +1911,8 @@ impl ShellBar {
             &self.segments.get(seg).filter(|s| !s.hidden)?.data
         };
         let module = match part.target {
-            PartTarget::Space(_) | PartTarget::Module(BarModule::Menu | BarModule::ActiveWindow) if !self.launcher => return None,
+            PartTarget::Space(_) if !self.launcher => return None,
+            PartTarget::Module(BarModule::Menu | BarModule::ActiveWindow) if !self.style.has_top_bar() => return None,
             PartTarget::Module(BarModule::WindowMin | BarModule::WindowMax | BarModule::WindowClose) if !self.window_controls => return None,
             PartTarget::Space(target) => BarModule::Space(data.workspaces.iter().position(|cell| cell.target == target)?),
             PartTarget::Tray(id) => BarModule::Tray(data.tray.iter().position(|tray| tray.id == id)?),
@@ -1528,11 +1978,12 @@ impl Widget for ShellBar {
         ActionResult::Handled
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.dpi = cx.current_dpi_factor();
         cx.begin_turtle(walk, self.layout);
         let r = cx.turtle().rect();
-        self.draw_bar(cx, r);
+        let backdrop = scope.data.get_mut::<crate::WmState>().and_then(|state| state.dock_backdrop.clone());
+        self.draw_segments(cx, r, backdrop);
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
@@ -1637,6 +2088,9 @@ fn drawn_part(data: &BarData, column: Option<f64>, hovered: Option<BarModule>) -
             b.tooltip.clear();
         }
     }
+    if let Some(badge) = d.jit.as_mut() {
+        if hovered != Some(BarModule::Jit) { badge.tooltip.clear(); }
+    }
     for (i, t) in d.tray.iter_mut().enumerate() {
         if hovered != Some(BarModule::Tray(i)) {
             t.tooltip.clear();
@@ -1684,7 +2138,7 @@ mod tests {
                     data: (**data).clone(), ..seg(i as f64, (i + 1) as f64, false)
                 }).collect()
             };
-            self.bar.borrow_mut::<ShellBar>().unwrap().show(&mut self.cx, screens[0].clone(), segments, true, true)
+            self.bar.borrow_mut::<ShellBar>().unwrap().show(&mut self.cx, screens[0].clone(), segments, true, DesktopStyle::Omarchy)
         }
 
         /// Hand-built draw hits go through the bar's publication and the platform's wire encoder.
@@ -1736,6 +2190,59 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_module_rect_opens_flyouts_below_the_strip() {
+        use super::super::panels::panel_card_rect;
+        let screen = rect(0.0, 0.0, 1280.0, 800.0);
+        let host = BarHost::new();
+        let mut bar = host.bar.borrow_mut::<ShellBar>().unwrap();
+        let module = BarModule::Tray(0);
+        for (style, height) in [(DesktopStyle::Macos, 28.0), (DesktopStyle::Omarchy, 26.0)] {
+            let placed = bar_placement(style, false, true, 26.0);
+            assert_eq!(placed.strip, Some(height));
+            assert_eq!(bar_placement(style, true, true, 26.0).reserved_top, height);
+            bar.hits = vec![(0, module, rect(1080.0, 0.0, 28.0, height))];
+            let anchor = bar.module_rect(0, module).unwrap();
+            let card = panel_card_rect(anchor, screen, 360.0, 470.0, 8.0, height);
+            assert_eq!(card.pos.y, height + 8.0);
+        }
+        assert_eq!(menu_clock("Sunday 12:56"), "Sun 12:56");
+        assert_eq!(menu_clock("13 December W50 2026"), "13 December W50 2026");
+    }
+
+    #[test]
+    fn live_shell_switch_updates_existing_overlay_tokens() {
+        use crate::DesktopStyle::*;
+        let mut host = BarHost::new();
+        let mut overlays = [host.bar.clone()];
+        host.cx.with_vm(|vm| {
+            let source = makepad_shell_kit::theme::BUNDLED_TOKYO_NIGHT_SPLASH;
+            assert!(crate::eval_theme(vm, "wm_theme", source));
+            for (style, dark, radius, background, accent) in [
+                (Macos, false, 12.0, 0xf5f5f7ff, 0x007affff),
+                (Macos, true, 12.0, 0x1e1e22ff, 0x0a84ffff),
+                (Windows, true, 8.0, 0x202020ff, 0x60cdffff),
+                (Windows2000, false, 0.0, 0xd4d0c8ff, 0x0a246aff),
+                (Omarchy, true, 0.0, 0x1a1b26ff, 0x7aa2f7ff),
+                (Macos, false, 12.0, 0xf5f5f7ff, 0x007affff),
+            ] {
+                crate::apply_shell_theme(vm, style, dark, source, &mut overlays);
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{errors:?}");
+                let t = overlays[0].borrow::<ShellBar>().unwrap().tokens;
+                assert_eq!(t.corner_radius, radius);
+                assert_eq!(t.use_mono > 0.5, style == Omarchy);
+                assert_eq!(t.is_dark > 0.5, dark);
+                assert_eq!(t.bevel > 0.5, style == Windows2000);
+                assert_eq!(t.bar.background.to_u32(), background);
+                assert_eq!(t.popups.background.to_u32(), background);
+                assert_eq!(t.menu.surface.background.to_u32(), background);
+                assert_eq!(t.menu.selected_background.to_u32(), if style == Omarchy { 0xa9b1d6ff } else { accent });
+                assert_eq!(t.notifications.countdown.to_u32(), accent);
+            }
+        });
+    }
+
+    #[test]
     fn saved_bar_controls_follow_their_connector() {
         use BarModule::{Clock, Space};
         let mut host = BarHost::new();
@@ -1759,7 +2266,7 @@ mod tests {
 
         let mut segments = host.bar.borrow::<ShellBar>().unwrap().segments.clone();
         segments[0].hidden = true;
-        host.bar.borrow_mut::<ShellBar>().unwrap().show(&mut host.cx, b.clone(), segments, true, true);
+        host.bar.borrow_mut::<ShellBar>().unwrap().show(&mut host.cx, b.clone(), segments, true, DesktopStyle::Omarchy);
         host.refuses(cell, ActionResult::Unsupported, "a span hides its segment immediately");
         host.show(&[&a]);
         host.refuses(cell, ActionResult::Unsupported, "a removed named screen emits nothing before draw");
@@ -1894,7 +2401,7 @@ mod tests {
             assert_eq!(host.action(menu, verb), (ActionResult::Unsupported, vec![]), "wire {verb:?} is unsupported on a button part");
         }
         let mut bar = host.bar.borrow_mut::<ShellBar>().unwrap();
-        bar.show(&mut host.cx, data, vec![], false, false);
+        bar.show(&mut host.cx, data, vec![], false, DesktopStyle::Windows);
         for (node, action, expected, property) in [
             (menu, A::FOCUS, ActionResult::Unhandled, "widget-level FOCUS on a part is unhandled"),
             (menu, A::SELECT, ActionResult::Unsupported, "widget-level SELECT on a part is unsupported"),
@@ -1911,7 +2418,7 @@ mod tests {
     }
 
     #[test]
-    fn without_the_launcher_the_left_cluster_is_empty_and_the_theme_button_comes_first() {
+    fn without_the_launcher_the_waybar_left_cluster_is_empty() {
         let r = rect(0.0, 0.0, 1920.0, 26.0);
         let (hits, x) = left_cluster(0, r, 0.0, 16.0, 4, false);
         assert!(hits.is_empty());
@@ -1950,6 +2457,41 @@ mod tests {
         let mut clock = with(0.400, "CPU 52°C");
         clock.clock = "Saturday 03:41".into();
         assert_ne!(key(&clock, None), idle, "what the bar draws as text still counts");
+    }
+
+    #[test]
+    fn the_jit_item_follows_its_setting_and_redraws_once_a_percent() {
+        use makepad_wm_api::os_settings::MenuBarVisibility as V;
+        let badge = |tone: JitTone, text: &str, percent: Option<u8>, tooltip: &str| JitBadge { tone, text: text.into(), percent, tooltip: tooltip.into() };
+        let with = |badge: JitBadge| BarData { jit: Some(badge), ..BarData::default() };
+        let busy = || badge(JitTone::Busy, "O3 msh", Some(42), "");
+        let idle = || badge(JitTone::Idle, "", None, "");
+        for (setting, at_work, at_rest) in [(V::Always, true, true), (V::WhenActive, true, false), (V::ControlCenterOnly, false, false), (V::Hidden, false, false)] {
+            for (item, shown) in [(busy(), at_work), (badge(JitTone::Failed, "", None, ""), at_work), (idle(), at_rest)] {
+                let tone = item.tone;
+                let mut data = with(item);
+                data.menu_bar.set_visibility(MenuBarModule::O3Prewarm, setting);
+                for style in [DesktopStyle::Macos, DesktopStyle::Omarchy] {
+                    assert_eq!(data.shows(BarModule::Jit, style), shown, "{setting:?}, {tone:?}, {style:?}");
+                }
+            }
+        }
+        assert!(with(busy()).shows(BarModule::Jit, DesktopStyle::Macos) && with(idle()).shows(BarModule::Jit, DesktopStyle::Macos), "shown at work and at rest unless told otherwise");
+        assert!(!BarData::default().shows(BarModule::Jit, DesktopStyle::Macos), "no JIT here, no item");
+        assert!(status_icons(&with(busy()), DesktopStyle::Macos).contains(&(BarModule::Jit, Ico::Cpu)));
+        assert!(ShellBar::right_modules(&with(idle())).iter().any(|(module, _, _)| *module == BarModule::Jit));
+        assert!(with(busy()).jit_pill().is_some() && with(idle()).jit_pill().is_none(), "a pill with words, else the chip's slot");
+
+        let key = |data: &BarData, hovered| drawn_part(data, None, hovered);
+        let at = |tone, percent, tooltip| key(&with(badge(tone, "O3 msh", percent, tooltip)), None);
+        let shown = at(JitTone::Busy, Some(42), "1,240 compiled");
+        assert_eq!(at(JitTone::Busy, Some(42), "1,260 compiled"), shown, "a tooltip not shown changes nothing");
+        assert_ne!(at(JitTone::Busy, Some(43), "1,240 compiled"), shown, "the next percent redraws");
+        assert_ne!(at(JitTone::Paused, Some(42), "1,240 compiled"), shown, "a pause redraws");
+        assert_ne!(key(&with(idle()), None), shown, "the end of the work redraws");
+        let hovered = |tooltip| key(&with(badge(JitTone::Busy, "O3 msh", Some(42), tooltip)), Some(BarModule::Jit));
+        assert_ne!(hovered("1,260 compiled"), hovered("1,240 compiled"), "hovered, its tooltip shows");
+        assert_eq!(ShellBar::tooltip_for(&with(busy()), BarModule::ControlCenter), "Control Center");
     }
 
     #[test]
@@ -2120,15 +2662,15 @@ mod tests {
     #[test]
     fn one_screen_keeps_the_strip_above_the_desk() {
         assert_eq!(
-            bar_placement(false, true, 26.0),
-            BarPlacement { strip: Some(26.0), reserved_top: 0.0, background: true }
+            bar_placement(DesktopStyle::Omarchy, false, true, 26.0),
+            BarPlacement { strip: Some(26.0), reserved_top: 0.0 }
         );
         assert_eq!(
-            bar_placement(false, true, 38.0),
-            BarPlacement { strip: Some(38.0), reserved_top: 0.0, background: true }
+            bar_placement(DesktopStyle::Omarchy, false, true, 38.0),
+            BarPlacement { strip: Some(38.0), reserved_top: 0.0 }
         );
-        assert_eq!(bar_placement(false, false, 26.0).strip, None);
-        assert_eq!(bar_placement(false, false, 26.0).reserved_top, 0.0);
+        assert_eq!(bar_placement(DesktopStyle::Omarchy, false, false, 26.0).strip, None);
+        assert_eq!(bar_placement(DesktopStyle::Omarchy, false, false, 26.0).reserved_top, 0.0);
     }
 
     /// Per-screen segments float over the scene: no strip, every screen
@@ -2137,12 +2679,12 @@ mod tests {
     #[test]
     fn segments_float_over_the_scene() {
         assert_eq!(
-            bar_placement(true, true, 26.0),
-            BarPlacement { strip: None, reserved_top: 26.0, background: false }
+            bar_placement(DesktopStyle::Omarchy, true, true, 26.0),
+            BarPlacement { strip: None, reserved_top: 26.0 }
         );
         assert_eq!(
-            bar_placement(true, false, 26.0),
-            BarPlacement { strip: None, reserved_top: 0.0, background: false }
+            bar_placement(DesktopStyle::Omarchy, true, false, 26.0),
+            BarPlacement { strip: None, reserved_top: 0.0 }
         );
     }
 

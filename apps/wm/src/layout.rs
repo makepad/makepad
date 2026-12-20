@@ -224,9 +224,6 @@ pub struct FloatEntry {
     /// keeps the keyboard so its arrows keep dialing. Every focus mover
     /// (`focused_client`, `cycle_focus`, `neighbor`) skips these.
     pub no_key_focus: bool,
-    /// Taken out of the tile tree by dragging it into a spacewarp zone:
-    /// dropping it back in the centre band reinserts it (`reinsert`).
-    pub from_tree: bool,
 }
 
 /// A client taken out of one `WmLayout` (`detach`) with everything another
@@ -334,9 +331,6 @@ pub struct WmLayout {
     /// and the scratchpad console reach past the gap, so they need it; when
     /// it is unset the gap is added back to `area` instead.
     outer: Option<LRect>,
-    /// The display has spacewarp edge zones: tiles, maximize and snaps use
-    /// the centre band; the zones are for parked floats.
-    zoned: bool,
     /// Windows whose app asked to keep them on top (`set_topmost`): `restack` keeps them
     /// above every other window of both stacks, in their own raise order.
     topmost: Vec<ClientId>,
@@ -365,15 +359,11 @@ impl WmLayout {
             client_fullscreen: Vec::new(),
             scratchpad_open: false,
             outer: None,
-            zoned: false,
             topmost: Vec::new(),
         }
     }
 
-    /// Give `client` its desktop-style window if it has none: it opens in
-    /// the centre band, never in a spacewarp edge zone.
     pub fn ensure_desktop(&mut self, client: ClientId, area: LRect) {
-        let area = self.tile_area(self.active, area);
         self.desktop.ensure(client, area);
         self.restack();
     }
@@ -400,18 +390,6 @@ impl WmLayout {
         let topmost = &self.topmost;
         self.desktop.windows.sort_by_key(|w| topmost.contains(&w.client));
         self.floats.sort_by_key(|f| if f.pinned && f.no_key_focus { 2 } else { topmost.contains(&f.client) as u8 });
-    }
-
-    /// A layout for a real display: its tiles live in the centre band.
-    pub fn zoned() -> Self {
-        Self { zoned: true, ..Self::new() }
-    }
-
-    /// Where a workspace's tiles are laid out in `area`.
-    /// Only a floating desktop keeps the edge zones for parked windows: a tiling style has
-    /// no shelves, its tiles fill the whole area.
-    fn tile_area(&self, ws: usize, area: LRect) -> LRect {
-        if self.zoned && self.desktop.enabled && ws != SCRATCHPAD { crate::spacewarp::band_of(area) } else { area }
     }
 
     /// The App hands us the desk rect each time it acts, since the tile
@@ -790,7 +768,7 @@ impl WmLayout {
         let mut out = Vec::new();
         if let Some(root) = self.workspaces[ws].root {
             let mut slots = Vec::new();
-            self.walk_slots(root, self.tile_area(ws, area), gap, &mut slots);
+            self.walk_slots(root, area, gap, &mut slots);
             for (idx, rect) in slots {
                 if let Some(client) = self.leaf_visible(idx) {
                     out.push((client, rect));
@@ -816,11 +794,7 @@ impl WmLayout {
         }
         if self.desktop.enabled && ws < SLOTS {
             let clients = self.clients_on(ws);
-            // A maximized window fills the centre band while anything is parked,
-            // else the whole area.
-            let parked = self.desktop.windows.iter().any(|w| w.warped && !w.minimized && clients.contains(&w.client));
-            let band = if parked { self.tile_area(ws, area) } else { area };
-            let mut out = self.desktop.rects(&clients, area, band);
+            let mut out = self.desktop.rects(&clients, area);
             // Native preview floats keep their explicit geometry and focus policy.
             for f in &self.floats {
                 if (f.ws == ws || f.pinned) && !self.desktop.minimized(f.client) && (f.pinned || self.desktop.get(f.client).is_none()) {
@@ -834,7 +808,7 @@ impl WmLayout {
         let mut out = Vec::new();
         let workspace = &self.workspaces[ws];
         match (workspace.fullscreen, workspace.fullscreen_mode) {
-            (Some(fs), FullscreenMode::Maximized) => out.push((fs, self.tile_area(ws, area))),
+            (Some(fs), FullscreenMode::Maximized) => out.push((fs, area)),
             _ => {
                 for (client, slot) in self.slot_rects_of(ws, area, gap) {
                     out.push((client, self.pseudo_rect(client, slot)));
@@ -1143,7 +1117,7 @@ impl WmLayout {
         let base = if ws == SCRATCHPAD {
             self.scratchpad_area(area, gap)
         } else {
-            self.tile_area(ws, area)
+            area
         };
         let gap = if ws == SCRATCHPAD { 0.0 } else { gap };
         let mut found = None;
@@ -1238,7 +1212,7 @@ impl WmLayout {
         }
         let root = self.workspaces[ws].root?;
         let mut best: Option<DividerHit> = None;
-        self.walk_node_rects(root, self.tile_area(ws, area), gap, 0, &mut |idx, depth, rect| {
+        self.walk_node_rects(root, area, gap, 0, &mut |idx, depth, rect| {
             let Some(Node::Split { axis, ratio, .. }) = self.nodes[idx].as_ref() else {
                 return;
             };
@@ -1356,7 +1330,6 @@ impl WmLayout {
             pinned: false,
             ws,
             no_key_focus: false,
-            from_tree: false,
         });
         self.restack();
         self.workspaces[ws].focus = Some(client);
@@ -1374,7 +1347,6 @@ impl WmLayout {
             pinned: false,
             ws,
             no_key_focus: true,
-            from_tree: false,
         });
         self.restack();
     }
@@ -1389,7 +1361,6 @@ impl WmLayout {
             pinned: true,
             ws,
             no_key_focus: true,
-            from_tree: false,
         });
         self.restack();
     }
@@ -1415,28 +1386,6 @@ impl WmLayout {
     pub fn popup_rect(&self, area: LRect, gap: f64, w: f64, h: f64) -> LRect {
         let _ = gap;
         area.centered(w, h)
-    }
-
-    /// A tiled window dragged into a zone leaves the tree as a float at
-    /// `rect` (remembering its tiled neighbour); `reinsert` brings it back.
-    pub fn float_from_tree(&mut self, client: ClientId, rect: LRect, area: LRect, gap: f64) {
-        if self.is_float(client) {
-            return;
-        }
-        self.float(client, Some(rect), area, gap);
-        if let Some(f) = self.floats.iter_mut().find(|f| f.client == client) {
-            f.from_tree = true;
-        }
-    }
-
-    /// A float that came out of the tree (`float_from_tree`) goes back into
-    /// it, next to the neighbour it left. False for any other float.
-    pub fn reinsert(&mut self, client: ClientId, area: LRect, gap: f64) -> bool {
-        if !self.floats.iter().any(|f| f.client == client && f.from_tree) {
-            return false;
-        }
-        self.unfloat(client, area, gap);
-        true
     }
 
     fn float(&mut self, client: ClientId, rect: Option<LRect>, area: LRect, gap: f64) {
@@ -1470,7 +1419,6 @@ impl WmLayout {
             pinned: false,
             ws,
             no_key_focus: false,
-            from_tree: false,
         });
         self.restack();
         self.workspaces[ws].focus = Some(client);
@@ -1701,7 +1649,7 @@ impl WmLayout {
             return out;
         };
         let mut slots = Vec::new();
-        self.walk_slots(root, self.tile_area(ws, area), gap, &mut slots);
+        self.walk_slots(root, area, gap, &mut slots);
         for (idx, rect) in slots {
             if let Some(Node::Leaf {
                 clients,
@@ -2124,7 +2072,7 @@ impl WmLayout {
     }
 
     /// Make `client` fullscreen in a space of its own, right after its
-    /// desktop, and show it. The window keeps its desk rect, parked state and
+    /// desktop, and show it. The window keeps its desk rect and
     /// tile neighbour (they are not touched), so `leave_fullscreen_space`
     /// puts it back as it was. Returns the new space's index; None for a
     /// window that cannot (not on a desktop, or no free slot).
@@ -2151,7 +2099,7 @@ impl WmLayout {
     }
 
     /// End `client`'s fullscreen space: the window returns to its desktop
-    /// (its desk rect, parked state and tile neighbour as they were) and that
+    /// (its desk rect and tile neighbour as they were) and that
     /// desktop is shown. Returns the desktop's index.
     pub fn leave_fullscreen_space(&mut self, client: ClientId, area: LRect, gap: f64) -> Option<usize> {
         let i = self.spaces.index_of_fullscreen(client)?;
@@ -2677,19 +2625,17 @@ mod tests {
     }
 
     #[test]
-    fn a_floating_window_keeps_its_rect_and_parked_flag_through_fullscreen() {
-        let mut l = WmLayout::zoned();
+    fn a_floating_window_keeps_its_rect_through_fullscreen() {
+        let mut l = WmLayout::new();
         l.desktop.enabled = true;
         l.insert(1, AREA, 0.0);
         l.insert(2, AREA, 0.0);
         let rect = LRect::new(-300.0, 100.0, 400.0, 300.0);
         l.set_float_rect(2, rect);
-        l.desktop.get_mut(2).unwrap().warped = true;
         l.enter_fullscreen_space(2, AREA, 0.0).unwrap();
         assert_eq!(l.rects(AREA, 0.0).len(), 1);
         l.leave_fullscreen_space(2, AREA, 0.0).unwrap();
         assert_eq!(l.float_rect(2), Some(rect));
-        assert!(l.desktop.get(2).unwrap().warped);
         assert_eq!(l.rects(AREA, 0.0).len(), 2);
     }
 
@@ -2753,15 +2699,10 @@ mod tests {
         assert_eq!(rect_of(&l, 2).h, 330.0);
     }
 
-    /// Tiling and the shelves exclude each other: a tiling layout of a real display uses
-    /// its whole area (the screen minus the bar and dock, which `area` already leaves
-    /// out), never the centre band, and its tiles cover it exactly up to the gap.
     #[test]
-    fn a_tiling_layout_fills_the_whole_screen_area_no_shelf_zones() {
-        let band = crate::spacewarp::band_of(AREA);
-        assert!(band.x > AREA.x && band.w < AREA.w);
+    fn a_tiling_layout_fills_the_whole_screen_area() {
         let gap = 4.0;
-        let mut l = WmLayout::zoned();
+        let mut l = WmLayout::new();
         assert!(!l.desktop.enabled, "a tiling style");
         l.insert(1, AREA, gap);
         l.insert(2, AREA, gap);
@@ -2777,42 +2718,6 @@ mod tests {
         assert!((covered + gap - AREA.w).abs() < 1e-6, "{rects:?}");
         l.toggle_full_width();
         assert_eq!(l.rects(AREA, gap)[0].1, AREA);
-        // the same layout on a floating desktop keeps the band for parked windows
-        l.toggle_full_width();
-        l.desktop.enabled = true;
-        assert_eq!(l.tile_area(l.active, AREA), band);
-    }
-
-    #[test]
-    fn a_maximized_desktop_window_fills_the_band_only_while_something_is_parked() {
-        let band = crate::spacewarp::band_of(AREA);
-        let mut l = WmLayout::zoned();
-        l.insert(1, AREA, 0.0);
-        l.insert(2, AREA, 0.0);
-        l.desktop.enabled = true;
-        l.desktop.get_mut(2).unwrap().maximized = true;
-        let of = |l: &WmLayout, c| l.rects(AREA, 0.0).into_iter().find(|(k, _)| *k == c).unwrap().1;
-        assert_eq!(of(&l, 2), AREA);
-        l.desktop.get_mut(1).unwrap().warped = true;
-        assert_eq!(of(&l, 2), band);
-        l.desktop.get_mut(1).unwrap().warped = false;
-        assert_eq!(of(&l, 2), AREA);
-    }
-
-    #[test]
-    fn a_tile_dragged_out_floats_and_dropping_it_back_reinserts_it() {
-        let mut l = WmLayout::zoned();
-        l.insert(1, AREA, 0.0);
-        l.insert(2, AREA, 0.0);
-        l.float_from_tree(2, LRect::new(-300.0, 100.0, 400.0, 300.0), AREA, 0.0);
-        assert!(l.is_float(2));
-        // The remaining tile now fills the area (a tiling layout has no shelf zones).
-        assert_eq!(rect_of(&l, 1), AREA);
-        // A plain float is not reinserted; the torn-out tile is.
-        assert!(!l.reinsert(1, AREA, 0.0));
-        assert!(l.reinsert(2, AREA, 0.0));
-        assert!(!l.is_float(2));
-        assert_eq!(l.rects(AREA, 0.0).len(), 2);
     }
 
     #[test]
@@ -2826,9 +2731,7 @@ mod tests {
         l.set_maximised(3, false);
         assert!(!l.is_maximised(3));
         assert_eq!(l.rects(AREA, 0.0).len(), 3);
-        // Desktop windows: the centre band while something is parked, else the area.
-        let band = crate::spacewarp::band_of(AREA);
-        let mut d = WmLayout::zoned();
+        let mut d = WmLayout::new();
         d.insert(1, AREA, 0.0);
         d.insert(2, AREA, 0.0);
         d.desktop.enabled = true;
@@ -2836,8 +2739,6 @@ mod tests {
         assert!(d.is_maximised(2) && !d.is_fullscreen_space(2));
         let of = |l: &WmLayout, c| l.rects(AREA, 0.0).into_iter().find(|(k, _)| *k == c).unwrap().1;
         assert_eq!(of(&d, 2), AREA);
-        d.desktop.get_mut(1).unwrap().warped = true;
-        assert_eq!(of(&d, 2), band);
         d.set_maximised(2, false);
         assert!(!d.is_maximised(2));
         // A floating shelf's reserve stays clear at the bottom.

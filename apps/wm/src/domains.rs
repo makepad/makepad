@@ -6,6 +6,8 @@ use crate::tile::TileHost;
 #[derive(Default)]
 pub(crate) struct Domains {
     pub enabled: bool,
+    /// What the domains' compiler is doing.
+    pub jit: crate::jit_cache::JitPoll,
 
     pending: HashMap<u32, ClientId>,
     clients: HashMap<ClientId, DomainClient>,
@@ -77,7 +79,9 @@ impl App {
         } else if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() {
             desk.mark_domain(client);
         }
-        self.with_domain_view(cx, client, |cx, v| v.set_status_line(cx, "compiling…"));
+        // Named from the click: the host's first report may be a while.
+        let line = format!("{}\ncompiling…", app.label);
+        self.with_domain_view(cx, client, |cx, v| v.set_status_line(cx, &line));
         client
     }
 
@@ -111,7 +115,10 @@ impl App {
         let domain = record.domain;
         let clients: Vec<_> = self.domains.clients.iter().filter(|(id, r)|
             **id == client || domain.is_some() && r.domain == domain).map(|(id, _)| *id).collect();
-        if let Some(domain) = domain { cx.hal_stop_domain(domain, false); }
+        if let Some(domain) = domain {
+            cx.hal_stop_domain(domain, false);
+            self.jit_launch(cx, domain, None);
+        }
         for client in clients {
             let record = self.domains.clients.get_mut(&client).unwrap();
             record.closing = true;
@@ -143,9 +150,10 @@ impl App {
             let record = self.domains.clients.get_mut(&client).unwrap();
             record.relaunching = true;
             record.window = None;
+            let title = self.state_mut().clients.get(&client).map_or_else(String::new, |s| s.title.clone());
             self.with_domain_view(cx, client, |cx, v| {
                 v.clear_window(cx);
-                v.set_status_line(cx, "relaunching…");
+                v.set_status_line(cx, &format!("{title}\nrelaunching…"));
             });
         }
         cx.hal_relaunch_domain(domain);
@@ -177,6 +185,7 @@ impl App {
     }
 
     pub(crate) fn domain_event(&mut self, cx: &mut Cx, event: &Event) {
+        self.jit_status_event(cx, event);
         match event {
             Event::ChildMessage { child, message } => {
                 let client = self.domains.clients.iter().filter(|(_, r)| r.domain == Some(*child) && !r.closing).map(|(id, _)| *id).min();
@@ -200,6 +209,16 @@ impl App {
                 }
                 let clients: Vec<_> = self.domains.clients.iter()
                     .filter(|(_, r)| r.domain == Some(e.domain)).map(|(c, _)| *c).collect();
+                // what the JIT does for the domain, named after its first open window
+                let owner = clients.iter().copied().filter(|c| !self.domains.clients[c].closing).min();
+                let app = owner.map(|c| self.state_mut().clients.get(&c).map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "app".into()));
+                let waits = e.message.strip_prefix("jit-busy").filter(|_| e.status == DomainStatus::Running);
+                let launch = app.and_then(|app| match (e.status, waits) {
+                    (DomainStatus::Compiling, _) => Some(crate::jit_cache::JitLaunch::compiling(&app, e.percent, &e.message)),
+                    (_, Some(detail)) => Some(crate::jit_cache::JitLaunch::waiting(&app, detail)),
+                    _ => None,
+                });
+                self.jit_launch(cx, e.domain, launch);
                 for client in clients {
                     let record = self.domains.clients.get_mut(&client).unwrap();
                     if record.relaunching && e.status == DomainStatus::Exited { continue; }
@@ -214,6 +233,19 @@ impl App {
                     if (pending == Some(client) || replaced.contains(&client)) && closing { cx.hal_stop_domain(e.domain, false); }
                     if closing {
                         if ended { self.remove_client(cx, client); }
+                        continue;
+                    }
+                    // A running app that waits for the JIT, or goes on: its window, its words and what
+                    // the desk knows of its launch stay as they are.
+                    let running = e.status == DomainStatus::Running;
+                    let jit_busy = e.message.strip_prefix("jit-busy").filter(|_| running);
+                    let drawn = self.state_mut().clients.get(&client).is_some_and(|s| s.ready && !s.starting);
+                    if jit_busy.is_some() || running && drawn && e.message.is_empty() {
+                        let detail = jit_busy.unwrap_or_default().trim_start_matches([':', ' ']).to_string();
+                        self.with_domain_view(cx, client, |cx, v| {
+                            v.linked_functions(e.phase);
+                            v.set_jit_busy(cx, jit_busy.is_some(), &detail);
+                        });
                         continue;
                     }
                     let name = self.state_mut().clients.get(&client).map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "app".into());
@@ -237,6 +269,10 @@ impl App {
                         v.set_domain(e.domain);
                         if ended { v.clear_window(cx); }
                         v.set_status_line(cx, &text);
+                        if running {
+                            v.linked_functions(e.phase);
+                            v.set_jit_busy(cx, false, "");
+                        }
                         v.set_progress(if matches!(e.status, DomainStatus::Compiling) { (e.percent as f32 / 100.0).clamp(0.0, 1.0) } else { 1.0 });
                     });
                 }

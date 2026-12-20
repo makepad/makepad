@@ -10,8 +10,24 @@
 //!   exponential anti-bruteforce lockout, and idle auto-lock.
 
 use core::hint::black_box;
+use std::path::PathBuf;
 
-use super::model::VaultLockState;
+use makepad_wm_api::os_settings::VaultStatus;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VaultLockState {
+    #[default]
+    Uninitialized,
+    Locked {
+        failed_attempts: u32,
+        lockout_until_ms: u64,
+    },
+    Unlocked {
+        unlocked_at_ms: u64,
+        auto_lock_secs: u32,
+        entry_count: u32,
+    },
+}
 
 pub const VAULT_MAGIC: [u8; 5] = *b"MKPV1";
 pub const VAULT_HEADER_LEN: usize = 5 + 16 + 4; // magic || salt || iterations (LE)
@@ -877,4 +893,277 @@ fn decode_entries(bytes: &[u8]) -> Result<Vec<(String, String)>, VaultError> {
         return Err(VaultError::CorruptBlob);
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+
+/// Where MakepadOS keeps the sealed vault.
+pub const VAULT_FILE: &str = "/store/vault.mkpv";
+/// An unlocked vault locks itself after this long.
+const AUTO_LOCK_SECS: u32 = 300;
+
+/// The machine's vault, for System Settings: the sealed file in the store, unlocked (or set
+/// up) with the passphrase typed into the settings window of this process, which hands the
+/// words straight to `unlock`; they never travel.
+pub struct SystemVault {
+    manager: VaultManager,
+    /// The sealed file; `None` on a machine that keeps no vault (no `/store`).
+    file: Option<PathBuf>,
+    /// Makes each salt and nonce this process draws different.
+    draws: u64,
+}
+
+impl SystemVault {
+    /// The vault at `file`, read when it exists; `None` keeps no vault.
+    pub fn open(file: Option<PathBuf>) -> Self {
+        let sealed = file.as_ref().and_then(|f| std::fs::read(f).ok());
+        SystemVault { manager: VaultManager::new(sealed, AUTO_LOCK_SECS), file, draws: 0 }
+    }
+
+    /// MakepadOS's vault, where the machine has a store.
+    pub fn system() -> Self {
+        let has_store = std::path::Path::new(VAULT_FILE).parent().is_some_and(|store| store.is_dir());
+        Self::open(has_store.then(|| PathBuf::from(VAULT_FILE)))
+    }
+
+    /// What System Settings shows; an idle vault locks itself first.
+    pub fn status(&mut self, now_ms: u64) -> Option<VaultStatus> {
+        self.file.as_ref()?;
+        self.manager.tick(now_ms);
+        Some(match self.manager.state() {
+            VaultLockState::Uninitialized => VaultStatus::Uninitialized,
+            VaultLockState::Locked { .. } => VaultStatus::Locked,
+            VaultLockState::Unlocked { .. } => VaultStatus::Unlocked,
+        })
+    }
+
+    /// Unlocks the vault with `passphrase`, or sets it up with it when there is none yet,
+    /// clearing the words after.
+    pub fn unlock(&mut self, passphrase: String, now_ms: u64) -> Result<(), String> {
+        let Some(file) = self.file.clone() else { return Err("This desktop has no vault.".into()) };
+        let result = match self.manager.state() {
+            VaultLockState::Uninitialized => {
+                let (salt, nonce) = (self.draw(now_ms), self.draw(now_ms));
+                let mut salt16 = [0u8; 16];
+                salt16.copy_from_slice(&salt[..16]);
+                let mut nonce12 = [0u8; 12];
+                nonce12.copy_from_slice(&nonce[..12]);
+                self.manager
+                    .initialize(&passphrase, salt16, nonce12, now_ms)
+                    .map_err(|e| e.to_string())
+                    .and_then(|blob| std::fs::write(&file, blob).map_err(|e| format!("The vault could not be saved: {e}")))
+            }
+            _ => self.manager.unlock(&passphrase, now_ms).map_err(|e| e.to_string()),
+        };
+        let mut words = passphrase.into_bytes();
+        zeroize(&mut words);
+        result
+    }
+
+    pub fn lock(&mut self) {
+        self.manager.lock();
+    }
+
+    /// 32 bytes no other draw of this machine repeats: SHA-256 over the time, a counter and
+    /// the process's randomly keyed hasher.
+    fn draw(&mut self, now_ms: u64) -> [u8; 32] {
+        use std::hash::{BuildHasher, Hasher};
+        self.draws += 1;
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(now_ms);
+        hasher.write_u64(self.draws);
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&hasher.finish().to_le_bytes());
+        seed[8..16].copy_from_slice(&now_ms.to_le_bytes());
+        seed[16..24].copy_from_slice(&self.draws.to_le_bytes());
+        seed[24..].copy_from_slice(&std::process::id().to_le_bytes().repeat(2));
+        sha256(&seed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chacha20_poly1305_and_pbkdf2_known_answers() {
+        // RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD Known-Answer Test (Sunscreen).
+        let key: [u8; 32] = [
+            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+            0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+            0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+            0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+        ];
+        let nonce: [u8; 12] = [
+            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        ];
+        let aad: [u8; 12] = [
+            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        ];
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected_ct: [u8; 114] = [
+            0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef, 0x7e, 0xc2,
+            0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7, 0x36, 0xee, 0x62, 0xd6,
+            0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa, 0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b,
+            0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29, 0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36,
+            0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77, 0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58,
+            0xfa, 0xb3, 0x24, 0xe4, 0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc,
+            0x3f, 0xf4, 0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
+            0x61, 0x16,
+        ];
+        let expected_tag: [u8; 16] = [
+            0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a,
+            0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
+        ];
+        let (ct, tag) = chacha20_poly1305_seal(&key, &nonce, &aad, pt);
+        assert_eq!(ct.as_slice(), expected_ct.as_slice());
+        assert_eq!(tag, expected_tag);
+        let opened = chacha20_poly1305_open(&key, &nonce, &aad, &ct, &tag).expect("AEAD open");
+        assert_eq!(opened.as_slice(), pt);
+
+        // RFC 7914 PBKDF2-HMAC-SHA256 KATs.
+        let mut dk32 = [0u8; 32];
+        pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut dk32);
+        assert_eq!(
+            dk32,
+            [
+                0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c,
+                0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8, 0x37,
+                0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48,
+                0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b,
+            ]
+        );
+        pbkdf2_hmac_sha256(b"password", b"salt", 2, &mut dk32);
+        assert_eq!(
+            dk32,
+            [
+                0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3,
+                0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0, 0x6d, 0xd0,
+                0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf,
+                0xd6, 0xe2, 0xd8, 0x5a, 0x95, 0x47, 0x4c, 0x43,
+            ]
+        );
+        pbkdf2_hmac_sha256(b"password", b"salt", 4096, &mut dk32);
+        assert_eq!(
+            dk32,
+            [
+                0xc5, 0xe4, 0x78, 0xd5, 0x92, 0x88, 0xc8, 0x41,
+                0xaa, 0x53, 0x0d, 0xb6, 0x84, 0x5c, 0x4c, 0x8d,
+                0x96, 0x28, 0x93, 0xa0, 0x01, 0xce, 0x4e, 0x11,
+                0xa4, 0x96, 0x38, 0x73, 0xaa, 0x98, 0x13, 0x4a,
+            ]
+        );
+        let mut dk40 = [0u8; 40];
+        pbkdf2_hmac_sha256(
+            b"passwordPASSWORDpassword",
+            b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            4096,
+            &mut dk40,
+        );
+        assert_eq!(
+            dk40,
+            [
+                0x34, 0x8c, 0x89, 0xdb, 0xcb, 0xd3, 0x2b, 0x2f,
+                0x32, 0xd8, 0x14, 0xb8, 0x11, 0x6e, 0x84, 0xcf,
+                0x2b, 0x17, 0x34, 0x7e, 0xbc, 0x18, 0x00, 0x18,
+                0x1c, 0x4e, 0x2a, 0x1f, 0xb8, 0xdd, 0x53, 0xe1,
+                0xc6, 0x35, 0x51, 0x8c, 0x7d, 0xac, 0x47, 0xe9,
+            ]
+        );
+    }
+
+    #[test]
+    fn vault_lifecycle_lockout_tamper_and_auto_lock() {
+        let mut vm = VaultManager::new(None, 60);
+        let salt = [0x42u8; 16];
+        let nonce1 = [0x11u8; 12];
+        let nonce2 = [0x22u8; 12];
+        vm.initialize_with_iterations("correct-horse-battery", salt, nonce1, 1024, 1_000)
+            .expect("init vault");
+        let blob = vm
+            .seal_entries(&[("wifi".into(), "secret123".into())], nonce2)
+            .expect("seal entries");
+        assert_eq!(
+            vm.open_entries().expect("open entries"),
+            vec![("wifi".into(), "secret123".into())]
+        );
+
+        // Lock clears master_key and rejects reads.
+        vm.lock();
+        assert_eq!(vm.open_entries(), Err(VaultError::Locked));
+
+        // 3 wrong passphrases increment failed_attempts and trigger lockout (2^(3-2)=2s).
+        assert_eq!(vm.unlock("wrong1", 2_000), Err(VaultError::InvalidPassphrase));
+        assert_eq!(vm.unlock("wrong2", 2_100), Err(VaultError::InvalidPassphrase));
+        assert_eq!(vm.unlock("wrong3", 2_200), Err(VaultError::InvalidPassphrase));
+        assert_eq!(
+            vm.state(),
+            VaultLockState::Locked {
+                failed_attempts: 3,
+                lockout_until_ms: 4_200,
+            }
+        );
+        assert!(matches!(
+            vm.unlock("correct-horse-battery", 3_000),
+            Err(VaultError::LockedOut { .. })
+        ));
+
+        // After lockout expires, correct passphrase unlocks cleanly.
+        vm.unlock("correct-horse-battery", 4_200).expect("unlock after lockout");
+        assert_eq!(
+            vm.open_entries().expect("read after unlock"),
+            vec![("wifi".into(), "secret123".into())]
+        );
+
+        // Tampered ciphertext byte fails open_entries.
+        let mut bad_ct = blob.clone();
+        bad_ct[41] ^= 0x01;
+        vm.replace_sealed_blob(bad_ct);
+        assert_eq!(vm.open_entries(), Err(VaultError::Tampered));
+
+        // Tampered AAD header byte (salt) fails open_entries.
+        let mut bad_aad = blob.clone();
+        bad_aad[6] ^= 0x80;
+        vm.replace_sealed_blob(bad_aad);
+        assert_eq!(vm.open_entries(), Err(VaultError::Tampered));
+
+        // Restore valid blob and verify auto-lock clears master_key after 60s.
+        vm.replace_sealed_blob(blob);
+        assert!(!vm.tick(4_200 + 59_999));
+        assert!(vm.open_entries().is_ok());
+        assert!(vm.tick(4_200 + 60_000));
+        assert_eq!(vm.open_entries(), Err(VaultError::Locked));
+    }
+
+    /// System Settings sets the vault up with a passphrase, which saves it sealed; a new
+    /// desktop reads it locked, and unlocks and locks it with the same words.
+    #[test]
+    fn the_system_vault_sets_up_saves_and_unlocks() {
+        let dir = std::env::temp_dir().join(format!("wm-vault-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("vault.mkpv");
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(SystemVault::open(None).status(0), None, "a machine without a store keeps no vault");
+        assert!(SystemVault::open(None).unlock("words".into(), 0).is_err());
+
+        let mut vault = SystemVault::open(Some(file.clone()));
+        assert_eq!(vault.status(0), Some(VaultStatus::Uninitialized));
+        assert_eq!(vault.unlock(String::new(), 0), Err(VaultError::EmptyPassphrase.to_string()));
+        vault.unlock("river stone".into(), 1_000).expect("set up");
+        assert_eq!(vault.status(1_000), Some(VaultStatus::Unlocked));
+        let sealed = std::fs::read(&file).expect("saved sealed");
+        assert!(sealed.starts_with(&VAULT_MAGIC));
+        assert!(!sealed.windows(11).any(|w| w == b"river stone"));
+        assert_eq!(vault.status(1_000 + AUTO_LOCK_SECS as u64 * 1000), Some(VaultStatus::Locked), "an idle vault locks itself");
+
+        let mut again = SystemVault::open(Some(file.clone()));
+        assert_eq!(again.status(0), Some(VaultStatus::Locked));
+        assert_eq!(again.unlock("wrong".into(), 10), Err(VaultError::InvalidPassphrase.to_string()));
+        again.unlock("river stone".into(), 20).expect("unlocks");
+        assert_eq!(again.status(20), Some(VaultStatus::Unlocked));
+        again.lock();
+        assert_eq!(again.status(30), Some(VaultStatus::Locked));
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

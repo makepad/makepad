@@ -9,7 +9,7 @@
 //! - [`tray_glyph`]: the tray glyphs (a screen: off, serving, watched; the viewer's).
 
 use makepad_shell_kit::ui::{cut_top, rect, HAlign, ShellDraw};
-use makepad_shell_kit::{alpha, darker, CtrlState, ShellTokens};
+use makepad_shell_kit::{alpha, CtrlState, ShellTokens};
 use makepad_widgets::*;
 
 pub mod tray_glyph;
@@ -73,9 +73,9 @@ pub fn draw_viewers(cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, area: R
         let text_w = row.size.x - w - 8.0;
         d.label_elided(cx, rect(row.pos.x, row.pos.y + 4.0, text_w, 18.0), false, tok.font.body, fg, HAlign::Left, &format!("{} \u{b7} {}", v.peer, v.name));
         let detail = format!("{} \u{b7} {}", if v.paused { "connected, not watching" } else { "watching" }, since(v.secs));
-        d.label_elided(cx, rect(row.pos.x, row.pos.y + 23.0, text_w, 16.0), false, tok.font.caption, darker(fg, 1.2), HAlign::Left, &detail);
+        d.label_elided(cx, rect(row.pos.x, row.pos.y + 23.0, text_w, 16.0), false, tok.font.caption, alpha(fg, 0.88), HAlign::Left, &detail);
         if !v.stream.is_empty() && !v.paused {
-            d.label_elided(cx, rect(row.pos.x, row.pos.y + 40.0, text_w, 16.0), false, tok.font.caption, darker(fg, 1.4), HAlign::Left, &v.stream);
+            d.mono_label_elided(cx, rect(row.pos.x, row.pos.y + 40.0, text_w, 16.0), false, tok.font.caption, alpha(fg, 0.80), HAlign::Left, &v.stream);
         }
     }
     rest
@@ -119,13 +119,13 @@ pub fn draw_desktops(cx: &mut Cx2d, d: &mut ShellDraw, tok: &ShellTokens, area: 
         hits.push((i, row));
         // the reachability dot
         let (dot, line) = match &desk.reach {
-            Reach::Online(rtt) => (vec4(0.35, 0.85, 0.45, 1.0), format!("{} \u{b7} {}", desk.addr, rtt.map(|r| format!("{r:.1} ms")).unwrap_or_else(|| "reachable".into()))),
-            Reach::Connecting => (alpha(fg, 0.5), format!("{} \u{b7} connecting", desk.addr)),
-            Reach::Offline(why) => (vec4(0.9, 0.45, 0.4, 1.0), format!("{} \u{b7} {why}", desk.addr)),
+            Reach::Online(rtt) => (tok.status_colors().ok, format!("{} \u{b7} {}", desk.addr, rtt.map(|r| format!("{r:.1} ms")).unwrap_or_else(|| "reachable".into()))),
+            Reach::Connecting => (alpha(fg, 0.70), format!("{} \u{b7} connecting", desk.addr)),
+            Reach::Offline(why) => (tok.status_colors().err, format!("{} \u{b7} {why}", desk.addr)),
         };
         d.label(cx, rect(row.pos.x, row.pos.y + 4.0, 14.0, 18.0), false, tok.font.body, dot, HAlign::Left, "\u{25cf}");
         d.label_elided(cx, rect(row.pos.x + 18.0, row.pos.y + 4.0, row.size.x - 18.0, 18.0), false, tok.font.body, fg, HAlign::Left, &desk.name);
-        d.label_elided(cx, rect(row.pos.x + 18.0, row.pos.y + 23.0, row.size.x - 18.0, 16.0), false, tok.font.caption, darker(fg, 1.3), HAlign::Left, &line);
+        d.label_elided(cx, rect(row.pos.x + 18.0, row.pos.y + 23.0, row.size.x - 18.0, 16.0), false, tok.font.caption, alpha(fg, 0.84), HAlign::Left, &line);
     }
     rest
 }

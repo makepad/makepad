@@ -7,7 +7,7 @@
 # 1. cargo build --release -p makepad-app-desklink (the native build, this Mac's default features),
 # 2. assembles "Desk Link.app" under target/desklink-install/: Contents/MacOS/makepad-app-desklink,
 #    Info.plist (nl.makepad.desklink, a regular app: no LSUIElement), icon.icns made from
-#    apps/desklink/resources/icon_1024.png (rendered from icon.svg by tools/app_icons/render.sh)
+#    apps/apps/desklink/resources/icon_1024.png (rendered from icon.svg by tools/app_icons/render.sh)
 #    with the system's sips + iconutil,
 # 3. signs it (tools/macos/sign-app.sh) as nl.makepad.desklink with the local identity "makepad local
 #    signing" when this Mac has it (made once by tools/macos/make-signing-identity.sh; the same code
@@ -27,8 +27,8 @@ ID=nl.makepad.desklink
 STAGE="$REPO/target/desklink-install"
 APP="$STAGE/Desk Link.app"
 ICONSET="$STAGE/icon.iconset"
-PNG="$REPO/apps/desklink/resources/icon_1024.png"
-VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/apps/desklink/Cargo.toml" | head -1)
+PNG="$REPO/apps/apps/desklink/resources/icon_1024.png"
+VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/apps/apps/desklink/Cargo.toml" | head -1)
 TARGET_DIR=${CARGO_TARGET_DIR:-$REPO/target}
 
 cd "$REPO"

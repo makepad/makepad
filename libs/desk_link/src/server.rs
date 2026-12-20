@@ -17,8 +17,8 @@
 //!    bound into it), or the connection is refused with the reason and closed.
 //!
 //! One thread per session owns its TLS stream (TLS contexts are not safe for concurrent read
-//! and write): it reads with a 1 ms timeout and writes what the UI queued in between. Input is
-//! injected right there (`inject`), never through the UI thread.
+//! and write). It services input between writes, including while a picture stalls.
+//! Input is injected right there (`inject`), never through the UI thread.
 
 use crate::{self as proto, ClientMsg, GamepadState, Inbox, ServerMsg};
 use makepad_network::fleet::id::{self, now_secs, Need, Verifier};
@@ -59,6 +59,10 @@ pub fn bindable(ip: IpAddr) -> bool {
 /// [`Geometry`]).
 pub trait Input: Send {
     fn pointer(&mut self, x: u16, y: u16);
+    /// Relative motion while the desktop holds its pointer captured, in
+    /// [`proto::POINTER_DELTA_PER_POINT`] units a point, the viewer's speed and acceleration
+    /// applied already. Only a desktop that offers `desktop_caps::POINTER_LOCK` gets it.
+    fn pointer_delta(&mut self, dx: i32, dy: i32);
     fn button(&mut self, down: bool, button: u8);
     /// 1/120 notch units, +dy = wheel away from the user.
     fn scroll(&mut self, dx: i32, dy: i32);
@@ -138,6 +142,9 @@ impl Drop for HeldInput {
 /// dropped without a close), and its session ends: what it held goes up. The viewer gives up
 /// on a silent desktop after the same time.
 const SILENT: Duration = Duration::from_secs(6);
+
+/// Give the other direction a turn even when this one keeps making progress.
+const IO_TURN: Duration = Duration::from_millis(1);
 
 /// How long a session holds a viewer's input behind a clipboard text the desktop has not taken:
 /// a desktop that never answers (a bug) costs a pause, never a dead keyboard.
@@ -223,18 +230,46 @@ pub enum Control {
     Stats { frame: u32, decode_us: u32, present_us: u32 },
     /// The viewer's encoding choices (`pref::*`, cap Mbit/s, pictures a second; 0 = auto each).
     Encoding { chroma: u8, codec: u8, preset: u8, mbps: u16, fps: u16 },
+    /// The desktop's captured pointer is to be let go: the viewer driving it let go of it
+    /// (`ReleasePointerLock`), or left while it was driving it.
+    ReleasePointerLock,
 }
 
 /// What the UI queues for a session.
 pub enum Out {
     Msg(Vec<u8>),
-    /// An encoded `Video` message: its `sent_ns` is stamped as it is written.
-    Video(Vec<u8>),
+    /// One shared picture. Each session stamps its own `sent_ns` as it writes.
+    Video(proto::Video),
     /// The desktop's text for a viewer that shares its clipboard.
     Clipboard(String),
     /// The owner read this viewer's next clipboard text back after applying it.
     ClipboardTaken,
+    /// The desktop captured its pointer or let it go: told to a viewer that shares it.
+    PointerLock(bool),
     Close(String),
+}
+
+/// What a session's viewer knows of the desktop's captured pointer: whether it was told the
+/// desktop holds it, and whether it drove it since (its motion went in). A viewer that leaves
+/// while driving a captured pointer lets it go: nobody else is aiming with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LockSeen {
+    told: bool,
+    drove: bool,
+}
+
+impl LockSeen {
+    fn told(&mut self, locked: bool) {
+        *self = LockSeen { told: locked, drove: false };
+    }
+
+    fn moved(&mut self) {
+        self.drove |= self.told;
+    }
+
+    fn driving(&self) -> bool {
+        self.told && self.drove
+    }
 }
 
 /// Where the streamed screen is on the desktop (device pixels), for mapping viewer input.
@@ -300,6 +335,15 @@ struct FeedState {
 impl Feed {
     pub fn new(paused: bool) -> Feed {
         Feed { paused: AtomicBool::new(paused), ..Default::default() }
+    }
+
+    /// Joining a running stream can race a predicted picture already in
+    /// flight. Keep the new decoder empty until it has a reference.
+    pub fn wait_for_keyframe(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.skipping = true;
+        state.decided = None;
+        state.resync_at = Some(Instant::now());
     }
 
     pub fn watching(&self) -> bool {
@@ -619,7 +663,7 @@ impl Server {
     }
 }
 
-/// `MAKEPAD_DESK_LINK_TRACE=1`: every message written is logged (type, size, result).
+/// `MAKEPAD_DESK_LINK_TRACE=1`: log completed control messages (type, size).
 fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MAKEPAD_DESK_LINK_TRACE").is_some_and(|v| v == "1"))
@@ -644,11 +688,86 @@ struct SessionCtx {
     _slot: SessionSlot,
 }
 
-fn read_message(stream: &mut TlsStream, inbox: &mut Inbox, buf: &mut [u8]) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+/// Only one message may own the stream until its last TLS record has drained.
+struct PendingWrite {
+    progress: proto::WriteProgress,
+    payload: Payload,
+}
+
+enum Payload {
+    Message(Vec<u8>),
+    Video {
+        picture: proto::Video,
+        started: Instant,
+        tile: usize,
+        prefix: Option<[u8; proto::VIDEO_SENT_AT + 8]>,
+    },
+}
+
+impl PendingWrite {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { progress: Default::default(), payload: Payload::Message(bytes) }
+    }
+
+    fn video(mut picture: proto::Video, sent_ns: u64) -> Self {
+        // A sole owner can send the entire message in one piece. Other viewers
+        // share the bitstream and only keep a private prefix through sent_ns.
+        let sole_owner = match &mut picture {
+            proto::Video::Single(tile) => Arc::get_mut(tile),
+            proto::Video::Tiles(_) => None,
+        };
+        let prefix = if let Some(bytes) = sole_owner {
+            proto::stamp_videos(bytes, sent_ns);
+            None
+        } else {
+            let mut prefix = [0; proto::VIDEO_SENT_AT + 8];
+            prefix[proto::VIDEO_SENT_AT..].copy_from_slice(&sent_ns.to_le_bytes());
+            Some(prefix)
+        };
+        Self { progress: Default::default(), payload: Payload::Video { picture, started: Instant::now(), tile: 0, prefix } }
+    }
+
+    fn resume(&mut self, w: &mut dyn std::io::Write, yield_due: impl Fn() -> bool) -> std::io::Result<bool> {
+        match &mut self.payload {
+            Payload::Message(bytes) => self.progress.resume(w, bytes, yield_due),
+            Payload::Video { picture, tile, prefix, .. } => {
+                while let Some(bytes) = picture.tiles().get(*tile) {
+                    if let Some(head) = prefix {
+                        if bytes.len() < head.len() {
+                            return Err(proto::short());
+                        }
+                        if self.progress.accepted == 0 {
+                            head[..proto::VIDEO_SENT_AT].copy_from_slice(&bytes[..proto::VIDEO_SENT_AT]);
+                        }
+                        // The prefix and its shared suffix use the same byte
+                        // offset. Resuming a short write never sends either twice.
+                        if !self.progress.write_bytes(w, head, &yield_due)? {
+                            return Ok(false);
+                        }
+                    }
+                    if !self.progress.write_bytes(w, bytes, &yield_due)? {
+                        return Ok(false);
+                    }
+                    self.progress.accepted = 0;
+                    *tile += 1;
+                    if *tile < picture.tiles().len() && yield_due() {
+                        return Ok(false);
+                    }
+                }
+                self.progress.flush(w)
+            }
+        }
+    }
+}
+
+fn read_message(stream: &mut TlsStream, inbox: &mut Inbox, buf: &mut [u8], writing: bool) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     if let Some(m) = inbox.next()? {
         return Ok(Some(m));
     }
-    match stream.read(buf) {
+    // A turn between records (or while the send buffer is full) may take
+    // available input, but must never wait out the idle read timeout.
+    let read = if writing { stream.try_read(buf) } else { stream.read(buf) };
+    match read {
         Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the viewer closed the connection")),
         Ok(n) => {
             inbox.feed(&buf[..n]);
@@ -667,15 +786,20 @@ impl SessionCtx {
 
     fn run(self, tcp: TcpStream) {
         let session = self.session;
-        let reason = match self.serve(tcp) {
+        let mut lock = LockSeen::default();
+        let reason = match self.serve(tcp, &mut lock) {
             Ok(reason) => reason,
             Err(e) => e,
         };
         (self.log)(&format!("desk link session {session} ({}): {reason}", self.peer));
+        if lock.driving() {
+            (self.log)(&format!("desk link session {session}: it drove the captured pointer: let go"));
+            self.send_ui(ToUi::Control { session, control: Control::ReleasePointerLock });
+        }
         self.send_ui(ToUi::Closed { session, reason });
     }
 
-    fn serve(&self, tcp: TcpStream) -> Result<String, String> {
+    fn serve(&self, tcp: TcpStream, lock: &mut LockSeen) -> Result<String, String> {
         tcp.set_nonblocking(false).map_err(|e| e.to_string())?;
         // the handshake and the hello: a silent peer cannot hold the connection open
         tcp.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
@@ -685,7 +809,7 @@ impl SessionCtx {
         let mut buf = vec![0u8; 256 << 10];
         let started = std::time::Instant::now();
         let (ty, payload) = loop {
-            if let Some(m) = read_message(&mut stream, &mut inbox, &mut buf).map_err(|e| e.to_string())? {
+            if let Some(m) = read_message(&mut stream, &mut inbox, &mut buf, false).map_err(|e| e.to_string())? {
                 break m;
             }
             if started.elapsed() > Duration::from_secs(5) {
@@ -716,12 +840,13 @@ impl SessionCtx {
         if let Err(why) = id::require(&peer, Need::Admin) {
             return refuse(&mut stream, format!("may not view this desktop: {why}"));
         }
-        let shares_clipboard = self.desktop_caps & proto::desktop_caps::CLIPBOARD != 0;
-        let clipboard = shares_clipboard && caps & proto::caps::CLIPBOARD != 0;
-        if clipboard {
-            let caps = ServerMsg::DesktopCaps { caps: proto::desktop_caps::CLIPBOARD };
-            proto::write_all(&mut stream, &caps.encode()).map_err(|e| format!("write: {e}"))?;
-        } else if shares_clipboard && caps & proto::caps::VIEW_ONLY == 0 {
+        let both = proto::desktop_caps::answer(self.desktop_caps, caps);
+        let clipboard = both & proto::desktop_caps::CLIPBOARD != 0;
+        let pointer_lock = both & proto::desktop_caps::POINTER_LOCK != 0;
+        if both != 0 {
+            proto::write_all(&mut stream, &ServerMsg::DesktopCaps { caps: both }.encode()).map_err(|e| format!("write: {e}"))?;
+        }
+        if !clipboard && self.desktop_caps & proto::desktop_caps::CLIPBOARD != 0 && caps & proto::caps::VIEW_ONLY == 0 {
             (self.log)(&format!("desk link session {}: {name} shares no clipboard (an older Desk Link: update it)", self.session));
         }
         // input as real local devices, for this session's life
@@ -755,11 +880,14 @@ impl SessionCtx {
         // steady state: short reads, writes in between. Set on the TLS stream's own socket: on
         // Windows a duplicated handle's SO_RCVTIMEO does not reach the stream's reads, which then
         // block until the viewer sends (its 1 s ping), and nothing queued was ever written.
-        stream.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(IO_TURN)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(Duration::from_millis(5))).map_err(|e| e.to_string())?;
         let mut last_heard = Instant::now();
         let mut parts = proto::ClipboardParts::default();
         let mut hold = ClipboardHold::default();
+        let mut pending: Option<PendingWrite> = None;
+        let mut clipboard_out = Vec::<ServerMsg>::new().into_iter();
+        let mut pong: Option<ServerMsg> = None;
         let mut inject = |msg| {
             let Some(inj) = injector.as_mut() else { return };
             match msg {
@@ -767,6 +895,7 @@ impl SessionCtx {
                     let (x, y) = self.geometry.lock().unwrap().to_desktop(x, y);
                     inj.input.pointer(x, y);
                 }
+                ClientMsg::PointerDelta { dx, dy } if pointer_lock => inj.input.pointer_delta(dx, dy),
                 ClientMsg::Button { down, button } => inj.button(down, button),
                 ClientMsg::Scroll { dx, dy } => inj.input.scroll(dx, dy),
                 ClientMsg::Key { down, keycode, .. } => inj.key(down, keycode),
@@ -780,38 +909,55 @@ impl SessionCtx {
                 return Ok(format!("the viewer was silent for {} s", SILENT.as_secs()));
             }
             if self.stop.load(Ordering::Acquire) {
-                let _ = proto::write_all(&mut stream, &ServerMsg::Bye { reason: "the desktop stopped serving".into() }.encode());
+                if pending.is_none() {
+                    let _ = proto::write_all(&mut stream, &ServerMsg::Bye { reason: "the desktop stopped serving".into() }.encode());
+                }
                 return Ok("the WM stopped desk link".into());
             }
+            let writing = Instant::now();
             loop {
+                if let Some(packet) = pending.as_mut() {
+                    let done = packet.resume(&mut stream, || writing.elapsed() >= IO_TURN)
+                        .map_err(|e| format!("write: {e}"))?;
+                    if !done {
+                        break;
+                    }
+                    match &packet.payload {
+                        Payload::Video { picture, started, .. } => {
+                            self.sent.pictures.fetch_add(1, Ordering::Relaxed);
+                            self.sent.bytes.fetch_add(picture.len() as u64, Ordering::Relaxed);
+                            self.sent.write_us_max.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            // Keep the picture in the backlog through a stalled flush.
+                            if feed.backlog.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                (self.wake)();
+                            }
+                        }
+                        Payload::Message(bytes) if trace() => {
+                            (self.log)(&format!("desk link session {}: message type {} ({} bytes) written", self.session, bytes.first().copied().unwrap_or(0), bytes.len()));
+                        }
+                        Payload::Message(_) => {}
+                    }
+                    pending = None;
+                    if writing.elapsed() >= IO_TURN {
+                        break;
+                    }
+                }
+                if let Some(message) = pong.take().or_else(|| clipboard_out.next()) {
+                    pending = Some(PendingWrite::new(message.encode()));
+                    continue;
+                }
                 match out_rx.try_recv() {
-                    Ok(Out::Msg(bytes)) => {
-                        let r = proto::write_all(&mut stream, &bytes);
-                        if trace() {
-                            (self.log)(&format!("desk link session {}: message type {} ({} bytes) written: {r:?}", self.session, bytes.first().copied().unwrap_or(0), bytes.len()));
-                        }
-                        r.map_err(|e| format!("write: {e}"))?
-                    }
-                    Ok(Out::Video(mut bytes)) => {
-                        // one picture: its parts' messages back to back, stamped as they go out
-                        proto::stamp_videos(&mut bytes, (self.clock)());
-                        let started = std::time::Instant::now();
-                        let result = proto::write_all(&mut stream, &bytes);
-                        self.sent.pictures.fetch_add(1, Ordering::Relaxed);
-                        self.sent.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                        self.sent.write_us_max.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                        // caught up: the UI may make pictures again (it holds them back while
-                        // a viewer is behind)
-                        if feed.backlog.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            (self.wake)();
-                        }
-                        result.map_err(|e| format!("write: {e}"))?;
-                    }
+                    Ok(Out::Msg(bytes)) => pending = Some(PendingWrite::new(bytes)),
+                    Ok(Out::Video(bytes)) => pending = Some(PendingWrite::video(bytes, (self.clock)())),
                     Ok(Out::Clipboard(text)) => {
                         if clipboard {
-                            for part in ServerMsg::clipboard(&text) {
-                                proto::write_all(&mut stream, &part.encode()).map_err(|e| format!("write: {e}"))?;
-                            }
+                            clipboard_out = ServerMsg::clipboard(&text).into_iter();
+                        }
+                    }
+                    Ok(Out::PointerLock(locked)) => {
+                        if pointer_lock {
+                            lock.told(locked);
+                            pending = Some(PendingWrite::new(ServerMsg::PointerLock { locked }.encode()));
                         }
                     }
                     Ok(Out::ClipboardTaken) => {
@@ -838,13 +984,15 @@ impl SessionCtx {
                     inject(msg);
                 }
             }
-            while let Some((ty, payload)) = read_message(&mut stream, &mut inbox, &mut buf).map_err(|e| e.to_string())? {
+            let reading = Instant::now();
+            while let Some((ty, payload)) = read_message(&mut stream, &mut inbox, &mut buf, pending.is_some()).map_err(|e| e.to_string())? {
                 let msg = ClientMsg::decode(ty, &payload).map_err(|e| e.to_string())?;
                 last_heard = Instant::now();
                 let control = match msg {
                     ClientMsg::Ping { client_ns } => {
-                        let pong = ServerMsg::Pong { client_ns, server_ns: (self.clock)() }.encode();
-                        proto::write_all(&mut stream, &pong).map_err(|e| format!("write: {e}"))?;
+                        // A pong must never split a partial message. Keep only the
+                        // newest clock sample if the link stalls across several pings.
+                        pong = Some(ServerMsg::Pong { client_ns, server_ns: (self.clock)() });
                         None
                     }
                     ClientMsg::A11yQuery { req, line } => {
@@ -863,18 +1011,24 @@ impl SessionCtx {
                         }
                         None
                     }
-                    ClientMsg::Clipboard { text } => {
-                        if !clipboard {
-                            continue;
-                        }
+                    ClientMsg::Clipboard { text } if clipboard => {
                         let whole = parts.end(text);
                         hold.sent(whole.len(), Instant::now());
                         Some(Control::Clipboard(whole))
                     }
+                    ClientMsg::Clipboard { .. } => None,
                     ClientMsg::Stats { frame, decode_us, present_us } => Some(Control::Stats { frame, decode_us, present_us }),
                     ClientMsg::Encoding { chroma, codec, preset, mbps, fps } => Some(Control::Encoding { chroma, codec, preset, mbps, fps }),
+                    ClientMsg::ReleasePointerLock if pointer_lock => {
+                        lock.told(false);
+                        Some(Control::ReleasePointerLock)
+                    }
+                    ClientMsg::ReleasePointerLock => None,
                     ClientMsg::Hello { .. } => return Err("a second hello".into()),
                     input => {
+                        if matches!(input, ClientMsg::PointerDelta { .. }) {
+                            lock.moved();
+                        }
                         if let Some(msg) = hold.hold(input) {
                             inject(msg);
                         }
@@ -884,8 +1038,112 @@ impl SessionCtx {
                 if let Some(control) = control {
                     self.send_ui(ToUi::Control { session: self.session, control });
                 }
+                if (pong.is_some() && pending.is_none()) || reading.elapsed() >= IO_TURN {
+                    break;
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use std::io::{self, ErrorKind, Write};
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            match self.writes {
+                2 => return Err(ErrorKind::WouldBlock.into()),
+                3 => return Err(ErrorKind::Interrupted.into()),
+                _ => {}
+            }
+            let n = data.len().min(7);
+            self.bytes.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.flushes == 1 { Err(ErrorKind::TimedOut.into()) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn shared_picture_keeps_each_viewers_send_time() {
+        let data = vec![0x75; (32 << 10) + 1];
+        let picture = |sent| proto::encode_video(9, true, 1, 2, sent, (0, 1, 0, 0), proto::pref::HEVC, &data);
+        let source = picture(0);
+        let storage = source.tiles()[0].as_ptr();
+        for (frame, time) in [(source.clone(), 17), (source.clone(), 29), (source, 43)] {
+            let mut packet = PendingWrite::video(frame, time);
+            let Payload::Video { picture: shared, .. } = &packet.payload else { unreachable!() };
+            assert_eq!(shared.tiles()[0].as_ptr(), storage);
+            let mut wire = Vec::new();
+            assert!(packet.resume(&mut wire, || false).unwrap());
+            assert_eq!(wire, picture(time));
+        }
+    }
+
+    #[test]
+    fn a_partial_picture_resumes_without_restamping_or_replaying_plaintext() {
+        let picture = |sent| proto::Video::join((0..2).map(|i| proto::encode_video(7, true, 1, 2, sent, (i, 2, 0, 0), proto::pref::HEVC, &[i; 5])));
+        let mut tiles = PendingWrite::video(picture(0), 28);
+        let mut bytes = Vec::new();
+        assert!(!tiles.resume(&mut bytes, || true).unwrap());
+        assert_eq!(bytes.as_slice(), picture(28).tiles()[0].as_ref());
+        assert!(tiles.resume(&mut bytes, || true).unwrap());
+        assert_eq!(bytes, picture(28));
+
+        let mut packet = PendingWrite::video(picture(0), 33);
+        let mut writer = ShortWriter::default();
+        let mut resume = |w: &mut ShortWriter, yield_now| packet.resume(w, || yield_now).unwrap();
+        assert!(!resume(&mut writer, true), "yield after a short successful write");
+        assert_eq!(writer.writes, 1);
+        assert!(!resume(&mut writer, false), "would block");
+        assert!(!resume(&mut writer, false), "interrupted");
+        assert_eq!(writer.bytes.len(), 7);
+        assert!(!resume(&mut writer, false), "TLS accepted all plaintext but flush stalled");
+        assert_eq!(writer.bytes, picture(33));
+        let writes = writer.writes;
+        assert!(resume(&mut writer, false));
+        assert_eq!((writer.writes, writer.flushes), (writes, 2));
+        assert_eq!(writer.bytes, picture(33));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// Only the viewer that aimed with the desktop's captured pointer lets it go when it
+    /// leaves: one that was only told (a background tab, someone watching a game played at the
+    /// desktop) leaves the capture alone.
+    #[test]
+    fn a_viewer_leaving_releases_only_a_capture_it_drove() {
+        let mut lock = LockSeen::default();
+        lock.moved();
+        assert!(!lock.driving(), "motion before any capture drives nothing");
+        lock.told(true);
+        assert!(!lock.driving(), "told, never moved: a watcher");
+        lock.moved();
+        assert!(lock.driving());
+        lock.told(false);
+        assert!(!lock.driving(), "the desktop let go itself");
+        lock.told(true);
+        assert!(!lock.driving(), "a new capture is driven only once moved again");
+        lock.moved();
+        lock.told(false);
+        lock.moved();
+        assert!(!lock.driving(), "motion after the release drives nothing");
     }
 }
 
@@ -976,6 +1234,18 @@ mod feed_tests {
         queued(&a, BACKLOG + 1);
         assert!(hold([&a]));
         assert!(!a.skipping());
+    }
+
+    #[test]
+    fn joining_a_live_stream_starts_at_a_decodable_picture() {
+        let feed = Feed::new(false);
+        feed.wait_for_keyframe();
+        assert!(!feed.admit(12, false));
+        assert!(feed.admit(13, true));
+        assert!(feed.admit(14, false));
+        feed.wait_for_keyframe();
+        assert!(!feed.admit(15, false));
+        assert!(feed.admit(16, true));
     }
 
     #[test]

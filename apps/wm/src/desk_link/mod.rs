@@ -1,14 +1,14 @@
-//! Desk Link: the WM's remote desktop. A viewer (apps/desklink) on the LAN sees one screen of
+//! Desk Link: the WM's remote desktop. A viewer (apps/apps/desklink) on the LAN sees one screen of
 //! this desktop as H.264 from the GPU's hardware encoder and drives it with its keyboard, mouse,
 //! wheel and gamepads, which arrive here as local devices. Off unless its settings enable it
-//! (`settings`); fleet credentials and TLS always (`server`). The picture is the WM's own frame
-//! without its cursor (`capture`); the cursor goes separately, so it never waits for video.
-//! The wire format: `libs/desk_link`, documented in apps/desklink/PROTOCOL.md.
+//! (`settings`); fleet credentials and TLS always (`server`). The cursor goes separately so
+//! it never waits for video. On MakepadOS direct scanout also includes the software cursor.
+//! The wire format: `libs/desk_link`, documented in apps/apps/desklink/PROTOCOL.md.
 
 pub mod capture;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod encode;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod inject;
 pub mod settings;
 
@@ -17,12 +17,68 @@ pub mod settings;
 pub fn note(text: &str) {
     makepad_widgets::log!("wm: {text}");
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::io::Write;
+    file_log::send(text);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod file_log {
+    use makepad_widgets::makepad_platform::thread::ThreadOptions;
+    use std::io::Write;
+    use std::sync::{mpsc, RwLock};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The UI, encoder and sessions all log. Only startup and shutdown replace
+    // the sender. A slow disk can miss file entries, never the console copy.
+    const QUEUE: usize = super::settings::MAX_FPS as usize;
+    static LOG: RwLock<Option<mpsc::SyncSender<String>>> = RwLock::new(None);
+    static MISSED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn send(text: &str) {
+        let Some(tx) = LOG.try_read().ok().and_then(|log| log.as_ref().cloned()) else { return };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        if tx.try_send(format!("{secs:.3} {text}\n")).is_err() {
+            MISSED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn start(cx: &makepad_widgets::Cx) {
+        // One second of the dump viewer's per-picture diagnostics at full rate.
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let options = ThreadOptions { name: Some("desk-link-log".into()), ..Default::default() };
+        match cx.thread_spawner().spawn_worker(options, move || write(rx)) {
+            Ok(worker) => {
+                worker.detach();
+                *LOG.write().unwrap() = Some(tx);
+            }
+            Err(e) => makepad_widgets::log!("wm: cannot start desk link file log: {e}"),
+        }
+    }
+
+    pub(super) fn stop() {
+        *LOG.write().unwrap() = None;
+    }
+
+    fn write(rx: mpsc::Receiver<String>) {
         let path = crate::theme::makepad_home().join("wm/desk-link.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-            let _ = writeln!(f, "{secs:.3} {text}");
+        let mut failed = false;
+        while let Ok(mut lines) = rx.recv() {
+            for line in rx.try_iter().take(QUEUE - 1) {
+                lines.push_str(&line);
+            }
+            let missed = MISSED.swap(0, Ordering::Relaxed);
+            if missed != 0 {
+                makepad_widgets::log!("wm: desk link file log behind, {missed} entries on console only");
+            }
+            let result = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+                .and_then(|mut file| file.write_all(lines.as_bytes()));
+            if let Err(e) = result {
+                if !failed {
+                    makepad_widgets::log!("wm: cannot write desk link file log: {e}");
+                }
+                failed = true;
+            } else {
+                failed = false;
+            }
         }
     }
 }
@@ -79,6 +135,10 @@ impl DeskLink {
     pub fn take_viewer_window(&mut self) -> Option<ViewerWindow> {
         None
     }
+    pub fn pointer_lock_changed(&mut self, _locked: bool) {}
+    pub fn take_pointer_release(&mut self) -> bool {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,16 +146,129 @@ mod native {
     use crate::wayland_host;
     use super::capture::{CaptureState, Want};
     use makepad_desk_link::server::{self, Control, Feed, Geometry, Input, Out, Server, ServerConfig, ToUi};
-    use super::settings::DeskLinkSettings;
+    use super::settings::{DeskLinkSettings, Split, DEFAULT_FPS};
+    use crate::display_output::{self, DisplayOutputMode};
     use makepad_desk_link::{self as proto, ScreenInfo, ServerMsg};
-    use super::encode::{EncodeStats, Encoder, Job, Subscribers, TilePlan};
+    use super::encode::{hold_capture, EncodeStats, Encoder, Job, Subscribers, TilePlan};
+    #[cfg(makepad_os)]
+    use makepad_widgets::makepad_platform::video_file::SurfaceKind;
     use makepad_widgets::makepad_platform::video_file::{GpuCompletion, SurfaceFormat, SurfaceHandle};
-    use makepad_widgets::makepad_platform::video_file::{StreamVideoCodec, VideoStreamEncoder};
+    use makepad_widgets::makepad_platform::video_file::{EncoderCaps, StreamVideoCodec, VideoStreamEncoder};
     use makepad_desk_link::rate::effort;
+    use makepad_hal::direct::LinuxDisplaySnapshot;
     use makepad_widgets::*;
+    use std::cell::OnceCell;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(makepad_os)]
+    use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+
+    #[cfg(makepad_os)]
+    extern "C" {
+        fn mkp_input_inject(event_type: u16, code: u16, value: i32);
+    }
+
+    /// The desktop pixel of `extent` at a desktop-normalised coordinate (0..=65535 over it):
+    /// the one the viewer pointed at, for every desktop up to the virtual display's largest.
+    #[cfg(any(makepad_os, test))]
+    fn pointer_px(at: u16, extent: u32) -> i32 {
+        let extent = u64::from(extent.max(1));
+        ((u64::from(at) * extent + 32767) / 65535).min(extent - 1) as i32
+    }
+
+    #[cfg(makepad_os)]
+    struct MakepadOsInput {
+        /// Width << 32 | height, one word: a move during a resize maps by one size or the other.
+        desktop_px: Arc<AtomicU64>,
+        /// The desktop's dpi factor (`f64` bits): its relative pointer counts device pixels.
+        desktop_dpi: Arc<AtomicU64>,
+        wheel: [i32; 2],
+        /// Captured motion below a pixel, carried to the next.
+        motion: (f64, f64),
+    }
+
+    #[cfg(makepad_os)]
+    impl Input for MakepadOsInput {
+        fn pointer(&mut self, x: u16, y: u16) {
+            let desktop = self.desktop_px.load(Ordering::Relaxed);
+            let (px, py) = (pointer_px(x, (desktop >> 32) as u32), pointer_px(y, desktop as u32));
+            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            unsafe {
+                mkp_input_inject(3, 0, px); // EV_ABS, ABS_X
+                mkp_input_inject(3, 1, py); // EV_ABS, ABS_Y
+                mkp_input_inject(0, 0, 0);  // EV_SYN, SYN_REPORT
+            }
+        }
+
+        fn pointer_delta(&mut self, dx: i32, dy: i32) {
+            let dpi = f64::from_bits(self.desktop_dpi.load(Ordering::Relaxed));
+            let (px, py) = proto::pointer_delta_counts(&mut self.motion, dx, dy, dpi);
+            if px == 0 && py == 0 {
+                return;
+            }
+            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            unsafe {
+                if px != 0 {
+                    mkp_input_inject(2, 0, px); // EV_REL, REL_X
+                }
+                if py != 0 {
+                    mkp_input_inject(2, 1, py); // EV_REL, REL_Y
+                }
+                mkp_input_inject(0, 0, 0);
+            }
+        }
+
+        fn button(&mut self, down: bool, b: u8) {
+            let code = 0x110u16
+                + match b {
+                    proto::button::LEFT => 0,
+                    proto::button::RIGHT => 1,
+                    proto::button::MIDDLE => 2,
+                    _ => return,
+                };
+            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            unsafe {
+                mkp_input_inject(1, code, i32::from(down)); // EV_KEY
+                mkp_input_inject(0, 0, 0);
+            }
+        }
+
+        fn scroll(&mut self, dx: i32, dy: i32) {
+            self.wheel[0] += dx;
+            self.wheel[1] += dy;
+            let nx = self.wheel[0] / 120;
+            let ny = self.wheel[1] / 120;
+            self.wheel[0] -= nx * 120;
+            self.wheel[1] -= ny * 120;
+            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            unsafe {
+                if nx != 0 {
+                    mkp_input_inject(2, 6, nx); // EV_REL, REL_HWHEEL
+                }
+                if ny != 0 {
+                    mkp_input_inject(2, 8, ny); // EV_REL, REL_WHEEL
+                }
+                if nx != 0 || ny != 0 {
+                    mkp_input_inject(0, 0, 0);
+                }
+            }
+        }
+
+        fn key(&mut self, down: bool, keycode: u32) {
+            let Some(code) = crate::wayland_view::evdev_of(makepad_widgets::KeyCode::from_index(keycode)) else {
+                return;
+            };
+            // SAFETY: host C-ABI symbol registered by `jit_host` on `cfg(makepad_os)`.
+            unsafe {
+                mkp_input_inject(1, code, i32::from(down)); // EV_KEY
+                mkp_input_inject(0, 0, 0);
+            }
+        }
+
+        fn gamepad(&mut self, _slot: u8, _state: &proto::GamepadState) {}
+        fn gamepad_gone(&mut self, _slot: u8) {}
+    }
 
     /// How long the desktop holds still before its picture is sent again near lossless (s).
     const REFINE_AFTER: f64 = 0.12;
@@ -175,10 +348,49 @@ mod native {
     }
 
 
+    fn choose_hevc(preferred: u8, enabled: bool, viewers_hevc: bool, encoder_hevc: impl FnOnce() -> bool) -> (bool, Option<&'static str>) {
+        if preferred == proto::pref::H264 {
+            (false, None)
+        } else if !enabled {
+            (false, Some("H.264: the desktop's settings say codec = h264"))
+        } else if !viewers_hevc {
+            (false, Some("H.264: a viewer's decoder takes no H.265"))
+        } else if !encoder_hevc() {
+            (false, Some("H.264: this GPU's encoder has no H.265"))
+        } else {
+            (true, None)
+        }
+    }
+
+    /// Queried on demand for the current GPU. Cache unsupported modes too.
+    #[derive(Default)]
+    struct EncoderLimits {
+        caps: OnceCell<EncoderCaps>,
+        h264: [OnceCell<Option<[u32; 2]>>; 2],
+        hevc: [OnceCell<Option<[u32; 2]>>; 2],
+    }
+
+    impl EncoderLimits {
+        fn caps(&self) -> EncoderCaps {
+            *self.caps.get_or_init(VideoStreamEncoder::caps)
+        }
+
+        fn max_size(&self, codec: StreamVideoCodec, full_chroma: bool) -> Option<[u32; 2]> {
+            let sizes = match codec {
+                StreamVideoCodec::H264 => &self.h264,
+                StreamVideoCodec::Hevc => &self.hevc,
+                _ => return None,
+            };
+            *sizes[full_chroma as usize].get_or_init(|| VideoStreamEncoder::max_size(codec, full_chroma))
+        }
+    }
+
     #[derive(Default)]
     pub struct DeskLink {
         settings: Option<DeskLinkSettings>,
         server: Option<Server>,
+        geometry: Option<Geometry>,
+        limits: EncoderLimits,
         signal: SignalToUI,
         viewers: Vec<Viewer>,
         subscribers: Subscribers,
@@ -196,7 +408,7 @@ mod native {
         session_seq: u32,
         /// The dump viewer (the settings' `dump`): it leaves when its file is written.
         dump_gone: Option<Arc<AtomicBool>>,
-        /// A held-back picture is due: the frame clock that draws it.
+        /// Frame clock for a held-back picture or a direct scanout cursor update.
         owed_next: NextFrame,
         /// Fires when the desktop held still after its last picture: the refinement.
         refine_timer: Timer,
@@ -227,6 +439,16 @@ mod native {
         /// The adaptive stream rate (`rate`), and the `Rate` last told the viewers.
         rate: makepad_desk_link::rate::RateControl,
         told_rate: Option<ServerMsg>,
+        #[cfg(makepad_os)]
+        desktop_px_shared: Option<Arc<AtomicU64>>,
+        #[cfg(makepad_os)]
+        desktop_dpi_shared: Option<Arc<AtomicU64>>,
+        /// The desktop holds its pointer captured (a hosted app's pointer lock): viewers that
+        /// share pointer capture are told, and drive it with relative motion.
+        pointer_locked: bool,
+        /// A viewer let go of the captured pointer (`Control::ReleasePointerLock`): the WM ends
+        /// the capture (`take_pointer_release`).
+        release_pointer: bool,
     }
 
     impl DeskLink {
@@ -266,12 +488,35 @@ mod native {
             }
             let was = self.viewer_window.map(|w| w.scale);
             super::note(&format!(
-                "desk link: the desktop follows {} ({}): {width}x{height} at {:.2}x{}",
+                "desk link: {} ({}) requests desktop geometry {width}x{height} at {:.2}x{}",
                 v.name, v.peer, scale as f64 / 100.0,
                 match was { Some(s) if s != window.scale => format!(" (scale was {:.2}x)", s as f64 / 100.0), _ => String::new() }
             ));
             self.viewer_window = Some(window);
             Some(window)
+        }
+
+        /// The desktop captured its pointer (a hosted app's pointer lock) or let it go: every
+        /// viewer that shares pointer capture is told now, and one that connects while it is
+        /// captured right after its Welcome.
+        pub fn pointer_lock_changed(&mut self, locked: bool) {
+            if self.pointer_locked == locked {
+                return;
+            }
+            self.pointer_locked = locked;
+            self.release_pointer &= locked;
+            if self.viewers.iter().any(|v| v.session != 0) {
+                super::note(&format!("desk link: the pointer is {}", if locked { "captured" } else { "free again" }));
+            }
+            for v in &self.viewers {
+                let _ = v.out.send(Out::PointerLock(locked));
+            }
+        }
+
+        /// Whether a viewer let go of the captured pointer since the last call: the WM ends the
+        /// capture (its window lost the focus, it changed tab, or it left while aiming).
+        pub fn take_pointer_release(&mut self) -> bool {
+            std::mem::take(&mut self.release_pointer)
         }
 
         pub fn disconnect(&mut self, session: u32) {
@@ -298,22 +543,45 @@ mod native {
             }
         }
 
+        fn local_hostname() -> String {
+            for path in ["/etc/hostname", "/etc/fleet/hostname", "/secrets/fleet/hostname"] {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+            String::new()
+        }
+
         /// One try at the server (the settings enabled it): at the start, and again every
         /// `LAN_RETRY` while a later try can work (the LAN address not up yet at a boot, the
         /// port still held, no fleet identity yet), as the hub does for its address.
         fn try_server(&mut self, cx: &mut Cx, settings: &DeskLinkSettings) {
             let signal = self.signal.clone();
-            let host = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
+            #[cfg(makepad_os)]
+            let desktop_px_shared = self
+                .desktop_px_shared
+                .get_or_insert_with(|| Arc::new(AtomicU64::new(1920 << 32 | 1080)))
+                .clone();
+            #[cfg(makepad_os)]
+            let desktop_dpi_shared = self.desktop_dpi_shared.get_or_insert_with(|| Arc::new(AtomicU64::new(1f64.to_bits()))).clone();
+            let host = Self::local_hostname();
             let started = settings.listen_addr().map_err(|why| server::StartError { retry: false, why }).and_then(|addr| {
                 Server::start(ServerConfig {
                     addr,
                     tls_name: format!("makepad desk link {host}"),
-                    desktop_caps: proto::desktop_caps::CLIPBOARD,
+                    // a desktop that injects input can hand a hosted app's captured pointer to
+                    // its viewer
+                    desktop_caps: proto::desktop_caps::CLIPBOARD | if cfg!(any(target_os = "linux", makepad_os)) { proto::desktop_caps::POINTER_LOCK } else { 0 },
                     log: Arc::new(|t: &str| super::note(t)),
                     clock: makepad_hal::clock_ns,
-                    input: Arc::new(|| -> Result<Box<dyn Input>, String> {
-                        #[cfg(target_os = "linux")]
+                    input: Arc::new(move || -> Result<Box<dyn Input>, String> {
+                        #[cfg(all(target_os = "linux", not(makepad_os)))]
                         return super::inject::Injector::new().map(|i| Box::new(i) as Box<dyn Input>).map_err(|e| format!("input unavailable on this host: /dev/uinput: {e} (it needs the uinput permission: group input, mode 0660)"));
+                        #[cfg(makepad_os)]
+                        return Ok(Box::new(MakepadOsInput { desktop_px: desktop_px_shared.clone(), desktop_dpi: desktop_dpi_shared.clone(), wheel: [0; 2], motion: (0.0, 0.0) }));
                         #[cfg(not(target_os = "linux"))]
                         return Err("input unavailable on this host: no input injection on this desktop".into());
                     }),
@@ -324,6 +592,7 @@ mod native {
                     let waited = self.server_waiting;
                     self.server_waiting = false;
                     super::note(&format!("desk link listens on {} as {}{}", server.addr, server.name, if waited { " (after waiting)" } else { "" }));
+                    self.geometry = None;
                     self.server = Some(server);
                 }
                 Err(e) if e.retry => {
@@ -338,13 +607,16 @@ mod native {
 
         fn start(&mut self, cx: &mut Cx) {
             let settings = DeskLinkSettings::load();
+            if settings.enabled || settings.dump.is_some() {
+                super::file_log::start(cx);
+            }
             if settings.enabled {
                 self.try_server(cx, &settings);
             } else {
                 super::note(&format!("desk link is off ({})", DeskLinkSettings::path().display()));
             }
-            self.fps = settings.fps.max(1);
-            cx.global::<CaptureState>().interval = 1.0 / self.fps as f64;
+            self.fps = settings.fps.unwrap_or(DEFAULT_FPS);
+            cx.global::<CaptureState>().pace(self.fps, None);
             cx.global::<CaptureState>().signal = Some(self.signal.clone());
             let dump = settings.dump.clone();
             self.settings = Some(settings);
@@ -375,7 +647,9 @@ mod native {
                 while let Ok(out) = rx.recv() {
                     if let Out::Video(bytes) = out {
                         let mut inbox = proto::Inbox::default();
-                        inbox.feed(&bytes);
+                        for tile in bytes.tiles() {
+                            inbox.feed(tile);
+                        }
                         while let Ok(Some((ty, payload))) = inbox.next() {
                             let Ok(ServerMsg::Video { data, frame, key, built_ns, encoded_ns, stream, parts, .. }) = ServerMsg::decode(ty, &payload) else { continue };
                             let s = stream as usize;
@@ -417,71 +691,40 @@ mod native {
 
         /// The screens viewers may pick, in desktop pixels, and the default one.
         fn screens(&self, cx: &mut Cx) -> (Vec<ScreenInfo>, usize) {
-            let st = cx.global::<CaptureState>();
-            let desktop = st.desktop_px;
-            let mut out = Vec::new();
-            #[cfg(target_os = "linux")]
-            let primary = {
-                let mut primary = 0;
-                // The desktop's screens: a mirror is one screen, however many monitors show it.
-                let snapshot = cx.linux_display_snapshot();
-                for s in snapshot.screens.iter().filter(|s| s.width > 0 && s.height > 0) {
-                    if s.primary {
-                        primary = out.len();
-                    }
-                    out.push(ScreenInfo { name: s.name.clone(), x: s.x, y: s.y, width: s.width, height: s.height });
-                }
-                primary
-            };
-            #[cfg(not(target_os = "linux"))]
-            let primary = 0;
+            let desktop = cx.global::<CaptureState>().desktop_px;
+            self.screens_in(&display_output::inventory(cx), desktop)
+        }
+
+        /// The desktop's screens (a mirror is one screen, however many monitors show it), or the
+        /// whole desktop where no inventory names any.
+        fn screens_in(&self, inventory: &LinuxDisplaySnapshot, desktop: [u32; 2]) -> (Vec<ScreenInfo>, usize) {
+            let shown = || inventory.screens.iter().filter(|s| s.width > 0 && s.height > 0);
+            let primary = shown().enumerate().filter(|(_, s)| s.primary).last().map_or(0, |(i, _)| i);
+            let mut out: Vec<ScreenInfo> = shown().map(|s| ScreenInfo { name: s.name.clone(), x: s.x, y: s.y, width: s.width, height: s.height }).collect();
             if out.is_empty() {
                 out.push(ScreenInfo { name: "desktop".into(), x: 0, y: 0, width: desktop[0], height: desktop[1] });
             }
-            let wanted = self.settings.as_ref().map(|s| s.screen.clone()).unwrap_or_default();
+            let wanted = self.settings.as_ref().map(|s| s.screen.as_str()).unwrap_or_default();
             let default = out.iter().position(|s| s.name == wanted).unwrap_or(primary);
             (out, default)
         }
 
-        /// The pictures a second to stream: the settings' cap, the streamed screen's refresh and
-        /// every watching viewer's display refresh, whichever is lowest (an unknown refresh does
-        /// not count).
-        fn stream_fps(&self, cx: &mut Cx) -> u32 {
-            let mut fps = self.settings.as_ref().map_or(120, |s| s.fps).max(1);
-            let (screens, _) = self.screens(cx);
-            #[cfg(target_os = "linux")]
-            if let Some(s) = screens.get(self.screen) {
-                // A screen runs at the rate of the monitor it is optimised for.
-                let snapshot = cx.linux_display_snapshot();
-                let output = snapshot.screens.iter().find(|screen| screen.name == s.name).and_then(|screen| snapshot.output(&screen.optimise_for));
-                if let Some(o) = output.filter(|o| o.refresh_hz >= 1.0) {
-                    fps = fps.min(o.refresh_hz.round() as u32);
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = screens;
-            for v in self.viewers.iter().filter(|v| v.refresh_hz > 0 && !v.feed.paused.load(Ordering::Acquire)) {
-                fps = fps.min(v.refresh_hz as u32);
-            }
-            // the deciding viewer's own cap (0: its display)
-            let wanted = self.prefs().fps;
-            if wanted > 0 {
-                fps = fps.min(wanted as u32);
-            }
-            fps.max(1)
+        /// The streamed screen: the chosen one, or the first while the desktop does not have it
+        /// (a second monitor was watched and the virtual display became the desktop).
+        fn streamed<'a>(&self, screens: &'a [ScreenInfo]) -> Option<(usize, &'a ScreenInfo)> {
+            screens.get(self.screen).map(|s| (self.screen, s)).or(screens.first().map(|s| (0, s)))
         }
 
-        /// The streamed screen's refresh (Hz), when the displays say it.
-        fn screen_refresh(&self, cx: &mut Cx) -> Option<f64> {
-            let (screens, _) = self.screens(cx);
-            #[cfg(target_os = "linux")]
-            if let Some(s) = screens.get(self.screen) {
-                let snapshot = cx.linux_display_snapshot();
-                let screen = snapshot.screens.iter().find(|screen| screen.name == s.name);
-                return screen.and_then(|screen| snapshot.output(&screen.optimise_for)).filter(|o| o.refresh_hz >= 1.0).map(|o| o.refresh_hz);
-            }
-            let _ = screens;
-            None
+        /// The pictures a second to stream: the settings' cap (`DeskLinkSettings::fps_cap`), the
+        /// streamed screen's refresh, every watching viewer's display refresh and the deciding
+        /// viewer's own cap (0: its display), whichever is lowest (an unknown refresh does not
+        /// count).
+        fn stream_fps(&self, output: Option<&DisplayOutputMode>) -> u32 {
+            let asked = self.prefs().fps as u32;
+            let screen = output.and_then(DisplayOutputMode::refresh).map(|hz| hz.round() as u32);
+            let viewers = self.viewers.iter().filter(|v| !v.feed.paused.load(Ordering::Acquire)).map(|v| v.refresh_hz as u32);
+            let cap = self.settings.as_ref().map_or(DEFAULT_FPS, |s| s.fps_cap(asked));
+            viewers.chain([asked]).filter(|hz| *hz > 0).chain(screen).fold(cap, u32::min).max(1)
         }
 
         fn stream_size_of(s: &ScreenInfo) -> [u32; 2] {
@@ -505,6 +748,8 @@ mod native {
                 (false, "4:2:0: the viewer asks for it")
             } else if !self.settings.as_ref().is_some_and(|s| s.full_chroma) {
                 (false, "4:2:0: the desktop's settings say chroma = 420")
+            } else if !self.limits.caps().full_chroma {
+                (false, "4:2:0: this encoder takes no 4:4:4")
             } else if !watching().all(|v| v.full_chroma) {
                 (false, "4:2:0: a viewer's decoder takes no 4:4:4")
             } else if self.lost_full_chroma.contains(&size) {
@@ -530,20 +775,9 @@ mod native {
             let watching = || self.viewers.iter().filter(|v| !v.feed.paused.load(Ordering::Acquire));
             let (can_444, no_444) = self.can_444(size, &p);
             let mut why: Vec<String> = Vec::new();
-            let hevc = if p.codec == pref::H264 {
-                false
-            } else if !self.settings.as_ref().is_some_and(|s| s.hevc) {
-                why.push("H.264: the desktop's settings say codec = h264".into());
-                false
-            } else if !watching().all(|v| v.hevc) {
-                why.push("H.264: a viewer's decoder takes no H.265".into());
-                false
-            } else if VideoStreamEncoder::max_size(StreamVideoCodec::Hevc, can_444).is_none() {
-                why.push("H.264: this GPU's encoder has no H.265".into());
-                false
-            } else {
-                true
-            };
+            let (hevc, reason) = choose_hevc(p.codec, self.settings.as_ref().is_some_and(|s| s.hevc),
+                watching().all(|v| v.hevc), || self.limits.max_size(StreamVideoCodec::Hevc, can_444).is_some());
+            if let Some(reason) = reason { why.push(reason.into()); }
             if p.chroma != pref::HALF && !can_444 {
                 why.push(no_444.into());
             }
@@ -596,7 +830,7 @@ mod native {
             // before the first capture: the screen the viewers watch, at its stream size
             let want = cx.global::<CaptureState>().want;
             let (screens, _) = self.screens(cx);
-            let screen = screens.get(self.screen).map(Self::stream_size_of).unwrap_or([0, 0]);
+            let screen = self.streamed(&screens).map_or([0, 0], |(_, s)| Self::stream_size_of(s));
             let size = want.map_or(screen, |w| w.stream);
             let choice = self.choice(size);
             let (full_chroma, hevc, sharp, streams) = want.map_or((choice.full_chroma, choice.hevc, choice.sharp, 1), |w| (w.full_chroma, w.hevc, w.sharp, w.plan.tiles()));
@@ -654,6 +888,7 @@ mod native {
             let (encoded, refined, enc_max) = (e.pictures.swap(0, Ordering::Relaxed), e.refined.swap(0, Ordering::Relaxed), e.encode_us_max.swap(0, Ordering::Relaxed));
             let (tile_us, tile_pictures) = (e.tile_us_sum.swap(0, Ordering::Relaxed), e.tile_pictures.swap(0, Ordering::Relaxed));
             let tile_ms = if tile_pictures == 0 { 0.0 } else { tile_us as f64 / tile_pictures as f64 / 1000.0 };
+            let scanout = e.take_scanout_line();
             let (sent, bytes, write_max) = match &self.server {
                 Some(s) => (s.sent.pictures.swap(0, Ordering::Relaxed), s.sent.bytes.swap(0, Ordering::Relaxed), s.sent.write_us_max.swap(0, Ordering::Relaxed)),
                 None => (0, 0, 0),
@@ -718,7 +953,7 @@ mod native {
                 return;
             }
             super::note(&format!(
-                "desk link 1s: frames {} · captured {} (held {held}, behind {behind}, encoder {held_encoder}) · congested {congested_ms:.0} ms · encoded {encoded} (refined {refined}, max {:.1} ms, tile {tile_ms:.1} ms) · sent {sent} ({:.0} Mbit/s, write max {:.1} ms) · backlog {backlog} · rate {} · {rate}{viewer}",
+                "desk link 1s: frames {} · captured {} (held {held}, behind {behind}, encoder {held_encoder}) · congested {congested_ms:.0} ms · encoded {encoded} (refined {refined}, max {:.1} ms, tile {tile_ms:.1} ms) · sent {sent} ({:.0} Mbit/s, write max {:.1} ms) · backlog {backlog} · rate {} · {rate}{viewer}{scanout}",
                 std::mem::take(&mut self.tl_frames),
                 std::mem::take(&mut self.tl_captured),
                 enc_max as f64 / 1000.0,
@@ -728,63 +963,118 @@ mod native {
             ));
         }
 
-        fn update_capture(&mut self, cx: &mut Cx) {
+        /// A changed capture requests its own key frame when it starts.
+        fn update_capture(&mut self, cx: &mut Cx) -> bool {
             let watching = self.watching();
             if watching && self.timeline.is_empty() {
                 self.timeline = cx.start_interval(1.0);
+                // the session's first line is its own: nothing the last one did after its last line
+                self.encode_stats.reset();
+                if let Some(server) = &self.server {
+                    for n in [&server.sent.pictures, &server.sent.bytes, &server.sent.write_us_max] {
+                        n.store(0, Ordering::Relaxed);
+                    }
+                }
+                let st = cx.global::<CaptureState>();
+                (st.held, st.held_behind, st.held_encoder) = (0, 0, 0);
+                (self.tl_frames, self.tl_captured, self.tl_congested_s, self.tl_idle) = (0, 0, 0.0, false);
             } else if !watching && !self.timeline.is_empty() {
                 cx.stop_timer(self.timeline);
                 self.timeline = Timer::default();
             }
-            let fps = self.stream_fps(cx);
+            let inventory = display_output::inventory(cx);
+            let desktop = cx.global::<CaptureState>().desktop_px;
+            let (screens, _) = self.screens_in(&inventory, desktop);
+            let Some((index, screen)) = self.streamed(&screens) else { return false };
+            let geometry = Geometry { desktop, screen: [screen.x, screen.y, screen.width, screen.height] };
+            if self.geometry != Some(geometry) {
+                self.geometry = Some(geometry);
+                if let Some(server) = &self.server {
+                    *server.geometry.lock().unwrap() = geometry;
+                }
+                #[cfg(makepad_os)]
+                {
+                    // The host's surface limit can follow the current scanout.
+                    self.limits = EncoderLimits::default();
+                    if let Some(shared) = &self.desktop_px_shared {
+                        if desktop[0] > 0 && desktop[1] > 0 {
+                            shared.store(u64::from(desktop[0]) << 32 | u64::from(desktop[1]), Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            #[cfg(makepad_os)]
+            if let Some(shared) = &self.desktop_dpi_shared {
+                let dpi = cx.global::<CaptureState>().dpi;
+                if dpi > 0.0 {
+                    shared.store(dpi.to_bits(), Ordering::Relaxed);
+                }
+            }
+            let output = DisplayOutputMode::of_screen(&inventory, &screen.name);
+            let fps = self.stream_fps(output.as_ref());
             if fps != self.fps {
-                super::note(&format!("desk link: {fps} pictures a second (was {})", self.fps));
+                super::note(&format!("desk link: {fps} pictures a second (was {}){}", self.fps, output.as_ref().map_or(String::new(), |o| format!(" of {o}"))));
                 self.fps = fps;
-                cx.global::<CaptureState>().interval = 1.0 / fps as f64;
                 self.tell_rate(cx);
             }
-            let refresh = self.screen_refresh(cx).unwrap_or(fps as f64);
-            cx.global::<CaptureState>().every = ((refresh / fps as f64).round() as u32).max(1);
-            let (screens, _) = self.screens(cx);
-            let screen = screens.get(self.screen).or(screens.first()).cloned();
-            let want = match (self.watching(), screen.filter(|s| s.width >= 16 && s.height >= 16)) {
-                (true, Some(s)) => {
-                    let stream = Self::stream_size_of(&s);
-                    let c = self.choice(stream);
-                    let codec = if c.hevc { StreamVideoCodec::Hevc } else { StreamVideoCodec::H264 };
-                    let max = VideoStreamEncoder::max_size(codec, c.full_chroma);
-                    let split = self.settings.as_ref().map_or(super::settings::Split::Tiles, |s| s.split);
-                    let auto = TilePlan::new(stream, fps, split == super::settings::Split::Tiles, VideoStreamEncoder::caps().engines, max, c.hevc, c.spread, self.rate.decode_bands(stream).0);
-                    // a `tiles = CxR` setting, never fewer than the encoder's size needs
-                    let plan = match self.settings.as_ref().and_then(|s| s.tiles).filter(|_| split == super::settings::Split::Tiles) {
-                        Some((cols, r)) => TilePlan { cols: cols.max(TilePlan::new(stream, fps, false, 1, max, c.hevc, false, 1).cols), rows: r },
-                        None => auto,
-                    };
-                    Some(Want { screen_px: [s.x, s.y, s.width, s.height], stream, full_chroma: c.full_chroma, plan, hevc: c.hevc, sharp: c.sharp })
-                }
-                _ => None,
-            };
-            if let (Some(server), Some(s)) = (&self.server, screens.get(self.screen)) {
-                let desktop = cx.global::<CaptureState>().desktop_px;
-                *server.geometry.lock().unwrap() = Geometry { desktop, screen: [s.x, s.y, s.width, s.height] };
+            cx.global::<CaptureState>().pace(fps, output.as_ref().and_then(DisplayOutputMode::refresh));
+            let want = (watching && screen.width >= 16 && screen.height >= 16).then(|| {
+                let stream = Self::stream_size_of(screen);
+                let c = self.choice(stream);
+                let codec = if c.hevc { StreamVideoCodec::Hevc } else { StreamVideoCodec::H264 };
+                let plan = self.plan(stream, &c, self.limits.caps(), self.limits.max_size(codec, c.full_chroma), cfg!(makepad_os));
+                Want { screen_px: geometry.screen, stream, full_chroma: c.full_chroma, plan, hevc: c.hevc, sharp: c.sharp }
+            });
+            #[cfg(any(makepad_os, test))]
+            {
+                cx.global::<CaptureState>().want_desktop = screens.iter().fold([0, 0], |[w, h], s| [w.max(s.x + s.width), h.max(s.y + s.height)]);
             }
-            let st = cx.global::<CaptureState>();
-            if st.want == want {
-                return;
+            let changed = self.retarget(cx, index, want);
+            if changed {
+                super::note(&format!("desk link capture: {want:?}{}", output.map_or(String::new(), |o| format!(" of {o}"))));
+                self.tell_rate(cx);
+            }
+            changed
+        }
+
+        fn split(&self) -> Split {
+            self.settings.as_ref().map_or(Split::Tiles, |s| s.split)
+        }
+
+        /// How a `stream` picture is cut for the encoder, which takes at most `max` in one stream.
+        /// A direct scanout is read in place, whole, at its own size: `max` is then the scanout
+        /// the encoder last saw, and while a virtual display grows it is still the old one.
+        fn plan(&self, stream: [u32; 2], c: &Choice, caps: EncoderCaps, max: Option<[u32; 2]>, scanout: bool) -> TilePlan {
+            if scanout {
+                return TilePlan::WHOLE;
+            }
+            let allow_tiles = caps.tiles && self.split() == Split::Tiles;
+            // a `tiles = CxR` setting, never fewer than the encoder's size needs
+            match self.settings.as_ref().and_then(|s| s.tiles).filter(|_| allow_tiles) {
+                Some((cols, rows)) => TilePlan { cols: cols.max(TilePlan::new(stream, self.fps, false, 1, max, c.hevc, false, 1).cols), rows },
+                None => TilePlan::new(stream, self.fps, allow_tiles, caps.engines, max, c.hevc, c.spread, self.rate.decode_bands(stream).0),
+            }
+        }
+
+        /// The capture takes `want`, of screen `index`, from now on; false when it already does.
+        /// Pictures of another size are another stream: the viewers hear its size first and it
+        /// starts with a key frame, its encoder opened for that size.
+        fn retarget(&mut self, cx: &mut Cx, index: usize, want: Option<Want>) -> bool {
+            let was = cx.global::<CaptureState>().want;
+            if was == want {
+                return false;
             }
             // the same screen at another size (a desktop that follows its viewer): the viewers
             // map their input and place the picture by it
-            if let (Some(old), Some(new)) = (st.want, want) {
+            if let (Some(old), Some(new)) = (was, want) {
                 if old.stream != new.stream {
-                    let screen = self.screen as u32;
-                    self.send_all(&ServerMsg::Stream { screen, stream: new.stream });
+                    self.send_all(&ServerMsg::Stream { screen: index as u32, stream: new.stream });
                 }
             }
-            let st = cx.global::<CaptureState>();
-            super::note(&format!("desk link capture: {want:?}"));
             // another size or chroma: another picture texture (the registered one goes)
-            let changed_size = st.want.map(|w| (w.stream, w.full_chroma, w.plan)) != want.map(|w| (w.stream, w.full_chroma, w.plan));
-            st.want = want;
+            let shape = |w: Want| (w.stream, w.full_chroma, w.plan);
+            let changed_size = was.map(shape) != want.map(shape);
+            cx.global::<CaptureState>().want = want;
             if want.is_none() && !self.watching() || changed_size {
                 // nobody watches (or another size): the picture texture and its memory go
                 self.release_picture();
@@ -793,10 +1083,11 @@ mod native {
                 *cx.global::<CaptureState>() = st;
             }
             if want.is_some() {
-                self.keyframe();
+                self.request_keyframe(cx);
+            } else {
+                cx.redraw_all();
             }
-            self.tell_rate(cx);
-            cx.redraw_all();
+            true
         }
 
         /// The picture textures' surfaces go (the pictures queued before keep theirs until they
@@ -807,6 +1098,7 @@ mod native {
 
         /// The picture texture as the encoder's surface (a `size` picture), exported once per
         /// texture. None until the texture is exported.
+        #[cfg(not(makepad_os))]
         fn picture_handle(&mut self, cx: &mut Cx, texture: &Texture, size: [u32; 2]) -> Option<SurfaceHandle> {
             if let Some((handle, _)) = self.pictures.iter().find(|(h, t)| t == texture && h.size == size) {
                 return Some(handle.clone());
@@ -830,11 +1122,21 @@ mod native {
                 let Some(held) = st.painted.take() else { return };
                 (st.want, st.picture(), held)
             };
-            let (Some(want), Some(texture)) = (want, texture) else { return };
-            let Some(surface) = self.picture_handle(cx, &texture, want.stream) else {
-                // not exported yet: draw again next frame, the picture follows
-                self.export_next = cx.new_next_frame();
-                return;
+            #[cfg(makepad_os)]
+            let (want, surface) = {
+                let _ = texture;
+                let Some(want) = want else { return };
+                (want, SurfaceHandle::new(0, SurfaceKind::DirectScanout, want.stream, SurfaceFormat::Bgra8))
+            };
+            #[cfg(not(makepad_os))]
+            let (want, surface) = {
+                let (Some(want), Some(texture)) = (want, texture) else { return };
+                let Some(surface) = self.picture_handle(cx, &texture, want.stream) else {
+                    // not exported yet: draw again next frame, the picture follows
+                    self.export_next = cx.new_next_frame();
+                    return;
+                };
+                (want, surface)
             };
             let ready = match cx.frame_completion() {
                 Ok(ready) => ready,
@@ -853,13 +1155,13 @@ mod native {
                     }
                 }
             }
-            let settings = self.settings.clone().unwrap_or_default();
             let kbps = self.stream_kbps(want.stream, want.full_chroma);
             if let Some(e) = &self.encoder {
-                e.send(Job::Picture { surface, held, size: want.stream, ready, built_ns: makepad_hal::clock_ns(), fps: self.fps, kbps, split: settings.split, full_chroma: want.full_chroma, refine: false, plan: want.plan, hevc: want.hevc, sharp: want.sharp });
+                e.send(Job::Picture { surface, held, size: want.stream, ready, built_ns: makepad_hal::clock_ns(), fps: self.fps, kbps, split: self.split(), full_chroma: want.full_chroma, refine: false, plan: want.plan, hevc: want.hevc, sharp: want.sharp });
                 self.tl_captured += 1;
             }
             // still for REFINE_AFTER s: the same picture again, near lossless
+            cx.stop_timer(self.refine_timer);
             self.refine_timer = cx.start_timeout(REFINE_AFTER);
         }
 
@@ -870,13 +1172,23 @@ mod native {
                 let st = cx.global::<CaptureState>();
                 (st.want, st.picture(), st.hold_last())
             };
-            let (Some(want), Some(texture)) = (want, texture) else { return };
-            let Some(surface) = self.pictures.iter().find(|(_, t)| *t == texture).map(|(h, _)| h.clone()) else { return };
-            let settings = self.settings.clone().unwrap_or_default();
+            #[cfg(makepad_os)]
+            let (want, surface) = {
+                let _ = texture;
+                // (resized since: its first picture starts the wait again)
+                let Some(want) = want.filter(|_| cx.global::<CaptureState>().has_scanout()) else { return };
+                (want, SurfaceHandle::new(0, SurfaceKind::DirectScanout, want.stream, SurfaceFormat::Bgra8))
+            };
+            #[cfg(not(makepad_os))]
+            let (want, surface) = {
+                let (Some(want), Some(texture)) = (want, texture) else { return };
+                let Some(surface) = self.pictures.iter().find(|(_, t)| *t == texture).map(|(h, _)| h.clone()) else { return };
+                (want, surface)
+            };
             let kbps = self.stream_kbps(want.stream, want.full_chroma);
             if let Some(e) = &self.encoder {
                 // the picture's frame finished long ago: nothing to wait for
-                e.send(Job::Picture { surface, held, size: want.stream, ready: GpuCompletion::done(), built_ns: makepad_hal::clock_ns(), fps: self.fps, kbps, split: settings.split, full_chroma: want.full_chroma, refine: true, plan: want.plan, hevc: want.hevc, sharp: want.sharp });
+                e.send(Job::Picture { surface, held, size: want.stream, ready: GpuCompletion::done(), built_ns: makepad_hal::clock_ns(), fps: self.fps, kbps, split: self.split(), full_chroma: want.full_chroma, refine: true, plan: want.plan, hevc: want.hevc, sharp: want.sharp });
             }
         }
 
@@ -891,9 +1203,27 @@ mod native {
             *self.subscribers.lock().unwrap() = self.viewers.iter().map(|v| (v.out.clone(), v.feed.clone())).collect();
         }
 
-        fn keyframe(&self) {
+        /// Job::Keyframe only changes how the next picture is encoded. Supply
+        /// that picture even if the desktop and stream configuration are still.
+        fn request_keyframe(&self, cx: &mut Cx) {
+            if cx.global::<CaptureState>().want.is_none() {
+                return;
+            }
             if let Some(e) = &self.encoder {
                 e.send(Job::Keyframe);
+            }
+            #[cfg(makepad_os)]
+            {
+                let repaint = cx.repaint_id();
+                cx.global::<CaptureState>().request_scanout_keyframe(repaint);
+            }
+            #[cfg(not(makepad_os))]
+            cx.redraw_all();
+        }
+
+        fn resync_viewers(&self, cx: &mut Cx) {
+            if server::resync_due(self.viewers.iter().map(|v| &*v.feed)) {
+                self.request_keyframe(cx);
             }
         }
 
@@ -904,25 +1234,34 @@ mod native {
                 self.sync_subscribers();
                 self.update_capture(cx);
             }
-            let Some(server) = &self.server else {
-                let congested = server::hold(self.viewers.iter().map(|v| &*v.feed));
-                if congested != self.congested {
-                    self.set_congested(cx, congested);
-                    self.update_capture(cx);
+            if let Some(server) = &self.server {
+                let messages: Vec<ToUi> = server.rx.try_iter().collect();
+                if !messages.is_empty() {
+                    self.session_messages(cx, messages);
                 }
-                return;
-            };
-            let messages: Vec<ToUi> = server.rx.try_iter().collect();
-            let note = server.input_note.lock().unwrap().clone();
+                // A viewer let go of the stream that caught up starts again at a key frame.
+                self.resync_viewers(cx);
+            }
+            let congested = hold_capture(self.viewers.iter().map(|v| &*v.feed));
+            if congested != self.congested {
+                self.set_congested(cx, congested);
+                self.update_capture(cx);
+            }
+        }
+
+        fn session_messages(&mut self, cx: &mut Cx, messages: Vec<ToUi>) {
             for m in messages {
+                let mut keyframe = false;
                 match m {
                     ToUi::Opened { session, peer, client, name, screen, paused, caps, out, feed } => {
+                        let Some(server) = &self.server else { continue };
+                        let note = server.input_note.lock().unwrap().clone();
                         let (screens, default) = self.screens(cx);
                         if self.viewers.is_empty() {
                             self.screen = if screen >= 0 && (screen as usize) < screens.len() { screen as usize } else { default };
                         }
-                        let stream = screens.get(self.screen).map(Self::stream_size_of).unwrap_or([0, 0]);
-                        super::note(&format!("desk link: {client} ({name}) from {peer} watches screen {}{}", self.screen, if paused { " (paused)" } else { "" }));
+                        let (screen, stream) = self.streamed(&screens).map_or((0, [0, 0]), |(i, s)| (i, Self::stream_size_of(s)));
+                        super::note(&format!("desk link: {client} ({name}) from {peer} watches screen {screen}{}", if paused { " (paused)" } else { "" }));
                         self.session_seq += 1;
                         // the first watching viewer starts a session: from the rate it last left
                         // with, else the start rate (not what the last session crept to)
@@ -934,36 +1273,46 @@ mod native {
                             version: proto::VERSION,
                             session,
                             screens,
-                            screen: self.screen as u32,
+                            screen: screen as u32,
                             stream,
                             input: note.is_empty(),
-                            input_note: note.clone(),
-                            server: std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_else(|_| "makepad wm".into()),
+                            input_note: note,
+                            server: {
+                                let host = Self::local_hostname();
+                                if host.is_empty() { "makepad wm".into() } else { host }
+                            },
                         };
                         let _ = out.send(Out::Msg(welcome.encode()));
                         let _ = out.send(Out::Msg(self.rate_msg(cx).encode()));
+                        if self.pointer_locked {
+                            let _ = out.send(Out::PointerLock(true));
+                        }
+                        feed.wait_for_keyframe();
                         self.viewers.push(Viewer { session, name, peer: ip, full_chroma: caps & proto::caps::FULL_CHROMA != 0, refresh_hz: 0, since: std::time::Instant::now(), out, clipboard: proto::ClipboardPeer::default(), clipboard_acks: ClipboardAcks::default(), feed, shown: None, window: None, view_only: caps & proto::caps::VIEW_ONLY != 0, hevc: caps & proto::caps::HEVC != 0, prefs: Prefs::default() });
                         self.generation = self.generation.wrapping_add(1);
                         self.sync_subscribers();
                         self.cursor = None;
-                        self.keyframe();
-                        self.update_capture(cx);
+                        keyframe = !paused;
                     }
                     ToUi::Control { session, control } => {
                         let Some(i) = self.viewers.iter().position(|v| v.session == session) else { continue };
                         match control {
                             Control::Pause => {
-                                self.viewers[i].feed.paused.store(true, Ordering::Release);
+                                let v = &self.viewers[i];
+                                if !v.feed.paused.swap(true, Ordering::AcqRel) {
+                                    self.rate.remember(&format!("{}@{}", v.name, v.peer));
+                                }
                                 self.generation = self.generation.wrapping_add(1);
                             }
                             Control::Resume => {
                                 if !self.watching() {
                                     self.rate.begin(&format!("{}@{}", self.viewers[i].name, self.viewers[i].peer));
                                 }
+                                self.viewers[i].feed.wait_for_keyframe();
                                 self.viewers[i].feed.paused.store(false, Ordering::Release);
                                 self.generation = self.generation.wrapping_add(1);
                                 self.cursor = None;
-                                self.keyframe();
+                                keyframe = true;
                             }
                             Control::SelectScreen(index) => {
                                 let (screens, _) = self.screens(cx);
@@ -971,10 +1320,10 @@ mod native {
                                     self.screen = index as usize;
                                     let stream = Self::stream_size_of(&screens[self.screen]);
                                     self.send_all(&ServerMsg::Stream { screen: index, stream });
-                                    self.keyframe();
+                                    keyframe = true;
                                 }
                             }
-                            Control::Keyframe => self.keyframe(),
+                            Control::Keyframe => keyframe = true,
                             Control::Refresh(hz) => {
                                 super::note(&format!("desk link: {} shows {hz} Hz", self.viewers[i].name));
                                 self.viewers[i].refresh_hz = hz;
@@ -1000,7 +1349,7 @@ mod native {
                                     // stream (a key frame); the size's encoder history goes,
                                     // so a forced choice starts from the top again
                                     self.rate.forget(cx.global::<CaptureState>().want.map_or([0, 0], |w| w.stream));
-                                    self.keyframe();
+                                    keyframe = true;
                                 }
                             }
                             Control::Stats { frame, decode_us, present_us } => {
@@ -1008,8 +1357,14 @@ mod native {
                                 self.viewers[i].shown = Some((behind, decode_us, present_us));
                                 continue;
                             }
+                            Control::ReleasePointerLock => {
+                                if self.pointer_locked {
+                                    super::note(&format!("desk link: {} lets go of the captured pointer", self.viewers[i].name));
+                                    self.release_pointer = true;
+                                }
+                                continue;
+                            }
                         }
-                        self.update_capture(cx);
                     }
                     ToUi::Closed { session, reason } => {
                         if let Some(i) = self.viewers.iter().position(|v| v.session == session) {
@@ -1023,20 +1378,13 @@ mod native {
                             self.generation = self.generation.wrapping_add(1);
                         }
                         self.sync_subscribers();
-                        self.update_capture(cx);
                     }
                 }
-            }
-            // a viewer let go of the stream that caught up starts again at a key frame
-            if server::resync_due(self.viewers.iter().map(|v| &*v.feed)) {
-                self.keyframe();
-            }
-            // a viewer behind on pictures stops the capture until it caught up (one behind while
-            // another keeps up is let go of the stream instead: `server::hold`)
-            let congested = server::hold(self.viewers.iter().map(|v| &*v.feed));
-            if congested != self.congested {
-                self.set_congested(cx, congested);
-                self.update_capture(cx);
+                let changed = self.update_capture(cx);
+                // Joining or resuming an existing stream also needs a fresh IDR.
+                if keyframe && !changed {
+                    self.request_keyframe(cx);
+                }
             }
         }
 
@@ -1046,7 +1394,7 @@ mod native {
                 return;
             }
             let (screens, _) = self.screens(cx);
-            let Some(s) = screens.get(self.screen) else { return };
+            let Some((_, s)) = self.streamed(&screens) else { return };
             let dpi = cx.global::<CaptureState>().dpi.max(0.1);
             let px = self.pointer * dpi;
             let nx = (px.x - s.x as f64) / s.width.max(1) as f64;
@@ -1057,6 +1405,36 @@ mod native {
             if self.cursor != Some(now) {
                 self.cursor = Some(now);
                 self.send_all(&ServerMsg::Cursor { x: now.0, y: now.1, shape: now.2, visible: now.3 });
+            }
+        }
+
+        /// The pointer moved to `abs`. A `direct` cursor is drawn into the screen's scanout
+        /// (the window pass, updated in place: its frame beat comes before the post-submit
+        /// signal, even over wallpaper), so a move over the streamed screen, or off it, changes
+        /// the picture and a scanout follows it. Anywhere else a move changes nothing a viewer
+        /// sees but the cursor message.
+        fn pointer_moved(&mut self, cx: &mut Cx, abs: Vec2d, direct: bool) {
+            let shown = |link: &Self| link.cursor.is_some_and(|(_, _, _, inside)| inside);
+            let was = shown(self);
+            self.pointer = abs;
+            self.cursor_update(cx);
+            if direct && (was || shown(self)) {
+                self.schedule_scanout(cx);
+            }
+        }
+
+        fn schedule_scanout(&mut self, cx: &mut Cx) {
+            if self.owed_next == NextFrame::default() && cx.global::<CaptureState>().want.is_some() {
+                self.owed_next = cx.new_next_frame();
+            }
+        }
+
+        #[cfg(any(makepad_os, test))]
+        fn scanout_frame(&mut self, cx: &mut Cx, next: &NextFrameEvent) {
+            if next.set.contains(&self.owed_next) {
+                self.owed_next = NextFrame::default();
+                let repaint = cx.repaint_id();
+                cx.global::<CaptureState>().request_scanout(repaint);
             }
         }
 
@@ -1075,18 +1453,36 @@ mod native {
                 Event::Signal => {
                     if self.signal.check_and_clear() {
                         self.drain(cx);
+                        #[cfg(makepad_os)]
+                        {
+                            // the desktop was drawn at another size: the stream follows it before
+                            // a picture is taken
+                            if !cx.global::<CaptureState>().at_wanted_size() {
+                                self.update_capture(cx);
+                            }
+                            let repaint = cx.repaint_id();
+                            let now = cx.seconds_since_app_start();
+                            let st = cx.global::<CaptureState>();
+                            st.capture_scanout(repaint, now);
+                            if st.owed {
+                                self.schedule_scanout(cx);
+                            }
+                        }
                         self.picture_done(cx);
                     }
                 }
                 Event::MouseMove(e) => {
-                    self.pointer = e.abs;
-                    self.cursor_update(cx);
+                    let direct = cfg!(makepad_os) && matches!(cx.os_type(), OsType::LinuxDirect);
+                    self.pointer_moved(cx, e.abs, direct);
                 }
+                #[cfg(makepad_os)]
+                Event::NextFrame(next) => self.scanout_frame(cx, next),
                 Event::MouseDown(e) => {
                     self.pointer = e.abs;
                     self.cursor_update(cx);
                 }
                 Event::GpuReset => {
+                    self.limits = EncoderLimits::default();
                     // a new GPU device: the picture texture is exported again from the new one,
                     // and the encoder opened again there (its next picture a key frame)
                     super::note("desk link: the GPU device was replaced; the stream starts again on the new one");
@@ -1110,6 +1506,7 @@ mod native {
                         let _ = v.out.send(Out::Close("the WM quits".into()));
                     }
                     self.server = None;
+                    super::file_log::stop();
                 }
                 _ => {}
             }
@@ -1127,16 +1524,20 @@ mod native {
                     self.settings = Some(settings);
                 }
             }
-            if !self.viewers.is_empty() && matches!(event, Event::Draw(_)) {
+            // frames drawn while the timeline runs (a viewer watches; a paused one does not count)
+            if !self.timeline.is_empty() && matches!(event, Event::Draw(_)) {
                 self.tl_frames += 1;
             }
             if self.timeline.is_event(event).is_some() {
+                // A missed first key frame can leave a still desktop with no more signals.
+                self.resync_viewers(cx);
                 self.timeline_line(cx);
             }
             if self.export_next.is_event(event).is_some() {
                 cx.redraw_all();
             }
-            // a desktop change that came too soon for a picture is drawn again when one is due
+            // A held texture capture needs a fresh draw once due.
+            #[cfg(not(makepad_os))]
             if self.owed_next.is_event(event).is_some() || (matches!(event, Event::Draw(_)) && cx.global::<CaptureState>().owed) {
                 let st = cx.global::<CaptureState>();
                 if st.owed && st.want.is_some() {
@@ -1160,7 +1561,314 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        use super::ClipboardAcks;
+        use super::*;
+        use super::proto::pref;
+        use crate::display_output::tests::published;
+        use makepad_hal::direct::{VirtualDisplay, VirtualPanels};
+        use std::sync::mpsc::{channel, Receiver};
+
+        /// A watching viewer of a `refresh_hz` display, and what it is sent.
+        fn viewer(session: u32, refresh_hz: u16) -> (Viewer, Receiver<Out>) {
+            let (out, sent) = channel();
+            let v = Viewer {
+                session, name: String::new(), peer: String::new(), full_chroma: true, refresh_hz,
+                since: std::time::Instant::now(), out, clipboard: Default::default(), clipboard_acks: Default::default(),
+                feed: Arc::new(Feed::new(false)), shown: None, window: None, view_only: false, hevc: true, prefs: Prefs::default(),
+            };
+            (v, sent)
+        }
+
+        fn physical(refresh_hz: f64) -> DisplayOutputMode {
+            DisplayOutputMode::Physical { connector_label: "HDMI".into(), width: 3840, height: 2160, refresh_hz }
+        }
+
+        fn virtual_display(width: u32, height: u32) -> VirtualDisplay {
+            VirtualDisplay { width, height, refresh_mhz: 120_000, panels: VirtualPanels::Mirror }
+        }
+
+        #[test]
+        fn the_stream_runs_at_the_lowest_of_screen_viewers_and_cap() {
+            let virtual_at = |refresh_hz| DisplayOutputMode::Virtual { width: 2560, height: 1440, refresh_hz };
+            // (the settings' fps, the screen, the viewer's display, its own cap) -> pictures a second
+            for (set, output, refresh, asked, fps) in [
+                (None, Some(physical(60.0)), 120, 0, 60),
+                (None, Some(physical(119.88)), 120, 0, 120),
+                (None, Some(physical(240.0)), 240, 0, 120),
+                (None, Some(physical(240.0)), 240, 240, 240),
+                (Some(240), Some(physical(240.0)), 240, 0, 240),
+                (Some(240), Some(physical(240.0)), 120, 0, 120),
+                (Some(60), Some(physical(240.0)), 240, 240, 60),
+                (None, Some(virtual_at(120.0)), 120, 0, 120),
+                (Some(240), Some(virtual_at(240.0)), 240, 0, 240),
+                (None, Some(virtual_at(120.0)), 120, 60, 60),
+                // a screen or a viewer that does not say its refresh holds nothing back
+                (None, Some(physical(0.0)), 120, 0, 120),
+                (None, None, 120, 0, 120),
+                (None, None, 0, 0, 120),
+            ] {
+                let (mut v, _sent) = viewer(1, refresh);
+                v.prefs.fps = asked;
+                let link = DeskLink { settings: Some(DeskLinkSettings { fps: set, ..Default::default() }), viewers: vec![v], ..Default::default() };
+                assert_eq!(link.stream_fps(output.as_ref()), fps, "{set:?} {output:?} {refresh} {asked}");
+            }
+            // only a watching viewer counts
+            let (slow, _a) = viewer(1, 60);
+            let (fast, _b) = viewer(2, 120);
+            let link = DeskLink { viewers: vec![slow, fast], ..Default::default() };
+            assert_eq!(link.stream_fps(None), 60);
+            link.viewers[0].feed.paused.store(true, Ordering::Release);
+            assert_eq!(link.stream_fps(None), 120);
+        }
+
+        /// A drag's windows arrive between two looks: the desktop takes the last, once.
+        #[test]
+        fn the_desktop_takes_the_deciding_viewers_last_window_once() {
+            let (first, _a) = viewer(1, 60);
+            let (last, _b) = viewer(2, 120);
+            let mut link = DeskLink { viewers: vec![first, last], ..Default::default() };
+            assert!(link.take_viewer_window().is_none(), "no window said yet");
+            link.viewers[0].window = Some((1280, 720, 100));
+            assert_eq!(link.take_viewer_window().map(|w| (w.width, w.height, w.refresh_mhz)), Some((1280, 720, 60_000)));
+            for width in [1900, 2000, 2560] {
+                link.viewers[1].window = Some((width, 1440, 200));
+            }
+            let taken = link.take_viewer_window().expect("the last connection's window");
+            assert_eq!((taken.width, taken.height, taken.refresh_mhz, taken.scale), (2560, 1440, 120_000, 200));
+            assert!(link.take_viewer_window().is_none(), "the same window is not another resize");
+            link.viewers[1].refresh_hz = 240;
+            assert_eq!(link.take_viewer_window().map(|w| w.refresh_mhz), Some(240_000), "its window moved to a faster display");
+            link.viewers[1].view_only = true;
+            assert_eq!(link.take_viewer_window().map(|w| w.width), Some(1280), "a view-only window never decides");
+        }
+
+        /// A resize reaches the viewers as a new stream size, and its first picture is a key
+        /// frame of that size.
+        #[test]
+        fn a_resize_tells_the_viewers_and_starts_with_a_key_frame() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (v, sent) = viewer(1, 120);
+            let (encoder, jobs) = Encoder::tap();
+            let mut link = DeskLink { viewers: vec![v], encoder: Some(encoder), ..Default::default() };
+            let at = |width: u32, height: u32| Some(Want {
+                screen_px: [0, 0, width, height], stream: [width, height], full_chroma: false,
+                plan: TilePlan::WHOLE, hevc: true, sharp: false,
+            });
+            let keys = |jobs: Vec<Job>| jobs.iter().filter(|job| matches!(job, Job::Keyframe)).count();
+
+            assert!(link.retarget(&mut cx, 0, at(1920, 1080)));
+            assert_eq!(keys(jobs()), 1);
+            assert!(sent.try_recv().is_err(), "the first stream's size is in `Opened`");
+            for (width, height) in [(2560, 1440), (1280, 720)] {
+                cx.global::<CaptureState>().drawn = 5;
+                assert!(link.retarget(&mut cx, 0, at(width, height)));
+                let Ok(Out::Msg(told)) = sent.try_recv() else { panic!("the viewers hear the new size") };
+                assert_eq!(told, ServerMsg::Stream { screen: 0, stream: [width, height] }.encode());
+                assert_eq!(keys(jobs()), 1);
+                assert_eq!(cx.global::<CaptureState>().drawn, 0, "nothing of the old size is left to send again");
+
+                assert!(!link.retarget(&mut cx, 0, at(width, height)));
+                assert!(jobs().is_empty() && sent.try_recv().is_err(), "the same size is no resize");
+            }
+        }
+
+        /// The desktop goes from the second of two monitors to the virtual display and back.
+        #[test]
+        fn the_stream_follows_the_desktop_between_monitors_and_the_virtual_display() {
+            let mut monitors = published("HDMI-A-1", (3840, 2160, 240.0), None);
+            let second = makepad_hal::direct::LinuxDisplayScreen { name: "DP-1".into(), x: 3840, primary: false, ..monitors.screens[0].clone() };
+            monitors.screens.push(second);
+            let link = DeskLink { screen: 1, ..Default::default() };
+            let streamed = |inventory: &LinuxDisplaySnapshot| {
+                let (screens, _) = link.screens_in(inventory, [1920, 1080]);
+                link.streamed(&screens).map(|(index, s)| (index, s.name.clone(), DeskLink::stream_size_of(s)))
+            };
+            assert_eq!(streamed(&monitors), Some((1, "DP-1".into(), [3840, 2160])));
+            let up = published("HDMI-A-1", (3840, 2160, 240.0), Some(virtual_display(2560, 1440)));
+            assert_eq!(streamed(&up), Some((0, "virtual".into(), [2560, 1440])));
+            assert_eq!(streamed(&monitors), Some((1, "DP-1".into(), [3840, 2160])));
+            assert_eq!(streamed(&LinuxDisplaySnapshot::default()), Some((0, "desktop".into(), [1920, 1080])));
+        }
+
+        /// A virtual display that grows past the last scanout is still read in one piece.
+        #[test]
+        fn a_direct_scanout_is_never_cut_into_tiles() {
+            let link = DeskLink { settings: Some(DeskLinkSettings::default()), fps: 120, ..Default::default() };
+            let choice = Choice { hevc: true, full_chroma: true, sharp: true, spread: true, why: String::new() };
+            let caps = EncoderCaps { engines: 2, tiles: true, full_chroma: true, hevc: true };
+            let plan = |scanout| link.plan([3840, 2160], &choice, caps, Some([1920, 1080]), scanout);
+            assert_eq!(plan(true), TilePlan::WHOLE);
+            assert_eq!(plan(false).cols, 2, "a drawn picture is cut to what the encoder takes");
+        }
+
+        #[test]
+        fn the_pointer_lands_on_the_pixel_it_was_at_in_both_modes() {
+            for extent in [640, 1080, 1366, 1440, 1920, 2160, 2560, 3440, 3840, 5120, 7680, 16384] {
+                for px in 0..extent {
+                    let at = (px as f64 / extent as f64 * 65535.0).round() as u16;
+                    assert_eq!(pointer_px(at, extent), px as i32, "{px} of {extent}");
+                }
+                assert_eq!(pointer_px(u16::MAX, extent), extent as i32 - 1);
+            }
+            assert_eq!(pointer_px(u16::MAX, 0), 0, "no desktop drawn yet");
+        }
+
+        #[test]
+        fn cursor_moves_share_one_frame_callback_only_while_watching() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut link = DeskLink::default();
+            link.schedule_scanout(&mut cx);
+            assert_eq!(link.owed_next, NextFrame::default());
+            cx.global::<CaptureState>().want = Some(Want {
+                screen_px: [0, 0, 640, 480], stream: [640, 480], full_chroma: false,
+                plan: TilePlan::WHOLE, hevc: false, sharp: false,
+            });
+            let requests = cx.frame_requests();
+            for _ in 0..12 {
+                link.schedule_scanout(&mut cx);
+            }
+            let scheduled = link.owed_next;
+            assert_ne!(scheduled, NextFrame::default());
+            let mut next = NextFrameEvent::default();
+            link.scanout_frame(&mut cx, &next);
+            assert_eq!(link.owed_next, scheduled);
+            next.set.insert(scheduled);
+            link.scanout_frame(&mut cx, &next);
+            assert_eq!(link.owed_next, NextFrame::default());
+            assert_eq!(cx.frame_requests(), requests + 1, "one callback and no redraw");
+            let repaint = cx.repaint_id() + 1;
+            let st = cx.global::<CaptureState>();
+            st.capture_scanout(repaint, 1.0);
+            assert!(st.painted.is_some());
+        }
+
+        /// The direct cursor is drawn into the scanout: a move over the streamed screen, or off
+        /// it, asks for a scanout; a move elsewhere gives the encoder nothing.
+        #[test]
+        fn only_cursor_moves_over_the_streamed_screen_ask_for_a_scanout() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let st = cx.global::<CaptureState>();
+            st.desktop_px = [640, 480];
+            st.dpi = 1.0;
+            st.want = Some(Want {
+                screen_px: [0, 0, 640, 480], stream: [640, 480], full_chroma: false,
+                plan: TilePlan::WHOLE, hevc: false, sharp: false,
+            });
+            let (watcher, _sent) = viewer(1, DEFAULT_FPS as u16);
+            let mut link = DeskLink { viewers: vec![watcher], ..Default::default() };
+            let scanout = |link: &mut DeskLink, cx: &mut Cx, at: Vec2d, direct: bool| {
+                link.owed_next = NextFrame::default();
+                link.pointer_moved(cx, at, direct);
+                link.owed_next != NextFrame::default()
+            };
+            assert!(scanout(&mut link, &mut cx, dvec2(100.0, 100.0), true), "over the stream");
+            assert!(scanout(&mut link, &mut cx, dvec2(900.0, 100.0), true), "off it: the drawn cursor goes");
+            assert!(!scanout(&mut link, &mut cx, dvec2(950.0, 120.0), true), "elsewhere: nothing to encode");
+            assert!(!scanout(&mut link, &mut cx, dvec2(100.0, 100.0), false), "a cursor not drawn into the picture");
+        }
+
+        #[test]
+        fn resume_requests_one_key_frame_with_or_without_a_running_capture() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.global::<CaptureState>().desktop_px = [640, 480];
+            let (first, _a) = viewer(1, DEFAULT_FPS as u16);
+            let (second, _b) = viewer(2, DEFAULT_FPS as u16);
+            second.feed.paused.store(true, Ordering::Release);
+            let (encoder, jobs) = Encoder::tap();
+            let mut link = DeskLink { fps: DEFAULT_FPS, viewers: vec![first, second], encoder: Some(encoder), ..Default::default() };
+            link.limits.caps.set(EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: false }).unwrap();
+            link.limits.h264[0].set(Some([1920, 1080])).unwrap();
+            link.rate.second(&proto::rate::Second { fps: DEFAULT_FPS, link_queued: true, ..Default::default() }, u32::MAX);
+            let adapted = link.rate.kbps(u32::MAX);
+            assert!(adapted < proto::rate::START_KBPS);
+            link.session_messages(&mut cx, vec![ToUi::Control { session: 1, control: Control::Pause }]);
+            assert!(jobs().is_empty());
+            for session in [1, 2] {
+                link.session_messages(&mut cx, vec![ToUi::Control { session, control: Control::Resume }]);
+                assert!(matches!(jobs().as_slice(), [Job::Keyframe]));
+                assert_eq!(link.rate.kbps(u32::MAX), adapted);
+                assert_eq!(cx.global::<CaptureState>().want.unwrap().stream, [640, 480]);
+            }
+        }
+
+        /// A session's first timeline line is its own: nothing the last session did after its
+        /// last line, no frames drawn while only a paused viewer was here.
+        #[test]
+        fn a_new_watching_session_starts_its_timeline_from_zero() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.global::<CaptureState>().desktop_px = [640, 480];
+            let (v, _sent) = viewer(1, DEFAULT_FPS as u16);
+            v.feed.paused.store(true, Ordering::Release);
+            let mut link = DeskLink { fps: DEFAULT_FPS, viewers: vec![v], ..Default::default() };
+            link.limits.caps.set(EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: false }).unwrap();
+            link.limits.h264[0].set(Some([1920, 1080])).unwrap();
+            // the last session's tail
+            link.encode_stats.pictures.store(3, Ordering::Relaxed);
+            link.encode_stats.refined.store(1, Ordering::Relaxed);
+            (link.tl_frames, link.tl_captured, link.tl_congested_s, link.tl_idle) = (5, 2, 0.5, true);
+            let st = cx.global::<CaptureState>();
+            (st.held, st.held_behind, st.held_encoder) = (4, 2, 1);
+            let draw = Event::Draw(DrawEvent::default());
+            link.handle_event(&mut cx, &draw);
+            assert_eq!(link.tl_frames, 5, "a paused viewer's frames count for no session");
+            link.session_messages(&mut cx, vec![ToUi::Control { session: 1, control: Control::Resume }]);
+            assert!(!link.timeline.is_empty());
+            assert_eq!((link.encode_stats.pictures.load(Ordering::Relaxed), link.encode_stats.refined.load(Ordering::Relaxed)), (0, 0));
+            assert_eq!((link.tl_frames, link.tl_captured, link.tl_congested_s, link.tl_idle), (0, 0, 0.0, false));
+            let st = cx.global::<CaptureState>();
+            assert_eq!((st.held, st.held_behind, st.held_encoder), (0, 0, 0));
+            link.handle_event(&mut cx, &draw);
+            assert_eq!(link.tl_frames, 1, "a watching viewer's frames count");
+        }
+
+        #[test]
+        fn encoder_limits_are_per_codec_and_chroma_and_expire_on_gpu_reset() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut link = DeskLink { fps: DEFAULT_FPS, ..Default::default() };
+            let caps = EncoderCaps { engines: 2, tiles: true, full_chroma: true, hevc: true };
+            link.limits.caps.set(caps).unwrap();
+            link.limits.h264[0].set(Some([4096, 2160])).unwrap();
+            link.limits.hevc[0].set(Some([8192, 4320])).unwrap();
+            link.limits.hevc[1].set(None).unwrap();
+            assert_eq!(link.limits.caps(), caps);
+            assert_eq!(link.limits.max_size(StreamVideoCodec::H264, false), Some([4096, 2160]));
+            assert_eq!(link.limits.max_size(StreamVideoCodec::Hevc, false), Some([8192, 4320]));
+            assert_eq!(link.limits.max_size(StreamVideoCodec::Hevc, true), None);
+            link.handle_event(&mut cx, &Event::GpuReset);
+            assert!(link.limits.caps.get().is_none());
+            assert!(link.limits.h264[0].get().is_none());
+            assert!(link.limits.hevc.iter().all(|size| size.get().is_none()));
+        }
+
+        #[test]
+        fn negotiate_hevc_with_a_420_encoder_and_compatible_viewers() {
+            for pref in [pref::AUTO, pref::HEVC] {
+                assert_eq!(choose_hevc(pref, true, true, || true), (true, None));
+                assert_eq!(choose_hevc(pref, true, true, || false),
+                    (false, Some("H.264: this GPU's encoder has no H.265")));
+                assert!(!choose_hevc(pref, true, false, || true).0);
+                assert!(!choose_hevc(pref, false, true, || true).0);
+            }
+            assert!(!choose_hevc(pref::H264, true, true, || true).0);
+        }
+
+        #[test]
+        fn a_captured_pointer_is_told_to_viewers_and_ends_at_their_word() {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let (first, sent) = viewer(1, DEFAULT_FPS as u16);
+            let mut link = DeskLink { fps: DEFAULT_FPS, viewers: vec![first], ..Default::default() };
+            let told = |sent: &Receiver<Out>| sent.try_iter().filter_map(|o| match o { Out::PointerLock(l) => Some(l), _ => None }).collect::<Vec<_>>();
+            let release = |link: &mut DeskLink, cx: &mut Cx| link.session_messages(cx, vec![ToUi::Control { session: 1, control: Control::ReleasePointerLock }]);
+            link.pointer_lock_changed(true);
+            link.pointer_lock_changed(true);
+            assert_eq!(told(&sent), [true], "told once per change");
+            release(&mut link, &mut cx);
+            assert!(link.take_pointer_release(), "the viewer let go: the WM ends the capture");
+            assert!(!link.take_pointer_release(), "once");
+            link.pointer_lock_changed(false);
+            assert_eq!(told(&sent), [false]);
+            release(&mut link, &mut cx);
+            assert!(!link.take_pointer_release(), "nothing captured: nothing to let go");
+        }
 
         #[test]
         fn clipboard_acks_follow_each_viewers_write_order() {

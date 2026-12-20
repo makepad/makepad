@@ -5,8 +5,8 @@
 //! quad at its own depth (SUPER+ALT+PageUp/PageDown). A shared desktop
 //! camera preserves their layout on the monitor and in both eyes, with
 //! binocular parallax separating the layers. The camera is fixed on the
-//! whole source screen (no zoom or navigation); windows sit at their
-//! spacewarp poses. The IMU follows small head movements around that view.
+//! whole source screen (no zoom or navigation); windows keep their
+//! desktop positions. The IMU follows small head movements around that view.
 //! The windows' own window captures (their chrome and the child's live
 //! texture) render under ONE side-by-side pass; each eye draws them through
 //! its own projection; a lens pass writes the pair out.
@@ -100,9 +100,10 @@ script_mod! {
             let hx = (cx * 0.5 + 0.5 * w) * self.eye_view.x + vx * w
             let hy = (0.5 * w - cy * 0.5) * self.eye_view.y
             // The ordinary 2D depth (draw_depth + the call's zbias), scaled
-            // by w so the perspective divide gives it back: windows keep
-            // makepad's draw-call depth order, and z stays proportional to
-            // w, so the near clip removes what lies behind the eye.
+            // by w so the perspective divide gives it back: z stays
+            // proportional to w, so the near clip removes what lies behind
+            // the eye. The pass has no depth target: windows are drawn back
+            // to front, in painter's order.
             let z = self.draw_depth + self.draw_call.zbias
             self.world = vec4(0.0, 0.0, 0.0, 1.0)
             self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * vec4(hx, hy, z * w, w))
@@ -854,7 +855,6 @@ pub struct StereoView {
     pass: DrawPass,
     list: DrawList2d,
     texture: Texture,
-    _depth: Texture,
     /// The retained window draw calls, for pose updates without a redraw.
     areas: Vec<Area>,
     tracker: HeadTracker,
@@ -894,18 +894,12 @@ impl StereoView {
             cx,
             TextureFormat::RenderBGRAu8 { size: TextureSize::Auto, initial: true },
         );
-        let depth = Texture::new_with_format(
-            cx,
-            TextureFormat::DepthD32 { size: TextureSize::Auto, initial: true },
-        );
-        pass.set_depth_texture(cx, &depth, DrawPassClearDepth::ClearWith(1.0));
         let tracker = HeadTracker::start(cx, display);
         let poll = cx.start_timeout(TRACKER_POLL);
         Self {
             pass,
             list: DrawList2d::new(cx),
             texture,
-            _depth: depth,
             areas: Vec::new(),
             tracker,
             pose: TrackedPose::default(),
@@ -935,7 +929,7 @@ impl StereoView {
 
     /// The fixed desktop camera: the whole source screen, with room for
     /// stereo parallax and a little context around it. It never moves or
-    /// zooms; windows are placed by their spacewarp poses. Its heading is
+    /// zooms. Its heading is
     /// anchored where the person looked when it was first made (and again on
     /// a recenter, or when a tracker first reports), and afterwards stays put
     /// while the IMU follows their head.
@@ -1057,7 +1051,7 @@ impl StereoView {
     }
 
     /// Lens correction samples the complete eye pass as a dependency of
-    /// the containing pass. Tracker changes request a complete redraw.
+    /// the containing pass: a head move repaints the eye pass, and so this.
     pub fn draw_lens(&mut self, cx: &mut Cx2d, draw: &mut DrawStereoLens, optics: &Optics,
         params: &StereoParams, output: Rect) {
         // The containing pass may differ from the one that was current
@@ -1233,9 +1227,10 @@ impl StereoView {
 
     /// Follow the tracker: every frame while it tracks (a slow poll while
     /// it does not), push the new head rotation into the retained draw
-    /// calls and request a complete redraw.
-    /// True when the desk must redraw: a headset's optics arrived or went
-    /// away.
+    /// calls, which repaints the eye pass and the passes it shows in.
+    /// True when the desk must draw again: a headset's optics arrived or
+    /// went away, or the desktop camera re-anchors (a recenter, the tracker
+    /// coming or going: `desktop_view`).
     pub fn handle_event(&mut self, cx: &mut Cx, event: &Event, look: (f32, f32), recenter: u32, headset: Option<&str>) -> bool {
         let tick = self.next.is_event(event).is_some();
         let polled = self.poll.is_event(event).is_some();
@@ -1243,6 +1238,8 @@ impl StereoView {
             return false;
         }
         let (optics_changed, _) = self.tracker.display_calibration();
+        let recentered = recenter != self.recenter_seen;
+        let was_tracked = self.pose.tracking != Tracking::None;
         if self.refresh_pose(cx, look, recenter, headset) {
             let values = self.head_uniforms();
             for area in &self.areas {
@@ -1254,13 +1251,13 @@ impl StereoView {
                 }
             }
         }
-        if self.pose.tracking != Tracking::None {
-            cx.redraw_all();
+        let tracked = self.pose.tracking != Tracking::None;
+        if tracked {
             self.next = cx.new_next_frame();
         } else {
             self.poll = cx.start_timeout(TRACKER_POLL);
         }
-        optics_changed
+        optics_changed || recentered || tracked != was_tracked
     }
 }
 
@@ -1280,4 +1277,34 @@ fn predicted_display_time(cx: &Cx, headset: Option<&str>, now: f64, panel_delay:
 #[cfg(not(target_os = "linux"))]
 fn predicted_display_time(_cx: &Cx, _headset: Option<&str>, now: f64, _panel_delay: Option<f64>) -> f64 {
     now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The eye pass draws in painter's order with no depth target, and a head move repaints
+    /// it through the window draws' uniforms: the desk draws again only when its desktop
+    /// camera re-anchors (a recenter, the tracker coming or going), and nothing asks for a
+    /// redraw of everything.
+    #[test]
+    fn the_eye_pass_has_no_depth_and_a_head_move_redraws_nothing() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut view = StereoView::new(&mut cx, 0, None);
+        assert!(cx.passes[view.pass.draw_pass_id()].depth_texture.is_none());
+        let poll = |view: &StereoView| Event::Timer(TimerEvent { time: None, timer_id: view.poll.0 });
+        let event = poll(&view);
+        assert!(view.handle_event(&mut cx, &event, (0.0, 0.0), 0, None), "the optics are read once");
+        let event = poll(&view);
+        assert!(!view.handle_event(&mut cx, &event, (0.1, 0.0), 0, None), "a look change is uniforms only");
+        let event = poll(&view);
+        assert!(view.handle_event(&mut cx, &event, (0.1, 0.0), 1, None), "a recenter re-anchors the camera");
+        view.pose.tracking = Tracking::Orientation;
+        let event = poll(&view);
+        assert!(view.handle_event(&mut cx, &event, (0.1, 0.0), 1, None), "so does the tracker going away");
+        let event = poll(&view);
+        assert!(!view.handle_event(&mut cx, &event, (0.2, 0.0), 1, None));
+        assert!(!cx.new_draw_event.redraw_all);
+        view.close(&mut cx);
+    }
 }

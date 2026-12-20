@@ -10,15 +10,15 @@
 use makepad_app_host::ClientId;
 use makepad_widgets::Texture;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 mod catalog;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 use linux as imp;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), makepad_os))]
 mod other;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), makepad_os))]
 use other as imp;
 
 /// (wayland client, wl_surface id).

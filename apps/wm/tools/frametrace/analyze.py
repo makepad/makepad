@@ -8,7 +8,7 @@ record, or during a slide its record inside the space capture, moved by the
 slide offset. Then it flags:
 
   SIZE-NO-TWEEN   the seen size changed and nothing governs it (no spring,
-                  popin, pull-out/edge/unfold ease, compact fade)
+                  popin, minimise or pointer drag)
   SIZE-JUMP       a governed size change whose step is >2.5x its neighbours'
                   (a snap, a pose switch mid-tween)
   POS-JUMP        the seen position moved >40 pt in one frame with nothing
@@ -24,7 +24,6 @@ slide offset. Then it flags:
   CFG-TWICE       a client reconfigured twice within 3 s (one action, two resizes)
   STRETCH         a live window drawn from a frame of another aspect
                   (presented px vs drawn rect, >3%) -- runs of frames
-  SHELF-SHOWN     a parked window seen on screen while its shelf is hidden (hide>=0.99)
   BLANK-SHOT      a slide frame drew no capture for a space it shows
   NO-FRAME        a live window drawn with no client frame (startup excluded)
   LONG-FRAME      (pacing, real dumps) the gap to the previous desk frame while
@@ -109,17 +108,7 @@ def governed(fr, w, c):
         g.append("open")
     if a.get("close") is not None:
         g.append("close")
-    if fr["leave"] and fr["leave"]["c"] == c:
-        g.append("leave")
-    if fr["enter"] and fr["enter"]["c"] == c:
-        g.append("enter")
-    if fr["unfold"] and fr["unfold"]["c"] == c:
-        g.append("unfold")
-    if w.get("frz"):
-        g.append("compact")
-    if w.get("swl"):
-        g.append("swell")
-    if w.get("src") == "dockwarp" or w.get("min"):
+    if w.get("min"):
         g.append("minimise")
     if c in fr.get("dragging", []):
         g.append("pointer")  # a move or resize drag: the size follows the hand
@@ -234,7 +223,7 @@ def analyze(frames, lo=0, hi=None, marks=None, hz=None):
                 if w["c"] not in fr.get("dragging", []):  # a resize drag reconfigures as the hand moves
                     cfgs.setdefault(w["c"], []).append((i, pc, h["cfg"], name))
                 tgt = (w.get("anim") or {}).get("tgt")
-                if ptgt and tgt and ptgt == tgt and not w.get("half") and not w.get("frz") and not (fr["leave"] and fr["leave"]["c"] == w["c"]):
+                if ptgt and tgt and ptgt == tgt:
                     flag(i, "CFG-CHURN", name, f"configured {pc} -> {h['cfg']} with target unchanged {fmt(tgt)}")
         # slide frames: every space in view must have its capture drawn
         for d in fr["disp"]:
@@ -245,25 +234,10 @@ def analyze(frames, lo=0, hi=None, marks=None, hz=None):
                 for s in fr["shots"]:
                     if s["key"][0] == d["i"] and not s["drawn"]:
                         flag(i, "BLANK-SHOT", f'disp{d["i"]}', f"capture {s['key']} missing at off {s['off']:.3f}")
-        # shelf items while the shelf is hidden
-        for w in fr["w"]:
-            if w["cap"] is not None:
-                continue
-            p = w.get("pose") or {}
-            side = p.get("side", 0)
-            if side == 0 or dragging(fr, w["c"]) or (fr["leave"] and fr["leave"]["c"] == w["c"]) or w.get("half"):
-                continue
-            d0 = fr["disp"][0]
-            hide = d0["hide"][0 if side < 0 else 1]
-            s = w["s"]
-            scr = d0["r"]
-            on = s[0] < scr[0] + scr[2] - 0.5 and s[0] + s[2] > scr[0] + 0.5
-            if hide >= 0.99 and on:
-                flag(i, "SHELF-SHOWN", f'{w["c"]}:{w.get("app", "")}', f"side {side} hide {hide:.2f} seen {fmt(s)} swell={w.get('swl')}")
         # stretched live windows and windows without frames
         for w in fr["w"]:
             h = w.get("host")
-            if w["cap"] is not None or not h or w["src"] in ("reuse", "frozen", "dockwarp", "min-gone"):
+            if w["cap"] is not None or not h or w["src"] in ("reuse", "min-gone"):
                 continue
             if not h["has"]:
                 c = w["c"]
@@ -317,7 +291,7 @@ def collapse(issues):
     """Runs of the same (kind, client) on consecutive frames become one line."""
     out = []
     for it in issues:
-        if out and out[-1]["kind"] == it["kind"] and out[-1]["c"] == it["c"] and it["n"] - out[-1]["n_end"] <= 1 and it["kind"] in ("STRETCH", "SHELF-SHOWN", "NO-FRAME", "CFG-HIDDEN"):
+        if out and out[-1]["kind"] == it["kind"] and out[-1]["c"] == it["c"] and it["n"] - out[-1]["n_end"] <= 1 and it["kind"] in ("STRETCH", "NO-FRAME", "CFG-HIDDEN"):
             out[-1]["n_end"] = it["n"]
             out[-1]["count"] += 1
             continue

@@ -1,0 +1,10 @@
+[package]
+name = "makepad-term"
+version = "0.1.0"
+edition = "2021"
+license = "MIT AND Unicode-3.0"
+publish = false
+description = "VT terminal emulator and input encoders"
+
+[dependencies]
+makepad-cell-width = { path = "../cell_width" }

@@ -566,7 +566,7 @@ impl Link {
         }
         if self.decoders[s].as_ref().is_none_or(|d| d.codec != codec && key) {
             let c = if codec == proto::pref::HEVC { StreamVideoCodec::Hevc } else { StreamVideoCodec::H264 };
-            let dec = VideoStreamDecoder::new(c).map_err(|e| format!("decoder: {e:?}"))?;
+            let dec = VideoStreamDecoder::new_low_latency(c).map_err(|e| format!("decoder: {e:?}"))?;
             self.decoders[s] = Some(Decoder { dec, codec, synced: false, fresh: false });
         }
         let size = self.stream_size();

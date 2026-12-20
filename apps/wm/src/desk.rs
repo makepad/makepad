@@ -13,15 +13,14 @@ pub(crate) mod phone;
 mod spaces;
 pub mod frametrace;
 pub use spaces::{trace_frames as spaces_trace, UNDERLAY_SECS};
-use phone::{DrawPhoneApp, PhoneFrame};
+use phone::{DrawPhoneApp, DrawWindowSurface, PhoneFrame};
 use crate::mobile_surface::PhoneSurface;
-use crate::dock_warp::{DockWarp, DrawDockWarp, WindowFrame};
-use crate::spacewarp::{input::Router, panel::DrawWarpPanel, Pose, Warp};
+use crate::window_frame::{DrawWindowShadow, WindowEdge, WindowFrame};
 use crate::stereo::{DesktopView, DrawStereoLens, DrawStereoWindow, Optics, StereoParams, StereoView};
 use std::collections::{HashMap, HashSet};
 
 use makepad_widgets::*;
-use makepad_widgets::{backdrop::BackdropCompositor, gauss_view::GaussRoundedView};
+use makepad_widgets::{backdrop::{glass_footprint, BackdropCompositor}, gauss_view::GaussRoundedView};
 
 use crate::clients::ClientSlot;
 use makepad_app_host::ClientId;
@@ -31,9 +30,8 @@ use crate::wayland_view::MpWaylandView;
 use crate::run_view::{MpRunView, MpRunViewAction};
 use crate::domain_view::MpDomainView;
 use crate::tile::TileHost;
-use crate::desktop::{DrawDesktopChrome, StyleTween};
+use crate::desktop::{DesktopStyle, DrawDesktopChrome, StyleTween};
 use crate::shell::ui::ShellDraw;
-use crate::skins::{DrawSkin, Light, Skin};
 
 #[allow(unused_imports)]
 use crate::layout;
@@ -52,11 +50,53 @@ pub const GAPS_OUT: f64 = 10.0;
 pub const TILE_GAP: f64 = GAPS_IN * 2.0;
 /// Border thickness, drawn just inside the window box (hard corners).
 pub const BORDER_SIZE: f64 = 2.0;
+/// Two raised edges and two points of face around the client.
+const CLASSIC_FRAME: f64 = 4.0;
+/// The blur the shell's glass (the dock, the menu bar and the surfaces that
+/// share their snapshot) takes from `WmState::dock_backdrop`.
+const SHELL_GLASS_LEVEL: f64 = 4.5;
+/// The macOS menu bar's least height (`shell::bar::bar_placement`).
+const MENU_BAR_HEIGHT: f64 = 28.0;
+
+/// The eight resize edges of a window rect, as `(rect, x, y)`.
+fn resize_edges(r: Rect) -> [(Rect, i8, i8); 8] {
+    use crate::shell::ui::rect;
+    [
+        (rect(r.pos.x, r.pos.y + 12.0, 5.0, (r.size.y - 24.0).max(0.0)), -1, 0),
+        (rect(r.pos.x + r.size.x - 5.0, r.pos.y + 12.0, 5.0, (r.size.y - 24.0).max(0.0)), 1, 0),
+        (rect(r.pos.x + 12.0, r.pos.y, (r.size.x - 24.0).max(0.0), 4.0), 0, -1),
+        (rect(r.pos.x + 12.0, r.pos.y + r.size.y - 5.0, (r.size.x - 24.0).max(0.0), 5.0), 0, 1),
+        (rect(r.pos.x, r.pos.y, 8.0, 8.0), -1, -1),
+        (rect(r.pos.x + r.size.x - 8.0, r.pos.y, 8.0, 8.0), 1, -1),
+        (rect(r.pos.x, r.pos.y + r.size.y - 12.0, 12.0, 12.0), -1, 1),
+        (rect(r.pos.x + r.size.x - 12.0, r.pos.y + r.size.y - 12.0, 12.0, 12.0), 1, 1),
+    ]
+}
+
+fn win11_button_rect(title: Rect, hit: ChromeHit) -> Rect {
+    let slot = match hit {
+        ChromeHit::Close => 1.0,
+        ChromeHit::Maximize => 2.0,
+        ChromeHit::Minimize => 3.0,
+        _ => unreachable!(),
+    };
+    crate::shell::ui::rect(title.pos.x + title.size.x - slot * 46.0, title.pos.y, 46.0, title.size.y)
+}
+
+fn win11_caption(dark: bool, focus: f64) -> (Vec4f, Vec4f) {
+    use crate::shell::rgb;
+    let focus = focus.clamp(0.0, 1.0);
+    if dark {
+        (lerp_color(rgb(44,44,44), rgb(32,32,32), focus), lerp_color(rgb(138,138,138), rgb(255,255,255), focus))
+    } else {
+        (lerp_color(rgb(249,249,249), rgb(243,243,243), focus), lerp_color(rgb(112,112,112), rgb(26,26,26), focus))
+    }
+}
 
 /// Caption symbols were tiny bitmaps, with a low underline and a heavy
 /// top edge on the maximize box. Modern scalable outline icons look wrong.
 fn draw_retro_caption(draw: &mut ShellDraw, cx: &mut Cx2d, button: Rect,
-    hit: ChromeHit, next: bool, pressed: bool, opacity: f32) {
+    hit: ChromeHit, pressed: bool, restore: bool, opacity: f32) {
     use crate::shell::{alpha, rgb, ui::rect};
     let offset = if pressed {1.0} else {0.0};
     let x = button.pos.x + ((button.size.x - 10.0) * 0.5).floor() + offset;
@@ -66,13 +106,22 @@ fn draw_retro_caption(draw: &mut ShellDraw, cx: &mut Cx2d, button: Rect,
         ChromeHit::Close => {
             for i in 0..8 {
                 let i=i as f64;
-                draw.solid(cx,rect(x+1.0+i,y+1.0+i,if next {1.0}else{2.0},1.0),ink);
-                draw.solid(cx,rect(x+8.0-i,y+1.0+i,if next {1.0}else{2.0},1.0),ink);
+                let left = (i - 1.0).max(0.0);
+                let right = (i + 2.0).min(8.0);
+                draw.solid(cx,rect(x+1.0+left,y+1.0+i,right-left,1.0),ink);
+                draw.solid(cx,rect(x+9.0-right,y+1.0+i,right-left,1.0),ink);
             }
         }
-        ChromeHit::Minimize if !next => draw.solid(cx,rect(x+1.0,y+7.0,6.0,2.0),ink),
-        ChromeHit::Maximize | ChromeHit::Minimize => {
-            // NeXT's miniaturize button is a tiny window, on the left.
+        ChromeHit::Minimize => draw.solid(cx,rect(x+1.0,y+7.0,6.0,2.0),ink),
+        ChromeHit::Maximize if restore => {
+            for (dx,dy,w,h) in [
+                (3.0,0.0,6.0,2.0),(3.0,2.0,1.0,1.0),(8.0,2.0,1.0,4.0),(6.0,5.0,2.0,1.0),
+                (0.0,3.0,6.0,2.0),(0.0,5.0,1.0,3.0),(5.0,5.0,1.0,3.0),(0.0,8.0,6.0,1.0),
+            ] {
+                draw.solid(cx,rect(x+dx,y+dy,w,h),ink);
+            }
+        }
+        ChromeHit::Maximize => {
             draw.solid(cx,rect(x,y+1.0,10.0,2.0),ink);
             draw.solid(cx,rect(x,y+3.0,1.0,6.0),ink);
             draw.solid(cx,rect(x+9.0,y+3.0,1.0,6.0),ink);
@@ -104,9 +153,6 @@ const DUR_FADE_IN: f64 = 0.173;
 const DUR_FADE_OUT: f64 = 0.146;
 /// popin 87%: the scale a window opens from and closes to.
 const POPIN_SCALE: f64 = 0.87;
-/// How long a Float handle takes to grow or shrink.
-const SKIN_GROW_SECS: f64 = 0.15;
-
 /// A cubic bezier from (0,0) to (1,1) with hyprland's two control points,
 /// evaluated as y(x): x is solved for the curve parameter first, exactly
 /// like a CSS timing function.
@@ -174,8 +220,76 @@ fn snap_child_rect(r: Rect, dpi: f64) -> Rect {
     snap_to_device(r, dpi)
 }
 
-fn chrome_extent(inset: f64, resize_bar: f64, title: f64) -> Vec2d {
-    dvec2(inset * 2.0, inset * 2.0 + resize_bar + title)
+fn chrome_extent(inset: f64, title: f64) -> Vec2d {
+    dvec2(inset * 2.0, inset * 2.0 + title)
+}
+
+#[derive(Clone, Copy)]
+struct ShadowLayer {
+    sigma: f32,
+    y: f32,
+    alpha: f32,
+}
+
+#[derive(Clone, Copy)]
+struct WindowShadow {
+    radius: f32,
+    key: ShadowLayer,
+    ambient: ShadowLayer,
+    outline: f32,
+    rim: f32,
+}
+
+impl WindowShadow {
+    fn for_tile(style: &StyleTween, spanned: bool, maximized: bool, focus: f64) -> Option<Self> {
+        if spanned || maximized { return None; }
+        let radius = match style.target {
+            DesktopStyle::Macos => 10.0,
+            DesktopStyle::Windows => 8.0,
+            _ => return None,
+        };
+        let mix = |lo, hi| lerp(lo, hi, focus.clamp(0.0, 1.0)) as f32;
+        if style.target == DesktopStyle::Windows {
+            return Some(Self {
+                radius,
+                key: ShadowLayer {
+                    sigma: mix(13.0, 27.0),
+                    y: mix(5.0, 16.0),
+                    alpha: if style.dark { mix(0.20, 0.46) } else { mix(0.10, 0.24) },
+                },
+                ambient: ShadowLayer {
+                    sigma: mix(3.0, 8.0),
+                    y: mix(1.0, 3.0),
+                    alpha: if style.dark { mix(0.14, 0.28) } else { mix(0.06, 0.12) },
+                },
+                outline: 0.0,
+                rim: if style.dark { 0.10 } else { 0.14 },
+            });
+        }
+        Some(Self {
+            radius,
+            key: ShadowLayer {
+                sigma: mix(11.0, 26.0),
+                y: mix(6.0, 20.0),
+                alpha: if style.dark { mix(0.26, 0.58) } else { mix(0.15, 0.36) },
+            },
+            ambient: ShadowLayer {
+                sigma: mix(3.5, 7.5),
+                y: mix(1.0, 3.5),
+                alpha: if style.dark { mix(0.18, 0.36) } else { mix(0.08, 0.16) },
+            },
+            outline: if style.dark { 0.82 } else { 0.14 },
+            rim: if style.dark { mix(0.10, 0.20) } else { 0.45 },
+        })
+    }
+
+    /// The key light has the larger footprint. Leave four sigmas on every
+    /// side of its shifted box, both for drawing and for backdrop reuse.
+    fn bounds(&self, r: Rect) -> Rect {
+        let pad = (4.0 * self.key.sigma as f64).ceil();
+        let shift = self.key.y as f64;
+        Rect { pos: r.pos - dvec2(pad, pad - shift), size: r.size + dvec2(2.0 * pad, 2.0 * pad) }
+    }
 }
 
 fn fade_color(c: Vec4f, alpha: f64) -> Vec4f {
@@ -183,6 +297,27 @@ fn fade_color(c: Vec4f, alpha: f64) -> Vec4f {
         w: c.w * alpha as f32,
         ..c
     }
+}
+
+/// The rounded-box mask is zero inside this inset, even at the corners.
+/// Keep the four strips disjoint so a translucent shadow blends only once.
+fn shadow_strips(window: Rect, bounds: Rect) -> [Rect; 4] {
+    use crate::shell::ui::rect;
+    let inset = 12.0;
+    let middle = window.size.y - 2.0 * inset;
+    if window.size.x <= 2.0 * inset || middle <= 0.0 {
+        return [bounds, Rect::default(), Rect::default(), Rect::default()];
+    }
+    let outer = bounds.pos;
+    let end = outer + bounds.size;
+    let start = window.pos + dvec2(inset, inset);
+    let stop = window.pos + window.size - dvec2(inset, inset);
+    [
+        rect(outer.x, outer.y, bounds.size.x, start.y - outer.y),
+        rect(outer.x, stop.y, bounds.size.x, end.y - stop.y),
+        rect(outer.x, start.y, start.x - outer.x, middle),
+        rect(stop.x, start.y, end.x - stop.x, middle),
+    ]
 }
 
 /// The starting wash's alpha while the arriving content fades in over it.
@@ -410,13 +545,11 @@ pub struct WmState {
     pub style: StyleTween,
     /// The dock's auto-hide: whether it is on, and where the slide is.
     pub dock_autohide: crate::dock_autohide::DockAutohide,
-    /// The left and right shelf's auto-hide (the same state machine).
-    pub shelf_autohide: crate::spacewarp::shelf::ShelfHiding,
+    /// The macOS Control Center is up: it blurs what is under it.
+    pub control_center_open: bool,
     pub dock_backdrop: Option<gauss_view::GaussBlurSnapshot>,
-    /// What the procedural background reacts to (focus rect, covered desk, warp).
+    /// The procedural background's focus and lighting.
     pub backdrop: crate::backdrop::Env,
-    /// The window skin (`crate::skins`).
-    pub skin: Skin,
     /// One layout per physical screen (a single `""` entry covering the
     /// desk off the multi-screen Linux direct desktop, which is today's WM).
     pub screens: crate::screens::ScreenSet,
@@ -424,8 +557,6 @@ pub struct WmState {
     /// it on WindowGeomChange and the tick); `sync_screens` clips them to
     /// the desk every time the desk rect may have moved.
     pub screen_source: ScreenSource,
-    /// Spacewarp: the user toggle (the desk keeps the per-display zones).
-    pub warp: Warp,
     /// Drag from behind: the deferred raise of a pressed background window.
     pub behind: crate::behind::Behind,
     /// Layout time-scrub: the ring of past arrangements and a scrub in progress.
@@ -515,10 +646,6 @@ impl WmState {
     /// none while the dock auto-hides (it overlays windows when it shows).
     pub fn shelf_reserve(&self) -> f64 {
         self.dock_autohide.reserve(self.style.shelf_reserve())
-    }
-    /// The height at the bottom of a display an unfolded shelf window keeps clear of the dock.
-    pub fn dock_clear_height(&self) -> f64 {
-        self.style.shelf_reserve()
     }
     /// The dock hides itself in the style that has a floating dock.
     pub fn dock_autohides(&self) -> bool {
@@ -806,29 +933,9 @@ script_mod! {
     mod.widgets.WmDesk = set_type_default() do mod.widgets.WmDeskBase {
         width: Fill
         height: Fill
-        draw_shadow +: {
-            opacity: uniform(0.25)
-            pixel: fn() {
-                let p = self.pos*self.rect_size
-                let sdf = Sdf2d.viewport(p)
-                sdf.box(24.0,24.0,self.rect_size.x-48.0,self.rect_size.y-48.0,5.0)
-                let outside = smoothstep(-0.5,0.5,sdf.shape)
-                let shadow = GaussShadow.rounded_box_shadow(vec2(24.0,30.0),self.rect_size-vec2(24.0,18.0),p,8.0,10.0)
-                return vec4(0.0,0.0,0.0,shadow*outside*self.opacity)
-            }
-        }
-        terminal_glass: GaussRoundedView {
-            width: Fill height: Fill show_bg: true
-            draw_bg +: {
-                blur_level: 3.0 edge_blur_level: 3.0
-                corner_radius: 0.0
-                tint_alpha: 0.0 surface_alpha: 1.0
-                lensing_effect: 0.0 lensing_strength: 0.0 specular_strength: 0.0 noise_strength: 0.0
-                rim_alpha: 0.0 inner_shadow_alpha: 0.0
-                border_width: 0.0 border_alpha: 0.0 shadow_radius: 0.0 shadow_sigma: 0.0
-                shadow_color: #0000
-            }
-        }
+        draw_shadow +: {}
+        terminal_glass: WmTerminalGlass {}
+        terminal_surface: WmTerminalSurface {}
         menu_text_color: mod.wm_theme.foreground
         menu_dim_color: mod.wm_theme.dark_foreground
         // The active tab is filled with the active border color, so its
@@ -837,14 +944,12 @@ script_mod! {
         tab_fg_inactive: mod.wm_theme.foreground
         tab_strip_color: mod.wm_theme.darker_background
         chrome +: {}
-        skin_draw +: {}
-        draw_warp +: {}
-        draw_warp_panel +: {}
         draw_vr +: {}
         draw_vr_lens +: {}
         draw_vr_marker +: {}
         phone_ui +: {}
         draw_phone +: {}
+        window_surface +: {}
         shell_draw +: {
             text.text_style: theme.font_regular
             text_bold.text_style: theme.font_bold
@@ -1061,14 +1166,6 @@ impl TileAnim {
     }
 }
 
-/// The frozen capture a compact cross-fade fades out.
-struct SwapOut {
-    frame: WindowFrame,
-    desk: Rect,
-    pose: Pose,
-    rounding: f32,
-}
-
 /// The tab strip one grouped tile wears: every member's title in group
 /// order, and which of them the tile is currently showing. Rebuilt from
 /// `WmLayout::groups` every frame — the desk never owns group state.
@@ -1116,6 +1213,7 @@ struct TabHit {
 pub struct WmDesk {
     #[find] #[live] phone_ui: PhoneSurface,
     #[live] draw_phone: DrawPhoneApp,
+    #[live] window_surface: DrawWindowSurface,
     #[rust] phone_frames: HashMap<ClientId, PhoneFrame>,
     /// The simulated phone's finger: the client a primary mouse press in
     /// the open app went to as a touch, until the button lifts.
@@ -1126,8 +1224,11 @@ pub struct WmDesk {
     #[rust] composing: bool,
     #[rust] terminal_clients: HashSet<ClientId>,
     /// Cached captures of whole spaces (display, slot): what a slide
-    /// composites and the strip shows. Made when needed, freed after.
+    /// composites and the strip shows. Made when needed; after, a display
+    /// keeps the ones it used last (`spaces::SPARE_SPACE_SHOTS`).
     #[rust] space_shots: HashMap<(usize, usize), WindowFrame>,
+    /// The captures in `space_shots`, least recently used first.
+    #[rust] space_recency: Vec<(usize, usize)>,
     /// The windows each capture holds, and which captures have let go of
     /// their windows' own captures (children of the space's pass) yet.
     #[rust] space_members: HashMap<(usize, usize), (Vec<ClientId>, bool)>,
@@ -1137,14 +1238,10 @@ pub struct WmDesk {
     #[rust] spanned_tiles: Vec<ClientId>,
     #[rust] blur_counts: (usize, usize),
     #[live] terminal_glass: GaussRoundedView,
+    #[live] terminal_surface: GaussRoundedView,
     #[live] chrome: DrawDesktopChrome,
-    /// The window skin (`crate::skins`) and what it draws with.
-    #[live] skin_draw: DrawSkin,
-    #[rust] skin: Skin,
-    #[rust] skin_light: Option<Light>,
-    /// Each window's Float handle grow tween, 0..1.
-    #[rust] skin_grow: HashMap<ClientId, f64>,
-    #[live] draw_shadow: DrawQuad,
+    #[rust] maximized: HashSet<ClientId>,
+    #[live] draw_shadow: DrawWindowShadow,
     #[live] shell_draw: ShellDraw,
     #[rust] style: StyleTween,
     #[rust] titles: HashMap<ClientId, String>,
@@ -1158,27 +1255,12 @@ pub struct WmDesk {
     #[rust] chrome_hover: Option<(ClientId, ChromeHit)>,
     #[rust] chrome_pressed: Option<(ClientId, ChromeHit)>,
     #[rust] minimized: HashSet<ClientId>,
-    #[rust] dock_warps: HashMap<ClientId, DockWarp>,
-    #[live] draw_warp: DrawDockWarp,
-    /// Spacewarp: the zones as of the last draw, the pointer routing, and
-    /// the scaled-rect drawer.
-    #[rust] pub warp: Warp,
-    #[rust] warp_router: Router,
     /// The displays and their areas as of the last draw.
     #[rust] shown_areas: Vec<(usize, LRect)>,
     /// A space capture was made this frame: the scene repaints whole.
     #[rust] shots_made: bool,
-    /// The display whose shelf the pointer is swelling.
-    /// What each parked window's capture was made from: the capture is
-    /// redone only when this changes (a new client frame, or its chrome).
-    #[rust] warp_sigs: HashMap<ClientId, (u64, u64, Vec<(Rect, ChromeHit)>)>,
-    /// Where, in screen coordinates, the window drawn last differs from the one before it (None: anywhere).
-    /// Where each parked or compact window was last drawn from its capture
-    /// (the capture's size, the pose, the corner radius): what a freeze or a
-    /// cross-fade keeps drawing.
-    #[rust] last_drawn: HashMap<ClientId, (Rect, Pose, f32)>,
-    /// The outgoing layer of a compact cross-fade.
-    #[rust] swap_out: HashMap<ClientId, SwapOut>,
+    /// Content and chrome captured in each rounded window surface, with its hit targets.
+    #[rust] capture_sigs: HashMap<ClientId, TileCapture>,
     /// Makepad clients whose card has the desk's title bar instead of their own caption:
     /// a crashed or exited domain app (it draws nothing). Every other makepad window draws
     /// its own chrome (`own_chrome.rs`); a foreign (Wayland) window and an in-process
@@ -1203,7 +1285,6 @@ pub struct WmDesk {
     /// (An app with a plain own caption can later report it, and be sent the
     /// reveal progress to slide itself, over the same hosted channel.)
     #[rust] fullscreen_reveal: Option<crate::motion::Ease>,
-    #[live] draw_warp_panel: DrawWarpPanel,
     /// VR mode (`crate::stereo`): the windows as panels in 3D.
     #[live] draw_vr: DrawStereoWindow,
     #[live] draw_vr_lens: DrawStereoLens,
@@ -1346,8 +1427,7 @@ impl WmDesk {
     }
     pub fn chrome_pointer(&mut self, cx: &mut Cx, p: Option<Vec2d>) -> Option<(ClientId, ChromeHit)> {
         let hit = p.and_then(|p| self.chrome_hit(p));
-        let skin = self.skin.active();
-        let hover = hit.filter(|(_, h)| matches!(h, ChromeHit::Close | ChromeHit::Minimize | ChromeHit::Maximize) || (skin && *h == ChromeHit::Title));
+        let hover = hit.filter(|(_, h)| matches!(h, ChromeHit::Close | ChromeHit::Minimize | ChromeHit::Maximize));
         if self.chrome_hover != hover {
             self.chrome_hover = hover;
             cx.redraw_area(self.area);
@@ -1517,10 +1597,6 @@ impl WmDesk {
         }
     }
 
-    fn lrect_to_lrect_of(r: Rect) -> LRect {
-        LRect::new(r.pos.x, r.pos.y, r.size.x, r.size.y)
-    }
-
     fn lrect_to_rect(r: LRect) -> Rect {
         Rect {
             pos: dvec2(r.x, r.y),
@@ -1531,29 +1607,10 @@ impl WmDesk {
     /// Step every tile animation; true while anything is still moving.
     fn step_anims(&mut self, dt: f64) -> bool {
         let mut moving = false;
-        let live = &self.anims;
-        self.skin_grow.retain(|c, _| live.contains_key(c));
-        let hover = self.chrome_hover.map(|(c, _)| c);
-        for (client, grow) in self.skin_grow.iter_mut() {
-            let target = (hover == Some(*client)) as u8 as f64;
-            *grow += (target - *grow).clamp(-dt / SKIN_GROW_SECS, dt / SKIN_GROW_SECS);
-            moving |= *grow != target;
-        }
         for anim in self.anims.values_mut() {
             moving |= anim.step(dt);
         }
-        moving |= self.warp.compact.step(dt);
         moving
-    }
-
-    /// Remove these dock warps; a warp's capture forgets its gauss state
-    /// before its pass slot can be reused.
-    pub(super) fn drop_dock_warps(&mut self, cx: &mut Cx, clients: impl IntoIterator<Item = ClientId>) {
-        for client in clients {
-            if let Some(frame) = self.dock_warps.remove(&client).and_then(|warp| warp.frame) {
-                frame.forget(cx);
-            }
-        }
     }
 
     /// One window record for the motion recorder (`frametrace`).
@@ -1567,7 +1624,6 @@ impl WmDesk {
         let host = self.items.get(&client).and_then(|item| item.borrow_mut::<MpRunView>().map(|v| v.trace_sizes())).map(|(c, t, px, serial, has)| frametrace::Host {
             cfg: [c.x as f32, c.y as f32], tsz: t.map(|t| [t.x as f32, t.y as f32]), px, serial, has,
         });
-        let pose = self.warp.pose_drawn(client, self.anims.get(&client).map_or(Self::lrect_to_lrect_of(drawn), |a| a.cur));
         frametrace::win(frametrace::Win {
             client,
             cap: None,
@@ -1578,18 +1634,9 @@ impl WmDesk {
             req: cfg.map(|c| [c.x as f32, c.y as f32]),
             anim,
             host,
-            side: pose.side,
-            scale: pose.scale as f32,
-            compact: pose.compact,
-            pose_shown: lr(pose.shown),
-            half: self.warp.half_rect_of(client).map(lr),
-            swollen: self.warp.swollen_pose(client).map(|p| lr(p.shown)),
-            frozen: self.warp.compact.frozen(client),
             hidden: self.visibility.get(&client).is_some_and(|v| v.hidden),
-            dragged: self.warp.dragged.contains(&client),
             minimized: self.minimized.contains(&client),
             mode: 0,
-            parked: false,
         });
     }
 
@@ -1600,7 +1647,6 @@ impl WmDesk {
         let Some(state) = scope.data.get_mut::<WmState>() else { return };
         let desk = self.desk_rect;
         let shown_areas = &self.shown_areas;
-        let warp = &self.warp;
         let shots = &self.space_shots;
         let (animating, zorder) = (self.animating, &self.zorder);
         let hits = &self.title_hits;
@@ -1620,7 +1666,6 @@ impl WmDesk {
             f.desk = r4(desk.pos.x, desk.pos.y, desk.size.x, desk.size.y);
             for i in 0..state.screens.live_count() {
                 let l = state.layout_at(i);
-                let h = state.shelf_autohide.hidden(i);
                 f.disp.push(frametrace::Disp {
                     rect: lr(state.screens.screens[i].rect),
                     area: shown_areas.iter().find(|(k, _)| *k == i).map(|(_, a)| lr(*a)),
@@ -1628,17 +1673,10 @@ impl WmDesk {
                     active: l.active as u16,
                     slots: l.spaces.items().iter().map(|sp| sp.slot as u16).collect(),
                     slide: state.spaces.slides.get(i).map(|s| frametrace::Slide { pos: s.pos.x as f32, v: s.pos.v as f32, from: s.from as u16, to: s.to as u16 }),
-                    hide: [h[0] as f32, h[1] as f32],
                 });
             }
             f.active_screen = state.screens.active as u16;
             f.dragging.extend(state.dragging.iter().copied());
-            f.leave = warp.leave.map(|l| frametrace::Leave {
-                client: l.client, side: l.side, s0: l.s0 as f32, from: l.from as f32,
-                cursor: [l.cursor.0 as f32, l.cursor.1 as f32], size: [l.size.0 as f32, l.size.1 as f32],
-            });
-            f.enter = warp.enter.map(|e| frametrace::Ease { client: e.client, t: e.e as f32, folding: false });
-            f.unfold = warp.unfold.as_ref().map(|u| frametrace::Ease { client: u.client, t: u.t() as f32, folding: u.folding });
             f.held.extend(shots.keys().map(|k| (k.0 as u16, k.1 as u16)));
             f.held.sort_unstable();
             f.underlay = state.spaces.underlay.len() as u16;
@@ -1666,7 +1704,6 @@ impl WmDesk {
                     crate::layout::WindowMode::Maximised => 1,
                     crate::layout::WindowMode::Fullscreen => 2,
                 };
-                w.parked = l.desktop.get(w.client).is_some_and(|d| d.warped);
             }
         });
     }
@@ -1681,17 +1718,6 @@ impl WmDesk {
         client: ClientId,
         borders: &BorderTheme,
     ) {
-        self.draw_tile_inner(cx, scope, client, borders);
-        self.draw_swap_out(cx, client);
-    }
-
-    fn draw_tile_inner(
-        &mut self,
-        cx: &mut Cx2d,
-        scope: &mut Scope,
-        client: ClientId,
-        borders: &BorderTheme,
-    ) {
         let Some((cur, target, focus, (scale, fade), closing)) = self
             .anims
             .get(&client)
@@ -1700,30 +1726,16 @@ impl WmDesk {
             return;
         };
         let vr = self.vr_capture;
-        if let Some(warp) = self.dock_warps.get_mut(&client).filter(|_| !vr) {
-            if warp.minimized && !warp.active() { return; }
-            if let Some(frame) = warp.frame.as_mut().filter(|_| !warp.refresh) {
-                frame.freeze(cx);
-                if !frame.frozen() && self.composing { self.compositor.as_mut().unwrap().content_pass(frame.pass_id()); }
-                warp.draw(cx, &mut self.draw_warp);
-                if self.composing { self.compositor.as_mut().unwrap().content(warp.bounds()); }
-                // The genie is a shader bend of the window's own rect, not a resize:
-                // the trace carries that rect (the warp's bounds also span the dock).
-                let (b, srcr) = (warp.bounds(), warp.source);
-                self.ft_tile(client, frametrace::Src::DockWarp, b, srcr, None);
-                return;
-            }
-        }
-        let fade = if self.dock_warps.contains_key(&client) { 1.0 } else if self.minimized.contains(&client) {
+        let fade = if self.minimized.contains(&client) {
             let t = self.anims.get(&client).map(|a| a.move_t()).unwrap_or(1.0);
             if t >= 1.0 { self.ft_tile(client, frametrace::Src::MinGone, Rect::default(), Rect::default(), None); return; }
             fade * (1.0 - ease_out_quint(t))
         } else { fade };
-        let mut draw_rect = self.dock_warps.get(&client).map(|w|w.source).unwrap_or(Self::lrect_to_rect(cur));
+        let mut draw_rect = Self::lrect_to_rect(cur);
         // The rect BEFORE the popin scale: while closing, the frozen frame
         // stays pinned to this and the shrinking quad only CROPS it.
         let unscaled_rect = draw_rect;
-        if scale < 1.0 && !self.dock_warps.contains_key(&client) {
+        if scale < 1.0 {
             let center = draw_rect.pos + draw_rect.size * 0.5;
             draw_rect.size *= scale;
             draw_rect.pos = center - draw_rect.size * 0.5;
@@ -1733,81 +1745,14 @@ impl WmDesk {
         let dpi = cx.current_dpi_factor().max(1.0);
         draw_rect = snap_to_device(draw_rect, dpi);
         let spanned = self.spanned_tiles.contains(&client);
-        let inset = if spanned { 0.0 } else { self.skin.inset(self.style.value([BORDER_SIZE, 0.0, 0.0, 3.0, 1.0])) };
-        let resize_bar = if spanned { 0.0 } else { self.style.weights[4] * 8.0 };
-        let pose = Some(self.warp.pose_drawn(client, Self::lrect_to_lrect_of(draw_rect))).filter(|p| p.warped() && !self.dock_warps.contains_key(&client));
-        // Compact forms (`spacewarp/compact.rs`): the sequence runs here, once
-        // per drawn frame of the client.
-        // An unfolded shelf window is a real window at its half size: the
-        // client is configured there (its full layout, not a compact form)
-        // and drawn from a capture made at that size.
-        let half = self.warp.half_rect_of(client).filter(|_| !vr && !self.dock_warps.contains_key(&client));
-        let pose = pose.filter(|_| half.is_none());
-        let target = half.unwrap_or(target);
-        if let Some(h) = half {
-            draw_rect = snap_to_device(Self::lrect_to_rect(h), dpi);
-        }
+        let classic_frame = if self.style.weights[3] > 0.0 { self.classic_frame(client) } else { 0.0 };
+        let inset = if spanned { 0.0 } else { self.style.value([BORDER_SIZE, 0.0, 0.0, classic_frame]) };
         let grouped = self.group_tabs.contains_key(&client);
-        self.warp.frame = (inset * 2.0, inset * 2.0 + resize_bar);
-        if !vr {
-            self.compact_frame(cx, scope, client, pose, target, dpi, spanned);
-        }
-        // The client area is configured at the compact form's size from the
-        // answer on, but the window only DRAWS compact from the swap.
-        let compact_target = pose.and(self.warp.compact_config_rect(client, target));
-        let cfg_compact = compact_target.is_some();
-        let target = compact_target.unwrap_or(target);
-        let compact = pose.and(self.warp.compact_rect(client, Self::lrect_to_lrect_of(draw_rect))).filter(|_| !vr);
-        let side = pose.map_or(0, |p| p.side);
-        // The shelf's fish-eye shows the item at its swollen pose (a compact
-        // one is then drawn from its capture, scaled).
-        let swollen = self.warp.swollen_pose(client).filter(|_| !vr && !self.dock_warps.contains_key(&client));
-        let pose = if swollen.is_some() { swollen } else { pose.filter(|_| compact.is_none()) };
-        if let Some(r) = compact {
-            draw_rect = snap_to_device(Self::lrect_to_rect(r), dpi);
-        }
-        // A frozen window keeps its last capture on screen, still moving with
-        // its spring, while the client is given its new size: the live view
-        // is swapped in once the client presented a frame at that size.
-        if let (true, Some(fp)) = (!vr && self.warp.compact.frozen(client), compact.map(|r| Pose::compact(r, side)).or(pose)) {
-            if let (Some(mut frame), Some(&(cap, _, rounding))) = (self.desktop_frames.remove(&client), self.last_drawn.get(&client)) {
-                let child = self.settled_child_rect(target, cfg_compact || self.draws_own_chrome(client), spanned, grouped, dpi);
-                if let Some(mut v) = self.items.get(&client).and_then(|item| item.borrow_mut::<MpRunView>()) {
-                    v.configure(cx, child.size, dpi);
-                }
-                if !spanned && !self.skin.own_shadow() {
-                    self.draw_window_shadow(cx, Self::lrect_to_rect(fp.shown), focus, fade);
-                }
-                frame.freeze(cx);
-                if !frame.frozen() && self.composing { self.compositor.as_mut().unwrap().content_pass(frame.pass_id()); }
-                self.draw_warp_panel.draw(cx, &frame, cap, &fp, rounding, 1.0);
-                if self.composing { self.compositor.as_mut().unwrap().content(Self::lrect_to_rect(fp.bounds())); }
-                self.desktop_frames.insert(client, frame);
-                self.last_drawn.insert(client, (cap, fp, rounding));
-                self.ft_tile(client, frametrace::Src::Frozen, cap, Self::lrect_to_rect(fp.shown), Some(child.size));
-                return;
-            }
-        }
-        // The logical rect, for the glasses; a parked window is captured
-        // whole, inside its display.
-        let placed_rect = draw_rect;
-        if pose.is_some() {
-            draw_rect = Self::lrect_to_rect(self.warp.on_screen(client, Self::lrect_to_lrect_of(draw_rect)));
-        }
-        let pose = pose.filter(|_| !vr);
         // MAKEPAD_WM_MOTION=1: one line per drawn window per frame, what the
         // person sees (the shown rect and where it came from), for the motion
         // recorder and its analyser (tools/rig/motion.py).
         if spaces::motion_trace() {
-            let shown = pose.map_or(Self::lrect_to_lrect_of(draw_rect), |p| p.shown);
-            let src = if self.warp.leave.is_some_and(|l| l.client == client) { "leave" }
-                else if self.warp.enter.is_some_and(|e| e.client == client) { "enter" }
-                else if half.is_some() { "half" }
-                else if swollen.is_some() { "shelf" }
-                else if compact.is_some() { "compact" }
-                else if pose.is_some() { "tile" }
-                else { "plain" };
-            log!("MOTION {:.4} {} {:.1} {:.1} {:.1} {:.1} {}", crate::host::now(), client, shown.x, shown.y, shown.w, shown.h, src);
+            log!("MOTION {:.4} {} {:.1} {:.1} {:.1} {:.1} plain", crate::host::now(), client, draw_rect.pos.x, draw_rect.pos.y, draw_rect.size.x, draw_rect.size.y);
         }
 
         let mut inner = snap_child_rect(
@@ -1815,95 +1760,79 @@ impl WmDesk {
                 pos: draw_rect.pos + dvec2(inset, inset),
                 size: dvec2(
                     (draw_rect.size.x - inset * 2.0).max(1.0),
-                    (draw_rect.size.y - inset * 2.0 - resize_bar).max(1.0),
+                    (draw_rect.size.y - inset * 2.0).max(1.0),
                 ),
             },
             dpi,
         );
 
-        if let (Some(p), true) = (pose, std::env::var_os("MAKEPAD_WM_TRACE_WARP").is_some()) {
-            log!("warp: client {} logical {:?} shown {:?} scale {:.3}", client, placed_rect, p.shown, p.scale);
-        }
-        let (has_frame, arrival) = self
-            .items
-            .get(&client)
-            .and_then(|item| with_tile_host(item, |v| (v.has_frame(), v.arrival_fade())))
-            .unwrap_or((false, 1.0));
-        let startup_glass = self.style.target == crate::desktop::DesktopStyle::Macos && (!has_frame || arrival < 1.0);
-        // A window whose client presented nothing new and whose chrome did
-        // not change keeps its capture: composite it again, draw nothing into
-        // it. A window drawn straight (no capture: square corners, no warp)
-        // has nothing to keep. So one window presenting leaves every other
-        // window's capture, children and chrome alone.
-        let rounding = if spanned || self.skin.active() { 0.0 } else { self.style.value([0.0, 14.0, 8.0, 0.0, 0.0]) };
-        let captured = !vr && (compact.is_none() || swollen.is_some()) && (pose.is_some() || rounding > 0.01);
-        if !captured { self.warp_sigs.remove(&client); }
-        let sig = captured.then(|| self.warp_signature(client, draw_rect, focus, fade, has_frame, arrival, startup_glass, dpi)).flatten();
-        if let Some(sig) = sig {
-            if self.warp_sigs.get(&client).is_some_and(|(s, _, _)| *s == sig.0) {
-                if let Some(mut frame) = self.desktop_frames.remove(&client) {
-                    // The chrome was not drawn: its hit rects are the capture's.
-                    let hits = self.warp_sigs.get(&client).map(|(_, _, h)| h.clone()).unwrap_or_default();
-                    self.title_hits.extend(hits.into_iter().map(|(r, hit)| (client, r, hit)));
-                    if !spanned && !self.skin.own_shadow() {
-                        self.draw_window_shadow(cx, pose.map_or(draw_rect, |p| Self::lrect_to_rect(p.shown)), focus, fade);
-                    }
-                    if std::env::var_os("MAKEPAD_WM_TRACE_WARP").is_some() { log!("warp: reuse capture client {}", client); }
-                    frame.freeze(cx);
-                    if !frame.frozen() && self.composing { self.compositor.as_mut().unwrap().content_pass(frame.pass_id()); }
-                    if let Some(pose) = pose {
-                        self.draw_warp_panel.draw(cx, &frame, draw_rect, &pose, rounding as f32, 1.0);
-                        self.last_drawn.insert(client, (draw_rect, pose, rounding as f32));
-                        if self.composing { self.compositor.as_mut().unwrap().content(Self::lrect_to_rect(pose.bounds())); }
-                    } else {
-                        self.draw_window_surface(cx, &frame, draw_rect, rounding as f32);
-                        if self.composing { self.compositor.as_mut().unwrap().content(draw_rect); }
-                    }
-                    self.desktop_frames.insert(client, frame);
-                    self.ft_tile(client, frametrace::Src::Reuse, draw_rect, pose.map_or(draw_rect, |p| Self::lrect_to_rect(p.shown)), None);
-                    return;
-                }
+        // The child's settled geometry is also the desk's input/IME mapping.
+        // It follows the layout even when only the surface quad needs to move.
+        let own_chrome = self.draws_own_chrome(client);
+        let settled_child = self.settled_child_rect(target, client, spanned, grouped, dpi);
+        let minimized = self.minimized.contains(&client);
+        let mut scrubbing = false;
+        if let Some(state) = scope.data.get_mut::<WmState>() {
+            if !minimized {
+                state.tile_origins.insert(
+                    client,
+                    LRect::new(settled_child.pos.x, settled_child.pos.y, settled_child.size.x, settled_child.size.y),
+                );
             }
+            scrubbing = state.history.holds_resize(crate::host::now());
         }
-        let backdrop = if self.composing && !vr && (self.terminal_clients.contains(&client) || startup_glass) {
+        let (has_frame, arrival, serial) = self.tile_presence(client);
+        let startup_glass = self.startup_glass(has_frame, arrival);
+        // Rounded windows reuse their capture until the client or its chrome changes.
+        let shadow = WindowShadow::for_tile(&self.style, spanned, self.maximized.contains(&client), focus);
+        // A domain that draws its own caption presents a finished window: the desk shows its
+        // surface as the window, shadowed and cut at its edge, with no capture to fill first.
+        let direct = shadow.filter(|_| !vr && own_chrome && has_frame && arrival >= 1.0 && !startup_glass && !grouped
+            && !self.style.active() && self.domain_clients.contains(&client) && !self.terminal_clients.contains(&client));
+        if direct.is_some() {
+            if let Some(frame) = self.desktop_frames.remove(&client) { frame.forget(cx); }
+        }
+        let captured = !vr && shadow.is_some() && direct.is_none();
+        if !captured { self.capture_sigs.remove(&client); }
+        // Checkpoint before this window's shadow even on a cache hit. The
+        // desktop underneath can change independently of the foreground.
+        let mut backdrop = if self.composing && !vr && (self.terminal_clients.contains(&client) || startup_glass) {
             Some(self.compositor.as_mut().unwrap().backdrop(cx, inner, 3.0))
         } else {None};
-        if !spanned && !vr && !self.skin.own_shadow() {
-            self.draw_window_shadow(cx, pose.map_or(draw_rect, |p| Self::lrect_to_rect(p.shown)), focus, fade);
+        let sig = serial.filter(|_| captured && has_frame && !minimized && !scrubbing && arrival >= 1.0 && !startup_glass)
+            .and_then(|serial| self.capture_signature(cx, client, draw_rect, settled_child.size, focus, fade, serial, backdrop.as_ref().map(|_| inner)));
+        if let (Some(shadow), Some(frame)) = (shadow, sig.and_then(|sig| self.reuse_capture(cx, client, sig, draw_rect.pos))) {
+            if !frame.frozen() && self.composing { self.compositor.as_mut().unwrap().content_pass(frame.pass_id()); }
+            self.draw_rounded_window(cx, &frame, draw_rect, shadow, fade, backdrop);
+            self.desktop_frames.insert(client, frame);
+            self.ft_tile(client, frametrace::Src::Reuse, draw_rect, draw_rect, None);
+            return;
         }
-        // In VR mode every window is captured: its texture is the panel.
-        let vr_capture = vr.then(|| self.desktop_frames.remove(&client)
-            .unwrap_or_else(|| WindowFrame::new_with_name(cx, "wm_window_surface")));
-        let mut capture = if vr_capture.is_some() { vr_capture } else { self.dock_warps.get_mut(&client)
-            .filter(|w| w.frame.is_none() || w.refresh)
-            .map(|w| {
-                w.refresh = false;
-                w.frame.take().unwrap_or_else(|| WindowFrame::new(cx))
-            }).or_else(|| (rounding > 0.01 || pose.is_some()).then(|| self.desktop_frames.remove(&client)
-                .unwrap_or_else(|| WindowFrame::new_with_name(cx, "wm_window_surface")))) };
+        // In VR mode every window is captured: its texture is the panel. A
+        // domain's surface is finished already: its capture is flat.
+        let flat = self.domain_clients.contains(&client);
+        let mut capture = (vr || captured).then(|| match self.desktop_frames.remove(&client) {
+            Some(frame) if frame.flat() == flat => frame,
+            other => {
+                if let Some(frame) = other { frame.forget(cx); }
+                if flat { WindowFrame::new_flat(cx, "wm_window_surface") } else { WindowFrame::new_with_name(cx, "wm_window_surface") }
+            }
+        });
         if let Some(frame) = &mut capture { frame.begin(cx, draw_rect); }
-        if let Some(snapshot) = backdrop {
+        // Only a reusable foreground leaves the glass for the desktop quad.
+        if let Some(snapshot) = backdrop.take_if(|_| sig.is_none()) {
             self.terminal_glass.draw_surface_with_backdrop(cx, inner, Some(snapshot), fade as f32);
         }
-        let own_chrome = self.draws_own_chrome(client);
-        let title_h = if compact.is_some() || spanned || own_chrome { 0.0 } else { self.skin.title_height(self.style.title_height()).min((inner.size.y * 0.3).max(0.0)) };
-        let chrome_h = title_h;
+        // A space snapshot can draw this same tile earlier in the frame.
+        let hits_start = self.title_hits.len();
+        let title_h = if spanned || own_chrome { 0.0 } else { self.style.title_height().min((inner.size.y * 0.3).max(0.0)) };
         if title_h > 0.1 {
             self.draw_window_chrome(cx, client, draw_rect, title_h, focus, fade);
             inner.pos.y += title_h;
             inner.size.y = (inner.size.y-title_h).max(1.0);
-        } else if own_chrome && compact.is_none() && !spanned && !self.skin.active() {
-            // The app draws its caption; the frame around the window is the desk's, as its
-            // resize edges are: Windows 2000's raised one, NeXTSTEP's line and resize bar, in
-            // the border (and the bar's room) kept for them above.
-            let classic = self.style.weights[3] as f32;
-            if classic > 0.001 {
-                self.draw_window_frame(cx, draw_rect, classic, fade);
-            }
-            let next = self.style.weights[4] as f32;
-            if next > 0.01 {
-                self.draw_next_frame(cx, draw_rect, next, fade);
-            }
+        } else if own_chrome && !spanned && has_frame && classic_frame > 0.0 {
+            // The app draws its caption inside the classic raised frame.
+            self.draw_window_frame(cx, draw_rect, self.style.weights[3] as f32, fade);
         }
 
         // A translucent panel only while the child has nothing to show —
@@ -1939,7 +1868,7 @@ impl WmDesk {
         self.draw_border.color_end = fade_color(ring_end, fade);
         self.draw_border.angle = borders.angle;
         self.draw_border.border_size = BORDER_SIZE as f32;
-        if self.style.weights[0] > 0.001 && !spanned && !self.skin.active() {
+        if self.style.weights[0] > 0.001 && !spanned {
             self.draw_border.color.w *= self.style.weights[0] as f32;
             self.draw_border.color_end.w *= self.style.weights[0] as f32;
             self.draw_border.draw_abs(cx, draw_rect);
@@ -1959,99 +1888,58 @@ impl WmDesk {
             self.draw_group_tabs(cx, client, strip, borders, fade);
         }
 
-        // The child is configured at the SETTLED size (resize-sync), snapped
-        // the same way so its swapchain matches the rect it will be drawn at.
-        // Chrome may still be morphing, but its intermediate border/taskbar
-        // dimensions must never become another child resize request.
-        // A compact window is configured at its compact size, 1:1.
-        let settled_child = self.settled_child_rect(target, cfg_compact || self.draws_own_chrome(client), spanned, grouped, dpi);
-        if !self.minimized.contains(&client) {
-            if let Some(state) = scope.data.get_mut::<WmState>() {
-                state.tile_origins.insert(
-                    client,
-                    LRect::new(settled_child.pos.x, settled_child.pos.y, settled_child.size.x, settled_child.size.y),
-                );
-            }
-        }
         // Hyprland stretches the frozen snapshot into the shrinking box —
         // no crop (that experiment read odd; git has it).
         let _ = (closing, unscaled_rect);
-        let skin_reach = self.skin.margin().max(24.0);
-        // A layout time-scrub in progress keeps the clients at their size.
-        let scrubbing = scope
-            .data
-            .get_mut::<WmState>()
-            .is_some_and(|s| s.history.holds_resize(crate::host::now()));
         let live_resize = scope.data.get_mut::<WmState>().is_some_and(|s| s.live_resize);
+        let edge = direct.map(|shadow| {
+            self.draw_window_shadow(cx, draw_rect, shadow, fade);
+            self.window_edge(shadow, fade)
+        });
         if let Some(item) = self.item(cx, client) {
             with_tile_host(&item, |view| {
                 // Minimize only changes the compositor quad. Reconfiguring the
                 // app to the taskbar target would destroy its responsive layout.
-                if !self.minimized.contains(&client) && !scrubbing {
+                if !minimized && !scrubbing {
                     view.set_target_size(Some(settled_child.size));
                 }
                 view.set_live_resize(live_resize);
                 view.set_fullscreen(spanned);
                 view.set_close_crop(None);
                 view.set_fade(fade as f32);
+                view.set_window_edge(edge);
             });
             item.draw_walk_all(cx, scope, Walk::abs_rect(child_rect));
         }
         if own_chrome && !spanned {
-            // The app's own caption; only the border is the desk's (resize).
-            for (edge, x, y) in crate::skins::resize_edges(draw_rect) {
-                self.title_hits.push((client, edge, ChromeHit::Resize(x, y)));
-            }
-        } else if self.skin.active() && !spanned {
-            self.draw_skin(cx, client, draw_rect, inset, chrome_h, focus, fade);
+            self.draw_host_chrome(cx, client, draw_rect, inner.size.y, has_frame, focus, fade);
         }
         let ft_cfg = Some(settled_child.size);
-        let ft_shown = if let Some(w) = self.dock_warps.get(&client) { w.bounds() } else { pose.map_or(draw_rect, |p| Self::lrect_to_rect(p.shown)) };
-        self.ft_tile(client, if capture.is_some() { frametrace::Src::LiveCap } else { frametrace::Src::Live }, draw_rect, ft_shown, ft_cfg);
+        self.ft_tile(client, if capture.is_some() { frametrace::Src::LiveCap } else { frametrace::Src::Live }, draw_rect, draw_rect, ft_cfg);
         if let Some(mut frame) = capture {
             frame.end(cx);
             if vr {
-                self.vr_frames.push((client, placed_rect, rounding as f32));
+                self.vr_frames.push((client, draw_rect, shadow.map_or(0.0, |s| s.radius)));
                 self.desktop_frames.insert(client, frame);
                 return;
             }
             if self.composing {
                 self.compositor.as_mut().unwrap().content_pass(frame.pass_id());
             }
-            if let Some(warp) = self.dock_warps.get_mut(&client) {
-                warp.frame=Some(frame);
-                warp.draw(cx, &mut self.draw_warp);
-                if self.composing {self.compositor.as_mut().unwrap().content(warp.bounds());}
-            } else if let Some(pose) = pose {
-                match sig {
-                    Some((sig, base)) => {
-                        let hits = self.title_hits.iter().filter(|(c, _, _)| *c == client).map(|(_, r, hit)| (*r, *hit)).collect();
-                        self.warp_sigs.insert(client, (sig, base, hits));
-                    }
-                    None => { self.warp_sigs.remove(&client); }
+            match sig {
+                Some(sig) => {
+                    let hits = self.title_hits[hits_start..].iter().map(|(_, r, hit)| (*r, *hit)).collect();
+                    self.capture_sigs.insert(client, TileCapture { sig, origin: draw_rect.pos, child_rect, hits });
                 }
-                self.draw_warp_panel.draw(cx, &frame, draw_rect, &pose, rounding as f32, 1.0);
-                self.last_drawn.insert(client, (draw_rect, pose, rounding as f32));
-                if self.composing { self.compositor.as_mut().unwrap().content(Self::lrect_to_rect(pose.bounds())); }
-                self.desktop_frames.insert(client, frame);
-            } else {
-                match sig {
-                    Some((sig, base)) => {
-                        let hits = self.title_hits.iter().filter(|(c, _, _)| *c == client).map(|(_, r, hit)| (*r, *hit)).collect();
-                        self.warp_sigs.insert(client, (sig, base, hits));
-                    }
-                    None => { self.warp_sigs.remove(&client); }
-                }
-                self.draw_window_surface(cx, &frame, draw_rect, rounding as f32);
-                if let Some(r) = compact {
-                    self.last_drawn.insert(client, (draw_rect, Pose::compact(r, side), rounding as f32));
-                }
-                self.desktop_frames.insert(client, frame);
-                if self.composing { self.compositor.as_mut().unwrap().content(draw_rect); }
+                None => { self.capture_sigs.remove(&client); }
             }
-            return;
+            if let Some(shadow) = shadow {
+                self.draw_rounded_window(cx, &frame, draw_rect, shadow, fade, backdrop);
+            }
+            self.desktop_frames.insert(client, frame);
+        } else if self.composing {
+            self.compositor.as_mut().unwrap().content(draw_rect);
         }
-        if self.composing { self.compositor.as_mut().unwrap().content(Rect {pos: draw_rect.pos-dvec2(skin_reach,skin_reach),size: draw_rect.size+dvec2(skin_reach*2.0,skin_reach*2.0)}); }
     }
 
     /// The group's tab strip: one equal-width tab per member, the active
@@ -2203,17 +2091,23 @@ impl WmDesk {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+struct TileCapture {
+    sig: u64,
+    origin: Vec2d,
+    child_rect: Rect,
+    hits: Vec<(Rect, ChromeHit)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum ChromeHit { Title, Close, Minimize, Maximize, Resize(i8,i8) }
 impl WmDesk {
     pub fn window_at(&self, p: Vec2d) -> Option<ClientId> {
-        self.zorder.iter().rev().copied().find(|c| !self.minimized.contains(c) && !self.dock_warps.get(c).is_some_and(DockWarp::active) && self.anims.get(c).is_some_and(|a| self.warp.pose_for(*c, a.cur).contains(p.x, p.y)))
+        self.zorder.iter().rev().copied().find(|c| !self.minimized.contains(c) && self.anims.get(c).is_some_and(|a| a.cur.contains(p.x, p.y)))
     }
     /// The rect the window under `p` is shown at (screenshots pick it).
     pub fn window_shown_at(&self, p: Vec2d) -> Option<Rect> {
         let client = self.window_at(p)?;
-        let pose = self.warp.pose_for(client, self.anims.get(&client)?.cur);
-        Some(Self::lrect_to_rect(pose.shown))
+        Some(Self::lrect_to_rect(self.anims.get(&client)?.cur))
     }
     /// The window under `p`: its client and, once its app has presented, the
     /// app's own image (the texture of the frame it last presented and that
@@ -2232,40 +2126,121 @@ impl WmDesk {
     pub fn drop_files_at(&mut self, cx: &mut Cx, p: Vec2d, paths: Vec<String>) -> Option<ClientId> {
         let client = self.window_at(p)?;
         let item = self.items.get(&client)?.clone();
-        let at = self.warp_unmap(client, p);
-        with_tile_host(&item, |tile| tile.drop_files(cx, at, paths)).filter(|taken| *taken).map(|_| client)
+        with_tile_host(&item, |tile| tile.drop_files(cx, p, paths)).filter(|taken| *taken).map(|_| client)
     }
     pub fn chrome_hit(&self, p: Vec2d) -> Option<(ClientId, ChromeHit)> {
-        // A Float handle hangs above its window's top edge: outside the rect.
-        if self.skin == Skin::Float {
-            let above = self.title_hits.iter().rev().find(|(c, r, h)| {
-                !matches!(h, ChromeHit::Resize(..)) && r.contains(p)
-                    && self.anims.get(c).is_some_and(|a| !Self::lrect_to_rect(a.cur).contains(p))
-            });
-            if let Some((c, _, h)) = above { return Some((*c, *h)); }
-        }
         let top = self.window_at(p)?;
-        let p = self.warp_unmap(top, p);
         self.title_hits.iter().rev().find(|(c,r,_)| *c==top && r.contains(p)).map(|(c,_,h)| (*c,*h))
     }
-    /// Everything a parked window's capture is made of besides its pixels'
-    /// source: None when it cannot be told (always re-capture).
-    fn warp_signature(&self, client: ClientId, rect: Rect, focus: f64, fade: f64, has_frame: bool, arrival: f32, startup_glass: bool, dpi: f64) -> Option<(u64, u64)> {
-        use std::hash::{Hash, Hasher};
-        let serial = self.items.get(&client).and_then(|item| with_tile_host(item, |v| v.content_serial()))??;
-        if !has_frame || arrival < 1.0 || startup_glass || self.style.active() || self.composing && self.terminal_clients.contains(&client)
-            || self.group_tabs.contains_key(&client) || self.dock_warps.contains_key(&client) || self.hint == Some(client) {
+    /// Whether the tile's app has presented, how far its first frames have
+    /// faded in, and the serial of what it shows.
+    fn tile_presence(&self, client: ClientId) -> (bool, f32, Option<u64>) {
+        self.items
+            .get(&client)
+            .and_then(|item| with_tile_host(item, |v| (v.has_frame(), v.arrival_fade(), v.content_serial())))
+            .unwrap_or((false, 1.0, None))
+    }
+    /// A macOS window is frosted glass over the stack below it until its app
+    /// has presented and faded in.
+    fn startup_glass(&self, has_frame: bool, arrival: f32) -> bool {
+        self.style.target == DesktopStyle::Macos && (!has_frame || arrival < 1.0)
+    }
+    /// Where a tile's pixels can land this frame, shadow included: what glass
+    /// above it may sample. `None` once it is minimized away.
+    fn tile_bounds(&self, client: ClientId) -> Option<Rect> {
+        let anim = self.anims.get(&client)?;
+        if self.minimized.contains(&client) && anim.move_t() >= 1.0 {
             return None;
         }
+        let r = Self::lrect_to_rect(anim.cur);
+        let spanned = self.spanned_tiles.contains(&client);
+        let shadow = WindowShadow::for_tile(&self.style, spanned, self.maximized.contains(&client), anim.focus);
+        Some(shadow.map_or(r, |shadow| shadow.bounds(r)))
+    }
+    /// Where the shell's glass reads `WmState::dock_backdrop`, blur support
+    /// included: the menu bar along the top and the dock. The snapshot is the
+    /// dock's, so while the dock is hidden no glass gets one.
+    fn shell_glass_footprints(&self, state: &WmState, size: Vec2d) -> Vec<Rect> {
+        if !crate::desktop::dock_shown(state) {
+            return Vec::new();
+        }
+        let bar = Rect { pos: dvec2(0.0, 0.0), size: dvec2(size.x, self.desk_rect.pos.y.max(MENU_BAR_HEIGHT)) };
+        vec![
+            glass_footprint(bar, SHELL_GLASS_LEVEL),
+            glass_footprint(crate::desktop::dock_bounds(state, size), SHELL_GLASS_LEVEL),
+        ]
+    }
+    /// A window drawn this frame is still frosted glass (`startup_glass`).
+    fn any_startup_glass(&self) -> bool {
+        self.zorder.iter().any(|client| {
+            let (has_frame, arrival, _) = self.tile_presence(*client);
+            self.tile_bounds(*client).is_some() && self.startup_glass(has_frame, arrival)
+        })
+    }
+    /// Whether the frame composites the desk through a backdrop scene: glass
+    /// shows (`glass`) and reads more than the wallpaper — another layer or a
+    /// window on startup glass (`busy`), a terminal sampling the stack, or a
+    /// window inside a glass footprint. Otherwise the wallpaper's held blur
+    /// is the shell's backdrop.
+    fn composes(&self, glass: bool, busy: bool, footprints: &[Rect]) -> bool {
+        glass && (busy || self.zorder.iter().any(|client| {
+            let Some(bounds) = self.tile_bounds(*client) else { return false };
+            self.terminal_clients.contains(client) || footprints.iter().any(|footprint| footprint.intersects(bounds))
+        }))
+    }
+    /// `MAKEPAD_WM_TRACE_BLUR=1`: the backdrop's stacks and passes, on change.
+    fn trace_blur(&mut self, stacks: usize, passes: usize) {
+        if self.blur_counts != (stacks, passes) {
+            self.blur_counts = (stacks, passes);
+            if std::env::var_os("MAKEPAD_WM_TRACE_BLUR").is_some() { log!("wm: backdrop stacks={} passes={}", stacks, passes); }
+        }
+    }
+    /// Everything a window's capture is made of besides its pixels'
+    /// source: None when it cannot be told (always re-capture).
+    fn capture_signature(&self, cx: &Cx2d, client: ClientId, rect: Rect, target_size: Vec2d, focus: f64, fade: f64, serial: u64, glass: Option<Rect>) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if self.style.active() || self.group_tabs.contains_key(&client) || self.hint == Some(client) {
+            return None;
+        }
+        let domain = self.domain_clients.contains(&client);
+        if self.composing && self.terminal_clients.contains(&client)
+            && (!domain || self.style.target != crate::desktop::DesktopStyle::Macos || fade != 1.0 || glass != Some(rect)) {
+            return None;
+        }
+        // A domain's flat capture holds the whole window past the screen edge.
+        // In-process content clips at the owning window's edges, so a partly
+        // hidden capture of it lacks the pixels a move could bring onscreen.
+        let root = Rect { pos: Vec2d::default(), size: cx.owning_window_or_root_pass_size() };
+        if !domain && !rect.is_inside_of(root) { return None; }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (rect.pos.x.to_bits(), rect.pos.y.to_bits(), rect.size.x.to_bits(), rect.size.y.to_bits(), (focus * 1000.0) as i32, (fade * 1000.0) as i32).hash(&mut h);
-        (self.titles.get(&client), self.chrome_hover.filter(|(c, _)| *c == client).map(|(_, hit)| format!("{hit:?}")), self.chrome_pressed.filter(|(c, _)| *c == client).map(|(_, hit)| format!("{hit:?}"))).hash(&mut h);
-        (std::mem::discriminant(&self.style.target), self.style.dark, self.spanned_tiles.contains(&client), std::mem::discriminant(&self.skin), self.draws_own_chrome(client), dpi.to_bits()).hash(&mut h);
-        // Everything the capture is made of but the client's frame: when only
-        // the frame differs, the client's dirty region is all that does.
-        let base = h.clone().finish();
-        serial.hash(&mut h);
-        Some((h.finish(), base))
+        // Only domains can republish input geometry without drawing. A step
+        // on the desk's grid must also move by whole pixels in the capture.
+        let dpi = cx.current_dpi_factor().max(1.0);
+        let capture_dpi = cx.owning_window_dpi_factor();
+        if !domain || (capture_dpi / dpi).fract() != 0.0 {
+            (rect.pos.x.to_bits(), rect.pos.y.to_bits()).hash(&mut h);
+        }
+        (self.items.get(&client)?.widget_uid(), rect.size.x.to_bits(), rect.size.y.to_bits(), target_size.x.to_bits(), target_size.y.to_bits()).hash(&mut h);
+        (dpi.to_bits(), capture_dpi.to_bits(), (focus * 1000.0) as i32, (fade * 1000.0) as i32).hash(&mut h);
+        (self.titles.get(&client), self.window_apps.get(&client), self.chrome_hover.filter(|(c, _)| *c == client), self.chrome_pressed.filter(|(c, _)| *c == client)).hash(&mut h);
+        (std::mem::discriminant(&self.style.target), self.style.dark, self.spanned_tiles.contains(&client), self.draws_own_chrome(client)).hash(&mut h);
+        (serial, glass.is_some()).hash(&mut h);
+        Some(h.finish())
+    }
+    fn reuse_capture(&mut self, cx: &mut Cx2d, client: ClientId, sig: u64, pos: Vec2d) -> Option<WindowFrame> {
+        let saved = self.capture_sigs.get(&client).filter(|saved| saved.sig == sig)?;
+        let frame = self.desktop_frames.get_mut(&client)?;
+        frame.freeze(cx);
+        if pos != saved.origin && !frame.frozen() { return None; }
+        // Start from the original capture on every move, including a return
+        // to its origin, so fractional translations never accumulate.
+        let delta = pos - saved.origin;
+        if self.domain_clients.contains(&client) {
+            let mut view = self.items.get(&client)?.borrow_mut::<MpDomainView>()?;
+            view.place_cached(cx, saved.child_rect.translate(delta));
+        }
+        self.title_hits.extend(saved.hits.iter().map(|(r, hit)| (client, r.translate(delta), *hit)));
+        self.desktop_frames.remove(&client)
     }
     /// Tell each client whether any of its window shows: minimized and
     /// settled, on a space that is not shown, or fully covered by a window
@@ -2273,22 +2248,21 @@ impl WmDesk {
     /// does no frame work; the tile keeps its last frame. A window that has not
     /// drawn yet is never hidden, and a hidden one must stay unseen for
     /// `HIDE_AFTER_SECS` first, so a window flicking past does not stop and
-    /// restart its child. Parked windows are visible.
+    /// restart its child.
     fn update_visibility(&mut self, cx: &mut Cx, mobile: bool) {
         let now = crate::host::now();
         let drawn: HashSet<ClientId> = self.zorder.iter().copied().collect();
         let settled = |a: &TileAnim| a.close_t.is_none() && a.popin() == (1.0, 1.0) && a.move_t() >= 1.0;
         let mut unseen: HashSet<ClientId> = HashSet::new();
         for (i, client) in self.zorder.iter().enumerate() {
-            let gone = self.minimized.contains(client) && !self.dock_warps.get(client).is_some_and(DockWarp::active);
+            let gone = self.minimized.contains(client);
             // Fully covered by the windows above it (one or several together) is unseen: the
             // app gets no frames until it shows again. With glass the desk blurs what lies
             // behind a window; a covered window's last frame is what it shows there.
             let covered = self.anims.get(client).is_some_and(|me| {
-                if self.warp.pose_for(*client, me.cur).displaced() { return false; }
                 let over: Vec<LRect> = self.zorder[i + 1..].iter().filter(|over| {
-                    !self.minimized.contains(over) && !self.dock_warps.contains_key(over)
-                }).filter_map(|over| self.anims.get(over).filter(|a| settled(a) && !self.warp.pose_for(*over, a.cur).displaced()).map(|a| a.cur)).collect();
+                    !self.minimized.contains(over)
+                }).filter_map(|over| self.anims.get(over).filter(|a| settled(a)).map(|a| a.cur)).collect();
                 covered_by_union(me.cur, &over)
             });
             if gone || covered {
@@ -2334,33 +2308,40 @@ impl WmDesk {
             self.hide_timer = cx.start_timeout(left);
         }
     }
-    fn chrome_terms(&self, compact: bool, spanned: bool) -> (f64, f64, f64) {
+    fn classic_frame(&self, client: ClientId) -> f64 {
+        if self.maximized.contains(&client) { 0.0 } else { CLASSIC_FRAME }
+    }
+
+    fn chrome_terms(&self, client: ClientId, spanned: bool) -> (f64, f64) {
         if spanned {
-            return (0.0, 0.0, 0.0);
+            return (0.0, 0.0);
         }
-        let inset = self.skin.inset(self.style.target_value([BORDER_SIZE, 0.0, 0.0, 3.0, 1.0]));
-        let resize_bar = self.style.target_value([0.0, 0.0, 0.0, 0.0, 8.0]);
-        let title = if compact { 0.0 } else { self.skin.title_height(self.style.target.title_height()) };
-        (inset, resize_bar, title)
+        let inset = match self.style.target {
+            DesktopStyle::Windows2000 => self.classic_frame(client),
+            DesktopStyle::Omarchy => BORDER_SIZE,
+            _ => 0.0,
+        };
+        let title = if self.draws_own_chrome(client) { 0.0 } else { self.style.target.title_height() };
+        (inset, title)
     }
 
     pub(crate) fn tile_extent(&self, client: ClientId) -> Vec2d {
-        let (inset, resize_bar, title) = self.chrome_terms(self.draws_own_chrome(client), false);
-        chrome_extent(inset, resize_bar, title)
+        let (inset, title) = self.chrome_terms(client, false);
+        chrome_extent(inset, title)
     }
 
     /// The rect the child is configured at for a window whose settled desk
-    /// rect is `target`: its client area inside the border, handle and title,
-    /// snapped to the device grid. A compact window, or one with its own chrome, has no title.
-    fn settled_child_rect(&self, target: LRect, compact: bool, spanned: bool, grouped: bool, dpi: f64) -> Rect {
+    /// rect is `target`: its client area inside the border and title,
+    /// snapped to the device grid. A window with its own chrome needs no extra title.
+    fn settled_child_rect(&self, target: LRect, client: ClientId, spanned: bool, grouped: bool, dpi: f64) -> Rect {
         let settled = snap_to_device(Self::lrect_to_rect(target), dpi);
-        let (settled_inset, settled_resize_bar, title) = self.chrome_terms(compact, spanned);
+        let (settled_inset, title) = self.chrome_terms(client, spanned);
         let mut settled_inner = snap_child_rect(
             Rect {
                 pos: settled.pos + dvec2(settled_inset, settled_inset),
                 size: dvec2(
                     (settled.size.x - settled_inset * 2.0).max(1.0),
-                    (settled.size.y - settled_inset * 2.0 - settled_resize_bar).max(1.0),
+                    (settled.size.y - settled_inset * 2.0).max(1.0),
                 ),
             },
             dpi,
@@ -2372,101 +2353,6 @@ impl WmDesk {
         if grouped { snap_child_rect(settled_child, dpi) } else { settled_child }
     }
 
-    fn send_parked(&mut self, cx: &mut Cx, client: ClientId, msg: &makepad_widgets::makepad_platform::ime::HostedParked) {
-        if let Some(mut v) = self.items.get(&client).and_then(|item| item.borrow_mut::<MpRunView>()) {
-            v.send_parked(cx, msg);
-        }
-    }
-
-    /// One drawn frame of a client in the compact-forms sequence
-    /// (`spacewarp/compact.rs`): tell it it is parked or unparked, see whether
-    /// it presented a frame at the size it is configured at, move the waits
-    /// along, and when a cross-fade begins keep the frozen capture as its
-    /// outgoing layer.
-    fn compact_frame(&mut self, cx: &mut Cx2d, scope: &mut Scope, client: ClientId, pose: Option<Pose>, target: LRect, dpi: f64, spanned: bool) {
-        let dragged = scope.data.get::<WmState>().is_some_and(|s| s.dragging.contains(&client));
-        let now = crate::host::now();
-        let max = self
-            .anims
-            .get(&client)
-            .and_then(|a| self.warp.zones_of(a.cur))
-            .map_or([0.0, 0.0], |z| crate::spacewarp::compact::slot_max(z.zone_w(), z.screen.h, self.warp.frame));
-        // A window being pulled off its shelf is unparked from the first
-        // moment: the client is asked for its full-size render at once and
-        // the compact view cross-fades to it while the window grows.
-        let leaving = self.warp.leave.is_some_and(|l| l.client == client);
-        let hint_scale = if leaving { None } else { pose.map(|p| p.scale) };
-        if let Some(msg) = self.warp.compact.poll(client, hint_scale, dragged, max, now) {
-            self.send_parked(cx, client, &msg);
-        }
-        let cfg = pose.and(self.warp.compact_config_rect(client, target));
-        let child = self.settled_child_rect(cfg.unwrap_or(target), cfg.is_some() || self.draws_own_chrome(client), spanned, self.group_tabs.contains_key(&client), dpi);
-        let ready = self
-            .items
-            .get(&client)
-            .and_then(|item| item.borrow_mut::<MpRunView>().map(|v| v.frame_matches(child.size, dpi)))
-            .unwrap_or(false);
-        let settled = self.anims.get(&client).is_some_and(|a| a.move_t() >= 1.0);
-        let tick = self.warp.compact.tick(client, now, ready, settled);
-        if let Some(msg) = tick.send {
-            self.send_parked(cx, client, &msg);
-        }
-        if tick.swapped {
-            self.warp_sigs.remove(&client);
-            if let (Some(frame), Some(&(_, pose, rounding))) = (self.desktop_frames.remove(&client), self.last_drawn.get(&client)) {
-                // The outgoing layer is drawn from the capture at the rect it
-                // was MADE at (a compact draw records its own rect, not the
-                // capture's: the fade then showed a corner of the bigger
-                // window, magnified).
-                let desk = frame.made_at();
-                if let Some(old) = self.swap_out.insert(client, SwapOut { frame, desk, pose, rounding }) {
-                    old.frame.forget(cx);
-                }
-            }
-        }
-    }
-
-    /// The outgoing layer of a cross-fade between a window's scaled view
-    /// and its compact surface: the frozen capture, fading out over the
-    /// incoming view that was just drawn.
-    fn draw_swap_out(&mut self, cx: &mut Cx2d, client: ClientId) {
-        let Some(mut out) = self.swap_out.remove(&client) else { return };
-        let Some(alpha) = self.warp.compact.fade(client) else {
-            out.frame.forget(cx);
-            return;
-        };
-        out.frame.freeze(cx);
-        if !out.frame.frozen() && self.composing { self.compositor.as_mut().unwrap().content_pass(out.frame.pass_id()); }
-        self.draw_warp_panel.draw(cx, &out.frame, out.desk, &out.pose, out.rounding, alpha as f32);
-        if self.composing { self.compositor.as_mut().unwrap().content(Self::lrect_to_rect(out.pose.bounds())); }
-        self.swap_out.insert(client, out);
-    }
-    /// The desktop turns Classic: every parked window leaves its slot from
-    /// where it is SHOWN (its tween then runs to the full-size rect the
-    /// layout has given it), so it grows out of its slot.
-    pub(crate) fn begin_unpark(&mut self) {
-        let shown: Vec<(ClientId, LRect)> = self
-            .anims
-            .iter()
-            .filter_map(|(c, a)| {
-                let p = self.warp.pose_for(*c, a.cur);
-                p.displaced().then(|| (*c, p.shown))
-            })
-            .collect();
-        for (c, r) in shown {
-            if let Some(a) = self.anims.get_mut(&c) {
-                a.snap_to(r);
-            }
-        }
-    }
-    /// A window pulled out of its zone is let go while still partly scaled:
-    /// its tween starts from the rect it shows (the next sync retargets it
-    /// to the full-size rect), so it grows into place instead of jumping.
-    pub(crate) fn release_from(&mut self, client: ClientId, shown: LRect) {
-        if let Some(a) = self.anims.get_mut(&client) {
-            a.snap_to(shown);
-        }
-    }
     /// A client says it draws its own chrome (or stopped).
     /// A domain app ended (`own` false: its card gets the desk's title bar) or runs again.
     pub(crate) fn set_own_chrome(&mut self, cx: &mut Cx, client: ClientId, own: bool) {
@@ -2477,24 +2363,13 @@ impl WmDesk {
         }
         self.redraw(cx);
     }
-    /// The pose of a visible window (None when it is not drawn).
-    pub(crate) fn warp_pose(&self, client: ClientId) -> Option<Pose> {
-        self.anims.get(&client).map(|a| self.warp.pose_for(client, a.cur))
-    }
-    /// A shown point as the window's own desk coordinate.
-    fn warp_unmap(&self, client: ClientId, p: Vec2d) -> Vec2d {
-        let Some(a) = self.anims.get(&client) else { return p };
-        let (x, y) = self.warp.pose_for(client, a.cur).unmap(self.warp.placed(client, a.cur), p.x, p.y);
-        dvec2(x, y)
-    }
-    /// The ring that calls out a shelf item (its app's dock icon was clicked).
     /// The plain caption of the fullscreen window, slid down over its content
     /// by `fullscreen_reveal`.
     fn draw_fullscreen_caption(&mut self, cx: &mut Cx2d) {
         let Some(p) = self.fullscreen_reveal.as_ref().map(|e| e.value().clamp(0.0, 1.0)).filter(|p| *p > 0.001) else { return };
         let Some(client) = self.fullscreen_plain_client() else { return };
         let Some(a) = self.anims.get(&client) else { return };
-        let h = self.skin.title_height(self.style.title_height()).max(1.0);
+        let h = self.style.title_height().max(1.0);
         let screen = Self::lrect_to_rect(a.cur);
         let focus = a.focus;
         let r = Rect { pos: dvec2(screen.pos.x, screen.pos.y - h * (1.0 - p)), size: dvec2(screen.size.x, h + 1.0) };
@@ -2526,7 +2401,7 @@ impl WmDesk {
         if self.fullscreen_plain_client().is_none() {
             return false;
         }
-        let h = self.skin.title_height(self.style.title_height()).max(1.0);
+        let h = self.style.title_height().max(1.0);
         let open = self.fullscreen_reveal.as_ref().is_some_and(|e| e.target() > 0.5);
         let want = fullscreen_caption_wanted(open, y, h);
         if want == open && self.fullscreen_reveal.is_some() {
@@ -2537,64 +2412,6 @@ impl WmDesk {
         self.kick();
         true
     }
-    fn draw_shelf_pulse(&mut self, cx: &mut Cx2d) {
-        use crate::shell::ui::rect;
-        let Some((client, t)) = self.warp.pulse else { return };
-        let Some(a) = self.anims.get(&client) else {
-            self.warp.pulse = None;
-            return;
-        };
-        let alpha = crate::spacewarp::shelf::pulse_alpha(t / crate::spacewarp::shelf::PULSE_SECS) as f32;
-        let s = self.warp.pose_for(client, a.cur).shown;
-        let ring = 4.0;
-        let color = Vec4f { w: alpha, ..self.menu_text_color };
-        for r in [
-            rect(s.x - ring, s.y - ring, s.w + 2.0 * ring, ring),
-            rect(s.x - ring, s.y + s.h, s.w + 2.0 * ring, ring),
-            rect(s.x - ring, s.y, ring, s.h),
-            rect(s.x + s.w, s.y, ring, s.h),
-        ] {
-            self.shell_draw.solid(cx, r, color);
-        }
-    }
-    /// The shelf items and where they rest: the warped windows and the
-    /// compact ones parked on a side, each with the display it is on.
-    fn shelf_slots(&self) -> Vec<(u64, Pose, LRect)> {
-        let mut slots = Vec::new();
-        for client in self.zorder.iter().copied() {
-            let Some(a) = self.anims.get(&client).filter(|a| a.close_t.is_none()) else { continue };
-            if self.minimized.contains(&client) || self.dock_warps.get(&client).is_some_and(DockWarp::active) {
-                continue;
-            }
-            let Some(screen) = self.warp.zones_of(a.cur).map(|z| z.screen) else { continue };
-            let base = self.warp.pose_drawn(client, a.cur);
-            let pose = match self.warp.compact_rect(client, a.cur) {
-                Some(r) if base.warped() && base.side != 0 => Pose::compact(r, base.side),
-                _ if base.warped() && base.side != 0 => base,
-                _ => continue,
-            };
-            slots.push((client, pose, screen));
-        }
-        slots
-    }
-    /// Recompute the shelf poses (the unfold's push, the auto-hide shift)
-    /// from where the items rest now.
-    fn refresh_swell(&mut self) {
-        let slots = self.shelf_slots();
-        let sizes: std::collections::HashMap<u64, (f64, f64)> = self.anims.iter().map(|(c, a)| (*c, (a.cur.w, a.cur.h))).collect();
-        self.warp.swell_refresh(&slots, &|c| sizes.get(&c).copied());
-    }
-    /// Unfold `client` (a shelf item) to its half size, or fold the open one.
-    pub(crate) fn unfold(&mut self, client: ClientId, side: i8, screen: LRect, half_h: f64, reserve: f64) {
-        self.warp.unfold = Some(crate::spacewarp::shelf::Unfold::new(client, side, screen, half_h, reserve));
-        self.kick();
-    }
-    pub(crate) fn fold(&mut self) {
-        if let Some(u) = &mut self.warp.unfold {
-            u.fold();
-        }
-        self.kick();
-    }
     /// The app draws its own caption (`own_chrome.rs`).
     pub fn draws_own_chrome(&self, client: ClientId) -> bool {
         !self.wayland_clients.contains(&client) && !self.module_clients.contains(&client) && !self.desk_chrome.contains(&client)
@@ -2602,82 +2419,160 @@ impl WmDesk {
     pub fn chrome_button_rect(&self, client: ClientId, hit: ChromeHit) -> Option<Rect> {
         self.title_hits.iter().rev().find(|(c,_,h)|*c==client && *h==hit).map(|(_,r,_)|*r)
     }
-    fn draw_window_shadow(&mut self, cx: &mut Cx2d, r: Rect, focus: f64, fade: f64) {
-        use crate::shell::ui::rect;
-        let t=&self.style;
-        if t.weights[1] + t.weights[2] > 0.001 {
-            self.draw_shadow.draw_vars.set_uniform(cx, live_id!(opacity), &[((t.weights[1]+t.weights[2])*fade*if focus>0.5 {0.28}else{0.16}) as f32]);
-            self.draw_shadow.draw_abs(cx,rect(r.pos.x-24.0,r.pos.y-24.0,r.size.x+48.0,r.size.y+48.0));
-        }
-    }
-    /// The window's skin: one quad over the content, its title text, and its
-    /// hit regions (the resize edges last, so they win).
-    fn draw_skin(&mut self, cx: &mut Cx2d, client: ClientId, r: Rect, inset: f64, h: f64, focus: f64, fade: f64) {
-        let d = crate::skins::Draw {
-            skin: self.skin,
-            rect: r,
-            inset,
-            title_h: h,
-            focus,
-            fade,
-            hover: self.chrome_hover.filter(|(c, _)| *c == client).map(|(_, hit)| hit),
-            grow: ease_out_quint(*self.skin_grow.entry(client).or_insert(0.0)),
-            accent: self.accent,
-            light: self.skin_light,
-            title: self.titles.get(&client).map(String::as_str).unwrap_or(""),
+    /// Only observe an app's own maximize button. Its click still goes to the app.
+    pub(crate) fn snap_anchor(&self, p: Vec2d, focused: Option<ClientId>) -> Option<(ClientId, Rect)> {
+        let client = self.window_at(p)?;
+        if self.spanned_tiles.contains(&client) { return None; }
+        let button = if let Some(button) = self.chrome_button_rect(client, ChromeHit::Maximize) {
+            button
+        } else {
+            if Some(client) != focused || !self.draws_own_chrome(client) || self.host_buttons.contains(&client) {
+                return None;
+            }
+            let mut title = Self::lrect_to_rect(self.anims.get(&client)?.cur);
+            title.size.y = DesktopStyle::Windows.title_height();
+            win11_button_rect(title, ChromeHit::Maximize)
         };
-        self.skin_draw.draw(cx, &mut self.shell_draw, &d, client, &mut self.title_hits);
-        for (edge, x, y) in crate::skins::resize_edges(r) {
+        button.contains(p).then_some((client, button))
+    }
+
+    /// Reused and freshly captured windows have the same stacking order.
+    fn draw_rounded_window(&mut self, cx: &mut Cx2d, frame: &WindowFrame, r: Rect, shadow: WindowShadow, fade: f64, backdrop: Option<gauss_view::GaussBlurSnapshot>) {
+        self.draw_window_shadow(cx, r, shadow, fade);
+        let edge = self.window_edge(shadow, fade);
+        self.draw_window_surface(cx, frame, r, edge, backdrop);
+    }
+
+    /// The shadow under the window at `r`; the compositor learns what it covers.
+    fn draw_window_shadow(&mut self, cx: &mut Cx2d, r: Rect, shadow: WindowShadow, fade: f64) {
+        let bounds = shadow.bounds(r);
+        let draw = &mut self.draw_shadow;
+        let (key, ambient) = (shadow.key, shadow.ambient);
+        draw.key = vec4(key.sigma, key.y, key.alpha, 0.0);
+        draw.ambient = vec4(ambient.sigma, ambient.y, ambient.alpha, 0.0);
+        draw.shape = vec4(shadow.radius, shadow.outline, fade as f32, 0.0);
+        for strip in shadow_strips(r, bounds) {
+            if strip.size.x == 0.0 { break; }
+            let origin = r.pos - strip.pos;
+            draw.window_box = vec4(origin.x as f32, origin.y as f32, r.size.x as f32, r.size.y as f32);
+            draw.draw_abs(cx, strip);
+        }
+        if self.composing { self.compositor.as_mut().unwrap().content(bounds); }
+    }
+
+    /// The edge of a window's surface: its shadow's corner and the rim just inside it.
+    fn window_edge(&self, shadow: WindowShadow, fade: f64) -> WindowEdge {
+        let black = self.style.target == DesktopStyle::Windows && !self.style.dark;
+        WindowEdge { radius: shadow.radius, rim: vec2(if black { 0.0 } else { 1.0 }, shadow.rim * fade as f32) }
+    }
+
+    /// An app draws its own caption once it presents. Until then the entire card
+    /// drags, with the caption buttons and resize edges taking priority over it.
+    fn draw_host_chrome(&mut self, cx: &mut Cx2d, client: ClientId, r: Rect, inner_h: f64, has_frame: bool, focus: f64, fade: f64) {
+        if !has_frame {
+            self.title_hits.push((client, r, ChromeHit::Title));
+            let boot_h = self.style.title_height().min((inner_h * 0.3).max(0.0));
+            if boot_h > 0.1 {
+                self.draw_window_chrome(cx, client, r, boot_h, focus, fade);
+                return;
+            }
+        }
+        // HostedWindowOp carries the request to maximise, but only the desk
+        // knows whether it succeeded. Own the restore slot until restored.
+        if has_frame && self.maximized.contains(&client) && !self.host_buttons.contains(&client) {
+            match self.style.target {
+                DesktopStyle::Windows2000 => self.draw_classic_button(cx, client, r, ChromeHit::Maximize, true, fade as f32),
+                DesktopStyle::Windows => {
+                    let mut title = r;
+                    title.size.y = DesktopStyle::Windows.title_height();
+                    self.draw_win11_button(cx, client, title, ChromeHit::Maximize, focus, fade as f32);
+                }
+                _ => {}
+            }
+        }
+        self.add_resize_hits(client, r);
+    }
+
+    fn add_resize_hits(&mut self, client: ClientId, r: Rect) {
+        if matches!(self.style.target, DesktopStyle::Windows | DesktopStyle::Windows2000)
+            && (self.maximized.contains(&client) || self.spanned_tiles.contains(&client)) { return; }
+        for (edge, x, y) in resize_edges(r) {
             self.title_hits.push((client, edge, ChromeHit::Resize(x, y)));
         }
     }
-    /// The retro styles' raised frame: a ring around the window, in the border the desk keeps
-    /// for it (`inset`), `weight` its share of the style mix.
+
+    fn draw_win11_button(&mut self, cx: &mut Cx2d, client: ClientId, title: Rect, hit: ChromeHit, focus: f64, opacity: f32) {
+        use crate::shell::{rgb, alpha, ui::Ico};
+        let button = win11_button_rect(title, hit);
+        let dark = self.style.dark;
+        let (mut face, mut ink) = win11_caption(dark, focus);
+        let glyph = match hit {
+            ChromeHit::Minimize => Ico::WindowMin,
+            ChromeHit::Maximize if self.maximized.contains(&client) => Ico::WindowRestore,
+            ChromeHit::Maximize => Ico::WindowMax,
+            _ => Ico::Close,
+        };
+        if self.chrome_hover == Some((client, hit)) {
+            let pressed = self.chrome_pressed == Some((client, hit));
+            if hit == ChromeHit::Close {
+                face = if pressed { rgb(178,41,28) } else { rgb(196,43,28) };
+                ink = rgb(255,255,255);
+            } else {
+                let overlay = if dark { rgb(255,255,255) } else { rgb(0,0,0) };
+                face = lerp_color(face, overlay, if dark != pressed { 0.06 } else { 0.04 });
+            }
+        }
+        // The entire window, including the red close face, is clipped once
+        // by the compositor. Maximized windows have square corners.
+        self.shell_draw.solid(cx, button, alpha(face, opacity));
+        self.shell_draw.icon_centered(cx, glyph, button, 10.0, alpha(ink, opacity));
+        self.title_hits.push((client, button, hit));
+    }
+
+    fn draw_classic_button(&mut self, cx: &mut Cx2d, client: ClientId, title: Rect, hit: ChromeHit, restore: bool, opacity: f32) {
+        use crate::shell::{rgb, alpha, ui::rect};
+        let inset = match hit {
+            ChromeHit::Close => 18.0,
+            ChromeHit::Maximize => 36.0,
+            ChromeHit::Minimize => 52.0,
+            _ => return,
+        };
+        let button = rect(title.pos.x + title.size.x - inset, title.pos.y + 2.0, 16.0, 14.0);
+        let pressed = self.chrome_hover == Some((client, hit)) && self.chrome_pressed == Some((client, hit));
+        self.chrome.radius = 0.0;
+        self.chrome.bevel = self.style.weights[3] as f32;
+        self.chrome.pressed = if pressed { self.chrome.bevel } else { 0.0 };
+        self.chrome.color = alpha(rgb(212,208,200), opacity * self.chrome.bevel);
+        self.chrome.draw_abs(cx, button);
+        self.chrome.pressed = 0.0;
+        draw_retro_caption(&mut self.shell_draw, cx, button, hit, pressed, restore, opacity);
+        self.title_hits.push((client, button, hit));
+    }
+
+    /// The Windows 2000 raised frame sits in the inset around the app.
     fn draw_window_frame(&mut self, cx: &mut Cx2d, r: Rect, weight: f32, fade: f64) {
         use crate::shell::{rgb, alpha};
+        if weight <= 0.001 { return; }
         let t=&self.style;
         let opacity = ((1.0-t.weights[0])*fade) as f32;
         self.chrome.pressed=0.0;
         self.chrome.top_only=0.0;self.chrome.title_gradient=0.0;
-        self.chrome.radius=t.value([0.0,10.0,8.0,0.0,0.0]) as f32;
+        self.chrome.radius=t.value([0.0,10.0,8.0,0.0]) as f32;
         self.chrome.bevel=weight;
         self.chrome.color=alpha(if t.dark && t.target.supports_dark() {rgb(40,40,42)}else{rgb(212,208,200)},opacity);
-        self.chrome.frame_width=t.value([2.0,2.0,2.0,3.0,1.0]) as f32;
+        self.chrome.frame_width=t.value([2.0,2.0,2.0,CLASSIC_FRAME]) as f32;
         self.chrome.color.w *= weight;
         self.chrome.draw_abs(cx,r);
         self.chrome.frame_width=0.0;
     }
-    /// NeXTSTEP's frame: a black line around the window and the three-section resize bar along
-    /// its bottom, in the border and the bar's room the desk keeps for them; `weight` its share
-    /// of the style mix.
-    fn draw_next_frame(&mut self, cx: &mut Cx2d, r: Rect, weight: f32, fade: f64) {
-        use crate::shell::{rgb, alpha, ui::rect};
-        let opacity = ((1.0-self.style.weights[0])*fade) as f32*weight;
-        let ink=alpha(rgb(0,0,0),opacity);
-        let light=alpha(rgb(255,255,255),opacity);
-        self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y,r.size.x,1.0),ink);
-        self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y,1.0,r.size.y),ink);
-        self.shell_draw.solid(cx,rect(r.pos.x+r.size.x-1.0,r.pos.y,1.0,r.size.y),ink);
-        self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y+r.size.y-1.0,r.size.x,1.0),ink);
-        let bottom=r.pos.y+r.size.y-9.0;
-        self.shell_draw.solid(cx,rect(r.pos.x+1.0,bottom,r.size.x-2.0,8.0),alpha(rgb(170,170,170),opacity));
-        self.shell_draw.solid(cx,rect(r.pos.x+1.0,bottom,r.size.x-2.0,1.0),light);
-        for x in [r.pos.x+28.0,r.pos.x+r.size.x-29.0] {
-            self.shell_draw.solid(cx,rect(x,bottom,1.0,8.0),ink);
-            self.shell_draw.solid(cx,rect(x+1.0,bottom,1.0,8.0),light);
-        }
-    }
     fn draw_window_chrome(&mut self, cx: &mut Cx2d, client: ClientId, r: Rect, h: f64, focus: f64, fade: f64) {
-        if self.skin.active() { return; }
-        use crate::desktop::DesktopStyle;
         use crate::shell::{rgb, alpha, ui::{rect,Ico,HAlign}};
         let classic = self.style.weights[3] as f32;
-        let next = self.style.weights[4] as f32;
-        let retro = classic + next;
-        self.draw_window_frame(cx, r, retro, fade);
+        let frame = if classic > 0.0 && !self.spanned_tiles.contains(&client) { self.classic_frame(client) } else { 0.0 };
+        if frame > 0.0 { self.draw_window_frame(cx, r, classic, fade); }
         let t=&self.style;
         let opacity = ((1.0-t.weights[0])*fade) as f32;
-        let edge=3.0*t.weights[3]+t.weights[4];
+        let edge=frame*t.weights[3];
         let title=rect(r.pos.x+edge,r.pos.y+edge,r.size.x-edge*2.0,h);
         self.chrome.top_only=1.0;
         self.chrome.title_gradient=classic;
@@ -2690,66 +2585,68 @@ impl WmDesk {
         let modern_title = if t.target == DesktopStyle::Macos {
             if t.dark {lerp_color(rgb(40,40,42),rgb(48,48,51),mac_focus)}
             else {lerp_color(rgb(246,246,246),rgb(237,237,240),mac_focus)}
+        } else if t.target == DesktopStyle::Windows {
+            win11_caption(t.dark, focus).0
         } else if t.dark && t.target.supports_dark() {rgb(48,48,51)}else{rgb(237,237,240)};
         self.chrome.color=lerp_color(alpha(modern_title,opacity),alpha(if focus>0.5 {rgb(10,36,106)}else{rgb(128,128,128)},opacity),classic as f64);
-        self.chrome.color=lerp_color(self.chrome.color,alpha(if focus>0.5 {rgb(0,0,0)}else{rgb(85,85,85)},opacity),next as f64);
         let title_fill=rect(title.pos.x,title.pos.y,title.size.x,(h-2.0*classic as f64).max(1.0));
         self.chrome.draw_abs(cx,title_fill);
         if classic>0.01 {
             self.shell_draw.solid(cx,rect(title.pos.x,title.pos.y+h-2.0,title.size.x,2.0),alpha(rgb(212,208,200),opacity*classic));
         }
-        if next>0.01 {
-            // NeXT's frame and resize bar, and its fine title bevel.
-            self.draw_next_frame(cx,r,next,fade);
-            let ink=alpha(rgb(0,0,0),opacity*next);
-            let light=alpha(rgb(255,255,255),opacity*next);
-            self.shell_draw.solid(cx,rect(title.pos.x,title.pos.y,title.size.x,1.0),light);
-            self.shell_draw.solid(cx,rect(title.pos.x,title.pos.y+h-1.0,title.size.x,1.0),ink);
-        }
-        let t=&self.style;
         self.title_hits.push((client,title,ChromeHit::Title));
-        let ink=alpha(if t.target == DesktopStyle::Macos {lerp_color(rgb(152,152,158),if t.dark {rgb(229,229,231)}else{rgb(36,36,38)},mac_focus)}else if retro>0.5 || (t.dark && t.target.supports_dark()) {rgb(255,255,255)}else{rgb(30,30,34)},opacity);
+        let ink = alpha(match t.target {
+            DesktopStyle::Windows => win11_caption(t.dark, focus).1,
+            DesktopStyle::Macos => lerp_color(rgb(152,152,158), if t.dark {rgb(229,229,231)} else {rgb(36,36,38)}, mac_focus),
+            _ if classic > 0.5 && focus <= 0.5 => rgb(212,208,200),
+            _ if classic > 0.5 || (t.dark && t.target.supports_dark()) => rgb(255,255,255),
+            _ => rgb(30,30,34),
+        }, opacity);
         let text=self.titles.get(&client).cloned().unwrap_or_default();
-        let inset=if t.target==DesktopStyle::Macos {86.0}else if t.target==DesktopStyle::Windows {38.0}else{28.0};
-        if t.target != DesktopStyle::Macos && t.target != DesktopStyle::NextStep {
+        let (inset, right, icon_left) = match t.target {
+            DesktopStyle::Windows2000 => (21.0, 56.0, 2.0),
+            DesktopStyle::Macos => (86.0, 86.0, 0.0),
+            DesktopStyle::Windows => (36.0, 142.0, 12.0),
+            _ => (28.0, 142.0, 7.0),
+        };
+        if t.target != DesktopStyle::Macos {
             let app = self.window_apps.get(&client).map(String::as_str).unwrap_or("app");
-            let size = if t.target == DesktopStyle::Windows { 24.0 } else { 16.0 };
-            self.app_icons.draw(cx, app, t.target, rect(title.pos.x+7.0,title.pos.y+(h-size)*0.5,size,size),opacity,ink);
+            let size = 16.0;
+            self.app_icons.draw(cx, app, t.target, rect(title.pos.x+icon_left,title.pos.y+(title_fill.size.y-size)*0.5,size,size),opacity,ink);
         }
-        let text_rect=rect(title.pos.x+inset,title.pos.y,(title.size.x-inset-if matches!(t.target,DesktopStyle::Macos|DesktopStyle::NextStep) {inset}else{142.0}).max(1.0),h);
-        self.shell_draw.label_elided(cx,text_rect,retro>0.5,12.0,ink,if matches!(t.target,DesktopStyle::Macos|DesktopStyle::NextStep) {HAlign::Center}else{HAlign::Left},&text);
+        let text_rect=rect(title.pos.x+inset,title.pos.y,(title.size.x-inset-right).max(1.0),title_fill.size.y);
+        self.shell_draw.label_elided(cx,text_rect,classic>0.5,12.0,ink,if t.target==DesktopStyle::Macos {HAlign::Center}else{HAlign::Left},&text);
         self.chrome.top_only=0.0;self.chrome.title_gradient=0.0;
+        if t.target == DesktopStyle::Windows2000 {
+            for hit in [ChromeHit::Close, ChromeHit::Minimize, ChromeHit::Maximize] {
+                self.draw_classic_button(cx, client, title, hit, frame == 0.0, opacity);
+            }
+            self.add_resize_hits(client, r);
+            return;
+        }
+        if t.target == DesktopStyle::Windows {
+            for hit in [ChromeHit::Close, ChromeHit::Minimize, ChromeHit::Maximize] {
+                self.draw_win11_button(cx, client, title, hit, focus, opacity);
+            }
+            self.add_resize_hits(client, r);
+            return;
+        }
         let mac=t.weights[1];
         for (i,hit,ico,color) in [(0,ChromeHit::Close,Ico::Close,rgb(255,95,86)),(1,ChromeHit::Minimize,Ico::WindowMin,rgb(255,189,46)),(2,ChromeHit::Maximize,Ico::WindowMax,rgb(39,201,63))] {
-            if t.target == DesktopStyle::NextStep && hit == ChromeHit::Maximize { continue; }
             let slot=if i==0 {0}else if i==1 {2}else{1};
-            let width=t.value([30.0,30.0,46.0,16.0,14.0]);
+            let width=t.value([30.0,30.0,46.0,16.0]);
             let right=title.pos.x+title.size.x-width-2.0-(slot as f64)*(width+2.0);
             let left=title.pos.x+10.0+(i as f64)*23.0;
             let bw=width+(18.0-width)*mac;
-            let modern = t.target == DesktopStyle::Windows;
-            let button=if t.target==DesktopStyle::NextStep {
-                rect(if hit==ChromeHit::Minimize {title.pos.x+3.0}else{title.pos.x+title.size.x-17.0},title.pos.y+4.0,14.0,14.0)
-            }else if t.target==DesktopStyle::Windows2000 {
-                let gap=if slot>0 {2.0}else{0.0};
-                rect(title.pos.x+title.size.x-2.0-16.0*(slot as f64+1.0)-gap,title.pos.y+2.0,16.0,14.0)
-            }else if modern {rect(title.pos.x+title.size.x-(slot as f64+1.0)*width,title.pos.y,width,h)}else{rect(right+(left-right)*mac,title.pos.y+3.0,bw,(h-6.0).max(1.0))};
+            let button=rect(right+(left-right)*mac,title.pos.y+3.0,bw,(h-6.0).max(1.0));
             let hovered = self.chrome_hover == Some((client, hit));
             let pressed = hovered && self.chrome_pressed == Some((client, hit));
             self.chrome.radius=(mac*14.0) as f32;
-            self.chrome.bevel=retro;
-            self.chrome.pressed=if pressed {retro}else{0.0};
+            self.chrome.bevel=classic;
+            self.chrome.pressed=if pressed {classic}else{0.0};
             let group_hover = self.chrome_hover.is_some_and(|(c,h)| c==client && matches!(h,ChromeHit::Close|ChromeHit::Minimize|ChromeHit::Maximize));
             let color = lerp_color(if t.dark {rgb(85,85,88)}else{rgb(181,181,181)}, color, if group_hover {1.0}else{mac_focus});
             self.chrome.color=lerp_color(alpha(rgb(212,208,200),opacity*classic),alpha(color,opacity),mac);
-            if next>0.01 {self.chrome.color=alpha(if pressed {rgb(128,128,128)}else{rgb(170,170,170)},opacity);}
-            if modern && hovered {
-                self.chrome.color = alpha(if hit == ChromeHit::Close {
-                    if pressed {rgb(196,43,28)}else{rgb(232,17,35)}
-                } else if t.dark {
-                    if pressed {rgb(82,82,86)}else{rgb(64,64,68)}
-                } else if pressed {rgb(196,196,200)}else{rgb(218,218,222)},opacity);
-            }
             let face=if mac>0.99 {rect(button.pos.x+2.0,button.pos.y+(button.size.y-14.0)*0.5,14.0,14.0)}else{button};
             use crate::desktop::MacCaption;
             self.chrome.caption = if mac>0.99 && group_hover {match hit {
@@ -2765,20 +2662,11 @@ impl WmDesk {
             if mac>0.99 && pressed {self.chrome.color = lerp_color(self.chrome.color,alpha(rgb(0,0,0),opacity),0.12);}
             self.chrome.draw_abs(cx,face);
             self.chrome.caption = MacCaption::None;
-            if t.target==DesktopStyle::NextStep {
-                let light=alpha(rgb(255,255,255),opacity);
-                let shadow=alpha(rgb(0,0,0),opacity);
-                self.shell_draw.solid(cx,button,shadow);
-                self.shell_draw.solid(cx,rect(button.pos.x,button.pos.y,button.size.x-1.0,button.size.y-1.0),if pressed {shadow}else{light});
-                self.shell_draw.solid(cx,rect(button.pos.x+1.0,button.pos.y+1.0,button.size.x-2.0,button.size.y-2.0),alpha(rgb(170,170,170),opacity));
-            }
-            if matches!(t.target,DesktopStyle::Windows2000|DesktopStyle::NextStep) {
-                draw_retro_caption(&mut self.shell_draw,cx,button,hit,t.target==DesktopStyle::NextStep,pressed,opacity);
-            }else if mac<0.99 { self.shell_draw.icon_centered(cx,ico,button,11.0,alpha(if (modern && hovered && hit == ChromeHit::Close) || (t.dark && t.target.supports_dark()) {rgb(255,255,255)}else{rgb(20,20,20)},opacity*(1.0-mac) as f32)); }
+            if mac<0.99 { self.shell_draw.icon_centered(cx,ico,button,11.0,alpha(if t.dark && t.target.supports_dark() {rgb(255,255,255)}else{rgb(20,20,20)},opacity*(1.0-mac) as f32)); }
             self.title_hits.push((client,button,hit));
         }
         self.chrome.pressed=0.0;
-        for (edge,x,y) in crate::skins::resize_edges(r) {self.title_hits.push((client,edge,ChromeHit::Resize(x,y)));}
+        self.add_resize_hits(client, r);
     }
 }
 
@@ -2834,14 +2722,7 @@ impl Widget for WmDesk {
         };
 
         state.dock_backdrop = None;
-        self.terminal_clients = state.clients.iter().filter(|(_,s)| s.app == "terminal" && !matches!(state.style.target, crate::desktop::DesktopStyle::Windows2000 | crate::desktop::DesktopStyle::NextStep)).map(|(c,_)| *c).collect();
-        if state.style.active() || self.style.active()
-            || self.style.target != state.style.target || self.style.dark != state.style.dark {
-            // Child process frames arrive asynchronously during the crossfade.
-            // Refresh through its final frame instead of freezing the first,
-            // potentially old appearance. Hidden windows defer this until restore.
-            for warp in self.dock_warps.values_mut() { warp.refresh = true; }
-        }
+        self.terminal_clients = state.clients.iter().filter(|(_,s)| s.app == "terminal" && state.style.target != DesktopStyle::Windows2000).map(|(c,_)| *c).collect();
         self.style = state.style.clone();
         self.titles = state.clients.iter().map(|(c,s)| (*c,s.display_title().to_string())).collect();
         self.title_hits.clear();
@@ -2877,32 +2758,7 @@ impl Widget for WmDesk {
         } else {
             vec![(state.screens.active, area)]
         };
-        self.warp.mode = state.warp.mode;
-        state.warp.tiling = !state.style.target.floating();
-        self.warp.tiling = state.warp.tiling;
-        self.warp.parked = state.screens.screens.iter().flat_map(|s| s.layout.desktop.windows.iter().filter(|w| w.warped).map(|w| w.client)).collect();
-        // The pull-out in progress (kept in the shared state by the drag): its
-        // growing pose is what the window is drawn and hit at.
-        self.warp.leave = state.warp.leave;
-        self.warp.enter = state.warp.enter;
-        self.warp.set_areas(shown.iter().map(|(_, a)| *a));
         self.shown_areas = shown.clone();
-        self.warp.dragged = state.warp.armed_drag.into_iter().filter(|c| state.dragging.contains(c)).collect();
-        if let Some((i, _)) = shown.first() {
-            let h = state.shelf_autohide.hidden(*i);
-            state.backdrop.observe_hide([h[0] as f32, h[1] as f32]);
-        }
-        for (i, area) in &shown {
-            let hidden = state.shelf_autohide.hidden(*i);
-            self.warp.set_hidden(*area, hidden);
-        }
-        self.refresh_swell();
-        state.backdrop.classic = self.warp.classic();
-        state.backdrop.set_warp(match (self.warp.first_zones(), shown.first()) {
-            (Some(z), _) => crate::backdrop::WarpUniforms::from_zones(&z),
-            (None, Some((_, a))) => crate::backdrop::WarpUniforms::flat(a),
-            (None, None) => crate::backdrop::WarpUniforms::off(),
-        });
         // `rects` already hands floats (and the scratchpad) back after the
         // tiled windows, so drawing in order puts them on top.
         // A screen a span covers shows only the span's client, drawn once
@@ -2932,8 +2788,12 @@ impl Widget for WmDesk {
         self.spanned_tiles = spans.iter().map(|(c, _)| *c).collect();
         // A tray dropdown is drawn bare: the app's card is its whole look.
         self.spanned_tiles.extend(state.dropdown_client);
-        // A fullscreen space's window is drawn bare, whichever space is shown.
+        // Include hidden spaces too: their slide captures use the same window frames.
+        self.maximized.clear();
         for s in &state.screens.screens {
+            if s.layout.desktop.enabled {
+                self.maximized.extend(s.layout.desktop.windows.iter().filter(|w| w.maximized).map(|w| w.client));
+            }
             self.spanned_tiles.extend(s.layout.spaces.items().iter().filter_map(|sp| sp.fullscreen_client()));
         }
         // The captures a slide or the strip needs, before anything is synced.
@@ -2944,6 +2804,15 @@ impl Widget for WmDesk {
             return DrawStep::done();
         };
         if shown.len() > 1 {
+            // A floating window follows the pointer across displays until the drop assigns
+            // it to its new work area. Fitting it to the old display would stop it at the seam.
+            if let [client] = state.dragging.as_slice() {
+                if let Some(raw) = state.layout_of(*client).float_rect(*client) {
+                    if let Some((_, rect)) = targets.iter_mut().find(|(c, _)| c == client) {
+                        *rect = raw;
+                    }
+                }
+            }
             // Every screen's tiles under every screen's floats, the
             // dragged window on top: a float crossing a seam (it changes
             // screen only on the drop) is not hidden by the next screen's
@@ -2962,41 +2831,8 @@ impl Widget for WmDesk {
             .collect();
         let was_minimized = self.minimized.clone();
         self.minimized = shown_clients.iter().copied().filter(|c| state.layout_of(*c).desktop.minimized(*c)).collect();
-        if self.style.target == crate::desktop::DesktopStyle::Macos {
-            let size=cx.owning_window_or_root_pass_size();
-            for client in shown_clients.iter().copied() {
-                let hidden=self.minimized.contains(&client);
-                let restored=was_minimized.contains(&client) && !hidden;
-                if (hidden && !was_minimized.contains(&client)) || restored {
-                    if !self.dock_warps.contains_key(&client) {
-                        // Minimising starts from where the window IS (its target is
-                        // already the minimised layout's rect); restoring heads for its target.
-                        let from_anim=self.anims.get(&client).map(|a|Self::lrect_to_rect(a.cur));
-                        let from_target=targets.iter().find(|(c,_)|*c==client).map(|(_,r)|Self::lrect_to_rect(*r));
-                        let source=if hidden {from_anim.or(from_target)} else {from_target.or(from_anim)};
-                        if let (Some(source),Some(slot))=(source,state.clients.get(&client)) {
-                            self.dock_warps.insert(client,DockWarp::new(source,crate::desktop::dock_icon_bounds(state,size,&slot.app),restored));
-                        }
-                    }
-                    if let Some(warp)=self.dock_warps.get_mut(&client) {warp.minimized=hidden;}
-                }
-                if let Some(warp)=self.dock_warps.get_mut(&client) {
-                    if let Some(slot)=state.clients.get(&client) {warp.dock=crate::desktop::dock_icon_bounds(state,size,&slot.app);}
-                }
-            }
-            let done: Vec<ClientId> = self.dock_warps.iter()
-                .filter(|(client,warp)| !(state.clients.contains_key(client) && (warp.minimized || warp.active())))
-                .map(|(client,_)| *client).collect();
-            self.drop_dock_warps(cx, done);
-        } else {
-            let all: Vec<ClientId> = self.dock_warps.keys().copied().collect();
-            self.drop_dock_warps(cx, all);
-        }
         for client in &self.minimized {
-            if let Some(warp)=self.dock_warps.get(client) {
-                let r=warp.source;
-                targets.push((*client,LRect::new(r.pos.x,r.pos.y,r.size.x,r.size.y)));
-            } else if self.anims.contains_key(client) {
+            if self.anims.contains_key(client) {
                 targets.push((*client,LRect::new(rect.pos.x+rect.size.x*0.5,rect.pos.y+rect.size.y+12.0,48.0,34.0)));
             }
         }
@@ -3006,8 +2842,6 @@ impl Widget for WmDesk {
             state.backdrop.observe(focused.and_then(rect_of));
         }
         self.accent = state.accent;
-        self.skin = state.skin;
-        self.skin_light = state.backdrop.kind.map(|k| k.light_dir());
         self.hint = state.drop_hint;
         let borders = state.borders;
         let dragging = state.dragging.clone();
@@ -3079,7 +2913,7 @@ impl Widget for WmDesk {
             match self.anims.get_mut(client) {
                 Some(anim) => {
                     anim.close_t = None;
-                    if was_minimized.contains(client) && !self.minimized.contains(client) && !self.dock_warps.contains_key(client) { anim.open_t = 0.0; }
+                    if was_minimized.contains(client) && !self.minimized.contains(client) { anim.open_t = 0.0; }
                     if dragging.contains(client) || pane_sliding {
                         anim.snap_to(*target);
                     } else {
@@ -3111,10 +2945,7 @@ impl Widget for WmDesk {
         // when the workspace returns.
         self.anims
             .retain(|client, anim| live.contains(client) || anim.close_t.is_some());
-        self.warp_sigs.retain(|client, _| self.anims.contains_key(client));
-        self.warp.compact.retain(|client| state.clients.contains_key(&client));
-        self.last_drawn.retain(|client, _| self.anims.contains_key(client));
-        self.swap_out.retain(|client, _| self.anims.contains_key(client));
+        self.capture_sigs.retain(|client, _| self.anims.contains_key(client));
         // A dropped capture also leaves the gauss request table, which is
         // keyed by its pass slot and would otherwise greet the next capture.
         let dropped: Vec<ClientId> = self
@@ -3129,8 +2960,6 @@ impl Widget for WmDesk {
             }
         }
 
-        // The shelf poses are derived from THIS frame's animations (one pass).
-        self.refresh_swell();
         // Closing tiles paint under the live ones.
         let closing: Vec<ClientId> = self
             .anims
@@ -3149,7 +2978,11 @@ impl Widget for WmDesk {
             &targets.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
             &previews,
         );
-        self.composing = self.style.weights[1] > 0.001 || self.zorder.iter().any(|c| self.terminal_clients.contains(c));
+        let acrylic = self.style.weights[2] > 0.001 && scope.data.get_mut::<WmState>()
+            .is_some_and(|s| !s.accessibility.reduce_transparency && crate::desktop::dock_shown(s));
+        // The Control Center hangs over the windows: its blur takes them all.
+        let control_center = self.style.weights[1] > 0.001 && scope.data.get_mut::<WmState>()
+            .is_some_and(|s| s.control_center_open && !s.accessibility.reduce_transparency);
         // VR mode: the source screen's windows go to the VR pass instead.
         let vr_plan = scope.data.get_mut::<WmState>().and_then(|state| {
             let plan = vr_plan(state, &self.zorder, &self.minimized);
@@ -3158,6 +2991,17 @@ impl Widget for WmDesk {
             }
             plan
         });
+        let glass = acrylic || self.style.weights[1] > 0.001 || self.zorder.iter().any(|c| self.terminal_clients.contains(c));
+        let size = cx.owning_window_or_root_pass_size();
+        // Layers besides windows and the wallpaper that the glass would show.
+        let busy = acrylic || control_center || vr_plan.is_some() || !previews.is_empty() || self.style.active()
+            || self.any_startup_glass();
+        let (busy, footprints) = scope.data.get_mut::<WmState>().map_or((busy, Vec::new()), |state| {
+            let spaces = state.spaces.busy() || !state.spaces.underlay.is_empty() || state.spaces.sheet
+                || crate::spaces::app::strip_layout(state).is_some();
+            (busy || spaces, self.shell_glass_footprints(state, size))
+        });
+        self.composing = self.composes(glass, busy, &footprints);
         if self.composing {
             let compositor = self.compositor.get_or_insert_with(|| backdrop::BackdropCompositor::new(cx));
             compositor.begin(cx);
@@ -3204,7 +3048,6 @@ impl Widget for WmDesk {
                 self.draw_tile(cx, scope, *client, &borders);
             }
         }
-        self.draw_shelf_pulse(cx);
         self.draw_fullscreen_caption(cx);
         let mobile = self.style.target.mobile();
         self.update_visibility(cx, mobile);
@@ -3217,34 +3060,45 @@ impl Widget for WmDesk {
         if self.composing {
             // The dock samples the final window stack. When no window reaches
             // its blur footprint it can share an earlier terminal checkpoint.
-            let size = cx.owning_window_or_root_pass_size();
-            let dock = if self.style.weights[1] > 0.001 {
+            let dock = if acrylic || control_center {
+                // Start and Quick Settings share this checkpoint with the taskbar.
+                // A window above the taskbar can still be behind either flyout.
+                Some((self.desk_rect, SHELL_GLASS_LEVEL))
+            } else if self.style.weights[1] > 0.001 {
                 scope.data.get_mut::<WmState>()
                     .filter(|state| crate::desktop::dock_shown(state))
-                    .map(|state| (crate::desktop::dock_bounds(state, size), 4.5))
+                    .map(|state| (crate::desktop::dock_bounds(state, size), SHELL_GLASS_LEVEL))
             } else { None };
             let (snapshot, stacks, passes) = self.compositor.as_mut().unwrap().finish(cx, self.desk_rect, dock);
-            if self.blur_counts != (stacks, passes) {
-                self.blur_counts = (stacks, passes);
-                if std::env::var_os("MAKEPAD_WM_TRACE_BLUR").is_some() { log!("wm: backdrop stacks={} passes={}", stacks, passes); }
-            }
+            self.trace_blur(stacks, passes);
             if let Some(state) = scope.data.get_mut::<WmState>() { state.dock_backdrop = snapshot; }
+        } else if self.style.weights[1] > 0.001 {
+            // Only the wallpaper lies under the shell's glass: its held blur
+            // is the backdrop, and the frame blurs nothing.
+            let compositor = self.compositor.get_or_insert_with(|| BackdropCompositor::new(cx));
+            compositor.idle();
+            let shown = scope.data.get_mut::<WmState>().is_some_and(|state| crate::desktop::dock_shown(state));
+            let bounds = self.wallpaper.area().rect(cx);
+            let snapshot = self.wallpaper.borrow_mut::<View>().filter(|_| shown)
+                .and_then(|mut wallpaper| compositor.still_backdrop(cx, &mut wallpaper, bounds, SHELL_GLASS_LEVEL));
+            self.trace_blur(0, 0);
+            if let Some(state) = scope.data.get_mut::<WmState>() { state.dock_backdrop = snapshot; }
+        } else if let Some(compositor) = self.compositor.as_mut() {
+            compositor.idle();
         }
 
         if let Some(lens) = vr_lens {
             self.vr_lens = Some(lens);
         }
 
-        let (backdrop_moving, backdrop_dirty) = scope.data.get_mut::<WmState>().map_or((false, false), |s| (s.backdrop.moving(), s.backdrop.take_dirty()));
-        let hover = self.chrome_hover.map(|(c, _)| c);
-        let growing = self.skin_grow.iter().any(|(c, g)| *g != (hover == Some(*c)) as u8 as f64);
+        let backdrop_dirty = scope.data.get_mut::<WmState>().is_some_and(|s| s.backdrop.take_dirty());
         let spaces_busy = scope.data.get_mut::<WmState>().is_some_and(|s| s.spaces.busy() || !s.spaces.underlay.is_empty());
         if spaces::trace_frames() {
             let pos = scope.data.get_mut::<WmState>().and_then(|s| s.spaces.slides.get(s.screens.active).map(|l| l.pos.x));
             log!("wm: desk frame {:.4} busy={} moving={} slide={:?} shots={}", crate::host::now(), spaces_busy, self.anims.values().any(|a| a.moving()), pos, self.space_shots.len());
         }
-        let dock_sliding = scope.data.get_mut::<WmState>().is_some_and(|s| s.dock_autohide.sliding() || s.shelf_autohide.sliding());
-        let animating = spaces_busy || dock_sliding || scope.data.get_mut::<WmState>().is_some_and(|s| s.warp.enter.is_some_and(|e| e.busy())) || self.fullscreen_reveal.as_ref().is_some_and(|e| !e.settled()) || self.warp.unfold.is_some_and(|u| u.busy()) || self.warp.pulse.is_some() || growing || backdrop_moving || self.warp.compact.busy() || self.dock_warps.values().any(DockWarp::active) || self.anims.values().any(|a| {
+        let dock_sliding = scope.data.get_mut::<WmState>().is_some_and(|s| s.dock_autohide.sliding());
+        let animating = spaces_busy || dock_sliding || self.fullscreen_reveal.as_ref().is_some_and(|e| !e.settled()) || self.anims.values().any(|a| {
             a.moving()
                 || a.open_t < 1.0
                 || a.close_t.is_some()
@@ -3263,8 +3117,7 @@ impl Widget for WmDesk {
         let pass_size = cx.owning_window_or_root_pass_size();
         self.ft_frame(scope, pass_size);
         cx.end_turtle_with_area(&mut self.area);
-        // The background was drawn before this frame told it what changed
-        // (the zones, the focus): draw it once more, with the news.
+        // The background draws before the desk updates its focus rect.
         if backdrop_dirty {
             cx.redraw_area(self.area);
         }
@@ -3272,8 +3125,13 @@ impl Widget for WmDesk {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.hide_timer.is_event(event).is_some() {
+        // A dated title icon (the Calendar's) turns its page at local midnight.
+        if self.hide_timer.is_event(event).is_some() || self.app_icons.rolled_over(event) {
             cx.redraw_area(self.area);
+        }
+        // The held wallpaper blur lived on the GPU alone.
+        if let (Event::GpuReset, Some(compositor)) = (event, self.compositor.as_mut()) {
+            compositor.forget_still();
         }
         if scope.data.get_mut::<WmState>().is_some_and(|s|s.style.target.mobile()) {
             self.handle_phone_event(cx,event,scope);
@@ -3319,37 +3177,7 @@ impl Widget for WmDesk {
                 if let Some(state) = scope.data.get_mut::<WmState>() {
                     state.spaces.step(dt);
                     state.dock_autohide.step(dt);
-                    state.shelf_autohide.step(dt);
-                    if let Some(e) = &mut state.warp.enter {
-                        e.step(dt);
-                        if e.gone() {
-                            state.warp.enter = None;
-                        }
-                    }
-                    for (i, area) in &self.shown_areas {
-                        self.warp.set_hidden(*area, state.shelf_autohide.hidden(*i));
-                    }
-                    if let Some((i, _)) = self.shown_areas.first() {
-                        let h = state.shelf_autohide.hidden(*i);
-                        // The grid's zone slides with the shelf: the cached
-                        // background draws again for each step of it.
-                        if state.backdrop.observe_hide([h[0] as f32, h[1] as f32]) {
-                            self.wallpaper.redraw(cx);
-                        }
-                    }
                 }
-                self.warp.pulse_step(dt);
-                if let Some(u) = &mut self.warp.unfold {
-                    u.step(dt);
-                    if u.done() {
-                        self.warp.unfold = None;
-                    }
-                }
-                if self.warp.shelf_moves() {
-                    self.refresh_swell();
-                }
-                if let Some(state) = scope.data.get_mut::<WmState>() { state.backdrop.step(dt as f32); }
-                for warp in self.dock_warps.values_mut() {warp.step(dt);}
                 self.reap_closed();
                 self.next_frame = cx.new_next_frame();
                 cx.redraw_area(self.area);
@@ -3393,7 +3221,7 @@ impl Widget for WmDesk {
             .zorder
             .iter()
             .rev()
-            .filter(|c| !input || (!self.minimized.contains(c) && !self.dock_warps.get(c).is_some_and(DockWarp::active)))
+            .filter(|c| !input || !self.minimized.contains(c))
             .filter_map(|c| self.items.get(c).cloned())
             .collect();
         for (client, item) in &self.items {
@@ -3401,23 +3229,9 @@ impl Widget for WmDesk {
                 items.push(item.clone());
             }
         }
-        // Parked (spacewarp) windows are drawn small: each window gets the
-        // pointer as it must see it, and the claim stays with the window
-        // actually shown under it.
         if let Event::MouseMove(e) = event {
             if self.fullscreen_pointer(e.abs.y) {
                 cx.redraw_area(self.area);
-            }
-        }
-        if matches!(event, Event::MouseDown(_) | Event::MouseUp(_) | Event::MouseMove(_) | Event::Scroll(_) | Event::Pinch(_)) {
-            let order: Vec<(ClientId, Rect)> = self.zorder.iter().rev()
-                .filter(|c| !self.minimized.contains(c) && !self.dock_warps.get(c).is_some_and(DockWarp::active))
-                .filter_map(|c| self.anims.get(c).map(|a| (*c, Self::lrect_to_rect(a.cur)))).collect();
-            if let Some(routed) = self.warp_router.route(&self.warp, event, &order) {
-                for (client, routed) in routed {
-                    if let Some(item) = self.items.get(&client).cloned() { item.handle_event(cx, &routed, scope); }
-                }
-                return;
             }
         }
         // Scroll is NOT a captured hit: every area containing the point
@@ -3473,23 +3287,202 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shadow_only_shades_the_rim_and_blends_each_corner_once() {
+        use crate::shell::ui::rect;
+        for (w, h) in [(1000.0, 720.0), (24.0, 28.0), (109.5, 23.0)] {
+            let strips = shadow_strips(rect(-7.5, 14.0, w, h), rect(-31.5, -10.0, w + 48.0, h + 48.0));
+            let mut area = 0.0;
+            for (i, a) in strips.iter().enumerate() {
+                area += a.size.x * a.size.y;
+                for b in &strips[..i] {
+                    if a.size.x == 0.0 { continue; }
+                    assert!(a.pos.x + a.size.x <= b.pos.x || b.pos.x + b.size.x <= a.pos.x
+                        || a.pos.y + a.size.y <= b.pos.y || b.pos.y + b.size.y <= a.pos.y);
+                }
+            }
+            let outer = (w + 48.0) * (h + 48.0);
+            assert_eq!(area, outer - (w - 24.0).max(0.0) * (h - 24.0).max(0.0));
+            if w == 1000.0 { assert!(area < outer * 0.16); }
+        }
+    }
+
+    #[test]
+    fn boot_window_chrome_hits() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        let client = 7;
+        let target = LRect::new(100.0, 60.0, 640.0, 480.0);
+        let r = WmDesk::lrect_to_rect(target);
+        desk.mark_domain(client);
+        desk.anims.insert(client, TileAnim::settled(target, true));
+        desk.zorder.push(client);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        let own = desk.draws_own_chrome(client);
+        assert!(own);
+        let settled = desk.settled_child_rect(target, client, false, false, 2.0);
+        assert_eq!(settled, r);
+        desk.draw_host_chrome(&mut cx, client, r, r.size.y, false, 1.0, 1.0);
+        assert_eq!(desk.title_hits[0], (client, r, ChromeHit::Title));
+        assert_eq!(desk.chrome_hit(r.pos + r.size * 0.5), Some((client, ChromeHit::Title)));
+        for hit in [ChromeHit::Close, ChromeHit::Minimize, ChromeHit::Maximize] {
+            let button = desk.chrome_button_rect(client, hit).unwrap();
+            assert_eq!(desk.chrome_hit(button.pos + button.size * 0.5), Some((client, hit)));
+        }
+        let close = desk.chrome_button_rect(client, ChromeHit::Close).unwrap();
+        assert_eq!(desk.chrome_hit(close.pos + dvec2(5.0, 0.5)), Some((client, ChromeHit::Resize(0, -1))));
+        for (edge, x, y) in resize_edges(r) {
+            assert_eq!(desk.chrome_hit(edge.pos + edge.size * 0.5), Some((client, ChromeHit::Resize(x, y))));
+        }
+        desk.title_hits.clear();
+        desk.draw_host_chrome(&mut cx, client, r, r.size.y, true, 1.0, 1.0);
+        assert_eq!(desk.title_hits.len(), 8);
+        assert!(desk.title_hits.iter().all(|(_, _, hit)| matches!(hit, ChromeHit::Resize(..))));
+        assert_eq!(desk.settled_child_rect(target, client, false, false, 2.0), settled);
+
+        desk.title_hits.clear();
+        desk.style.select(DesktopStyle::Omarchy);
+        desk.style.step(1.0);
+        desk.draw_host_chrome(&mut cx, client, r, r.size.y, false, 1.0, 1.0);
+        assert_eq!(desk.title_hits.len(), 9);
+        assert_eq!(desk.chrome_hit(r.pos + r.size * 0.5), Some((client, ChromeHit::Title)));
+    }
+
+    #[test]
+    fn win11_snap_observes_own_chrome_and_the_desk_owns_restore() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        desk.style.select(DesktopStyle::Windows);
+        desk.style.step(1.0);
+        let client = 7;
+        let r = LRect::new(-900.0, 40.0, 800.0, 572.0);
+        desk.anims.insert(client, TileAnim::settled(r, true));
+        desk.zorder.push(client);
+        let button = crate::shell::ui::rect(-192.0, 40.0, 46.0, 32.0);
+        let p = button.pos + button.size * 0.5;
+        assert_eq!(desk.snap_anchor(p, Some(client)), Some((client, button)));
+        assert_eq!(desk.chrome_hit(p), None);
+        assert_eq!(desk.snap_anchor(p, None), None);
+        assert_eq!(desk.snap_anchor(p + dvec2(46.0, 0.0), Some(client)), None);
+        desk.host_buttons.insert(client);
+        assert_eq!(desk.snap_anchor(p, Some(client)), None);
+        desk.host_buttons.clear();
+        desk.maximized.insert(client);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        desk.draw_host_chrome(&mut cx, client, WmDesk::lrect_to_rect(r), r.h, true, 1.0, 1.0);
+        assert_eq!(desk.title_hits, [(client, button, ChromeHit::Maximize)]);
+        assert_eq!(desk.chrome_hit(p), Some((client, ChromeHit::Maximize)));
+        assert_eq!(desk.snap_anchor(p, Some(client)), Some((client, button)));
+    }
+
+    #[test]
+    fn classic_hosted_restore_uses_the_caption_slot_only_with_controls() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        desk.style.select(DesktopStyle::Windows2000);
+        desk.style.step(1.0);
+        let client = 7;
+        desk.maximized.insert(client);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        let r = crate::shell::ui::rect(30.0, 0.0, 800.0, 572.0);
+        desk.draw_host_chrome(&mut cx, client, r, r.size.y, true, 1.0, 1.0);
+        assert_eq!(desk.title_hits, [(client, crate::shell::ui::rect(794.0, 2.0, 16.0, 14.0), ChromeHit::Maximize)]);
+        desk.title_hits.clear();
+        desk.host_buttons.insert(client);
+        desk.draw_host_chrome(&mut cx, client, r, r.size.y, true, 1.0, 1.0);
+        assert!(desk.title_hits.is_empty());
+    }
+
+    #[test]
+    fn classic_frame_reserves_four_points_only_when_restored() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        desk.style.select(DesktopStyle::Windows2000);
+        desk.style.step(1.0);
+        let target = LRect::new(0.0, 0.0, 800.0, 572.0);
+        for (client, title) in [(1, 0.0), (2, 20.0)] {
+            if title > 0.0 { desk.desk_chrome.insert(client); }
+            let child = |d: &WmDesk| d.settled_child_rect(target, client, false, false, 1.0);
+            assert_eq!(child(&desk), crate::shell::ui::rect(4.0, 4.0 + title, 792.0, 564.0 - title));
+            assert_eq!(desk.tile_extent(client), dvec2(8.0, 8.0 + title));
+            desk.maximized.insert(client);
+            assert_eq!(child(&desk), crate::shell::ui::rect(0.0, title, 800.0, 572.0 - title));
+            desk.add_resize_hits(client, WmDesk::lrect_to_rect(target));
+            assert!(desk.title_hits.is_empty());
+            desk.maximized.remove(&client);
+            assert_eq!(desk.tile_extent(client), dvec2(8.0, 8.0 + title));
+        }
+    }
+
+    #[test]
+    fn focus_lifts_both_shadow_layers_only_on_rounded_windows() {
+        let mut style = StyleTween::default();
+        for family in DesktopStyle::ALL {
+            style.select(family);
+            style.step(1.0);
+            for dark in [false, true] {
+                style.dark = dark;
+                let shadow = |focus| WindowShadow::for_tile(&style, false, false, focus);
+                if !matches!(family, DesktopStyle::Macos | DesktopStyle::Windows) {
+                    assert!(shadow(1.0).is_none());
+                    continue;
+                }
+                assert!(WindowShadow::for_tile(&style, true, false, 1.0).is_none());
+                assert!(WindowShadow::for_tile(&style, false, true, 1.0).is_none());
+                let (low, mid, high) = (shadow(0.0).unwrap(), shadow(0.5).unwrap(), shadow(1.0).unwrap());
+                assert_eq!(high.radius, if family == DesktopStyle::Macos { 10.0 } else { 8.0 });
+                for (a, b, c) in [(low.key, mid.key, high.key), (low.ambient, mid.ambient, high.ambient)] {
+                    assert!(a.sigma < b.sigma && b.sigma < c.sigma);
+                    assert!(a.y < b.y && b.y < c.y);
+                    assert!(a.alpha < b.alpha && b.alpha < c.alpha);
+                }
+                if family == DesktopStyle::Windows {
+                    assert_eq!(high.key.alpha, if dark { 0.46 } else { 0.24 });
+                    assert_eq!(high.ambient.alpha, if dark { 0.28 } else { 0.12 });
+                    assert_eq!(high.rim, if dark { 0.10 } else { 0.14 });
+                    assert_eq!(high.outline, 0.0);
+                } else {
+                    assert_eq!(high.key.alpha, if dark { 0.58 } else { 0.36 });
+                    assert_eq!(high.ambient.alpha, if dark { 0.36 } else { 0.16 });
+                    assert_eq!(high.rim, if dark { 0.20 } else { 0.45 });
+                }
+                let r = rect(50.0, 60.0, 300.0, 200.0);
+                let bounds = high.bounds(r);
+                assert!(bounds.pos.x <= r.pos.x - 78.0);
+                assert!(bounds.pos.y + bounds.size.y >= r.pos.y + r.size.y + 98.0);
+                let strips = shadow_strips(r, bounds);
+                assert!(strips.iter().all(|s| s.is_inside_of(bounds) && !s.contains(r.center())));
+                let shaded: f64 = strips.iter().map(|s| s.size.x * s.size.y).sum();
+                assert_eq!(shaded, bounds.size.x * bounds.size.y - (r.size.x - 24.0) * (r.size.y - 24.0));
+            }
+        }
+    }
+
+    #[test]
     fn an_asked_size_is_the_size_the_app_is_told() {
         let asked = dvec2(900.0, 500.0);
-        for (row, inset, resize_bar, title) in [
-            ("own chrome, modern target", 0.0, 0.0, 0.0),
-            ("desk chrome", 0.0, 0.0, 32.0),
-            ("own chrome, classic target with a 3-point inset", 3.0, 0.0, 0.0),
-            ("own chrome, classic target with a resize bar", 1.0, 8.0, 0.0),
+        for (row, inset, title) in [
+            ("own chrome, modern target", 0.0, 0.0),
+            ("desk chrome", 0.0, 32.0),
+            ("own chrome, classic target", CLASSIC_FRAME, 0.0),
         ] {
-            let tile = asked + chrome_extent(inset, resize_bar, title);
+            let tile = asked + chrome_extent(inset, title);
             let inner = snap_child_rect(Rect {
                 pos: dvec2(inset, inset),
-                size: dvec2(tile.x - 2.0 * inset, tile.y - 2.0 * inset - resize_bar),
+                size: dvec2(tile.x - 2.0 * inset, tile.y - 2.0 * inset),
             }, 1.0);
             assert_eq!(dvec2(inner.size.x, inner.size.y - title), asked, "{row}");
         }
         assert_eq!(
-            (asked + chrome_extent(0.0, 0.0, 32.0), asked + chrome_extent(0.0, 0.0, 0.0)),
+            (asked + chrome_extent(0.0, 32.0), asked + chrome_extent(0.0, 0.0)),
             (dvec2(900.0, 532.0), dvec2(900.0, 500.0)),
             "the desk adds only what it draws"
         );
@@ -3795,45 +3788,205 @@ mod tests {
     }
 
     #[test]
-    fn a_release_mid_growth_draws_the_shown_pose_first_and_then_eases_to_full_size() {
-        use crate::spacewarp::{Leave, Zones};
-        let z = Zones::new(LRect::new(0.0, 0.0, 3440.0, 1440.0));
-        // Pulled out of the left zone, the pointer 40% of a zone inside the band.
-        let l = Leave {
-            client: 1,
-            side: -1,
-            s0: 0.3,
-            from: 6.0,
-            fx: 0.5,
-            fy: 0.5,
-            size: (800.0, 600.0),
-            cursor: (z.left + z.zone_w() * 0.4, 700.0),
+    fn domain_capture_follows_moves_after_paint_and_keeps_input_aligned() {
+        check_domain_capture(false);
+    }
+
+    #[test]
+    fn terminal_foreground_follows_moves_and_keeps_input_aligned() {
+        check_domain_capture(true);
+    }
+
+    fn check_domain_capture(terminal: bool) {
+        use crate::shell::ui::rect;
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        let item = WidgetRef::new_with_inner(Box::new(cx.with_vm(MpDomainView::script_new)));
+        let id = 1;
+        desk.items.insert(id, item.clone());
+        desk.domain_clients.insert(id);
+        desk.desk_chrome.insert(id);
+        desk.zorder.push(id);
+        let root = DrawPass::new(&mut cx);
+        let size = dvec2(1280.0, 900.0);
+        root.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&root, Some(2.0));
+        let mut cx = Cx2d::new(&mut draw);
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout::flow_overlay());
+
+        let window = rect(10.0, 20.0, 320.0, 240.0);
+        let title = rect(10.0, 20.0, 320.0, 32.0);
+        let child = rect(10.0, 52.0, 320.0, 208.0);
+        let key = |desk: &WmDesk, cx: &Cx2d, r: Rect| {
+            let glass = (terminal && desk.composing).then_some(r);
+            desk.capture_signature(cx, id, r, child.size, 1.0, 1.0, 7, glass)
         };
-        let shown = l.release_from(&z);
-        let full = l.desk(&z);
-        assert!(shown.w < full.w && shown.w > 0.3 * full.w, "released mid-growth");
-        // The desk's release: the spring starts at the shown rect...
-        let mut anim = TileAnim::new(full, true);
-        anim.snap_to(shown);
-        anim.retarget(full);
-        assert_eq!(anim.cur, shown, "first drawn rect is the shown pose");
-        // ... and converges on the full-size rect without a jump.
-        let mut last = anim.cur;
-        for _ in 0..600 {
-            anim.step(1.0 / 60.0);
-            assert!((anim.cur.w - last.w).abs() < 60.0, "no jump between frames");
-            last = anim.cur;
+        let plain = key(&desk, &cx, window).unwrap();
+        if terminal {
+            desk.terminal_clients.insert(id);
+            desk.composing = true;
         }
-        assert!(!anim.moving());
-        assert_eq!(anim.cur, full);
-        // Parking direction: a drop snaps to the drag pose, then eases to the slot.
-        let slot = LRect::new(-1500.0, 300.0, 800.0, 600.0);
-        let mut park = TileAnim::new(full, true);
-        park.snap_to(full);
-        park.retarget(slot);
-        assert_eq!(park.cur, full, "first frame after the drop is where it was dragged");
-        park.step(1.0 / 60.0);
-        assert!(park.cur != full && park.moving());
+        let sig = key(&desk, &cx, window).unwrap();
+        if terminal { assert_ne!(sig, plain); }
+        let mut frame = WindowFrame::new_flat(&mut cx, "capture");
+        frame.begin(&mut cx, window);
+        item.borrow_mut::<MpDomainView>().unwrap().place_cached(&mut cx, child);
+        frame.end(&mut cx);
+        cx.set_key_focus(item.area());
+        let pass = frame.pass_id();
+        desk.desktop_frames.insert(id, frame);
+        desk.capture_sigs.insert(id, TileCapture { sig, origin: window.pos, child_rect: child, hits: vec![(title, ChromeHit::Title)] });
+        let shift = dvec2(410.5, 125.0);
+        let moved = window.translate(shift);
+        cx.passes[pass].paint_dirty = true;
+        assert!(desk.reuse_capture(&mut cx, id, sig, moved.pos).is_none());
+        assert!(desk.title_hits.is_empty());
+        cx.passes[pass].paint_dirty = false;
+        for delta in [shift, dvec2(65.0, 486.5), Vec2d::default()] {
+            let r = window.translate(delta);
+            desk.title_hits.clear();
+            desk.anims.insert(id, TileAnim::settled(LRect::new(r.pos.x, r.pos.y, r.size.x, r.size.y), true));
+            assert_eq!(key(&desk, &cx, r), Some(sig));
+            let frame = desk.reuse_capture(&mut cx, id, sig, r.pos).unwrap();
+            assert!(frame.frozen());
+            assert_eq!(frame.pass_id(), pass);
+            assert_eq!(desk.chrome_hit(title.center() + delta), Some((id, ChromeHit::Title)));
+            assert_eq!(item.area().clipped_rect(&cx), child.translate(delta));
+            assert_eq!(cx.keyboard.next_key_focus(), item.area());
+            desk.desktop_frames.insert(id, frame);
+        }
+        let glass = terminal.then_some(moved);
+        assert_ne!(desk.capture_signature(&cx, id, moved, child.size, 1.0, 1.0, 8, glass), Some(sig));
+        assert_ne!(desk.capture_signature(&cx, id, moved, moved.size, 1.0, 1.0, 7, glass), Some(sig));
+        assert_ne!(desk.capture_signature(&cx, id, moved, child.size, 0.5, 1.0, 7, glass), Some(sig));
+        // Past the screen edge a domain's flat capture still holds the whole
+        // window: a drag along the edge keeps reusing it.
+        let off = window.translate(dvec2(-10.5, 0.0));
+        assert_eq!(key(&desk, &cx, off), Some(sig));
+        desk.group_tabs.insert(id, GroupTabs { members: vec![(id, "A".into()), (2, "B".into())], active: 0 });
+        assert_eq!(key(&desk, &cx, moved), None);
+        desk.group_tabs.clear();
+        desk.terminal_clients.insert(id);
+        desk.composing = true;
+        assert_eq!(desk.capture_signature(&cx, id, moved, child.size, 1.0, 1.0, 7, None), None);
+        assert_eq!(desk.capture_signature(&cx, id, moved, child.size, 1.0, 1.0, 7, Some(child.translate(shift))), None);
+        assert_eq!(desk.capture_signature(&cx, id, moved, child.size, 1.0, 0.9999, 7, Some(moved)), None);
+        desk.style.target = crate::desktop::DesktopStyle::Windows;
+        assert_eq!(key(&desk, &cx, moved), None);
+        desk.style.target = crate::desktop::DesktopStyle::Macos;
+        desk.domain_clients.clear();
+        assert_eq!(key(&desk, &cx, moved), None);
+        desk.composing = false;
+        assert_ne!(key(&desk, &cx, moved), key(&desk, &cx, window));
+        assert_eq!(key(&desk, &cx, off), None, "in-process content clips at the screen edge");
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        drop(cx);
+        draw.end_pass(&root);
+    }
+
+    /// A domain that draws its own caption is shown as the window: its surface carries the
+    /// window's edge and rim over the shadow, with no capture filled first. While it fades in,
+    /// the wash under it needs cutting at the edge too: it is captured, its surface plain.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_own_chrome_domain_draws_straight_onto_the_desk() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        let item = WidgetRef::new_with_inner(Box::new(cx.with_vm(MpDomainView::script_new)));
+        let (id, alias) = (1, LentId { index: 900, gen: 1 });
+        {
+            let mut view = item.borrow_mut::<MpDomainView>().unwrap();
+            view.child_window(&mut cx, &ChildWindowEvent {
+                child: 1, window: LentId { index: 3, gen: 1 }, texture: alias, width: 640, height: 480, dpi: 2.0, title: String::new(),
+            });
+            view.child_frame(&mut cx, alias);
+            view.first_frame_ago(60.0);
+        }
+        desk.items.insert(id, item.clone());
+        desk.domain_clients.insert(id);
+        desk.zorder.push(id);
+        desk.anims.insert(id, TileAnim::settled(LRect::new(10.0, 20.0, 320.0, 240.0), true));
+        let white = vec4(1.0, 1.0, 1.0, 1.0);
+        let borders = BorderTheme { active: white, active_end: white, angle: 0.0, inactive: white };
+        let root = DrawPass::new(&mut cx);
+        let size = dvec2(1280.0, 900.0);
+        root.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&root, Some(2.0));
+        let mut cx = Cx2d::new(&mut draw);
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout::flow_overlay());
+        let mut scope = Scope::empty();
+        desk.draw_tile(&mut cx, &mut scope, id, &borders);
+        let edge = item.borrow::<MpDomainView>().unwrap().window_edge();
+        assert!(desk.desktop_frames.is_empty(), "a finished surface is not captured");
+        assert_eq!(edge.radius, 10.0);
+        assert!(edge.rim.y > 0.0);
+        item.borrow_mut::<MpDomainView>().unwrap().first_frame_ago(0.0);
+        desk.draw_tile(&mut cx, &mut scope, id, &borders);
+        assert!(desk.desktop_frames.contains_key(&id));
+        assert_eq!(item.borrow::<MpDomainView>().unwrap().window_edge(), WindowEdge::default());
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        drop(cx);
+        draw.end_pass(&root);
+    }
+
+    /// Three ordinary macOS windows clear of the dock: no backdrop scene,
+    /// the wallpaper's held blur serves the dock. The frame a window's
+    /// shadow reaches the dock's blur footprint, the desk composites again.
+    #[test]
+    fn the_desk_composites_only_while_something_reaches_the_glass() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut desk = cx.with_vm(WmDesk::script_new);
+        let bar = Rect { pos: dvec2(0.0, 0.0), size: dvec2(1920.0, MENU_BAR_HEIGHT) };
+        let dock = Rect { pos: dvec2(660.0, 1000.0), size: dvec2(600.0, 70.0) };
+        let footprints = [glass_footprint(bar, SHELL_GLASS_LEVEL), glass_footprint(dock, SHELL_GLASS_LEVEL)];
+        let place = |desk: &mut WmDesk, client: ClientId, x: f64, y: f64| {
+            desk.anims.insert(client, TileAnim::settled(LRect::new(x, y, 500.0, 400.0), false));
+        };
+        for (client, x) in [(1, 40.0), (2, 700.0), (3, 1360.0)] {
+            place(&mut desk, client, x, 200.0);
+            desk.zorder.push(client);
+        }
+        assert!(!desk.composes(true, false, &footprints));
+        // Dragged down until only its shadow reaches the footprint.
+        let shadow = WindowShadow::for_tile(&desk.style, false, false, 0.0).unwrap().bounds(Rect::default());
+        let edge = footprints[1].pos.y - 400.0 - (shadow.size.y + shadow.pos.y);
+        place(&mut desk, 2, 700.0, edge - 1.0);
+        assert!(!desk.composes(true, false, &footprints));
+        place(&mut desk, 2, 700.0, edge + 1.0);
+        assert!(desk.composes(true, false, &footprints));
+        place(&mut desk, 2, 700.0, 200.0);
+        assert!(!desk.composes(true, false, &footprints));
+        // Under the menu bar's glass too.
+        place(&mut desk, 1, 40.0, 150.0);
+        assert!(desk.composes(true, false, &footprints));
+        place(&mut desk, 1, 40.0, 200.0);
+        // A minimized-away window reaches nothing; one still flying does.
+        place(&mut desk, 2, 700.0, 1010.0);
+        desk.minimized.insert(2);
+        assert!(!desk.composes(true, false, &footprints));
+        desk.anims.get_mut(&2).unwrap().retarget(LRect::new(700.0, 200.0, 500.0, 400.0));
+        assert!(desk.composes(true, false, &footprints));
+        desk.minimized.clear();
+        place(&mut desk, 2, 700.0, 200.0);
+        // A terminal samples the stack itself; another layer under the glass
+        // shows in it; with no glass shown nothing composites.
+        desk.terminal_clients.insert(3);
+        assert!(desk.composes(true, false, &footprints));
+        desk.terminal_clients.clear();
+        assert!(desk.composes(true, true, &footprints));
+        assert!(!desk.composes(false, true, &footprints));
     }
 
     #[test]
@@ -4126,7 +4279,7 @@ impl WmDesk {
             .iter()
             .map(|(client, r, radius)| {
                 let depth = plan.depths.get(client).copied().unwrap_or(plan.params.depth_min);
-                let placed = crate::spacewarp::vr_placement(&self.warp.pose_rect(*r), depth, |s, d| desktop.place(Self::lrect_to_rect(s), d));
+                let placed = desktop.place(*r, depth);
                 (depth, *client, *r, placed, *radius)
             })
             .collect();
@@ -4168,7 +4321,8 @@ impl WmDesk {
             for (_, client, r, _, radius) in &quads {
                 if let Some(frame) = self.desktop_frames.remove(client) {
                     let scaled = desktop.map_rect(*r);
-                    self.draw_window_surface(cx, &frame, scaled, *radius * (scaled.size.x / r.size.x.max(1.0)) as f32);
+                    let edge = WindowEdge { radius: *radius * (scaled.size.x / r.size.x.max(1.0)) as f32, ..WindowEdge::default() };
+                    self.draw_window_surface(cx, &frame, scaled, edge, None);
                     self.desktop_frames.insert(*client, frame);
                 }
             }

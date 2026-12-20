@@ -35,10 +35,7 @@ ci.step("desktop is up", fn(){
     ci.sleep(3.0)
     wm.no_errors()
     let start = wm.grab("start")
-    // A test home has no saved wallpaper: the desk shows its first drawn
-    // background (the warp grid), which a judge asked only about "a
-    // wallpaper or a flat colour" called neither.
-    ci.accept(start, FRAME + "The application is a desktop window manager: it draws a whole desktop inside its own window. 1. Is the whole picture one flat colour from edge to edge? expected NO 2. Is there a bar or panel along the top edge or the bottom edge, running most of the width, with small icons or text in it? expected YES 3. Does a desktop background fill most of the remaining area: a wallpaper picture, a drawn pattern such as a grid of lines, stars or terrain, or a flat colour? expected YES")
+    ci.accept(start, FRAME + "The application is a desktop window manager: it draws a whole desktop inside its own window. 1. Is the whole picture one flat colour from edge to edge? expected NO 2. Is there a bar or panel along the top edge or the bottom edge, running most of the width, with small icons or text in it? expected YES 3. Does a desktop background fill most of the remaining area: a wallpaper picture, a drawn pattern such as stars or terrain, or a flat colour? expected YES")
     ci.accept(start, FRAME + "Some failures paint text over the whole window: a red or black panel with words such as panic, error, thread, unwrap, failed or backtrace, or a long block of monospace text filling the screen. 1. Does such an error panel or block of text cover the window? expected NO 2. Do any of the words panic, error, thread, unwrap, failed or backtrace appear in the picture? expected NO")
 })
 

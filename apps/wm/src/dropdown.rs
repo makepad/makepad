@@ -1,4 +1,4 @@
-//! A tray app's dropdown on the WM: the AI Hub's panel as a flyout under its tray item.
+//! A tray app's dropdown on the WM opens below a top bar or above a taskbar.
 //!
 //! A `dropdown` tray (`TrayIcon::dropdown`, `RelayTray::dropdown`) belongs to its app's primary
 //! click. The press on the bar item sends the app `HostRelay::TrayClick` with the item's rect;
@@ -6,7 +6,7 @@
 //! WM shell announces as `HostedDropdown { op: SHOW }` with the size it wants, and the WM
 //! places it: the app's client (a supervised service, `ClientSlot::service`, which has no tile
 //! and is in no layout) joins the layout of the item's screen as a flyout float, borderless
-//! (`WmState::dropdown_client`), centred under the item and clamped into the screen like the
+//! (`WmState::dropdown_client`), centred on the item and clamped into the screen like the
 //! bar's own flyouts (`ShellPanel::flyout_rect`), above every window on every workspace, never
 //! a tile, never in the dock, never the keyboard's target.
 //!
@@ -34,7 +34,7 @@ pub(crate) struct Open {
     pub client: ClientId,
     pub window_id: usize,
     pub tray: u64,
-    /// The bar segment (screen) of the item it hangs under.
+    /// The bar segment (screen) of its anchor.
     pub seg: usize,
     /// The bar item's rect.
     pub anchor: Rect,
@@ -68,7 +68,7 @@ impl App {
         }
         self.dismiss_dropdown(cx, "another tray item pressed");
         self.close_shell_panel(cx);
-        let anchor = self.tray_item_rect(cx, seg, index);
+        let anchor = self.bar_module_rect(cx, seg, BarModule::Tray(index)).unwrap_or_default();
         let target = self.surface_target(self.bar_screen(seg));
         let screen = match target {
             Some(screen) => screen,
@@ -102,13 +102,7 @@ impl App {
         });
     }
 
-    fn tray_item_rect(&self, cx: &mut Cx, seg: usize, index: usize) -> Rect {
-        let bar = self.ui.widget(cx, ids!(shell_bar));
-        let borrowed = bar.borrow::<shell::bar::ShellBar>();
-        borrowed.as_ref().and_then(|b| b.module_rect(seg, BarModule::Tray(index))).unwrap_or_default()
-    }
-
-    fn close_shell_panel(&mut self, cx: &mut Cx) {
+    pub(super) fn close_shell_panel(&mut self, cx: &mut Cx) {
         let closed = match self.ui.widget(cx, ids!(shell_panel)).borrow_mut::<shell::panels::ShellPanel>() {
             Some(mut p) if p.open.is_some() => {
                 p.close(cx);
@@ -132,8 +126,8 @@ impl App {
     }
 
     fn dropdown_show(&mut self, cx: &mut Cx, client: ClientId, d: HostedDropdown) {
-        // Where it hangs: under the item the person pressed; again while open (a new size),
-        // under the same item; shown on the app's own account, under its first dropdown tray.
+        // Keep the pressed item's anchor across resizes. A dropdown opened by the app
+        // itself uses its first dropdown tray. ShellPanel places both kinds of flyout.
         let (tray, seg, anchor) = match (self.dropdown.open, self.dropdown.pending) {
             (Some(o), _) if o.client == client => (o.tray, o.seg, o.anchor),
             (_, Some(p)) if p.client == client => (p.tray, p.seg, p.anchor),
@@ -143,7 +137,7 @@ impl App {
                     return;
                 };
                 let seg = self.active_bar_segment();
-                (self.trays.at(index).map_or(d.tray, |t| t.1), seg, self.tray_item_rect(cx, seg, index))
+                (self.trays.at(index).map_or(d.tray, |t| t.1), seg, self.bar_module_rect(cx, seg, BarModule::Tray(index)).unwrap_or_default())
             }
         };
         self.dropdown.pending = None;
@@ -161,7 +155,7 @@ impl App {
         state.dropdown_client = Some(client);
         self.dropdown.open = Some(Open { client, window_id: d.window_id, tray, seg, anchor, card });
         self.desk(cx).borrow_mut::<WmDesk>().map(|mut desk| desk.with_tile(cx, client, |_cx, v| v.set_takes_key_focus(false)));
-        log!("wm: client {client}'s dropdown {:.0}x{:.0} under its tray item at {:.0},{:.0}", card.size.x, card.size.y, card.pos.x, card.pos.y);
+        log!("wm: client {client}'s tray dropdown {:.0}x{:.0} at {:.0},{:.0}", card.size.x, card.size.y, card.pos.x, card.pos.y);
         self.redraw_all(cx);
     }
 
@@ -213,6 +207,28 @@ impl App {
     pub(super) fn dropdown_focus_moved(&mut self, cx: &mut Cx, to: ClientId) {
         if self.dropdown.open.is_some_and(|o| o.client != to) {
             self.dismiss_dropdown(cx, "another window took the focus");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_dropdown_keeps_a_bottom_anchor_above_the_taskbar_on_resize() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let panel = cx.with_vm(shell::panels::ShellPanel::script_new);
+        let target = rect(-1280.0, 100.0, 1280.0, 800.0);
+        let anchor = rect(-62.0, 852.0, 36.0, 48.0);
+        let mut bottom = None;
+        for height in [160.0, 340.0] {
+            let (card, screen) = panel.flyout_rect(anchor, Some(target), 260.0, height);
+            assert_eq!(screen, target);
+            assert_eq!(card.size.y, height);
+            let edge = card.pos.y + card.size.y;
+            assert!(edge <= anchor.pos.y && card.pos.y >= target.pos.y);
+            assert_eq!(*bottom.get_or_insert(edge), edge);
         }
     }
 }

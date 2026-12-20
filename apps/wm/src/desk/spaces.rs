@@ -5,7 +5,7 @@ use super::*;
 use crate::shell::{alpha, rgb, ui::{rect, HAlign}};
 use crate::spaces::{app::strip_layout, sheet, strip::{Hit, Layout as StripLayout}};
 
-/// `MAKEPAD_WM_MOTION=1` (see `draw_tile_inner`).
+/// `MAKEPAD_WM_MOTION=1` (see `draw_tile`).
 pub fn motion_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MAKEPAD_WM_MOTION").is_some())
@@ -21,6 +21,26 @@ pub fn trace_frames() -> bool {
 
 /// A growing fullscreen window keeps the windows it covers under it this long.
 pub const UNDERLAY_SECS: f64 = 0.6;
+
+/// Captures a display keeps of spaces nothing shows: the ones used last, so a slide back to
+/// the space just left starts on the capture it left. Any other is made again, from its
+/// windows' last frames, when a slide or the strip needs it.
+const SPARE_SPACE_SHOTS: usize = 2;
+
+/// The space captures to keep: each one needed now, and on each display the `spare` others
+/// used last (`used`: least recent first).
+fn kept_space_shots(used: &[(usize, usize)], need: &[(usize, usize)], spare: usize) -> Vec<(usize, usize)> {
+    let mut keep = need.to_vec();
+    let mut spares: HashMap<usize, usize> = HashMap::new();
+    for key in used.iter().rev().filter(|key| !need.contains(key)) {
+        let count = spares.entry(key.0).or_default();
+        if *count < spare {
+            *count += 1;
+            keep.push(*key);
+        }
+    }
+    keep
+}
 
 impl WmDesk {
     /// Draw `client`s of one space into a capture of their own, as they
@@ -38,8 +58,6 @@ impl WmDesk {
         for (c, r) in list {
             self.anims.entry(*c).or_insert_with(|| TileAnim::settled(*r, focus == Some(*c)));
         }
-        // The shelf poses of this space's windows, from the animations just made.
-        self.refresh_swell();
         let mut frame = self
             .space_shots
             .remove(&key)
@@ -58,6 +76,12 @@ impl WmDesk {
         self.composing = composing;
         self.space_shots.insert(key, frame);
         self.space_members.insert(key, (list.iter().map(|(c, _)| *c).collect(), false));
+        self.used_space_shot(key);
+    }
+
+    fn used_space_shot(&mut self, key: (usize, usize)) {
+        self.space_recency.retain(|k| *k != key);
+        self.space_recency.push(key);
     }
 
     /// Make the captures the slides and the strip need, before the frame's
@@ -71,16 +95,14 @@ impl WmDesk {
             focus: Option<ClientId>,
         }
         let mut jobs: Vec<Job> = Vec::new();
-        let mut keep: Vec<(usize, usize)> = Vec::new();
+        let mut needed: Vec<(usize, usize)> = Vec::new();
+        let mut changed: Vec<(usize, usize)> = Vec::new();
         {
             let Some(state) = scope.data.get_mut::<WmState>() else { return };
             let gap = state.gap;
-            let mut changed: Vec<(usize, usize)> = Vec::new();
             if state.spaces.stale {
                 // Windows moved between spaces: the captures of the spaces
-                // whose windows changed are old (a hidden space's windows do
-                // not draw, so a capture of it is made once, when it is left,
-                // and kept).
+                // whose windows changed are old.
                 state.spaces.stale = false;
                 for (&key, (members, _)) in self.space_members.iter() {
                     let (i, slot) = key;
@@ -104,17 +126,12 @@ impl WmDesk {
                     if state.spaces.strip.visible() && state.spaces.strip.screen == i {
                         need.extend(0..n);
                     }
-                    // Every space that is not shown keeps a capture, for the
-                    // slide to it.
-                    if n > 1 {
-                        need.extend((0..n).filter(|k| *k != layout.spaces.cur()));
-                    }
                     need.sort_unstable();
                     need.dedup();
                     for idx in need {
                         let Some(sp) = layout.spaces.get(idx) else { continue };
                         let key = (i, sp.slot);
-                        keep.push(key);
+                        needed.push(key);
                         if self.space_shots.contains_key(&key) && !changed.contains(&key) {
                             continue;
                         }
@@ -129,8 +146,10 @@ impl WmDesk {
                 }
             }
         }
-        // Captures nobody is using any more are freed.
-        self.drop_space_shots_where(cx, |k| !keep.contains(k));
+        // Captures nobody needs are freed, but for each display's last used spares (a spare
+        // whose windows changed is old: it goes too).
+        let keep = kept_space_shots(&self.space_recency, &needed, SPARE_SPACE_SHOTS);
+        self.drop_space_shots_where(cx, |k| !keep.contains(k) || (changed.contains(k) && !needed.contains(k)));
         self.shots_made = !jobs.is_empty();
         for job in jobs {
             self.capture_space(cx, scope, borders, job.key, job.screen, &job.list, job.focus);
@@ -139,6 +158,7 @@ impl WmDesk {
 
     fn drop_space_shots_where(&mut self, cx: &mut Cx2d, drop: impl Fn(&(usize, usize)) -> bool) {
         let gone: Vec<(usize, usize)> = self.space_shots.keys().filter(|k| drop(k)).copied().collect();
+        self.space_recency.retain(|k| !gone.contains(k));
         for k in gone {
             self.space_members.remove(&k);
             if let Some(frame) = self.space_shots.remove(&k) {
@@ -149,6 +169,8 @@ impl WmDesk {
 
     /// One capture (or a window onto it) drawn at `dst`.
     fn draw_shot(&mut self, cx: &mut Cx2d, key: (usize, usize), dst: Rect, uv: (f64, f64), radius: f32, opacity: f32) -> bool {
+        if !self.space_shots.contains_key(&key) { return false; }
+        self.used_space_shot(key);
         let Some(frame) = self.space_shots.get_mut(&key) else { return false };
         frame.freeze(cx);
         // Once the capture holds its picture it stands on its own: the
@@ -329,5 +351,22 @@ impl WmDesk {
             }
             heights[c] += sec.rows.len() + 2;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only what a slide or the strip needs is captured; of the other captures each display
+    /// keeps the ones used last, and the one used longest ago goes first.
+    #[test]
+    fn space_shots_keep_what_is_needed_and_the_spares_used_last() {
+        let used = [(0, 1), (1, 4), (0, 2), (0, 3), (1, 5)];
+        let sorted = |mut keep: Vec<(usize, usize)>| { keep.sort_unstable(); keep };
+        assert_eq!(sorted(kept_space_shots(&used, &[], 2)), [(0, 2), (0, 3), (1, 4), (1, 5)]);
+        assert_eq!(sorted(kept_space_shots(&used, &[(0, 1), (0, 7)], 2)), [(0, 1), (0, 2), (0, 3), (0, 7), (1, 4), (1, 5)]);
+        assert_eq!(sorted(kept_space_shots(&used, &[(1, 5)], 1)), [(0, 3), (1, 4), (1, 5)]);
+        assert!(kept_space_shots(&[], &[], 2).is_empty(), "nothing is captured ahead of a need");
     }
 }

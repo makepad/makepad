@@ -184,8 +184,9 @@ pub struct LinuxControls {
     /// edit) is waiting on, until its outcome (success or failure) lands.
     layout_save_seq: Option<Seq>,
     /// The configuration being tried and the note under the Display menu's
-    /// Apply row.
-    trials: DisplayTrials,
+    /// Apply row; System Settings reads its countdown and applies from what
+    /// it shows.
+    pub(crate) trials: DisplayTrials,
 }
 
 /// `slot`'s layout to send now: nothing until the start-up read has been
@@ -470,13 +471,20 @@ impl App {
     }
 
     /// Events the controls watch besides the tick and the signal: the
-    /// re-anchor frame and the main window's geometry changes.
+    /// re-anchor frame, a new display inventory and the main window's
+    /// geometry changes.
     pub(crate) fn linux_controls_event(&mut self, cx: &mut Cx, event: &Event) {
         if self.linux_controls.reanchor_frame.is_event(event).is_some() {
             self.reanchor_shell_panel(cx);
         }
         if let Event::LinuxDisplayResult(ev) = event {
             self.display_result(cx, &ev.command, &ev.result);
+        }
+        if let Event::LinuxDisplays = event {
+            // The open Display menu and Settings show it now, not at the next tick: modes read
+            // late (EDID) or a mode that took.
+            self.poll_linux_controls(cx);
+            self.hardware_tick(cx);
         }
         if let Event::WindowGeomChange(ev) = event {
             if Some(ev.window_id) != self.main_window_id(cx) {
@@ -892,9 +900,9 @@ impl App {
             }
         }
         let panel = self.ui.widget(cx, ids!(shell_panel));
-        let (adjusting, monitor_open) = panel
+        let (adjusting, displays_open) = panel
             .borrow::<ShellPanel>()
-            .map(|p| (p.dpi_adjusting(), p.open == Some(PanelKind::Monitor)))
+            .map(|p| (p.dpi_adjusting(), p.open.is_some_and(PanelKind::shows_displays)))
             .unwrap_or((false, false));
         if let Some(value) = initial_scale {
             // Not under a drag: a saved value landing mid-drag would move the
@@ -916,11 +924,11 @@ impl App {
             }
         }
         // The renderer's inventory, whenever something here needs it: the
-        // open Display panel, the saved virtual desktop to restore, a
+        // open Display menu or Settings, the saved virtual desktop to restore, a
         // configuration being tried. Immutable cached snapshots, no lock, no
         // Vulkan, no filesystem. GPU identity is only for the open Display readout.
         let trying = self.linux_controls.trials.trial.is_some() || self.linux_controls.trials.restoring.is_some();
-        let displays = (monitor_open || restore_pending || trying).then(|| cx.linux_display_snapshot());
+        let displays = (displays_open || restore_pending || trying).then(|| cx.linux_display_snapshot());
         if let (true, Some(displays)) = (restore_pending, displays.as_ref()) {
             changed |= self.restore_virtual(cx, displays);
         }
@@ -973,7 +981,10 @@ impl App {
                 panel.render_on_saved = render_on;
                 changed = true;
             }
+            #[cfg(not(makepad_os))]
             let keeps = crate::adopt::leaves_apps(crate::adopt::keeping(), crate::hub_app::host_lane().is_empty(), true, false);
+            #[cfg(makepad_os)]
+            let keeps = false;
             if panel.restart_keeps_apps != keeps {
                 panel.restart_keeps_apps = keeps;
                 changed = true;

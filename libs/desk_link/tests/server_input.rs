@@ -16,6 +16,9 @@ impl Input for Log {
     fn pointer(&mut self, _x: u16, _y: u16) {
         self.0.lock().unwrap().push("pointer".into());
     }
+    fn pointer_delta(&mut self, dx: i32, dy: i32) {
+        self.0.lock().unwrap().push(format!("delta {dx} {dy}"));
+    }
     fn button(&mut self, down: bool, button: u8) {
         self.0.lock().unwrap().push(format!("button {button} {}", if down { "down" } else { "up" }));
     }
@@ -79,6 +82,25 @@ fn input_server(desktop_caps: u32) -> (Server, Me, Arc<Mutex<Vec<String>>>) {
     (server.unwrap(), admin, log)
 }
 
+fn read(stream: &mut SocketStream, inbox: &mut Inbox) -> ServerMsg {
+    let mut buf = [0; 16 << 10];
+    loop {
+        if let Some((ty, payload)) = inbox.next().unwrap() {
+            return ServerMsg::decode(ty, &payload).unwrap();
+        }
+        let n = stream.read(&mut buf).unwrap();
+        assert_ne!(n, 0, "session closed before the reply");
+        inbox.feed(&buf[..n]);
+    }
+}
+
+fn welcome(session: u32) -> ServerMsg {
+    ServerMsg::Welcome {
+        version: proto::VERSION, session, screens: vec![], screen: 0, stream: [1, 1],
+        input: true, input_note: String::new(), server: String::new(),
+    }
+}
+
 fn connect(addr: SocketAddr, admin: &Me, caps: u32) -> SocketStream {
     let (mut stream, der) = SocketStream::connect_capture("127.0.0.1", &addr.port().to_string()).unwrap();
     let authorization = admin.authorization(&makepad_network::tls::fingerprint(&der));
@@ -137,30 +159,44 @@ fn a_gone_viewer_lets_go_of_what_it_held() {
 }
 
 #[test]
-fn negotiated_clipboard_crosses_both_ways_before_paste() {
-    fn read(stream: &mut SocketStream, inbox: &mut Inbox) -> ServerMsg {
-        let mut buf = [0; 16 << 10];
-        loop {
-            if let Some((ty, payload)) = inbox.next().unwrap() {
-                return ServerMsg::decode(ty, &payload).unwrap();
-            }
-            let n = stream.read(&mut buf).unwrap();
-            assert_ne!(n, 0, "session closed before the reply");
-            inbox.feed(&buf[..n]);
-        }
-    }
+fn input_crosses_a_stalled_picture_and_the_pong_follows_it() {
+    use std::sync::atomic::Ordering;
 
+    let (server, admin, log) = input_server(0);
+    let mut viewer = connect(server.addr, &admin, 0);
+    viewer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let next = || server.rx.recv_timeout(Duration::from_secs(5)).expect("session event");
+    let ToUi::Opened { out, feed, .. } = next() else { panic!("expected an open session") };
+    // Let the socket buffers fill. The first byte confirms the writer already
+    // started the picture before the viewer sends its input.
+    let picture = proto::encode_video(9, true, 1, 2, 0, (0, 1, 0, 0), proto::pref::HEVC, &vec![0xa5; 8 << 20]);
+    let mut received = vec![0; picture.len()];
+    feed.backlog.fetch_add(1, Ordering::Release);
+    out.send(Out::Video(picture.clone())).unwrap();
+    viewer.read_exact(&mut received[..1]).unwrap();
+    for msg in [ClientMsg::Ping { client_ns: 42 }, ClientMsg::Pointer { x: 23, y: 17 }, ClientMsg::Pause] {
+        proto::write_all(&mut viewer, &msg.encode()).unwrap();
+    }
+    assert!(matches!(next(), ToUi::Control { control: Control::Pause, .. }));
+    assert_eq!(*log.lock().unwrap(), ["pointer"]);
+    assert_eq!(feed.backlog.load(Ordering::Acquire), 1, "picture still in flight");
+    viewer.read_exact(&mut received[1..]).unwrap();
+    assert!(received == picture, "the pong cannot split a picture");
+    let pong = ServerMsg::Pong { client_ns: 42, server_ns: 0 }.encode();
+    viewer.read_exact(&mut received[..pong.len()]).unwrap();
+    assert_eq!(&received[..pong.len()], pong.as_slice());
+    assert_eq!(feed.backlog.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn negotiated_clipboard_crosses_both_ways_before_paste() {
     let (server, admin, log) = input_server(proto::desktop_caps::CLIPBOARD);
     let next = || server.rx.recv_timeout(Duration::from_secs(5)).expect("session event");
     let open = |caps| {
         let stream = connect(server.addr, &admin, caps);
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let ToUi::Opened { session, out, .. } = next() else { panic!("expected an open session") };
-        let welcome = ServerMsg::Welcome {
-            version: proto::VERSION, session, screens: vec![], screen: 0, stream: [1, 1],
-            input: true, input_note: String::new(), server: String::new(),
-        };
-        out.send(Out::Msg(welcome.encode())).unwrap();
+        out.send(Out::Msg(welcome(session).encode())).unwrap();
         (stream, Inbox::default(), out)
     };
     let (mut viewer, mut inbox, out) = open(proto::caps::CLIPBOARD);
@@ -206,4 +242,60 @@ fn negotiated_clipboard_crosses_both_ways_before_paste() {
         proto::write_all(&mut older, &msg.encode()).unwrap();
     }
     assert!(matches!(next(), ToUi::Control { control: Control::Pause, .. }), "older viewer sends no clipboard to the owner");
+}
+
+/// A viewer that shares pointer capture is told when the desktop captures its pointer, drives it
+/// with relative motion (buttons in order with it), and lets it go: when it says so, and when it
+/// leaves while driving it. An older viewer is never told, and what it cannot have sent is
+/// ignored.
+#[test]
+fn a_captured_pointer_is_told_driven_and_let_go() {
+    let (server, admin, log) = input_server(proto::desktop_caps::CLIPBOARD | proto::desktop_caps::POINTER_LOCK);
+    let next = || server.rx.recv_timeout(Duration::from_secs(5)).expect("session event");
+    let open = |caps| {
+        let stream = connect(server.addr, &admin, caps);
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let ToUi::Opened { session, out, .. } = next() else { panic!("expected an open session") };
+        out.send(Out::Msg(welcome(session).encode())).unwrap();
+        (stream, Inbox::default(), out)
+    };
+    let send = |stream: &mut SocketStream, msgs: &[ClientMsg]| {
+        for m in msgs {
+            proto::write_all(stream, &m.encode()).unwrap();
+        }
+    };
+
+    let (mut viewer, mut inbox, out) = open(proto::caps::POINTER_LOCK);
+    assert_eq!(read(&mut viewer, &mut inbox), ServerMsg::DesktopCaps { caps: proto::desktop_caps::POINTER_LOCK }, "only what it asked for");
+    assert!(matches!(read(&mut viewer, &mut inbox), ServerMsg::Welcome { .. }));
+    out.send(Out::PointerLock(true)).unwrap();
+    assert_eq!(read(&mut viewer, &mut inbox), ServerMsg::PointerLock { locked: true });
+    let shot = [ClientMsg::PointerDelta { dx: 48, dy: -8 }, ClientMsg::Button { down: true, button: 0 }, ClientMsg::PointerDelta { dx: -3, dy: 0 }, ClientMsg::Button { down: false, button: 0 }];
+    send(&mut viewer, &shot);
+    send(&mut viewer, &[ClientMsg::ReleasePointerLock]);
+    assert!(matches!(next(), ToUi::Control { control: Control::ReleasePointerLock, .. }));
+    assert_eq!(*log.lock().unwrap(), ["delta 48 -8", "button 0 down", "delta -3 0", "button 0 up"]);
+
+    // captured again and driven: the viewer goes without a word, and the capture with it
+    log.lock().unwrap().clear();
+    out.send(Out::PointerLock(true)).unwrap();
+    assert_eq!(read(&mut viewer, &mut inbox), ServerMsg::PointerLock { locked: true });
+    send(&mut viewer, &[ClientMsg::PointerDelta { dx: 1, dy: 1 }]);
+    assert_eq!(wait_for(&log, &["delta 1 1"], Duration::from_secs(5)), ["delta 1 1"]);
+    drop(viewer);
+    assert!(matches!(next(), ToUi::Control { control: Control::ReleasePointerLock, .. }), "it drove the capture");
+    assert!(matches!(next(), ToUi::Closed { .. }));
+
+    // an older viewer: no DesktopCaps, no PointerLock; a capture it never drove stays
+    log.lock().unwrap().clear();
+    let (mut older, mut inbox, out) = open(0);
+    out.send(Out::PointerLock(true)).unwrap();
+    out.send(Out::Msg(ServerMsg::Stream { screen: 0, stream: [2, 2] }.encode())).unwrap();
+    assert!(matches!(read(&mut older, &mut inbox), ServerMsg::Welcome { .. }), "older viewer goes straight to Welcome");
+    assert!(matches!(read(&mut older, &mut inbox), ServerMsg::Stream { .. }), "older viewer is never told of the capture");
+    send(&mut older, &[ClientMsg::PointerDelta { dx: 5, dy: 5 }, ClientMsg::ReleasePointerLock, ClientMsg::Pause]);
+    assert!(matches!(next(), ToUi::Control { control: Control::Pause, .. }), "no release from a viewer that does not share capture");
+    assert!(log.lock().unwrap().is_empty(), "no captured motion from it");
+    drop(older);
+    assert!(matches!(next(), ToUi::Closed { .. }));
 }
