@@ -8914,9 +8914,8 @@ impl Tweaker {
                 // sit in the Theme tab beside it, where the control that
                 // picks the theme must stay usable under every theme.
                 //
-                // `windows-2000` and `nextstep` REPLACE
-                // `mod.widgets.Button.draw_bg.pixel` outright in their
-                // `widgets.splash` and hard-code that desktop's own palette
+                // `windows-2000` replaces `mod.widgets.Button.draw_bg.pixel`
+                // in `widgets.splash` and hard-codes that desktop's own palette
                 // (a #d4d0c8 face with black-and-white bevels), which over
                 // the panel's dark ground is a light slab with the panel's
                 // own colours ignored. `android` and `ios` set `min_height`
@@ -9049,7 +9048,7 @@ impl Tweaker {
                     }
                 }
                 // The panel's text field, hardened the same way and for the
-                // same reasons: `windows-2000` and `nextstep` replace
+                // same reasons: `windows-2000` replaces
                 // `mod.widgets.TextInput.draw_bg.pixel` with a sunken white
                 // Win95 field, `android` and `ios` set `min_height` to 48 and
                 // 44 with a 10px vertical padding, and every sheet moves the
@@ -9185,13 +9184,12 @@ impl Tweaker {
 
                 // The Theme tab's picker, and the trap it exists to dodge.
                 //
-                // `windows-2000` and `nextstep` each REPLACE
-                // `mod.widgets.DropDown.draw_bg.pixel` outright in their
+                // `windows-2000` replaces `mod.widgets.DropDown.draw_bg.pixel` in
                 // `widgets.splash`, and the replacement reads only `active`,
                 // `disabled` and `down` and hard-codes that desktop's own
                 // palette. A stock DropDown on this panel would therefore go
                 // unreadable -- a white field on the panel's dark ground, no
-                // hover, no focus -- the moment one of those sheets is
+                // hover, no focus -- the moment this sheet is
                 // picked, and the control that picks the theme is the one
                 // control that must stay readable under every theme. So it
                 // carries its own shader and its own metrics, the popup half

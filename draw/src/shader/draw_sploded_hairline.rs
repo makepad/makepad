@@ -154,7 +154,7 @@ impl DrawSplodedHairline {
     /// would go stale the moment `move_align_list` shifted the instances it
     /// was describing — which is exactly the trap this avoids.
     pub fn draw_scope(&mut self, cx: &mut Cx2d, rect: Rect, level: f32) {
-        if self.draw_vars.draw_shader_id.is_none() {
+        if !self.draw_vars.can_instance() {
             return;
         }
         self.level = level;
@@ -174,7 +174,7 @@ impl DrawSplodedHairline {
     /// `cx.nesting_depth` to the mark's level first, which is what lands the
     /// draw call on the marked widget's own plane.
     pub fn draw_mark(&mut self, cx: &mut Cx2d, rect: Rect, level: f32, emphasis: f32, stroke: f32) {
-        if self.draw_vars.draw_shader_id.is_none() {
+        if !self.draw_vars.can_instance() {
             return;
         }
         self.level = level;

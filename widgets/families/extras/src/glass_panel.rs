@@ -3859,11 +3859,9 @@ mod tests {
     fn the_glass_presets_build_and_their_shaders_compile() {
         crate::on_test_cx(|| {
         let mut cx = test_cx();
-        let (surface, button, slider, segmented) = cx.with_vm(|vm| {
+        let (mut surface, mut button, mut slider, mut segmented) = cx.with_vm(|vm| {
             crate::script_mod(vm);
-            // Registering type defaults compiles nothing; making an
-            // instance out of one does. Clearing here keeps any other
-            // module's complaint out of this test's answer.
+            // Keep any other module's complaint out of this test's answer.
             let _ = crate::makepad_draw::makepad_platform::shader_error::take();
             (
                 GlassFloatingSurface::script_new_with_default(vm),
@@ -3872,6 +3870,20 @@ mod tests {
                 GlassSegmented::script_new_with_default(vm),
             )
         });
+        for vars in [
+            &mut surface.draw_grip.draw_vars,
+            &mut button.draw_bg.draw_vars,
+            &mut button.draw_glass.draw_vars,
+            &mut button.draw_text.draw_vars,
+            &mut button.draw_icon.draw_vars,
+            &mut slider.draw_track.draw_vars,
+            &mut slider.draw_knob.draw_vars,
+            &mut segmented.draw_bg.draw_vars,
+            &mut segmented.draw_sel.draw_vars,
+            &mut segmented.draw_text.draw_vars,
+        ] {
+            vars.ensure_compiled(&mut cx);
+        }
         assert_eq!(
             crate::makepad_draw::makepad_platform::shader_error::take(),
             None,

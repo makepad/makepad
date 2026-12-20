@@ -1,7 +1,7 @@
 use crate::makepad_platform::studio::{AppToStudio, TweakHitsResponse};
 use crate::{
     makepad_derive_widget::*, makepad_draw::*, makepad_script::ScriptFnRef, widget::*,
-    widget_async::CxWidgetToScriptCallExt, widget_tree::CxWidgetExt,
+    widget_async::CxWidgetToScriptCallExt, widget_tree::{next_frame_branch, CxWidgetExt, NextFrameBranch},
 };
 
 script_mod! {
@@ -131,8 +131,16 @@ impl Widget for Root {
             return;
         }
 
+        // A frame for some widgets alone goes down their branches only, one for the app alone
+        // walks no widget (`Cx::new_next_frame_for`).
+        let branch = next_frame_branch(cx, event, self.uid);
+        if branch == NextFrameBranch::Skip {
+            return;
+        }
         for (_id, component) in self.components.iter_mut() {
-            component.handle_event(cx, event, scope);
+            if branch.reaches(cx, component) {
+                component.handle_event(cx, event, scope);
+            }
         }
 
         if let Event::TweakRay(e) = event {

@@ -548,7 +548,7 @@ pub fn parse_filter_def(arena: &XmlArena, idx: usize, rules: &[CssRule]) -> SvgF
             }
             "fegaussianblur" => {
                 let (sx, sy) = parse_pair(c.attr("stddeviation"), 0.0);
-                PrimKind::GaussianBlur { sx: sx.max(0.0), sy: sy.max(0.0), edge_mode: parse_edge_mode(c.attr("edgemode")) }
+                PrimKind::GaussianBlur { sx: sx.max(0.0), sy: sy.max(0.0), edge_mode: parse_edge_mode(c.attr("edgemode").or(Some("none"))) }
             }
             "fedropshadow" => {
                 let (color, current_color, tainted) = parse_prop_color("flood-color", (0.0, 0.0, 0.0, 1.0));

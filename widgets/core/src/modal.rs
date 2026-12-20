@@ -18,13 +18,15 @@
 //! **A modal dropped while it is open lets go.** A page rebuilt under an
 //! open modal (a theme or a story switch) takes the modal with it, and the
 //! lock and the scroll block it held would otherwise stop the pointer and
-//! the wheel for good; the next event releases them.
+//! the wheel for good; the next event releases them. A modal left open on a
+//! page that is hidden lets go the same way, and takes both back when the
+//! page is shown and draws it again.
 
 use crate::{
     makepad_derive_widget::*,
     makepad_draw::*,
     makepad_platform::KeyCode,
-    overlay_place::orphan_sweep_locks,
+    overlay_place::{names_nothing_drawn, orphan_sweep_locks},
     view::*,
     widget::*,
 };
@@ -189,15 +191,27 @@ fn orphan_scroll_blocks(areas: &[Area]) {
     let _ = ORPHANED_BLOCKS.try_with(|orphans| orphans.borrow_mut().extend_from_slice(areas));
 }
 
-/// Release every scroll block a dropped modal left behind. The window does
+/// Release every scroll block a dropped modal left behind, and every block
+/// whose area is no longer drawn (a modal on a hidden page). The window does
 /// this as each event reaches it, before anything can scroll; a modal does
-/// it too, for a tree with no window above it.
+/// it too, for a tree with no window above it. The blocks still drawn go
+/// back in their order, and a modal drawn again re-asserts its own.
 pub(crate) fn release_orphaned_scroll_blocks(cx: &mut Cx) {
     let orphans = ORPHANED_BLOCKS
         .try_with(|orphans| std::mem::take(&mut *orphans.borrow_mut()))
         .unwrap_or_default();
     for area in orphans {
         cx.unblock_scrolling_within_area(area);
+    }
+    let mut held = Vec::new();
+    while let Some(top) = cx.fingers.blocked_scrolling_exception_area() {
+        held.push(top);
+        cx.unblock_scrolling();
+    }
+    for area in held.into_iter().rev() {
+        if !names_nothing_drawn(cx, area) {
+            cx.block_scrolling_except_within(area);
+        }
     }
 }
 
@@ -544,10 +558,12 @@ impl Modal {
         self.take_lock(cx);
     }
 
-    /// Take the sweep lock, once there is an area to take it with.
+    /// Take the sweep lock, once there is an area to take it with, and again
+    /// on every draw: a lock let go while the modal was not drawn (its page
+    /// hidden) comes back with it. Taking it again keeps its one entry.
     fn take_lock(&mut self, cx: &mut Cx) {
         let area = self.draw_bg.area();
-        if self.is_open && !self.locked && area.is_valid(cx) {
+        if self.is_open && area.is_valid(cx) {
             cx.sweep_lock(area);
             self.locked = true;
         }
@@ -732,6 +748,7 @@ mod tests {
     use crate::button::ButtonAction;
     use crate::makepad_draw::cx_draw::CxDraw;
     use crate::popover::PopoverWidgetRefExt;
+    use crate::popup_notification::PopupNotificationWidgetRefExt;
     use std::cell::Cell;
 
     fn cx() -> crate::PooledCx {
@@ -1134,6 +1151,125 @@ mod tests {
         assert_ne!(under.area(), kept);
         assert_eq!(area_after_redraws(&cx, kept), under.area());
         assert_eq!(area_after_redraws(&cx, Area::Empty), Area::Empty);
+        });
+    }
+
+    /// A notification that paints over the scrim hears its presses through the modal's lock;
+    /// one that paints under the scrim is as deaf as the page, and a press there is the
+    /// scrim's, which dismisses.
+    #[test]
+    fn a_notification_painted_over_the_scrim_hears_its_press() {
+        crate::on_test_cx(|| {
+        let mut cx = cx();
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Overlay
+                    earlier := PopupNotification{
+                        align: Align{x: 0.0 y: 0.0}
+                        content := View{width: 180. height: 50. low := Button{width: Fill height: Fill text: "low"}}
+                    }
+                    modal := Modal{
+                        content := View{width: 300. height: 200. inner := Button{width: Fill height: Fill text: "inner"}}
+                    }
+                    later := PopupNotification{
+                        align: Align{x: 1.0 y: 0.0}
+                        content := View{width: 180. height: 50. high := Button{width: Fill height: Fill text: "high"}}
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut target = Target::new(&mut cx);
+        target.draw(&mut cx, &root);
+        root.widget(&cx, ids!(earlier)).as_popup_notification().open(&mut cx);
+        root.widget(&cx, ids!(later)).as_popup_notification().open(&mut cx);
+        let modal = root.widget(&cx, ids!(modal));
+        modal.as_modal().open(&mut cx);
+        target.draw(&mut cx, &root);
+        let send = |cx: &mut Cx, event: &Event| cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
+
+        let high = root.widget(&cx, ids!(high));
+        let on_high = middle(&cx, &high);
+        assert!(pressed(&send(&mut cx, &press(on_high)), &high), "the notification over the scrim stayed deaf");
+        send(&mut cx, &release(on_high));
+        assert!(modal.as_modal().is_open(), "a press on it is no press on the scrim");
+
+        let low = root.widget(&cx, ids!(low));
+        let on_low = middle(&cx, &low);
+        assert!(!pressed(&send(&mut cx, &press(on_low)), &low), "the notification under the scrim heard a press");
+        send(&mut cx, &release(on_low));
+        assert!(!modal.as_modal().is_open(), "the press under the scrim was the scrim's");
+        });
+    }
+
+    /// A modal left open on a page that is hidden stops holding the pointer and the wheel
+    /// from the next event, and holds both again once the page is shown and drawn.
+    #[test]
+    fn a_modal_on_a_hidden_page_lets_go_until_the_page_is_shown() {
+        crate::on_test_cx(|| {
+        let mut cx = cx();
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Overlay
+                    beside := View{
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        first := Button{width: Fill height: 100. text: "first"}
+                        second := Button{width: Fill height: 100. text: "second"}
+                    }
+                    page := View{
+                        width: Fill
+                        height: Fill
+                        modal := Modal{
+                            content := View{width: 300. height: 200. inner := Button{width: Fill height: Fill text: "inner"}}
+                        }
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut target = Target::new(&mut cx);
+        // What the window does as each event reaches it.
+        let next_event = |cx: &mut Cx| {
+            crate::overlay_place::release_orphaned_sweep_locks(cx);
+            release_orphaned_scroll_blocks(cx);
+        };
+        target.draw(&mut cx, &root);
+        let modal = root.widget(&cx, ids!(modal));
+        let page = root.widget(&cx, ids!(page));
+        let first = root.widget(&cx, ids!(first));
+        let send = |cx: &mut Cx, event: &Event| cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
+        modal.as_modal().open(&mut cx);
+
+        for shown in [true, false, true] {
+            page.set_visible(&mut cx, shown);
+            target.draw(&mut cx, &root);
+            next_event(&mut cx);
+            assert!(modal.as_modal().is_open(), "hiding the page leaves the modal open");
+            assert_eq!(cx.sweep_lock_area().is_some(), shown, "the lock follows the page (shown: {shown})");
+            assert_eq!(cx.is_scrolling_allowed_within(&first.area()), !shown, "the wheel follows the page (shown: {shown})");
+            if !shown {
+                let on_first = middle(&cx, &first);
+                assert!(pressed(&send(&mut cx, &press(on_first)), &first), "the view beside the hidden page stayed deaf");
+                send(&mut cx, &release(on_first));
+            }
+        }
+        // Shown again, the view beside it is under the scrim once more. (Another button:
+        // without an event loop the first one keeps the capture its press took.)
+        let second = root.widget(&cx, ids!(second));
+        let on_second = middle(&cx, &second);
+        assert!(!pressed(&send(&mut cx, &press(on_second)), &second), "the scrim let a press through");
         });
     }
 }

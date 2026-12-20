@@ -574,6 +574,8 @@ pub struct SvgDocument {
     pub overflow_x_visible: bool,
     pub overflow_y_visible: bool,
     pub nodes: Vec<SvgSceneNode>,
+    /// SMIL time in seconds for lazy shadow-tree instantiation.
+    pub sample_time: Option<f32>,
     pub views: HashMap<String, SvgView>,
     pub default_fill_black: bool,
     /// The text of every `<style>` element, in document order: the stylesheet the HTML content
@@ -599,6 +601,7 @@ impl Default for SvgDocument {
             overflow_x_visible: false,
             overflow_y_visible: false,
             nodes: Vec::new(),
+            sample_time: None,
             views: HashMap::new(),
             default_fill_black: false,
             style_css: String::new(),

@@ -178,11 +178,9 @@
     /// once, when somebody first opens the panel, so nothing else here would
     /// catch a spelling the VM turns down.
     ///
-    /// The re-skin is not decoration. `windows-2000` and `nextstep` each
-    /// replace `mod.widgets.DropDown.draw_bg.pixel` wholesale, so a stock
-    /// dropdown in this panel would be unreadable under either -- and it is
-    /// the control that picks the theme, so it must stay readable under all
-    /// of them.
+    /// `windows-2000` replaces `mod.widgets.DropDown.draw_bg.pixel` with
+    /// a white field. The theme picker needs its own shader to stay readable
+    /// on the panel's dark background under every theme.
     #[test]
     fn the_theme_head_and_its_reskinned_dropdown_evaluate() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -2170,7 +2168,7 @@ line two");
     ///
     /// The panel's picker is six rows above the fold and stands the mix down
     /// itself (`theme_choice_takes_the_mix_off`). An app's picker is not in
-    /// the panel at all -- `apps/storybook/src/theme.rs::select` is a drop
+    /// the panel at all -- `apps/apps/storybook/src/theme.rs::select` is a drop
     /// down in the Controls tab -- and knows nothing about a lab. All it does
     /// is choose a base theme and ask for the style reload that carries it,
     /// which is the same reload a mix rides back up on. Measured with the

@@ -23,6 +23,10 @@ script_mod! {
             down: instance(0.0)
             window_focus: instance(1.0)
             color_unfocused: uniform(#b5b5b5)
+            // Native floating and maximized states. The host owns both the
+            // corner clip and the restore glyph on a composited window.
+            native_window: instance(vec2(0.0))
+            top_right_radius: uniform(0.0)
 
             color: uniform(theme.color_label_inner)
             color_hover: uniform(theme.color_label_inner_hover)
@@ -46,14 +50,25 @@ script_mod! {
                 let bg = Pal.premul(self.bg_color)
                     .mix(Pal.premul(self.bg_color_hover), self.hover)
                     .mix(Pal.premul(self.bg_color_down), self.down);
-                sdf.rect(0., 0., self.rect_size.x, self.rect_size.y);
+                let radius = self.top_right_radius * self.native_window.x
+                if radius > 0.0 {
+                    sdf.box_all(0., 0., self.rect_size.x, self.rect_size.y, 0., radius * 0.5, 0., 0.)
+                } else {
+                    sdf.rect(0., 0., self.rect_size.x, self.rect_size.y)
+                }
                 sdf.fill_premul(bg);
 
                 let color = self.color
                     .mix(self.color_hover, self.hover)
                     .mix(self.color_down, self.down)
 
-                match self.button_type {
+                let glyph = match self.button_type {
+                    DesktopButtonType.WindowsMax => if self.native_window.y > 0.5 {
+                        DesktopButtonType.WindowsMaxToggled
+                    } else { DesktopButtonType.WindowsMax }
+                    _ => self.button_type
+                }
+                match glyph {
                     DesktopButtonType.WindowsMin => {
                         sdf.move_to(c.x - sz, c.y)
                         sdf.line_to(c.x + sz, c.y)
@@ -66,8 +81,17 @@ script_mod! {
                         return sdf.result
                     }
                     DesktopButtonType.WindowsMaxToggled => {
-                        sdf.rect(c.x - sz, c.y - sz, 2. * sz, 2. * sz)
-                        sdf.stroke(color, 0.5 + 0.5 * self.draw_pass.dpi_dilate)
+                        // Only the top and right of the rear frame are exposed.
+                        sdf.aa = self.draw_pass.dpi_factor
+                        sdf.edge = 0.5
+                        sdf.move_to(c.x - 2.5, c.y - 2.5)
+                        sdf.line_to(c.x - 2.5, c.y - 4.5)
+                        sdf.line_to(c.x + 4.5, c.y - 4.5)
+                        sdf.line_to(c.x + 4.5, c.y + 2.5)
+                        sdf.line_to(c.x + 2.5, c.y + 2.5)
+                        sdf.stroke(color, 0.5)
+                        sdf.rect(c.x - 4.5, c.y - 2.5, 7.0, 7.0)
+                        sdf.stroke(color, 0.5)
                         return sdf.result
                     }
                     DesktopButtonType.WindowsClose => {
@@ -283,6 +307,13 @@ impl Widget for DesktopButton {
             return DrawStep::done();
         }
 
+        if !makepad_platform::hosted_by_window_manager() {
+            if let Some(window) = cx.get_current_window_id() {
+                let geom = &cx.windows[window].window_geom;
+                let state = if geom.is_maximized || geom.is_fullscreen { [0.0, 1.0] } else { [1.0, 0.0] };
+                self.draw_bg.draw_vars.set_dyn_instance(cx, id!(native_window), &state);
+            }
+        }
         let _ = self.draw_bg.draw_walk(cx, walk);
         DrawStep::done()
     }
@@ -302,4 +333,33 @@ impl DesktopButtonRef {
             false
         }
     }
+}
+
+#[test]
+fn windows_caption_buttons_match_the_title_and_compile_in_both_appearances() {
+    use crate::desktop_style::{install, DesktopStyle, StyleSheet};
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        crate::script_mod(vm);
+        for dark in [false, true] {
+            let sheet = DesktopStyle::Windows.sheet(dark);
+            install(vm, StyleSheet::load(sheet));
+            vm.with_reload(crate::script_mod);
+            let bar = crate::script_eval!(vm, {mod.widgets.Window.caption_bar}).as_object().unwrap();
+            let height = DesktopStyle::Windows.title_height();
+            assert_eq!(vm.value(bar, id!(height)).as_f64(), Some(height));
+            let buttons = vm.value(bar, id!(windows_buttons)).as_object().unwrap();
+            for name in [id!(min), id!(max), id!(close)] {
+                let template = vm.value(buttons, name);
+                vm.capture_errors();
+                let mut button = DesktopButton::script_from_value(vm, template);
+                let shader = button.draw_bg.draw_vars.shader_id_in(vm);
+                assert_eq!(button.walk.width, Size::Fixed(46.0));
+                assert_eq!(button.walk.height, Size::Fixed(height));
+                let errors = vm.take_errors();
+                assert!(errors.is_empty() && shader.is_some(), "{} {name}: {errors:?}", sheet.id);
+            }
+        }
+    });
 }

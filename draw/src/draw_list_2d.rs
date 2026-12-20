@@ -505,15 +505,14 @@ impl<'a> CxDraw<'a> {
 
     /// The draw call `draw_vars` adds to: the current one when `append` and it takes these
     /// vars, else a new one. A draw object kept outside the reloaded tree takes its type's new
-    /// shader here first (`DrawVars::refresh_after_reload`).
+    /// shader here first (`DrawVars::ensure_shader_ready`).
     pub fn get_draw_call(&mut self, append: bool, draw_vars: &mut DrawVars) -> Option<&mut CxDrawItem> {
-        draw_vars.refresh_after_reload(self.cx);
+        draw_vars.ensure_shader_ready(self.cx);
         self.draw_call_for(append, draw_vars)
     }
 
     fn draw_call_for(&mut self, append: bool, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
-        draw_vars.draw_shader_id?;
-        let draw_shader = draw_vars.draw_shader_id.unwrap();
+        let draw_shader = draw_vars.draw_shader_id?;
 
         // Issued before borrowing the draw-list fields; unused only when this
         // request appends to an existing draw call.
@@ -636,7 +635,7 @@ impl<'a> CxDraw<'a> {
     }
 
     pub fn add_instance(&mut self, draw_vars: &mut DrawVars) -> Area {
-        draw_vars.refresh_after_reload(self.cx);
+        draw_vars.ensure_shader_ready(self.cx);
         let draw_vars: &DrawVars = draw_vars;
         let data = draw_vars.as_slice();
         let draw_list_id = self.get_current_draw_list_id().unwrap();
@@ -705,7 +704,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     }
 
     pub fn add_aligned_instance(&mut self, draw_vars: &mut DrawVars) -> Area {
-        draw_vars.refresh_after_reload(self.cx);
+        draw_vars.ensure_shader_ready(self.cx);
         let draw_vars: &DrawVars = draw_vars;
         let data = draw_vars.as_slice();
         let draw_list_id = self.get_current_draw_list_id().unwrap();

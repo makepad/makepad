@@ -66,11 +66,13 @@ pub struct Outbox {
     /// Requests referenced by this draw, including ones sent by an earlier draw.
     /// (font, glyph, kind, size bits); the Cx client decides which must precede presentation.
     pub pending: Vec<(u32, u32, u32, u32)>,
+    /// A glyph still on its way was looked up with no draw list to claim it.
+    pub awaited_without_list: bool,
 }
 
 impl Outbox {
     pub fn is_empty(&self) -> bool {
-        self.opens.is_empty() && self.requests.is_empty() && self.background_requests.is_empty() && self.releases.is_empty() && self.touches.is_empty() && self.pending.is_empty()
+        self.opens.is_empty() && self.requests.is_empty() && self.background_requests.is_empty() && self.releases.is_empty() && self.touches.is_empty() && self.pending.is_empty() && !self.awaited_without_list
     }
 }
 
@@ -140,6 +142,10 @@ pub struct GlyphClient {
     /// Glyphs looked up since they were last handed to a draw list (`take_uses`): the keys
     /// the list that is drawing records, so a list kept on screen keeps its glyphs.
     uses: Vec<GlyphUse>,
+    /// A lookup since the last `take_uses` drew a stand-in or nothing for a glyph on its way.
+    uses_awaited: bool,
+    /// Lookups of glyphs on their way that no draw list took (`uses_awaited` at a frame's end).
+    out_awaited_without_list: bool,
     out_touches: Vec<(u32, u32)>,
     frame: u64,
     /// The frame the slots in use were last touched at.
@@ -290,6 +296,7 @@ impl GlyphClient {
         if stand_in.is_none() && !no_room {
             self.draw_pending.insert((key, bits));
         }
+        self.uses_awaited = true;
         match stand_in {
             Some(entry) => Lookup::Ready(entry),
             None => Lookup::Pending,
@@ -353,6 +360,7 @@ impl GlyphClient {
         if let Some(used) = self.no_room.get_mut(&(key, bits)) {
             *used = frame;
             self.uses.push([local, glyph as u32, wire::kind::SDF]);
+            self.uses_awaited = true;
             return Some(OutlineSdf::Unavailable);
         }
         None
@@ -629,8 +637,9 @@ impl GlyphClient {
     }
 
     /// The glyphs looked up since the last call, for the draw list that drew them.
-    pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) {
+    pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
         into.append(&mut self.uses);
+        std::mem::take(&mut self.uses_awaited)
     }
 
     /// Whether this frame's end sweeps (`sweep`): the caller then names the glyphs its kept
@@ -672,6 +681,7 @@ impl GlyphClient {
         self.frame += 1;
         // lookups no draw list took (a measurement) are no one's
         self.uses.clear();
+        self.out_awaited_without_list |= std::mem::take(&mut self.uses_awaited);
         let sweep = self.frame.is_multiple_of(SWEEP_FRAMES);
         let soon = std::mem::take(&mut self.touch_soon);
         if !soon && !sweep {
@@ -761,7 +771,8 @@ impl GlyphClient {
         }
         let mut pending = std::mem::take(&mut self.out_pending);
         pending.extend(self.draw_pending.drain().map(|((font, glyph, kind), bits)| (font, glyph as u32, kind, bits)));
-        Outbox { opens: std::mem::take(&mut self.out_opens), requests, background_requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending }
+        let awaited_without_list = std::mem::take(&mut self.out_awaited_without_list);
+        Outbox { opens: std::mem::take(&mut self.out_opens), requests, background_requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending, awaited_without_list }
     }
 
     /// Takes back an outbox's pending list once the host has been told, for the next frame's.
@@ -876,7 +887,7 @@ impl Rasterizer {
     }
 
     /// See `GlyphClient::take_uses`.
-    pub fn take_glyph_uses(&mut self, into: &mut Vec<GlyphUse>) {
+    pub fn take_glyph_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
         self.client.take_uses(into)
     }
 }
@@ -930,6 +941,29 @@ mod tests {
         assert_eq!(now.atlas_kind, AtlasKind::Grayscale);
         assert_eq!(now.atlas_image_bounds, Rect::new(Point::new(8, 8), Size::new(12, 14)));
         assert_eq!(now.source, kept.source);
+    }
+
+    /// A lookup of a glyph on its way is handed to the list that took the draw's uses, and
+    /// to the frame's end when no list did, which reports it in the outbox.
+    #[test]
+    fn a_glyph_on_its_way_is_claimed_by_a_list_or_reported_unclaimed() {
+        let a = instance(0xB4, 400.0);
+        let settings = layouter::Settings::default().loader.rasterizer;
+        let mut client = GlyphClient::default();
+        let _ = client.raster(&a, 48, 16.0, wire::kind::SDF, &settings);
+        let mut list = Vec::new();
+        assert!(client.take_uses(&mut list), "a pending glyph is awaited by the list");
+        assert!(!client.take_uses(&mut list), "a list takes it once");
+        client.end_frame();
+        assert!(!client.take_outbox().awaited_without_list);
+        let local = client.local_of(&a);
+        let _ = client.raster(&a, 49, 16.0, wire::kind::SDF, &settings);
+        client.end_frame();
+        let outbox = client.take_outbox();
+        assert!(outbox.awaited_without_list, "a lookup no list took is reported");
+        client.on_ready(local, &[entry(48, 16.0, 13), entry(49, 16.0, 14)]);
+        let _ = client.raster(&a, 48, 16.0, wire::kind::SDF, &settings);
+        assert!(!client.take_uses(&mut list), "a glyph that is here is not awaited");
     }
 
     /// A glyph drawn only from a kept snapshot is in use: its slot is not let go after the idle

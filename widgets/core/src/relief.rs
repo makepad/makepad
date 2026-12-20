@@ -734,16 +734,6 @@ pub fn relief_texture_light(cx: &mut Cx2d, area: Area, light: &ReliefTextureLigh
     }
 }
 
-/// The slot a shader declares a texture in, by name.
-fn texture_slot(cx: &Cx, vars: &DrawVars, id: LiveId) -> Option<usize> {
-    let shader = vars.draw_shader_id?;
-    cx.draw_shaders[shader.index]
-        .mapping
-        .textures
-        .iter()
-        .position(|t| t.id == id)
-}
-
 /// Bind the window's relief levels to a material shader that declares
 /// `relief_l1..relief_l5`, `relief_on` and `relief_size`. Every surface in a
 /// window binds the same textures and values, so batching is unchanged.
@@ -770,10 +760,7 @@ pub fn bind_relief(cx: &mut Cx2d, vars: &mut DrawVars) {
             }
         }
     }
-    let slots: Vec<Option<usize>> = RELIEF_LEVELS
-        .iter()
-        .map(|id| texture_slot(cx, vars, *id))
-        .collect();
+    let slots = RELIEF_LEVELS.map(|id| vars.texture_slot(cx, id));
     let mut on = 0.0;
     match levels {
         Some(levels) if slots.iter().all(|s| s.is_some()) => {
@@ -1538,7 +1525,7 @@ impl ReliefView {
         bind_relief(cx, &mut self.view.draw_bg.draw_vars);
         self.swing_light(cx);
         for (id, texture) in &self.textures {
-            if let Some(slot) = texture_slot(cx, &self.view.draw_bg.draw_vars, *id) {
+            if let Some(slot) = self.view.draw_bg.draw_vars.texture_slot(cx, *id) {
                 self.view.draw_bg.draw_vars.set_texture(slot, texture);
             }
         }

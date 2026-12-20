@@ -154,7 +154,7 @@ impl Overlay {
             let sub = cx.draw_lists[list_id].draw_items[i].sub_list();
             let order = sub
                 .and_then(|sub_id| cx.draw_lists.checked_index(sub_id))
-                .map(|sub_list| (u64::from(sub_list.overlay_tier) << 56) | sub_list.overlay_order)
+                .map(|sub_list| sub_list.overlay_sort_key())
                 .unwrap_or(0);
             keys.push(order);
         }

@@ -445,7 +445,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
                     vm,
                 )
             });
-            if hairline.draw_vars.draw_shader_id.is_none() {
+            if !hairline.draw_vars.can_instance() {
                 crate::makepad_platform::error!(
                     "sploded hairline: shader did not bind; scope frames disabled"
                 );

@@ -3249,6 +3249,144 @@ impl<'a, 'b> CxWidgetExt for Cx3d<'a, 'b> {
 }
 
 // ============================================================================
+// Frames for some widgets alone (`Cx::new_next_frame_for`)
+// ============================================================================
+
+/// How a container hands on the frame event it's handling (`Cx::new_next_frame_for`): a
+/// frame for some widgets alone goes down their branches of the tree, and the rest of it is
+/// not walked. Containers ask with [`next_frame_branch`], then each child with
+/// [`NextFrameBranch::reaches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextFrameBranch {
+    /// Not a frame for some widgets alone: every child gets it, as any event.
+    All,
+    /// This container is above a target: only the children on a target's branch get it.
+    Narrow,
+    /// This container is a target, or inside one (handed the frame by a container that
+    /// hands it to all its children): every child gets it.
+    Inside,
+    /// A frame for the app alone (`Cx::new_next_frame_app`): no widget gets it.
+    Skip,
+}
+
+impl NextFrameBranch {
+    /// Whether `child` gets the frame. A target among the children is noted as reached, so
+    /// the platform does not send its frame again to every widget.
+    #[inline]
+    pub fn reaches(self, cx: &mut Cx, child: &WidgetRef) -> bool {
+        match self {
+            NextFrameBranch::All => true,
+            NextFrameBranch::Skip => false,
+            NextFrameBranch::Narrow | NextFrameBranch::Inside => {
+                next_frame_reaches(cx, self == NextFrameBranch::Narrow, child.widget_uid())
+            }
+        }
+    }
+}
+
+/// The branches of the tree the frame being dispatched goes down, worked out once per dispatch.
+#[derive(Default)]
+struct NextFrameRoute {
+    /// `Cx::event_id` of the dispatch it was worked out for.
+    event_id: u64,
+    /// The frame goes to every widget: a target the widget tree can't place under its root
+    /// (not in it yet, or in a tree of its own), so a narrowed walk could miss it.
+    everyone: bool,
+    /// The targets' ancestors, sorted.
+    path: Vec<u64>,
+    /// The targets, sorted.
+    targets: Vec<u64>,
+}
+
+impl NextFrameRoute {
+    fn resolve(&mut self, cx: &Cx, ne: &NextFrameEvent, event_id: u64) {
+        self.event_id = event_id;
+        self.everyone = false;
+        self.path.clear();
+        self.targets.clear();
+        let Some(targets) = cx.next_frame_targets(ne) else {
+            self.everyone = true;
+            return;
+        };
+        self.targets.extend_from_slice(targets);
+        let tree = cx.widget_tree();
+        let root = tree.root_uid();
+        for &target in &self.targets {
+            // Up to the tree's root. Where an earlier target's climb passed, the rest is known.
+            let climb = self.path.len();
+            let mut uid = WidgetUid(target);
+            while uid != root {
+                let Some(parent) = tree.parent_of(uid) else {
+                    self.everyone = true;
+                    return;
+                };
+                if self.path[..climb].contains(&parent.0) {
+                    break;
+                }
+                if parent.0 == target || self.path[climb..].contains(&parent.0) {
+                    self.everyone = true;
+                    return;
+                }
+                self.path.push(parent.0);
+                uid = parent;
+            }
+        }
+        self.path.sort_unstable();
+        self.path.dedup();
+        self.targets.sort_unstable();
+        self.targets.dedup();
+    }
+}
+
+/// How the widget `uid`, a container, hands on `event`; see [`NextFrameBranch`].
+#[inline]
+pub fn next_frame_branch(cx: &mut Cx, event: &Event, uid: WidgetUid) -> NextFrameBranch {
+    let Event::NextFrame(ne) = event else {
+        return NextFrameBranch::All;
+    };
+    if cx.next_frame_targets(ne).is_none() {
+        return NextFrameBranch::All;
+    }
+    next_frame_branch_of_targeted(cx, ne, uid)
+}
+
+fn next_frame_branch_of_targeted(cx: &mut Cx, ne: &NextFrameEvent, uid: WidgetUid) -> NextFrameBranch {
+    let event_id = cx.event_id();
+    if cx.global::<NextFrameRoute>().event_id != event_id {
+        let mut route = std::mem::take(cx.global::<NextFrameRoute>());
+        route.resolve(cx, ne, event_id);
+        if route.everyone {
+            // Its targets get it with every other widget: none is missed, none sent again.
+            for &target in &route.targets {
+                cx.note_next_frame_reached(target);
+            }
+        }
+        *cx.global::<NextFrameRoute>() = route;
+    }
+    let route = cx.global::<NextFrameRoute>();
+    if route.everyone {
+        NextFrameBranch::All
+    } else if route.targets.is_empty() {
+        NextFrameBranch::Skip
+    } else if route.targets.binary_search(&uid.0).is_ok() {
+        NextFrameBranch::Inside
+    } else if route.path.binary_search(&uid.0).is_ok() {
+        NextFrameBranch::Narrow
+    } else {
+        NextFrameBranch::Inside
+    }
+}
+
+fn next_frame_reaches(cx: &mut Cx, narrow: bool, child: WidgetUid) -> bool {
+    let route = cx.global::<NextFrameRoute>();
+    if route.targets.binary_search(&child.0).is_ok() {
+        cx.note_next_frame_reached(child.0);
+        return true;
+    }
+    !narrow || route.path.binary_search(&child.0).is_ok()
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 

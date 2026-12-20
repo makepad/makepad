@@ -510,7 +510,7 @@ impl Layouter {
         #[cfg(not(any(target_arch = "wasm32", test)))]
         let shaper = Shaper::new(settings);
         let shaper = Rc::new(RefCell::new(shaper));
-        let family = FontFamily::new(family.id(), shaper, family.fonts().into(), family.diagnostics().clone());
+        let family = FontFamily::new(family.id(), shaper, family.fonts().into(), family.diagnostics().clone(), family.bundled_fonts().len(), family.is_bold());
         let result = Rc::new(
             LayoutContext::new(Rc::new(family), params.text, params.style, params.options).layout_multiline(),
         );
@@ -1999,6 +1999,16 @@ impl LaidoutRow {
         self.width_in_lpxs - self.hanging_width_in_lpxs
     }
 
+    /// The grapheme at the cluster of each glyph `keep` keeps, once per cluster: the glyphs of a
+    /// cluster (a base and its marks) sit side by side, and one grapheme of many is read once.
+    pub fn graphemes_of<'a>(&'a self, mut keep: impl FnMut(&LaidoutGlyph) -> bool + 'a) -> impl Iterator<Item = &'a str> + 'a {
+        let mut last_cluster = None;
+        self.glyphs
+            .iter()
+            .filter(move |&glyph| keep(glyph) && last_cluster.replace(glyph.cluster) != Some(glyph.cluster))
+            .filter_map(move |glyph| self.text.get(glyph.cluster..).and_then(|rest| rest.graphemes(true).next()))
+    }
+
     /// The wrap gap below this row under the flow rule: the flow's spacing or this row's own,
     /// whichever is larger, as the flow itself would use. `None` under font-metric spacing.
     pub fn wrap_spacing_below_in_lpxs(&self) -> Option<f32> {
@@ -2545,6 +2555,7 @@ mod tests {
                 font_ids: vec![primary_id],
                 expected_member_count: 2,
                 diagnostics: diagnostics.clone(),
+                after_system_fallbacks: 0,
             },
         );
         let params = OwnedLayoutParams {
@@ -2580,6 +2591,7 @@ mod tests {
                 font_ids: vec![primary_id, fallback_id],
                 expected_member_count: 2,
                 diagnostics,
+                after_system_fallbacks: 0,
             },
         );
 
@@ -2600,6 +2612,7 @@ mod tests {
             expected_member_count: font_ids.len(),
             font_ids,
             diagnostics: Default::default(),
+            after_system_fallbacks: 0,
         };
         let generation = layouter.font_family_generation();
         layouter.set_font_family_definition(LATIN_FAMILY.into(), get_definition(vec![latin_font]));
@@ -2620,6 +2633,7 @@ mod tests {
             font_ids,
             expected_member_count: 2,
             diagnostics: Default::default(),
+            after_system_fallbacks: 0,
         };
         // Until its fallback font arrives, every layout through the family sets it again.
         let options = LayoutOptions::default();
@@ -2667,6 +2681,7 @@ mod tests {
                     font_ids: vec![font_id],
                     expected_member_count: 1,
                     diagnostics: Default::default(),
+                    after_system_fallbacks: 0,
                 },
             );
         }
@@ -2691,6 +2706,18 @@ mod tests {
             style: get_test_style(family),
             options,
         })
+    }
+
+    /// Marks IBM Plex misses (U+1AB0), stacked on one base, are glyphs of one cluster: their
+    /// grapheme is read and forwarded once, not once per mark.
+    #[test]
+    fn a_cluster_of_many_missing_glyphs_is_one_grapheme() {
+        let mut layouter = real_font_layouter();
+        let (stacked, next) = (format!("x{}", "\u{1AB0}".repeat(64)), "y\u{1AB0}");
+        let laidout = layout_text(&mut layouter, LATIN_FAMILY, &[stacked.as_str(), next].concat(), LayoutOptions::default());
+        let row = &laidout.rows[0];
+        assert!(row.glyphs.iter().filter(|glyph| glyph.is_missing()).count() > 64);
+        assert_eq!(row.graphemes_of(|glyph| glyph.is_missing()).collect::<Vec<_>>(), [stacked.as_str(), next]);
     }
 
     #[test]

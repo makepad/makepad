@@ -605,6 +605,13 @@ pub struct ImageCache {
     /// Images evicted while a decode of them was on its way. That decode still gets cached when
     /// it lands (for anything waiting on it), and then evicted when the next decode lands.
     evicted_while_decoding: HashSet<PathBuf>,
+    /// The bytes each `Loaded` entry was measured at, and their sum, so the budget check after
+    /// each insert costs O(1) instead of measuring every texture. A count of `map`, not a
+    /// second truth: whenever it says the cache is over budget it is rebuilt from `map`.
+    loaded_bytes: HashMap<PathBuf, usize>,
+    loaded_bytes_total: usize,
+    /// `Loaded` entries inserted since the last budget check, which measures them.
+    unmeasured: Vec<PathBuf>,
 }
 
 impl Default for ImageCache {
@@ -633,6 +640,16 @@ impl ImageCache {
         width.saturating_mul(height).saturating_mul(4) / 3 * 4
     }
 
+    /// Bytes a cached texture of `format` occupies: a mipmapped one with its chain
+    /// ([`Self::texture_bytes`]), any other (an animation, a build without mipmaps) its BGRA
+    /// pixels alone.
+    fn format_bytes(format: &TextureFormat) -> usize {
+        match format {
+            TextureFormat::VecMipBGRAu8_32 { width, height, .. } => Self::texture_bytes(*width, *height),
+            format => format.vec_width_height().map_or(0, |(width, height)| width.saturating_mul(height).saturating_mul(4)),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
@@ -644,12 +661,18 @@ impl ImageCache {
             fresh_event: 0,
             pending_decodes: HashMap::new(),
             evicted_while_decoding: HashSet::new(),
+            loaded_bytes: HashMap::new(),
+            loaded_bytes_total: 0,
+            unmeasured: Vec::new(),
         }
     }
 
     /// Insert a freshly-loaded texture. The cache's own load paths bound its
-    /// size after each insert; measuring the textures needs `Cx`.
+    /// size after each insert; measuring the textures needs `Cx`, so the next
+    /// budget check measures this one.
     pub fn insert_loaded(&mut self, image_path: PathBuf, texture: Texture) {
+        self.remove_entry(&image_path);
+        self.unmeasured.push(image_path.clone());
         self.map.insert(image_path, ImageCacheEntry::Loaded(texture));
     }
 
@@ -663,13 +686,24 @@ impl ImageCache {
         if self.pending_decodes.contains_key(image_path) {
             self.evicted_while_decoding.insert(image_path.into());
         }
+        self.remove_entry(image_path)
+    }
+
+    fn remove_entry(&mut self, image_path: &Path) -> Option<ImageCacheEntry> {
+        if let Some(bytes) = self.loaded_bytes.remove(image_path) {
+            self.loaded_bytes_total -= bytes;
+        }
         self.map.remove(image_path)
+    }
+
+    fn is_oversized(&self) -> bool {
+        self.loaded_bytes_total > Self::MAX_BYTES || self.map.len() > Self::MAX_ENTRIES
     }
 
     /// Drop `Loaded` entries, biggest first, once the cache is over its byte
     /// budget or entry ceiling, until it is back under three quarters of
-    /// both. `loaded` lists every `Loaded` entry with its size in bytes;
-    /// the entries inserted during the current event are never evicted.
+    /// both. Sizes are those `loaded_bytes` holds; the entries inserted
+    /// during the current event are never evicted.
     ///
     /// This is safe because widgets keep their own clone of any texture they
     /// are displaying (via `set_texture`), so eviction never affects a
@@ -677,24 +711,20 @@ impl ImageCache {
     /// In-flight `Loading` entries are kept so decode work is not orphaned.
     /// Biggest first because when memory is the problem, dropping a hundred
     /// icons does not help while one 96 MB photo is over the budget.
-    fn evict_loaded_if_oversized(&mut self, mut loaded: Vec<(PathBuf, usize)>) {
-        let total: usize = loaded.iter().map(|(_, bytes)| bytes).sum();
-        let mut entries = self.map.len();
-        if total <= Self::MAX_BYTES && entries <= Self::MAX_ENTRIES {
+    fn evict_loaded_if_oversized(&mut self) {
+        if !self.is_oversized() {
             return;
         }
+        let mut loaded: Vec<(PathBuf, usize)> = self.loaded_bytes.iter().map(|(path, bytes)| (path.clone(), *bytes)).collect();
         loaded.sort_by(|a, b| b.1.cmp(&a.1));
-        let mut remaining = total;
-        for (path, bytes) in loaded {
+        for (path, _) in loaded {
             if self.fresh.contains(&path) {
                 continue;
             }
-            if remaining <= Self::MAX_BYTES * 3 / 4 && entries <= Self::MAX_ENTRIES * 3 / 4 {
+            if self.loaded_bytes_total <= Self::MAX_BYTES * 3 / 4 && self.map.len() <= Self::MAX_ENTRIES * 3 / 4 {
                 break;
             }
-            self.map.remove(&path);
-            remaining -= bytes;
-            entries -= 1;
+            self.remove_entry(&path);
         }
     }
 }
@@ -711,6 +741,21 @@ fn evict_image_cache_if_oversized(cx: &mut Cx, inserted: &Path) {
         cache.fresh_event = event_id;
     }
     cache.fresh.push(inserted.to_path_buf());
+    for path in std::mem::take(&mut cache.unmeasured) {
+        let Some(ImageCacheEntry::Loaded(texture)) = cx.get_global::<ImageCache>().map.get(&path) else {
+            continue;
+        };
+        let texture = texture.clone();
+        let bytes = ImageCache::format_bytes(texture.get_format(cx));
+        let cache = cx.get_global::<ImageCache>();
+        let replaced = cache.loaded_bytes.insert(path, bytes).unwrap_or(0);
+        cache.loaded_bytes_total = cache.loaded_bytes_total - replaced + bytes;
+    }
+    if !cx.get_global::<ImageCache>().is_oversized() {
+        return;
+    }
+    // Over budget by the count: measure what `map` holds now, so an entry changed behind the
+    // cache's back neither shields nor costs anything.
     let textures: Vec<(PathBuf, Texture)> = cx
         .get_global::<ImageCache>()
         .map
@@ -720,18 +765,17 @@ fn evict_image_cache_if_oversized(cx: &mut Cx, inserted: &Path) {
             ImageCacheEntry::Loading(..) => None,
         })
         .collect();
-    let loaded = textures
+    let loaded_bytes: HashMap<PathBuf, usize> = textures
         .into_iter()
         .map(|(path, texture)| {
-            let bytes = texture
-                .get_format(cx)
-                .vec_width_height()
-                .map_or(0, |(w, h)| ImageCache::texture_bytes(w, h));
+            let bytes = ImageCache::format_bytes(texture.get_format(cx));
             (path, bytes)
         })
         .collect();
-    cx.get_global::<ImageCache>()
-        .evict_loaded_if_oversized(loaded);
+    let cache = cx.get_global::<ImageCache>();
+    cache.loaded_bytes_total = loaded_bytes.values().sum();
+    cache.loaded_bytes = loaded_bytes;
+    cache.evict_loaded_if_oversized();
 }
 
 pub enum AsyncLoadResult {
@@ -1172,15 +1216,75 @@ mod tests {
                 .map
                 .insert(PathBuf::from(format!("{i}.png")), ImageCacheEntry::Loading(1, 1));
         }
-        cache.evict_loaded_if_oversized(Vec::new());
+        cache.evict_loaded_if_oversized();
         assert_eq!(cache.map.len(), ImageCache::MAX_ENTRIES);
         // Over the cap, but every entry is an in-flight decode: dropping
         // those would orphan the work, so the map is left alone.
         cache
             .map
             .insert(PathBuf::from("one-too-many.png"), ImageCacheEntry::Loading(1, 1));
-        cache.evict_loaded_if_oversized(Vec::new());
+        cache.evict_loaded_if_oversized();
         assert_eq!(cache.map.len(), ImageCache::MAX_ENTRIES + 1);
+    }
+
+    /// A square BGRA texture without pixels: its format alone sets what the cache counts.
+    fn flat(side: usize) -> TextureFormat {
+        TextureFormat::VecBGRAu8_32 { width: side, height: side, data: None, updated: TextureUpdated::Empty }
+    }
+
+    /// Caches a texture the way the cache's own load paths do: insert, then the budget check.
+    fn cache_texture(cx: &mut Cx, path: &str, format: TextureFormat) {
+        let texture = Texture::new_with_format(cx, format);
+        cx.get_global::<ImageCache>().insert_loaded(path.into(), texture);
+        evict_image_cache_if_oversized(cx, Path::new(path));
+    }
+
+    #[test]
+    fn the_byte_count_follows_inserts_replacements_and_evictions() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        let total = |cx: &mut Cx| cx.get_global::<ImageCache>().loaded_bytes_total;
+        cache_texture(&mut cx, "flat.png", flat(8));
+        cache_texture(&mut cx, "mip.png", TextureFormat::VecMipBGRAu8_32 {
+            width: 8, height: 8, data: None, max_level: None, wrap: TextureWrap::ClampToEdge, updated: TextureUpdated::Empty,
+        });
+        let mip = ImageCache::texture_bytes(8, 8);
+        assert_eq!(total(&mut cx), 8 * 8 * 4 + mip, "a mipmapped texture counts its chain, a flat one its pixels");
+        cache_texture(&mut cx, "flat.png", flat(16));
+        assert_eq!(total(&mut cx), 16 * 16 * 4 + mip, "a bigger decode of a path replaces its count");
+        let quiet = Texture::new_with_format(&mut cx, flat(4));
+        cx.get_global::<ImageCache>().insert_loaded("quiet.png".into(), quiet);
+        cache_texture(&mut cx, "next.png", flat(2));
+        assert_eq!(total(&mut cx), 16 * 16 * 4 + mip + 4 * 4 * 4 + 2 * 2 * 4, "an insert no check followed is measured by the next check");
+        assert!(evict_image_from_cache(&mut cx, Path::new("flat.png")));
+        assert_eq!(total(&mut cx), mip + 4 * 4 * 4 + 2 * 2 * 4, "an evicted texture leaves the count");
+    }
+
+    #[test]
+    fn the_byte_budget_evicts_biggest_first_by_what_the_map_holds() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        // Each insert lands in an event of its own, so only the newest one is spared.
+        let next_event = |cx: &mut Cx| cx.get_global::<ImageCache>().fresh.clear();
+        let cached = |cx: &mut Cx| {
+            let cache = cx.get_global::<ImageCache>();
+            let mut paths: Vec<PathBuf> = cache.map.keys().cloned().collect();
+            paths.sort();
+            (paths, cache.loaded_bytes_total)
+        };
+        cache_texture(&mut cx, "a.png", flat(6000));
+        next_event(&mut cx);
+        cache_texture(&mut cx, "b.png", flat(4000));
+        next_event(&mut cx);
+        // Removed behind the cache's back: its stale count puts the next insert over budget, and
+        // measuring the map finds room for everything that is left.
+        cx.get_global::<ImageCache>().map.remove(Path::new("a.png"));
+        cache_texture(&mut cx, "c.png", flat(5000));
+        next_event(&mut cx);
+        assert_eq!(cached(&mut cx), (vec![PathBuf::from("b.png"), PathBuf::from("c.png")], 64_000_000 + 100_000_000));
+        // Over budget for real: the biggest older entry goes until three quarters of the budget is left.
+        cache_texture(&mut cx, "d.png", flat(5500));
+        assert_eq!(cached(&mut cx), (vec![PathBuf::from("b.png"), PathBuf::from("d.png")], 64_000_000 + 121_000_000));
     }
 
     #[test]

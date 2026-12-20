@@ -14,17 +14,17 @@
 //!   and approvals.
 //! - amp is the music player over the music systems installed on the
 //!   machine (Spotify, local files) with MilkDrop visuals.
-//! - photos is the picture wall over a baked library; finance the ledger
-//!   (accounts, imports, charts over its own database); fabric makes sewing
-//!   patterns from a body measurement (camera, body model, PDF/SVG).
-//! - video, image and pdf are `always_new`: a viewer instance per file, so
-//!   previews never steal each other's window. image and pdf are hidden:
-//!   they open through Files and previews, not the menu.
+//! - photos is the picture wall over a baked library. finance is the ledger
+//!   (accounts, imports, charts over its own database).
+//! - video, image and pdf are hidden viewers opened through Files and previews.
+//!   Each is `always_new` so previews never steal each other's window.
 //! - aichat is the assistant the WM seats in its pane slot, never a menu
 //!   row or a tile: the Runner's list names it a `companion`, which it
 //!   compiles and installs beside the WM (an agent app, out of the Dock), so
 //!   an installed WM seats its compiled build. splash and counter are the
 //!   WM's pacing/protocol rigs.
+//! - The open apps, including Terminal, Code and Score, live in the optional
+//!   makepad/apps checkout at apps/apps.
 //! - scope and stage come from the optional private checkout of
 //!   makepad/commercial at apps/commercial (Scope at scope/, Stage's app at
 //!   stage/app, or a release's slice of it holding
@@ -39,6 +39,8 @@
 //!   Runner's phone APK packs them as source beside the phone WM, which offers the `mobile` ones
 //!   on its home screen and the rest in its drawer. flow and browser are not marked until their
 //!   Android build is fixed; box3d and counter are rigs the phone never shows, so not packed.
+//! - desklink is the viewer of the WM's remote desktop (apps/wm/src/desk_link): desktop only, so
+//!   the Runner's list does not mark it `android`.
 //! - runner is the Runner itself (apps/commercial/runner, `makepad` with no arguments): a
 //!   Mac's dock, never a WM window. Its row lets a node's launches name it like any app.
 
@@ -91,6 +93,9 @@ pub struct AppEntry {
     /// A row of this machine's own apps (`machine::local_apps_path`), not the shared table:
     /// every launch of it builds with its `features` (added to the package's defaults).
     pub local: bool,
+    /// About how many functions a whole O3 precompile of it reaches (`o3_expected_fns`, measured):
+    /// the Runner's progress estimate until a pass of its own has counted them. None: unknown.
+    pub o3_expected_fns: Option<u64>,
 }
 
 mod table;
@@ -630,6 +635,7 @@ mod tests {
                 features.as_slice(),
                 "{id}: features differ from the Runner's (order included: a drift alarm)"
             );
+            assert_eq!(entry.o3_expected_fns, row.get("o3_expected_fns").and_then(Value::as_u64), "{id}: o3_expected_fns differs from the Runner's");
             // `android`: its sources pass the Android check, so the Runner's phone APK packs it
             // and the phone WM offers it, which only a window the WM hosts can be
             if row.get("android").and_then(Value::as_bool) == Some(true) {
@@ -666,7 +672,7 @@ mod tests {
             let target = entry.target();
             let manifest = root.join(package_manifest(&target));
             if !manifest.is_file() {
-                // The optional commercial checkout (scope, stage) and absent apps.
+                // Optional repositories and absent apps.
                 assert!(!has_sources(&target, &root), "{} claims to be available", entry.id);
                 continue;
             }
@@ -685,6 +691,17 @@ mod tests {
                 || (entry.bin == entry.package && dir.join("src/main.rs").is_file() && !main_claimed);
             assert!(builds, "{}: {} builds no binary {}", entry.id, entry.package, entry.bin);
         }
+    }
+
+    #[test]
+    fn file_viewers_launch_by_id_and_fabric_is_absent() {
+        for id in ["video", "image", "pdf"] {
+            let viewer = find(id).expect(id);
+            assert!(!viewer.menu_visible && viewer.wm_launchable, "{id}");
+            assert_eq!(viewer.policy, LaunchPolicy::AlwaysNew, "{id}");
+        }
+        assert!(!apps().iter().any(|e| !e.local && e.id == "fabric"));
+        assert!(!runner_apps().iter().any(|row| field(row, "id") == "fabric"));
     }
 
     #[test]
@@ -708,7 +725,7 @@ mod tests {
         for id in ["scope", "stage", "sandbox"] {
             assert!(find(id).unwrap().target().dir.starts_with("apps/commercial/"), "{id}");
         }
-        for id in ["synth", "fab", "story"] {
+        for id in ["synth", "fab", "story", "terminal", "code", "score", "calculator"] {
             assert!(find(id).unwrap().target().dir.starts_with("apps/apps/"), "{id}");
         }
         // A row builds its binary with `--no-default-features` and its features: the features its

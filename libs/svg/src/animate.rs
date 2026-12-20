@@ -175,8 +175,12 @@ pub fn animation_local_time(
         RepeatCount::Count(n) => anim_dur * n.max(0.0),
     };
     if local >= total_dur {
+        if total_dur == 0.0 { return None; }
         match fill {
-            AnimateFill::Freeze => Some(anim_dur),
+            AnimateFill::Freeze => {
+                let fraction = (total_dur / anim_dur).fract();
+                Some(if fraction > 0.0 { fraction * anim_dur } else { anim_dur })
+            },
             AnimateFill::Remove => None,
         }
     } else {
@@ -502,4 +506,133 @@ fn lerp_paths(a: &VectorPath, b: &VectorPath, t: f32) -> VectorPath {
         result.cmds.push(a.cmds[i].clone());
     }
     result
+}
+
+impl SvgDocument {
+    /// Samples the SVG 2 scene at an absolute document time. The original stays
+    /// immutable so fill="remove" and seeking restore the underlying attributes.
+    pub fn sampled_at(&self, time: f32) -> Self {
+        let mut frame = self.clone();
+        frame.sample_time = Some(time);
+        sample_nodes(&mut frame.nodes, time);
+        for def in frame.defs.nodes_by_id.values_mut() {
+            sample_nodes(std::slice::from_mut(&mut def.scene), time);
+        }
+        for mask in frame.defs.masks.values_mut() { sample_nodes(&mut mask.children, time); }
+        for clip in frame.defs.clip_paths.values_mut() { sample_nodes(&mut clip.children, time); }
+        for pattern in frame.defs.patterns.values_mut() { sample_nodes(&mut pattern.children, time); }
+        frame
+    }
+}
+
+impl SvgSceneNode {
+    /// The end of this node's animation interval, including future starts.
+    pub fn animation_end(&self) -> f32 {
+        fn end(start: f32, dur: f32, repeat: RepeatCount) -> f32 {
+            if !start.is_finite() || !dur.is_finite() || dur <= 0.0 { return 0.0; }
+            match repeat {
+                RepeatCount::Indefinite => f32::INFINITY,
+                RepeatCount::Count(n) if n > 0.0 => start + n * dur,
+                RepeatCount::Count(_) => 0.0,
+            }
+        }
+        self.animations.iter().map(|a| end(a.begin, a.dur, a.repeat_count))
+            .chain(self.animate_transforms.iter().map(|a| end(a.begin, a.dur, a.repeat_count)))
+            .fold(0.0, f32::max)
+    }
+}
+
+pub(crate) fn sample_nodes(nodes: &mut [SvgSceneNode], time: f32) {
+    use crate::transform::SvgTransformOp;
+    use crate::values::SvgLen::Px;
+    use AnimateAttribute as A;
+    use SvgSceneKind as K;
+
+    let mut stack: Vec<_> = nodes.iter_mut().collect();
+    while let Some(node) = stack.pop() {
+        let mut paths = node.prepared_path_anims.iter();
+        for anim in &node.animations {
+            match anim.attribute {
+                A::D => {
+                    let Some(prepared) = paths.next() else { continue };
+                    if let K::Path { path } = &mut node.kind {
+                        if let Some(value) = eval_prepared_path_animation(prepared, anim, time) { *path = value; }
+                    }
+                }
+                A::Fill | A::Stroke => {
+                    let Some((r, g, b, a)) = eval_color_animation(anim, time) else { continue };
+                    let paint = Some(SvgPaint::Color(r, g, b, a));
+                    let target = if matches!(anim.attribute, A::Fill) { &mut node.style.fill } else { &mut node.style.stroke };
+                    if let K::Text { spans, .. } = &mut node.kind {
+                        for span in spans {
+                            let child = if matches!(anim.attribute, A::Fill) { &mut span.style.fill } else { &mut span.style.stroke };
+                            if child == target { *child = paint.clone(); }
+                        }
+                    }
+                    *target = paint;
+                }
+                _ => {
+                    let Some(v) = eval_float_animation(anim, time).filter(|v| v.is_finite()) else { continue };
+                    match (&anim.attribute, &mut node.kind) {
+                        (A::Opacity, _) => node.style.opacity = v.clamp(0.0, 1.0),
+                        (A::FillOpacity, _) => node.style.fill_opacity = v.clamp(0.0, 1.0),
+                        (A::StrokeOpacity, _) => node.style.stroke_opacity = v.clamp(0.0, 1.0),
+                        (A::StrokeWidth, _) => {
+                            node.style.stroke_width = v.max(0.0);
+                            node.style.stroke_width_len = Px(node.style.stroke_width);
+                        }
+                        (A::X, K::Rect { x, .. } | K::Text { x, .. } | K::Use { x, .. }
+                            | K::NestedSvg { x, .. } | K::Image { x, .. } | K::ForeignObject { x, .. }) => *x = Px(v),
+                        (A::Y, K::Rect { y, .. } | K::Text { y, .. } | K::Use { y, .. }
+                            | K::NestedSvg { y, .. } | K::Image { y, .. } | K::ForeignObject { y, .. }) => *y = Px(v),
+                        (A::Width, K::Rect { width, .. } | K::Image { width, .. } | K::ForeignObject { width, .. }) => *width = Px(v),
+                        (A::Height, K::Rect { height, .. } | K::Image { height, .. } | K::ForeignObject { height, .. }) => *height = Px(v),
+                        (A::Width, K::NestedSvg { width, .. } | K::Use { width, .. }) => *width = Some(Px(v)),
+                        (A::Height, K::NestedSvg { height, .. } | K::Use { height, .. }) => *height = Some(Px(v)),
+                        (A::Cx, K::Circle { cx, .. } | K::Ellipse { cx, .. }) => *cx = Px(v),
+                        (A::Cy, K::Circle { cy, .. } | K::Ellipse { cy, .. }) => *cy = Px(v),
+                        (A::R, K::Circle { r, .. }) => *r = Px(v),
+                        (A::Rx, K::Ellipse { rx, .. }) => *rx = Px(v),
+                        (A::Ry, K::Ellipse { ry, .. }) => *ry = Px(v),
+                        (A::Rx, K::Rect { rx, .. }) => *rx = Some(Px(v)),
+                        (A::Ry, K::Rect { ry, .. }) => *ry = Some(Px(v)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for anim in &node.animate_transforms {
+            if let Some(xf) = eval_transform_animation(anim, time) {
+                node.transform = xf;
+                node.transform_ops.clear();
+                node.transform_ops.push(SvgTransformOp::Matrix(xf.to_array()));
+            }
+        }
+        if let K::Group(children) | K::NestedSvg { children, .. } = &mut node.kind {
+            stack.extend(children);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_svg_with, SvgParseOptions};
+
+    #[test]
+    fn sample_scene_preserves_base_and_applies_smil_before_layout() {
+        let doc = parse_svg_with(r#"<svg><g><circle cx="3" cy="5" r="2" fill="red">
+            <animate attributeName="cx" from="0" to="20" dur="2s"/>
+            <animate attributeName="fill" from="red" to="blue" dur="2s" fill="freeze"/>
+            <animateTransform type="translate" from="0 0" to="6 0" dur="2s" fill="freeze" repeatCount="1.5"/>
+        </circle></g></svg>"#, &SvgParseOptions::web()).unwrap();
+        let circle = |doc: &SvgDocument| {
+            let SvgSceneKind::Group(group) = &doc.nodes[0].kind else { unreachable!() };
+            let SvgSceneKind::Circle { cx, .. } = group[0].kind else { unreachable!() };
+            (cx.resolve(100.), group[0].style.fill.clone(), group[0].transform.apply(0., 0.).0)
+        };
+        assert_eq!(circle(&doc.sampled_at(1.)), (10., Some(SvgPaint::Color(0.5, 0., 0.5, 1.)), 3.));
+        assert_eq!(circle(&doc.sampled_at(4.)), (3., Some(SvgPaint::Color(0., 0., 1., 1.)), 3.));
+        assert_eq!(circle(&doc), (3., Some(SvgPaint::Color(1., 0., 0., 1.)), 0.));
+    }
 }

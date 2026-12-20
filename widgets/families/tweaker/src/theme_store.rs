@@ -888,12 +888,12 @@ fn parse_hex_color(word: &str) -> Option<u32> {
 /// ACTUALLY bound to, which is not always the app's own base theme.
 ///
 /// A style sheet's first line rebinds `mod.theme` itself --
-/// `mod.theme = mod.themes.light` -- and six of the twelve shipped sheets
+/// `mod.theme = mod.themes.light` -- and some shipped sheets
 /// are written against the light theme, while the panel lays every sheet
 /// over the DARK base the way one arriving from the window manager is laid.
 /// So while a sheet is installed the app's base theme says nothing about
 /// what is on screen, and reading it here would record `dark` for a macOS,
-/// Windows, Windows-2000, NeXTSTEP, iOS or Android theme.
+/// Windows, Windows 2000, iOS or Android theme.
 ///
 /// That matters because a saved theme is applied as
 /// `mod.themes.<name> = mod.themes.<base>{ ... }`: everything a token cannot
@@ -1047,7 +1047,7 @@ mod tests {
         // because both would be the same key in `mod.themes`.
         assert!(is_builtin("Dark"));
         assert!(is_builtin("windows_2000"));
-        assert!(is_builtin("black_orange"));
+        assert!(is_builtin("macos_dark"));
         assert!(!is_builtin("sunset"));
         assert!(!is_builtin("my_windows_2000"));
     }
@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn a_builtin_can_never_be_saved_over_or_deleted() {
         let dir = scratch("builtin");
-        for name in ["dark", "light", "skeleton", "macos", "windows_2000", "nextstep", "theme"] {
+        for name in ["dark", "light", "skeleton", "macos", "windows_2000", "omarchy", "theme"] {
             let theme = sample(name);
             assert_eq!(save_in(&dir, &theme), Err(StoreError::Builtin(name.to_string())));
             // The yes-I-mean-it path does not make one writable either.

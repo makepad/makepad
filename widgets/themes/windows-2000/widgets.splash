@@ -1,9 +1,6 @@
 use mod.prelude.widgets_internal.*
 use mod.widgets.DesktopButtonType
 mod.widgets.Button.padding = mod.turtle.Inset{left: 8.0 right: 8.0 top: 4.0 bottom: 4.0}
-mod.widgets.Button.draw_bg.border_radius = 0.0
-mod.widgets.Button.draw_bg.border_size = 2.0
-mod.widgets.Button.draw_bg.color_2 = #d4d0c8
 // A ROW OF FIELDS IS ONE HEIGHT. Left to themselves the library's fields each
 // come out at a size of their own -- in the widget catalogue's toolbar the
 // search box, the number beside it and the drop down after it stood at three
@@ -74,6 +71,31 @@ mod.widgets.WellInput.min_height = 0.0
 
 mod.widgets.Window.pass.clear_color = #d4d0c8
 
+// Win32 BF_SOFT and DFCS_PUSHED. Compare the nearest edges so the
+// highlight and shadow meet on a diagonal at the corners.
+let button_face = fn(p: vec2, size: vec2, fill: vec4, pressed: float) -> vec4 {
+    let tl = min(p.x, p.y)
+    let br = min(size.x - p.x, size.y - p.y)
+    let d = min(tl, br)
+    if d >= 2.0 { return fill }
+    if pressed > 0.5 {
+        if tl < br { return if d < 1.0 {#404040} else {#808080} }
+        return if d < 1.0 {#ffffff} else {#d4d0c8}
+    }
+    if tl < br { return if d < 1.0 {#ffffff} else {#dfdfdf} }
+    return if d < 1.0 {#404040} else {#808080}
+}
+
+// EDGE_SUNKEN, shared by edit wells and check marks.
+let field_face_at = fn(p: vec2, size: vec2, disabled: float) -> vec4 {
+    let tl = min(p.x, p.y)
+    let br = min(size.x - p.x, size.y - p.y)
+    let d = min(tl, br)
+    if d >= 2.0 { return if disabled > 0.5 {#d4d0c8} else {#ffffff} }
+    if tl < br { return if d < 1.0 {#808080} else {#404040} }
+    return if d < 1.0 {#ffffff} else {#d4d0c8}
+}
+
 // THE CAPTION. A window draws its own caption, under the window manager too,
 // so the classic title bar is this sheet's: the active blue gradient (grey
 // when the window is not focused), the app's icon and a bold white title at
@@ -111,12 +133,7 @@ let caption_button = fn() {
     let p=self.pos*self.rect_size
     let size=self.rect_size
     let pressed=if self.down>0.5 {1.0}else{0.0}
-    let tl=min(p.x,p.y)
-    let br=min(size.x-p.x,size.y-p.y)
-    let d=min(tl,br)
-    let outer=if tl<br {mix(#d4d0c8,#808080,pressed)}else{mix(#404040,#ffffff,pressed)}
-    let inner=if tl<br {mix(#ffffff,#404040,pressed)}else{mix(#808080,#d4d0c8,pressed)}
-    let face=if d<1.0 {outer}else{if d<2.0 {inner}else{#d4d0c8}}
+    let face=button_face(p,size,#d4d0c8,pressed)
     // the glyph's 10 point cell, a point down and right while pressed
     let q=floor(p-floor((size-vec2(10.0))*0.5)-vec2(pressed))
     let x=q.x
@@ -136,7 +153,7 @@ let caption_button = fn() {
     let back=x>=3.0 && x<9.0 && y>=0.0 && y<6.0 && (y<2.0 || x>=8.0 || (y<3.0 && x<4.0) || (y>=5.0 && x>=6.0))
     let front=x>=0.0 && x<6.0 && y>=3.0 && y<9.0 && (y<5.0 || y>=8.0 || x<1.0 || x>=5.0)
     // close: two strokes two points wide
-    let cross=y>=1.0 && y<9.0 && (x-y==0.0 || x-y==1.0 || x+y==9.0 || x+y==10.0)
+    let cross=x>=1.0 && x<9.0 && y>=1.0 && y<9.0 && (abs(x-y)<=1.0 || abs(x+y-9.0)<=1.0)
     let ink=(kind==1.0 && low) || (kind==2.0 && win) || (kind==3.0 && (back || front)) || (kind==4.0 && cross)
     return if ink {#000000}else{face}
 }
@@ -154,87 +171,202 @@ mod.widgets.Window.caption_bar.windows_buttons.close.margin = mod.turtle.Inset{l
 mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.pixel = caption_button
 mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.color = #ffffff
 
-// Raised gray command buttons, with a depressed face while held.
-mod.widgets.Button.draw_bg.pixel = fn() {
-    let p=self.pos*self.rect_size
-    let size=self.rect_size
-    let sunken=self.down>0.5
-    // The host's colour (a lit latch) fills the face inside the bevel.
-    let own=#d4d0c8
-    let fill=vec4(self.host_face(own.xyz),1.0)
+// Depress the ink without changing the layout or the host's padding.
+mod.widgets.Button.draw_text.ink_vertex = mod.draw.DrawText.vertex
+mod.widgets.Button.draw_text.vertex = fn() {
+    self.ink_vertex()
+    let press = step(0.5, max(self.down, self.active))
+    self.world = self.world + self.draw_list.view_transform * vec4(press, press, 0.0, 0.0)
+    self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+}
+mod.widgets.ButtonPrimary.draw_text.ink_vertex = mod.draw.DrawText.vertex
+mod.widgets.ButtonPrimary.draw_text.vertex = mod.widgets.Button.draw_text.vertex
 
-    let tl=min(p.x,p.y)
-    let br=min(size.x-p.x,size.y-p.y)
-    let d=min(tl,br)
-    let upper=tl<br
-    let raised_light=if d<1.0 {#ffffff}else{fill}
-    let raised_dark=if d<1.0 {#404040}else{#808080}
-    let light=if sunken {#ffffff}else{raised_light}
-    let dark=if sunken {if d<1.0 {#808080}else{#404040}}else{raised_dark}
-    let edge=if upper {if sunken {dark}else{light}}else{if sunken {light}else{dark}}
-    let color=if d<2.0 {edge}else{fill}
-    let focus_p=p-vec2(4.0)
-    let focus_q=size-p-vec2(4.0)
-    let fd=min(min(focus_p.x,focus_p.y),min(focus_q.x,focus_q.y))
-    let dot=fract((floor(p.x)+floor(p.y))*0.5)<0.5
-    let face=if self.focus>0.5 && fd>=0.0 && fd<1.0 && dot {#000000}else{color}
-    // The wait spinner is drawn by the face, so a style that replaces the
-    // face wholesale drops it and a button left waiting looks idle. The
-    // hover and disabled mixes are deliberately NOT restored: neither style
-    // lit a button under the pointer, and the label carries the disabled
-    // state on its own, from draw_text, which no style replaces.
-    if self.loading>0.0 {
-        let sdf=Sdf2d.viewport(p)
+// The default command has an extra black outer rule.
+mod.widgets.ButtonPrimary.padding = mod.widgets.Button.padding
+mod.widgets.ButtonPrimary.draw_bg.color = uniform(#d4d0c8)
+mod.widgets.ButtonPrimary.draw_bg.color_default = uniform(#d4d0c8)
+mod.widgets.ButtonPrimary.draw_text.color = #000000
+mod.widgets.ButtonPrimary.draw_text.color_hover = uniform(#000000)
+mod.widgets.ButtonPrimary.draw_text.color_down = uniform(#000000)
+mod.widgets.ButtonPrimary.draw_text.color_focus = uniform(#000000)
+mod.widgets.ButtonPrimary.draw_icon.color = #000000
+
+let command_face = fn(p: vec2, size: vec2, fill: vec4, rim: float, down: float, focus: float, loading: float, spin: float, inset: float, stroke: float, ink: vec4) -> vec4 {
+    let d = min(min(p.x, p.y), min(size.x - p.x, size.y - p.y))
+    if d < rim { return #000000 }
+    let face = button_face(p - vec2(rim), size - vec2(2.0 * rim), fill, down)
+    let q = p - vec2(step(0.5, down))
+    let fd = min(min(q.x, q.y), min(size.x - q.x, size.y - q.y))
+    if focus > 0.5 && fd >= 4.0 && fd < 5.0 && fract((floor(q.x) + floor(q.y)) * 0.5) < 0.5 {
+        return #000000
+    }
+    if loading > 0.0 {
+        let sdf = Sdf2d.viewport(p)
         sdf.clear(face)
-        let c=size*0.5
-        let r=max(min(size.x,size.y)*0.5-self.loading_inset,1.0)
-        let a0=self.anim_time*2.0*PI
-        sdf.arc_round_caps(c.x,c.y,r,a0,a0+1.5*PI,self.loading_stroke)
-        sdf.fill(vec4(self.loading_color.rgb,self.loading_color.a*self.loading))
+        let c = size * 0.5
+        let r = max(min(c.x, c.y) - inset, 1.0)
+        let a = spin * 2.0 * PI
+        sdf.arc_round_caps(c.x, c.y, r, a, a + 1.5 * PI, stroke)
+        sdf.fill(vec4(ink.rgb, ink.a * loading))
         return sdf.result
     }
-    return face*self.host_alpha()
+    return face
 }
-// Sunken white edit fields, independent of the light theme's gradient material.
+mod.widgets.Button.draw_bg.pixel = fn() {
+    let fill = vec4(self.host_face(self.color_default.rgb), 1.0)
+    return command_face(self.pos * self.rect_size, self.rect_size, fill, 0.0, max(self.down, self.active), self.focus,
+        self.loading, self.anim_time, self.loading_inset, self.loading_stroke, self.loading_color) * self.host_alpha()
+}
+mod.widgets.ButtonPrimary.draw_bg.pixel = fn() {
+    let fill = vec4(self.host_face(self.color_default.rgb), 1.0)
+    return command_face(self.pos * self.rect_size, self.rect_size, fill, 1.0, max(self.down, self.active), self.focus,
+        self.loading, self.anim_time, self.loading_inset, self.loading_stroke, self.loading_color) * self.host_alpha()
+}
+
 mod.widgets.TextInput.draw_bg.pixel = fn() {
-    let p=self.pos*self.rect_size
-    let size=self.rect_size
-    let sunken=true
-    let fill=if self.disabled>0.5 {#d4d0c8}else{#ffffff}
-
-    let tl=min(p.x,p.y)
-    let br=min(size.x-p.x,size.y-p.y)
-    let d=min(tl,br)
-    let upper=tl<br
-    let raised_light=if d<1.0 {#ffffff}else{#d4d0c8}
-    let raised_dark=if d<1.0 {#404040}else{#808080}
-    let light=if sunken {#ffffff}else{raised_light}
-    let dark=if sunken {if d<1.0 {#808080}else{#404040}}else{raised_dark}
-    let edge=if upper {if sunken {dark}else{light}}else{if sunken {light}else{dark}}
-    let color=if d<2.0 {edge}else{fill}
-    return color
+    // Embedded inputs leave the field frame to their owner.
+    if self.color.a < 0.01 { return vec4(0.0) }
+    return field_face_at(self.pos * self.rect_size, self.rect_size, self.disabled)
 }
 
-// A white combo field and a separate raised arrow button.
-mod.widgets.DropDown.draw_bg.pixel = fn() {
-    let p=self.pos*self.rect_size
-    let size=self.rect_size
-    let tl=min(p.x,p.y)
-    let br=min(size.x-p.x,size.y-p.y)
-    let edge=if tl<br {if tl<1.0 {#808080}else{#404040}}else{#ffffff}
-    let field=if min(tl,br)<2.0 {edge}else{if self.disabled>0.5 {#d4d0c8}else{#ffffff}}
-    let q=p-vec2(size.x-18.0,2.0)
-    let bs=vec2(16.0,size.y-4.0)
-    if q.x>=0.0 && q.y>=0.0 && q.x<bs.x && q.y<bs.y {
-        let a=min(q.x,q.y)
-        let b=min(bs.x-q.x,bs.y-q.y)
-        let pressed=self.down>0.5 || self.active>0.5
-        let face=if min(a,b)<1.0 {if (a<b)!=pressed {#ffffff}else{#808080}}else{#d4d0c8}
-        let ay=q.y-(bs.y*0.5-1.0)
-        let arrow=ay>=0.0 && ay<=3.0 && abs(q.x-bs.x*0.5)<=3.0-ay
-        return if arrow {if self.disabled>0.5 {#808080}else{#000000}}else{face}
+let dropdown_face = fn(p: vec2, size: vec2, down: float, disabled: float) -> vec4 {
+    let q = p - vec2(size.x - 18.0, 2.0)
+    let bs = vec2(16.0, size.y - 4.0)
+    if q.x >= 0.0 && q.y >= 0.0 && q.x < bs.x && q.y < bs.y {
+        let a = floor(q - bs * 0.5) - vec2(step(0.5, down))
+        if a.y >= -2.0 && a.y <= 1.0 && abs(a.x) <= 1.0 - a.y {
+            return if disabled > 0.5 {#808080} else {#000000}
+        }
+        return button_face(q, bs, #d4d0c8, down)
     }
-    return field
+    return field_face_at(p, size, disabled)
+}
+mod.widgets.DropDown.draw_bg.pixel = fn() {
+    return dropdown_face(self.pos * self.rect_size, self.rect_size, max(self.down, self.active), self.disabled)
+}
+mod.widgets.ComboBox.input.min_height = 0.0
+mod.widgets.ComboBox.draw_bg.pixel = fn() {
+    return dropdown_face(self.pos * self.rect_size, self.rect_size, self.down, self.disabled)
+}
+mod.widgets.DropDown2.draw_bg.pixel = fn() {
+    return dropdown_face(self.pos * self.rect_size, self.rect_size, self.down, self.disabled)
+}
+
+// Keep selected rows readable against the blue selection ground, even
+// when a combo search marks part of the selected word.
+mod.widgets.RadioButtonTabFlat.draw_bg.color_active = #d4d0c8
+mod.widgets.TimeColumn.draw_text_active.color = #ffffff
+mod.widgets.WheelPickerFlat.color_selected = #ffffff
+mod.widgets.WheelPickerFlat.draw_bg.band_color_hover = uniform(#0a246a)
+mod.widgets.WheelPickerFlat.draw_bg.band_color_drag = uniform(#0a246a)
+mod.widgets.DropDown2Flat.draw_item_text.color_active = uniform(#ffffff)
+mod.widgets.ComboBoxFlat.draw_item_text.color_active = uniform(#ffffff)
+mod.widgets.ComboBoxFlat.draw_item_text.get_color = fn() {
+    return self.color.mix(self.color_hover, self.hover).mix(self.color_match, self.matched)
+        .mix(self.color_active, self.active).mix(self.color_dim, self.dim)
+}
+mod.widgets.PopupMenuFlat.padding = mod.turtle.Inset{left: 2.0 right: 2.0 top: 2.0 bottom: 2.0}
+mod.widgets.PopupMenuFlat.draw_bg.pixel = fn() {
+    let p = self.pos * self.rect_size
+    let tl = min(p.x, p.y)
+    let br = min(self.rect_size.x - p.x, self.rect_size.y - p.y)
+    if tl < br && tl < 2.0 { return if tl < 1.0 {#d4d0c8} else {#ffffff} }
+    if br < 2.0 { return if br < 1.0 {#404040} else {#808080} }
+    return #d4d0c8
+}
+mod.widgets.PopupMenuItem.draw_bg.border_size = uniform(0.0)
+mod.widgets.PopupMenuItem.draw_text.color_active = uniform(#ffffff)
+mod.widgets.PopupMenuItem.draw_bg.mark_color_active = uniform(#ffffff)
+mod.widgets.PopupMenuItem.draw_bg.color_hover = uniform(#0a246a)
+mod.widgets.PopupMenuItem.draw_text.color_hover = uniform(#ffffff)
+
+// The stock CheckBox and RadioButton inherit their Flat mark shaders.
+mod.widgets.CheckBoxFlat.align = mod.turtle.Align{y: 0.5}
+mod.widgets.CheckBoxFlat.draw_bg.size = uniform(13.0)
+mod.widgets.CheckBoxFlat.draw_bg.pixel = fn() {
+    let origin = vec2((self.rect_size.x - self.size) * self.mark_at_end,
+        (self.rect_size.y - self.size) * 0.5 + self.mark_box_offset_y)
+    let p = self.pos * self.rect_size - floor(origin + vec2(0.5))
+    if p.x < 0.0 || p.y < 0.0 || p.x >= self.size || p.y >= self.size { return vec4(0.0) }
+    let cell = floor(p * (13.0 / self.size))
+    let dash = cell.x >= 3.0 && cell.x <= 9.0 && cell.y >= 5.0 && cell.y <= 7.0
+    let row = 8.0 - abs(cell.x - 5.0)
+    let tick = cell.x >= 3.0 && cell.x <= 9.0 && abs(cell.y - row) <= 1.0
+    let ink = if self.disabled > 0.5 {#808080} else {#000000}
+    if (self.mixed > 0.5 && dash) || (self.mixed <= 0.5 && self.active > 0.5 && tick) {
+        return mix(ink, self.mark_color_error, self.error)
+    }
+    let face = field_face_at(p, vec2(self.size), max(self.down, self.disabled))
+    let edge = min(min(p.x, p.y), min(self.size - p.x, self.size - p.y))
+    return if edge < 1.0 {mix(face, self.border_color_error, self.error)} else {face}
+}
+
+mod.widgets.RadioButtonFlat.align = mod.turtle.Align{y: 0.5}
+mod.widgets.RadioButtonFlat.draw_bg.size = uniform(13.0)
+mod.widgets.RadioButtonFlat.draw_bg.pixel = fn() {
+    let r = self.size * 0.5
+    let p = self.pos * self.rect_size - vec2(r, floor(self.rect_size.y * 0.5) + 0.5)
+    let d = r - length(p)
+    if d < 0.0 { return vec4(0.0) }
+    if d < 2.0 {
+        if p.x + p.y < 0.0 { return if d < 1.0 {#808080} else {#404040} }
+        return if d < 1.0 {#ffffff} else {#d4d0c8}
+    }
+    if self.active > 0.5 && length(p) <= 2.5 {
+        return if self.disabled > 0.5 {#808080} else {#000000}
+    }
+    return if max(self.down, self.disabled) > 0.5 {#d4d0c8} else {#ffffff}
+}
+
+// The upper band carries the label and editable value. The lower band
+// holds the four-pixel groove and a raised thumb.
+mod.widgets.SliderFlat.text_input.min_height = 0.0
+mod.widgets.SliderFlat.text_input.draw_text.color = #000000
+mod.widgets.SliderFlat.draw_bg.handle_size = uniform(11.0)
+mod.widgets.SliderFlat.draw_bg.pixel = fn() {
+    let size = self.rect_size
+    let p = self.pos * size
+    let thumb = vec2(min(self.handle_size, size.x), min(16.0, size.y))
+    let left = floor((size.x - thumb.x) * self.slide_pos + 0.5)
+    let q = p - vec2(left, size.y - thumb.y)
+    if q.x >= 0.0 && q.x < thumb.x && q.y >= 0.0 {
+        return button_face(q, thumb, #d4d0c8, 0.0)
+    }
+    let groove = vec2(size.x, 4.0)
+    let g = p - vec2(0.0, size.y - thumb.y * 0.5 - 2.0)
+    if g.y >= 0.0 && g.y < 4.0 { return field_face_at(g, groove, 0.0) }
+    return vec4(0.0)
+}
+
+mod.widgets.ScrollBar.bar_size = 16.0
+mod.widgets.ScrollBar.bar_side_margin = 0.0
+mod.widgets.ScrollBar.auto_hide = false
+mod.widgets.ScrollBar.draw_bg.border_radius = uniform(0.0)
+mod.widgets.ScrollBar.draw_bg.pixel = fn() {
+    let size = self.rect_size
+    let p = self.pos * size
+    let axis = vec2(1.0 - self.is_vertical, self.is_vertical)
+    let start = floor(size * axis * self.norm_scroll + vec2(0.5))
+    let span = floor(size * (vec2(1.0) - axis * (1.0 - self.norm_handle)) + vec2(0.5))
+    let q = p - start
+    if q.x >= 0.0 && q.y >= 0.0 && q.x < span.x && q.y < span.y {
+        return button_face(q, span, #d4d0c8, 0.0) * self.opacity
+    }
+    let cell = floor((p + self.rect_pos) * self.draw_pass.dpi_factor)
+    let track = if fract((cell.x + cell.y) * 0.5) < 0.5 {#ffffff} else {#d4d0c8}
+    return track * self.opacity
+}
+
+// The active tab meets the page without a bottom shadow.
+mod.widgets.Tab.margin = mod.turtle.Inset{}
+mod.widgets.TabFlat.draw_bg.border_radius = uniform(0.0)
+mod.widgets.Tab.draw_bg.pixel = fn() {
+    let lift = if self.active > 0.5 {0.0} else {2.0}
+    let p = self.pos * self.rect_size - vec2(0.0, lift)
+    if p.y < 0.0 { return vec4(0.0) }
+    let bottom = if self.active > 0.5 {2.0} else {-2.0}
+    return button_face(p, self.rect_size + vec2(0.0, bottom), #d4d0c8, 0.0)
 }
 
 // Square two-line panel frames; the app keeps the same resident widgets.

@@ -3893,9 +3893,10 @@ mod isolate_shader_tests {
                     DrawQuad{ pixel: fn() { return vec4(0.25, 0.5, 0.75, 1.0) } }
                 });
                 vm.capture_errors();
-                let quad = DrawQuad::script_from_value(vm, v);
+                let mut quad = DrawQuad::script_from_value(vm, v);
+                let shader = quad.draw_vars.shader_id_in(vm);
                 let errors = vm.take_errors();
-                quad.draw_vars.draw_shader_id.unwrap_or_else(|| panic!("the isolate's quad does not compile: {errors:?}"))
+                shader.unwrap_or_else(|| panic!("the isolate's quad does not compile: {errors:?}"))
             })
         });
         let mapping = &cx.draw_shaders[shader.index].mapping;

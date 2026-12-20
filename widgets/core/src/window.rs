@@ -49,8 +49,19 @@ pub enum WindowChrome {
 
 /// Hosted by the window manager: launched or adopted by it, or on a HAL shell that is its client
 /// (`makepad run`), see `hosted_by_window_manager`.
-fn under_wm() -> bool {
+fn under_wm(cx: &Cx) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(hosted) = cx.hal_window_manager_client() {
+        return hosted || makepad_platform::launched_by_window_manager();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = cx;
     makepad_platform::hosted_by_window_manager()
+}
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn hosted_style(style: Option<crate::desktop_style::DesktopStyle>, domain: bool) -> Option<crate::desktop_style::DesktopStyle> {
+    style.or_else(|| domain.then_some(crate::desktop_style::DesktopStyle::Macos))
 }
 
 /// Where a window can be dragged from (`drag` on `Window`).
@@ -347,6 +358,9 @@ script_mod! {
         virtual_keyboard: VirtualKeyboard {}
         caption_bar := SolidView {
             visible: false
+            // Its own draw list: a view redrawing every frame under the window (a 3D
+            // viewport, a video) leaves the caption recorded as it was.
+            new_batch: true
 
             flow: Right
 
@@ -561,6 +575,11 @@ pub struct Window {
     /// keeps its keyboard shortcuts as the way around.
     #[live]
     fullscreen_caption: bool,
+    /// Whether an app's caption controls show as a toolbar where the window has no chrome of
+    /// its own (the phone, the browser, a bare screen). False: a caption whose controls only make
+    /// sense on a desktop leaves no bar at the top there.
+    #[live(true)]
+    caption_toolbar_without_chrome: bool,
     /// Touch-first appliance display (e.g. embedded oscilloscope touchscreen): suppresses the
     /// software direct-display mouse cursor overlay.
     #[live]
@@ -577,6 +596,9 @@ pub struct Window {
     /// The last press in a drag-anywhere window: when and where, for its double click.
     #[rust]
     drag_last_press: Option<(f64, Vec2d)>,
+    /// The shape the direct display's cursor quad shows: a new one patches the quad in place.
+    #[rust]
+    drawn_cursor: MouseCursor,
     #[rust]
     caption_has_content: Option<bool>,
     /// An app's `caption_window_gap` in its caption bar (empty when it has none), looked up
@@ -764,6 +786,10 @@ pub struct Window {
     /// without being stored.
     #[rust]
     drag_query_layout_valid: bool,
+    /// The focus and ground the caption bar was last given (`begin`): its own draw list
+    /// (`new_batch`) records them again only when they change.
+    #[rust]
+    caption_instances: Option<[f32; 2]>,
     /// The caption-layout inputs (show_caption_bar, height override, system caption height) that
     /// `drag_query_cache` was last computed against. When they change without a platform
     /// `WindowGeomChange` (e.g. a live/DSL reload toggling the caption), we drop the cache in
@@ -778,6 +804,10 @@ pub struct Window {
     restart_notice: Option<String>,
     #[rust]
     caption_centering_inputs: Option<(f64, f64)>,
+    /// The fewest letters of an ellipsized `Overlay` caption title worth showing: with room
+    /// for fewer, the caption shows no title. Zero shows whatever fits, down to a lone ellipsis.
+    #[live(3)]
+    caption_title_min_letters: usize,
     /// How an `Overlay` caption label's title was last laid out.
     #[rust]
     caption_title_layout: Option<CaptionTitleLayout>,
@@ -970,6 +1000,8 @@ struct CaptionTitleLayout {
     shown_title: String,
     /// The title label's left and right margins that put the shown title in place.
     margins: (f64, f64),
+    /// The `caption_title_min_letters` it was ellipsized with.
+    min_letters: usize,
 }
 
 /// Full-window supersampling (SSAA) factor: renders the whole UI at NxN device pixels and
@@ -1367,19 +1399,23 @@ impl Window {
     fn sync_caption_bar_visibility(&mut self, cx: &mut Cx) {
         let has_content = self.caption_contains_app_content(cx);
         self.sync_jit_ring_gap(cx, has_content);
-        if cx.in_makepad_studio() || under_wm() {
+        if cx.in_makepad_studio() || under_wm(cx) {
             // Under the WM a makepad app draws its own caption, as on macOS: the WM draws
             // no title bar for it (`HostedChrome`), the app's caption carries the window
             // controls in the WM's style (traffic lights at the left in a macOS-like
             // style, the Windows buttons at the right otherwise) and its caption drags and
             // maximises the window through the WM's drag query. Other hosts keep their
             // caption policy (no caption).
-            let wm = under_wm();
+            let wm = under_wm(cx);
             // Under the WM every makepad window draws its own caption, as on macOS: its
             // theme's chrome (`resolve_chrome`), `Follow` taking the WM's style (the sheet it
             // hands every app, whatever theme the app picked). The WM draws no title bar for
             // it. A fullscreen window keeps only an app's caption content; a chromeless one never has one.
             let host = if wm { crate::desktop_style::system_style(cx) } else { None };
+            // The parent receives the first window before it can reply with a
+            // stylesheet. Keep a domain window draggable during that round trip.
+            #[cfg(not(target_arch = "wasm32"))]
+            let host = hosted_style(host, wm && cx.hal_is_embedded());
             let chrome = resolve_chrome(self.chrome, self.drag_region.is_some(), host);
             // Fullscreen, a title-only caption goes, but an app's controls stay as a content
             // toolbar without window controls (as macOS keeps them): they are its only way in.
@@ -1457,10 +1493,11 @@ impl Window {
             // No window chrome of our own here (the screen, the phone, the
             // browser, an offscreen host): a title-only caption stays away,
             // but an app's caption controls are its only way to them, so they
-            // stay as a content toolbar without window buttons.
+            // stay as a content toolbar without window buttons, unless the app
+            // turns that toolbar off (`caption_toolbar_without_chrome`).
             _ => {
                 self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption() && has_content);
+                    .set_visible(cx, self.stock_caption() && has_content && self.caption_toolbar_without_chrome);
             }
         }
         self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
@@ -1561,7 +1598,7 @@ impl Window {
             self.hosted_controls_rect
         } else if bar.visible() && own.visible() {
             own.area().rect(cx)
-        } else if under_wm() {
+        } else if under_wm(cx) {
             // the window draws every control it has under the WM: none shown (fullscreen)
             // is none, never the host's geometry
             Rect::default()
@@ -1796,6 +1833,7 @@ impl Window {
                     && layout.full_title_width == full_title_width
                     && layout.caption_label_rect == caption_label_rect
                     && layout.gap == (left, right)
+                    && layout.min_letters == self.caption_title_min_letters
             });
             if !is_laid_out {
                 let available = (right - left).max(0.0);
@@ -1817,8 +1855,10 @@ impl Window {
                     }
                     // A label draws an empty text as a space anyway, so we show one directly,
                     // which keeps the label's text the same as the title we showed.
-                    // Fewer than three letters of a title read as noise: then none.
-                    shown_title = if low < 4 { " ".to_string() } else { truncated(low - 1) };
+                    // `low - 1` letters fit; fewer than `caption_title_min_letters` read as
+                    // noise, so then none (and with nothing fitting at all, nothing either).
+                    let min_letters = self.caption_title_min_letters;
+                    shown_title = if low <= min_letters { " ".to_string() } else { truncated(low - 1) };
                     title_width = measure(&inner, cx, &shown_title);
                 }
                 let title_left = (center - title_width / 2.0).clamp(left, (right - title_width).max(left));
@@ -1837,6 +1877,7 @@ impl Window {
                     gap: (left, right),
                     shown_title,
                     margins,
+                    min_letters: self.caption_title_min_letters,
                 });
             }
             // Something else can change the label in between, e.g., `set_title()` or a script reapply.
@@ -2048,9 +2089,13 @@ impl Window {
 
         let focus = if self.has_focus || !self.focus_known { 1.0 } else { 0.0 };
         let grounded = if self.see_through(cx) { 1.0 } else { 0.0 };
+        let changed = self.caption_instances.replace([focus, grounded]) != Some([focus, grounded]);
         if let Some(mut bar) = self.view(cx, ids!(caption_bar)).borrow_mut() {
             bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
             bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(grounded), &[grounded]);
+            if changed {
+                bar.redraw(cx);
+            }
         }
         if let Some(mut label) = self.widget(cx, ids!(caption_bar.caption_label)).child(id!(label)).as_label().borrow_mut() {
             label.draw_text.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
@@ -2128,20 +2173,45 @@ impl Window {
     /// pointer events. Updating this overlay does not relayout the desktop.
     pub fn handle_direct_mouse_cursor(&mut self, cx: &mut Cx, event: &Event) {
         if self.touch_first || !matches!(cx.os_type(), OsType::LinuxDirect) { return; }
+        self.sync_direct_cursor_shape(cx);
         if let Event::MouseMove(ev) = event {
             if ev.window_id != self.window.window_id() || ev.abs == self.last_mouse_pos { return; }
             self.last_mouse_pos = ev.abs;
-            let rect = Rect {
-                pos: ev.abs - crate::cursor::hotspot(cx.mouse_cursor(), self.mouse_cursor_size),
-                size: self.mouse_cursor_size,
-            };
+            let rect = self.direct_cursor_rect(self.drawn_cursor);
             if self.draw_cursor.draw_vars.area.is_valid(cx) {
                 self.draw_cursor.update_abs(cx, rect);
-            } else {
+            } else if self.drawn_cursor != MouseCursor::Hidden {
                 self.main_draw_list.redraw(cx);
             }
             trace!("input.cursor", "direct cursor position=({}, {}) shape={:?}", ev.abs.x, ev.abs.y, cx.mouse_cursor());
         }
+    }
+
+    /// The direct display cursor's quad for `shape` at the pointer (empty while hidden).
+    fn direct_cursor_rect(&self, shape: MouseCursor) -> Rect {
+        let size = if shape == MouseCursor::Hidden { dvec2(0.0, 0.0) } else { self.mouse_cursor_size };
+        Rect { pos: self.last_mouse_pos - crate::cursor::hotspot(shape, self.mouse_cursor_size), size }
+    }
+
+    /// A new cursor shape rewrites the drawn cursor quad's instances in place: the pass repaints
+    /// that quad and nothing draws again. Before the quad exists the overlay draws it once.
+    fn sync_direct_cursor_shape(&mut self, cx: &mut Cx) {
+        let shape = cx.mouse_cursor();
+        if shape == self.drawn_cursor { return; }
+        self.drawn_cursor = shape;
+        if !self.draw_cursor.draw_vars.area.is_valid(cx) {
+            if shape != MouseCursor::Hidden { self.main_draw_list.redraw(cx); }
+            return;
+        }
+        if shape != MouseCursor::Hidden {
+            crate::cursor::set_shape(&mut self.draw_cursor, cx, shape);
+            // the instances `cursor::set_shape` writes
+            for input in [id!(counts), id!(arrow), id!(points0), id!(points1), id!(points2), id!(points3), id!(points4)] {
+                self.draw_cursor.draw_vars.update_instance_area_value(cx, &[input]);
+            }
+        }
+        let rect = self.direct_cursor_rect(shape);
+        self.draw_cursor.update_abs(cx, rect);
     }
 
     pub fn end(&mut self, cx: &mut Cx2d) {
@@ -2175,13 +2245,12 @@ impl Window {
         if !self.touch_first {
             if let OsType::LinuxDirect = cx.os_type() {
                 let shape = cx.mouse_cursor();
+                self.drawn_cursor = shape;
                 if shape != MouseCursor::Hidden {
                     crate::cursor::set_shape(&mut self.draw_cursor, cx, shape);
                     self.cursor_draw_list.begin_overlay_last(cx);
-                    self.draw_cursor.draw_abs(cx, Rect {
-                        pos: self.last_mouse_pos - crate::cursor::hotspot(shape, self.mouse_cursor_size),
-                        size: self.mouse_cursor_size,
-                    });
+                    let rect = self.direct_cursor_rect(shape);
+                    self.draw_cursor.draw_abs(cx, rect);
                     self.cursor_draw_list.end(cx);
                 }
             }
@@ -3152,7 +3221,7 @@ impl WindowRef {
             if changed {
                 // Natively the platform leaves its decorations off; under the WM every
                 // makepad window draws its own chrome anyway.
-                if !under_wm() {
+                if !under_wm(cx) {
                     cx.set_own_window_chrome(inner.drag_region.is_some());
                 }
                 inner.caption_has_content = None;
@@ -3269,6 +3338,13 @@ impl WindowRef {
     pub fn minimize(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.window.handle.minimize(cx);
+        }
+    }
+
+    /// Bring the window to the front with the keyboard, the app with it (`WindowHandle::activate`).
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        if let Some(inner) = self.borrow() {
+            inner.window.handle.activate(cx, activation_token);
         }
     }
 
@@ -3413,7 +3489,7 @@ impl Widget for Window {
                     let hosted_fullscreen = cx.hosted_fullscreen(self.window.window_id());
                     // A double click on the picture still restores from fullscreen.
                     // Only registered clients keep the double click for themselves.
-                    if (!under_wm() || hosted_fullscreen) && matches!(
+                    if (!under_wm(cx) || hosted_fullscreen) && matches!(
                         classify_drag_anywhere(false, &self.drag_client_rects(cx), down.abs),
                         WindowDragQueryResponse::Caption
                     ) {
@@ -3514,15 +3590,13 @@ impl Widget for Window {
             }
         }
         self.screen_cap.handle_event(cx, event, scope);
-        let win_title = if self.window.title.is_empty() {
-            cx.windows[self.window.handle.window_id()].create_title.clone()
-        } else {
-            self.window.title.clone()
-        };
-        self.live_annotate.ensure_app_watcher(cx, &win_title);
+        let window_id = self.window.handle.window_id();
+        let win_title = if self.window.title.is_empty() { &cx.windows[window_id].create_title } else { &self.window.title };
+        self.live_annotate.ensure_app_watcher(cx, win_title);
         let annotate_toggled = self.screen_cap.take_annotate_request();
         if annotate_toggled {
-            let geom = cx.windows[self.window.handle.window_id()].window_geom.clone();
+            let win_title = if self.window.title.is_empty() { cx.windows[window_id].create_title.clone() } else { self.window.title.clone() };
+            let geom = cx.windows[window_id].window_geom.clone();
             self.live_annotate.toggle(cx, &win_title, geom.dpi_factor, geom.inner_size);
         }
         if self.live_annotate.needs_background_events() || matches!(event, Event::Signal) {
@@ -3652,6 +3726,11 @@ impl Widget for Window {
                         cx.request_live_edit();
                     }
 
+                    // A browser can leave fullscreen without sending Escape. Content that
+                    // hides its own chrome needs the transition as well as the window action.
+                    if matches!(cx.os_type(), OsType::Web(_)) && ev.old_geom.is_fullscreen != ev.new_geom.is_fullscreen {
+                        self.view.handle_event(cx, event, scope);
+                    }
                     cx.widget_action(uid, WindowAction::WindowGeomChange(ev.clone()));
                     return;
                 }
@@ -3725,7 +3804,7 @@ impl Widget for Window {
                     // Under the WM the caption is the window's title bar: its empty space
                     // moves the window. Under another host it is a toolbar.
                     // A fullscreen window under the WM keeps an app's caption as a toolbar too.
-                    let content_toolbar = (under_wm() && cx.hosted_fullscreen(dq.window_id)) || !under_wm() && (cx.in_makepad_studio()
+                    let content_toolbar = (under_wm(cx) && cx.hosted_fullscreen(dq.window_id)) || !under_wm(cx) && (cx.in_makepad_studio()
                         || matches!(cx.os_type(), OsType::LinuxWindow(params) if !params.custom_window_chrome)
                         || (matches!(cx.os_type(), OsType::LinuxWindow(_))
                             && !self.window.handle.uses_wayland_client_side_decorations(cx))
@@ -3893,6 +3972,10 @@ impl Widget for Window {
                 self.view.handle_event(cx, event, scope);
             }
         }
+        // the shape the window's widgets chose for this event
+        if !self.touch_first && matches!(cx.os_type(), OsType::LinuxDirect) {
+            self.sync_direct_cursor_shape(cx);
+        }
 
         if let Event::Actions(actions) = event {
             if self.hosted_mac_controls {
@@ -4006,13 +4089,21 @@ mod chrome_tests {
     use super::*;
     use crate::desktop_style::DesktopStyle as S;
 
+    #[test]
+    fn domain_caption_is_available_before_the_first_style_message() {
+        assert_eq!(resolve_chrome(WindowChrome::Follow, false, hosted_style(None, true)), ResolvedChrome::Lights);
+        assert_eq!(hosted_style(Some(S::Windows), true), Some(S::Windows));
+        assert_eq!(hosted_style(Some(S::Omarchy), true), Some(S::Omarchy));
+        assert_eq!(hosted_style(None, false), None);
+    }
+
     /// One decision for the window's chrome: the theme's declaration, `Follow` taking
     /// the host's style; an app-drawn chrome is the app's on every host.
     #[test]
     fn the_theme_declares_the_chrome_and_follow_takes_the_hosts() {
         assert_eq!(resolve_chrome(WindowChrome::Follow, false, Some(S::Macos)), ResolvedChrome::Lights);
-        assert_eq!(resolve_chrome(WindowChrome::Follow, false, Some(S::NextStep)), ResolvedChrome::Lights);
         assert_eq!(resolve_chrome(WindowChrome::Follow, false, Some(S::Windows)), ResolvedChrome::Buttons);
+        assert_eq!(resolve_chrome(WindowChrome::Follow, false, Some(S::Windows2000)), ResolvedChrome::Buttons);
         assert_eq!(resolve_chrome(WindowChrome::Follow, false, Some(S::Omarchy)), ResolvedChrome::Bare);
         assert_eq!(resolve_chrome(WindowChrome::Follow, false, None), ResolvedChrome::Bare);
         // A chromeless window (Stage's program output, Amp's party picture): nothing, ever.
@@ -4031,5 +4122,70 @@ mod chrome_tests {
         assert!(!leaves_buttons_to_wm(ResolvedChrome::Lights, true), "its own lights");
         assert!(!leaves_buttons_to_wm(ResolvedChrome::Buttons, true), "its own buttons");
         assert!(!leaves_buttons_to_wm(ResolvedChrome::Custom, false), "an app-drawn chrome with its own buttons");
+    }
+
+    /// Without window chrome of our own (a test cx has none either), an app's caption
+    /// controls stay as a toolbar, unless the app turns that toolbar off.
+    #[test]
+    fn caption_controls_without_chrome_are_a_toolbar_the_app_can_turn_off() {
+        for toolbar in [true, false] {
+            let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    Root{main := Window{
+                        caption_toolbar_without_chrome: #(toolbar)
+                        caption_bar +: {caption_label +: {action := Button{text: "Action"}}}
+                    }}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            cx.redraw_all();
+            let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+            root.handle_event(&mut cx, &draw, &mut Scope::empty());
+            assert!(matches!(cx.os_type(), OsType::Unknown), "the test host has no chrome of ours");
+            assert_eq!(root.widget(&cx, ids!(main.caption_bar)).visible(), toolbar);
+        }
+    }
+
+    /// An ellipsized `Overlay` caption title shows `caption_title_min_letters` letters or
+    /// none: zero shows whatever fits, and a minimum past what fits shows no title.
+    #[test]
+    fn an_ellipsized_caption_title_shows_its_minimum_letters_or_none() {
+        for min_letters in [0.0, 1000.0] {
+            let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    Root{main := Window{
+                        window.title: "A window title far too long for a narrow window to show"
+                        caption_title_min_letters: #(min_letters)
+                        caption_bar +: {
+                            caption_label +: {flow: Overlay}
+                            action := Button{text: "A" width: 24 height: 20}
+                        }
+                    }}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            for window in cx.windows.id_iter().collect::<Vec<_>>() {
+                let geom = &mut cx.windows[window].window_geom;
+                geom.inner_size = dvec2(200., 120.);
+                geom.dpi_factor = 1.;
+            }
+            for _ in 0..3 {
+                cx.redraw_all();
+                let draw = Event::Draw(std::mem::take(&mut cx.new_draw_event));
+                root.handle_event(&mut cx, &draw, &mut Scope::empty());
+            }
+            let shown = root.widget(&cx, ids!(main.caption_bar.caption_label.label)).text();
+            if min_letters == 0.0 {
+                assert!(shown.len() > 3 && shown.ends_with('\u{2026}'), "whatever fits shows: {shown:?}");
+            } else {
+                assert_eq!(shown, " ", "fewer letters than the minimum fit");
+            }
+        }
     }
 }

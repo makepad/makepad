@@ -3561,7 +3561,8 @@ impl Default for MapUniformSlots {
 }
 
 impl MapUniformSlots {
-    pub(crate) fn resolve(cx: &Cx, draw_vars: &DrawVars) -> Self {
+    pub(crate) fn resolve(cx: &mut Cx, draw_vars: &mut DrawVars) -> Self {
+        draw_vars.ensure_compiled(cx);
         let Some(draw_shader_id) = draw_vars.draw_shader_id else {
             return Self::default();
         };
@@ -3745,7 +3746,7 @@ impl DrawMapVector {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_super.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_super.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_super.draw_depth = draw_depth;
@@ -3914,7 +3915,7 @@ impl DrawMapIcon {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if self.draw_vars.draw_shader_id.is_none() || group.data.is_empty() {
+        if !self.draw_vars.can_instance() || group.data.is_empty() {
             return Area::Empty;
         }
         let Some(mesh) = icon_mesh_by_slot(group.mesh_slot) else {
@@ -3984,7 +3985,7 @@ impl DrawMapProp {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_depth = draw_depth;
@@ -4049,7 +4050,7 @@ impl DrawMapWall {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_depth = draw_depth;
@@ -4106,7 +4107,7 @@ impl DrawMapShadow {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_depth = draw_depth;
@@ -4151,7 +4152,7 @@ impl DrawMapShadowDisc {
         uniforms: &MapDrawUniforms,
         env: &MapDrawEnv,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
@@ -5729,22 +5730,10 @@ impl Widget for MapView {
             space_warp2: warp2_uniform,
             shiny,
         };
-        let slots = TileDrawCtx::resolve_slots(
-            cx.cx,
-            &self.draw_map,
-            &self.draw_fill,
-            &self.draw_road,
-            &self.draw_face,
-            &self.draw_roof,
-            &self.draw_icon,
-            &self.draw_prop,
-            &self.draw_wall,
-            &self.draw_shadow,
-            &self.draw_shadow_disc,
-        );
+        let mut slots = [None; TILE_DRAWER_COUNT];
 
         if shadow_mask_live {
-            self.draw_shadow_mask_pass(cx, &frame, &draw_tiles, slots);
+            self.draw_shadow_mask_pass(cx, &frame, &draw_tiles, &mut slots);
         } else {
             self.clear_shadow_mask_pass(cx, rect);
         }
@@ -5764,7 +5753,7 @@ impl Widget for MapView {
             if phase != TilePhase::Fill && !self.show_roads {
                 continue;
             }
-            let mut ctx = tile_draw_ctx!(self, &frame, slots);
+            let mut ctx = tile_draw_ctx!(self, &frame, &mut slots);
             for key in &draw_tiles {
                 let Some(entry) = self.tiles.get_mut(key) else {
                     continue;
@@ -5797,7 +5786,7 @@ impl Widget for MapView {
             if phase == TilePhase::IconHigh && !frame.high_band {
                 continue;
             }
-            let mut ctx = tile_draw_ctx!(self, &frame, slots);
+            let mut ctx = tile_draw_ctx!(self, &frame, &mut slots);
             for key in &draw_tiles {
                 let Some(entry) = self.tiles.get_mut(key) else {
                     continue;
@@ -6237,9 +6226,9 @@ fn lifted_road_chunk_mask(stream: &TypedStream) -> u64 {
     mask
 }
 
-/// The typed upload needs the shader's physical layout, which exists once the
-/// shader has drawn; a tile that lands earlier waits in the pending queue.
-fn geometry_layout(cx: &Cx, draw_vars: &DrawVars) -> Option<DrawShaderInputs> {
+/// The typed upload needs the shader's physical layout before the first tile draws.
+fn geometry_layout(cx: &mut Cx, draw_vars: &mut DrawVars) -> Option<DrawShaderInputs> {
+    draw_vars.ensure_compiled(cx);
     let shader_id = draw_vars.draw_shader_id?;
     Some(cx.draw_shaders[shader_id.index].mapping.geometries.clone())
 }
@@ -6523,7 +6512,7 @@ impl MapView {
         cx: &mut Cx2d,
         frame: &TileFrame,
         draw_tiles: &[TileKey],
-        slots: [MapUniformSlots; TILE_DRAWER_COUNT],
+        slots: &mut [Option<MapUniformSlots>; TILE_DRAWER_COUNT],
     ) {
         let pass = self.shadow_mask_pass.as_ref().unwrap();
         pass.set_size(cx, frame.rect.size);
@@ -6878,10 +6867,10 @@ impl MapView {
             buffer_bytes
         };
         let (Some(fill_layout), Some(face_layout), Some(road_layout), Some(roof_layout)) = (
-            geometry_layout(cx, &self.draw_fill.draw_vars),
-            geometry_layout(cx, &self.draw_face.draw_vars),
-            geometry_layout(cx, &self.draw_road.draw_vars),
-            geometry_layout(cx, &self.draw_roof.draw_vars),
+            geometry_layout(cx, &mut self.draw_fill.draw_vars),
+            geometry_layout(cx, &mut self.draw_face.draw_vars),
+            geometry_layout(cx, &mut self.draw_road.draw_vars),
+            geometry_layout(cx, &mut self.draw_roof.draw_vars),
         ) else {
             self.pending_ready_tiles.insert(0, (tile_key, buffers));
             cx.redraw_all();
@@ -10185,7 +10174,7 @@ impl MapView {
             clip: self.view_rect,
             theme: self.effective_theme(),
             dark_theme,
-            shader: self.draw_label.draw_super.draw_vars.draw_shader_id.is_some(),
+            shader: self.draw_label.draw_super.draw_vars.can_instance(),
         };
         let slot = set_index * 2 + usize::from(pin_phase);
         let list = self.label_lists.lists[slot].get_or_insert_with(|| {
@@ -12630,11 +12619,15 @@ mod tests {
     #[test]
     fn map_typed_shader_layouts_match_upload_strides() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let map = test_map(&mut cx);
-        let fill = geometry_layout(&cx, &map.draw_fill.draw_vars).expect("fill shader initialised");
-        let face = geometry_layout(&cx, &map.draw_face.draw_vars).expect("face shader initialised");
-        let road = geometry_layout(&cx, &map.draw_road.draw_vars).expect("road shader initialised");
-        let roof = geometry_layout(&cx, &map.draw_roof.draw_vars).expect("roof shader initialised");
+        let mut map = test_map(&mut cx);
+        let fill = geometry_layout(&mut cx, &mut map.draw_fill.draw_vars).expect("fill shader initialised");
+        let face = geometry_layout(&mut cx, &mut map.draw_face.draw_vars).expect("face shader initialised");
+        let road = geometry_layout(&mut cx, &mut map.draw_road.draw_vars).expect("road shader initialised");
+        let roof = geometry_layout(&mut cx, &mut map.draw_roof.draw_vars).expect("roof shader initialised");
+        for vars in [&mut map.draw_prop.draw_vars, &mut map.draw_wall.draw_vars, &mut map.draw_shadow.draw_vars] {
+            let slots = MapUniformSlots::resolve(&mut cx, vars);
+            assert_eq!(slots.map_scale.slots, 2);
+        }
         let prop_shader = map.draw_prop.draw_vars.draw_shader_id.expect("prop shader initialised");
         let prop_instances = &cx.draw_shaders[prop_shader.index].mapping.instances;
         let wall_shader = map.draw_wall.draw_vars.draw_shader_id.expect("wall shader initialised");

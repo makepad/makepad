@@ -186,6 +186,11 @@ pub struct Dock {
     /// one-tab panels hide their bar). Off, such a panel is no drop target.
     #[live]
     drop_on_hidden_tab_bars: bool,
+    /// A drop near the outside of the dock splits the root, laying the newcomer across every
+    /// panel. Off, the outer edges are no drop target of their own and the tab bar or panel
+    /// under the pointer answers there.
+    #[live(true)]
+    drop_on_outer_edges: bool,
 
     #[rust]
     needs_save: bool,
@@ -1058,7 +1063,9 @@ impl Dock {
     /// 1. A tab. Dropping on one puts the newcomer beside it, and that
     ///    has to be possible wherever the tab happens to be.
     /// 2. The outside of the whole dock, which lays the newcomer across
-    ///    everything in it. This has to beat the tab bars, or the top
+    ///    everything in it (unless `drop_on_outer_edges` is off, which
+    ///    leaves those edges to the passes after it). This has to beat the
+    ///    tab bars, or the top
     ///    edge is unreachable: the topmost panels' bars run along it, so
     ///    a tab-bar pass in front of this one meant a drop could take
     ///    the bottom half of the dock and never the top. Nothing is
@@ -1078,8 +1085,10 @@ impl Dock {
                 return Some(DropPosition { part: DropPart::Tab, id: tab_id, rect });
             }
         }
-        if let Some((part, rect)) = outer_band(self.area.rect(cx), abs) {
-            return Some(DropPosition { part, id: id!(root), rect });
+        if self.drop_on_outer_edges {
+            if let Some((part, rect)) = outer_band(self.area.rect(cx), abs) {
+                return Some(DropPosition { part, id: id!(root), rect });
+            }
         }
         if let Some(split_id) = self.bar_under(cx, abs) {
             if let Some(rect) = self.bar_slot(cx, split_id) {
@@ -3828,6 +3837,42 @@ mod tests {
             .collect();
         layout.sort_by_key(|(id, _)| *id);
         layout
+    }
+
+    /// A drop down the far left of a drawn dock splits the root, unless outer-edge drops are
+    /// off: then the panel under the pointer takes it on its own left edge.
+    #[test]
+    fn outer_edge_drops_split_the_root_unless_turned_off() {
+        use crate::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let dock = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = initial_style_test_dock(vm);
+            Dock::script_from_value(vm, value)
+        });
+        let root = WidgetRef::new_with_inner(Box::new(dock));
+        let dock = root.as_dock();
+        let size = dvec2(800.0, 600.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            root.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let far_left = at(4.0, 300.0);
+        let landing = |dock: &DockRef| dock.drop_position(&cx, far_left).map(|pos| (pos.part, pos.id));
+        assert_eq!(landing(&dock), Some((DropPart::Left, id!(root))));
+        dock.borrow_mut().unwrap().drop_on_outer_edges = false;
+        assert_eq!(landing(&dock), Some((DropPart::Left, id!(project_tabs))));
     }
 
     #[test]

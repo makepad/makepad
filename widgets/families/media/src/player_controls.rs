@@ -11,7 +11,7 @@
 //! It plays nothing. A host tells it where playback is (`set_playing`,
 //! `set_position`, `set_duration`, `set_volume`) and reads back what the
 //! person asked for as [`PlayerControlsAction`]s. `VideoPlayer` is that host
-//! for the `Video` widget; an app with its own decoder (apps/video) is
+//! for the `Video` widget; an app with its own decoder (apps/apps/video) is
 //! another.
 //!
 //! # Showing and hiding

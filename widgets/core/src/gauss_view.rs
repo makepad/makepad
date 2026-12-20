@@ -722,13 +722,13 @@ script_mod! {
                 }
                 let base_level = floor(safe_level)
                 let t = safe_level - base_level
-
-                let l1 = base_level
-                let l2 = min(base_level + 1.0, 6.0)
+                let c1 = self.sample_level(base_level, uv)
+                // At a whole level the next four bicubic taps have zero weight.
+                if t == 0.0 {
+                    return c1
+                }
+                let c2 = self.sample_level(base_level + 1.0, uv)
                 let blend = t * t * (3.0 - 2.0 * t)
-                let c1 = self.sample_level(l1, uv)
-                let c2 = self.sample_level(l2, uv)
-
                 return c1.mix(c2, blend)
             }
 
@@ -828,7 +828,7 @@ script_mod! {
                 let q = clamp(displaced / src, vec2(0.0, 0.0), vec2(1.0, 1.0))
                 let level = mix(self.blur_level, self.edge_blur_level, edge)
                 var sampled = self.sample_blur(level, q)
-                if self.diffraction_strength > 0.001 {
+                if self.diffraction_strength > 0.001 && edge != 0.0 {
                     let chroma = normal * (min(self.diffraction_strength, 0.25) * edge) / src
                     let sr = self.sample_blur(level, clamp(q + chroma, vec2(0.0, 0.0), vec2(1.0, 1.0)))
                     let sb = self.sample_blur(level, clamp(q - chroma, vec2(0.0, 0.0), vec2(1.0, 1.0)))
@@ -2198,14 +2198,15 @@ mod press_tests {
                 })
                 .collect::<Vec<_>>()
         });
+        for view in &built {
+            let mut view = view.borrow_mut::<GaussRoundedView>().expect("every preset is the one Rust widget");
+            view.view.draw_bg.draw_vars.ensure_compiled(&mut cx);
+        }
         assert_eq!(
             crate::makepad_draw::makepad_platform::shader_error::take(),
             None,
             "a draw shader failed to compile"
         );
-        for view in &built {
-            assert!(view.borrow::<GaussRoundedView>().is_some(), "every preset is the one Rust widget");
-        }
         // And the water lens compiled a draw of its own: the press inputs, the
         // colour split and the base's Reduce Transparency switch are all in it.
         let lens = built[0].borrow::<GaussRoundedView>().unwrap();

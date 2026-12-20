@@ -150,7 +150,10 @@ fn each_texture_format_reads_the_same_in_the_vertex_and_the_pixel_stage() {
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().unwrap();
-            let ready = s.reads.iter().all(|d| d.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true)));
+            let ready = s.reads.iter_mut().all(|d| {
+                d.draw_vars.ensure_compiled(cx);
+                d.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true))
+            });
             let mut draw = CxDraw::new(cx, event);
             let mut cx = Cx2d::new(&mut draw);
             cx.begin_pass(&s.pass, None);

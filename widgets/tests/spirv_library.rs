@@ -1,8 +1,9 @@
 //! Every draw shader of the widget library (the `mod.draw` and `mod.widgets`
 //! trees with the default families) compiles to SPIR-V through the path the
 //! Vulkan backend takes (the shader IR and its SPIR-V printer),
-//! window and XR variants, and each stage passes `spirv-val` when it is
-//! installed. The GLSL of the same shaders passes `glslangValidator` when it
+//! window and XR variants. Each stage round-trips through the SPIR-V
+//! reader and both binaries pass `spirv-val` when it is installed.
+//! The GLSL of the same shaders passes `glslangValidator` when it
 //! is installed, their HLSL `D3DCompile` on Windows, their MSL (and its pick
 //! variant) the Metal device's compile on macOS (what the HAL ships: no offline
 //! toolchain, no window; no Metal device is a failure), and their WGSL a
@@ -11,6 +12,7 @@
 //! Toolchain); never on the CI path.
 
 use makepad_widgets::makepad_script::{
+    makepad_shader,
     shader_backend::ShaderBackend,
     shader_ir_draw::{compile_draw_shader_ir_with, draw_spirv, IrCompileOptions},
     shader_output::ShaderOutput,
@@ -22,7 +24,10 @@ use makepad_widgets::makepad_script::{
     value::ScriptObject,
 };
 use makepad_widgets::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+#[path = "../../platform/shader/tests/common/spirv_roundtrip.rs"]
+pub mod spirv_roundtrip;
 
 fn is_draw_shader(vm: &ScriptVm, obj: ScriptObject) -> bool {
     let has = |name: LiveId| vm.object_method(obj, name).as_object().is_some();
@@ -81,7 +86,7 @@ fn every_library_draw_shader_compiles_to_valid_spirv() {
                 walk(vm, obj, &mut visited, &mut found);
             }
         }
-        let mut modules = HashSet::new();
+        let mut modules = HashMap::<Vec<u32>, [bool; 2]>::new();
         let mut glsl_seen = HashSet::new();
         let mut hlsl_seen = HashSet::new();
         let mut metal_seen = HashSet::new();
@@ -152,12 +157,13 @@ fn every_library_draw_shader_compiles_to_valid_spirv() {
                     failures.push(format!("{:?}: {e}", vm.heap().object_type_name_in_chain(*obj)));
                 }
                 Ok(variants) => {
-                    for v in variants {
-                        for words in [v.vertex, v.fragment] {
-                            if !modules.insert(words.clone()) {
-                                continue;
-                            }
-                            checks.push((format!("{:?}: spirv-val", vm.heap().object_type_name_in_chain(*obj)), Check::Spirv(words)));
+                    for (xr, v) in [false, true].into_iter().zip(variants) {
+                        for (stage, words) in [("vertex", v.vertex), ("fragment", v.fragment)] {
+                            let seen = &mut modules.entry(words.clone()).or_default()[usize::from(xr)];
+                            if *seen { continue }
+                            *seen = true;
+                            let name = vm.heap().object_type_name_in_chain(*obj);
+                            checks.push((format!("{name:?}: SPIR-V {stage} (xr {xr})"), Check::Spirv(words, xr)));
                         }
                     }
                 }
@@ -166,9 +172,10 @@ fn every_library_draw_shader_compiles_to_valid_spirv() {
         vm.stop_capturing_errors();
         let [validated, glsl_validated, hlsl_validated, metal_validated] = run_checks(&checks, &mut failures);
         eprintln!(
-            "{} draw shader objects, {} distinct stages, {} passed spirv-val, {} did not compile, {} failed IR/SPIR-V",
+            "{} draw shader objects, {} distinct stages, {} stage variants round-tripped, {} passed spirv-val, {} did not compile, {} failed IR/SPIR-V",
             found.len(),
             modules.len(),
+            modules.values().flatten().filter(|seen| **seen).count(),
             validated,
             skipped,
             lowering_failed
@@ -186,7 +193,7 @@ enum Check {
     Glsl(&'static str, String),
     Hlsl(String),
     Metal(String),
-    Spirv(Vec<u32>),
+    Spirv(Vec<u32>, bool),
 }
 
 /// Runs every check on all cores (each is a separate compile or tool process; the Metal
@@ -205,7 +212,14 @@ fn run_checks(checks: &[(String, Check)], failures: &mut Vec<String>) -> [usize;
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((label, check)) = checks.get(i) else { break };
                 let (kind, result) = match check {
-                    Check::Spirv(words) => (0, spirv_val(words)),
+                    Check::Spirv(words, xr) => {
+                        let (_, second) = spirv_roundtrip::verify_words(words, *xr, 0);
+                        let validated = spirv_val(words).map(|result| result.and_then(|()| {
+                            spirv_val(&second).ok_or("spirv-val disappeared")?
+                                .map_err(|e| format!("re-emitted stage: {e}"))
+                        }));
+                        (0, validated)
+                    }
                     Check::Glsl(stage, text) => (1, glslang(stage, text)),
                     Check::Hlsl(src) => (2, d3d_compile(src).map(|r| r.map_err(|e| format!("{e}\n{src}")))),
                     Check::Metal(src) => {

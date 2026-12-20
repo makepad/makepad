@@ -744,7 +744,7 @@ impl Widget for DropToggles {
                 // turtle content at the overlay root, then SHIFT the whole
                 // list to hang under the chip. (draw_abs into a bare
                 // overlay list renders nothing — learned the hard way.)
-                draw_list.begin_overlay_reuse(cx);
+                draw_list.begin_popup_overlay(cx);
                 let size = cx.current_pass_size();
                 cx.begin_root_turtle(size, Layout::flow_down());
                 self.draw_panel.begin(
@@ -1109,6 +1109,58 @@ mod pointer_tests {
         let at = row_point(&mut cx, &root, &mut target);
         root.handle_event(&mut cx, &drag(at), &mut Scope::empty());
         assert_eq!(hovered(&cx, &root), Some(1), "its own press lights the row it reaches");
+        });
+    }
+
+    /// A chip inside an open modal hangs its popover above the modal's card
+    /// and backdrop, not behind them.
+    #[test]
+    fn the_popover_paints_above_the_modal_it_opens_in() {
+        use crate::modal::ModalWidgetRefExt;
+        crate::on_test_cx(|| {
+        let mut cx = cx();
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Overlay
+                    modal := Modal{
+                        content := View{
+                            width: 300.
+                            height: 200.
+                            chip := DropToggles{text: "FILTER"}
+                        }
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let labels = ["One".to_string(), "Two".to_string()];
+        root.widget(&cx, ids!(chip)).as_drop_toggles().set_labels(&mut cx, &labels);
+        let mut target = Target::new(&mut cx);
+        target.draw(&mut cx, &root);
+        root.widget(&cx, ids!(modal)).as_modal().open(&mut cx);
+        target.draw(&mut cx, &root);
+
+        let chip = root.widget(&cx, ids!(chip));
+        let at = chip.area().rect(&cx).center();
+        root.handle_event(&mut cx, &press(at), &mut Scope::empty());
+        target.draw(&mut cx, &root);
+        let inner = chip.borrow::<DropToggles>().expect("a chip");
+        assert!(inner.open, "the press opened the popover");
+        let panel = inner.draw_list.as_ref().expect("the popover list").id();
+        let overlay = &cx.draw_lists[target.overlay.draw_list.id()];
+        let painted: Vec<DrawListId> = overlay
+            .draw_item_reorder
+            .iter()
+            .flatten()
+            .filter_map(|&i| overlay.draw_items[i].sub_list())
+            .collect();
+        assert!(painted.len() > 1, "the modal and the popover both drew overlays: {painted:?}");
+        assert_eq!(painted.last(), Some(&panel), "the popover paints last");
         });
     }
 }

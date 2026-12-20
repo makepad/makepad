@@ -208,9 +208,9 @@ mod tests {
         assert_eq!(FontSet::Latin.policy().regular.role, FontRole::Regular);
         assert_eq!(FontSet::International.policy().icons.role, FontRole::Icons);
         assert_eq!(FontSet::Latin.policy().regular.members.len(), 3);
-        assert_eq!(FontSet::International.policy().regular.members.len(), 3);
+        assert_eq!(FontSet::International.policy().regular.members.len(), 1);
         assert_eq!(
-            FontSet::International.policy().regular.members[2].id,
+            FontSet::International.policy().lazy_chain(FontRole::Regular)[1].asset.id,
             "noto_color_emoji"
         );
     }

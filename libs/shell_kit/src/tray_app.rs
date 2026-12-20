@@ -5,6 +5,54 @@
 use makepad_widgets::*;
 use std::path::PathBuf;
 
+/// Only an app wearing the standalone fallback follows the native appearance.
+/// An inherited sheet (including a WM message) always takes precedence.
+#[derive(Default)]
+struct HostAppearance(Option<bool>);
+
+pub fn script_mod(vm: &mut ScriptVm) {
+    desktop_style::install_default(vm, |vm| {
+        let style = crate::host_style(vm.cx_mut());
+        desktop_style::StyleSheet::load(style.sheet(makepad_platform::host_dark().unwrap_or(false)))
+    });
+    let fallback = desktop_style::default_name(vm).is_some();
+    let (style, dark) = crate::active_style(vm);
+    let cx = vm.cx_mut();
+    cx.global::<HostAppearance>().0 = fallback.then_some(dark);
+    let base = if dark || style == desktop_style::DesktopStyle::Omarchy { BaseTheme::Dark } else { BaseTheme::Light };
+    if base_theme(cx) != base {
+        set_base_theme(cx, base);
+    }
+    makepad_widgets::script_mod(vm);
+    crate::eval_default_theme(vm);
+    crate::script_mod(vm);
+}
+
+/// Root forwards Custom to Window (including windows awaiting a tray click),
+/// which installs the WM sheet through desktop_style::handle_event. For
+/// standalone apps the HAL publishes host_dark without a separate UI event.
+/// Check on activation and opening, and pick up AppKit's cached answer on
+/// existing wakes while a dropdown is open. No extra clock or frame request.
+pub fn handle_appearance(cx: &mut Cx, event: &Event) {
+    match event {
+        Event::Startup | Event::Foreground | Event::Resume | Event::WindowGotFocus(_)
+        | Event::TrayClick(_) | Event::TrayMenu(_) => {}
+        #[cfg(target_os = "macos")]
+        Event::Timer(_) | Event::Signal => {}
+        _ => return,
+    }
+    let Some(previous) = cx.global::<HostAppearance>().0 else { return };
+    let Some(dark) = makepad_platform::host_dark() else { return };
+    if dark == previous {
+        return;
+    }
+    let entry = crate::host_style(cx).sheet(dark);
+    if cx.with_vm(|vm| desktop_style::replace_default(vm, desktop_style::StyleSheet::load(entry))) {
+        cx.global::<HostAppearance>().0 = Some(dark);
+        cx.request_style_reload();
+    }
+}
+
 /// A tray click this soon after the dropdown lost the focus is the click that closed it.
 const REOPEN_GUARD: std::time::Duration = std::time::Duration::from_millis(350);
 
@@ -51,11 +99,13 @@ impl TrayDropdown {
         self.open
     }
 
-    /// The size for `content` points of content (0: not known yet, the cap).
+    /// The size for `content` points of content (0: not known yet, the cap). A dropdown wider
+    /// than the icon's screen (less a margin) takes the screen's width, never under 320 points.
     fn size_for(&self, content: f64) -> Vec2d {
         let screen_h = if self.screen.size.y > 0.0 { self.screen.size.y } else { 900.0 };
         let max = (screen_h * self.max).floor();
-        dvec2(self.width, if content > 1.0 { content.ceil().min(max) } else { max })
+        let w = if self.screen.size.x > 0.0 { self.width.min((self.screen.size.x - 24.0).max(320.0)).floor() } else { self.width };
+        dvec2(w, if content > 1.0 { content.ceil().min(max) } else { max })
     }
 
     pub fn open(&mut self, cx: &mut Cx, window: &WindowRef, content: f64) {
@@ -213,6 +263,26 @@ impl LoginItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wide dropdown fits the icon's screen: cut to its width less a margin on a laptop, as
+    /// asked on a large display; a narrow one (the AI Hub's) is never touched.
+    #[test]
+    fn a_dropdown_is_cut_to_its_screens_width_and_height() {
+        let on = |width: f64, max: f64, screen: Vec2d, content: f64| {
+            let mut d = TrayDropdown::new("test", LiveId(1), width);
+            d.max = max;
+            d.screen = Rect { pos: dvec2(0.0, 25.0), size: screen };
+            d.size_for(content)
+        };
+        let laptop = dvec2(1147.0, 715.0);
+        let studio = dvec2(2560.0, 1415.0);
+        assert_eq!(on(1220.0, 0.78, laptop, 720.0), dvec2(1123.0, 557.0));
+        assert_eq!(on(1220.0, 0.78, studio, 720.0), dvec2(1220.0, 720.0));
+        assert_eq!(on(460.0, 0.8, laptop, 0.0), dvec2(460.0, 572.0));
+        assert_eq!(on(460.0, 0.8, studio, 300.4), dvec2(460.0, 301.0));
+        assert_eq!(on(1220.0, 0.78, dvec2(300.0, 600.0), 720.0).x, 320.0, "never narrower than a usable panel");
+        assert_eq!(on(1220.0, 0.78, Vec2d::default(), 720.0), dvec2(1220.0, 702.0), "no screen known yet: as asked, cut to 900 points' part");
+    }
 
     #[test]
     fn the_plist_names_the_label_the_program_and_run_at_load() {

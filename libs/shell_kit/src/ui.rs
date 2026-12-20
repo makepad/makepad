@@ -1,21 +1,5 @@
-//! `shell/Ui/*.qml` — the widget kit every omarchy surface is built from,
-//! ported to splash.
-//!
-//! The QML kit is a set of `BorderSurface`-based controls that all paint
-//! themselves out of the same four state tokens (normal / hover-cursor /
-//! selected / focus) at the alphas in `Commons/Style.qml`. Here that kit is
-//! `ShellDraw`: one registered splash component carrying the shaders, the
-//! two type faces and the icon sheet, with one method per QML component
-//! (`button`, `toggle_switch`, `panel_slider`, `text_field`, `popup_card`,
-//! `panel_section_header`, `panel_separator`, `panel_hero`,
-//! `panel_action_button`, `cursor_surface`, `bar_widget`…). Every surface in
-//! `shell/` draws through it, so they share one look exactly like the
-//! original shares `Ui/`.
-//!
-//! Two things every port here keeps from the source:
-//!  * hard square corners (`Style.cornerRadius` is 0), and
-//!  * flat fills plus a 1px border — no bevels, no glows, no gradients
-//!    except the hyprland border gradient a theme may name.
+//! Shared drawing primitives for shell surfaces and tray apps. Geometry
+//! and text metrics follow the same desktop tokens as the painted controls.
 
 use makepad_widgets::*;
 #[cfg(target_os = "linux")]
@@ -30,13 +14,45 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
-    // A flat fill. Premultiplied so a translucent card composites over the
-    // wallpaper the way the QML `Rectangle{color: Util.alpha(...)}` does.
+    // Two one-pixel strips meet on the diagonal. The frame, soft button,
+    // pressed button and sunken field each have their own pair of edges.
+    mod.widgets.ShellEdge = {
+        classic: fn(p: vec2, size: vec2, kind: float, fill: vec4) -> vec4 {
+            let tl = min(p.x, p.y)
+            let br = min(size.x - p.x, size.y - p.y)
+            let d = min(tl, br)
+            if d >= 2.0 { return fill }
+            let inner = step(1.0, d)
+            var light = mix(#xd4d0c8, #xffffff, inner)
+            var shade = mix(#x404040, #x808080, inner)
+            if kind > 3.5 {
+                light = mix(#x808080, #x404040, inner)
+                shade = mix(#xffffff, #xd4d0c8, inner)
+            } else if kind > 2.5 {
+                light = shade
+                shade = mix(#xffffff, #xdfdfdf, inner)
+            } else if kind > 1.5 {
+                light = mix(#xffffff, #xdfdfdf, inner)
+            }
+            return mix(light, shade, step(br, tl))
+        }
+    }
+
     set_type_default() do #(DrawShellFill::script_shader(vm)) {
         ..mod.draw.DrawQuad
         color: #ffffff
+        radius: 0.0
+        bevel: 0.0
         pixel: fn() {
-            return vec4(self.color.rgb * self.color.w, self.color.w)
+            let fill = Pal.premul(self.color)
+            let p = self.pos * self.rect_size
+            if self.bevel > 0.5 {
+                return ShellEdge.classic(p, self.rect_size, self.bevel, fill)
+            }
+            if self.radius <= 0.0 { return fill }
+            let h = self.rect_size * 0.5
+            let d = Material.sd_box(p, h, h, min(self.radius, min(h.x, h.y)))
+            return fill * Finish.cover(d, 1.0 / max(self.draw_pass.dpi_factor, 0.5))
         }
     }
 
@@ -52,10 +68,8 @@ script_mod! {
         }
     }
 
-    // `BorderSurface`: a fill plus a hard square ring measured straight off
-    // the quad edges. The ring takes two stops and an angle so a theme's
-    // hyprland `active-border` gradient (what `[popups] border` resolves to)
-    // draws as a gradient, exactly like `BorderOverlay`'s shape path.
+    // Composite the ring over the fill in premultiplied space, including
+    // translucent hairlines, gradient stops and partially covered corners.
     set_type_default() do #(DrawShellChrome::script_shader(vm)) {
         ..mod.draw.DrawQuad
         color: #00000000
@@ -63,18 +77,30 @@ script_mod! {
         border_color_end: #ffffff
         border_angle: 0.0
         border_width: 1.0
+        radius: 0.0
+        bevel: 0.0
         pixel: fn() {
             let p = self.pos * self.rect_size
-            let d = min(min(p.x, p.y), min(self.rect_size.x - p.x, self.rect_size.y - p.y))
-            let cov = clamp((self.border_width - d) * 3.0 + 0.5, 0.0, 1.0)
-            let rad = self.border_angle * 0.017453292
-            let dir = vec2(cos(rad), sin(rad))
-            let half = self.rect_size * 0.5
-            let extent = max(abs(dir.x) * half.x + abs(dir.y) * half.y, 0.001)
-            let t = clamp(0.5 + dot(p - half, dir) / (2.0 * extent), 0.0, 1.0)
-            let bc = mix(self.border_color, self.border_color_end, t)
-            let c = mix(self.color, bc, cov * self.border_color.w)
-            return vec4(c.rgb * c.w, c.w)
+            let fill = Pal.premul(self.color)
+            if self.bevel > 0.5 {
+                return ShellEdge.classic(p, self.rect_size, self.bevel, fill)
+            }
+            let h = self.rect_size * 0.5
+            let px = 1.0 / max(self.draw_pass.dpi_factor, 0.5)
+            let d = Material.sd_box(p, h, h, min(self.radius, min(h.x, h.y)))
+            let inside = Finish.cover(d, px)
+            let ring = Finish.band(d, 0.0, self.border_width, px)
+            var edge = self.border_color
+            if self.border_angle != 0.0 {
+                let rad = self.border_angle * 0.017453292
+                let dir = vec2(cos(rad), sin(rad))
+                let extent = max(dot(abs(dir), h), 0.001)
+                let t = clamp(0.5 + dot(p - h, dir) / (2.0 * extent), 0.0, 1.0)
+                edge = mix(self.border_color, self.border_color_end, t)
+            } else {
+                edge = mix(self.border_color, self.border_color_end, self.pos.x)
+            }
+            return fill * (inside - edge.a * ring) + Pal.premul(edge) * ring
         }
     }
 
@@ -99,6 +125,10 @@ script_mod! {
 
     set_type_default() do #(ShellTokens::script_component(vm)) {
         corner_radius: mod.wm_theme.shell.corner_radius
+        control_radius: mod.wm_theme.shell.control_radius
+        bevel: mod.wm_theme.shell.bevel
+        use_mono: mod.wm_theme.shell.use_mono
+        is_dark: mod.wm_theme.shell.is_dark
         bar +: {
             background: mod.wm_theme.shell.bar.background
             background_alpha: mod.wm_theme.shell.bar.background_alpha
@@ -256,8 +286,14 @@ script_mod! {
     // `bold` is the same face at weight 700 (never a different family).
     // ------------------------------------------------------------------
     set_type_default() do #(ShellDraw::script_component(vm)) {
+        corner_radius: mod.wm_theme.shell.corner_radius
+        control_radius: mod.wm_theme.shell.control_radius
+        bevel: mod.wm_theme.shell.bevel
+        use_mono: mod.wm_theme.shell.use_mono
         fill +: {}
         chrome +: {}
+        ui_text +: {text_style: theme.font_regular{font_size: 9.0 line_spacing: 1.2}}
+        ui_text_bold +: {text_style: theme.font_bold{font_size: 9.0 line_spacing: 1.2}}
         text +: {
             text_style: TextStyle{
                 font_family: FontFamily{
@@ -354,6 +390,10 @@ pub struct DrawShellFill {
     draw_super: DrawQuad,
     #[live]
     pub color: Vec4f,
+    #[live(0.0)]
+    pub radius: f32,
+    #[live(0.0)]
+    pub bevel: f32,
 }
 
 /// An alpha glyph from a texture, tinted (`ShellDraw::glyph`).
@@ -395,6 +435,10 @@ pub struct DrawShellChrome {
     pub border_angle: f32,
     #[live(1.0)]
     pub border_width: f32,
+    #[live(0.0)]
+    pub radius: f32,
+    #[live(0.0)]
+    pub bevel: f32,
 }
 
 /// Our own SVGs on `DrawVector` — omarchy draws Nerd-Font glyphs, we draw
@@ -647,6 +691,18 @@ pub struct ShellDraw {
     pub text: DrawText,
     #[live]
     pub text_bold: DrawText,
+    #[live]
+    pub ui_text: DrawText,
+    #[live]
+    pub ui_text_bold: DrawText,
+    #[live]
+    corner_radius: f32,
+    #[live]
+    control_radius: f32,
+    #[live]
+    bevel: f32,
+    #[live]
+    use_mono: f32,
     /// Boxed: the ~110 KB of icon shaders would otherwise sit in every
     /// ShellDraw by value, and the desk builds several nested ones in
     /// stack frames at startup (overflowing Windows' 1 MB main stack).
@@ -689,15 +745,52 @@ pub fn cut_top(r: Rect, h: f64) -> (Rect, Rect) {
     )
 }
 
+/// The edge treatments understood by `ShellEdge.classic`.
+#[repr(u8)]
+enum Edge {
+    Flat,
+    Frame,
+    Button,
+    Pressed,
+    Field,
+}
+
+/// A slightly raised dark well or recessed light well, keeping the surface alpha.
+pub fn surface_tint(bg: Vec4f, is_dark: bool) -> Vec4f {
+    let tint = if is_dark { 1.0 } else { 0.0 };
+    bg * 0.94 + vec4(tint, tint, tint, bg.w) * 0.06
+}
+
 impl ShellDraw {
     // ------------------------------------------------------------- text
 
     fn face(&mut self, bold: bool) -> &mut DrawText {
-        if bold {
-            &mut self.text_bold
-        } else {
-            &mut self.text
+        match (self.use_mono > 0.5, bold) {
+            (false, false) => &mut self.ui_text,
+            (false, true) => &mut self.ui_text_bold,
+            (true, false) => &mut self.text,
+            (true, true) => &mut self.text_bold,
         }
+    }
+
+    // Keep measuring, eliding and painting a numeric run on the same face.
+    fn with_mono<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.use_mono, 1.0);
+        let result = draw(self);
+        self.use_mono = saved;
+        result
+    }
+
+    pub fn mono_measure(&mut self, cx: &mut Cx2d, bold: bool, px: f64, s: &str) -> f64 {
+        self.with_mono(|d| d.measure(cx, bold, px, s))
+    }
+
+    pub fn mono_label(&mut self, cx: &mut Cx2d, r: Rect, bold: bool, px: f64, color: Vec4f, align: HAlign, s: &str) {
+        self.with_mono(|d| d.label(cx, r, bold, px, color, align, s));
+    }
+
+    pub fn mono_label_elided(&mut self, cx: &mut Cx2d, r: Rect, bold: bool, px: f64, color: Vec4f, align: HAlign, s: &str) {
+        self.with_mono(|d| d.label_elided(cx, r, bold, px, color, align, s));
     }
 
     /// Width of one line at a px size — QML's `Text.implicitWidth`.
@@ -858,17 +951,25 @@ impl ShellDraw {
 
     // ---------------------------------------------------------- surfaces
 
-    /// A flat fill.
+    /// Rules, scrims and individual graph samples always have square ends.
     pub fn solid(&mut self, cx: &mut Cx2d, r: Rect, color: Vec4f) {
+        self.rounded(cx, r, color, 0.0);
+    }
+
+    pub fn rounded(&mut self, cx: &mut Cx2d, r: Rect, color: Vec4f, radius: f32) {
+        self.fill_box(cx, r, color, radius, Edge::Flat);
+    }
+
+    fn fill_box(&mut self, cx: &mut Cx2d, r: Rect, color: Vec4f, radius: f32, edge: Edge) {
         if color.w <= 0.0 || r.size.x <= 0.0 || r.size.y <= 0.0 {
             return;
         }
         self.fill.color = color;
+        self.fill.radius = radius;
+        self.fill.bevel = edge as u8 as f32;
         self.fill.draw_abs(cx, r);
     }
 
-    /// `BorderSurface`: fill + ring. `border_end`/`angle` let a theme's
-    /// hyprland gradient through.
     pub fn bordered(
         &mut self,
         cx: &mut Cx2d,
@@ -879,51 +980,53 @@ impl ShellDraw {
         angle: f32,
         width: f64,
     ) {
+        self.chrome.border_color = border;
+        self.chrome.border_color_end = border_end;
+        self.chrome.border_angle = angle;
+        self.chrome.border_width = width.max(0.0) as f32;
+        self.draw_chrome(cx, r, fill, self.control_radius, Edge::Flat);
+    }
+
+    fn draw_chrome(&mut self, cx: &mut Cx2d, r: Rect, fill: Vec4f, radius: f32, edge: Edge) {
         if r.size.x <= 0.0 || r.size.y <= 0.0 {
             return;
         }
         self.chrome.color = fill;
-        self.chrome.border_color = if width > 0.0 {
-            border
-        } else {
-            alpha(border, 0.0)
-        };
-        self.chrome.border_color_end = if width > 0.0 {
-            border_end
-        } else {
-            alpha(border_end, 0.0)
-        };
-        self.chrome.border_angle = angle;
-        self.chrome.border_width = width as f32;
+        self.chrome.radius = radius;
+        self.chrome.bevel = edge as u8 as f32;
         self.chrome.draw_abs(cx, r);
     }
 
-    /// A themed card: `[popups]` / `[menu]` / `[notifications]` chrome.
+    /// A themed card: popups, menus and notifications share the outer shape.
     pub fn card(&mut self, cx: &mut Cx2d, r: Rect, s: &SurfaceTokens) {
-        self.bordered(
-            cx,
-            r,
-            s.bg(),
-            s.border_start(),
-            s.border_stop(),
-            s.border_angle,
-            s.border_width,
-        );
+        self.chrome.border_color = s.border_start();
+        self.chrome.border_color_end = s.border_stop();
+        self.chrome.border_angle = s.border_angle;
+        self.chrome.border_width = s.border_width as f32;
+        let edge = if self.bevel > 0.5 { Edge::Frame } else { Edge::Flat };
+        self.draw_chrome(cx, r, s.bg(), self.corner_radius, edge);
     }
 
-    /// A control face in one of the shared states (`Style.controlFill` +
-    /// `Border.controlSpec`).
     pub fn control(&mut self, cx: &mut Cx2d, r: Rect, c: &ControlTokens, state: CtrlState) {
-        let border = c.border(state);
-        self.bordered(
-            cx,
-            r,
-            c.fill(state),
-            border,
-            border,
-            0.0,
-            c.border_width(state),
-        );
+        if self.bevel > 0.5 {
+            let edge = match state {
+                CtrlState::Pressed | CtrlState::Selected => Edge::Pressed,
+                _ => Edge::Button,
+            };
+            self.fill_box(cx, r, super::rgb(0xd4, 0xd0, 0xc8), 0.0, edge);
+        } else {
+            let border = c.border(state);
+            self.bordered(cx, r, c.fill(state), border, border, 0.0, c.border_width(state));
+        }
+    }
+
+    /// A recessed client area, used for both text and lists.
+    pub fn field(&mut self, cx: &mut Cx2d, r: Rect, c: &ControlTokens, state: CtrlState) {
+        if self.bevel > 0.5 {
+            self.fill_box(cx, r, super::rgb(255, 255, 255), 0.0, Edge::Field);
+        } else {
+            self.control(cx, r, c, state);
+        }
     }
 
     /// `CursorSurface`: nothing at rest, the hover fill under the cursor,
@@ -938,7 +1041,7 @@ impl ShellDraw {
     ) {
         let fill = c.cursor_fill(has_cursor, current);
         if fill.w > 0.0 {
-            self.solid(cx, r, fill);
+            self.rounded(cx, r, fill, self.control_radius);
         }
     }
 
@@ -1005,11 +1108,13 @@ impl ShellDraw {
         let c = &tok.controls;
         if bordered || !matches!(state, CtrlState::Normal) {
             self.control(cx, r, c, state);
-        } else if state == CtrlState::Selected {
-            self.solid(cx, r, c.fill(CtrlState::Selected));
+        }
+        let mut r = r;
+        if tok.bevel > 0.5 && matches!(state, CtrlState::Pressed | CtrlState::Selected) {
+            r.pos += dvec2(1.0, 1.0);
         }
         let fg = if state == CtrlState::Disabled {
-            super::darker(foreground, 2.0)
+            super::fade(foreground, 0.5)
         } else {
             foreground
         };
@@ -1076,27 +1181,28 @@ impl ShellDraw {
         let knob = (track_h * 0.72).round().max(6.0);
         let inset_px = ((track_h - knob) / 2.0).round().max(1.0);
         let track = rect(at.x, at.y, track_w, track_h);
-        let state = if checked {
-            CtrlState::Selected
+        let round = tok.control_radius > 0.0;
+        let state = if checked { CtrlState::Selected } else { CtrlState::Normal };
+        if round {
+            let fill = if checked { c.selected_color } else { alpha(foreground, 0.36) };
+            self.rounded(cx, track, fill, track_h as f32 * 0.5);
         } else {
-            CtrlState::Normal
-        };
-        self.control(cx, track, c, state);
+            self.control(cx, track, c, state);
+        }
         let knob_x = if checked {
             track.pos.x + track.size.x - knob - inset_px
         } else {
             track.pos.x + inset_px
         };
-        let knob_color = if checked {
+        let knob_color = if round {
+            if checked && tok.is_dark > 0.5 { tok.popups.background } else { super::rgb(255, 255, 255) }
+        } else if checked {
             c.selected_color
         } else {
             super::darker(foreground, 1.25)
         };
-        self.solid(
-            cx,
-            rect(knob_x, track.pos.y + inset_px, knob, knob),
-            knob_color,
-        );
+        let radius = if round { knob as f32 * 0.5 } else { 0.0 };
+        self.rounded(cx, rect(knob_x, track.pos.y + inset_px, knob, knob), knob_color, radius);
         track
     }
 
@@ -1124,27 +1230,26 @@ impl ShellDraw {
             r.size.x,
             track_h,
         );
-        self.solid(cx, track, alpha(foreground, c.selected_fill_alpha));
+        let round = tok.control_radius > 0.0;
+        let radius = if round { track_h as f32 * 0.5 } else { 0.0 };
+        let active = if round { c.selected_color } else { foreground };
+        self.rounded(cx, track, alpha(foreground, c.selected_fill_alpha), radius);
         let p = progress.clamp(0.0, 1.0);
-        self.solid(
-            cx,
-            rect(track.pos.x, track.pos.y, track.size.x * p, track.size.y),
-            foreground,
-        );
+        self.rounded(cx, rect(track.pos.x, track.pos.y, track.size.x * p, track.size.y), active, radius);
         let scale = if hot { 1.15 } else { 1.0 };
-        let ks = (knob * scale).round();
-        let kx = (track.pos.x + track.size.x * p - ks * 0.5)
-            .clamp(track.pos.x, track.pos.x + track.size.x - ks);
+        let ks = (knob * scale).round().min(track.size.x);
+        let kx = track.pos.x + (track.size.x * p - ks * 0.5).clamp(0.0, track.size.x - ks);
         let ky = r.pos.y + (r.size.y - ks) * 0.5;
-        self.bordered(
-            cx,
-            rect(kx, ky, ks, ks),
-            foreground,
-            background,
-            background,
-            0.0,
-            2.0,
-        );
+        let knob = rect(kx, ky, ks, ks);
+        if tok.bevel > 0.5 {
+            self.fill_box(cx, knob, tok.popups.background, 0.0, Edge::Button);
+        } else {
+            self.chrome.border_color = background;
+            self.chrome.border_color_end = background;
+            self.chrome.border_angle = 0.0;
+            self.chrome.border_width = 2.0;
+            self.draw_chrome(cx, knob, active, if round { ks as f32 * 0.5 } else { 0.0 }, Edge::Flat);
+        }
     }
 
     /// The VJ horizontal fader: rounded track, accent fill, inset cap.
@@ -1159,7 +1264,7 @@ impl ShellDraw {
     }
 
     /// `Ui/TextField.qml`: the control face plus the text (or the
-    /// placeholder at `darker(fg, 1.6)`) inset by `controlPaddingX` /
+    /// dimmed placeholder) inset by `controlPaddingX` /
     /// `inputPaddingY`, with a 1px caret when focused.
     #[allow(clippy::too_many_arguments)]
     pub fn text_field(
@@ -1180,7 +1285,7 @@ impl ShellDraw {
         } else {
             CtrlState::Normal
         };
-        self.control(cx, r, &tok.controls, state);
+        self.field(cx, r, &tok.controls, state);
         let inner = rect(
             r.pos.x + tok.spacing.control_padding_x,
             r.pos.y,
@@ -1194,7 +1299,7 @@ impl ShellDraw {
                 inner,
                 false,
                 px,
-                super::darker(foreground, 1.6),
+                super::fade(foreground, 0.8),
                 HAlign::Left,
                 placeholder,
             );
@@ -1216,21 +1321,21 @@ impl ShellDraw {
         }
     }
 
-    /// `Ui/PanelSectionHeader.qml`: bold caption in `darker(fg, 1.4)`.
+    /// `Ui/PanelSectionHeader.qml`: bold secondary caption.
     pub fn section_header(&mut self, cx: &mut Cx2d, r: Rect, tok: &ShellTokens, fg: Vec4f, s: &str) {
         self.label(
             cx,
             r,
             true,
             tok.font.caption,
-            super::darker(fg, 1.4),
+            super::fade(fg, 0.8),
             HAlign::Left,
             s,
         );
     }
 
     /// `Ui/PanelHero.qml`: the icon, a bold `title` line and an uppercase
-    /// `caption` meta line at `darker(fg, 1.4)`, with an optional trailing
+    /// secondary `caption` meta line, with an optional trailing
     /// control kept clear on the right.
     #[allow(clippy::too_many_arguments)]
     pub fn panel_hero(
@@ -1254,7 +1359,7 @@ impl ShellDraw {
         );
         let x = r.pos.x + icon_size + 14.0;
         let w = (r.size.x - (x - r.pos.x) - trailing_inset).max(0.0);
-        let dim = super::darker(fg, 1.4);
+        let dim = super::fade(fg, 0.8);
         let title_h = tok.font.title * 1.4;
         let meta_h = tok.font.caption * 1.4;
         let total = title_h + 2.0 + meta_h;

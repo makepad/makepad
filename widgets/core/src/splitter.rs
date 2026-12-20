@@ -4,6 +4,7 @@ use crate::{
     makepad_draw::*,
     makepad_micro_serde::*,
     widget::*,
+    widget_tree::{next_frame_branch, NextFrameBranch},
 };
 
 script_mod! {
@@ -582,6 +583,12 @@ pub struct Splitter {
     /// draw, because a host that wrote an ask wants to know what it got.
     #[live(false)]
     pub exact_floors: bool,
+    /// Whether the layout pass holds a host's align inside the floors, by
+    /// whichever arithmetic `exact_floors` picks. Off, a host may put the bar
+    /// past a floor (an animated close, a restored narrow pane) while a drag
+    /// and the keyboard still stop at the floors.
+    #[live(true)]
+    pub clamp_align_to_floors: bool,
     /// Points one arrow key press moves the bar. Nothing, which is the
     /// default, keeps the bar off the keyboard altogether: no focus stop,
     /// and a press does not take the focus from whatever had it. Anything
@@ -730,13 +737,20 @@ impl Widget for Splitter {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // A frame for some widgets alone goes down their branches only (`Cx::new_next_frame_for`).
+        let branch = next_frame_branch(cx, event, self.widget_uid());
+        if branch == NextFrameBranch::Skip {
+            return;
+        }
         if let Some(side) = self.solo {
-            self.pane(side).handle_event(cx, event, scope);
+            let pane = self.pane(side);
+            if branch.reaches(cx, pane) {
+                pane.handle_event(cx, event, scope);
+            }
             return;
         }
         if self.unclamp {
-            self.a.handle_event(cx, event, scope);
-            self.b.handle_event(cx, event, scope);
+            self.handle_panes(cx, event, scope, branch);
             return;
         }
         let uid = self.widget_uid();
@@ -928,8 +942,7 @@ impl Widget for Splitter {
             }
             _ => {}
         }
-        self.a.handle_event(cx, event, scope);
-        self.b.handle_event(cx, event, scope);
+        self.handle_panes(cx, event, scope, branch);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -1009,6 +1022,15 @@ impl Splitter {
         }
         self.area_a = Area::Empty;
         self.area_b = Area::Empty;
+    }
+
+    fn handle_panes(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope, branch: NextFrameBranch) {
+        if branch.reaches(cx, &self.a) {
+            self.a.handle_event(cx, event, scope);
+        }
+        if branch.reaches(cx, &self.b) {
+            self.b.handle_event(cx, event, scope);
+        }
     }
 
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk) {
@@ -1153,10 +1175,13 @@ impl Splitter {
         if self.unclamp {
             return asked.clamp(0.0, self.room().max(0.0));
         }
+        let floors = self.clamp_align_to_floors;
         if self.exact_floors {
-            self.law().resolve(asked, self.collapse)
+            let law = self.law();
+            let law = if floors { law } else { Law { min_a: 0.0, min_b: 0.0, ..law } };
+            law.resolve(asked, self.collapse)
         } else {
-            let (min_a, min_b) = self.axis_min_max();
+            let (min_a, min_b) = if floors { self.axis_min_max() } else { (0.0, 0.0) };
             resolve_split_position(asked, self.room(), min_a, min_b, self.collapse, self.size)
         }
     }
@@ -1868,6 +1893,34 @@ mod preset_tests {
             pane.rect = narrow;
             assert_eq!(plain.resolve(), 45.0);
             assert_eq!(pane.resolve(), 41.0, "half of the 82 the bar leaves");
+        });
+    }
+
+    /// With `clamp_align_to_floors` off, a host's align goes past the floors
+    /// under either arithmetic, and a drag or a key still stops at them.
+    #[test]
+    fn an_unclamped_align_passes_the_floors_and_a_hand_does_not() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let room = Rect { pos: dvec2(0.0, 0.0), size: dvec2(900.0, 300.0) };
+            for (name, clamped, limits) in [("Splitter", 50.0, (50.0, 850.0)), ("SplitPane", 80.0, (80.0, 812.0))] {
+                let mut splitter = built(vm, name);
+                assert!(splitter.clamp_align_to_floors, "{name}: on by default");
+                splitter.rect = room;
+                splitter.set_align(SplitterAlign::FromA(10.0));
+                assert_eq!(splitter.resolve(), clamped, "{name}: the floor holds the align");
+                splitter.unclamp = true;
+                splitter.position = splitter.resolve();
+                assert_eq!(splitter.position, 10.0, "{name}: a closing pane can pass the floor");
+                assert!(splitter.active_bar_size() < splitter.size);
+                splitter.unclamp = false;
+                assert_eq!(splitter.resolve(), clamped, "{name}: closing did not change the floor policy");
+                splitter.clamp_align_to_floors = false;
+                assert_eq!(splitter.resolve(), 10.0, "{name}: the host's align passes the floor");
+                assert_eq!(splitter.limits(), limits, "{name}: a hand still stops at the floors");
+                assert_eq!(splitter.clamp(10.0), clamped, "{name}: and so does a drag");
+            }
         });
     }
 }

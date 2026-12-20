@@ -62,7 +62,7 @@
     "title": "Amp",
     "package": "makepad-app-amp",
     "binary": "makepad-app-amp",
-    "workspace": "makepad/apps/amp",
+    "workspace": "makepad/apps/apps/amp",
     "android": true,
     "features": [],
     "menu": "other"
@@ -72,7 +72,7 @@
     "title": "Flow",
     "package": "makepad-app-flow",
     "binary": "makepad-app-flow",
-    "workspace": "makepad/apps/flow",
+    "workspace": "makepad/apps/apps/flow",
     "features": [],
     "menu": "other"
   },
@@ -91,8 +91,17 @@
     "title": "Code",
     "package": "makepad-app-code",
     "binary": "makepad-app-code",
-    "workspace": "makepad/apps/code",
+    "workspace": "makepad/apps/apps/code",
     "android": true,
+    "features": [],
+    "menu": "other"
+  },
+  {
+    "id": "desklink",
+    "title": "Desk Link",
+    "package": "makepad-app-desklink",
+    "binary": "makepad-app-desklink",
+    "workspace": "makepad/apps/apps/desklink",
     "features": [],
     "menu": "other"
   },
@@ -118,14 +127,21 @@
     "package": "makepad-app-browser",
     "binary": "makepad-app-browser",
     "workspace": "makepad/apps/browser",
-    "features": []
+    "o3_expected_fns": 621000,
+    "features": [
+      "web-3d",
+      "audio",
+      "rtc",
+      "jit"
+    ],
+    "menu": "other"
   },
   {
     "id": "calculator",
     "title": "Calculator",
     "package": "makepad-app-calculator",
     "binary": "makepad-app-calculator",
-    "workspace": "makepad/apps/calculator",
+    "workspace": "makepad/apps/apps/calculator",
     "android": true,
     "features": [
       "standalone"
@@ -137,7 +153,7 @@
     "title": "Calendar",
     "package": "makepad-app-calendar",
     "binary": "makepad-app-calendar",
-    "workspace": "makepad/apps/calendar",
+    "workspace": "makepad/apps/apps/calendar",
     "android": true,
     "features": [
       "standalone"
@@ -149,7 +165,7 @@
     "title": "Camera",
     "package": "makepad-app-camera",
     "binary": "makepad-app-camera",
-    "workspace": "makepad/apps/camera",
+    "workspace": "makepad/apps/apps/camera",
     "android": true,
     "features": [],
     "menu": "other"
@@ -159,7 +175,7 @@
     "title": "Party",
     "package": "makepad-app-party",
     "binary": "makepad-app-party",
-    "workspace": "makepad/apps/party",
+    "workspace": "makepad/apps/apps/party",
     "android": true,
     "features": [],
     "menu": "other"
@@ -169,7 +185,7 @@
     "title": "Clock",
     "package": "makepad-app-clock",
     "binary": "makepad-app-clock",
-    "workspace": "makepad/apps/clock",
+    "workspace": "makepad/apps/apps/clock",
     "android": true,
     "features": [
       "standalone"
@@ -187,21 +203,12 @@
     "menu": "other"
   },
   {
-    "id": "fabric",
-    "title": "Fabric",
-    "package": "makepad-app-fabric",
-    "binary": "makepad-app-fabric",
-    "workspace": "makepad/apps/fabric",
-    "android": true,
-    "features": [],
-    "menu": "other"
-  },
-  {
     "id": "files",
     "title": "Files",
     "package": "makepad-app-files",
     "binary": "makepad-app-files",
-    "workspace": "makepad/apps/files",
+    "workspace": "makepad/apps/apps/files",
+    "o3_expected_fns": 188000,
     "android": true,
     "features": [
       "standalone"
@@ -213,7 +220,7 @@
     "title": "Finance",
     "package": "makepad-app-finance",
     "binary": "makepad-app-finance",
-    "workspace": "makepad/apps/finance",
+    "workspace": "makepad/apps/apps/finance",
     "android": true,
     "features": [
       "standalone"
@@ -225,7 +232,7 @@
     "title": "Image",
     "package": "makepad-app-image",
     "binary": "makepad-app-image",
-    "workspace": "makepad/apps/image",
+    "workspace": "makepad/apps/apps/image",
     "android": true,
     "features": [],
     "menu": "other"
@@ -235,7 +242,8 @@
     "title": "Mail",
     "package": "makepad-app-mail",
     "binary": "makepad-app-mail",
-    "workspace": "makepad/apps/mail",
+    "workspace": "makepad/apps/apps/mail",
+    "o3_expected_fns": 517000,
     "android": true,
     "features": [
       "standalone"
@@ -247,7 +255,7 @@
     "title": "Mixer",
     "package": "makepad-app-mixer",
     "binary": "makepad-app-mixer",
-    "workspace": "makepad/apps/mixer",
+    "workspace": "makepad/apps/apps/mixer",
     "android": true,
     "features": [],
     "menu": "other"
@@ -257,7 +265,7 @@
     "title": "Notes",
     "package": "makepad-app-notes",
     "binary": "makepad-app-notes",
-    "workspace": "makepad/apps/notes",
+    "workspace": "makepad/apps/apps/notes",
     "android": true,
     "features": [
       "standalone"
@@ -269,7 +277,7 @@
     "title": "PDF",
     "package": "makepad-app-pdf",
     "binary": "makepad-app-pdf",
-    "workspace": "makepad/apps/pdf",
+    "workspace": "makepad/apps/apps/pdf",
     "android": true,
     "features": []
   },
@@ -278,7 +286,7 @@
     "title": "Photos",
     "package": "makepad-app-photos",
     "binary": "makepad-app-photos",
-    "workspace": "makepad/apps/photos",
+    "workspace": "makepad/apps/apps/photos",
     "android": true,
     "features": [
       "standalone"
@@ -290,7 +298,7 @@
     "title": "Reminders",
     "package": "makepad-app-reminders",
     "binary": "makepad-app-reminders",
-    "workspace": "makepad/apps/reminders",
+    "workspace": "makepad/apps/apps/reminders",
     "android": true,
     "features": [
       "standalone"
@@ -302,15 +310,16 @@
     "title": "Robot",
     "package": "makepad-app-robot",
     "binary": "makepad-app-robot",
-    "workspace": "makepad/apps/robot",
-    "features": []
+    "workspace": "makepad/apps/apps/robot",
+    "features": [],
+    "menu": "other"
   },
   {
     "id": "route",
     "title": "Route",
     "package": "makepad-app-route",
     "binary": "makepad-app-route",
-    "workspace": "makepad/apps/route",
+    "workspace": "makepad/apps/apps/route",
     "android": true,
     "features": [
       "standalone",
@@ -323,7 +332,7 @@
     "title": "Score",
     "package": "makepad-app-score",
     "binary": "makepad-app-score",
-    "workspace": "makepad/apps/score",
+    "workspace": "makepad/apps/apps/score",
     "android": true,
     "features": [],
     "menu": "other"
@@ -333,7 +342,7 @@
     "title": "Sheets",
     "package": "makepad-app-sheets",
     "binary": "makepad-app-sheets",
-    "workspace": "makepad/apps/sheets",
+    "workspace": "makepad/apps/apps/sheets",
     "android": true,
     "features": [
       "standalone"
@@ -354,7 +363,7 @@
     "title": "Task",
     "package": "makepad-app-task",
     "binary": "makepad-app-task",
-    "workspace": "makepad/apps/task",
+    "workspace": "makepad/apps/apps/task",
     "android": true,
     "features": [],
     "menu": "other"
@@ -364,7 +373,8 @@
     "title": "Terminal",
     "package": "makepad-app-terminal",
     "binary": "makepad-app-terminal",
-    "workspace": "makepad/apps/terminal",
+    "workspace": "makepad/apps/apps/terminal",
+    "o3_expected_fns": 165000,
     "android": true,
     "features": [],
     "menu": "other"
@@ -374,7 +384,7 @@
     "title": "Video",
     "package": "makepad-app-video",
     "binary": "makepad-app-video",
-    "workspace": "makepad/apps/video",
+    "workspace": "makepad/apps/apps/video",
     "android": true,
     "features": []
   },
@@ -383,7 +393,7 @@
     "title": "Looper",
     "package": "makepad-app-looper",
     "binary": "makepad-app-looper",
-    "workspace": "makepad/apps/looper",
+    "workspace": "makepad/apps/apps/looper",
     "features": []
   },
   {
@@ -391,7 +401,7 @@
     "title": "Translator",
     "package": "makepad-app-translator",
     "binary": "makepad-app-translator",
-    "workspace": "makepad/apps/translator",
+    "workspace": "makepad/apps/apps/translator",
     "android": true,
     "features": [],
     "menu": "other"
@@ -401,7 +411,7 @@
     "title": "Weather",
     "package": "makepad-app-weather",
     "binary": "makepad-app-weather",
-    "workspace": "makepad/apps/weather",
+    "workspace": "makepad/apps/apps/weather",
     "android": true,
     "features": [
       "standalone"
@@ -422,16 +432,24 @@
     "title": "Window Manager (all apps)",
     "package": "makepad-app-wm-all",
     "binary": "makepad-app-wm-all",
-    "workspace": "makepad/apps/wm-all",
+    "workspace": "makepad/apps/apps/wm-all",
     "features": []
   },
   {
+    "id": "makepados-installer",
+    "title": "MakepadOS Installer",
+    "package": "makepad-app-makepados-installer",
+    "binary": "makepad-app-makepados-installer",
+    "workspace": "makepad/apps/makepados_installer",
+    "features": [],
+    "menu": "other"
+  },
+  {
     "id": "arch-installer",
-    "title": "Install Makepad",
+    "title": "Install Makepad (Arch USB)",
     "package": "makepad-arch-installer",
     "binary": "makepad-arch-installer",
     "workspace": "makepad/tools/arch_installer",
-    "features": [],
-    "menu": "other"
+    "features": []
   }
 ]

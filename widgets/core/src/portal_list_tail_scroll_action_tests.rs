@@ -330,3 +330,46 @@
             assert!(!list.scrolled(&rows.draw(&mut cx)) && !list.is_at_end());
         });
     }
+
+    #[test]
+    fn distance_to_end_counts_the_list_left_below_the_viewport() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let mut rows = TailRows::new(&mut cx, vec![40.0; 10], false, false, false);
+            let list = rows.root.portal_list(&cx, ids!(list));
+            assert_eq!(list.distance_to_end(), None, "nothing to measure before the first draw");
+            rows.draw(&mut cx);
+            assert_eq!(list.distance_to_end(), Some(400.0 - PANE.y));
+            list.set_first_id_and_scroll(5, -10.0);
+            rows.draw(&mut cx);
+            assert_eq!(list.distance_to_end(), Some(400.0 - 210.0 - PANE.y));
+            list.scroll_to_end(&mut cx);
+            rows.draw(&mut cx);
+            assert!(list.is_at_end());
+            assert_eq!(list.distance_to_end(), Some(0.0));
+        });
+    }
+
+    /// The move that takes a touch drag scrolls by all the travel since the press, or,
+    /// when the list does not catch up, by that move's own step.
+    #[test]
+    fn a_drag_catches_up_with_the_finger_unless_turned_off() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            for (uid, catches_up) in [(1, true), (2, false)] {
+                let mut rows = TailRows::new(&mut cx, vec![40.0; 10], false, false, false);
+                let list = rows.root.portal_list(&cx, ids!(list));
+                list.borrow_mut().unwrap().drag_catches_up = catches_up;
+                rows.draw(&mut cx);
+                let press = dvec2(150.0, 100.0);
+                let time = uid as f64;
+                rows.touch(&mut cx, uid, TouchState::Start, press, time);
+                rows.touch(&mut cx, uid, TouchState::Move, press - dvec2(0.0, 3.0), time + 0.016);
+                assert_eq!(list.borrow().unwrap().first_scroll, 0.0, "a step under the threshold scrolls nothing");
+                rows.touch(&mut cx, uid, TouchState::Move, press - dvec2(0.0, 20.0), time + 0.032);
+                let scrolled = -list.borrow().unwrap().first_scroll;
+                assert_eq!(scrolled, if catches_up { 20.0 } else { 17.0 }, "catches up: {catches_up}");
+                rows.touch(&mut cx, uid, TouchState::Stop, press - dvec2(0.0, 20.0), time + 0.2);
+            }
+        });
+    }

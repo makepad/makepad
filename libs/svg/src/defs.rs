@@ -103,3 +103,17 @@ pub struct SvgDefs {
     pub patterns: HashMap<String, SvgPattern>,
     pub nodes_by_id: HashMap<String, SvgDefNode>,
 }
+
+impl SvgDefs {
+    /// True when no reusable SVG resources (`<defs>` entries or named nodes) were defined.
+    pub fn is_empty(&self) -> bool {
+        self.gradients.is_empty()
+            && self.symbols.is_empty()
+            && self.filters.is_empty()
+            && self.filter_defs.is_empty()
+            && self.clip_paths.is_empty()
+            && self.masks.is_empty()
+            && self.patterns.is_empty()
+            && self.nodes_by_id.is_empty()
+    }
+}

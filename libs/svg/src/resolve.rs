@@ -101,7 +101,10 @@ pub fn instantiate_use(
     if !budget.push_ref(href) {
         return None;
     }
-    let result = instantiate_use_inner(doc, href, host_style, basis, budget);
+    let mut result = instantiate_use_inner(doc, href, host_style, basis, budget);
+    if let (Some(nodes), Some(time)) = (&mut result, doc.sample_time) {
+        crate::animate::sample_nodes(nodes, time);
+    }
     budget.pop_ref();
     result
 }

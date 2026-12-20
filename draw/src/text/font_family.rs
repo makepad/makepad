@@ -51,6 +51,10 @@ pub struct FontFamily {
     fonts: Rc<[Rc<Font>]>,
     features: Rc<Vec<(u32, u32)>>,
     diagnostics: Rc<FontDiagnostics>,
+    /// How many of the last `fonts` are lazy bundled faces the OS faces go before.
+    bundled: usize,
+    /// Whether its first face is heavy: false while it has none ([`Self::is_bold`]).
+    bold: bool,
 }
 
 impl FontFamily {
@@ -59,10 +63,14 @@ impl FontFamily {
         shaper: Rc<RefCell<Shaper>>,
         fonts: Rc<[Rc<Font>]>,
         diagnostics: FontDiagnostics,
+        bundled: usize,
+        bold: bool,
     ) -> Self {
         Self {
             id,
             shaper,
+            bundled: bundled.min(fonts.len()),
+            bold,
             fonts,
             features: Rc::new(Vec::new()),
             diagnostics: Rc::new(diagnostics),
@@ -106,6 +114,19 @@ impl FontFamily {
 
     pub fn diagnostics(&self) -> &FontDiagnostics {
         &self.diagnostics
+    }
+
+    /// The lazy bundled CJK and emoji faces the OS faces go before (a `System` font set,
+    /// [`super::loader::FontFamilyDefinition::after_system_fallbacks`]): the last of
+    /// [`Self::fonts`]. Empty under other sets.
+    pub fn bundled_fonts(&self) -> &[Rc<Font>] {
+        &self.fonts[self.fonts.len() - self.bundled..]
+    }
+
+    /// Whether the family's own first face is heavy, so its OS faces are looked up heavy and
+    /// the heavy ones go first. False while it has no face of its own.
+    pub fn is_bold(&self) -> bool {
+        self.bold
     }
 }
 

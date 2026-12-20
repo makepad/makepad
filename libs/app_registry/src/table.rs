@@ -15,8 +15,9 @@ use crate::{AppEntry, LaunchPolicy};
 use makepad_strict_json::Value;
 use std::sync::OnceLock;
 
-const FIELDS: [&str; 12] = [
+const FIELDS: [&str; 13] = [
     "id", "label", "package", "dir", "bin", "manifest", "args", "policy", "menu_visible", "wm_launchable", "features", "mobile",
+    "o3_expected_fns",
 ];
 
 const APPS_JSON: &str = include_str!("../apps.json");
@@ -121,6 +122,11 @@ fn parse(json: &str, source: &str, shared: Option<&[AppEntry]>) -> Result<Vec<Ap
         if mobile && !wm_launchable {
             return Err(format!("{source} {id}: a mobile app must be launchable by the WM"));
         }
+        // Optional: a row without it has no estimate.
+        let o3_expected_fns = match row.get("o3_expected_fns") {
+            None | Some(Value::Null) => None,
+            Some(count) => Some(count.as_u64().filter(|n| *n > 0).ok_or_else(|| format!("{source} {id}: \"o3_expected_fns\" must be a positive count"))?),
+        };
         let bin = text("bin")?;
         // A local row may name the binary of another local row (the same app, run two ways).
         let others = if local { shared } else { entries.as_slice() };
@@ -141,6 +147,7 @@ fn parse(json: &str, source: &str, shared: Option<&[AppEntry]>) -> Result<Vec<Ap
             features: list("features")?,
             mobile,
             local,
+            o3_expected_fns,
         });
     }
     Ok(entries)
@@ -172,5 +179,19 @@ mod tests {
         assert!(parse(&format!("[{}, {}]", row("a", "same", true), row("b", "same", true)), "shared", None).unwrap_err().contains("already another app's"));
         assert!(parse("[{\"id\": \"x\"}]", "local", Some(&shared)).is_err());
         assert!(parse("not json", "local", Some(&shared)).is_err());
+    }
+
+    /// A row may carry a measured O3 count, a positive integer; without one it has no estimate.
+    #[test]
+    fn an_o3_estimate_is_optional_and_a_positive_count() {
+        let with = |count: &str| format!("[{}]", row("one", "one-bin", true).replace("\"mobile\": false}", &format!("\"mobile\": false, \"o3_expected_fns\": {count}}}")));
+        let estimate = |json: &str| parse(json, "shared", None).map(|rows| rows[0].o3_expected_fns);
+        assert_eq!(estimate(&format!("[{}]", row("one", "one-bin", true))), Ok(None));
+        assert_eq!(estimate(&with("null")), Ok(None));
+        assert_eq!(estimate(&with("517000")), Ok(Some(517000)));
+        for bad in ["0", "-1", "1.5", "\"517000\""] {
+            assert!(estimate(&with(bad)).unwrap_err().contains("o3_expected_fns"), "{bad}");
+        }
+        assert_eq!(crate::find("mail").and_then(|e| e.o3_expected_fns), Some(517000));
     }
 }

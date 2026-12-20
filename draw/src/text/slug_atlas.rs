@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn builds_slug_glyphs_for_uizoo_demo_letters() {
         let font = load_test_font();
-        let face = rustybuzz::ttf_parser::Face::parse(font.data().as_slice(), 0)
+        let face = ttf_parser::Face::parse(font.data().as_slice(), 0)
             .expect("font face should parse");
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut atlas = SlugAtlas::new(&mut cx);
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn uizoo_demo_letters_produce_nonzero_slug_coverage() {
         let font = load_test_font();
-        let face = rustybuzz::ttf_parser::Face::parse(font.data().as_slice(), 0)
+        let face = ttf_parser::Face::parse(font.data().as_slice(), 0)
             .expect("font face should parse");
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut atlas = SlugAtlas::new(&mut cx);

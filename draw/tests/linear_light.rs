@@ -136,7 +136,10 @@ fn a_linear_light_pass_decodes_each_draw_as_it_blends() {
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().unwrap();
-            let ready = s.draws.iter().chain([&s.show]).all(|d| d.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true)));
+            let ready = s.draws.iter_mut().chain([&mut s.show]).all(|d| {
+                d.draw_vars.ensure_compiled(cx);
+                d.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true))
+            });
             let mut draw = CxDraw::new(cx, event);
             let mut cx = Cx2d::new(&mut draw);
             cx.begin_pass(&s.window_pass, None);

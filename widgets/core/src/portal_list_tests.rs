@@ -611,6 +611,60 @@
         }
     }
 
+    /// The list alone as the root a bare `Cx` hands every event to.
+    #[derive(Default)]
+    struct MountedList(WidgetRef);
+
+    /// A mouse move that passes the list by hands no item anything, while a press another
+    /// widget took holds the button too. The move that leaves still goes in (the hovered
+    /// row's hover-out), and a drag that began over the list keeps its moves outside it.
+    #[test]
+    fn a_move_that_passes_the_list_by_reaches_no_item_unless_a_drag_left_it() {
+        use crate::makepad_platform::studio::{RemoteMouseDown, RemoteMouseMove, RemoteMouseUp, StudioToApp};
+        // Through the platform loop: its held button and hover cycle around each event.
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            let list = cx.global::<MountedList>().0.clone();
+            list.handle_event(cx, event, &mut Scope::empty());
+        }));
+        cx.with_vm(crate::script_mod);
+        let rows = ButtonRows::new(&mut cx);
+        let list = rows.list(&cx);
+        // A drag across the rows would scroll a list that drags to scroll.
+        list.borrow_mut().unwrap().drag_scrolling = false;
+        cx.global::<MountedList>().0 = (*list).clone();
+        let row = list.get_item(0).expect("row drawn").1;
+        let on_row = row.area().clipped_rect(&cx).center();
+        let (outside, far) = (dvec2(PANE.x + 40.0, on_row.y), dvec2(PANE.x + 80.0, on_row.y));
+        let hovered = |cx: &Cx| row.borrow::<crate::button::Button>().unwrap().animator_in_state(cx, ids!(hover.on));
+        // One mouse message through the loop; answers whether the list handed it to any item.
+        let send = |cx: &mut Cx, msg: StudioToApp| {
+            list.borrow_mut().unwrap().event_item_ids.clear();
+            cx.dispatch_studio_msg(msg, WindowId(1, 1), DVec2::default());
+            !list.borrow().unwrap().event_item_ids.is_empty()
+        };
+        let to = |at: DVec2, time: f64| StudioToApp::MouseMove(RemoteMouseMove { x: at.x, y: at.y, time, ..Default::default() });
+        let bits = MouseButton::PRIMARY.bits();
+        let down = |at: DVec2, time: f64| StudioToApp::MouseDown(RemoteMouseDown { x: at.x, y: at.y, time, button_raw_bits: bits, ..Default::default() });
+        let up = |at: DVec2, time: f64| StudioToApp::MouseUp(RemoteMouseUp { x: at.x, y: at.y, time, button_raw_bits: bits, ..Default::default() });
+
+        assert!(send(&mut cx, to(on_row, 1.0)) && hovered(&cx), "the row under the pointer is not hovered");
+        assert!(send(&mut cx, to(outside, 2.0)), "the move that leaves the list must reach its items");
+        assert!(!hovered(&cx), "the row the pointer left is still hovered");
+        assert!(!send(&mut cx, to(far, 3.0)), "a move that passes the list by reached its items");
+
+        // Another panel's control takes the press and drags across that panel.
+        send(&mut cx, down(outside, 4.0));
+        assert!(!send(&mut cx, to(far, 4.1)), "another widget's drag reached the list's items");
+        send(&mut cx, up(far, 4.2));
+
+        // A press on a row, dragged out of the list.
+        send(&mut cx, to(on_row, 5.0));
+        send(&mut cx, down(on_row, 5.1));
+        assert!(send(&mut cx, to(outside, 5.2)) && send(&mut cx, to(far, 5.3)), "a drag out of the list lost its moves");
+        send(&mut cx, up(far, 5.4));
+        assert!(!send(&mut cx, to(outside, 6.0)), "after the release a move outside reached the items again");
+    }
+
     #[test]
     fn a_full_row_button_lets_a_right_click_raise_the_lists_context_menu() {
         use crate::button::ButtonWidgetRefExt;

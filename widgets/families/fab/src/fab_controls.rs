@@ -845,8 +845,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
                     border_radius: 0.0
                     // The field has no ground of its own: the well around it
                     // is this FabSearch View's `draw_bg`, drawn in the fab
-                    // palette. Written out because `windows-2000` and
-                    // `nextstep` REPLACE `mod.widgets.TextInput.draw_bg.pixel`
+                    // palette. Written out because `windows-2000` replaces
+                    // `mod.widgets.TextInput.draw_bg.pixel`
                     // outright with a hard-coded opaque white Win95 field,
                     // which ignores every colour declared above and would
                     // paint a white slab over the well -- leaving the
@@ -9435,9 +9435,9 @@ mod fab_diagonal_label_draw {
         first
             .borrow_mut::<FabDiagonalLabel>()
             .unwrap()
-            .set_text(&mut cx, "NeXTSTEP");
+            .set_text(&mut cx, "Omarchy");
         assert!(cx.new_draw_event.will_redraw(), "a new name asked for no frame");
-        assert_eq!(first.borrow::<FabDiagonalLabel>().unwrap().text(), "NeXTSTEP");
+        assert_eq!(first.borrow::<FabDiagonalLabel>().unwrap().text(), "Omarchy");
 
         // ...and the next frame draws it, shorter than what it replaced.
         target.draw(&mut cx, &root);

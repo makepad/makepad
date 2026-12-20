@@ -13,16 +13,15 @@ mod.theme.color_terminal_bg = #000000
 mod.theme.color_terminal_text = #c0c0c0
 mod.theme.color_fg_app = #d4d0c8
 mod.theme.color_bg_container = #d4d0c8
-mod.theme.color_focus = #000080
+mod.theme.color_focus = #0a246a
 // The ground behind a code chip, a quote and a table heading, which carry
 // ORDINARY text. It is not the selection colour, though the name invites
 // it: set to that, plain text sat on it at 1.3:1. White is what this style
 // draws its own content wells in.
 mod.theme.color_bg_highlight = #ffffff
-mod.theme.color_bg_highlight_inline = #000080
-mod.theme.color_ctrl_selected = #000080
-mod.theme.color_ctrl_active = #000080
-mod.theme.color_outset_active = #000080
+mod.theme.color_bg_highlight_inline = #0a246a
+mod.theme.color_ctrl_selected = #0a246a
+mod.theme.color_ctrl_active = #0a246a
 mod.theme.color_cursor = #000000
 mod.theme.color_text_cursor = #000000
 mod.theme.color_text = #000000
@@ -88,7 +87,7 @@ mod.theme.color_bevel_outset_2_focus = #808080
 mod.theme.color_inset_active = #ffffff
 mod.theme.color_inset_1_active = #ffffff
 mod.theme.color_inset_2_active = #ffffff
-mod.theme.color_outset_active = #d4d0c8
+mod.theme.color_outset_active = #0a246a
 mod.theme.color_outset_1_active = #d4d0c8
 mod.theme.color_outset_2_active = #d4d0c8
 mod.theme.color_bevel_inset_1_active = #808080

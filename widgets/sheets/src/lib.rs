@@ -133,7 +133,7 @@ mod tests {
 
         register();
         let themes = BlendTheme::all();
-        assert!(themes.len() >= 3 + 12 + SHEETS.len(), "the resolver must see the bases, core sheets and extra sheets");
+        assert_eq!(themes.len(), Scheme::ALL.len() + desktop_style::catalogue().len(), "the resolver must see the bases, core sheets and extra sheets");
         let mut resolver = ThemeResolver::new(themes.clone());
         while resolver.step() {}
         assert!(resolver.errors().is_empty(), "scratch VM reported sheet errors: {:?}", resolver.errors());

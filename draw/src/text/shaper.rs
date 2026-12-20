@@ -1,14 +1,13 @@
 use {
     super::{
-        font::{Font, FontId, GlyphId},
+        font::{is_colour_emoji, Font, FontId, GlyphId},
         font_family::FontDiagnostics,
         slice::SliceExt,
         substr::Substr,
     },
     crate::makepad_platform::font_policy::needs_emoji_presentation,
     fxhash::FxHashMap,
-    rustybuzz,
-    rustybuzz::UnicodeBuffer,
+    harfrust::UnicodeBuffer,
     std::{
         collections::{BTreeMap, HashSet},
         hash::{Hash, Hasher},
@@ -107,14 +106,14 @@ pub struct Shaper {
     web_fallback: Rc<RefCell<WebFallbackTable>>,
     reusable_glyphs: Vec<Vec<ShapedGlyph>>,
     reusable_unicode_buffer: UnicodeBuffer,
-    // One-slot cache for the converted rustybuzz feature list. `shape_step`
+    // One-slot cache for the converted harfrust feature list. `shape_step`
     // is called on every shaping path and would otherwise rebuild a
-    // `Vec<rustybuzz::Feature>` on each call. We key the cache on the
+    // `Vec<harfrust::Feature>` on each call. We key the cache on the
     // feature-pair slice contents (not on pointer identity — see note in
     // `shape_step`), which is cheap because `features` is almost always
     // empty in practice and rarely changes across calls when it isn't.
     cached_features_source: Vec<(u32, u32)>,
-    cached_rb_features: Vec<rustybuzz::Feature>,
+    cached_features: Vec<harfrust::Feature>,
     cache_size: usize,
     cache_tick: u64,
     cached_results: FxHashMap<ShapeParams, CachedShape>,
@@ -154,7 +153,7 @@ impl Shaper {
             reusable_glyphs: Vec::new(),
             reusable_unicode_buffer: UnicodeBuffer::new(),
             cached_features_source: Vec::new(),
-            cached_rb_features: Vec::new(),
+            cached_features: Vec::new(),
             cache_size: settings.cache_size,
             cache_tick: 0,
             cached_results: FxHashMap::with_capacity_and_hasher(
@@ -398,9 +397,7 @@ impl Shaper {
                     // Check the shaped glyphs: a flag or keycap may only have a colour
                     // bitmap after substitution. This reads the strike, without decoding it.
                     self.shape_step(text, font, features, direction, start, end, &mut trial);
-                    if trial.iter().all(|g| g.id != 0) && trial.iter().any(|g| {
-                        font.with_glyph_raster_image(g.id, u16::MAX as f32, |_| ()).is_some()
-                    }) {
+                    if font.with_ttf_parser_face(|face| is_colour_emoji(face, cluster, trial.iter().map(|g| g.id))) {
                         break;
                     }
                     trial.clear();
@@ -617,8 +614,8 @@ impl Shaper {
     ) {
         let mut unicode_buffer = mem::take(&mut self.reusable_unicode_buffer);
         match direction {
-            Direction::Ltr => unicode_buffer.set_direction(rustybuzz::Direction::LeftToRight),
-            Direction::Rtl => unicode_buffer.set_direction(rustybuzz::Direction::RightToLeft),
+            Direction::Ltr => unicode_buffer.set_direction(harfrust::Direction::LeftToRight),
+            Direction::Rtl => unicode_buffer.set_direction(harfrust::Direction::RightToLeft),
         }
         for (index, grapheme) in text[start..end].grapheme_indices(true) {
             let cluster = start + index;
@@ -626,7 +623,7 @@ impl Shaper {
                 unicode_buffer.add(char, cluster as u32);
             }
         }
-        // Convert the caller's `(tag, value)` feature pairs into rustybuzz's
+        // Convert the caller's `(tag, value)` feature pairs into harfrust's
         // `Feature` type, reusing the previous conversion when the feature
         // set hasn't changed. We compare contents rather than pointers: a
         // pointer-based cache would be unsound if the caller's `Rc<Vec<_>>`
@@ -637,17 +634,12 @@ impl Shaper {
         if features != self.cached_features_source.as_slice() {
             self.cached_features_source.clear();
             self.cached_features_source.extend_from_slice(features);
-            self.cached_rb_features.clear();
-            self.cached_rb_features
-                .extend(features.iter().map(|&(tag, value)| {
-                    rustybuzz::Feature::new(
-                        rustybuzz::ttf_parser::Tag::from_bytes(&tag.to_be_bytes()),
-                        value,
-                        ..,
-                    )
-                }));
+            self.cached_features.clear();
+            self.cached_features.extend(
+                features.iter().map(|&(tag, value)| harfrust::Feature::new(harfrust::Tag::from_u32(tag), value, ..)),
+            );
         }
-        let glyph_buffer = font.shape(&self.cached_rb_features, unicode_buffer);
+        let glyph_buffer = font.shape(&self.cached_features, unicode_buffer);
         let units_per_em = font.units_per_em();
         // HarfBuzz keeps a script in its own direction, even under an override like LRO before
         // Hebrew, so the order of the clusters it returns tells us which way the glyphs go.

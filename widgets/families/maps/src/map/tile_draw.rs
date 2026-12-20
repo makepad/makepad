@@ -469,7 +469,7 @@ pub(crate) struct TileDrawCtx<'a> {
     pub draw_shadow: &'a mut DrawMapShadow,
     pub draw_shadow_disc: &'a mut DrawMapShadowDisc,
     pub icon_mesh_geometries: &'a mut HashMap<u16, Geometry>,
-    pub slots: [MapUniformSlots; TILE_DRAWER_COUNT],
+    pub slots: &'a mut [Option<MapUniformSlots>; TILE_DRAWER_COUNT],
 }
 
 impl<'a> TileDrawCtx<'a> {
@@ -488,32 +488,14 @@ impl<'a> TileDrawCtx<'a> {
         }
     }
 
-    /// Uniform slot tables for every drawer, resolved once per frame.
-    pub(crate) fn resolve_slots(
-        cx: &Cx,
-        draw_map: &DrawMapVector,
-        draw_fill: &DrawMapFill,
-        draw_road: &DrawMapRoad,
-        draw_face: &DrawMapFace,
-        draw_roof: &DrawMapRoof,
-        draw_icon: &DrawMapIcon,
-        draw_prop: &DrawMapProp,
-        draw_wall: &DrawMapWall,
-        draw_shadow: &DrawMapShadow,
-        draw_shadow_disc: &DrawMapShadowDisc,
-    ) -> [MapUniformSlots; TILE_DRAWER_COUNT] {
-        [
-            MapUniformSlots::resolve(cx, &draw_map.draw_super.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_fill.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_road.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_face.road.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_roof.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_icon.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_prop.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_wall.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_shadow.draw_vars),
-            MapUniformSlots::resolve(cx, &draw_shadow_disc.draw_vars),
-        ]
+    /// Resolve once per frame, only for drawers that have work.
+    fn uniform_slots(&mut self, cx: &mut Cx, drawer: TileDrawer) -> MapUniformSlots {
+        if let Some(slots) = self.slots[drawer.index()] {
+            return slots;
+        }
+        let slots = MapUniformSlots::resolve(cx, self.draw_vars(drawer));
+        self.slots[drawer.index()] = Some(slots);
+        slots
     }
 
     fn shader_mask(&mut self) -> u16 {
@@ -531,7 +513,7 @@ impl<'a> TileDrawCtx<'a> {
         ];
         let mut mask = 0u16;
         for drawer in drawers {
-            if self.draw_vars(drawer).draw_shader_id.is_some() {
+            if self.draw_vars(drawer).can_instance() {
                 mask |= 1 << drawer.index();
             }
         }
@@ -616,7 +598,7 @@ impl<'a> TileDrawCtx<'a> {
                 spec.height,
                 spec.shadow_cast,
             );
-            let slots = self.slots[spec.drawer.index()];
+            let slots = self.uniform_slots(cx, spec.drawer);
             let draw_vars = self.draw_vars(spec.drawer);
             stamp_map_uniforms(draw_vars, &slots, &uniforms, &env);
             draw_vars.update_uniforms_on_area(cx, spec.area);
@@ -664,7 +646,7 @@ impl<'a> TileDrawCtx<'a> {
         let frame = self.frame;
         let env = frame.env(phase);
         let uniforms = call_uniforms(frame, phase, view, fade, width, height, shadow_cast);
-        let slots = self.slots[drawer.index()];
+        let slots = self.uniform_slots(cx, drawer);
         let depth = rec.depth();
         let area = match drawer {
             TileDrawer::Vector => {
@@ -741,6 +723,9 @@ impl<'a> TileDrawCtx<'a> {
         height: HeightSource,
         shadow_cast: f32,
     ) {
+        if records.is_empty() {
+            return;
+        }
         let Some(template) = template else {
             return;
         };
@@ -749,7 +734,7 @@ impl<'a> TileDrawCtx<'a> {
         let (fade, width) = (FadeSource::Alpha, WidthSource::Resident);
         let fade = if phase == TilePhase::Shadow { FadeSource::Full } else { fade };
         let uniforms = call_uniforms(frame, phase, view, fade, width, height, shadow_cast);
-        let slots = self.slots[TileDrawer::Prop.index()];
+        let slots = self.uniform_slots(cx, TileDrawer::Prop);
         let area = self.draw_prop.draw_instances(
             cx,
             template.geometry_id(),
@@ -774,10 +759,13 @@ impl<'a> TileDrawCtx<'a> {
         width: WidthSource,
         height: HeightSource,
     ) {
+        if groups.is_empty() {
+            return;
+        }
         let frame = self.frame;
         let env = frame.env(phase);
         let uniforms = call_uniforms(frame, phase, view, fade, width, height, 0.0);
-        let slots = self.slots[TileDrawer::Icon.index()];
+        let slots = self.uniform_slots(cx, TileDrawer::Icon);
         for group in groups {
             let area = self.draw_icon.draw_group(
                 cx,
@@ -900,7 +888,7 @@ impl<'a> TileDrawCtx<'a> {
                     if let Some(template) = template {
                         let env = frame.env(phase);
                         let uniforms = call_uniforms(frame, phase, view, Alpha, Resident, LodGrow, 0.0);
-                        let slots = self.slots[TileDrawer::Vector.index()];
+                        let slots = self.uniform_slots(cx, TileDrawer::Vector);
                         let area = self.draw_map.draw_instanced(cx, template.geometry_id(), tree_instances, &slots, &uniforms, &env, rec.depth());
                         let n = Self::push(rec, area, TileDrawer::Vector, Alpha, Resident, LodGrow, 0.0);
                         rec.close_group(n);
@@ -910,7 +898,7 @@ impl<'a> TileDrawCtx<'a> {
                 if view.lod_band == 2 && !wall_instances.is_empty() {
                     let env = frame.env(phase);
                     let uniforms = call_uniforms(frame, phase, view, Alpha, Resident, LodGrow, 0.0);
-                    let slots = self.slots[TileDrawer::Wall.index()];
+                    let slots = self.uniform_slots(cx, TileDrawer::Wall);
                     let area = self.draw_wall.draw_edges(cx, wall_instances, &slots, &uniforms, &env, rec.depth());
                     let n = Self::push(rec, area, TileDrawer::Wall, Alpha, Resident, LodGrow, 0.0);
                     rec.close_group(n);
@@ -976,7 +964,7 @@ impl<'a> TileDrawCtx<'a> {
                 // a. Wall silhouette quads along the sun.
                 if !wall_instances.is_empty() {
                     let uniforms = call_uniforms(frame, phase, view, Full, Resident, HeightSource::Full, 0.0);
-                    let slots = self.slots[TileDrawer::Shadow.index()];
+                    let slots = self.uniform_slots(cx, TileDrawer::Shadow);
                     let area = self.draw_shadow.draw_edges(cx, wall_instances, &slots, &uniforms, &env, rec.depth());
                     let n = Self::push(rec, area, TileDrawer::Shadow, Full, Resident, HeightSource::Full, 0.0);
                     rec.close_group(n);
@@ -1022,7 +1010,7 @@ impl<'a> TileDrawCtx<'a> {
                 // d. Tree / signal contact discs.
                 if !shadow_disc_instances.is_empty() {
                     let uniforms = call_uniforms(frame, phase, view, Full, Resident, Zero, 3.0);
-                    let slots = self.slots[TileDrawer::ShadowDisc.index()];
+                    let slots = self.uniform_slots(cx, TileDrawer::ShadowDisc);
                     let area = self.draw_shadow_disc.draw_discs(cx, shadow_disc_instances, &slots, &uniforms, &env);
                     let n = Self::push(rec, area, TileDrawer::ShadowDisc, Full, Resident, Zero, 3.0);
                     rec.close_group(n);

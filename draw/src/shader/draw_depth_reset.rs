@@ -37,7 +37,8 @@ pub fn register(vm: &mut ScriptVm) -> ScriptValue {
     if vm.cx().depth_reset_list.is_some() {
         return NIL;
     }
-    let quad = DrawDepthReset::from_script_mod(vm, script_mod);
+    let mut quad = DrawDepthReset::from_script_mod(vm, script_mod);
+    vm.with_cx_mut(|cx| quad.draw_vars.ensure_compiled(cx));
     if let Some(shader) = quad.draw_vars.draw_shader_id {
         let cx = vm.cx_mut();
         let list = DrawList::new(cx);

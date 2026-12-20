@@ -207,7 +207,8 @@ impl DrawQuad {
     /// ink inside an invisible quad was being cut away by nothing visible.
     /// Such a quad is only an area: a caller that needs the area takes the
     /// turtle's rect instead of a GPU instance.
-    pub fn draws_nothing(&self, cx: &mut Cx2d) -> bool {
+    pub fn draws_nothing(&mut self, cx: &mut Cx2d) -> bool {
+        self.draw_vars.ensure_compiled(cx.cx);
         let Some(shader) = self.draw_vars.draw_shader_id else { return false };
         if !self.draw_vars.options.alpha_blend {
             return false;
@@ -216,7 +217,9 @@ impl DrawQuad {
         let stock = match known {
             Some(stock) => stock,
             None => {
-                let Some(stock) = cx.cx.try_with_vm(|vm| DrawQuad::script_new_with_default(vm).draw_vars.draw_shader_id) else { return false };
+                let Some(mut quad) = cx.cx.try_with_vm(|vm| DrawQuad::script_new_with_default(vm)) else { return false };
+                quad.draw_vars.ensure_compiled(cx.cx);
+                let stock = quad.draw_vars.draw_shader_id;
                 cx.cx.global::<StockQuadShader>().0 = Some(stock);
                 stock
             }
@@ -228,7 +231,7 @@ impl DrawQuad {
         cx.push_draw_call_parent();
         self.draw_vars.append_group_id = cx.draw_call_group_background().0;
         cx.begin_turtle(walk, layout);
-        if self.draw_vars.draw_shader_id.is_some() {
+        if self.draw_vars.can_instance() {
             let new_area = cx.add_aligned_instance(&mut self.draw_vars);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
         }
@@ -455,8 +458,33 @@ impl DrawQuad {
 
 #[cfg(test)]
 mod tests {
-    use super::DrawQuad;
-    use crate::{geometry::geometry_gen::GeometryGen, makepad_platform::*};
+    use super::{Cx2d, DrawQuad, Layout, Walk};
+    use crate::{cx_draw::CxDraw, draw_list_2d::{DrawList2d, DrawListExt}, geometry::geometry_gen::GeometryGen, makepad_platform::*};
+
+    #[test]
+    fn begin_records_a_pending_quad_on_its_first_frame() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut quad = cx.with_vm(|vm| {
+            crate::makepad_platform::script::script_mod(vm);
+            crate::script_mod(vm);
+            DrawQuad::script_new_with_default(vm)
+        });
+        assert!(quad.draw_vars.can_instance() && quad.draw_vars.draw_shader_id.is_none());
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&pass, None);
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(dvec2(64.0, 64.0), Layout::flow_down());
+        quad.begin(&mut cx, Walk::fixed(32.0, 16.0), Layout::flow_down());
+        quad.end(&mut cx);
+        assert!(!quad.draw_vars.area.is_empty());
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(&pass);
+    }
 
     /// Draw objects of the same functions share one compiled shader, and each draws its own
     /// geometry: a quad over another geometry, made after the stock quad, keeps that geometry
@@ -467,7 +495,8 @@ mod tests {
         cx.with_vm(|vm| {
             crate::makepad_platform::script::script_mod(vm);
             crate::script_mod(vm);
-            let stock = DrawQuad::script_new_with_default(vm);
+            let mut stock = DrawQuad::script_new_with_default(vm);
+            vm.with_cx_mut(|cx| stock.draw_vars.ensure_compiled(cx));
             let geometry = GeometryGen::from_quad_2d(0.0, 0.0, 2.0, 2.0).into_geometry(vm.cx_mut());
             let own = geometry.geometry_id();
             let handle = geometry.into_script_handle(vm);
@@ -481,7 +510,8 @@ mod tests {
             assert!(stock.draw_vars.draw_shader_id.is_some(), "the stock quad compiles");
             assert_ne!(stock.draw_vars.geometry_id, Some(own));
             for round in ["first", "second"] {
-                let quad = DrawQuad::script_from_value(vm, other);
+                let mut quad = DrawQuad::script_from_value(vm, other);
+                vm.with_cx_mut(|cx| quad.draw_vars.ensure_compiled(cx));
                 assert_eq!(quad.draw_vars.draw_shader_id, stock.draw_vars.draw_shader_id, "{round} quad: one shader for the same functions");
                 assert_eq!(quad.draw_vars.geometry_id, Some(own), "{round} quad: draws its own geometry");
             }

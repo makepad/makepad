@@ -1457,7 +1457,7 @@ mod theme_lab_tests {
     ///
     /// Driven here through the bare calls an app's picker makes --
     /// `set_base_theme` and a style reload -- because that is all the library
-    /// can see of it. `apps/storybook/src/theme.rs::select` is the one that
+    /// can see of it. `apps/apps/storybook/src/theme.rs::select` is the one that
     /// was measured doing nothing.
     #[test]
     fn a_theme_chosen_from_outside_the_lab_is_the_theme_that_stays() {

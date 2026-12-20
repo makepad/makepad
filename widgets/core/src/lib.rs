@@ -285,7 +285,7 @@ pub use crate::{
         SplashVmId, MAIN_SPLASH_VM_ID,
     },
     widget_match_event::WidgetMatchEvent,
-    widget_tree::{set_ui_root, CxWidgetExt},
+    widget_tree::{next_frame_branch, set_ui_root, CxWidgetExt, NextFrameBranch},
     widget_hooks::{WidgetHooks, WindowFamilies},
 
     window::*,

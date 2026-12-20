@@ -698,18 +698,18 @@ mod tests {
     fn a_jit_launch_runs_the_package_under_the_makepad_tool() {
         let root = crate::checkout_at_or_above(Path::new(env!("CARGO_MANIFEST_DIR"))).expect("tests run in a checkout");
         for (mode, flags) in [(ChildMode::Wire, &["--stdin-loop"][..]), (ChildMode::Window, &[][..])] {
-            let (args, kind) = started("terminal", Runner::Jit, mode, &root);
+            let (args, kind) = started("devhub", Runner::Jit, mode, &root);
             assert_eq!(kind, LaunchKind::Run, "a checkout JIT launch runs the tool");
-            let run = [&["run", "makepad-app-terminal", "--bin", "makepad-app-terminal", "--"], flags, &["--x"]].concat();
+            let run = [&["run", "makepad-app-devhub", "--bin", "makepad-app-devhub", "--"], flags, &["--x"]].concat();
             if std::env::var_os("RELAX_LOADER").is_some_and(|l| Path::new(&l).is_file()) {
                 assert_eq!(args, run, "the JIT loader passes the {mode:?} host's app arguments");
             } else {
                 let tail: Vec<&str> = args.iter().map(String::as_str).skip_while(|a| *a != "-p").collect();
                 assert_eq!(tail, [&["-p", "makepad-run", "--bin", "makepad", "--"][..], &run[..]].concat(), "the JIT tool passes the {mode:?} host's app arguments");
             }
-            let (native, _) = started("terminal", Runner::Native, mode, &root);
+            let (native, _) = started("devhub", Runner::Native, mode, &root);
             assert_eq!(native.iter().filter(|a| *a == "--stdin-loop").count(), flags.len(), "the native launch passes --stdin-loop exactly once for a wire host and omits it for a window host");
-            assert!(native.iter().any(|a| a == "makepad-app-terminal"), "the native launch names the app's binary");
+            assert!(native.iter().any(|a| a == "makepad-app-devhub"), "the native launch names the app's binary");
             if crate::on_disk(&root).is_err() {
                 assert_eq!(native, run, "a native launch from the virtual tree preserves the {mode:?} host's arguments");
             }
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn the_prebuild_is_the_launch_with_build_for_run() {
         let root = crate::checkout_at_or_above(Path::new(env!("CARGO_MANIFEST_DIR"))).expect("tests run in a checkout");
-        for (id, runner) in [("sandbox", Runner::Jit), ("terminal", Runner::Native)] {
+        for (id, runner) in [("sandbox", Runner::Jit), ("devhub", Runner::Native)] {
             let entry = crate::find(id).unwrap();
             let mut run = None;
             let mode = if runner == Runner::Jit && cfg!(target_os = "linux") { ChildMode::Window } else { ChildMode::Wire };

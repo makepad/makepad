@@ -1,8 +1,7 @@
-//! The default shell theme: the bundled Tokyo Night `mod.wm_theme` source and the
-//! `mod.wm_theme.shell` block resolved from a theme's palette, plus the colour and
-//! border readers they need. The WM evaluates a user's theme the same way; an app
-//! without the WM calls [`eval_default_theme`].
+//! Desktop shell palettes and the imported Omarchy theme reader. The WM and
+//! standalone apps evaluate the same `mod.wm_theme.shell` contract.
 
+use makepad_widgets::desktop_style::DesktopStyle;
 use std::fmt::Write as _;
 
 /// The alpha omarchy's templates give every border stop: `rgba(...ee)`.
@@ -58,6 +57,10 @@ pub struct Rgb {
 }
 
 impl Rgb {
+    const fn packed(rgb: u32) -> Self {
+        Self { r: (rgb >> 16) as u8, g: (rgb >> 8) as u8, b: rgb as u8 }
+    }
+
     pub fn hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
@@ -343,6 +346,42 @@ fn scan_rgb(source: &str, key: &str) -> Option<Rgb> {
     None
 }
 
+struct ShellPalette {
+    background: Rgb,
+    foreground: Rgb,
+    accent: Rgb,
+    active: Rgb,
+    opacity: f32,
+    border: Gradient,
+    menu_border: Gradient,
+    radius: f32,
+    dark: bool,
+    classic: bool,
+    mono: bool,
+}
+
+/// The shell portion only. The WM keeps its other palette and terminal keys.
+pub fn shell_splash_for_style(style: DesktopStyle, dark: bool, omarchy_source: Option<&str>) -> String {
+    use DesktopStyle::*;
+    let (bg, fg, accent, opacity, edge, radius) = match (style, dark) {
+        (Omarchy, _) => return shell_splash_block(omarchy_source.unwrap_or(BUNDLED_TOKYO_NIGHT_SPLASH)),
+        (Macos | Ios, false) => (0xf5f5f7, 0x1d1d1f, 0x007aff, 0.92, 0.12, 12.0),
+        (Macos | Ios, true) => (0x1e1e22, 0xf5f5f7, 0x0a84ff, 0.90, 0.14, 12.0),
+        (Windows | Android, false) => (0xf3f3f3, 0x1a1a1a, 0x0067c0, 0.94, 0.10, 8.0),
+        (Windows | Android, true) => (0x202020, 0xffffff, 0x60cdff, 0.94, 0.10, 8.0),
+        (Windows2000, _) => (0xd4d0c8, 0x000000, 0x0a246a, 1.0, 1.0, 0.0),
+    };
+    let classic = style == Windows2000;
+    let dark = dark && !classic;
+    let line = if classic { 0x404040 } else if dark { 0xffffff } else { 0x000000 };
+    let border = Gradient::solid(Rgb::packed(line), edge);
+    shell_block(ShellPalette {
+        background: Rgb::packed(bg), foreground: Rgb::packed(fg),
+        accent: Rgb::packed(accent), active: Rgb::packed(accent),
+        opacity, border, menu_border: border, radius, dark, classic, mono: false,
+    })
+}
+
 /// `mod.wm_theme.shell = { ... }`, resolved from the theme's own palette
 /// exactly the way `bin/omarchy-theme-set-templates` fills
 /// `default/themed/shell.toml.tpl`:
@@ -385,23 +424,32 @@ pub fn shell_splash_block(source: &str) -> String {
     // A theme that names no gradient got `accent, solid` from the import,
     // so the `-foreground` variant of the token falls back to foreground.
     let named_gradient = !(active.is_solid() && active.start.rgb == accent);
-    let (fg_border_start, fg_border_end, fg_border_angle) = if named_gradient {
-        (active.start.rgb, active.end.rgb, active.angle)
-    } else {
-        (foreground, foreground, 0.0)
-    };
-    let (ac_border_start, ac_border_end, ac_border_angle) =
-        (active.start.rgb, active.end.rgb, active.angle);
+    let menu_border = if named_gradient { active } else { Gradient::solid(foreground, 1.0) };
+    shell_block(ShellPalette {
+        background, foreground, accent, active: red,
+        opacity: 1.0, border: active, menu_border, radius: 0.0,
+        dark: true, classic: false, mono: true,
+    })
+}
 
+fn shell_block(palette: ShellPalette) -> String {
+    let ShellPalette {
+        background, foreground, accent, active, opacity, border, menu_border,
+        radius, dark, classic, mono,
+    } = palette;
     let h = |c: Rgb| c.splash_hex();
     let mut s = String::new();
     let _ = writeln!(s, "mod.wm_theme.shell = {{");
-    let _ = writeln!(s, "    corner_radius: 0.0");
+    let _ = writeln!(s, "    corner_radius: {radius:.1}");
+    let _ = writeln!(s, "    control_radius: {:.1}", radius * 0.5);
+    let _ = writeln!(s, "    bevel: {}.0", u8::from(classic));
+    let _ = writeln!(s, "    use_mono: {}.0", u8::from(mono));
+    let _ = writeln!(s, "    is_dark: {}.0", u8::from(dark));
     let _ = writeln!(s, "    bar: {{");
     let _ = writeln!(s, "        background: {}", h(background));
-    let _ = writeln!(s, "        background_alpha: 1.0");
+    let _ = writeln!(s, "        background_alpha: {opacity:?}");
     let _ = writeln!(s, "        text: {}", h(foreground));
-    let _ = writeln!(s, "        active: {}", h(red));
+    let _ = writeln!(s, "        active: {}", h(active));
     let _ = writeln!(s, "        size_horizontal: 26.0");
     let _ = writeln!(s, "        size_vertical: 28.0");
     let _ = writeln!(s, "        icon_slot: 27.0");
@@ -410,61 +458,43 @@ pub fn shell_splash_block(source: &str) -> String {
     let _ = writeln!(s, "        status_slot: 21.0");
     let _ = writeln!(s, "    }}");
 
-    /// One surface section: the card colors plus its border, which may be
-    /// the accent-fallback gradient or the foreground-fallback one.
-    #[allow(clippy::too_many_arguments)]
-    fn surface(
-        s: &mut String,
-        name: &str,
-        bg_alpha: &str,
-        border_width: &str,
-        background: Rgb,
-        foreground: Rgb,
-        border: (Rgb, Rgb, f64),
-    ) {
-        let _ = writeln!(s, "    {}: {{", name);
-        let _ = writeln!(s, "        background: {}", background.splash_hex());
-        let _ = writeln!(s, "        background_alpha: {}", bg_alpha);
-        let _ = writeln!(s, "        text: {}", foreground.splash_hex());
-        let _ = writeln!(s, "        border: {}", border.0.splash_hex());
-        let _ = writeln!(s, "        border_end: {}", border.1.splash_hex());
-        let _ = writeln!(s, "        border_angle: {:.1}", border.2);
-        let _ = writeln!(s, "        border_alpha: 1.0");
-        let _ = writeln!(s, "        border_width: {}", border_width);
-    }
-    let accent_border = (ac_border_start, ac_border_end, ac_border_angle);
-    let fg_border = (fg_border_start, fg_border_end, fg_border_angle);
-
-    surface(
-        &mut s, "popups", "1.0", "2.0", background, foreground, accent_border,
-    );
+    let surface = |s: &mut String, name: &str, bg_alpha: f32, edge: Gradient| {
+        let width = if classic || (mono && name != "tooltip") { 2 } else { 1 };
+        let alpha = if mono { 1.0 } else { edge.start.alpha };
+        let _ = writeln!(s, "    {name}: {{");
+        let _ = writeln!(s, "        background: {}", h(background));
+        let _ = writeln!(s, "        background_alpha: {bg_alpha:?}");
+        let _ = writeln!(s, "        text: {}", h(foreground));
+        let _ = writeln!(s, "        border: {}", h(edge.start.rgb));
+        let _ = writeln!(s, "        border_end: {}", h(edge.end.rgb));
+        let _ = writeln!(s, "        border_angle: {:.1}", edge.angle);
+        let _ = writeln!(s, "        border_alpha: {alpha:?}");
+        let _ = writeln!(s, "        border_width: {width}.0");
+    };
+    surface(&mut s, "popups", opacity, border);
     let _ = writeln!(s, "    }}");
-    surface(
-        &mut s, "tooltip", "0.97", "1.0", background, foreground, fg_border,
-    );
+    surface(&mut s, "tooltip", if mono { 0.97 } else { opacity }, menu_border);
     let _ = writeln!(s, "    }}");
-    surface(
-        &mut s,
-        "notifications",
-        "1.0",
-        "2.0",
-        background,
-        foreground,
-        accent_border,
-    );
+    surface(&mut s, "notifications", opacity, border);
     let _ = writeln!(s, "        countdown: {}", h(accent));
     let _ = writeln!(s, "    }}");
 
-    for (name, card_alpha) in [("menu", "1.0"), ("launcher", "0.95")] {
-        surface(
-            &mut s, name, card_alpha, "2.0", background, foreground, fg_border,
-        );
-        let _ = writeln!(s, "        scrim: {}", h(background));
+    let (selection, strength, ink) = if classic {
+        (accent, 1.0, Rgb::packed(0xffffff))
+    } else if mono {
+        (foreground, 0.08, accent)
+    } else {
+        (accent, 0.16, foreground)
+    };
+    for name in ["menu", "launcher"] {
+        let card_alpha = if mono && name == "launcher" { 0.95 } else { opacity };
+        surface(&mut s, name, card_alpha, menu_border);
+        let _ = writeln!(s, "        scrim: {}", h(if mono { background } else { Rgb::packed(0) }));
         let _ = writeln!(s, "        scrim_alpha: 0.5");
-        let _ = writeln!(s, "        selected_background: {}", h(foreground));
-        let _ = writeln!(s, "        selected_background_alpha: 0.08");
-        let _ = writeln!(s, "        selected_text: {}", h(accent));
-        let _ = writeln!(s, "        selected_border: {}", h(fg_border_start));
+        let _ = writeln!(s, "        selected_background: {}", h(selection));
+        let _ = writeln!(s, "        selected_background_alpha: {strength:?}");
+        let _ = writeln!(s, "        selected_text: {}", h(ink));
+        let _ = writeln!(s, "        selected_border: {}", h(if mono { menu_border.start.rgb } else { accent }));
         let _ = writeln!(s, "        selected_border_alpha: 0.25");
         let _ = writeln!(s, "    }}");
     }
@@ -472,13 +502,16 @@ pub fn shell_splash_block(source: &str) -> String {
     let _ = writeln!(s, "    controls: {{");
     for state in ["normal", "hover", "focus", "selected"] {
         let (fill, border_a, width) = match state {
+            "normal" if !mono => ("0.04", "0.18", "1.0"),
+            "focus" if !mono => ("0.06", "1.0", "1.0"),
             "normal" => ("0.04", "0.4", "1.0"),
             "hover" | "focus" => ("0.08", "0.25", "1.0"),
             _ => ("0.18", "1.0", "0.0"),
         };
-        let _ = writeln!(s, "        {}_color: {}", state, h(foreground));
+        let color = if !mono && matches!(state, "focus" | "selected") { accent } else { foreground };
+        let _ = writeln!(s, "        {}_color: {}", state, h(color));
         let _ = writeln!(s, "        {}_fill_alpha: {}", state, fill);
-        let _ = writeln!(s, "        {}_border: {}", state, h(foreground));
+        let _ = writeln!(s, "        {}_border: {}", state, h(color));
         let _ = writeln!(s, "        {}_border_width: {}", state, width);
         let _ = writeln!(s, "        {}_border_alpha: {}", state, border_a);
     }
@@ -614,6 +647,9 @@ mod tests {
     fn the_shell_block_resolves_the_tpl_contract() {
         let block = shell_splash_block(SHELL_SRC);
         assert!(block.starts_with("mod.wm_theme.shell = {"));
+        assert_eq!(block, shell_splash_for_style(DesktopStyle::Omarchy, false, Some(SHELL_SRC)));
+        assert_eq!(shell_splash_for_style(DesktopStyle::Windows2000, true, Some(SHELL_SRC)),
+            shell_splash_for_style(DesktopStyle::Windows2000, false, None));
         // [bar]: background at α 1.0, text = foreground, active = red.
         assert!(block.contains("        background: #1a1b26\n"));
         assert!(block.contains("        text: #a9b1d6\n"));

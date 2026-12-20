@@ -26,15 +26,83 @@ use std::collections::{HashSet, VecDeque};
 /// The newest frame requests kept while hidden. A widget keeps only its last
 /// request, and a hidden widget's chain stops at the request it made as the
 /// subtree was hidden, so a long hide only drops requests nobody waits on
-/// any more (each widget asking again on every pump). A scan of this many
-/// finds a duplicate in about a hash lookup's time, in 1 KB per hidden subtree.
+/// any more (each widget asking again on every pump).
 const MAX_FRAMES: usize = 128;
+
+/// The frame requests hidden subtrees hold, one ring for all of them (a `Cx` global): they
+/// hold the same frames, so one copy is kept, and each subtree remembers where its hold
+/// began. The first hidden subtree a frame reaches records it; the others find it recorded.
+#[derive(Default)]
+pub struct HeldFrameRing {
+    /// The held requests, oldest first, each once.
+    order: VecDeque<NextFrame>,
+    /// How many requests were ever held: the newest in `order` is number `pushed - 1`.
+    pushed: u64,
+    /// The newest request ever held. Ids only grow, so a newer one is held for the first time.
+    max_id: u64,
+    /// The last frame recorded: its frame and time, its requests (sorted), and the number of
+    /// the oldest of them in the ring.
+    last_frame: (u64, f64),
+    last_ids: Vec<u64>,
+    last_from: u64,
+    /// The requests of the frame being recorded that are new to the ring.
+    fresh: Vec<NextFrame>,
+}
+
+impl HeldFrameRing {
+    /// Holds the requests of `ne`; the number of the oldest of them, where a hold of it begins.
+    fn record(&mut self, ne: &NextFrameEvent) -> u64 {
+        if self.last_frame == (ne.frame, ne.time)
+            && self.last_ids.len() == ne.set.len()
+            && ne.set.iter().all(|frame| self.last_ids.binary_search(&frame.0).is_ok())
+        {
+            return self.last_from;
+        }
+        let oldest = self.pushed - self.order.len() as u64;
+        let mut from = self.pushed;
+        let mut fresh = std::mem::take(&mut self.fresh);
+        for &frame in &ne.set {
+            let held = if frame.0 > self.max_id { None } else { self.order.iter().position(|held| *held == frame) };
+            match held {
+                Some(index) => from = from.min(oldest + index as u64),
+                None => fresh.push(frame),
+            }
+        }
+        if fresh.len() > MAX_FRAMES {
+            fresh.drain(..fresh.len() - MAX_FRAMES);
+        }
+        for frame in fresh.drain(..) {
+            // Drop before the push so the ring never grows past its cap.
+            if self.order.len() == MAX_FRAMES {
+                self.order.pop_front();
+            }
+            self.order.push_back(frame);
+            self.pushed += 1;
+            self.max_id = self.max_id.max(frame.0);
+        }
+        self.fresh = fresh;
+        self.last_frame = (ne.frame, ne.time);
+        self.last_ids.clear();
+        self.last_ids.extend(ne.set.iter().map(|frame| frame.0));
+        self.last_ids.sort_unstable();
+        self.last_from = from;
+        from
+    }
+
+    /// The requests held since number `from` (those still in the ring), as the last frame.
+    fn replay(&self, from: u64) -> Option<Event> {
+        let oldest = self.pushed - self.order.len() as u64;
+        let skip = from.saturating_sub(oldest) as usize;
+        let set: HashSet<_> = self.order.iter().skip(skip).copied().collect();
+        let (frame, time) = self.last_frame;
+        (!set.is_empty()).then(|| Event::NextFrame(NextFrameEvent { frame, time, set }))
+    }
+}
 
 #[derive(Default)]
 pub struct HeldEvents {
-    /// The held requests, oldest first, each once.
-    order: VecDeque<NextFrame>,
-    last_frame: Option<(u64, f64)>,
+    /// Where in the shared ring (`HeldFrameRing`) the frames this subtree holds begin.
+    from: Option<u64>,
     /// The hidden subtree is waiting on a frame, so the next one goes through.
     wants_frame: bool,
 }
@@ -42,46 +110,19 @@ pub struct HeldEvents {
 impl HeldEvents {
     /// Whether a hidden subtree skips `event`, keeping the frames for when it's shown. A frame goes
     /// through if `was_shown` (it was shown at its last event) or it asked for one since its last frame.
-    pub fn hold(&mut self, event: &Event, was_shown: bool) -> bool {
+    pub fn hold(&mut self, cx: &mut Cx, event: &Event, was_shown: bool) -> bool {
+        self.hold_in(cx.global::<HeldFrameRing>(), event, was_shown)
+    }
+
+    fn hold_in(&mut self, ring: &mut HeldFrameRing, event: &Event, was_shown: bool) -> bool {
         self.wants_frame |= was_shown;
         match event {
             Event::NextFrame(ne) => {
                 if std::mem::take(&mut self.wants_frame) {
                     return false;
                 }
-                let mut first_new = None;
-                let mut new_count = 0usize;
-                for &frame in &ne.set {
-                    if !self.order.contains(&frame) {
-                        if first_new.is_none() {
-                            first_new = Some(frame);
-                        }
-                        new_count += 1;
-                    }
-                }
-                if new_count == 1 {
-                    if let Some(frame) = first_new {
-                        // Drop before the push so the ring never grows past its cap.
-                        if self.order.len() == MAX_FRAMES {
-                            self.order.pop_front();
-                        }
-                        self.order.push_back(frame);
-                    }
-                } else if new_count > 1 {
-                    let mut incoming: Vec<NextFrame> = ne
-                        .set
-                        .iter()
-                        .copied()
-                        .filter(|frame| !self.order.contains(frame))
-                        .collect();
-                    if incoming.len() > MAX_FRAMES {
-                        incoming.drain(..incoming.len() - MAX_FRAMES);
-                    }
-                    let drop_count = (self.order.len() + incoming.len()).saturating_sub(MAX_FRAMES);
-                    self.order.drain(..drop_count);
-                    self.order.extend(incoming);
-                }
-                self.last_frame = Some((ne.frame, ne.time));
+                let from = ring.record(ne);
+                self.from = Some(self.from.map_or(from, |held| held.min(from)));
                 true
             }
             event => event.requires_visibility(),
@@ -94,19 +135,16 @@ impl HeldEvents {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.last_frame.is_none()
+        self.from.is_none()
     }
 
     /// The held frame requests, once, as one frame event.
-    pub fn take(&mut self) -> Vec<Event> {
-        let mut out = Vec::new();
-        if let Some((frame, time)) = self.last_frame.take() {
-            let set: HashSet<_> = self.order.drain(..).collect();
-            if !set.is_empty() {
-                out.push(Event::NextFrame(NextFrameEvent { frame, time, set }));
-            }
-        }
-        out
+    pub fn take(&mut self, cx: &mut Cx) -> Option<Event> {
+        self.take_from(cx.global::<HeldFrameRing>())
+    }
+
+    fn take_from(&mut self, ring: &HeldFrameRing) -> Option<Event> {
+        ring.replay(self.from.take()?)
     }
 }
 
@@ -264,46 +302,86 @@ mod tests {
 
     #[test]
     fn held_events_caps_ring_at_max_frames_without_unbounded_growth() {
-        use super::{HeldEvents, MAX_FRAMES};
-        fn hold(held: &mut HeldEvents, frame: u64, ids: &[u64]) {
+        use super::{HeldEvents, HeldFrameRing, MAX_FRAMES};
+        fn hold(held: &mut HeldEvents, ring: &mut HeldFrameRing, frame: u64, ids: &[u64]) {
             let set = ids.iter().map(|id| NextFrame(*id)).collect();
             let event = Event::NextFrame(NextFrameEvent { frame, time: frame as f64, set });
-            assert!(held.hold(&event, false), "a hidden subtree holds the frames it didn't ask for");
+            assert!(held.hold_in(ring, &event, false), "a hidden subtree holds the frames it didn't ask for");
         }
         let max = MAX_FRAMES as u64;
-        let mut held = HeldEvents::default();
+        let (mut held, mut ring) = (HeldEvents::default(), HeldFrameRing::default());
         // A long hide: shown widgets ask for a new frame on every pump, one of them again and again.
         for frame in 0..max {
-            hold(&mut held, frame, &[frame, 0]);
+            hold(&mut held, &mut ring, frame, &[frame, 0]);
         }
-        assert_eq!(held.order.len(), MAX_FRAMES, "a request asked for again is held once");
-        let capacity = held.order.capacity();
+        assert_eq!(ring.order.len(), MAX_FRAMES, "a request asked for again is held once");
+        let capacity = ring.order.capacity();
         for frame in max..10 * max {
-            hold(&mut held, frame, &[frame]);
+            hold(&mut held, &mut ring, frame, &[frame]);
         }
-        hold(&mut held, 10 * max, &[10 * max - 1]);
-        assert_eq!(held.order.len(), MAX_FRAMES);
-        assert_eq!(held.order.capacity(), capacity, "the ring never grows past its size");
+        hold(&mut held, &mut ring, 10 * max, &[10 * max - 1]);
+        assert_eq!(ring.order.len(), MAX_FRAMES);
+        assert_eq!(ring.order.capacity(), capacity, "the ring never grows past its size");
 
-        let Some(Event::NextFrame(replay)) = held.take().pop() else { panic!("the held frames replay") };
+        let Some(Event::NextFrame(replay)) = held.take_from(&ring) else { panic!("the held frames replay") };
         assert_eq!((replay.frame, replay.time), (10 * max, (10 * max) as f64), "as the last frame held");
         let mut ids: Vec<u64> = replay.set.iter().map(|frame| frame.0).collect();
         ids.sort();
         assert_eq!(ids, (9 * max..10 * max).collect::<Vec<_>>(), "the newest requests, the oldest dropped");
-        assert!(held.is_empty() && held.order.is_empty() && held.take().is_empty(), "the replay happens once");
+        assert!(held.is_empty() && held.take_from(&ring).is_none(), "the replay happens once");
 
         // A batch containing both the oldest held frame and a new one must still keep `1..=max`
         // regardless of HashSet iteration order.
         for seed in 0..16u64 {
-            let mut ring = HeldEvents::default();
+            let (mut held, mut ring) = (HeldEvents::default(), HeldFrameRing::default());
             for frame in 0..max {
-                hold(&mut ring, frame, &[frame]);
+                hold(&mut held, &mut ring, frame, &[frame]);
             }
-            hold(&mut ring, max + seed, &[0, max]);
-            let Some(Event::NextFrame(batch_replay)) = ring.take().pop() else { panic!("batch replay") };
+            hold(&mut held, &mut ring, max + seed, &[0, max]);
+            let Some(Event::NextFrame(batch_replay)) = held.take_from(&ring) else { panic!("batch replay") };
             let mut batch_ids: Vec<u64> = batch_replay.set.iter().map(|f| f.0).collect();
             batch_ids.sort();
             assert_eq!(batch_ids, (1..=max).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn hidden_views_share_one_ring_and_each_replays_what_it_missed() {
+        use super::{HeldFrameRing, MAX_FRAMES};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let views: Vec<WidgetRef> = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            (0..64).map(|_| {
+                let value = crate::script_eval!(vm, {use mod.widgets.* View{visible: false}});
+                WidgetRef::script_from_value(vm, value)
+            }).collect()
+        });
+        let logs: Vec<Log> = views.iter().map(probe_in).collect();
+        let max = MAX_FRAMES as u64;
+        let send = |cx: &mut Cx, views: &[WidgetRef], id: u64| {
+            let event = Event::NextFrame(NextFrameEvent { frame: id, time: id as f64, set: [NextFrame(id)].into_iter().collect() });
+            for view in views {
+                view.handle_event(cx, &event, &mut Scope::empty());
+            }
+        };
+        // The last view is hidden 10 frames before the others are shown again.
+        for id in 1..=3 * max {
+            let hidden = if id <= 3 * max - 10 { &views[..63] } else { &views[..] };
+            send(&mut cx, hidden, id);
+            assert_eq!(cx.global::<HeldFrameRing>().pushed, id, "each frame is recorded once, however many views hold it");
+        }
+        assert!(logs.iter().all(|log| log.borrow().is_empty()), "hidden views get no frames");
+
+        for view in &views {
+            view.set_visible(&mut cx, true);
+            view.handle_event(&mut cx, &timer(1), &mut Scope::empty());
+        }
+        let newest = format!("frame{:?}", (2 * max + 1..=3 * max).collect::<Vec<_>>());
+        for log in &logs[..63] {
+            assert_eq!(*log.borrow(), [newest.as_str(), "timer1"], "each replays the newest frames, once");
+        }
+        let late = format!("frame{:?}", (3 * max - 9..=3 * max).collect::<Vec<_>>());
+        assert_eq!(*logs[63].borrow(), [late.as_str(), "timer1"], "a view hidden later replays only what it missed");
     }
 }

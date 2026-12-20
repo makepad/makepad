@@ -1,9 +1,8 @@
 # Application styles
 
-These Splash files are the library's own sheets, one per desktop family the
-window manager lays out: `omarchy`, `black-orange`, `macos`, `macos-dark`,
-`windows`, `windows-dark`, `windows-2000`, `nextstep`, `ios`, `ios-dark`,
-`android` and `android-dark`.
+The library ships ten Splash sheets for six desktop families. They are
+`omarchy`, `macos`, `macos-dark`, `windows`, `windows-dark`, `windows-2000`,
+`ios`, `ios-dark`, `android` and `android-dark`.
 
 ## The sheet catalogue
 
@@ -75,10 +74,10 @@ and choose the same style again from the WM's style picker to hotload it.
 End a generated assignment-only Splash module with `true` so its last
 assignment is evaluated as a statement.
 
-The WM keeps its Omarchy top bar. Click the current style name to open the
-dropdown. Modern desktop and mobile styles also have a Light/Dark button. Its Applications
-launcher, Windows Start menus, window chrome, and hosted apps use the selected
-appearance.
+Omarchy and macOS show a top bar. Click the current style name there to open
+the dropdown. Windows and Windows 2000 reserve space only for the taskbar at
+the bottom. The Applications launcher, Windows Start menus, window chrome,
+and hosted apps use the selected appearance.
 
 `desktop_style::StyleSheet` carries both phases to existing process clients
 through `StudioToApp::Custom`. `Window` receives the message and requests an
@@ -111,7 +110,7 @@ their background with opacity (`MAKEPAD_WM_TERM_OPACITY`, default `0.78 0.70` fo
 focused/unfocused); text and ANSI cell colors remain crisp. Their foreground and
 background follow the active light/dark stylesheet without restarting the PTY.
 `color_terminal_bg` and `color_terminal_text` are separate semantic roles:
-Windows 2000 and Android use opaque black consoles, while NeXTSTEP uses white.
+Windows 2000 and Android use opaque black consoles.
 Rust terminal drawing reads these tokens directly, using `color_bg_app` and
 `color_text` when the terminal-specific roles are absent. Declare both in each
 style so a reload resets the previous console palette.
@@ -135,14 +134,6 @@ Applications launch on demand with `cargo run --release -p <package>`; there is
 no binary collection to prepare. The app's window shows Cargo's compiling or
 build-wait stage before the process connects, then fades into its first frame.
 Installed distributions without a source checkout use sibling executables.
-
-NeXTSTEP uses black focused title bars, gray beveled window controls, square
-widgets, a right-hand vertical application dock, and its own icon family. Its
-launcher opens a draggable Workspace palette with attached submenu columns.
-Hold the secondary mouse button on the desktop or a window title bar, drag
-through the menu and release to choose a command. The popup follows the pointer
-and opens submenus to the left near the screen edge. The Omarchy top bar
-and shared application state remain in place while switching styles.
 
 Application icons use `AppIcon{name: "files" width: 32 height: 32}`. The default
 `style: "auto"` follows the application's Splash stylesheet; standalone apps use
@@ -171,11 +162,3 @@ Mark live fields that contain runtime UI state with `#[apply_state]` alongside
 `#[live]`: stylesheet `ScriptReapply` preserves these values, while explicit
 `Eval` edits and ordinary source reloads still apply. Standard panel visibility,
 checkbox state, and dropdown selection use this path.
-
-On macOS, the WM captures the complete window into a GPU texture and warps
-that surface into its application icon in the dock. Minimize and restore share
-the same reversible progress, without resizing or relaying out the application
-during the animation. A style change invalidates minimized snapshots so the
-restored window uses the current theme. `MAKEPAD_WM_TRACE_WARP=1` enables the
-capture diagnostics using ordinary logs. For frame inspection,
-`MAKEPAD_WM_WARP_SECONDS=5` slows the default 0.62-second animation.

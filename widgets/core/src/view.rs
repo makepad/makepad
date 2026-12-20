@@ -12,7 +12,7 @@ use {
         widget_async::{
             CxWidgetToScriptCallExt, ScriptAsyncCalls, ScriptAsyncId, ScriptAsyncResult,
         },
-        widget_tree::CxWidgetExt,
+        widget_tree::{next_frame_branch, CxWidgetExt, NextFrameBranch},
     },
 };
 
@@ -162,10 +162,17 @@ pub struct View {
     #[live(false)]
     pub background_events: bool,
     #[rust]
-    held: Option<Box<HeldEvents>>,
+    held: HeldEvents,
     /// This view was shown at its last event (see `held_events`).
     #[rust]
     was_shown: bool,
+    /// The pointer was over this view at the last mouse move, so the move that leaves still
+    /// reaches its children (their hover-outs). See `mouse_move_passes_by`.
+    #[rust]
+    pointer_was_inside: bool,
+    /// A mouse press began over this view and a button is still down: the drag keeps its moves.
+    #[rust]
+    mouse_down_inside: bool,
     #[live]
     pub cursor: Option<MouseCursor>,
     #[live(false)]
@@ -298,6 +305,7 @@ impl BgCache {
         // rendered at the texture's origin: its pixels do not depend on where the view is
         bg.rect_pos = vec2(0.0, 0.0);
         bg.rect_size = vec2(size.x as f32, size.y as f32);
+        bg.draw_vars.ensure_compiled(cx);
         let mut key = Vec::with_capacity(self.key.len().max(64));
         key.push(bg.draw_vars.draw_shader_id.map_or(u32::MAX, |s| s.index as u32));
         key.push((cx.current_dpi_factor() as f32).to_bits());
@@ -509,6 +517,43 @@ struct SelectionPart {
 }
 
 impl View {
+    /// Whether a mouse move passes this view by, its children and its own hover with it: the
+    /// pointer is outside it (a clipped or scrolling view shows nothing outside), it was
+    /// outside at the last move too (the move that leaves goes in, for the hover-outs), and no
+    /// press that began over it is held (a drag out of it keeps its moves). An unclipped view
+    /// can show children outside itself, and an open popover (it holds the sweep lock) can
+    /// draw outside its owner: they get every move. While the pointer is locked its moves are
+    /// deltas, so the views it was over when locked keep getting them.
+    fn mouse_move_passes_by(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        match event {
+            Event::MouseDown(e) => {
+                self.mouse_down_inside |= self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
+                false
+            }
+            Event::WindowLostFocus(_) => {
+                self.mouse_down_inside = false;
+                false
+            }
+            Event::MouseMove(e) => {
+                if cx.fingers.first_mouse_button.is_none() {
+                    self.mouse_down_inside = false;
+                }
+                if !self.area.is_valid(cx) {
+                    return false;
+                }
+                let inside = self.area.clipped_rect(cx).contains(e.abs);
+                let was_inside = self.pointer_was_inside;
+                if !cx.is_mouse_pointer_locked() {
+                    self.pointer_was_inside = inside;
+                }
+                let clipped = (self.layout.clip_x && self.layout.clip_y) || self.scroll_bars_obj.is_some();
+                self.visible && clipped && !inside && !was_inside && !self.mouse_down_inside
+                    && cx.sweep_lock_area().is_none()
+            }
+            _ => false,
+        }
+    }
+
     fn selection_separator(&self) -> &'static str {
         if matches!(self.layout.flow, Flow::Down) { "\n" } else { " " }
     }
@@ -1175,21 +1220,29 @@ impl Widget for View {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // A frame for some widgets alone goes down their branches only (`Cx::new_next_frame_for`).
+        let branch = next_frame_branch(cx, event, self.widget_uid());
+        if branch == NextFrameBranch::Skip {
+            return;
+        }
         let mut next_frame_id_before = None;
         if !self.visible && !self.background_events {
-            if event.requires_visibility() || self.held.get_or_insert_with(Default::default).hold(event, std::mem::take(&mut self.was_shown)) {
+            if event.requires_visibility() || self.held.hold(cx, event, std::mem::take(&mut self.was_shown)) {
                 return;
             }
             next_frame_id_before = Some(cx.next_frame_id());
-        } else if let Some(held) = self.held.as_mut().filter(|held| !held.is_empty()) {
+        } else if !self.held.is_empty() {
             // Shown again: what it waited for while hidden comes first.
-            for held in held.take() {
+            if let Some(held) = self.held.take(cx) {
                 self.handle_event(cx, &held, scope);
             }
         }
         self.was_shown = self.visible;
         if !self.visible && matches!(event, Event::Actions(_)) && !held_events::in_hidden_subtree(cx) {
             return held_events::handle_in_hidden_subtree(cx, |cx| self.handle_event(cx, event, scope));
+        }
+        if self.mouse_move_passes_by(cx, event) {
+            return;
         }
 
         let uid = self.widget_uid();
@@ -1233,12 +1286,16 @@ impl Widget for View {
             match &self.event_order {
                 EventOrder::Up => {
                     for (_id, child) in self.children.iter_mut().rev() {
-                        child.handle_event(cx, event, scope);
+                        if branch.reaches(cx, child) {
+                            child.handle_event(cx, event, scope);
+                        }
                     }
                 }
                 EventOrder::Down => {
                     for (_id, child) in self.children.iter_mut() {
-                        child.handle_event(cx, event, scope);
+                        if branch.reaches(cx, child) {
+                            child.handle_event(cx, event, scope);
+                        }
                     }
                 }
                 EventOrder::List(list) => {
@@ -1246,7 +1303,9 @@ impl Widget for View {
                         if let Some((_, child)) =
                             self.children.iter_mut().find(|(id2, _)| id2 == id)
                         {
-                            child.handle_event(cx, event, scope);
+                            if branch.reaches(cx, child) {
+                                child.handle_event(cx, event, scope);
+                            }
                         }
                     }
                 }
@@ -1388,8 +1447,8 @@ impl Widget for View {
         }
 
         // Hidden, it gets the next frame if it asked for one just now.
-        if let (Some(before), Some(held)) = (next_frame_id_before, self.held.as_mut()) {
-            held.note_handled(cx.next_frame_id() != before);
+        if let Some(before) = next_frame_id_before {
+            self.held.note_handled(cx.next_frame_id() != before);
         }
     }
 

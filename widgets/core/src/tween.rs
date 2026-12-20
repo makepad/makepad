@@ -1332,6 +1332,7 @@ impl TweenHost {
     /// fields, pull instead: `self.draw_bg.hover = v as f32;
     /// self.draw_bg.update_instance_area_value(cx, ids!(hover))`.
     pub fn push_instances(&mut self, cx: &mut Cx, t: TargetId, draw: &mut DrawVars) -> usize {
+        draw.ensure_compiled(cx);
         let Some(shader) = draw.draw_shader_id else {
             return 0;
         };

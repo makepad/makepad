@@ -1,17 +1,16 @@
 use crate::makepad_draw::{
-    audio::{AudioBuffer, AudioDeviceId, AudioDevicesEvent, AudioInputOptions},
+    audio::{AudioDeviceId, AudioDevicesEvent, AudioInputOptions},
     permission::{Permission, PermissionResult, PermissionStatus},
     thread::{CancellationToken, SignalToUI, ThreadOptions, ThreadSpawner},
     Cx, CxMediaApi, Event, NextFrame,
 };
-use makepad_ai_hub::speech::{Segment, SttConfig, SttEvent, SttSession};
+use makepad_ai_hub::speech::{PcmSpscRing, RtMonoDecimator, Segment, SttConfig, SttEvent, SttSession};
 use makepad_ai_speech::vad::{SileroVad, VadStream};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 
-const VOICE_TARGET_SAMPLE_RATE: f64 = 16_000.0;
 const VOICE_AUDIO_PACKET_SAMPLES: usize = 320; // 20ms @16k
 const VOICE_TRANSCRIBE_MIN_SAMPLES: usize = 16_000 / 2; // ~0.50s
 const VOICE_TRANSCRIBE_PREROLL_SAMPLES: usize = 16_000 / 2; // 500ms
@@ -39,7 +38,7 @@ const VOICE_ENTER_DELAY_SECS: f64 = 0.075;
 enum VoiceControlMessage {
     Reset,
     /// Capture (re)started: an engine that owns the microphone starts listening.
-    Start,
+    Start(Arc<PcmSpscRing>),
     /// Capture stopped: a mic-owning engine stops listening.
     Stop,
     Shutdown,
@@ -47,7 +46,7 @@ enum VoiceControlMessage {
 
 pub enum VoiceWaveEvent {
     Append(Vec<f32>),
-    Submitted(Vec<f32>),
+    Submitted,
     /// Input level 0..1 from an engine that owns the microphone (no samples
     /// reach us in that mode, so this drives the activity glow instead).
     Level(f32),
@@ -61,11 +60,10 @@ pub enum VoiceInjectEvent {
 
 pub struct WindowVoiceInput {
     desired_enabled: bool,
-    callback_installed: bool,
     /// Worker spawn is LAZY (first ensure_audio_callback): every VoiceWave
     /// in the tree (incl. the Window caption one) constructs this struct,
     /// and eager spawns meant duplicate whisper workers/models.
-    worker_inputs: Option<(Receiver<Vec<f32>>, Receiver<VoiceControlMessage>, mpsc::Sender<String>, SyncSender<VoiceWaveEvent>)>,
+    worker_inputs: Option<(Receiver<VoiceControlMessage>, mpsc::Sender<String>, SyncSender<VoiceWaveEvent>)>,
     callback_index: Option<usize>,
     default_input: Option<AudioDeviceId>,
     pending_permission_request: Option<i32>,
@@ -75,7 +73,6 @@ pub struct WindowVoiceInput {
     /// itself (Android / Windows system engines): our own capture must then
     /// stay off — two recorders on one mic is a conflict, not a feature.
     engine_mic: Arc<AtomicBool>,
-    callback_state: Arc<Mutex<CaptureCallbackState>>,
     control_tx: mpsc::Sender<VoiceControlMessage>,
     text_rx: Receiver<String>,
     wave_rx: Receiver<VoiceWaveEvent>,
@@ -91,23 +88,16 @@ pub struct WindowVoiceInput {
 
 impl Default for WindowVoiceInput {
     fn default() -> Self {
-        let (audio_tx, audio_rx) = mpsc::sync_channel(24);
         let (wave_tx, wave_rx) = mpsc::sync_channel(128);
         let (control_tx, control_rx) = mpsc::channel();
         let (text_tx, text_rx) = mpsc::channel();
         let text_signal = SignalToUI::new();
-        let callback_state = Arc::new(Mutex::new(CaptureCallbackState::new(
-            audio_tx,
-            wave_tx.clone(),
-            text_signal.clone(),
-        )));
         let capture_enabled = Arc::new(AtomicBool::new(false));
         let engine_mic = Arc::new(AtomicBool::new(false));
 
         Self {
             desired_enabled: false,
-            callback_installed: false,
-            worker_inputs: Some((audio_rx, control_rx, text_tx, wave_tx)),
+            worker_inputs: Some((control_rx, text_tx, wave_tx)),
             callback_index: None,
             default_input: None,
             pending_permission_request: None,
@@ -117,7 +107,6 @@ impl Default for WindowVoiceInput {
             // dodge ducking glitches the assistant's own audio start, and
             // standard+Min ducking is gentle enough to live with.
             echo_cancellation: true,
-            callback_state,
             control_tx,
             text_rx,
             wave_rx,
@@ -150,13 +139,10 @@ impl WindowVoiceInput {
     }
 
     pub fn ensure_audio_callback(&mut self, cx: &mut Cx, callback_index: usize) {
-        if self.callback_installed {
-            return;
-        }
-        if let Some((audio_rx, control_rx, text_tx, wave_tx)) = self.worker_inputs.take() {
+        if let Some((control_rx, text_tx, wave_tx)) = self.worker_inputs.take() {
+            self.callback_index = Some(callback_index);
             spawn_voice_worker(
                 &cx.thread_spawner(),
-                audio_rx,
                 control_rx,
                 text_tx,
                 wave_tx,
@@ -164,18 +150,6 @@ impl WindowVoiceInput {
                 self.engine_mic.clone(),
             );
         }
-        let callback_state = self.callback_state.clone();
-        let capture_enabled = self.capture_enabled.clone();
-        cx.audio_input(callback_index, move |info, input_buffer| {
-            if !capture_enabled.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Ok(mut callback_state) = callback_state.try_lock() {
-                callback_state.handle_input(info.sample_rate, input_buffer);
-            }
-        });
-        self.callback_installed = true;
-        self.callback_index = Some(callback_index);
     }
 
     pub fn set_enabled(&mut self, cx: &mut Cx, enabled: bool) {
@@ -254,16 +228,20 @@ impl WindowVoiceInput {
         self.stop_capture_graceful(cx);
     }
 
-    fn reset_pipeline(&mut self) {
-        if let Ok(mut callback_state) = self.callback_state.try_lock() {
-            callback_state.reset();
-        }
-        let _ = self.control_tx.send(VoiceControlMessage::Reset);
-    }
-
     fn start_capture(&mut self, cx: &mut Cx) {
-        self.reset_pipeline();
-        let _ = self.control_tx.send(VoiceControlMessage::Start);
+        let Some(index) = self.callback_index else { return };
+        // One ring per recording. A last in-flight callback on the previous
+        // device can only write to its old ring, even on a quick restart.
+        let ring = Arc::new(PcmSpscRing::new());
+        let _ = self.control_tx.send(VoiceControlMessage::Reset);
+        let _ = self.control_tx.send(VoiceControlMessage::Start(ring.clone()));
+        let mut decimator = RtMonoDecimator::default();
+        let enabled = self.capture_enabled.clone();
+        cx.audio_input(index, move |info, buffer| {
+            if enabled.load(Ordering::Relaxed) {
+                decimator.push_buffer(info.sample_rate, &buffer.data, buffer.channel_count(), &ring);
+            }
+        });
         self.rearm_capture(cx);
     }
 
@@ -303,17 +281,14 @@ impl WindowVoiceInput {
     }
 
     fn stop_capture_graceful(&mut self, cx: &mut Cx) {
-        let _ = self.control_tx.send(VoiceControlMessage::Stop);
         self.capture_enabled.store(false, Ordering::Relaxed);
         cx.use_audio_inputs(&[]);
-        if let Ok(mut callback_state) = self.callback_state.try_lock() {
-            callback_state.flush_partial_packet();
-        }
+        let _ = self.control_tx.send(VoiceControlMessage::Stop);
     }
 
     fn stop_capture_and_reset(&mut self, cx: &mut Cx) {
         self.stop_capture_graceful(cx);
-        self.reset_pipeline();
+        let _ = self.control_tx.send(VoiceControlMessage::Reset);
     }
 
     fn queue_transcript_parts(&mut self, text: String) {
@@ -440,7 +415,7 @@ impl WindowVoiceInput {
                 VoiceWaveEvent::Append(samples) => {
                     self.enqueue_voice_wave_samples(&samples);
                 }
-                VoiceWaveEvent::Submitted(_chunk) => {
+                VoiceWaveEvent::Submitted => {
                     self.submit_flash_until = Self::now_secs() + 0.16;
                     self.voice_active_until = 0.0;
                 }
@@ -470,6 +445,7 @@ pub struct VoiceVisualState {
 
 impl Drop for WindowVoiceInput {
     fn drop(&mut self) {
+        self.capture_enabled.store(false, Ordering::Relaxed);
         let _ = self.control_tx.send(VoiceControlMessage::Shutdown);
     }
 }
@@ -502,154 +478,37 @@ fn parse_voice_inject_parts(text: &str) -> Vec<VoiceInjectEvent> {
     out
 }
 
-struct CaptureCallbackState {
-    downsampler: StreamingDownsampler,
-    mono_scratch: Vec<f32>,
-    resampled_scratch: Vec<f32>,
-    pending_16k: VecDeque<f32>,
-    audio_tx: SyncSender<Vec<f32>>,
-    wave_tx: SyncSender<VoiceWaveEvent>,
-    text_signal: SignalToUI,
+/// The VAD thresholds count complete 20 ms packets. After stop the final
+/// device buffer may leave a shorter packet, which still belongs to the turn.
+fn next_voice_packet<'a>(
+    ring: &PcmSpscRing,
+    listening: bool,
+    packet: &'a mut [f32; VOICE_AUDIO_PACKET_SAMPLES],
+) -> Option<&'a [f32]> {
+    if listening && ring.available() < packet.len() {
+        return None;
+    }
+    let count = ring.pop_slice(packet);
+    (count != 0).then_some(&packet[..count])
 }
 
-impl CaptureCallbackState {
-    fn new(
-        audio_tx: SyncSender<Vec<f32>>,
-        wave_tx: SyncSender<VoiceWaveEvent>,
-        text_signal: SignalToUI,
-    ) -> Self {
-        Self {
-            downsampler: StreamingDownsampler::default(),
-            mono_scratch: Vec::new(),
-            resampled_scratch: Vec::new(),
-            pending_16k: VecDeque::new(),
-            audio_tx,
-            wave_tx,
-            text_signal,
-        }
+#[test]
+fn capture_waits_for_a_packet_then_drains_the_tail_on_stop() {
+    let ring = PcmSpscRing::new();
+    let mut packet = [0.0; VOICE_AUDIO_PACKET_SAMPLES];
+    assert!(ring.push(1.0));
+    assert_eq!(next_voice_packet(&ring, true, &mut packet), None);
+    for _ in 1..packet.len() {
+        assert!(ring.push(1.0));
     }
-
-    fn reset(&mut self) {
-        self.downsampler.reset();
-        self.mono_scratch.clear();
-        self.resampled_scratch.clear();
-        self.pending_16k.clear();
-    }
-
-    fn flush_partial_packet(&mut self) {
-        if self.pending_16k.is_empty() {
-            return;
-        }
-        let mut chunk = Vec::with_capacity(self.pending_16k.len());
-        while let Some(sample) = self.pending_16k.pop_front() {
-            chunk.push(sample);
-        }
-        let _ = self.wave_tx.try_send(VoiceWaveEvent::Append(chunk.clone()));
-        self.text_signal.set();
-        let _ = self.audio_tx.try_send(chunk);
-    }
-
-    fn handle_input(&mut self, source_sample_rate: f64, input_buffer: &AudioBuffer) {
-        if input_buffer.frame_count() == 0 || input_buffer.channel_count() == 0 {
-            return;
-        }
-
-        self.resampled_scratch.clear();
-        if input_buffer.channel_count() == 1 {
-            self.downsampler.push(
-                source_sample_rate,
-                input_buffer.channel(0),
-                &mut self.resampled_scratch,
-            );
-        } else {
-            self.mono_scratch.resize(input_buffer.frame_count(), 0.0);
-            self.mono_scratch.fill(0.0);
-            let channel_count = input_buffer.channel_count() as f32;
-            for channel in 0..input_buffer.channel_count() {
-                let input = input_buffer.channel(channel);
-                for (i, sample) in input.iter().enumerate() {
-                    self.mono_scratch[i] += *sample;
-                }
-            }
-            for sample in &mut self.mono_scratch {
-                *sample /= channel_count;
-            }
-            self.downsampler.push(
-                source_sample_rate,
-                &self.mono_scratch,
-                &mut self.resampled_scratch,
-            );
-        }
-
-        if self.resampled_scratch.is_empty() {
-            return;
-        }
-
-        self.pending_16k
-            .extend(self.resampled_scratch.iter().copied());
-        while self.pending_16k.len() >= VOICE_AUDIO_PACKET_SAMPLES {
-            let mut chunk = Vec::with_capacity(VOICE_AUDIO_PACKET_SAMPLES);
-            for _ in 0..VOICE_AUDIO_PACKET_SAMPLES {
-                if let Some(sample) = self.pending_16k.pop_front() {
-                    chunk.push(sample);
-                }
-            }
-            let _ = self.wave_tx.try_send(VoiceWaveEvent::Append(chunk.clone()));
-            self.text_signal.set();
-            let _ = self.audio_tx.try_send(chunk);
-        }
-    }
-}
-
-#[derive(Default)]
-struct StreamingDownsampler {
-    source_sample_rate: f64,
-    phase: f64,
-    accum_sum: f32,
-    accum_count: usize,
-}
-
-impl StreamingDownsampler {
-    fn reset(&mut self) {
-        self.source_sample_rate = 0.0;
-        self.phase = 0.0;
-        self.accum_sum = 0.0;
-        self.accum_count = 0;
-    }
-
-    fn push(&mut self, source_sample_rate: f64, input: &[f32], out: &mut Vec<f32>) {
-        if input.is_empty() || source_sample_rate <= 1.0 {
-            return;
-        }
-        if (self.source_sample_rate - source_sample_rate).abs() > 0.5 {
-            self.source_sample_rate = source_sample_rate;
-            self.phase = 0.0;
-            self.accum_sum = 0.0;
-            self.accum_count = 0;
-        }
-
-        for sample in input {
-            self.accum_sum += *sample;
-            self.accum_count += 1;
-            self.phase += VOICE_TARGET_SAMPLE_RATE;
-            while self.phase >= self.source_sample_rate {
-                let out_sample = if self.accum_count > 0 {
-                    self.accum_sum / self.accum_count as f32
-                } else {
-                    *sample
-                };
-                out.push(out_sample);
-                self.phase -= self.source_sample_rate;
-                self.accum_sum = 0.0;
-                self.accum_count = 0;
-            }
-        }
-    }
+    assert!(ring.push(0.25));
+    assert_eq!(next_voice_packet(&ring, true, &mut packet).unwrap(), &[1.0; VOICE_AUDIO_PACKET_SAMPLES]);
+    assert_eq!(next_voice_packet(&ring, false, &mut packet).unwrap(), &[0.25]);
+    assert_eq!(next_voice_packet(&ring, false, &mut packet), None);
 }
 
 fn spawn_voice_worker(
     spawner: &ThreadSpawner,
-    audio_rx: Receiver<Vec<f32>>,
     control_rx: Receiver<VoiceControlMessage>,
     text_tx: mpsc::Sender<String>,
     wave_tx: SyncSender<VoiceWaveEvent>,
@@ -683,6 +542,9 @@ fn spawn_voice_worker(
             }
         };
 
+        let mut capture = None;
+        let mut dropped = 0;
+        let mut packet = [0.0; VOICE_AUDIO_PACKET_SAMPLES];
         let mut pending_samples = VecDeque::<f32>::new();
         let mut chunk = Vec::with_capacity(VOICE_MAX_PENDING_SAMPLES);
         let mut silence_packet_run = 0usize;
@@ -751,6 +613,8 @@ fn spawn_voice_worker(
             while let Ok(control) = control_rx.try_recv() {
                 match control {
                     VoiceControlMessage::Reset => {
+                        capture = None;
+                        dropped = 0;
                         pending_samples.clear();
                         silence_packet_run = 0;
                         saw_speech_since_flush = false;
@@ -761,7 +625,8 @@ fn spawn_voice_worker(
                         }
                         session.cancel();
                     }
-                    VoiceControlMessage::Start => {
+                    VoiceControlMessage::Start(ring) => {
+                        capture = Some(ring);
                         listening_wanted = true;
                         if engine_owns_mic && engine_ready {
                             session.listen();
@@ -777,24 +642,34 @@ fn spawn_voice_worker(
                 }
             }
 
-            match audio_rx.try_recv() {
-                Ok(audio_chunk) => {
+            let audio = capture.as_deref().and_then(|ring| {
+                let total = ring.dropped();
+                if total != dropped {
+                    crate::log!("voice: capture overrun, lost {} samples", total.wrapping_sub(dropped));
+                    dropped = total;
+                }
+                next_voice_packet(ring, listening_wanted, &mut packet)
+            });
+            match audio {
+                Some(audio_chunk) => {
                     if engine_owns_mic {
                         // Our capture is being released; nothing to gate.
                         continue;
                     }
+                    let _ = wave_tx.try_send(VoiceWaveEvent::Append(audio_chunk.to_vec()));
+                    text_signal.set();
                     idle_timeout_ticks = 0;
                     // Classify the packet as speech / undecided / pause. Silero
                     // updates its probability every 512 samples, so between
                     // chunk boundaries the newest probability carries over.
                     let (is_speech, is_pause) = match vad.as_mut() {
                         Some(vad) => {
-                            vad.push(&audio_chunk);
+                            vad.push(audio_chunk);
                             let prob = vad.prob();
                             (prob >= VOICE_VAD_SPEECH_PROB, prob < VOICE_VAD_PAUSE_PROB)
                         }
                         None => {
-                            let packet_rms = rms(&audio_chunk);
+                            let packet_rms = rms(audio_chunk);
                             (
                                 packet_rms >= VOICE_SPEECH_RMS_THRESHOLD,
                                 packet_rms < VOICE_PAUSE_RMS_THRESHOLD,
@@ -831,11 +706,10 @@ fn spawn_voice_worker(
                         );
                     }
                 }
-                Err(TryRecvError::Empty) => {
+                None => {
                     idle_timeout_ticks += 1;
                     let _ = pacing.wait_until(Cx::monotonic_now() + 0.010);
                 }
-                Err(TryRecvError::Disconnected) => break,
             }
 
             if pending_samples.len() > VOICE_MAX_PENDING_SAMPLES {
@@ -891,7 +765,7 @@ fn spawn_voice_worker(
                     pending_samples.len()
                 );
                 let normalized_chunk = normalize_for_whisper(&chunk);
-                let _ = wave_tx.try_send(VoiceWaveEvent::Submitted(normalized_chunk.clone()));
+                let _ = wave_tx.try_send(VoiceWaveEvent::Submitted);
                 text_signal.set();
                 // Non-blocking: the session recognizes on its own thread and
                 // the result comes back through `poll` above, so audio keeps

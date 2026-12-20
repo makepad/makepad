@@ -9,7 +9,7 @@ use crate::scroll_motion::{
     soften_bounce_velocity, stretch_displayed, stretch_raw, Fling, FrameClock, ScrollSample,
     CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
     FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
-    RUBBER_BAND_STRETCH_STIFFNESS, RUBBER_BAND_TOUCH_RANGE,
+    RUBBER_BAND_STRETCH_STIFFNESS, rubber_band_touch_range,
 };
 
 /// How long a [`ScrollBar::smooth_scroll_to`] takes, however far it goes.
@@ -366,6 +366,11 @@ pub struct ScrollBar {
     /// How long the bar stays shown after the last scroll, in seconds.
     #[live(1.5)]
     hide_delay: f64,
+    /// Whether a touch on the strip of a faded bar goes to the content under it, as a touch
+    /// screen's scroll indicator does. Off by default: a faded bar owns its strip (see
+    /// `handle_event_with`). A mouse press still shows the bar and works it.
+    #[live(false)]
+    pass_touches_when_faded: bool,
     /// Content that gets shorter (a fold) does not pull the offset back: the
     /// view keeps its place over empty space at the end, and what the reader
     /// was looking at stays where it was. That empty space goes as the reader
@@ -1434,6 +1439,17 @@ impl ScrollBar {
             // strip to their bar (ItemGrid's scroll_bar_band, View's
             // pointer capture), so a bar that let the press through here
             // would leave a strip along the edge that answers nothing.
+            // A layout with content under the strip can opt out for touch
+            // (`pass_touches_when_faded`). A drag already on the bar keeps
+            // its touch.
+            if self.pass_touches_when_faded
+                && self.auto_hide
+                && self.drag_point.is_none()
+                && matches!(event, Event::TouchUpdate(_))
+                && !self.animator_in_state(cx, ids!(show.on))
+            {
+                return;
+            }
 
             match event.hits(cx, self.draw_bg.area()) {
                 Hit::FingerDown(fe) if fe.is_primary_hit() => {
@@ -1532,7 +1548,7 @@ impl ScrollBar {
                 // reach, however fast the fling that hit the edge was: the seed
                 // velocity is softened against the headroom (huge flicks compress,
                 // gentle ones keep their feel), and the clamp below is a backstop.
-                let max_overscroll = self.view_visible * RUBBER_BAND_TOUCH_RANGE;
+                let max_overscroll = self.view_visible * rubber_band_touch_range();
                 if clock.not_started() {
                     *v0 = soften_bounce_velocity(*v0, *x0, max_overscroll, *touch);
                 }
@@ -2158,5 +2174,42 @@ mod pointer_capture_tests {
             "the box did not consume a press belonging to a locked pointer"
         );
         cx.fingers.first_mouse_button = None;
+    }
+
+    /// A touch on a faded bar's strip is the bar's, unless the bar passes
+    /// touches while faded: then the content under the strip hears it.
+    #[test]
+    fn a_faded_bar_passes_a_touch_to_the_content_under_it_only_when_asked() {
+        for pass in [false, true] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_cx_os();
+            cx.with_vm(crate::script_mod);
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View{
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        page := ScrollYView{
+                            width: 300.
+                            height: 200.
+                            flow: Down
+                            scroll_bars +: {scroll_bar_y +: {pass_touches_when_faded: #(pass)}}
+                            row := Button{width: Fill height: 40. text: "row"}
+                            tall := View{width: Fill height: 1000.}
+                        }
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let mut target = Target::new(&mut cx);
+            target.draw(&mut cx, &root);
+            let row = root.widget(&cx, ids!(row));
+            let rect = row.area().rect(&cx);
+            let on_strip = dvec2(rect.pos.x + rect.size.x - 4.0, rect.pos.y + rect.size.y * 0.5);
+            assert_eq!(pressed(&mut cx, &root, touch_press(on_strip), &row), pass, "pass_touches_when_faded: {pass}");
+        }
     }
 }

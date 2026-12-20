@@ -14,7 +14,7 @@ use {
             rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
             FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
-            RUBBER_BAND_TOUCH_RANGE,
+            rubber_band_touch_range,
         },
         widget::*,
         widget_async::CxSplashVmExt,
@@ -923,6 +923,9 @@ pub struct PortalList {
     /// Whether the last mouse move was inside the list, so the move that leaves
     /// is still forwarded to items (their hover-out) before fan-out stops.
     #[rust] pointer_was_inside: bool,
+    /// A mouse press began over the list and a button is still down: a drag that leaves the
+    /// list keeps its moves (see `forward_event_to_items`).
+    #[rust] mouse_down_inside: bool,
     /// Whether content rubber-bands past the start (top) edge. The stretch and the
     /// bounce follow the incoming gesture's momentum (see `scroll_motion`); there is
     /// no fixed cap.
@@ -974,6 +977,12 @@ pub struct PortalList {
     #[rust(TAP_COUNT_DISTANCE)]
     #[doc(hidden)]
     pub drag_scroll_threshold: f64,
+    /// The move that takes a drag scrolls by all the travel since the press, so the
+    /// content catches up with the finger (on Android less the touch slop). Off, it
+    /// scrolls by that move alone: the content follows on from where the drag was
+    /// taken, without a jump.
+    #[live(true)]
+    drag_catches_up: bool,
 
     /// Whether the current gesture should be suppressed from child widgets.
     /// Set when either:
@@ -2984,6 +2993,19 @@ impl PortalList {
         self.at_end
     }
 
+    /// How many pixels the end of the list lies past the end of the viewport, or `0.0` once the
+    /// end is on screen.
+    ///
+    /// Items not drawn yet count at their estimated size, the same estimate the scroll bar and
+    /// [`Self::smooth_scroll_to_end`] use. Returns `None` before the first draw.
+    pub fn distance_to_end(&self) -> Option<f64> {
+        let end = self.item_top_from_height_tree(self.range_end)?;
+        if self.at_end {
+            return Some(0.0);
+        }
+        Some((end - self.viewport_size()).max(0.0))
+    }
+
     /// Whether the items don't all fit in the viewport, so the list has somewhere to scroll.
     pub fn is_scrollable(&self) -> bool {
         let is_at_start = self.first_id <= self.range_start && self.first_scroll > -0.5;
@@ -4146,21 +4168,38 @@ impl PortalList {
         // A pointer move only matters to items when the pointer is over the
         // list, or just left it (so the last hovered item still sees its
         // hover-out). One rect test here guards the entire item subtree
-        // from high-rate mouse-move fan-out — but ONLY while no button is
-        // held: with a button down a captured child may be mid-drag, and
-        // its FingerMoves must keep flowing wherever the pointer (or a
+        // from high-rate mouse-move fan-out — but NOT while a press that
+        // began over the list is held: a captured child may be mid-drag,
+        // and its FingerMoves must keep flowing wherever the pointer (or a
         // scrub pin's virtual abs) goes. Gating those dropped every move
         // once a drag left the list rect — the "scrubbing goes lossy when
-        // the pointer leaves the panel" bug.
-        if let Event::MouseMove(e) = event {
-            let inside = self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
-            if !inside
-                && !self.pointer_was_inside
-                && cx.fingers.first_mouse_button.is_none()
-            {
-                pass_through_to_children = false;
+        // the pointer leaves the panel" bug. A press held elsewhere (a
+        // drag in another panel, a game firing) leaves the items alone.
+        // An open popover (it holds the sweep lock) can draw outside the
+        // list, and while the pointer is locked its moves are deltas: the
+        // list keeps what it had when the lock began.
+        match event {
+            Event::MouseDown(e) => {
+                self.mouse_down_inside |= self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
             }
-            self.pointer_was_inside = inside;
+            Event::WindowLostFocus(_) => self.mouse_down_inside = false,
+            Event::MouseMove(e) => {
+                if cx.fingers.first_mouse_button.is_none() {
+                    self.mouse_down_inside = false;
+                }
+                let inside = self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
+                if !inside
+                    && !self.pointer_was_inside
+                    && !self.mouse_down_inside
+                    && cx.sweep_lock_area().is_none()
+                {
+                    pass_through_to_children = false;
+                }
+                if !cx.is_mouse_pointer_locked() {
+                    self.pointer_was_inside = inside;
+                }
+            }
+            _ => {}
         }
 
         // Which row a press lands in (see `pressed_rows`); a lift forgets it.
@@ -4483,7 +4522,7 @@ impl PortalList {
                     // velocity is softened against the headroom (huge flicks compress,
                     // gentle ones keep their feel), and the clamp below is a backstop.
                     let max_overscroll =
-                        self.area.rect(cx).size.index(self.vec_index) * RUBBER_BAND_TOUCH_RANGE;
+                        self.area.rect(cx).size.index(self.vec_index) * rubber_band_touch_range();
                     if clock.not_started() {
                         *v0 = soften_bounce_velocity(*v0, *x0, max_overscroll, *touch);
                     }
@@ -5092,8 +5131,9 @@ impl PortalList {
                 }
                 // The claiming move scrolls by the travel since the
                 // press (on Android less the touch slop, so the
-                // content doesn't jump and stays under the finger).
-                let from = if just_claimed {
+                // content doesn't jump and stays under the finger),
+                // or by its own step when the list does not catch up.
+                let from = if just_claimed && self.drag_catches_up {
                     let slop = touch_drag_slop(self.drag_scroll_threshold, e.device.is_touch());
                     drag_origin(*initial_abs, new_abs, slop, e.device.is_touch())
                 } else {
@@ -5366,6 +5406,11 @@ impl PortalListRef {
             return false;
         };
         inner.is_at_end()
+    }
+
+    /// See [`PortalList::distance_to_end()`].
+    pub fn distance_to_end(&self) -> Option<f64> {
+        self.borrow()?.distance_to_end()
     }
 
     /// See [`PortalList::visible_items()`].

@@ -642,14 +642,26 @@ impl Html {
             }
             some_id!(tbody) => {}
             some_id!(tr) => {
-                if tf.in_table_header {
-                    tf.begin_table_header_row(cx);
-                } else {
-                    tf.begin_table_row(cx);
+                // A header row is one in a thead, or one whose own cells are all th (the cells
+                // of a table nested in one of them are that table's). A th beside td cells is a
+                // row label in a body row.
+                let end = node.close_index().or(node.end_index()).unwrap_or(node.nodes.len());
+                let (mut has_th, mut has_td) = (false, false);
+                let mut i = node.index + 1;
+                while i < end {
+                    if let HtmlNode::OpenTag { lc, .. } = &node.nodes[i] {
+                        if *lc == live_id!(th) || *lc == live_id!(td) || *lc == live_id!(table) {
+                            has_th |= *lc == live_id!(th);
+                            has_td |= *lc == live_id!(td);
+                            i = node.at(i).end_index().unwrap_or(i + 1);
+                            continue;
+                        }
+                    }
+                    i += 1;
                 }
+                tf.begin_any_table_row(cx, tf.in_table_header || (has_th && !has_td));
             }
             some_id!(th) => {
-                tf.table_row_is_header = true;
                 tf.begin_table_cell(cx, cell_align_x(node));
                 tf.bold.push();
             }

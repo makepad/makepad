@@ -1,6 +1,6 @@
 //! Drape landcover colors over a terrain hillshade render.
 //!
-//! Shared by the map apps (examples/map, apps/route): reads Shortbread
+//! Shared by the map apps (examples/map, apps/apps/route): reads Shortbread
 //! landcover polygons from the base mbtiles at the shade's zoom, rasterizes
 //! them into a class mask and blends palette colors lit by the hillshade
 //! into the RGBA texture, fading out across the treeline.

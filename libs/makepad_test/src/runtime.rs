@@ -2067,6 +2067,7 @@ fn studio_msg_name(msg: &StudioToApp) -> &'static str {
         StudioToApp::MouseUp(_) => "MouseUp",
         StudioToApp::MouseCancel(_) => "MouseCancel",
         StudioToApp::MouseMove(_) => "MouseMove",
+        StudioToApp::MouseMoveRelative { .. } => "MouseMoveRelative",
         StudioToApp::TweakRay(_) => "TweakRay",
         StudioToApp::KeyDown(_) => "KeyDown",
         StudioToApp::KeyUp(_) => "KeyUp",

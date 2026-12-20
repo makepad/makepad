@@ -147,10 +147,12 @@ pub(crate) fn release_orphaned_sweep_locks(cx: &mut Cx) {
 }
 
 /// Let go of every lock whose area names nothing drawn any more: its draw
-/// list was dropped along with the page it belonged to, or has been drawn
-/// again without the owner drawing into it. An owner that is still drawn
-/// never reads as gone, because each draw moves the lock to the fresh handle
-/// together with the owner's own area.
+/// list was dropped along with the page it belonged to, has been drawn
+/// again without the owner drawing into it, or hangs off an overlay that
+/// was left out when the list it is drawn from was drawn (a hidden page's
+/// modal). An owner that is still drawn never reads as gone, because each
+/// draw moves the lock to the fresh handle together with the owner's own
+/// area.
 ///
 /// Why here and not only in each overlay's `Drop`: most widgets that take
 /// the lock have no `Drop`, and one dropped open (its page rebuilt on a story
@@ -177,13 +179,29 @@ fn release_stale_sweep_locks(cx: &mut Cx) {
 }
 
 /// True when an area's draw list has been freed, or drawn again since the
-/// area was handed out. An empty area names no list, so it is never judged
-/// here.
-fn names_nothing_drawn(cx: &Cx, area: Area) -> bool {
-    match area.draw_list_id() {
-        Some(list) => cx.draw_lists.is_id_freed(list) || !area.is_valid(cx),
-        None => false,
+/// area was handed out, or when an overlay it is drawn in was not drawn the
+/// last time the list it hangs off was: `Overlay::end` takes such an
+/// overlay off the screen, so what is drawn in it is not on screen either.
+/// An empty area names no list, so it is never judged here.
+pub(crate) fn names_nothing_drawn(cx: &Cx, area: Area) -> bool {
+    let Some(mut list) = area.draw_list_id() else {
+        return false;
+    };
+    if cx.draw_lists.is_id_freed(list) || !area.is_valid(cx) {
+        return true;
     }
+    while let Some(drawn) = cx.draw_lists.checked_index(list) {
+        let Some(parent) = drawn.codeflow_parent_id else {
+            break;
+        };
+        if drawn.overlay_z_lift > 0.0
+            && cx.draw_lists.checked_index(parent).is_some_and(|parent| parent.redraw_id != drawn.redraw_id)
+        {
+            return true;
+        }
+        list = parent;
+    }
+    false
 }
 
 /** A side and an alignment: one of the twelve places a popup can hang. */

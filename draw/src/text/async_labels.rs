@@ -8,7 +8,7 @@ use super::{
     fonts::Fonts,
     geom::Point,
     layouter::{BorrowedLayoutParams, LayoutOptions, Layouter, Settings, Style},
-    loader::{FontDefinition, FontFamilyDefinition},
+    loader::{FontData, FontDefinition, FontFamilyDefinition},
     rasterizer::RasterizedGlyph,
 };
 #[cfg(target_arch = "wasm32")]
@@ -22,7 +22,8 @@ use crate::makepad_platform::thread::ui_hang::hashing::{HashMap, HashSet};
 
 pub(super) struct FontSnapshot {
     pub id: FontId,
-    pub data: Vec<u8>,
+    /// The UI's bytes, shared: a file-mapped face is never copied.
+    pub data: FontData,
     pub index: u32,
     pub variations: Vec<(u32, f32)>,
     pub ascender_fudge: f32,
@@ -33,6 +34,8 @@ struct FamilySnapshot {
     font_ids: Vec<FontId>,
     fonts: Vec<FontSnapshot>,
     diagnostics: FontDiagnostics,
+    /// How many of the last `font_ids` are lazy bundled faces ([`FontFamily::bundled_fonts`]).
+    bundled: usize,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
@@ -71,6 +74,10 @@ impl std::ops::Deref for LabelText {
 struct Request {
     key: Key,
     family: Option<FamilySnapshot>,
+    /// [`Fonts::font_family_generation`] when the run was asked for.
+    generation: u64,
+    /// True when the family still awaited a pending member while shaping this run.
+    pending_family: bool,
 }
 struct Glyph {
     origin: Point<f32>,
@@ -90,10 +97,17 @@ struct Publication {
     shaped_on: std::thread::ThreadId,
     width: f64,
     missing_glyphs: bool,
+    /// A lazy bundled face the OS faces go before (a `System` font set) drew a glyph: the OS
+    /// may have a face for it that was not asked for yet.
+    used_bundled_fallback: bool,
     glyphs: Vec<Glyph>,
 }
 struct Resident {
     publication: Arc<Publication>,
+    /// The request's [`Request::generation`]: the families the run was shaped with.
+    generation: u64,
+    /// Shaped while [`Fonts::is_font_family_loading`] was true, so an arriving member refreshes it.
+    pending_family: bool,
     #[cfg(target_arch = "wasm32")]
     epoch: u64,
     glyphs: Vec<(Point<f32>, f32, RasterizedGlyph)>,
@@ -148,7 +162,7 @@ impl LabelCache {
                             layouter.define_font(
                                 f.id,
                                 FontDefinition {
-                                    data: HostBuf::from_vec(f.data),
+                                    data: f.data,
                                     index: f.index,
                                     ascender_fudge_in_ems: f.ascender_fudge,
                                     descender_fudge_in_ems: f.descender_fudge,
@@ -165,6 +179,7 @@ impl LabelCache {
                             expected_member_count: family.font_ids.len(),
                             font_ids: family.font_ids,
                             diagnostics: family.diagnostics,
+                            after_system_fallbacks: family.bundled,
                         },
                     );
                 }
@@ -176,6 +191,8 @@ impl LabelCache {
                 let glyphs = Vec::with_capacity(result.glyphs.len());
                 let run = Resident {
                     publication: Arc::new(result),
+                    generation: request.generation,
+                    pending_family: request.pending_family,
                     #[cfg(target_arch = "wasm32")]
                     epoch: u64::MAX,
                     glyphs,
@@ -334,53 +351,84 @@ impl LabelCache {
         }
         if let Some(run) = self.ready.get(&key) {
             let width = run.publication.width;
-            if run.publication.missing_glyphs {
-                let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-                // The OS first under a `System` font set, the bundled lazy
-                // faces first otherwise (as `DrawText::layout`).
-                let system_first = cx.font_set().prefers_system_fonts();
-                let index_wait = system_first && !fonts.borrow_mut().system_index_ready();
-                let mut requested = system_first && fonts.borrow_mut().request_system_fallback(key.family, text);
-                if !requested && !index_wait {
-                    let mut lazy = false;
-                    for family in [LazyFontFamily::Cjk, LazyFontFamily::Emoji] {
-                        lazy |= fonts
-                            .borrow_mut()
-                            .take_lazy_font_request(key.family, family, text);
-                    }
-                    if lazy {
-                        draw.text_style.ensure_fonts_loaded(cx);
-                    }
-                    requested = lazy;
-                    if !system_first {
-                        requested |= fonts.borrow_mut().request_system_fallback(key.family, text);
-                    }
-                }
-                if requested {
-                    // The worker shapes with the family it was sent: send it
-                    // again with its new faces, and this run with it.
-                    self.families.remove(&key.family);
-                    self.ready.remove(&key);
-                    cx.redraw_all();
-                }
-            }
+            self.refresh_missing_run(cx, draw, &key, text);
             return Some(width);
         }
-        if self.waiting.contains(&key) {
-            return None;
+        if !self.waiting.contains(&key) {
+            self.request_run(cx, draw, key, text);
         }
+        None
+    }
+
+    /// A ready run shaped with a glyph missing, or drawn in part by a lazy bundled face the OS
+    /// goes before: asks the fonts for it, and once a face joined since the run was shaped
+    /// (asked for here, by another text, or taken in by the signal hook), shapes it again with
+    /// the family's new faces. The run shows until the new one lands.
+    fn refresh_missing_run(&mut self, cx: &mut Cx, draw: &DrawText, key: &Key, text: &str) {
+        let refresh = |run: &&Resident| {
+            run.publication.missing_glyphs || run.publication.used_bundled_fallback || run.pending_family
+        };
+        let Some((shaped_with, missing, used_bundled, pending_family)) = self.ready.get(key)
+            .filter(refresh)
+            .map(|run| (run.generation, run.publication.missing_glyphs, run.publication.used_bundled_fallback, run.pending_family))
+        else {
+            return;
+        };
+        if self.waiting.contains(key) {
+            return;
+        }
+        if pending_family {
+            draw.text_style.ensure_fonts_loaded(cx);
+        }
+        let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+        if (missing || used_bundled) && fonts.borrow().font_family_generation() == shaped_with {
+            // The OS first under a `System` font set, the bundled lazy
+            // faces first otherwise (as `DrawText::layout`).
+            let system_first = cx.font_set().prefers_system_fonts();
+            let index_wait = system_first && !fonts.borrow_mut().system_fallback.index_ready();
+            let joined = system_first && fonts.borrow_mut().request_system_fallback(key.family, text);
+            // A run with every glyph (a bundled face drew one) needs no lazy face.
+            if missing && !joined && !index_wait {
+                let mut lazy = false;
+                for family in [LazyFontFamily::Cjk, LazyFontFamily::Emoji] {
+                    lazy |= fonts
+                        .borrow_mut()
+                        .take_lazy_font_request(key.family, family, text);
+                }
+                if lazy {
+                    draw.text_style.ensure_fonts_loaded(cx);
+                }
+                if !system_first {
+                    fonts.borrow_mut().request_system_fallback(key.family, text);
+                }
+            }
+        }
+        // The worker shapes with the family it was sent: send it again with its new faces,
+        // and this run with it (`pending` until it lands).
+        if fonts.borrow().font_family_generation() != shaped_with {
+            self.families.remove(&key.family);
+            self.request_run(cx, draw, key.clone(), text);
+        }
+    }
+
+    /// Sends the worker `key`'s run to shape, and its family when its faces changed.
+    fn request_run(&mut self, cx: &mut Cx, draw: &DrawText, key: Key, text: &str) {
         // Bound the complete producer inventory, including queued replies.
         // Callers retry missing measurements on a later frame. A large scene
         // must not repeatedly grow/copy the UI request queue while drawing.
         if self.waiting.len() >= 256 {
-            return None;
+            return;
         }
         self.start(cx);
         let (fonts, pending_emoji) = draw.text_style.font_family.ensure_fonts_for_text(cx, text);
         if pending_emoji {
-            return None;
+            return;
         }
         let family = fonts.borrow_mut().get_or_load_font_family(key.family);
+        let pending_family = fonts.borrow().is_font_family_loading(key.family);
+        if family.fonts().is_empty() && pending_family {
+            return;
+        }
         let current = Rc::downgrade(&family);
         let family = if self.families.get(&key.family).is_some_and(|sent| sent.ptr_eq(&current)) {
             None
@@ -393,16 +441,17 @@ impl LabelCache {
                     .fonts()
                     .iter()
                     // Requests and their family definitions share one FIFO.
-                    // Repeated fallback faces need no second full byte copy.
+                    // Repeated fallback faces need no second snapshot.
                     .filter(|f| self.sent_fonts.insert(f.id()))
                     .map(|f| f.worker_definition())
                     .collect(),
                 diagnostics: family.diagnostics().clone(),
+                bundled: family.bundled_fonts().len(),
             })
         };
+        let generation = fonts.borrow().font_family_generation();
         self.waiting.insert(key.clone());
-        self.unsent.push_back(Request { key, family });
-        None
+        self.unsent.push_back(Request { key, family, generation, pending_family });
     }
 
     /// Place a ready run. A missing run is deferred, never synchronously shaped.
@@ -433,6 +482,7 @@ impl LabelCache {
                 return false;
             }
         }
+        self.refresh_missing_run(cx, draw, &key, text);
         let Some(run) = self.ready.get_mut(&key) else {
             self.measure(cx, draw, text);
             draw.draw_vars.area = Area::Empty;
@@ -503,15 +553,15 @@ fn prepare(
             ..Default::default()
         },
     });
+    let family = layouter.get_or_load_font_family(key.family);
+    let bundled = family.bundled_fonts();
     let mut result = Publication {
         #[cfg(all(target_arch = "wasm32", test))]
         shaped_on: std::thread::current().id(),
         width: (laidout.size_in_lpxs.width * scale) as f64,
-        missing_glyphs: laidout
-            .rows
-            .iter()
-            .flat_map(|r| &r.glyphs)
-            .any(|g| g.id == 0),
+        missing_glyphs: laidout.has_missing_glyph
+            || (family.fonts().is_empty() && key.text.chars().any(|ch| !ch.is_whitespace() && !ch.is_control())),
+        used_bundled_fallback: laidout.rows.iter().flat_map(|r| &r.glyphs).any(|g| bundled.iter().any(|f| f.id() == g.font.id())),
         glyphs: Vec::new(),
     };
     for row in &laidout.rows {
@@ -598,13 +648,16 @@ mod tests {
                 diagnostics: FontDiagnostics::default(),
                 fonts: vec![FontSnapshot {
                     id: font,
-                    data: bytes.to_vec(),
+                    data: HostBuf::from_vec(bytes.to_vec()),
                     index: 0,
                     variations: Vec::new(),
                     ascender_fudge: 0.03,
                     descender_fudge: -0.02,
                 }],
+                bundled: 0,
             }),
+            generation: 0,
+            pending_family: false,
         });
         let start = Instant::now();
         while cache.pending() && start.elapsed() < Duration::from_secs(10) {
@@ -635,6 +688,7 @@ mod tests {
                 font_ids: vec![font],
                 expected_member_count: 1,
                 diagnostics: FontDiagnostics::default(),
+                after_system_fallbacks: 0,
             },
         );
         let expected = prepare(&mut reference, &mut HashMap::default(), &key);
@@ -656,5 +710,238 @@ mod tests {
         next = key.clone();
         next.size = 8.0_f32.to_bits();
         assert!(!cache.ready.contains_key(&next));
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), test))]
+mod native_tests {
+    use super::*;
+    use crate::cx_draw::CxDraw;
+    use std::time::{Duration, Instant};
+
+    fn pump_cache(cache: &mut LabelCache, cx: &mut Cx) {
+        let start = Instant::now();
+        while cache.pending() && start.elapsed() < Duration::from_secs(10) {
+            cache.pump(cx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!cache.pending(), "the run never landed");
+    }
+
+    fn bundled_def(file: &str) -> FontDefinition {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources").join(file);
+        FontDefinition {
+            data: HostBuf::from_file_mmap_or_read(path).expect("a bundled face"),
+            index: 0, variations: Vec::new(), weight: None, ascender_fudge_in_ems: 0.0, descender_fudge_in_ems: 0.0,
+        }
+    }
+
+    fn define_bundled(fonts: &Rc<RefCell<Fonts>>, id: u64, file: &str) -> FontId {
+        let id = FontId::from(id);
+        assert!(fonts.borrow_mut().try_define_font(id, bundled_def(file)));
+        id
+    }
+
+    fn new_draw_text(cx: &mut Cx, system: bool) -> DrawText {
+        if system { assert!(cx.set_font_set(FontSet::System)); }
+        cx.with_vm(|vm| { crate::script_mod(vm); DrawText::script_new_with_default(vm) })
+    }
+
+    /// A run shaped with a glyph missing and only ever drawn (never measured) is shaped again
+    /// once a face joins its family, and shows until the new run lands.
+    #[test]
+    fn a_drawn_missing_glyph_run_is_shaped_again_when_a_face_joins() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw_text = new_draw_text(&mut cx, false);
+        let (parent, event) = (DrawPass::new(&mut cx), DrawEvent::default());
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&parent, Some(1.0));
+        {
+            let mut cx = Cx2d::new(&mut draw);
+            let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+            let mut cache = LabelCache::default();
+            let text = "label";
+            draw_text.text_style.ensure_fonts_loaded(&mut cx);
+            let key = cache.key(&draw_text, cx.current_dpi_factor(), text);
+            let shaped_with = fonts.borrow().font_family_generation();
+            let stale = Arc::new(Publication { width: 7.0, missing_glyphs: true, used_bundled_fallback: false, glyphs: Vec::new() });
+            cache.ready.insert(key.clone(), Resident { publication: stale.clone(), generation: shaped_with, pending_family: false, glyphs: Vec::new() });
+            define_bundled(&fonts, 0x50414e03, "IBMPlexSans-Text.ttf");
+            let generation = fonts.borrow().font_family_generation();
+            assert_ne!(generation, shaped_with);
+            for _ in 0..2 { cache.draw(&mut cx, &mut draw_text, dvec2(0.0, 0.0), text); }
+            // Asked once, with the family's faces now; the stale run shows meanwhile.
+            assert!(cache.waiting.contains(&key) && cache.unsent.len() == 1);
+            let request = &cache.unsent[0];
+            assert!(request.key == key && request.generation == generation && request.family.is_some());
+            assert!(Arc::ptr_eq(&cache.ready[&key].publication, &stale));
+            pump_cache(&mut cache, &mut cx);
+            let run = &cache.ready[&key];
+            assert!(run.generation == generation && !run.publication.missing_glyphs);
+        }
+        draw.end_pass(&parent);
+    }
+
+    /// Under a `System` font set a run a lazy bundled face drew in part (the face came in for
+    /// another text) asks the OS for that glyph, as a run missing one does, and is shaped again
+    /// with the OS face once it joins.
+    #[test]
+    fn a_run_a_bundled_face_drew_asks_the_os_first() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let draw_text = new_draw_text(&mut cx, true);
+        CxDraw::lazy_construct_fonts(&mut cx);
+        let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+        // IBM Plex, then LXGW WenKai as the lazy bundled face the OS faces go before.
+        let font_ids = vec![define_bundled(&fonts, 0x5052_0001, "IBMPlexSans-Text.ttf"), define_bundled(&fonts, 0x5052_0002, "LXGWWenKaiRegular.ttf")];
+        let family = FontFamilyId::from(0x5052_0003_u64);
+        fonts.borrow_mut().define_font_family(family, FontFamilyDefinition {
+            font_ids, expected_member_count: 2, diagnostics: FontDiagnostics::default(), after_system_fallbacks: 1,
+        });
+        let mut cache = LabelCache::default();
+        let text = "\u{4E2D}";
+        let mut key = cache.key(&draw_text, 1.0, text);
+        key.family = family;
+        cache.request_run(&mut cx, &draw_text, key.clone(), text);
+        pump_cache(&mut cache, &mut cx);
+        let run = cache.ready[&key].publication.clone();
+        assert!(run.used_bundled_fallback && !run.missing_glyphs);
+        assert_eq!(fonts.borrow().system_fallback.in_flight(), 0);
+        cache.refresh_missing_run(&mut cx, &draw_text, &key, text);
+        assert!(fonts.borrow().system_fallback.in_flight() > 0, "the OS was not asked (or its index awaited)");
+        let start = Instant::now();
+        while fonts.borrow().system_fallback.in_flight() > 0 && start.elapsed() < Duration::from_secs(10) {
+            fonts.borrow_mut().land_system_fallbacks();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A Mac has its own Chinese face: the run is shaped again with it.
+        if cfg!(target_vendor = "apple") {
+            cache.refresh_missing_run(&mut cx, &draw_text, &key, text);
+            assert!(cache.waiting.contains(&key), "the OS face joined, the run was not shaped again");
+            pump_cache(&mut cache, &mut cx);
+            assert!(!cache.ready[&key].publication.used_bundled_fallback);
+        }
+    }
+
+    /// Under a `System` font set the lazy bundled emoji face a family holds alone stays behind
+    /// the OS faces once `#⃣` loads it (no workers: the OS refuses at once), so the OS is still
+    /// asked first for the next emoji, which Noto would draw too.
+    #[test]
+    fn a_bundled_emoji_face_a_family_holds_alone_stays_behind_the_os_faces() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        assert!(cx.set_font_set(FontSet::System));
+        cx.use_closed_task_pool();
+        let draw_text = cx.with_vm(|vm| {
+            crate::makepad_platform::script::script_mod(vm);
+            crate::script_mod(vm);
+            let source = script! {
+                use mod.draw.*
+                use mod.text.*
+                use mod.res.*
+                DrawText{text_style: TextStyle{font_size: 12 font_family: FontFamily{
+                    emoji := FontMember{res: crate_resource("self:../widgets/resources/NotoColorEmoji.ttf") lazy: 2}
+                }}}
+            };
+            let value = vm.eval(source);
+            DrawText::script_from_value(vm, value)
+        });
+        let keycap = draw_text.layout(&mut cx, 0.0, 0.0, None, false, Default::default(), "#\u{20E3}");
+        let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+        let id = draw_text.text_style.font_family_id();
+        let family = fonts.borrow_mut().get_or_load_font_family(id);
+        assert_eq!((family.fonts().len(), family.bundled_fonts().len(), family.is_bold()), (1, 1, false));
+        let glyphs = &keycap.rows[0].glyphs;
+        assert!(glyphs.len() == 1 && glyphs[0].id != 0 && glyphs[0].font.id() == family.fonts()[0].id(), "{glyphs:?}");
+        let smile = "\u{1F600}";
+        assert_eq!(fonts.borrow_mut().request_system_emoji(id, smile), (Some(smile), false));
+    }
+
+    /// A family whose first named face is still loading must not cache an empty blank run even
+    /// when `😀` was already resolved by an earlier family; once its face arrives it shapes it.
+    #[test]
+    fn a_family_waiting_for_its_first_face_caches_no_blank_run_for_an_os_emoji() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let draw_text = new_draw_text(&mut cx, true);
+        let (parent, event) = (DrawPass::new(&mut cx), DrawEvent::default());
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&parent, Some(1.0));
+        {
+            let mut cx = Cx2d::new(&mut draw);
+            let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+            let pending_family = FontFamilyId::from(0x5052_9000_u64);
+            let (emoji_id, primary_id) = (FontId::from(0x5052_9001_u64), FontId::from(0x5052_9002_u64));
+            {
+                let mut f = fonts.borrow_mut();
+                f.layouter_mut().add_system_fallback(emoji_id, bundled_def("NotoColorEmoji.ttf"), false);
+                f.system_fallback.record_resolved_emoji_for_test("\u{1F600}");
+                f.define_font_family(pending_family, FontFamilyDefinition {
+                    font_ids: Vec::new(), expected_member_count: 1, diagnostics: Default::default(), after_system_fallbacks: 0,
+                });
+            }
+            let mut cache = LabelCache::default();
+            let text = "\u{1F600}";
+            let mut key = cache.key(&draw_text, cx.current_dpi_factor(), text);
+            key.family = pending_family;
+            cache.request_run(&mut cx, &draw_text, key.clone(), text);
+            assert!(cache.ready.get(&key).is_none() && !cache.waiting.contains(&key));
+            {
+                let mut f = fonts.borrow_mut();
+                assert!(f.try_define_font(primary_id, bundled_def("IBMPlexSans-Text.ttf")));
+                f.set_font_family_definition(pending_family, FontFamilyDefinition {
+                    font_ids: vec![primary_id], expected_member_count: 1, diagnostics: Default::default(), after_system_fallbacks: 0,
+                });
+            }
+            assert!(!fonts.borrow().is_font_family_loading(pending_family));
+            cache.request_run(&mut cx, &draw_text, key.clone(), text);
+            pump_cache(&mut cache, &mut cx);
+            let pub_run = &cache.ready[&key].publication;
+            assert!(!pub_run.glyphs.is_empty() && !pub_run.missing_glyphs);
+        }
+        draw.end_pass(&parent);
+    }
+
+    /// A cold CJK label on a lazy-only `System` family shapes empty with `missing_glyphs`, so an
+    /// OS fallback landing later triggers a refresh; a partially loaded family refreshes once its
+    /// preferred member arrives even when its fallback already covered every glyph.
+    #[test]
+    fn cold_cjk_and_partially_loaded_families_refresh_when_faces_arrive() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let draw_text = new_draw_text(&mut cx, true);
+        CxDraw::lazy_construct_fonts(&mut cx);
+        let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+        let (cold_id, partial_id) = (FontFamilyId::from(0x5052_9100_u64), FontFamilyId::from(0x5052_9101_u64));
+        let (plex, jetbrains, wenkai) = (
+            define_bundled(&fonts, 0x5052_9102, "IBMPlexSans-Text.ttf"),
+            define_bundled(&fonts, 0x5052_9103, "jetbrains_mono_variable.ttf"),
+            FontId::from(0x5052_9104_u64),
+        );
+        fonts.borrow_mut().define_font_family(cold_id, FontFamilyDefinition {
+            font_ids: Vec::new(), expected_member_count: 0, diagnostics: Default::default(), after_system_fallbacks: 0,
+        });
+        fonts.borrow_mut().define_font_family(partial_id, FontFamilyDefinition {
+            font_ids: vec![plex], expected_member_count: 2, diagnostics: Default::default(), after_system_fallbacks: 0,
+        });
+        let mut cache = LabelCache::default();
+        let mut cold_key = cache.key(&draw_text, 1.0, "\u{4E2D}");
+        cold_key.family = cold_id;
+        cache.request_run(&mut cx, &draw_text, cold_key.clone(), "\u{4E2D}");
+        pump_cache(&mut cache, &mut cx);
+        assert!(cache.ready[&cold_key].publication.missing_glyphs);
+        fonts.borrow_mut().layouter_mut().add_system_fallback(wenkai, bundled_def("LXGWWenKaiRegular.ttf"), false);
+        cache.refresh_missing_run(&mut cx, &draw_text, &cold_key, "\u{4E2D}");
+        pump_cache(&mut cache, &mut cx);
+        assert!(!cache.ready[&cold_key].publication.glyphs.is_empty() && !cache.ready[&cold_key].publication.missing_glyphs);
+
+        let mut pkey = cache.key(&draw_text, 1.0, "iiii");
+        pkey.family = partial_id;
+        cache.request_run(&mut cx, &draw_text, pkey.clone(), "iiii");
+        pump_cache(&mut cache, &mut cx);
+        let fallback_w = cache.ready[&pkey].publication.width;
+        assert!(cache.ready[&pkey].pending_family && !cache.ready[&pkey].publication.missing_glyphs);
+        fonts.borrow_mut().set_font_family_definition(partial_id, FontFamilyDefinition {
+            font_ids: vec![jetbrains, plex], expected_member_count: 2, diagnostics: Default::default(), after_system_fallbacks: 0,
+        });
+        cache.refresh_missing_run(&mut cx, &draw_text, &pkey, "iiii");
+        pump_cache(&mut cache, &mut cx);
+        assert!(!cache.ready[&pkey].pending_family && cache.ready[&pkey].publication.width != fallback_w);
     }
 }

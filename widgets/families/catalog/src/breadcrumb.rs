@@ -242,7 +242,7 @@ impl Widget for Breadcrumb {
 
         // A Fit trail asks for exactly what it would draw uncollapsed, the
         // way SegmentedControl resolves its own Fit; the host decides
-        // whether to grant it. apps/files depends on this: its crumb row is
+        // whether to grant it. apps/apps/files depends on this: its crumb row is
         // Fit inside a Fill box precisely so a click in the leftover room
         // lands on the box and opens the editable path instead.
         let natural = widths.iter().sum::<f64>()

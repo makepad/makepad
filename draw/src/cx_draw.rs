@@ -8,7 +8,7 @@ use {
         nav::CxNavTreeRc,
         text::{fonts::Fonts, layouter, loader::FontFamilyDefinition},
     },
-    rustybuzz::UnicodeBuffer,
+    harfrust::UnicodeBuffer,
     std::{cell::RefCell, ops::Deref, ops::DerefMut, rc::Rc},
 };
 
@@ -26,14 +26,14 @@ pub struct CxDraw<'a> {
     pub draw_list_stack: Vec<DrawListId>,
     pub fonts: Rc<RefCell<Fonts>>,
     pub nav_tree_rc: CxNavTreeRc,
-    pub rustybuzz_buffer: Option<UnicodeBuffer>,
+    pub unicode_buffer: Option<UnicodeBuffer>,
 }
 
 #[derive(Default)]
 struct CxDrawScratch {
     pass_stack: Vec<PassStackItem>,
     draw_list_stack: Vec<DrawListId>,
-    rustybuzz_buffer: Option<UnicodeBuffer>,
+    unicode_buffer: Option<UnicodeBuffer>,
 }
 
 // Each nested context checks out its own storage. Capacity survives the
@@ -59,14 +59,12 @@ impl<'a> Drop for CxDraw<'a> {
         if !self.fonts.borrow_mut().prepare_textures(self.cx) {
             self.cx.redraw_all();
         }
-        // After the first frame: index the installed fonts in the background.
-        crate::text::system_faces::start_prewarm(self.cx);
         self.pass_stack.clear();
         self.draw_list_stack.clear();
         self.cx.global::<CxDrawScratchPool>().0.push(CxDrawScratch {
             pass_stack: std::mem::take(&mut self.pass_stack),
             draw_list_stack: std::mem::take(&mut self.draw_list_stack),
-            rustybuzz_buffer: self.rustybuzz_buffer.take(),
+            unicode_buffer: self.unicode_buffer.take(),
         });
     }
 }
@@ -83,7 +81,7 @@ impl<'a> CxDraw<'a> {
         let mut scratch = cx.global::<CxDrawScratchPool>().0.pop().unwrap_or_default();
         scratch.pass_stack.reserve(16);
         scratch.draw_list_stack.reserve(64);
-        let rustybuzz_buffer = scratch.rustybuzz_buffer.take().or_else(|| Some(UnicodeBuffer::new()));
+        let unicode_buffer = scratch.unicode_buffer.take().or_else(|| Some(UnicodeBuffer::new()));
         Self {
             fonts,
             cx,
@@ -91,7 +89,7 @@ impl<'a> CxDraw<'a> {
             pass_stack: scratch.pass_stack,
             draw_list_stack: scratch.draw_list_stack,
             nav_tree_rc,
-            rustybuzz_buffer,
+            unicode_buffer,
         }
     }
 }
@@ -107,7 +105,7 @@ impl<'a> CxDraw<'a> {
             return false;
         }
         let mut fonts = Fonts::new(cx, layouter::Settings::default());
-        fonts.set_system_fonts_first(cx.font_set().prefers_system_fonts());
+        crate::text::system_faces::register_probe(cx);
         crate::text::scan::start(cx, &mut fonts);
         fonts.define_font_family(
             0.into(),
@@ -115,30 +113,26 @@ impl<'a> CxDraw<'a> {
                 font_ids: vec![],
                 expected_member_count: 0,
                 diagnostics: Default::default(),
+                after_system_fallbacks: 0,
             },
         );
         cx.set_global(Rc::new(RefCell::new(fonts)));
-        // A `System` font set asks the OS before any bundled face: its font
-        // index is built from now on, in the background, so the first miss
-        // finds it ready. (Other sets start it after the first frame.)
-        if cx.font_set().prefers_system_fonts() {
-            crate::text::system_faces::start_prewarm(cx);
-        }
         // a finished glyph upgrade (MSDF worker) raises the UI signal: redraw so the next draw
         // applies it, instead of keeping the stand-in glyphs until unrelated input
         cx.signal_hooks.push(|cx| {
             // ... and a finished system font lookup (or the index build its text waited for)
             // completes its families
-            // (fonts borrowed elsewhere count as waited for: the index's news is not lost)
-            let state = cx
-                .get_global_ref::<Rc<RefCell<Fonts>>>()
-                .map(|fonts| fonts.try_borrow().map(|fonts| (fonts.msdf_results_waiting(), fonts.system_index_waited())));
-            let (msdf, index_waited) = match state {
+            // (a finished OS fallback lookup is taken in here, or by a draw, and redraws only
+            // what it changed; fonts borrowed elsewhere redraw, so a draw takes the news in)
+            let state = cx.get_global_ref::<Rc<RefCell<Fonts>>>().map(|fonts| {
+                fonts.try_borrow_mut().map(|mut fonts| (fonts.msdf_results_waiting(), fonts.land_system_fallbacks()))
+            });
+            let (msdf, landed) = match state {
                 Some(Ok(state)) => state,
                 Some(Err(_)) => (false, true),
                 None => (false, false),
             };
-            let waiting = msdf | crate::text::system_faces::has_news(cx, index_waited);
+            let waiting = msdf | landed | crate::text::system_faces::has_news(cx);
             if waiting {
                 cx.redraw_all();
             }

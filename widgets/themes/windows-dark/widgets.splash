@@ -1,7 +1,7 @@
+use mod.prelude.widgets_internal.*
 mod.widgets.Button.padding = mod.turtle.Inset{left: 12.0 right: 12.0 top: 6.0 bottom: 6.0}
 mod.widgets.Button.draw_bg.border_radius = 4.0
-mod.widgets.Button.draw_bg.border_size = 1.0
-mod.widgets.Button.draw_bg.color_2 = #303030
+mod.widgets.Button.draw_bg.border_size = uniform(1.0)
 // A ROW OF FIELDS IS ONE HEIGHT. Left to themselves the library's fields each
 // come out at a size of their own -- in the widget catalogue's toolbar the
 // search box, the number beside it and the drop down after it stood at three
@@ -71,4 +71,221 @@ field_frame(mod.widgets.DateRangePicker)
 mod.widgets.WellInput.min_height = 0.0
 
 mod.widgets.Window.pass.clear_color = #202020
+
+// The caption uses a 12 px em (9 pt). The window supplies window_focus to
+// both the title and its background, and fills caption_icon with the app id.
+mod.widgets.Window.caption_bar.height = 32.0
+mod.widgets.Window.caption_bar.draw_bg.color = mod.theme.color_app_caption_bar
+mod.widgets.Window.caption_bar.draw_bg.color_unfocused = #2c2c2c
+mod.widgets.Window.caption_bar.caption_label.align = mod.turtle.Align{x: 0.0 y: 0.5}
+mod.widgets.Window.caption_bar.caption_label.padding = mod.turtle.Inset{left: 12.0 top: 0.0 right: 0.0 bottom: 0.0}
+mod.widgets.Window.caption_bar.caption_label.caption_icon.visible = true
+mod.widgets.Window.caption_bar.caption_label.caption_icon.margin = mod.turtle.Inset{left: 0.0 top: 0.0 right: 8.0 bottom: 0.0}
+mod.widgets.Window.caption_bar.caption_label.label.padding = 0.0
+mod.widgets.Window.caption_bar.caption_label.label.draw_text.text_style = mod.theme.font_regular{font_size: 9.0}
+mod.widgets.Window.caption_bar.caption_label.label.draw_text.color = #ffffff
+mod.widgets.Window.caption_bar.caption_label.label.draw_text.color_unfocused = #8a8a8a
+mod.widgets.Window.caption_bar.windows_buttons.align = mod.turtle.Align{y: 0.5}
+let caption_button = fn(b) {
+    b.width = 46.0
+    b.height = 32.0
+    b.draw_bg.color = #ffffff
+    b.draw_bg.color_hover = #ffffff
+    b.draw_bg.color_down = #ffffff
+    b.draw_bg.bg_color_hover = #ffffff10
+    b.draw_bg.bg_color_down = #ffffff0a
+}
+caption_button(mod.widgets.Window.caption_bar.windows_buttons.min)
+caption_button(mod.widgets.Window.caption_bar.windows_buttons.max)
+caption_button(mod.widgets.Window.caption_bar.windows_buttons.close)
+mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.color_hover = #ffffff
+mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.color_down = #ffffff
+mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.bg_color_hover = #c42b1c
+mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.bg_color_down = #b2291c
+mod.widgets.Window.caption_bar.windows_buttons.close.draw_bg.top_right_radius = uniform(8.0)
+
+// The SDF doubles its radius argument. The stroke sits just inside the
+// outer edge, including the square corners where a button group joins.
+mod.widgets.Button.draw_bg.pixel = fn() {
+    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
+    let edge = self.border_size * 0.5
+    let r = float(self.border_radius)
+    let tl = mix(r, self.border_radius_tl, step(0.0, self.border_radius_tl))
+    let tr = mix(r, self.border_radius_tr, step(0.0, self.border_radius_tr))
+    let br = mix(r, self.border_radius_br, step(0.0, self.border_radius_br))
+    let bl = mix(r, self.border_radius_bl, step(0.0, self.border_radius_bl))
+    let radii = max(vec4(tl, tr, br, bl) - vec4(edge), vec4(0.0)) * 0.5
+    sdf.box_all(edge, edge, self.rect_size.x - self.border_size, self.rect_size.y - self.border_size,
+        radii.x, radii.y, radii.z, radii.w)
+    sdf.fill_keep(self.face_fill())
+    sdf.stroke(self.face_stroke(), edge)
+    if self.loading > 0.0 {
+        let c = self.rect_size * 0.5
+        let radius = max(min(c.x, c.y) - self.loading_inset - self.border_size, 1.0)
+        let a = self.anim_time * 2.0 * PI
+        sdf.arc_round_caps(c.x, c.y, radius, a, a + 1.5 * PI, self.loading_stroke)
+        sdf.fill(vec4(self.loading_color.rgb, self.loading_color.a * self.loading))
+    }
+    return sdf.result
+}
+mod.widgets.ButtonPrimary.draw_bg.pixel = mod.widgets.Button.draw_bg.pixel
+
+// Color the bottom of the same rounded field, so neither the resting
+// hairline nor the two-pixel focus line projects through its corners.
+let field = fn(p: vec2, size: vec2, dpi: float, radius: float, border: float, face: vec4,
+    focus: float, disabled: float, accent: vec4, arrow: vec4) -> vec4 {
+    let sdf = Sdf2d.viewport_px(p, dpi)
+    let thickness = 1.0 + step(0.5, focus)
+    let line = step(size.y - thickness, p.y) * (1.0 - disabled)
+    let base = mix(#9a9a9a, accent, focus)
+    sdf.box(0.0, 0.0, size.x, size.y, radius * 0.5)
+    sdf.fill(mix(#3d3d3d, base, line))
+    sdf.box(border, border, size.x - border * 2.0, size.y - border * 2.0, max(0.0, radius - border) * 0.5)
+    sdf.fill(mix(face, base, line))
+    if arrow.a > 0.0 {
+        let c = vec2(size.x - 13.0, size.y * 0.5)
+        sdf.move_to(c.x - 4.0, c.y - 2.0)
+        sdf.line_to(c.x, c.y + 2.0)
+        sdf.line_to(c.x + 4.0, c.y - 2.0)
+        sdf.stroke(arrow, 0.7)
+    }
+    return sdf.result
+}
+mod.widgets.TextInput.draw_bg.pixel = fn() {
+    // Embedded text editors leave the well to the parent.
+    if self.color.a < 0.01 { return vec4(0.0) }
+    let face = self.color.mix(self.color_hover, self.hover).mix(self.color_focus, self.focus)
+        .mix(self.color_disabled, self.disabled)
+    return field(self.pos * self.rect_size, self.rect_size, self.draw_pass.dpi_factor,
+        self.border_radius, self.border_size, face, self.focus, self.disabled, self.border_color_focus, vec4(0.0))
+}
+mod.widgets.DropDown.draw_bg.pixel = fn() {
+    let face = self.color.mix(self.color_hover, self.hover).mix(self.color_down, max(self.down, self.active))
+        .mix(self.color_disabled, self.disabled)
+    return field(self.pos * self.rect_size, self.rect_size, self.draw_pass.dpi_factor,
+        self.border_radius, self.border_size, face, max(self.focus, self.active), self.disabled,
+        self.border_color_focus, self.arrow_color.mix(self.arrow_color_disabled, self.disabled))
+}
+mod.widgets.ComboBox.input.min_height = 0.0
+mod.widgets.ComboBox.draw_bg.pixel = fn() {
+    let face = self.color.mix(self.color_hover, self.hover).mix(self.color_down, self.down).mix(self.color_disabled, self.disabled)
+    return field(self.pos * self.rect_size, self.rect_size, self.draw_pass.dpi_factor,
+        self.border_radius, self.border_size, face, max(self.focus, self.error), self.disabled,
+        mix(theme.color_focus, self.border_color_error, self.error), self.arrow_color.mix(theme.color_text_disabled, self.disabled))
+}
+mod.widgets.DropDown2.draw_bg.pixel = fn() {
+    let face = self.color.mix(self.color_hover, self.hover).mix(self.color_down, self.down).mix(self.color_disabled, self.disabled)
+    return field(self.pos * self.rect_size, self.rect_size, self.draw_pass.dpi_factor,
+        self.border_radius, self.border_size, face, self.focus, self.disabled,
+        theme.color_focus, self.arrow_color.mix(theme.color_text_disabled, self.disabled))
+}
+
+let accent_fill = fn(hover: float, down: float) -> vec4 {
+    return mix(mix(theme.color_focus, #4cc2ff, hover), #47b1e8, down)
+}
+let mark_edge = fn(hover: float, focus: float) -> vec4 {
+    return mix(mix(#cecece, #ffffff, hover), theme.color_focus, focus)
+}
+mod.widgets.CheckBoxFlat.min_height = 24.0
+mod.widgets.CheckBoxFlat.min_width = 20.0
+mod.widgets.CheckBoxFlat.align = mod.turtle.Align{y: 0.5}
+mod.widgets.CheckBoxFlat.label_walk.margin.left = 20.0
+mod.widgets.CheckBoxFlat.draw_bg.size = uniform(20.0)
+mod.widgets.CheckBoxFlat.draw_bg.pixel = fn() {
+    let w = self.size
+    let x = (self.rect_size.x - w) * self.mark_at_end
+    let y = (self.rect_size.y - w) * 0.5 + self.mark_box_offset_y
+    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size - vec2(x, y), self.draw_pass.dpi_factor)
+    let on = max(self.active, self.mixed)
+    let accent = accent_fill(self.hover, self.down).mix(self.border_color_error, self.error)
+    let edge = mark_edge(self.hover, self.focus).mix(accent, max(on, self.error))
+    sdf.box(0.5, 0.5, w - 1.0, w - 1.0, max(self.border_radius - 0.5, 0.0) * 0.5)
+    sdf.fill_keep(self.color.mix(self.color_hover, self.hover).mix(accent, on))
+    sdf.stroke(edge, 0.5)
+    sdf.move_to(w * 0.23, w * 0.51)
+    sdf.line_to(w * 0.42, w * 0.7)
+    sdf.line_to(w * 0.78, w * 0.31)
+    sdf.stroke(vec4(theme.color_text_on_accent.rgb, self.active * (1.0 - self.mixed)), w * 0.05)
+    sdf.move_to(w * 0.25, w * 0.5)
+    sdf.line_to(w * 0.75, w * 0.5)
+    sdf.stroke(vec4(theme.color_text_on_accent.rgb, self.mixed), w * 0.05)
+    return sdf.result * (1.0 - 0.55 * self.disabled)
+}
+
+mod.widgets.ToggleFlat.min_width = 40.0
+mod.widgets.ToggleFlat.label_walk.margin.left = 40.0
+mod.widgets.ToggleFlat.draw_bg.size = uniform(20.0)
+mod.widgets.ToggleFlat.draw_bg.pill_aspect = uniform(2.0)
+mod.widgets.ToggleFlat.draw_bg.knob_inset = uniform(3.0)
+mod.widgets.ToggleFlat.draw_bg.knob_centred = uniform(1.0)
+mod.widgets.ToggleFlat.draw_bg.pixel = fn() {
+    let h = self.size
+    let w = h * self.pill_aspect
+    let x = (self.rect_size.x - w) * self.mark_at_end
+    let y = (self.rect_size.y - h) * 0.5 + self.mark_box_offset_y
+    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size - vec2(x, y), self.draw_pass.dpi_factor)
+    let accent = accent_fill(self.hover, self.down).mix(self.border_color_error, self.error)
+    let edge = mark_edge(self.hover, self.focus).mix(accent, max(self.active, self.error))
+    sdf.box(0.5, 0.5, w - 1.0, h - 1.0, h * 0.25)
+    sdf.fill_keep(theme.color_bg_app.mix(accent, self.active))
+    sdf.stroke(edge, 0.5)
+    let t = mix(self.active, self.drag_pos, self.drag)
+    let cx = h * 0.5 + (w - h) * t
+    let radius = h * 0.5 - self.border_size - self.knob_inset + self.hover - self.pressed
+    sdf.circle(cx, h * 0.5, radius)
+    sdf.circle(cx, h * 0.5, max(0.0, radius - 2.0) * (1.0 - self.active))
+    sdf.subtract()
+    sdf.fill(mix(#cecece, theme.color_text_on_accent, self.active))
+    return sdf.result * (1.0 - 0.55 * self.disabled)
+}
+
+mod.widgets.RadioButtonFlat.min_width = 20.0
+mod.widgets.RadioButtonFlat.min_height = 24.0
+mod.widgets.RadioButtonFlat.align = mod.turtle.Align{y: 0.5}
+mod.widgets.RadioButtonFlat.label_walk.margin.left = 20.0
+mod.widgets.RadioButtonFlat.draw_bg.size = uniform(20.0)
+mod.widgets.RadioButtonFlat.draw_bg.pixel = fn() {
+    let r = self.size * 0.5
+    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size - vec2(r, self.rect_size.y * 0.5), self.draw_pass.dpi_factor)
+    let ring = mix(mark_edge(self.hover, self.focus), accent_fill(self.hover, self.down), self.active)
+    sdf.circle(0.0, 0.0, r)
+    sdf.fill(ring)
+    sdf.circle(0.0, 0.0, mix(r - 1.0, r * 0.5 + self.hover - self.down, self.active))
+    sdf.fill(self.color.mix(theme.color_text_on_accent, self.active))
+    return sdf.result * (1.0 - 0.55 * self.disabled)
+}
+
+// The pointer and thumb use the same end stops. fill_lo and fill_hi also
+// preserve sliders that grow outwards from a default in the middle.
+mod.widgets.SliderFlat.cap_size = 18.0
+mod.widgets.SliderFlat.text_input.min_height = 0.0
+mod.widgets.SliderFlat.text_input.draw_text.color = mod.theme.color_text
+mod.widgets.SliderFlat.draw_bg.val_color = uniform(mod.theme.color_focus)
+mod.widgets.SliderFlat.draw_bg.pixel = fn() {
+    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, self.draw_pass.dpi_factor)
+    let r = min(self.cap_px, min(self.rect_size.x, self.rect_size.y)) * 0.5
+    let start = r + self.inset_px
+    let travel = max(0.0, self.rect_size.x - start * 2.0)
+    let x = start + travel * self.slide_pos
+    let y = self.rect_size.y - r
+    sdf.box(start - 2.0, y - 2.0, travel + 4.0, 4.0, 1.0)
+    sdf.fill(#cecece)
+    if self.fill_hi > self.fill_lo {
+        sdf.box(start + travel * self.fill_lo - 2.0, y - 2.0, travel * (self.fill_hi - self.fill_lo) + 4.0, 4.0, 1.0)
+        sdf.fill(self.val_color)
+    }
+    sdf.circle(x, y, r - 0.5)
+    sdf.fill_keep(#454545)
+    sdf.stroke(mix(#565656, self.val_color, self.focus), 0.5)
+    sdf.circle(x, y, r * 0.55 + self.hover - self.drag * 2.0)
+    sdf.fill(self.val_color)
+    return sdf.result * (1.0 - 0.55 * self.disabled)
+}
+
+// Leave the scrollbar's fade and hit target intact.
+mod.widgets.ScrollBar.draw_bg.size = uniform(6.0)
+mod.widgets.ScrollBar.draw_bg.border_radius = uniform(1.5)
+mod.widgets.ScrollBar.draw_bg.color = uniform(#999999)
+mod.widgets.ScrollBar.draw_bg.color_hover = uniform(#cecece)
+mod.widgets.ScrollBar.draw_bg.color_drag = uniform(#ffffff)
 true

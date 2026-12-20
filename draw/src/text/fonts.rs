@@ -98,7 +98,7 @@ pub struct FontsMemoryBytes {
 pub struct Fonts {
     layouter: Layouter,
     lazy_font_requests: LazyFontRequests,
-    system_fallback: SystemFallback,
+    pub(crate) system_fallback: SystemFallback,
     missing_font_paths: FxHashSet<String>,
     #[cfg(target_arch = "wasm32")]
     needs_prepare_atlases: bool,
@@ -112,8 +112,9 @@ pub struct Fonts {
     #[cfg(target_arch = "wasm32")]
     slug_atlas: SlugAtlas,
     /// Outline glyphs at or above this size draw as slug curves, smaller ones from the
-    /// SDF/MSDF atlas. 0 (the default, every platform): all text is slug.
+    /// SDF/MSDF atlas. 0 (the default when the backend does not prefer SDF): all text is slug.
     slug_min_dpxs_per_em: f32,
+    prefer_sdf_text: bool,
     glyph_rendering: GlyphRendering,
     default_outline_rasterization_mode: OutlineRasterizationMode,
     #[cfg(target_arch = "wasm32")]
@@ -157,7 +158,7 @@ impl Fonts {
         let mut fonts = Self {
             layouter,
             lazy_font_requests: Default::default(),
-            system_fallback: Default::default(),
+            system_fallback: SystemFallback::new(cx.task_pool(), cx.font_set().prefers_system_fonts()),
             missing_font_paths: FxHashSet::default(),
             // Before AtlasInfo arrives, the unresolved slot is this transparent texel. The
             // lent host atlas reserves the same texel for the lifetime of its texture.
@@ -175,9 +176,10 @@ impl Fonts {
                 cx,
                 TextureFormat::VecRGBAf32 { width: 1, height: 1, data: None, updated: TextureUpdated::Empty },
             ),
-            // On embedded ARM Mali-T860 (MakepadOS aarch64), SDF atlas glyphs run ~20x faster than
-            // per-pixel multi-sample Slug Bezier ray-tracing while remaining crisp at native DPI.
-            slug_min_dpxs_per_em: if cfg!(all(makepad_os, target_arch = "aarch64")) { f32::INFINITY } else { 0.0 },
+            // Backends advertising `info_flags::PREFER_SDF_TEXT` keep SDF atlas glyphs by default
+            // while Slug-capable backends render Bezier curves directly.
+            slug_min_dpxs_per_em: if cx.prefers_sdf_text() { f32::INFINITY } else { 0.0 },
+            prefer_sdf_text: cx.prefers_sdf_text(),
             glyph_rendering: GlyphRendering::PlatformDefault,
             default_outline_rasterization_mode,
             unavailable_fonts: FxHashSet::default(),
@@ -222,7 +224,7 @@ impl Fonts {
         let mut fonts = Self {
             layouter,
             lazy_font_requests: Default::default(),
-            system_fallback: Default::default(),
+            system_fallback: SystemFallback::new(cx.task_pool(), cx.font_set().prefers_system_fonts()),
             missing_font_paths: FxHashSet::default(),
             needs_prepare_atlases: false,
             atlas_texture: Texture::new_with_format(
@@ -240,6 +242,7 @@ impl Fonts {
             ),
             slug_atlas: SlugAtlas::new(cx),
             slug_min_dpxs_per_em: 0.0,
+            prefer_sdf_text: false,
             glyph_rendering: GlyphRendering::PlatformDefault,
             default_outline_rasterization_mode,
             msdf_job_sender,
@@ -270,7 +273,7 @@ impl Fonts {
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
         let (slug_min_dpxs_per_em, outline_rasterization_mode) = match glyph_rendering {
             GlyphRendering::PlatformDefault => (
-                if cfg!(all(makepad_os, target_arch = "aarch64")) { f32::INFINITY } else { 0.0 },
+                if self.prefer_sdf_text { f32::INFINITY } else { 0.0 },
                 self.default_outline_rasterization_mode,
             ),
             GlyphRendering::Slug => (0.0, OutlineRasterizationMode::Sdf),
@@ -455,7 +458,8 @@ impl Fonts {
         family: LazyFontFamily,
         text: &str,
     ) -> bool {
-        let is_new_request = self.lazy_font_requests.take_for_glyph_miss(id, family, text);
+        let text = self.system_fallback.bundled_may_take(&mut self.layouter, id, text);
+        let is_new_request = self.lazy_font_requests.take_for_glyph_miss(id, family, &text);
         if is_new_request {
             // The family expects this font from now on, so its fonts aren't all loaded anymore.
             self.layouter.font_family_generation += 1;
@@ -466,26 +470,23 @@ impl Fonts {
     /// The OS fonts for the characters of `text` no face of the family
     /// covers ([`super::system_fallback`]); true when a face joined the
     /// families, so the text lays out again.
-    /// The OS fallback comes before the bundled CJK and emoji faces (a
-    /// `System` font set).
-    pub(crate) fn set_system_fonts_first(&mut self, first: bool) {
-        self.system_fallback.bundled_after = first;
-    }
-
     pub fn request_system_fallback(&mut self, id: FontFamilyId, text: &str) -> bool {
         self.system_fallback.request(&mut self.layouter, id, text)
     }
 
-    /// Whether the installed-font index is built; a no is a glyph of this
-    /// `Cx` that waits for it ([`Self::system_index_waited`]).
-    pub(crate) fn system_index_ready(&mut self) -> bool {
-        self.system_fallback.index_ready()
+    /// See [`SystemFallback::land`].
+    pub(crate) fn land_system_fallbacks(&mut self) -> bool {
+        self.system_fallback.land(&mut self.layouter)
     }
 
-    /// Whether a glyph of this `Cx`'s text waited for the installed-font
-    /// index: only then does the index's arrival change what it drew.
-    pub(crate) fn system_index_waited(&self) -> bool {
-        self.system_fallback.index_waited
+    /// See [`SystemFallback::request_emoji`].
+    pub(crate) fn request_system_emoji<'a>(&mut self, id: FontFamilyId, text: &'a str) -> (Option<&'a str>, bool) {
+        self.system_fallback.request_emoji(&mut self.layouter, id, text)
+    }
+
+    /// See [`SystemFallback::bundled_drew_unasked`].
+    pub(crate) fn bundled_drew_unasked(&mut self, id: FontFamilyId, laidout: &LaidoutText) -> bool {
+        self.system_fallback.bundled_drew_unasked(&mut self.layouter, id, laidout)
     }
 
     pub fn is_font_family_complete(
@@ -588,6 +589,7 @@ impl Fonts {
         self.layouter.undefine_font(id)
     }
 
+    #[cfg(test)] pub(crate) fn layouter_mut(&mut self) -> &mut Layouter { &mut self.layouter }
     pub fn get_or_load_font_family(&mut self, id: FontFamilyId) -> Rc<FontFamily> {
         self.layouter.get_or_load_font_family(id)
     }
@@ -641,6 +643,9 @@ impl Fonts {
             cx.hal_glyph_request_background(*local, *kind, glyphs);
         }
         cx.hal_glyphs_pending(&outbox.pending);
+        if outbox.awaited_without_list {
+            cx.hal_redraw_all_on_glyph_answer();
+        }
         if !outbox.releases.is_empty() {
             cx.hal_glyph_release(&outbox.releases);
         }
@@ -946,5 +951,36 @@ mod tests {
             LazyFontFamily::Emoji,
             "\u{1f680}",
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn platform_default_glyph_threshold_follows_backend_sdf_preference() {
+        use crate::makepad_platform::makepad_hal::{backend_id, info_flags, HalInfo};
+
+        let mut slug_cx = crate::makepad_platform::Cx::new(Box::new(|_, _| {}));
+        slug_cx.hal_attach_session(HalInfo {
+            backend: backend_id::HEADLESS,
+            flags: info_flags::SHADER_CONST_TABLE,
+            ..Default::default()
+        });
+        assert!(!slug_cx.prefers_sdf_text());
+        let slug_fonts = super::Fonts::new(&mut slug_cx, super::layouter::Settings::default());
+        assert_eq!(slug_fonts.slug_min_dpxs_per_em, 0.0);
+
+        let mut sdf_cx = crate::makepad_platform::Cx::new(Box::new(|_, _| {}));
+        sdf_cx.hal_attach_session(HalInfo {
+            backend: backend_id::HEADLESS,
+            flags: info_flags::PREFER_SDF_TEXT,
+            ..Default::default()
+        });
+        assert!(sdf_cx.prefers_sdf_text());
+        let mut sdf_fonts = super::Fonts::new(&mut sdf_cx, super::layouter::Settings::default());
+        assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+
+        sdf_fonts.apply_glyph_rendering(super::GlyphRendering::Slug);
+        assert_eq!(sdf_fonts.slug_min_dpxs_per_em, 0.0);
+        sdf_fonts.apply_glyph_rendering(super::GlyphRendering::PlatformDefault);
+        assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
     }
 }

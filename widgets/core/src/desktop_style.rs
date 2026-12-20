@@ -22,27 +22,20 @@ pub enum DesktopStyle {
     Macos,
     Windows,
     Windows2000,
-    NextStep,
     Ios,
     Android,
-    /// A dark style in near-black and orange, the only one here not modelled
-    /// on somebody else's desktop. Declared last: the window manager's style
-    /// tween reads its weights by discriminant (1 is macOS, 3 Windows 2000,
-    /// 4 NeXTSTEP), so a new family takes the next number and `ALL` below
-    /// keeps the order they are shown in.
-    BlackOrange,
 }
 
 impl DesktopStyle {
     /// How many families there are, and so how many weights a table indexed
     /// by discriminant needs: every variant is in `ALL`.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 6;
     pub const ALL: [Self; Self::COUNT] = [
-        Self::Omarchy, Self::BlackOrange, Self::Macos, Self::Windows, Self::Windows2000, Self::NextStep, Self::Ios, Self::Android,
+        Self::Omarchy, Self::Macos, Self::Windows, Self::Windows2000, Self::Ios, Self::Android,
     ];
     /// The families laid out as tiles rather than as floating windows, with
     /// no shelf and no title bar of their own.
-    const TILING: [Self; 2] = [Self::Omarchy, Self::BlackOrange];
+    const TILING: [Self; 1] = [Self::Omarchy];
     fn tiling(self) -> bool {
         Self::TILING.contains(&self)
     }
@@ -51,11 +44,9 @@ impl DesktopStyle {
     pub fn id(self) -> &'static str {
         match self {
             Self::Omarchy => "omarchy",
-            Self::BlackOrange => "black-orange",
             Self::Macos => "macos",
             Self::Windows => "windows",
             Self::Windows2000 => "windows-2000",
-            Self::NextStep => "nextstep",
             Self::Ios => "ios",
             Self::Android => "android",
         }
@@ -63,11 +54,9 @@ impl DesktopStyle {
     pub fn label(self) -> &'static str {
         match self {
             Self::Omarchy => "Omarchy",
-            Self::BlackOrange => "Black orange",
             Self::Macos => "macOS",
             Self::Windows => "Windows",
             Self::Windows2000 => "Windows 2000",
-            Self::NextStep => "NeXTSTEP",
             Self::Ios => "iOS",
             Self::Android => "Android",
         }
@@ -81,6 +70,7 @@ impl DesktopStyle {
     /// sheet then offers as its `dark` variant.
     pub fn supports_dark(self) -> bool { matches!(self, Self::Macos | Self::Windows | Self::Ios | Self::Android) }
     pub fn mobile(self) -> bool { matches!(self, Self::Ios | Self::Android) }
+    pub const fn has_top_bar(self) -> bool { matches!(self, Self::Omarchy | Self::Macos) }
     /// Which set of app artwork this family draws, as an index into the icon
     /// table. A family is free to borrow another's drawings rather than have
     /// every icon redrawn for it -- the table is one entry per SET, not one
@@ -88,40 +78,33 @@ impl DesktopStyle {
     /// it.
     pub fn icon_set(self) -> usize {
         match self {
-            Self::Omarchy | Self::BlackOrange => 0,
+            Self::Omarchy => 0,
             Self::Macos => 1,
             Self::Windows => 2,
             Self::Windows2000 => 3,
-            Self::NextStep => 4,
-            Self::Ios => 5,
-            Self::Android => 6,
+            Self::Ios => 4,
+            Self::Android => 5,
         }
     }
     pub fn next(self) -> Self {
-        // By place in `ALL`, not by discriminant: the two orders differ.
-        let at = Self::ALL.iter().position(|style| *style == self).unwrap_or(0);
-        Self::ALL[(at + 1) % Self::ALL.len()]
+        Self::ALL[(self as usize + 1) % Self::COUNT]
     }
     pub fn floating(self) -> bool {
         !self.tiling() && !self.mobile()
     }
-    pub fn shelf_height(self) -> f64 {
+    pub const fn shelf_height(self) -> f64 {
         match self {
-            Self::Omarchy | Self::BlackOrange => 0.0,
-            Self::Macos => 86.0,
-            Self::Windows => 54.0,
-            Self::Windows2000 => 34.0,
-            Self::NextStep | Self::Ios | Self::Android => 0.0,
+            Self::Omarchy | Self::Ios | Self::Android => 0.0,
+            Self::Macos => 68.0,
+            Self::Windows => 48.0,
+            Self::Windows2000 => 28.0,
         }
     }
     pub fn title_height(self) -> f64 {
         match self {
-            Self::Omarchy | Self::BlackOrange => 0.0,
-            Self::Macos => 32.0,
-            Self::Windows => 34.0,
+            Self::Omarchy | Self::Ios | Self::Android => 0.0,
+            Self::Macos | Self::Windows => 32.0,
             Self::Windows2000 => 20.0,
-            Self::NextStep => 22.0,
-            Self::Ios | Self::Android => 0.0,
         }
     }
     /// The family's own sheet in the catalogue, in the appearance asked for
@@ -218,15 +201,13 @@ macro_rules! sheet_entry {
 
 /// The library's own sheets: the desktop families', each followed by its
 /// dark appearance where it has one.
-static DESKTOP_SHEETS: [SheetEntry; 12] = [
+static DESKTOP_SHEETS: [SheetEntry; 10] = [
     sheet_entry!(dir: "../themes", id: "omarchy", label: "Omarchy", family: DesktopStyle::Omarchy, dark: None, resources: crate::widgets_dir),
-    sheet_entry!(dir: "../themes", id: "black-orange", label: "Black orange", family: DesktopStyle::BlackOrange, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "macos", label: "macOS", family: DesktopStyle::Macos, dark: Some("macos-dark"), resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "macos-dark", label: "macOS dark", family: DesktopStyle::Macos, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "windows", label: "Windows", family: DesktopStyle::Windows, dark: Some("windows-dark"), resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "windows-dark", label: "Windows dark", family: DesktopStyle::Windows, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "windows-2000", label: "Windows 2000", family: DesktopStyle::Windows2000, dark: None, resources: crate::widgets_dir),
-    sheet_entry!(dir: "../themes", id: "nextstep", label: "NeXTSTEP", family: DesktopStyle::NextStep, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "ios", label: "iOS", family: DesktopStyle::Ios, dark: Some("ios-dark"), resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "ios-dark", label: "iOS dark", family: DesktopStyle::Ios, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "android", label: "Android", family: DesktopStyle::Android, dark: Some("android-dark"), resources: crate::widgets_dir),
@@ -1214,6 +1195,14 @@ mod tests {
             assert_eq!(look.bar_see_through, look.bar, "{}: a see-through window's caption is another", entry.id);
             assert_eq!(look.bar_see_through & 0xff, 0xff, "{}: a see-through window's caption is not opaque", entry.id);
         }
+        for (id, colors) in [
+            ("windows", (0xf3f3f3ff, 0xf9f9f9ff, 0x1a1a1aff, 0x707070ff)),
+            ("windows-dark", (0x202020ff, 0x2c2c2cff, 0xffffffff, 0x8a8a8aff)),
+        ] {
+            let look = caption_look_of(&mut cx, &StyleSheet::named(id).unwrap());
+            assert_eq!((look.bar, look.bar_unfocused, look.ink, look.ink_unfocused), colors, "{id}");
+            assert_eq!(look.size, 9.0, "{id} caption in points");
+        }
         let mac = caption_look_of(&mut cx, &StyleSheet::named("macos").unwrap());
         assert_eq!((mac.bar, mac.bar_unfocused, mac.ink, mac.ink_unfocused), (0xededf0ff, 0xf6f6f6ff, 0x242426ff, 0x98989eff));
     }
@@ -1303,7 +1292,6 @@ mod tests {
                         DesktopStyle::Windows => 4.0,
                         DesktopStyle::Ios => 14.0,
                         DesktopStyle::Android => 20.0,
-                        DesktopStyle::BlackOrange => 2.5,
                         _ => 0.0,
                     }
                 );
@@ -1365,12 +1353,23 @@ mod tests {
             assert!(!panel.visible, "Explicit visibility edits must still apply");
         });
     }
+    #[test]
+    fn only_omarchy_and_macos_have_a_top_bar() {
+        use DesktopStyle::*;
+        assert!(Omarchy.has_top_bar());
+        assert!(Macos.has_top_bar());
+        for style in [Windows, Windows2000, Ios, Android] {
+            assert!(!style.has_top_bar(), "{style:?}");
+        }
+    }
+
     /// A table indexed by discriminant is `COUNT` long, and every variant
     /// is in `ALL` exactly once, so no family falls off the end of one.
     #[test]
     fn every_style_is_listed_once_and_fits_the_count() {
         for (at, style) in DesktopStyle::ALL.into_iter().enumerate() {
-            assert!((style as usize) < DesktopStyle::COUNT, "{style:?}");
+            assert_eq!(style as usize, at, "{style:?}");
+            assert_eq!(makepad_app_icons::SETS[style.icon_set()], style.id());
             assert_eq!(DesktopStyle::ALL.iter().position(|s| *s == style), Some(at), "{style:?} twice");
             assert_eq!(DesktopStyle::parse(style.id()), Some(style));
         }

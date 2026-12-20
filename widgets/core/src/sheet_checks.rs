@@ -353,10 +353,11 @@ pub fn replaced_shaders_compile(register: fn(&mut ScriptVm), entry: &SheetEntry)
             builds.push(("the template", value));
             for (how, build) in builds {
                 vm.capture_errors();
-                let quad = DrawQuad::script_from_value(vm, build);
+                let mut quad = DrawQuad::script_from_value(vm, build);
+                let shader = quad.draw_vars.shader_id_in(vm);
                 let errors = vm.take_errors();
                 assert!(
-                    quad.draw_vars.draw_shader_id.is_some(),
+                    shader.is_some(),
                     "{}: {template}.{draw}, built as {how}, does not compile, so it is not drawn: {errors:?}",
                     entry.id
                 );

@@ -1,25 +1,11 @@
-//! The shell's drawing kit: the token contract, the colour helpers and the `ShellDraw` kit
-//! (`ui`) every shell surface paints with. Shared by the WM and the apps that draw the same
-//! panels. The omarchy-shell desktop UI, ported from the Quickshell/QML original
-//! (`local/vendor/omarchy/shell/`) to splash/makepad.
+//! The shell's drawing kit, shared by the WM and tray apps. Each desktop
+//! supplies the same `mod.wm_theme.shell` contract, with a section per surface.
+//! The Omarchy variant resolves the imported palette and border gradients.
 //!
-//! Everything here is read from that source: the spacing scale and type
-//! scale of `Commons/Style.qml`, the surface roles of `Commons/Color.qml`,
-//! the per-surface token contract of `default/themed/shell.toml.tpl`, the
-//! bar layout of `config/omarchy/shell.json`, and each plugin's own QML.
-//!
-//! # The token contract
-//!
-//! At runtime the ONLY source is the splash theme: `mod.wm_theme.shell`,
-//! an object with one section per surface, mirroring `shell.toml.tpl`
-//! key-for-key (dashes become underscores, `[section] key` becomes
-//! `section: {key: ...}`). `theme.rs` fills it in from the theme's palette
-//! the way `omarchy-theme-set-templates` fills the `.tpl`, and a theme may
-//! ship its own `shell: { ... }` block to override the lot.
-//!
-//! Sizes are in PIXELS, like the QML. Makepad's `font_size` is in points,
-//! so text is drawn at `px * 0.75` (see `ShellDraw::px_to_pt`).
+//! Sizes are in pixels. Makepad sizes text in points, so the kit draws it at
+//! `px * 0.75` (see [`ui::px_to_pt`]).
 
+use makepad_widgets::desktop_style::DesktopStyle;
 use makepad_widgets::*;
 
 pub mod graph;
@@ -29,12 +15,38 @@ pub mod ui;
 #[cfg(target_os = "linux")]
 mod system_slider;
 
-/// Evaluate the bundled default theme (`mod.wm_theme`) and its shell block
-/// (`mod.wm_theme.shell`) the way the WM evaluates a theme source. Call it before
-/// [`script_mod`] in an app that has no WM theme of its own.
+pub use theme::shell_splash_for_style;
+
+fn host_style(cx: &Cx) -> DesktopStyle {
+    match cx.os_type() {
+        OsType::Windows => DesktopStyle::Windows,
+        OsType::Ios(_) => DesktopStyle::Ios,
+        OsType::Android(_) => DesktopStyle::Android,
+        _ => DesktopStyle::Macos,
+    }
+}
+
+fn active_style(vm: &mut ScriptVm) -> (DesktopStyle, bool) {
+    if let Some(name) = desktop_style::current_name(vm) {
+        let family = desktop_style::current_style(vm);
+        let dark = desktop_style::find(&name)
+            .map_or_else(|| name.ends_with("-dark"), |entry| entry.is_dark_variant());
+        return (family, dark);
+    }
+    (host_style(vm.cx_mut()), makepad_platform::host_dark().unwrap_or(false))
+}
+
+/// Set up a tray app's shell before registering its draw types. The WM supplies
+/// its own parent palette and can evaluate [`shell_splash_for_style`] directly.
 pub fn eval_default_theme(vm: &mut ScriptVm) {
-    eval_theme_source(vm, "wm_theme", theme::BUNDLED_TOKYO_NIGHT_SPLASH);
-    eval_theme_source(vm, "wm_theme_shell", &theme::shell_splash_block(theme::BUNDLED_TOKYO_NIGHT_SPLASH));
+    let (style, dark) = active_style(vm);
+    let source = if style == DesktopStyle::Omarchy {
+        theme::BUNDLED_TOKYO_NIGHT_SPLASH
+    } else {
+        "mod.wm_theme = {}"
+    };
+    eval_theme_source(vm, "wm_theme", source);
+    eval_theme_source(vm, "wm_theme_shell", &shell_splash_for_style(style, dark, None));
 }
 
 /// Evaluate one theme source text; false when it failed (errors are logged).
@@ -66,6 +78,22 @@ fn eval_theme_source(vm: &mut ScriptVm, name: &str, source: &str) -> bool {
 /// Register the kit's draw shaders and widget defaults. The caller has evaluated the theme
 /// (`mod.wm_theme.shell`) first: the token defaults read it.
 pub fn script_mod(vm: &mut ScriptVm) {
+    // Older hosts supply the imported shell even when wearing a desktop
+    // sheet. Only replace that block, preserving the host's terminal palette.
+    let parent = vm.module(id!(wm_theme));
+    if let Some(shell) = vm.value(parent, id!(shell)).as_object() {
+        let (style, dark) = active_style(vm);
+        if style != DesktopStyle::Omarchy && vm.value(shell, id!(use_mono)).as_f64() == Some(1.0) {
+            eval_theme_source(vm, "wm_theme_shell_style", &shell_splash_for_style(style, dark, None));
+        } else {
+            // A custom shell from before desktop styling can omit these keys.
+            for (key, default) in [(id!(control_radius), 0.0), (id!(bevel), 0.0), (id!(use_mono), 1.0), (id!(is_dark), 1.0)] {
+                if vm.value(shell, key).is_nil() {
+                    vm.set_value(shell, key, default);
+                }
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     system_slider::script_mod(vm);
     ui::script_mod(vm);
@@ -454,10 +482,16 @@ pub struct ShellTokens {
     pub spacing: SpacingTokens,
     #[live]
     pub font: FontTokens,
-    /// `cornerRadius` — 0 in omarchy, and every surface here draws hard
-    /// square corners. Carried so a theme CAN say otherwise one day.
     #[live(0.0)]
-    pub corner_radius: f64,
+    pub corner_radius: f32,
+    #[live(0.0)]
+    pub control_radius: f32,
+    #[live(0.0)]
+    pub bevel: f32,
+    #[live(1.0)]
+    pub use_mono: f32,
+    #[live(1.0)]
+    pub is_dark: f32,
 }
 
 impl Default for ShellTokens {
@@ -479,6 +513,48 @@ impl Default for ShellTokens {
             spacing: SpacingTokens::default(),
             font: FontTokens::default(),
             corner_radius: 0.0,
+            control_radius: 0.0,
+            bevel: 0.0,
+            use_mono: 1.0,
+            is_dark: 1.0,
+        }
+    }
+}
+
+/// Semantic indicators shared by the tray and its hosted panels.
+#[derive(Clone, Copy, Debug)]
+pub struct StatusColors {
+    pub ok: Vec4f,
+    pub warn: Vec4f,
+    pub err: Vec4f,
+    pub req: Vec4f,
+}
+
+impl ShellTokens {
+    pub fn status_colors(&self) -> StatusColors {
+        if self.is_dark > 0.5 {
+            StatusColors {
+                ok: rgb(0x88, 0xd9, 0x9c), warn: rgb(0xf0, 0xc4, 0x72),
+                err: rgb(0xf2, 0x88, 0x88), req: rgb(0x9b, 0xc0, 0xf5),
+            }
+        } else {
+            StatusColors {
+                ok: rgb(0x16, 0x79, 0x4b), warn: rgb(0xa8, 0x64, 0x00),
+                err: rgb(0xc4, 0x2b, 0x1c), req: rgb(0x00, 0x67, 0xc0),
+            }
+        }
+    }
+
+    /// Small labels need more contrast than a dot on a light panel.
+    pub fn status_text(&self) -> StatusColors {
+        let colors = self.status_colors();
+        if self.is_dark > 0.5 {
+            return colors;
+        }
+        let ink = |color: Vec4f| color * 0.68 + self.popups.text * 0.32;
+        StatusColors {
+            ok: ink(colors.ok), warn: ink(colors.warn),
+            err: ink(colors.err), req: ink(colors.req),
         }
     }
 }
@@ -626,6 +702,57 @@ mod tests {
             vm.take_errors().len()
         });
         assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn desktop_shell_tokens_and_contrast() {
+        use desktop_style::DesktopStyle::*;
+        use theme_tokens::{over, reads_on, READABLE};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            assert!(eval_theme_source(vm, "wm_theme", "mod.wm_theme = {}"));
+            for (style, dark, bg, opacity, text, accent, edge, alpha, radius) in [
+                (Macos, false, 0xf5f5f7ff, 0.92, 0x1d1d1fff, 0x007affff, 0x000000ff, 0.12, 12.0),
+                (Macos, true, 0x1e1e22ff, 0.90, 0xf5f5f7ff, 0x0a84ffff, 0xffffffff, 0.14, 12.0),
+                (Windows, false, 0xf3f3f3ff, 0.94, 0x1a1a1aff, 0x0067c0ff, 0x000000ff, 0.10, 8.0),
+                (Windows, true, 0x202020ff, 0.94, 0xffffffff, 0x60cdffff, 0xffffffff, 0.10, 8.0),
+                (Windows2000, false, 0xd4d0c8ff, 1.0, 0x000000ff, 0x0a246aff, 0x404040ff, 1.0, 0.0),
+                (Omarchy, true, 0x1a1b26ff, 1.0, 0xa9b1d6ff, 0x7aa2f7ff, 0x33ccffff, 1.0, 0.0),
+            ] {
+                let source = shell_splash_for_style(style, dark, None);
+                assert!(eval_theme_source(vm, "wm_theme_shell", &source));
+                let theme = vm.module(id!(wm_theme));
+                let shell = vm.value(theme, id!(shell)).as_object().unwrap();
+                let num = |obj, key: LiveId| vm.value(obj, key).as_number().unwrap();
+                let color = |obj, key: LiveId| vm.value(obj, key).as_color().unwrap();
+                assert_eq!(num(shell, id!(corner_radius)), radius);
+                assert_eq!(num(shell, id!(control_radius)), radius / 2.0);
+                assert_eq!(num(shell, id!(bevel)), if style == Windows2000 { 1.0 } else { 0.0 });
+                assert_eq!(num(shell, id!(use_mono)), if style == Omarchy { 1.0 } else { 0.0 });
+                assert_eq!(num(shell, id!(is_dark)), if dark { 1.0 } else { 0.0 });
+                let popup = vm.value(shell, id!(popups)).as_object().unwrap();
+                assert_eq!(color(popup, id!(background)), bg);
+                assert_eq!(color(popup, id!(text)), text);
+                assert_eq!(num(popup, id!(background_alpha)), opacity);
+                assert_eq!(color(popup, id!(border)), edge);
+                assert_eq!(color(popup, id!(border_end)), if style == Omarchy { 0x00ff99ff } else { edge });
+                assert_eq!(num(popup, id!(border_alpha)), alpha);
+                assert_eq!(num(popup, id!(border_width)), if radius > 0.0 { 1.0 } else { 2.0 });
+                let notes = vm.value(shell, id!(notifications)).as_object().unwrap();
+                assert_eq!(color(notes, id!(countdown)), accent);
+                let menu = vm.value(shell, id!(menu)).as_object().unwrap();
+                let selection = color(menu, id!(selected_background));
+                let selected = color(menu, id!(selected_text));
+                let layer = |color: u32, a: f64| (color & 0xffffff00) | (a * 255.0).round() as u32;
+                for wallpaper in [0x000000ff, 0xffffffff] {
+                    let ground = over(wallpaper, layer(bg, opacity));
+                    assert!(reads_on(ground, text) >= READABLE);
+                    let row = over(ground, layer(selection, num(menu, id!(selected_background_alpha))));
+                    assert!(reads_on(row, selected) >= READABLE);
+                }
+            }
+        });
     }
 
     #[test]

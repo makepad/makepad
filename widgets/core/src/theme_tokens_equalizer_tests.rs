@@ -172,7 +172,7 @@
         let cache = bench();
         assert_eq!(cache.blend(&[]), Err(BlendError::NoWeight));
         assert_eq!(cache.blend(&[(NEAR_BLACK, 0.0)]), Err(BlendError::NoWeight));
-        let absent = BlendTheme::Sheet("nextstep");
+        let absent = BlendTheme::Sheet("windows-2000");
         assert_eq!(cache.blend(&[(absent, 1.0)]), Err(BlendError::NotResolved(absent)));
     }
 
@@ -193,8 +193,8 @@
         let pale = BlendTheme::group(Appearance::Light);
         assert_eq!(dark.len() + pale.len(), BlendTheme::all().len());
         assert!(dark.iter().all(|t| !pale.contains(t)));
-        assert_eq!(dark.len(), 7, "{dark:?}");
-        assert_eq!(pale.len(), 8, "{pale:?}");
+        assert_eq!(dark.len(), 6, "{dark:?}");
+        assert_eq!(pale.len(), 7, "{pale:?}");
     }
 
     /// The weights of a relative mix are a hundred parts shared out, so

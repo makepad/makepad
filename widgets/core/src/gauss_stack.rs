@@ -10,28 +10,43 @@ pub(crate) struct GaussStack {
     scene_pass: DrawPass,
     scene_draw_list: DrawList2d,
     scene_texture: Texture,
-    _scene_depth_texture: Texture,
+    _scene_depth_texture: Option<Texture>,
     chain: GaussChain,
 }
 
 impl GaussStack {
+    /// With a depth target, for a window's own content: its draws may order
+    /// by `draw_depth`.
     pub(crate) fn new(cx: &mut Cx) -> Self {
-        let scene_pass = DrawPass::new_with_name(cx, "gauss_scene");
-        let scene_draw_list = DrawList2d::new(cx);
-        let scene_texture = Self::new_render_texture(cx);
-        let scene_depth_texture = Texture::new_with_format(
+        let depth = Texture::new_with_format(
             cx,
             TextureFormat::DepthD32 {
                 size: TextureSize::Auto,
                 initial: true,
             },
         );
+        Self::with_depth(cx, Some(depth))
+    }
+
+    /// For a scene composited in painter's order (a compositor's layers of
+    /// finished surfaces), which never reads depth: no window-sized depth
+    /// target for a backend to allocate and resolve.
+    pub(crate) fn new_without_depth(cx: &mut Cx) -> Self {
+        Self::with_depth(cx, None)
+    }
+
+    fn with_depth(cx: &mut Cx, depth: Option<Texture>) -> Self {
+        let scene_pass = DrawPass::new_with_name(cx, "gauss_scene");
+        let scene_draw_list = DrawList2d::new(cx);
+        let scene_texture = Self::new_render_texture(cx);
         scene_pass.set_color_texture(
             cx,
             &scene_texture,
             DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)),
         );
-        scene_pass.set_depth_texture(cx, &scene_depth_texture, DrawPassClearDepth::ClearWith(1.0));
+        if let Some(depth) = &depth {
+            scene_pass.set_depth_texture(cx, depth, DrawPassClearDepth::ClearWith(1.0));
+        }
         scene_pass.set_live_with_parent(cx, true);
 
         let chain = GaussChain::new_for_stack(cx);
@@ -40,8 +55,17 @@ impl GaussStack {
             scene_pass,
             scene_draw_list,
             scene_texture,
-            _scene_depth_texture: scene_depth_texture,
+            _scene_depth_texture: depth,
             chain,
+        }
+    }
+
+    /// Paint only when recorded again or when a pass the scene reads paints,
+    /// not with every paint of the consumer: a pyramid of content that rarely
+    /// changes, sampled for many frames.
+    pub(crate) fn hold(&self, cx: &mut Cx) {
+        for pass in self.dependencies(GAUSS_STACK_LEVELS) {
+            cx.passes[pass].live_with_parent = false;
         }
     }
 
