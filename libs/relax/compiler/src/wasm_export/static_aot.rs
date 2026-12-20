@@ -281,7 +281,9 @@ fn canonicalize_statics(u: &mut Unit, cursor: &mut usize) {
 pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWasmOptions) -> Result<wasm::Output, String> {
     let started = std::time::Instant::now();
     let trace = std::env::var_os("RELAX_WASM_TIMES").is_some();
+    let progress = std::env::var_os("RELAX_WASM_PROGRESS").is_some();
     let phase = |label: &str| {
+        if progress { println!("wasm-aot {label}"); }
         if trace {
             eprintln!("wasm {:.3}s {label} {} MiB", started.elapsed().as_secs_f64(), crate::memstat::resident() >> 20);
         }
@@ -383,11 +385,16 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
             *check = f.verify();
             *node = Some(graph::Node::pack(*id, f));
         });
+        let before = graph.order.len();
         for (id, f, check, node) in batch.drain(..) {
             check?;
             direct_calls(&f, &mut work);
             address_taken(u, [&f], &mut work, &mut data_seen);
             graph.insert(u, id, &f, node.unwrap());
+        }
+        // The number of reachable bodies isn't known until discovery finishes.
+        if progress && graph.order.len() / 4096 != before / 4096 {
+            println!("wasm-aot functions {}", graph.order.len());
         }
         if graph.order.len() - checkpoint >= 32768 {
             if let Some(_guard) = crate::jit::front_try_write() {
@@ -398,6 +405,7 @@ pub(super) fn link(u: &mut Unit, roots: BTreeMap<String, DefId>, opts: &StaticWa
             }
         }
     }
+    if progress { println!("wasm-aot functions {}", graph.order.len()); }
     phase("closure");
     if trace {
         let bytes = graph.bytes();

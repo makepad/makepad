@@ -45,6 +45,7 @@ mod code_cmd;
 mod devhub_cmd;
 mod open_cmd;
 mod superopt_cmd;
+mod wasm_aot_cmd;
 mod script_answers;
 
 pub use relax_boot::Environment as BootEnvironment;
@@ -140,7 +141,8 @@ pub static HOST: relax_runner::Host = relax_runner::Host {
     default_launch: Some(checkout_runner),
     package: env!("CARGO_PKG_NAME"),
     manifest: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
-    commands: &[code_cmd::COMMAND, change_report::COMMAND, open_cmd::COMMAND, superopt_cmd::COMMAND, devhub_cmd::DEVHUB, devhub_cmd::OBSERVE, devhub_cmd::CI],
+    commands: &[code_cmd::COMMAND, change_report::COMMAND, open_cmd::COMMAND, superopt_cmd::COMMAND, wasm_aot_cmd::COMMAND,
+        devhub_cmd::DEVHUB, devhub_cmd::OBSERVE, devhub_cmd::CI],
     // Makepad's script and widget derives run natively (tools/run/native_macros)
     native_sets: &[&makepad_run_native_macros::SET],
     // Splash bodies: lexed by the Splash tokenizer, never as Rust

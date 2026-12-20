@@ -1668,7 +1668,7 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
     let session = sess.clone();
     let boot = std::sync::Arc::new(boot);
     *POOL_PRESENTED.lock().unwrap() = Some(PendingPresentation { boot: boot.clone(), live: sess.options.live, unit: addr });
-    u.hydrate.set_on_urgent(Box::new(move || {
+    u.hydrate.on_restore(std::sync::Arc::new(move || {
         let Some(gate) = gate.upgrade() else { return };
         let (boot, session, worker) = (boot.clone(), session.clone(), gate.clone());
         if let Err(e) = crate::run_threads::spawn("run-pool-restore", move || {
@@ -1680,6 +1680,7 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
             match restored {
                 Ok(live) => {
                     *POOL_SESSION.lock().unwrap() = Some(live);
+                    verbose!("relax pool: hydrated for {:?}", worker.first_demand());
                     // The later event owns counter installation. A demand
                     // before first present must not arm the entire image.
                     if POOL_PRESENTED.lock().unwrap().is_some() { return; }
@@ -1687,8 +1688,8 @@ fn launch_desktop(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
                     unsafe { Unit::arm_restored_pool_counters(addr as *mut Unit); }
                 }
                 Err(e) => {
-                    worker.mark_failed(e.clone());
                     eprintln!("relax: CodeDB restore failed: {e}");
+                    worker.mark_failed(e);
                 }
             }
         }) { gate.mark_failed(e.to_string()); }
@@ -1896,7 +1897,7 @@ fn store_in_pool(kind: PoolWrite) {
     if canceled() { return; }
     let t = Instant::now();
     let write = session.snapshot_on_owner(kind == PoolWrite::Required, || {
-        if canceled() { return Ok(None); }
+        if canceled() || !pool_session().is_some_and(|s| std::sync::Arc::ptr_eq(&s, &session)) { return Ok(None); }
         // SAFETY: the owner serializes the whole capture, including at exit.
         // No borrow of the unit survives a busy writer or an idle wait.
         let u = unsafe { &mut *up };
@@ -6732,6 +6733,86 @@ impl PoolStartup {
 /// first present.
 const SETTLE_DROP_EVERY_NS: u64 = 2_000_000_000;
 
+const DEHYDRATE_QUIET: std::time::Duration = std::time::Duration::from_secs(10);
+const RESTART_QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+struct PoolQuiet(Option<(u64, bool, Instant)>);
+
+impl PoolQuiet {
+    fn due(&mut self, now: Instant, generation: u64, restart: bool) -> bool {
+        let since = match self.0 {
+            Some((n, pending, since)) if n == generation && pending == restart => since,
+            _ => {
+                self.0 = Some((generation, restart, now));
+                return false;
+            }
+        };
+        now.duration_since(since) >= if restart { RESTART_QUIET } else { DEHYDRATE_QUIET }
+    }
+}
+
+fn try_dehydrate_pool_front(gate: &jit::HydrateGate, generation: u64, mid_busy: &AtomicBool) -> bool {
+    let up = running_unit();
+    if up.is_null() || !gate.is_ready() || mid_busy.load(Ordering::Acquire) || !jit::pool_front_idle() { return false; }
+    let Some(session) = pool_session().filter(|s| s.upgrading()) else { return false };
+    // A periodic snapshot can miss the last few installs. Wait off-owner
+    // for the writer, and require every receipt to have been acknowledged.
+    store_in_pool(PoolWrite::Required);
+    if !session.upgrades_flushed() { return false; }
+    let weak = std::sync::Arc::downgrade(&session);
+    drop(session);
+    // SAFETY: the run joins its monitor before releasing RUN_UNIT. All
+    // mutable access and the final admission check run on its owner.
+    unsafe { jit::retire_pool_front(up, gate, generation, || {
+        let mut live = POOL_SESSION.try_lock().ok()?;
+        let current = live.as_ref()?;
+        if mid_busy.load(Ordering::Acquire) || std::sync::Arc::as_ptr(current) != weak.as_ptr()
+            || !current.upgrades_flushed() { return None; }
+        live.take()
+    }) }
+}
+
+#[cfg(test)]
+pub(crate) fn test_retire_pool(u: &mut Unit, live: std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>) {
+    assert!(running_unit().is_null());
+    // SAFETY: the isolated test pins its unit for this monitor turn and
+    // removes the registration before returning it to the caller.
+    unsafe { set_running_unit(u); }
+    assert!(POOL_SESSION.lock().unwrap().replace(live).is_none());
+    let generation = jit::reclaim_generation();
+    let busy = AtomicBool::new(true);
+    assert!(!try_dehydrate_pool_front(&u.hydrate, generation, &busy));
+    busy.store(false, Ordering::Release);
+    assert!(!try_dehydrate_pool_front(&u.hydrate, generation.wrapping_add(1), &busy));
+    assert!(u.hydrate.is_ready() && u.cache.is_some() && pool_session().is_some());
+    if !u.hydrate.edits().is_empty() {
+        assert!(!try_dehydrate_pool_front(&u.hydrate, generation, &busy));
+        assert!(u.hydrate.park_watch(true));
+    }
+    assert!(try_dehydrate_pool_front(&u.hydrate, generation, &busy));
+    assert!(!u.hydrate.park_watch(false));
+    assert!(pool_session().is_none());
+    assert_eq!(take_run_unit(), u as *mut Unit);
+    assert_eq!(u.hydrate.state(), jit::HydrateState::Deferred);
+    assert!(u.hydrate.runtime_missing() && u.cache.is_none() && u.prog.files.is_empty());
+    assert_eq!(u.hydrate.first_demand(), None);
+    assert_eq!(u.hydrate.snapshot().permille, 0);
+}
+
+#[test]
+fn desktop_pool_quiet_restarts_on_new_work_and_shortens_for_restart() {
+    let now = Instant::now();
+    let mut quiet = PoolQuiet::default();
+    assert!(!quiet.due(now, 1, false));
+    assert!(!quiet.due(now + DEHYDRATE_QUIET, 2, false));
+    assert!(quiet.due(now + DEHYDRATE_QUIET * 2, 2, false));
+    let now = now + DEHYDRATE_QUIET * 2;
+    assert!(!quiet.due(now, 2, true));
+    assert!(!quiet.due(now + RESTART_QUIET / 2, 2, true));
+    assert!(quiet.due(now + RESTART_QUIET, 2, true));
+}
+
 fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::options::Options, hydrate: std::sync::Arc<jit::HydrateGate>) {
     let present_forward = std::env::var_os("RELAX_REPORT_TO");
     let mut present = match present_report() {
@@ -6755,6 +6836,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         let settle_on = runtime.settle_drop;
         let mut memos_pending = true;
         let mut settle_watch = SettleWatch::default();
+        let mut pool_quiet = PoolQuiet::default();
         // --quit-after-present: the run's own quiet-after-present watch (the settle's is off with
         // RELAX_SETTLE_DROP=0)
         let mut quit_watch = QUIT_AFTER_PRESENT.load(Ordering::Relaxed).then(SettleWatch::default);
@@ -7131,6 +7213,18 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     eprintln!("makepad: quitting after the first present (--quit-after-present)");
                     crate::serve_os::stop(std::process::id());
                 }
+            }
+            if hydrate.pool_bridge().is_some() && reported_present && hydrate.is_ready()
+                && !mid_busy.load(Ordering::Acquire) && jit::pool_front_idle() {
+                let generation = jit::reclaim_generation();
+                if pool_quiet.due(Instant::now(), generation, crate::reload::restart_pending_since().is_some()) {
+                    if try_dehydrate_pool_front(&hydrate, generation, &mid_busy) {
+                        verbose!("relax pool: dehydrated, RSS {} bytes", crate::memstat::resident());
+                    }
+                    pool_quiet = PoolQuiet::default();
+                }
+            } else {
+                pool_quiet = PoolQuiet::default();
             }
             // one rebuild per first present (the run's, then each domain's) once its compiles have
             // settled: a later burst (tier-up) does not rebuild again (RELAX_SETTLE_STRESS does)

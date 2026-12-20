@@ -345,6 +345,7 @@ impl FrozenBindings {
 const BOOT: u8 = 0;
 const STAGING: u8 = 1;
 const CLOSED: u8 = 2;
+const SUSPENDED: u8 = 3;
 
 /// Only a demand may request or fail hydration. A pending link belongs to a
 /// child launch not yet committed: its caller records the tier on commit.
@@ -1081,9 +1082,21 @@ impl Bridge {
 
     /// Single hydrator. Its epoch starts before the first private decode.
     pub(crate) fn begin(&self) -> Result<usize, String> {
-        self.epoch.compare_exchange(BOOT, STAGING, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "pool hydration already started")?;
+        self.epoch.try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+            matches!(epoch, BOOT | SUSPENDED).then_some(STAGING)
+        }).map_err(|_| "pool hydration already started")?;
         Ok(self.slots.len())
+    }
+
+    /// The launch proof, including all rebound storage, survives front retirement.
+    /// Later installs are allowed to have superseded the original image by now.
+    pub(crate) fn suspend(&self) -> bool {
+        self.epoch.compare_exchange(CLOSED, SUSPENDED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(crate) fn resume(&self) -> Result<(), String> {
+        self.epoch.compare_exchange(STAGING, CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ()).map_err(|_| "pool restore was not staged".into())
     }
 
     /// Called only under the gate's publication exclusion. Each cell belongs to this
@@ -1659,7 +1672,10 @@ impl Bridge {
     }
 
     pub(crate) fn decode_sparse(&self, u: &mut Unit, index: &mut SparseBindings, roots: &[u32]) -> Result<Resolved, String> {
-        let out = self.decode_roots(u, &index.ids, roots, &mut index.paths, Some((index.files, &index.appended_files)))?;
+        // The reverse directory, decoded slot keys and alias dependencies outlive the job.
+        let out = crate::zone_alloc::compiler_with(|| {
+            self.decode_roots(u, &index.ids, roots, &mut index.paths, Some((index.files, &index.appended_files)))
+        })?;
         crate::jit::jit_obs().inc_sparse_defs_indexed(index.ids.defs.len() as u64);
         index.definitions = u.prog.defs.len();
         index.files = u.prog.file_paths.len();

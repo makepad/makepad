@@ -1056,11 +1056,11 @@ pub(crate) mod desktop {
 
     /// Check all build inputs even after a save. Only a source recorded in
     /// CodeDB can be recovered from the running generation's snapshot.
-    pub(crate) fn check_restore_inputs<'a>(files: &'a [Witness], edits: &[(String, Arc<[u8]>)], front: &codedb::DemandFront)
+    pub(crate) fn check_restore_inputs<'a>(files: &'a [Witness], edits: impl AsRef<[(String, Arc<[u8]>)]>, front: &codedb::DemandFront)
         -> Result<(), RestoreChange<'a>> {
         let mut saved = Vec::new();
         for w in files {
-            let current = match edits.iter().find(|(path, _)| path == &w.path) {
+            let current = match edits.as_ref().iter().find(|(path, _)| path == &w.path) {
                 Some((_, bytes)) if w.source => read(&w.path, false).is_ok_and(|v| v.as_deref() == Some(&**bytes)),
                 _ => w.current(),
             };
@@ -1422,6 +1422,7 @@ pub(crate) mod desktop {
         /// The generation lease is shared by the linker, cold reader and write sink.
         pub(crate) unsafe fn hydrate(&self, session: &Arc<crate::Session>, up: *mut Unit, gate: &Arc<jit::HydrateGate>)
             -> Result<Arc<LivePoolSession>, String> {
+            let resuming = gate.resuming();
             gate.set_progress(10, "Opening CodeDB");
             let store = codedb::SealedStore::new(DirectoryStore::desktop(&self.dir, self.current.clone())?, self.seal, self.source);
             // The launch kept no recipe, and one found by its probe never read
@@ -1459,7 +1460,8 @@ pub(crate) mod desktop {
             // SAFETY: the run pins its unit; attach_pool_front_with_cache acquires
             // the Program owner and installs `cache` inside `gate.finish` before waking compilers.
             unsafe {
-                Unit::attach_pool_front_with_cache(up, stage, Some(cache), |_| {})?;
+                if resuming { Unit::resume_pool_front(up, stage, cache)?; }
+                else { Unit::attach_pool_front_with_cache(up, stage, Some(cache), |_| {})?; }
             }
             if let Some(change) = changes { crate::reload::offer_restart(&change.message()); }
             Ok(live)
@@ -1941,6 +1943,10 @@ pub(crate) mod desktop {
         }
 
         pub(crate) fn upgrading(&self) -> bool { self.upgrade.get().is_some() }
+
+        pub(crate) fn upgrades_flushed(&self) -> bool {
+            !self.state().writing && self.upgrade.get().is_some_and(|up| !up.recorder.has_pending())
+        }
 
         fn prepare_calls(&self, u: &mut Unit, shutdown: bool) {
             let Some(r) = self.recording.get() else { return };
@@ -2669,6 +2675,14 @@ mod tests {
         assert!(find(&[]).is_some());
         std::fs::write(&manifest, "[workspace]\n# changed").unwrap();
         assert!(find(&[]).is_none());
+        // A checkout update can deliver its source notification first.
+        std::fs::write(&file, src.replace("42", "43")).unwrap();
+        let dirty = boot.files.iter().position(|w| w.path == file.to_string_lossy()).unwrap();
+        let gate = jit::HydrateGate::deferred();
+        let refused = crate::reload::watch_events::PoolWatch::request_sources(&gate, &boot.files, &[dirty]);
+        assert!(refused.unwrap_err().contains("build input changed"));
+        assert!(!gate.is_urgent() && gate.edits().is_empty());
+        std::fs::write(&file, src).unwrap();
         std::fs::remove_file(manifest).unwrap();
         assert!(find(&[]).is_none());
     }
@@ -2709,7 +2723,19 @@ mod tests {
         desktop_first_edit(false, EditLeaf::Native);
     }
 
-    enum EditLeaf { Native, Rust, Inlined { streamed: bool }, Slotless }
+    #[test]
+    fn desktop_pool_dehydrated_edit_resumes_and_patches() {
+        isolated_test!(desktop_pool_dehydrated_edit_resumes_and_patches);
+        desktop_first_edit(true, EditLeaf::Resume);
+    }
+
+    #[test]
+    fn desktop_pool_dehydrated_restart_skips_later_edits() {
+        isolated_test!(desktop_pool_dehydrated_restart_skips_later_edits);
+        desktop_first_edit(true, EditLeaf::Restart);
+    }
+
+    enum EditLeaf { Native, Rust, Inlined { streamed: bool }, Slotless, Resume, Restart }
 
     fn precompile_wave(unit: &mut Unit, roots: &[u32], walk: &jit::cache_target::DesktopWalk<'_>, stop_at: Option<u64>)
         -> Result<jit::PrecompileO3Report, String> {
@@ -3577,11 +3603,12 @@ mod tests {
         crate::dirs::set_workspace_dir(checkout.path().into());
         std::fs::write(checkout.0.join("Cargo.toml"), "[workspace]\n").unwrap();
         let path = checkout.0.join("main.rs");
-        let native_leaf = matches!(leaf, EditLeaf::Native);
+        let resume = matches!(leaf, EditLeaf::Resume | EditLeaf::Restart);
+        let native_leaf = resume || matches!(leaf, EditLeaf::Native);
         let slotless = matches!(leaf, EditLeaf::Slotless);
         let precompile = matches!(leaf, EditLeaf::Inlined { .. }) || slotless;
         let (defs, main) = match leaf {
-            EditLeaf::Native => (r#"#[inline(never)] pub extern "C" fn leaf() -> u64 { 42 }"#, "leaf()"),
+            EditLeaf::Native | EditLeaf::Resume | EditLeaf::Restart => (r#"#[inline(never)] pub extern "C" fn leaf() -> u64 { 42 }"#, "leaf()"),
             EditLeaf::Rust => ("#[inline(never)] pub fn leaf() -> u64 { 42 }", "leaf()"),
             // A call before the copy in main requires a patch guard. The
             // demand-linked caller can inline the same leaf at entry.
@@ -3688,6 +3715,27 @@ mod tests {
             boot.pin_sources_parallel();
             assert_eq!(boot.pinned_sources(), 1);
         }
+        let boot = Arc::new(boot);
+        let up = &mut *warm.unit as *mut Unit;
+        let writer = Arc::new(std::sync::Mutex::new(None));
+        if resume {
+            let (worker, sink, sess, boot) = (Arc::downgrade(&gate), writer.clone(), session.clone(), boot.clone());
+            let addr = up as usize;
+            gate.on_restore(Arc::new(move || {
+                let gate = worker.upgrade().unwrap();
+                // SAFETY: this test owns the pinned unit through both synchronous callbacks.
+                let restored = unsafe { boot.hydrate(&sess, addr as *mut Unit, &gate) };
+                assert!(sink.lock().unwrap().replace(restored).is_none());
+            }));
+            gate.request(jit::HydrateDemand::Slot(warm.main));
+            let live = writer.lock().unwrap().take().unwrap().unwrap();
+            if matches!(leaf, EditLeaf::Restart) {
+                gate.request_edit(vec![(path.display().to_string(), Arc::from(src.as_bytes()))]);
+                reload::offer_restart("source edit requires restart");
+            }
+            crate::run::test_retire_pool(&mut warm.unit, live);
+            assert_eq!(warm.call(warm.main), 42);
+        }
         // A save can overwrite the original inode without changing its size.
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         std::os::unix::fs::FileExt::write_all_at(&file, b"73", src.find("42").unwrap() as u64).unwrap();
@@ -3699,11 +3747,21 @@ mod tests {
         }
         let dirty: Vec<_> = (0..boot.files.len()).filter(|&i| !boot.files[i].current()).collect();
         assert_eq!(dirty.len(), 1);
-        gate.request_edit(PoolWatch::source_edits(&boot.files, &dirty).unwrap());
-        let up = &mut *warm.unit as *mut Unit;
-        // SAFETY: this test pins the running Unit through the synchronous
-        // hydration and edit, with no outstanding calls or watcher thread.
-        let hydrated = unsafe { boot.hydrate(&session, up, &gate) };
+        if matches!(leaf, EditLeaf::Restart) {
+            assert!(!PoolWatch::request_sources(&gate, &boot.files, &dirty).unwrap());
+            assert_eq!(gate.state(), jit::HydrateState::Deferred);
+            assert!(gate.edits().is_empty() && !gate.is_urgent());
+            assert_eq!(obs.snapshot().counters.frontend_starts, 1);
+            return;
+        }
+        let hydrated = if resume {
+            assert!(PoolWatch::request_sources(&gate, &boot.files, &dirty).unwrap());
+            writer.lock().unwrap().take().unwrap()
+        } else {
+            gate.request_edit(PoolWatch::source_edits(&boot.files, &dirty).unwrap());
+            // SAFETY: the test pins the running unit through this synchronous restore.
+            unsafe { boot.hydrate(&session, up, &gate) }
+        };
         let apply = |warm: &mut Run| {
             let (path, bytes) = &gate.edits()[0];
             let file = warm.unit.prog.file_paths.iter().position(|p| p == path).unwrap() as u32;
@@ -3752,7 +3810,8 @@ mod tests {
         assert_eq!(warm.call(callback), 17);
         assert_eq!(boot.current.read().unwrap().sequence, boot.source.sequence + 1);
         let c = obs.snapshot().counters;
-        assert_eq!((c.frontend_starts, c.frontend_completions, c.genuine_misses), (1, 1, 0));
+        let restores = if resume { 2 } else { 1 };
+        assert_eq!((c.frontend_starts, c.frontend_completions, c.genuine_misses), (restores, restores, 0));
         eprint!("{}", obs.snapshot().format("production-first-edit"));
     }
 
@@ -3921,7 +3980,13 @@ mod tests {
         desktop_miss_rehit(MissCase::Cancel);
     }
 
-    enum MissCase { Live, Promote, Precompiled, Save, Cancel }
+    #[test]
+    fn desktop_pool_dehydrates_twice_and_persists_both_misses() {
+        isolated_test!(desktop_pool_dehydrates_twice_and_persists_both_misses);
+        desktop_miss_rehit(MissCase::Cycle);
+    }
+
+    enum MissCase { Live, Promote, Precompiled, Save, Cancel, Cycle }
 
     fn desktop_miss_rehit(case: MissCase) {
         use relax_pool_wire::TierRank;
@@ -3967,8 +4032,9 @@ mod tests {
             image.functions.iter().find(|f| f.family == key).unwrap().sym
         });
         let (missing, linked) = (leaves.next().unwrap(), leaves.next().unwrap());
-        image.functions.retain(|f| f.sym != missing);
-        assert_eq!(recorder.publish_desktop(image).unwrap(), 2);
+        let cycle = matches!(case, MissCase::Cycle);
+        image.functions.retain(|f| f.sym != missing && !(cycle && f.sym == linked));
+        assert_eq!(recorder.publish_desktop(image).unwrap(), if cycle { 1 } else { 2 });
         // G-ALLOWLIST: each phase leaves only PoolV2 and CodeDB files and counts no legacy store use.
         let allowlisted = |phase: &str| {
             let outside = persisted_outside_allowlist(&checkout.0, &["Cargo.toml", "main.rs"]);
@@ -3994,6 +4060,55 @@ mod tests {
         let hit = bridge.slot(linked).unwrap();
         assert!(bridge.installed(miss).is_none() && bridge.installed(hit).is_none());
         let up = &mut *warm.unit as *mut Unit;
+        if cycle {
+            let addr = up as usize;
+            let (worker, sess) = (Arc::downgrade(&gate), session.clone());
+            let writer = Arc::new(std::sync::Mutex::new(None));
+            let sink = writer.clone();
+            gate.on_restore(Arc::new(move || {
+                let gate = worker.upgrade().unwrap();
+                // SAFETY: this test pins the boxed unit through both synchronous restores.
+                let live = unsafe { boot.hydrate(&sess, addr as *mut Unit, &gate) }.unwrap();
+                assert!(sink.lock().unwrap().replace(live).is_none());
+            }));
+            let start = crate::zone_alloc::memory_snapshot();
+            let mut answer = 0;
+            for (n, id) in [miss, hit].into_iter().enumerate() {
+                let value = warm.call(id);
+                answer ^= value;
+                assert_eq!(gate.first_demand(), Some(jit::HydrateDemand::Slot(id)));
+                let code = warm.unit.fns[id as usize].code;
+                let live = writer.lock().unwrap().take().unwrap();
+                let before = crate::zone_alloc::memory_snapshot();
+                crate::run::test_retire_pool(&mut warm.unit, live);
+                let after = crate::zone_alloc::memory_snapshot();
+                if before.compiler.live_bytes != 0 {
+                    assert!(after.compiler.live_bytes * 2 < before.compiler.live_bytes, "{before:?} -> {after:?}");
+                    assert!(after.compiler.committed_bytes < before.compiler.committed_bytes);
+                }
+                // No retained selection bytes, even while the front is live.
+                assert!(before.burst.live_bytes <= start.burst.live_bytes, "{start:?} -> {before:?}");
+                assert!(after.burst.live_bytes <= start.burst.live_bytes, "{start:?} -> {after:?}");
+                if before.burst.chunks_idle > 0 {
+                    assert!(after.burst.committed_bytes < before.burst.committed_bytes);
+                }
+                assert_eq!(warm.unit.fns[id as usize].code, code);
+                assert_eq!(warm.call(id), value);
+                assert_eq!(gate.state(), jit::HydrateState::Deferred);
+                assert_eq!(obs.snapshot().counters.frontend_completions, n as u64 + 1);
+            }
+            assert_eq!(answer, 42 ^ 17);
+            assert_eq!(warm.call(warm.main), answer);
+            assert_eq!(gate.state(), jit::HydrateState::Deferred);
+            let out = find().launch(&session).unwrap();
+            let mut again = Run { unit: out.unit, main: out.main, session: None };
+            let next = Arc::downgrade(&again.unit.hydrate);
+            again.unit.hydrate.set_on_urgent(Box::new(move || next.upgrade().unwrap().mark_failed("miss after flush".into())));
+            assert_eq!(again.call(again.main), answer);
+            assert_eq!(again.unit.hydrate.state(), jit::HydrateState::Deferred);
+            allowlisted("two idle flushes");
+            return;
+        }
         if matches!(case, MissCase::Cancel) {
             use crate::domain_threads::{key_create, key_set};
             use std::ffi::c_void;

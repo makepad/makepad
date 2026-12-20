@@ -104,7 +104,7 @@ mod native {
         }
         /// Sleeps until the inotify fd has events, `kick` is called or `timeout` passes (None: no
         /// timeout).
-        pub fn wait(&mut self, timeout: Option<std::time::Duration>) {
+        pub(super) fn wait_native(&mut self, timeout: Option<std::time::Duration>) {
             let k = kick_fd();
             let mut fds = [PollFd { fd: self.fd.as_raw_fd(), events: 1, revents: 0 }, PollFd { fd: k, events: 1, revents: 0 }];
             // Without the wake descriptor an idle waiter still has to see run shutdown.
@@ -346,7 +346,7 @@ mod native {
             }
         }
         /// Sleeps until FSEvents delivers, `kick` is called or `timeout` passes (None: no timeout).
-        pub fn wait(&mut self, timeout: Option<std::time::Duration>) {
+        pub(super) fn wait_native(&mut self, timeout: Option<std::time::Duration>) {
             let g = KICK.0.lock().unwrap_or_else(|e| e.into_inner());
             let mut g = match timeout {
                 Some(t) => KICK.1.wait_timeout_while(g, t, |k| !*k).unwrap_or_else(|e| e.into_inner()).0,
@@ -548,7 +548,7 @@ mod native {
         }
         /// Sleeps until a directory read completes, `kick` is called or `timeout` passes (None: no
         /// timeout). Every queued packet is taken: they only wake.
-        pub fn wait(&mut self, timeout: Option<std::time::Duration>) {
+        pub(super) fn wait_native(&mut self, timeout: Option<std::time::Duration>) {
             let mut entries: [OverlappedEntry; 64] = unsafe { std::mem::zeroed() };
             let mut removed = 0u32;
             // INFINITE = u32::MAX
@@ -614,7 +614,7 @@ mod native {
     pub fn kick() {}
     impl Watch {
         pub(super) fn new_with_kinds<'a>(_: impl Iterator<Item = (&'a str, bool)>) -> Option<Self> { None }
-        pub fn wait(&mut self, timeout: Option<std::time::Duration>) { std::thread::sleep(timeout.map_or(std::time::Duration::from_millis(5), |t| t.min(std::time::Duration::from_millis(5)))) }
+        pub(super) fn wait_native(&mut self, timeout: Option<std::time::Duration>) { std::thread::sleep(timeout.map_or(std::time::Duration::from_millis(5), |t| t.min(std::time::Duration::from_millis(5)))) }
         pub fn changed(&mut self) -> Option<Vec<usize>> { None }
     }
 }
@@ -623,7 +623,29 @@ mod native {
 pub use native::kick;
 pub use native::Watch;
 
+// A handed-off watcher owns file indices. Only an indefinite wait (no
+// transaction, streamed edit or pending verdict) may release its front.
+thread_local! {
+    static POOL_WATCH: std::cell::OnceCell<Arc<crate::jit::HydrateGate>> = const { std::cell::OnceCell::new() };
+}
+
 impl Watch {
+    pub fn wait(&mut self, timeout: Option<std::time::Duration>) {
+        let gate = POOL_WATCH.with(|g| g.get().cloned());
+        let Some(gate) = gate.filter(|_| timeout.is_none() && super::restart_pending_since().is_some()) else {
+            return self.wait_native(timeout);
+        };
+        gate.park_watch(true);
+        self.wait_native(None);
+        if gate.park_watch(false) { return; }
+        // The run has retired the rejected revision. Its saves apply at
+        // restart. Drain notifications without inspecting the dormant Unit.
+        while !crate::run_threads::ending() && !crate::run_threads::run_ending() {
+            let _ = self.changed();
+            self.wait_native(None);
+        }
+    }
+
     pub fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Option<Self> {
         Self::new_with_kinds(paths.map(|path| (path, std::path::Path::new(path).is_dir())))
     }
@@ -722,6 +744,20 @@ impl PoolWatch {
             crate::vfs::read_unheld(&f.path).map(|src| (f.path.clone(), Arc::<[u8]>::from(src)))
                 .map_err(|e| format!("cannot read {}: {e}", f.path))
         }).collect()
+    }
+
+    /// A native event may name only the source half of a checkout update.
+    /// Check the build witnesses before waking a dormant compiler.
+    pub(crate) fn request_sources(gate: &crate::jit::HydrateGate, files: &[Witness], dirty: &[usize])
+        -> Result<bool, String> {
+        if super::restart_pending_since().is_some() { return Ok(false); }
+        if let Some(input) = files.iter().find(|f| !f.source && !f.current()) {
+            return Err(format!("build input changed: {}", input.path));
+        }
+        let edits = Self::source_edits(files, dirty)?;
+        if super::restart_pending_since().is_some() { return Ok(false); }
+        gate.request_edit(edits);
+        Ok(true)
     }
 
     /// The run pins the unit at `addr` until the run threads have joined.
@@ -865,20 +901,19 @@ impl PoolWatch {
                     }
                     continue;
                 };
-                let edits = match Self::source_edits(&live.files, &dirty) {
-                    Ok(edits) => edits,
+                if offered.is_some() { continue; }
+                match Self::request_sources(&live.gate, &live.files, &dirty) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
                     Err(why) => {
-                        if offered.is_none() {
-                            super::advance_pool_source(&live.gate);
-                            super::offer_restart(&why);
-                            offered = Some(why);
-                        }
+                        super::advance_pool_source(&live.gate);
+                        super::offer_restart(&why);
+                        offered = Some(why);
                         continue;
                     }
-                };
+                }
                 // Force a reconciliation even on editors that preserve mtime.
-                for (path, _) in &edits { inputs.paths.get_mut(path).unwrap().0 = super::DEFERRED_INVALID_STAMP; }
-                live.gate.request_edit(edits);
+                for &i in &dirty { inputs.paths.get_mut(&live.files[i].path).unwrap().0 = super::DEFERRED_INVALID_STAMP; }
                 if let Err(why) = live.gate.wait_ready_for_compile(false, ending) {
                     if !ending() && offered.is_none() {
                         super::offer_restart(&why);
@@ -890,6 +925,7 @@ impl PoolWatch {
                 // Keep the original stamps across the monitor change, including
                 // for a file saved during a simultaneous slot demand.
                 drop(events);
+                let _ = POOL_WATCH.with(|g| g.set(live.gate.clone()));
                 let _z = crate::zone_alloc::compiler_thread();
                 // SAFETY: this is the run's watcher thread and the run joins it
                 // before releasing the unit. Program access goes via its owner.

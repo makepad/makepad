@@ -2285,6 +2285,11 @@ pub(super) unsafe fn pool_before_front(up: *mut Unit, id: u32) -> Option<u64> {
 pub unsafe fn compile_slot(up: *mut Unit, id: u32) -> u64 {
     let _z = crate::zone_alloc::compiler();
     let _job = compile_job();
+    // Pin the cycle from the readiness check through the last owner turn,
+    // including waits where JobIdle temporarily releases the job budget.
+    // SAFETY: the calling run pins this unit and its gate through compile_slot.
+    let gate = &(*up).hydrate;
+    let _cycle = gate.pool_bridge().map(|_| gate.cycle());
     // a signal for a program handler that comes meanwhile waits for the compile's end (os/progsig.rs)
     let _signals = compiling(id);
     // JIT code that runs inside a compile comes through call_jit_in; a lazy call from anything

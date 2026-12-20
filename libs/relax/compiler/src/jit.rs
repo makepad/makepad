@@ -3803,7 +3803,7 @@ struct LeafLowering {
 /// Code-only fronts publish the complete decoded directory at attachment. Reads of the
 /// empty front (including diagnostics) leave it available for that one publication.
 #[derive(Default)]
-struct FrontSlotKeys(std::sync::OnceLock<SlotDirectory>);
+struct FrontSlotKeys(std::sync::OnceLock<std::sync::Arc<SlotDirectory>>);
 
 struct SlotDirectory {
     keys: crate::conc::SlotKeys<FnKey>,
@@ -3814,10 +3814,10 @@ struct SlotDirectory {
 
 impl FrontSlotKeys {
     fn directory(&self) -> &SlotDirectory {
-        self.0.get_or_init(|| SlotDirectory {
+        self.0.get_or_init(|| std::sync::Arc::new(SlotDirectory {
             keys: crate::conc::SlotKeys::new(),
             plain: crate::conc::SlotKeys::new(),
-        })
+        }))
     }
 
     fn for_write(&self) -> &crate::conc::SlotKeys<FnKey> { &self.directory().keys }
@@ -3888,14 +3888,14 @@ pub struct FrontShared {
     /// Unit::static_addr), read by any thread; never trusted alone: the build taking a lowering
     /// checks each value it read against the unit's own tables (take_lowered_ahead), so a stale
     /// entry costs a bail, never a wrong constant.
-    consts: crate::conc::MemoMap<(DefId, Vec<TyId>), u64>,
+    consts: std::sync::Arc<crate::conc::MemoMap<(DefId, Vec<TyId>), u64>>,
     /// `#[thread_local]` statics the owner placed (Unit::thread_local_place), read by lowering
     /// ahead as `consts` (checked at the take against Unit::tls_places)
-    tls: crate::conc::MemoMap<DefId, TlsPlace>,
+    tls: std::sync::Arc<crate::conc::MemoMap<DefId, TlsPlace>>,
     /// What the owner evaluated once for a body (BodyConst::key: its promoted constants' data, its
     /// inline const blocks' bytes): any thread's lowering reads it here, the tiers of one instance
     /// share one value. A source change bumps the epoch in the key, so nothing stale is read.
-    body_consts: crate::conc::MemoMap<(u64, u32, u32, bool), (u64, u32)>,
+    body_consts: std::sync::Arc<crate::conc::MemoMap<(u64, u32, u32, bool), (u64, u32)>>,
     /// Ahead checks are queued during startup and UI bursts.
     ahead_enabled: bool,
     /// bodies checked ahead after the first present: those no build took are dropped when a
@@ -3931,11 +3931,11 @@ impl FrontShared {
             lowered: Default::default(),
             leaf_lowerings: Default::default(),
             leaf_lowering_bytes: Default::default(),
-            consts: crate::conc::MemoMap::with_bits(12),
+            consts: std::sync::Arc::new(crate::conc::MemoMap::with_bits(12)),
             // (`makepad check` (const_fuel) only reports diagnostics: no lowering ahead -- an ahead
             // helper's lowering of main raced the exit with its layout errors, limits/issue-55878)
-            tls: crate::conc::MemoMap::with_bits(8),
-            body_consts: crate::conc::MemoMap::with_bits(12),
+            tls: std::sync::Arc::new(crate::conc::MemoMap::with_bits(8)),
+            body_consts: std::sync::Arc::new(crate::conc::MemoMap::with_bits(12)),
             ahead_enabled: options.tyck_ahead && !options.const_fuel,
             ahead_post: Default::default(),
         }
@@ -4814,6 +4814,107 @@ mod model;
 pub use model::*;
 mod hydrate;
 pub use hydrate::*;
+
+/// A run keeps one gate, including while code-only callers hold it. Each
+/// restore owns a fresh demand, completion, wake hook and CodeDB reader.
+/// A waiter or a sparse selection pins its cycle across owner requests.
+struct RestoreCycle(std::sync::RwLock<std::sync::Arc<hydrate::HydrateGate>>);
+
+impl RestoreCycle {
+    fn set(&self, runtime: crate::codedb::DemandRuntime) -> Result<(), crate::codedb::DemandRuntime> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).runtime.set(runtime)
+    }
+}
+
+pub struct HydrateGate {
+    // All cycles publish to the same atomic. Dispatch never takes the cycle lock.
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    pub(crate) pool: std::sync::OnceLock<std::sync::Arc<crate::cache::pool_bind::Bridge>>,
+    runtime: RestoreCycle,
+    hot: AtomicBool,
+    watch_parked: AtomicBool,
+    resume: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    projection: std::sync::Mutex<split_front::ProjectionReplay>,
+}
+
+impl HydrateGate {
+    fn new(gate: hydrate::HydrateGate) -> Self {
+        Self { state: gate.state.clone(), pool: Default::default(), runtime: RestoreCycle(std::sync::RwLock::new(std::sync::Arc::new(gate))),
+            hot: AtomicBool::new(false), watch_parked: AtomicBool::new(false),
+            resume: Default::default(), projection: Default::default() }
+    }
+
+    pub fn ready() -> Self { Self::new(hydrate::HydrateGate::ready()) }
+    pub fn deferred() -> Self { Self::new(hydrate::HydrateGate::deferred()) }
+
+    fn cycle(&self) -> std::sync::Arc<hydrate::HydrateGate> {
+        self.runtime.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn restoring(&self) -> std::sync::Arc<hydrate::HydrateGate> {
+        // The linker requires exclusive access to the bridge until launch.
+        let cycle = self.cycle();
+        if let Some(b) = self.pool_bridge() { cycle.pool.get_or_init(|| b.clone()); }
+        cycle
+    }
+
+    pub fn pool_bridge(&self) -> Option<&std::sync::Arc<crate::cache::pool_bind::Bridge>> { self.pool.get() }
+    pub fn state(&self) -> HydrateState { HydrateState::from_byte(self.state.load(Ordering::Acquire)) }
+    #[inline]
+    pub fn is_ready(&self) -> bool { self.state() == HydrateState::Ready }
+    pub fn snapshot(&self) -> HydrateSnapshot { self.cycle().snapshot() }
+    pub fn first_demand(&self) -> Option<HydrateDemand> { self.cycle().first_demand() }
+    pub fn is_urgent(&self) -> bool { self.cycle().is_urgent() }
+    pub fn request(&self, reason: HydrateDemand) { self.cycle().request(reason); }
+    // Synchronize the watcher's return to its file indices with the
+    // cycle write, including a wake concurrent with retirement.
+    pub(crate) fn park_watch(&self, parked: bool) -> bool {
+        let cycle = self.cycle();
+        self.watch_parked.store(parked, Ordering::Release);
+        cycle.is_ready()
+    }
+    pub(crate) fn request_edit(&self, edits: Vec<(String, std::sync::Arc<[u8]>)>) { self.cycle().request_edit(edits); }
+    pub(crate) fn edits(&self) -> Vec<(String, std::sync::Arc<[u8]>)> { self.cycle().edits().to_vec() }
+    pub fn set_progress(&self, permille: u16, text: &str) { self.restoring().set_progress(permille, text); }
+    pub fn set_on_worker_start(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) { self.cycle().set_on_worker_start(hook); }
+    pub(crate) fn worker_hook(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> { self.cycle().worker_hook() }
+    pub fn set_on_urgent(&self, hook: Box<dyn Fn() + Send + Sync>) { self.cycle().set_on_urgent(hook); }
+    pub(crate) fn on_restore(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.resume.set(hook.clone()).unwrap_or_else(|_| unreachable!());
+        self.set_on_urgent(Box::new(move || hook()));
+    }
+    fn set_named_slots(&self, n: usize) { self.cycle().set_named_slots(n); }
+    fn named_slots(&self) -> u32 { self.cycle().named_slots() }
+    fn count_restored(&self) { self.cycle().count_restored(); }
+    fn counts_restored(&self) -> bool { self.cycle().counts_restored() }
+    // The counting stub only touches this atomic. The monitor owns the request.
+    fn note_hot(&self) { self.hot.store(true, Ordering::Relaxed); }
+    pub fn request_if_hot(&self) -> bool {
+        if !self.hot.load(Ordering::Relaxed) || !self.hot.swap(false, Ordering::Relaxed) { return false; }
+        let cycle = self.cycle();
+        cycle.note_hot();
+        cycle.request_if_hot()
+    }
+    pub fn mark_ready(&self) { self.restoring().mark_ready(); }
+    pub fn mark_failed(&self, message: String) { self.cycle().mark_failed(message); }
+    fn fail(&self, message: String) -> bool {
+        let cycle = self.cycle();
+        if matches!(cycle.state(), HydrateState::Ready | HydrateState::Failed) { return false; }
+        cycle.mark_failed(message);
+        true
+    }
+    pub fn failure_message(&self) -> Option<String> { self.cycle().failure_message() }
+    pub(crate) fn runtime_missing(&self) -> bool { self.cycle().runtime_missing() }
+    pub(crate) fn try_publish(&self, publish: impl FnOnce() -> bool) -> bool { self.cycle().try_publish(publish) }
+    fn finish(&self, commit: impl FnOnce() -> Result<(), String>) -> Result<(), String> { self.restoring().finish(commit) }
+    fn wait(&self, shutdown: impl Fn() -> bool) -> Result<(), String> { self.cycle().wait(shutdown) }
+    pub fn wait_ready_for_compile(&self, main: bool, shutdown: impl Fn() -> bool) -> Result<(), String> {
+        self.cycle().wait_ready_for_compile(main, shutdown)
+    }
+    fn wait_for_demand(&self, demand: HydrateDemand, main: bool, shutdown: impl Fn() -> bool) -> Result<(), String> {
+        self.cycle().wait_for_demand(demand, main, shutdown)
+    }
+}
 mod o2;
 pub use o2::*;
 mod optimize;

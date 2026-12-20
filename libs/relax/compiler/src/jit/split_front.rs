@@ -30,15 +30,72 @@ fn sparse_ids(gate: &std::sync::Arc<HydrateGate>, prog: &Program, runtime: &crat
     Ok(ids)
 }
 
+/// Local file and definition numbers depend on projection order. Retain the
+/// requests that actually grew it, never their parsed files or selection tables.
+#[derive(Default)]
+pub(super) struct ProjectionReplay {
+    first: Option<(Option<u32>, Vec<String>)>,
+    appended: Vec<(usize, Option<String>, Vec<crate::codedb::PoolRoots>)>,
+    saved: Option<PoolIdentities>,
+}
+
+struct PoolIdentities {
+    symbols: crate::program::Interner,
+    types: crate::types::Types,
+    coroutines: crate::conc::MemoMap<(u32, u32), ()>,
+    defs: usize,
+    paths: Vec<String>,
+    crates: Vec<u32>,
+    epoch: u64,
+}
+
+impl PoolIdentities {
+    // A name miss can load skipped modules between sparse CodeDB appends.
+    // Restore those files in their original order before numbering the next
+    // batch. A changed or ambiguous module cannot reuse installed identities.
+    fn restore_modules(&self, prog: &mut Program, types: &mut Tcx, end: usize) -> Result<(), String> {
+        let start = prog.files.len();
+        let first = prog.defs.len();
+        while prog.files.len() < end {
+            let at = prog.files.len();
+            let path = &self.paths[at];
+            let mut matching = prog.skipped_files.iter().filter(|(m, (p, ..))| {
+                p == path && prog.mods[**m as usize].krate == self.crates[at]
+            });
+            let (&module, _) = matching.next().ok_or_else(|| format!("missing deferred module {path}"))?;
+            if matching.next().is_some() { return Err(format!("ambiguous deferred module {path}")); }
+            prog.load_deferred_module(module)?;
+            if prog.files.len() == at { return Err(format!("empty deferred load {path}")); }
+        }
+        if prog.files.len() != end || prog.file_paths[start..] != self.paths[start..end]
+            || prog.file_crate[start..] != self.crates[start..end] {
+            return Err("deferred module order changed".into());
+        }
+        if start != end {
+            prog.link_deferred_modules(start as u32, first);
+            let visible = prog.crates_seeing_files(start as u32..end as u32);
+            let defs: Vec<_> = (first as u32..prog.defs.len() as u32).map(DefId).collect();
+            let errors = types.collect_loaded(prog, &defs, &visible);
+            if let Some(error) = errors.into_iter().next() { return Err(error); }
+            types.forget_error_signatures();
+        }
+        Ok(())
+    }
+}
+
 enum PoolInput<'a> { File(&'a str), Slots(&'a [u32]) }
 
 impl HydrateGate {
+    pub(crate) fn resuming(&self) -> bool {
+        self.projection.lock().unwrap_or_else(|e| e.into_inner()).saved.is_some()
+    }
+
     /// Resolve the actual launch symbol. Runtime slots, dictionary ordinals
     /// and generation DefIds are three different number spaces.
     pub fn stage_codedb_demand(self: &std::sync::Arc<Self>, front: &crate::codedb::DemandFront,
         cancel: &AtomicBool) -> Result<PoolStage, String> {
-        let slot = match self.first_demand() { Some(HydrateDemand::Slot(id)) => Some(id), _ => None };
-        owner::forbid_in_publish("front", slot.unwrap_or(u32::MAX));
+        let requested = match self.first_demand() { Some(HydrateDemand::Slot(id)) => Some(id), _ => None };
+        owner::forbid_in_publish("front", requested.unwrap_or(u32::MAX));
         if owner::is_owner() { return Err("stage CodeDB demand on a worker".into()); }
         let bridge = self.pool_bridge().ok_or("missing pool bridge")?;
         let boot = &bridge.boot;
@@ -54,24 +111,77 @@ impl HydrateGate {
             Ok(())
         };
         current()?;
+        let mut replay = self.projection.lock().unwrap_or_else(|e| e.into_inner());
+        let resuming = replay.saved.is_some();
+        let slot = replay.first.as_ref().map_or(requested, |(slot, _)| *slot);
         let roots = pool_roots(bridge, slot, front.reader())?;
         // A save can include watched files no crate compiles: nothing selects them.
         let mut recorded = Vec::new();
-        for (path, _) in self.edits() {
+        let pending = self.edits();
+        for (path, _) in &pending {
             if front.records(path)? { recorded.push(path.as_str()); }
         }
-        let mut edits = recorded.into_iter();
+        if !resuming && self.resume.get().is_some() {
+            replay.first = Some((slot, recorded.iter().map(|s| s.to_string()).collect()));
+        }
+        let mut edits = replay.first.as_ref().map_or(recorded, |(_, paths)| paths.iter().map(String::as_str).collect()).into_iter();
         let path = if slot.is_none() { edits.next() } else { None };
-        let (mut prog, mut types, runtime) = front.prepare_pool(path, roots, cancel)?;
+        // Selection shares parsed inputs with the reader. Its scoped workers
+        // must inherit compiler storage, including during projection replay.
+        let _inputs = crate::zone_alloc::job("CodeDB projection", false);
+        let (mut prog, mut types, runtime) = {
+            // Parallel impl heads race to intern types. Replaying a launch
+            // requires exactly the same prefix before restoring later IDs.
+            let _order = crate::pmhost::SingleLoad::when(self.resume.get().is_some());
+            front.prepare_pool(path, roots, cancel)?
+        };
         for path in edits {
             let selection = runtime.selection(Some(path), Default::default(), cancel)?;
             runtime.extend(&mut prog, &mut types, selection, cancel)?;
         }
+        if let Some(saved) = replay.saved.take() {
+            if prog.session.options.verbose {
+                eprintln!("relax pool: replay {} extensions for {:?}, types {} of {}, symbols {}+{} of {}+{}",
+                    replay.appended.len(), requested, types.tys.len(), saved.types.len(), prog.syms.len(), prog.syms.late_len(),
+                    saved.symbols.len(), saved.symbols.late_len());
+            }
+            if !types.tys.is_prefix_of(&saved.types)
+                || prog.syms.len() != saved.symbols.len() || prog.syms.late_len() > saved.symbols.late_len()
+                || prog.syms.names().zip(saved.symbols.names()).any(|(a, b)| a != b)
+                || prog.syms.late_names().zip(saved.symbols.late_names()).any(|(a, b)| a != b) {
+                return Err("CodeDB projection changed an installed identity".into());
+            }
+            // The new projection shares this interner. Complete its late
+            // namespace in place so lazy lookups use the same symbol IDs.
+            for name in saved.symbols.late_names().skip(prog.syms.late_len()) {
+                prog.syms.intern_late(name);
+            }
+            let mut saved = saved;
+            std::mem::swap(&mut types.tys, &mut saved.types);
+            std::mem::swap(&mut types.coroutines, &mut saved.coroutines);
+            for (before, file, roots) in &replay.appended {
+                saved.restore_modules(&mut prog, &mut types, *before)?;
+                let selection = runtime.select_batch(file.as_deref(), roots.iter().cloned(), cancel, &|| Ok::<_, String>(()))?;
+                runtime.extend(&mut prog, &mut types, selection, cancel)?;
+                if prog.session.options.verbose { eprintln!("relax pool: replay step {} defs {} files", prog.defs.len(), prog.files.len()); }
+            }
+            saved.restore_modules(&mut prog, &mut types, saved.paths.len())?;
+            if prog.defs.len() != saved.defs || prog.file_paths != saved.paths || prog.file_crate != saved.crates {
+                return Err(format!("CodeDB replay changed the running projection ({} of {} defs, {} of {} files)",
+                    prog.defs.len(), saved.defs, prog.files.len(), saved.paths.len()));
+            }
+            types.collect_epoch.fetch_max(saved.epoch, Ordering::SeqCst);
+            if prog.session.options.verbose { eprintln!("relax pool: replayed {} files", prog.files.len()); }
+        }
+        drop(replay);
         let core = prog.crates.iter().position(|c| prog.syms.str(c.name) == "core").unwrap_or(0) as u32;
         let ids = sparse_ids(self, &prog, &runtime)?;
         let provided = Unit::prepare_provided(&mut prog, core);
         current()?;
-        let mut stage = Unit::stage_pool_front_sparse(self, prog, types, core, provided, ids, slot.as_slice())?;
+        // A resumed unit already owns the original keys. The new demand
+        // extends this projection through the normal sparse binding path.
+        let roots = if resuming { &[][..] } else { slot.as_slice() };
+        let mut stage = Unit::stage_pool_front_sparse(self, prog, types, core, provided, ids, roots)?;
         if let Some((_, FnKey::Inst(d, args))) = stage.resolved.rows.iter().find(|(id, _)| Some(*id) == slot) {
             crate::lower::demand_instance(&stage.unit.prog, &stage.unit.tcx, *d, args)?;
         }
@@ -82,12 +192,55 @@ impl HydrateGate {
 }
 
 impl Unit {
-    pub(crate) fn pool_reader(&self) -> Option<&crate::codedb::CodeDbReader> {
-        Some(self.hydrate.runtime.get()?.reader())
+    /// The caller pins the running unit. Its existing dispatch, symbol bindings,
+    /// slot keys and static storage are already published and must stay in place.
+    pub(crate) unsafe fn resume_pool_front(up: *mut Unit, mut stage: PoolStage, cache: crate::cache::Cache) -> Result<(), String> {
+        let gate = stage.unit.hydrate.clone();
+        let bridge = gate.pool_bridge().ok_or("missing pool namespace")?;
+        let runtime = stage.runtime.take().ok_or("missing resumed CodeDB projection")?;
+        owner::call(owner::Class::Program, || {
+            let _front = front_write();
+            // SAFETY: this is the pinned program owner with exclusive front access.
+            let u = unsafe { &mut *up };
+            let current = bridge.boot.current.try_read().map_err(|_| "source edit during pool resume")?;
+            if !std::sync::Arc::ptr_eq(&u.hydrate, &gate) || u.front.alive.load(Ordering::Acquire)
+                || u.cache.is_some() || !gate.runtime_missing() || u.pool_stopped()
+                || *current != bridge.boot.launch.source || u.prog.ptr_bytes != stage.unit.prog.ptr_bytes {
+                return Err("pool changed during resume".into());
+            }
+            gate.finish(|| {
+                bridge.resume()?;
+                let src = &mut stage.unit;
+                std::mem::swap(&mut u.prog, &mut src.prog);
+                std::mem::swap(&mut u.tcx, &mut src.tcx);
+                std::mem::swap(&mut u.query_errors, &mut src.query_errors);
+                std::mem::swap(&mut u.sparse_bindings, &mut src.sparse_bindings);
+                u.tcx.const_eval_provider = src.tcx.const_eval_provider.take();
+                gate.runtime.set(runtime).unwrap_or_else(|_| unreachable!());
+                u.set_cache(cache);
+                crate::run::set_diagnostics(u.tcx.dcx.clone());
+                set_shared_front(u, u.core_crate);
+                Ok(())
+            })?;
+            if first_present_seen() { o2_release_later(); }
+            startup_wake();
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pool_reader(&self) -> Option<impl std::ops::Deref<Target = crate::codedb::CodeDbReader>> {
+        struct Reader(std::sync::Arc<hydrate::HydrateGate>);
+        impl std::ops::Deref for Reader {
+            type Target = crate::codedb::CodeDbReader;
+            fn deref(&self) -> &Self::Target { self.0.runtime.get().unwrap().reader() }
+        }
+        let cycle = self.hydrate.cycle();
+        cycle.runtime.get()?;
+        Some(Reader(cycle))
     }
 
     pub(crate) fn pool_logical(&self, krate: u32) -> Option<crate::cache::pool_identity::CrateLogicalId> {
-        self.hydrate.runtime.get()?.logical(krate)
+        self.hydrate.cycle().runtime.get()?.logical(krate)
     }
 
     pub(crate) fn pool_path(&self, d: DefId) -> Option<crate::cache::pool_identity::DefPathId> {
@@ -96,7 +249,7 @@ impl Unit {
     }
 
     pub(crate) fn advance_pool_types(&self) {
-        if let Some(runtime) = self.hydrate.runtime.get() { runtime.refresh(&self.prog, &self.tcx); }
+        if let Some(runtime) = self.hydrate.cycle().runtime.get() { runtime.refresh(&self.prog, &self.tcx); }
     }
 
     /// Return the running source revision, appending its selected file
@@ -111,7 +264,7 @@ impl Unit {
         };
         if let Some(id) = find() { return Ok(Some(id)); }
         let gate = (*std::ptr::addr_of!((*up).hydrate)).clone();
-        if !gate.runtime.get().ok_or("pool has no demand runtime")?.records(path)? { return Ok(None); }
+        if !gate.cycle().runtime.get().ok_or("pool has no demand runtime")?.records(path)? { return Ok(None); }
         Self::materialize_pool(up, owner::Class::Program, PoolInput::File(path), &|| Ok::<_, String>(()))?;
         find().map(Some).ok_or_else(|| format!("no running source for {path}"))
     }
@@ -145,7 +298,8 @@ impl Unit {
         };
         owner::forbid_in_publish("front", slots.first().copied().unwrap_or(u32::MAX));
         let gate = (*std::ptr::addr_of!((*up).hydrate)).clone();
-        let runtime = gate.runtime.get().ok_or_else(|| "pool has no demand runtime".to_owned())?;
+        let cycle = gate.cycle();
+        let runtime = cycle.runtime.get().ok_or_else(|| "pool has no demand runtime".to_owned())?;
         let bridge = gate.pool_bridge().ok_or_else(|| "missing pool bridge".to_owned())?;
         let current = *bridge.boot.current.try_read().map_err(|_| "source edit in progress".to_owned())?;
         let cancel = pool_demand::cancellation(&gate).unwrap_or_default();
@@ -165,7 +319,10 @@ impl Unit {
             ready()?;
             roots.push(pool_roots(bridge, Some(slot), runtime.reader())?);
         }
-        let select = || runtime.select_batch(path, roots.iter().cloned(), &cancel, &ready);
+        let select = || {
+            let _inputs = crate::zone_alloc::job("CodeDB projection", false);
+            runtime.select_batch(path, roots.iter().cloned(), &cancel, &ready)
+        };
         let mut selection = Some(select()?);
         while selection.is_some() {
             ready()?;
@@ -190,7 +347,15 @@ impl Unit {
                 check()?;
                 // A racing append may have exposed more impls. Reselect off-owner.
                 if !runtime.selection_current(selection.as_ref().unwrap()) { return Ok(()); }
-                (&mut *up).extend_pool(&needed, selection.take().unwrap(), current)
+                let u = &mut *up;
+                let before = u.prog.files.len();
+                let result = u.extend_pool(&needed, selection.take().unwrap(), current);
+                if gate.resume.get().is_some() && u.prog.files.len() != before {
+                    if u.session.options.verbose { eprintln!("relax pool: append from {before} to {} defs {} files", u.prog.defs.len(), u.prog.files.len()); }
+                    let mut replay = gate.projection.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::zone_alloc::kept_with(|| replay.appended.push((before, path.map(str::to_owned), roots.clone())));
+                }
+                result
             };
             // Exit can start after enqueue. Only unstarted turns can be
             // withdrawn, and the selection stays pinned across retries.
@@ -211,7 +376,8 @@ impl Unit {
     fn extend_pool(&mut self, slots: &[u32], selection: crate::codedb::Selection,
         current: relax_pool_wire::SourceFence) -> Result<(), String> {
         let gate = self.hydrate.clone();
-        let runtime = gate.runtime.get().ok_or("pool has no demand runtime")?;
+        let cycle = gate.cycle();
+        let runtime = cycle.runtime.get().ok_or("pool has no demand runtime")?;
         let bridge = gate.pool_bridge().ok_or("missing pool bridge")?;
         let cancel = pool_demand::cancellation(&gate).unwrap_or_default();
         if *bridge.boot.current.try_read().map_err(|_| "source edit in progress")? != current {
@@ -221,7 +387,10 @@ impl Unit {
         // source revision. Check the prefix before this append advances it.
         let previous = self.sparse_bindings.take().filter(|index| index.current(current, self));
         let first = self.prog.crates.len();
-        runtime.extend(&mut self.prog, &mut self.tcx, selection, &cancel)?;
+        {
+            let _inputs = crate::zone_alloc::job("CodeDB projection", false);
+            runtime.extend(&mut self.prog, &mut self.tcx, selection, &cancel)?;
+        }
         if first < self.prog.crates.len() {
             let added: Vec<_> = (first as u32..self.prog.crates.len() as u32).collect();
             // SAFETY: the Program owner holds front_write, and these crates were just collected.
@@ -248,6 +417,98 @@ impl Unit {
         self.sparse_bindings = Some(index);
         Ok(())
     }
+}
+
+pub(crate) fn pool_front_idle() -> bool {
+    !QUIT_SEEN.load(Ordering::Acquire) && !crate::run_threads::ending() && !crate::preempt::is_stopped()
+        && !PATCH_OPEN.load(Ordering::SeqCst) && RELOADING.load(Ordering::Acquire) == 0
+        && !crate::typeck_bg::running() && !crate::run::capture_running() && crate::pmhost::calls_in_flight() == 0
+        && queue::counts().iter().all(|&n| n == 0) && queue::running().iter().all(|&n| n == 0)
+        && TIER_ACTIVE.try_lock().is_ok_and(|a| a.is_empty())
+        && crate::borrowck::lazy::queued() == 0 && crate::borrowck::lazy::running().is_none()
+}
+
+/// The monitor owns the retired values after the single owner turn. Keep
+/// their destructors, pool worker joins and page release off the owner.
+pub(crate) unsafe fn retire_pool_front(up: *mut Unit, gate: &HydrateGate, generation: u64,
+    take_session: impl FnOnce() -> Option<std::sync::Arc<crate::cache::pool_runtime::LivePoolSession>>) -> bool {
+    use std::mem::{replace, take};
+    use std::sync::Arc;
+    let Some(bridge) = gate.pool_bridge() else { return false };
+    let Some(hook) = gate.resume.get().cloned() else { return false };
+    // SAFETY: the run pins this unit and its immutable session through monitor shutdown.
+    let session = unsafe { unit_session(up) };
+    let mut shell = FrontShared::new(&session);
+    let prog = Program::new(&session);
+    let tcx = Tcx::new();
+    let diagnostics = tcx.dcx.clone();
+    let empty_types = crate::types::Types::new();
+    let retired = owner::call(owner::Class::Program, || {
+        let write = front_try_write()?;
+        // SAFETY: only the program owner swaps the pinned unit, under the front write.
+        let u = unsafe { &mut *up };
+        if !std::ptr::eq(&*u.hydrate, gate) || !gate.is_ready() || u.pool_stopped()
+            || !pool_front_idle() || generation != reclaim_generation() || u.patch_gen != 0
+            || u.prog.has_edit_versions() || u.sparse_bindings.is_none() || u.cache.is_none()
+            || !u.flights.is_empty() || !u.pending_cache_records.is_empty()
+            || u.fns.iter().any(|f| f.is_building() || f.is_inflight(Ordering::Acquire)) {
+            return None;
+        }
+        let source = bridge.boot.current.try_read().ok()?;
+        if *source != bridge.boot.launch.source { return None; }
+        let mut replay = gate.projection.try_lock().ok()?;
+        if replay.first.is_none() || replay.saved.is_some() { return None; }
+        let mut cycle = gate.runtime.0.try_write().ok()?;
+        // The last Arc must be ours. No CV waiter, compiler handoff or
+        // off-owner selection can span the transition to the next cycle.
+        if Arc::strong_count(&cycle) != 1 || cycle.runtime_missing()
+            || !cycle.pool_bridge().is_some_and(|b| Arc::ptr_eq(b, bridge))
+            || !cycle.edits().is_empty() && (!gate.watch_parked.load(Ordering::Acquire) || crate::reload::restart_pending_since().is_none())
+            || !pool_front_idle() || owner::program_waiting() { return None; }
+        let live = take_session()?;
+        assert!(bridge.suspend());
+        let mut next = hydrate::HydrateGate::deferred();
+        next.pool.set(bridge.clone()).unwrap_or_else(|_| unreachable!());
+        next.set_on_urgent(Box::new(move || hook()));
+        if cycle.counts_restored() { next.count_restored(); }
+        next.state = gate.state.clone();
+        shell.census_id = u.front.census_id;
+        shell.checker_id = u.front.checker_id;
+        shell.consts = u.front.consts.clone();
+        shell.tls = u.front.tls.clone();
+        shell.body_consts = u.front.body_consts.clone();
+        shell.linked_start.store(true, Ordering::Relaxed);
+        if let Some(keys) = u.front.slot_keys.0.get() { shell.slot_keys.0.set(keys.clone()).unwrap_or_else(|_| unreachable!()); }
+        queue::retire_front(&u.front);
+        let mut old_tcx = replace(&mut u.tcx, tcx);
+        u.tcx.const_eval_provider = old_tcx.const_eval_provider.take();
+        let mut old_prog = replace(&mut u.prog, prog);
+        replay.saved = Some(PoolIdentities {
+            symbols: old_prog.syms.clone(), types: replace(&mut old_tcx.tys, empty_types),
+            coroutines: take(&mut old_tcx.coroutines), defs: old_prog.defs.len(),
+            paths: take(&mut old_prog.file_paths), crates: take(&mut old_prog.file_crate),
+            epoch: old_tcx.collect_epoch.load(Ordering::SeqCst),
+        });
+        let old_front = replace(&mut u.front, Arc::new(shell));
+        let old = (old_prog, old_tcx, old_front, u.cache.take(), u.sparse_bindings.take(), live,
+            replace(&mut *cycle, Arc::new(next)), replace(&mut u.query_errors, diagnostics),
+            take(&mut u.bodies), take(&mut u.old_bodies), take(&mut u.coro_rir), take(&mut u.ctfe_fn_bodies));
+        crate::run::set_diagnostics(u.tcx.dcx.clone());
+        relax_session::memo_local::retire_all();
+        gate.state.store(HydrateState::Deferred as u8, Ordering::Release);
+        drop(write);
+        Some(old)
+    });
+    let Some(old) = retired else { return false };
+    old.2.retire_memos();
+    drop(old);
+    drop_compile_memos();
+    relax_types::tcx::drop_process_memos();
+    crate::program::drop_shared_std();
+    crate::pool::retire_idle();
+    crate::pack::release_resident();
+    crate::memstat::release_unused_heap_pages();
+    true
 }
 
 /// The front end of a split compile (lock held): the slot's RIR exists already (an inline
