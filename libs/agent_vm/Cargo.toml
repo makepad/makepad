@@ -15,7 +15,7 @@
 #   hv_virtio      VirtIO-MMIO device models and the vCPU exit dispatch the
 #                  MakepadOS hypervisor plugs into
 #   makepados_vm   the guest on MakepadOS's own hypervisor: the userspace VMM
-#                  (os/makepad_os/vmm) and its closed vsock bridge
+#                  (os/vmm) and its closed vsock bridge
 #
 # The host uses std and in-repository protocol, init, VMM and software VM crates.
 
@@ -33,13 +33,13 @@ path = "src/lib.rs"
 makepad-agent-vm-proto = { path = "../agent_vm_proto", version = "0.1.0" }
 makepad-agent-vm-init = { path = "../agent_vm_init", version = "0.1.0" }
 # The MakepadOS userspace VMM and its vsock bridge (MakepadOsVmBackend). In-repo, no external crates.
-makepad-os-vmm = { path = "../../os/makepad_os/vmm" }
-makepad-os-arm64-softvm = { path = "../../os/makepad_os/arm64_softvm" }
-makepad-os-arm64-softvm-accel = { path = "../../os/makepad_os/arm64_softvm_accel" }
-makepad-os-arm64-softvm-host = { path = "../../os/makepad_os/arm64_softvm_host" }
+makepad-os-vmm = { path = "../../os/vmm" }
+makepad-os-arm64-softvm = { path = "../../os/arm64_softvm" }
+makepad-os-arm64-softvm-accel = { path = "../../os/arm64_softvm_accel" }
+makepad-os-arm64-softvm-host = { path = "../../os/arm64_softvm_host" }
 
 [dev-dependencies]
-makepad-os-arm64-softvm = { path = "../../os/makepad_os/arm64_softvm", features = ["test-asm"] }
+makepad-os-arm64-softvm = { path = "../../os/arm64_softvm", features = ["test-asm"] }
 
 [[bin]]
 name = "softvm-cli"

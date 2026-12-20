@@ -7,7 +7,7 @@ use crate::{
     media::{AudioIn, AudioParams},
     media_client::MediaClient,
     rtp,
-    sctp::{Sctp, SendError},
+    sctp::{Sctp, SendError, SendPolicy},
     stun,
 };
 use makepad_network::tls::os_random;
@@ -28,6 +28,7 @@ pub struct DataBrowser {
     audio_out: VecDeque<Vec<u8>>,
     audio_in: VecDeque<AudioIn>,
     channel: Channel,
+    now_ms: u64,
 }
 
 impl DataBrowser {
@@ -45,7 +46,7 @@ impl DataBrowser {
             check_at: now_ms,
             connect_until: now_ms.saturating_add(CONNECT_MS),
             dtls: None, offer_srtp: false, media: None, audio_out: VecDeque::new(), audio_in: VecDeque::new(),
-            channel: Channel::default(),
+            channel: Channel::default(), now_ms,
         })
     }
 
@@ -81,6 +82,7 @@ impl DataBrowser {
     }
 
     pub fn receive(&mut self, from: SocketAddr, datagram: &[u8], now_ms: u64) {
+        self.now_ms = now_ms;
         if self.channel.closed || self.home != Some(from) { return }
         if datagram.starts_with(&[1, 1]) {
             let Some(tx) = self.transaction else { return };
@@ -126,7 +128,7 @@ impl DataBrowser {
                         Err(_) => { self.close("SRTP: cannot start browser media"); return }
                     }
                 }
-                self.channel.sctp = Some(Sctp::initiator(5000, 5000, self.random, now_ms));
+                self.channel.start(Sctp::initiator_webrtc(5000, 5000, self.random, now_ms));
             }
             while let Some(record) = dtls.read() {
                 self.channel.receive(&record, now_ms);
@@ -139,6 +141,7 @@ impl DataBrowser {
     }
 
     pub fn transmit(&mut self, now_ms: u64) -> Option<(SocketAddr, Vec<u8>)> {
+        self.now_ms = now_ms;
         let to = self.home?;
         if !self.channel.closed {
             if !self.channel.open && now_ms >= self.connect_until {
@@ -181,6 +184,10 @@ impl DataBrowser {
     }
 
     pub fn send(&mut self, message: &[u8]) -> Result<(), SendError> { self.channel.send(message) }
+    /// One message on a game stream, as the browser's negotiated `game-unrel`/`game-rel` sends it.
+    pub fn send_stream(&mut self, stream: u16, policy: SendPolicy, bytes: &[u8]) -> Result<(), SendError> {
+        self.channel.send_stream(stream, policy, bytes, self.now_ms)
+    }
     pub fn poll(&mut self) -> Option<DataEvent> { self.channel.poll() }
     pub fn readable(&self) -> bool { self.channel.readable() }
 
@@ -197,7 +204,7 @@ impl DataBrowser {
 mod tests {
     use super::*;
     use crate::{
-        data::DataPeer,
+        data::{DataPeer, GAME_REL_STREAM, GAME_UNREL_POLICY, GAME_UNREL_STREAM},
         dtls12::{ServerIdentity, MTU},
         ice::CONSENT_MS,
     };
@@ -386,7 +393,7 @@ mod tests {
     // by the window, nothing is dropped, and a queued message is not a timer.
     #[test]
     fn data_unread_messages_hold_the_window() {
-        const MESSAGE: usize = 65_536; // the SCTP message limit
+        const MESSAGE: usize = 65_536; // sixteen messages fill the receive window
         const WINDOW: usize = 1 << 20; // the SCTP receive window
         let mut link = Link::open(false);
         let dropped = link.peer.dropped();
@@ -565,22 +572,26 @@ mod tests {
         }
         open(&mut phone, &mut peer, home, client, &mut now);
 
-        // Only binary stream zero reaches the data API. An empty binary message is valid.
+        // Only binary messages of stream zero and the game streams reach the data API; text, DCEP
+        // and other streams are counted and dropped. An empty binary message is valid. The game
+        // streams go first.
         let before = peer.dropped();
         let sctp = phone.channel.sctp.as_mut().unwrap();
         sctp.send(0, false, b"text").unwrap();
-        sctp.send(1, true, b"other stream").unwrap();
+        sctp.send(3, true, b"other stream").unwrap();
+        sctp.send(GAME_REL_STREAM, false, b"game text").unwrap();
+        sctp.send_dcep(4, &[3, 0, 0, 0], now).unwrap();
         phone.send(&[]).unwrap();
-        loop {
+        phone.send_stream(GAME_UNREL_STREAM, GAME_UNREL_POLICY, &[]).unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
             assert!(now < 1000);
             exchange(&mut phone, &mut peer, home, client, now);
             now += 1;
-            if let Some(event) = peer.poll() {
-                assert_eq!(event, DataEvent::Message(vec![]));
-                break;
-            }
+            while let Some(event) = peer.poll() { got.push(event) }
         }
-        assert_eq!(peer.dropped(), before + 2, "text and the other stream were counted");
+        assert_eq!(got, [DataEvent::StreamMessage { stream: GAME_UNREL_STREAM, bytes: vec![] }, DataEvent::Message(vec![])]);
+        assert_eq!(peer.dropped(), before + 4, "text, DCEP and the other stream were counted");
         assert_eq!(peer.poll(), None);
 
         const COUNT: usize = 64;

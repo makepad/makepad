@@ -55,6 +55,22 @@ pub fn wait_ready(fd: c_int, events: std::os::raw::c_short, wake: c_int) -> io::
     }
 }
 
+/// Waits until one of four descriptors is ready (a negative one is skipped)
+/// or `patience` passed: which of them have something to report, a hang-up or
+/// error included.
+pub fn poll_ready(wanted: [(c_int, std::os::raw::c_short); 4], patience: Option<std::time::Duration>) -> io::Result<[bool; 4]> {
+    let mut fds = wanted.map(|(fd, events)| PollFd { fd, events, revents: 0 });
+    // Rounded up, so a wait never ends just short of the patience.
+    let timeout = patience.map_or(-1, |p| p.as_nanos().div_ceil(1_000_000).min(c_int::MAX as u128) as c_int);
+    // SAFETY: poll reads and writes the four `pollfd`s of `fds`.
+    if unsafe { poll(fds.as_mut_ptr(), 4, timeout) } < 0 {
+        let err = io::Error::last_os_error();
+        // The caller looks again.
+        return if err.kind() == io::ErrorKind::Interrupted { Ok([false; 4]) } else { Err(err) };
+    }
+    Ok(fds.map(|fd| fd.revents != 0))
+}
+
 /// Makes reads and writes on `fd` (its open file, so every descriptor on
 /// it) fail with `WouldBlock` instead of waiting.
 pub fn set_nonblocking(fd: c_int) -> io::Result<()> {
@@ -219,6 +235,36 @@ pub fn signal_group(pid: i32, signum: i32) -> io::Result<()> {
     }
     // SAFETY: as above, for the single process.
     check(unsafe { kill(pid, signum) })?;
+    Ok(())
+}
+
+/// Makes the child `command` starts a session leader, so also the leader of
+/// its own process group, with `SIGINT` and `SIGQUIT` at their defaults
+/// whatever this process was started with.
+pub fn make_group_leader(command: &mut Command) {
+    const SIGINT: c_int = 2;
+    const SIGQUIT: c_int = 3;
+    // SAFETY: the closure runs in the forked child before exec and calls only
+    // async-signal-safe functions (signal, setsid); it allocates nothing.
+    // `SIG_DFL` is the default action, not a function pointer.
+    unsafe {
+        command.pre_exec(|| {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
+            check(setsid())?;
+            Ok(())
+        });
+    }
+}
+
+/// Sends `signum` to the process group `pid` led, and to nothing else: for a
+/// leader that was already collected.
+pub fn signal_group_only(pid: i32, signum: i32) -> io::Result<()> {
+    if pid <= 1 || !(1..=64).contains(&signum) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to signal that group"));
+    }
+    // SAFETY: kill takes two integers; `-pid` is below -1, a process group.
+    check(unsafe { kill(-pid, signum) })?;
     Ok(())
 }
 

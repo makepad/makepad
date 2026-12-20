@@ -5,7 +5,8 @@ use crate::makepad_wasm_strip::*;
 use crate::font_assets::{no_skip, remove_existing_fonts, FontAssetManifest, FontPackage};
 use crate::server_manager::WasmServerOwnershipGuard;
 use crate::utils::*;
-use super::size_report::print_package_size_report;
+use super::relax::{self, Compiler};
+use super::size_report::{print_compiler_comparison_table, print_package_size_report, CompilerSizes};
 use makepad_filesystem_watcher::{FileSystemWatcher, WatchRoot};
 use makepad_micro_serde::{SerJson, SerJsonState};
 use std::{
@@ -26,6 +27,8 @@ pub struct WasmBuildResult {
 
 #[derive(Clone, Copy)]
 pub struct WasmConfig {
+    pub compiler: Compiler,
+    pub compare_compilers: bool,
     pub strip: bool,
     pub lan: bool,
     pub port: Option<u16>,
@@ -53,6 +56,9 @@ pub struct WasmConfig {
     /// `--pack=<preset>` (and `--strict`): collect, then pack from what
     /// the run saw (see `super::pack`).
     pub pack: Option<(makepad_web_pack::pack::PackPreset, bool)>,
+    /// `MAKEPAD_WEB_BACKEND`: the GPU API the page asks for (`auto`: WebGPU where it starts,
+    /// else WebGL2).
+    pub web_backend: makepad_web_pack::pack::WebBackend,
 }
 
 #[derive(SerJson, Clone)]
@@ -147,7 +153,7 @@ fn parse_binaryen_version(output: &str) -> Option<u32> {
 
 /// Run pinned-compatible Binaryen wasm-opt -Oz on the given wasm bytes.
 /// Returns the optimized bytes on success, or the original bytes on failure (with a note).
-fn try_wasm_opt(data: &[u8], cwd: &Path) -> Vec<u8> {
+fn try_wasm_opt(data: &[u8], cwd: &Path, extra_passes: &[&str]) -> Vec<u8> {
     let version_output = match Command::new("wasm-opt")
         .arg("--version")
         .current_dir(cwd)
@@ -205,13 +211,21 @@ fn try_wasm_opt(data: &[u8], cwd: &Path) -> Vec<u8> {
         return data.to_vec();
     }
     let _ = fs::remove_file(&out_path);
-    let args = vec![
-        "--all-features".into(),
+    let mut args = vec![
+        // Keep -Oz within the web target's instruction set. Enabling all
+        // proposals lets Binaryen introduce e.g. GC and typed references.
+        "--enable-bulk-memory".into(),
+        "--enable-mutable-globals".into(),
+        "--enable-sign-ext".into(),
+        "--enable-nontrapping-float-to-int".into(),
+        "--enable-reference-types".into(),
+        "--enable-multivalue".into(),
+        "--enable-simd".into(),
+        "--enable-threads".into(),
         "-Oz".into(),
-        "-o".into(),
-        out_path.to_string_lossy().into_owned(),
-        in_path.to_string_lossy().into_owned(),
     ];
+    args.extend(extra_passes.iter().map(|pass| pass.to_string()));
+    args.extend(["-o".into(), out_path.to_string_lossy().into_owned(), in_path.to_string_lossy().into_owned()]);
     let status = Command::new("wasm-opt")
         .args(&args)
         .current_dir(cwd)
@@ -221,8 +235,15 @@ fn try_wasm_opt(data: &[u8], cwd: &Path) -> Vec<u8> {
             Ok(optimized) => {
                 let _ = fs::remove_file(&in_path);
                 let _ = fs::remove_file(&out_path);
+                if let Err(e) = makepad_wasm_strip::opt::ir::decode(&optimized)
+                    .and_then(|module| makepad_wasm_strip::opt::ir::validate_module(&module))
+                {
+                    println!("wasm-opt: skipped (Binaryen {version} output incompatible with wasm-strip: {e})");
+                    return data.to_vec();
+                }
                 println!(
-                    "wasm-opt: Binaryen {version} -Oz, {} -> {} bytes",
+                    "wasm-opt: Binaryen {version} -Oz{}, {} -> {} bytes",
+                    if extra_passes.is_empty() { "" } else { " + folding" },
                     data.len(),
                     optimized.len()
                 );
@@ -252,11 +273,48 @@ fn try_wasm_opt(data: &[u8], cwd: &Path) -> Vec<u8> {
     data.to_vec()
 }
 
+const FOLD_PASSES: &[&str] = &[
+    "--merge-similar-functions", "--code-folding", "--duplicate-function-elimination",
+];
+
+/// A smaller code section can cost more on the wire. Retain the winning
+/// Brotli stream so the packager can write it without compressing it again.
+fn optimize_brotli(wasm: &mut Vec<u8>, cwd: &Path) -> Vec<u8> {
+    let mut best = makepad_web_pack::brotli(wasm);
+    let folded = try_wasm_opt(wasm, cwd, FOLD_PASSES);
+    let have_fold = *wasm != folded;
+    println!("wasm-opt: original {} bytes Brotli q11", best.len());
+    let ordered = makepad_wasm_strip::opt::reorder_for_size(wasm);
+    let mut consider = |name: &str, candidate: Vec<u8>| {
+        if candidate == *wasm { return; }
+        let compressed = makepad_web_pack::brotli(&candidate);
+        println!("wasm-opt: {name} {} bytes, {} bytes Brotli q11", candidate.len(), compressed.len());
+        if compressed.len() < best.len() {
+            *wasm = candidate;
+            best = compressed;
+        }
+    };
+    match ordered {
+        Ok(bytes) => consider("ordered", bytes),
+        Err(e) => println!("wasm-opt: skipped reordering ({e})"),
+    }
+    if have_fold {
+        match makepad_wasm_strip::opt::reorder_for_size(&folded) {
+            Ok(bytes) if bytes != folded => consider("folded and ordered", bytes),
+            Ok(_) => {}
+            Err(e) => println!("wasm-opt: skipped reordering folded module ({e})"),
+        }
+        consider("folded", folded);
+    }
+    best
+}
+
 fn print_brotli_size_report(
     wasm_bytes: usize,
     wasm_brotli_bytes: usize,
     split_bytes: Option<usize>,
     split_brotli_bytes: Option<usize>,
+    secondary: Option<(usize, usize)>,
 ) {
     println!("Brotli size report:");
     println!(
@@ -268,10 +326,14 @@ fn print_brotli_size_report(
             "  split data blob: {} -> {} bytes",
             split_bytes, split_brotli_bytes
         );
-        println!(
-            "  compressed total: {} bytes",
-            wasm_brotli_bytes + split_brotli_bytes
-        );
+    }
+    if let Some((raw, compressed)) = secondary {
+        println!("  secondary wasm:  {raw} -> {compressed} bytes");
+    }
+    if split_brotli_bytes.is_some() || secondary.is_some() {
+        let total = wasm_brotli_bytes + split_brotli_bytes.unwrap_or_default()
+            + secondary.map_or(0, |(_, bytes)| bytes);
+        println!("  compressed total: {total} bytes");
     }
 }
 
@@ -286,8 +348,8 @@ fn content_hash_hex(bytes: &[u8]) -> String {
 }
 
 /// A package artifact of a previous build of `build_bin`: the primary wasm, the secondary
-/// (function-split) wasm and the split data blob, with or without a content hash and with or
-/// without the `.br` sibling. The analysis-only `<bin>.names.wasm` is not one.
+/// (function-split) wasm, the split data blob or the hashed page bridge, including their
+/// `.br` siblings. The analysis-only `<bin>.names.wasm` is not one.
 fn is_package_artifact(build_bin: &str, file_name: &str) -> bool {
     let name = file_name.strip_suffix(".br").unwrap_or(file_name);
     let Some(rest) = name.strip_prefix(build_bin) else {
@@ -299,6 +361,11 @@ fn is_package_artifact(build_bin: &str, file_name: &str) -> bool {
         match mid.strip_prefix(".data") {
             Some(mid) => mid,
             None => return false,
+        }
+    } else if let Some(mid) = rest.strip_suffix(".js") {
+        match mid.strip_prefix(".host") {
+            Some(mid) if !mid.is_empty() => mid,
+            _ => return false,
         }
     } else {
         return false;
@@ -329,6 +396,7 @@ pub fn generate_html(
     split_data_path: Option<&str>,
     secondary_wasm_path: Option<&str>,
     defer_secondary_wasm: bool,
+    host_bridge_path: Option<&str>,
     config: &WasmConfig,
 ) -> String {
     let init = if config.bindgen {
@@ -375,6 +443,18 @@ pub fn generate_html(
             "
         )
     };
+    let (host_preload, host_import, host_options) = match host_bridge_path {
+        Some(path) => (
+            format!("\n        <link rel='modulepreload' href='{path}'>"),
+            format!("\n                const createHostBridge = (await import('{path}')).default;"),
+            ", { host_bridge: createHostBridge() }",
+        ),
+        None => (String::new(), String::new(), ""),
+    };
+    let page_backend = match config.web_backend.page_script() {
+        script if script.is_empty() => script,
+        script => format!("\n            // MAKEPAD_WEB_BACKEND: the GPU API this page asks for (`?backend=` still wins).\n            {script}"),
+    };
     let auto_reload_script = if config.hot_reload {
         "\n        <script type='module' src='./makepad_platform/auto_reload.js'></script>"
     } else {
@@ -385,10 +465,12 @@ pub fn generate_html(
         <link rel='modulepreload' href='./makepad_wasm_bridge/wasm_bridge.js'>
         <link rel='modulepreload' href='./bindgen.js'>
         <link rel='modulepreload' href='./makepad_platform/web_gl.js'>
+        <link rel='modulepreload' href='./makepad_platform/web_gpu.js'>
         "
     } else {
         "
         <link rel='modulepreload' href='./makepad_platform/web_gl.js'>
+        <link rel='modulepreload' href='./makepad_platform/web_gpu.js'>
         "
     };
 
@@ -400,7 +482,7 @@ pub fn generate_html(
         <meta charset='utf-8'>
         <meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no'>
         <title>{wasm}</title>
-        {preloads}
+        {preloads}{host_preload}
         <script type='module'>
             const reportBrowserIssue = async (kind, data) => {{
                 try {{
@@ -432,7 +514,7 @@ pub fn generate_html(
             window.makepad_report_browser_issue = reportBrowserIssue;
             // A development page checks GL errors and framebuffer completeness
             // (a shipped page never does: each query stalls on the GPU).
-            window.makepad_gl_checks = true;
+            window.makepad_gl_checks = true;{page_backend}
             
             window.addEventListener('error', (event) => {{
                 let stack = '';
@@ -466,11 +548,11 @@ pub fn generate_html(
             try {{
                 const {{makepad_crash_reporter}} = await import('./makepad_platform/web.js');
                 {init}
-                makepad_crash_reporter.set_wasm(wasm);
+                makepad_crash_reporter.set_wasm(wasm);{host_import}
                 class MyWasmApp {{
                     constructor(wasm) {{
                         let canvas = document.getElementsByClassName('full_canvas')[0];
-                        this.webgl = new WasmWebGL (wasm, this, canvas);
+                        this.webgl = new WasmWebGL (wasm, this, canvas{host_options});
                     }}
                 }}
                 let app = new MyWasmApp(wasm);
@@ -499,23 +581,18 @@ pub fn generate_html(
 }
 
 fn brotli_compress(dest_path: &PathBuf) -> usize {
+    let data = fs::read(dest_path).expect("Can't read file");
+    write_brotli(dest_path, &makepad_web_pack::brotli(&data))
+}
+
+fn write_brotli(dest_path: &Path, brotli_data: &[u8]) -> usize {
     let source_file_name = dest_path.file_name().unwrap().to_string_lossy().to_string();
     let dest_path_br = dest_path
         .parent()
         .unwrap()
         .join(&format!("{}.br", source_file_name));
-    println!("Compressing {:?}", dest_path);
-    // lets read the dest_path
-    // lets brotli compress dest_path
-    let mut brotli_data = Vec::new();
-    let data = fs::read(&dest_path).expect("Can't read file");
-    {
-        let mut writer =
-            brotli::CompressorWriter::new(&mut brotli_data, 65536 /* buffer size */, 11, 24);
-        writer.write_all(&data).expect("Can't write data");
-    }
     let mut brotli_file = File::create(dest_path_br).unwrap();
-    brotli_file.write_all(&brotli_data).unwrap();
+    brotli_file.write_all(brotli_data).unwrap();
     brotli_data.len()
 }
 
@@ -740,26 +817,22 @@ fn require_rust_src(cwd: &PathBuf) -> Result<(), String> {
     ))
 }
 
-pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, String> {
-    let build_crate = get_build_crate_from_args(args)?;
-    let cwd = std::env::current_dir().unwrap();
-    let build_bin = get_wasm_binary_name(build_crate, args)?;
-    require_rust_src(&cwd)?;
-    let wasm_target_spec = build_wasm_target_spec(&cwd, config.threads)?;
-    let target_arg = format!("--target={}", wasm_target_spec.display());
-
-    let base_args = vec![
-        "build".to_string(),
-        target_arg,
-        "-Z".to_string(),
-        "json-target-spec".to_string(),
-        "-Z".to_string(),
-        "build-std=panic_abort,std".to_string(),
-    ];
-
-    let mut args_out = base_args;
-
-    let profile = get_profile_from_args(&args);
+fn build_rustc(
+    config: WasmConfig, cwd: &PathBuf, profile: &str, args: &[String], cfgs: &[String],
+    pack_env: &[(String, String)],
+) -> Result<(), String> {
+    let mut args_out = vec!["build".to_string()];
+    // Offline hosts may have the wasm32 standard library installed without
+    // the registry sources required to rebuild std. Threads need the custom target.
+    if !config.threads && std::env::var_os("MAKEPAD_WASM_PREBUILT_STD").is_some_and(|s| s == "1") {
+        println!("Using the installed {WASM_TARGET_TRIPLE} standard library");
+        args_out.push(format!("--target={WASM_TARGET_TRIPLE}"));
+    } else {
+        require_rust_src(cwd)?;
+        let spec = build_wasm_target_spec(cwd, config.threads)?;
+        args_out.push(format!("--target={}", spec.display()));
+        args_out.extend(["-Z", "json-target-spec", "-Z", "build-std=panic_abort,std"].map(String::from));
+    }
     for arg in args {
         args_out.push(arg.clone());
     }
@@ -773,18 +846,6 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
     }
     let args_out_refs: Vec<&str> = args_out.iter().map(|arg| arg.as_str()).collect();
 
-    // `--pack`: the app's collect run first; its shader pack is linked in.
-    let mut pack_report = super::pack::PackReport::default();
-    let pack_config = config.pack.map(|(preset, strict)| super::pack::PackConfig::new(preset, strict));
-    let collected = match &pack_config {
-        Some(pack) => {
-            let (dir, manifest) = super::pack::collect(&cwd, build_crate, &build_bin, args, &mut pack_report)?;
-            let (flags, env) = super::pack::link_env(pack, &dir, &manifest, &mut pack_report);
-            Some((dir, manifest, flags, env))
-        }
-        None => None,
-    };
-
     let mut rustflags = if config.threads {
         WASM_RUSTFLAGS_THREADED
     } else {
@@ -797,16 +858,15 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
     if config.link_table {
         rustflags.push_str(" -C link-arg=--export-table -C link-arg=--growable-table");
     }
-    if let Some((_, _, flags, _)) = &collected {
-        rustflags.push_str(flags);
+    for cfg in cfgs {
+        rustflags.push_str(" --cfg ");
+        rustflags.push_str(cfg);
     }
     // RUSTFLAGS replaces the workspace's `[build]` flags, so its empty `-Z allow-features=`
     // stays off this build: std's own crates need their features.
     let mut env = vec![("RUSTFLAGS", rustflags.as_str()), ("RUSTC_BOOTSTRAP", "1")];
-    if let Some((_, _, _, pack_env)) = &collected {
-        for (k, v) in pack_env {
-            env.push((k.as_str(), v.as_str()));
-        }
+    for (k, v) in pack_env {
+        env.push((k.as_str(), v.as_str()));
     }
     // Let Makepad's explicit strip pass see custom sections so `--keep-names` can retain the
     // analysis module before the shipping module is stripped. The emitted production wasm is
@@ -820,16 +880,95 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         env.push(("CARGO_PROFILE_SMALL_LTO", "off"));
     }
 
-    shell_env(&env, &cwd, "cargo", &args_out_refs)?;
+    shell_env(&env, cwd, "cargo", &args_out_refs)
+}
 
-    let app_dir = cwd.join(format!("target/makepad-wasm-app/{profile}/{}", build_crate));
-    // (where cargo put it: `CARGO_TARGET_DIR` under devhub, a config's `build.target-dir`)
+struct Collected {
+    config: super::pack::PackConfig,
+    dir: PathBuf,
+    manifest: makepad_web_pack::manifest::Manifest,
+    cfgs: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, String> {
+    if config.compare_compilers || config.compiler != Compiler::Rustc {
+        if config.threads && config.compiler == Compiler::Trace { return Err("the Relax trace compiler requires --no-threads".into()); }
+        if config.bindgen { return Err("Relax Wasm uses the Makepad web bridge and cannot use --bindgen".into()); }
+    }
+    let build_crate = get_build_crate_from_args(args)?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let build_bin = get_wasm_binary_name(build_crate, args)?;
+    let profile = get_profile_from_args(args);
+    let output = cwd.join(format!("target/makepad-wasm-app/{profile}/{build_crate}"));
     let build_dir = cargo_target_dir(&cwd)?.join(format!("{WASM_TARGET_TRIPLE}/{profile}"));
+
+    // One collect run supplies exactly the same pack and coverage to both links.
+    let mut report = super::pack::PackReport::default();
+    let web_backend = config.web_backend;
+    let collected = if let Some((preset, strict)) = config.pack {
+        let config = super::pack::PackConfig::new(preset, strict);
+        let (dir, manifest) = super::pack::collect(&cwd, build_crate, &build_bin, args, &mut report)?;
+        let (cfgs, env) = super::pack::link_env(&config, &dir, &manifest, web_backend, &mut report);
+        Some(Collected { config, dir, manifest, cfgs, env })
+    } else { None };
+    let (cfgs, env) = collected.as_ref().map(|c| (c.cfgs.as_slice(), c.env.as_slice())).unwrap_or_default();
+    let mut compile = |compiler: Compiler| {
+        let config = WasmConfig { compiler, ..config };
+        // A separate linked artifact preserves Cargo's fingerprint and the
+        // rustc build even if the second compiler fails.
+        let linked_wasm = if compiler == Compiler::Rustc {
+            build_rustc(config, &cwd, &profile, args, cfgs, env)?;
+            build_dir.join(format!("{build_bin}.wasm"))
+        } else {
+            let dir = build_dir.join(compiler.name());
+            mkdir(&dir)?;
+            let path = dir.join(format!("{build_bin}.wasm"));
+            relax::build_relax_wasm(config, &cwd, build_crate, args, cfgs, env, &path)?;
+            path
+        };
+        let app_dir = if config.compare_compilers {
+            output.join("compare").join(compiler.name())
+        } else { output.clone() };
+        let sizes = package(config, build_crate, &build_bin, &profile, &cwd, &build_dir, &linked_wasm,
+            &app_dir, collected.as_ref(), &mut report)?;
+        Ok::<_, String>((WasmBuildResult { app_dir }, sizes))
+    };
+    if !config.compare_compilers { return Ok(compile(config.compiler)?.0); }
+    let (baseline, rustc) = compile(Compiler::Rustc)?;
+    let alternative = if config.compiler == Compiler::Trace { Compiler::Trace } else { Compiler::Relax };
+    let (candidate, relax) = compile(alternative)?;
+    let suffix = if config.pack.is_some() { " + pack + br" } else { " + br" };
+    let label = if alternative == Compiler::Trace { "Relax trace" } else { "Relax Wasm" };
+    let (Some(rustc), Some(relax)) = (rustc, relax) else { return Err("missing Wasm comparison measurements".into()); };
+    print_compiler_comparison_table(&rustc, &relax,
+        &format!("rustc -Oz{suffix}"), &format!("{label}{suffix}"));
+    Ok(if config.compiler == Compiler::Rustc { baseline } else { candidate })
+}
+
+fn package(
+    config: WasmConfig, build_crate: &str, build_bin: &str, profile: &str, cwd: &PathBuf,
+    build_dir: &PathBuf, linked_wasm: &Path, app_dir: &PathBuf, collected: Option<&Collected>,
+    pack_report: &mut super::pack::PackReport,
+) -> Result<Option<CompilerSizes>, String> {
     // Read and validate the application contract immediately after linking. Later size/strip
     // passes intentionally remove custom sections from the shipping wasm.
-    let linked_wasm = build_dir.join(format!("{}.wasm", build_bin));
-    let font_manifest = FontAssetManifest::from_wasm_file(&linked_wasm)?;
-    remove_existing_fonts(&app_dir)?;
+    let font_manifest = FontAssetManifest::from_wasm_file(linked_wasm)?;
+    let trimmed = collected.filter(|p| p.config.options.preset != makepad_web_pack::pack::PackPreset::Full);
+    let font_manifest = match trimmed {
+        Some(pack) => super::pack::package_fonts(font_manifest, &pack.manifest)?,
+        None => font_manifest,
+    };
+    // A previous comparison may live beneath a normal package. Its fonts
+    // are not inputs to this build, and the two outputs must stay runnable.
+    if app_dir.join("compare").is_dir() {
+        for entry in fs::read_dir(app_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name() != "compare" { remove_existing_fonts(&entry.path())?; }
+        }
+    } else {
+        remove_existing_fonts(app_dir)?;
+    }
     let mut font_package = FontPackage::new(&font_manifest);
 
     let build_crate_dir = get_crate_dir(build_crate)?;
@@ -865,7 +1004,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
             )?;
         }
     }
-    let resources = get_crate_dep_dirs(build_crate, &build_dir, "wasm32-unknown-unknown");
+    let resources = get_crate_dep_dirs(build_crate, build_dir, WASM_TARGET_TRIPLE);
     // The web runtime's sources and where they are packaged (`--pack`
     // strips their unused sections before minifying).
     let mut runtime_js: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -895,20 +1034,39 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
             runtime_js.push((dep_dir.join("src/os/web/web.js"), app_dir.join("makepad_platform/web.js")));
             runtime_js.push((dep_dir.join("src/os/web/web_gl.js"), app_dir.join("makepad_platform/web_gl.js")));
             cp_brotli(
-                &dep_dir.join("src/os/web/audio_worklet.js"),
-                &app_dir.join("makepad_platform/audio_worklet.js"),
-                false,
-                config.brotli,
-            )?;
-
-            cp_brotli(
                 &dep_dir.join("src/os/web/web_gl.js"),
                 &app_dir.join("makepad_platform/web_gl.js"),
                 false,
                 config.brotli,
             )?;
+            // The WebGPU driver (web_gl.js imports it).
+            runtime_js.push((dep_dir.join("src/os/web/web_gpu.js"), app_dir.join("makepad_platform/web_gpu.js")));
+            cp_brotli(
+                &dep_dir.join("src/os/web/web_gpu.js"),
+                &app_dir.join("makepad_platform/web_gpu.js"),
+                false,
+                config.brotli,
+            )?;
 
-            if config.bindgen {
+            // Single-threaded audio uses the FIFO worklet embedded in web.js.
+            // Drop old siblings too when repacking into the same directory.
+            let runtime_file = |name: &str, include: bool| -> Result<(), String> {
+                let path = app_dir.join("makepad_platform").join(name);
+                if include {
+                    cp_brotli(&dep_dir.join("src/os/web").join(name), &path, false, config.brotli)
+                } else {
+                    remove_brotli_artifact(&path);
+                    match fs::remove_file(&path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(format!("Cannot remove {path:?}: {e}")),
+                    }
+                }
+            };
+            let workers = config.threads || trimmed.is_none();
+            runtime_file("audio_worklet.js", workers)?;
+            runtime_file("auto_reload.js", config.hot_reload || trimmed.is_none())?;
+            if workers && config.bindgen {
                 let jsfile = dep_dir.join("src/os/web/web_worker.js");
                 let js = std::fs::read_to_string(&jsfile)
                     .map_err(|e| format!("Unable to find web.js {e:?}"))?;
@@ -928,24 +1086,12 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
                     config.brotli,
                 )?;
             } else {
-                cp_brotli(
-                    &dep_dir.join("src/os/web/web_worker.js"),
-                    &app_dir.join("makepad_platform/web_worker.js"),
-                    false,
-                    config.brotli,
-                )?;
+                runtime_file("web_worker.js", workers)?;
             }
 
             cp_brotli(
                 &dep_dir.join("src/os/web/web.js"),
                 &app_dir.join("makepad_platform/web.js"),
-                false,
-                config.brotli,
-            )?;
-
-            cp_brotli(
-                &dep_dir.join("src/os/web/auto_reload.js"),
-                &app_dir.join("makepad_platform/auto_reload.js"),
                 false,
                 config.brotli,
             )?;
@@ -980,13 +1126,18 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         }
     }
     font_package.finish()?.print();
-    if let (Some(pack), Some((dir, manifest, _, _))) = (&pack_config, &collected) {
-        super::pack::subset_fonts(&app_dir, pack, manifest, config.brotli, &mut pack_report)?;
+    if let Some(Collected { config: pack, dir, manifest, .. }) = collected {
+        super::pack::subset_fonts(&app_dir, pack, manifest, config.brotli, pack_report)?;
         let needed = manifest.js.keys().cloned().collect();
-        let stripped = pack.options.js_stripped_for(&needed, pack.strict);
-        super::pack::strip_js(&runtime_js, &stripped, config.brotli, &mut pack_report)?;
+        let mut stripped = pack.options.js_stripped_for(&needed, pack.strict);
+        if !config.threads && trimmed.is_some() {
+            stripped.push("threads".into());
+        }
+        super::pack::strip_js(&runtime_js, &stripped, config.brotli, pack_report)?;
         let profile = super::pack::crate_profile(&fs::read(&linked_wasm).unwrap_or_default());
-        let _ = fs::write(dir.join("linked-profile.txt"), profile);
+        let name = if config.compare_compilers { format!("linked-profile-{}.txt", config.compiler.name()) }
+            else { "linked-profile.txt".into() };
+        fs::write(dir.join(name), profile).map_err(|e| e.to_string())?;
     }
     // The linked wasm's code by crate, beside the package (it is named:
     // the shipped one is stripped).
@@ -1060,7 +1211,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
 
         build_dir.join("bindgen_bg.wasm")
     } else {
-        build_dir.join(format!("{}.wasm", build_bin))
+        linked_wasm.to_path_buf()
     };
 
     let named_wasm_dest = app_dir.join(format!("{}.names.wasm", build_bin));
@@ -1068,8 +1219,8 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         .map_err(|_| format!("Cannot read wasm file {:?}", wasm_source))?;
     // `--pack`: the registrations of the script modules the run never used
     // go, with what only they reached.
-    if let Some((_, manifest, _, _)) = &collected {
-        if let Some(stripped) = super::pack::strip_modules(&data, manifest, &mut pack_report)? {
+    if let Some(Collected { manifest, .. }) = collected {
+        if let Some(stripped) = super::pack::strip_modules(&data, manifest, pack_report)? {
             data = stripped;
         }
     }
@@ -1082,8 +1233,10 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         remove_brotli_artifact(&named_wasm_dest);
     }
     // A threaded build's waits spin on the threads that may not block (the
-    // browser's main thread, an audio worklet): wasm_strip's `waits`.
-    let data = wasm_guard_waits(&data).map_err(|e| format!("Cannot guard the waits of {:?}: {e}", wasm_source))?;
+    // browser's main thread, an audio worklet), and its bulk memory ops stay
+    // in bounds where an engine misses another thread's growth: wasm_strip's
+    // `waits` and `bulk`.
+    let data = wasm_guard_shared_memory(&data).map_err(|e| format!("Cannot guard the shared memory of {:?}: {e}", wasm_source))?;
     let mut output = if config.optimize_size || config.strip {
         if config.optimize_size {
             let report = wasm_size_report(&data)
@@ -1099,17 +1252,39 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
     };
 
     if config.wasm_opt {
-        output = try_wasm_opt(&output, &cwd);
+        output = try_wasm_opt(&output, cwd, &[]);
+    }
+    let mut output_br = (config.production && config.wasm_opt && config.brotli)
+        .then(|| optimize_brotli(&mut output, cwd));
+    if config.size_report && config.brotli && (config.split || config.split_functions) {
+        println!("Unsplit {} wasm: {} bytes, {} bytes Brotli q11", config.compiler.name(),
+            output.len(), output_br.as_ref().map_or_else(|| makepad_web_pack::brotli(&output).len(), Vec::len));
     }
     // Package artifacts carry a content hash in their name so a re-upload is a new URL and
     // `immutable` caching is correct; drop the previous build's set first.
-    remove_package_artifacts(&app_dir, &build_bin);
+    remove_package_artifacts(app_dir, build_bin);
+
+    // An app can supply a self-contained ES module whose default export creates
+    // the page's MessagePort. Keep app code outside the runtime section stripper.
+    let shim = build_crate_dir.join("src/web_host_shim.js");
+    let host_bridge_path = match fs::read(&shim) {
+        Ok(bytes) => {
+            let name = format!("{build_bin}.host.{}.js", content_hash_hex(&bytes));
+            let dest = app_dir.join(&name);
+            super::pack::write_with_brotli(&dest, &bytes, config.brotli)?;
+            runtime_js.push((shim, dest));
+            Some(format!("./{name}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Cannot read {}: {e}", shim.display())),
+    };
 
     // `--split` implies function splitting as part of the higher-level split pipeline.
     let split_functions_enabled = config.split || config.split_functions;
 
     // Function splitting: split large functions into primary (stubs) + secondary (real bodies)
     let mut defer_secondary_wasm = false;
+    let mut secondary_sizes = None;
     let mut auto_split_outcome = AutoSplitOutcome::NotAttempted;
     let secondary_wasm_path = if split_functions_enabled {
         if config.bindgen {
@@ -1131,7 +1306,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
                 auto_split_outcome = AutoSplitOutcome::Deferred;
                 cold_result
             } else {
-                let fallback = wasm_split_functions(&output, config.split_functions_threshold)
+                let fallback = wasm_split_functions_for_startup(&output, config.split_functions_threshold)
                     .map_err(|e| {
                         format!("Cannot split wasm functions {:?}: {:?}", wasm_source, e)
                     })?;
@@ -1177,19 +1352,36 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
                     result.split_count, result.total_functions, config.split_functions_threshold
                 );
             }
+            // After startup splitting the private callees and patch targets
+            // have their own call graph and no per-slot exports to preserve.
+            let mut secondary = result.secondary_wasm;
+            let mut secondary_br = None;
+            if config.wasm_opt && config.production && trimmed.is_some()
+                && matches!(auto_split_outcome, AutoSplitOutcome::StartupPathFallback)
+            {
+                if config.brotli {
+                    secondary_br = Some(optimize_brotli(&mut secondary, cwd));
+                } else {
+                    let folded = try_wasm_opt(&secondary, cwd, FOLD_PASSES);
+                    if folded.len() < secondary.len() { secondary = folded; }
+                }
+            }
             println!("  primary:   {} bytes", result.primary_wasm.len());
-            println!("  secondary: {} bytes", result.secondary_wasm.len());
+            println!("  secondary: {} bytes", secondary.len());
             output = result.primary_wasm;
+            output_br = None;
             let secondary_name = format!(
                 "{}.secondary.{}.wasm",
                 build_bin,
-                content_hash_hex(&result.secondary_wasm)
+                content_hash_hex(&secondary)
             );
             let secondary_wasm_dest = app_dir.join(&secondary_name);
-            fs::write(&secondary_wasm_dest, &result.secondary_wasm)
+            fs::write(&secondary_wasm_dest, &secondary)
                 .map_err(|e| format!("Can't write file {:?} {:?}", secondary_wasm_dest, e))?;
-            if config.brotli {
-                brotli_compress(&secondary_wasm_dest);
+            if let Some(br) = secondary_br {
+                secondary_sizes = Some((secondary.len(), write_brotli(&secondary_wasm_dest, &br)));
+            } else if config.brotli {
+                secondary_sizes = Some((secondary.len(), brotli_compress(&secondary_wasm_dest)));
             }
             Some(format!("./{secondary_name}"))
         }
@@ -1211,6 +1403,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
             split.segment_count,
         );
         output = split.primary_wasm;
+        output_br = None;
         if split.split_data.is_empty() {
             None
         } else {
@@ -1239,7 +1432,9 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
     let wasm_bytes = fs::metadata(&wasm_dest)
         .map_err(|e| format!("Can't stat file {:?} {:?} ", wasm_dest, e))?
         .len() as usize;
-    let wasm_brotli_bytes = if config.brotli {
+    let wasm_brotli_bytes = if let Some(br) = output_br {
+        Some(write_brotli(&wasm_dest, &br))
+    } else if config.brotli {
         Some(brotli_compress(&wasm_dest))
     } else {
         remove_brotli_artifact(&wasm_dest);
@@ -1252,6 +1447,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         split_data_path.as_deref(),
         secondary_wasm_path.as_deref(),
         defer_secondary_wasm,
+        host_bridge_path.as_deref(),
         &config,
     );
     fs::write(&index_path, &html.as_bytes())
@@ -1267,6 +1463,7 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
             wasm_brotli_bytes,
             split_data_bytes,
             split_brotli_bytes,
+            secondary_sizes,
         );
     }
     if config.size_report {
@@ -1275,7 +1472,8 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
         } else {
             profile.to_string()
         };
-        print_package_size_report(&build_bin, &config_id, &wasm_dest)?;
+        print_package_size_report(build_bin, &config_id, &wasm_dest,
+            split_data_path.as_deref(), secondary_wasm_path.as_deref())?;
     }
     println!("Created wasm package: {:?}", app_dir);
     if config.threads {
@@ -1298,7 +1496,10 @@ pub fn build(config: WasmConfig, args: &[String]) -> Result<WasmBuildResult, Str
     println!("*.svg => image/svg+xml");
     println!("*.md => text/markdown");
     println!("*.bin => application/octet-stream");
-    Ok(WasmBuildResult { app_dir })
+    config.compare_compilers.then(|| CompilerSizes::read(
+        linked_wasm, &wasm_dest, split_data_path.as_deref(), secondary_wasm_path.as_deref(),
+        defer_secondary_wasm, &runtime_js, &font_manifest,
+    )).transpose()
 }
 
 pub fn run(config: WasmConfig, args: &[String]) -> Result<(), String> {
@@ -2337,6 +2538,8 @@ mod tests {
 
     fn test_wasm_config() -> WasmConfig {
         WasmConfig {
+            compiler: Compiler::Rustc,
+            compare_compilers: false,
             strip: false,
             lan: false,
             port: None,
@@ -2358,12 +2561,28 @@ mod tests {
             link_table: false,
             opt_speed: None,
             pack: None,
+            web_backend: makepad_web_pack::pack::WebBackend::Auto,
+        }
+    }
+
+    #[test]
+    fn generated_html_asks_for_the_web_backend_before_the_runtime_starts() {
+        use makepad_web_pack::pack::WebBackend;
+        let auto = generate_html("demo", None, None, false, None, &test_wasm_config());
+        assert!(!auto.contains("makepadWebBackend"));
+        for backend in [WebBackend::WebGl2, WebBackend::WebGpu] {
+            let config = WasmConfig { web_backend: backend, ..test_wasm_config() };
+            let html = generate_html("demo", None, None, false, None, &config);
+            let asked = html.find(&backend.page_script()).unwrap_or_else(|| panic!("{}", backend.name()));
+            assert!(asked < html.find("await import('./makepad_platform/web.js')").unwrap());
         }
     }
 
     #[test]
     fn generated_html_keeps_early_hooks_and_delegates_to_crash_reporter() {
-        let html = generate_html("demo", None, None, false, &test_wasm_config());
+        let html = generate_html("demo", None, None, false, None, &test_wasm_config());
+        assert!(!html.contains("host_bridge"));
+        assert!(html.contains("new WasmWebGL (wasm, this, canvas)"));
         assert!(html.contains("window.addEventListener('error'"));
         assert!(html.contains("window.addEventListener('unhandledrejection'"));
         assert!(html.contains("window.makepad_report_browser_issue = reportBrowserIssue"));
@@ -2371,6 +2590,17 @@ mod tests {
         assert!(html.contains("await import('./makepad_platform/web.js')"));
         assert!(html.contains("makepad_crash_reporter.set_wasm(wasm)"));
         assert!(html.contains("/$report_error?data="));
+    }
+
+    #[test]
+    fn generated_html_connects_the_app_bridge_with_split_loading() {
+        let path = "./demo.host.0123456789abcdef.js";
+        let html = generate_html("demo", Some("./data.bin"), Some("./secondary.wasm"), true,
+            Some(path), &test_wasm_config());
+        assert!(html.contains(&format!("rel='modulepreload' href='{path}'")));
+        assert!(html.contains(&format!("const createHostBridge = (await import('{path}')).default")));
+        assert!(html.contains("new WasmWebGL (wasm, this, canvas, { host_bridge: createHostBridge() })"));
+        assert!(html.contains("split_data_url: './data.bin', secondary_wasm_url: './secondary.wasm', defer_secondary_wasm: true"));
     }
 
     #[test]
@@ -2465,6 +2695,8 @@ mod tests {
             "app.secondary.fedcba9876543210.wasm.br",
             "app.data.bin",
             "app.data.0123456789abcdef.bin.br",
+            "app.host.0123456789abcdef.js",
+            "app.host.0123456789abcdef.js.br",
         ] {
             assert!(is_package_artifact("app", name), "{name}");
         }
@@ -2475,6 +2707,8 @@ mod tests {
             "app.0123456789abcdeg.wasm",
             "app.data.wasm",
             "app.secondary.bin",
+            "app.host.js",
+            "app.other.0123456789abcdef.js",
             "index.html",
             "app.wasm.br.old",
         ] {

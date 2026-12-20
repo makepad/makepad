@@ -47,12 +47,37 @@ pub fn format_sdp_fingerprint(fp: &[u8; 32]) -> String {
     out
 }
 
-/// Constant-time verification of a DER leaf certificate against an expected SHA-256 pin.
-pub fn verify_fingerprint_sha256(cert_der: &[u8], expected_pin: &[u8; 32]) -> bool {
-    if cert_der.is_empty() {
-        return false;
+/// The SHA-256 fingerprints of the certificates a peer may show. Any one of them will do
+/// (RFC 8122 section 5); none accepts nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fingerprints(Vec<[u8; 32]>);
+
+impl Fingerprints {
+    /// Adds one, once. Their order says nothing.
+    pub fn insert(&mut self, fingerprint: [u8; 32]) {
+        if let Err(at) = self.0.binary_search(&fingerprint) { self.0.insert(at, fingerprint); }
     }
-    tls::constant_time_eq(expected_pin, &tls::fingerprint(cert_der))
+
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn iter(&self) -> impl Iterator<Item = &[u8; 32]> { self.0.iter() }
+
+    /// Compares in constant time.
+    pub(super) fn accept(&self, cert_der: &[u8]) -> bool {
+        let shown = tls::fingerprint(cert_der);
+        !cert_der.is_empty() && self.0.iter().fold(false, |found, pin| tls::constant_time_eq(pin, &shown) | found)
+    }
+}
+
+impl From<[u8; 32]> for Fingerprints {
+    fn from(fingerprint: [u8; 32]) -> Self { Self(vec![fingerprint]) }
+}
+
+impl FromIterator<[u8; 32]> for Fingerprints {
+    fn from_iter<I: IntoIterator<Item = [u8; 32]>>(fingerprints: I) -> Self {
+        let mut all = Self::default();
+        for fingerprint in fingerprints { all.insert(fingerprint); }
+        all
+    }
 }
 
 /// Encodes a DTLS 1.2 `HelloVerifyRequest` (handshake type 3, RFC 6347 §4.2.1).
@@ -286,5 +311,18 @@ mod tests {
         assert_eq!(client_err, Err(DtlsClose::PeerAlert(42)));
         assert!(bad_server.srtp_keys().is_none());
         assert!(client2.srtp_keys().is_none());
+
+        // 3. A wrong server fingerprint: a client with an identity tells the server why.
+        let mut wrong_server_pin = server_id.fingerprint();
+        wrong_server_pin[0] ^= 0xFF;
+        let mut server3 = DtlsServer::with_remote_fingerprint(&server_id, client_id.fingerprint(), 0).unwrap();
+        let mut client3 = Client::with_identity(wrong_server_pin, &client_id, true, 0).unwrap();
+        for step in 0..8 {
+            while let Some(pkt) = client3.transmit() { let _ = server3.receive(&pkt, step * 10); }
+            while let Some(pkt) = server3.transmit() { let _ = client3.receive(&pkt, step * 10); }
+        }
+        assert_eq!(client3.state(), DtlsEvent::Closed(DtlsClose::BadPin));
+        assert_eq!(server3.state(), DtlsEvent::Closed(DtlsClose::PeerAlert(42)));
+        assert!(client3.peer_certificate().is_none());
     }
 }

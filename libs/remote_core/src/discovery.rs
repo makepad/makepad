@@ -304,8 +304,14 @@ pub fn publish_windows(title: Option<&str>, windows: &[(usize, String)]) -> std:
     rewrite_fields(&file, &window_fields(title, windows))
 }
 
+/// Sets the `updates` fields in the discovery file `file`. A process without one (it never
+/// listened, as on MakepadOS, or has withdrawn it) has nothing to update: no error, and no socket
+/// dir or lock file is made.
 fn rewrite_fields(file: &Path, updates: &[(&str, String)]) -> std::io::Result<()> {
     use std::io::Write;
+    if !file.try_exists()? {
+        return Ok(());
+    }
     // In a hosted run, the endpoint and the application may hold different copies of this
     // library. Serialize their read-modify-renames so a late registration preserves the windows.
     #[cfg(unix)]
@@ -315,7 +321,13 @@ fn rewrite_fields(file: &Path, updates: &[(&str, String)]) -> std::io::Result<()
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(dir.join(".discovery-write.lock"))?;
     lock.lock()?;
-    let mut entries = fields(&std::fs::read_to_string(file)?);
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        // withdrawn since the check: still nothing to update
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut entries = fields(&text);
     entries.retain(|(name, _)| !updates.iter().any(|(key, _)| name == key));
     entries.extend(updates.iter().map(|(key, value)| (key.to_string(), value.clone())));
     let body = entries.iter().map(|(key, value)| format!("{}:{value}", crate::cmd::json_str(key)))
@@ -646,6 +658,23 @@ mod rewrite_tests {
         assert!(read().visible_windows().is_empty() && read().serves("app"));
         assert_eq!(app.text("app").as_deref(), Some("x"));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_process_without_a_discovery_file_publishes_nothing_and_makes_no_files() {
+        let dir = std::env::temp_dir().join(format!("makepad-remote-unregistered-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("makepad-remote-1.json");
+        let windows = vec![(3, "Board".to_string())];
+        super::rewrite_fields(&file, &super::window_fields(Some("Board"), &windows)).unwrap();
+        assert!(!dir.exists(), "no registry dir, discovery file or temporary file");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, "{\"pid\":1,\"app\":\"x\",\"socket\":\"/s\",\"caps\":[]}\n").unwrap();
+        super::rewrite_fields(&file, &super::window_fields(Some("Board"), &windows)).unwrap();
+        let app = super::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((app.title().as_deref(), app.visible_windows()), (Some("Board"), windows));
+        assert!(!file.with_extension("json.new").exists(), "the update is renamed into place");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

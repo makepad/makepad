@@ -8,8 +8,8 @@ use crate::accel_shim::{
 use crate::{run_guest, GuestConfig, GuestSystem, GuestTransport, NOT_RESUMED};
 use makepad_agent_vm_proto::io::{read_frame, write_frame};
 use makepad_agent_vm_proto::{
-    AccelEventKind, AccelOpen, AccelTarget, Frame, FrameDecoder, Message, SIGTERM, STREAM_ACCEL_BASE, STREAM_CONTROL,
-    STREAM_PTY, STREAM_SURFACE, SURFACE_FORMAT_RGBA8888,
+    AccelEventKind, AccelOpen, AccelTarget, Frame, FrameDecoder, Message, EXEC_STDIN_WINDOW, MAX_DATA_CHUNK, SIGKILL,
+    SIGTERM, STREAM_ACCEL_BASE, STREAM_CONTROL, STREAM_EXEC_BASE, STREAM_PTY, STREAM_SURFACE, SURFACE_FORMAT_RGBA8888,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -942,4 +942,72 @@ fn guest_boot_picks_its_link_checks_busy_mounts_and_never_steps_the_clock_back()
     assert!(!clock_moves_forward(now, now + CLOCK_FORWARD_MARGIN_NS), "too close to race backward");
     assert!(clock_moves_forward(now, now + CLOCK_FORWARD_MARGIN_NS + 1));
     assert!(!clock_moves_forward(u64::MAX - 5, u64::MAX));
+}
+
+fn exec_open(script: &str, stdin_open: bool) -> Message {
+    Message::ExecOpen {
+        argv: ["/bin/sh", "-c", script].map(String::from).to_vec(),
+        cwd: String::new(),
+        env: vec![("EXEC_TEST_VAR".to_string(), "from-host".to_string())],
+        stdin_open,
+        stdout_credit: 4096,
+        stderr_credit: 4096,
+    }
+}
+
+#[test]
+fn exec_frames_are_ordered_gated_and_held_to_their_window() {
+    let mut host = ScriptedHost::start(GuestConfig::local());
+    let id = STREAM_EXEC_BASE;
+
+    // Ack first, exit last; the environment is the configured one plus the
+    // host's, never this process's.
+    std::env::set_var("EXEC_TEST_LEAK", "host-secret");
+    host.send(id, exec_open("printf '%s[%s]' \"$EXEC_TEST_VAR\" \"$EXEC_TEST_LEAK\"; exit 4", false));
+    assert_eq!(host.next().message, Message::ExecAck { ok: true, reason: String::new() });
+    let (mut out, mut eofs) = (Vec::new(), 0);
+    loop {
+        let frame = host.next();
+        assert_eq!(frame.stream_id, id);
+        match frame.message {
+            Message::ExecOut { port: 1, data } => out.extend(data),
+            Message::ExecEof { .. } => eofs += 1,
+            Message::ExecExit { code, signal } => {
+                assert_eq!((code, signal, eofs), (4, 0, 2));
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(out, b"from-host[]");
+
+    // Outside the exec range nothing starts.
+    host.send(STREAM_PTY, exec_open("true", false));
+    assert!(matches!(host.next().message, Message::ExecAck { ok: false, .. }));
+
+    // A host that sends past the stdin window loses that exec.
+    host.send(id + 1, exec_open("exec sleep 30", true));
+    assert_eq!(host.next().message, Message::ExecAck { ok: true, reason: String::new() });
+    // Far past the window and whatever the program's pipe takes in.
+    for _ in 0..4 * EXEC_STDIN_WINDOW as usize / MAX_DATA_CHUNK {
+        host.send(id + 1, Message::ExecStdin { data: vec![0; MAX_DATA_CHUNK] });
+    }
+    loop {
+        match host.next().message {
+            Message::ExecExit { signal, .. } => {
+                assert_eq!(signal, SIGKILL);
+                break;
+            }
+            Message::ExecEof { .. } | Message::ExecCredit { port: 0, .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    host.finish();
+
+    // Behind the resume gate nothing starts either.
+    let mut host = ScriptedHost::start(GuestConfig { resume_gate: true, ..GuestConfig::local() });
+    assert_eq!(host.next().message, Message::TemplateReady);
+    host.send(id, exec_open("true", false));
+    assert_eq!(host.next().message, Message::ExecAck { ok: false, reason: NOT_RESUMED.to_string() });
+    host.finish();
 }

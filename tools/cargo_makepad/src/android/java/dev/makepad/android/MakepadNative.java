@@ -1,9 +1,12 @@
 package dev.makepad.android;
 
+import android.content.Context;
 import android.view.Surface;
 import android.view.MotionEvent;
 
 public class MakepadNative {
+    // The process started (the Activity, or a component MakepadBackground runs): once per process.
+    public static native void onProcessStart(Context appContext);
     // ABI checked against the Android adapter's single Rust native table at registration.
     public static native Object[] a11yNode(int virtualId);
     public static native long a11yAction(int virtualId, int action, String text, int start, int end, float value, boolean wait);

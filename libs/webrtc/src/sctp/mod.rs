@@ -6,21 +6,22 @@ mod assoc;
 mod chunk;
 pub mod dcep;
 pub mod pr_sctp;
+mod reconfig;
 #[cfg(test)]
 mod tests;
 
 pub use pr_sctp::SendPolicy;
+pub use crate::MAX_SCTP_MESSAGE_BYTES as MAX_MESSAGE;
 
 use assoc::*;
 use chunk::*;
 use dcep::PPID_DCEP;
 use makepad_network::tls::os_random;
 use pr_sctp::{
-    append_webrtc_init_params, decode_reconfig, encode_reconfig_outgoing_reset,
-    encode_reconfig_response, ForwardTsn, ReConfigParam, PARAM_FORWARD_TSN_SUPPORTED,
-    PARAM_SUPPORTED_EXTENSIONS, RECONFIG_RESULT_SUCCESS_PERFORMED,
+    append_webrtc_init_params, decode_reconfig, supports_reconfig, ForwardTsn,
+    PARAM_FORWARD_TSN_SUPPORTED, PARAM_SUPPORTED_EXTENSIONS,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SctpEvent {
@@ -66,34 +67,35 @@ pub struct Sctp {
     events: VecDeque<SctpEvent>,
     rich_events: VecDeque<SctpRichEvent>,
     webrtc_ext: bool,
-    reconfig_seq: u32,
     closed: bool,
     drops: u64,
     no_room: u64,
     opening: Option<Opening>,
+    /// Streams whose messages go out ahead of the others' (a W3C channel's `priority`).
+    priority_streams: BTreeSet<u16>,
 }
 
 enum Opening {
-    Init { peer_port: u16, tag: u32, tsn: u32, timer: T1 },
-    Echo { cookie: Vec<u8>, assoc: Cookie, timer: T1 },
+    Init { peer_port: u16, tag: u32, tsn: u32, timer: RetryTimer },
+    Echo { cookie: Vec<u8>, assoc: Cookie, timer: RetryTimer },
 }
 
 #[derive(Default)]
-struct T1 {
+struct RetryTimer {
     sent_at: Option<u64>,
     rto: u64,
 }
 
-impl T1 {
+impl RetryTimer {
     fn deadline(&self) -> u64 {
         self.sent_at.map_or(0, |at| at.saturating_add(self.rto))
     }
 
-    fn due(&mut self, now: u64) -> bool {
+    fn due(&mut self, now: u64, initial_rto: u64) -> bool {
         if now < self.deadline() {
             return false;
         }
-        self.rto = if self.sent_at.is_some() { (2 * self.rto).min(60_000) } else { 1000 };
+        self.rto = if self.sent_at.is_some() { (2 * self.rto).min(60_000) } else { initial_rto };
         self.sent_at = Some(now);
         true
     }
@@ -109,7 +111,7 @@ impl Opening {
     fn transmit(&mut self, local_port: u16, webrtc_ext: bool, now: u64) -> Option<Vec<u8>> {
         match self {
             Self::Init { peer_port, tag, tsn, timer } => {
-                if !timer.due(now) {
+                if !timer.due(now, 1000) {
                     return None;
                 }
                 let mut params = Vec::new();
@@ -127,7 +129,7 @@ impl Opening {
                 Some(packet(local_port, *peer_port, 0, &[Chunk::Init(init)]))
             }
             Self::Echo { cookie, assoc, timer } => {
-                if !timer.due(now) {
+                if !timer.due(now, 1000) {
                     return None;
                 }
                 Some(packet(local_port, assoc.peer_port, assoc.peer_tag, &[Chunk::CookieEcho(cookie)]))
@@ -144,7 +146,7 @@ impl Sctp {
             peer_port,
             tag: u32_at(&random, 0).max(1),
             tsn: u32_at(&random, 4),
-            timer: T1::default(),
+            timer: RetryTimer::default(),
         });
         sctp
     }
@@ -191,16 +193,16 @@ impl Sctp {
                     peer_tag: ack.tag, peer_tsn: ack.tsn, peer_port: pkt.src,
                     peer_window: ack.window,
                     outbound: 1024.min(ack.inbound), peer_outbound: 1024.min(ack.outbound),
+                    reconfig: self.webrtc_ext && supports_reconfig(ack.params),
                     created: now,
                 };
                 self.opening = Some(Opening::Echo {
-                    cookie: cookie.value.to_vec(), assoc, timer: T1::default(),
+                    cookie: cookie.value.to_vec(), assoc, timer: RetryTimer::default(),
                 });
             }
             (Some(Opening::Echo { assoc, .. }), Some(Chunk::CookieAck))
                 if pkt.src == assoc.peer_port && pkt.tag == assoc.local_tag && chunks.next().is_none() =>
             {
-                self.reconfig_seq = assoc.local_tsn;
                 self.assoc = Some(Association::new_with_ext(*assoc, now, self.webrtc_ext));
                 self.opening = None;
                 if self.webrtc_ext {
@@ -224,11 +226,11 @@ impl Sctp {
             events: VecDeque::new(),
             rich_events: VecDeque::new(),
             webrtc_ext: false,
-            reconfig_seq: 0,
             closed: false,
             drops: 0,
             no_room: 0,
             opening: None,
+            priority_streams: BTreeSet::new(),
         }
     }
 
@@ -282,6 +284,7 @@ impl Sctp {
             peer_window: init.window,
             outbound: init.inbound,
             peer_outbound: init.outbound,
+            reconfig: self.webrtc_ext && supports_reconfig(init.params),
             local_port: self.port,
             peer_port: src,
             created: now,
@@ -338,7 +341,6 @@ impl Sctp {
                 return false;
             }
         } else {
-            self.reconfig_seq = cookie.local_tsn;
             self.assoc = Some(Association::new_with_ext(cookie, now, self.webrtc_ext));
             if self.webrtc_ext {
                 self.rich_events.push_back(SctpRichEvent::Open);
@@ -433,23 +435,11 @@ impl Sctp {
                         self.reject();
                     }
                 }
-                Chunk::ReConfig(body) => {
+                Chunk::ReConfig(body) if a.cookie.reconfig => {
                     let c = a.cookie;
                     if let Some(params) = decode_reconfig(body) {
-                        let mut resp_seq = None;
-                        for param in params {
-                            if let ReConfigParam::OutgoingSsnReset { req_seq, streams, .. } = param {
-                                for s in streams {
-                                    a.rx.reset_stream(s);
-                                    if self.webrtc_ext {
-                                        self.rich_events.push_back(SctpRichEvent::StreamReset { stream: s });
-                                    }
-                                }
-                                resp_seq = Some(req_seq);
-                            }
-                        }
-                        if let Some(seq) = resp_seq {
-                            let resp = encode_reconfig_response(seq, RECONFIG_RESULT_SUCCESS_PERFORMED);
+                        let resp = a.receive_reconfig(params, now_ms, &mut self.rich_events);
+                        if !resp.is_empty() {
                             self.answer(c.peer_port, c.peer_tag, Chunk::ReConfig(&resp));
                         }
                     } else {
@@ -519,9 +509,18 @@ impl Sctp {
                 _ => self.reject(),
             }
         }
-        if had_data {
-            if let Some(a) = self.assoc.as_mut() {
+        if let Some(a) = self.assoc.as_mut() {
+            if had_data {
                 a.rx.end_packet(now_ms);
+            }
+            let c = a.cookie;
+            match a.rx.finish_deferred_reset(&mut self.events, &mut self.rich_events) {
+                Ok(true) => {
+                    let resp = a.reconfig.reset_done();
+                    self.answer(c.peer_port, c.peer_tag, Chunk::ReConfig(&resp));
+                }
+                Ok(false) => (),
+                Err(()) => self.abort_violation(13, &[]),
             }
         }
     }
@@ -553,11 +552,10 @@ impl Sctp {
 
     /// Queue one whole ordered message. On error the send queue is unchanged.
     pub fn send(&mut self, stream: u16, binary: bool, bytes: &[u8]) -> Result<(), SendError> {
-        let a = self.assoc.as_mut().ok_or(SendError::Closed)?;
-        if a.shutdown {
-            return Err(SendError::Closed);
-        }
-        a.tx.enqueue(stream, a.cookie.outbound, binary, bytes)
+        let ppid = match (binary, bytes.is_empty()) {
+            (true, false) => 53, (false, false) => 51, (true, true) => 57, (false, true) => 56,
+        };
+        self.send_with_policy(stream, ppid, bytes, SendPolicy::RELIABLE_ORDERED, 0)
     }
 
     /// Queue one message with explicit PPID and delivery policy (ordered/unordered, PR-SCTP).
@@ -573,7 +571,17 @@ impl Sctp {
         if a.shutdown {
             return Err(SendError::Closed);
         }
-        a.tx.enqueue_with_policy(stream, a.cookie.outbound, ppid, bytes, policy, now_ms)
+        if a.reconfig.resetting(stream) {
+            return Err(SendError::Full);
+        }
+        a.tx.enqueue_with_policy(stream, ppid, bytes, policy, now_ms, self.priority_streams.contains(&stream))
+    }
+
+    /// Send `stream`'s new messages ahead of the ordinary streams', at their next message
+    /// boundary, with 256 KiB of send buffer beyond [`Sctp::writable`]: a backlog elsewhere
+    /// neither delays them long nor refuses them.
+    pub fn set_stream_priority(&mut self, stream: u16, high: bool) {
+        if high { self.priority_streams.insert(stream); } else { self.priority_streams.remove(&stream); }
     }
 
     /// Queue an RFC 8832 DCEP control message (PPID 50, reliable ordered).
@@ -581,19 +589,29 @@ impl Sctp {
         self.send_with_policy(stream, PPID_DCEP, bytes, SendPolicy::RELIABLE_ORDERED, now_ms)
     }
 
-    /// Sends an RFC 6525 `RE-CONFIG` Outgoing SSN Reset Request for `stream`.
+    /// Queue a reset after the stream's data has drained. Repeated requests coalesce.
     pub fn reset_stream(&mut self, stream: u16) -> bool {
         let Some(a) = self.assoc.as_mut() else {
             return false;
         };
-        let c = a.cookie;
-        let last_tsn = a.tx.last_assigned_tsn();
-        a.tx.reset_stream(stream);
-        let req_seq = self.reconfig_seq;
-        self.reconfig_seq = self.reconfig_seq.wrapping_add(1);
-        let body = encode_reconfig_outgoing_reset(req_seq, 0, last_tsn, &[stream]);
-        self.reply = Some(packet(c.local_port, c.peer_port, c.peer_tag, &[Chunk::ReConfig(&body)]));
+        if a.shutdown || !a.cookie.reconfig || stream >= a.tx.outbound {
+            return false;
+        }
+        a.reconfig.reset(stream);
         true
+    }
+
+    /// Request additional consecutive outgoing streams. Usable only once the peer agrees.
+    pub fn add_outgoing_streams(&mut self, count: u16) -> bool {
+        let Some(a) = self.assoc.as_mut() else {
+            return false;
+        };
+        !a.shutdown && a.cookie.reconfig && a.reconfig.add(a.tx.outbound, count)
+    }
+
+    /// How many streams there are both ways, once the association is up.
+    pub fn streams(&self) -> Option<u16> {
+        self.assoc.as_ref().map(|a| a.cookie.outbound.min(a.cookie.peer_outbound))
     }
 
     /// Unacknowledged bytes currently queued or in-flight on `stream`.
@@ -601,12 +619,18 @@ impl Sctp {
         self.assoc.as_ref().map_or(0, |a| a.tx.buffered_for_stream(stream))
     }
 
-    /// Available user-data credit. An empty WebRTC message uses one wire byte.
+    /// The part of `buffered_amount` that has not been on the wire yet.
+    pub fn unsent_amount(&self, stream: u16) -> usize {
+        self.assoc.as_ref().map_or(0, |a| a.tx.unsent_for_stream(stream))
+    }
+
+    /// Available user-data credit of the ordinary streams. An empty WebRTC message uses one
+    /// wire byte.
     pub fn writable(&self) -> usize {
         self.assoc
             .as_ref()
             .filter(|a| !a.shutdown)
-            .map_or(0, |a| SEND_BUFFER - a.tx.buffered)
+            .map_or(0, |a| SEND_BUFFER.saturating_sub(a.tx.buffered))
     }
 
     /// Return one DTLS application payload. Drain until this returns `None`.
@@ -626,6 +650,10 @@ impl Sctp {
             return Some(a.rx.sack(a.cookie));
         }
         let c = a.cookie;
+        if let Some(p) = a.transmit_reconfig(now_ms) {
+            a.active(now_ms);
+            return Some(p);
+        }
         if let Some(p) = a.tx.transmit(c, now_ms) {
             a.active(now_ms);
             return Some(p);
@@ -678,7 +706,7 @@ impl Sctp {
         } else {
             a.heartbeat_due
         };
-        [Some(control), a.rx.sack_at, a.tx.t3]
+        [Some(control), a.rx.sack_at, a.tx.t3, a.reconfig_deadline()]
             .into_iter()
             .flatten()
             .min()

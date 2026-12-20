@@ -1765,6 +1765,7 @@ public class MakepadActivity
         // The app starts as soon as it sees this activity, so its params have to be there first.
         sendAndroidParams();
         sendDisplayRotation();
+        MakepadNative.onProcessStart(getApplicationContext());
         MakepadNative.activityOnCreate(this);
         registerPhysicalKeyboardListener();
 
@@ -2043,14 +2044,21 @@ public class MakepadActivity
         MakepadNative.onBackPressed();
     }
 
-    // The Makepad UI did not handle a back press: do what the system does by
-    // default (finish, or move a root task to the background on Android 12+).
+    // The Makepad UI did not handle a back press: a task's root activity moves the
+    // task to the background, any other activity finishes as by default.
     @SuppressWarnings("deprecation")
     public void onBackUnhandled() {
         runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    MakepadActivity.super.onBackPressed();
+                    // The default finishes a root activity before Android 12, and on 12+ when
+                    // the launcher did not start its task (a notification did): that would end
+                    // the app instead of leaving it to be resumed.
+                    if (isTaskRoot()) {
+                        moveTaskToBack(true);
+                    } else {
+                        MakepadActivity.super.onBackPressed();
+                    }
                 }
             });
     }

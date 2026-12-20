@@ -44,6 +44,7 @@ fn append_block(body: &mut Vec<u8>, report: &Report) {
 }
 
 /// Counts on the wire since the start of this RTP stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SenderInfo {
     pub ntp: u64,
     pub timestamp: u32,
@@ -53,6 +54,11 @@ pub struct SenderInfo {
 
 /// A compound SR or RR with an optional reception block, followed by SDES.
 pub fn audio_report(ssrc: u32, sender: Option<SenderInfo>, block: Option<Report>) -> Vec<u8> {
+    named_report(ssrc, "home", sender, block)
+}
+
+/// [`audio_report`] under the canonical name the descriptions give the sender.
+pub fn named_report(ssrc: u32, cname: &str, sender: Option<SenderInfo>, block: Option<Report>) -> Vec<u8> {
     let mut body = ssrc.to_be_bytes().to_vec();
     let kind = if let Some(sender) = sender {
         body.extend_from_slice(&sender.ntp.to_be_bytes());
@@ -68,7 +74,11 @@ pub fn audio_report(ssrc: u32, sender: Option<SenderInfo>, block: Option<Report>
     }
     let mut compound = header(u8::from(block.is_some()), kind, &body);
     body.truncate(4);
-    body.extend_from_slice(b"\x01\x04home\0\0");
+    let cname = &cname.as_bytes()[..cname.len().min(255)];
+    body.extend_from_slice(&[1, cname.len() as u8]);
+    body.extend_from_slice(cname);
+    // At least one zero ends the items of a source.
+    body.resize((body.len() / 4 + 1) * 4, 0);
     compound.extend(header(1, 202, &body));
     compound
 }
@@ -169,11 +179,56 @@ pub fn sender_reports(packet: &[u8]) -> Vec<(u32, u32)> {
     out
 }
 
+/// The reports in a (compound) RTCP packet: what each sender says of its stream, and every
+/// reception block. Packets of other kinds, and ones cut short, are skipped.
+pub fn parse_reports(compound: &[u8]) -> (Vec<(u32, SenderInfo)>, Vec<Report>) {
+    let word = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let (mut senders, mut blocks, mut rest) = (Vec::new(), Vec::new(), compound);
+    while rest.len() >= 4 && rest[0] >> 6 == 2 {
+        let len = (usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 1) * 4;
+        let Some(one) = rest.get(..len) else { break };
+        rest = &rest[len..];
+        let start = match one[1] {
+            200 if one.len() >= 28 => {
+                senders.push((word(&one[4..]), SenderInfo {
+                    ntp: u64::from(word(&one[8..])) << 32 | u64::from(word(&one[12..])),
+                    timestamp: word(&one[16..]), packets: word(&one[20..]), octets: word(&one[24..]),
+                }));
+                28
+            }
+            201 if one.len() >= 8 => 8,
+            _ => continue,
+        };
+        blocks.extend(one[start..].chunks_exact(24).take(usize::from(one[0] & 31)).map(|b| Report {
+            source: word(b), fraction_lost: b[4], cumulative_lost: word(&b[4..]) & 0xff_ffff,
+            highest_seq: word(&b[8..]), jitter: word(&b[12..]), last_sr: word(&b[16..]), delay_since_sr: word(&b[20..]),
+        }));
+    }
+    (senders, blocks)
+}
+
+/// The stream `ssrc` ends (RFC 3550 section 6.6). It follows a report of its sender.
+pub fn bye(ssrc: u32) -> Vec<u8> { header(1, 203, &ssrc.to_be_bytes()) }
+
+/// The streams a (compound) RTCP packet says goodbye for.
+pub fn ended_streams(compound: &[u8]) -> Vec<u32> {
+    let (mut ended, mut rest) = (Vec::new(), compound);
+    while rest.len() >= 4 && rest[0] >> 6 == 2 {
+        let len = (usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 1) * 4;
+        let Some(one) = rest.get(..len) else { break };
+        rest = &rest[len..];
+        if one[1] == 203 {
+            ended.extend(one[4..].chunks_exact(4).take(usize::from(one[0] & 31)).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+        }
+    }
+    ended
+}
+
 /// What a browser asks of a stream we send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboundFeedback {
     /// A keyframe of our `media_ssrc`: a PLI (PT 206, FMT 1) or a FIR (PT 206, FMT 4).
-    Keyframe { media_ssrc: u32 },
+    Keyframe { media_ssrc: u32, fir: bool },
     /// These sequence numbers of our `media_ssrc` again: a generic NACK (PT 205, FMT 1).
     Nack { media_ssrc: u32, lost_seqs: Vec<u16> },
     /// The browser's bitrate estimate for our `media_ssrcs`: REMB (PT 206, FMT 15).
@@ -209,9 +264,9 @@ pub fn parse_feedback(compound_rtcp: &[u8]) -> Vec<InboundFeedback> {
                     out.push(InboundFeedback::Nack { media_ssrc, lost_seqs });
                 }
             }
-            (206, 1) => out.push(InboundFeedback::Keyframe { media_ssrc }),
+            (206, 1) => out.push(InboundFeedback::Keyframe { media_ssrc, fir: false }),
             // FIR names its streams in the entries: (SSRC, command sequence number, reserved).
-            (206, 4) => out.extend(fci.chunks_exact(8).map(|entry| InboundFeedback::Keyframe { media_ssrc: word(&entry[..4]) })),
+            (206, 4) => out.extend(fci.chunks_exact(8).map(|entry| InboundFeedback::Keyframe { media_ssrc: word(&entry[..4]), fir: true })),
             (206, 15) if fci.len() >= 8 && &fci[..4] == b"REMB" => {
                 let exp = u32::from(fci[5] >> 2);
                 let mantissa = (u64::from(fci[5] & 3) << 16) | u64::from(u16::from_be_bytes([fci[6], fci[7]]));
@@ -270,8 +325,8 @@ mod tests {
         assert_eq!(parse_feedback(&compound), vec![
             InboundFeedback::Nack { media_ssrc: 2, lost_seqs: vec![100, 101, 103, 117, 118] },
             InboundFeedback::Nack { media_ssrc: 2, lost_seqs: vec![65535, 0] },
-            InboundFeedback::Keyframe { media_ssrc: 4 },
-            InboundFeedback::Keyframe { media_ssrc: 5 },
+            InboundFeedback::Keyframe { media_ssrc: 4, fir: false },
+            InboundFeedback::Keyframe { media_ssrc: 5, fir: true },
             InboundFeedback::Remb { bitrate_bps: 1_000_000 & !((1 << exp) - 1), media_ssrcs: vec![2] },
             InboundFeedback::Remb { bitrate_bps: 0x3_ffff << 46, media_ssrcs: vec![6, 7] },
         ], "NACK, PLI, FIR and REMB of a compound packet");

@@ -1,6 +1,6 @@
 //! Pictures decoded to RGBA: PNG (and animated PNG), JPEG, WebP (and animated WebP), GIF, BMP,
-//! QOI and ICO, each still picture upright as its EXIF says, an animation as its composited
-//! frames and their delays. No platform: the app's drawing (`makepad-draw`'s `ImageBuffer`) and
+//! QOI, ICO and a subset of intra AVIF. Each still picture is upright as its EXIF says.
+//! Animations can be advanced frame by frame or collected with their delays. No platform: the app's drawing (`makepad-draw`'s `ImageBuffer`) and
 //! headless tools read pictures through this one decoder.
 #![forbid(unsafe_code)]
 
@@ -9,6 +9,7 @@ use makepad_webp::WebPDecoder;
 use makepad_zune_bmp::BmpDecoder;
 use makepad_zune_jpeg::JpegDecoder;
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
+use makepad_zune_png::makepad_zune_core::colorspace::ColorSpace;
 use makepad_zune_png::makepad_zune_core::options::DecoderOptions;
 use makepad_zune_png::{BlendOp, DisposeOp, PngDecoder};
 use makepad_zune_qoi::QoiDecoder;
@@ -23,6 +24,17 @@ pub use makepad_zune_jpeg::errors::DecodeErrors as JpgDecodeErrors;
 pub use makepad_zune_png::error::PngDecodeErrors;
 pub use makepad_zune_qoi::QoiErrors;
 
+mod avif;
+mod animation;
+pub use animation::Animation;
+mod bounded;
+pub use bounded::{bound_rgba, decode_bounded, decode_bounded_frame, BoundedFrame, SourceSamples};
+mod jpeg_rows;
+mod png_rows;
+mod profile;
+pub use profile::convert_to_srgb;
+mod cmyk;
+pub use cmyk::{decode_cmyk_jpg, CmykPicture};
 mod exif;
 pub use exif::*;
 mod ico;
@@ -66,6 +78,8 @@ pub struct Limits {
 
 impl Limits {
     pub const DEFAULT: Limits = Limits { max_dimension: MAX_IMAGE_DIMENSION, max_decoded_bytes: MAX_IMAGE_DECODED_BYTES, max_frames: MAX_IMAGE_FRAMES };
+    /// Shared by web page decoding, GPU texture restoration and software paint.
+    pub const WEB: Limits = Limits { max_dimension: 8192, max_decoded_bytes: WEB_MAX_IMAGE_DECODED_BYTES, max_frames: 512 };
 
     fn max_pixels(&self) -> usize {
         self.max_decoded_bytes / IMAGE_RGBA_BYTES_PER_PIXEL
@@ -97,6 +111,7 @@ pub enum ImageError {
     WebpDecode(WebpDecodeErrors),
     BmpDecode(BmpDecoderErrors),
     QoiDecode(QoiErrors),
+    QoiEncode(makepad_zune_qoi::QoiEncodeErrors),
     DimensionsTooLarge { width: usize, height: usize },
     DataTooLarge { bytes: usize, limit: usize },
     UnsupportedFormat,
@@ -148,6 +163,28 @@ impl Decoded {
     }
 }
 
+/// Consume a bounded field of an encoded image.
+fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (value, rest) = input.split_at_checked(n)?;
+    *input = rest;
+    Some(value)
+}
+
+/// Decode one canonical Huffman code, returning its index in code order.
+/// Both JPEG scans and PNG's DEFLATE data transmit code bits MSB first.
+fn huffman_index(counts: &[usize], mut bit: impl FnMut() -> Option<usize>) -> Option<usize> {
+    let (mut value, mut index) = (0, 0);
+    for &count in counts {
+        value = value * 2 + bit()?;
+        if value < count {
+            return Some(index + value);
+        }
+        value -= count;
+        index += count;
+    }
+    None
+}
+
 /// The decoders' own ceiling. A caller's tighter [`Limits`] refuses a picture right after its
 /// headers, before any pixel buffer, as `DimensionsTooLarge` in every format.
 fn decoder_options() -> DecoderOptions {
@@ -194,7 +231,7 @@ pub fn to_rgba(in_data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, I
     Ok(out)
 }
 
-/// The format `data` starts as: `png`, `jpg`, `webp`, `gif`, `bmp`, `qoi` or `ico`.
+/// The format `data` starts as: `png`, `jpg`, `webp`, `gif`, `bmp`, `qoi`, `avif` or `ico`.
 pub fn detect_image_format(data: &[u8]) -> Option<&'static str> {
     if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
         Some("png")
@@ -210,6 +247,8 @@ pub fn detect_image_format(data: &[u8]) -> Option<&'static str> {
         Some("qoi")
     } else if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0 {
         Some("ico")
+    } else if data.get(4..8) == Some(b"ftyp") && avif::sniff(data) {
+        Some("avif")
     } else {
         None
     }
@@ -232,6 +271,7 @@ pub fn detect_image_format_from_path_and_data(image_path: &Path, data: &[u8]) ->
         Some("bmp") => Some("bmp"),
         Some("qoi") => Some("qoi"),
         Some("ico") => Some("ico"),
+        Some("avif") => Some("avif"),
         _ => None,
     }
 }
@@ -255,6 +295,7 @@ pub fn decode_with(image_path: &Path, data: &[u8], limits: &Limits) -> Result<De
         "bmp" => decode_bmp(data, limits),
         "qoi" => decode_qoi(data, limits),
         "ico" => decode_ico(data, limits),
+        "avif" => avif::decode(data, limits),
         _ => Err(ImageError::UnsupportedFormat),
     }
 }
@@ -262,7 +303,11 @@ pub fn decode_with(image_path: &Path, data: &[u8], limits: &Limits) -> Result<De
 /// A picture's pixels as RGBA bytes, row by row from the top, upright: its width, its height and
 /// its pixels. An animation gives its first frame.
 pub fn decode_rgba(data: &[u8]) -> Result<(usize, usize, Vec<u8>), ImageError> {
-    let decoded = decode(Path::new(""), data)?;
+    let decoded = if is_animated_image(data) {
+        animation::first(data, &Limits::DEFAULT)?
+    } else {
+        decode(Path::new(""), data)?
+    };
     let (width, height) = (decoded.width, decoded.height);
     Ok((width, height, decoded.into_first_frame()))
 }
@@ -276,7 +321,7 @@ pub fn decode_png(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
     limits.checked_pixel_count(width, height)?;
 
     if decoder.is_animated() {
-        return decode_animated_png(&mut decoder, limits);
+        return animation::png(decoder, limits);
     }
 
     // Oriented by the EXIF known once the headers are read, as `image_size_by_data` sees it: an
@@ -288,74 +333,43 @@ pub fn decode_png(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
     Ok(orient(still, exif.as_deref()))
 }
 
-/// Decodes an animated PNG by drawing each frame onto a canvas the way browsers do
-/// (blending it, then disposing of it).
-fn decode_animated_png<T: makepad_zune_png::makepad_zune_core::bytestream::ZByteReaderTrait>(decoder: &mut PngDecoder<T>, limits: &Limits) -> Result<Decoded, ImageError> {
-    let colorspace = decoder.colorspace().ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Failed to get animated PNG colorspace")))?;
-    let (width, height) = decoder.dimensions().ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Failed to get animated PNG image dimensions")))?;
-    let num_components = colorspace.num_components();
-    let frame_pixels = limits.checked_pixel_count(width, height)?;
-    let max_frames = limits.max_frames_of(frame_pixels);
-    let mut canvas = vec![0u8; frame_pixels * IMAGE_RGBA_BYTES_PER_PIXEL];
-    let mut frames = Vec::new();
-    let mut frame_delays = Vec::new();
-
-    while decoder.more_frames() {
-        decoder.decode_headers()?;
-        let frame = decoder.frame_info().ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Failed to get animated PNG frame info")))?;
-        let pixels = decoder.decode_raw()?;
-        // A default image that isn't part of the animation is only there for viewers without APNG support.
-        if !frame.is_part_of_seq {
-            continue;
-        }
-        if frames.len() >= max_frames {
-            return Err(ImageError::DimensionsTooLarge { width, height });
-        }
-        if frame.width == 0 || frame.height == 0 || frame.x_offset + frame.width > width || frame.y_offset + frame.height > height || pixels.len() < frame.width * frame.height * num_components {
-            return Err(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Animated PNG frame doesn't fit within the image")));
-        }
-        let frame_rgba = match num_components {
-            4 => pixels,
-            3 => rgb_to_rgba(&pixels),
-            2 => pixels.chunks_exact(2).flat_map(|la| [la[0], la[0], la[0], la[1]]).collect(),
-            1 => pixels.iter().flat_map(|&l| [l, l, l, 0xFF]).collect(),
-            unsupported => return Err(ImageError::InvalidPixelAlignment(unsupported)),
-        };
-        // A first frame that asks to be disposed to the "previous" frame is disposed to the background instead.
-        let previous_canvas = (frame.dispose_op == DisposeOp::Previous && !frames.is_empty()).then(|| canvas.clone());
-        for (y, src_row) in frame_rgba.chunks_exact(frame.width * 4).take(frame.height).enumerate() {
-            let dst_start = ((frame.y_offset + y) * width + frame.x_offset) * 4;
-            let dst_row = &mut canvas[dst_start..dst_start + frame.width * 4];
-            match frame.blend_op {
-                BlendOp::Source => dst_row.copy_from_slice(src_row),
-                BlendOp::Over => {
-                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                        blend_rgba_over(dst, src);
-                    }
-                }
-            }
-        }
-        frames.push(canvas.clone());
-        // A delay denominator of 0 means hundredths of a second.
-        let delay_denom = if frame.delay_denom == 0 { 100 } else { frame.delay_denom };
-        frame_delays.push(f64::from(frame.delay_num) / f64::from(delay_denom));
-
-        match (frame.dispose_op, previous_canvas) {
-            (DisposeOp::None, _) => {}
-            (DisposeOp::Previous, Some(previous_canvas)) => canvas = previous_canvas,
-            (DisposeOp::Background | DisposeOp::Previous, _) => {
-                for y in frame.y_offset..frame.y_offset + frame.height {
-                    let row_start = (y * width + frame.x_offset) * 4;
-                    canvas[row_start..row_start + frame.width * 4].fill(0);
-                }
-            }
-        }
+/// A still PNG's pixels at its sixteen bits per channel: its width, its height and its RGBA
+/// samples (not premultiplied, row by row from the top, upright as [`decode_png`] turns them).
+/// `None` for a PNG of eight bits or fewer per channel and for an animation, without decoding.
+pub fn decode_png_rgba16(data: &[u8], limits: &Limits) -> Result<Option<(usize, usize, Vec<u16>)>, ImageError> {
+    // The bit depth follows the signature, the IHDR chunk header and its two sizes.
+    if data.get(24) != Some(&16) {
+        return Ok(None);
     }
-
-    if frames.is_empty() {
-        return Err(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Animated PNG had no frames")));
+    let mut decoder = PngDecoder::new_with_options(ZCursor::new(data), decoder_options());
+    decoder.decode_headers()?;
+    if decoder.is_animated() {
+        return Ok(None);
     }
-    Ok(Decoded::frames(frames, frame_delays, width, height))
+    let (width, height) = decoder.dimensions().ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Failed to get PNG image dimensions")))?;
+    let pixels = limits.checked_pixel_count(width, height)?;
+    if pixels.checked_mul(4 * size_of::<u16>()).is_none_or(|bytes| bytes > limits.max_decoded_bytes) {
+        return Err(ImageError::DimensionsTooLarge { width, height });
+    }
+    let exif = decoder.info().and_then(|info| png_header_exif(data, info));
+    let samples = decoder.decode()?.u16().ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic("Failed to decode PNG image data as 16-bit samples")))?;
+    if samples.len() % pixels != 0 {
+        return Err(ImageError::InvalidPixelAlignment(samples.len()));
+    }
+    let rgba: Vec<u16> = match samples.len() / pixels {
+        4 => samples,
+        3 => samples.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], u16::MAX]).collect(),
+        2 => samples.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        1 => samples.iter().flat_map(|&v| [v, v, v, u16::MAX]).collect(),
+        unsupported => return Err(ImageError::InvalidPixelAlignment(unsupported)),
+    };
+    Ok(Some(match exif.as_deref().and_then(tiff_orientation) {
+        Some(orientation @ 2..=8) => {
+            let (turned, width, height) = exif::turn_rgba(&rgba, width, height, orientation);
+            (width, height, turned)
+        }
+        _ => (width, height, rgba),
+    }))
 }
 
 pub fn decode_webp(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
@@ -364,7 +378,7 @@ pub fn decode_webp(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> 
     decoder.set_memory_limit(limits.max_pixels() * 4);
     let (width, height) = decoder.dimensions();
     let (width, height) = (width as usize, height as usize);
-    let frame_pixels = limits.checked_pixel_count(width, height)?;
+    limits.checked_pixel_count(width, height)?;
     let buf_size = decoder.output_buffer_size().filter(|&len| len <= limits.max_decoded_bytes).ok_or(ImageError::WebpDecode(WebpDecodeErrors::ImageTooLarge))?;
 
     if !decoder.is_animated() {
@@ -375,114 +389,11 @@ pub fn decode_webp(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> 
         return Ok(orient(still, exif.as_deref()));
     }
 
-    // Animated WebP: the decoder composites each frame onto its own canvas,
-    // so we just collect each composited frame (as RGBA) and its delay.
-    let has_alpha = decoder.has_alpha();
-    let max_frames = limits.max_frames_of(frame_pixels);
-    let num_frames = decoder.num_frames() as usize;
-    if num_frames > max_frames {
-        return Err(ImageError::DimensionsTooLarge { width, height });
-    }
-    // Browsers ignore the file's background color and clear disposed frames to transparent.
-    // Without a background color, the decoder never clears them at all.
-    decoder.set_background_color([0, 0, 0, 0]).map_err(ImageError::WebpDecode)?;
-    decoder.reset_animation();
-    let mut frames: Vec<Vec<u8>> = Vec::new();
-    let mut frame_delays: Vec<f64> = Vec::new();
-    for _ in 0..num_frames {
-        let mut buf = vec![0u8; buf_size];
-        match decoder.read_frame(&mut buf) {
-            Ok(delay_ms) => {
-                if frames.len() >= max_frames {
-                    return Err(ImageError::DimensionsTooLarge { width, height });
-                }
-                frame_delays.push(if delay_ms == 0 { 0.1 } else { f64::from(delay_ms) * 0.001 });
-                frames.push(if has_alpha { buf } else { rgb_to_rgba(&buf) });
-            }
-            Err(WebpDecodeErrors::NoMoreFrames) => break,
-            Err(err) => return Err(ImageError::WebpDecode(err)),
-        }
-    }
-    if frames.is_empty() {
-        return Err(ImageError::WebpDecode(WebpDecodeErrors::NoMoreFrames));
-    }
-    Ok(Decoded::frames(frames, frame_delays, width, height))
+    animation::webp(decoder, limits)
 }
 
 pub fn decode_gif(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
-    let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::RGBA);
-    let mut decoder = options.read_info(std::io::Cursor::new(data)).map_err(ImageError::GifDecode)?;
-    let width = decoder.width() as usize;
-    let height = decoder.height() as usize;
-    let frame_pixels = limits.checked_pixel_count(width, height)?;
-    let max_frames = limits.max_frames_of(frame_pixels);
-    let mut frames = Vec::new();
-    let mut frame_delays = Vec::new();
-    let mut canvas = vec![0u8; frame_pixels * IMAGE_RGBA_BYTES_PER_PIXEL];
-
-    while let Some(frame) = decoder.read_next_frame().map_err(ImageError::GifDecode)? {
-        if frames.len() >= max_frames {
-            return Err(ImageError::DimensionsTooLarge { width, height });
-        }
-        let delay = if frame.delay == 0 { 0.1 } else { f64::from(frame.delay) * 0.01 };
-        let restore = (frame.dispose == DisposalMethod::Previous).then(|| canvas.clone());
-        let frame_left = frame.left as usize;
-        let frame_top = frame.top as usize;
-        let frame_width = frame.width as usize;
-        let frame_height = frame.height as usize;
-        for y in 0..frame_height {
-            let dst_y = frame_top + y;
-            if dst_y >= height {
-                continue;
-            }
-            for x in 0..frame_width {
-                let dst_x = frame_left + x;
-                if dst_x >= width {
-                    continue;
-                }
-                let src = (y * frame_width + x) * 4;
-                let dst = (dst_y * width + dst_x) * 4;
-                let rgba = &frame.buffer[src..src + 4];
-                if rgba[3] != 0 {
-                    canvas[dst..dst + 4].copy_from_slice(rgba);
-                }
-            }
-        }
-
-        frames.push(canvas.clone());
-        frame_delays.push(delay);
-
-        match frame.dispose {
-            DisposalMethod::Background => {
-                for y in 0..frame_height {
-                    let dst_y = frame_top + y;
-                    if dst_y >= height {
-                        continue;
-                    }
-                    for x in 0..frame_width {
-                        let dst_x = frame_left + x;
-                        if dst_x >= width {
-                            continue;
-                        }
-                        let dst = (dst_y * width + dst_x) * 4;
-                        canvas[dst..dst + 4].fill(0);
-                    }
-                }
-            }
-            DisposalMethod::Previous => {
-                if let Some(restore) = restore {
-                    canvas = restore;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if frames.is_empty() {
-        return Ok(Decoded::still(canvas, width, height));
-    }
-    Ok(Decoded::frames(frames, frame_delays, width, height))
+    animation::gif(data, limits)
 }
 
 pub fn decode_jpg(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
@@ -491,6 +402,11 @@ pub fn decode_jpg(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
     decoder.decode_headers().map_err(ImageError::JpgDecode)?;
     let (width, height) = decoder.dimensions().ok_or(ImageError::JpgDecode(JpgDecodeErrors::FormatStatic("Failed to decode JPG image dimensions")))?;
     limits.checked_pixel_count(width, height)?;
+    if matches!(decoder.input_colorspace(), Some(ColorSpace::CMYK | ColorSpace::YCCK)) {
+        if let Some(picture) = decode_cmyk_jpg(data, limits)? {
+            return Ok(Decoded::still(picture.srgb8(), picture.width, picture.height));
+        }
+    }
     // The orientation is the one the headers give, as `image_size_by_data` reads it: an APP1 that
     // comes after the first scan is not the picture's EXIF.
     let exif = decoder.exif().cloned();
@@ -507,6 +423,20 @@ pub fn decode_bmp(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
     limits.checked_pixel_count(width, height)?;
     let pixels = decoder.decode().map_err(ImageError::BmpDecode)?;
     Ok(Decoded::still(to_rgba(&pixels, width, height)?, width, height))
+}
+
+/// Lossless backing for a straight RGBA surface with no encoded source,
+/// including a derived raster whose orientation differs from the original.
+pub fn encode_qoi_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ImageError> {
+    use makepad_zune_qoi::makepad_zune_core::{bit_depth::BitDepth, options::EncoderOptions};
+    let (width, height) = (width as usize, height as usize);
+    if checked_pixel_count(width, height)? * 4 != rgba.len() {
+        return Err(ImageError::InvalidPixelAlignment(rgba.len()));
+    }
+    let options = EncoderOptions::new(width, height, ColorSpace::RGBA, BitDepth::Eight);
+    let mut encoded = Vec::new();
+    makepad_zune_qoi::QoiEncoder::new(rgba, options).encode(&mut encoded).map_err(ImageError::QoiEncode)?;
+    Ok(encoded)
 }
 
 pub fn decode_qoi(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
@@ -665,6 +595,7 @@ pub fn image_size_by_data(data: &[u8], image_path: &Path) -> Result<(usize, usiz
             Ok((width, height))
         }
         "ico" => ico::ico_size(data),
+        "avif" => avif::dimensions(data),
         _ => Err(ImageError::UnsupportedFormat),
     }
 }
@@ -761,6 +692,45 @@ mod tests {
         }
     }
 
+    /// A 16-bit PNG keeps every sample through `decode_png_rgba16` (RGB gains an opaque alpha, an
+    /// early eXIf turns it as it turns the 8-bit decode); an 8-bit PNG answers `None`.
+    #[test]
+    fn a_sixteen_bit_png_keeps_its_samples() {
+        use makepad_zune_png::makepad_zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+        let (w, h) = (8usize, 2usize);
+        // Ten-bit steps in sixteen-bit samples: an 8-bit decode folds them into two or three values.
+        let rgb: Vec<u16> = (0..w * h).flat_map(|i| [i as u16 * 64, 1000 + i as u16, 65535 - i as u16]).collect();
+        let bytes: Vec<u8> = rgb.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let mut png = Vec::new();
+        makepad_zune_png::PngEncoder::new(&bytes, EncoderOptions::new(w, h, ColorSpace::RGB, BitDepth::Sixteen)).encode(&mut png).unwrap();
+        let rgba: Vec<u16> = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], u16::MAX]).collect();
+        assert_eq!(decode_png_rgba16(&png, &Limits::DEFAULT).unwrap(), Some((w, h, rgba.clone())));
+        let eight = decode_png(&png, &Limits::DEFAULT).unwrap();
+        assert_eq!((eight.width, eight.height, eight.frames[0].len()), (w, h, w * h * 4), "the 8-bit decode still reads it");
+        let reds: std::collections::BTreeSet<u8> = eight.frames[0].chunks_exact(4).take(w).map(|p| p[0]).collect();
+        assert!(reds.len() < w, "and folds the ten-bit steps: {reds:?}");
+
+        let turned = decode_png_rgba16(&exif::tests::with_exif(&png, 6, false), &Limits::DEFAULT).unwrap().unwrap();
+        assert_eq!((turned.0, turned.1), (h, w), "an early eXIf turns the samples");
+        assert_eq!(turned.2[(h - 1) * 4..h * 4], rgba[..4], "a quarter turn clockwise moves the first pixel to the end of the first row");
+
+        let oriented = exif::tests::with_exif(&png, 6, false);
+        let frame = decode_bounded_frame(&oriented, 4, &Limits { max_decoded_bytes: 32, ..Limits::WEB }, true).unwrap();
+        assert_eq!(frame.intrinsic, (2, 8));
+        assert_eq!((frame.image.width, frame.image.height), (1, 4));
+        // The first sample averages the top-left two by two group without dropping low bits.
+        let Some(SourceSamples::Rgba16(values)) = frame.samples else { panic!("missing sixteen-bit samples") };
+        assert_eq!(&values[..4], &[288, 1005, 65531, 65535]);
+        assert_eq!(decode_bounded(&oriented, 4, &Limits::WEB).unwrap().frames, frame.image.frames);
+
+        let few_bytes = Limits { max_decoded_bytes: w * h * 8 - 1, ..Limits::DEFAULT };
+        assert!(matches!(decode_png_rgba16(&png, &few_bytes), Err(ImageError::DimensionsTooLarge { .. })), "a byte limit one short refuses it");
+        let mut plain = Vec::new();
+        makepad_zune_png::PngEncoder::new(&vec![7u8; w * h * 4], EncoderOptions::new(w, h, ColorSpace::RGBA, BitDepth::Eight)).encode(&mut plain).unwrap();
+        assert_eq!(decode_png_rgba16(&plain, &Limits::DEFAULT).unwrap(), None, "an 8-bit PNG has no 16-bit samples");
+        assert_eq!(decode_png_rgba16(b"not a picture", &Limits::DEFAULT).unwrap(), None);
+    }
+
     #[test]
     fn decode_with_tighter_limits_refuses_what_decode_accepts() {
         use makepad_zune_png::makepad_zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
@@ -781,3 +751,6 @@ mod tests {
         assert!(matches!(decode_rgba(b"not a picture"), Err(ImageError::UnsupportedFormat)));
     }
 }
+
+#[cfg(test)]
+mod stream_tests;

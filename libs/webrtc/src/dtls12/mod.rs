@@ -2,11 +2,13 @@
 //! are UDP payloads, and timer deadlines are in the caller's milliseconds.
 
 pub mod auth;
+#[cfg(target_os = "linux")]
+pub mod camera;
 mod flight;
 mod handshake;
 mod record;
 
-pub use self::auth::{format_sdp_fingerprint, parse_sdp_fingerprint, verify_fingerprint_sha256};
+pub use self::auth::{format_sdp_fingerprint, parse_sdp_fingerprint, Fingerprints};
 
 use self::{
     flight::{Flight, Message},
@@ -116,6 +118,10 @@ macro_rules! endpoint {
             pub fn srtp_keys(&self) -> Option<SrtpKeys> {
                 self.0.srtp_keys.clone()
             }
+            /// The peer's certificate (DER), once it matched the fingerprint.
+            pub fn peer_certificate(&self) -> Option<&[u8]> {
+                self.0.peer_certificate.as_deref()
+            }
             pub fn dropped(&self) -> u64 {
                 self.0.dropped
             }
@@ -152,13 +158,13 @@ impl DtlsServer {
     }
 
     /// Starts a DTLS 1.2 server requiring mutual client certificate authentication pinned to
-    /// `remote_fingerprint` (SHA-256 of the peer's DER leaf certificate from SDP `a=fingerprint`).
+    /// `remote` (SHA-256 of the DER leaf certificates the peer may show, from SDP `a=fingerprint`).
     pub fn with_remote_fingerprint(
         identity: &ServerIdentity,
-        remote_fingerprint: [u8; 32],
-        now_ms: u64,
+        remote: impl Into<Fingerprints>,
+        _now_ms: u64,
     ) -> io::Result<Self> {
-        Self::with_mutual_auth_and_cookie(identity, Some(remote_fingerprint), None, now_ms)
+        Self::start(identity, Some(remote.into()), None)
     }
 
     /// Starts a DTLS 1.2 server with optional mutual client fingerprint pinning and optional
@@ -169,6 +175,10 @@ impl DtlsServer {
         cookie: Option<Vec<u8>>,
         _now_ms: u64,
     ) -> io::Result<Self> {
+        Self::start(identity, remote_fingerprint.map(Into::into), cookie)
+    }
+
+    fn start(identity: &ServerIdentity, remote_pin: Option<Fingerprints>, cookie: Option<Vec<u8>>) -> io::Result<Self> {
         if identity.cert_der.is_empty() || identity.cert_der.len() > hs::MAX_MESSAGE - 6 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DTLS certificate length"));
         }
@@ -180,7 +190,7 @@ impl DtlsServer {
         let identity = ServerIdentity { key: identity.key, cert_der: identity.cert_der.clone() };
         Ok(Self(Session::new(Role::Server {
             identity: Some(identity),
-            remote_pin: remote_fingerprint,
+            remote_pin,
             cookie,
             hvr_sent: false,
             client_signer: None,
@@ -191,7 +201,7 @@ impl DtlsServer {
     /// Pins the expected remote client SHA-256 certificate fingerprint before the handshake starts.
     pub fn pin_remote_fingerprint(&mut self, fingerprint: [u8; 32]) {
         if let Role::Server { remote_pin, .. } = &mut self.0.role {
-            *remote_pin = Some(fingerprint);
+            *remote_pin = Some(fingerprint.into());
         }
     }
 }
@@ -199,7 +209,7 @@ impl DtlsServer {
 impl Client {
     /// Starts a handshake with the SHA-256 fingerprint supplied by the invite.
     pub fn new(fingerprint: [u8; 32], now_ms: u64) -> io::Result<Self> {
-        Self::start(fingerprint, None, now_ms, |_| {})
+        Self::start(fingerprint.into(), None, now_ms, |_| {})
     }
 
     /// Starts a handshake offering SRTP_AES128_CM_HMAC_SHA1_80 with an empty MKI.
@@ -211,7 +221,7 @@ impl Client {
     /// (answering server `CertificateRequest` with `Certificate` + `CertificateVerify`),
     /// optionally negotiating DTLS-SRTP (`use_srtp`).
     pub fn with_identity(
-        fingerprint: [u8; 32],
+        remote: impl Into<Fingerprints>,
         identity: &ServerIdentity,
         srtp: bool,
         now_ms: u64,
@@ -220,7 +230,7 @@ impl Client {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DTLS certificate length"));
         }
         let cloned = ServerIdentity { key: identity.key, cert_der: identity.cert_der.clone() };
-        let mut client = Self::start(fingerprint, Some(cloned), now_ms, |hello| {
+        let mut client = Self::start(remote.into(), Some(cloned), now_ms, |hello| {
             if srtp {
                 hs::offer_srtp(hello, hs::SRTP_SELECTION);
             }
@@ -230,13 +240,13 @@ impl Client {
     }
 
     fn offer_srtp(pin: [u8; 32], now: u64, profiles_and_mki: &[u8]) -> io::Result<Self> {
-        let mut client = Self::start(pin, None, now, |hello| hs::offer_srtp(hello, profiles_and_mki))?;
+        let mut client = Self::start(pin.into(), None, now, |hello| hs::offer_srtp(hello, profiles_and_mki))?;
         client.0.srtp = true;
         Ok(client)
     }
 
     fn start(
-        pin: [u8; 32],
+        pin: Fingerprints,
         identity: Option<ServerIdentity>,
         now: u64,
         prepare: impl FnOnce(&mut Vec<u8>),
@@ -248,11 +258,11 @@ impl Client {
 
     #[cfg(test)]
     fn with_random(pin: [u8; 32], now: u64, random: [u8; 32], prepare: impl FnOnce(&mut Vec<u8>)) -> io::Result<Self> {
-        Self::with_random_identity(pin, None, now, random, prepare)
+        Self::with_random_identity(pin.into(), None, now, random, prepare)
     }
 
     fn with_random_identity(
-        pin: [u8; 32],
+        pin: Fingerprints,
         identity: Option<ServerIdentity>,
         now: u64,
         random: [u8; 32],
@@ -278,21 +288,21 @@ impl Client {
 
     #[cfg(test)]
     fn padded(pin: [u8; 32], now: u64) -> io::Result<Self> {
-        Self::start(pin, None, now, |body| hs::pad_client_hello(body, 1413))
+        Self::start(pin.into(), None, now, |body| hs::pad_client_hello(body, 1413))
     }
 }
 
 enum Role {
     Server {
         identity: Option<ServerIdentity>,
-        remote_pin: Option<[u8; 32]>,
+        remote_pin: Option<Fingerprints>,
         cookie: Option<Vec<u8>>,
         hvr_sent: bool,
         client_signer: Option<[u8; 65]>,
         client_cert_verified: bool,
     },
     Client {
-        pin: [u8; 32],
+        pin: Fingerprints,
         identity: Option<ServerIdentity>,
         signer: Option<[u8; 65]>,
         peer_key: Option<[u8; 65]>,
@@ -311,6 +321,7 @@ struct Session {
     // On the client this starts as the offer and becomes the negotiated result at ServerHello.
     srtp: bool,
     srtp_keys: Option<SrtpKeys>,
+    peer_certificate: Option<Vec<u8>>,
     ephemeral: Option<Secret<X963_KEY_LEN>>,
     master: Option<Secret<48>>,
     transcript: Vec<u8>,
@@ -342,6 +353,7 @@ impl Session {
             ems: true,
             srtp: false,
             srtp_keys: None,
+            peer_certificate: None,
             ephemeral: None,
             master: None,
             transcript: Vec::new(),
@@ -594,12 +606,12 @@ impl Session {
                     let Role::Server { remote_pin, client_signer, .. } = &mut self.role else {
                         return Err(UNEXPECTED);
                     };
-                    let pin = remote_pin.ok_or(UNEXPECTED)?;
-                    if !auth::verify_fingerprint_sha256(der, &pin) {
+                    if !remote_pin.as_ref().ok_or(UNEXPECTED)?.accept(der) {
                         self.terminate(DtlsClose::BadPin, Some([2, 42]));
                         return Ok(());
                     }
                     *client_signer = Some(tls::x509::leaf_point_and_fleet_identity(der).ok_or(hs::MALFORMED)?.0);
+                    self.peer_certificate = Some(der.to_vec());
                     Ok(())
                 }
                 (false, 1, hs::CLIENT_KEY_EXCHANGE) | (true, 2, hs::CLIENT_KEY_EXCHANGE) => {
@@ -634,14 +646,17 @@ impl Session {
             match (cert_req, rel, kind) {
                 (_, 1, hs::CERTIFICATE) => {
                     let der = hs::leaf(body)?;
-                    let Role::Client { pin, signer, .. } = &mut self.role else {
+                    let Role::Client { pin, signer, identity, .. } = &mut self.role else {
                         return Err(UNEXPECTED);
                     };
-                    if !auth::verify_fingerprint_sha256(der, pin) {
-                        self.terminate(DtlsClose::BadPin, None);
+                    if !pin.accept(der) {
+                        // RFC 8122 section 5: a peer that knows us by signalling hears why.
+                        let alert = identity.is_some().then_some([2, 42]);
+                        self.terminate(DtlsClose::BadPin, alert);
                         return Ok(());
                     }
                     *signer = Some(tls::x509::leaf_point_and_fleet_identity(der).ok_or(hs::MALFORMED)?.0);
+                    self.peer_certificate = Some(der.to_vec());
                     Ok(())
                 }
                 (_, 2, hs::SERVER_KEY_EXCHANGE) => {

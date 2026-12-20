@@ -22,9 +22,10 @@ pub const REPORT_EVERY: f64 = 1.0;
 pub const DEFAULT_BITRATE: u64 = 4_000_000;
 /// The packets of each video slot kept, as sent, for the browser's NACKs.
 pub const VIDEO_RTX_CACHE: usize = 512;
-/// The packets of each video slot that wait to be sent: a picture or two. A picture that does
-/// not fit drops what waits; pictures then start again at the next keyframe.
-pub const VIDEO_SEND_QUEUE: usize = 256;
+/// Keep at most half a second at the configured video rate, or one large keyframe.
+fn queue_budget(bitrate: u64) -> usize {
+    usize::try_from(bitrate / 16).unwrap_or(usize::MAX).max(rtp::H264_MTU)
+}
 /// The retransmissions a video slot answers NACKs with in one [`VIDEO_RTX_WINDOW`], so a
 /// browser cannot make us send more than it lost.
 pub const VIDEO_RTX_PER_WINDOW: u32 = 32;
@@ -314,6 +315,7 @@ struct Video {
     sender: VideoSender,
     /// Protected packets to send, with their payload octets.
     queue: VecDeque<(Vec<u8>, u32)>,
+    queued_bytes: usize,
     retransmit: VecDeque<Vec<u8>>,
     /// Pictures were dropped: nothing but a keyframe is taken until one comes.
     wait_key: bool,
@@ -342,6 +344,7 @@ impl Video {
 
     fn stop_sending(&mut self) {
         self.queue.clear();
+        self.queued_bytes = 0;
         self.retransmit.clear();
         self.wait_key = false;
         self.key_wanted = false;
@@ -541,6 +544,7 @@ impl MediaLeg {
                 last_arrival: None,
                 max_bitrate: self.max_bitrate,
                 queue: VecDeque::new(),
+                queued_bytes: 0,
                 retransmit: VecDeque::new(),
                 wait_key: false,
                 key_wanted: false,
@@ -608,7 +612,7 @@ impl MediaLeg {
     /// Queue one H.264 picture of `slot` (Annex-B, start codes of three or four bytes) with its
     /// 90 kHz RTP timestamp. False when it is not taken: the slot is not open to send, the
     /// access unit holds no NAL unit, or the link is behind. Behind means the picture does not
-    /// fit in [`VIDEO_SEND_QUEUE`] with what still waits: what waits is dropped, and so is every
+    /// fit the send budget with what still waits: what waits is dropped, and so is every
     /// picture until a keyframe is given (a keyframe is always taken, whatever its size); the
     /// owner hears [`MediaEvent::KeyframeRequested`] to make one.
     pub fn send_video(&mut self, slot: VideoSlot, timestamp: u32, au: &[u8]) -> bool {
@@ -624,7 +628,12 @@ impl MediaLeg {
         if packets.is_empty() {
             return false;
         }
-        if video.queue.len() + packets.len() > VIDEO_SEND_QUEUE {
+        let size: usize = packets.iter().map(|p| p.len() + 10).sum();
+        if video.queued_bytes.saturating_add(size) > queue_budget(video.max_bitrate) {
+            if video.queued_bytes != 0 || !keyframe {
+                eprintln!("RTC video queue pressure: {} bytes waiting, {} offered", video.queued_bytes, size);
+            }
+            video.queued_bytes = 0;
             video.stats.send_dropped += video.queue.len() as u64;
             video.queue.clear();
             if !keyframe {
@@ -640,6 +649,7 @@ impl MediaLeg {
             let Ok(packet) = self.outbound.protect_rtp(plain) else { return false };
             video.sender.seq = video.sender.seq.wrapping_add(1);
             let header = rtp::parse(plain).map_or(plain.len(), |header| header.payload.0);
+            video.queued_bytes += packet.len();
             video.queue.push_back((packet, (plain.len() - header) as u32));
         }
         video.last_sent = Some((timestamp, self.now));
@@ -715,7 +725,7 @@ impl MediaLeg {
             }
             for one in &feedback {
                 match one {
-                    InboundFeedback::Keyframe { media_ssrc } if *media_ssrc == ours => {
+                    InboundFeedback::Keyframe { media_ssrc, .. } if *media_ssrc == ours => {
                         if video.key_event(now) {
                             events.push(MediaEvent::KeyframeRequested { slot });
                         }
@@ -951,6 +961,7 @@ impl MediaLeg {
             let packet = if let Some(packet) = video.retransmit.pop_front() {
                 packet
             } else if let Some((packet, octets)) = video.queue.pop_front() {
+                video.queued_bytes -= packet.len();
                 video.sender.packets = video.sender.packets.wrapping_add(1);
                 video.sender.octets = video.sender.octets.wrapping_add(octets);
                 video.sender.remember(&packet);
@@ -1368,7 +1379,7 @@ mod tests {
         assert_eq!(events, [MediaEvent::KeyframeRequested { slot: VideoSlot::Share }], "the owner is asked for a keyframe");
         let huge_key = picture(&[(7, 10), (8, 4), (5, 400_000)], 8, 4);
         assert!(leg.send_video(VideoSlot::Share, 5, &huge_key), "a keyframe is taken whatever its size");
-        assert!(leg.video[1].as_ref().unwrap().queue.len() > VIDEO_SEND_QUEUE && leg.next_wake(now) == 0.0);
+        assert!(leg.video[1].as_ref().unwrap().queued_bytes > queue_budget(DEFAULT_BITRATE) && leg.next_wake(now) == 0.0);
         while leg.transmit().is_some() {}
         assert!(leg.send_video(VideoSlot::Share, 6, &ours_delta), "and starts the pictures again");
         while leg.transmit().is_some() {}

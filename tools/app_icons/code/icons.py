@@ -3,13 +3,13 @@
 
 The mark is a terminal prompt: an ion-cyan chevron and a signal-magenta
 block cursor on a deep ink screen with faint scanlines, the app's own
-palette (apps/code/src/ui/theme.rs). This script writes:
+palette (apps/apps/code/src/ui/theme.rs). This script writes:
 
-  apps/code/resources/icon.svg                  1024 master (render.sh -> icon_1024.png)
+  apps/apps/code/resources/icon.svg             1024 master (render.sh -> icon_1024.png)
   widgets/themes/<style>/icons/code.svg         the seven desktop-style variants
 
 Run from the repository root: python3 tools/app_icons/code/icons.py
-Then: sh tools/app_icons/render.sh apps/code/resources/icon.svg and copy
+Then: sh tools/app_icons/render.sh apps/apps/code/resources/icon.svg and copy
 icon_1024.png to code-icon.png (the bundle icon). Original
 artwork made for this project.
 """
@@ -180,12 +180,14 @@ STYLES = {
 }
 
 if __name__ == "__main__":
+    if not os.path.isfile("apps/apps/code/Cargo.toml"):
+        raise SystemExit("Code's icon requires the makepad/apps checkout at apps/apps")
     for style, make in STYLES.items():
         path = f"widgets/themes/{style}/icons/code.svg"
         with open(path, "w") as f:
             f.write(make())
         print(path)
-    os.makedirs("apps/code/resources", exist_ok=True)
-    with open("apps/code/resources/icon.svg", "w") as f:
+    os.makedirs("apps/apps/code/resources", exist_ok=True)
+    with open("apps/apps/code/resources/icon.svg", "w") as f:
         f.write(master())
-    print("apps/code/resources/icon.svg")
+    print("apps/apps/code/resources/icon.svg")

@@ -2,7 +2,8 @@
 //! accelerated tool runs and the surfaces.
 
 use makepad_agent_vm_proto::{
-    encode_frame, AccelEventKind, Message, MAX_DATA_CHUNK, STREAM_ACCEL_BASE, STREAM_PROXY_BASE,
+    encode_frame, AccelEventKind, Message, MAX_DATA_CHUNK, STREAM_ACCEL_BASE, STREAM_EXEC_BASE,
+    STREAM_PROXY_BASE,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -240,7 +241,7 @@ impl StreamTableInner {
         if self.closed {
             return None;
         }
-        let (base, end) = if accel { (STREAM_ACCEL_BASE, u32::MAX) } else { (STREAM_PROXY_BASE, STREAM_ACCEL_BASE) };
+        let (base, end) = if accel { (STREAM_ACCEL_BASE, STREAM_EXEC_BASE) } else { (STREAM_PROXY_BASE, STREAM_ACCEL_BASE) };
         loop {
             let next = if accel { &mut self.next_accel_id } else { &mut self.next_id };
             let id = (*next).clamp(base, end - 1);

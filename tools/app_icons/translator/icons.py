@@ -33,7 +33,7 @@ WHITE = "#ffffff"
 KAPPA = 0.5522847498307936
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 ROOT = Path(__file__).resolve().parents[3]
-RESOURCES = ROOT / "apps/translator/resources"
+RESOURCES = ROOT / "apps/apps/translator/resources"
 ARTWORK = Path(__file__).resolve().parent
 
 
@@ -594,6 +594,8 @@ def main():
             print(path)
         return
 
+    if not (RESOURCES.parent / "Cargo.toml").is_file():
+        parser.error("Translator's icons require the makepad/apps checkout at apps/apps")
     master = (MASTER_TILE, *MARK) if DESIGN == "current" else SELECTED.artwork
     write(RESOURCES / "icon.svg", svg(master, 1024))
     for size in (32, 64, 128, 1024):

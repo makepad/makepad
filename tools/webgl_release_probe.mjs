@@ -836,6 +836,7 @@ async function run() {
     try {
         child = spawn(CHROME, [
             '--headless=new',
+            '--mute-audio',
             '--use-gl=angle',
             '--use-angle=swiftshader',
             '--enable-unsafe-swiftshader',

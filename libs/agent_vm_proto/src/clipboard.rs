@@ -6,7 +6,7 @@
 //! generation u64 | content_hash u64 | origin_nonce u64 | payload_len u32 | payload
 //! ```
 //!
-//! Byte-for-byte identical to `os/makepad_os/wm/src/clipboard_vsock.rs`. Untrusted peers are
+//! Byte-for-byte identical to `os/wm/src/clipboard_vsock.rs`. Untrusted peers are
 //! strictly bounded at [`CLIP_MAX_FRAME_BYTES`] (16 MiB payload + 4 KiB header slack) with
 //! immediate header rejection before buffering oversized frames.
 #![forbid(unsafe_code)]

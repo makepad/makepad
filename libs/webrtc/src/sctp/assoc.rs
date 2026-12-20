@@ -1,9 +1,13 @@
 use super::chunk::*;
 use super::dcep::PPID_DCEP;
-use super::pr_sctp::{ForwardTsn, SendPolicy};
+use super::pr_sctp::{
+    ForwardTsn, SendPolicy, RECONFIG_RESULT_DENIED, RECONFIG_RESULT_IN_PROGRESS,
+    RECONFIG_RESULT_SUCCESS_PERFORMED,
+};
+use super::reconfig::Reconfig;
 use makepad_network::{p2p::seal::hmac_sha256_parts, tls::constant_time_eq};
 
-use super::{SctpEvent, SctpRichEvent, SendError};
+use super::{SctpEvent, SctpRichEvent, SendError, MAX_MESSAGE};
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const RECEIVE_WINDOW: usize = 1 << 20;
@@ -18,6 +22,7 @@ pub(super) struct Cookie {
     pub peer_window: u32,
     pub outbound: u16,
     pub peer_outbound: u16,
+    pub reconfig: bool,
     pub local_port: u16,
     pub peer_port: u16,
     pub created: u64,
@@ -25,7 +30,7 @@ pub(super) struct Cookie {
 
 impl Cookie {
     pub fn encode(self, key: &[u8; 32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(68);
+        let mut out = Vec::with_capacity(72);
         for word in [self.local_tag, self.peer_tag, self.local_tsn, self.peer_tsn, self.peer_window] {
             out.extend_from_slice(&word.to_be_bytes());
         }
@@ -33,12 +38,13 @@ impl Cookie {
             out.extend_from_slice(&half.to_be_bytes());
         }
         out.extend_from_slice(&self.created.to_be_bytes());
+        out.extend_from_slice(&u32::from(self.reconfig).to_be_bytes());
         out.extend_from_slice(&hmac_sha256_parts(key, &[&out]));
         out
     }
 
     pub fn verify(wire: &[u8], key: &[u8; 32], now: u64) -> Option<Self> {
-        if wire.len() != 68 || !constant_time_eq(&wire[36..], &hmac_sha256_parts(key, &[&wire[..36]])) {
+        if wire.len() != 72 || !constant_time_eq(&wire[40..], &hmac_sha256_parts(key, &[&wire[..40]])) {
             return None;
         }
         let created = u64::from_be_bytes(wire[28..36].try_into().ok()?);
@@ -49,13 +55,15 @@ impl Cookie {
             local_tag: u32_at(wire, 0), peer_tag: u32_at(wire, 4), local_tsn: u32_at(wire, 8),
             peer_tsn: u32_at(wire, 12), peer_window: u32_at(wire, 16), outbound: u16_at(wire, 20),
             peer_outbound: u16_at(wire, 22), local_port: u16_at(wire, 24), peer_port: u16_at(wire, 26),
-            created,
+            created, reconfig: u32_at(wire, 36) != 0,
         })
     }
 }
 
-pub(super) const MAX_MESSAGE: usize = 65_536;
 pub(super) const SEND_BUFFER: usize = 1 << 20;
+/// What a priority stream may queue beyond [`SEND_BUFFER`]: a full buffer of ordinary
+/// messages never refuses it.
+pub(super) const PRIORITY_RESERVE: usize = 256 * 1024;
 const SACK_DELAY_MS: u64 = 200;
 const SACK_ENTRIES: usize = (PATH_MTU - 28) / 4;
 
@@ -63,6 +71,7 @@ pub(super) struct Association {
     pub cookie: Cookie,
     pub rx: Receiver,
     pub tx: Sender,
+    pub reconfig: Reconfig,
     pub heartbeat_due: u64,
     pub heartbeat_sent: Option<u64>,
     pub shutdown: bool,
@@ -77,8 +86,9 @@ impl Association {
 
     pub fn new_with_ext(cookie: Cookie, now: u64, webrtc_ext: bool) -> Self {
         Self {
-            rx: Receiver::new(cookie.peer_tsn, webrtc_ext),
+            rx: Receiver::new(cookie, webrtc_ext),
             tx: Sender::new(cookie),
+            reconfig: Reconfig::new(cookie),
             cookie,
             heartbeat_due: now.saturating_add(HEARTBEAT_MS),
             heartbeat_sent: None,
@@ -150,14 +160,22 @@ struct Stream {
     ready: BTreeMap<u16, Option<Delivered>>,
 }
 
+struct DeferredReset {
+    target: u64,
+    streams: Vec<u16>,
+    queued: Vec<(Span, Option<Delivered>)>,
+}
+
 pub(super) struct Receiver {
     pub cum: u64,
+    pub inbound: u16,
     pub webrtc_ext: bool,
     gaps: BTreeMap<u64, u64>, // maximal inclusive TSN ranges above cum
     gap_chunks: usize,
     spans: BTreeMap<u64, Span>,
     parts: BTreeMap<u64, Vec<u8>>,
     streams: BTreeMap<u16, Stream>,
+    deferred: Option<DeferredReset>,
     held: usize,
     duplicates: Vec<u8>,
     last_window: usize,
@@ -167,11 +185,11 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
-    fn new(tsn: u32, webrtc_ext: bool) -> Self {
+    fn new(cookie: Cookie, webrtc_ext: bool) -> Self {
         Self {
-            cum: u64::from(tsn.wrapping_sub(1)), webrtc_ext,
+            cum: u64::from(cookie.peer_tsn.wrapping_sub(1)), inbound: cookie.peer_outbound, webrtc_ext,
             gaps: BTreeMap::new(), gap_chunks: 0, spans: BTreeMap::new(),
-            parts: BTreeMap::new(), streams: BTreeMap::new(), held: 0,
+            parts: BTreeMap::new(), streams: BTreeMap::new(), deferred: None, held: 0,
             duplicates: Vec::new(), last_window: RECEIVE_WINDOW,
             sack_at: None, packets_since_sack: 0, first: true,
         }
@@ -308,7 +326,7 @@ impl Receiver {
             }
         }
         let allow_dcep = self.webrtc_ext && span.ppid == PPID_DCEP;
-        let valid = span.stream != u16::MAX && (allow_dcep || matches!(span.ppid, 51 | 53 | 56 | 57));
+        let valid = span.stream < self.inbound && (allow_dcep || matches!(span.ppid, 51 | 53 | 56 | 57));
         let event = if valid {
             if matches!(span.ppid, 56 | 57) {
                 self.held = self.held.saturating_sub(bytes.len().saturating_sub(1));
@@ -336,11 +354,21 @@ impl Receiver {
             self.held = self.held.saturating_sub(bytes.len().saturating_sub(1));
             None
         };
+        if let Some(reset) = &mut self.deferred {
+            if start > reset.target && (reset.streams.is_empty() || reset.streams.binary_search(&span.stream).is_ok()) {
+                reset.queued.push((span, event));
+                return Ok(());
+            }
+        }
+        self.deliver(span, event, events, rich)
+    }
+
+    fn deliver(&mut self, span: Span, event: Option<Delivered>, events: &mut VecDeque<SctpEvent>, rich: &mut VecDeque<SctpRichEvent>) -> Result<(), ()> {
         let push_delivery = |del: Delivered, ev: &mut VecDeque<SctpEvent>, rv: &mut VecDeque<SctpRichEvent>| match del {
             Delivered::Legacy(e) => ev.push_back(e),
             Delivered::Rich(e) => rv.push_back(e),
         };
-        if span.stream == u16::MAX || span.unordered {
+        if span.stream >= self.inbound || span.unordered {
             if let Some(e) = event {
                 push_delivery(e, events, rich);
             } else {
@@ -406,8 +434,46 @@ impl Receiver {
         self.sack_at = Some(0);
     }
 
-    pub fn reset_stream(&mut self, stream: u16) {
-        self.streams.remove(&stream);
+    pub fn request_reset(&mut self, last_tsn: u32, mut streams: Vec<u16>, rich: &mut VecDeque<SctpRichEvent>) -> u32 {
+        streams.sort_unstable();
+        streams.dedup();
+        if streams.last().is_some_and(|&s| s >= self.inbound) {
+            return RECONFIG_RESULT_DENIED;
+        }
+        if let Some(target) = forward(self.cum, last_tsn).filter(|&n| n > self.cum) {
+            self.deferred = Some(DeferredReset { target, streams, queued: Vec::new() });
+            return RECONFIG_RESULT_IN_PROGRESS;
+        }
+        self.reset_streams(streams, rich);
+        RECONFIG_RESULT_SUCCESS_PERFORMED
+    }
+
+    pub fn finish_deferred_reset(&mut self, events: &mut VecDeque<SctpEvent>, rich: &mut VecDeque<SctpRichEvent>) -> Result<bool, ()> {
+        let Some(reset) = self.deferred.take_if(|r| self.cum >= r.target) else { return Ok(false) };
+        self.reset_streams(reset.streams, rich);
+        for (span, event) in reset.queued {
+            self.deliver(span, event, events, rich)?;
+        }
+        Ok(true)
+    }
+
+    fn reset_streams(&mut self, mut streams: Vec<u16>, rich: &mut VecDeque<SctpRichEvent>) {
+        if streams.is_empty() {
+            streams.extend(self.streams.keys().copied());
+        }
+        for stream in streams {
+            if let Some(state) = self.streams.remove(&stream) {
+                for event in state.ready.into_values() {
+                    let size = match event {
+                        Some(Delivered::Legacy(SctpEvent::Message { bytes, .. }))
+                        | Some(Delivered::Rich(SctpRichEvent::Message { bytes, .. } | SctpRichEvent::Dcep { bytes, .. })) => bytes.len().max(1),
+                        _ => 1,
+                    };
+                    self.consume(size);
+                }
+            }
+            rich.push_back(SctpRichEvent::StreamReset { stream });
+        }
     }
 
     pub fn end_packet(&mut self, now: u64) {
@@ -478,10 +544,16 @@ impl Outbound {
 }
 
 pub(super) struct Sender {
+    pub outbound: u16,
     pending: VecDeque<Outbound>,
+    /// The chunks of the priority streams' messages: sent ahead of `pending` at its next
+    /// message boundary, so one message's fragments always take consecutive TSNs.
+    priority: VecDeque<Outbound>,
     flight: VecDeque<Outbound>, // one entry per TSN, including gap acknowledgements
     sequences: BTreeMap<u16, u16>,
     pub stream_buffered: BTreeMap<u16, usize>,
+    /// The part of `stream_buffered` that was never transmitted.
+    stream_unsent: BTreeMap<u16, usize>,
     pub pending_forward_tsn: Option<ForwardTsn>,
     pub buffered: usize,
     cum: u64,
@@ -508,8 +580,9 @@ pub(super) struct Sender {
 impl Sender {
     fn new(c: Cookie) -> Self {
         Self {
-            pending: VecDeque::new(), flight: VecDeque::new(),
-            sequences: BTreeMap::new(), stream_buffered: BTreeMap::new(),
+            outbound: c.outbound,
+            pending: VecDeque::new(), priority: VecDeque::new(), flight: VecDeque::new(),
+            sequences: BTreeMap::new(), stream_buffered: BTreeMap::new(), stream_unsent: BTreeMap::new(),
             pending_forward_tsn: None, buffered: 0,
             cum: u64::from(c.local_tsn.wrapping_sub(1)), window: c.peer_window as usize,
             flight_wire: 0, flight_data: 0, retry_from: None,
@@ -520,30 +593,24 @@ impl Sender {
         }
     }
 
-    pub fn enqueue(&mut self, stream: u16, outbound: u16, binary: bool, input: &[u8]) -> Result<(), SendError> {
-        let ppid = match (binary, input.is_empty()) {
-            (true, false) => 53, (false, false) => 51, (true, true) => 57, (false, true) => 56,
-        };
-        self.enqueue_with_policy(stream, outbound, ppid, input, SendPolicy::RELIABLE_ORDERED, 0)
-    }
-
     pub fn enqueue_with_policy(
         &mut self,
         stream: u16,
-        outbound: u16,
         ppid: u32,
         input: &[u8],
         policy: SendPolicy,
         now: u64,
+        priority: bool,
     ) -> Result<(), SendError> {
-        if stream >= outbound || input.len() > MAX_MESSAGE {
+        if stream >= self.outbound || input.len() > MAX_MESSAGE {
             return Err(SendError::Invalid);
         }
         let bytes = if input.is_empty() && matches!(ppid, 56 | 57) { &[0u8][..] } else { input };
         if bytes.is_empty() {
             return Err(SendError::Invalid);
         }
-        if SEND_BUFFER - self.buffered < bytes.len() {
+        let limit = if priority { SEND_BUFFER + PRIORITY_RESERVE } else { SEND_BUFFER };
+        if limit.saturating_sub(self.buffered) < bytes.len() {
             return Err(SendError::Full);
         }
         let ssn = if policy.unordered {
@@ -555,9 +622,10 @@ impl Sender {
             cur
         };
         let u_bit = if policy.unordered { 4u8 } else { 0u8 };
+        let queue = if priority { &mut self.priority } else { &mut self.pending };
         for (i, part) in bytes.chunks(DATA_PAYLOAD).enumerate() {
             let flags = u_bit | (2 * u8::from(i == 0)) | u8::from((i + 1) * DATA_PAYLOAD >= bytes.len());
-            self.pending.push_back(Outbound {
+            queue.push_back(Outbound {
                 flags, stream, ssn, ppid, bytes: part.to_vec(), policy, created_at: now,
                 retransmits: 0, abandoned: false, gap_acked: false, sent_at: 0,
                 retransmitted: false, misses: 0, fast_done: false, in_flight: false, needs_retry: false,
@@ -565,11 +633,27 @@ impl Sender {
         }
         self.buffered += bytes.len();
         *self.stream_buffered.entry(stream).or_default() += bytes.len();
+        *self.stream_unsent.entry(stream).or_default() += bytes.len();
         Ok(())
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.priority.is_empty()
+    }
+
+    /// The queue the next new chunk comes from: the ordinary one while a message of it is part
+    /// sent, else the priority one while it holds anything.
+    fn next_queue(&mut self) -> &mut VecDeque<Outbound> {
+        let mid_message = self.pending.front().is_some_and(|o| o.flags & 2 == 0);
+        if mid_message || self.priority.is_empty() { &mut self.pending } else { &mut self.priority }
     }
 
     pub fn buffered_for_stream(&self, stream: u16) -> usize {
         self.stream_buffered.get(&stream).copied().unwrap_or(0)
+    }
+
+    pub fn unsent_for_stream(&self, stream: u16) -> usize {
+        self.stream_unsent.get(&stream).copied().unwrap_or(0)
     }
 
     pub fn last_assigned_tsn(&self) -> u32 {
@@ -698,7 +782,7 @@ impl Sender {
         if let Some(ftsn) = self.pending_forward_tsn.take() {
             return Some(packet(c.local_port, c.peer_port, c.peer_tag, &[Chunk::ForwardTsn(&ftsn.encode())]));
         }
-        if self.flight.is_empty() && !self.pending.is_empty() {
+        if self.flight.is_empty() && self.has_pending() {
             if let Some(last) = self.last_data {
                 let idle_rtos = now.saturating_sub(last) / self.rto;
                 if idle_rtos > 0 {
@@ -744,7 +828,7 @@ impl Sender {
             self.last_data = Some(now);
             return Some(Self::wire(c, tsn, out));
         }
-        if self.flight_wire >= self.cwnd || self.pending.is_empty() {
+        if self.flight_wire >= self.cwnd || !self.has_pending() {
             return None;
         }
         let available = self.window.saturating_sub(self.flight_data);
@@ -756,7 +840,8 @@ impl Sender {
                 return None;
             }
         }
-        let mut out = self.pending.pop_front()?;
+        let queue = self.next_queue();
+        let mut out = queue.pop_front()?;
         if available > 0 && out.bytes.len() > available {
             // Keep the SSN and B/E boundaries when the remaining window is
             // smaller than the next unsent fragment.
@@ -764,8 +849,12 @@ impl Sender {
             let mut rest = out.clone();
             rest.bytes = tail;
             rest.flags &= !2;
-            self.pending.push_front(rest);
+            queue.push_front(rest);
             out.flags &= !1;
+        }
+        if let Some(unsent) = self.stream_unsent.get_mut(&out.stream) {
+            *unsent -= out.bytes.len();
+            if *unsent == 0 { self.stream_unsent.remove(&out.stream); }
         }
         let tsn = self.highest() + 1;
         self.flight_wire += out.wire_size();
@@ -923,7 +1012,7 @@ impl Sender {
             self.errors = 0;
             self.timeout_packet_sent = false;
         }
-        if self.flight.is_empty() && (self.window > 0 || self.pending.is_empty()) {
+        if self.flight.is_empty() && (self.window > 0 || !self.has_pending()) {
             self.t3 = None;
             self.partial_acked = 0;
         } else if advanced || first_acked || reneged || self.t3.is_none() {

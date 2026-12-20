@@ -75,6 +75,7 @@ fn initiate(server: &mut Sctp, i: Init<'_>, now: u64) -> (Cookie, Vec<u8>) {
         peer_window: reply.window,
         outbound: i.outbound.min(reply.inbound),
         peer_outbound: reply.outbound,
+        reconfig: false,
         local_port: PEER,
         peer_port: PORT,
         created: now,
@@ -219,7 +220,7 @@ fn pair() -> (Sctp, Sctp) {
 #[test]
 fn sctp_message_round_trip_sizes() {
     let (mut left, mut right) = pair();
-    for (index, n) in [0, 1, 1150, 16000, 65536].into_iter().enumerate() {
+    for (index, n) in [0, 1, 1150, 16000, 65536, 65537, 262144].into_iter().enumerate() {
         for binary in [false, true] {
             let bytes: Vec<_> = (0..n).map(|i| (i * 17) as u8).collect();
             let (sender, receiver) = if binary {
@@ -262,10 +263,65 @@ fn sctp_message_round_trip_sizes() {
         "negotiated outbound limit"
     );
     assert_eq!(
-        left.send(0, false, &[0; MAX_MESSAGE + 1]),
+        left.send(0, false, &vec![0; MAX_MESSAGE + 1]),
         Err(SendError::Invalid),
         "SDP size limit"
     );
+}
+
+// A priority stream's message goes out at the ordinary backlog's next message boundary (never
+// inside a message, whose fragments take consecutive TSNs), and a full ordinary buffer leaves it room.
+#[test]
+fn sctp_priority_stream_goes_ahead_of_a_backlog() {
+    const MESSAGE: usize = 64 * 1024;
+    let (mut left, mut right) = pair();
+    let mut queued = 0;
+    while left.send(0, true, &vec![queued as u8; MESSAGE]).is_ok() { queued += 1; }
+    assert_eq!((queued, left.writable()), (SEND_BUFFER / MESSAGE, 0), "the ordinary buffer is full");
+    assert_eq!(left.send(1, true, b"late"), Err(SendError::Full), "an ordinary stream waits its turn");
+    // The first message is on the wire: it finishes before anything goes ahead of it.
+    let first = left.transmit(0).unwrap();
+    right.receive(&first, 0);
+    left.set_stream_priority(1, true);
+    left.send(1, true, b"move").unwrap();
+    left.send(1, true, b"fire").unwrap();
+    assert_eq!(left.send(0, true, b"x"), Err(SendError::Full), "the reserve is the priority streams' alone");
+    let mut order = Vec::new();
+    let mut now = 0;
+    while order.len() < queued + 2 {
+        while let Some(p) = left.transmit(now) {
+            right.receive(&p, now);
+            if let Some(sack) = right.transmit(now) { left.receive(&sack, now); }
+        }
+        now += 200;
+        if let Some(sack) = right.transmit(now) { left.receive(&sack, now); }
+        while let Some(event) = right.poll() {
+            let SctpEvent::Message { stream, bytes, .. } = event else { panic!("{event:?}") };
+            order.push(if stream == 1 { String::from_utf8(bytes.clone()).unwrap() } else { format!("{}", bytes[0]) });
+            right.release(bytes.len());
+        }
+        assert!(now < 600_000, "the backlog drains: {order:?}");
+    }
+    assert_eq!(&order[..4], ["0", "move", "fire", "1"], "the first message finishes, then the priority stream");
+}
+
+#[test]
+fn sctp_reassembly_rejects_the_first_byte_over_the_limit() {
+    let c = fixture_cookie();
+    let mut receiver = Sctp::from_init_ack(c);
+    let bytes = vec![7; MAX_MESSAGE + 1];
+    for (i, part) in bytes.chunks(DATA_PAYLOAD).enumerate() {
+        let last = (i + 1) * DATA_PAYLOAD >= bytes.len();
+        let chunk = Data {
+            flags: if i == 0 { 2 } else { u8::from(last) },
+            ..data(c.peer_tsn + i as u32, 0, part)
+        };
+        receiver.receive(&packet(PEER, PORT, c.local_tag, &[Chunk::Data(chunk)]), 0);
+        if !last {
+            assert_eq!(receiver.poll(), None);
+        }
+    }
+    assert_eq!(receiver.poll(), Some(SctpEvent::Closed(SctpClose::Violation)));
 }
 
 #[test]
@@ -546,6 +602,7 @@ fn fixture_cookie() -> Cookie {
         peer_window: RECEIVE_WINDOW as u32,
         outbound: 8,
         peer_outbound: 8,
+        reconfig: false,
         local_port: PORT,
         peer_port: PEER,
         created: 10,
@@ -561,6 +618,140 @@ fn data(tsn: u32, ssn: u16, bytes: &[u8]) -> Data<'_> {
         ppid: 53,
         bytes,
     }
+}
+
+fn reconfig_pair() -> (Sctp, Sctp) {
+    let c = Cookie { reconfig: true, local_tsn: u32::MAX, ..fixture_cookie() };
+    let peer = Cookie {
+        local_tag: c.peer_tag, peer_tag: c.local_tag, local_tsn: c.peer_tsn, peer_tsn: c.local_tsn,
+        local_port: PEER, peer_port: PORT, ..c
+    };
+    let open = |cookie: Cookie| {
+        let mut s = Sctp::responder_webrtc(cookie.local_port, KEY, 0);
+        s.assoc = Some(Association::new_with_ext(cookie, 0, true));
+        s
+    };
+    (open(c), open(peer))
+}
+
+#[test]
+fn reconfig_retries_lost_request_and_response_and_serializes_changes() {
+    let (mut a, mut b) = reconfig_pair();
+    assert!(a.reset_stream(0));
+    assert_eq!(a.next_timeout(), Some(0));
+    let lost = a.transmit(10).unwrap();
+    assert!(a.reset_stream(0));
+    assert!(a.reset_stream(1));
+    assert_eq!(a.send(0, true, b"wait"), Err(SendError::Full));
+    assert_eq!(a.next_timeout(), Some(1010));
+    assert_eq!(a.transmit(1009), None);
+    let retry = a.transmit(1010).unwrap();
+    assert_eq!(retry, lost);
+    assert_eq!(a.next_timeout(), Some(3010));
+    b.receive(&retry, 1010);
+    assert_eq!(b.poll_rich(), Some(SctpRichEvent::StreamReset { stream: 0 }));
+    let response = b.transmit(1010).unwrap();
+    let retry = a.transmit(3010).unwrap();
+    assert_eq!(retry, lost);
+    b.receive(&retry, 3010);
+    assert_eq!(b.poll_rich(), None, "lost response cannot reset twice");
+    let repeated = b.transmit(3010).unwrap();
+    assert_eq!(repeated, response);
+    a.receive(&repeated, 3010);
+    assert_eq!(a.next_timeout(), Some(0));
+    let next = a.transmit(3010).unwrap();
+    a.receive(&response, 3011);
+    assert_eq!(a.next_timeout(), Some(4010), "old response after sequence wrap");
+    b.receive(&next, 3011);
+    assert_eq!(b.poll_rich(), Some(SctpRichEvent::StreamReset { stream: 1 }));
+    a.receive(&b.transmit(3011).unwrap(), 3011);
+    assert_eq!(a.transmit(4010), None);
+    a.send(0, true, b"usable").unwrap();
+}
+
+#[test]
+fn reconfig_stream_add_waits_for_success_and_replays_idempotently() {
+    let (mut a, mut b) = reconfig_pair();
+    assert!(!a.add_outgoing_streams(0));
+    assert!(!a.add_outgoing_streams(u16::MAX));
+    assert!(a.add_outgoing_streams(2));
+    assert_eq!(a.send(8, false, b"early"), Err(SendError::Invalid));
+    let add = a.transmit(0).unwrap();
+    b.receive(&add, 0);
+    let lost = b.transmit(0).unwrap();
+    let retry = a.transmit(1000).unwrap();
+    assert_eq!(retry, add);
+    b.receive(&retry, 1000);
+    let reply = b.transmit(1000).unwrap();
+    assert_eq!(reply, lost);
+    a.receive(&reply, 1000);
+    a.receive(&lost, 1001);
+    assert_eq!(b.assoc.as_ref().unwrap().rx.inbound, 10);
+    assert_eq!(a.send(10, false, b"too many"), Err(SendError::Invalid));
+    a.send(9, false, b"new").unwrap();
+    b.receive(&a.transmit(1001).unwrap(), 1001);
+    assert_eq!(b.poll_rich(), Some(SctpRichEvent::Message { stream: 9, binary: false, bytes: b"new".to_vec() }));
+}
+
+#[test]
+fn reconfig_deferred_reset_restarts_timer_without_counting_loss() {
+    let (mut a, mut b) = reconfig_pair();
+    a.send(2, false, b"before").unwrap();
+    let data = a.transmit(0).unwrap();
+    assert!(a.reset_stream(1));
+    let reset = a.transmit(0).unwrap();
+    b.receive(&reset, 10);
+    assert_eq!(b.poll_rich(), None);
+    let progress = b.transmit(10).unwrap();
+    a.receive(&progress, 20);
+    // The missing DATA has its own T3. The RE-CONFIG RTO restarts on "in progress".
+    assert_eq!(a.assoc.as_ref().unwrap().reconfig_deadline(), Some(1020));
+    let retry = a.transmit(1000).unwrap();
+    assert_eq!(retry, data);
+    assert_eq!(a.transmit(1020), Some(reset));
+    assert_eq!(a.assoc.as_ref().unwrap().tx.errors, 1, "only DATA timed out");
+    b.receive(&retry, 1030);
+    assert!(matches!(b.poll_rich(), Some(SctpRichEvent::Message { stream: 2, .. })));
+    assert_eq!(b.poll_rich(), Some(SctpRichEvent::StreamReset { stream: 1 }));
+    while let Some(p) = b.transmit(1030) { a.receive(&p, 1030); }
+    assert_eq!(a.assoc.as_ref().unwrap().reconfig_deadline(), None);
+    assert_eq!(a.transmit(3020), None);
+}
+
+#[test]
+fn reconfig_holds_data_beyond_the_reset_boundary() {
+    let (mut a, mut b) = reconfig_pair();
+    a.send(0, true, b"before").unwrap();
+    let before = a.transmit(0).unwrap();
+    let c = a.assoc.as_ref().unwrap().cookie;
+    let body = pr_sctp::encode_reconfig_outgoing_reset(c.local_tsn, c.peer_tsn - 1, c.local_tsn, &[0]);
+    b.receive(&packet(PORT, PEER, c.peer_tag, &[Chunk::ReConfig(&body)]), 10);
+    b.transmit(10).unwrap();
+    let after = data(c.local_tsn.wrapping_add(1), 0, b"after");
+    b.receive(&packet(PORT, PEER, c.peer_tag, &[Chunk::Data(after)]), 20);
+    assert_eq!(b.poll_rich(), None);
+    b.receive(&before, 30);
+    assert!(matches!(b.poll_rich(), Some(SctpRichEvent::Message { bytes, .. }) if bytes == b"before"));
+    assert_eq!(b.poll_rich(), Some(SctpRichEvent::StreamReset { stream: 0 }));
+    assert!(matches!(b.poll_rich(), Some(SctpRichEvent::Message { bytes, .. }) if bytes == b"after"));
+}
+
+#[test]
+fn reconfig_uses_the_association_rto_and_retry_budget() {
+    let (mut a, _) = reconfig_pair();
+    a.assoc.as_mut().unwrap().tx.rto = 1500;
+    assert!(a.reset_stream(0));
+    let request = a.transmit(0).unwrap();
+    let mut now = 0;
+    let mut rto = 1500;
+    for _ in 0..MAX_RETRANS {
+        now += rto;
+        assert_eq!(a.transmit(now), Some(request.clone()));
+        rto = (rto * 2).min(60_000);
+    }
+    assert_eq!(a.transmit(now + rto), None);
+    assert_eq!(a.poll_rich(), Some(SctpRichEvent::Closed(SctpClose::TimedOut)));
+    assert_eq!(a.next_timeout(), None);
 }
 
 fn fuzz_seeds(out: &mut Vec<Vec<u8>>) {

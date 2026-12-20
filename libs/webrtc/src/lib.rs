@@ -26,7 +26,7 @@
 //! - `media_client`: the test browser's DTLS-independent media endpoint.
 //! - `browser` feature: the call test client in `browser.rs` and the data client in `data_browser.rs`.
 //! - `dtls12`: fingerprint-pinned DTLS 1.2 for WebRTC data channels, with optional SRTP key export.
-//! - `dtls`: the DTLS-SRTP handshake (RFC 5764) on the system's OpenSSL,
+//! - `dtls`: the DTLS-SRTP handshake (RFC 5764) over the shared DTLS endpoint,
 //!   the peer known by its SDP fingerprint; it gives the SRTP keys.
 //! - `peer`: one browser's call put together: its offer answered, its
 //!   checks, handshake and packets taken, its pictures and our feedback out.
@@ -35,15 +35,20 @@
 //! - `browser` (tests, and the `browser` feature): a phone browser's end of
 //!   a call, for tests of the apps that take calls.
 //!
-//! The camera peer uses OpenSSL for DTLS on Linux. SRTP builds on every
+//! Linux interop tests use OpenSSL as an independent peer. SRTP builds on every
 //! platform using the network layer's HMAC-SHA1 and native AES.
+
+#![cfg_attr(not(all(test, target_os = "linux")), forbid(unsafe_code))]
 
 #[cfg(all(target_os = "linux", any(test, feature = "browser")))]
 pub mod browser;
 #[cfg(target_os = "linux")]
 pub mod calls;
 #[cfg(target_os = "linux")]
-pub mod dtls;
+pub use dtls12::camera as dtls;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "dtls.rs"]
+mod openssl_interop;
 pub mod data;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "browser")))]
 pub mod data_browser;
@@ -65,12 +70,15 @@ pub mod sdp_jsep;
 pub mod srtp;
 pub mod stun;
 pub mod turn;
+mod twcc;
+
+/// Maximum SCTP user message, also advertised in SDP on hosts without a native SCTP stack.
+pub const MAX_SCTP_MESSAGE_BYTES: usize = 262_144;
 
 fn wipe(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: the byte is live and exclusively borrowed.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
+    use std::sync::atomic::{compiler_fence, AtomicU8, Ordering};
+    for byte in bytes { AtomicU8::from_mut(byte).store(0, Ordering::Release); }
+    compiler_fence(Ordering::SeqCst);
 }
 
 #[derive(Clone)]

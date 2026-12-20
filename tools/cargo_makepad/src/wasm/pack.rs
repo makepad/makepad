@@ -4,7 +4,7 @@
 //! 1. **collect**: the app built natively (release) and run once in its
 //!    collect-web mode (`MAKEPAD_RUN=collect-web`, hidden and muted), which
 //!    writes a manifest directory (`makepad_web_pack::manifest`): the draw
-//!    shaders it applied as GLSL ES with their reflection, the glyphs it
+//!    shaders it applied as GLSL ES and WGSL with their reflection, the glyphs it
 //!    laid out per font file, what it declared (open text, ranges), the
 //!    widget types it reached, the web runtime sections it needs.
 //! 2. **link**: the wasm build with the shader pack embedded
@@ -19,10 +19,11 @@
 //! Every choice and what it saves is printed, and written to
 //! `target/makepad-collect/<crate>/pack-report.txt`.
 
+use crate::font_assets::FontAssetManifest;
 use crate::makepad_shell::*;
 use makepad_web_pack::coverage::{classify, Coverage};
 use makepad_web_pack::manifest::Manifest;
-use makepad_web_pack::pack::{FontsKnob, PackOptions, PackPreset, ShadersKnob};
+use makepad_web_pack::pack::{FontsKnob, PackOptions, PackPreset, ShadersKnob, WebBackend, WEB_BACKEND_ENV};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -135,21 +136,43 @@ pub fn collect(cwd: &Path, build_crate: &str, build_bin: &str, args: &[String], 
     Ok((dir, manifest))
 }
 
-/// The wasm build's extra rustflags and environment for the pack.
-pub fn link_env(config: &PackConfig, dir: &Path, manifest: &Manifest, report: &mut PackReport) -> (String, Vec<(String, String)>) {
-    let mut flags = String::new();
+/// The wasm build's extra rustflags and environment for the pack. Each pack entry holds GLSL and,
+/// where the collect run could make it, WGSL (the manifest's `shaders_wgsl` counts those): a
+/// build without the compiler draws with WebGPU too only when every entry has WGSL
+/// (`wasm_gpu_backends`), else with WebGL2 whatever the page asks (`web_backend`); one with the
+/// compiler compiles at run time what the pack does not hold.
+pub fn link_env(config: &PackConfig, dir: &Path, manifest: &Manifest, web_backend: WebBackend, report: &mut PackReport) -> (Vec<String>, Vec<(String, String)>) {
+    let mut flags = Vec::new();
     let mut env = Vec::new();
     if manifest.shaders.is_empty() {
         report.line("shaders: none collected; the compiler stays");
         return (flags, env);
     }
-    flags.push_str(" --cfg makepad_shader_pack");
+    flags.push("makepad_shader_pack".into());
     env.push(("MAKEPAD_SHADER_PACK".to_string(), dir.join(makepad_web_pack::manifest::files::SHADERS).display().to_string()));
+    let count = |key: &str| manifest.summary.get(key).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    let (shaders, wgsl) = (count("shaders"), count("shaders_wgsl"));
+    let pack = format!(
+        "{} bytes of pack ({} brotli), {wgsl} of {shaders} shaders with WGSL, embedded",
+        manifest.shaders.len(),
+        brotli_size(&manifest.shaders)
+    );
+    let dual = shaders > 0 && wgsl == shaders;
     if config.precompiled_shaders() {
-        flags.push_str(" --cfg makepad_precompiled_shaders");
-        report.line(format!("shaders: {} bytes of pack embedded, shader compiler left out (a shader not in the pack is logged and not drawn)", manifest.shaders.len()));
+        flags.push("makepad_precompiled_shaders".into());
+        report.line(format!("shaders: {pack}, shader compiler left out (a shader not in the pack is logged and not drawn)"));
+        if dual {
+            report.line(format!("gpu: {}: no compiler is linked: WebGPU pages draw the pack's WGSL, WebGL2 pages its GLSL", web_backend.name()));
+        } else {
+            let asked = match web_backend {
+                WebBackend::WebGpu => format!(" ({WEB_BACKEND_ENV}=webgpu is not followed)"),
+                _ => String::new(),
+            };
+            report.line(format!("gpu: the pack holds GLSL only for {} of {shaders} shaders and no compiler is linked: pages draw with WebGL2{asked}", shaders - wgsl));
+        }
     } else {
-        report.line(format!("shaders: {} bytes of pack embedded, the compiler kept for shaders made at run time", manifest.shaders.len()));
+        report.line(format!("shaders: {pack}, the compiler kept for shaders made at run time"));
+        report.line(format!("gpu: {}: WebGPU pages draw the pack's WGSL, WebGL2 pages its GLSL; the compiler makes what it lacks", web_backend.name()));
     }
     (flags, env)
 }
@@ -166,13 +189,36 @@ pub fn strip_modules(wasm: &[u8], manifest: &Manifest, report: &mut PackReport) 
         registered: manifest.modules_registered.clone(),
         used: manifest.modules.keys().cloned().collect(),
     };
-    let opts = makepad_wasm_strip::OptimizeOptions { modules: Some(modules), ..Default::default() };
+    // Code invoked through a registration callback can need definitions
+    // with no live object in the scanned scene. Let the app retain those
+    // modules using the same keep rules as the standalone optimiser.
+    let keep_units = manifest.features.iter().filter_map(|s| s.strip_prefix("script-module:"))
+        .map(str::to_owned).collect();
+    let opts = makepad_wasm_strip::OptimizeOptions { modules: Some(modules), keep_units, ..Default::default() };
     let (out, opt) = makepad_wasm_strip::wasm_optimize_checked(wasm, &opts).map_err(|e| format!("module strip: {e}"))?;
     if let Some(units) = &opt.units {
         report.line(units.lines().next().unwrap_or("").to_string());
     }
     report.line(format!("module strip: {} -> {} bytes ({} of {} script modules used)", wasm.len(), out.len(), manifest.modules.len(), manifest.modules_registered.len()));
     Ok(Some(out))
+}
+
+/// Apps can explicitly bound the font files as well as their glyphs. A
+/// scan alone cannot prove a fallback will never be needed at runtime.
+pub fn package_fonts(linked: FontAssetManifest, manifest: &Manifest) -> Result<FontAssetManifest, String> {
+    if !manifest.features.contains("explicit-font-assets") {
+        return Ok(linked);
+    }
+    let mut text = format!("format=makepad.font-assets.v1\nset={}\n", linked.set());
+    let paths: BTreeSet<_> = manifest.coverage.iter().map(|c| c.face.as_str())
+        .filter(|face| face.contains('/')).collect();
+    for path in paths {
+        if !linked.allows(path) {
+            return Err(format!("font {path:?} requested by the scan is absent from the linked font manifest"));
+        }
+        writeln!(text, "asset={path}").unwrap();
+    }
+    FontAssetManifest::parse(text.as_bytes())
 }
 
 fn font_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -193,7 +239,7 @@ fn brotli_size(bytes: &[u8]) -> usize {
 }
 
 /// Writes `path` and, when the package is brotli'd, its `.br`.
-fn write_with_brotli(path: &Path, bytes: &[u8], brotli: bool) -> Result<(), String> {
+pub(super) fn write_with_brotli(path: &Path, bytes: &[u8], brotli: bool) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let br = PathBuf::from(format!("{}.br", path.display()));
     if brotli {
@@ -209,6 +255,8 @@ fn write_with_brotli(path: &Path, bytes: &[u8], brotli: bool) -> Result<(), Stri
 pub fn subset_fonts(app_dir: &Path, config: &PackConfig, manifest: &Manifest, brotli: bool, report: &mut PackReport) -> Result<(), String> {
     let mut fonts = Vec::new();
     font_files(app_dir, &mut fonts);
+    let comparison = app_dir.join("compare");
+    fonts.retain(|p| !p.starts_with(&comparison));
     let (mut before, mut after, mut before_br, mut after_br) = (0usize, 0usize, 0usize, 0usize);
     // Several resource roots can hold the same file; cut each once.
     let mut done: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -217,15 +265,25 @@ pub fn subset_fonts(app_dir: &Path, config: &PackConfig, manifest: &Manifest, br
         let hash = makepad_web_pack::manifest::font_hash(&bytes);
         let name = path.strip_prefix(app_dir).unwrap_or(&path).display().to_string();
         before += bytes.len();
-        before_br += brotli_size(&bytes);
+        // Resource copying has just written the q11 siblings. Count the
+        // actual files and avoid recompressing unchanged fonts twice.
+        let packaged_size = |data: &[u8]| -> Result<usize, String> {
+            if !brotli { return Ok(brotli_size(data)); }
+            std::fs::metadata(format!("{}.br", path.display())).map(|m| m.len() as usize)
+                .map_err(|e| format!("{}.br: {e}", path.display()))
+        };
+        let original_br = packaged_size(&bytes)?;
+        before_br += original_br;
         if let Some(cut) = done.get(&hash) {
-            write_with_brotli(&path, cut, brotli)?;
+            if cut != &bytes { write_with_brotli(&path, cut, brotli)?; }
             after += cut.len();
-            after_br += brotli_size(cut);
+            after_br += if cut == &bytes { original_br } else { packaged_size(cut)? };
             continue;
         }
-        let declared: Vec<&str> = manifest.coverage.iter().filter(|c| c.face == hash).map(|c| c.spec.as_str()).collect();
-        let full_by: Vec<&str> = manifest.coverage.iter().filter(|c| c.face == hash && c.spec.split(',').any(|p| p.trim() == "all")).map(|c| c.by.as_str()).collect();
+        let logical = name.replace('\\', "/");
+        let coverage = manifest.coverage.iter().filter(|c| c.face == hash || c.face == logical);
+        let declared: Vec<&str> = coverage.clone().map(|c| c.spec.as_str()).collect();
+        let full_by: Vec<&str> = coverage.filter(|c| c.spec.split(',').any(|p| p.trim() == "all")).map(|c| c.by.as_str()).collect();
         let seen = manifest.glyphs.get(&hash).cloned().unwrap_or_default();
         // An app's run lays text out as it is shown: nothing it laid out is
         // transient film text, so the counter and declared rules apply and
@@ -262,7 +320,7 @@ pub fn subset_fonts(app_dir: &Path, config: &PackConfig, manifest: &Manifest, br
             write_with_brotli(&path, &out, brotli)?;
         }
         after += out.len();
-        after_br += brotli_size(&out);
+        after_br += if out == bytes { original_br } else { packaged_size(&out)? };
         done.insert(hash, out);
     }
     report.line(format!("fonts: {before} -> {after} bytes ({before_br} -> {after_br} brotli)"));
@@ -328,9 +386,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scan_keeps_registration_dependencies_outside_the_live_scene() {
+        use makepad_wasm_strip::opt::{encode, ir::*};
+        let wasm = encode::encode(&Module {
+            types: vec![FuncType::default()],
+            funcs: vec![
+                Func { ty: 0, locals: vec![], body: vec![Instr::Call(1), Instr::End] },
+                Func { ty: 0, locals: vec![], body: vec![Instr::End] },
+            ],
+            exports: vec![Export { name: "start".into(), kind: ExternKind::Func, index: 0 }],
+            names: Some(Names { funcs: vec![(1, "ui::helpers::script_mod".into())], ..Default::default() }),
+            ..Default::default()
+        });
+        let count = |scan: &Manifest| {
+            let bytes = strip_modules(&wasm, scan, &mut PackReport::default()).unwrap().unwrap();
+            decode(&bytes).unwrap().funcs.len()
+        };
+        let mut scan = Manifest::default();
+        scan.modules_registered.insert("ui::helpers".into());
+        assert_eq!(count(&scan), 1);
+        scan.features.insert("script-module:ui::helpers".into());
+        assert_eq!(count(&scan), 2);
+    }
+
+    #[test]
+    fn font_allowlist_requires_opt_in_and_linked_assets() {
+        let linked = FontAssetManifest::parse(b"format=makepad.font-assets.v1\nset=Latin\nasset=app/resources/ui.ttf\nasset=app/resources/fallback.ttf\n").unwrap();
+        let mut scan = Manifest::default();
+        let range = |face: &str| makepad_web_pack::manifest::Coverage {
+            face: face.into(), spec: "latin".into(), by: "ui".into(),
+        };
+        scan.coverage.insert(range("app/resources/ui.ttf"));
+        assert_eq!(package_fonts(linked.clone(), &scan).unwrap(), linked);
+        scan.features.insert("explicit-font-assets".into());
+        assert_eq!(package_fonts(linked.clone(), &scan).unwrap().assets().collect::<Vec<_>>(), ["app/resources/ui.ttf"]);
+        scan.coverage.insert(range("other/resources/unlisted.ttf"));
+        assert!(package_fonts(linked, &scan).is_err());
+    }
+
+    #[test]
     fn native_args_drop_profile_and_target() {
         let args: Vec<String> = ["--release", "-p", "app", "--profile=small", "--target", "x", "--no-default-features"].iter().map(|s| s.to_string()).collect();
         assert_eq!(native_args(&args), vec!["-p", "app", "--no-default-features"]);
+    }
+
+    #[test]
+    fn a_pack_without_the_compiler_says_its_pages_draw_with_webgl2() {
+        let mut scan = Manifest::default();
+        let dir = Path::new("collect");
+        let link = |config: PackConfig, scan: &Manifest, backend: WebBackend| {
+            let mut report = PackReport::default();
+            let (flags, env) = link_env(&config, dir, scan, backend, &mut report);
+            (flags, env, report.lines)
+        };
+        let (flags, env, lines) = link(PackConfig::new(PackPreset::Film, false), &scan, WebBackend::WebGpu);
+        assert!(flags.is_empty() && env.is_empty());
+        assert_eq!(lines, ["shaders: none collected; the compiler stays"]);
+
+        scan.shaders = b"MPSP".to_vec();
+        let brotli = brotli_size(&scan.shaders);
+        scan.summary.insert("shaders".into(), "3".into());
+        scan.summary.insert("shaders_wgsl".into(), "2".into());
+        let (flags, env, lines) = link(PackConfig::new(PackPreset::Film, false), &scan, WebBackend::WebGpu);
+        assert_eq!(flags, ["makepad_shader_pack", "makepad_precompiled_shaders"]);
+        assert_eq!(env, [("MAKEPAD_SHADER_PACK".to_string(), dir.join("shaders.pack").display().to_string())]);
+        assert_eq!(lines[0], format!("shaders: 4 bytes of pack ({brotli} brotli), 2 of 3 shaders with WGSL, embedded, shader compiler left out (a shader not in the pack is logged and not drawn)"));
+        assert_eq!(lines[1], "gpu: the pack holds GLSL only for 1 of 3 shaders and no compiler is linked: pages draw with WebGL2 (MAKEPAD_WEB_BACKEND=webgpu is not followed)");
+        let (_, _, lines) = link(PackConfig::new(PackPreset::App, true), &scan, WebBackend::Auto);
+        assert_eq!(lines[1], "gpu: the pack holds GLSL only for 1 of 3 shaders and no compiler is linked: pages draw with WebGL2");
+
+        let (flags, _, lines) = link(PackConfig::new(PackPreset::App, false), &scan, WebBackend::Auto);
+        assert_eq!(flags, ["makepad_shader_pack"]);
+        assert_eq!(lines[1], "gpu: auto: WebGPU pages draw the pack's WGSL, WebGL2 pages its GLSL; the compiler makes what it lacks");
+    }
+
+    #[test]
+    fn a_pack_with_wgsl_throughout_draws_with_webgpu_without_the_compiler() {
+        let mut scan = Manifest::default();
+        scan.shaders = b"MPSP".to_vec();
+        scan.summary.insert("shaders".into(), "3".into());
+        scan.summary.insert("shaders_wgsl".into(), "3".into());
+        let mut report = PackReport::default();
+        let (flags, _) = link_env(&PackConfig::new(PackPreset::Film, false), Path::new("collect"), &scan, WebBackend::Auto, &mut report);
+        assert_eq!(flags, ["makepad_shader_pack", "makepad_precompiled_shaders"]);
+        assert!(report.lines[0].contains(", 3 of 3 shaders with WGSL, embedded, shader compiler left out"), "{}", report.lines[0]);
+        assert_eq!(report.lines[1], "gpu: auto: no compiler is linked: WebGPU pages draw the pack's WGSL, WebGL2 pages its GLSL");
     }
 
     #[test]

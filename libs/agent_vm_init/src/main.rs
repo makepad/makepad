@@ -30,6 +30,8 @@ fn usage() -> ExitCode {
 fn serve(args: Vec<String>) -> ExitCode {
     let mut transport = None;
     let mut config = GuestConfig::local();
+    #[cfg(target_os = "linux")]
+    let mut over_vsock = false;
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         if arg == "--vport" {
@@ -42,6 +44,7 @@ fn serve(args: Vec<String>) -> ExitCode {
         if arg == "--vsock" {
             transport = Some(GuestTransport::connect_vsock_host());
             config = GuestConfig::pid1();
+            over_vsock = true;
             continue;
         }
         let value = args.next();
@@ -72,11 +75,32 @@ fn serve(args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Stopped when dropped, after the supervisor is served. Its host streams
+    // open per client, so a host without port 5004 costs nothing here.
+    #[cfg(target_os = "linux")]
+    let _aios_relay = over_vsock.then(start_aios_relay).flatten();
     match run_guest(transport, config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("agent-init: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Guest AI programs' socket to the host's AI services; agents still run
+/// without it.
+#[cfg(target_os = "linux")]
+fn start_aios_relay() -> Option<makepad_agent_vm_init::aios_relay::AiosRelay> {
+    use makepad_agent_vm_init::aios_relay::{AiosRelay, VsockUpstream, AIOS_SOCKET};
+    match AiosRelay::start(Path::new(AIOS_SOCKET), std::sync::Arc::new(VsockUpstream)) {
+        Ok(relay) => {
+            eprintln!("agent-init: AI relay on {AIOS_SOCKET}");
+            Some(relay)
+        }
+        Err(err) => {
+            eprintln!("agent-init: AI relay on {AIOS_SOCKET} failed: {err}");
+            None
         }
     }
 }

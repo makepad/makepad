@@ -7,35 +7,16 @@ workspace.members = [
     "apps/browser",
     "apps/makepados_installer",
     "apps/browser_host",
-    "apps/terminal",
+    "apps/settings",
     "apps/wm",
-    "apps/wm-all",
     "apps/wm-phone",
-    "apps/desklink",
-    "apps/xr_bridge",
     "libs/xr_runtime",
     "tools/xr_proton",
-    "apps/deskhost",
     "apps/aichat",
-    "apps/code",
-    "apps/code/agent",
-    "apps/code/cli",
-    "apps/finance",
-    "apps/sheets",
-    "apps/photos",
-    "apps/camera",
-    "apps/clock",
-    "apps/robot",
-    "apps/weather",
-    "apps/translator",
-    "apps/party",
-    "apps/mail",
-    "apps/notes",
-    "apps/calendar",
-    "apps/reminders",
-    "apps/calculator",
+    "apps/codedb",
     "libs/wayland_server",
     "libs/xkb_keymap",
+    "libs/boot_galaxy",
     "libs/desk_link",
     "libs/a11y",
     "libs/dbus_wire",
@@ -54,7 +35,9 @@ workspace.members = [
     "libs/civil_time",
     "libs/loader_switch",
     "libs/wm_api",
+    "libs/file_preview",
     "libs/qr",
+    "libs/device_pair",
     "libs/fuzz",
     "libs/git_oid",
     "libs/webrtc",
@@ -65,12 +48,9 @@ workspace.members = [
     "libs/app_registry",
     "libs/app_host",
     "libs/browser_view",
-    "apps/task",
-    "apps/image",
-    "apps/video",
-    "apps/looper",
-    "apps/pdf",
-    "apps/files",
+    "libs/file_trash",
+    "libs/msh_core",
+    "libs/msh_splash",
     "libs/diskmap",
     "libs/canvas",
     "libs/workspace",
@@ -79,7 +59,6 @@ workspace.members = [
     "libs/search",
     "libs/lz4",
     "libs/zstd_decode",
-    "apps/route",
     "libs/flowgraph",
     # === Flow: the generation studio and graph workbench's libraries ===
     "libs/media_view",
@@ -88,14 +67,10 @@ workspace.members = [
     "libs/live_frame",
     "libs/flow_ui",
     "libs/flow_studio",
-    "apps/flow",
     "apps/ai-hub",
     "apps/aihub",
-    "apps/aires",
     "apps/devhub",
     "apps/devhub_panel",
-    "apps/mixer",
-    "apps/storybook",
     "libs/texcomp",
     "libs/ai/hub_ui",
     "libs/ai/hub_panel",
@@ -111,6 +86,7 @@ workspace.members = [
     "libs/ai/llm",
     "libs/ai/models/*",
     "libs/ai/hub",
+    "libs/ai/swarm_local",
     # Long-running Splash compute programs (in-process and on hub nodes).
     "libs/compute_program",
     "libs/compute_program_gpu",
@@ -141,6 +117,8 @@ workspace.members = [
     "libs/web_manifest",
     "libs/font_subset",
     "libs/pdf_write",
+    "libs/print",
+    "libs/print_ui",
     "libs/markdown_edit",
     "libs/kinetic_type",
     "libs/raytrace",
@@ -156,6 +134,7 @@ workspace.members = [
     "libs/strict_json",
     "libs/stack_budget",
     "libs/cell_width",
+    "libs/term",
     "libs/source_slice",
     "libs/change_report",
     "libs/toolchain",
@@ -169,6 +148,9 @@ workspace.members = [
     # === MakepadOS Web Browser ===
     "libs/web/types",
     "libs/web/crypto",
+    "libs/web/webauthn",
+    "libs/web/agent",
+    "libs/web/ai_host",
     "libs/web/audio",
     "libs/web/rtc",
     "libs/web/media_host",
@@ -178,6 +160,7 @@ workspace.members = [
     "libs/web/webgpu",
     "libs/web/js",
     "libs/web/net",
+    "libs/web/paged_store",
     "libs/web/idb",
     "libs/web/wasm",
     "libs/web/wasm_jit",
@@ -187,13 +170,13 @@ workspace.members = [
     "libs/web/layout",
     "libs/web/paint",
     "libs/web/renderer",
+    "libs/web/static_html",
     "libs/web/runtime",
     "libs/web/wpt",
     # === agent micro-VM: coding agents in a hardware-isolated Linux guest ===
     "libs/agent_vm_proto",
     "libs/agent_vm_init",
     "libs/agent_vm",
-    "apps/agent_vm",
     # === examples ===
     "examples/teamtalk",
     "examples/spritelab",
@@ -253,7 +236,6 @@ workspace.members = [
     "examples/sdf_atlas",
     "examples/gl_interop",
     # === digital-fabrication product ===
-    "apps/fabric",
     "libs/fabric/measure",
     "libs/fabric/draft",
     # === xr app ===
@@ -270,12 +252,13 @@ workspace.members = [
     "libs/score_import",
     "libs/score_pdf",
     "libs/score_ui",
-    "apps/score",
     "libs/midi_file",
     "libs/soundfont",
     "libs/piano_concert",
     "libs/piano_model",
     "libs/piano_waveguide",
+    "libs/phys_dsp",
+    "libs/phys_instruments",
     "libs/drumkit",
     "libs/drumkit_phys",
     "libs/audio_synth",
@@ -338,6 +321,7 @@ workspace.members = [
     # === necessary tools ===
     "platform/video",
     "tools/cargo_makepad",
+    "tools/relax_wasm_aot",
     "tools/cef_fetch",
     "libs/win_resource",
     # === OSM PBF -> tile archive + nav artifact bake passes (CLI + in-app) ===
@@ -373,6 +357,7 @@ workspace.members = [
     "libs/prof_view",
     "libs/relax/compiler",
     "libs/relax/base",
+    "libs/relax/pool_wire",
     "libs/relax/backend",
     "libs/relax/codegen",
     "libs/relax/front",
@@ -427,61 +412,67 @@ workspace.members = [
     "widgets/families/editors",
     "widgets/families/fab",
     # === MakepadOS (host-tested core; boot, kernel and kvm_run are standalone) ===
-    "os/makepad_os/core",
-    "os/makepad_os/apple_installer",
-    "os/makepad_os/net",
-    "os/makepad_os/wm",
-    "os/makepad_os/desklink",
-    "os/makepad_os/video_codec",
-    "os/makepad_os/vmm",
-    "os/makepad_os/arm64_softvm_accel",
-    "os/makepad_os/arm64_softvm",
-    "os/makepad_os/arm64_softvm_host",
-    "os/makepad_os/drivers/intel_hda",
+    "os/abi",
+    "os/core",
+    "os/core/boot_font",
+    "os/platforms/apple/core",
+    "os/platforms/apple/installer",
+    "os/net",
+    "os/wm",
+    "os/desklink",
+    "os/video_codec",
+    "os/vmm",
+    "os/gpu_exec",
+    "os/arm64_softvm_accel",
+    "os/arm64_softvm",
+    "os/arm64_softvm_host",
+    "os/drivers/audio/intel_hda",
     # Source drivers of the RK3399 / DHO900 board (no_std + alloc, host-tested with mock hardware)
-    "os/makepad_os/drivers/rk3399_pcie_xdma",
-    "os/makepad_os/drivers/dho900_fpga",
-    "os/makepad_os/drivers/rk3399_display",
-    "os/makepad_os/drivers/dho900_input",
-    "os/makepad_os/drivers/rk3399_net_usb",
-    "os/makepad_os/drivers/usb_hid",
-    "os/makepad_os/drivers/usb_midi",
-    "os/makepad_os/drivers/usb_cdc_acm",
-    "os/makepad_os/drivers/usb_msc",
-    "os/makepad_os/drivers/usb_cdc_net",
+    "os/platforms/rk3399/drivers/rk3399_pcie_xdma",
+    "os/platforms/rk3399/drivers/dho900_fpga",
+    "os/platforms/rk3399/drivers/rk3399_display",
+    "os/platforms/rk3399/drivers/dho900_input",
+    "os/platforms/rk3399/drivers/rk3399_net_usb",
+    "os/platforms/rk3399/drivers/rk3399_dwc3_gadget",
+    "os/drivers/usb/usb_hid",
+    "os/drivers/usb/usb_midi",
+    "os/drivers/usb/usb_cdc_acm",
+    "os/drivers/usb/usb_msc",
+    "os/drivers/usb/usb_cdc_net",
+    "os/drivers/usb/usb_printer",
     # Source drivers of Apple Silicon M1..M5 (no_std + alloc, host-tested with mock hardware)
-    "os/makepad_os/drivers/apple_dart",
-    "os/makepad_os/drivers/apple_bcm57762",
-    "os/makepad_os/drivers/apple_rtkit",
-    "os/makepad_os/drivers/apple_smc",
-    "os/makepad_os/drivers/apple_ans_nvme",
-    "os/makepad_os/drivers/apple_hid_display",
-    "os/makepad_os/drivers/apple_pcie",
+    "os/platforms/apple/drivers/apple_dart",
+    "os/platforms/apple/drivers/apple_bcm57762",
+    "os/platforms/apple/drivers/apple_rtkit",
+    "os/platforms/apple/drivers/apple_agx",
+    "os/platforms/apple/drivers/apple_smc",
+    "os/platforms/apple/drivers/apple_ans_nvme",
+    "os/platforms/apple/drivers/apple_hid_display",
+    "os/platforms/apple/drivers/apple_pcie",
+    "os/platforms/apple/drivers/apple_ave",
+    "os/platforms/apple/drivers/apple_avd",
+    "os/platforms/apple/drivers/apple_scaler",
     # Source drivers of x86_64 PC motherboards (no_std, host-tested with mock hardware)
-    "os/makepad_os/drivers/intel_nic",
+    "os/drivers/net/intel_nic",
     # Intel iwlwifi Wi-Fi and USB Bluetooth for workstations and laptops (no_std + alloc, host-tested with mock hardware)
-    "os/makepad_os/drivers/wireless",
+    "os/drivers/net/wireless",
     # On-demand JIT USB filesystem foundation crates (no_std + alloc, #![forbid(unsafe_code)])
-    "os/makepad_os/drivers/fs_common",
-    "os/makepad_os/drivers/fs_part",
-    "os/makepad_os/drivers/fs_fat",
-    "os/makepad_os/drivers/fs_exfat",
-    "os/makepad_os/drivers/fs_ext",
-    "os/makepad_os/drivers/fs_iso9660",
-    "os/makepad_os/drivers/fs_ntfs",
+    "os/drivers/fs/fs_common",
+    "os/drivers/fs/fs_mpfs",
+    "os/drivers/fs/fs_part",
+    "os/drivers/fs/fs_fat",
+    "os/drivers/fs/fs_exfat",
+    "os/drivers/fs/fs_ext",
+    "os/drivers/fs/fs_iso9660",
+    "os/drivers/fs/fs_ntfs",
     # Class-compliant USB Audio (UAC 1.0/2.0) and Video (UVC 1.1/1.5) drivers (no_std + alloc, #![forbid(unsafe_code)])
-    "os/makepad_os/drivers/usb_audio",
-    "os/makepad_os/drivers/usb_video",
-    # === private app repositories ===
-    # Every app directory with a `src/`: the public apps above, and a private
-    # repository cloned into apps/<name> whose root Cargo.toml is a package
-    # (Source Library) or a members package (apps/commercial: Stage and
-    # Scope) naming its crates as path dependencies, which makes them members
-    # too. Its crates then compile in this workspace and share its target/,
-    # profiles and patches. Cargo fails on a member path that does
-    # not exist and on a glob that matches nothing; this glob always matches
-    # the public apps, so a tree without the private repositories loads as
-    # before. Directories without a `src/` (local data) are not matched.
+    "os/drivers/usb/usb_audio",
+    "os/drivers/usb/usb_video",
+    # === optional app repositories ===
+    # Core apps ensure this glob always matches. Each repository cloned
+    # into apps/<name> joins through its root package and that package's
+    # path dependencies, sharing the workspace profiles, patches and target/.
+    # Directories without a src/ (local data) are not matched.
     "apps/*/src/..",
 ]
 
@@ -493,12 +484,16 @@ workspace.exclude = [
     "libs/relax/compiler/tests",
     "libs/relax/types/tests",
     "libs/relax/attr",
+    # Standalone accelerator workspaces used as path dependencies by host adapters
+    "libs/ai/accel",
+    "libs/ai/cpu_matrix",
+    "libs/ai/coreml",
     # The vendored brotli crates (and their allocators): dependencies, not members, so their
     # own test suites (which read upstream test corpora not vendored here) are not ours to run
     "libs/brotli",
     # Repositories cloned into apps/<name> are members through apps/*/src/..
-    # above: Source Library, the open apps at apps/apps (makepad/apps: Fab and
-    # the crates it shares, named by a members package at its root), and the
+    # above: Source Library, the open apps at apps/apps (makepad/apps: the apps
+    # and shared crates, named by a members package at its root), and the
     # commercial products at apps/commercial (a members package at its root
     # naming Stage's and Scope's crates; some of them use makepad/apps' crates).
     # Stage's donors are preserved sources, not built.
@@ -529,6 +524,9 @@ workspace.exclude = [
     "libs/memchr",
     "libs/pulldown-cmark",
     "libs/rustybuzz",
+    "libs/harfrust",
+    "libs/read-fonts",
+    "libs/font-types",
     "libs/sdfer",
     "libs/simd-adler32",
     "libs/smallvec",
@@ -568,7 +566,8 @@ workspace.exclude = [
     "libs/vulkan/num-traits",
     "libs/vulkan/once_cell",
     "libs/vulkan/zerocopy",
-    "libs/rapier",
+    # vendored libm: a dependency of the standalone accelerator and asm_identity workspaces
+    "libs/libm",
     # platform-specific libs
     "libs/windows/sys",
     "tools/winbind",
@@ -580,11 +579,11 @@ workspace.exclude = [
     "tools/file_router",
     "tools/wasm_strip",
     # MakepadOS bare-metal and VMM crates: their own [workspace] and targets
-    "os/makepad_os/boot",
-    "os/makepad_os/kernel",
-    "os/makepad_os/kvm_run",
-    "os/makepad_os/std_shim",
-    "os/makepad_os/jit_host",
+    "os/platforms/x86_64/boot",
+    "os/kernel",
+    "os/kvm_run",
+    "os/std_shim",
+    "os/jit_host",
 ]
 
 workspace.resolver = "2"
@@ -618,6 +617,7 @@ relax-codegen = { path = "libs/relax/codegen", version = "0.1.0" }
 relax-compiler = { path = "libs/relax/compiler", version = "0.1.0" }
 relax-front = { path = "libs/relax/front", version = "0.1.0" }
 relax-inspect = { path = "libs/relax/inspect", version = "0.1.0" }
+relax-pool-wire = { path = "libs/relax/pool_wire", version = "0.1.0", default-features = false }
 relax-light-http = { path = "tools/run/light_http", version = "0.1.0" }
 relax-native-macros = { path = "libs/relax/native_macros", version = "0.1.0" }
 relax-session = { path = "libs/relax/session", version = "0.1.0" }
@@ -642,6 +642,7 @@ makepad-micro-proc-macro = { path = "libs/micro_proc_macro", version = "1.0.0" }
 # (libs/relax/compiler/rwbench) runs; nothing in the workspace resolves from crates.io
 brotli = { path = "libs/brotli/brotli", version = "8.0.4" }
 rustybuzz = { path = "libs/rustybuzz", version = "0.18.0" }
+harfrust = { path = "libs/harfrust", version = "0.13.3" }
 ab_glyph_rasterizer = { path = "libs/ab_glyph_rasterizer", version = "0.1.8" }
 sdfer = { path = "libs/sdfer", version = "0.2.1" }
 pulldown-cmark = { path = "libs/pulldown-cmark", version = "0.12.2", default-features = false }
@@ -658,6 +659,8 @@ makepad-mbtile-reader = { path = "libs/mbtile_reader", version = "1.0.0" }
 makepad-piano-concert = { path = "libs/piano_concert", version = "0.1.0" }
 makepad-piano-model = { path = "libs/piano_model", version = "0.1.0" }
 makepad-piano-waveguide = { path = "libs/piano_waveguide", version = "0.1.0" }
+makepad-phys-dsp = { path = "libs/phys_dsp", version = "0.1.0" }
+makepad-phys-instruments = { path = "libs/phys_instruments", version = "0.1.0" }
 makepad-audio-decode = { path = "libs/audio_decode", version = "0.1.0" }
 makepad-audio-synth = { path = "libs/audio_synth", version = "0.1.0" }
 makepad-script = { path = "platform/script", version = "1.0.0" }

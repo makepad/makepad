@@ -14,7 +14,7 @@ Makepad is dual-licensed under **`MIT OR Apache-2.0`**. Every crate, driver, ker
 
 ## 2. Permitted Sources of Hardware and Protocol Knowledge
 
-When implementing bare-metal OS drivers (`os/makepad_os/`), GPU backends, browser engines (`libs/web/`), or JIT runtimes (`libs/relax/`), engineers and agents may rely **only** on the following sources:
+When implementing bare-metal OS drivers (`os/`), GPU backends, browser engines (`libs/web/`), or JIT runtimes (`libs/relax/`), engineers and agents may rely **only** on the following sources:
 
 1. **Official Vendor Documentation and Open Standards**
    - Vendor Technical Reference Manuals (TRMs), Programmer's Reference Manuals (PRMs), datasheets, and published errata (for example, ARM Architecture Reference Manual, PSCI, GICv3, Rockchip RK3399 TRM, Xilinx PG195 XDMA, LMX2582 datasheet, FocalTech FT5422 register specs).
@@ -47,7 +47,7 @@ To maintain a clear evidentiary boundary between hardware analysis and clean-roo
 ### Stage A — Analysis and Factual Specification
 
 - **Permitted inputs:** Official datasheets/TRMs, open standards, lawfully owned device probe telemetry, and public `[COMMUNITY-RE]` interface references.
-- **Required output:** A strictly factual hardware interface specification committed under [`docs/hw-specs/`](../hw-specs/README.md) (and, for structured machine-readable catalogs, [`os/makepad_os/docs/hw/`](../../os/makepad_os/docs/hw/README.md)).
+- **Required output:** A strictly factual hardware interface specification committed under [`docs/hw-specs/`](../hw-specs/README.md) (and, for structured machine-readable catalogs, [`os/docs/hw/`](../../os/docs/hw/README.md)).
 - **Output constraints:**
   - Contains **only** register maps, bit definitions, bus protocols, state-transition invariants, timing constraints, and safety boundaries.
   - Contains **zero** third-party source code, **zero** GPL/proprietary comment blocks, and **zero** raw firmware dumps.
@@ -55,9 +55,9 @@ To maintain a clear evidentiary boundary between hardware analysis and clean-roo
 
 ### Stage B — Clean-Room Rust Implementation
 
-- **Context isolation:** Implementation happens in a fresh engineering or AI-agent session that is given **only** the Stage-A factual specification (`docs/hw-specs/<target>.md` and `os/makepad_os/docs/hw/`), official vendor/standard manuals, and live hardware telemetry from Makepad's own test rigs.
-- **Output:** Idiomatic, original `MIT OR Apache-2.0` Rust code under `os/makepad_os/` with unit/mock tests validating the documented register transactions against the spec.
-- **Comment discipline:** Driver comments cite the factual spec (`docs/hw-specs/<target>.md` or `doc_id` in `os/makepad_os/docs/hw/`) or official vendor datasheet section—never file-and-line citations to third-party GPL source files.
+- **Context isolation:** Implementation happens in a fresh engineering or AI-agent session that is given **only** the Stage-A factual specification (`docs/hw-specs/<target>.md` and `os/docs/hw/`), official vendor/standard manuals, and live hardware telemetry from Makepad's own test rigs.
+- **Output:** Idiomatic, original `MIT OR Apache-2.0` Rust code under `os/` with unit/mock tests validating the documented register transactions against the spec.
+- **Comment discipline:** Driver comments cite the factual spec (`docs/hw-specs/<target>.md` or `doc_id` in `os/docs/hw/`) or official vendor datasheet section—never file-and-line citations to third-party GPL source files.
 
 ---
 
@@ -67,21 +67,21 @@ Maintain the following records **outside** the git repository (in private intern
 
 - [ ] **Proof of lawful device ownership:** Invoices, purchase receipts, or asset records for physical target hardware (oscilloscopes, Macs, GPUs, NICs, capture rigs).
 - [ ] **Dated live hardware probe logs:** Raw serial/USB-CDC/MMIO/PCIe probe transcripts collected on owned devices, showing independently observed hardware behavior.
-- [ ] **Clean-room handoff records:** Spec commits (`docs/hw-specs/` and `os/makepad_os/docs/hw/`) and corresponding clean-room implementation PR/commit hashes with agent briefs/transcripts showing Stage-A / Stage-B separation.
+- [ ] **Clean-room handoff records:** Spec commits (`docs/hw-specs/` and `os/docs/hw/`) and corresponding clean-room implementation PR/commit hashes with agent briefs/transcripts showing Stage-A / Stage-B separation.
 - [ ] **Pre-push scrub verification:** Confirmation that `sh tools/private_check/scan.sh staged` and `sh tools/private_check/scan.sh tree` pass with zero hits, and that no firmware blobs, raw disassemblies, or private machine/network identifiers exist in git history.
 
 ---
 
 ## 6. Automated Guards and Pre-Release Review Checklist
 
-Every change touching `os/makepad_os/`, `docs/`, or third-party protocol implementations must pass:
+Every change touching `os/`, `docs/`, or third-party protocol implementations must pass:
 
 1. **Automated private and copyleft scan (`tools/private_check/scan.sh`):**
    - `sh tools/private_check/scan.sh staged` (enforced by pre-commit hook and `devhub land`).
    - `sh tools/private_check/scan.sh tree` (enforced in CI, including the `copyleft-license` rule matching copyleft SPDX identifiers and `GNU General Public License` notices).
    - Exceptions in `tools/private_check/allow` are kept minimal, path-scoped, and justified.
-2. **Hardware documentation hygiene check (`os/makepad_os/tools/hw_docs`):**
-   - Enforces absence of copyleft markers, home paths (`/Users/`, `/home/`), `local/agent_state/` references, and RFC 1918 LAN addresses inside `os/makepad_os/docs/hw/`.
+2. **Hardware documentation hygiene check (`os/tools/hw_docs`):**
+   - Enforces absence of copyleft markers, home paths (`/Users/`, `/home/`), `local/agent_state/` references, and RFC 1918 LAN addresses inside `os/docs/hw/`.
 3. **Code review & provenance check before release:**
    - Verify `Cargo.toml` / `driver.toml` declare `license = "MIT OR Apache-2.0"`.
    - Verify no source comments cite third-party source file paths or line numbers for implementation logic.

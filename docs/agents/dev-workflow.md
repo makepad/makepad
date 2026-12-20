@@ -270,6 +270,15 @@ Register a tracked upstream sync recipe with `devhub upstream add <recipe path>`
   - Host builds use `.cargo/config.toml` (`-Z threads=8`, `-Z allow-features=`, `RUSTC_BOOTSTRAP = "1"`). Do not duplicate these flags in `~/.cargo/config.toml` or `RUSTFLAGS` (a different flag set recompiles every crate). Cross targets add `-Z allow-features=` except nightly `-Z build-std` builds.
   - Embedded AI chat apps build only CLI/MCP/cloud backends by default; local model runtimes require `--features localai` (or `features` in `libs/app_registry/runner_apps.json`). It is on by default only in `apps/ai-hub` route and files.
 
+### Relax cache epochs
+
+For every Relax change, check `libs/relax/compiler/src/cache_epoch.rs` before hand-in.
+Leave all epochs alone for linker speed, cache I/O, logging, CLI, CodePool,
+makepad-remote, tests, comments and scheduler changes that preserve generated code.
+For faster generated code with valid old O3, bump only the relevant `OPT_EPOCH_*`.
+For correctness, ABI, lowering, layout or encoding fixes, bump `CORRECTNESS_EPOCH_*`.
+Choose the affected backend or `COMMON` for shared changes. Log each bump with a date and reason.
+
 ## 6. Landing
 
 - `devhub land` from the lane worktree pins each repository's commit and queues the

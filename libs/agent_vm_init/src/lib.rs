@@ -4,9 +4,13 @@
 //!
 //! - `SpawnAgent` starts a program in a PTY ([`pty`]); `PtyIn`, `Resize` and
 //!   `Signal` drive it; `PtyOut` and `ExitStatus` come back on its stream.
+//! - `ExecOpen` starts a program on pipes instead ([`exec`]), with separate
+//!   credited stdout and stderr, on a stream from `STREAM_EXEC_BASE` up.
 //! - A proxy shim on loopback ([`proxy_shim`]) handles guest network connections:
 //!   every connection becomes a `ProxyConnect` stream the host decides on.
 //! - Unix sockets ([`remote_proxy`]) bridge the host's browser and clipboard ports.
+//! - A Unix socket (`aios_relay`) gives guest AI programs the host's AI
+//!   services on vsock port 5004; `main.rs` starts it, over vsock only.
 //! - A surface socket ([`surface`]) relays pictures to the host.
 //! - An accel socket ([`accel_broker`]) carries `softvm-accel-shim` runs of
 //!   `rg`, `grep -r` and `find` to the host's `softvm.accel` ([`accel_shim`]).
@@ -15,7 +19,7 @@
 //! the init gates it ([`GuestConfig::resume_gate`]): it announces
 //! `TemplateReady`, applies the host's `ResumeSeed` (kernel CSPRNG, then wall
 //! clock) before it reads another frame and answers `ResumeAck`, and starts
-//! no agent, passes no input, resize or signal to one and mounts no
+//! no agent or exec, passes no input, resize or signal to one and mounts no
 //! workspace before a seed was applied (a reseed that failed closes it
 //! again).
 //!
@@ -32,9 +36,13 @@
 pub mod accel_broker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod accel_shim;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod aios_relay;
 #[cfg(target_os = "linux")]
 pub mod boot;
 pub mod boot_probe;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod exec;
 pub mod mux;
 pub mod proxy_shim;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -311,19 +319,56 @@ mod agents {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use exec::{ExecSpec, Execs};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod no_exec {
+    use super::*;
+
+    /// No pipes exec on this platform: every open is refused.
+    #[derive(Default)]
+    pub struct Execs;
+
+    pub struct ExecSpec {
+        pub argv: Vec<String>,
+        pub cwd: PathBuf,
+        pub env: Vec<(String, String)>,
+        pub stdin_open: bool,
+        pub stdout_credit: u32,
+        pub stderr_credit: u32,
+    }
+
+    impl Execs {
+        pub fn open(&self, stream_id: u32, _spec: ExecSpec, sink: &FrameSink) -> io::Result<()> {
+            let reason = "no exec on this platform".to_string();
+            sink.send_urgent(stream_id, &Message::ExecAck { ok: false, reason })
+        }
+        pub fn stdin(&self, _stream_id: u32, _data: Vec<u8>) {}
+        pub fn stdin_eof(&self, _stream_id: u32) {}
+        pub fn credit(&self, _stream_id: u32, _port: u8, _bytes: u32) {}
+        pub fn signal(&self, _stream_id: u32, _signum: i32) {}
+        pub fn stop(&self) {}
+    }
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use no_exec::{ExecSpec, Execs};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use pty::SpawnSpec;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use agents::SpawnSpec;
 
 /// Serves the host on `transport` until the host closes it. Returns `Ok` on a
 /// clean close and the error on a broken stream or a protocol violation;
-/// either way every agent is killed and every proxied stream closed first.
+/// either way every agent and exec is killed and every proxied stream closed
+/// first.
 pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<()> {
     let started = Instant::now();
     let (mut reader, writer, closer) = transport.split()?;
     let sink = FrameSink::new(writer, closer);
     let streams = StreamTable::default();
     let agents = agents::Agents::default();
+    let execs = Execs::default();
 
     // Without the shim agents have no network at all, which is the safe way
     // for it to fail; they still run.
@@ -383,7 +428,7 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
     let result = if let Err(err) = ready {
         Err(err)
     } else {
-        serve_frames(&mut reader, &mut decoder, &sink, &streams, &agents, &config, &agent_env, started)
+        serve_frames(&mut reader, &mut decoder, &sink, &streams, &agents, &execs, &config, &agent_env, started)
     };
 
     agents.kill_all();
@@ -405,6 +450,7 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
     }
     // Whoever still waits to send is told the transport is gone.
     sink.close();
+    execs.stop();
     result
 }
 
@@ -420,6 +466,7 @@ fn serve_frames(
     sink: &FrameSink,
     streams: &StreamTable,
     agents: &agents::Agents,
+    execs: &Execs,
     config: &GuestConfig,
     agent_env: &[(String, String)],
     started: Instant,
@@ -485,6 +532,21 @@ fn serve_frames(
             Message::PtyIn { data } => agents.write(stream_id, data),
             Message::Resize { cols, rows } => agents.resize(stream_id, cols, rows),
             Message::Signal { signum } => agents.signal(stream_id, signum),
+            Message::ExecOpen { .. } if !resumed => {
+                sink.send_urgent(stream_id, &Message::ExecAck { ok: false, reason: NOT_RESUMED.to_string() })?;
+            }
+            Message::ExecOpen { argv, cwd, env, stdin_open, stdout_credit, stderr_credit } => {
+                let mut full_env = agent_env.to_vec();
+                full_env.extend(env);
+                let cwd = if cwd.is_empty() { config.default_cwd.clone() } else { PathBuf::from(cwd) };
+                let spec = ExecSpec { argv, cwd, env: full_env, stdin_open, stdout_credit, stderr_credit };
+                execs.open(stream_id, spec, sink)?;
+            }
+            Message::ExecStdin { .. } | Message::ExecStdinEof | Message::ExecSignal { .. } if !resumed => {}
+            Message::ExecStdin { data } => execs.stdin(stream_id, data),
+            Message::ExecStdinEof => execs.stdin_eof(stream_id),
+            Message::ExecCredit { port, bytes } => execs.credit(stream_id, port, bytes),
+            Message::ExecSignal { signum } => execs.signal(stream_id, signum),
             Message::ProxyConnectAck { ok, reason } => {
                 streams.deliver(stream_id, ProxyEvent::Ack { ok, reason })
             }
@@ -512,7 +574,11 @@ fn serve_frames(
             | Message::MountAck { .. }
             | Message::AccelOpen(_)
             | Message::AccelCredit { .. }
-            | Message::AccelCancel => {}
+            | Message::AccelCancel
+            | Message::ExecAck { .. }
+            | Message::ExecOut { .. }
+            | Message::ExecEof { .. }
+            | Message::ExecExit { .. } => {}
         }
     }
 }

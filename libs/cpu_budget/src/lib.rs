@@ -22,6 +22,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+#[cfg(any(target_arch = "wasm32", test))]
+use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, Thread};
 
@@ -689,19 +691,49 @@ fn granted_cores(machine: usize, jobs: Option<&str>) -> usize {
 /// later is told its machine's cores, or it keeps its quota's size for its whole life. A live
 /// session launched under a 10-core quota beside a tests shard would have kept a 10-core JIT on a
 /// 16-core box after its launch ended (11-26). Read once on each side of a JIT run ([`MACHINE`]).
+///
+/// On the web a wasm32 std sees no cores (`available_parallelism` is unsupported there): the count
+/// is the page's, which the platform gives at its start ([`set_web_machine_cores`]), and 1 until
+/// then. Read on each call there, not memoised: the app is made before the page's count arrives.
 pub fn machine_cores() -> usize {
-    *MACHINE.get_or_init(|| machine_from(std::env::var("MAKEPAD_MACHINE_CORES").ok().as_deref(), || thread::available_parallelism().map_or(1, usize::from)))
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_machine_cores()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        *MACHINE.get_or_init(|| machine_from(std::env::var("MAKEPAD_MACHINE_CORES").ok().as_deref(), || thread::available_parallelism().map_or(1, usize::from)))
+    }
 }
 
 /// [`machine_cores`]'s memo. Each side of a JIT run keeps its own: the loader's std and Relax's lay
 /// out a `OnceLock` each their own way, and JIT code reaching an unmarked provided static is refused
 /// (a live app panicked at its start, 11-27). Both sides read the same variable and OS count.
+#[cfg(not(target_arch = "wasm32"))]
 #[relax_api(per_side)]
 static MACHINE: OnceLock<usize> = OnceLock::new();
 
 /// `given` when it is a count above zero, else what `seen` counts.
+#[cfg(not(target_arch = "wasm32"))]
 fn machine_from(given: Option<&str>, seen: impl FnOnce() -> usize) -> usize {
     given.and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or_else(seen)
+}
+
+/// The page's cores (`navigator.hardwareConcurrency`, as the platform passed them); 0 until it did.
+#[cfg(any(target_arch = "wasm32", test))]
+static WEB_MACHINE_CORES: AtomicUsize = AtomicUsize::new(0);
+
+/// The machine's cores on the web: the platform calls it with the page's count before anything
+/// sizes from the budget (its process budget and pools size once, at their first use). Without
+/// it every web worker would wait on the one permit of a 1-core budget.
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn set_web_machine_cores(cores: usize) {
+    WEB_MACHINE_CORES.store(cores, Release);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_machine_cores() -> usize {
+    WEB_MACHINE_CORES.load(Acquire).max(1)
 }
 
 /// The machine's cores, an SMT core's hardware threads counted once (Linux: one per distinct

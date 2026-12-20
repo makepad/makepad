@@ -572,7 +572,7 @@ fn answer_slots(offer: &Offer, local: &Local, accept: &SessionAccept, style: Sty
             }
             _ => {
                 line("a=sctp-port:5000".into());
-                line("a=max-message-size:65536".into());
+                line(format!("a=max-message-size:{}", crate::MAX_SCTP_MESSAGE_BYTES));
                 (Direction::Inactive, 0, "")
             }
         };
@@ -785,7 +785,7 @@ mod tests {
         let first = answer_session(&offer, &local, data, (0, 0)).unwrap();
         let expected = format!("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n\
 a=ice-ufrag:home\r\na=ice-pwd:homeTestIceCredential0123\r\na=fingerprint:sha-256 {}\r\na=setup:passive\r\n\
-a=sctp-port:5000\r\na=max-message-size:65536\r\na=candidate:1 1 udp 2130706431 192.0.2.1 7000 typ host\r\n\
+a=sctp-port:5000\r\na=max-message-size:262144\r\na=candidate:1 1 udp 2130706431 192.0.2.1 7000 typ host\r\n\
 a=candidate:2 1 udp 2130706175 192.0.2.2 7001 typ host\r\na=end-of-candidates\r\n", ["AB"; 32].join(":"));
         assert!(first.sdp.ends_with(&expected), "initial application section as written by the page");
         audio.mid = Some("1".into());

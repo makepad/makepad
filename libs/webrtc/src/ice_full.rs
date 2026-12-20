@@ -20,9 +20,17 @@ pub const MAX_CHECK_PAIRS: usize = 128;
 pub const MIN_CHECK_PACING_MS: u64 = 25;
 pub const CONSENT_INTERVAL_MS: u64 = 5_000;
 pub const CONSENT_TIMEOUT_MS: u64 = 30_000;
-pub const CONSENT_DISCONNECTED_MS: u64 = 15_000;
+/// A consent check that is not answered is followed by others at this pace, and after some of them
+/// the path counts as disconnected.
+const CONSENT_RETRY_MS: u64 = 1_000;
+pub const CONSENT_DISCONNECTED_MS: u64 = CONSENT_INTERVAL_MS + 3 * CONSENT_RETRY_MS;
 const CHECK_RTO_MS: u64 = 500;
+/// A peer that named no address may still reach ours. Its checks come 0, 0.5, 1.5, 3.5 and 7.5 s
+/// after it heard of us.
+const PEER_CHECKS_MS: u64 = 10_000;
 const MAX_CHECK_RETRIES: u8 = 7;
+/// A pair that did not answer this many checks counts as silent, though more follow.
+const SILENT_CHECKS: u8 = 5;
 
 /// Sorted restricted ports blocked for outbound ICE/STUN/TURN traffic:
 /// port 0, all 83 WHATWG Fetch §2.9 bad ports (`libs/web/net`), HTTP 80, and infrastructure ports.
@@ -130,7 +138,7 @@ impl CandidateKind {
         match self { Self::Host => "host", Self::Srflx => "srflx", Self::Prflx => "prflx", Self::Relay => "relay" }
     }
     pub fn parse_sdp(s: &str) -> Option<Self> {
-        match s { "host" => Some(Self::Host), "srflx" => Some(Self::Srflx), "prflx" => Some(Self::Prflx), "relay" => Some(Self::Relay), _ => None }
+        [Self::Host, Self::Srflx, Self::Prflx, Self::Relay].into_iter().find(|k| s.eq_ignore_ascii_case(k.as_sdp()))
     }
 }
 
@@ -177,7 +185,7 @@ impl IceCandidate {
     pub fn parse_sdp(line: &str) -> Option<Self> {
         let body = line.trim().strip_prefix("a=candidate:").or_else(|| line.trim().strip_prefix("candidate:"))?;
         let parts: Vec<&str> = body.split_whitespace().collect();
-        if parts.len() < 8 || parts[0].is_empty() || parts[0].len() > 32 || !parts[2].eq_ignore_ascii_case("udp") || parts[6] != "typ" {
+        if parts.len() < 8 || parts[0].is_empty() || parts[0].len() > 32 || !parts[2].eq_ignore_ascii_case("udp") || !parts[6].eq_ignore_ascii_case("typ") {
             return None;
         }
         let component: u8 = parts[1].parse().ok()?;
@@ -231,8 +239,33 @@ pub struct IceStats {
     pub nominated_remote: Option<SocketAddr>,
 }
 
+/// The connectivity and consent checks of one pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairChecks {
+    pub requests_sent: u64,
+    pub responses_received: u64,
+    pub requests_received: u64,
+    pub responses_sent: u64,
+    pub current_rtt_ms: Option<u64>,
+    pub total_rtt_ms: u64,
+}
+
+/// A candidate pair as statistics know it.
+#[derive(Clone, Debug)]
+pub struct PairInfo {
+    /// Numbers the pairs of an agent, across restarts.
+    pub serial: u64,
+    pub remote: IceCandidate,
+    pub priority: u64,
+    pub state: PairState,
+    pub nominated: bool,
+    pub checks: PairChecks,
+}
+
 #[derive(Clone, Debug)]
 struct CandidatePair {
+    serial: u64,
+    checks: PairChecks,
     local_priority: u32,
     remote: IceCandidate,
     pair_priority: u64,
@@ -303,10 +336,16 @@ pub struct IceFull {
     immediate_tx: VecDeque<(SocketAddr, Vec<u8>)>,
     last_check_sent_ms: Option<u64>,
     last_consent_ms: Option<u64>,
-    consent_tx: Option<([u8; 12], u64)>,
+    /// Since when the peer has told all and there is no pair to check.
+    alone_since_ms: Option<u64>,
+    /// Nothing came over the path in use for `CONSENT_DISCONNECTED_MS`.
+    silent: bool,
+    /// The consent checks without an answer, and when they left.
+    consent_txs: Vec<([u8; 12], u64)>,
     next_consent_due_ms: u64,
     srflx_discovered: Vec<IceCandidate>,
     tx_counter: u64,
+    next_serial: u64,
     stats: IceStats,
 }
 
@@ -318,8 +357,8 @@ impl IceFull {
             local_candidates: Vec::new(), remote_candidates: Vec::new(), remote_eoc: false,
             pairs: Vec::new(), nominated_idx: None, state: IceAgentState::New,
             stun_servers: Vec::new(), immediate_tx: VecDeque::new(),
-            last_check_sent_ms: None, last_consent_ms: None, consent_tx: None,
-            next_consent_due_ms: 0, srflx_discovered: Vec::new(), tx_counter: 1,
+            last_check_sent_ms: None, last_consent_ms: None, alone_since_ms: None, silent: false, consent_txs: Vec::new(),
+            next_consent_due_ms: 0, srflx_discovered: Vec::new(), tx_counter: 1, next_serial: 1,
             stats: IceStats::default(),
         }
     }
@@ -340,6 +379,34 @@ impl IceFull {
         self.nominated_idx.and_then(|i| self.pairs.get(i)).map(|p| p.remote.addr)
     }
 
+    /// The pairs of this ICE generation, the best first.
+    pub fn pairs(&self) -> impl Iterator<Item = PairInfo> + '_ {
+        self.pairs.iter().map(|p| PairInfo {
+            serial: p.serial, remote: p.remote.clone(), priority: p.pair_priority, state: p.state, nominated: p.nominated, checks: p.checks,
+        })
+    }
+
+    /// Adds a pair with `remote`, to be checked.
+    fn push_pair(&mut self, remote: IceCandidate) {
+        let local_priority = self.best_local_priority();
+        self.pairs.push(CandidatePair {
+            serial: self.next_serial, checks: PairChecks::default(), local_priority,
+            pair_priority: compute_pair_priority(self.role, local_priority, remote.priority),
+            remote, state: PairState::Waiting, nominated: false, tx_id: None,
+            last_sent_ms: 0, retries: 0, sent_nominate: false,
+        });
+        self.next_serial += 1;
+    }
+
+    /// Takes the round trip of an answered check.
+    fn note_response(&mut self, idx: usize, rtt_ms: u64) {
+        self.stats.current_rtt_ms = Some(rtt_ms);
+        let checks = &mut self.pairs[idx].checks;
+        checks.responses_received += 1;
+        checks.current_rtt_ms = Some(rtt_ms);
+        checks.total_rtt_ms += rtt_ms;
+    }
+
     pub fn set_remote_credentials(&mut self, ufrag: String, pwd: String) {
         self.remote_ufrag = Some(ufrag);
         self.remote_pwd = Some(pwd);
@@ -358,7 +425,9 @@ impl IceFull {
         self.pairs.clear();
         self.nominated_idx = None;
         self.last_consent_ms = None;
-        self.consent_tx = None;
+        self.alone_since_ms = None;
+        self.silent = false;
+        self.consent_txs.clear();
         self.state = IceAgentState::New;
         self.stats.nominated_remote = None;
     }
@@ -389,12 +458,19 @@ impl IceFull {
             self.stats.blocked_targets = self.stats.blocked_targets.saturating_add(1);
             return false;
         }
-        if self.remote_candidates.iter().any(|c| c.addr == cand.addr) { return true; }
+        if self.remote_candidates.iter().any(|c| c.addr == cand.addr) {
+            // The peer's checks may come before its candidates: now it has told what this one is.
+            for known in self.remote_candidates.iter_mut().chain(self.pairs.iter_mut().map(|p| &mut p.remote)) {
+                if known.addr == cand.addr && known.kind == CandidateKind::Prflx { *known = cand.clone(); }
+            }
+            return true;
+        }
         self.remote_candidates.push(cand);
         self.rebuild_missing_pairs();
         if self.remote_ufrag.is_some() && self.state == IceAgentState::New && !self.pairs.is_empty() {
             self.state = IceAgentState::Checking;
         }
+        self.recompute_state();
         true
     }
 
@@ -403,13 +479,28 @@ impl IceFull {
         self.recompute_state();
     }
 
+    /// Nothing can be sent or heard: over once no more of the peer's candidates can come.
+    pub fn give_up(&mut self) {
+        if self.remote_eoc && self.nominated_idx.is_none() { self.state = IceAgentState::Failed; }
+    }
+
     pub fn note_authenticated_traffic(&mut self, from: SocketAddr, now_ms: u64) {
-        if self.nominated_remote() == Some(from) {
-            self.last_consent_ms = Some(now_ms);
-            if self.state == IceAgentState::Disconnected {
-                self.state = IceAgentState::Connected;
-            }
-        }
+        if self.nominated_remote() == Some(from) { self.note_peer(now_ms); }
+    }
+
+    /// The peer was heard on the path in use.
+    fn note_peer(&mut self, now_ms: u64) {
+        self.last_consent_ms = Some(now_ms);
+        self.silent = false;
+        self.recompute_state();
+    }
+
+    /// The pair at `idx` is the path from now on.
+    fn nominate(&mut self, idx: usize, now_ms: u64) {
+        self.nominated_idx = Some(idx);
+        self.stats.nominated_remote = self.nominated_remote();
+        self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
+        self.note_peer(now_ms);
     }
 
     fn next_tx_id(&mut self) -> [u8; 12] {
@@ -429,17 +520,10 @@ impl IceFull {
     }
 
     fn rebuild_missing_pairs(&mut self) {
-        let local_prio = self.best_local_priority();
-        for remote in &self.remote_candidates {
+        for i in 0..self.remote_candidates.len() {
             if self.pairs.len() >= MAX_CHECK_PAIRS { break; }
-            if self.pairs.iter().any(|p| p.remote.addr == remote.addr) { continue; }
-            self.pairs.push(CandidatePair {
-                local_priority: local_prio,
-                pair_priority: compute_pair_priority(self.role, local_prio, remote.priority),
-                remote: remote.clone(),
-                state: PairState::Waiting, nominated: false, tx_id: None,
-                last_sent_ms: 0, retries: 0, sent_nominate: false,
-            });
+            let remote = &self.remote_candidates[i];
+            if !self.pairs.iter().any(|p| p.remote.addr == remote.addr) { self.push_pair(remote.clone()); }
         }
         self.sort_pairs_preserving_nomination();
     }
@@ -455,12 +539,22 @@ impl IceFull {
 
     fn recompute_state(&mut self) {
         if self.state == IceAgentState::Failed { return; }
-        if self.nominated_idx.is_some() {
-            let done = self.remote_eoc && self.pairs.iter().all(|p| matches!(p.state, PairState::Succeeded | PairState::Failed));
-            self.state = if done { IceAgentState::Completed } else { IceAgentState::Connected };
-        } else if self.remote_eoc && !self.pairs.is_empty() && self.pairs.iter().all(|p| p.state == PairState::Failed) {
-            self.state = IceAgentState::Failed;
-        }
+        let all = |is: fn(&CandidatePair) -> bool| self.pairs.iter().all(is);
+        self.state = if self.nominated_idx.is_some() {
+            let done = self.remote_eoc && all(|p| matches!(p.state, PairState::Succeeded | PairState::Failed));
+            if self.silent { IceAgentState::Disconnected } else if done { IceAgentState::Completed } else { IceAgentState::Connected }
+        } else if self.pairs.is_empty() {
+            return;
+        } else if all(|p| p.state == PairState::Failed) {
+            // More candidates may come as long as the peer has not told that these were all.
+            if self.remote_eoc { IceAgentState::Failed } else { IceAgentState::Disconnected }
+        } else if all(|p| p.state == PairState::Failed || (p.state == PairState::InProgress && p.retries >= SILENT_CHECKS)) {
+            IceAgentState::Disconnected
+        } else if self.state == IceAgentState::Disconnected {
+            IceAgentState::Checking
+        } else {
+            return;
+        };
     }
 
     /// Processes an incoming STUN packet from `from` at `now_ms`. Never panics on hostile bytes.
@@ -470,7 +564,7 @@ impl IceFull {
         if msg.method != BINDING { return; }
         match msg.class {
             Class::Request => self.handle_request(packet, &msg, from, now_ms),
-            Class::Success => self.handle_success(packet, &msg, from, now_ms),
+            Class::Success => self.handle_success(packet, &msg, now_ms),
             Class::Error => self.handle_error(packet, &msg),
             Class::Indication => {}
         }
@@ -523,31 +617,24 @@ impl IceFull {
             let mut prflx = IceCandidate::new(CandidateKind::Prflx, from, 65535);
             prflx.priority = prio;
             self.remote_candidates.push(prflx.clone());
-            let lp = self.best_local_priority();
-            self.pairs.push(CandidatePair {
-                local_priority: lp, pair_priority: compute_pair_priority(self.role, lp, prflx.priority),
-                remote: prflx, state: PairState::Waiting, nominated: false,
-                tx_id: None, last_sent_ms: 0, retries: 0, sent_nominate: false,
-            });
+            self.push_pair(prflx);
             self.pairs.len() - 1
         } else {
             return;
         };
 
+        self.pairs[idx].checks.requests_received += 1;
+        self.pairs[idx].checks.responses_sent += 1;
         if msg.has(attr::USE_CANDIDATE) && self.role == IceRole::Controlled {
             self.pairs[idx].nominated = true;
             self.pairs[idx].state = PairState::Succeeded;
-            self.nominated_idx = Some(idx);
-            self.stats.nominated_remote = Some(from);
-            self.last_consent_ms = Some(now_ms);
-            self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
-            self.recompute_state();
+            self.nominate(idx, now_ms);
         } else if self.nominated_remote() == Some(from) {
-            self.last_consent_ms = Some(now_ms);
+            self.note_peer(now_ms);
         }
     }
 
-    fn handle_success(&mut self, packet: &[u8], msg: &stun::Message, from: SocketAddr, now_ms: u64) {
+    fn handle_success(&mut self, packet: &[u8], msg: &stun::Message, now_ms: u64) {
         if let Some(req) = self.stun_servers.iter_mut().find(|s| !s.done && s.tx == msg.transaction) {
             if let Some(mapped) = msg.xor_mapped_address() {
                 req.done = true;
@@ -564,37 +651,28 @@ impl IceFull {
         {
             return;
         }
-        if let Some((tx, sent_ms)) = self.consent_tx {
-            if tx == msg.transaction {
-                self.consent_tx = None;
-                self.last_consent_ms = Some(now_ms);
-                self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
-                self.stats.current_rtt_ms = Some(now_ms.saturating_sub(sent_ms));
-                if self.state == IceAgentState::Disconnected { self.state = IceAgentState::Connected; }
-                return;
-            }
+        if let Some((_, sent_ms)) = self.consent_txs.iter().find(|(tx, _)| *tx == msg.transaction).copied() {
+            self.consent_txs.clear();
+            self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
+            if let Some(i) = self.nominated_idx { self.note_response(i, now_ms.saturating_sub(sent_ms)); }
+            self.note_peer(now_ms);
+            return;
         }
         let Some(idx) = self.pairs.iter().position(|p| p.tx_id == Some(msg.transaction)) else { return; };
-        self.stats.current_rtt_ms = Some(now_ms.saturating_sub(self.pairs[idx].last_sent_ms));
+        self.note_response(idx, now_ms.saturating_sub(self.pairs[idx].last_sent_ms));
         self.pairs[idx].tx_id = None;
         self.pairs[idx].state = PairState::Succeeded;
         if self.role == IceRole::Controlling {
             if self.pairs[idx].sent_nominate {
                 self.pairs[idx].nominated = true;
-                self.nominated_idx = Some(idx);
-                self.stats.nominated_remote = Some(from);
-                self.last_consent_ms = Some(now_ms);
-                self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
+                self.nominate(idx, now_ms);
             } else if self.nominated_idx.is_none() {
                 self.pairs[idx].sent_nominate = true;
                 self.pairs[idx].state = PairState::Waiting;
                 self.pairs[idx].retries = 0;
             }
         } else if self.pairs[idx].nominated {
-            self.nominated_idx = Some(idx);
-            self.stats.nominated_remote = Some(from);
-            self.last_consent_ms = Some(now_ms);
-            self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
+            self.nominate(idx, now_ms);
         }
         self.recompute_state();
     }
@@ -638,9 +716,13 @@ impl IceFull {
                 self.nominated_idx = None;
                 self.stats.nominated_remote = None;
                 return None;
-            } else if silent >= CONSENT_DISCONNECTED_MS && self.state != IceAgentState::Disconnected {
-                self.state = IceAgentState::Disconnected;
+            } else if silent >= CONSENT_DISCONNECTED_MS && !self.silent {
+                self.silent = true;
+                self.recompute_state();
             }
+        }
+        if self.remote_eoc && self.pairs.is_empty() && now_ms >= *self.alone_since_ms.get_or_insert(now_ms) + PEER_CHECKS_MS {
+            self.give_up();
         }
         if self.last_check_sent_ms.is_some_and(|last| now_ms.saturating_sub(last) < MIN_CHECK_PACING_MS) {
             return None;
@@ -670,8 +752,10 @@ impl IceFull {
             if now_ms >= self.next_consent_due_ms && is_target_allowed(nom, &self.policy) {
                 let tx = self.next_tx_id();
                 let pkt = build_ice_request(&tx, &username, &remote_pwd, self.best_local_priority(), self.role, self.tie_breaker, false);
-                self.consent_tx = Some((tx, now_ms));
-                self.next_consent_due_ms = now_ms.saturating_add(CONSENT_INTERVAL_MS);
+                self.consent_txs.retain(|(_, sent)| now_ms.saturating_sub(*sent) < CONSENT_TIMEOUT_MS);
+                self.consent_txs.push((tx, now_ms));
+                if let Some(i) = self.nominated_idx { self.pairs[i].checks.requests_sent += 1; }
+                self.next_consent_due_ms = now_ms.saturating_add(CONSENT_RETRY_MS);
                 self.last_check_sent_ms = Some(now_ms);
                 self.stats.checks_sent = self.stats.checks_sent.saturating_add(1);
                 self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(pkt.len() as u64);
@@ -704,9 +788,11 @@ impl IceFull {
                 self.pairs[i].tx_id = Some(tx);
                 self.pairs[i].state = PairState::InProgress;
                 self.pairs[i].last_sent_ms = now_ms;
+                self.pairs[i].checks.requests_sent += 1;
                 self.pairs[i].retries = self.pairs[i].retries.saturating_add(1);
                 self.last_check_sent_ms = Some(now_ms);
                 if self.state == IceAgentState::New { self.state = IceAgentState::Checking; }
+                self.recompute_state();
                 self.stats.checks_sent = self.stats.checks_sent.saturating_add(1);
                 self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(pkt.len() as u64);
                 return Some((target, pkt));
@@ -779,7 +865,59 @@ mod tests {
         assert_eq!(b.role(), IceRole::Controlled);
         assert_eq!(a.nominated_remote(), Some(addr_b));
         assert_eq!(b.nominated_remote(), Some(addr_a));
-        let _ = a.poll_transmit(now + CONSENT_TIMEOUT_MS + 100);
+        // The search is over only when the peer has told of its last candidate.
+        assert_eq!(a.state(), IceAgentState::Connected);
+        a.end_of_remote_candidates();
+        assert_eq!(a.state(), IceAgentState::Completed);
+        // Checks that nobody answers: a lost path, which any one of the answers brings back.
+        let mut checks = Vec::new();
+        while a.state() == IceAgentState::Completed {
+            now += 50;
+            checks.extend(a.poll_transmit(now));
+        }
+        assert_eq!(a.state(), IceAgentState::Disconnected);
+        assert!(checks.len() >= 3, "one lost check is no lost path");
+        b.receive_stun(&checks[0].1, addr_a, now);
+        while let Some((_, answer)) = b.poll_transmit(now) { a.receive_stun(&answer, addr_b, now); }
+        assert_eq!(a.state(), IceAgentState::Completed);
+        while a.poll_transmit(now + CONSENT_TIMEOUT_MS + 100).is_some() {}
         assert_eq!(a.state(), IceAgentState::Failed);
+    }
+
+    #[test]
+    fn silent_candidates_fail_only_when_no_more_can_come() {
+        let silent = |last: u8| IceCandidate::new(CandidateKind::Host, SocketAddr::from(([203, 0, 113, last], 10_100)), 65535);
+        let mut a = IceFull::new(IceRole::Controlling, "u".into(), "p".into(), 1, IceSecurityPolicy::default());
+        a.set_remote_credentials("v".into(), "q".into());
+        assert!(a.add_remote_candidate(silent(1)));
+        let mut now = 0;
+        let mut until = |a: &mut IceFull, state| while a.state() != state {
+            now += 50;
+            assert!(now < 120_000, "never {state:?}");
+            let _ = a.poll_transmit(now);
+        };
+        assert_eq!(a.state(), IceAgentState::Checking);
+        until(&mut a, IceAgentState::Disconnected);
+        assert!(a.add_remote_candidate(silent(2)));
+        assert_eq!(a.state(), IceAgentState::Checking, "there is another to try");
+        a.end_of_remote_candidates();
+        until(&mut a, IceAgentState::Failed);
+    }
+
+    #[test]
+    fn a_peer_without_candidates_has_time_to_reach_us() {
+        let mut a = IceFull::new(IceRole::Controlled, "u".into(), "p".into(), 1, IceSecurityPolicy::default());
+        a.set_remote_credentials("v".into(), "q".into());
+        let wait = |a: &mut IceFull, from: u64, ms: u64| { for now in (from..from + ms).step_by(50) { assert!(a.poll_transmit(now).is_none()); } a.state() };
+        assert_eq!(wait(&mut a, 0, 60_000), IceAgentState::New, "its candidates may still come");
+        a.give_up();
+        assert_eq!(a.state(), IceAgentState::New);
+        a.end_of_remote_candidates();
+        assert_eq!(wait(&mut a, 60_000, PEER_CHECKS_MS), IceAgentState::New, "so may its checks");
+        assert_eq!(wait(&mut a, 60_000 + PEER_CHECKS_MS, 50), IceAgentState::Failed);
+        a.restart("u2".into(), "p2".into());
+        a.set_remote_credentials("v2".into(), "q2".into());
+        a.end_of_remote_candidates();
+        assert_eq!(wait(&mut a, 90_000, PEER_CHECKS_MS), IceAgentState::New, "a restart waits again");
     }
 }

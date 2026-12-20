@@ -57,8 +57,8 @@ if grep -rniIEw --exclude-dir='target*' "$retired_product" $scope > "$matches"; 
 fi
 
 widget_scope="widgets/src widgets/core/src widgets/families"
-if [ -d apps/storybook ]; then
-    widget_scope="$widget_scope apps/storybook"
+if [ -d apps/apps/storybook ]; then
+    widget_scope="$widget_scope apps/apps/storybook"
 fi
 if grep -rniIE --exclude-dir='target*' \
     "$ds_mobile_one|$ds_mobile_two|$ds_mobile_three|$ds_web_one|$ds_web_three" $widget_scope > "$matches"; then

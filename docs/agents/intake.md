@@ -35,6 +35,5 @@ Pipeline internals live in `apps/commercial/intake/README.md` when checked out.
 
 ## Relax scope
 
-- Relax is an experimental developer JIT, never a compiler (`libs/relax/CONTRIBUTING.md`).
-- Never port, write, or plan changes that make Relax emit executables, libraries, build output, or a launcher/shim standing in for one. Close such PRs; run tests requiring a built binary under Cargo.
-- The `RELAX_WASM_EXPORT` backend used by the Stage `wasm-export` tool is a supported product feature and stays.
+- Relax is our developer JIT, `RELAX_WASM_EXPORT` Wasm emitter, MakepadOS kernel compiler, and experimental size-optimized AOT / self-hosting Rust compiler on its supported backends (`libs/relax/CONTRIBUTING.md`).
+- External PRs touching AOT binary/library emission still require maintainer design alignment and full security review under the intake rules above.

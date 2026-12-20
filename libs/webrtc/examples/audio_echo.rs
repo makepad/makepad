@@ -163,6 +163,7 @@ fn main() -> io::Result<()> {
                             }
                         }
                     }
+                    DataEvent::StreamMessage { .. } => {}
                     DataEvent::Closed(reason) => println!("closed: {reason}"),
                 }
             }

@@ -10,7 +10,8 @@
 //! All integers are little-endian. `stream_id` multiplexes independent
 //! conversations over the one transport: [`STREAM_CONTROL`] for pings and the
 //! session's resume handshake, one id per agent PTY, one id per proxied
-//! connection, one id per accelerated tool run.
+//! connection, one id per accelerated tool run, one id per non-PTY exec
+//! (`exec_pipes_v1`).
 //!
 //! Both ends treat the other as untrusted input: a frame with a wrong magic,
 //! an unknown version, a payload above [`MAX_PAYLOAD`] or a malformed body is
@@ -43,6 +44,26 @@ pub const MAX_ACCEL_TARGETS: usize = 4_096;
 /// together.
 pub const MAX_ACCEL_ARG_BYTES: usize = 256 * 1024;
 
+/// Most arguments (`argv[0]` included) one `ExecOpen` may carry.
+pub const MAX_EXEC_ARGS: usize = 65_536;
+/// Most environment variables one `ExecOpen` may carry.
+pub const MAX_EXEC_ENV: usize = 4_096;
+/// Most bytes of `argv`, `cwd`, and environment keys and values one
+/// `ExecOpen` may carry, together (Linux's usual `ARG_MAX`).
+pub const MAX_EXEC_ARG_BYTES: usize = 2 << 20;
+/// Most bytes of an `ExecAck`'s reason.
+pub const MAX_EXEC_REASON: usize = 4 * 1024;
+/// The stdin bytes a host may have outstanding on one exec: it starts with
+/// this much and the guest returns it (`ExecCredit` on [`EXEC_PORT_STDIN`])
+/// as the program takes the bytes.
+pub const EXEC_STDIN_WINDOW: u32 = 256 * 1024;
+
+/// The exec ports. Stdin is named only by `ExecCredit`; `ExecOut` and
+/// `ExecEof` carry stdout or stderr.
+pub const EXEC_PORT_STDIN: u8 = 0;
+pub const EXEC_PORT_STDOUT: u8 = 1;
+pub const EXEC_PORT_STDERR: u8 = 2;
+
 /// The stream pings and pongs travel on.
 pub const STREAM_CONTROL: u32 = 0;
 /// The stream of the first agent PTY, by convention.
@@ -53,6 +74,8 @@ pub const STREAM_SURFACE: u32 = 2;
 pub const STREAM_PROXY_BASE: u32 = 0x100;
 /// Accelerated tool runs (`softvm.accel`) take ids from here upward.
 pub const STREAM_ACCEL_BASE: u32 = 0x1000_0000;
+/// Non-PTY execs take ids from here upward.
+pub const STREAM_EXEC_BASE: u32 = 0x2000_0000;
 
 /// The vsock port the guest init connects to on the host.
 pub const VSOCK_PORT: u32 = 5000;
@@ -124,6 +147,15 @@ mod msg_type {
     pub const ACCEL_CREDIT: u16 = 21;
     pub const ACCEL_CANCEL: u16 = 22;
     pub const ACCEL_EVENT: u16 = 23;
+    pub const EXEC_OPEN: u16 = 24;
+    pub const EXEC_ACK: u16 = 25;
+    pub const EXEC_STDIN: u16 = 26;
+    pub const EXEC_STDIN_EOF: u16 = 27;
+    pub const EXEC_OUT: u16 = 28;
+    pub const EXEC_CREDIT: u16 = 29;
+    pub const EXEC_EOF: u16 = 30;
+    pub const EXEC_SIGNAL: u16 = 31;
+    pub const EXEC_EXIT: u16 = 32;
 }
 
 /// `AccelEventKind` subtags on the wire.
@@ -172,6 +204,24 @@ pub enum AccelEventKind {
     /// The host cannot reproduce this run exactly: the shim runs the real
     /// tool. Only ever sent before the first output byte.
     Fallback,
+}
+
+/// Checks an `ExecOpen`'s program line against the `MAX_EXEC_*` limits. A
+/// sender runs it first: a peer refuses a frame above them and the whole
+/// transport ends with it.
+pub fn check_exec_open(argv: &[String], cwd: &str, env: &[(String, String)]) -> Result<(), ProtoError> {
+    if argv.len() > MAX_EXEC_ARGS {
+        return Err(ProtoError::LimitExceeded("exec arguments"));
+    }
+    if env.len() > MAX_EXEC_ENV {
+        return Err(ProtoError::LimitExceeded("exec environment"));
+    }
+    let args: usize = argv.iter().map(String::len).sum();
+    let vars: usize = env.iter().map(|(key, value)| key.len() + value.len()).sum();
+    if args + cwd.len() + vars > MAX_EXEC_ARG_BYTES {
+        return Err(ProtoError::LimitExceeded("exec argument bytes"));
+    }
+    Ok(())
 }
 
 /// What a frame says.
@@ -236,6 +286,35 @@ pub enum Message {
     AccelCancel,
     /// Host to guest: output, the exit code, or a fallback.
     AccelEvent(AccelEventKind),
+    /// Host to guest: run `argv[0]` with `argv[1..]`, no shell and no
+    /// terminal, on the frame's stream. The credits are the stdout and stderr
+    /// bytes the guest may send before it needs more.
+    ExecOpen {
+        argv: Vec<String>,
+        cwd: String,
+        env: Vec<(String, String)>,
+        stdin_open: bool,
+        stdout_credit: u32,
+        stderr_credit: u32,
+    },
+    /// Guest to host: whether the program started. Nothing follows a refusal.
+    ExecAck { ok: bool, reason: String },
+    /// Host to guest: bytes for the program's standard input.
+    ExecStdin { data: Vec<u8> },
+    /// Host to guest: standard input ends after what was sent.
+    ExecStdinEof,
+    /// Guest to host: output of `port` (stdout or stderr).
+    ExecOut { port: u8, data: Vec<u8> },
+    /// More bytes may be sent on `port`: stdout and stderr credit goes to the
+    /// guest, stdin credit to the host.
+    ExecCredit { port: u8, bytes: u32 },
+    /// Guest to host: `port` (stdout or stderr) ended.
+    ExecEof { port: u8 },
+    /// Host to guest: deliver a signal to the program's process group.
+    ExecSignal { signum: i32 },
+    /// Guest to host: the program ended and both its ports are done; the last
+    /// frame of the exec. `signal` is 0 for a normal exit.
+    ExecExit { code: i32, signal: i32 },
 }
 
 /// One decoded frame.
@@ -266,7 +345,8 @@ pub enum ProtoError {
     BadBool(u8),
     /// A tagged field holds a tag this version does not know.
     BadSubtag(u8),
-    /// A list or its text is above its limit (`MAX_ACCEL_*`).
+    /// A list, its text or a number is above its limit (`MAX_ACCEL_*`,
+    /// `MAX_EXEC_*`, [`MAX_DATA_CHUNK`] for exec data, the signal range).
     LimitExceeded(&'static str),
 }
 
@@ -385,14 +465,30 @@ impl<'a> Reader<'a> {
     }
     /// A string whose length comes out of `budget`, checked before it is
     /// copied.
-    fn string_within(&mut self, budget: &mut usize) -> Result<String, ProtoError> {
+    fn string_within(&mut self, budget: &mut usize, what: &'static str) -> Result<String, ProtoError> {
         let len = self.u32()? as usize;
         if len > *budget {
-            return Err(ProtoError::LimitExceeded("accel argument bytes"));
+            return Err(ProtoError::LimitExceeded(what));
         }
         *budget -= len;
         let bytes = self.take(len)?;
         core::str::from_utf8(bytes).map(String::from).map_err(|_| ProtoError::BadUtf8)
+    }
+    /// Exec data: one chunk at most, refused before it is copied.
+    fn chunk(&mut self) -> Result<Vec<u8>, ProtoError> {
+        let len = self.u32()? as usize;
+        if len > MAX_DATA_CHUNK {
+            return Err(ProtoError::LimitExceeded("exec data chunk"));
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+    /// An exec port from `first` to stderr.
+    fn port(&mut self, first: u8) -> Result<u8, ProtoError> {
+        let port = self.u8()?;
+        if port < first || port > EXEC_PORT_STDERR {
+            return Err(ProtoError::BadSubtag(port));
+        }
+        Ok(port)
     }
     fn finish(self) -> Result<(), ProtoError> {
         if self.buf.is_empty() {
@@ -430,6 +526,15 @@ impl Message {
             Message::AccelCredit { .. } => msg_type::ACCEL_CREDIT,
             Message::AccelCancel => msg_type::ACCEL_CANCEL,
             Message::AccelEvent(_) => msg_type::ACCEL_EVENT,
+            Message::ExecOpen { .. } => msg_type::EXEC_OPEN,
+            Message::ExecAck { .. } => msg_type::EXEC_ACK,
+            Message::ExecStdin { .. } => msg_type::EXEC_STDIN,
+            Message::ExecStdinEof => msg_type::EXEC_STDIN_EOF,
+            Message::ExecOut { .. } => msg_type::EXEC_OUT,
+            Message::ExecCredit { .. } => msg_type::EXEC_CREDIT,
+            Message::ExecEof { .. } => msg_type::EXEC_EOF,
+            Message::ExecSignal { .. } => msg_type::EXEC_SIGNAL,
+            Message::ExecExit { .. } => msg_type::EXEC_EXIT,
         }
     }
 
@@ -551,12 +656,47 @@ impl Message {
                 }
                 AccelEventKind::Fallback => out.push(accel_subtag::FALLBACK),
             },
+            Message::ExecOpen { argv, cwd, env, stdin_open, stdout_credit, stderr_credit } => {
+                put_u32(out, u32::try_from(argv.len()).unwrap_or(u32::MAX));
+                for arg in argv {
+                    put_str(out, arg);
+                }
+                put_str(out, cwd);
+                put_u32(out, u32::try_from(env.len()).unwrap_or(u32::MAX));
+                for (key, value) in env {
+                    put_str(out, key);
+                    put_str(out, value);
+                }
+                out.push(u8::from(*stdin_open));
+                put_u32(out, *stdout_credit);
+                put_u32(out, *stderr_credit);
+            }
+            Message::ExecAck { ok, reason } => {
+                out.push(u8::from(*ok));
+                put_str(out, reason);
+            }
+            Message::ExecStdin { data } => put_bytes(out, data),
+            Message::ExecStdinEof => {}
+            Message::ExecOut { port, data } => {
+                out.push(*port);
+                put_bytes(out, data);
+            }
+            Message::ExecCredit { port, bytes } => {
+                out.push(*port);
+                put_u32(out, *bytes);
+            }
+            Message::ExecEof { port } => out.push(*port),
+            Message::ExecSignal { signum } => put_i32(out, *signum),
+            Message::ExecExit { code, signal } => {
+                put_i32(out, *code);
+                put_i32(out, *signal);
+            }
         }
     }
 
     /// Decodes the payload of a frame of type `msg_type`. A payload above
-    /// [`MAX_PAYLOAD`], and an `AccelOpen` above the `MAX_ACCEL_*` limits,
-    /// is refused before anything is allocated for it.
+    /// [`MAX_PAYLOAD`], and an `AccelOpen` or `ExecOpen` above its limits, is
+    /// refused before anything is allocated for it.
     pub fn decode_payload(msg_type: u16, payload: &[u8]) -> Result<Message, ProtoError> {
         if payload.len() > MAX_PAYLOAD {
             return Err(ProtoError::Oversized(payload.len() as u64));
@@ -621,12 +761,12 @@ impl Message {
                 let arg_count = r.count_at_most(4, MAX_ACCEL_ARGS, "accel arguments")?;
                 let mut args = Vec::with_capacity(arg_count);
                 for _ in 0..arg_count {
-                    args.push(r.string_within(&mut budget)?);
+                    args.push(r.string_within(&mut budget, "accel argument bytes")?);
                 }
                 let target_count = r.count_at_most(12, MAX_ACCEL_TARGETS, "accel targets")?;
                 let mut targets = Vec::with_capacity(target_count);
                 for _ in 0..target_count {
-                    targets.push(AccelTarget { ino: r.u64()?, display: r.string_within(&mut budget)? });
+                    targets.push(AccelTarget { ino: r.u64()?, display: r.string_within(&mut budget, "accel argument bytes")? });
                 }
                 Message::AccelOpen(AccelOpen {
                     tool,
@@ -650,6 +790,48 @@ impl Message {
                 accel_subtag::FALLBACK => AccelEventKind::Fallback,
                 other => return Err(ProtoError::BadSubtag(other)),
             }),
+            msg_type::EXEC_OPEN => {
+                const BYTES: &str = "exec argument bytes";
+                let mut budget = MAX_EXEC_ARG_BYTES;
+                let arg_count = r.count_at_most(4, MAX_EXEC_ARGS, "exec arguments")?;
+                let mut argv = Vec::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    argv.push(r.string_within(&mut budget, BYTES)?);
+                }
+                let cwd = r.string_within(&mut budget, BYTES)?;
+                let env_count = r.count_at_most(8, MAX_EXEC_ENV, "exec environment")?;
+                let mut env = Vec::with_capacity(env_count);
+                for _ in 0..env_count {
+                    let key = r.string_within(&mut budget, BYTES)?;
+                    env.push((key, r.string_within(&mut budget, BYTES)?));
+                }
+                Message::ExecOpen {
+                    argv,
+                    cwd,
+                    env,
+                    stdin_open: r.bool()?,
+                    stdout_credit: r.u32()?,
+                    stderr_credit: r.u32()?,
+                }
+            }
+            msg_type::EXEC_ACK => {
+                let ok = r.bool()?;
+                let mut budget = MAX_EXEC_REASON;
+                Message::ExecAck { ok, reason: r.string_within(&mut budget, "exec reason")? }
+            }
+            msg_type::EXEC_STDIN => Message::ExecStdin { data: r.chunk()? },
+            msg_type::EXEC_STDIN_EOF => Message::ExecStdinEof,
+            msg_type::EXEC_OUT => Message::ExecOut { port: r.port(EXEC_PORT_STDOUT)?, data: r.chunk()? },
+            msg_type::EXEC_CREDIT => Message::ExecCredit { port: r.port(EXEC_PORT_STDIN)?, bytes: r.u32()? },
+            msg_type::EXEC_EOF => Message::ExecEof { port: r.port(EXEC_PORT_STDOUT)? },
+            msg_type::EXEC_SIGNAL => {
+                let signum = r.i32()?;
+                if !(1..=64).contains(&signum) {
+                    return Err(ProtoError::LimitExceeded("exec signal number"));
+                }
+                Message::ExecSignal { signum }
+            }
+            msg_type::EXEC_EXIT => Message::ExecExit { code: r.i32()?, signal: r.i32()? },
             other => return Err(ProtoError::UnknownType(other)),
         };
         r.finish()?;
@@ -687,8 +869,9 @@ pub fn encode_frame(stream_id: u32, message: &Message) -> Result<Vec<u8>, ProtoE
     Ok(out)
 }
 
-/// The most bytes of `data` one `PtyIn`, `PtyOut`, `ProxyData` or accel
-/// output frame takes; senders split longer runs.
+/// The most bytes of `data` one `PtyIn`, `PtyOut`, `ProxyData`, accel
+/// output or exec data frame takes; senders split longer runs. Exec data
+/// above it is refused.
 pub const MAX_DATA_CHUNK: usize = 64 * 1024;
 
 /// A frame header as read off the wire.

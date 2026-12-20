@@ -113,6 +113,9 @@ fn show_help() {
     println!(
         "       --opt-speed=<crate,..>                    Build these crates at opt-level 3 (the rest for size)"
     );
+    println!(
+        "       MAKEPAD_WEB_BACKEND=<auto|webgpu|webgl2>  The GPU API the page asks for (auto: WebGPU, else WebGL2; ?backend= wins)"
+    );
     println!();
     println!("Apple iOS/TVOs Commands:");
     println!();

@@ -228,7 +228,7 @@ mod platform {
 
     pub(super) fn decoder(format: StreamFormat, gpu: bool) -> Result<Box<dyn Decoder>, String> {
         let codec = if format.hevc { StreamVideoCodec::Hevc } else { StreamVideoCodec::H264 };
-        let decoder = if gpu && format.full_chroma { VideoStreamDecoder::new_gpu(codec) } else { VideoStreamDecoder::new_low_latency(codec) };
+        let decoder = if gpu && format.full_chroma { VideoStreamDecoder::new_low_latency_gpu(codec) } else { VideoStreamDecoder::new_low_latency(codec) };
         decoder.map(|decoder| Box::new(PlatformDecoder { decoder, format, frames: Vec::new(), sps: Vec::new() }) as Box<dyn Decoder>)
             .map_err(|e| e.to_string())
     }

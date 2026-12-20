@@ -333,13 +333,15 @@ fn host_bin_name(host_os: HostOs, bin_filename: &str, windows_extension: &str) -
 
 /// The `RUSTFLAGS` an Android `cargo rustc` for `android_target` runs with:
 /// the caller's flags, `-C prefer-dynamic` when asked, the
-/// `--cfg android_target="<arch>"` the platform crate reads, and
-/// `-Z allow-features=`: the workspace's `RUSTC_BOOTSTRAP=1` (.cargo/config.toml)
-/// reaches this build too, and RUSTFLAGS replaces the config's flags.
+/// `--cfg android_target="<arch>"` the platform crate reads, and, when
+/// `allow_features`, `-Z allow-features=`: under the workspace's `RUSTC_BOOTSTRAP=1`
+/// (.cargo/config.toml) RUSTFLAGS replaces the config's flags, so the build adds it
+/// itself. A stable rustc without the bootstrap refuses every `-Z` flag.
 pub fn android_rustflags(
     existing: Option<&str>,
     android_target: &AndroidTarget,
     prefer_dynamic: bool,
+    allow_features: bool,
 ) -> String {
     let cfg_flag = format!("--cfg android_target=\"{}\"", android_target.to_str());
     match android_target {
@@ -353,9 +355,9 @@ pub fn android_rustflags(
                 Some(flags) => format!("{ARMV7_NEON_FLAG} {flags}"),
                 None => ARMV7_NEON_FLAG.to_string(),
             };
-            compose_android_rustflags(Some(&with_neon), &cfg_flag, prefer_dynamic)
+            compose_android_rustflags(Some(&with_neon), &cfg_flag, prefer_dynamic, allow_features)
         }
-        _ => compose_android_rustflags(existing, &cfg_flag, prefer_dynamic),
+        _ => compose_android_rustflags(existing, &cfg_flag, prefer_dynamic, allow_features),
     }
 }
 
@@ -746,10 +748,13 @@ fn android_cargo_env(
         .join(bin_name("llvm-ranlib", "exe"));
     let toolchain = android_target.toolchain();
 
+    // only `1` lifts the gate for every crate; `-1` forces stable and a crate list lifts it for those alone
+    let bootstrap = std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|value| value == "1");
     let rustflags = android_rustflags(
         std::env::var("RUSTFLAGS").ok().as_deref(),
         android_target,
         prefer_dynamic,
+        bootstrap,
     );
 
     let makepad_env = std::env::var("MAKEPAD_BUILD").ok().filter(|value| !value.is_empty());
@@ -911,7 +916,7 @@ fn rust_build(
 /// prebuilt copy of that library is only 4 KB-page aligned, which fails Google
 /// Play's 16 KB page-size requirement for apps targeting Android 15+. Static
 /// `std` keeps the app a single self-contained, NDK-linked (16 KB-aligned) `.so`.
-fn compose_android_rustflags(existing: Option<&str>, cfg_flag: &str, prefer_dynamic: bool) -> String {
+fn compose_android_rustflags(existing: Option<&str>, cfg_flag: &str, prefer_dynamic: bool, allow_features: bool) -> String {
     let mut rustflags = existing.unwrap_or_default().trim().to_string();
     if prefer_dynamic {
         let has_prefer_dynamic = rustflags
@@ -937,7 +942,7 @@ fn compose_android_rustflags(existing: Option<&str>, cfg_flag: &str, prefer_dyna
         rustflags.push_str(cfg_flag.trim());
     }
     // the caller's own allow list (`-Z allow-features=a,b` or `-Zallow-features=..`) stands
-    if !rustflags.split_whitespace().any(|token| token.starts_with("allow-features=") || token.starts_with("-Zallow-features=")) {
+    if allow_features && !rustflags.split_whitespace().any(|token| token.starts_with("allow-features=") || token.starts_with("-Zallow-features=")) {
         if !rustflags.is_empty() {
             rustflags.push(' ');
         }
@@ -1347,6 +1352,12 @@ fn compile_java(
         // makepad-network's P-256 and TLS server (fleet identity) over Java security, for every app
         makepad_java_classes_dir.join("FleetTls.java"),
         makepad_java_classes_dir.join("MakepadFileProvider.java"),
+        // components that run the app's Rust without its Activity (an app declares the ones it uses)
+        makepad_java_classes_dir.join("MakepadBackground.java"),
+        makepad_java_classes_dir.join("MakepadReceiver.java"),
+        makepad_java_classes_dir.join("MakepadIntentActivity.java"),
+        makepad_java_classes_dir.join("MakepadJobService.java"),
+        makepad_java_classes_dir.join("MakepadKeepAliveService.java"),
         build_paths.java_file.clone(),
         build_paths.xr_file.clone(),
     ];
@@ -4155,7 +4166,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     #[test]
     fn compose_android_rustflags_adds_prefer_dynamic() {
         assert_eq!(
-            compose_android_rustflags(None, "--cfg android_target=\"aarch64\"", true),
+            compose_android_rustflags(None, "--cfg android_target=\"aarch64\"", true, true),
             "-C prefer-dynamic --cfg android_target=\"aarch64\" -Z allow-features="
         );
     }
@@ -4163,7 +4174,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     #[test]
     fn compose_android_rustflags_preserves_existing_flags() {
         assert_eq!(
-            compose_android_rustflags(Some("-C debuginfo=1"), "--cfg android_target=\"aarch64\"", true),
+            compose_android_rustflags(Some("-C debuginfo=1"), "--cfg android_target=\"aarch64\"", true, true),
             "-C debuginfo=1 -C prefer-dynamic --cfg android_target=\"aarch64\" -Z allow-features="
         );
     }
@@ -4174,6 +4185,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
             compose_android_rustflags(
                 Some("-C prefer-dynamic -C debuginfo=1"),
                 "--cfg android_target=\"aarch64\"",
+                true,
                 true,
             ),
             "-C prefer-dynamic -C debuginfo=1 --cfg android_target=\"aarch64\" -Z allow-features="
@@ -4187,6 +4199,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
                 Some("-C debuginfo=1"),
                 "--cfg android_target=\"aarch64\"",
                 false,
+                true,
             ),
             "-C debuginfo=1 --cfg android_target=\"aarch64\" -Z allow-features="
         );
@@ -4197,12 +4210,12 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
         let cfg = |arch: &str| format!("--cfg android_target=\"{arch}\" -Z allow-features=");
         // armv7: NEON first, so a caller's `-neon` later in the line wins
         assert_eq!(
-            android_rustflags(None, &AndroidTarget::armv7, false),
+            android_rustflags(None, &AndroidTarget::armv7, false, true),
             format!("-C target-feature=+neon {}", cfg("armv7")),
             "armv7 without caller flags"
         );
         assert_eq!(
-            android_rustflags(Some("  -C target-feature=-neon -C debuginfo=1 "), &AndroidTarget::armv7, true),
+            android_rustflags(Some("  -C target-feature=-neon -C debuginfo=1 "), &AndroidTarget::armv7, true, true),
             format!("-C target-feature=+neon -C target-feature=-neon -C debuginfo=1 -C prefer-dynamic {}", cfg("armv7")),
             "armv7 keeps the caller's flags after its own"
         );
@@ -4212,23 +4225,40 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
             let cfg_flag = format!("--cfg android_target=\"{arch}\"");
             for existing in [None, Some(""), Some("-C debuginfo=1")] {
                 for prefer_dynamic in [false, true] {
-                    assert_eq!(
-                        android_rustflags(existing, &target, prefer_dynamic),
-                        compose_android_rustflags(existing, &cfg_flag, prefer_dynamic),
-                        "{arch} with {existing:?}, prefer_dynamic {prefer_dynamic}"
-                    );
+                    for allow_features in [false, true] {
+                        assert_eq!(
+                            android_rustflags(existing, &target, prefer_dynamic, allow_features),
+                            compose_android_rustflags(existing, &cfg_flag, prefer_dynamic, allow_features),
+                            "{arch} with {existing:?}, prefer_dynamic {prefer_dynamic}, allow_features {allow_features}"
+                        );
+                    }
                 }
             }
-            assert!(!android_rustflags(None, &target, false).contains("neon"), "{arch} gets no NEON flag");
+            assert!(!android_rustflags(None, &target, false, true).contains("neon"), "{arch} gets no NEON flag");
         }
     }
 
     #[test]
     fn compose_android_rustflags_keeps_the_callers_allow_list() {
         assert_eq!(
-            compose_android_rustflags(Some("-Z allow-features=test"), "--cfg android_target=\"aarch64\"", false),
+            compose_android_rustflags(Some("-Z allow-features=test"), "--cfg android_target=\"aarch64\"", false, true),
             "-Z allow-features=test --cfg android_target=\"aarch64\""
         );
+    }
+
+    #[test]
+    fn android_rustflags_pass_no_unstable_flag_without_the_bootstrap() {
+        assert_eq!(
+            compose_android_rustflags(Some("-C debuginfo=1"), "--cfg android_target=\"aarch64\"", true, false),
+            "-C debuginfo=1 -C prefer-dynamic --cfg android_target=\"aarch64\""
+        );
+        assert_eq!(
+            android_rustflags(None, &AndroidTarget::armv7, false, false),
+            "-C target-feature=+neon --cfg android_target=\"armv7\""
+        );
+        for target in [AndroidTarget::aarch64, AndroidTarget::x86_64, AndroidTarget::i686] {
+            assert!(!android_rustflags(None, &target, false, false).contains("-Z"), "{} on stable", target.to_str());
+        }
     }
 }
 

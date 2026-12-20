@@ -1,11 +1,12 @@
-//! A negotiated binary data channel on stream zero, behind authenticated ICE-lite checks.
+//! A negotiated binary data channel on stream zero, behind authenticated ICE-lite checks, and
+//! the two negotiated game channels beside it on streams one and two.
 #![cfg(not(target_arch = "wasm32"))]
 
 use crate::{
     dtls12::{DtlsClose, DtlsEvent, DtlsServer, ServerIdentity, WriteError},
     ice::{CheckedPaths, CONNECT_MS, CONSENT_MS},
     media::{AudioIn, AudioParams, AudioRefusal, AudioStats, MediaConfig, MediaEvent, MediaLeg, MediaStats, MidExt},
-    sctp::{Sctp, SctpClose, SctpEvent, SendError},
+    sctp::{Sctp, SctpClose, SctpRichEvent, SendError, SendPolicy},
     sdp::{AudioSlot, VideoSlot},
     stun::IceLite,
 };
@@ -20,10 +21,21 @@ const MEDIA_IN: usize = 256;
 /// of pictures never holds the data channel back for long.
 pub const VIDEO_PER_DATA: u32 = 4;
 
+/// The negotiated `game-unrel` channel (id 1): unordered, never retransmitted. A lost packet is
+/// skipped (`FORWARD-TSN`), so the next one never waits for it.
+pub const GAME_UNREL_STREAM: u16 = 1;
+pub const GAME_UNREL_POLICY: SendPolicy = SendPolicy { unordered: true, max_retransmits: Some(0), max_packet_life_time_ms: None };
+/// The negotiated `game-rel` channel (id 2): reliable and ordered, on its own stream.
+pub const GAME_REL_STREAM: u16 = 2;
+pub const GAME_REL_POLICY: SendPolicy = SendPolicy::RELIABLE_ORDERED;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum DataEvent {
     Open,
+    /// A binary message of stream zero.
     Message(Vec<u8>),
+    /// A binary message of a game stream ([`GAME_UNREL_STREAM`] or [`GAME_REL_STREAM`]).
+    StreamMessage { stream: u16, bytes: Vec<u8> },
     Closed(&'static str),
 }
 
@@ -65,20 +77,36 @@ impl Channel {
         }
     }
 
+    fn new(sctp: Sctp) -> Self {
+        let mut channel = Self::default();
+        channel.start(sctp);
+        channel
+    }
+
+    /// Takes a WebRTC association. The channels are negotiated, so a DCEP message, text, a
+    /// message of another stream and a stream reset are nobody's and are dropped.
+    pub(crate) fn start(&mut self, mut sctp: Sctp) {
+        for stream in [GAME_UNREL_STREAM, GAME_REL_STREAM] { sctp.set_stream_priority(stream, true) }
+        self.sctp = Some(sctp);
+    }
+
     fn collect(&mut self) {
         let Some(sctp) = self.sctp.as_mut() else { return };
-        while let Some(event) = sctp.poll() {
+        while let Some(event) = sctp.poll_rich() {
             match event {
-                SctpEvent::Open => {
+                SctpRichEvent::Open => {
                     self.open = true;
                     self.events.push_back(DataEvent::Open);
                 }
-                SctpEvent::Message { stream: 0, binary: true, bytes } => self.events.push_back(DataEvent::Message(bytes)),
-                SctpEvent::Message { bytes, .. } => {
+                SctpRichEvent::Message { stream: 0, binary: true, bytes } => self.events.push_back(DataEvent::Message(bytes)),
+                SctpRichEvent::Message { stream: stream @ (GAME_UNREL_STREAM | GAME_REL_STREAM), binary: true, bytes } =>
+                    self.events.push_back(DataEvent::StreamMessage { stream, bytes }),
+                SctpRichEvent::Message { bytes, .. } | SctpRichEvent::Dcep { bytes, .. } => {
                     sctp.release(bytes.len());
                     self.dropped += 1;
                 }
-                SctpEvent::Closed(why) => {
+                SctpRichEvent::StreamReset { .. } => {}
+                SctpRichEvent::Closed(why) => {
                     self.close(match why {
                         SctpClose::PeerAbort => "sctp: peer abort",
                         SctpClose::PeerShutdown => "sctp: peer shutdown",
@@ -120,10 +148,20 @@ impl Channel {
         Ok(())
     }
 
+    /// One binary message on a game stream. Stream zero is [`Channel::send`]'s alone.
+    pub(crate) fn send_stream(&mut self, stream: u16, policy: SendPolicy, bytes: &[u8], now: u64) -> Result<(), SendError> {
+        if self.closed { return Err(SendError::Closed) }
+        if !matches!(stream, GAME_UNREL_STREAM | GAME_REL_STREAM) { return Err(SendError::Invalid) }
+        let ppid = if bytes.is_empty() { 57 } else { 53 };
+        self.sctp.as_mut().ok_or(SendError::Closed)?.send_with_policy(stream, ppid, bytes, policy, now)?;
+        self.pending_io = true;
+        Ok(())
+    }
+
     /// A message leaving the queue returns its bytes to the SCTP receive window.
     pub(crate) fn poll(&mut self) -> Option<DataEvent> {
         let event = self.events.pop_front()?;
-        if let (DataEvent::Message(bytes), Some(sctp)) = (&event, self.sctp.as_mut()) {
+        if let (DataEvent::Message(bytes) | DataEvent::StreamMessage { bytes, .. }, Some(sctp)) = (&event, self.sctp.as_mut()) {
             sctp.release(bytes.len());
         }
         Some(event)
@@ -179,7 +217,7 @@ impl DataPeer {
             dtls: DtlsServer::new(identity, now_ms)?,
             leg: None, audio_refusal: AudioRefusal::NotOpen,
             audio_in: VecDeque::new(), media_in: VecDeque::new(), receive_dropped: 0, media_events: Vec::new(), video_run: 0, now_ms,
-            channel: Channel { sctp: Some(Sctp::responder(5000, key, now_ms)), ..Default::default() },
+            channel: Channel::new(Sctp::responder_webrtc(5000, key, now_ms)),
             connect_until: now_ms.saturating_add(CONNECT_MS),
             consent_until: now_ms.saturating_add(CONSENT_MS),
             last_dtls_from: None, pinned_ip: None,
@@ -515,6 +553,11 @@ impl DataPeer {
     /// Whether `poll_audio` has a packet of the voice slot to give.
     pub fn audio_readable(&self) -> bool { !self.audio_in.is_empty() }
     pub fn send(&mut self, message: &[u8]) -> Result<(), SendError> { self.channel.send(message) }
+    /// One message on a game stream with its delivery policy ([`GAME_UNREL_POLICY`],
+    /// [`GAME_REL_POLICY`]). The game streams go out ahead of stream zero's backlog.
+    pub fn send_stream(&mut self, stream: u16, policy: SendPolicy, bytes: &[u8]) -> Result<(), SendError> {
+        self.channel.send_stream(stream, policy, bytes, self.now_ms)
+    }
     pub fn addresses(&self) -> &[SocketAddr] { self.paths.addresses() }
     /// The address the ICE checks chose.
     pub fn remote(&self) -> Option<SocketAddr> { self.paths.remote() }
@@ -594,6 +637,112 @@ mod tests {
         }
         panic!("echo did not arrive");
     }
+    /// A megabyte of chat queued on stream zero, its first record lost: the game streams pass it
+    /// at the sender (priority, and room beyond a full buffer) and at the receiver (streams of
+    /// their own). A lost unreliable packet is skipped and never resent; the reliable stream
+    /// stays in order, and the chat still arrives whole and in order.
+    #[test]
+    fn game_streams_bypass_town_hol_and_drop_lost_unrel() {
+        const CHAT: usize = 16 * 1024;
+        const U2: usize = 500;
+        let id = ServerIdentity::generate().unwrap();
+        let mut peer = DataPeer::new("home", "test-ice-pwd", &id, 0).unwrap();
+        let mut phone = DataBrowser::new("home", "test-ice-pwd", id.fingerprint(), 0).unwrap();
+        phone.connect(SocketAddr::from(([192, 0, 2, 1], 7000)), 0);
+        // Rounds each way at `now`; `lose` drops what the phone sends.
+        #[derive(Default)]
+        struct Seen {
+            opened: bool,
+            chat: u8,
+            /// Each game packet as it came, with how many chat messages had arrived before it.
+            game: Vec<(u16, Vec<u8>, u8)>,
+        }
+        fn pump(phone: &mut DataBrowser, peer: &mut DataPeer, now: u64, lose: &mut dyn FnMut(&[u8]) -> bool, seen: &mut Seen) {
+            let (home, client) = (SocketAddr::from(([192, 0, 2, 1], 7000)), SocketAddr::from(([192, 0, 2, 2], 8000)));
+            for _ in 0..4 {
+                while let Some((_, datagram)) = phone.transmit(now) { if !lose(&datagram) { peer.receive(client, &datagram, now) } }
+                while let Some((_, datagram)) = peer.transmit(now) { phone.receive(home, &datagram, now) }
+                while let Some(event) = peer.poll() {
+                    match event {
+                        DataEvent::Open => seen.opened = true,
+                        DataEvent::Message(bytes) => {
+                            assert_eq!(bytes, vec![seen.chat; CHAT], "chat {} whole and in order", seen.chat);
+                            seen.chat += 1;
+                        }
+                        DataEvent::StreamMessage { stream, bytes } => seen.game.push((stream, bytes, seen.chat)),
+                        DataEvent::Closed(why) => panic!("closed: {why}"),
+                    }
+                }
+            }
+        }
+        let mut seen = Seen::default();
+        let mut now = 0;
+        while !seen.opened {
+            pump(&mut phone, &mut peer, now, &mut |_| false, &mut seen);
+            now += 1;
+            assert!(now < 200, "the data channel opens");
+        }
+        assert_eq!(phone.poll(), Some(DataEvent::Open));
+        assert_eq!(peer.send_stream(0, GAME_REL_POLICY, b"x"), Err(SendError::Invalid), "stream zero is the town's");
+
+        let mut chats = 0u8;
+        while phone.send(&vec![chats; CHAT]).is_ok() { chats += 1 }
+        assert_eq!((usize::from(chats), phone.send(b"more")), (64, Err(SendError::Full)), "the town's buffer is full");
+        phone.send_stream(GAME_REL_STREAM, GAME_REL_POLICY, b"r1").unwrap();
+        phone.send_stream(GAME_UNREL_STREAM, GAME_UNREL_POLICY, b"u1").unwrap();
+        let mut lost_chat = false;
+        let mut lose_chat = |datagram: &[u8]| {
+            let hit = !lost_chat && datagram.len() > 1000;
+            lost_chat |= hit;
+            hit
+        };
+        pump(&mut phone, &mut peer, now, &mut lose_chat, &mut seen);
+        assert!(lost_chat, "a chat record was lost");
+        while seen.game.len() < 2 {
+            now += 20;
+            pump(&mut phone, &mut peer, now, &mut |_| false, &mut seen);
+            assert!(now < 5_000, "the game packets arrive");
+        }
+        assert!(seen.game.iter().all(|(_, _, before)| *before <= 1), "they pass the chat backlog: {:?}", seen.game);
+
+        let u2 = vec![b'u'; U2];
+        phone.send_stream(GAME_UNREL_STREAM, GAME_UNREL_POLICY, &u2).unwrap();
+        // The one record of its size: the packet's bytes and their SCTP and DTLS headers.
+        let lost_u2 = std::cell::Cell::new(false);
+        let mut lose_u2 = |datagram: &[u8]| {
+            let hit = !lost_u2.get() && (U2 + 28..U2 + 28 + 64).contains(&datagram.len());
+            if hit { lost_u2.set(true) }
+            hit
+        };
+        while !lost_u2.get() {
+            now += 20;
+            pump(&mut phone, &mut peer, now, &mut lose_u2, &mut seen);
+            assert!(now < 10_000, "u2 goes on the wire");
+        }
+        for tag in [b"u3", b"r2", b"r3"] {
+            let (stream, policy) = if tag[0] == b'u' { (GAME_UNREL_STREAM, GAME_UNREL_POLICY) } else { (GAME_REL_STREAM, GAME_REL_POLICY) };
+            phone.send_stream(stream, policy, tag).unwrap();
+        }
+        while seen.game.len() < 5 {
+            now += 20;
+            pump(&mut phone, &mut peer, now, &mut |_| false, &mut seen);
+            assert!(now < 15_000, "u3, r2 and r3 arrive: {:?}", seen.game);
+        }
+        while seen.chat < chats {
+            now += 50;
+            pump(&mut phone, &mut peer, now, &mut |_| false, &mut seen);
+            assert!(now < 120_000, "the chat arrives: {} of {chats}", seen.chat);
+        }
+        let game = &seen.game;
+        let tags: Vec<_> = game.iter().map(|(stream, bytes, _)| (*stream, String::from_utf8_lossy(bytes).into_owned())).collect();
+        assert!(game.iter().all(|(_, bytes, _)| *bytes != u2), "u2 never arrives: {tags:?}");
+        assert!(game.iter().all(|(_, _, before)| *before < chats), "every game packet beat the chat backlog: {game:?}");
+        let rel: Vec<_> = tags.iter().filter(|(s, _)| *s == GAME_REL_STREAM).map(|(_, t)| t.as_str()).collect();
+        let unrel: Vec<_> = tags.iter().filter(|(s, _)| *s == GAME_UNREL_STREAM).map(|(_, t)| t.as_str()).collect();
+        assert_eq!((rel, unrel), (vec!["r1", "r2", "r3"], vec!["u1", "u3"]));
+        assert!(!peer.is_closed() && phone.poll().is_none());
+    }
+
     /// The order of what a peer with open media sends, and that a burst of pictures leaves the
     /// data channel its turn.
     #[test]

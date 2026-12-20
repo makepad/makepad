@@ -19,6 +19,21 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
 
 ## Agent workflow & workstation hygiene
 
+- **Parallel work and follow-through (user, 2026-12-12):** Run independent
+  requests in parallel with subagents and available Devhub workers. Keep active
+  tasks moving when a new request or status question arrives. Stop or reprioritize
+  when the user asks. Track each open task, owner, next action, and verification
+  in `local/agent_state/`. When a lane finishes, review its result, follow up on
+  failures, and use the freed capacity for pending work. If one task is blocked,
+  name the blocker and continue the others. Resume outstanding work at handoff.
+- **Question designs and challenge assumptions proactively (user, 2026-12-13):**
+  Do not wait for the user to spot architectural flaws, unnecessary complexity,
+  double sources of truth / denormalisation, or better alternatives — especially
+  in domains outside their main focus. Before locking a big plan or building a
+  new layer, actively stress-test both your own proposal and the user's framing:
+  ask what complexity it adds, whether a derived cache or simpler primitive
+  avoids duplicating truth, and push back clearly with concrete trade-offs when
+  a cleaner design exists.
 - **Architect & tiers:** Gemini 4 Neon (`agy`) writes implementation-level plans
   in `local/plans/<topic>.md` and is consulted on redesigns, double diagnosis
   failures, design reviews, and optimisation; Opus 5.5 leads review and land
@@ -39,9 +54,14 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
 
 ## Lanes, devhub, JIT-first & cleanup
 
-- **Lanes:** Always create lanes with `makepad devhub lane new <name>` (add
-  `--no-commercial` for makepad-only; never plain `git worktree add`, or adopt
-  with `devhub lane adopt`). Lane halves move together (`devhub lanes merge rc-<lane>`).
+- **Lanes & CLI binary:** Always invoke the canonical host CLI binary
+  `./target/host/makepad` (or `makepad` with `<repo>/target/host` ahead of
+  `target/release` on `PATH`; `devhub sync` and `tools/run/host/build.sh` keep
+  it current — NEVER run `./target/release/makepad`, which goes stale and fails
+  with `RR0002` proc-macro mismatches). Always create lanes with
+  `./target/host/makepad devhub lane new <name>` (add `--no-commercial` for
+  makepad-only; never plain `git worktree add`, or adopt with
+  `devhub lane adopt`). Lane halves move together (`devhub lanes merge rc-<lane>`).
 - **JIT-first iteration:** Iterate under the JIT via `devhub test <lane> <pkg> --live`
   and `devhub live start <app>` + `devhub live look <id>` (pre-land check:
   `devhub test` without `--live`). Native Cargo builds/tests are refused except
@@ -74,9 +94,9 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
   or port external deps, `.github`, `.cargo/config.toml`, or `Cargo.toml`
   dep/`[patch]` edits from PRs. Hand-port only after full security review. See
   [Intake and PR workflow](docs/agents/intake.md).
-- **Relax scope:** Relax is an experimental developer JIT, never a compiler; do
-  not make it emit executables, libraries, or build-output shims (Stage's
-  `RELAX_WASM_EXPORT` wasm export is an explicit product feature and stays).
+- **Relax scope:** Relax is our developer JIT (`makepad run`), `RELAX_WASM_EXPORT`
+  Wasm emitter, MakepadOS on-device kernel compiler, and experimental
+  size-optimized AOT / self-hosting Rust compiler on its supported backends.
 - **Change reports:** When asked to share user changes, write an anonymised
   conceptual report passing `makepad change-report check`, show redaction
   counts, and never send it yourself. See [Change reports](docs/agents/change-report.md).
@@ -88,7 +108,7 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
   only unprotectable hardware facts per
   [Provenance policy](docs/legal/PROVENANCE-AND-CLEAN-ROOM.md).
 - Use two-stage clean-room separation: Stage A writes factual specs under
-  `docs/hw-specs/` (or `os/makepad_os/docs/hw/`) with zero third-party code;
+  `docs/hw-specs/` (or `os/docs/hw/`) with zero third-party code;
   Stage B writes original `MIT OR Apache-2.0` Rust drivers in a separate context
   from those specs, vendor TRMs/standards, and owned-hardware telemetry.
 - Never commit vendor firmware, kernelcaches, DTBs/ADTs, bitstreams,
@@ -120,6 +140,29 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
   development iteration; use `--release` on the real GPU backend (Metal/native
   GPU — NEVER `MAKEPAD_HAL_BACKEND=headless`) for pixel, rendering, timing, and
   benchmark proofs via `MAKEPAD_HIDE_WINDOWS=1 <bin> --remote` and `grab`/`gseq`/`gq`.
+- **Canonical local launches & zero cross-copied unpackaged binaries:** Always
+  launch local interactive apps and desktop wrappers (`Makepad.app`, etc.) from
+  the main checkout root using `./target/host/makepad run --ahead <app>` with
+  `<repo>/target/host` first on `PATH` and `RELAX_WORKSPACE`/`RELAX_VFS`/`RELAX_SPEC`
+  unset so CLI and launcher share the exact same checkout, binary, and `~/.relax`
+  O3 cache (keeping `Precompile O3 Cache` enabled). NEVER run an unpackaged
+  native binary copied from another node or worktree (`devhub run --native --keep`,
+  etc.) — `CARGO_MANIFEST_DIR` is baked at compile time, breaking fonts, SVGs,
+  and crate resources into blank boxes/circles; use `./target/host/makepad run --ahead`,
+  build in place, or build a self-contained bundle (`cargo makepad desktop bundle`).
+  When updating a remote host, verify the running process's commit/binary path
+  and replace stale instances cleanly instead of inventing ad-hoc dirs or modes.
+- **Verify every user-facing launch before handing back:** Before telling the
+  user any started, restarted, or updated app/launcher is ready, read its log
+  (confirm zero `[E]` / missing-font / resource errors) AND visually inspect a
+  `grab` screenshot (fonts, icons, expected UI state) yourself. Never hand back
+  an unseen window.
+- **Hardware test boxes (never wipe device state):** Never wipe persistent
+  device identity or credentials (`/etc/bt/paired.bin`, `/etc/bt/bd_addr`,
+  `/firmware/brcm/*`, `/etc/fleet/*`, `/etc/hostname`, `/etc/desk-link.conf`,
+  `/etc/ota.key`, `/secrets/*`) across flashes or updates, never re-pair
+  Bluetooth bindings unless asked, and keep USB-C serial strictly read-only
+  during QA/dogfooding.
 - **Safe shell & debugging:** Use `log!`/`eprintln!`; never attach LLDB/GDB
   (triggers OS popups). Never pass unguarded variables to `rm -rf` (`: "${DIR:?}"`
   or literal repo/scratch paths only).
@@ -134,7 +177,8 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
 ## UI quality, drag-and-drop & live AI loop
 
 - **Visual inspection & alignment:** Always render, screenshot, and visually
-  inspect `.splash` previews (`compile: ok`, zero widget errors) before showing
+  inspect `.splash` previews and any user-facing app/launcher launch or UI
+  change (`compile: ok`, zero `[E]`/missing-font/widget errors) before showing
   them. Every horizontal row (pills, trees, lists, tabs, toolbars, badges) must
   align items vertically (`align: Align{y: 0.5}`, optically centered baselines).
   Give preview roots an explicit pixel height matching `--size` or `height: Fit`
@@ -142,8 +186,10 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
 - **Drag-and-drop:** Cursor carries the dragged chip/image/label; drop targets
   reflow with a ghost before drop (list reorder uses an insertion line); use a
   hand cursor on draggable hover; keep controls responsive when panels narrow.
-- **Live JIT apps & Town:** Run local visible apps with `makepad run --ahead <app>`
-  so live annotations and hot-reload stay active. Town never spawns coding/design
+- **Live JIT apps & Town:** Run local visible apps with
+  `./target/host/makepad run --ahead <app>` (or `makepad run --ahead <app>`
+  when `target/host` is first on `PATH`; never `./target/release/makepad`)
+  so live annotations, hot-reload, and current proc macros stay active. Town never spawns coding/design
   AI CLIs (`agy`, `codex`, `claude`). Push `'AI Working'` milestone updates
   (`picked up -> root cause found -> coding -> testing -> landing -> live/done`)
   and take the lowest-latency hot-patchable path for `Shift+F10` live edits,
@@ -167,6 +213,14 @@ subagent, Codex/Grok job, or consult. Treat every agent as a respected colleague
   loop scaling on hot paths. Never add arbitrary caps (memory, CPU, counts,
   queue sizes, retries) that fail real data; when a bound is essential, degrade
   gracefully (queue, spill, split, throttle, retry) and log.
+- **Rust & Makepad craft:** Never run `rustfmt`/`cargo fmt` or add
+  formatting-only diff churn; match existing file style. Fix root causes in the
+  owning layer (no workarounds, single-use helpers, or near-duplicates); prefer
+  domain types/enums, `let-else`, clear verbs, `#![forbid(unsafe_code)]` (with
+  `// SAFETY:` invariants where `unsafe` is unavoidable), short timeless
+  comments (no fix history), typed widget setters over hot `script_apply_eval!`,
+  and push/event-driven updates over polling. See
+  [Rust & Makepad craft](docs/agents/rust-craft.md).
 - **Platform neutrality:** `platform/`, `widgets/`, and `draw/` stay 100%
   application-neutral (no app names, data shapes, or single-caller flags).
   Platform fixes need no sign-off ("just go fix it"; name each in hand-in);

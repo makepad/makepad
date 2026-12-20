@@ -1,5 +1,7 @@
 mod compile;
 mod pack;
+mod relax;
+use relax::Compiler;
 mod sdk;
 mod size_report;
 use compile::WasmConfig;
@@ -45,6 +47,10 @@ fn parse_wasm_option(config: &mut WasmConfig, v: &str) -> bool {
         true
     } else if v == "--no-location-detail" {
         config.no_location_detail = true;
+        true
+    } else if v == "--compare-compilers" {
+        config.compare_compilers = true;
+        config.brotli = true;
         true
     } else if v == "--size-report" {
         config.size_report = true;
@@ -145,8 +151,10 @@ fn strip_wasm_options(config: &mut WasmConfig, args: &[String]) -> Vec<String> {
     out
 }
 
-pub fn handle_wasm(mut args: &[String]) -> Result<(), String> {
+pub fn handle_wasm(args: &[String]) -> Result<(), String> {
     let mut config = WasmConfig {
+        compiler: Compiler::Rustc,
+        compare_compilers: false,
         strip: false,
         lan: false,
         brotli: false,
@@ -168,18 +176,26 @@ pub fn handle_wasm(mut args: &[String]) -> Result<(), String> {
         link_table: false,
         opt_speed: None,
         pack: None,
+        web_backend: makepad_web_pack::pack::WebBackend::from_env_value(
+            std::env::var(makepad_web_pack::pack::WEB_BACKEND_ENV).ok().as_deref(),
+        )?,
     };
 
-    // pull out options
-    for i in 0..args.len() {
-        let v = &args[i];
-        if !parse_wasm_option(&mut config, v) {
-            args = &args[i..];
-            break;
+    let mut remaining = Vec::new();
+    for arg in args {
+        if let Some(name) = arg.strip_prefix("--compiler=") {
+            config.compiler = Compiler::parse(name)?;
+        } else {
+            remaining.push(arg.clone());
         }
     }
-
-    match args[0].as_ref() {
+    let mut args = remaining.as_slice();
+    while let Some((option, rest)) = args.split_first() {
+        if !parse_wasm_option(&mut config, option) { break; }
+        args = rest;
+    }
+    let command = args.first().ok_or("expected wasm build or run")?;
+    match command.as_str() {
         "rustup-install-toolchain" => sdk::rustup_toolchain_install(),
         "install-toolchain" => sdk::rustup_toolchain_install(),
         "build" => {
@@ -208,6 +224,8 @@ mod tests {
 
     fn default_config() -> WasmConfig {
         WasmConfig {
+            compiler: Compiler::Rustc,
+            compare_compilers: false,
             strip: false,
             lan: false,
             brotli: false,
@@ -229,7 +247,19 @@ mod tests {
             link_table: false,
         opt_speed: None,
             pack: None,
+            web_backend: makepad_web_pack::pack::WebBackend::Auto,
         }
+    }
+
+    #[test]
+    fn compiler_options_are_checked_and_compare_always_measures_brotli() {
+        assert_eq!(Compiler::parse("rustc").unwrap(), Compiler::Rustc);
+        assert_eq!(Compiler::parse("relax").unwrap(), Compiler::Relax);
+        assert_eq!(Compiler::parse("relax-trace").unwrap(), Compiler::Trace);
+        assert!(handle_wasm(&args(&["build", "--compiler=other"])).unwrap_err().contains("other"));
+        let mut config = default_config();
+        assert!(strip_wasm_options(&mut config, &args(&["--compare-compilers"])).is_empty());
+        assert!(config.compare_compilers && config.brotli);
     }
 
     #[test]

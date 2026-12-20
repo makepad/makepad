@@ -534,3 +534,17 @@ fn a_granted_run_sizes_the_budget_from_its_grant() {
     assert_eq!(machine_from(None, || 10), 10, "unset: the cores it sees");
     assert_eq!((machine_from(Some("0"), || 10), machine_from(Some("all"), || 10)), (10, 10), "unreadable: the cores it sees");
 }
+
+/// On the web the machine's cores are the page's (`set_web_machine_cores`): a wasm32 std counts
+/// one, and a 1-core budget let one web worker run at a time. Its budget (no topology on the web:
+/// every core a physical one) admits all but one of them for Visible work.
+#[test]
+fn a_page_gives_the_web_budget_its_cores() {
+    assert_eq!(web_machine_cores(), 1, "before the page says: one core");
+    set_web_machine_cores(8);
+    let cores = web_machine_cores();
+    let budget = Budget::new(cores, cores);
+    assert_eq!((budget.cores, budget.limit, budget.background_limit), (8, 7, 5));
+    set_web_machine_cores(0);
+    assert_eq!(web_machine_cores(), 1, "a page that reports none: one core");
+}

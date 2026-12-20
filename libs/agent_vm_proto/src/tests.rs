@@ -443,8 +443,8 @@ fn s7_malformed_payloads_are_refused() {
     let mut decoder = FrameDecoder::new();
     decoder.push(&frame);
     assert_eq!(decoder.next_frame(), Err(ProtoError::BadSubtag(9)));
-    // Type 24 is still unknown.
-    assert_eq!(decode(24, &[]), Err(ProtoError::UnknownType(24)));
+    // Type 33 is still unknown.
+    assert_eq!(decode(33, &[]), Err(ProtoError::UnknownType(33)));
     // The public entry point refuses a payload above MAX_PAYLOAD itself.
     let huge = vec![0u8; MAX_PAYLOAD + 1];
     assert_eq!(decode(msg_type::PTY_IN, &huge), Err(ProtoError::Oversized(MAX_PAYLOAD as u64 + 1)));
@@ -475,4 +475,117 @@ fn s7_malformed_payloads_are_refused() {
     assert!(decode(msg_type::ACCEL_OPEN, &exact).is_ok(), "exactly the byte limit passes");
     let over = open(vec![half.clone()], vec![AccelTarget { ino: 1, display: format!("{half}y") }]);
     assert_eq!(decode(msg_type::ACCEL_OPEN, &over), Err(ProtoError::LimitExceeded("accel argument bytes")));
+}
+
+/// One of every exec message, with empty and non-empty fields.
+fn every_exec_message() -> Vec<Message> {
+    vec![
+        Message::ExecOpen {
+            argv: vec!["git".to_string(), "log".to_string(), "a b;$(x)".to_string(), String::new()],
+            cwd: "/workspace/src".to_string(),
+            env: vec![("LANG".to_string(), "C.UTF-8".to_string()), ("EMPTY".to_string(), String::new())],
+            stdin_open: true,
+            stdout_credit: 65_536,
+            stderr_credit: 0,
+        },
+        Message::ExecOpen { argv: Vec::new(), cwd: String::new(), env: Vec::new(), stdin_open: false, stdout_credit: 0, stderr_credit: u32::MAX },
+        Message::ExecAck { ok: true, reason: String::new() },
+        Message::ExecAck { ok: false, reason: "no such program".to_string() },
+        Message::ExecStdin { data: b"in".to_vec() },
+        Message::ExecStdinEof,
+        Message::ExecOut { port: EXEC_PORT_STDOUT, data: vec![0, 255] },
+        Message::ExecOut { port: EXEC_PORT_STDERR, data: Vec::new() },
+        Message::ExecCredit { port: EXEC_PORT_STDIN, bytes: 1 },
+        Message::ExecCredit { port: EXEC_PORT_STDERR, bytes: u32::MAX },
+        Message::ExecEof { port: EXEC_PORT_STDOUT },
+        Message::ExecSignal { signum: SIGINT },
+        Message::ExecExit { code: 130, signal: SIGINT },
+    ]
+}
+
+fn payload_of(message: &Message) -> Vec<u8> {
+    let mut out = Vec::new();
+    message.encode_payload(&mut out);
+    out
+}
+
+#[test]
+fn exec_messages_round_trip_with_their_wire_numbers() {
+    let mut seen = Vec::new();
+    let mut wire = Vec::new();
+    for message in every_exec_message() {
+        seen.push(message.msg_type());
+        encode_frame_into(&mut wire, STREAM_EXEC_BASE + 1, &message).unwrap();
+    }
+    seen.dedup();
+    assert_eq!(seen, (24..=32).collect::<Vec<u16>>(), "wire numbers are pinned");
+    assert!(STREAM_EXEC_BASE > STREAM_ACCEL_BASE);
+    let mut decoder = FrameDecoder::new();
+    let mut frames = Vec::new();
+    for byte in &wire {
+        decoder.push(core::slice::from_ref(byte));
+        frames.extend(decode_all(&mut decoder));
+    }
+    assert_eq!(frames.into_iter().map(|f| f.message).collect::<Vec<_>>(), every_exec_message());
+}
+
+#[test]
+fn exec_cut_extended_and_damaged_payloads_never_panic() {
+    for message in every_exec_message() {
+        let full = payload_of(&message);
+        for cut in 0..full.len() {
+            assert!(Message::decode_payload(message.msg_type(), &full[..cut]).is_err(), "{message:?} cut at {cut}");
+        }
+        let mut long = full.clone();
+        long.push(0);
+        assert_eq!(Message::decode_payload(message.msg_type(), &long), Err(ProtoError::TrailingBytes(1)));
+        // Every byte set to every edge value: an answer, never a panic.
+        for at in 0..full.len() {
+            for value in [0, 1, 2, 3, 0x7f, 0xff] {
+                let mut damaged = full.clone();
+                damaged[at] = value;
+                let _ = Message::decode_payload(message.msg_type(), &damaged);
+            }
+        }
+    }
+}
+
+#[test]
+fn exec_ports_signals_and_limits_are_enforced() {
+    let decode = |message: &Message| Message::decode_payload(message.msg_type(), &payload_of(message));
+    for port in [EXEC_PORT_STDIN, 3, 255] {
+        assert_eq!(decode(&Message::ExecOut { port, data: Vec::new() }), Err(ProtoError::BadSubtag(port)));
+        assert_eq!(decode(&Message::ExecEof { port }), Err(ProtoError::BadSubtag(port)));
+    }
+    assert_eq!(decode(&Message::ExecCredit { port: 3, bytes: 1 }), Err(ProtoError::BadSubtag(3)));
+    for signum in [0, -1, 65] {
+        assert_eq!(decode(&Message::ExecSignal { signum }), Err(ProtoError::LimitExceeded("exec signal number")));
+    }
+
+    let chunk = |len| vec![0u8; len];
+    assert!(decode(&Message::ExecStdin { data: chunk(MAX_DATA_CHUNK) }).is_ok());
+    assert_eq!(decode(&Message::ExecStdin { data: chunk(MAX_DATA_CHUNK + 1) }), Err(ProtoError::LimitExceeded("exec data chunk")));
+    let out = Message::ExecOut { port: 1, data: chunk(MAX_DATA_CHUNK + 1) };
+    assert_eq!(decode(&out), Err(ProtoError::LimitExceeded("exec data chunk")));
+    let reason = Message::ExecAck { ok: false, reason: "r".repeat(MAX_EXEC_REASON + 1) };
+    assert_eq!(decode(&reason), Err(ProtoError::LimitExceeded("exec reason")));
+
+    // The sender's check and the decoder agree at and past each limit.
+    let check = |argv: Vec<String>, cwd: String, env: Vec<(String, String)>| {
+        let checked = check_exec_open(&argv, &cwd, &env);
+        let open = Message::ExecOpen { argv, cwd, env, stdin_open: false, stdout_credit: 1, stderr_credit: 1 };
+        assert_eq!(decode(&open).map(drop), checked);
+        checked
+    };
+    let pair = || (String::new(), String::new());
+    assert_eq!(check(vec![String::new(); MAX_EXEC_ARGS], String::new(), vec![pair(); MAX_EXEC_ENV]), Ok(()));
+    assert_eq!(check(vec![String::new(); MAX_EXEC_ARGS + 1], String::new(), Vec::new()), Err(ProtoError::LimitExceeded("exec arguments")));
+    assert_eq!(check(Vec::new(), String::new(), vec![pair(); MAX_EXEC_ENV + 1]), Err(ProtoError::LimitExceeded("exec environment")));
+    let half = "x".repeat(MAX_EXEC_ARG_BYTES / 2);
+    assert_eq!(check(vec![half.clone()], half.clone(), Vec::new()), Ok(()));
+    let over = check(vec![half.clone()], half.clone(), vec![("K".to_string(), String::new())]);
+    assert_eq!(over, Err(ProtoError::LimitExceeded("exec argument bytes")));
+
+    // A count the payload cannot hold is refused before any allocation.
+    assert_eq!(Message::decode_payload(msg_type::EXEC_OPEN, &u32::MAX.to_le_bytes()), Err(ProtoError::Truncated));
 }

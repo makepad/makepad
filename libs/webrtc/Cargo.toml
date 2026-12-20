@@ -23,6 +23,7 @@ path = "src/lib.rs"
 browser = []
 
 [dependencies]
+makepad-core-util = { path = "../core_util" }
 # The network layer: the STUN codec, and P-256, X.509, AES and HMAC from the OS.
 makepad-network = { path = "../../platform/network" }
 

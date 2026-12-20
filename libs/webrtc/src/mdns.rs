@@ -2,6 +2,7 @@
 //! Strictly checks `makepad_network::lan::allowed()` before opening any multicast
 //! socket (`224.0.0.251:5353`), cleanly suppressing LAN mDNS when disabled.
 
+use makepad_core_util::udp::bind_reuse_udp;
 use makepad_network::{lan, tls::os_random};
 use std::{
     collections::HashMap,
@@ -11,6 +12,7 @@ use std::{
 
 pub const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
+const MDNS_GROUP: SocketAddr = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
 const QCLASS_IN: u16 = 1;
@@ -117,6 +119,10 @@ fn decode_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
 
 /// Encodes an mDNS query packet for `hostname` (`QTYPE_A` or `QTYPE_AAAA`).
 pub fn encode_query(hostname: &str, qtype: u16) -> Option<Vec<u8>> {
+    encode_query_class(hostname, qtype, QCLASS_UNICAST_RESPONSE)
+}
+
+fn encode_query_class(hostname: &str, qtype: u16, qclass: u16) -> Option<Vec<u8>> {
     if !is_mdns_hostname(hostname) {
         return None;
     }
@@ -125,7 +131,7 @@ pub fn encode_query(hostname: &str, qtype: u16) -> Option<Vec<u8>> {
     out.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     encode_dns_name(&mut out, hostname)?;
     out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&QCLASS_UNICAST_RESPONSE.to_be_bytes());
+    out.extend_from_slice(&qclass.to_be_bytes());
     Some(out)
 }
 
@@ -161,6 +167,7 @@ pub fn encode_response(hostname: &str, ip: IpAddr, ttl_secs: u32) -> Option<Vec<
 pub struct MdnsQuestion {
     pub name: String,
     pub qtype: u16,
+    pub unicast_response: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,7 +201,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<MdnsPacket> {
         let tail = packet.get(next..next + 4)?;
         let qtype = u16::from_be_bytes([tail[0], tail[1]]);
         pos = next + 4;
-        questions.push(MdnsQuestion { name, qtype });
+        questions.push(MdnsQuestion { name, qtype, unicast_response: tail[2] & 0x80 != 0 });
     }
 
     let mut answers = Vec::new();
@@ -228,31 +235,84 @@ pub fn parse_packet(packet: &[u8]) -> Option<MdnsPacket> {
     })
 }
 
+// Shared port 5353 may deliver unicast to another responder (RFC 6762 §15.1).
+// Without a multicast listener, use one-shot queries from an ephemeral port (§5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replies { Multicast, Unicast }
+
+// A shared socket sees announcements for the entire LAN. Keep only the names
+// this connection asked about, with None until the first matching answer.
+#[derive(Default)]
+struct RemoteQueries {
+    names: HashMap<String, Option<IpAddr>>,
+}
+
+impl RemoteQueries {
+    fn query(&mut self, host: &str, replies: Replies) -> Option<Vec<u8>> {
+        let class = match replies {
+            Replies::Multicast => QCLASS_IN,
+            Replies::Unicast => QCLASS_UNICAST_RESPONSE,
+        };
+        let packet = encode_query_class(host, QTYPE_A, class)?;
+        let name = host.to_ascii_lowercase();
+        self.names.entry(name).or_default();
+        Some(packet)
+    }
+
+    fn answer(&mut self, mut answer: MdnsAnswer) -> Option<(String, IpAddr)> {
+        answer.name.make_ascii_lowercase();
+        let ip = self.names.get_mut(&answer.name)?;
+        *ip = (answer.ttl_secs != 0).then_some(answer.ip);
+        ip.map(|addr| (answer.name, addr))
+    }
+
+    fn lookup(&self, host: &str) -> Option<IpAddr> {
+        let name = host.to_ascii_lowercase();
+        self.names.get(&name).copied().flatten()
+    }
+}
+
+fn open_socket<S>(
+    allowed: bool,
+    bind: impl Fn(u16) -> io::Result<S>,
+    join: impl FnOnce(&S, &Ipv4Addr, &Ipv4Addr) -> io::Result<()>,
+) -> Option<(S, Replies)> {
+    if !allowed {
+        return None;
+    }
+    if let Ok(socket) = bind(MDNS_PORT) {
+        if join(&socket, &MDNS_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED).is_ok() {
+            return Some((socket, Replies::Multicast));
+        }
+    }
+    bind(0).ok().map(|socket| (socket, Replies::Unicast))
+}
+
 /// Manages local `.local` mDNS registrations and peer queries.
 /// Automatically suppresses all multicast socket operations when `makepad_network::lan::allowed()` is false.
 pub struct MdnsResolver {
-    socket: Option<UdpSocket>,
+    socket: Option<(UdpSocket, Replies)>,
     local_hosts: HashMap<String, IpAddr>,
-    remote_cache: HashMap<String, IpAddr>,
+    remote: RemoteQueries,
 }
 
 impl MdnsResolver {
     /// Creates an mDNS resolver. Opens a non-blocking UDP socket ONLY when `lan::allowed()` is true.
     pub fn new() -> Self {
-        let socket = if lan::allowed() {
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-                .ok()
-                .and_then(|s| {
-                    s.set_nonblocking(true).ok()?;
-                    Some(s)
-                })
-        } else {
-            None
-        };
+        let socket = open_socket(lan::allowed(), |port| {
+            let socket = if port == 0 {
+                UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?
+            } else {
+                bind_reuse_udp(port)?
+            };
+            socket.set_nonblocking(true)?;
+            socket.set_multicast_ttl_v4(255)?;
+            Ok(socket)
+        }, UdpSocket::join_multicast_v4);
         Self {
             socket,
             local_hosts: HashMap::new(),
-            remote_cache: HashMap::new(),
+            remote: RemoteQueries::default(),
         }
     }
 
@@ -264,38 +324,32 @@ impl MdnsResolver {
     pub fn register_local(&mut self, ip: IpAddr) -> Option<String> {
         let host = generate_mdns_hostname().ok()?;
         self.local_hosts.insert(host.clone(), ip);
-        if let (Some(sock), Some(pkt)) = (&self.socket, encode_response(&host, ip, 120)) {
-            let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
-            let _ = sock.send_to(&pkt, dest);
+        if let Some((sock, Replies::Multicast)) = &self.socket {
+            if let Some(pkt) = encode_response(&host, ip, 120) {
+                let _ = sock.send_to(&pkt, MDNS_GROUP);
+            }
         }
         Some(host)
     }
 
     pub fn lookup(&self, host: &str) -> Option<IpAddr> {
-        self.local_hosts
-            .get(host)
-            .or_else(|| self.remote_cache.get(host))
-            .copied()
+        self.local_hosts.get(host).copied().or_else(|| self.remote.lookup(host))
     }
 
     /// Sends an mDNS query for a remote `<uuid>.local` name (no-op if LAN is disallowed).
-    pub fn query_remote(&self, host: &str) {
-        if !is_mdns_hostname(host) {
-            return;
-        }
-        let Some(sock) = &self.socket else {
+    pub fn query_remote(&mut self, host: &str) {
+        let Some((sock, replies)) = &self.socket else {
             return;
         };
-        let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
-        if let Some(pkt) = encode_query(host, QTYPE_A) {
-            let _ = sock.send_to(&pkt, dest);
+        if let Some(pkt) = self.remote.query(host, *replies) {
+            let _ = sock.send_to(&pkt, MDNS_GROUP);
         }
     }
 
     /// Non-blocking poll for incoming mDNS packets (answers local queries & updates cache).
     pub fn poll(&mut self) -> Vec<(String, IpAddr)> {
         let mut resolved = Vec::new();
-        let Some(sock) = &self.socket else {
+        let Some((sock, replies)) = &self.socket else {
             return resolved;
         };
         let mut buf = [0u8; 1500];
@@ -307,17 +361,15 @@ impl MdnsResolver {
                 continue;
             };
             if pkt.is_response {
-                for ans in pkt.answers {
-                    if is_mdns_hostname(&ans.name) {
-                        self.remote_cache.insert(ans.name.clone(), ans.ip);
-                        resolved.push((ans.name, ans.ip));
-                    }
+                if from.port() == MDNS_PORT {
+                    resolved.extend(pkt.answers.into_iter().filter_map(|ans| self.remote.answer(ans)));
                 }
-            } else {
+            } else if *replies == Replies::Multicast {
                 for q in pkt.questions {
                     if let Some(&ip) = self.local_hosts.get(&q.name) {
                         if let Some(resp) = encode_response(&q.name, ip, 120) {
-                            let _ = sock.send_to(&resp, from);
+                            let to = if q.unicast_response || from.port() != MDNS_PORT { from } else { MDNS_GROUP };
+                            let _ = sock.send_to(&resp, to);
                         }
                     }
                 }
@@ -338,6 +390,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mdns_joins_shared_port_or_uses_one_shot_queries() {
+        let joined = open_socket(true, Ok, |&port, group, interface| {
+            assert_eq!(port, 5353);
+            assert_eq!(*group, Ipv4Addr::new(224, 0, 0, 251));
+            assert!(interface.is_unspecified());
+            Ok(())
+        });
+        assert_eq!(joined, Some((5353, Replies::Multicast)));
+
+        let restricted = open_socket(true, Ok, |_, _, _| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(restricted, Some((0, Replies::Unicast)));
+        let busy = open_socket(true, |port| {
+            if port == 0 { Ok(port) } else { Err(io::ErrorKind::AddrInUse.into()) }
+        }, |_, _, _| panic!("cannot join without binding"));
+        assert_eq!(busy, Some((0, Replies::Unicast)));
+        let disabled = open_socket::<u16>(false, |_| panic!("LAN is off"), |_, _, _| unreachable!());
+        assert!(disabled.is_none());
+    }
+
+    #[test]
+    fn mdns_shared_socket_only_resolves_requested_names() {
+        let mut queries = RemoteQueries::default();
+        let qm = queries.query("peer.local", Replies::Multicast).unwrap();
+        assert!(!parse_packet(&qm).unwrap().questions[0].unicast_response);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+        let answer = |name: &str, ttl_secs| MdnsAnswer { name: name.into(), ip, ttl_secs };
+        assert_eq!(queries.answer(answer("other.local", 120)), None);
+        assert_eq!(queries.lookup("other.local"), None);
+        assert_eq!(queries.lookup("peer.local"), None);
+        assert_eq!(queries.answer(answer("Peer.local", 120)), Some(("peer.local".into(), ip)));
+        assert_eq!(queries.lookup("peer.local"), Some(ip));
+        assert_eq!(queries.answer(answer("peer.local", 0)), None);
+        assert_eq!(queries.lookup("peer.local"), None);
+        let qu = queries.query("peer.local", Replies::Unicast).unwrap();
+        assert!(parse_packet(&qu).unwrap().questions[0].unicast_response);
+    }
+
+    #[test]
     fn mdns_encode_decode_and_loop_protection() {
         let host = generate_mdns_hostname().unwrap();
         assert!(is_mdns_hostname(&host));
@@ -348,6 +438,7 @@ mod tests {
         assert!(!pq.is_response);
         assert_eq!(pq.questions.len(), 1);
         assert_eq!(pq.questions[0].name, host);
+        assert!(pq.questions[0].unicast_response);
 
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
         let r = encode_response(&host, ip, 120).unwrap();

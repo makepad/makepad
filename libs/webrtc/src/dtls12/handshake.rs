@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const CLIENT_HELLO: u8 = 1;
 pub(super) const HEADER: usize = 12;
-pub(super) const MAX_MESSAGE: usize = 16 * 1024;
+// Budget across all in-flight handshake fragments. TLS record limits are separate.
+pub(super) const MAX_MESSAGE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Failure(pub u8, pub &'static str);

@@ -162,6 +162,14 @@ mod tests {
         assert!(validate(["s", "n"], slow).is_ok());
         assert!(validate(["hz"], slow).is_err());
     }
+
+    #[test]
+    fn remarks_take_json_kind_and_fresh() {
+        let remarks = jit("remarks", "").unwrap();
+        assert!(validate(["n", "json", "kind", "fresh"], remarks).is_ok());
+        assert!(validate(["format"], remarks).unwrap_err().contains("known: n, json, kind, fresh"));
+        assert!(validate(["json"], jit("code", "").unwrap()).is_err());
+    }
 }
 
 /// JIT-owned inspect commands. Host and program providers validate their own schemas.
@@ -211,7 +219,8 @@ pub fn jit(cmd: &str, sub: &str) -> Option<&'static str> {
         ("asm", _) => params!("native": "string", "build": "boolean", "at": "string", "s": "number", "hz": "integer", "ev": "string", "vs": "string", "view": "string", "n": "integer", "line": "string"),
         ("vsnative", _) => params!("file": "string", "pid": "string", "native": "string", "build": "boolean", "args": "string", "s": "number", "warm_ms": "integer", "hz": "integer", "n": "integer", "ev": "string", "tree": "integer", "min": "number", "roots": "string", "save": "boolean", "threads": "string", "nthreads": "string"),
         ("ab", _) => params!("a": "string", "b": "string", "rounds": "integer", "s": "number", "settle_ms": "integer", "hz": "integer", "metric": "string", "per": "string", "ev": "string", "keep": "string"),
-        ("remarks" | "code" | "stale", _) => params!("n": "integer"),
+        ("remarks", _) => params!("n": "integer", "json": "boolean", "kind": "string", "fresh": "boolean"),
+        ("code" | "stale", _) => params!("n": "integer"),
         ("why-tier", "stuck" | "uncounted" | "parked") => params!("n": "integer"),
         ("why-tier", _) => "",
         ("tier", _) => params!("fresh": "boolean"),

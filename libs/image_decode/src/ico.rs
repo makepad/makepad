@@ -62,9 +62,18 @@ fn decode_entry(payload: &[u8], limits: &Limits) -> Result<Decoded, ImageError> 
     }
     let dib = Dib::read(payload)?;
     limits.checked_pixel_count(dib.width, dib.height)?;
-    let mut decoded = decode_bmp(&dib.to_bmp(payload)?, limits)?;
+    let bmp = dib.to_bmp(payload)?;
+    let mut decoded = decode_bmp(&bmp, limits)?;
     if let Some(rgba) = decoded.frames.first_mut() {
-        dib.apply_alpha(payload, rgba);
+        dib.apply_alpha(&bmp[14..], rgba);
+        if dib.uncompressed() && payload.len() < dib.and_mask_offset() {
+            // Leave any missing pixels of the last stored row transparent,
+            // even if the icon had no alpha values of its own.
+            let y = dib.stored_row(dib.height - 1);
+            let missing = (dib.and_mask_offset() - payload.len()).div_ceil(4);
+            let end = (y + 1) * dib.width * 4;
+            rgba[end - missing * 4..end].fill(0);
+        }
     }
     Ok(decoded)
 }
@@ -131,8 +140,11 @@ impl Dib {
             return Err(bmp_error("ICO DIB pixel data offset exceeds payload"));
         }
         let dib_info = Dib { width, height, top_down: stored_height < 0, bit_count, compression, has_alpha_mask, pixels };
-        // The decoder reads missing pixels as black: a cut-off entry is refused here instead.
-        if dib_info.uncompressed() && dib_info.and_mask_offset() > dib.len() {
+        // A 32-bit DIB can recover an incomplete final row if every row
+        // has at least one complete pixel. Never infer a missing row.
+        let missing = dib_info.and_mask_offset().saturating_sub(dib.len());
+        if dib_info.uncompressed() && missing != 0
+            && (bit_count != 32 || compression != 0 || missing > dib_info.xor_stride() - 4) {
             return Err(bmp_error("ICO DIB pixel data is truncated"));
         }
         Ok(dib_info)
@@ -161,7 +173,8 @@ impl Dib {
 
     /// The DIB in a BMP file header, its height without the AND mask, its row order kept.
     fn to_bmp(&self, dib: &[u8]) -> Result<Vec<u8>, ImageError> {
-        let file_size = 14usize.checked_add(dib.len()).filter(|&size| size <= u32::MAX as usize)
+        let len = if self.uncompressed() { dib.len().max(self.and_mask_offset()) } else { dib.len() };
+        let file_size = 14usize.checked_add(len).filter(|&size| size <= u32::MAX as usize)
             .ok_or(ImageError::DimensionsTooLarge { width: dib.len(), height: 1 })?;
         let mut out = Vec::with_capacity(file_size);
         out.extend_from_slice(b"BM");
@@ -169,6 +182,7 @@ impl Dib {
         out.extend_from_slice(&[0u8; 4]);
         out.extend_from_slice(&((14 + self.pixels) as u32).to_le_bytes());
         out.extend_from_slice(dib);
+        out.resize(file_size, 0);
         let height = if self.top_down { -(self.height as i32) } else { self.height as i32 };
         out[14 + 8..14 + 12].copy_from_slice(&height.to_le_bytes());
         Ok(out)
@@ -301,6 +315,15 @@ mod tests {
         // A 32-bit picture with alpha of its own keeps it and ignores the mask.
         let decoded = decode(path, &ico(&[(SIDE as u8, 32, &dib(32, false, 0x80))])).unwrap();
         assert!(decoded.frames[0].chunks_exact(4).all(|p| p[3] == 0x80), "a 32-bit icon's own alpha is kept");
+
+        let mut partial = dib(32, false, 0x80);
+        let pixels_end = 40 + SIDE * SIDE * 4;
+        partial.truncate(pixels_end - 7);
+        let decoded = decode(path, &ico(&[(SIDE as u8, 32, &partial)])).unwrap();
+        assert_eq!(pixel(&decoded.frames[0], SIDE - 3, 0)[3], 0x80);
+        assert!(decoded.frames[0][(SIDE - 2) * 4..SIDE * 4].iter().all(|&b| b == 0));
+        partial.truncate(pixels_end - SIDE * 4);
+        assert!(decode(path, &ico(&[(SIDE as u8, 32, &partial)])).is_err());
 
         // The largest entry is cut off after its header: the 8x8 one below it is read instead.
         let mut cut = dib(24, false, 0);

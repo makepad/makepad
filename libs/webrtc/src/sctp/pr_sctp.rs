@@ -12,8 +12,12 @@ pub const PARAM_SUPPORTED_EXTENSIONS: u16 = 0x8008;
 
 pub const RECONFIG_OUTGOING_SSN_RESET: u16 = 13;
 pub const RECONFIG_RESPONSE: u16 = 16;
+pub const RECONFIG_ADD_OUTGOING_STREAMS: u16 = 17;
 
 pub const RECONFIG_RESULT_SUCCESS_PERFORMED: u32 = 1;
+pub const RECONFIG_RESULT_DENIED: u32 = 2;
+pub const RECONFIG_RESULT_BAD_SEQUENCE: u32 = 5;
+pub const RECONFIG_RESULT_IN_PROGRESS: u32 = 6;
 
 /// Per-message delivery policy (RFC 3758 / RFC 7496 / W3C `RTCDataChannelInit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +80,10 @@ pub enum ReConfigParam {
         last_tsn: u32,
         streams: Vec<u16>,
     },
+    AddOutgoingStreams {
+        req_seq: u32,
+        count: u16,
+    },
     Response {
         resp_seq: u32,
         result: u32,
@@ -104,10 +112,23 @@ pub fn encode_reconfig_response(resp_seq: u32, result: u32) -> Vec<u8> {
     out
 }
 
+pub fn encode_reconfig_add_outgoing(req_seq: u32, count: u16) -> Vec<u8> {
+    let mut val = [0u8; 8];
+    val[..4].copy_from_slice(&req_seq.to_be_bytes());
+    val[4..6].copy_from_slice(&count.to_be_bytes());
+    let mut out = Vec::new();
+    put_tlv(&mut out, RECONFIG_ADD_OUTGOING_STREAMS, &val);
+    out
+}
+
 /// Decodes RFC 6525 `RE-CONFIG` parameters safely. Never panics on malformed input.
 pub fn decode_reconfig(body: &[u8]) -> Option<Vec<ReConfigParam>> {
     let mut params = Vec::new();
     for rec in Records(body) {
+        // RFC 6525 section 3.1 permits at most two parameters.
+        if params.len() == 2 {
+            return None;
+        }
         let tlv = rec.ok()?;
         match tlv.kind {
             RECONFIG_OUTGOING_SSN_RESET => {
@@ -118,7 +139,7 @@ pub fn decode_reconfig(body: &[u8]) -> Option<Vec<ReConfigParam>> {
                 let resp_seq = u32_at(tlv.value, 4);
                 let last_tsn = u32_at(tlv.value, 8);
                 let mut streams = Vec::new();
-                for pair in tlv.value[12..].chunks_exact(2).take(128) {
+                for pair in tlv.value[12..].chunks_exact(2) {
                     streams.push(u16::from_be_bytes([pair[0], pair[1]]));
                 }
                 params.push(ReConfigParam::OutgoingSsnReset {
@@ -126,6 +147,15 @@ pub fn decode_reconfig(body: &[u8]) -> Option<Vec<ReConfigParam>> {
                     resp_seq,
                     last_tsn,
                     streams,
+                });
+            }
+            RECONFIG_ADD_OUTGOING_STREAMS => {
+                if tlv.value.len() != 8 {
+                    return None;
+                }
+                params.push(ReConfigParam::AddOutgoingStreams {
+                    req_seq: u32_at(tlv.value, 0),
+                    count: u16_at(tlv.value, 4),
                 });
             }
             RECONFIG_RESPONSE => {
@@ -141,6 +171,10 @@ pub fn decode_reconfig(body: &[u8]) -> Option<Vec<ReConfigParam>> {
         }
     }
     Some(params)
+}
+
+pub(super) fn supports_reconfig(params: &[u8]) -> bool {
+    Records(params).flatten().any(|p| p.kind == PARAM_SUPPORTED_EXTENSIONS && p.value.contains(&CHUNK_RE_CONFIG))
 }
 
 /// Appends WebRTC SCTP INIT/INIT-ACK extension parameters (`Forward-TSN-Supported` + `Supported Extensions`).

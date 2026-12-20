@@ -34,7 +34,11 @@
 //! reader thread never waits to answer the guest (fallbacks, refusals): past
 //! a full command queue its answers take room kept for them, and a guest
 //! that leaves even that unread is not reading at all: the session closes.
+//!
+//! Non-PTY execs, on stream ids from `STREAM_EXEC_BASE` up, are
+//! [`crate::exec_client`]'s: their own methods and events on this session.
 
+use crate::exec_client::{on_guest_frame, ExecTable};
 use crate::proxy::EgressProxy;
 use makepad_agent_vm_proto::io::read_frame;
 use makepad_agent_vm_proto::{
@@ -362,7 +366,8 @@ pub struct SpawnRequest {
 /// upstream writer drains.
 type StreamSlot = Option<SyncSender<Vec<u8>>>;
 
-struct Shared {
+pub(crate) struct Shared {
+    execs: Mutex<ExecTable>,
     out: OutQueue,
     proxy: Arc<EgressProxy>,
     streams: Mutex<HashMap<u32, StreamSlot>>,
@@ -380,7 +385,15 @@ struct Shared {
 }
 
 impl Shared {
-    fn frame(stream_id: u32, message: &Message) -> Result<Vec<u8>, SendError> {
+    pub(crate) fn execs(&self) -> MutexGuard<'_, ExecTable> {
+        lock(&self.execs)
+    }
+
+    pub(crate) fn wake(&self) {
+        (self.wake)();
+    }
+
+    pub(crate) fn frame(stream_id: u32, message: &Message) -> Result<Vec<u8>, SendError> {
         encode_frame(stream_id, message).map_err(|_| SendError::TooLarge)
     }
 
@@ -393,7 +406,7 @@ impl Shared {
     /// queue ([`ANSWER_QUEUE`]). A guest that left even that unread is not
     /// reading at all: the queue closes and the transport shuts down.
     /// An accel run's answer carries its tag (`run`), so it goes with the run.
-    fn answer(&self, stream_id: u32, message: &Message, run: RunTag) {
+    pub(crate) fn answer(&self, stream_id: u32, message: &Message, run: RunTag) {
         let Ok(frame) = Self::frame(stream_id, message) else { return };
         if self.out.push_control(vec![frame], run, ANSWER_QUEUE) == Err(SendError::Full) {
             self.out.close();
@@ -417,8 +430,12 @@ impl Shared {
         }
     }
 
-    fn shutdown(&self) {
+    pub(crate) fn shutdown(&self) {
         self.out.close();
+        let lost = self.execs().close();
+        if lost {
+            self.wake();
+        }
         // Dropping the queues ends every upstream writer, which closes its
         // connection, which ends its reader.
         lock(&self.streams).clear();
@@ -481,6 +498,7 @@ impl HostSession {
         let HostTransport { reader, mut writer, closer } = transport;
         let (session_tx, session_events) = sync_channel(EVENT_QUEUE);
         let shared = Arc::new(Shared {
+            execs: Mutex::default(),
             out: OutQueue::new(),
             proxy,
             streams: Mutex::default(),
@@ -514,6 +532,20 @@ impl HostSession {
         })?;
 
         Ok(HostSession { shared, events: Mutex::new(events), session_events: Mutex::new(session_events) })
+    }
+
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
+    /// Queues one command frame.
+    pub(crate) fn send_control(&self, stream_id: u32, message: &Message) -> Result<(), SendError> {
+        self.control(stream_id, message)
+    }
+
+    /// Queues `frames` behind the resume gate.
+    pub(crate) fn send_gated(&self, frames: Vec<Vec<u8>>) -> Result<(), SendError> {
+        self.gated(frames).map(drop)
     }
 
     fn control(&self, stream_id: u32, message: &Message) -> Result<(), SendError> {
@@ -743,6 +775,14 @@ fn read_loop(mut reader: Box<dyn Read + Send>, shared: &Arc<Shared>, events: &Sy
             }
             Message::ProxyClose => {
                 lock(&shared.streams).remove(&stream_id);
+                None
+            }
+            message @ (Message::ExecAck { .. }
+            | Message::ExecOut { .. }
+            | Message::ExecCredit { .. }
+            | Message::ExecEof { .. }
+            | Message::ExecExit { .. }) => {
+                on_guest_frame(shared, stream_id, message);
                 None
             }
             // Host-to-guest messages, and session reports off the control

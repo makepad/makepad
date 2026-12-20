@@ -1,4 +1,4 @@
-//! RTP in, H.264 access units out (RFC 3550, RFC 6184).
+//! RTP in, H.264 and VP8 access units out (RFC 3550, RFC 6184, RFC 7741).
 //!
 //! Packets go into a reorder buffer by their extended sequence number and
 //! come out in order; the stream's first packet sets where it starts. A missing packet is asked for again (a NACK) at once;
@@ -58,49 +58,73 @@ pub fn parse(packet: &[u8]) -> Option<RtpHeader> {
     })
 }
 
-/// Write an RTP header into reusable storage, with the MID header extension when asked.
-/// RFC 8285 uses the two-byte form for extension IDs or MID lengths outside the one-byte
-/// form's range.
-fn write_header(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32, marker: bool, mid: Option<(u8, &[u8])>) -> bool {
-    if pt > 127 || mid.is_some_and(|(id, value)| id == 0 || value.is_empty() || value.len() > 255) {
+/// A header extension of a packet: its negotiated ID and its value.
+pub type Extension<'a> = (u8, &'a [u8]);
+
+/// Write an RTP header into reusable storage, with the header extensions asked for.
+/// RFC 8285 uses the two-byte form for IDs or lengths outside the one-byte form's range.
+fn write_header(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32, marker: bool, extensions: &[Extension]) -> bool {
+    if pt > 127 || extensions.iter().any(|(id, value)| *id == 0 || value.is_empty() || value.len() > 255) {
         return false;
     }
     out.clear();
-    out.extend_from_slice(&[if mid.is_some() { 0x90 } else { 0x80 }, pt | ((marker as u8) << 7)]);
+    out.extend_from_slice(&[if extensions.is_empty() { 0x80 } else { 0x90 }, pt | ((marker as u8) << 7)]);
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&timestamp.to_be_bytes());
     out.extend_from_slice(&ssrc.to_be_bytes());
-    if let Some((id, value)) = mid {
-        let short = id < 15 && value.len() <= 16;
-        let words = (value.len() + if short { 1 } else { 2 }).div_ceil(4);
-        out.extend_from_slice(if short { &[0xbe, 0xde] } else { &[0x10, 0x00] });
-        out.extend_from_slice(&(words as u16).to_be_bytes());
+    if extensions.is_empty() {
+        return true;
+    }
+    let short = extensions.iter().all(|(id, value)| *id < 15 && value.len() <= 16);
+    let bytes: usize = extensions.iter().map(|(_, value)| value.len() + if short { 1 } else { 2 }).sum();
+    let words = bytes.div_ceil(4);
+    out.extend_from_slice(if short { &[0xbe, 0xde] } else { &[0x10, 0x00] });
+    out.extend_from_slice(&(words as u16).to_be_bytes());
+    for (id, value) in extensions {
         if short {
             out.push(id << 4 | (value.len() as u8 - 1));
         } else {
-            out.extend_from_slice(&[id, value.len() as u8]);
+            out.extend_from_slice(&[*id, value.len() as u8]);
         }
         out.extend_from_slice(value);
-        out.resize(16 + words * 4, 0);
     }
+    out.resize(16 + words * 4, 0);
     true
+}
+
+/// A whole RTP packet with any header extensions. None when the header cannot be written.
+pub fn packet(pt: u8, seq: u16, timestamp: u32, ssrc: u32, marker: bool, extensions: &[Extension], payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(48 + payload.len());
+    write_header(&mut out, pt, seq, timestamp, ssrc, marker, extensions).then(|| {
+        out.extend_from_slice(payload);
+        out
+    })
 }
 
 /// Write an audio packet into reusable storage.
 pub fn audio_packet(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32,
                     marker: bool, mid: Option<(u8, &[u8])>, payload: &[u8]) -> bool {
-    if !write_header(out, pt, seq, timestamp, ssrc, marker, mid) {
+    if !write_header(out, pt, seq, timestamp, ssrc, marker, mid.as_slice()) {
         return false;
     }
     out.extend_from_slice(payload);
     true
 }
 
-/// The value of the MID header extension (RFC 8285, RFC 9143) with the negotiated ID
-/// `mid_ext_id`, in the one-byte (`0xBEDE`) or the two-byte (`0x100x`) form. The header and
-/// its extensions are in the clear in an SRTP packet too, so this reads either.
+/// The value of the MID header extension (RFC 9143) with the negotiated ID `mid_ext_id`.
 pub fn parse_mid(packet: &[u8], mid_ext_id: u8) -> Option<&[u8]> {
-    if mid_ext_id == 0 || packet.len() < 12 || packet[0] >> 6 != 2 || packet[0] & 0x10 == 0 {
+    parse_extension(packet, mid_ext_id)
+}
+
+/// The value of the header extension with the negotiated ID `ext_id` (RFC 8285), in the one-byte
+/// (`0xBEDE`) or the two-byte (`0x100x`) form. The header and its extensions are in the clear in
+/// an SRTP packet too, so this reads either.
+pub fn parse_extension(packet: &[u8], ext_id: u8) -> Option<&[u8]> {
+    packet.get(extension_range(packet, ext_id)?)
+}
+
+pub(crate) fn extension_range(packet: &[u8], ext_id: u8) -> Option<std::ops::Range<usize>> {
+    if ext_id == 0 || packet.len() < 12 || packet[0] >> 6 != 2 || packet[0] & 0x10 == 0 {
         return None;
     }
     let start = 12 + 4 * (packet[0] & 0x0f) as usize;
@@ -127,8 +151,9 @@ pub fn parse_mid(packet: &[u8], mid_ext_id: u8) -> Option<&[u8]> {
             (body[at] >> 4, (body[at] & 0x0f) as usize + 1, at + 1)
         };
         let value = body.get(data..data + len)?;
-        if id == mid_ext_id {
-            return (!value.is_empty()).then_some(value);
+        if id == ext_id {
+            let from = start + 4 + data;
+            return (!value.is_empty()).then_some(from..from + len);
         }
         at = data + len;
     }
@@ -140,12 +165,12 @@ pub fn is_rtcp(packet: &[u8]) -> bool {
     packet.len() >= 8 && packet[0] >> 6 == 2 && (192..=223).contains(&packet[1])
 }
 
-/// One picture, Annex-B.
+/// One encoded picture, Annex-B for H.264 or an RFC 7741 VP8 frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessUnit {
     pub data: Vec<u8>,
     pub timestamp: u32,
-    /// It holds an IDR slice: decoding can start here.
+    /// Decoding can start with this picture.
     pub keyframe: bool,
 }
 
@@ -310,8 +335,19 @@ struct Held {
     payload: Vec<u8>,
 }
 
-/// One H.264 stream (one SSRC) from packets to access units.
-pub struct H264Receiver {
+/// Encoding of an RTP video payload type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Vp8,
+}
+
+/// The H.264-only API starts with the default codec.
+pub type H264Receiver = VideoReceiver;
+
+/// One video stream (one SSRC) from packets to access units.
+pub struct VideoReceiver {
     /// Seconds a hole is waited for before it is given up.
     pub reorder_wait: f64,
     /// Seconds between keyframe requests while one is awaited.
@@ -325,6 +361,7 @@ pub struct H264Receiver {
     au: Vec<u8>,
     au_timestamp: Option<u32>,
     au_keyframe: bool,
+    pub(crate) codec: VideoCodec,
     au_broken: bool,
     fragment: Option<Vec<u8>>,
     want_keyframe: bool,
@@ -340,9 +377,9 @@ pub struct H264Receiver {
     pub lost: u64,
 }
 
-impl Default for H264Receiver {
+impl Default for VideoReceiver {
     fn default() -> Self {
-        H264Receiver {
+        VideoReceiver {
             reorder_wait: 0.15,
             pli_every: 0.5,
             held: BTreeMap::new(),
@@ -353,6 +390,7 @@ impl Default for H264Receiver {
             au: Vec::new(),
             au_timestamp: None,
             au_keyframe: false,
+            codec: VideoCodec::H264,
             au_broken: false,
             fragment: None,
             want_keyframe: true,
@@ -385,7 +423,30 @@ pub const MAX_PARAMETER_SET: usize = 4 << 10;
 /// tag and the UDP, IP and TURN headers it stays under the 1280 bytes every IPv6 path carries.
 pub const H264_MTU: usize = 1180;
 
-impl H264Receiver {
+/// RFC 7741 section 4.2. Skip optional picture ID, TL0PICIDX and temporal
+/// layer/key index fields. Only the start of partition zero begins a frame.
+fn vp8_payload(p: &[u8]) -> Option<(bool, &[u8])> {
+    let (&flags, mut body) = p.split_first()?;
+    if flags & 0x80 != 0 {
+        let (&ext, rest) = body.split_first()?;
+        body = rest;
+        if ext & 0x80 != 0 { body = body.get(if body.first()? & 0x80 != 0 { 2.. } else { 1.. })?; }
+        if ext & 0x40 != 0 { body = body.get(1..)?; }
+        if ext & 0x30 != 0 { body = body.get(1..)?; }
+    }
+    (!body.is_empty()).then_some((flags & 0x17 == 0x10, body))
+}
+
+impl VideoReceiver {
+    /// Retire the reference chain when the active payload format changes.
+    /// A delayed retransmission cannot switch the receiver back.
+    pub(crate) fn select_codec(&mut self, codec: VideoCodec, seq: u16) -> bool {
+        if self.codec == codec { return true; }
+        if self.highest.is_some_and(|last| self.extend(seq) <= last) { return false; }
+        *self = Self { codec, reorder_wait: self.reorder_wait, pli_every: self.pli_every, ..Self::default() };
+        true
+    }
+
     /// The highest extended sequence number seen (for receiver reports).
     pub fn highest(&self) -> Option<u64> {
         self.highest
@@ -523,6 +584,18 @@ impl H264Receiver {
         }
         self.au_timestamp = Some(held.timestamp);
         let p = &held.payload;
+        if self.codec == VideoCodec::Vp8 {
+            match vp8_payload(p) {
+                Some((start, body)) if start == self.au.is_empty() => {
+                    if start { self.au_keyframe = body[0] & 1 == 0; }
+                    if self.au.len() + body.len() > MAX_ACCESS_UNIT { self.oversize(); }
+                    else if !self.au_broken { self.au.extend_from_slice(body); }
+                }
+                _ => self.au_broken = true,
+            }
+            if held.marker { self.finish(out); }
+            return;
+        }
         match p.first().map(|b| b & 0x1f) {
             Some(1..=23) => self.nal(p),
             Some(24) => {
@@ -606,7 +679,7 @@ impl H264Receiver {
             self.want_keyframe = true;
             return;
         }
-        if au.keyframe && !own_sets {
+        if self.codec == VideoCodec::H264 && au.keyframe && !own_sets {
             // An IDR picture without its parameter sets: a decoder starting here needs them, so
             // the newest ones seen go first. Without them it cannot start: the picture is
             // dropped and a keyframe stays asked for.
@@ -627,6 +700,25 @@ impl H264Receiver {
     }
 }
 
+/// RFC 7741 non-partition-aware sender. The first descriptor has S=1,
+/// PartID=0 and the marker bit terminates the frame.
+pub fn packetize_vp8(frame: &[u8], pt: u8, timestamp: u32, seq: &mut u16, ssrc: u32, extensions: &[Extension], mtu: usize) -> Vec<Vec<u8>> {
+    let mut header = Vec::new();
+    if !write_header(&mut header, pt, 0, timestamp, ssrc, false, extensions) { return vec![]; }
+    let Some(room) = mtu.checked_sub(header.len() + 1).filter(|r| *r > 0) else { return vec![] };
+    let chunks = frame.chunks(room);
+    let count = chunks.len();
+    chunks.enumerate().map(|(i, part)| {
+        let mut bytes = header.clone();
+        if i + 1 == count { bytes[1] |= 0x80; }
+        bytes[2..4].copy_from_slice(&seq.to_be_bytes());
+        *seq = seq.wrapping_add(1);
+        bytes.push(if i == 0 { 0x10 } else { 0 });
+        bytes.extend_from_slice(part);
+        bytes
+    }).collect()
+}
+
 /// The sender's side: the plain RTP packets of an Annex-B access unit (start codes of three or
 /// four bytes), the last with the marker bit. A NAL unit goes as one packet when it fits, as
 /// FU-A fragments when not, and runs of small ones together as a STAP-A (RFC 6184,
@@ -635,8 +727,13 @@ impl H264Receiver {
 /// an access unit without NAL units, a payload type over 127, a MID RFC 8285 cannot carry, or
 /// an `mtu` with no room for a fragment.
 pub fn packetize_h264(au: &[u8], pt: u8, timestamp: u32, seq: &mut u16, ssrc: u32, mid: Option<(u8, &[u8])>, mtu: usize) -> Vec<Vec<u8>> {
+    packetize_h264_with(au, pt, timestamp, seq, ssrc, mid.as_slice(), mtu)
+}
+
+/// [`packetize_h264`] with any header extensions on every packet.
+pub fn packetize_h264_with(au: &[u8], pt: u8, timestamp: u32, seq: &mut u16, ssrc: u32, extensions: &[Extension], mtu: usize) -> Vec<Vec<u8>> {
     let mut header = Vec::new();
-    if !write_header(&mut header, pt, 0, timestamp, ssrc, false, mid) {
+    if !write_header(&mut header, pt, 0, timestamp, ssrc, false, extensions) {
         return Vec::new();
     }
     // A fragment needs its two header bytes and at least one byte of the NAL unit.
@@ -698,7 +795,7 @@ pub fn packetize_h264(au: &[u8], pt: u8, timestamp: u32, seq: &mut u16, ssrc: u3
         .enumerate()
         .map(|(i, payload)| {
             let mut packet = Vec::with_capacity(header.len() + payload.len());
-            write_header(&mut packet, pt, *seq, timestamp, ssrc, i + 1 == count, mid);
+            write_header(&mut packet, pt, *seq, timestamp, ssrc, i + 1 == count, extensions);
             packet.extend_from_slice(&payload);
             *seq = seq.wrapping_add(1);
             packet

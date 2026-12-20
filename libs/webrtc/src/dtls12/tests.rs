@@ -102,6 +102,12 @@ fn check_handshake_messages(id: &ServerIdentity) {
     }
     let (kind, body) = parts.take(0).unwrap();
     assert_eq!((kind, &body), (CLIENT_HELLO, &hello), "fragmented ClientHello");
+    let chain = vec![0x5a; 256 * 1024];
+    for start in (0..chain.len()).step_by(1024).rev() {
+        let f = Fragment { kind: 11, seq: 1, total: chain.len(), offset: start, data: &chain[start..start + 1024] };
+        assert!(parts.insert(&f));
+    }
+    assert_eq!(parts.take(1), Some((11, chain)));
     let offer = parse_client_hello(&body).unwrap();
     assert_eq!(offer.random, [7; 32]);
     assert_eq!(parse_server_hello(&server_hello(&offer, &[8; 32])), Ok([8; 32]));
@@ -645,7 +651,7 @@ fn dtls_garbage_never_panics() {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn our_export_equals_openssls() {
-    use crate::dtls::{Certificate, Dtls, State};
+    use crate::openssl_interop::{Certificate, Dtls, State};
 
     let id = ServerIdentity::generate().unwrap();
     let mut home = DtlsServer::new(&id, 0).unwrap();
@@ -671,7 +677,7 @@ fn our_export_equals_openssls() {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn dtls12_against_openssl() {
-    use crate::dtls::{Dtls, DtlsError, State};
+    use crate::openssl_interop::{Dtls, DtlsError, State};
 
     let identity = ServerIdentity::generate().unwrap();
     let pin = identity.fingerprint();

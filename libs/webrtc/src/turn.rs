@@ -1,4 +1,4 @@
-//! Pure-Rust sans-IO TURN client over UDP (RFC 5766 / RFC 8656).
+//! Pure-Rust sans-IO TURN client for UDP allocations (RFC 5766 / RFC 8656).
 //! Supports `Allocate`, `401` long-term credential auth (`MD5(user:realm:pass)` + HMAC-SHA1),
 //! `CreatePermission`, `ChannelBind` (`0x4000..=0x7FFF`), 4-byte `ChannelData` fast-path,
 //! `Send`/`Data` indications, periodic `Refresh`, and SSRF peer target filtering.
@@ -124,6 +124,10 @@ pub(crate) fn stun_error_code(msg: &stun::Message) -> Option<u16> {
     Some(u16::from(val[2] & 0x07) * 100 + u16::from(val[3]))
 }
 
+fn stun_error_reason(msg: &stun::Message) -> String {
+    String::from_utf8_lossy(msg.get(attr::ERROR_CODE).and_then(|v| v.get(4..)).unwrap_or_default()).into_owned()
+}
+
 pub const METHOD_ALLOCATE: u16 = 0x0003;
 pub const METHOD_REFRESH: u16 = 0x0004;
 pub const METHOD_SEND: u16 = 0x0006;
@@ -143,9 +147,12 @@ pub mod turn_attr {
 }
 
 const DEFAULT_LIFETIME_SECS: u32 = 600;
+const CHANNEL_LIFETIME_MS: u64 = 600_000;
+const PERMISSION_LIFETIME_MS: u64 = 300_000;
 const REFRESH_LEAD_MS: u64 = 240_000;
 const RETRANSMIT_MS: u64 = 500;
 const MAX_RETRIES: u8 = 5;
+const MAX_PENDING: usize = 32;
 const MIN_CHANNEL: u16 = 0x4000;
 const MAX_CHANNEL: u16 = 0x7FFF;
 
@@ -188,8 +195,15 @@ struct PendingTx {
     retries: u8,
 }
 
+struct ChannelBinding {
+    peer: SocketAddr,
+    refresh_due_ms: u64,
+    expires_ms: u64,
+}
+
 /// Pure-Rust sans-IO TURN UDP client.
 pub struct TurnClient {
+    reliable: bool,
     server: SocketAddr,
     username: String,
     password: String,
@@ -198,11 +212,12 @@ pub struct TurnClient {
     nonce: Option<String>,
     key: Option<[u8; 16]>,
     state: TurnState,
+    refusal: Option<(u16, String)>,
     relayed_addr: Option<SocketAddr>,
     refresh_due_ms: Option<u64>,
     permissions: HashMap<SocketAddr, u64>,
     peer_to_channel: HashMap<SocketAddr, u16>,
-    channel_to_peer: HashMap<u16, SocketAddr>,
+    bindings: HashMap<u16, ChannelBinding>,
     next_channel: u16,
     pending: Vec<PendingTx>,
     outbox: VecDeque<Vec<u8>>,
@@ -220,6 +235,7 @@ impl TurnClient {
             return Err("TURN server address blocked by SSRF policy");
         }
         Ok(Self {
+            reliable: false,
             server,
             username,
             password,
@@ -228,16 +244,28 @@ impl TurnClient {
             nonce: None,
             key: None,
             state: TurnState::Idle,
+            refusal: None,
             relayed_addr: None,
             refresh_due_ms: None,
             permissions: HashMap::new(),
             peer_to_channel: HashMap::new(),
-            channel_to_peer: HashMap::new(),
+            bindings: HashMap::new(),
             next_channel: MIN_CHANNEL,
             pending: Vec::new(),
             outbox: VecDeque::new(),
             tx_seq: 1,
         })
+    }
+
+    /// Reliable transports provide their own retransmission.
+    pub fn set_reliable(&mut self) { self.reliable = true; }
+
+    pub fn transport_failed(&mut self) {
+        self.state = TurnState::Failed;
+        self.relayed_addr = None;
+        self.pending.clear();
+        self.outbox.clear();
+        self.refresh_due_ms = None;
     }
 
     pub fn server(&self) -> SocketAddr {
@@ -246,6 +274,12 @@ impl TurnClient {
 
     pub fn state(&self) -> TurnState {
         self.state
+    }
+
+    /// The error code and reason the server refused the allocation with. One that failed without
+    /// had no answer.
+    pub fn refusal(&self) -> Option<(u16, &str)> {
+        self.refusal.as_ref().map(|(code, why)| (*code, why.as_str()))
     }
 
     pub fn relayed_addr(&self) -> Option<SocketAddr> {
@@ -323,19 +357,31 @@ impl TurnClient {
         true
     }
 
+    fn pending_channel(pending: &[PendingTx], peer: SocketAddr) -> Option<u16> {
+        pending.iter().find_map(|p| match p.kind {
+            PendingKind::ChannelBind { peer: target, channel } if target == peer => Some(channel),
+            _ => None,
+        })
+    }
+
     /// Binds a 4-byte `ChannelData` channel (`0x4000..=0x7FFF`) for `peer` (subject to SSRF filtering).
     pub fn bind_channel(&mut self, peer: SocketAddr, now_ms: u64) -> Option<u16> {
         if self.relayed_addr.is_none() || !is_target_allowed(peer, &self.policy) {
             return None;
         }
-        if let Some(&ch) = self.peer_to_channel.get(&peer) {
+        if let Some(ch) = self.channel_for(peer).or_else(|| Self::pending_channel(&self.pending, peer)) {
             return Some(ch);
         }
-        if self.next_channel > MAX_CHANNEL {
+        if self.next_channel > MAX_CHANNEL || self.pending.len() >= MAX_PENDING {
             return None;
         }
         let channel = self.next_channel;
         self.next_channel = self.next_channel.saturating_add(1);
+        self.send_channel_bind(peer, channel, now_ms);
+        Some(channel)
+    }
+
+    fn send_channel_bind(&mut self, peer: SocketAddr, channel: u16, now_ms: u64) {
         let tx = self.next_tx();
         let mut pkt = stun_begin(METHOD_CHANNEL_BIND, Class::Request, &tx, 160);
         let ch_attr = [(channel >> 8) as u8, channel as u8, 0, 0];
@@ -344,7 +390,6 @@ impl TurnClient {
         stun_put_attr(&mut pkt, turn_attr::XOR_PEER_ADDRESS, &xor_peer);
         self.sign_if_authed(&mut pkt);
         self.enqueue_pending(tx, PendingKind::ChannelBind { peer, channel }, pkt, now_ms);
-        Some(channel)
     }
 
     /// Sends `Refresh(lifetime=0)` to cleanly release the TURN allocation on shutdown.
@@ -352,6 +397,11 @@ impl TurnClient {
         if self.relayed_addr.is_none() {
             return;
         }
+        self.pending.clear();
+        self.outbox.clear();
+        self.bindings.clear();
+        self.peer_to_channel.clear();
+        self.permissions.clear();
         self.send_refresh(0, now_ms);
         self.relayed_addr = None;
         self.refresh_due_ms = None;
@@ -366,7 +416,7 @@ impl TurnClient {
     }
 
     fn enqueue_pending(&mut self, tx: [u8; 12], kind: PendingKind, packet: Vec<u8>, now_ms: u64) {
-        if self.pending.len() >= 32 {
+        if self.pending.len() >= MAX_PENDING {
             return;
         }
         self.outbox.push_back(packet.clone());
@@ -419,11 +469,11 @@ impl TurnClient {
             let Some(body) = datagram.get(4..4 + len) else {
                 return TurnInput::Ignored;
             };
-            let Some(&peer) = self.channel_to_peer.get(&ch) else {
+            let Some(binding) = self.bindings.get(&ch).filter(|b| now_ms < b.expires_ms) else {
                 return TurnInput::Ignored;
             };
             return TurnInput::PeerData {
-                peer,
+                peer: binding.peer,
                 data: body.to_vec(),
             };
         }
@@ -482,6 +532,10 @@ impl TurnClient {
                             self.create_permission(peer, now_ms);
                             return TurnInput::Control;
                         }
+                        PendingKind::ChannelBind { peer, channel } if code == 438 => {
+                            self.send_channel_bind(peer, channel, now_ms);
+                            return TurnInput::Control;
+                        }
                         PendingKind::Refresh { lifetime } if code == 438 => {
                             self.send_refresh(lifetime, now_ms);
                             return TurnInput::Control;
@@ -492,6 +546,7 @@ impl TurnClient {
             }
             if matches!(entry.kind, PendingKind::Allocate { .. }) {
                 self.state = TurnState::Failed;
+                self.refusal = Some((code, stun_error_reason(&msg)));
             }
             return TurnInput::Control;
         }
@@ -541,33 +596,68 @@ impl TurnClient {
                 TurnInput::Control
             }
             PendingKind::CreatePermission { peer } => {
-                self.permissions.insert(peer, now_ms.saturating_add(300_000));
+                self.permissions.insert(peer, now_ms.saturating_add(PERMISSION_LIFETIME_MS));
                 TurnInput::Control
             }
             PendingKind::ChannelBind { peer, channel } => {
-                self.permissions.insert(peer, now_ms.saturating_add(300_000));
+                self.permissions.insert(peer, now_ms.saturating_add(PERMISSION_LIFETIME_MS));
                 self.peer_to_channel.insert(peer, channel);
-                self.channel_to_peer.insert(channel, peer);
+                // RFC 5766 §11.1: renewing the 10-minute binding also renews the
+                // 5-minute permission, so schedule for the shorter lifetime.
+                self.bindings.insert(channel, ChannelBinding {
+                    peer,
+                    refresh_due_ms: now_ms.saturating_add(REFRESH_LEAD_MS),
+                    expires_ms: now_ms.saturating_add(CHANNEL_LIFETIME_MS),
+                });
                 TurnInput::ChannelBound { peer, channel }
             }
         }
     }
 
-    /// Drives retransmissions and periodic allocation refresh; returns next outgoing datagram.
+    /// Drives retransmissions and periodic allocation and channel refreshes.
     pub fn poll_transmit(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        self.bindings.retain(|_, binding| {
+            if now_ms < binding.expires_ms {
+                return true;
+            }
+            self.peer_to_channel.remove(&binding.peer);
+            if self.permissions.get(&binding.peer).is_some_and(|&until| now_ms >= until) {
+                self.permissions.remove(&binding.peer);
+            }
+            false
+        });
         if let Some(pkt) = self.outbox.pop_front() {
             return Some(pkt);
         }
         if let Some(due) = self.refresh_due_ms {
-            if now_ms >= due && self.relayed_addr.is_some() {
+            if now_ms >= due && self.relayed_addr.is_some() && self.pending.len() < MAX_PENDING {
                 self.refresh_due_ms = Some(now_ms.saturating_add(REFRESH_LEAD_MS));
                 self.send_refresh(DEFAULT_LIFETIME_SECS, now_ms);
                 return self.outbox.pop_front();
             }
         }
+        if self.pending.len() < MAX_PENDING {
+            let due = self.bindings.iter_mut().find(|(_, b)| {
+                now_ms >= b.refresh_due_ms && Self::pending_channel(&self.pending, b.peer).is_none()
+            });
+            if let Some((&channel, binding)) = due {
+                let peer = binding.peer;
+                // Keep the old expiry until success. Retry after the transaction's
+                // backoff window if no success ever arrives.
+                binding.refresh_due_ms = now_ms.saturating_add(RETRANSMIT_MS << MAX_RETRIES);
+                self.send_channel_bind(peer, channel, now_ms);
+                return self.outbox.pop_front();
+            }
+        }
         let mut failed_alloc = false;
         let mut resend = None;
+        let reliable = self.reliable;
         self.pending.retain_mut(|p| {
+            if reliable {
+                if now_ms.saturating_sub(p.last_sent_ms) < 39_500 { return true; }
+                failed_alloc |= matches!(p.kind, PendingKind::Allocate { .. });
+                return false;
+            }
             let rto = RETRANSMIT_MS << p.retries.saturating_sub(1).min(3);
             if now_ms.saturating_sub(p.last_sent_ms) >= rto {
                 if p.retries >= MAX_RETRIES {
@@ -595,8 +685,7 @@ impl TurnClient {
 mod tests {
     use super::*;
 
-    #[test]
-    fn turn_udp_allocate_channel_bind_roundtrip() {
+    fn bound_channel() -> (TurnClient, SocketAddr, u16, [u8; 16]) {
         let policy = IceSecurityPolicy {
             allow_loopback_ice: true,
             allow_private_ice: false,
@@ -652,6 +741,8 @@ mod tests {
 
         let ch = client.bind_channel(peer, 50).expect("channel allocated");
         assert_eq!(ch, 0x4000);
+        assert_eq!(client.bind_channel(peer, 50), Some(ch));
+        assert_eq!(client.channel_for(peer), None);
         let bind_req = client.poll_transmit(50).unwrap();
         let mb = stun::parse(&bind_req).unwrap();
         assert_eq!((mb.class, mb.method), (Class::Request, METHOD_CHANNEL_BIND));
@@ -663,8 +754,12 @@ mod tests {
             client.receive(&bind_ok, 60),
             TurnInput::ChannelBound { peer, channel: 0x4000 }
         );
+        (client, peer, ch, key)
+    }
 
-        // 4. ChannelData 4-byte framing wrap & unwrap byte-for-byte.
+    #[test]
+    fn turn_udp_allocate_channel_bind_roundtrip() {
+        let (mut client, peer, _, _) = bound_channel();
         let payload = b"hello-over-turn-channel-data";
         let wrapped = client.wrap_send(peer, payload).expect("ChannelData wrapped");
         assert_eq!(&wrapped[0..2], &0x4000u16.to_be_bytes());
@@ -677,5 +772,77 @@ mod tests {
                 data: payload.to_vec()
             }
         );
+    }
+
+    #[test]
+    fn a_refused_allocation_keeps_the_servers_code_and_reason() {
+        let policy = IceSecurityPolicy { allow_loopback_ice: true, allow_private_ice: false, enforce_lan_guard: false };
+        let mut client = TurnClient::new("127.0.0.1:3478".parse().unwrap(), "alice".into(), "s3cr3t".into(), policy).unwrap();
+        client.allocate(0);
+        let request = client.poll_transmit(0).unwrap();
+        assert_eq!(client.refusal(), None);
+        let id = stun::parse(&request).unwrap().transaction;
+        let mut refused = stun_begin(METHOD_ALLOCATE, Class::Error, &id, 128);
+        stun_put_attr(&mut refused, attr::ERROR_CODE, b"\0\0\x04\x03Forbidden");
+        stun_put_fingerprint(&mut refused);
+        assert_eq!(client.receive(&refused, 10), TurnInput::Control);
+        assert_eq!((client.state(), client.refusal()), (TurnState::Failed, Some((403, "Forbidden"))));
+    }
+
+    #[test]
+    fn turn_channel_refresh_renews_permission_and_retries_with_same_number() {
+        let (mut client, peer, ch, key) = bound_channel();
+        let payload = b"channel data";
+        let wrapped = client.wrap_send(peer, payload).unwrap();
+        // Allocation refresh and ChannelBind have separate deadlines.
+        let refresh = stun::parse(&client.poll_transmit(240_020).unwrap()).unwrap();
+        assert_eq!(refresh.method, METHOD_REFRESH);
+        let mut ok = stun_begin(METHOD_REFRESH, Class::Success, &refresh.transaction, 64);
+        stun_put_integrity(&mut ok, &key);
+        assert_eq!(client.receive(&ok, 240_030), TurnInput::Control);
+        assert!(client.poll_transmit(240_059).is_none());
+        let renewal = client.poll_transmit(240_060).expect("renew before permission expiry");
+        let message = stun::parse(&renewal).unwrap();
+        assert_eq!((message.class, message.method), (Class::Request, METHOD_CHANNEL_BIND));
+        assert_eq!(message.get(turn_attr::CHANNEL_NUMBER), Some(&[0x40u8, 0, 0, 0][..]));
+        let xor_peer = message.get(turn_attr::XOR_PEER_ADDRESS).unwrap();
+        assert_eq!(stun_decode_xor_addr(&message.transaction, xor_peer), Some(peer));
+        assert!(stun::check_integrity(&renewal, &key));
+        assert_eq!(client.wrap_send(peer, payload).unwrap(), wrapped);
+        assert!(client.poll_transmit(240_060).is_none());
+        assert_eq!(client.poll_transmit(240_560), Some(renewal));
+
+        // A stale nonce retries the same binding with the new credentials.
+        let mut stale = stun_begin(METHOD_CHANNEL_BIND, Class::Error, &message.transaction, 128);
+        stun_put_attr(&mut stale, attr::ERROR_CODE, &[0, 0, 4, 38]);
+        stun_put_attr(&mut stale, turn_attr::REALM, b"makepad.test");
+        stun_put_attr(&mut stale, turn_attr::NONCE, b"next");
+        assert_eq!(client.receive(&stale, 240_570), TurnInput::Control);
+        let retry = client.poll_transmit(240_570).unwrap();
+        let retried = stun::parse(&retry).unwrap();
+        assert_eq!(retried.get(turn_attr::NONCE), Some(&b"next"[..]));
+        assert_eq!(retried.get(turn_attr::CHANNEL_NUMBER), message.get(turn_attr::CHANNEL_NUMBER));
+        assert!(stun::check_integrity(&retry, &key));
+        let mut ok = stun_begin(METHOD_CHANNEL_BIND, Class::Success, &retried.transaction, 64);
+        stun_put_integrity(&mut ok, &key);
+        assert_eq!(client.receive(&ok, 240_580), TurnInput::ChannelBound { peer, channel: ch });
+        assert_eq!(client.permissions[&peer], 540_580);
+        assert_eq!(client.bindings[&ch].expires_ms, 840_580);
+        assert!(client.poll_transmit(256_060).is_none());
+
+        assert_eq!(client.receive(&wrapped, 600_060), TurnInput::PeerData { peer, data: payload.to_vec() });
+    }
+
+    #[test]
+    fn turn_unanswered_refresh_does_not_extend_binding() {
+        let (mut client, peer, _, _) = bound_channel();
+        let wrapped = client.wrap_send(peer, b"stale").unwrap();
+        let _ = client.poll_transmit(240_060);
+        let renewal = stun::parse(&client.poll_transmit(240_060).unwrap()).unwrap();
+        assert_eq!(renewal.method, METHOD_CHANNEL_BIND);
+        assert_eq!(client.receive(&wrapped, 600_060), TurnInput::Ignored);
+        let _ = client.poll_transmit(600_060);
+        assert_eq!(client.channel_for(peer), None);
+        assert!(client.wrap_send(peer, b"stale").is_none());
     }
 }

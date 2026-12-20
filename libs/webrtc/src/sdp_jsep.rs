@@ -1,29 +1,33 @@
 //! RFC 8829 Unified Plan JSEP SDP parser and generator for arbitrary audio/video
-//! transceivers (0..=32) plus optional SCTP data channel application m-line.
-//! Enforces strict SHA-256 DTLS fingerprint pinning (rejects SHA-1 / MD5) and
-//! bounded parsing with zero panics on untrusted SDP input.
+//! transceivers plus optional SCTP data channel application m-line.
+//! Only SHA-256 fingerprints become DTLS pins (SHA-1 / MD5 never do); parsing is
+//! bounded, with zero panics on untrusted SDP input.
 
 use crate::{
-    dtls12::{format_sdp_fingerprint, parse_sdp_fingerprint},
+    dtls12::{format_sdp_fingerprint, parse_sdp_fingerprint, Fingerprints},
     ice_full::IceCandidate,
 };
-use std::fmt::Write as _;
+use std::{collections::HashSet, fmt::Write as _};
 
 pub const MAX_SDP_BYTES: usize = 262_144;
-pub const MAX_MEDIA_SECTIONS: usize = 33;
-pub const MAX_CANDIDATES_PER_MEDIA: usize = 128;
-pub const MAX_CODECS_PER_MEDIA: usize = 64;
 
+pub const EXT_TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 pub const EXT_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 pub const EXT_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 pub const EXT_AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaKind { Audio, Video, Application }
+pub enum MediaKind {
+    Audio,
+    Video,
+    Application,
+    /// A type nobody here knows, which `JsepMedia::media_type` names. Its section can only be refused.
+    Other,
+}
 
 impl MediaKind {
     pub fn as_str(self) -> &'static str {
-        match self { Self::Audio => "audio", Self::Video => "video", Self::Application => "application" }
+        match self { Self::Audio => "audio", Self::Video => "video", Self::Application => "application", Self::Other => "other" }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s { "audio" => Some(Self::Audio), "video" => Some(Self::Video), "application" => Some(Self::Application), _ => None }
@@ -93,26 +97,43 @@ pub struct SsrcGroup {
     pub ssrcs: Vec<u32>,
 }
 
+/// An `a=rid` line: one simulcast layer of its section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RidLine {
+    pub id: String,
+    pub send: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsepMedia {
     pub kind: MediaKind,
+    /// The first word of the `m=` line, and everything after the protocol.
+    pub media_type: String,
+    pub formats: String,
     pub port: u16,
     pub proto: String,
     pub mid: String,
+    /// Whether an `a=mid` line gave the mid. Without one it is made up here.
+    pub names_mid: bool,
     pub direction: Direction,
     pub ice_ufrag: Option<String>,
     pub ice_pwd: Option<String>,
     pub ice_options: Vec<String>,
-    pub fingerprint_sha256: Option<[u8; 32]>,
+    /// Of the certificates the peer may show, by SHA-256.
+    pub fingerprints: Fingerprints,
+    /// It has fingerprints of other hash functions. They pin nothing, so without a SHA-256 one
+    /// DTLS has to fail.
+    pub other_fingerprint: bool,
     pub setup: Option<SetupRole>,
     pub rtcp_mux: bool,
+    pub transport_cc: bool,
     pub codecs: Vec<CodecInfo>,
     pub extmaps: Vec<ExtmapEntry>,
     pub msid: Option<(String, String)>,
     pub ssrcs: Vec<u32>,
     pub ssrc_groups: Vec<SsrcGroup>,
     pub cname: Option<String>,
-    pub rids: Vec<String>,
+    pub rids: Vec<RidLine>,
     pub simulcast: Option<String>,
     pub candidates: Vec<IceCandidate>,
     pub end_of_candidates: bool,
@@ -123,9 +144,10 @@ pub struct JsepMedia {
 impl JsepMedia {
     fn new(kind: MediaKind, port: u16, proto: String, mid: String) -> Self {
         Self {
-            kind, port, proto, mid, direction: Direction::SendRecv,
+            kind, media_type: kind.as_str().into(), formats: String::new(),
+            port, proto, mid, names_mid: true, direction: Direction::SendRecv,
             ice_ufrag: None, ice_pwd: None, ice_options: Vec::new(),
-            fingerprint_sha256: None, setup: None, rtcp_mux: false,
+            fingerprints: Fingerprints::default(), other_fingerprint: false, setup: None, rtcp_mux: false, transport_cc: false,
             codecs: Vec::new(), extmaps: Vec::new(), msid: None,
             ssrcs: Vec::new(), ssrc_groups: Vec::new(), cname: None,
             rids: Vec::new(), simulcast: None, candidates: Vec::new(),
@@ -144,6 +166,24 @@ impl JsepMedia {
         }
         (self.ssrcs.first().copied(), None)
     }
+
+    /// The layers `a=simulcast` (RFC 8853) names for the side that wrote it to send, or to
+    /// receive, and whether each is paused. Of alternatives the first counts. A layer needs its
+    /// `a=rid` line, and one named twice counts once.
+    pub fn simulcast_rids(&self, send: bool) -> Vec<(&str, bool)> {
+        let mut words = self.simulcast.as_deref().unwrap_or_default().split_whitespace();
+        let mut out: Vec<(&str, bool)> = Vec::new();
+        while let (Some(direction), Some(layers)) = (words.next(), words.next()) {
+            if direction != if send { "send" } else { "recv" } { continue; }
+            for layer in layers.split(';') {
+                let first = layer.split(',').next().unwrap_or_default();
+                let id = first.strip_prefix('~').unwrap_or(first);
+                let known = self.rids.iter().any(|r| r.id == id && r.send == send);
+                if known && !out.iter().any(|(o, _)| *o == id) { out.push((id, id != first)); }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,7 +194,8 @@ pub struct JsepSession {
     pub ice_ufrag: Option<String>,
     pub ice_pwd: Option<String>,
     pub ice_options: Vec<String>,
-    pub fingerprint_sha256: Option<[u8; 32]>,
+    pub fingerprints: Fingerprints,
+    pub other_fingerprint: bool,
     pub setup: Option<SetupRole>,
     pub ice_lite: bool,
     pub media: Vec<JsepMedia>,
@@ -167,8 +208,8 @@ impl JsepSession {
     pub fn effective_pwd(&self) -> Option<&str> {
         self.ice_pwd.as_deref().or_else(|| self.media.iter().find_map(|m| m.ice_pwd.as_deref()))
     }
-    pub fn effective_fingerprint(&self) -> Option<[u8; 32]> {
-        self.fingerprint_sha256.or_else(|| self.media.iter().find_map(|m| m.fingerprint_sha256))
+    pub fn effective_fingerprints(&self) -> &Fingerprints {
+        std::iter::once(&self.fingerprints).chain(self.media.iter().map(|m| &m.fingerprints)).find(|f| !f.is_empty()).unwrap_or(&self.fingerprints)
     }
     pub fn effective_setup(&self) -> Option<SetupRole> {
         self.setup.or_else(|| self.media.iter().find_map(|m| m.setup))
@@ -210,7 +251,15 @@ fn is_h264_supported_fmtp(fmtp: Option<&str>) -> bool {
 }
 
 /// Parses a Unified Plan SDP document into a `JsepSession`. Never panics on hostile input.
-pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
+pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> { parse_counting(sdp, &mut 0) }
+
+/// `parse_sdp` that also tells the number of the line it stopped at, counted from 1.
+pub fn parse_sdp_lines(sdp: &str) -> Result<JsepSession, (SdpError, usize)> {
+    let mut line = 0;
+    parse_counting(sdp, &mut line).map_err(|e| (e, line))
+}
+
+fn parse_counting(sdp: &str, at: &mut usize) -> Result<JsepSession, SdpError> {
     if sdp.len() > MAX_SDP_BYTES {
         return Err(SdpError::TooLarge);
     }
@@ -221,16 +270,20 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
         ice_ufrag: None,
         ice_pwd: None,
         ice_options: Vec::new(),
-        fingerprint_sha256: None,
+        fingerprints: Fingerprints::default(),
+        other_fingerprint: false,
         setup: None,
         ice_lite: false,
         media: Vec::new(),
     };
     let mut saw_v0 = false;
     let mut pending_fmtp: Vec<(usize, u8, String)> = Vec::new();
-    let mut rtx_pts: Vec<(usize, u8)> = Vec::new();
+    let mut rtx_pts = HashSet::new();
+    let mut seen_ssrc = HashSet::new();
+    let mut seen_pt = HashSet::new();
 
     for raw_line in sdp.lines() {
+        *at += 1;
         let line = raw_line.trim_end_matches('\r').trim();
         if line.is_empty() {
             continue;
@@ -256,18 +309,18 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                 }
             }
             "m" => {
-                if session.media.len() >= MAX_MEDIA_SECTIONS {
-                    return Err(SdpError::TooManyMedia);
-                }
                 let parts: Vec<&str> = val.split_whitespace().collect();
                 if parts.len() < 4 {
                     return Err(SdpError::InvalidSyntax("truncated m= line"));
                 }
-                let kind = MediaKind::parse(parts[0]).ok_or(SdpError::InvalidSyntax("unknown media kind"))?;
+                let kind = MediaKind::parse(parts[0]).unwrap_or(MediaKind::Other);
                 let port: u16 = parts[1].parse().map_err(|_| SdpError::InvalidSyntax("bad m= port"))?;
                 let proto = parts[2].to_string();
                 let default_mid = session.media.len().to_string();
                 let mut m = JsepMedia::new(kind, port, proto, default_mid);
+                m.media_type = parts[0].to_string();
+                m.formats = parts[3..].join(" ");
+                m.names_mid = false;
                 if kind == MediaKind::Application {
                     if let Ok(p) = parts[3].parse::<u16>() {
                         m.sctp_port = Some(p);
@@ -281,14 +334,20 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                     let Some((algo, hex)) = rest.split_once(' ') else {
                         return Err(SdpError::UnsupportedFingerprint);
                     };
+                    if !algo.trim().eq_ignore_ascii_case("sha-256") {
+                        match cur_idx {
+                            Some(idx) => session.media[idx].other_fingerprint = true,
+                            None => session.other_fingerprint = true,
+                        }
+                        continue;
+                    }
                     let fp = parse_sdp_fingerprint(algo, hex).ok_or(SdpError::UnsupportedFingerprint)?;
-                    if let Some(idx) = cur_idx {
-                        session.media[idx].fingerprint_sha256 = Some(fp);
-                    } else {
-                        session.fingerprint_sha256 = Some(fp);
+                    match cur_idx {
+                        Some(idx) => session.media[idx].fingerprints.insert(fp),
+                        None => session.fingerprints.insert(fp),
                     }
                 } else if let Some(rest) = val.strip_prefix("group:BUNDLE") {
-                    for mid in rest.split_whitespace().take(MAX_MEDIA_SECTIONS) {
+                    for mid in rest.split_whitespace() {
                         session.bundle_mids.push(mid.to_string());
                     }
                 } else if val == "ice-lite" {
@@ -300,7 +359,7 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                     if let Some(idx) = cur_idx { session.media[idx].ice_pwd = Some(p.to_string()); }
                     else { session.ice_pwd = Some(p.to_string()); }
                 } else if let Some(opts) = val.strip_prefix("ice-options:") {
-                    let list: Vec<String> = opts.split_whitespace().take(8).map(str::to_string).collect();
+                    let list: Vec<String> = opts.split_whitespace().map(str::to_string).collect();
                     if let Some(idx) = cur_idx { session.media[idx].ice_options = list; }
                     else { session.ice_options = list; }
                 } else if let Some(role) = val.strip_prefix("setup:").and_then(SetupRole::parse) {
@@ -310,25 +369,29 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                     let m = &mut session.media[idx];
                     if let Some(mid) = val.strip_prefix("mid:") {
                         m.mid = mid.trim().to_string();
+                        m.names_mid = true;
                     } else if let Some(dir) = Direction::parse(val) {
                         m.direction = dir;
                     } else if val == "rtcp-mux" {
                         m.rtcp_mux = true;
+                    } else if let Some(feedback) = val.strip_prefix("rtcp-fb:") {
+                        if feedback.split_whitespace().nth(1) == Some("transport-cc") { m.transport_cc = true; }
                     } else if val == "end-of-candidates" {
                         m.end_of_candidates = true;
                     } else if let Some(rest) = val.strip_prefix("rtpmap:") {
-                        if m.codecs.len() < MAX_CODECS_PER_MEDIA {
-                            if let Some((pt_s, spec)) = rest.split_once(' ') {
-                                if let Ok(pt) = pt_s.parse::<u8>() {
-                                    let mut parts = spec.split('/');
-                                    let name = parts.next().unwrap_or_default().to_string();
-                                    let clock = parts.next().and_then(|c| c.parse::<u32>().ok()).unwrap_or(90_000);
-                                    let ch = parts.next().and_then(|c| c.parse::<u8>().ok());
-                                    if name.eq_ignore_ascii_case("rtx") {
-                                        rtx_pts.push((idx, pt));
-                                    } else {
-                                        m.codecs.push(CodecInfo { pt, name, clock_rate: clock, channels: ch, fmtp: None, rtx_pt: None });
-                                    }
+                        if let Some((pt_s, spec)) = rest.split_once(' ') {
+                            if let Ok(pt) = pt_s.parse::<u8>() {
+                                if pt > 127 || !seen_pt.insert((idx, pt)) {
+                                    return Err(SdpError::InvalidSyntax("bad or repeated RTP payload type"));
+                                }
+                                let mut parts = spec.split('/');
+                                let name = parts.next().unwrap_or_default().to_string();
+                                let clock = parts.next().and_then(|c| c.parse::<u32>().ok()).unwrap_or(90_000);
+                                let ch = parts.next().and_then(|c| c.parse::<u8>().ok());
+                                if name.eq_ignore_ascii_case("rtx") {
+                                    rtx_pts.insert((idx, pt));
+                                } else {
+                                    m.codecs.push(CodecInfo { pt, name, clock_rate: clock, channels: ch, fmtp: None, rtx_pt: None });
                                 }
                             }
                         }
@@ -339,13 +402,11 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                             }
                         }
                     } else if let Some(rest) = val.strip_prefix("extmap:") {
-                        if m.extmaps.len() < 32 {
-                            let mut parts = rest.split_whitespace();
-                            if let (Some(id_s), Some(uri)) = (parts.next(), parts.next()) {
-                                let id_clean = id_s.split('/').next().unwrap_or(id_s);
-                                if let Ok(id) = id_clean.parse::<u8>() {
-                                    m.extmaps.push(ExtmapEntry { id, uri: uri.to_string() });
-                                }
+                        let mut parts = rest.split_whitespace();
+                        if let (Some(id_s), Some(uri)) = (parts.next(), parts.next()) {
+                            let id_clean = id_s.split('/').next().unwrap_or(id_s);
+                            if let Ok(id) = id_clean.parse::<u8>() {
+                                m.extmaps.push(ExtmapEntry { id, uri: uri.to_string() });
                             }
                         }
                     } else if let Some(rest) = val.strip_prefix("msid:") {
@@ -355,19 +416,17 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                             m.msid = Some((stream.to_string(), track));
                         }
                     } else if let Some(rest) = val.strip_prefix("ssrc-group:") {
-                        if m.ssrc_groups.len() < 16 {
-                            let mut parts = rest.split_whitespace();
-                            if let Some(sem) = parts.next() {
-                                let ssrcs: Vec<u32> = parts.filter_map(|p| p.parse::<u32>().ok()).take(16).collect();
-                                if !ssrcs.is_empty() {
-                                    m.ssrc_groups.push(SsrcGroup { semantics: sem.to_string(), ssrcs });
-                                }
+                        let mut parts = rest.split_whitespace();
+                        if let Some(sem) = parts.next() {
+                            let ssrcs: Vec<u32> = parts.filter_map(|p| p.parse::<u32>().ok()).collect();
+                            if !ssrcs.is_empty() {
+                                m.ssrc_groups.push(SsrcGroup { semantics: sem.to_string(), ssrcs });
                             }
                         }
                     } else if let Some(rest) = val.strip_prefix("ssrc:") {
                         if let Some((ssrc_s, attr_rest)) = rest.split_once(' ') {
                             if let Ok(ssrc) = ssrc_s.parse::<u32>() {
-                                if m.ssrcs.len() < 32 && !m.ssrcs.contains(&ssrc) {
+                                if seen_ssrc.insert((idx, ssrc)) {
                                     m.ssrcs.push(ssrc);
                                 }
                                 if let Some(cname) = attr_rest.strip_prefix("cname:") {
@@ -376,18 +435,15 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
                             }
                         }
                     } else if let Some(rest) = val.strip_prefix("rid:") {
-                        if m.rids.len() < 8 {
-                            if let Some(rid) = rest.split_whitespace().next() {
-                                m.rids.push(rid.to_string());
-                            }
+                        let mut words = rest.split_whitespace();
+                        if let (Some(id), Some(direction @ ("send" | "recv"))) = (words.next(), words.next()) {
+                            m.rids.push(RidLine { id: id.to_string(), send: direction == "send" });
                         }
                     } else if let Some(rest) = val.strip_prefix("simulcast:") {
                         m.simulcast = Some(rest.to_string());
                     } else if val.starts_with("candidate:") {
-                        if m.candidates.len() < MAX_CANDIDATES_PER_MEDIA {
-                            if let Some(cand) = IceCandidate::parse_sdp(val) {
-                                m.candidates.push(cand);
-                            }
+                        if let Some(cand) = IceCandidate::parse_sdp(val) {
+                            m.candidates.push(cand);
                         }
                     } else if let Some(p) = val.strip_prefix("sctp-port:") {
                         if let Ok(port) = p.trim().parse::<u16>() { m.sctp_port = Some(port); }
@@ -404,9 +460,26 @@ pub fn parse_sdp(sdp: &str) -> Result<JsepSession, SdpError> {
         return Err(SdpError::InvalidSyntax("missing v=0 or m= sections"));
     }
 
+    // RFC 3551: these payload types need no rtpmap line.
+    for m in session.media.iter_mut().filter(|m| m.kind == MediaKind::Audio) {
+        for (pt, name) in [(0, "PCMU"), (8, "PCMA")] {
+            if !m.formats.split(' ').any(|f| f.parse() == Ok(pt)) || m.codecs.iter().any(|c| c.pt == pt) { continue; }
+            m.codecs.push(CodecInfo { pt, name: name.into(), clock_rate: 8_000, channels: None, fmtp: None, rtx_pt: None });
+        }
+    }
+    // The m= line has the order of preference (RFC 8866 section 5.14).
+    for m in &mut session.media {
+        let mut order = [usize::MAX; 128];
+        for (i, format) in m.formats.split_whitespace().enumerate() {
+            if let Some(slot) = format.parse::<usize>().ok().and_then(|pt| order.get_mut(pt)) {
+                *slot = (*slot).min(i);
+            }
+        }
+        m.codecs.sort_by_key(|c| order[c.pt as usize]);
+    }
     // Attach fmtp lines and resolve RTX apt=<base_pt> links.
     for (idx, pt, params) in pending_fmtp {
-        let is_rtx = rtx_pts.iter().any(|&(mi, rpt)| mi == idx && rpt == pt);
+        let is_rtx = rtx_pts.contains(&(idx, pt));
         if is_rtx {
             if let Some(apt) = fmtp_param(&params, "apt").and_then(|s| s.parse::<u8>().ok()) {
                 if let Some(codec) = session.media[idx].codecs.iter_mut().find(|c| c.pt == apt) {
@@ -440,6 +513,9 @@ impl JsepSession {
                 MediaKind::Application => {
                     let _ = writeln!(out, "m=application {} {} webrtc-datachannel", m.port, m.proto);
                 }
+                MediaKind::Other => {
+                    let _ = writeln!(out, "m={} {} {} {}", m.media_type, m.port, m.proto, m.formats);
+                }
                 MediaKind::Audio | MediaKind::Video => {
                     let mut pts = Vec::new();
                     for c in &m.codecs {
@@ -462,8 +538,8 @@ impl JsepSession {
             if !m.ice_options.is_empty() {
                 let _ = writeln!(out, "a=ice-options:{}", m.ice_options.join(" "));
             }
-            if let Some(fp) = m.fingerprint_sha256.or(self.fingerprint_sha256) {
-                let _ = writeln!(out, "a=fingerprint:sha-256 {}", format_sdp_fingerprint(&fp));
+            for fp in if m.fingerprints.is_empty() { &self.fingerprints } else { &m.fingerprints }.iter() {
+                let _ = writeln!(out, "a=fingerprint:sha-256 {}", format_sdp_fingerprint(fp));
             }
             if let Some(setup) = m.setup.or(self.setup) {
                 let _ = writeln!(out, "a=setup:{}", setup.as_str());
@@ -500,7 +576,11 @@ impl JsepSession {
                         let _ = writeln!(out, "a=rtcp-fb:{} nack", c.pt);
                         let _ = writeln!(out, "a=rtcp-fb:{} nack pli", c.pt);
                         let _ = writeln!(out, "a=rtcp-fb:{} ccm fir", c.pt);
-                        let _ = writeln!(out, "a=rtcp-fb:{} goog-remb", c.pt);
+                        if m.transport_cc {
+                            let _ = writeln!(out, "a=rtcp-fb:{} transport-cc", c.pt);
+                        } else {
+                            let _ = writeln!(out, "a=rtcp-fb:{} goog-remb", c.pt);
+                        }
                     }
                     if let Some(rtx) = c.rtx_pt {
                         let _ = writeln!(out, "a=rtpmap:{rtx} rtx/90000");
@@ -569,9 +649,17 @@ fn default_video_codecs() -> Vec<CodecInfo> {
 
 /// Builds a RFC 8829 Unified Plan SDP Offer with `a=setup:actpass`, BUNDLE, rtcp-mux, RTX, and trickle ICE.
 pub fn create_offer(params: &OfferParams) -> JsepSession {
+    offer_with_video(params, VideoCodecs::H264)
+}
+
+/// The caller supplies encoded frames and consumes the negotiated bitstream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodecs { H264, H264AndVp8, Vp8 }
+
+pub fn offer_with_video(params: &OfferParams, video: VideoCodecs) -> JsepSession {
     let mut media = Vec::new();
     let mut bundle_mids = Vec::new();
-    for (idx, tr) in params.transceivers.iter().take(32).enumerate() {
+    for (idx, tr) in params.transceivers.iter().enumerate() {
         let mut m = JsepMedia::new(tr.kind, 9, "UDP/TLS/RTP/SAVPF".into(), tr.mid.clone());
         m.direction = tr.direction;
         m.rtcp_mux = true;
@@ -579,7 +667,7 @@ pub fn create_offer(params: &OfferParams) -> JsepSession {
         m.ice_ufrag = Some(params.ice_ufrag.clone());
         m.ice_pwd = Some(params.ice_pwd.clone());
         m.ice_options = vec!["trickle".into()];
-        m.fingerprint_sha256 = Some(params.fingerprint_sha256);
+        m.fingerprints = params.fingerprint_sha256.into();
         m.msid = tr.msid.clone();
         m.cname = Some(params.cname.clone());
         if tr.kind == MediaKind::Audio {
@@ -592,10 +680,15 @@ pub fn create_offer(params: &OfferParams) -> JsepSession {
                 m.ssrcs.push(tr.ssrc);
             }
         } else {
-            m.codecs = default_video_codecs();
+            if video != VideoCodecs::Vp8 { m.codecs = default_video_codecs(); }
+            if video != VideoCodecs::H264 {
+                m.codecs.push(CodecInfo { pt: 96, name: "VP8".into(), clock_rate: 90_000, channels: None, fmtp: None, rtx_pt: Some(97) });
+            }
+            m.transport_cc = true;
             m.extmaps = vec![
                 ExtmapEntry { id: 1, uri: EXT_MID.into() },
                 ExtmapEntry { id: 3, uri: EXT_RID.into() },
+                ExtmapEntry { id: 4, uri: EXT_TWCC.into() },
             ];
             if tr.direction.sends() {
                 m.ssrcs.push(tr.ssrc);
@@ -618,9 +711,9 @@ pub fn create_offer(params: &OfferParams) -> JsepSession {
         m.ice_ufrag = Some(params.ice_ufrag.clone());
         m.ice_pwd = Some(params.ice_pwd.clone());
         m.ice_options = vec!["trickle".into()];
-        m.fingerprint_sha256 = Some(params.fingerprint_sha256);
+        m.fingerprints = params.fingerprint_sha256.into();
         m.sctp_port = Some(5000);
-        m.max_message_size = Some(262_144);
+        m.max_message_size = Some(crate::MAX_SCTP_MESSAGE_BYTES as u32);
         if media.is_empty() {
             m.candidates = params.candidates.clone();
             m.end_of_candidates = params.end_of_candidates;
@@ -635,7 +728,8 @@ pub fn create_offer(params: &OfferParams) -> JsepSession {
         ice_ufrag: Some(params.ice_ufrag.clone()),
         ice_pwd: Some(params.ice_pwd.clone()),
         ice_options: vec!["trickle".into()],
-        fingerprint_sha256: Some(params.fingerprint_sha256),
+        fingerprints: params.fingerprint_sha256.into(),
+        other_fingerprint: false,
         setup: Some(SetupRole::ActPass),
         ice_lite: false,
         media,
@@ -658,6 +752,10 @@ pub struct AnswerParams {
 
 /// Generates a RFC 8829 Unified Plan SDP Answer matching every offer m-line & `mid` in order.
 pub fn create_answer(offer: &JsepSession, params: &AnswerParams) -> Result<JsepSession, SdpError> {
+    answer_with_video(offer, params, VideoCodecs::H264)
+}
+
+pub fn answer_with_video(offer: &JsepSession, params: &AnswerParams, video: VideoCodecs) -> Result<JsepSession, SdpError> {
     let offer_setup = offer.effective_setup().unwrap_or(SetupRole::ActPass);
     let answer_setup = SetupRole::answer_for(offer_setup, params.prefer_dtls_active);
     let mut media = Vec::with_capacity(offer.media.len());
@@ -670,14 +768,20 @@ pub fn create_answer(offer: &JsepSession, params: &AnswerParams) -> Result<JsepS
         am.ice_ufrag = Some(params.ice_ufrag.clone());
         am.ice_pwd = Some(params.ice_pwd.clone());
         am.ice_options = vec!["trickle".into()];
-        am.fingerprint_sha256 = Some(params.fingerprint_sha256);
+        am.fingerprints = params.fingerprint_sha256.into();
         am.setup = Some(answer_setup);
 
         match om.kind {
             MediaKind::Application => {
                 am.port = if om.port == 0 { 0 } else { 9 };
                 am.sctp_port = Some(om.sctp_port.unwrap_or(5000));
-                am.max_message_size = Some(262_144);
+                am.max_message_size = Some(crate::MAX_SCTP_MESSAGE_BYTES as u32);
+            }
+            MediaKind::Other => {
+                am.media_type = om.media_type.clone();
+                am.formats = om.formats.clone();
+                am.port = 0;
+                am.direction = Direction::Inactive;
             }
             MediaKind::Audio => {
                 am.rtcp_mux = om.rtcp_mux;
@@ -713,7 +817,10 @@ pub fn create_answer(offer: &JsepSession, params: &AnswerParams) -> Result<JsepS
                 let negotiated: Vec<CodecInfo> = om
                     .codecs
                     .iter()
-                    .filter(|c| c.name.eq_ignore_ascii_case("h264") && is_h264_supported_fmtp(c.fmtp.as_deref()))
+                    .filter(|c| c.clock_rate == 90_000 && (
+                        (video != VideoCodecs::Vp8 && c.name.eq_ignore_ascii_case("h264") && is_h264_supported_fmtp(c.fmtp.as_deref())) ||
+                        (video != VideoCodecs::H264 && c.name.eq_ignore_ascii_case("vp8") && c.channels.is_none())
+                    ))
                     .cloned()
                     .collect();
                 if negotiated.is_empty() || om.port == 0 {
@@ -724,7 +831,10 @@ pub fn create_answer(offer: &JsepSession, params: &AnswerParams) -> Result<JsepS
                     let local_dir = local.map_or(Direction::RecvOnly, |l| l.direction);
                     am.direction = Direction::negotiate(om.direction, local_dir);
                     for ext in &om.extmaps {
-                        if matches!(ext.uri.as_str(), EXT_MID | EXT_RID) {
+                        if om.transport_cc && ext.uri == EXT_TWCC {
+                            am.transport_cc = true;
+                            am.extmaps.push(ext.clone());
+                        } else if matches!(ext.uri.as_str(), EXT_MID | EXT_RID) {
                             am.extmaps.push(ext.clone());
                         }
                     }
@@ -764,7 +874,8 @@ pub fn create_answer(offer: &JsepSession, params: &AnswerParams) -> Result<JsepS
         ice_ufrag: Some(params.ice_ufrag.clone()),
         ice_pwd: Some(params.ice_pwd.clone()),
         ice_options: vec!["trickle".into()],
-        fingerprint_sha256: Some(params.fingerprint_sha256),
+        fingerprints: params.fingerprint_sha256.into(),
+        other_fingerprint: false,
         setup: Some(answer_setup),
         ice_lite: false,
         media,
@@ -774,6 +885,34 @@ pub fn create_answer(offer: &JsepSession, params: &AnswerParams) -> Result<JsepS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_bundle_keeps_all_sections_codecs_and_sources() {
+        let mut text = String::from("v=0\r\n");
+        for mid in 0..48 {
+            let _ = write!(text, "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:{mid}\r\n");
+        }
+        for i in 0..80 {
+            let _ = write!(text, "a=rtpmap:{i} VP8/90000\r\na=ssrc:{i} cname:test\r\na=ssrc:{i} msid:s t\r\n");
+        }
+        let session = parse_sdp(&text).unwrap();
+        assert_eq!(session.media.len(), 48);
+        let last = session.media.last().unwrap();
+        assert_eq!((last.codecs.len(), last.ssrcs.len()), (80, 80));
+        assert_eq!(last.ssrcs[79], 79);
+        assert!(parse_sdp(&format!("{text}a=rtpmap:128 VP8/90000\r\n")).is_err());
+    }
+
+    #[test]
+    fn a_syntax_error_names_its_line() {
+        let offer = |port: &str| format!("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio {port} UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n");
+        assert!(parse_sdp_lines(&offer("9")).is_ok());
+        let bad = offer("nine");
+        let (error, line) = parse_sdp_lines(&bad).unwrap_err();
+        assert!(matches!(error, SdpError::InvalidSyntax(_)));
+        assert_eq!(line, 5);
+        assert_eq!(parse_sdp(&bad), Err(error));
+    }
 
     #[test]
     fn sdp_jsep_unified_plan_multi_track_and_rtx() {
@@ -862,7 +1001,7 @@ mod tests {
         assert_eq!(parsed.media[1].primary_and_rtx_ssrc(), (Some(2001), Some(2002)));
         assert_eq!(parsed.media[1].simulcast.as_deref(), Some("send q;h"));
 
-        let answer = create_answer(&parsed, &AnswerParams {
+        let params = AnswerParams {
             session_id: 99,
             session_version: 2,
             ice_ufrag: "locU".into(),
@@ -876,7 +1015,13 @@ mod tests {
             ],
             candidates: Vec::new(),
             end_of_candidates: true,
-        }).expect("Unified Plan answer created");
+        };
+        let vp8 = answer_with_video(&parsed, &params, VideoCodecs::Vp8).unwrap();
+        assert_eq!(vp8.media[1].codecs.len(), 1);
+        assert_eq!(vp8.media[1].codecs[0].name, "VP8");
+        assert_eq!(vp8.media[1].codecs[0].pt, 96);
+        assert!(vp8.serialize().contains("a=rtpmap:96 VP8/90000"));
+        let answer = create_answer(&parsed, &params).expect("Unified Plan answer created");
 
         let wire = answer.serialize();
         assert!(!wire.contains("a=ice-lite"), "JSEP answer must never emit a=ice-lite");
@@ -895,8 +1040,32 @@ mod tests {
         assert_eq!(reparsed.media[2].direction, Direction::RecvOnly);
         assert_eq!(reparsed.media[4].sctp_port, Some(5000));
 
-        // Reject SHA-1 / MD5 fingerprints strictly.
-        let sha1_sdp = meet_offer.replace("a=fingerprint:sha-256", "a=fingerprint:sha-1");
-        assert_eq!(parse_sdp(&sha1_sdp), Err(SdpError::UnsupportedFingerprint));
+        // SHA-1 / MD5 fingerprints never become a pin, and a malformed SHA-256 one is an error.
+        for weak in ["sha-1", "md5"] {
+            let weak = parse_sdp(&meet_offer.replace("a=fingerprint:sha-256", &format!("a=fingerprint:{weak}"))).unwrap();
+            assert!(weak.effective_fingerprints().is_empty() && weak.media[0].other_fingerprint);
+        }
+        assert_eq!(parse_sdp(&meet_offer.replace(&fp_hex, "AB:CD")), Err(SdpError::UnsupportedFingerprint));
+    }
+
+    #[test]
+    fn unknown_media_types_and_simulcast_layers_are_kept() {
+        let p = parse_sdp("v=0\r\nm=unicorns 9 TCP/DTLS/RTP/SAVPF 96 97\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:v\r\n\
+            a=rid:q send pt=96\r\na=rid:h send\r\na=rid:f recv\r\na=rid:bad\r\n\
+            a=simulcast:send q,h;~h;q;none recv f\r\n").unwrap();
+        let [other, video] = &p.media[..] else { panic!("{:?}", p.media) };
+        assert_eq!((other.kind, other.media_type.as_str(), other.formats.as_str()), (MediaKind::Other, "unicorns", "96 97"));
+        assert_eq!((other.names_mid, other.mid.as_str(), video.names_mid), (false, "0", true));
+        assert!(p.serialize().contains("m=unicorns 9 TCP/DTLS/RTP/SAVPF 96 97\n"));
+        assert_eq!(video.simulcast_rids(true), [("q", false), ("h", true)]);
+        assert_eq!(video.simulcast_rids(false), [("f", false)]);
+        assert!(other.simulcast_rids(true).is_empty());
+    }
+
+    #[test]
+    fn codecs_follow_the_m_line_and_static_types_need_no_rtpmap() {
+        let p = parse_sdp("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 8 0 111 9\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:8 L8/8000\r\nm=video 9 UDP/TLS/RTP/SAVPF 0\r\n").unwrap();
+        let named: Vec<_> = p.media.iter().map(|m| m.codecs.iter().map(|c| (c.pt, c.name.as_str(), c.clock_rate)).collect::<Vec<_>>()).collect();
+        assert_eq!(named, [vec![(8, "L8", 8_000), (0, "PCMU", 8_000), (111, "opus", 48_000)], vec![]], "in the order of the m= line");
     }
 }

@@ -7,7 +7,7 @@
 #    says it put it, whatever the target dir),
 # 2. assembles "aires.app" under target/aires-install/: Contents/MacOS/makepad-app-aires,
 #    Info.plist (nl.makepad.aires, LSUIElement: a menu-bar app, no Dock icon, no menu bar),
-#    icon.icns drawn from apps/aires/resources/icon.svg by the system's Quick Look (qlmanage),
+#    icon.icns drawn from apps/apps/aires/resources/icon.svg by the system's Quick Look (qlmanage),
 #    sized with sips + iconutil (without it the bundle has no icon; a menu-bar app has no Dock tile),
 # 3. signs it (tools/macos/sign-app.sh) as nl.makepad.aires with the local identity "makepad local
 #    signing" when this Mac has it, else ad-hoc; MAKEPAD_SIGN_IDENTITY overrides. The bundle
@@ -32,8 +32,8 @@ ID=nl.makepad.aires
 STAGE="$REPO/target/aires-install"
 APP="$STAGE/aires.app"
 ICONSET="$STAGE/icon.iconset"
-SVG="$REPO/apps/aires/resources/icon.svg"
-VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/apps/aires/Cargo.toml" | head -1)
+SVG="$REPO/apps/apps/aires/resources/icon.svg"
+VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/apps/apps/aires/Cargo.toml" | head -1)
 
 cd "$REPO"
 # the executable cargo reports (CARGO_TARGET_DIR or a config's target dir moves it)
@@ -134,7 +134,7 @@ fi
 ditto "$APP" "$DEST"
 codesign --verify --strict "$DEST"
 
-# the LaunchAgent: the same plist as aires's "Open at login" switch (apps/aires/src/login.rs)
+# the LaunchAgent: the same plist as aires's "Open at login" switch (apps/apps/aires/src/login.rs)
 PROGRAM=$(printf '%s' "$DEST/Contents/MacOS/$EXE" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
 mkdir -p "$AGENTS_DIR"
 cat > "$PLIST" <<PLIST

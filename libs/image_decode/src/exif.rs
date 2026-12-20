@@ -63,15 +63,26 @@ pub fn apply_exif_orientation(still: Decoded, orientation: u16) -> Decoded {
     if orientation <= 1 || orientation > 8 || still.frames.len() != 1 {
         return still;
     }
-    let (w, h) = (still.width, still.height);
-    let src = &still.frames[0];
-    if src.len() < w * h * 4 {
-        return still;
+    let Some((dst, dw, dh)) = orient_rgba(&still.frames[0], still.width, still.height, orientation) else { return still };
+    Decoded::still(dst, dw, dh)
+}
+
+/// Turn a validated frame of any sample depth. Returns no allocation for
+/// identity orientation or for a buffer that does not match the dimensions.
+pub fn orient_rgba<T: Copy + Default>(src: &[T], w: usize, h: usize, orientation: u16) -> Option<(Vec<T>, usize, usize)> {
+    if !(2..=8).contains(&orientation) || w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != src.len() {
+        return None;
     }
+    Some(turn_rgba(src, w, h, orientation))
+}
+
+/// `w` x `h` RGBA pixels of any sample width turned by EXIF `orientation` (2-8): the turned
+/// pixels, their width and their height. `src` holds at least `w * h * 4` samples.
+pub(crate) fn turn_rgba<T: Copy + Default>(src: &[T], w: usize, h: usize, orientation: u16) -> (Vec<T>, usize, usize) {
     // Orientations 5-8 are 90°/diagonal turns, which swap width and height.
     let swap = matches!(orientation, 5..=8);
     let (dw, dh) = if swap { (h, w) } else { (w, h) };
-    let mut dst = vec![0u8; dw * dh * 4];
+    let mut dst = vec![T::default(); dw * dh * 4];
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = match orientation {
@@ -88,7 +99,7 @@ pub fn apply_exif_orientation(still: Decoded, orientation: u16) -> Decoded {
             dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
         }
     }
-    Decoded::still(dst, dw, dh)
+    (dst, dw, dh)
 }
 
 /// The orientation that undoes `orientation`: `apply_exif_orientation(apply_exif_orientation(p, o),
@@ -217,7 +228,7 @@ fn webp_exif_chunk(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use makepad_zune_png::makepad_zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
 
@@ -242,7 +253,7 @@ mod tests {
 
     /// `png` with an `eXIf` chunk carrying orientation `o` spliced in before its first `IDAT`,
     /// or before `IEND` when `late`.
-    fn with_exif(png: &[u8], o: u16, late: bool) -> Vec<u8> {
+    pub(crate) fn with_exif(png: &[u8], o: u16, late: bool) -> Vec<u8> {
         let at = png.windows(4).position(|w| w == if late { b"IEND" } else { b"IDAT" }).unwrap() - 4;
         let body = tiff(o);
         let mut chunk = (body.len() as u32).to_be_bytes().to_vec();
