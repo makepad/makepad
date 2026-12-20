@@ -612,6 +612,7 @@ value VkColorComponentFlags G
 value VkColorComponentFlags B
 value VkColorComponentFlags A
 instance vkGetPhysicalDeviceWaylandPresentationSupportKHR
+instance vkGetPhysicalDeviceXlibPresentationSupportKHR
 # Compute (libs/ai/vulkan): device-address buffers, push constants, subgroup control.
 device vkCreateComputePipelines
 device vkCmdDispatch

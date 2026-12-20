@@ -145,6 +145,7 @@ pub type PfnGetPhysicalDeviceVideoCapabilitiesKHR = unsafe extern "system" fn(Ph
 pub type PfnGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR = unsafe extern "system" fn(PhysicalDevice, *const PhysicalDeviceVideoEncodeQualityLevelInfoKHR, *mut VideoEncodeQualityLevelPropertiesKHR) -> Result;
 pub type PfnGetPhysicalDeviceVideoFormatPropertiesKHR = unsafe extern "system" fn(PhysicalDevice, *const PhysicalDeviceVideoFormatInfoKHR, *mut u32, *mut VideoFormatPropertiesKHR) -> Result;
 pub type PfnGetPhysicalDeviceWaylandPresentationSupportKHR = unsafe extern "system" fn(PhysicalDevice, u32, *mut WlDisplay) -> Bool32;
+pub type PfnGetPhysicalDeviceXlibPresentationSupportKHR = unsafe extern "system" fn(PhysicalDevice, u32, *mut core::ffi::c_void, core::ffi::c_ulong) -> Bool32;
 pub type PfnGetPipelineCacheData = unsafe extern "system" fn(Device, PipelineCache, *mut usize, *mut core::ffi::c_void) -> Result;
 pub type PfnGetQueryPoolResults = unsafe extern "system" fn(Device, QueryPool, u32, u32, usize, *mut core::ffi::c_void, DeviceSize, QueryResultFlags) -> Result;
 pub type PfnGetSemaphoreCounterValue = unsafe extern "system" fn(Device, Semaphore, *mut u64) -> Result;
@@ -226,6 +227,7 @@ pub struct InstanceTable {
     pub get_physical_device_video_encode_quality_level_properties_khr: Option<PfnGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR>,
     pub get_physical_device_video_format_properties_khr: Option<PfnGetPhysicalDeviceVideoFormatPropertiesKHR>,
     pub get_physical_device_wayland_presentation_support_khr: Option<PfnGetPhysicalDeviceWaylandPresentationSupportKHR>,
+    pub get_physical_device_xlib_presentation_support_khr: Option<PfnGetPhysicalDeviceXlibPresentationSupportKHR>,
     pub release_display_ext: Option<PfnReleaseDisplayEXT>,
 }
 impl InstanceTable { pub unsafe fn load(handle: Instance, get: PfnGetInstanceProcAddr) -> Self {
@@ -272,6 +274,7 @@ impl InstanceTable { pub unsafe fn load(handle: Instance, get: PfnGetInstancePro
         get_physical_device_video_encode_quality_level_properties_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR>>(lookup(c"vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR")),
         get_physical_device_video_format_properties_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetPhysicalDeviceVideoFormatPropertiesKHR>>(lookup(c"vkGetPhysicalDeviceVideoFormatPropertiesKHR")),
         get_physical_device_wayland_presentation_support_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetPhysicalDeviceWaylandPresentationSupportKHR>>(lookup(c"vkGetPhysicalDeviceWaylandPresentationSupportKHR")),
+        get_physical_device_xlib_presentation_support_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetPhysicalDeviceXlibPresentationSupportKHR>>(lookup(c"vkGetPhysicalDeviceXlibPresentationSupportKHR")),
         release_display_ext: core::mem::transmute::<PfnVoidFunction, Option<PfnReleaseDisplayEXT>>(lookup(c"vkReleaseDisplayEXT")),
     }
 } }
@@ -1843,6 +1846,13 @@ impl crate::Instance {
     pub unsafe fn get_physical_device_wayland_presentation_support(&self, physical_device: PhysicalDevice, queue_family_index: u32, display: *mut WlDisplay) -> Bool32 {
         let call = self.table.get_physical_device_wayland_presentation_support_khr.expect("vkGetPhysicalDeviceWaylandPresentationSupportKHR is unavailable");
         call(physical_device, queue_family_index, display)
+    }
+}
+impl crate::Instance {
+    #[inline]
+    pub unsafe fn get_physical_device_xlib_presentation_support(&self, physical_device: PhysicalDevice, queue_family_index: u32, dpy: *mut core::ffi::c_void, visual_id: core::ffi::c_ulong) -> Bool32 {
+        let call = self.table.get_physical_device_xlib_presentation_support_khr.expect("vkGetPhysicalDeviceXlibPresentationSupportKHR is unavailable");
+        call(physical_device, queue_family_index, dpy, visual_id)
     }
 }
 impl crate::Device {

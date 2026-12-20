@@ -1,0 +1,63 @@
+# Vendored from crates.io read-fonts 0.43.3 (https://github.com/googlefonts/fontations,
+# MIT OR Apache-2.0). Manifest trimmed for the workspace: dependencies point at the crates carried
+# in libs/; the optional `libm`/`serde` features (crates not carried here), the codegen test
+# fixtures, benches and dev-dependencies are dropped. bytemuck's derive macros are replaced by
+# plain `unsafe impl`s (the workspace carries no syn), see font-types.
+
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "read-fonts"
+version = "0.43.3"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Reading OpenType font files."
+categories = [
+    "text-processing",
+    "parsing",
+    "graphics",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/googlefonts/fontations"
+
+[features]
+agl = []
+default = ["std"]
+experimental_font_api = []
+experimental_traverse = ["std"]
+ift = []
+scaler_test = []
+spec_next = []
+std = ["font-types/std"]
+
+[lib]
+name = "read_fonts"
+path = "src/lib.rs"
+
+[dependencies.bytemuck]
+version = "1.14.0"
+path = "../bytemuck"
+# The features the workspace's bytemuck carries anyway (see libs/math/Cargo.toml).
+features = ["min_const_generics", "extern_crate_alloc"]
+
+[dependencies.font-types]
+version = "0.12.4"
+path = "../font-types"
+features = ["bytemuck"]
+
+[dependencies.once_cell]
+version = "1.21.3"
+path = "../vulkan/once_cell"
+features = [
+    "alloc",
+    "race",
+]
+default-features = false
+
+[lints.rust]
+# Upstream features whose crates or fixtures are not carried here: the code they gate is never compiled.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("libm", "serde", "codegen_test"))'] }

@@ -371,6 +371,40 @@ fn frame(content: &[u8], blocks: &[Vec<u8>], single: bool, checksum: bool) -> Ve
     out
 }
 
+fn streamed(input: &[u8], width: usize, window: usize) -> Result<Vec<u8>, String> {
+    let mut decoder = StreamDecoder::new(window);
+    let mut result = Vec::new();
+    for mut bytes in input.chunks(width) {
+        while !bytes.is_empty() {
+            let before = bytes.len();
+            result.extend_from_slice(decoder.push(&mut bytes)?);
+            assert!(bytes.len() < before);
+        }
+    }
+    decoder.finish()?;
+    Ok(result)
+}
+
+#[test]
+fn streaming_checks_each_frame_and_releases_blocks_before_the_tail() {
+    let mut data = b"first".to_vec();
+    data.extend([b'X'; 4096]);
+    data.extend(b"last");
+    let mut input = frame(&data, &[raw_block(b"first", false), rle_block(b'X', 4096, false), raw_block(b"last", true)], false, true);
+    input[5] = 0; // 1 KiB window, smaller than the middle block.
+    let mut decoder = StreamDecoder::new(1024);
+    let mut prefix = &input[..14];
+    assert_eq!(decoder.push(&mut prefix).unwrap(), b"first");
+    assert!(prefix.is_empty() && decoder.finish().is_err());
+    for width in [1, 2, 6, 32] {
+        assert_eq!(streamed(&input, width, 1024).unwrap(), data);
+        assert!(streamed(&input, width, 1023).is_err());
+    }
+    for end in 0..input.len() { assert!(streamed(&input[..end], 2, 1024).is_err()); }
+    *input.last_mut().unwrap() ^= 1;
+    assert!(streamed(&input, 2, 1024).is_err());
+}
+
 fn ok(input: &[u8]) -> Vec<u8> {
     decode(input, usize::MAX).unwrap_or_else(|e| panic!("decode failed: {}", e))
 }
@@ -383,7 +417,13 @@ fn xxh64_vectors() {
     assert_eq!(xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
     assert_eq!(xxh64(b"a", 0), 0xD24E_C4F1_A98C_6E5B);
     assert_eq!(xxh64(b"abc", 0), 0x44BC_2CF5_AD77_0999);
-    assert_eq!(xxh64(b"Nobody inspects the spammish repetition", 0), 0xFBCE_A83C_8A37_8BF1);
+    let text = b"Nobody inspects the spammish repetition";
+    assert_eq!(xxh64(text, 0), 0xFBCE_A83C_8A37_8BF1);
+    for width in 1..=text.len() {
+        let mut h = crate::xxh64::Checksum::new(0);
+        for part in text.chunks(width) { h.update(part); }
+        assert_eq!(h.finish(), 0xFBCE_A83C_8A37_8BF1);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -438,6 +478,7 @@ fn concatenated_and_skippable_frames() {
     input.extend(0x184D_2A50u32.to_le_bytes());
     input.extend(0u32.to_le_bytes());
     assert_eq!(ok(&input), b"abcdefg");
+    assert_eq!(streamed(&input, 1, 1 << 20).unwrap(), b"abcdefg");
     // a skippable frame alone decodes to nothing
     assert_eq!(ok(&input[a.len()..a.len() + 13]), b"");
     // trailing garbage fails
@@ -618,7 +659,9 @@ fn rle_and_fse_tables_and_repeat_mode() {
     run(&mut want, &l2, &seqs2, &mut reps);
     run(&mut want, &[], &seqs3, &mut reps);
     let blocks = [comp_block(&lit_raw(&l1), &s1, false), comp_block(&lit_raw(&l2), &s2, false), comp_block(&lit_raw(&[]), &s3, true)];
-    assert_eq!(ok(&frame(&want, &blocks, false, true)), want);
+    let input = frame(&want, &blocks, false, true);
+    assert_eq!(ok(&input), want);
+    assert_eq!(streamed(&input, 2, 1 << 20).unwrap(), want);
     // repeat mode in a frame's first block fails
     let f = frame(&want, &[comp_block(&lit_raw(&l2), &s2, true)], false, false);
     assert!(decode(&f, usize::MAX).unwrap_err().contains("repeat"));

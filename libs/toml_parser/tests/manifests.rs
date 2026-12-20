@@ -1,4 +1,4 @@
-//! Real manifests from this repository, parsed and spot-checked.
+//! Workspace manifests and a split-bin fixture, parsed and spot-checked.
 use makepad_toml_parser::{parse_toml, Toml, TomlDocument};
 
 fn parse(text: &str) -> TomlDocument {
@@ -17,7 +17,7 @@ fn root_workspace_manifest() {
         .and_then(Toml::as_array)
         .expect("workspace.members");
     assert!(members.iter().any(|m| m.as_str() == Some("apps/wm")));
-    assert!(members.iter().any(|m| m.as_str() == Some("apps/terminal")));
+    assert!(members.iter().any(|m| m.as_str() == Some("apps/browser")));
     assert!(members.len() > 50);
 }
 
@@ -25,7 +25,31 @@ fn root_workspace_manifest() {
 fn mail_manifest_has_a_lib_and_two_split_bins() {
     // The two [[bin]] tables are separated by [features] and [dependencies]:
     // they still form one array.
-    let doc = parse(include_str!("../../../apps/mail/Cargo.toml"));
+    let doc = parse(r#"
+[package]
+name = "makepad-app-mail"
+
+[lib]
+name = "makepad_app_mail"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makepad-app-mail"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+default = ["standalone"]
+standalone = []
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false }
+
+[[bin]]
+name = "mail-index"
+path = "src/index_main.rs"
+required-features = ["standalone"]
+"#);
     assert_eq!(get_str(&doc, &["package", "name"]), Some("makepad-app-mail"));
     assert_eq!(get_str(&doc, &["lib", "name"]), Some("makepad_app_mail"));
     let bins = doc

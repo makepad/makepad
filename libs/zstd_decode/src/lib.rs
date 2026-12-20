@@ -10,11 +10,13 @@
 mod bits;
 mod fse;
 mod huffman;
+mod stream;
 mod xxh64;
 
 #[cfg(test)]
 mod tests;
 
+pub use stream::StreamDecoder;
 pub use xxh64::xxh64;
 
 use bits::BackReader;
@@ -44,23 +46,21 @@ fn le(src: &[u8], n: usize) -> u64 {
     src[..n].iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64)
 }
 
+// Widths of the optional window descriptor, dictionary ID and content size.
+fn field_sizes(fhd: u8) -> (usize, usize, usize) {
+    let single = fhd & 0x20 != 0;
+    ((!single) as usize, [0, 1, 2, 4][(fhd & 3) as usize], [single as usize, 2, 4, 8][(fhd >> 6) as usize])
+}
+
 /// Parses a frame header (after the 4-byte magic). Returns the header and its size in bytes.
 pub fn read_frame_header(src: &[u8]) -> Result<(FrameHeader, usize), String> {
     let fhd = *src.first().ok_or("truncated frame header")?;
-    let fcs_flag = fhd >> 6;
     let single_segment = fhd & 0x20 != 0;
     if fhd & 0x08 != 0 {
         return Err("reserved frame header bit is set".into());
     }
     let has_checksum = fhd & 0x04 != 0;
-    let did_size = [0usize, 1, 2, 4][(fhd & 3) as usize];
-    let fcs_size = match fcs_flag {
-        0 => single_segment as usize,
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    };
-    let wd_size = (!single_segment) as usize;
+    let (wd_size, did_size, fcs_size) = field_sizes(fhd);
     let total = 1 + wd_size + did_size + fcs_size;
     if src.len() < total {
         return Err("truncated frame header".into());
@@ -133,6 +133,51 @@ struct Frame {
     literals: Vec<u8>,
 }
 
+impl Frame {
+    fn new(hdr: FrameHeader, start: usize) -> Self {
+        Self {
+            start, window: hdr.window_size, dictionary_id: hdr.dictionary_id,
+            huf: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Block {
+    kind: usize,
+    size: usize,
+    last: bool,
+}
+
+impl Block {
+    fn parse(header: &[u8]) -> Result<Self, String> {
+        let bits = le(header, 3) as usize;
+        let (kind, size) = ((bits >> 1) & 3, bits >> 3);
+        if kind == 3 { return Err("reserved block type".into()); }
+        if size > BLOCK_MAX { return Err(format!("block size {} exceeds 128 KiB", size)); }
+        Ok(Self { kind, size, last: bits & 1 != 0 })
+    }
+
+    fn encoded_len(self) -> usize {
+        if self.kind == 1 { 1 } else { self.size }
+    }
+
+    fn decode(self, f: &mut Frame, body: &[u8], max: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        match self.kind {
+            0 => {
+                check_room(out, self.size, max)?;
+                out.extend_from_slice(body);
+            }
+            1 => {
+                check_room(out, self.size, max)?;
+                out.resize(out.len() + self.size, body[0]);
+            }
+            _ => decode_block(f, body, max, out)?,
+        }
+        Ok(())
+    }
+}
+
 /// Decodes one frame after its magic; returns the bytes it used.
 fn decode_frame(src: &[u8], max: usize, out: &mut Vec<u8>) -> Result<usize, String> {
     let (hdr, mut p) = read_frame_header(src)?;
@@ -142,49 +187,15 @@ fn decode_frame(src: &[u8], max: usize, out: &mut Vec<u8>) -> Result<usize, Stri
         }
         out.reserve(size as usize);
     }
-    let mut f = Frame {
-        start: out.len(),
-        window: hdr.window_size,
-        dictionary_id: hdr.dictionary_id,
-        huf: None,
-        ll: None,
-        of: None,
-        ml: None,
-        reps: [1, 4, 8],
-        literals: Vec::new(),
-    };
+    let mut f = Frame::new(hdr, out.len());
     loop {
-        let bh = src.get(p..p + 3).ok_or("truncated block header")?;
-        let bh = le(bh, 3) as usize;
+        let header = src.get(p..p + 3).ok_or("truncated block header")?;
+        let block = Block::parse(header)?;
         p += 3;
-        let last = bh & 1 != 0;
-        let size = bh >> 3;
-        if size > BLOCK_MAX {
-            return Err(format!("block size {} exceeds 128 KiB", size));
-        }
-        match (bh >> 1) & 3 {
-            0 => {
-                let body = src.get(p..p + size).ok_or("truncated raw block")?;
-                check_room(out, size, max)?;
-                out.extend_from_slice(body);
-                p += size;
-            }
-            1 => {
-                let b = *src.get(p).ok_or("truncated RLE block")?;
-                check_room(out, size, max)?;
-                out.resize(out.len() + size, b);
-                p += 1;
-            }
-            2 => {
-                let body = src.get(p..p + size).ok_or("truncated compressed block")?;
-                decode_block(&mut f, body, max, out)?;
-                p += size;
-            }
-            _ => return Err("reserved block type".into()),
-        }
-        if last {
-            break;
-        }
+        let end = p + block.encoded_len();
+        block.decode(&mut f, src.get(p..end).ok_or("truncated block")?, max, out)?;
+        p = end;
+        if block.last { break; }
     }
     let produced = (out.len() - f.start) as u64;
     if let Some(size) = hdr.content_size {

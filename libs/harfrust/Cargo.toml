@@ -1,0 +1,73 @@
+# Vendored from crates.io harfrust 0.13.3 (https://github.com/harfbuzz/harfrust, MIT).
+# Manifest trimmed for the workspace: dependencies point at the crates carried in libs/, and the
+# optional `icu` and `libm` features (crates not carried here) and dev-dependencies are dropped.
+
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "harfrust"
+version = "0.13.3"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A complete HarfBuzz shaping algorithm port to Rust."
+keywords = [
+    "text",
+    "shaping",
+    "opentype",
+    "truetype",
+]
+categories = ["text-processing"]
+license = "MIT"
+repository = "https://github.com/harfbuzz/harfrust"
+
+[features]
+default = ["std"]
+experimental_font_api = []
+std = ["read-fonts/std"]
+
+[lib]
+name = "harfrust"
+path = "src/lib.rs"
+bench = false
+
+[dependencies.bitflags]
+version = "2.9"
+path = "../bitflags"
+
+[dependencies.bytemuck]
+version = "1.22"
+path = "../bytemuck"
+features = ["extern_crate_alloc"]
+
+[dependencies.once_cell]
+version = "1.21.3"
+path = "../vulkan/once_cell"
+features = [
+    "alloc",
+    "race",
+]
+default-features = false
+
+[dependencies.read-fonts]
+version = "0.43.3"
+path = "../read-fonts"
+features = ["experimental_font_api"]
+default-features = false
+
+[dependencies.smallvec]
+version = "1.14"
+path = "../smallvec"
+# The features the workspace's smallvec carries anyway (see libs/rustybuzz/Cargo.toml): a program's
+# crate graph on any one target then resolves smallvec to the same features as the workspace-wide
+# `cargo metadata` that fixes the identity of relax's provided crates.
+features = ["const_generics", "const_new", "union"]
+
+[lints.rust]
+unused_qualifications = "warn"
+# Upstream features whose crates are not carried here (`icu`, `libm`), and a size switch upstream
+# never declares: the code they gate is never compiled.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("icu", "libm", "optimize_size"))'] }
