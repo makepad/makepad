@@ -7,15 +7,25 @@
 //! provider (the person's `claude` CLI, Opus 5.5 unless
 //! `STAGE_MUSIC_MODEL` names another). Each song runs on its own thread, so
 //! a batch's songs are written and rendered in parallel.
+//!
+//! A written song is checked before it is kept (both channels, every section
+//! audible, an ending within the length, every cycle's errors), and a
+//! producer's revision is shown the render as a picture.
 
+use crate::card::{Card, Opts};
 use crate::render::{render_song_checked, RenderError, Song};
 use makepad_ai_hub::chat_wire::{ChatMessage, ChatRole};
 use makepad_ai_hub::providers::claude::ClaudeCodeChatProvider;
 use makepad_ai_hub::providers::provider::{ChatProvider, ProviderEvent, TurnInput};
-use makepad_score_live::RenderOpts;
+use makepad_score_live::compose::Composer;
+use makepad_score_live::model::AuthoredDoc;
+use makepad_score_live::{PrepareControl, RenderOpts, Rendered};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+/// A picture a writer is shown.
+pub use makepad_ai_hub::providers::provider::ToolImage;
 
 /// Activity of the turns a panel owns. Silence changes the status only;
 /// cancellation remains the person's choice through the turn's flag.
@@ -72,6 +82,13 @@ pub trait Writer: Send + Sync {
         let _ = mcp;
         self.chat(system, turns, cancel)
     }
+
+    /// A turn whose last message comes with `images` to look at; a writer
+    /// without vision answers as [`Writer::chat`].
+    fn chat_seeing(&self, system: &str, turns: &[String], cancel: &dyn Fn() -> bool, images: &[ToolImage]) -> Result<String, String> {
+        let _ = images;
+        self.chat(system, turns, cancel)
+    }
 }
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5[1m]";
@@ -93,6 +110,27 @@ impl Writer for ClaudeCode {
     }
 
     fn chat_with(&self, system: &str, turns: &[String], cancel: &dyn Fn() -> bool, mcp: Option<&(String, String)>) -> Result<String, String> {
+        self.turn(system, turns, cancel, mcp, &[])
+    }
+
+    fn chat_seeing(&self, system: &str, turns: &[String], cancel: &dyn Fn() -> bool, images: &[ToolImage]) -> Result<String, String> {
+        match self.turn(system, turns, cancel, None, images) {
+            // A picture the model cannot take costs the picture, not the turn.
+            Err(e) if !images.is_empty() && !cancel() => {
+                eprintln!("the turn with a picture failed ({e}); asking again in text");
+                self.turn(system, turns, cancel, None, &[])
+            }
+            reply => reply,
+        }
+    }
+
+    fn label(&self) -> String {
+        self.model.clone()
+    }
+}
+
+impl ClaudeCode {
+    fn turn(&self, system: &str, turns: &[String], cancel: &dyn Fn() -> bool, mcp: Option<&(String, String)>, images: &[ToolImage]) -> Result<String, String> {
         if cancel() {
             return Err("cancelled".into());
         }
@@ -104,6 +142,11 @@ impl Writer for ClaudeCode {
         let messages = turns.iter().enumerate().map(|(i, t)| ChatMessage::new(if i % 2 == 0 { ChatRole::User } else { ChatRole::Assistant }, t.clone())).collect();
         let mut input = TurnInput::new(system.to_string(), messages);
         input.tools_enabled = false;
+        if !images.is_empty() {
+            if let Err(e) = provider.attach_tool_images(images.to_vec()) {
+                eprintln!("no picture for the model: {e}");
+            }
+        }
         provider.begin_turn(&input)?;
         let mut text = String::new();
         // The turn waits on the model's reply: it holds no CPU (a host pool's permit)
@@ -132,10 +175,6 @@ impl Writer for ClaudeCode {
         });
         result
     }
-
-    fn label(&self) -> String {
-        self.model.clone()
-    }
 }
 
 /// What the person asks a batch for.
@@ -162,7 +201,7 @@ impl Request {
     }
 }
 
-const SYSTEM_HEAD: &str = "You are the composer of a music generator. You write one complete, finished song as a Score (the Splash document described in the guide below): its instruments, loops, FX, mix and master chain, sections and arrangement. The person listens to several songs per batch and rates them; what they liked and disliked is distilled into the guide's \"Learned from listening\" rules, which override everything else: follow them.\n\nReply with exactly:\nTITLE: <a short title>\nIDEA: <one sentence: the form, the sound palette, the groove, the harmony and the hook you chose>\nthen the whole score in one ```splash code block, and nothing after it. Never use comment directives (//@...). The song must end (its last section has `next: @stop`).\n\nProduction rules (a song that breaks them sounds amateur):\n- Form: sections of 4 or 8 bars (a 1-bar break or fill is the only exception); a thin intro, development, a fuller peak, and an ending that resolves. Something changes every 4 bars: a layer enters or leaves, a fill, a filter or level move, a variation of the hook.\n- Transitions: mark every section boundary: a drum fill, a riser or reverse swell, a crash on the downbeat, or a 1-beat drop-out.\n- Sounds: use the named presets (`Synth{preset: @saw_lead}` …), kits and Ironfish programs as they are; do not set a node-level `cutoff:` on leads, pads, plucks or stabs (it replaces the patch's filter sweep and dulls it). Use the General MIDI SoundFont only for acoustic instruments (piano, guitars, orchestral, sax, flute), never for synth roles.\n- Top end: hats, shakers or rides play through the peak sections at amp 0.4-0.7 with accents; no lowpass below 6 kHz on leads; reverb `damp` 9000 or more; no high-shelf cuts on the lead.\n- Low end: duck the bass under the kick, or keep bass notes off the kick.\n\n";
+const SYSTEM_HEAD: &str = "You are the composer of a music generator. You write one complete, finished song as a Score (the Splash document described in the guide below): its instruments, loops, FX, mix and master chain, sections and arrangement. The person listens to several songs per batch and rates them; what they liked and disliked is distilled into the guide's \"Learned from listening\" rules, which override everything else: follow them.\n\nYou have no tools: you answer once, with the whole score. Where the guide names a `score_` tool, it is speaking of the app's interactive chat.\n\nReply with exactly:\nTITLE: <a short title>\nIDEA: <one sentence: the form, the sound palette, the groove, the harmony and the hook you chose>\nthen the whole score in one ```splash code block, and nothing after it. Never use comment directives (//@...). The song must end: its last section has `next: @stop`.\n\nProduction rules (a song that breaks them sounds amateur):\n- Form: sections of 4 or 8 bars (a 1-bar break or fill is the only exception; 16 only in a song over 90 seconds); a thin intro, development, a fuller peak, and an ending that resolves. Something changes every 4 bars: a layer enters or leaves, a fill, a filter or level move, a variation of the hook. Follow the guide's short forms for the length asked.\n- Transitions: mark every section boundary: a drum fill, a riser or reverse swell, a crash on the downbeat, or a 1-beat drop-out.\n- Sounds: use the named presets (`Synth{preset: @saw_lead}` …), kits and Ironfish programs as they are; do not set a node-level `cutoff:` on leads, plucks or stabs (it replaces the patch's filter sweep and dulls it); a pad or bass may be darkened. Use the General MIDI SoundFont only for acoustic instruments (piano, guitars, orchestral, sax, flute), never for synth roles.\n- Top end: hats, shakers or rides play through the peak sections, accented, 12 to 18 dB under the kick; no lowpass below 6 kHz on leads; reverb `damp` 9000 or more; no high-shelf cuts on the lead.\n- Low end: duck the bass under the kick, or keep bass notes off the kick.\n- Level: finish with the guide's master chain and set the limiter's gain for the genre's loudness.\n\n";
 
 pub fn system() -> String {
     format!("{SYSTEM_HEAD}{}", crate::context::score_guide())
@@ -178,10 +217,10 @@ pub struct Concept {
 /// The fields a concept card has, in order.
 pub const CONCEPT_FIELDS: [&str; 12] = ["TITLE", "SUBGENRE", "TEMPO", "KEY", "PROGRESSION", "PALETTE", "FORM", "FEEL", "MOOD", "LEAD", "HOOK", "DIFFERS"];
 
-const DIRECTOR_SYSTEM: &str = "You are the director of a music generator. A person asks for a batch of short songs; five composers will each write one song, in parallel, from a concept card you give them, and the person rates them to teach the generator their taste. Your job is VARIETY WITH INTENT: five clearly different, each a strong, idiomatic take on the brief. A batch where the songs share a key, a tempo band, a progression family, a palette or a title is a failed batch.\n\nSpread the five cards across these axes, so no two cards share more than two of them: sub-genre (use the guide's genre and era palettes), tempo (spread at least 25 bpm across the batch, unless the brief fixes a tempo), key and mode (five different tonics; mix major, minor and modal), progression family, sound palette (lead, bass, pads, drums: name the engine's presets, recipes, kits, Ironfish programs or General MIDI instruments from the guide), form, rhythm feel (straight, swung, half-time, four-on-the-floor, broken), mood, lead voice, and title (five unrelated titles, none reused from recent batches). Honour the brief, the style markers and the guide's Learned-from-listening rules (they are the person's taste); avoid the keys, progressions, titles and palettes of the recent batches unless the person liked them.\n\nReply with exactly five cards, each starting with a line `=== CONCEPT k` (k = 1..5), then one line per field, in this order: TITLE, SUBGENRE, TEMPO (a bpm), KEY (tonic and mode), PROGRESSION (chord symbols), PALETTE, FORM (sections with bar counts that fit the length), FEEL, MOOD, LEAD, HOOK (the motif's idea in a few words), DIFFERS (one line: how this card differs from the other four). Nothing else.";
+const DIRECTOR_SYSTEM: &str = "You are the director of a music generator. A person asks for a batch of short songs; {n} composers will each write one song, in parallel, from a concept card you give them, and the person rates them to teach the generator their taste. Your job is VARIETY WITH INTENT: {n} clearly different songs, each a strong, idiomatic take on the brief. A batch where the songs share a key, a tempo band, a progression family, a palette or a title is a failed batch.\n\nSpread the {n} cards across these axes, so no two cards share more than two of them: sub-genre (use the guide's genre and era palettes), tempo (spread at least 25 bpm across the batch, unless the brief fixes a tempo), key and mode (different tonics; mix major, minor and modal), progression family, sound palette (lead, bass, pads, drums: name the engine's presets, recipes, kits, Ironfish programs or General MIDI instruments from the guide), form, rhythm feel (straight, swung, half-time, four-on-the-floor, broken), mood, lead voice, and title (unrelated titles, none reused from recent batches). Honour the brief, the style markers and the guide's Learned-from-listening rules (they are the person's taste); avoid the keys, progressions, titles and palettes of the recent batches unless the person liked them.\n\nReply with exactly {n} cards, each starting with a line `=== CONCEPT k` (k = 1..{n}), then one line per field, in this order: TITLE, SUBGENRE, TEMPO (a bpm), KEY (tonic and mode), PROGRESSION (chord symbols), PALETTE, FORM (sections with bar counts that fit the length), FEEL, MOOD, LEAD, HOOK (the motif's idea in a few words), DIFFERS (one line: how this card differs from the others). Nothing else.";
 
-pub fn director_system() -> String {
-    format!("{DIRECTOR_SYSTEM}\n\n# The production guide\n\n{}", crate::context::read())
+pub fn director_system(n: usize) -> String {
+    format!("{}\n\n# The production guide\n\n{}", DIRECTOR_SYSTEM.replace("{n}", &n.to_string()), crate::context::read())
 }
 
 /// The director's message: the request and what recent batches did.
@@ -217,7 +256,7 @@ const DIRECTOR_TOOLS: &str = "\n\n# Real songs to ground the cards in\n\nYou hav
 
 pub fn direct(writer: &dyn Writer, req: &Request, n: usize, history: &str, cancel: &makepad_score_live::PrepareControl) -> Result<Vec<Concept>, String> {
     let tools = crate::context::midi_tools();
-    let system = if tools.is_some() { format!("{}{DIRECTOR_TOOLS}", director_system()) } else { director_system() };
+    let system = if tools.is_some() { format!("{}{DIRECTOR_TOOLS}", director_system(n)) } else { director_system(n) };
     let mut turns = vec![director_prompt(req, n, history)];
     for _ in 0..2 {
         let reply = writer.chat_with(&system, &turns, &|| cancel.is_cancelled(), tools.as_ref())?;
@@ -239,7 +278,7 @@ pub fn song_prompt(req: &Request, k: usize, n: usize, recent: &str, concept: Opt
     let bars = |bpm: f64| (req.seconds as f64 * bpm / 240.0).round();
     let mut out = format!("Write song {} of {n} of this batch.\n\n{}\n", k + 1, req.text());
     if let Some(c) = concept {
-        out.push_str(&format!("Your concept card from the director. Follow it: its title, sub-genre, tempo, key, progression, palette, form, feel, mood, lead and hook (adapt a detail only when the engine cannot do it). The other four songs follow other cards, so do not drift toward a generic version of the brief.\n{}\n\n", c.card));
+        out.push_str(&format!("Your concept card from the director. Follow it: its title, sub-genre, tempo, key, progression, palette, form, feel, mood, lead and hook (adapt a detail only when the engine cannot do it). The batch's other songs follow other cards, so do not drift toward a generic version of the brief.\n{}\n\n", c.card));
     }
     out.push_str(&format!(
         "Fit the length: at a tempo of B bpm in 4/4, {} seconds is about {}·B/240 bars (e.g. {} bars at 120 bpm, {} at 128).\n",
@@ -305,17 +344,18 @@ pub enum Progress {
 /// Write song `k` of `n`, render it (mix, stems, dry lead) and repair what
 /// does not load or whose loops fail, up to `max_turns` model turns.
 pub fn write_song(writer: &dyn Writer, system: &str, req: &Request, k: usize, n: usize, recent: &str, concept: Option<&Concept>, cancel: &makepad_score_live::PrepareControl, progress: &dyn Fn(Progress)) -> Result<Written, String> {
-    write_from(writer, system, req, vec![song_prompt(req, k, n, recent, concept)], cancel, progress)
+    write_from(writer, system, req, vec![song_prompt(req, k, n, recent, concept)], &[], cancel, progress)
 }
 
 /// Continue a conversation whose last message asks for a whole song: up to
-/// three turns until one loads and plays.
-pub fn write_from(writer: &dyn Writer, system: &str, req: &Request, mut turns: Vec<String>, cancel: &makepad_score_live::PrepareControl, progress: &dyn Fn(Progress)) -> Result<Written, String> {
+/// three turns until one loads and plays. `images` go with the first turn.
+pub fn write_from(writer: &dyn Writer, system: &str, req: &Request, mut turns: Vec<String>, images: &[ToolImage], cancel: &makepad_score_live::PrepareControl, progress: &dyn Fn(Progress)) -> Result<Written, String> {
     const MAX_TURNS: usize = 3;
     let mut last_error = String::new();
     for turn in 1..=MAX_TURNS {
         progress(Progress::Writing { turn });
-        let reply = writer.chat(system, &turns, &|| cancel.is_cancelled())?;
+        let images = if turn == 1 { images } else { &[] };
+        let reply = if images.is_empty() { writer.chat(system, &turns, &|| cancel.is_cancelled())? } else { writer.chat_seeing(system, &turns, &|| cancel.is_cancelled(), images)? };
         turns.push(reply.clone());
         let problem = match parse_song(&reply) {
             None => "Your reply had no ```splash block with a whole score (`use mod.score.*` … `Score{…}`). Send the whole song again in the format asked.".to_string(),
@@ -331,14 +371,10 @@ pub fn write_from(writer: &dyn Writer, system: &str, req: &Request, mut turns: V
                 let opts = RenderOpts { seconds: length.map(|s| s.min(cap)), ..RenderOpts::default() };
                 match render_song_checked(&source, &opts, true, cancel) {
                     _ if cancel.is_cancelled() => return Err("the song was cancelled".into()),
-                    Ok(song) if song.mix.errors.is_empty() && song.mix.left.iter().any(|v| v.abs() > 1e-3) => {
-                        return Ok(Written { title, idea, source, song, turns: turn, history: turns });
-                    }
-                    Ok(song) if !song.mix.errors.is_empty() => format!(
-                        "The score loads but some loops fail while playing (they render silence):\n{}\nFix them and send the whole song again in the same format.",
-                        song.mix.errors.iter().take(12).map(|d| format!("{d:?}")).collect::<Vec<_>>().join("\n")
-                    ),
-                    Ok(_) => "The score renders silence. Fix it and send the whole song again in the same format.".to_string(),
+                    Ok(song) => match song_problem(&song, &source, cap, cancel) {
+                        None => return Ok(Written { title, idea, source, song, turns: turn, history: turns }),
+                        Some(problem) => format!("{problem}\nFix it and send the whole song again in the same format."),
+                    },
                     Err(RenderError::Load(error @ (makepad_score_live::LoadError::Unfinished { .. } | makepad_score_live::LoadError::Memory { .. }))) => return Err(error.to_string()),
                     Err(error) => format!("The score does not load:\n{}\nFix it and send the whole song again in the same format.", error.into_message()),
                 }
@@ -350,10 +386,111 @@ pub fn write_from(writer: &dyn Writer, system: &str, req: &Request, mut turns: V
     Err(format!("no playable song after {MAX_TURNS} turns: {}", last_error.lines().next().unwrap_or("")))
 }
 
+/// The scorecard's targets for what was asked: the genre of the brief and
+/// the style markers.
+pub fn card_opts(req: &Request) -> Opts {
+    Opts::for_style(&format!("{} {}", req.prompt, req.markers.join(" ")))
+}
+
+/// Why a rendered song cannot be kept: loops that failed in any cycle, a
+/// song that does not end within its length (`cap` seconds of music), or
+/// audio that is broken or mostly silent.
+fn song_problem(song: &Song, source: &str, cap: f64, control: &PrepareControl) -> Option<String> {
+    let errors = cycle_errors(song, source, control);
+    if !errors.is_empty() {
+        return Some(format!("The score loads but some loops fail while playing (they render silence):\n{}", errors.join("\n")));
+    }
+    let doc: &AuthoredDoc = &song.doc;
+    let ends = doc.arrange.iter().any(|name| doc.sections.iter().any(|s| &s.name == name && s.next.as_deref() == Some("stop")));
+    if !ends {
+        return Some("The song never ends: arrange its sections and give the last one `next: @stop`.".into());
+    }
+    let music = makepad_score_live::render::natural_length(doc) - makepad_score_live::render::tail_seconds(doc);
+    if music > cap {
+        return Some(format!("The arrangement runs {music:.0} seconds and its ending is cut off; {cap:.0} is the most: shorten it."));
+    }
+    let mix = &song.mix;
+    let frame = |beat: f64| ((mix.seconds_at(beat) * mix.rate as f64) as usize).min(mix.left.len());
+    let end = doc.arrangement_beats();
+    let beats: Vec<usize> = (0..=end.ceil() as usize).map(|b| frame((b as f64).min(end))).collect();
+    let starts: Vec<&(f64, String)> = mix.sections.iter().filter(|s| s.0 < end).collect();
+    let regions: Vec<(&str, std::ops::Range<usize>)> = starts.iter().enumerate()
+        .filter_map(|(i, (from, name))| {
+            let to = starts.get(i + 1).map_or(end, |next| next.0);
+            // A bar of silence before a drop is a choice.
+            (to - from >= 2.0 * mix.beats_per_bar).then(|| (name.as_str(), frame(*from)..frame(to)))
+        })
+        .collect();
+    audio_problem(&mix.left, &mix.right, &beats, &regions)
+}
+
+/// What is wrong with the samples themselves: `beats` are the frames where
+/// the music's beats start and end, `regions` its sections.
+fn audio_problem(left: &[f32], right: &[f32], beats: &[usize], regions: &[(&str, std::ops::Range<usize>)]) -> Option<String> {
+    if left.iter().chain(right).any(|v| !v.is_finite()) {
+        return Some("The render has samples that are not finite numbers: a filter or feedback setting blows up.".into());
+    }
+    let sounds = |r: &std::ops::Range<usize>| [left, right].iter().any(|c| c.get(r.clone()).is_some_and(|c| c.iter().any(|v| v.abs() > 1e-3)));
+    if !sounds(&(0..left.len().min(right.len()))) {
+        return Some("The score renders silence.".into());
+    }
+    if let Some((name, _)) = regions.iter().find(|(_, r)| !r.is_empty() && !sounds(r)) {
+        return Some(format!("Section `{name}` renders silence."));
+    }
+    let windows: Vec<std::ops::Range<usize>> = beats.windows(2).filter(|w| w[1] > w[0]).map(|w| w[0]..w[1]).collect();
+    let heard = windows.iter().filter(|w| sounds(w)).count();
+    (heard * 3 < windows.len()).then(|| format!("The song is mostly silence: only {heard} of its {} beats make a sound.", windows.len()))
+}
+
+/// Every runtime error of every cycle up to the arrangement's end (the
+/// render keeps only each loop's last cycle's).
+fn cycle_errors(song: &Song, source: &str, control: &PrepareControl) -> Vec<String> {
+    let mut out: Vec<String> = song.mix.errors.iter().map(|d| format!("{d:?}")).collect();
+    if let Ok(loaded) = makepad_score_live::model::read_document_controlled(source, control) {
+        let end = loaded.doc.arrangement_beats();
+        let mut composer = Composer::new(loaded);
+        let (mut events, mut beat) = (Vec::new(), 0.0);
+        while beat < end && out.len() < 12 && !control.is_cancelled() {
+            // Shorter than any cycle worth the name, so each cycle's error is seen.
+            beat = (beat + 0.25f64).min(end);
+            composer.pump(beat, &mut events);
+            events.clear();
+            composer.history.clear();
+            composer.osc_out.clear();
+            composer.tempo_out.clear();
+            composer.automation_out.clear();
+            for error in composer.errors() {
+                let text = format!("{error:?}");
+                if !out.contains(&text) {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    out.truncate(12);
+    out
+}
+
+/// The render as a picture for the model: spectrogram over waveform, with
+/// bar ticks and section lines.
+pub fn picture(mix: &Rendered) -> Option<ToolImage> {
+    let png = makepad_score_live::listen::render_audio_picture_png(&mix.left, &mix.right, mix.rate, &mix.sections, mix.bpm, mix.beats_per_bar)?;
+    Some(ToolImage { label: "spectrogram and waveform of the render".into(), png: png.into() })
+}
+
+/// [`picture`] as a tool result carries it.
+pub fn picture_base64(mix: &Rendered) -> Option<String> {
+    let image = picture(mix)?;
+    String::from_utf8(makepad_ai_hub::makepad_base64::base64_encode(&image.png, &makepad_ai_hub::makepad_base64::BASE64_STANDARD)).ok()
+}
+
+/// What the picture shows, for the message it comes with.
+const PICTURE_NOTE: &str = "If a picture comes with this message it is your render: a log-frequency spectrogram (35 Hz to 11 kHz, dashed guides at 63, 250, 1k, 4k and 10k Hz) over its waveform, ticks at bars and lines at sections. Look for a muddy 200-500 Hz band, an empty top, soft transients and whether the peak looks bigger than what leads to it.";
+
 /// The producer's notes on a rendered song: the scorecard's weak lines and
 /// what the arrangement lacks, as a request for a revised whole song; None
 /// when there is nothing worth a revision.
-pub fn critique(song: &Song, card: &crate::card::Card) -> Option<String> {
+pub fn critique(song: &Song, card: &Card) -> Option<String> {
     let mut notes: Vec<String> = card.weakest(4).iter().filter(|m| m.score < 75.0).map(|m| format!("- {} ({:.0}/100): {}. Fix: {}", m.key, m.score, m.value, m.fix)).collect();
     let bpb = song.mix.beats_per_bar.max(1.0);
     let sections = &song.mix.sections;
@@ -365,7 +502,7 @@ pub fn critique(song: &Song, card: &crate::card::Card) -> Option<String> {
         notes.push("- fewer than three sections: give it an intro, a development and an ending".into());
     }
     (!notes.is_empty()).then(|| format!(
-        "A producer listened to the render. Revise the song to fix these points, keeping its concept, title, key, tempo and hook:\n{}\nSend the whole revised song in the same format.",
+        "A producer listened to the render. Revise the song to fix these points, keeping its concept, title, key, tempo and hook, and every part it has:\n{}\n{PICTURE_NOTE}\nSend the whole revised song in the same format.",
         notes.join("\n")
     ))
 }
@@ -448,6 +585,91 @@ impl<F: Fn(&str, &[String]) -> Result<String, String> + Send + Sync> Writer for 
 }
 
 pub type SharedWriter = Arc<dyn Writer>;
+
+#[cfg(test)]
+mod song_tests {
+    use super::*;
+
+    const SONG: &str = "use mod.score.*\nlet clock = Clock{bpm: 120}\nlet kit = Drums{kit: @analog_hybrid}\nlet kick = Loop{play: kit hits: \"x...x...x...x...\" amp: 0.9}\nlet a = Section{bars: 2 loops: [kick] next: @stop}\nScore{clock kit kick a arrange: [a]}\n";
+
+    #[test]
+    fn a_part_on_the_right_alone_is_sound_and_silence_and_bad_samples_are_not() {
+        let tone: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.2).sin() * 0.5).collect();
+        let silent = vec![0.0f32; 4000];
+        let beats = [0, 1000, 2000, 3000, 4000];
+        let all = [("a", 0..4000)];
+        assert_eq!(audio_problem(&silent, &tone, &beats, &all), None, "the right channel counts");
+        assert!(audio_problem(&silent, &silent, &beats, &all).unwrap().contains("silence"));
+        let mut click = silent.clone();
+        click[10] = 0.9;
+        assert!(audio_problem(&click, &silent, &beats, &[]).unwrap().contains("mostly silence"));
+        let mut half = silent.clone();
+        half[..2000].copy_from_slice(&tone[..2000]);
+        assert!(audio_problem(&half, &half, &beats, &[("a", 0..2000), ("b", 2000..4000)]).unwrap().contains("Section `b`"));
+        let mut bad = tone.clone();
+        bad[5] = f32::NAN;
+        assert!(audio_problem(&tone, &bad, &beats, &all).unwrap().contains("finite"));
+    }
+
+    #[test]
+    fn a_song_must_end_within_its_length_and_every_cycle_is_checked() {
+        let control = PrepareControl::default();
+        let check = |src: &str, cap: f64| {
+            let song = crate::render::render_song(src, &RenderOpts { seconds: Some(4.0), ..RenderOpts::default() }, false, &control).unwrap();
+            song_problem(&song, src, cap, &control)
+        };
+        assert_eq!(check(SONG, 24.0), None);
+        assert!(check(&SONG.replace(" next: @stop", ""), 24.0).unwrap().contains("never ends"));
+        assert!(check(SONG, 2.0).unwrap().contains("cut off"));
+        // An error in the second cycle that the third does not repeat.
+        let flaky = SONG.replace("hits: \"x...x...x...x...\"", "beats: 4 code: fn(i) { if i == 1 { let n = @c4 + 12 play(n) } hit(@kick) sleep(4) }").replace("bars: 2", "bars: 3");
+        let problem = check(&flaky, 24.0);
+        assert!(problem.as_ref().is_some_and(|p| p.contains("fail while playing")), "{problem:?}");
+    }
+
+    #[test]
+    fn a_revision_turn_carries_the_render_as_a_picture_once() {
+        struct Looks(Mutex<Vec<usize>>);
+        impl Writer for Looks {
+            fn chat(&self, _: &str, _: &[String], _: &dyn Fn() -> bool) -> Result<String, String> {
+                self.0.lock().unwrap().push(0);
+                Ok(format!("TITLE: A\n```splash\n{SONG}```"))
+            }
+            fn chat_seeing(&self, _: &str, _: &[String], _: &dyn Fn() -> bool, images: &[ToolImage]) -> Result<String, String> {
+                makepad_ai_hub::providers::provider::validate_tool_images(images)?;
+                self.0.lock().unwrap().push(images.len());
+                Ok("no score yet".into())
+            }
+            fn label(&self) -> String {
+                "looks".into()
+            }
+        }
+        let control = PrepareControl::default();
+        let song = crate::render::render_song(SONG, &RenderOpts { seconds: Some(4.0), ..RenderOpts::default() }, false, &control).unwrap();
+        let images: Vec<ToolImage> = picture(&song.mix).into_iter().collect();
+        assert_eq!(images.len(), 1);
+        assert!(picture_base64(&song.mix).unwrap().len() < 900 * 1024, "a tool result can carry it");
+        let writer = Looks(Mutex::new(Vec::new()));
+        let request = Request { seconds: 8, ..Request::default() };
+        write_from(&writer, "", &request, vec!["revise".into()], &images, &control, &|_| {}).unwrap();
+        assert_eq!(*writer.0.lock().unwrap(), [1, 0], "the picture goes with the first turn only");
+    }
+
+    #[test]
+    fn the_prompts_fit_the_batch() {
+        let composer = system();
+        for chat_only in ["Work in small steps", "score_listen", "score_guide", "instrument_search", "midi_lookup", "score_render"] {
+            assert!(!composer.contains(chat_only), "the composer has no tools: {chat_only}");
+        }
+        assert!(composer.contains("## Mixing and mastering") && composer.contains("## Learned from listening"));
+        let director = director_system(3);
+        assert!(director.contains("exactly 3 cards") && !director.contains("five"));
+        let jazz = card_opts(&Request { prompt: "a late jazz trio".into(), ..Request::default() });
+        assert_eq!(jazz.genre, crate::card::GenreProfile::AcousticBand);
+        let ambient = card_opts(&Request { markers: vec!["ambient".into()], ..Request::default() });
+        assert_eq!(ambient.genre, crate::card::GenreProfile::Ambient);
+    }
+}
 
 #[cfg(test)]
 mod monitor_tests {

@@ -486,6 +486,7 @@ pub fn spec(ty: &str, key: &str) -> Option<ParamSpec> {
                 "time" => ("TIME", Log, Beats),
                 "feedback" => ("FEEDBACK", Linear, Percent),
                 "mix" => ("MIX", Linear, Percent),
+                "dry" => ("DRY", Linear, Percent),
                 "spread" => ("SPREAD", Linear, Percent),
                 "room" => ("SIZE", Linear, Percent),
                 "amount" => ("DRIVE", Linear, Percent),

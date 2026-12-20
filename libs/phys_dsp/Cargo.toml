@@ -1,0 +1,10 @@
+[package]
+name = "makepad-phys-dsp"
+version = "0.1.0"
+authors = ["Makepad <info@makepad.nl>"]
+edition = "2021"
+description = "Provably passive, zero-allocation physical-modeling DSP primitives for acoustic instruments. Zero dependencies."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/makepad/makepad/"
+
+[dependencies]

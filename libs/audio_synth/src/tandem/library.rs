@@ -66,6 +66,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn scan_dir(group: usize, root: &Path, dir: &Path, out: &mut Vec<Category>, include_root: bool) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut patches = Vec::new();
@@ -91,6 +92,14 @@ fn scan_dir(group: usize, root: &Path, dir: &Path, out: &mut Vec<Category>, incl
 
 /// Scan the roots in order; `user_root` (the last, if any) also lists loose
 /// files in the root itself.
+#[cfg(target_arch = "wasm32")]
+pub fn scan(_roots: &[PathBuf], _user_root: Option<&Path>) -> Vec<Category> {
+    Vec::new()
+}
+
+/// Scan the roots in order; `user_root` (the last, if any) also lists loose
+/// files in the root itself.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn scan(roots: &[PathBuf], user_root: Option<&Path>) -> Vec<Category> {
     let mut out = Vec::new();
     let mut all: Vec<(PathBuf, bool)> = roots.iter().map(|r| (r.clone(), false)).collect();

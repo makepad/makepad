@@ -6,6 +6,7 @@
 
 use crate::model::{AssetRef, InstKind, ScoreDoc};
 use crate::source;
+use makepad_audio_synth::instruments::PhysicalKind;
 use makepad_edit_values::Splice;
 use makepad_score_player::presets;
 
@@ -18,8 +19,8 @@ pub const GM_FAMILIES: [&str; 16] = [
 /// The groups a picker shows, in order: the instruments made here, the
 /// General MIDI set by family and its kits, the library's and the
 /// person's own, then the ways out and in.
-pub const GROUPS: [&str; 31] = [
-    "My instruments", "Synths", "Morph", "Shader instruments", "Drum kits", "GM drum kits", "Piano", "Ironfish",
+pub const GROUPS: [&str; 32] = [
+    "My instruments", "Synths", "Morph", "Shader instruments", "Drum kits", "GM drum kits", "Piano", "Physical instruments", "Ironfish",
     "GM pianos", "GM chromatic percussion", "GM organs", "GM guitars", "GM basses", "GM strings", "GM ensembles", "GM brass",
     "GM reeds", "GM pipes", "GM synth leads", "GM synth pads", "GM synth effects", "GM ethnic", "GM percussive", "GM sound effects",
     "SoundFonts", "Samplers", "Voices", "Neural singers", "Library singers", "Audio in", "MIDI out",
@@ -73,6 +74,21 @@ pub fn instruments_of(src: &str, title: &str) -> Vec<Choice> {
         out.push(Choice { group: "My instruments", label: format!("{} · {title}", ctor.name), detail: about, type_name, fields });
     }
     out
+}
+
+/// The browser category a physical model files under.
+pub fn physical_category(kind: PhysicalKind) -> &'static str {
+    use PhysicalKind::*;
+    match kind {
+        GrandPiano => "keys",
+        WillowFlute | ConcertFlute | Clarinet | Saxophone | Oboe | Bassoon => "woodwind",
+        Trumpet | FrenchHorn | Trombone | Tuba => "brass",
+        NylonGuitar | SteelGuitar => "guitar",
+        ConcertHarp | Kantele => "pluck",
+        Violin | Viola | Cello | Contrabass => "strings",
+        Marimba | Vibraphone => "perc",
+        Celesta | Glockenspiel | TubularChimes => "bell",
+    }
 }
 
 /// General MIDI program names.
@@ -156,6 +172,13 @@ pub fn catalog(doc: Option<&ScoreDoc>, available: &Available) -> Vec<Choice> {
         out.push(choice(GM_FAMILIES[program / 8], name.to_string(), format!("General MIDI program {program} of the GM SoundFont (FluidR3 GM)"), "Instrument", vec![
             ("kind", "@soundfont".into()), ("program", program.to_string()),
         ]));
+    }
+    // The physical models beside the grand (the Piano group has it).
+    for kind in PhysicalKind::ALL.iter().copied().filter(|k| *k != PhysicalKind::GrandPiano) {
+        let aliases: Vec<String> = kind.aliases().map(|a| format!("@{a}")).collect();
+        let also = if aliases.is_empty() { String::new() } else { format!("; also {}", aliases.join(" ")) };
+        let detail = format!("the physically modelled {} ({}{also})", kind.display_name().to_lowercase(), physical_category(kind));
+        out.push(choice("Physical instruments", kind.display_name().to_string(), detail, "Instrument", vec![("kind", atom(kind.canonical_name()))]));
     }
     for entry in crate::palette::entries() {
         if let crate::palette::Kind::GmKit { program } = entry.kind {

@@ -9,13 +9,14 @@ let keys = Synth{preset: @epiano}
 let kick = Loop{play: kit hits: "x...x...x...x..."}
 let chords = Loop{play: keys beats: 8 amp: 0.5
     code: fn(i) {
-        play(chord(@c3, @maj7), {dur: 3.8})
+        play([@c3 @e3 @g3 @b3], {dur: 3.8})
         sleep(4)
-        play(chord(@a2, @m7), {dur: 3.8})
+        play([@c3 @e3 @g3 @a3], {dur: 3.8})
         sleep(4)
     }
 }
 
-let room = Reverb{in: [chords] room: 0.5 mix: 0.25}
+let pump = Duck{in: [chords] key: kick depth: 4 release: 0.2}
+let room = Reverb{in: [pump] room: 0.5 mix: 0.25}
 
-Score{label: "Untitled" clock kit keys kick chords room}
+Score{label: "Untitled" clock kit keys kick chords pump room master: 2.0 ceiling: -1}

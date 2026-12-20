@@ -701,7 +701,8 @@ Score{clock tone cv duck room cross sweep}"#;
     // the filter crossing, where a one-sample call observes the fade threshold.
     let mut states = kinds.map(|kind| FxState::new(kind, RATE));
     let mut expected = vec![[[0u32; 2]; 4]; TOTAL];
-    let mut side = 0.0;
+    let mut late_expected = vec![[0u32; 2]; TOTAL];
+    let mut late_state = FxState::new(FxKind::Duck, RATE);
     for at in (0..TOTAL).step_by(64) {
         let beat = (at.min(TEMPO) as f64 + at.saturating_sub(TEMPO) as f64 * 0.5) / 2048.0;
         let mut params = kinds.map(|kind| kind.defaults());
@@ -714,19 +715,29 @@ Score{clock tone cv duck room cross sweep}"#;
             first(turn) + (1000.0 - first(turn)) * ((beat - turn) / 0.25).clamp(0.0, 1.0) as f32
         };
         params[3][1] = 0.75;
+        let key_l: [f32; 64] = std::array::from_fn(|i| if (at + i) % 192 == 49 { 0.125 } else { 0.0 });
+        let key_r: [f32; 64] = std::array::from_fn(|i| if (at + i) % 256 == 82 { -0.375 } else { 0.0 });
         for (k, state) in states.iter_mut().enumerate() {
             let mut l: [f32; 64] = std::array::from_fn(|i| (((at + i) % 13 + 1) as f32) / 32.0);
             let mut r = l.map(|x| -0.5 * x);
             let step = if kinds[k] == FxKind::DjFilter { 1 } else { 64 };
-            for (l, r) in l.chunks_mut(step).zip(r.chunks_mut(step)) {
-                state.process(kinds[k], &params[k], l, r, RATE, 0.25, side, None);
+            for (ci, (l, r)) in l.chunks_mut(step).zip(r.chunks_mut(step)).enumerate() {
+                let off = ci * step;
+                let key = (kinds[k] == FxKind::Duck).then_some((&key_l[off..off + step], &key_r[off..off + step]));
+                state.process(kinds[k], &params[k], l, r, RATE, 0.25, 0.0, key);
             }
             for i in 0..64 { expected[at + i][k] = [l[i].to_bits(), r[i].to_bits()]; }
         }
-        // Only the previous complete block drives the ducker. The larger
-        // pulse is negative, in the right channel, and on a different period.
-        side = if (at..at + 64).any(|n| n % 256 == 82) { 0.375 * 2.5 }
-            else if (at..at + 64).any(|n| n % 192 == 49) { 0.125 * 2.5 } else { 0.0 };
+        if at + 64 > SWAP {
+            let start = SWAP.saturating_sub(at);
+            let len = 64 - start;
+            let mut l: Vec<f32> = (start..64).map(|i| (((at + i) % 13 + 1) as f32) / 32.0).collect();
+            let mut r: Vec<f32> = l.iter().map(|&x| -0.5 * x).collect();
+            let kl = l.clone();
+            let kr = r.clone();
+            late_state.process(FxKind::Duck, &params[0], &mut l, &mut r, RATE, 0.25, 0.0, Some((&kl, &kr)));
+            for j in 0..len { late_expected[at + start + j] = [l[j].to_bits(), r[j].to_bits()]; }
+        }
     }
     for wired in [false, true] {
         let docs = [0, 1, 2].map(|revision| {
@@ -763,12 +774,13 @@ Score{clock tone cv duck room cross sweep}"#;
                 }
                 let end = [CHANGE, SWAP, TOTAL].into_iter().find(|&stop| stop > at).unwrap().min(at + pass);
                 assert_eq!(render_allocations::count(|| player.run(end - at, &mut |_, _, _| {})), 0);
-                // Inserted at 347, its first complete key block is [384, 448).
+                // Inserted at 347, the sample-accurate ducker tracks the live key immediately.
                 for frame in [384, 447, 448].into_iter().filter(|f| (at..end).contains(f)) {
                     let span = player.layout.audio_probes[&format!("{name}/late.audio")] as usize * SPAN;
                     let dry = (frame % 13 + 1) as f32 / 32.0;
                     let actual = player.schedule.arena[span + frame - at];
-                    if frame < 448 { assert_eq!(actual, dry); } else { assert!(actual < dry); }
+                    assert!(actual < dry);
+                    assert_eq!(actual.to_bits(), late_expected[frame][0], "late duck mismatch at frame {frame}, pass {pass}, wired {wired}");
                 }
                 for (k, base) in outputs.into_iter().enumerate() {
                     for i in 0..end - at {
@@ -3831,4 +3843,84 @@ fn only_batch_owners_set_instruction_budgets() {
         assert!(found, "budget owner missing: {file} ({function})");
     }
     assert!(violations.is_empty(), "instruction budget outside a batch owner: {}", violations.join(", "));
+}
+
+fn render_secs(source: &str, seconds: f64) -> crate::render::Rendered {
+    let opts = RenderOpts { seconds: Some(seconds), ..Default::default() };
+    render(source, &opts, &NoSamples, &crate::PrepareControl::default()).unwrap_or_else(|d| panic!("{d:?}"))
+}
+
+fn energy(v: &[f32]) -> f64 {
+    v.iter().map(|x| (*x as f64) * (*x as f64)).sum()
+}
+
+#[test]
+fn a_layered_preset_keeps_its_stereo_spread() {
+    let r = render_secs("use mod.score.*\nlet clock = Clock{bpm: 120}\nlet s = Synth{preset: @supersaw}\nlet line = Loop{play: s beats: 4 notes: [[0 @c4 1 0.8]]}\nScore{clock s line}\n", 0.5);
+    let side: Vec<f32> = r.left.iter().zip(&r.right).map(|(l, r)| l - r).collect();
+    assert!(energy(&side) > energy(&r.left) * 0.01, "{} of {}", energy(&side), energy(&r.left));
+}
+
+#[test]
+fn a_send_return_adds_no_second_dry_path() {
+    let score = |fx: &str, send: &str| format!("use mod.score.*\nlet clock = Clock{{bpm: 120}}\nlet s = Synth{{preset: @pluck}}\nlet line = Loop{{play: s beats: 4 amp: 0.2 notes: [[0 @c4 0.5 0.8]] {send}}}\n{fx}\nScore{{clock s line {}}}\n", if fx.is_empty() { "" } else { "fx" });
+    let plain = render_secs(&score("", ""), 0.5);
+    let null = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    for (ret, insert, arrives) in [
+        ("let fx = Reverb{mix: 1.0 predelay: 20}", "let fx = Reverb{in: [line] mix: 1.0 predelay: 20}", 960),
+        ("let fx = Delay{time: 0.25 mix: 1.0}", "let fx = Delay{in: [line] time: 0.25 mix: 1.0}", 6000),
+    ] {
+        for r in [render_secs(&score(ret, "sends: {fx: 1.0}"), 0.5), render_secs(&score(insert, ""), 0.5)] {
+            assert!(peak(&plain.left[..arrives]) > 0.01);
+            assert!(null(&r.left[..arrives], &plain.left[..arrives]) && null(&r.right[..arrives], &plain.right[..arrives]), "{ret}");
+            assert!(!null(&r.left[arrives..], &plain.left[arrives..]), "{ret} returns");
+        }
+    }
+}
+
+#[test]
+fn a_note_list_and_code_take_the_loops_level_and_pan_once() {
+    let score = |body: &str, amp: f32| format!("use mod.score.*\nlet clock = Clock{{bpm: 120}}\nlet s = Synth{{preset: @pluck}}\nlet line = Loop{{play: s beats: 4 amp: {amp} pan: 0.5 {body}}}\nScore{{clock s line}}\n");
+    let list = "notes: [[0 @c4 0.5 0.8]]";
+    let code = "code: fn(i) { play(@c4, {amp: 0.8 dur: 0.5}) sleep(4) }";
+    let db = |a: &[f32], b: &[f32]| 10.0 * (energy(a) / energy(b)).log10();
+    let full = render_secs(&score(code, 0.5), 0.5);
+    for (body, amp, expected) in [(list, 0.5, 0.0), (list, 0.25, -6.0206), (code, 0.25, -6.0206)] {
+        let r = render_secs(&score(body, amp), 0.5);
+        for (a, b) in [(&r.left, &full.left), (&r.right, &full.right)] {
+            assert!((db(a, b) - expected).abs() < 0.05, "{body} at {amp}: {} dB", db(a, b));
+        }
+    }
+}
+
+#[test]
+fn a_long_note_lists_phrase_keeps_its_last_step() {
+    for beats in [6usize, 8, 12] {
+        let notes: String = (0..beats).map(|b| format!("[{b} {} 0.5 0.8] ", 60 + b)).collect();
+        let src = format!("use mod.score.*\nlet clock = Clock{{bpm: 120}}\nlet s = Synth{{preset: @pluck}}\nlet line = Loop{{play: s beats: {beats} notes: [{notes}]}}\nScore{{clock s line}}\n");
+        let phrase = crate::render::phrase_notes_controlled(&src, "line", 64.0, &crate::PrepareControl::default()).unwrap().unwrap();
+        assert_eq!((phrase.beats, phrase.notes.len(), phrase.repeats), (beats as f64, beats, true));
+    }
+}
+
+#[test]
+fn immediate_scrub_preserves_mid_section_phase_for_code_and_note_lists() {
+    let src = "use mod.score.*\nlet clock = Clock{bpm: 120}\nlet s = Synth{preset: @pluck}\nlet melody = Loop{play: s beats: 8 code: fn(i) { for k in 0..8 { play(60 + k) sleep(1) } }}\nlet list = Loop{play: s notes: [[0 @c3 1] [2 @d3 1] [4 @e3 1] [6 @g3 1]]}\nlet a = Section{bars: 2 loops: [melody list]}\nlet b = Section{bars: 2 loops: [melody list] bpm: 90}\nScore{clock s melody list a b arrange: [a b]}\n";
+    let mut c = Composer::new(model::test_load(src).unwrap().into_evaluated());
+    let mut events = Vec::new();
+    // Initial lookahead pump to beat 6.0 (simulating live playback at beat 2.0 + 4.0 lookahead).
+    c.pump(6.0, &mut events);
+    assert_eq!(c.song_beat(2.0), Some(2.0));
+    // Immediate scrub while playing at live transport beat 2.0 into section b at song beat 10.0 (2 beats into b).
+    events.clear();
+    c.jump_now(2.0, 10.0, 6.0, &mut events);
+    assert_eq!(c.song_beat(2.0), Some(10.0));
+    assert_eq!(c.song_beat(4.0), Some(12.0));
+    let mel: Vec<(f64, f32)> = events.iter().filter(|e| e.loop_key == key("melody")).map(|e| (e.beat, e.note)).collect();
+    let lst: Vec<(f64, f32)> = events.iter().filter(|e| e.loop_key == key("list")).map(|e| (e.beat, e.note)).collect();
+    // Section b starts at song beat 8, so song beat 10 is 2 beats into the 8-beat melody (notes 62..67 across the rest of the cycle) and beat 2 of the note list (@d3=50, @e3=52).
+    assert_eq!(mel, [(2.0, 62.0), (3.0, 63.0), (4.0, 64.0), (5.0, 65.0), (6.0, 66.0), (7.0, 67.0)]);
+    assert_eq!(lst, [(2.0, 50.0), (4.0, 52.0)]);
+    // Tempo immediately jumped to section b's 90 bpm at live transport beat 2.0.
+    assert!(c.tempo_out.iter().any(|t| (t.beat - 2.0).abs() < 1e-9 && (t.bpm - 90.0).abs() < 1e-6), "{:?}", c.tempo_out);
 }

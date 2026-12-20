@@ -1,9 +1,11 @@
 # Music agents: the living production guide
 
-The music AI reads this when it composes a Score; the evaluator scores
-songs against it. It extends the Score guide (syntax, mix chain) with
+The music AI reads this when it composes a Score. It extends the Score guide (syntax, mix chain) with
 production rules. Where they differ, the order of authority is: Learned
 from listening, then the subgenre rules, then the general rules.
+
+When a rendered clip accompanies `score_listen` or a revision, use it to judge the groove, melody, harshness and mix balance.
+Check its time range and compare what you hear with the spectrogram and measured levels.
 
 ## Learned from listening
 
@@ -20,11 +22,11 @@ How to update this file:
 2. Never paste the user's raw words ("this is horrible"); write the cause behind the reaction, as a rule that applies to the next song.
 3. Merge a new rule with an older one on the same point; delete rules a later verdict contradicts.
 4. If a learned rule replaces a generic rule below, edit the generic rule too and drop the learned line.
-5. Keep this section under 30 lines and the whole file under 5k words.
+5. Keep this section under 30 lines and the whole file under 6k words.
 
 ## Units and conventions
 
-- Bars are 4/4 unless said. A phrase is 8 bars; sections are 8, 16 or 32 bars. Drops land on bar 1 of a 16- or 32-bar block, counted from the song's first bar (bar 17, 33, 49, 65...).
+- Bars are 4/4 unless said. Sections are 4, 8, 16 or 32 bars: 4 and 8 in a short form (under 90 s), 8 to 32 in a full track, where drops land on bar 1 of a 16- or 32-bar block, counted from the song's first bar (bar 17, 33, 49, 65...).
 - Levels are dB relative to the kick's peak (kick = 0) unless marked dBFS or LUFS.
 - "Energy" is 1-10: count of active layer roles plus density (16th hats, bass on, lead on, full width).
 - Pitches are scientific: C4 = middle C = MIDI 60; E1 = 41 Hz, A1 = 55 Hz, F1 = 44 Hz.
@@ -56,11 +58,11 @@ How to update this file:
 
 ### Progressive house / big room
 - Build 16 bars, then a 1-beat to 1-bar gap (silence or only a vocal/impact), then the drop on bar 1.
-- Big room drop: kick 0 dB, every beat; lead is a short, loud, octave-stacked stab (saw_lead + square_lead, unison 5-7) on a 1-2 bar rhythm; bass mostly absent, the kick carries the low end.
+- Big room drop: kick 0 dB, every beat; lead is a short, loud, octave-stacked stab (saw_lead + square_lead) on a 1-2 bar rhythm; bass mostly absent, the kick carries the low end.
 - Progressive: rolling offbeat bass, plucks with long delay (3/16 or 1/4 dotted, feedback 0.35), chord progression changes every 2 bars, filter opens over 32 bars.
 
 ### Future bass
-- Drop chords: supersaw (unison 6, spread 20-35 cents), voiced over 2-3 octaves: root in octave 2-3 (bass), 7th/9th/11th up top (C5-C6). Lowpass at 10-14 kHz.
+- Drop chords: `@supersaw` as it is (already six detuned saws: add no `unison`), voiced over 2-3 octaves: root in octave 2-3 (bass), 7th/9th/11th up top (C5-C6). Lowpass at 10-14 kHz.
 - Pump: Duck depth 10-18 dB, release 0.2-0.35 s (a quarter beat at 150 is 0.4 s), so chords breathe audibly on every kick.
 - Chord rhythm: 8th/16th stutters and syncopation (3+3+2 sixteenths), pitch glides into chords (`glide` by -12..-24 semitones over 0.25-0.5 beat, or rise into them).
 - Progressions: IV-V-iii-vi, vi-IV-I-V, ii7-V7-Imaj7-vi7 in major; F, C, G, D major are common.
@@ -80,7 +82,7 @@ How to update this file:
 
 ### Trance
 - Rolling bass: 16ths "x.xx" or offbeat 8ths, root notes, Duck 4-8 dB under the kick, sub-heavy, A1-E2.
-- Lead: supersaw (unison 6, spread 25-40 cents) layered with a pluck an octave up; Delay 3/16 feedback 0.3, Reverb hall mix 0.25.
+- Lead: `@trance_lead` or `@supersaw` as they are, layered with a pluck an octave up; Delay 3/16 feedback 0.3, Reverb hall mix 0.25.
 - Gated pad: pad hit in 16ths via `hits` or amp chop (on 70%, off 30%).
 - Breakdown 32-64 bars: kick out, pad + piano/pluck states the full melody, then a 16-bar build with snare roll, riser and white-noise sweep; drop = melody on lead with full drums.
 - Progressions: i-VI-III-VII, i-iv-VI-V, vi-IV-I-V; often a key with 4-6 flats or A minor; occasional modulation up a whole step for the last drop.
@@ -105,18 +107,26 @@ For a batch the director picks a different row per song. Tempo, signature sounds
 
 **Other eras, one line each:** 70s disco 110-125 (`@strings` stabs, octave bass, offbeat open hat, I-vi-ii-V); 70s funk 95-110 (`@clav`, `@picked_bass` slap, swung 16ths, one-chord vamp); 90s house 120-128 (`@organ` stab bass, analog_hybrid, piano chords); 90s eurodance 130-140 (`@supersaw` hook, offbeat `@sub`, minor i-VI-III-VII); 90s trip-hop 80-95 (`lofi` kit swung, `@reese` sub, dark minor 9ths); 90s jungle 160-175 (chopped `studio` breaks, `@sub`, `@pad`); 2010s future bass 140-160 (`@supersaw` chords, pitched `formant` chops); lo-fi hip hop 70-90 (`lofi` kit swung, `@epiano` 9ths, vinyl noise).
 
-**Real songs.** `midi_lookup` finds songs (decade, genre, tag, artist; chip and game music by machine and format too: "c64 sid hubbard", "amiga mod", "nes"); `midi_transcribe` reads one as text (chords, sixteenth grid, drum rows; a chip tune's notes carry `:arp=`, `:vib`, `:bend=` marks); `score_text` reads yours alike. For era briefs read 8-16 bars of two; for chiptune, take the arpeggios, pulse widths and fast vibrato from a SID or NES reference (note options `arp`, `vib`, `bend`, Synth `pwm`). Never copy melodies.
 **Covers.** Do: brief each part's sound from the record's era, then pick the fitting GM program (the file's) or GM kit (standard, room, power, electronic, analog, jazz, brush, orchestra); check stems against it. Don't: default synth roles to presets, or name brands.
 
 ## Choosing sounds
 
-- Ask `instrument_search` before picking a sound: describe the part ("warm 70s fingered bass", "bright 80s gated rock kit", "breathy pan flute"), optionally `kind: drums|melodic` and `role`. It answers with the Score code (`Instrument{kind: @soundfont ...}`), tags and measured words (bright/dark, thin/full, short/long, punchy; kits by kick, snare and hats) and a `gain` that sets the part at its family's usual level.
 - Acoustic and band parts (piano, guitars, real bass, strings, brass, sax, organ, any cover of a recorded song) belong on the GM SoundFont: it beats the recipe presets there. Kits: standard (pop/rock), room (live, indie), power (80s arena, gated), electronic (early-80s pads), analog drum machine (electro, hip hop, boom-bap, 80s pop), jazz, brush (ballads, bossa), orchestra (film). Bank 8 holds variations: detuned EPs, 12-string, funk guitar, synth bass 3/4, orchestral pad.
 - Synth presets, Ironfish and shader instruments win for electronic parts: acid lines, supersaw leads, sub basses, modern pads and electronic drums for house, techno, trance, DnB.
 - One kit per song. Use a second kit only for an extra percussion layer, panned.
 - Keep velocity alive. A GM program follows the format's velocity curve, so velocity 0.5 is 12 dB below 1.0. Write accents and ghosts; never put every note at one velocity.
 
 ## Arrangement
+
+Short forms (a batch song), in bars at about 120-130 bpm; scale by B/240 per second at B bpm:
+
+| Length | Sections |
+|---|---|
+| 15 s (8 bars) | hook 4 (two or three layers) / peak 4 (all, ending on the tonic) |
+| 30 s (16 bars) | intro 4 / groove 4 / peak 8 (the hook's variation in the last 4) |
+| 60 s (32 bars) | intro 4 / verse 8 / build 4 / drop 8 / variation 8 |
+
+In a short form the intro already carries the idea, the hook is in by bar 5, a fill marks every boundary and the last bar resolves. The full-length templates below are for songs of two minutes and more.
 
 - Energy curve (1-10) of a standard 128-160 bar EDM song: intro 3 -> build 5->8 -> drop 9-10 -> breakdown 2-4 -> build 6->9 -> drop 2 at 10 (with a variation) -> outro 3.
 - Templates (bars):
@@ -194,9 +204,9 @@ For a batch the director picks a different row per song. Tempo, signature sounds
 
 | Sound | Recipe |
 |---|---|
-| Supersaw | `preset: @supersaw` or Synth osc @saw unison 6, spread 20-40 cents, attack 0-10 ms, release 0.2-0.5 s, lowpass 8-14 kHz; layer `{osc: @saw octave: -1}` for body; Chorus mix 0.2; Width 1.3 |
+| Supersaw | `preset: @supersaw` as it is (already a detuned stack: add no `unison`), or a plain `Synth{osc: @saw unison: 6 spread: 30 attack: 0.005 release: 0.3}`; lowpass 8-14 kHz; Chorus mix 0.2; Width 1.3 |
 | Pluck | `preset: @pluck` or saw/square, filter envelope decay 0.1-0.25 s from cutoff 4-6 kHz to 400 Hz, sustain 0, release 0.1; Delay 3/16 or 3/8 beats feedback 0.3, mix 0.25 |
-| Pad | `@pad`/`@warm_pad`/`@glass_pad`; attack 0.3-1.5 s, release 1-3 s, unison 3-4, lowpass 2-6 kHz; Highpass 200 Hz; send 0.3-0.45 to a hall |
+| Pad | `@pad`/`@warm_pad`/`@glass_pad`; attack 0.3-1.5 s, release 1-3 s, lowpass 2-6 kHz (a preset is already layered; `unison` 3-4 only on a plain oscillator); Highpass 200 Hz; send 0.3-0.45 to a hall |
 | Sub | `@sub` or sine, attack 2-5 ms, sustain 0.9, mono, no FX except Duck; optional 5-10% drive for audibility on small speakers |
 | Reese | `@reese`: 2 saws detuned +-12..18 cents, lowpass 700-1200 Hz res 1.5-3, + sine sub an octave down; move cutoff with `cutoff_env` or a param; Drive 2-5 |
 | Growl / wobble | `@fm_bass` with index moved per note 1->6, or saw through ladder filter res 6-12 with cutoff stepping in 1/8-1/16 per `play`; Drive 8-15 then Eq cut at 300 Hz |
@@ -240,11 +250,11 @@ For a batch the director picks a different row per song. Tempo, signature sounds
 - Reverb: drums room 0.3-0.45 send 0.1-0.2; leads/plucks plate 0.6 send 0.2-0.3; pads hall 0.8 send 0.3-0.45; never on the kick or sub; highpass returns at 200-300 Hz; duck returns under the kick.
 - Delay: 3/16 or 1/4-dotted (0.75 beat) for plucks and leads, 1/8 for vocals, feedback 0.25-0.45, spread 1; delay throws on the last note of phrases.
 - Headroom before mastering: the sum peaks at -6 to -3 dBFS; the kick alone around -12 to -16 dBFS peak.
-- Loudness (after the master chain): about -10 LUFS integrated is the default; drops may reach -7 to -8 LUFS short-term for big room, dubstep, DnB; never above -1 dBTP. Integrated loudness of the drop should exceed the breakdown by 4-8 LU (contrast is loudness).
+- Loudness (after the master chain): about -10 LUFS integrated for club and pop (chiptune -12, lo-fi -13, acoustic and jazz -14, ambient -17, solo piano -20); drops may reach -7 to -8 LUFS short-term for big room, dubstep, DnB; never above -1 dBTP. Integrated loudness of the drop should exceed the breakdown by 4-8 LU (contrast is loudness).
 
-## Common amateur mistakes (and how to detect them)
+## Common amateur mistakes (and how to spot them)
 
-| Mistake | Detection (source or `score_listen`) | Fix |
+| Mistake | Sign (in the source or the render) | Fix |
 |---|---|---|
 | Everything plays from bar 1 | a section in the first 16 bars lists more than 4 loops; energy at bar 1 >= drop energy | add layers 1-2 per 8 bars |
 | No contrast between drop and breakdown | breakdown RMS within 3 dB of the drop; kick present in the breakdown | remove kick and sub, lowpass, 4-8 LU quieter |
@@ -261,16 +271,23 @@ For a batch the director picks a different row per song. Tempo, signature sounds
 | Swing on the kick | kick off grid in onset grid | swing only hats/percussion |
 | Weak build | build without at least 3 of: roll, riser, filter sweep, pitch rise, kick drop; no param ramp | add the stack |
 | Drop without impact | no crash/sub impact on the drop downbeat; no silence or cut before it | add impact + 1/2-1 bar gap |
-| Thin chords | triads only in a future bass/trance drop; unison 1 | 7ths/9ths, supersaw unison 6 |
+| Thin chords | triads only in a future bass/trance drop; one plain oscillator | 7ths/9ths, `@supersaw` |
 | Low thirds | chord notes stacked in thirds below C3 | move voices up, root/fifth only below C3 |
 | Over-reverb | reverb on kick/sub; total send > 0.5 on drums; tails mask the next kick | reverb off lows, highpass returns, duck returns |
 | Too loud / clipped | true peak > -1 dBTP; clipping warning; integrated > -7 LUFS | lower limiter gain, raise headroom |
-| Too quiet / unmastered | integrated below -14 LUFS; no master chain | add the master chain |
+| Too quiet / unmastered | 4 LU under the genre's loudness; no master chain or master gain | add the master chain |
 | Wrong tempo for genre | bpm outside the subgenre table range | set bpm in range |
 | Ending not resolved | last bar not on the tonic, ends mid-phrase, no outro | 8-16 bar outro ending on i/I |
 | Elements fight in the same band | two loops at similar level whose main notes share an octave (e.g. lead and chords both C4-C5 at -6) | move one an octave, carve with Eq, lower one 4-6 dB |
 | Pads/hats too loud | pad or hat loop within 6 dB of the kick | follow the level table |
 
-## Evaluator scoring checklist
+## What the scorecard measures
 
-Score 0-2 each (max 20): genre tempo and drum grid; arrangement bar counts and drop placement; energy curve and contrast; kick/bass relationship and mono low end; harmony (progression, voicing, no low thirds); hook (motif length, repetition with variation, range); build quality (3+ techniques, drop-in gap); sound design fit to genre; mix levels and bands per the table; loudness and peaks. A Learned-from-listening rule that is broken costs 2 points.
+A batch song is rendered and measured against the targets of the genre its brief names: loudness, true peak, dynamics, spectral balance, kick and bass masking, mono low end, width, groove (velocity and offbeats), harmony (in key, no low thirds, chords that move), melody (hook repetition, range, rests), energy between sections, transitions, evolution (bars that only repeat) and buried loops. A part the genre expects and the song lacks costs. One revision is allowed; it is kept only when it scores higher and loses no part, no hook and no line by more than 8 points.
+
+## Interactive chat
+
+For the chat, which has tools; a batch composer has none.
+
+- Ask `instrument_search` before picking a sound: describe the part ("warm 70s fingered bass", "bright 80s gated rock kit", "breathy pan flute"), optionally `kind: drums|melodic` and `role`. It answers with the Score code (`Instrument{kind: @soundfont ...}`), tags and measured words (bright/dark, thin/full, short/long, punchy; kits by kick, snare and hats) and a `gain` that sets the part at its family's usual level.
+- **Real songs.** `midi_lookup` finds songs (decade, genre, tag, artist; chip and game music by machine and format too: "c64 sid hubbard", "amiga mod", "nes"); `midi_transcribe` reads one as text (chords, sixteenth grid, drum rows; a chip tune's notes carry `:arp=`, `:vib`, `:bend=` marks); `score_text` reads yours alike. For era briefs read 8-16 bars of two; for chiptune, take the arpeggios, pulse widths and fast vibrato from a SID or NES reference (note options `arp`, `vib`, `bend`, Synth `pwm`). Never copy melodies.

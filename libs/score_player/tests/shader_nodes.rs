@@ -39,6 +39,38 @@ fn counting(f: impl FnOnce()) -> usize {
 
 const RATE: f32 = 48000.0;
 
+#[test]
+fn native_voice_and_effects_make_no_heap_calls() {
+    use makepad_audio_synth::recipe::Recipe;
+    use makepad_score_player::{fx::FxState, Event, EventKind, FxKind, Inst, LoopEngine, Tempo, CHUNK};
+
+    let recipe = Recipe::parse("saw lp=6000 a=0.001 s=1").unwrap();
+    let inst = Inst::Synth { key: 1, recipe, mono: false };
+    let mut engine = LoopEngine::new(1);
+    let mut rack = [FxKind::Drive, FxKind::Delay, FxKind::Chorus, FxKind::Reverb, FxKind::Duck, FxKind::Limiter]
+        .map(|kind| (kind, FxState::new(kind, RATE), kind.defaults()));
+    rack[0].2[3] = 0.6;
+    rack[1].2[6] = 0.5;
+    let (mut l, mut r, key) = ([0.0; CHUNK], [0.0; CHUNK], [0.15; CHUNK]);
+    let bpf = 2.0 / RATE as f64;
+    let calls = counting(|| {
+        let mut note = Event { beat: 0.0, loop_key: 1, kind: EventKind::Note, note: 60.0, vel: 0.6, pan: 0.0, dur: 1.0, opts: Default::default() };
+        note.opts.cutoff_env.pts[..2].copy_from_slice(&[[0.0, 900.0], [0.1, 6000.0]]);
+        note.opts.cutoff_env.n = 2;
+        engine.push(note);
+        for i in 0..16 {
+            l.fill(0.0);
+            r.fill(0.0);
+            engine.render(&inst, &mut l, &mut r, RATE, &Tempo::linear((i * CHUNK) as f64 * bpf, bpf));
+            for (kind, state, p) in &mut rack {
+                state.process(*kind, p, &mut l, &mut r, RATE, 0.5, 0.0, Some((&key, &key)));
+            }
+        }
+    });
+    assert_eq!(calls, 0);
+    assert!(l.iter().any(|x| x.abs() > 0.001));
+}
+
 fn example(name: &str) -> String {
     std::fs::read_to_string(format!("{}/../../platform/script/audio_aot/shaders/{}.splash", env!("CARGO_MANIFEST_DIR"), name)).unwrap()
 }

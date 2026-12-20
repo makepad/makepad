@@ -338,7 +338,7 @@ impl VehicleSound {
         let w = if hi == lo || rh <= rl { 0.0 } else { ((rpm / rl).ln() / (rh / rl).ln()).clamp(0.0, 1.0) };
         let gain = sample_mix * (0.5 + 0.5 * throttle);
         for (index, weight) in [(lo, 1.0 - w), (hi, w)] {
-            if weight <= 1.0e-3 || (index == hi && hi == lo) {
+            if weight <= 1.0e-3 {
                 continue;
             }
             let Some(l) = loops[index].as_mut() else { continue };

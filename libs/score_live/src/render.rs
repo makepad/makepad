@@ -130,7 +130,7 @@ pub fn tail_seconds(doc: &model::AuthoredDoc) -> f64 {
     for inst in &doc.insts {
         let ring = match &inst.kind {
             crate::model::InstKind::Synth { recipe, .. } => recipe.layers().iter().map(|l| l.release as f64).fold(0.0, f64::max) + 0.5,
-            crate::model::InstKind::Native { native, .. } if native == "piano" => 6.0,
+            crate::model::InstKind::Native { native, .. } if native == "piano" || makepad_audio_synth::instruments::PhysicalKind::parse(native).is_some() => 6.0,
             crate::model::InstKind::Voice { .. } | crate::model::InstKind::Ironfish { .. } | crate::model::InstKind::Morph { .. } | crate::model::InstKind::Tandem { .. } => 3.0,
             _ => 0.0,
         };
@@ -489,8 +489,11 @@ pub fn phrase_notes_of(loaded: impl Into<model::EvaluatedDocument>, node: &str, 
     let mut events = Vec::new();
     let mut until = 0.0;
     let mut ended = false;
-    while until < end + step && !ended {
-        until += step;
+    while !ended && (until < end + step || current.is_some()) {
+        // Never past the current cycle's end in one pump: a written list
+        // sends its tail there, before the next cycle starts.
+        let edge = current.as_ref().map_or(f64::INFINITY, |c| c.0 + c.1);
+        until = if edge > until + 1e-9 { edge.min(until + step) } else { until + step };
         composer.pump(until, &mut events);
         events.clear();
         let state = &composer.loops[index];
@@ -500,7 +503,13 @@ pub fn phrase_notes_of(loaded: impl Into<model::EvaluatedDocument>, node: &str, 
         // Playing: from its first cycle with notes, every cycle it does not rest.
         let playing = !state.resting && (current.is_some() || !cycles.is_empty() || !state.last_notes.is_empty());
         let next_began = current.as_ref().is_some_and(|c| c.0 != state.last_start);
-        if next_began || (current.is_some() && until >= end) {
+        // A written list adds to its cycle's notes as it goes.
+        if let Some(c) = current.as_mut().filter(|c| c.0 == state.last_start) {
+            c.2.clone_from(&state.last_notes);
+            c.3.clone_from(&state.last_durs);
+        }
+        let last = current.as_ref().is_some_and(|c| until >= end && until >= c.0 + c.1 - 1e-9);
+        if next_began || last {
             let done = current.take().expect("checked");
             if let Some(last) = cycles.last() {
                 if (done.0 - (last.0 + last.1)).abs() > 1e-6 {
@@ -512,14 +521,11 @@ pub fn phrase_notes_of(loaded: impl Into<model::EvaluatedDocument>, node: &str, 
             } else {
                 ended = true;
             }
+            ended |= last;
         }
         if playing && !ended {
-            match current.as_mut() {
-                Some(c) if c.0 == state.last_start => {
-                    c.2 = state.last_notes.clone();
-                    c.3 = state.last_durs.clone();
-                }
-                _ => current = Some((state.last_start, state.last_len, state.last_notes.clone(), state.last_durs.clone())),
+            if current.as_ref().is_none_or(|c| c.0 != state.last_start) {
+                current = Some((state.last_start, state.last_len, state.last_notes.clone(), state.last_durs.clone()));
             }
         } else if !cycles.is_empty() && current.is_none() {
             ended = true;

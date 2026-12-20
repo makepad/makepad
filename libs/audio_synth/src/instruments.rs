@@ -1,11 +1,16 @@
 //! Adapters from Makepad's instruments to the shared [`Instrument`] trait,
 //! and a factory that builds any of them by kind.
 //!
-//! - [`PianoInstrument`]: the physically modelled grand
-//!   (`makepad-piano-model`). Presets: "Concert Grand" (the default).
+//! - Pianos, by preset ([`PianoInstrument::preset_names`]): "Concert Grand"
+//!   (the default) is the convergent physical grand
+//!   (`makepad-phys-instruments`, [`crate::phys_adapter`]). "Legacy Concert
+//!   Grand" is the modal grand (`makepad-piano-model`, [`PianoInstrument`]).
 //!   "Waveguide Grand" is a second, independent model
 //!   ([`crate::waveguide_piano`]). "Concert Grand II" uses coupled modal strings
 //!   and a spatial soundboard ([`crate::concert_piano`]).
+//! - [`PhysicalKind`]: the physical-modeling family by name: the Willow Flute
+//!   (*Pajupilli*, after **Jyrki Alakuijala**'s `pajupilli` simulated
+//!   instruments), woodwinds, brass, plucked and bowed strings and mallets.
 //! - [`PhysDrums`]: the modelled drum kit (`makepad-drumkit-phys`), no files.
 //! - [`SampledDrums`]: the Salamander sample kit (`makepad-drumkit`), from a
 //!   directory of the kit's WAVs.
@@ -25,11 +30,13 @@
 use crate::concert_piano::ConcertPianoInstrument;
 use crate::instrument::{Control, Instrument};
 use crate::ironfish::{FilterKind, Ironfish, IronfishPatch, OscillatorKind};
+use crate::phys_adapter::PhysInstrumentAdapter;
 use crate::recipe::Recipe;
 use crate::waveguide_piano::WaveguideInstrument;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+pub use makepad_phys_instruments::PhysicalKind;
 use makepad_piano_model::{Piano, PianoEvent, TimedEvent as PianoTimed, PIANO_PRESETS};
 use makepad_soundfont::{
     piano_fallback, NoSamples, Sampler, SamplerEvent, SoundFont, TimedEvent as SfTimed, VoiceParameters,
@@ -47,16 +54,27 @@ pub struct PianoInstrument {
 }
 
 impl PianoInstrument {
-    /// Piano preset names accepted by [`build`] (case-insensitive).
+    /// The default piano preset: the convergent physical grand.
+    pub const PHYSICAL: &'static str = "Concert Grand";
+    /// Another name [`build`] accepts for [`Self::PHYSICAL`].
+    pub const PHYSICAL_ALIAS: &'static str = "Physical Grand";
+    /// The default modal grand (`makepad-piano-model`), kept for A/B listening.
+    pub const LEGACY: &'static str = "Legacy Concert Grand";
+
+    /// Piano preset names accepted by [`build`] (case-insensitive), the default first.
     pub fn preset_names() -> impl Iterator<Item = &'static str> {
-        PIANO_PRESETS.iter().map(|p| p.name).chain([WaveguideInstrument::PRESET, ConcertPianoInstrument::PRESET])
+        [Self::PHYSICAL, Self::LEGACY]
+            .into_iter()
+            .chain(PIANO_PRESETS.iter().filter(|p| !p.is_default).map(|p| p.name))
+            .chain([WaveguideInstrument::PRESET, ConcertPianoInstrument::PRESET])
     }
 
     pub fn has_preset(name: &str) -> bool {
-        Self::preset_names().any(|p| p.eq_ignore_ascii_case(name))
+        name.eq_ignore_ascii_case(Self::PHYSICAL_ALIAS) || Self::preset_names().any(|p| p.eq_ignore_ascii_case(name))
     }
 
-    /// The modelled grand; an unknown or missing preset name is the default.
+    /// The modal grand by its own preset name; an unknown or missing one is
+    /// its default.
     pub fn new(rate: f32, preset_name: Option<&str>) -> Self {
         let preset = preset_name
             .and_then(|name| PIANO_PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
@@ -521,6 +539,7 @@ pub fn ironfish_patch(name: &str) -> Option<IronfishPatch> {
 #[derive(Clone)]
 pub enum InstrumentKind {
     Piano { preset: Option<String> },
+    Physical { kind: PhysicalKind },
     Drums,
     SampledDrums { dir: PathBuf },
     SoundFont { bytes: Arc<[u8]>, bank: u16, program: u8 },
@@ -532,6 +551,7 @@ impl std::fmt::Debug for InstrumentKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InstrumentKind::Piano { preset } => write!(f, "Piano({preset:?})"),
+            InstrumentKind::Physical { kind } => write!(f, "Physical({kind:?})"),
             InstrumentKind::Drums => write!(f, "Drums"),
             InstrumentKind::SampledDrums { dir } => write!(f, "SampledDrums({})", dir.display()),
             InstrumentKind::SoundFont { bytes, bank, program } => {
@@ -544,7 +564,9 @@ impl std::fmt::Debug for InstrumentKind {
 }
 
 /// A kind by the names a script uses. `preset` is the piano preset, the
-/// Ironfish program, or for `synth` a poly patch name or recipe text.
+/// Ironfish program, or for `synth` a poly patch name or recipe text. A
+/// physical instrument's name ([`PhysicalKind::parse`]: `pajupilli`, `flute`,
+/// `violin`, ...) is that model; other names are poly patches.
 /// SoundFonts need bytes, so they are built with [`InstrumentKind::SoundFont`]
 /// directly; `None` for anything unknown.
 pub fn parse_kind(name: &str, preset: Option<&str>) -> Option<InstrumentKind> {
@@ -560,13 +582,23 @@ pub fn parse_kind(name: &str, preset: Option<&str>) -> Option<InstrumentKind> {
             let text = crate::poly::patch(preset).unwrap_or(preset);
             InstrumentKind::Synth { patch: Recipe::parse(text).ok()? }
         }
-        other => InstrumentKind::Synth { patch: Recipe::parse(crate::poly::patch(other)?).ok()? },
+        other => match PhysicalKind::parse(other) {
+            Some(kind) => InstrumentKind::Physical { kind },
+            None => InstrumentKind::Synth { patch: Recipe::parse(crate::poly::patch(other)?).ok()? },
+        },
     })
 }
 
 /// Build an instrument. Slow for the piano and SoundFonts: never on the
 /// audio thread.
 pub fn build(kind: &InstrumentKind, rate: f32) -> Result<Box<dyn Instrument>, String> {
+    build_with_variation(kind, rate, 0)
+}
+
+/// [`build`] one individual physical model: each non-zero `variation` is its
+/// own instrument and player, the same every time (a track's own violin); `0`
+/// is the reference instrument. Kinds without individuals ignore it.
+pub fn build_with_variation(kind: &InstrumentKind, rate: f32, variation: u64) -> Result<Box<dyn Instrument>, String> {
     Ok(match kind {
         InstrumentKind::Piano { preset } => {
             if let Some(p) = preset.as_deref() {
@@ -578,9 +610,14 @@ pub fn build(kind: &InstrumentKind, rate: f32) -> Result<Box<dyn Instrument>, St
             match preset.as_deref() {
                 Some(p) if p.eq_ignore_ascii_case(WaveguideInstrument::PRESET) => Box::new(WaveguideInstrument::new(rate)),
                 Some(p) if p.eq_ignore_ascii_case(ConcertPianoInstrument::PRESET) => Box::new(ConcertPianoInstrument::new(rate)),
-                p => Box::new(PianoInstrument::new(rate, p)),
+                Some(p) if p.eq_ignore_ascii_case(PianoInstrument::LEGACY) => Box::new(PianoInstrument::new(rate, None)),
+                Some(p) if PIANO_PRESETS.iter().any(|row| !row.is_default && row.name.eq_ignore_ascii_case(p)) => {
+                    Box::new(PianoInstrument::new(rate, Some(p)))
+                }
+                _ => Box::new(PhysInstrumentAdapter::with_variation(PhysicalKind::GrandPiano, rate, variation)),
             }
         }
+        InstrumentKind::Physical { kind } => Box::new(PhysInstrumentAdapter::with_variation(*kind, rate, variation)),
         InstrumentKind::Drums => Box::new(PhysDrums::new(rate)),
         InstrumentKind::SampledDrums { dir } => Box::new(SampledDrums::load(rate, dir)?),
         InstrumentKind::SoundFont { bytes, bank, program } => {
@@ -645,10 +682,29 @@ mod tests {
     }
 
     #[test]
+    fn the_physical_grand_is_the_default_piano_and_the_legacy_grands_stay_by_name() {
+        let names: Vec<&str> = PianoInstrument::preset_names().collect();
+        assert_eq!(names[0], PianoInstrument::PHYSICAL);
+        for name in [PianoInstrument::LEGACY, WaveguideInstrument::PRESET, ConcertPianoInstrument::PRESET] {
+            assert!(names.contains(&name), "{name} is listed");
+        }
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].iter().any(|n| n.eq_ignore_ascii_case(name)), "{name} is listed twice");
+        }
+        for (preset, name) in [(None, "grand_piano"), (Some("concert grand"), "grand_piano"), (Some(PianoInstrument::PHYSICAL_ALIAS), "grand_piano"), (Some(PianoInstrument::LEGACY), "piano")] {
+            assert_eq!(build(&parse_kind("piano", preset).unwrap(), 48_000.0).unwrap().name(), name, "{preset:?}");
+        }
+        assert!(build(&parse_kind("piano", Some("upright")).unwrap(), 48_000.0).is_err());
+        assert!(matches!(parse_kind("Pajupilli", None), Some(InstrumentKind::Physical { kind: PhysicalKind::WillowFlute })));
+        assert!(matches!(parse_kind("marimba", None), Some(InstrumentKind::Physical { kind: PhysicalKind::Marimba })));
+        assert!(matches!(parse_kind("synth", Some("flute")), Some(InstrumentKind::Synth { .. })), "the poly flute stays a synth patch");
+    }
+
+    #[test]
     fn all_notes_off_releases_latched_keys_even_with_a_full_event_queue() {
         // A single sounding C4, held only by sostenuto. Compare to lifting
         // the pedal by hand; an unreleased latch must produce different audio.
-        for (label, kind) in [("modal piano", None), ("waveguide piano", Some(WaveguideInstrument::PRESET)), ("concert piano", Some(ConcertPianoInstrument::PRESET))] {
+        for (label, kind) in [("modal piano", Some(PianoInstrument::LEGACY)), ("waveguide piano", Some(WaveguideInstrument::PRESET)), ("concert piano", Some(ConcertPianoInstrument::PRESET))] {
             let render = |full, lift, release| {
                 let mut inst = build(&parse_kind("piano", kind).unwrap(), 44_100.0).unwrap();
                 let (mut l, mut r) = ([0.0; 512], [0.0; 512]);

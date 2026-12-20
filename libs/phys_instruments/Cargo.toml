@@ -1,0 +1,9 @@
+[package]
+name = "makepad-phys-instruments"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room physical-modeling acoustic instruments built on makepad-phys-dsp"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-phys-dsp = { workspace = true }

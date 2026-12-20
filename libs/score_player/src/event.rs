@@ -148,6 +148,8 @@ pub enum EventKind {
     /// (`sung::neural`): its audio starts at `beat` (its lead before the
     /// first note), at `vel`.
     Phrase(u64),
+    /// Immediately flush queued events and release active voices (live scrub/seek).
+    Cut,
 }
 
 /// A note, hit or sample start at an absolute beat. `dur` is in beats;

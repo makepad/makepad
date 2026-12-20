@@ -2,7 +2,7 @@
 //! node by name (`node: "mono"`) and drawn on a screen:
 //!
 //! - `SynthFilter`: the filter's response; drag sideways for the cutoff,
-//!   up and down for the resonance.
+//!   up and down for the resonance. Hold Shift to fine-tune.
 //! - `SynthWave`: the oscillator's cycle; a click steps through the waves.
 //! - `SynthScope`: what the node sounds like now (its loops' output while
 //!   the score plays) with its level.
@@ -20,6 +20,7 @@ use crate::dsp::{self, Ballistics, ROW};
 use crate::host as synth;
 use crate::shaders::DrawScreen;
 use crate::spec::{self, ParamSpec};
+use makepad_value_pickers::panel::control::fit_text;
 use makepad_value_pickers::panel::host::{self, Bound, BoundKind, PanelValue};
 use makepad_widgets::*;
 
@@ -32,7 +33,7 @@ script_mod! {
     mod.widgets.SynthFilter = set_type_default() do mod.widgets.SynthDisplayBase{
         width: Fill height: 120 kind: 3
         draw_text +: {text_style: theme.font_bold{font_size: 7.5}}
-        draw_small +: {text_style: theme.font_regular{font_size: 7.5}}
+        draw_small +: {text_style: theme.font_code{font_size: 7.5}}
     }
     /** An instrument's oscillator cycle; a click steps the wave. */
     mod.widgets.SynthWave = mod.widgets.SynthFilter{kind: 2 height: 90}
@@ -49,6 +50,10 @@ fn color(value: u32, alpha: f32) -> Vec4f {
 /// The fields each picture reads, in order.
 const FILTER: [&str; 2] = ["cutoff", "res"];
 const WAVE: [&str; 1] = ["osc"];
+
+/// Leave a quarter of the input for the rising-edge trigger.
+const SCOPE_N: usize = ROW * 4;
+const SCOPE_STRIDE: usize = 3;
 
 /// A picture's fields (up to four; unused ones stay at their default).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -67,10 +72,10 @@ impl<T: Copy + Default> std::ops::IndexMut<usize> for Fields<T> {
     }
 }
 
-/// A drag in progress: which handle, where it started, the values then.
+/// The anchor and values of the current coarse or fine drag.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
-    handle: usize,
+    fine: bool,
     start: DVec2,
     from: Fields<f64>,
 }
@@ -112,7 +117,7 @@ pub struct SynthDisplay {
     /// In field order, refreshed with the bindings or the score revision.
     #[rust]
     specs: Vec<(String, ParamSpec)>,
-    /// Whether each field is written (else its default shows, dimmed).
+    /// Whether a field came from the binding or from its display default.
     #[rust]
     written: Fields<bool>,
     #[rust]
@@ -122,7 +127,7 @@ pub struct SynthDisplay {
     #[rust]
     drag: Option<Drag>,
     #[rust]
-    hover: usize,
+    hover: bool,
     #[rust]
     plot: Rect,
     #[rust]
@@ -213,51 +218,29 @@ impl SynthDisplay {
     }
 
     fn set(&mut self, i: usize, value: f64) {
+        if self.values[i] == value { return; }
         if self.readouts.get(i).and_then(Option::as_ref).is_some_and(|v| v.read_only.is_some()) { return; }
         let (path, spec) = &self.specs[i];
         self.values[i] = value;
+        self.written[i] = true;
         host::set(path, PanelValue::Code(spec.source_text(value)));
     }
 
-    /// Where the handles are on the plot: (x, y) 0..1, y up.
-    fn handles(&self) -> Vec<(f64, f64)> {
-        match self.kind.round() as i32 {
-            3 => {
-                let Some((_, spec)) = self.specs.get(1) else { return Vec::new() };
-                let v = self.displayed();
-                vec![(dsp::freq_x(v[0] as f32) as f64, spec.norm(v[1]))]
-            }
-            _ => Vec::new(),
+    fn drag_to(&mut self, abs: DVec2, fine: bool) {
+        let Some(drag) = &mut self.drag else { return };
+        let [(_, cut), (_, res)] = self.specs.as_slice() else { return };
+        if drag.fine != fine {
+            *drag = Drag { start: abs, from: self.values, fine };
+            return;
         }
-    }
-
-    fn handle_at(&self, abs: DVec2) -> usize {
-        let p = self.plot;
-        let mut best = (0usize, 16.0f64);
-        for (i, (u, v)) in self.handles().iter().enumerate() {
-            let at = dvec2(p.pos.x + u * p.size.x, p.pos.y + (1.0 - v) * p.size.y);
-            let d = (at - abs).length();
-            if d < best.1 {
-                best = (i + 1, d);
-            }
-        }
-        best.0
-    }
-
-    fn drag_to(&mut self, drag: Drag, abs: DVec2) {
-        let p = self.plot;
-        let dx = (abs.x - drag.start.x) / p.size.x.max(1.0);
-        let dy = (drag.start.y - abs.y) / p.size.y.max(1.0);
-        match (self.kind.round() as i32, drag.handle) {
-            (3, _) => {
-                let [(_, cut), (_, res)] = self.specs.as_slice() else { return };
-                let cutoff = cut.denorm(cut.norm(drag.from[0]) + dx);
-                let resonance = res.denorm(res.norm(drag.from[1]) + dy);
-                self.set(0, cutoff);
-                self.set(1, resonance);
-            }
-            _ => {}
-        }
+        let rate = if fine { 0.1 } else { 1.0 };
+        let dx = (abs.x - drag.start.x) * rate / self.plot.size.x.max(1.0);
+        let dy = (drag.start.y - abs.y) * rate / self.plot.size.y.max(1.0);
+        // Moving one axis leaves any inherited value on the other alone.
+        let cutoff = if dx == 0.0 { drag.from[0] } else { cut.denorm(cut.norm(drag.from[0]) + dx) };
+        let resonance = if dy == 0.0 { drag.from[1] } else { res.denorm(res.norm(drag.from[1]) + dy) };
+        self.set(0, cutoff);
+        self.set(1, resonance);
     }
 
     /// The trace for the screen, into `row`.
@@ -277,6 +260,7 @@ impl SynthDisplay {
                     None => 0,
                 };
                 dsp::filter_row(&mut self.row, mode, v[0] as f32, v[1] as f32);
+                self.draw_screen.marks.x = dsp::freq_x(v[0] as f32);
             }
             2 => {
                 let fm = host::read(&format!("{}.fm", self.node)).and_then(|v| v.number()).map(|(r, _)| {
@@ -288,7 +272,6 @@ impl SynthDisplay {
             }
             _ => {
                 // The node's newest output, ranged as a bench scope's auto-set.
-                const SCOPE_N: usize = 1024;
                 self.scope.resize(SCOPE_N, 0.0);
                 let live = synth::live();
                 let now = cx.seconds_since_app_start();
@@ -298,8 +281,12 @@ impl SynthDisplay {
                 if heard {
                     let peak = self.scope.iter().fold(0.0f32, |m, s| m.max(s.abs()));
                     let want = 0.85 / peak.max(0.04);
-                    self.scope_gain += (want - self.scope_gain) * if want < self.scope_gain { 0.5 } else { 0.05 };
-                    dsp::scope_row(&mut self.row, &self.scope, SCOPE_N / ROW, self.scope_gain);
+                    if self.scope_gain == 0.0 {
+                        self.scope_gain = want;
+                    }
+                    let speed = if want < self.scope_gain { 40.0 } else { 3.0 };
+                    self.scope_gain += (want - self.scope_gain) * (1.0 - (-speed * dt).exp());
+                    dsp::scope_row(&mut self.row, &self.scope, SCOPE_STRIDE, self.scope_gain);
                 } else {
                     self.row.fill(0.5);
                 }
@@ -310,16 +297,15 @@ impl SynthDisplay {
     }
 
     fn upload(&mut self, cx: &mut Cx2d) {
-        let data = self.row.clone();
         match &self.texture {
             Some(t) => {
                 let mut old = t.take_vec_f32(cx);
                 old.clear();
-                old.extend_from_slice(&data);
+                old.extend_from_slice(&self.row);
                 t.put_back_vec_f32(cx, old, None);
             }
             None => {
-                self.texture = Some(Texture::new_with_format(cx, TextureFormat::VecRf32 { width: ROW, height: 1, data: Some(data), updated: TextureUpdated::Full }));
+                self.texture = Some(Texture::new_with_format(cx, TextureFormat::VecRf32 { width: ROW, height: 1, data: Some(self.row.clone()), updated: TextureUpdated::Full }));
             }
         }
         if let (Some(t), Some(shader)) = (&self.texture, self.draw_screen.draw_vars.draw_shader_id) {
@@ -337,30 +323,27 @@ impl Widget for SynthDisplay {
         }
         let kind = self.kind.round() as i32;
         match event.hits(cx, self.draw_screen.area()) {
-            Hit::FingerHoverOver(fe) | Hit::FingerHoverIn(fe) => {
-                let hover = self.handle_at(fe.abs);
-                cx.set_cursor(if hover > 0 || kind == 3 { MouseCursor::Move } else { MouseCursor::Hand });
-                if hover != self.hover {
-                    self.hover = hover;
+            Hit::FingerHoverOver(_) | Hit::FingerHoverIn(_) => {
+                cx.set_cursor(if kind == 3 { MouseCursor::Move } else { MouseCursor::Hand });
+                if !self.hover {
+                    self.hover = true;
                     self.redraw(cx);
                 }
             }
             Hit::FingerHoverOut(_) => {
-                self.hover = 0;
+                self.hover = false;
                 self.redraw(cx);
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 synth::select(&self.node);
-                let handle = if kind == 3 { 1 } else { self.handle_at(fe.abs) };
-                if handle > 0 {
-                    self.drag = Some(Drag { handle, start: fe.abs, from: self.values });
-                }
-            }
-            Hit::FingerMove(fe) => {
-                if let Some(drag) = self.drag {
-                    self.drag_to(drag, fe.abs);
+                if kind == 3 {
+                    self.drag = Some(Drag { fine: fe.modifiers.shift, start: fe.abs, from: self.values });
                     self.redraw(cx);
                 }
+            }
+            Hit::FingerMove(fe) if self.drag.is_some() => {
+                self.drag_to(fe.abs, fe.modifiers.shift);
+                self.redraw(cx);
             }
             Hit::FingerUp(fe) => {
                 if self.drag.take().is_none() && kind == 2 && fe.is_over && fe.was_tap() {
@@ -405,36 +388,39 @@ impl Widget for SynthDisplay {
         self.trace(cx);
         self.upload(cx);
         // The plot: the screen's inner area below its caption band.
-        let s = 1.0f64;
-        self.plot = Rect { pos: dvec2(rect.pos.x + 3.0 * s, rect.pos.y + 3.0 * s + 15.0 * s), size: dvec2(rect.size.x - 6.0 * s, rect.size.y - 6.0 * s - 19.0 * s) };
+        let band = 18.0;
+        self.plot = Rect { pos: rect.pos + dvec2(3.0, 3.0 + band), size: dvec2((rect.size.x - 6.0).max(0.0), (rect.size.y - 10.0 - band).max(0.0)) };
         let d = &mut self.draw_screen;
         d.face = color(p.panel, 1.0);
-        d.screen = color(p.well, 1.0);
-        d.ink = color(p.accent, 1.0);
+        d.screen = color(p.glass_scope, 1.0);
+        d.ink = color(if kind == 1 { p.glass_wave } else { p.glass_accent }, 1.0);
         d.kind = kind as f32;
         d.row = 0.5;
         d.count = 48.0;
-        d.scale = s as f32;
-        d.glow = 0.6;
+        d.scale = 1.0;
+        d.band = band as f32;
+        d.glow = 0.35;
         d.bezel = 1.0;
         d.under = -1.0;
-        d.hover = self.hover as f32;
+        d.hover = if self.hover || self.drag.is_some() { 1.0 } else { 0.0 };
         d.draw_abs(cx, rect);
-        // The filter's handle: the cutoff line and the resonance point.
-        if kind == 3 {
-            if let Some((u, v)) = self.handles().first().copied() {
-                let x = self.plot.pos.x + u * self.plot.size.x;
-                self.draw_mark.color = color(p.accent, if self.hover > 0 || self.drag.is_some() { 0.9 } else { 0.45 });
-                self.draw_mark.draw_abs(cx, Rect { pos: dvec2(x, self.plot.pos.y), size: dvec2(1.0, self.plot.size.y) });
-                let y = self.plot.pos.y + (1.0 - v) * self.plot.size.y;
-                self.draw_mark.draw_abs(cx, Rect { pos: dvec2(x - 4.0, y - 4.0), size: dvec2(8.0, 8.0) });
+        // A fast body with a separate peak mark on the same dB scale.
+        let peak_ink = if self.level.peak >= 1.0 { p.glass_fail } else if self.level.peak >= 0.5 { p.glass_found } else { p.glass_core };
+        if kind == 1 && self.plot.size.y >= 2.0 {
+            let h = self.plot.size.y;
+            let at = self.plot.pos + dvec2(self.plot.size.x - 7.0, 0.0);
+            let body = Ballistics::height(self.level.rms) as f64 * h;
+            let peak = Ballistics::height(self.level.peak) as f64 * h;
+            self.draw_mark.color = color(p.glass_dead, 1.0);
+            self.draw_mark.draw_abs(cx, Rect { pos: at, size: dvec2(5.0, h) });
+            if body > 0.0 {
+                self.draw_mark.color = color(p.glass_wave, 1.0);
+                self.draw_mark.draw_abs(cx, Rect { pos: at + dvec2(0.0, h - body), size: dvec2(5.0, body) });
             }
-        }
-        // The scope's level, a bar down its right edge.
-        if kind == 1 {
-            let h = dsp::Ballistics::height(self.level.peak) as f64 * self.plot.size.y;
-            self.draw_mark.color = color(if self.level.peak > 0.95 { p.danger } else { p.live }, 0.8);
-            self.draw_mark.draw_abs(cx, Rect { pos: dvec2(self.plot.pos.x + self.plot.size.x - 4.0, self.plot.pos.y + self.plot.size.y - h), size: dvec2(3.0, h) });
+            if peak > 0.0 {
+                self.draw_mark.color = color(peak_ink, 1.0);
+                self.draw_mark.draw_abs(cx, Rect { pos: at + dvec2(0.0, (h - peak).min(h - 2.0)), size: dvec2(5.0, 2.0) });
+            }
         }
         // The caption: what it is and its values.
         let caption = if self.label.is_empty() {
@@ -447,23 +433,49 @@ impl Widget for SynthDisplay {
         } else {
             self.label.to_uppercase()
         };
-        self.draw_text.color = color(p.secondary, 1.0);
-        self.draw_text.draw_abs(cx, dvec2(rect.pos.x + 8.0, rect.pos.y + 5.0), &format!("{caption}  {}", self.node));
+        let v = self.displayed();
+        let fallback = |i: usize| !self.written[i] && self.readouts[i].is_none();
+        let value = |i: usize| self.specs[i].1.display(v[i]);
         let values = match kind {
-            3 => {
-                let (cut, res) = (&self.specs[0].1, &self.specs[1].1);
-                let v = self.displayed();
-                format!("{}  Q {}", cut.display(v[0]), res.display(v[1]))
-            }
-            2 => self.specs[0].1.display(self.values[0]),
-            _ => format!("{:.0} dB", 20.0 * self.level.peak.max(1e-5).log10()),
+            3 => match (fallback(0), fallback(1)) {
+                (true, true) => format!("Defaults  {}  Q {}", value(0), value(1)),
+                (true, false) => format!("{} (default)  Q {}", value(0), value(1)),
+                (false, true) => format!("{}  Q {} (default)", value(0), value(1)),
+                _ => format!("{}  Q {}", value(0), value(1)),
+            },
+            2 if fallback(0) => format!("{} (default)", value(0)),
+            2 => value(0),
+            _ if self.level.peak > 0.0 => format!("PK {:.1} dB", 20.0 * self.level.peak.log10()),
+            _ => "PK –∞ dB".into(),
         };
-        self.draw_small.color = color(p.muted, 1.0);
+        let room = rect.size.x - 18.0;
+        let (values, _) = fit_text(&self.draw_small, cx, &values, room);
         let w = makepad_widgets::badge::advance(&self.draw_small, cx, &values);
-        self.draw_small.draw_abs(cx, dvec2(rect.pos.x + rect.size.x - 8.0 - w, rect.pos.y + 5.0), &values);
-        if kind == 1 || self.drag.is_some() {
+        let y = rect.pos.y + 3.0 + band * 0.5 - 5.5;
+        if room - w >= 22.0 {
+            let (title, _) = fit_text(&self.draw_text, cx, &format!("{caption}  {}", self.node), room - w - 8.0);
+            self.draw_text.color = color(p.glass_ink_soft, 1.0);
+            self.draw_text.draw_abs(cx, dvec2(rect.pos.x + 9.0, y), &title);
+        }
+        self.draw_small.color = color(if kind == 1 { peak_ink } else if self.hover || self.drag.is_some() { p.glass_accent_tint } else { p.glass_ink }, 1.0);
+        self.draw_small.draw_abs(cx, dvec2(rect.pos.x + rect.size.x - 9.0 - w, y), &values);
+        if kind == 1 {
             self.next_frame = cx.new_next_frame();
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_trigger_leaves_room_for_the_trace() {
+        let mut row = [0.0; ROW];
+        let tone: Vec<f32> = (0..SCOPE_N).map(|i| (i as f32 * std::f32::consts::TAU / 64.0).sin()).collect();
+        dsp::scope_row(&mut row, &tone, SCOPE_STRIDE, 1.0);
+        assert!(row[0] > 0.5 && row[1] > row[0]);
+        assert!(row.iter().any(|&v| v < 0.1) && row.iter().any(|&v| v > 0.9));
     }
 }

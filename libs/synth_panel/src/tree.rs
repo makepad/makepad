@@ -15,6 +15,7 @@ use crate::browser::Browser;
 use crate::host::{self as synth, Inline, Track};
 use makepad_value_pickers::panel::control::{fit_text, DrawPanelShape, R_CARD, R_CONTROL};
 use makepad_value_pickers::panel::host::{self, PanelValue};
+use makepad_widgets::badge::advance;
 use makepad_widgets::*;
 
 script_mod! {
@@ -55,9 +56,8 @@ fn instrument_words(name: &str, label: &str) -> String {
 }
 
 const HEAD: f64 = 26.0;
-const VOICE: f64 = 26.0;
-const INST: f64 = 22.0;
-/// The instrument switch's list: its search and nine rows.
+const VOICE: f64 = 28.0;
+const INST: f64 = 24.0;
 /// The instrument browser's height under a voice.
 const LIST: f64 = 400.0;
 /// The unfolded part's indent (under the instrument's name).
@@ -72,8 +72,29 @@ enum Hot {
     Switch(String, String),
     Mute(String, bool),
     Solo(String, bool),
-    /// A drag: the voice, the field, the bar's x range, its range.
-    Level(String, &'static str, f64, f64, f64, f64),
+    Level(Slider),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Slider {
+    voice: String,
+    field: &'static str,
+    x: f64,
+    width: f64,
+    min: f64,
+    max: f64,
+    value: f64,
+}
+
+impl Slider {
+    /// A click jumps to the pointer, Shift starts at the current value.
+    /// Following deltas keep the thumb in place when Shift changes.
+    fn slide(&mut self, x: f64, fine: bool) {
+        let scale = if fine { 0.1 } else { 1.0 };
+        self.value = (self.value + (x - self.x) / self.width * (self.max - self.min) * scale).clamp(self.min, self.max);
+        self.x = x;
+        host::set(&format!("{}.{}", self.voice, self.field), PanelValue::Code(makepad_edit_values::number::fmt_num(self.value, 2)));
+    }
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -104,7 +125,9 @@ pub struct ScoreTree {
     #[live]
     browser: Browser,
     #[rust]
-    drag: Option<Hot>,
+    drag: Option<Slider>,
+    #[rust]
+    hover: Option<Rect>,
     /// What was last brought into view (a voice unfolded, and how).
     #[rust]
     shown: Option<(String, bool)>,
@@ -113,14 +136,6 @@ pub struct ScoreTree {
 }
 
 impl ScoreTree {
-    fn set_level(&self, hot: &Hot, x: f64) {
-        if let Hot::Level(voice, field, x0, x1, lo, hi) = hot {
-            let t = ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-            let v = lo + t * (hi - lo);
-            host::set(&format!("{voice}.{field}"), PanelValue::Code(makepad_edit_values::number::fmt_num(v, 2)));
-        }
-    }
-
     /// The voice unfolded now and whether for its variations: the one
     /// clicked here while the selection is still its own, else the voice
     /// selected elsewhere (or the first that plays the instrument selected).
@@ -184,7 +199,19 @@ impl ScoreTree {
     fn handle_hit(&mut self, cx: &mut Cx, hit: Hit) {
         let hot_at = |abs: DVec2, hots: &[(Rect, Hot)]| hots.iter().find(|(r, _)| r.contains(abs)).map(|(_, h)| h.clone());
         match hit {
-            Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
+            Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
+                let over = self.hots.iter().find(|(r, _)| r.contains(fe.abs));
+                cx.set_cursor(if matches!(over, Some((_, Hot::Level(_)))) { MouseCursor::EwResize } else { MouseCursor::Hand });
+                let hover = over.map(|(r, _)| *r);
+                if self.hover != hover {
+                    self.hover = hover;
+                    self.redraw(cx);
+                }
+            }
+            Hit::FingerHoverOut(_) => {
+                self.hover = None;
+                self.redraw(cx);
+            }
             Hit::KeyFocus(_) => synth::set_searching(self.open.is_some()),
             Hit::KeyFocusLost(_) => {
                 if self.open.is_some() {
@@ -193,20 +220,26 @@ impl ScoreTree {
                 synth::set_searching(false);
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                if let Some(hot @ Hot::Level(..)) = hot_at(fe.abs, &self.hots) {
-                    self.set_level(&hot, fe.abs.x);
-                    self.drag = Some(hot);
+                if let Some(Hot::Level(mut slider)) = hot_at(fe.abs, &self.hots) {
+                    if fe.modifiers.shift {
+                        slider.x = fe.abs.x;
+                    } else {
+                        slider.slide(fe.abs.x, false);
+                    }
+                    self.drag = Some(slider);
                     self.redraw(cx);
                 }
             }
             Hit::FingerMove(fe) => {
-                if let Some(hot) = self.drag.clone() {
-                    self.set_level(&hot, fe.abs.x);
+                if let Some(slider) = &mut self.drag {
+                    slider.slide(fe.abs.x, fe.modifiers.shift);
                     self.redraw(cx);
                 }
             }
             Hit::FingerUp(fe) => {
                 if self.drag.take().is_some() {
+                    self.hover = None;
+                    self.redraw(cx);
                     return;
                 }
                 if !(fe.is_over && fe.was_tap()) {
@@ -310,7 +343,10 @@ impl Widget for ScoreTree {
                 }
             }
         }
-        let hit = event.hits(cx, self.draw_bg.area());
+        // The unfolded parts belong to their own controls.
+        let hit = event.hits_with_test(cx, self.draw_bg.area(), |abs, rect, _| {
+            rect.contains(abs) && self.hots.iter().any(|(r, _)| r.contains(abs))
+        });
         self.handle_hit(cx, hit);
     }
 
@@ -334,18 +370,36 @@ impl Widget for ScoreTree {
         self.hots.clear();
         let row_walk = |h: f64| Walk { width: Size::fill(), height: Size::Fixed(h), ..Walk::default() };
         let head = cx.walk_turtle(row_walk(HEAD));
+        let x0 = head.pos.x;
+        let x1 = x0 + head.size.x;
+        // The mixer runs in aligned columns. The name and miniature roll
+        // share what remains, with the two actions on the instrument row.
+        let amp_w = (head.size.x * 0.16).clamp(38.0, 72.0);
+        let pan_w = (head.size.x * 0.12).clamp(30.0, 56.0);
+        let pan_x = x1 - 12.0 - pan_w;
+        let amp_x = pan_x - 12.0 - amp_w;
+        let solo_x = amp_x - 30.0;
+        let mute_x = solo_x - 24.0;
+        let vary_w = advance(&self.draw_small, cx, "Variations") + 14.0;
+        let vary_x = x1 - 10.0 - vary_w;
+        let switch_w = advance(&self.draw_small, cx, "Switch") + 26.0;
+        let switch_x = vary_x - 6.0 - switch_w;
+        let name_w = ((mute_x - x0 - 26.0) * 0.48).clamp(38.0, 100.0);
+        let cy = head.center().y;
         self.draw_small.color = color(p.secondary, 1.0);
-        self.draw_small.draw_abs(cx, head.pos + dvec2(10.0, 7.0), "VOICES");
-        let vw = makepad_widgets::badge::advance(&self.draw_small, cx, "VOICES");
-        self.draw_small.color = color(p.dim_hi, 1.0);
-        self.draw_small.draw_abs(cx, head.pos + dvec2(18.0 + vw, 7.0), &tracks.len().to_string());
+        self.draw_small.draw_abs(cx, dvec2(x0 + 10.0, cy - 5.0), &format!("VOICES   {}", tracks.len()));
+        for (x, w, label) in [(amp_x, amp_w, "LEVEL"), (pan_x, pan_w, "PAN")] {
+            let tw = advance(&self.draw_small, cx, label);
+            self.draw_small.draw_abs(cx, dvec2(x + (w - tw) * 0.5, cy - 5.0), label);
+        }
         let live = synth::live();
         let mut bring_into_view = None;
         for t in &tracks {
             // The voice row.
             let row = cx.walk_turtle(row_walk(VOICE));
-            let (x0, x1, y) = (row.pos.x, row.pos.x + row.size.x, row.pos.y);
-            let cy = y + VOICE * 0.5;
+            let y = row.pos.y;
+            let cy = row.center().y;
+            self.draw_cell.fill_round(cx, Rect { pos: row.pos + dvec2(8.0, 0.0), size: dvec2(row.size.x - 16.0, 1.0) }, color(p.separator, 1.0), 0.0);
             let open_here = unfolded.as_ref().is_some_and(|(u, _)| *u == t.name);
             let is_selected = selected.as_deref() == Some(t.name.as_str());
             if is_selected || open_here {
@@ -354,20 +408,10 @@ impl Widget for ScoreTree {
             }
             let dim = if t.mute { 0.45 } else { 1.0 };
             self.draw_bold.color = color(p.text_hi, dim);
-            let (name, _) = fit_text(&self.draw_bold, cx, &t.name, 82.0);
-            self.draw_bold.draw_abs(cx, dvec2(x0 + 10.0, y + 7.0), &name);
-            // The right end, from the edge in: pan, level, solo, mute, and
-            // "variations" before them.
-            let pan_w = 34.0;
-            let amp_w = 48.0;
-            let pan_x = x1 - 10.0 - pan_w;
-            let amp_x = pan_x - 10.0 - amp_w;
-            let solo_x = amp_x - 10.0 - 16.0;
-            let mute_x = solo_x - 4.0 - 16.0;
-            let vary_w = makepad_widgets::badge::advance(&self.draw_small, cx, "variations") + 14.0;
-            let vary_x = mute_x - 8.0 - vary_w;
-            // What it plays, one cycle, as a small roll.
-            let roll = Rect { pos: dvec2(x0 + 96.0, y + 5.0), size: dvec2((vary_x - 12.0 - x0 - 96.0).max(40.0), VOICE - 10.0) };
+            let (name, _) = fit_text(&self.draw_bold, cx, &t.name, name_w);
+            self.draw_bold.draw_abs(cx, dvec2(x0 + 10.0, cy - 6.0), &name);
+            let roll_x = x0 + 16.0 + name_w;
+            let roll = Rect { pos: dvec2(roll_x, y + 5.0), size: dvec2((mute_x - 14.0 - roll_x).max(0.0), VOICE - 10.0) };
             self.draw_cell.fill_round(cx, roll, color(p.well, 1.0), 3.0);
             let (lo, hi) = t.notes.iter().filter(|n| !n.4).fold((f32::MAX, f32::MIN), |(a, b), n| (a.min(n.1), b.max(n.1)));
             let span = if hi > lo { (hi - lo) as f64 } else { 12.0 };
@@ -380,49 +424,58 @@ impl Widget for ScoreTree {
                 let ny = if n.4 { roll.pos.y + roll.size.y * 0.5 - 1.0 } else { roll.pos.y + roll.size.y - 3.0 - ((n.1 - lo) as f64 / span) * (roll.size.y - 6.0) };
                 self.draw_cell.fill_round(cx, Rect { pos: dvec2(nx, ny), size: dvec2(nw, 2.0) }, color(p.accent, 0.4 + 0.6 * n.3.clamp(0.0, 1.0) * dim), 1.0);
             }
-            self.hots.push((Rect { pos: row.pos, size: dvec2(roll.pos.x + roll.size.x - x0, VOICE) }, Hot::Voice(t.name.clone())));
-            // Its meter, a slim bar beside the roll.
+            self.hots.push((Rect { pos: row.pos, size: dvec2(mute_x - 3.0 - x0, VOICE) }, Hot::Voice(t.name.clone())));
+            // A slim, logarithmic peak meter beside the roll.
             let level = live.as_ref().and_then(|l| l.level(&t.name)).map_or(0.0, |(peak, _)| peak);
-            let mh = crate::dsp::Ballistics::height(level) as f64 * (VOICE - 10.0);
+            let mh = crate::dsp::Ballistics::height(level) as f64 * roll.size.y;
+            let meter = Rect { pos: dvec2(mute_x - 10.0, roll.pos.y), size: dvec2(4.0, roll.size.y) };
+            self.draw_cell.fill_round(cx, meter, color(p.well, 1.0), 1.5);
             if mh > 0.5 {
-                self.draw_cell.fill_round(cx, Rect { pos: dvec2(roll.pos.x + roll.size.x + 4.0, y + VOICE - 5.0 - mh), size: dvec2(3.0, mh) }, color(p.live, 0.85), 1.5);
+                let ink = if level >= 1.0 { p.hot } else if level >= 0.5 { p.amber } else { p.teal };
+                self.draw_cell.fill_round(cx, Rect { pos: meter.pos + dvec2(0.0, meter.size.y - mh), size: dvec2(4.0, mh) }, color(ink, 1.0), 1.5);
             }
-            // Its melody variants: a quiet chip, lit while open.
-            let varying = unfolded.as_ref().is_some_and(|(u, vars)| *u == t.name && *vars);
-            let r = Rect { pos: dvec2(vary_x, cy - 9.0), size: dvec2(vary_w, 18.0) };
-            if varying {
-                self.draw_cell.edged_round(cx, r, color(p.accent_wash, 1.0), color(p.accent, 1.0), 1.0, R_CONTROL);
-            } else {
-                self.draw_cell.edged_round(cx, r, color(0, 0.0), color(p.line_soft, 1.0), 1.0, R_CONTROL);
-            }
-            self.draw_small.color = color(if varying { p.text_hi } else { p.muted }, 1.0);
-            self.draw_small.draw_abs(cx, dvec2(r.pos.x + 7.0, cy - 5.0), "variations");
-            self.hots.push((r, Hot::Vary(t.name.clone())));
-            // Mute and solo: quiet rings until they are on.
             for (label, on, hot, x, lit) in [("M", t.mute, Hot::Mute(t.name.clone(), t.mute), mute_x, p.amber), ("S", t.solo, Hot::Solo(t.name.clone(), t.solo), solo_x, p.accent)] {
-                let r = Rect { pos: dvec2(x, cy - 8.0), size: dvec2(16.0, 16.0) };
+                let r = Rect { pos: dvec2(x, cy - 10.0), size: dvec2(20.0, 20.0) };
+                let hit = r.add_margin(dvec2(2.0, 3.0));
                 if on {
-                    self.draw_cell.fill_round(cx, r, color(lit, 1.0), 8.0);
+                    self.draw_cell.fill_round(cx, r, color(lit, 1.0), R_CONTROL);
                 } else {
-                    self.draw_cell.edged_round(cx, r, color(0, 0.0), color(p.line_soft, 1.0), 1.0, 8.0);
+                    let fill = if self.hover == Some(hit) { p.control_hover } else { p.raised };
+                    self.draw_cell.edged_round(cx, r, color(fill, 1.0), color(p.line, 1.0), 1.0, R_CONTROL);
                 }
-                self.draw_small.color = color(if on { p.on_accent } else { p.dim_hi }, 1.0);
-                let lw = makepad_widgets::badge::advance(&self.draw_small, cx, label);
-                self.draw_small.draw_abs(cx, dvec2(x + (16.0 - lw) * 0.5, cy - 5.0), label);
-                self.hots.push((Rect { pos: r.pos - dvec2(2.0, 4.0), size: r.size + dvec2(4.0, 8.0) }, hot));
+                self.draw_small.color = color(if on { p.on_accent } else { p.label }, 1.0);
+                let lw = advance(&self.draw_small, cx, label);
+                self.draw_small.draw_abs(cx, dvec2(r.center().x - lw * 0.5, cy - 5.0), label);
+                self.hots.push((hit, hot));
             }
-            // Level and pan: slim tracks with a small round thumb.
-            for (field, x, w, lo, hi, v) in [("amp", amp_x, amp_w, 0.0, 1.5, t.amp), ("pan", pan_x, pan_w, -1.0, 1.0, t.pan)] {
-                let track = Rect { pos: dvec2(x, cy - 1.5), size: dvec2(w, 3.0) };
-                self.draw_cell.fill_round(cx, track, color(p.track, 1.0), 1.5);
-                let tpos = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-                if field == "amp" {
-                    self.draw_cell.fill_round(cx, Rect { pos: track.pos, size: dvec2(w * tpos, 3.0) }, color(p.accent, 0.85 * dim as f32), 1.5);
-                } else {
-                    self.draw_cell.fill_round(cx, Rect { pos: dvec2(x + w * 0.5 - 0.5, cy - 4.0), size: dvec2(1.0, 8.0) }, color(p.muted, 0.6), 0.5);
+            for (field, x, w, lo, hi, v) in [("amp", amp_x, amp_w, 0.0, 2.0, t.amp), ("pan", pan_x, pan_w, -1.0, 1.0, t.pan)] {
+                let hit = Rect { pos: dvec2(x - 4.0, y + 2.0), size: dvec2(w + 8.0, VOICE - 4.0) };
+                let dragging = self.drag.as_ref().filter(|drag| drag.voice == t.name && drag.field == field);
+                let hot = dragging.is_some() || (self.drag.is_none() && self.hover == Some(hit));
+                let value = dragging.map_or(v, |drag| drag.value);
+                let track = Rect { pos: dvec2(x, cy - 2.0), size: dvec2(w, 4.0) };
+                self.draw_cell.fill_round(cx, track, color(p.track, 1.0), 2.0);
+                let thumb = x + w * ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
+                let start = if field == "pan" { track.center().x } else { x };
+                self.draw_cell.fill_round(cx, Rect { pos: dvec2(start.min(thumb), cy - 2.0), size: dvec2((thumb - start).abs(), 4.0) }, color(p.accent, dim), 2.0);
+                self.draw_cell.fill_round(cx, Rect { pos: dvec2(track.center().x - 0.5, cy - 5.0), size: dvec2(1.0, 10.0) }, color(p.secondary, 0.8), 0.5);
+                let radius = if hot { 6.0 } else { 5.0 };
+                self.draw_cell.edged_round(cx, Rect { pos: dvec2(thumb - radius, cy - radius), size: dvec2(2.0 * radius, 2.0 * radius) }, color(if hot { p.accent_soft } else { p.text_bright }, 1.0), color(p.row, 1.0), 1.0, radius as f32);
+                if hot {
+                    let text = if field == "amp" {
+                        format!("{:.0}%", value * 100.0)
+                    } else if value.abs() < 0.005 {
+                        "C".to_string()
+                    } else {
+                        format!("{}{:.0}", if value < 0.0 { "L" } else { "R" }, value.abs() * 100.0)
+                    };
+                    let tw = advance(&self.draw_small, cx, &text);
+                    let readout = Rect { pos: dvec2(mute_x - 14.0 - roll.size.x.max(tw + 8.0), roll.pos.y), size: dvec2(roll.size.x.max(tw + 8.0), roll.size.y) };
+                    self.draw_cell.fill_round(cx, readout, color(p.well, 1.0), 3.0);
+                    self.draw_small.color = color(p.accent_soft, 1.0);
+                    self.draw_small.draw_abs(cx, dvec2(readout.center().x - tw * 0.5, cy - 5.0), &text);
                 }
-                self.draw_cell.edged_round(cx, Rect { pos: dvec2(x + w * tpos - 4.0, cy - 4.0), size: dvec2(8.0, 8.0) }, color(p.text_bright, 1.0), color(p.row, 1.0), 1.0, 4.0);
-                self.hots.push((Rect { pos: dvec2(x, y + 2.0), size: dvec2(w, VOICE - 4.0) }, Hot::Level(t.name.clone(), field, x, x + w, lo, hi)));
+                self.hots.push((hit, Hot::Level(Slider { voice: t.name.clone(), field, x: thumb, width: w, min: lo, max: hi, value })));
             }
             if open_here && self.shown != unfolded {
                 bring_into_view = Some(row);
@@ -440,33 +493,41 @@ impl Widget for ScoreTree {
             self.draw_cell.fill_round(cx, Rect { pos: dvec2(x0 + 16.0, y - 3.0), size: dvec2(1.0, cy - y + 3.0) }, color(p.line_soft, 1.0), 0.5);
             self.draw_cell.fill_round(cx, Rect { pos: dvec2(x0 + 16.0, cy), size: dvec2(8.0, 1.0) }, color(p.line_soft, 1.0), 0.5);
             let picking = self.open.as_ref().is_some_and(|(v, i)| *v == t.name && *i == inst);
-            let switch_w = makepad_widgets::badge::advance(&self.draw_small, cx, if picking { "close" } else { "switch" }) + 28.0;
-            let room = (x1 - 10.0 - switch_w - 8.0 - (x0 + 30.0)).max(20.0);
+            let room = (if inst.is_empty() { vary_x } else { switch_x }) - x0 - 36.0;
             if inst.is_empty() {
                 self.draw_small.color = color(p.muted, dim);
-                self.draw_small.draw_abs(cx, dvec2(x0 + 30.0, cy - 5.0), "plays no instrument");
+                let (empty, _) = fit_text(&self.draw_small, cx, "No instrument", room);
+                self.draw_small.draw_abs(cx, dvec2(x0 + 30.0, cy - 5.0), &empty);
             } else {
                 self.draw_text.color = color(p.text, dim);
                 let (name, _) = fit_text(&self.draw_text, cx, &inst, room);
                 self.draw_text.draw_abs(cx, dvec2(x0 + 30.0, cy - 6.0), &name);
-                let nw = makepad_widgets::badge::advance(&self.draw_text, cx, &name);
+                let nw = advance(&self.draw_text, cx, &name);
                 let what = instrument_words(&inst, &t.inst_label);
                 if !what.is_empty() && room - nw > 30.0 {
                     let (what, _) = fit_text(&self.draw_small, cx, &what, room - nw - 10.0);
-                    self.draw_small.color = color(p.dim_hi, dim);
+                    self.draw_small.color = color(p.muted, dim);
                     self.draw_small.draw_abs(cx, dvec2(x0 + 30.0 + nw + 8.0, cy - 5.0), &what);
                 }
             }
             if !inst.is_empty() {
-                self.hots.push((Rect { pos: dvec2(x0 + 26.0, y), size: dvec2((x1 - switch_w - 18.0 - x0 - 26.0).max(10.0), INST) }, Hot::Instrument(t.name.clone(), inst.clone())));
-                let label = if picking { "close" } else { "switch" };
-                let r = Rect { pos: dvec2(x1 - 10.0 - switch_w, cy - 9.0), size: dvec2(switch_w, 18.0) };
-                self.draw_cell.fill_round(cx, r, color(if picking { p.accent_wash } else { p.raised }, 1.0), R_CONTROL);
-                self.draw_small.color = color(if picking { p.text_hi } else { p.label }, 1.0);
+                self.hots.push((Rect { pos: dvec2(x0 + 26.0, y), size: dvec2(room + 8.0, INST) }, Hot::Instrument(t.name.clone(), inst.clone())));
+                let label = if picking { "Close" } else { "Switch" };
+                let r = Rect { pos: dvec2(switch_x, cy - 10.0), size: dvec2(switch_w, 20.0) };
+                let face = p.pick(picking, self.hover == Some(r), p.raised);
+                self.draw_cell.edged_round(cx, r, color(face.fill, 1.0), color(face.edge, 1.0), 1.0, R_CONTROL);
+                self.draw_small.color = color(face.ink, 1.0);
                 self.draw_small.draw_abs(cx, dvec2(r.pos.x + 8.0, cy - 5.0), label);
                 self.draw_cell.chevron(cx, Rect { pos: dvec2(r.pos.x + r.size.x - 17.0, cy - 6.0), size: dvec2(12.0, 12.0) }, color(if picking { p.text_hi } else { p.muted }, 1.0), picking);
                 self.hots.push((r, Hot::Switch(t.name.clone(), inst.clone())));
             }
+            let varying = unfolded.as_ref().is_some_and(|(u, vars)| *u == t.name && *vars);
+            let r = Rect { pos: dvec2(vary_x, cy - 10.0), size: dvec2(vary_w, 20.0) };
+            let face = p.pick(varying, self.hover == Some(r), p.raised);
+            self.draw_cell.edged_round(cx, r, color(face.fill, 1.0), color(face.edge, 1.0), 1.0, R_CONTROL);
+            self.draw_small.color = color(face.ink, 1.0);
+            self.draw_small.draw_abs(cx, dvec2(r.pos.x + 7.0, cy - 5.0), "Variations");
+            self.hots.push((r, Hot::Vary(t.name.clone())));
             if !open_here {
                 continue;
             }
@@ -483,8 +544,9 @@ impl Widget for ScoreTree {
             if self.draw_inline(cx, scope, t, variations) == 0 && !picking {
                 let line = cx.walk_turtle(row_walk(18.0));
                 self.draw_small.color = color(p.muted, 1.0);
-                let words = if inst.is_empty() { format!("{} plays no instrument", t.name) } else { format!("no controls written for {inst} yet: switch it here, or Remake the panel") };
-                self.draw_small.draw_abs(cx, line.pos + dvec2(16.0, 4.0), &words);
+                let words = if inst.is_empty() { "No instrument assigned" } else { "Generate a panel to add controls" };
+                let (words, _) = fit_text(&self.draw_small, cx, words, line.size.x - 12.0);
+                self.draw_small.draw_abs(cx, line.pos + dvec2(6.0, 4.0), &words);
             }
             let part = cx.end_turtle();
             self.draw_cell.fill_round(cx, Rect { pos: dvec2(part.pos.x + 12.0, part.pos.y + 2.0), size: dvec2(2.0, (part.size.y - 10.0).max(0.0)) }, color(p.accent, 0.5), 1.0);
@@ -503,5 +565,23 @@ impl Widget for ScoreTree {
             self.next_frame = cx.new_next_frame();
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_fine_drag_is_relative_to_the_last_position() {
+        let mut slider = Slider { voice: "part".into(), field: "pan", x: 50.0, width: 100.0, min: -1.0, max: 1.0, value: 0.0 };
+        slider.slide(75.0, false);
+        assert_eq!(slider.value, 0.5);
+        slider.slide(65.0, true);
+        assert!((slider.value - 0.48).abs() < 1e-8);
+        slider.slide(65.0, false);
+        assert!((slider.value - 0.48).abs() < 1e-8);
+        slider.slide(-10.0, false);
+        assert_eq!(slider.value, -1.0);
     }
 }

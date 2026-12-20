@@ -48,7 +48,7 @@ fn render_document(source: &str, doc: &makepad_score_live::model::AuthoredDoc, t
     }
     let song = render_song_checked(&source, &RenderOpts::default(), false, control)?;
     let measured = loudness::measure(&song.mix.left, &song.mix.right, song.mix.rate as f64);
-    let card = card::score(&song, &card::Opts { target_lufs: target_lufs as f32 });
+    let card = card::score(&song, &card::Opts { target_lufs: target_lufs as f32, ..card::Opts::default() });
     Ok(Rendered { source, song, card, lufs: measured.lufs, true_peak: measured.true_peak })
 }
 

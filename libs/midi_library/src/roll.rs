@@ -771,17 +771,16 @@ fn transcribe(loaded: makepad_score_live::model::EvaluatedDocument) -> Arrangeme
         let inst = l.play.as_deref().and_then(|p| doc.inst(p));
         let mut notes: Vec<Note> = Vec::new();
         let mut drums = matches!(inst.map(|i| &i.kind), Some(InstKind::Drums { .. })) || matches!(inst.map(|i| &i.kind), Some(InstKind::Native { native, bank: 128, .. }) if native == "soundfont") || matches!(inst.map(|i| &i.kind), Some(InstKind::Native { native, .. }) if native == "drums");
-        // A loop's amp scales its notes' velocities; the part's own are
-        // before it.
-        let amp = if l.amp > 1e-6 { l.amp } else { 1.0 };
+        // A loop's amp and pan live on its audio-graph node; events carry the
+        // raw note velocity and note pan directly.
         for e in events.iter().filter(|e| e.loop_key == key && e.beat < beats) {
             match e.kind {
-                makepad_score_player::EventKind::Note => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: (e.vel / amp).clamp(0.0, 1.0) as f64, fx: note_fx(&e.opts, e.pan - l.pan) }),
+                makepad_score_player::EventKind::Note => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: e.vel.clamp(0.0, 1.0) as f64, fx: note_fx(&e.opts, e.pan) }),
                 makepad_score_player::EventKind::Hit(_, gm) => {
                     drums = true;
-                    notes.push(Note { beat: e.beat, key: gm as f32, dur: 0.25, vel: (e.vel / amp).clamp(0.0, 1.0) as f64, fx: None });
+                    notes.push(Note { beat: e.beat, key: gm as f32, dur: 0.25, vel: e.vel.clamp(0.0, 1.0) as f64, fx: None });
                 }
-                makepad_score_player::EventKind::Sung(..) => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: (e.vel / amp).clamp(0.0, 1.0) as f64, fx: None }),
+                makepad_score_player::EventKind::Sung(..) => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: e.vel.clamp(0.0, 1.0) as f64, fx: None }),
                 _ => {}
             }
         }

@@ -1,8 +1,8 @@
 //! Nothing on the audio thread allocates: every Morph preset, every effect in Morph's rack and
 //! every filter type, and Tandem's oscillators, filters, shapers and effects, each played from a
 //! fresh engine; and a Morph patch change and a Tandem program change made mid-play, each made
-//! ready off the audio thread; the synth bus applies commands, renders and reaps with no
-//! allocation and no free. One test in a binary of its own: the tables a process builds once
+//! ready off the audio thread; the synth bus applies commands (a room's slap-back and a voice's
+//! wall reflections among them), renders and reaps with no allocation and no free. One test in a binary of its own: the tables a process builds once
 //! are built by nothing else here first, so a part that builds one on its render path is caught
 //! however the tests run.
 
@@ -14,8 +14,8 @@ use makepad_audio_synth::kit::filter::TYPES;
 use makepad_audio_synth::kit::fx::KINDS;
 use makepad_audio_synth::morph::{Morph, MorphInstall, MorphPatch, PRESETS};
 use makepad_audio_synth::recipe::{builtin, Recipe};
-use makepad_audio_synth::reverb::RoomPreset;
-use makepad_audio_synth::spatial::Listener3;
+use makepad_audio_synth::reverb::{RoomPreset, SlapbackParams};
+use makepad_audio_synth::spatial::{EarlyTaps, Listener3};
 use makepad_audio_synth::tandem::program::Program;
 use makepad_audio_synth::tandem::{Patch, Tandem, TandemInstall};
 use makepad_audio_synth::vehicle::{loop_set, EngineLoop, TyreInput};
@@ -226,11 +226,14 @@ fn the_audio_thread_never_allocates() {
     let batch_a = [
         Command::Listener(Listener3 { pos: [1.0, 0.0, 2.0], ..Listener3::default() }),
         Command::Room(RoomPreset::Room.params()),
+        Command::Slapback(SlapbackParams { delay_ms: 22.0, gain: 0.3, damp_hz: 6500.0 }),
         Command::Master(0.8),
         Command::GroupGain { group: Group::Music, gain: 0.5 },
         Command::Duck(0.2),
         Command::PlayRecipe { id: 1, recipe, pitch: 1.0, gain: 0.6, emitter: Emitter::FLAT, priority: Priority::Normal, key: 0 },
         Command::MoveVoice { id: 1, pos: [2.0, 0.0, -3.0], vel: [0.0; 3] },
+        Command::PlayRecipe { id: 5, recipe, pitch: 1.0, gain: 0.6, emitter: Emitter::at([1.0, 0.0, -4.0], 40.0), priority: Priority::High, key: 0 },
+        Command::VoiceEarlyTaps { id: 5, taps: EarlyTaps { taps: [(90, 0.3, 0.1), (200, 0.1, 0.3), (410, 0.2, 0.2), (800, 0.1, 0.05)], damp_hz: 9000.0 } },
         Command::Tone { id: 2, freq: 220.0, wave: Some(Wave::Sine), gain: 0.2 },
         Command::ToneSet { id: 2, freq: Some(330.0), gain: Some(0.3) },
         Command::Vehicle {

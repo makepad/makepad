@@ -1,5 +1,6 @@
-// Seeds: a generative piece. Every loop draws from rings with the seeded
-// random: change `seed` for another piece, keep it for the same one.
+// Seeds: a generative piece. The harmony turns through four chords while the
+// kick, rim, hats and melody are drawn with the seeded random: change `seed`
+// for another piece, keep it for the same one.
 use mod.score.*
 
 let clock = Clock{bpm: 96 sig: [4 4] seed: 2024}
@@ -9,12 +10,21 @@ let pluck = Synth{preset: @pluck}
 let kit = Drums{kit: @lofi}
 let low = Synth{preset: @fm_bass}
 
-/// A Euclidean kick and a shuffled rim, new each cycle but from the seed.
-let beat = Loop{play: kit beats: 4 amp: 0.7
+/// A Euclidean kick.
+let thump = Loop{play: kit beats: 4 amp: 0.7
     code: fn(i) {
         let kick = euclid(3, 8, 0)
         for s in 0..8 {
             if kick[s] { hit(@kick) }
+            sleep(0.5)
+        }
+    }
+}
+
+/// A shuffled rim and hats, new each cycle but from the seed.
+let beat = Loop{play: kit beats: 4 amp: 0.7
+    code: fn(i) {
+        for s in 0..8 {
             if one_in(3) { hit(@rim, {amp: 0.35 pan: rand(-0.5, 0.5)}) }
             if s % 2 == 1 { hit(@hat, {amp: rand(0.2, 0.45)}) }
             sleep(0.5)
@@ -24,10 +34,10 @@ let beat = Loop{play: kit beats: 4 amp: 0.7
 
 let pads = Loop{play: keys beats: 8 amp: 0.4
     code: fn(i) {
-        let scale_notes = scale(@d3, @dorian, 2)
+        // D dorian, voice-led: Dm7 G7, then Fmaj7 Em7.
+        let voicings = if i % 2 == 0 { [[@a3 @c4 @d4 @f4] [@g3 @b3 @d4 @f4]] } else { [[@f3 @a3 @c4 @e4] [@g3 @b3 @d4 @e4]] }
         for c in 0..2 {
-            let root = choose([0 2 3 4])
-            play([scale_notes[root] scale_notes[root + 2] scale_notes[root + 4] scale_notes[root + 6]], {dur: 3.8})
+            play(voicings[c], {dur: 3.8})
             sleep(4)
         }
     }
@@ -45,14 +55,18 @@ let melody = Loop{play: pluck beats: 4 amp: 0.35 pan: 0.25
 
 let bass = Loop{play: low beats: 8 amp: 0.5
     code: fn(i) {
-        for note in shuffle([@d2 @f2 @a1 @c2]) {
-            play(note, {dur: 1.6})
+        // The chord's root, then its fifth or octave as the seed has it.
+        let roots = if i % 2 == 0 { [@d2 @g1] } else { [@f1 @e1] }
+        for n in 0..4 {
+            let root = roots[if n < 2 { 0 } else { 1 }]
+            play(note(root) + if n % 2 == 0 { 0 } else { choose([7 12]) }, {dur: 1.6})
             sleep(2)
         }
     }
 }
 
+let pump = Duck{in: [pads bass] key: thump depth: 4 release: 0.2}
 let echo = Delay{in: [melody] time: 0.75 feedback: 0.5 mix: 0.3 spread: 1}
-let hall = Reverb{in: [pads echo] room: 0.7 mix: 0.3}
+let hall = Reverb{in: [pump echo] room: 0.7 mix: 0.3}
 
-Score{label: "Seeds" clock keys pluck kit low beat pads melody bass echo hall}
+Score{label: "Seeds" clock keys pluck kit low thump beat pads melody bass pump echo hall master: 2.0 ceiling: -1}

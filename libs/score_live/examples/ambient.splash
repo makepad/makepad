@@ -9,13 +9,13 @@ let glass = Synth{preset: @glass_pad}
 let bell = Synth{preset: @bell}
 let sub = Synth{preset: @sub}
 
-/// Four chords, a bar each twice over: Am9, Fmaj7, Cadd9, G6 (G, B, D, E).
+/// Am9, Fmaj7, Cadd9, G6, two bars each, voiced so the top line barely moves
+/// and nothing sits close below C3.
 let chords = Loop{play: pad beats: 32 amp: 0.45
     code: fn(i) {
-        let roots = [@a2 @f2 @c3 @g2]
-        let kinds = [@m9 @maj7 @add9 @maj6]
+        let voicings = [[@a2 @g3 @b3 @e4] [@f2 @a3 @c4 @e4] [@c3 @g3 @d4 @e4] [@g2 @b3 @d4 @e4]]
         for c in 0..4 {
-            play(chord(roots[c], kinds[c]), {dur: 7.6})
+            play(voicings[c], {dur: 7.6})
             sleep(8)
         }
     }
@@ -27,7 +27,7 @@ let motif = Loop{play: bell beats: 16 amp: 0.32 pan: 0.3
         let notes = [@e5 @c5 @a4 @g4 @e5 @d5 @c5 @a4]
         for n in 0..8 {
             if one_in(5) == false { play(tick(notes), {dur: 1.5}) }
-            sleep(choose([1.5 2 2.5]))
+            sleep(at([1.5 2.5 2 2], n))
         }
     }
 }
@@ -40,10 +40,13 @@ let shimmer = Loop{play: glass beats: 16 amp: 0.22 pan: -0.3
     }
 }
 
-let drone = Loop{play: sub beats: 16 amp: 0.4
+/// Follows the chord roots.
+let drone = Loop{play: sub beats: 32 amp: 0.4
     code: fn(i) {
-        play(@a1, {dur: 15.5})
-        sleep(16)
+        for root in [@a1 @f1 @c2 @g1] {
+            play(root, {dur: 7.8})
+            sleep(8)
+        }
     }
 }
 
@@ -53,6 +56,6 @@ let hall = Reverb{in: [lift echo] room: 0.92 mix: 0.5 damp: 5000}
 
 let rise = Section{bars: 8 loops: [chords drone]}
 let bloom = Section{bars: 16 loops: [chords drone motif shimmer]}
-let fade = Section{bars: 8 loops: [chords shimmer]}
+let fade = Section{bars: 8 loops: [chords shimmer drone] next: @stop}
 
-Score{label: "Tidal Glass" clock pad glass bell sub chords motif shimmer drone lift echo hall rise bloom fade arrange: [rise bloom fade]}
+Score{label: "Tidal Glass" clock pad glass bell sub chords motif shimmer drone lift echo hall rise bloom fade arrange: [rise bloom fade] master: 1.25 ceiling: -1}

@@ -51,7 +51,10 @@ fn main() {
     for stem in &song.stems {
         std::fs::write(out.join("stems").join(format!("{}.wav", stem.role.name())), render::wav(song.mix.rate, &stem.left, &stem.right)).expect("write stem");
     }
-    let opts = card::Opts { target_lufs: flag("--lufs").and_then(|v| v.parse().ok()).unwrap_or(-10.0) };
+    let mut opts = card::Opts::default();
+    if let Some(lufs) = flag("--lufs").and_then(|v| v.parse().ok()) {
+        opts.target_lufs = lufs;
+    }
     let card = card::score(&song, &opts);
     std::fs::write(out.join(format!("{name}.card.tsv")), card.to_tsv()).expect("write card");
     print!("{}", card.report());

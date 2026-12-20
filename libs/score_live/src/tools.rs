@@ -13,7 +13,7 @@
 use crate::listen::{self, Heard, Level};
 use crate::model::{load_controlled, Diag, Loaded, LoadError};
 use crate::palette::Features;
-use crate::NoSamples;
+use crate::{theory, NoSamples};
 use makepad_strict_json::{self as json, Value};
 
 pub use makepad_score_tools::{find, ScoreToolDef, CHECK, GUIDE, INSTRUMENT_SEARCH, LISTEN, MORPH_PARAMS, PRESET_SEARCH, TOOLS};
@@ -410,15 +410,29 @@ pub fn heard_json(heard: &Heard) -> Value {
         ("bars", Value::Int(heard.bars as i64)),
         ("latency_frames", Value::Int(heard.latency as i64)),
         ("bpm", num(heard.bpm)),
-        ("master", level(&heard.master)),
+        ("master", {
+            let mut master = level(&heard.master);
+            if let Value::Obj(fields) = &mut master {
+                fields.push(("width_db".into(), num(heard.width_db as f64)));
+            }
+            master
+        }),
         ("nodes", Value::Obj(heard.nodes.iter().map(|(n, l)| (n.clone(), level(l))).collect())),
         ("bands_db", Value::Obj(heard.bands.iter().map(|(hz, db)| (format!("{hz}"), num(*db as f64))).collect())),
         ("balance", texts(&heard.balance)),
         ("onsets_per_bar", texts(&heard.onsets)),
         ("notes", Value::Obj(heard.notes.iter().map(|(loop_name, notes)| {
-            (loop_name.clone(), json::s(notes.iter().take(64).map(|(beat, name, vel)| format!("{}:{name}@{vel}", makepad_edit_values::number::fmt_num(*beat, 2))).collect::<Vec<_>>().join(" ")))
+            (loop_name.clone(), json::s(notes.iter().take(NOTES_SHOWN).map(|(beat, name, vel)| format!("{}:{name}@{vel}", makepad_edit_values::number::fmt_num(*beat, 2))).collect::<Vec<_>>().join(" ")))
         }).collect())),
-        ("per_bar", Value::Arr(heard.per_bar.iter().map(|(rms, bright)| json::obj(vec![("rms_db", num(*rms as f64)), ("bright_hz", num(*bright as f64))])).collect())),
+        ("per_bar", Value::Arr(heard.per_bar.iter().zip(&heard.per_bar_width).map(|((rms, bright), width)| json::obj(vec![("rms_db", num(*rms as f64)), ("bright_hz", num(*bright as f64)), ("width_db", num(*width as f64))])).collect())),
+        ("loop_mix", Value::Obj(heard.loop_mix.iter().map(|l| {
+            let mut fields = vec![("vs_master_db", num(l.vs_master_db as f64))];
+            if let Some(kick) = l.vs_kick_db {
+                fields.push(("vs_kick_db", num(kick as f64)));
+            }
+            (l.name.clone(), json::obj(fields))
+        }).collect())),
+        ("limiting", json::obj(vec![("max_over_ceiling_db", num(heard.limit_db as f64)), ("share_over_3db", num(heard.limit_share as f64))])),
         ("warnings", texts(&heard.warnings)),
         ("plan_notes", texts(&heard.plan_notes)),
     ];
@@ -430,8 +444,41 @@ pub fn heard_json(heard: &Heard) -> Value {
             (node.clone(), Value::Obj(ranges))
         }).collect())));
     }
+    // Did the tone move across the window (a filter sweep, a build)?
+    let bright = || heard.per_bar.iter().map(|(_, b)| *b).filter(|b| *b > 0.0);
+    if let (Some(first), Some(last)) = (bright().next(), bright().last()) {
+        fields.push(("bright_move_hz", json::obj(vec![
+            ("first", num(first as f64)), ("last", num(last as f64)), ("delta", num((last - first) as f64)),
+            ("min", num(bright().fold(f32::MAX, f32::min) as f64)), ("max", num(bright().fold(0.0, f32::max) as f64)),
+        ])));
+    }
+    if !heard.clashes.is_empty() {
+        let bar = heard.beats_per_bar;
+        fields.push(("clashes", json::obj(vec![
+            ("total", Value::Int(heard.clashes.len() as i64)),
+            ("truncated", Value::Bool(heard.clashes.len() > CLASHES_SHOWN)),
+            ("events", Value::Arr(heard.clashes.iter().take(CLASHES_SHOWN).map(|c| json::obj(vec![
+                ("bar", Value::Int((c.beat / bar).floor() as i64)),
+                ("beat", num(c.beat.rem_euclid(bar))),
+                ("loops", json::s(format!("{} / {}", c.loop_a, c.loop_b))),
+                ("notes", json::s(format!("{} / {}", theory::note_name(c.note_a), theory::note_name(c.note_b)))),
+            ])).collect())),
+        ])));
+    }
+    let cut: Vec<(String, Value)> = heard.notes.iter().filter(|(_, notes)| notes.len() > NOTES_SHOWN)
+        .map(|(name, notes)| (name.clone(), json::obj(vec![("shown", Value::Int(NOTES_SHOWN as i64)), ("total", Value::Int(notes.len() as i64))])))
+        .collect();
+    fields.push(("truncated", Value::Bool(!cut.is_empty())));
+    if !cut.is_empty() {
+        fields.push(("notes_truncated", Value::Obj(cut)));
+    }
     json::obj(fields)
 }
+
+/// Notes per loop and clashes `heard_json` writes out; it says when there
+/// were more.
+const NOTES_SHOWN: usize = 64;
+const CLASHES_SHOWN: usize = 32;
 
 #[cfg(test)]
 mod tests {

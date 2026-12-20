@@ -44,6 +44,18 @@ pub fn asym_clip(x: f32, bias: f32) -> f32 {
     soft_clip(x + bias) - soft_clip(bias)
 }
 
+/// One phase of a Hann-windowed sinc interpolator, newest sample first.
+/// At phase zero the delay is TAPS / 2 frames. Build at setup time.
+pub fn sinc_phase<const TAPS: usize>(phase: f32) -> [f32; TAPS] {
+    let radius = (TAPS / 2) as f64;
+    std::array::from_fn(|k| {
+        let t = k as f64 - radius + phase as f64;
+        if t == 0.0 { return 1.0; }
+        let a = std::f64::consts::PI * t;
+        (a.sin() / a * 0.5 * (1.0 + (a / radius).cos())) as f32
+    })
+}
+
 /// Linear interpolation.
 #[inline]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {

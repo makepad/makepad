@@ -710,12 +710,13 @@ impl Worker {
             fresh.set_param(&name, value);
         }
         let bar = fresh.doc.beats_per_bar();
-        let at = (beat / bar).ceil() * bar;
+        let seek_song = self.seek_stopped.take();
+        let at = if seek_song.is_some() { beat } else { (beat / bar).ceil() * bar };
         for state in &mut fresh.loops {
             state.next = at;
         }
         fresh.set_loop(self.loop_range);
-        if let Some(song) = self.seek_stopped.take() {
+        if let Some(song) = seek_song {
             fresh.seek(song, at, 0.0);
         }
         self.composer = Some(fresh);
@@ -866,12 +867,58 @@ impl Worker {
                 }
             }
             Cmd::Seek { beat, quant } => {
-                let playing = self.config.clock.now().is_some_and(|(.., playing)| playing);
-                match &mut self.composer {
-                    Some(composer) if playing && self.last_beat.is_some() => {
-                        composer.seek(beat, now, quant);
+                let clock = self.config.clock.now();
+                let playing = clock.is_some_and(|(.., playing)| playing);
+                if playing && self.last_beat.is_some() && quant == 0.0 {
+                    let (live_beat, bpm) = clock.map_or((0.0, 120.0), |(b, bpm, _)| (b, bpm));
+                    let until = live_beat + self.config.lookahead * bpm / 60.0;
+                    // Flush stale queued events and clicklessly release active voices
+                    // ahead of the newly composed position on the SPSC event rings.
+                    for (&loop_key, feed) in &self.feeds {
+                        let cut = makepad_score_player::Event {
+                            beat: live_beat,
+                            loop_key,
+                            kind: makepad_score_player::EventKind::Cut,
+                            note: 0.0,
+                            vel: 0.0,
+                            pan: 0.0,
+                            dur: 0.0,
+                            opts: Default::default(),
+                        };
+                        if !feed.send(cut) {
+                            self.dropped += 1;
+                        }
                     }
-                    _ => self.seek_stopped = Some(beat),
+                    let mut events = Vec::new();
+                    if let Some(composer) = &mut self.composer {
+                        composer.jump_now(live_beat, beat, until, &mut events);
+                        for change in composer.tempo_out.drain(..) {
+                            if let Some(tempo) = self.tempo.as_ref() {
+                                tempo.send(change);
+                            }
+                        }
+                        for (fx, event) in composer.automation_out.drain(..) {
+                            makepad_audio_engine::feed::automation_feed(&format!("{}/{fx}", self.config.instance)).send(event);
+                        }
+                    }
+                    for event in events {
+                        match self.feeds.get(&event.loop_key) {
+                            Some(feed) if feed.send(event) => {}
+                            _ => self.dropped += 1,
+                        }
+                    }
+                    self.last_beat = Some(live_beat);
+                    self.publish();
+                } else {
+                    match &mut self.composer {
+                        Some(composer) if playing && self.last_beat.is_some() => {
+                            composer.seek(beat, now, quant);
+                        }
+                        _ => {
+                            self.seek_stopped = Some(beat);
+                            self.publish();
+                        }
+                    }
                 }
             }
             Cmd::Loop(range) => {
@@ -948,7 +995,7 @@ impl Worker {
         status.label = composer.doc.label.clone();
         status.sig = composer.doc.clock.sig;
         status.section = composer.section_at(status.beat);
-        status.song_beat = if status.playing { composer.song_beat(status.beat) } else { self.seek_stopped };
+        status.song_beat = if status.playing { composer.song_beat(status.beat) } else { self.seek_stopped.or_else(|| composer.song_beat(status.beat)) };
         status.looping = composer.loop_range;
         status.params = composer.params.clone();
         status.loops = composer.loops.iter().map(|s| LoopView {

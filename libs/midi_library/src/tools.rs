@@ -359,7 +359,7 @@ mod tests {
         assert!(super::call_library("score_text", &args).is_err(), "library-only dispatch cannot evaluate a score");
         let out = super::score_text_controlled(&args, Some(src), None, &PrepareControl::default()).unwrap();
         let text = out.get("text").and_then(makepad_strict_json::Value::as_str).unwrap();
-        assert!(text.contains("K X... X... X... X...") && text.contains("A1! ~ . . C2! ~ .") && text.contains("2 = 1"), "{text}");
+        assert!(text.contains("K x... x... x... x...") && text.contains("A1! ~ . . C2! ~ .") && text.contains("2 = 1"), "{text}");
         let mut revision = makepad_score_live::model::RevisionLoads::default();
         revision.submit(1, src, drop);
         revision.start(|request| Some(Some(request.run())));

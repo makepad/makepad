@@ -368,6 +368,10 @@ fn entry_of(choice: Choice) -> Entry {
         }
         ("Instrument", group) => {
             let kind = field("kind").unwrap_or_default();
+            if let Some(physical) = makepad_audio_synth::instruments::PhysicalKind::parse(&kind) {
+                let cat = crate::instruments::physical_category(physical);
+                return Entry::new(choice.clone(), "Physical", cat, vec!["acoustic".into(), "modelled".into()], "Makepad", choice.detail.clone(), Thumb::Mark, flat(cat));
+            }
             match kind.as_str() {
                 "drums" => Entry::new(choice.clone(), "Drums", "drums", vec!["acoustic".into(), "modelled".into()], "Makepad", choice.detail.clone(), Thumb::Kit { slots: 0xffff }, [0.6, 0.0, 0.4, 0.1, 0.5, 0.6]),
                 "piano" => Entry::new(choice.clone(), "Piano", "keys", vec!["acoustic".into(), "modelled".into()], "Makepad", choice.detail.clone(), Thumb::Env { adsr: [0.002, 2.5, 0.0, 0.6], wave: 0 }, [0.6, 0.0, 0.8, 0.1, 0.6, 0.5]),

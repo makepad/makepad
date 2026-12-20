@@ -249,7 +249,7 @@ fn score_nodes() -> Vec<TypeDescriptor> {
             list("kit_pitch", "Each kit slot's pitch multiplier."),
             list("kit_sample", "Each kit slot's sample (a registered sample's name; empty plays the recipe)."),
             text("sample", "A sampler's sample (a registered sample's name)."),
-            text("native", "A native instrument: piano, drums (the modelled kit) or soundfont."),
+            text("native", "A native instrument: piano, drums (the modelled kit), soundfont or a physical model (violin, pajupilli, trumpet ...)."),
             text("preset", "A native instrument's preset (the piano's)."),
             text("font", "A SoundFont's file (a registered file's name)."),
             number("bank", 0.0, "A SoundFont's bank (128: percussion)."),

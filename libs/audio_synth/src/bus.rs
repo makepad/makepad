@@ -1,6 +1,8 @@
 //! The game mixer: fixed voice pools for recipes, vehicles, sustained tones
 //! and instruments, each voice placed in 3D by its own [`Spatial`], a shared
-//! room reverb, and a master compressor + look-ahead limiter.
+//! room reverb with its slap-back, a pool of [`EARLY_REFL_SLOTS`] per-voice
+//! early reflections for positional recipes, and a master compressor +
+//! look-ahead limiter.
 //!
 //! Threading: a host either calls the methods on one thread, or keeps the bus
 //! on its audio thread and sends [`Command`]s (applied with [`SynthBus::apply`]),
@@ -11,20 +13,26 @@
 //! its own level) yields — faded over ~3 ms, never hard-cut — and only to a
 //! newcomer at least as important. The render measures its own CPU cost and,
 //! under sustained overload, sheds the quietest recipe voices first.
+//!
+//! Rest: once nothing sounds or glides and the master dynamics have heard
+//! [`REST_SECS`] of silence, the bus skips its blocks until a voice, a
+//! sounding instrument or the external input wakes it.
 
 use crate::dsp::{finite, Osc, Smooth, Wave};
 use crate::dynamics::{Compressor, Ducker, Limiter};
 use crate::engine::{EngineInput, EngineSpec};
 use crate::instrument::{Control, Instrument};
 use crate::recipe::{Recipe, RecipeVoice};
-use crate::reverb::{Reverb, RoomParams, RoomPreset};
-use crate::spatial::{place, Distance, Listener3, Placement3, Spatial, V3};
+use crate::reverb::{Reverb, RoomParams, RoomPreset, SlapbackParams};
+use crate::spatial::{place, Distance, EarlyRefl, EarlyTaps, Listener3, Placement3, Spatial, V3};
 use crate::vehicle::{LoopSet, TyreInput, VehicleSound};
 
 pub const RECIPE_VOICES: usize = 48;
 pub const VEHICLE_VOICES: usize = 12;
 pub const TONE_VOICES: usize = 8;
 pub const INSTRUMENT_SLOTS: usize = 8;
+/// Positional recipe voices that can carry wall reflections at once.
+pub const EARLY_REFL_SLOTS: usize = 8;
 const BLOCK: usize = 256;
 /// Control frames a vehicle may go undriven before it fades out.
 pub const STALE_FRAMES: u64 = 8;
@@ -45,6 +53,10 @@ pub enum Group {
 
 /// Seconds a group volume change glides over (a mute is a quick fade).
 const GROUP_GLIDE: f32 = 0.08;
+/// Seconds of master silence before the bus rests: five time constants of the
+/// ducker's 0.4 s release and ten of the compressor's and limiter's 0.2 s, so
+/// each envelope has settled on silence.
+pub const REST_SECS: f32 = 2.0;
 
 /// A finite linear transition in audio time. Commands may retarget it mid-ramp.
 #[derive(Clone, Copy)]
@@ -121,6 +133,11 @@ impl GroupMix {
         self.begin_release();
     }
 
+    /// A script glide, duck hold or release is still running.
+    fn moving(&self) -> bool {
+        self.script.left > 0.0 || self.duck.left > 0.0 || self.hold > 0.0 || self.release > 0.0
+    }
+
     fn begin_release(&mut self) {
         if self.duck.left == 0.0 && self.hold == 0.0 && self.duck.target != 1.0 {
             self.duck.set(1.0, self.release);
@@ -182,6 +199,10 @@ impl Default for Muffle {
 impl Muffle {
     pub fn bypassed(&self) -> bool {
         self.amount == 0.0 && self.pole.value == 0.0
+    }
+
+    fn moving(&self) -> bool {
+        self.pole.left > 0.0
     }
 
     pub fn set(&mut self, amount: f32, ease: f32, rate: f32) {
@@ -310,6 +331,8 @@ pub enum Retired {
 pub enum Command {
     Listener(Listener3),
     Room(RoomParams),
+    /// The room's parallel-wall echo ([`SynthBus::set_slapback`]).
+    Slapback(SlapbackParams),
     Master(f32),
     GroupGain { group: Group, gain: f32 },
     GroupScript { group: Group, gain: f32, ease: f32 },
@@ -317,11 +340,17 @@ pub enum Command {
     Muffle { amount: f32, ease: f32 },
     ResetScriptMix,
     InstrumentGroup { key: u64, group: Group },
+    /// An instrument's room send ([`SynthBus::set_instrument_send`]).
+    InstrumentSend { key: u64, send: f32 },
     Duck(f32),
     PlayRecipe { id: u64, recipe: Recipe, pitch: f32, gain: f32, emitter: Emitter, priority: Priority, key: u64 },
     /// An interface cue keeps the player's effects volume and bypasses script mix controls.
     PlayUnmixedRecipe { id: u64, recipe: Recipe, pitch: f32, gain: f32, emitter: Emitter, priority: Priority, key: u64 },
     MoveVoice { id: u64, pos: V3, vel: V3 },
+    /// Wall reflections for a playing positional recipe voice
+    /// ([`SynthBus::set_voice_early_taps`]): sent right after its `PlayRecipe`,
+    /// it applies before the voice's first sample.
+    VoiceEarlyTaps { id: u64, taps: EarlyTaps },
     StopVoice { id: u64 },
     Vehicle { key: u64, spec: EngineSpec, engine: EngineInput, tyres: TyreInput, emitter: Emitter, interior: f32, gain: f32 },
     VehicleStart { key: u64 },
@@ -368,6 +397,15 @@ struct RecipeSlot {
     fade: f32,
     fading: bool,
     priority: Priority,
+    /// Its [`EarlyRefl`] in the bus's pool, if it carries reflections.
+    early: Option<usize>,
+}
+
+impl RecipeSlot {
+    /// How loud it is now, for stealing.
+    fn level(&self) -> f32 {
+        self.place.gain * self.gain * self.voice.level.max(0.01) * self.fade
+    }
 }
 
 struct VehicleSlot {
@@ -486,6 +524,9 @@ pub struct SynthBus {
     vehicles: Vec<VehicleSlot>,
     tones: Vec<ToneSlot>,
     instruments: Vec<InstrumentSlot>,
+    /// Early reflections, lent to positional recipe voices.
+    early: Vec<EarlyRefl>,
+    early_used: [bool; EARLY_REFL_SLOTS],
     reverb: Reverb,
     comp: Compressor,
     limiter: Limiter,
@@ -517,6 +558,8 @@ pub struct SynthBus {
     serial: u64,
     stats: BusStats,
     shed_level: usize,
+    /// Frames the master dynamics have heard only silence, at an unchanged duck key.
+    silent: usize,
 }
 
 impl SynthBus {
@@ -540,6 +583,7 @@ impl SynthBus {
                 fade: 1.0,
                 fading: false,
                 priority: Priority::Normal,
+                early: None,
             })
             .collect();
         let vehicles = (0..VEHICLE_VOICES)
@@ -582,6 +626,8 @@ impl SynthBus {
             // Room for a full set retiring (fading) beside a full new set:
             // a world switch never allocates in a lock the callback takes.
             instruments: Vec::with_capacity(INSTRUMENT_SLOTS * 2),
+            early: (0..EARLY_REFL_SLOTS).map(|_| EarlyRefl::new(rate)).collect(),
+            early_used: [false; EARLY_REFL_SLOTS],
             reverb,
             comp: {
                 let mut c = Compressor::new(rate, -14.0, 2.5, 0.01, 0.2);
@@ -613,6 +659,7 @@ impl SynthBus {
             serial: 0,
             stats: BusStats::default(),
             shed_level: 0,
+            silent: 0,
         }
     }
 
@@ -661,6 +708,7 @@ impl SynthBus {
         match cmd {
             Command::Listener(listener) => self.set_listener(listener),
             Command::Room(room) => self.set_room(room),
+            Command::Slapback(slapback) => self.set_slapback(slapback),
             Command::Master(gain) => self.set_master(gain),
             Command::GroupGain { group, gain } => self.set_group_gain(group, gain),
             Command::GroupScript { group, gain, ease } => self.set_group_script(group, gain, ease),
@@ -668,12 +716,16 @@ impl SynthBus {
             Command::Muffle { amount, ease } => self.set_muffle(amount, ease),
             Command::ResetScriptMix => self.reset_script_mix(),
             Command::InstrumentGroup { key, group } => self.set_instrument_group(key, group),
+            Command::InstrumentSend { key, send } => self.set_instrument_send(key, send),
             Command::Duck(key) => self.set_duck(key),
             Command::PlayRecipe { id, recipe, pitch, gain, emitter, priority, key }
             | Command::PlayUnmixedRecipe { id, recipe, pitch, gain, emitter, priority, key } => {
                 self.start_recipe(id, &recipe, pitch, gain, emitter, priority, key, bypass_mix);
             }
             Command::MoveVoice { id, pos, vel } => self.move_voice(id, pos, vel),
+            Command::VoiceEarlyTaps { id, taps } => {
+                self.set_voice_early_taps(id, &taps);
+            }
             Command::StopVoice { id } => self.stop_voice(id),
             Command::Vehicle { key, spec, engine, tyres, emitter, interior, gain } => {
                 self.vehicle(key, &spec, engine, tyres, emitter, interior, gain);
@@ -738,6 +790,15 @@ impl SynthBus {
         self.reverb.room()
     }
 
+    /// The room's parallel-wall echo; glides like the room.
+    pub fn set_slapback(&mut self, slapback: SlapbackParams) {
+        self.reverb.set_slapback(slapback);
+    }
+
+    pub fn slapback(&self) -> SlapbackParams {
+        self.reverb.slapback()
+    }
+
     pub fn set_master(&mut self, gain: f32) {
         self.master = finite(gain, 1.0).clamp(0.0, 4.0);
     }
@@ -783,9 +844,22 @@ impl SynthBus {
         }
     }
 
+    /// An instrument's room send, 0..1 (0.15 when added). A score that mixes
+    /// its own room sends nothing, or the bus would add a second room.
+    pub fn set_instrument_send(&mut self, key: u64, send: f32) {
+        if let Some(s) = self.instruments.iter_mut().find(|s| s.live() && s.key == key) {
+            s.send = finite(send, 0.15).clamp(0.0, 1.0);
+        }
+    }
+
     /// Voice-activity key 0..1 (NPC speech, voice chat): ducks the bus.
     pub fn set_duck(&mut self, key: f32) {
-        self.duck_key = finite(key, 0.0).clamp(0.0, 1.0);
+        let key = finite(key, 0.0).clamp(0.0, 1.0);
+        if key != self.duck_key {
+            // The ducker glides to the new key: the bus may not rest until it has.
+            self.silent = 0;
+        }
+        self.duck_key = key;
     }
 
     fn next_seed(&mut self) -> u32 {
@@ -837,11 +911,7 @@ impl SynthBus {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.active && s.priority <= priority)
-                    .min_by(|a, b| {
-                        let la = a.1.place.gain * a.1.gain * a.1.voice.level.max(0.01) * a.1.fade;
-                        let lb = b.1.place.gain * b.1.gain * b.1.voice.level.max(0.01) * b.1.fade;
-                        la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                    .min_by(|a, b| a.1.level().partial_cmp(&b.1.level()).unwrap_or(std::cmp::Ordering::Equal))
                     .map(|(i, s)| (i, s.place.gain * s.gain * s.voice.level.max(0.01)));
                 match victim {
                     Some((i, level)) if level <= loudness * 0.5 || self.recipes[i].priority < priority => {
@@ -861,6 +931,9 @@ impl SynthBus {
             }
         };
         let seed = self.next_seed();
+        if let Some(e) = self.recipes[index].early.take() {
+            self.early_used[e] = false;
+        }
         let slot = &mut self.recipes[index];
         slot.active = true;
         slot.id = id;
@@ -892,6 +965,48 @@ impl SynthBus {
         if let Some(s) = self.recipes.iter_mut().find(|s| s.active && s.id == id) {
             s.voice.release();
         }
+    }
+
+    /// Give a playing positional recipe voice these wall reflections (see
+    /// `acoustics::compute_early_taps`), or glide the ones it has to them.
+    /// A voice without reflections takes a free [`EarlyRefl`]; with the pool
+    /// full, the quietest holder that does not outrank it gives its up.
+    /// Returns false when the voice is not playing, is 2D, or got none.
+    pub fn set_voice_early_taps(&mut self, id: u64, taps: &EarlyTaps) -> bool {
+        let Some(i) = self.recipes.iter().position(|s| s.active && s.id == id && s.emitter.positional) else {
+            return false;
+        };
+        if let Some(e) = self.recipes[i].early {
+            self.early[e].set(taps);
+            return true;
+        }
+        if taps.is_silent() {
+            return false;
+        }
+        let e = match self.early_used.iter().position(|used| !used) {
+            Some(e) => e,
+            None => {
+                let priority = self.recipes[i].priority;
+                let victim = self
+                    .recipes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.early.is_some() && s.priority <= priority)
+                    .min_by(|a, b| a.1.level().partial_cmp(&b.1.level()).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(j, _)| j);
+                let Some(e) = victim.and_then(|j| self.recipes[j].early.take()) else { return false };
+                e
+            }
+        };
+        self.early_used[e] = true;
+        self.early[e].snap(taps);
+        self.recipes[i].early = Some(e);
+        true
+    }
+
+    /// Recipe voices carrying reflections now.
+    pub fn early_reflection_voices(&self) -> usize {
+        self.early_used.iter().filter(|used| **used).count()
     }
 
     // ── vehicles ─────────────────────────────────────────────────────────
@@ -948,6 +1063,9 @@ impl SynthBus {
                 slot.active = true;
                 slot.key = key;
                 slot.serial = self.serial;
+                // A reused voice cannot play the old vehicle's loops. Keep their buffers
+                // until vehicle_loops can return them for disposal off the audio thread.
+                slot.sound.sample_mix = 0.0;
                 slot.sound.engine.set_spec(*spec);
                 slot.sound.engine.seed(seed);
                 slot.sound.engine.set_input(engine);
@@ -1258,7 +1376,9 @@ impl SynthBus {
     pub fn clear(&mut self) {
         for s in self.recipes.iter_mut() {
             s.active = false;
+            s.early = None;
         }
+        self.early_used = [false; EARLY_REFL_SLOTS];
         for s in self.vehicles.iter_mut() {
             s.active = false;
         }
@@ -1355,7 +1475,39 @@ impl SynthBus {
         self.stats.instruments = i;
     }
 
+    /// Nothing sounds or glides, the external input is silent and the master
+    /// has heard [`REST_SECS`] of silence: the block would come out silent and
+    /// move no state a later sound could hear, so the bus skips it.
+    fn resting(&mut self, in_l: &[f32], in_r: &[f32]) -> bool {
+        if (self.silent as f32) < REST_SECS * self.rate || !self.reverb.resting() {
+            return false;
+        }
+        // A positioned instrument's placement glides, and a retiring one fades to its reap.
+        let sounding = self.recipes.iter().any(|s| s.active)
+            || self.vehicles.iter().any(|s| s.active)
+            || self.tones.iter().any(|t| t.active)
+            || self.instruments.iter().any(|s| !s.live() || s.emitter.positional || s.inst.is_active());
+        if sounding || self.script.iter().any(GroupMix::moving) || self.muffle.moving() {
+            return false;
+        }
+        if !in_l.iter().chain(in_r).all(|&x| x == 0.0) {
+            return false;
+        }
+        let coef = Smooth::coef(GROUP_GLIDE, self.rate);
+        [&mut self.fx_gain, &mut self.music_gain].into_iter().all(|g| {
+            // A glide that no longer moves has arrived (a Smooth never lands by itself).
+            if g.value + (g.target - g.value) * coef == g.value {
+                g.value = g.target;
+            }
+            g.value == g.target
+        })
+    }
+
     fn render_block(&mut self, out_l: &mut [f32], out_r: &mut [f32], peak: &mut f32) {
+        if self.resting(out_l, out_r) {
+            // The output is the silent input, as it is.
+            return;
+        }
         let len = out_l.len();
         let rate = self.rate;
         let inv = 1.0 / rate;
@@ -1386,6 +1538,8 @@ impl SynthBus {
 
         // Recipes.
         let fade_step = len as f32 * inv / STEAL_FADE;
+        let early = &mut self.early;
+        let early_used = &mut self.early_used;
         for s in self.recipes.iter_mut().filter(|s| s.active) {
             s.place = s.emitter.placement(&listener);
             s.spatial.set(&s.place, s.emitter.occlusion);
@@ -1404,16 +1558,25 @@ impl SynthBus {
                 (&mut *dry_l, &mut *dry_r, &mut *send)
             };
             let g = s.gain;
+            let mut refl = s.early.map(|e| &mut early[e]);
             for i in 0..len {
                 let f = f0 + (f1 - f0) * (i as f32 / len as f32);
                 let x = mono[i] * g * f;
-                let (l, r) = s.spatial.process(x);
+                let (mut l, mut r) = s.spatial.process(x);
+                if let Some(refl) = refl.as_deref_mut() {
+                    let (el, er) = refl.process(x);
+                    l += el;
+                    r += er;
+                }
                 dry_l[i] += l;
                 dry_r[i] += r;
                 send[i] += x * s.send * s.spatial.gain();
             }
             if s.voice.finished() || (s.fading && s.fade <= 0.0) {
                 s.active = false;
+                if let Some(e) = s.early.take() {
+                    early_used[e] = false;
+                }
             }
         }
 
@@ -1556,6 +1719,7 @@ impl SynthBus {
 
         // Master: duck, glue, limit.
         for i in 0..len {
+            self.silent = if dry_l[i] == 0.0 && dry_r[i] == 0.0 { self.silent.saturating_add(1) } else { 0 };
             let d = self.ducker.gain(self.duck_key) * self.master;
             let (l, r) = self.comp.process(dry_l[i] * d, dry_r[i] * d);
             let (l, r) = self.limiter.process(l, r);
@@ -1640,32 +1804,40 @@ mod tests {
         let spec = crate::engine::preset("v8").unwrap();
         let engine = EngineInput { rpm: 3000.0, throttle: 0.7, load: 0.5, gear: 2, speed: 12.0 };
         let tyres = TyreInput { speed: 12.0, load: 1.0, grounded: 4, ..TyreInput::default() };
+        let slapback = SlapbackParams { delay_ms: 24.0, gain: 0.3, damp_hz: 7000.0 };
+        let taps = EarlyTaps { taps: [(90, 0.3, 0.1), (200, 0.1, 0.3), (410, 0.2, 0.2), (800, 0.1, 0.05)], damp_hz: 9000.0 };
         a.set_listener(listener);
         a.set_room(room);
+        a.set_slapback(slapback);
         a.set_group_gain(Group::Music, 0.5);
         assert!(a.play_recipe(1, &recipe, 1.1, 0.6, emitter, Priority::Normal, 0));
+        assert!(a.set_voice_early_taps(1, &taps));
         a.tone(2, 220.0, Some(Wave::Sine), 0.3);
         a.tone_set(2, Some(330.0), Some(0.2));
         assert!(a.vehicle(7, &spec, engine, tyres, emitter, 0.25, 0.6));
         a.end_frame();
         assert!(a.add_instrument(3, Box::new(Drone), Emitter::FLAT, 0.8, &mut |_| panic!("no retirement")));
         a.set_instrument_group(3, Group::Music);
+        a.set_instrument_send(3, 0.05);
         a.instrument_mut(3).unwrap().note_on(60, 100);
         for cmd in [
             Command::Listener(listener),
             Command::Room(room),
+            Command::Slapback(slapback),
             Command::GroupScript { group: Group::Music, gain: 1.0, ease: 0.3 },
             Command::GroupScript { group: Group::Fx, gain: 1.0, ease: 0.3 },
             Command::GroupDuck { group: Group::Music, to: 1.0, attack: 0.1, hold: 0.2, release: 0.1 },
             Command::Muffle { amount: 0.0, ease: 0.1 },
             Command::GroupGain { group: Group::Music, gain: 0.5 },
             Command::PlayRecipe { id: 1, recipe, pitch: 1.1, gain: 0.6, emitter, priority: Priority::Normal, key: 0 },
+            Command::VoiceEarlyTaps { id: 1, taps },
             Command::Tone { id: 2, freq: 220.0, wave: Some(Wave::Sine), gain: 0.3 },
             Command::ToneSet { id: 2, freq: Some(330.0), gain: Some(0.2) },
             Command::Vehicle { key: 7, spec, engine, tyres, emitter, interior: 0.25, gain: 0.6 },
             Command::EndFrame,
             Command::AddInstrument { key: 3, inst: Box::new(Drone), emitter: Emitter::FLAT, gain: 0.8 },
             Command::InstrumentGroup { key: 3, group: Group::Music },
+            Command::InstrumentSend { key: 3, send: 0.05 },
             Command::NoteOn { key: 3, note: 60, velocity: 100 },
         ] {
             b.apply(cmd, &mut |_| panic!("no retirement"));
@@ -1713,6 +1885,57 @@ mod tests {
             assert_eq!(reaped, 1);
         }
         same_view(&a, &b);
+    }
+
+    #[test]
+    fn early_reflections_follow_their_voice_and_the_pool_never_grows() {
+        let taps = EarlyTaps { taps: [(240, 0.4, 0.1), (480, 0.1, 0.4), (900, 0.2, 0.2), (1500, 0.1, 0.1)], damp_hz: 12_000.0 };
+        let burst = Recipe::parse("noise=white d=0.08 gain=0.3").unwrap();
+        let at = Emitter::at([0.0, 0.0, -3.0], 40.0);
+        let render = |with: bool| {
+            let mut bus = SynthBus::new(48_000.0);
+            assert!(bus.play_recipe(1, &burst, 1.0, 0.2, at, Priority::Normal, 0));
+            if with {
+                assert!(bus.set_voice_early_taps(1, &taps));
+                assert_eq!(bus.early_reflection_voices(), 1);
+            } else {
+                assert!(!bus.set_voice_early_taps(1, &EarlyTaps::default()), "silent taps take no slot");
+                assert_eq!(bus.early_reflection_voices(), 0);
+            }
+            let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+            bus.render(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            let energy: f32 = l.iter().chain(&r).map(|x| x * x).sum();
+            // The voice ends and gives its reflections back.
+            let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+            bus.render(&mut l, &mut r);
+            assert_eq!(bus.live_counts().0, 0);
+            assert_eq!(bus.early_reflection_voices(), 0);
+            energy
+        };
+        let (dry, wet) = (render(false), render(true));
+        assert!(wet > dry * 1.3, "reflections add energy: {wet} vs {dry}");
+
+        let mut bus = SynthBus::new(48_000.0);
+        let long = Recipe::parse("sine freq=440 a=0.01 hold=5 d=0.1 s=1 r=0.1 gain=0.2").unwrap();
+        for id in 1..=12u64 {
+            assert!(bus.play_recipe(id, &long, 1.0, 0.5, Emitter::at([0.0, 0.0, -(id as f32)], 60.0), Priority::Normal, 0));
+        }
+        let given = (1..=12u64).filter(|&id| bus.set_voice_early_taps(id, &taps)).count();
+        assert_eq!(given, 12, "a newcomer takes the quietest holder's reflections");
+        assert_eq!(bus.early_reflection_voices(), EARLY_REFL_SLOTS);
+        assert!(!bus.set_voice_early_taps(99, &taps), "no such voice");
+        assert!(bus.play_recipe(20, &long, 1.0, 0.5, Emitter::FLAT, Priority::High, 0));
+        assert!(!bus.set_voice_early_taps(20, &taps), "a 2D voice has no walls");
+        assert!(bus.play_recipe(21, &long, 1.0, 1.0, Emitter::at([0.0, 0.0, -1.0], 60.0), Priority::High, 0));
+        assert!(bus.set_voice_early_taps(21, &taps));
+        assert!(bus.set_voice_early_taps(21, &taps), "a holder glides to new taps");
+        assert_eq!(bus.early_reflection_voices(), EARLY_REFL_SLOTS);
+        let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
+        bus.render(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+        bus.clear();
+        assert_eq!(bus.early_reflection_voices(), 0);
     }
 
     #[test]
@@ -1964,6 +2187,55 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_bus_rests_and_wakes_as_if_it_had_rendered() {
+        let render = |bus: &mut SynthBus, n: usize| {
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            bus.render(&mut l, &mut r);
+            l.into_iter().chain(r).collect::<Vec<f32>>()
+        };
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        let mut resting = SynthBus::new(16_000.0);
+        // A tone at zero gain adds exact silence and keeps the reference bus rendering.
+        let mut awake = SynthBus::new(16_000.0);
+        awake.tone(9, 440.0, Some(Wave::Sine), 0.0);
+        for bus in [&mut resting, &mut awake] {
+            bus.tone(1, 330.0, Some(Wave::Sine), 0.4);
+        }
+        let (a, b) = (render(&mut resting, 8000), render(&mut awake, 8000));
+        assert!(diff(&a, &b) == 0.0 && a.iter().any(|x| x.abs() > 0.05), "both sound alike");
+        for bus in [&mut resting, &mut awake] {
+            bus.tone_stop(1);
+        }
+        let (a, b) = (render(&mut resting, 64_000), render(&mut awake, 64_000));
+        assert_eq!(diff(&a, &b), 0.0, "the release and the silence after it");
+        assert!(resting.resting(&[0.0], &[0.0]), "{} s of silence rests the bus", REST_SECS);
+        assert!(!awake.resting(&[0.0], &[0.0]), "a sounding tone keeps it rendering");
+        assert!(!resting.resting(&[0.1], &[0.0]), "the external input wakes it");
+        for bus in [&mut resting, &mut awake] {
+            bus.tone(2, 523.0, Some(Wave::Sine), 0.4);
+        }
+        let (a, b) = (render(&mut resting, 8000), render(&mut awake, 8000));
+        assert!(a.iter().any(|x| x.abs() > 0.05), "the woken bus sounds");
+        // Only the master compressor's last hundredth of a decibel of decay went unrendered.
+        assert!(diff(&a, &b) < 1.0e-4, "woken like the bus that kept rendering: {}", diff(&a, &b));
+    }
+
+    #[test]
+    fn a_score_with_its_own_room_leaves_the_bus_room_asleep() {
+        let mut bus = SynthBus::new(16_000.0);
+        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0, &mut |_| {}));
+        bus.set_instrument_group(1, Group::Music);
+        bus.set_instrument_send(1, 0.0);
+        let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
+        bus.render(&mut l, &mut r);
+        assert!(l.iter().any(|x| x.abs() > 0.005), "the score plays");
+        assert!(bus.reverb.resting(), "no send, no room");
+        bus.set_instrument_send(1, 0.15);
+        bus.render(&mut l, &mut r);
+        assert!(!bus.reverb.resting(), "an instrument without its own room sends to the bus room");
+    }
+
+    #[test]
     fn faded_tones_release_only_the_owned_ones() {
         let mut bus = SynthBus::new(48_000.0);
         bus.tone(1 << 56 | 3, 220.0, Some(Wave::Sine), 0.5);
@@ -1993,6 +2265,14 @@ mod tests {
         bus.vehicle_release(7);
         bus.vehicle(7, &spec, EngineInput::default(), TyreInput::default(), Emitter::FLAT, 0.0, 1.0);
         assert!(first.is_some() && serial(&bus) != first, "a drive while stopping starts a new incarnation");
+        let pcm: std::sync::Arc<[f32]> = [0.5; 8].into();
+        let recording = std::sync::Arc::downgrade(&pcm);
+        let loops = crate::vehicle::loop_set(vec![crate::vehicle::EngineLoop::new(pcm, 48_000.0, 900.0)]);
+        bus.vehicle_loops(7, loops, 1.0, &mut drop);
+        let mut sample = [0.0; 8];
+        bus.vehicles[0].sound.tyre_gain = 0.0;
+        bus.vehicles[0].sound.render(&mut sample, 1.0);
+        assert!(sample.iter().all(|x| *x > 0.2), "the last or only loop must sound at full weight");
         bus.end_frame();
         let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
         bus.render(&mut l, &mut r);
@@ -2003,6 +2283,11 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
         bus.render(&mut l, &mut r);
         assert_eq!(bus.live_counts().1, 0);
+        bus.vehicle(8, &spec, EngineInput::default(), TyreInput::default(), Emitter::FLAT, 0.0, 1.0);
+        assert_eq!(bus.vehicles[0].sound.sample_mix, 0.0, "a new vehicle starts with synthesis alone");
+        assert!(recording.upgrade().is_some(), "slot reuse must not free a recording");
+        bus.vehicle_loops(8, LoopSet::default(), 0.0, &mut drop);
+        assert!(recording.upgrade().is_none(), "the retire path got the old recording");
     }
 }
 

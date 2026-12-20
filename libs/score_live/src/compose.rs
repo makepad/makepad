@@ -94,7 +94,10 @@ pub struct Composer {
     anchors: Vec<(f64, f64)>,
     seek_at: Option<(f64, f64)>,
     pub loop_range: Option<(f64, f64)>,
+    /// The next jump's beat, where cycles are cut, and the earliest beat
+    /// events may be emitted after a mid-cycle jump (for O(log N) note-list skip).
     cut: Option<f64>,
+    emit_from: f64,
     /// Tempo changes for the transport, in beat order (the host drains
     /// them into its transport's tempo feed), and every one made so far
     /// (the tempo map: `tempo_seconds`).
@@ -144,7 +147,7 @@ impl Composer {
         let params = doc.clock.params.clone();
         let loops = doc.loops.iter().filter(|l| l.stinger.is_none()).map(|l| fresh(&l.name, 0.0)).collect();
         let mut composer = Composer {
-            doc, vm, loops, timeline: Timeline::default(), params, stingers: Vec::new(), history: VecDeque::new(), cues: VecDeque::new(), cue_plans: Vec::new(), held: Vec::new(), ccs: vec![0.0; 128], osc_values: Vec::new(), osc_out: Vec::new(), anchors: vec![(0.0, 0.0)], seek_at: None, loop_range: None, cut: None,
+            doc, vm, loops, timeline: Timeline::default(), params, stingers: Vec::new(), history: VecDeque::new(), cues: VecDeque::new(), cue_plans: Vec::new(), held: Vec::new(), ccs: vec![0.0; 128], osc_values: Vec::new(), osc_out: Vec::new(), anchors: vec![(0.0, 0.0)], seek_at: None, loop_range: None, cut: None, emit_from: 0.0,
             tempo_out: Vec::new(), tempo_map: Vec::new(), horizon: 0.0, tempo_sections: 0, tempo_point: 0,
             automation_out: Vec::new(), set_sections: 0, shared: Vec::new(), wait_for_phrases: false,
         };
@@ -378,28 +381,103 @@ impl Composer {
         }
     }
 
+    /// Cycle length of loop `name` (authored `beats`, note-list span, or last run).
+    fn loop_cycle_len(&self, name: &str, last_len: f64) -> f64 {
+        let Some(l) = self.doc.loops.iter().find(|l| l.name == name) else { return last_len };
+        if let Some(beats) = l.beats.filter(|b| *b > 0.0) {
+            return beats;
+        }
+        if let Some(notes) = &l.notes {
+            let bar = self.doc.beats_per_bar();
+            let end = notes.iter().map(|n| n.beat + n.dur as f64).fold(0.0f64, f64::max);
+            return ((end / bar).ceil() * bar).max(bar);
+        }
+        last_len
+    }
+
+    /// Jump immediately to song beat `song` at the live transport beat `at`,
+    /// resetting the lookahead horizon so newly-composed events start at `at`
+    /// with exact mid-section loop phase and section tempo/params.
+    pub fn jump_now(&mut self, at: f64, song: f64, until: f64, out: &mut Vec<Event>) {
+        let song = song.max(0.0);
+        self.seek_at = None;
+        self.cut = None;
+        self.horizon = at;
+        self.emit_from = at;
+        self.tempo_out.clear();
+        self.automation_out.clear();
+        self.tempo_map.retain(|c| c.beat < at - 1e-9);
+        self.history.retain(|p| p.beat < at - 1e-9);
+        self.stingers.retain(|(_, beat)| *beat < at - 1e-9);
+        self.jump(at, song);
+        let target_bpm = self.bpm_at_song(song);
+        self.push_tempo(makepad_audio_engine::feed::TempoEvent { beat: at, bpm: target_bpm, ramp: 0.0, locate: false });
+        let mark = out.len();
+        self.pump(until, out);
+        let mut i = mark;
+        while i < out.len() {
+            if out[i].beat < at - 1e-9 { out.remove(i); } else { i += 1; }
+        }
+    }
+
+    /// Effective tempo (BPM) at song beat `song` according to the arrangement.
+    fn bpm_at_song(&self, song: f64) -> f64 {
+        let mut bpm = crate::render::transport_bpm(&self.doc);
+        for (start, index, _) in self.song_places(song) {
+            let Some(section) = self.doc.sections.get(index) else { continue };
+            if let Some(sb) = section.bpm {
+                bpm = sb;
+            }
+            for &(at, tb) in &section.tempo {
+                if start + at <= song + 1e-9 {
+                    bpm = tb;
+                }
+            }
+        }
+        bpm
+    }
+
     /// Jump to song beat `song` at transport beat `at`.
     fn jump(&mut self, at: f64, song: f64) {
+        self.emit_from = at;
         let entries = self.song_places(song);
         let Some(&(start, index, place)) = entries.iter().rev().find(|(s, ..)| *s <= song) else {
             // No arrangement: every loop goes on as if all had started at
             // `at - song`, mid-cycle (what its cycle plays before `at` is
             // dropped as it comes).
-            for state in &mut self.loops {
-                let len = self.doc.loops.iter().find(|l| l.name == state.name).and_then(|l| l.beats).unwrap_or(state.last_len);
-                state.next = if len > 0.0 { at - song.rem_euclid(len) } else { at };
+            for i in 0..self.loops.len() {
+                let len = self.loop_cycle_len(&self.loops[i].name, self.loops[i].last_len);
+                let state = &mut self.loops[i];
+                if len > 0.0 {
+                    let cycles = (song.max(0.0) / len).floor();
+                    state.cycle = cycles as u64;
+                    state.next = at - song.rem_euclid(len);
+                } else {
+                    state.cycle = 0;
+                    state.next = at;
+                }
                 state.streaming = false;
             }
             self.anchor(at, song);
             return;
         };
-        let begin = at - (song - start);
+        let offset = (song - start).max(0.0);
+        let begin = at - offset;
         self.section_index_at(at);
         self.timeline.entries.retain(|(s, ..)| *s < begin);
         self.timeline.entries.push((begin, index, place));
         self.clip_tempo_sections(self.timeline.entries.len() - 1);
-        for state in &mut self.loops {
-            state.next = at;
+        for i in 0..self.loops.len() {
+            let len = self.loop_cycle_len(&self.loops[i].name, self.loops[i].last_len);
+            let state = &mut self.loops[i];
+            if len > 0.0 {
+                let cycles = (offset / len).floor();
+                state.cycle = cycles as u64;
+                state.next = begin + cycles * len;
+            } else {
+                state.cycle = 0;
+                state.next = at;
+            }
             state.streaming = false;
         }
         self.anchor(at, song);
@@ -691,7 +769,9 @@ impl Composer {
     fn stream(&mut self, def: usize, state: &mut LoopState, out: &mut Vec<Event>) {
         let l = &self.doc.loops[def];
         let Some(notes) = l.notes.clone() else { return };
-        let (amp, pan, loop_key, name, beats) = (l.amp.max(0.0), l.pan, key(&l.name), l.name.clone(), l.beats);
+        // The loop's `amp` and `pan` are its node's in the audio graph: events
+        // carry only what the list writes.
+        let (loop_key, name, beats) = (key(&l.name), l.name.clone(), l.beats);
         if !state.streaming {
             let start = state.next;
             let bar = self.doc.beats_per_bar();
@@ -706,7 +786,13 @@ impl Composer {
             state.last_notes.clear();
             state.last_durs.clear();
             state.resting = !gated;
-            state.stream = if gated { 0 } else { notes.len() };
+            state.stream = if !gated {
+                notes.len()
+            } else if start < self.emit_from - 1e-9 {
+                notes.partition_point(|n| start + n.beat < self.emit_from - 1e-9)
+            } else {
+                0
+            };
             state.streaming = true;
         }
         let start = state.last_start;
@@ -725,13 +811,13 @@ impl Composer {
             let (kind, note, vel) = match n.kind {
                 ListKind::Program(program) => (EventKind::Program(program), 0.0, 0.0),
                 ListKind::Pedal => (EventKind::Pedal, 0.0, n.vel),
-                ListKind::Note => (EventKind::Note, n.note, n.vel * amp * follow),
+                ListKind::Note => (EventKind::Note, n.note, n.vel * follow),
             };
             let is_note = n.kind == ListKind::Note;
             if !is_note || vel > 0.0 {
                 let (pan, opts) = match n.opts.checked_sub(1).and_then(|k| l.note_opts.get(k as usize)) {
-                    Some(&(note_pan, opts)) => ((pan + note_pan).clamp(-1.0, 1.0), opts),
-                    None => (pan, Default::default()),
+                    Some(&(note_pan, opts)) => (note_pan.clamp(-1.0, 1.0), opts),
+                    None => (0.0, Default::default()),
                 };
                 out.push(Event { beat, loop_key, kind, note, vel: vel.clamp(0.0, 4.0), pan, dur: n.dur, opts });
                 if is_note {
@@ -901,6 +987,9 @@ impl Composer {
             return len;
         }
         let swing = l.swing.unwrap_or(self.doc.clock.swing);
+        // The Clock's swing leaves the kick on the grid (the backbeat falls
+        // on beats, which never swing); a loop's own `swing:` moves all of it.
+        let anchor_kick = l.swing.is_none();
         // OSC messages go out at their beats, to their target or the Clock's.
         for (at, addr, args, to) in osc_sends {
             match to.or_else(|| self.doc.clock.osc_out.clone()) {
@@ -984,7 +1073,8 @@ impl Composer {
                 continue;
             }
             let mut beat = emit.beat;
-            if swing != 0.0 {
+            let anchored = anchor_kick && matches!(emit.what, EmitKind::Hit(0, ..));
+            if swing != 0.0 && !anchored {
                 let sixteenth = beat / 0.25;
                 if (sixteenth - sixteenth.round()).abs() < 1e-6 && (sixteenth.round() as i64).rem_euclid(2) == 1 {
                     beat += swing * 0.25;
@@ -1048,6 +1138,19 @@ impl Composer {
     }
 }
 
+/// Everything loop `node` sends before `until` beats (its `fx()` scopes and
+/// glides too), each with its pan and overrides, and the document back.
+pub(crate) fn events_of(loaded: EvaluatedDocument, node: &str, until: f64) -> (Vec<Event>, EvaluatedDocument) {
+    let mut composer = Composer::new(loaded);
+    let mut events = Vec::new();
+    composer.pump(until, &mut events);
+    let scopes = composer.doc.loop_def(node).map_or(0, |l| l.scopes.len());
+    let keys: Vec<u64> = std::iter::once(key(node)).chain((1..=scopes).map(|k| key(&crate::model::scope_play(node, k)))).collect();
+    events.retain(|e| keys.contains(&e.loop_key));
+    let Composer { doc, vm, .. } = composer;
+    (events, EvaluatedDocument { doc, vm })
+}
+
 fn fresh(name: &str, start: f64) -> LoopState {
     LoopState {
         name: name.to_string(), key: key(name), next: start, cycle: 0, ticks: Vec::new(), last_start: start, last_len: 0.0,
@@ -1063,4 +1166,22 @@ pub fn quantize(now: f64, quant: f64) -> f64 {
     }
     let k = (now / quant - 1e-9).ceil();
     (k * quant).max(0.0)
+}
+
+#[cfg(test)]
+#[test]
+fn the_clocks_swing_leaves_the_kick_on_the_grid() {
+    let source = r#"use mod.score.*
+let clock = Clock{bpm: 120 swing: 0.3}
+let kit = Drums{}
+let drums = Loop{play: kit beats: 1 code: fn(i) { sleep(0.25) hit([@kick @hat]) }}
+let own = Loop{play: kit beats: 1 swing: 0.2 code: fn(i) { sleep(0.25) hit(@kick) }}
+Score{clock kit drums own}"#;
+    let loaded = crate::model::test_load(source).unwrap().into_evaluated();
+    let (events, loaded) = events_of(loaded, "drums", 0.9);
+    let beat = |events: &[Event], slot: u8| events.iter().find(|e| matches!(e.kind, EventKind::Hit(s, _) if s == slot)).unwrap().beat;
+    assert_eq!(beat(&events, 0), 0.25);
+    assert!((beat(&events, 3) - 0.325).abs() < 1e-6);
+    let (events, _) = events_of(loaded, "own", 0.9);
+    assert!((beat(&events, 0) - 0.3).abs() < 1e-6);
 }

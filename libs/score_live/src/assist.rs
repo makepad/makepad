@@ -484,7 +484,11 @@ pub fn complete_in(src: &str, at: usize, available: &Available, doc: Option<&Sco
         match (here.ty.as_deref(), here.field.as_deref()) {
             (Some("Synth"), Some("preset")) => atoms(&mut items, &mut crate::palette::sounds::sounds().patch_names().into_iter().map(str::to_string), "synth patch"),
             (Some("Drums"), Some("kit")) => atoms(&mut items, &mut crate::palette::sounds::sounds().kit_names().into_iter().map(str::to_string), "drum kit"),
-            (Some("Instrument"), Some("kind")) => atoms(&mut items, &mut ["piano", "drums", "soundfont"].iter().map(|s| s.to_string()), "native instrument"),
+            (Some("Instrument"), Some("kind")) => {
+                atoms(&mut items, &mut ["piano", "drums", "soundfont"].iter().map(|s| s.to_string()), "native instrument");
+                let physical = makepad_audio_synth::instruments::PhysicalKind::ALL.iter().filter(|k| **k != makepad_audio_synth::instruments::PhysicalKind::GrandPiano);
+                atoms(&mut items, &mut physical.map(|k| k.canonical_name().to_string()), "physical model");
+            }
             (Some("Voice"), Some("profile")) => atoms(&mut items, &mut ["soprano", "alto", "tenor", "baritone", "bass"].iter().map(|s| s.to_string()), "singer"),
             (Some("Loop" | "Stinger"), Some("sync")) => atoms(&mut items, &mut ["bar", "now"].iter().map(|s| s.to_string()), "start"),
             (Some("Section"), Some("next")) => {
@@ -686,7 +690,9 @@ mod tests {
         let field = "use mod.score.*\nlet l = Loop{play: s be";
         assert!(labels(field, "s be").contains(&"beats".to_string()));
         let kind = "use mod.score.*\nlet g = Instrument{kind: @p";
-        assert_eq!(labels(kind, "@p"), ["@piano"]);
+        assert_eq!(labels(kind, "@p").first().map(String::as_str), Some("@piano"));
+        let physical = "use mod.score.*\nlet g = Instrument{kind: @vio";
+        assert_eq!(labels(physical, "@vio"), ["@violin", "@viola"]);
         assert_eq!(labels("let modulator = ShaderControl{lib: lf", "lib: lf"), ["lfo"]);
 
         let tone = "let cutoff = param(1200, 20, 16000, {unit: hz curve: log label: Cutoff group: filter})\nlet wave = param(saw, {choices: [saw square tri]})\nfn voice() { vec2(wave, cutoff) }";

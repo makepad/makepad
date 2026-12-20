@@ -2,6 +2,7 @@
 //! `score_guide` tool, the SYNTH page's composer and the video maker).
 
 use crate::theory;
+use makepad_audio_synth::instruments::PhysicalKind;
 use makepad_score_player::presets;
 
 /// The music AI's living production guide (genre rules, arrangement, mix
@@ -13,7 +14,7 @@ pub fn guide() -> String {
     let mut out = String::from(GUIDE);
     out.push_str("\n## Vocabulary\n");
     let sounds = crate::palette::sounds::sounds();
-    out.push_str("- Synth presets (`preset: @name`; `instrument_search` describes them):");
+    out.push_str("- Synth presets (`preset: @name`):");
     for p in &sounds.patches {
         out.push_str(&format!(" {} ({}),", p.name, p.family));
     }
@@ -32,6 +33,17 @@ pub fn guide() -> String {
     out.pop();
     out.push('\n');
     out.push_str(&format!("- Drums (`hit(@name)`, `note: @name`): {}\n", presets::DRUM_SLOTS.join(", ")));
+    out.push_str("- Physical models (`Instrument{kind: @name}`; velocity is breath, bow or mallet force; the pedal, bend and mod wheel shape them):");
+    for kind in PhysicalKind::ALL.iter().filter(|k| **k != PhysicalKind::GrandPiano) {
+        let aliases: Vec<&str> = kind.aliases().collect();
+        out.push_str(&format!(" {}", kind.canonical_name()));
+        if !aliases.is_empty() {
+            out.push_str(&format!(" ({})", aliases.join(", ")));
+        }
+        out.push(',');
+    }
+    out.pop();
+    out.push('\n');
     out.push_str(&format!("- Chords (`chord(root, @kind, inversion)`): {}\n", theory::CHORD_KINDS.join(", ")));
     out.push_str(&format!("- Scales (`scale(root, @kind, octaves)`): {}\n", theory::SCALE_KINDS.join(", ")));
     out.push_str("\n## Templates (`score_new {template}`)\n");
@@ -41,6 +53,28 @@ pub fn guide() -> String {
     }
     out.push('\n');
     out.push_str(MUSIC_AGENTS);
+    out
+}
+
+/// The sections only the interactive chat can act on (tool calls, a host's
+/// playback): the batch composer's guide leaves them out.
+const CHAT_SECTIONS: [&str; 5] = ["Templates", "Generators and variations", "Games and video", "Checking your work", "Interactive chat"];
+
+/// The guide of a composer that answers once with a whole score and has no
+/// tools: the chat's opening and its sections are left out. `music_agents` is
+/// the production guide as it is now.
+pub fn composer_guide(music_agents: &str) -> String {
+    let guide = guide();
+    let base = guide.strip_suffix(MUSIC_AGENTS).unwrap_or(&guide);
+    let whole = format!("{base}{music_agents}");
+    let mut out = String::from("# Writing a score\n\nA score is one Splash document: a graph of nodes (instruments, loops, FX,\nsections) and the code of its loops.\n");
+    for section in whole.split("\n## ").skip(1) {
+        if !CHAT_SECTIONS.iter().any(|name| section.starts_with(name)) {
+            out.push_str("\n## ");
+            out.push_str(section.trim_end());
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -176,8 +210,9 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   clock reaches it, so thousands of notes are fine; the cycle is `beats`
   or the list rounded up to a bar). `Stinger` is a loop that plays once
   when triggered (quant: @bar, @now or beats).
-- `Instrument{kind: @piano | @drums | @soundfont}`: Makepad's native
-  instruments. @piano is the modelled grand (preset), @drums the modelled
+- `Instrument{kind: @piano | @drums | @soundfont | a physical model}`:
+  Makepad's native instruments. @piano is the modelled grand (preset),
+  @drums the modelled
   acoustic kit (hit @kick @snare @rim @clap @hat @pedalhat @ohat @tom1
   @tom2 @tom3 (high to low) @floortom @crash @ride @bell, or GM numbers),
   @soundfont a General MIDI program (program: a number or a name:
@@ -185,8 +220,7 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   @french_horn ...; bank 128 holds the GM drum kits: program 0 standard,
   8 room, 16 power, 24 electronic, 25 analog drum machine, 32 jazz, 40
   brush, 48 orchestra; bank 8 the variations; a note list's program
-  changes pick others). `instrument_search` finds the program or kit
-  that fits a description, with its code and measured character. Without src it plays the GM SoundFont (FluidR3
+  changes pick others). Without src it plays the GM SoundFont (FluidR3
   GM, installed from the app's Resources: a score that needs it and does
   not find it says so); src: asset(id, rev) plays a library SF2. gain.
 - MIDI: `Instrument{kind: @midi channel: 2 port: "IAC Bus 1"}` plays
@@ -215,8 +249,8 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   too); pitch bend, the mod wheel, pressure and slide reach the instrument
   (recipe synths and native instruments bend; Morph takes them all; an
   `Instrument{kind: @midi}` sends them on). While the transport is stopped
-  the keys still play and an arp runs at the Clock's tempo. A render (and
-  score_listen) has no keyboard: those loops are silent there. In loop code
+  the keys still play and an arp runs at the Clock's tempo. An offline render
+  has no keyboard: those loops are silent there. In loop code
   `held()` is the keys held (lowest first: `sleep(arp(held(), @up,
   0.25))` writes an arpeggio of them into the loop) and `cc(74)` a
   controller's value 0..1; `Clock{params: {cutoff: 0} midi: {cutoff: 74}}`
@@ -244,11 +278,13 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   and keeps its own path to the master (set the return's mix to 1).
 - FX read `in: [loops or FX]` and are summed into the master unless another
   FX reads them: Lowpass/Highpass/Bandpass (cutoff res mix), Delay (time in
-  beats, feedback, mix, spread 0..1 ping-pong), Reverb (room 0..1, mix,
-  damp Hz), Drive (amount, mix, tone), Crush (bits, down, mix), Chorus
-  (rate, depth ms, mix), Comp (threshold dB, ratio, makeup dB), Duck
-  (key: the loop that pushes it down, depth dB, release s), Bus (gain,
-  pan), Limiter (ceiling dBFS, gain). Mixing: `Eq{in: [pad] b1: [@highpass 80]
+  beats, feedback, mix, spread 0..1 ping-pong, tone Hz and lo_cut Hz on the
+  repeats, mod_depth ms: tape wobble), Reverb (stereo: room 0..1, mix, damp
+  Hz, lo_cut Hz on the tail, predelay ms 0..80), Drive (amount, mix, tone,
+  warmth 0..1: even harmonics, tape-like; oversampled), Crush (bits, down,
+  mix), Chorus (rate, depth ms, mix, width 0..1), Comp (threshold dB, ratio,
+  makeup dB), Duck (key: the loop that pushes it down, depth dB, release s,
+  attack ms), Bus (gain, pan), Limiter (ceiling dBFS true peak, gain). Mixing: `Eq{in: [pad] b1: [@highpass 80]
   b2: [@peak, 900, -3, 1.4] b4: [@highshelf 9000 2]}`: up to four bands, each
   [@shape Hz dB Q] (@peak @lowshelf @highshelf @highpass @lowpass @off;
   commas when a number is negative, else `900 -3` subtracts); single
@@ -257,12 +293,13 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   wide; mid and side in dB; below bass_mono Hz the side goes (mono lows).
   `Comp{in: [..] key: kick threshold: -24 ratio: 4 attack: 5 release: 120
   knee: 6 makeup: 0}`: attack and release in ms, knee in dB; with `key:`
-  it listens to another loop or FX (a sidechain). The master has a limiter at
-  `Score{ceiling: -0.8}` (sample peak: for -1 dBTP set about -1.5).
+  it listens to another loop or FX (a sidechain). The master has a true-peak
+  limiter at `Score{ceiling: -0.8}` (for -1 dBTP set -1); `Score{master: 1.5}`
+  is its gain.
   Its look-ahead delays the score by 128 frames. Every score's total latency
   includes those frames. Live MIDI output uses the same delay so notes reach
   the output when their audio is heard. Offline renders trim the total delay
-  so the first beat starts at frame zero, and `score_listen` reports the trim as `latency_frames`.
+  so the first beat starts at frame zero,.
 - `Section{bars loops: [..] next: @other}` and `arrange: [a b c]` in
   Score: a loop plays only in the sections that list it; the last section
   repeats, and so does one reached by a goto that is not in the
@@ -317,8 +354,8 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   or Clock automation on a field. Removing the wire restores the authored value,
   or the effect's default if the field is empty.
   A native Lowpass cutoff moves in steps. Use `ShaderFx{lib: "filter"}` for a smooth sweep.
-  Clock automation samples its ramp at these same block starts. Duck uses the
-  previous complete 64-frame block's stereo key peak. Reverb advances room
+  Clock automation samples its ramp at these same block starts. Duck
+  follows its stereo key sample by sample. Reverb advances room
   smoothing every 64 frames, and DjFilter switches sides as its fade crosses
   the threshold. These responses sound identical across host buffer sizes.
 - The engine Filter updates on absolute 32-frame boundaries. Gain, mixer,
@@ -389,7 +426,7 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   for `sleep(...)`): `phrase(notes, durs)`, `arp(chord, @updown, 0.25, 2)`,
   `strum(chord, 0.04)`. Shared: `put(@chord, c)` in one loop, `get(@chord)`
   in another (the latest put at or before that beat). `log(x)` shows in
-  score_status. A Loop's `swing:` overrides the Clock's; `humanize: {time:
+  the app's status. A Loop's `swing:` overrides the Clock's; `humanize: {time:
   0.01 vel: 0.1}` nudges time (beats) and velocity, the same each time.
 - `bar()` the bar playing from the piece's start (0), `section()` the section's
   name (nil without sections), `section_bar()` the bar within it.
@@ -411,6 +448,24 @@ Score{label: "Name" clock kit bass kick line pump verb a b arrange: [a b]}
   loop's time in this cycle), `cycle()`.
 - Splash: `let`, `for x in 0..8 {}`, `for x in [..] {}`, `if a {} else {}`,
   arrays `[a b c]`, `a[i]`, `%`.
+
+## Generators and variations
+
+The chat writes a loop's part from musical choices with `score_generate`
+(each is one undo step, the same every time for a `seed`): `chords` (voice-led
+by default, no thirds below C3; rhythm whole, half, stabs, pulse,
+syncopated, broken or pads), `bass` (a line that follows `degrees`: offbeat,
+rolling, octave, syncopated, sub_glide or funk, leaving the kick its
+downbeats), `hook` (a motif stated, repeated and resolved over `degrees`,
+contour arch, rise, fall or call_response), `fill` (snare_roll, tom_cascade,
+kick_drop, ghost_turnaround or amen_chop, 1-2 bars), `groove` (a loop set in
+a pocket: mpc_54/58/62, dilla, laid_back, bossa, dnb_shuffle, house_swing;
+once per loop: again adds the shifts again), and `arp`, `euclid`,
+`transpose`, `scale`, `density`, `humanize`, `velocity`, `swing`. `groove` and
+variants write the loop out as played. `score_vary` makes variants of a
+voice: variations (strong beats and the backbeat stay), syncopated, simpler,
+darker, answer, reharmonise, busier, humanise, invert, octave_lift,
+call_response, or an `ask` in words.
 
 ## Vocals
 
@@ -554,7 +609,8 @@ thirds below C3. Bass plays roots on strong beats, E1-E3. A melody is a
 to breathe, the highest note two thirds in. Keep a hook identical across
 repeats; vary everything around it.
 
-Rhythm. Swing 0 for techno, 0.1-0.2 for house, lo-fi and hip-hop. Humanise
+Rhythm. Swing 0 for techno, 0.1-0.2 for house, lo-fi and hip-hop (the
+Clock's swing leaves kicks on the grid; a loop's own `swing:` moves them). Humanise
 what is not a machine: velocities with rand(), an accent on beat 1, ghost
 snares at 0.2-0.35; keep the kick straight. Density ladder: kick and snare,
 then 8th hats, then 16ths with open hats on the offbeat, then euclidean
@@ -563,7 +619,7 @@ percussion (3/8, 5/16), then fills.
 Mix. Each role owns a band: kick and bass alone below 120 Hz (Highpass the
 pads, keys and leads at 150-250 Hz), hats and percussion high and panned,
 pads wide, lead centred. Levels relative to the kick: bass -3..-6 dB, snare
--2..-4, hats -12..-18, pads -12..-18, chords -8..-12, lead -4..-8. Then
+-2..-4, hats -12..-18, pads -12..-18, chords -6..-10, lead -4..-8. Then
 always mix and master it (next section): a score without it sounds barren.
 
 Genre defaults (bpm, swing, drums; the full production rules per
@@ -576,6 +632,8 @@ Lo-fi 70-90, 0.2, lazy kick, EP chords with 9ths, lofi kit. Synthwave
 84-110, gated snare, octave eighths bass, arps. Ambient 60-80, no drums,
 pads with long attacks, a bell motif, a big hall. Cinematic 70-100, low
 ostinato, toms, swells. Chiptune 120-160, chip kit, pulse lead, arpeggios.
+
+## Games and video
 
 Fitting a video (`score_render` then an AudioClip in the edit). Resolve the
 length to whole bars; nudge the bpm by up to 3 so cut points fall on beats;
@@ -625,11 +683,12 @@ sum of the loops sounds thin and barren however good the notes are.
   -12..-16, ratio 1.6-2, attack 20, release 150, knee 6), then `Eq` (a
   high-pass at 28 Hz, +1 dB low shelf, -1.5 dB at 350 Hz, +1.5 dB air), then
   `Width{width: 1.1 bass_mono: 140}`, a fast peak Comp (threshold -10, ratio
-  5, attack 1, release 80), a `Limiter` whose gain sets the loudness, and a
-  Lowpass at 16 kHz after it (the limiter's clipped edges overshoot between
-  samples). Loudness: about -10 LUFS integrated for club and pop, -10.5 to
-  -11 for songs, scores and games, never above -1 dBTP; lower the limiter's
-  ceiling if the true peak is over.
+  5, attack 1, release 80) and a `Limiter{ceiling: -1}` whose gain sets the
+  loudness. Integrated loudness by genre: club and pop about -10 LUFS,
+  chiptune -12, lo-fi -13, acoustic and jazz -14, ambient -17, solo piano
+  -20; never above -1 dBTP (the limiter holds its ceiling in true peak). A
+  small score needs no chain: `Score{master: 1.6 ceiling: -1}` is the master
+  limiter's gain.
 
 ```
 let room = Reverb{room: 0.3 mix: 1 damp: 7000}
@@ -646,21 +705,28 @@ let glue = Comp{in: [returns drum_bus smash pump sweep] threshold: -12 ratio: 1.
 let master_eq = Eq{in: [glue] b1: [@highpass 28] b2: [@lowshelf 90 1] b3: [@peak, 350, -1.5, 0.9] b4: [@highshelf 10000 1.5]}
 let master_width = Width{in: [master_eq] width: 1.1 bass_mono: 140}
 let master_peak = Comp{in: [master_width] threshold: -10 ratio: 5 attack: 1 release: 80 knee: 4 makeup: 0}
-let master_limit = Limiter{in: [master_peak] ceiling: -1.5 gain: 1.8}
-let master_lp = Lowpass{in: [master_limit] cutoff: 16000 res: 0.5}
+let master_limit = Limiter{in: [master_peak] ceiling: -1 gain: 1.8}
 ```
 (with `sends: {room: 0.12 smash: 0.3}` on the kick, `sends: {plate: 0.35}`
 on the pads, and sections that `set: {sweep: 0}` and `set: {sweep: 1}`).
-`score_listen`'s master RMS reads about 2 dB below the integrated loudness:
-aim it near -12 dBFS for -10 LUFS, peaks at the limiter's ceiling.
 
 ## Checking your work
 
 You cannot hear. After every change call `score_listen` (4-8 bars from
 where you changed) and read it: per-loop levels against the table above,
 the band balance verdict, the onset grid (is the groove what you meant?),
-`notes` for the music each loop played, `plan_notes` for late edges in frames,
-and the warnings (a silent loop, clipping).
+`notes` for the music each loop played (`notes_truncated` names the loops cut
+short), `loop_mix` (each loop against the master and against the kick:
+`vs_kick_db`, the figure to set against the level table), `clashes` (notes a
+semitone apart, by bar and loop), `limiting` (how far the master runs over
+its ceiling: a few dB is loud, much more squashes), `width_db` (side against
+mid, per bar too), `bright_move_hz` (did a sweep or build move the tone?),
+the warnings (a silent loop, clipping, heavy limiting), and `latency_frames`
+and `plan_notes` for delays and late edges. A model that sees pictures gets a
+spectrogram of the window too. RMS is not loudness: compare parts and
+sections with it, not with a LUFS target.
+`instrument_search` finds the GM program or kit that fits a description, with
+its code and measured character.
 Compare a loop or FX with `instrument_search` using its `measured` block.
 It measures the mono mix of the first 4 seconds from the node's first sound in
 the window, so a long evolving pad's numbers describe its onset.
@@ -712,12 +778,21 @@ mod tests {
         }
         assert!(super::section("piano").unwrap().starts_with("## Piano"));
         assert!(super::section("no such section").is_none());
+        let composer = super::composer_guide(super::MUSIC_AGENTS);
+        assert!(composer.contains("## The document") && composer.contains("## Learned from listening") && composer.len() < guide.len());
+        for chat_only in ["Work in small steps", "score_listen", "score_generate", "score_render", "instrument_search", "midi_lookup"] {
+            assert!(guide.contains(chat_only) && !composer.contains(chat_only), "{chat_only}");
+        }
+        for new in ["warmth", "lo_cut", "predelay", "mod_depth", "loop_mix", "vs_kick_db", "octave_lift", "call_response", "`groove`", "`hook`"] {
+            assert!(guide.contains(new), "{new}");
+        }
     }
 
     #[test]
     fn the_guide_names_the_vocabulary_and_every_template() {
         let guide = super::guide();
         assert!(guide.contains("analog_hybrid") && guide.contains("minor_pentatonic") && guide.contains("`vj_sync`") && guide.contains("## Mixing and mastering") && guide.contains("## Learned from listening"));
+        assert!(guide.contains(" willow_flute (pajupilli),") && guide.contains(" violin,"), "the guide names the physical models");
         // Every example document in the guide is itself a score that
         // loads, and plays.
         let mut examples = 0;

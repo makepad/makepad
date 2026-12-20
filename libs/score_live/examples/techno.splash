@@ -8,8 +8,8 @@ let kit = Drums{kit: @analog_hybrid tune: {kick: -1} gain: {hat: 0.7}}
 let acid = Synth{preset: @acid cutoff: 700 res: 7 drive: 2}
 let stab = Synth{preset: @stab}
 
-let kick = Loop{play: kit hits: "x...x...x...x..." amp: 0.95}
-let hats = Loop{play: kit beats: 4 amp: 0.45 pan: 0.2
+let kick = Loop{play: kit hits: "x...x...x...x..." amp: 1.76}
+let hats = Loop{play: kit beats: 4 amp: 0.83 pan: 0.2
     code: fn(i) {
         for s in 0..16 {
             if s % 4 == 2 { hit(@ohat, {amp: 0.7}) }
@@ -18,10 +18,21 @@ let hats = Loop{play: kit beats: 4 amp: 0.45 pan: 0.2
         }
     }
 }
-let clap = Loop{play: kit hits: "....x.......x..." note: @clap amp: 0.7}
+let clap = Loop{play: kit hits: "....x.......x..." note: @clap amp: 1.29}
+
+/// A snare run into every eighth bar.
+let fill = Loop{play: kit beats: 32 amp: 0.83
+    code: fn(i) {
+        sleep(31)
+        for s in 0..4 {
+            hit(@snare, {amp: 0.4 + s * 0.15})
+            sleep(0.25)
+        }
+    }
+}
 
 /// Sixteen steps from a ring; the cutoff wanders every step.
-let line = Loop{play: acid beats: 4 amp: 0.55
+let line = Loop{play: acid beats: 4 amp: 1.02
     code: fn(i) {
         let notes = [@a1 @a1 @a2 @a1 @c2 @a1 @g1 @e2]
         for s in 0..16 {
@@ -31,12 +42,12 @@ let line = Loop{play: acid beats: 4 amp: 0.55
     }
 }
 
-let stabs = Loop{play: stab beats: 8 amp: 0.3
+let stabs = Loop{play: stab beats: 8 amp: 0.56
     code: fn(i) {
         sleep(1.5)
-        play(chord(@a3, @m7), {dur: 0.2})
+        play([@a3 @c4 @e4 @g4], {dur: 0.2})
         sleep(3)
-        play(chord(@a3, @m9), {dur: 0.2})
+        play([@g3 @b3 @c4 @e4], {dur: 0.2})
         sleep(3.5)
     }
 }
@@ -44,9 +55,9 @@ let stabs = Loop{play: stab beats: 8 amp: 0.3
 let pump = Duck{in: [line] key: kick depth: 7 release: 0.18}
 let echo = Delay{in: [stabs] time: 0.75 feedback: 0.45 mix: 0.35 spread: 1}
 let room = Reverb{in: [clap echo] room: 0.4 mix: 0.2}
-
 let intro = Section{bars: 8 loops: [kick hats]}
 let groove = Section{bars: 16 loops: [kick hats clap line]}
-let peak = Section{bars: 16 loops: [kick hats clap line stabs]}
+let peak = Section{bars: 16 loops: [kick hats clap line stabs fill]}
+let outro = Section{bars: 4 loops: [kick hats] next: @stop}
 
-Score{label: "Night Drive" clock kit acid stab kick hats clap line stabs pump echo room intro groove peak arrange: [intro groove peak]}
+Score{label: "Night Drive" clock kit acid stab kick hats clap fill line stabs pump echo room intro groove peak outro arrange: [intro groove peak outro] master: 2.0 ceiling: -1}

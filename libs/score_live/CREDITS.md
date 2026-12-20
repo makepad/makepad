@@ -1,6 +1,7 @@
 # Credits
 
-- `examples/classical/*.score.splash`: transcriptions of Bernd Krueger's piano performances from piano-midi.de
+- `examples/classical/performances/*.mid` and their transcriptions in `examples/classical/*.score.splash`
+  are based on Bernd Krueger's piano performances from piano-midi.de
   (http://www.piano-midi.de), licensed CC BY-SA 3.0 DE (https://creativecommons.org/licenses/by-sa/3.0/de/); the
   adaptations carry the same licence (see `examples/classical/LICENSE`). The compositions are in the public domain;
   the crate's code stays MIT OR Apache-2.0.

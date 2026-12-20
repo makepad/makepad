@@ -11,7 +11,8 @@
 //! apply it (one undo step), or pick it bar by bar under the cards and
 //! apply the merge.
 
-use crate::host::{self as synth, Card, Inline, Track, VaryAction};
+use crate::host::{self as synth, Inline, Track, Variants, VaryAction};
+use makepad_value_pickers::panel::control::{DrawPanelShape, R_CONTROL};
 use makepad_widgets::*;
 
 script_mod! {
@@ -25,9 +26,9 @@ script_mod! {
         asks: "4 variations|more syncopated|darker and simpler|an answer phrase|re-harmonise it"
         draw_bg +: {color: #x00000000}
         draw_cell +: {color: #x00000000}
-        draw_text +: {text_style: theme.font_regular{font_size: 8.5}}
-        draw_bold +: {text_style: theme.font_bold{font_size: 8.5}}
-        draw_small +: {text_style: theme.font_regular{font_size: 7.5}}
+        draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis text_style: theme.font_regular{font_size: 8}}
+        draw_bold +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis text_style: theme.font_bold{font_size: 8.5}}
+        draw_small +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis text_style: theme.font_regular{font_size: 8}}
     }
 }
 
@@ -39,7 +40,15 @@ fn color(value: u32, alpha: f32) -> Vec4f {
 
 const ROLL: f64 = 64.0;
 const CHIP: f64 = 20.0;
-const CARD: f64 = 58.0;
+const CARD: f64 = 72.0;
+const LEFT: Align = Align { x: 0.0, y: 0.5 };
+const CENTER: Align = Align { x: 0.5, y: 0.5 };
+
+/// The last bar may be partial. A drag outside the roll stays in the phrase.
+fn bar_at(fraction: f64, beats: f64, bar: f64) -> f64 {
+    let count = (beats / bar).ceil().max(1.0);
+    (fraction * beats / bar).floor().clamp(0.0, count - 1.0)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Hot {
@@ -65,6 +74,8 @@ pub struct SynthTrack {
     #[live]
     draw_cell: DrawColor,
     #[live]
+    draw_button: DrawPanelShape,
+    #[live]
     draw_text: DrawText,
     #[live]
     draw_bold: DrawText,
@@ -77,6 +88,8 @@ pub struct SynthTrack {
     hots: Vec<(Rect, Hot)>,
     #[rust]
     roll: Rect,
+    #[rust]
+    hover: Option<Hot>,
     /// The bars a drag on the roll picked (from, to), while dragging.
     #[rust]
     drag: Option<(f64, f64)>,
@@ -96,19 +109,18 @@ pub struct SynthTrack {
 
 impl SynthTrack {
     /// The selected voice, as long as its part (its phrase) once read.
-    fn voice(&self) -> Option<Track> {
+    fn voice(&self) -> Option<(Track, Variants)> {
         let selected = synth::selected()?;
         let mut track = synth::tracks().into_iter().find(|t| t.name == selected)?;
-        let beats = synth::variants(&track.name).beats;
-        if beats > 0.0 {
-            track.beats = beats;
+        let variants = synth::variants(&track.name);
+        if variants.beats > 0.0 {
+            track.beats = variants.beats;
         }
-        Some(track)
+        Some((track, variants))
     }
 
     fn bar_at(&self, x: f64, track: &Track) -> f64 {
-        let t = ((x - self.roll.pos.x) / self.roll.size.x.max(1.0)).clamp(0.0, 1.0) * track.beats;
-        (t / track.beats_per_bar.max(1.0)).floor()
+        bar_at((x - self.roll.pos.x) / self.roll.size.x.max(1.0), track.beats, track.beats_per_bar.max(1.0))
     }
 
     fn draw_notes(&mut self, cx: &mut Cx2d, r: Rect, notes: &[(f64, f32, f32, f32, bool)], beats: f64, ink: u32) {
@@ -116,7 +128,7 @@ impl SynthTrack {
         let span = if hi > lo { (hi - lo) as f64 } else { 12.0 };
         for n in notes {
             let nx = r.pos.x + n.0 / beats.max(1.0) * r.size.x;
-            let nw = (n.2 as f64 / beats.max(1.0) * r.size.x).max(2.0);
+            let nw = (n.2 as f64 / beats.max(1.0) * r.size.x).max(2.0).min((r.pos.x + r.size.x - nx).max(0.0));
             let ny = if n.4 { r.pos.y + r.size.y * 0.5 - 1.5 } else { r.pos.y + r.size.y - 4.0 - ((n.1 - lo) as f64 / span) * (r.size.y - 8.0) };
             self.draw_cell.color = color(ink, 0.35 + 0.65 * n.3.clamp(0.0, 1.0));
             self.draw_cell.draw_abs(cx, Rect { pos: dvec2(nx, ny), size: dvec2(nw, 3.0) });
@@ -130,20 +142,24 @@ impl SynthTrack {
         let p = makepad_look::palette::get(cx);
         let (lo, hi) = notes.iter().chain(original).filter(|n| !n.4).fold((f32::MAX, f32::MIN), |(a, b), n| (a.min(n.1), b.max(n.1)));
         let span = if hi > lo { (hi - lo) as f64 } else { 12.0 };
-        let same = |a: &(f64, f32, f32, f32, bool), b: &(f64, f32, f32, f32, bool)| (a.0 - b.0).abs() < 1e-3 && a.1 == b.1 && a.4 == b.4;
+        // Phrase notes are in beat order. Compare only simultaneous notes.
+        let contains = |part: &[(f64, f32, f32, f32, bool)], n: &(f64, f32, f32, f32, bool)| {
+            let from = part.partition_point(|m| m.0 < n.0 - 1e-3);
+            part[from..].iter().take_while(|m| m.0 < n.0 + 1e-3).any(|m| (m.0 - n.0).abs() < 1e-3 && m.1 == n.1 && m.4 == n.4)
+        };
         let place = |n: &(f64, f32, f32, f32, bool)| {
             let nx = r.pos.x + n.0 / beats.max(1.0) * r.size.x;
-            let nw = (n.2 as f64 / beats.max(1.0) * r.size.x).max(2.0);
+            let nw = (n.2 as f64 / beats.max(1.0) * r.size.x).max(2.0).min((r.pos.x + r.size.x - nx).max(0.0));
             let ny = if n.4 { r.pos.y + r.size.y * 0.5 - 1.5 } else { r.pos.y + r.size.y - 4.0 - ((n.1 - lo) as f64 / span) * (r.size.y - 8.0) };
             Rect { pos: dvec2(nx, ny), size: dvec2(nw, 3.0) }
         };
-        for o in original.iter().filter(|o| !notes.iter().any(|n| same(n, o))) {
+        for o in original.iter().filter(|o| !contains(notes, o)) {
             self.draw_cell.color = color(p.muted, 0.35);
             self.draw_cell.draw_abs(cx, place(o));
         }
         let mut changed = 0;
         for n in notes {
-            let kept = original.iter().any(|o| same(n, o));
+            let kept = contains(original, n);
             if !kept {
                 changed += 1;
             }
@@ -153,16 +169,26 @@ impl SynthTrack {
         changed
     }
 
-    fn button(&mut self, cx: &mut Cx2d, x: f64, y: f64, text: &str, on: bool, hot: Hot) -> f64 {
+    fn button(&mut self, cx: &mut Cx2d, r: Rect, text: &str, on: bool, hot: Hot) {
         let p = makepad_look::palette::get(cx);
-        let w = makepad_widgets::badge::advance(&self.draw_small, cx, text) + 12.0;
-        let r = Rect { pos: dvec2(x, y), size: dvec2(w, CHIP - 4.0) };
-        self.draw_cell.color = color(if on { p.accent_wash } else { p.control }, 1.0);
-        self.draw_cell.draw_abs(cx, r);
-        self.draw_small.color = color(if on { p.accent } else { p.text_hi }, 1.0);
-        self.draw_small.draw_abs(cx, dvec2(x + 6.0, y + 3.0), text);
+        let hover = self.hover.as_ref() == Some(&hot);
+        let look = p.pick(on, hover, p.raised);
+        self.draw_button.edged_round(cx, r, color(look.fill, 1.0), color(if hover { p.accent } else { look.edge }, 1.0), 1.0, R_CONTROL);
+        let ink = match hot {
+            Hot::Make(_, true) => p.info,
+            _ if on => p.accent,
+            _ => look.ink,
+        };
+        self.draw_small.color = color(ink, 1.0);
+        let line = Walk::fixed((r.size.x - 8.0).max(0.0), 12.0).with_abs_pos(r.pos + dvec2(4.0, (r.size.y - 12.0) * 0.5));
+        self.draw_small.draw_walk_with_wrap(cx, line, CENTER, false, text);
         self.hots.push((r, hot));
-        w
+    }
+
+    fn chip(&mut self, cx: &mut Cx2d, text: &str, on: bool, hot: Hot) {
+        let width = makepad_widgets::badge::advance(&self.draw_small, cx, text) + 14.0;
+        let r = cx.walk_turtle(Walk::fixed(width.min(cx.turtle().inner_rect().size.x), CHIP));
+        self.button(cx, r, text, on, hot);
     }
 }
 
@@ -175,22 +201,44 @@ impl Widget for SynthTrack {
         if !self.inline {
             return;
         }
-        let Some(track) = self.voice() else { return };
         let hot_at = |abs: DVec2, hots: &[(Rect, Hot)]| hots.iter().find(|(r, _)| r.contains(abs)).map(|(_, h)| h.clone());
         match event.hits(cx, self.draw_bg.area()) {
-            Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
+            Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
+                let hover = hot_at(fe.abs, &self.hots);
+                cx.set_cursor(match hover {
+                    Some(Hot::Roll) => MouseCursor::EwResize,
+                    Some(_) => MouseCursor::Hand,
+                    None => MouseCursor::Default,
+                });
+                if hover != self.hover {
+                    self.hover = hover;
+                    self.redraw(cx);
+                }
+            }
+            Hit::FingerHoverOut(_) => {
+                self.hover = None;
+                self.redraw(cx);
+            }
             Hit::FingerDown(fe) if fe.is_primary_hit() && self.roll.contains(fe.abs) => {
+                let Some((track, _)) = self.voice() else { return };
                 let b = self.bar_at(fe.abs.x, &track);
                 self.drag = Some((b, b));
                 self.redraw(cx);
             }
             Hit::FingerMove(fe) => {
                 if let Some((a, _)) = self.drag {
+                    let Some((track, _)) = self.voice() else { return };
                     self.drag = Some((a, self.bar_at(fe.abs.x, &track)));
                     self.redraw(cx);
                 }
             }
             Hit::FingerUp(fe) => {
+                if fe.cancelled {
+                    self.drag = None;
+                    self.redraw(cx);
+                    return;
+                }
+                let Some((track, vars)) = self.voice() else { return };
                 if let Some((a, b)) = self.drag.take() {
                     let (a, b) = (a.min(b), a.max(b));
                     // A tap on the roll: the whole part again.
@@ -202,7 +250,7 @@ impl Widget for SynthTrack {
                 if !(fe.is_over && fe.was_tap()) {
                     return;
                 }
-                let playing = synth::variants(&track.name).playing;
+                let playing = vars.playing;
                 let action = match hot_at(fe.abs, &self.hots) {
                     Some(Hot::Make(kind, ai)) => Some(VaryAction::Make { kind, ai, n: 4 }),
                     Some(Hot::Play(i)) => Some(VaryAction::Audition(if playing == Some(i) { None } else { Some(i) })),
@@ -224,7 +272,6 @@ impl Widget for SynthTrack {
                     if matches!(action, VaryAction::Apply(_) | VaryAction::Merge(_) | VaryAction::Clear) {
                         self.picks.clear();
                     }
-                    synth::select_variations(&track.name);
                     synth::vary(&track.name, action);
                 }
                 self.redraw(cx);
@@ -241,7 +288,7 @@ impl Widget for SynthTrack {
             cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });
             return DrawStep::done();
         }
-        let Some(track) = self.voice() else {
+        let Some((track, vars)) = self.voice() else {
             cx.walk_turtle(Walk { height: Size::Fixed(0.0), ..walk });
             return DrawStep::done();
         };
@@ -250,22 +297,20 @@ impl Widget for SynthTrack {
             self.picks_for = track.name.clone();
             self.picks.clear();
         }
-        let vars = synth::variants(&track.name);
         let p = makepad_look::palette::get(cx);
-        let bars = (track.beats / track.beats_per_bar.max(1.0)).ceil().max(1.0) as usize;
-        let asks: Vec<String> = self.asks.split('|').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
-        // Rows of chips: the procedural kinds, then the AI asks.
-        let chip_rows = 2 + asks.len().div_ceil(3);
-        let height = 22.0 + 14.0 + ROLL + 8.0 + chip_rows as f64 * CHIP + 18.0 + vars.cards.len().saturating_sub(1) as f64 * (CARD + 4.0) + 30.0;
-        let rect = cx.walk_turtle(Walk { height: Size::Fixed(height), ..walk });
+        let bar = track.beats_per_bar.max(1.0);
+        let bars = (track.beats / bar).ceil().max(1.0) as usize;
+        let row = |h| Walk::new(Size::fill(), Size::Fixed(h));
+        let wrap = Layout { spacing: 4.0, wrap_spacing: 4.0, align: LEFT, ..Layout::flow_right_wrap() };
         self.draw_bg.color = color(p.well, 1.0);
-        self.draw_bg.draw_abs(cx, rect);
+        self.draw_bg.begin(cx, walk, Layout {
+            padding: Inset { left: 8.0, right: 8.0, top: 6.0, bottom: 8.0 }, spacing: 6.0, ..Layout::flow_down()
+        });
         self.hots.clear();
-        let (x0, x1) = (rect.pos.x + 8.0, rect.pos.x + rect.size.x - 8.0);
-        let mut y = rect.pos.y + 5.0;
-        self.draw_small.color = color(p.secondary, 1.0);
-        self.draw_small.draw_abs(cx, dvec2(x0, y), &format!("TIMELINE  {}  ·  its part: {} bars", track.name, bars));
-        y += 17.0;
+        self.draw_bold.color = color(p.text_hi, 1.0);
+        self.draw_bold.draw_walk(cx, row(14.0), LEFT, &format!("{}  ·  {bars} bar{}", track.name, if bars == 1 { "" } else { "s" }));
+        let strip = cx.walk_turtle(row(8.0));
+        let (x0, x1, y) = (strip.pos.x, strip.pos.x + strip.size.x, strip.pos.y);
         // The arrangement: where it plays.
         let song: f64 = track.sections.iter().map(|s| s.1).sum::<f64>().max(1.0);
         let mut sx = x0;
@@ -275,9 +320,9 @@ impl Widget for SynthTrack {
             self.draw_cell.draw_abs(cx, Rect { pos: dvec2(sx, y), size: dvec2((w - 1.0).max(1.0), 8.0) });
             sx += w;
         }
-        y += 14.0;
         // The part: one cycle, bars marked, the region shaded.
-        self.roll = Rect { pos: dvec2(x0, y), size: dvec2(x1 - x0, ROLL) };
+        self.roll = cx.walk_turtle(row(ROLL));
+        let y = self.roll.pos.y;
         self.draw_cell.color = color(p.panel, 1.0);
         self.draw_cell.draw_abs(cx, self.roll);
         let region = match self.drag {
@@ -291,79 +336,96 @@ impl Widget for SynthTrack {
             self.draw_cell.draw_abs(cx, Rect { pos: dvec2(ra, y), size: dvec2(rb - ra, ROLL) });
         }
         for b in 1..bars {
-            let bx = self.roll.pos.x + b as f64 / bars as f64 * self.roll.size.x;
+            let bx = self.roll.pos.x + b as f64 * bar / track.beats * self.roll.size.x;
             self.draw_cell.color = color(p.line, 1.0);
             self.draw_cell.draw_abs(cx, Rect { pos: dvec2(bx, y), size: dvec2(1.0, ROLL) });
         }
-        let original = vars.cards.first().map_or(track.notes.clone(), |c| c.notes.clone());
+        let original = vars.cards.first().map_or(&track.notes, |c| &c.notes);
         let roll = self.roll;
-        self.draw_notes(cx, roll, &original, track.beats, p.accent);
+        self.draw_notes(cx, roll, original, track.beats, p.accent);
         self.hots.push((self.roll, Hot::Roll));
-        y += ROLL + 6.0;
-        // The variant buttons.
-        let mut x = x0;
-        for (i, (kind, label)) in makepad_score_live::vary::KINDS.iter().enumerate() {
-            if i == 4 {
-                x = x0;
-                y += CHIP;
-            }
-            x += self.button(cx, x, y, label, false, Hot::Make(kind.to_string(), false)) + 4.0;
-        }
-        y += CHIP;
-        x = x0;
-        for (i, ask) in asks.iter().enumerate() {
-            if i > 0 && i % 3 == 0 {
-                x = x0;
-                y += CHIP;
-            }
-            x += self.button(cx, x, y, &format!("AI: {ask}"), false, Hot::Make(ask.clone(), true)) + 4.0;
-        }
-        y += CHIP;
         let note = match (&vars.busy, region) {
             (Some(busy), _) => busy.clone(),
-            (None, Some((a, b))) => format!("variants change bars {}-{} (tap the roll for the whole part)", (a / track.beats_per_bar) as usize + 1, (b / track.beats_per_bar) as usize),
-            (None, None) => "variants change the whole part (drag on the roll for some bars)".into(),
+            (None, Some((a, b))) => format!("Bars {}–{}  ·  Tap roll to reset", (a / bar) as usize + 1, (b / bar).ceil() as usize),
+            (None, None) => "Whole phrase  ·  Drag to select bars".into(),
         };
-        self.draw_small.color = color(p.muted, 1.0);
-        self.draw_small.draw_abs(cx, dvec2(x0, y + 2.0), &note);
-        // The original's play (A/B), and clearing.
-        let w = self.button(cx, x1 - 150.0, y, if vars.playing == Some(0) { "■ original" } else { "▶ original" }, vars.playing == Some(0), Hot::Play(0));
-        self.button(cx, x1 - 150.0 + w + 4.0, y, "clear", false, Hot::Clear);
-        y += 18.0;
-        // The cards.
-        let cards: Vec<(usize, Card)> = vars.cards.iter().cloned().enumerate().skip(1).collect();
-        for (i, card) in &cards {
-            let r = Rect { pos: dvec2(x0, y), size: dvec2(x1 - x0, CARD) };
-            self.draw_cell.color = color(if vars.playing == Some(*i) { p.accent_wash } else { p.panel }, 1.0);
-            self.draw_cell.draw_abs(cx, r);
-            let roll = Rect { pos: dvec2(x0 + 6.0, y + 18.0), size: dvec2(x1 - x0 - 150.0, CARD - 30.0) };
-            let changed = self.draw_diff(cx, roll, &card.notes, &original, track.beats);
-            self.draw_bold.color = color(p.text_hi, 1.0);
-            self.draw_bold.draw_abs(cx, dvec2(x0 + 6.0, y + 4.0), &format!("{}{}  ·  {changed} of {} notes changed", if card.kept { "★ " } else { "" }, card.label, card.notes.len()));
-            // Bar picks for the merge.
-            for b in 0..bars {
-                let cell = Rect { pos: dvec2(roll.pos.x + b as f64 / bars as f64 * roll.size.x + 1.0, y + CARD - 10.0), size: dvec2(roll.size.x / bars as f64 - 2.0, 7.0) };
-                let picked = self.picks.get(b).copied() == Some(*i);
-                self.draw_cell.color = color(if picked { p.accent } else { p.control }, 1.0);
-                self.draw_cell.draw_abs(cx, cell);
-                self.hots.push((cell, Hot::Pick(b, *i)));
+        self.draw_text.color = color(if vars.busy.is_some() { p.amber } else { p.secondary }, 1.0);
+        self.draw_text.draw_walk(cx, row(13.0), LEFT, &note);
+        cx.begin_turtle(Walk::fill_fit(), wrap);
+        for (kind, label) in makepad_score_live::vary::KINDS {
+            self.chip(cx, label, false, Hot::Make(kind.to_string(), false));
+        }
+        cx.end_turtle();
+        if !self.asks.is_empty() {
+            cx.begin_turtle(Walk::fill_fit(), wrap);
+            let asks = self.asks.clone();
+            for ask in asks.split('|').map(str::trim).filter(|a| !a.is_empty()) {
+                self.chip(cx, &format!("AI · {ask}"), false, Hot::Make(ask.into(), true));
             }
-            let bx = x1 - 138.0;
-            let w1 = self.button(cx, bx, y + 18.0, if vars.playing == Some(*i) { "■" } else { "▶" }, vars.playing == Some(*i), Hot::Play(*i));
-            let w2 = self.button(cx, bx + w1 + 4.0, y + 18.0, if card.kept { "kept" } else { "keep" }, card.kept, Hot::Keep(*i));
-            self.button(cx, bx + w1 + w2 + 8.0, y + 18.0, "apply", false, Hot::Apply(*i));
-            y += CARD + 4.0;
+            cx.end_turtle();
         }
-        if self.picks.iter().any(|p| *p != 0) {
-            let summary: Vec<String> = (0..bars).map(|b| match self.picks.get(b).copied().unwrap_or(0) {
-                0 => "orig".to_string(),
-                c => vars.cards.get(c).map_or("?".into(), |card| card.label.chars().take(12).collect()),
-            }).collect();
-            self.button(cx, x0, y + 4.0, &format!("apply merge: {}", summary.join(" | ")), true, Hot::Merge);
+        cx.begin_turtle(Walk::fill_fit(), wrap);
+        let playing = vars.playing == Some(0);
+        self.chip(cx, if playing { "Stop original" } else { "Play original" }, playing, Hot::Play(0));
+        if vars.cards.iter().skip(1).any(|card| !card.kept) {
+            self.chip(cx, "Clear unkept", false, Hot::Clear);
         }
-        if vars.busy.is_some() || vars.playing.is_some() {
+        cx.end_turtle();
+
+        for (i, card) in vars.cards.iter().enumerate().skip(1) {
+            let r = cx.walk_turtle(row(CARD));
+            let playing = vars.playing == Some(i);
+            self.draw_button.fill_round(cx, r, color(if playing { p.accent_wash } else { p.panel }, 1.0), R_CONTROL);
+            let width = (r.size.x - 12.0).max(0.0);
+            let roll = Rect { pos: r.pos + dvec2(6.0, 28.0), size: dvec2(width, 26.0) };
+            let changed = self.draw_diff(cx, roll, &card.notes, original, track.beats);
+            let actions = [
+                (if playing { "Revert" } else { "Play" }, playing, Hot::Play(i)),
+                (if card.kept { "Kept" } else { "Keep" }, card.kept, Hot::Keep(i)),
+                ("Apply", false, Hot::Apply(i)),
+            ];
+            let button_w = (width / 4.0).min(46.0);
+            let left = width - button_w * 3.0 - 8.0;
+            let name = Walk::fixed((left - 4.0).max(0.0), 14.0).with_abs_pos(r.pos + dvec2(6.0, 7.0));
+            self.draw_bold.draw_walk(cx, name, LEFT, &format!("{}  ·  +{changed}", card.label));
+            for (j, (label, active, hot)) in actions.into_iter().enumerate() {
+                let at = r.pos + dvec2(6.0 + left + j as f64 * (button_w + 4.0), 4.0);
+                self.button(cx, Rect { pos: at, size: dvec2(button_w, CHIP) }, label, active, hot);
+            }
+            // Each pick covers the part of the roll it will contribute.
+            for b in 0..bars {
+                let start = b as f64 * bar / track.beats * width;
+                let end = ((b + 1) as f64 * bar / track.beats).min(1.0) * width;
+                let cell = Rect { pos: roll.pos + dvec2(start, 28.0), size: dvec2(end - start, 12.0) };
+                let hot = Hot::Pick(b, i);
+                let picked = self.picks.get(b).copied() == Some(i);
+                let fill = if picked { p.accent } else if self.hover.as_ref() == Some(&hot) { p.control_hover } else { p.control };
+                self.draw_cell.color = color(fill, 1.0);
+                self.draw_cell.draw_abs(cx, Rect { pos: cell.pos + dvec2(0.0, 2.0), size: dvec2((cell.size.x - 2.0).max(cell.size.x * 0.5), 8.0) });
+                self.hots.push((cell, hot));
+            }
+        }
+        let picked = self.picks.iter().filter(|&&i| i > 0).count();
+        if picked > 0 {
+            self.chip(cx, &format!("Apply merge  ·  {picked} of {bars} bars"), true, Hot::Merge);
+        }
+        self.draw_bg.end(cx);
+        if vars.busy.is_some() {
             self.next_frame = cx.new_next_frame();
         }
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_drag_stays_in_the_phrase() {
+        assert_eq!(bar_at(-0.2, 8.0, 4.0), 0.0);
+        assert_eq!(bar_at(0.5, 8.0, 4.0), 1.0);
+        assert_eq!(bar_at(1.0, 8.0, 4.0), 1.0);
+        assert_eq!(bar_at(1.3, 10.0, 4.0), 2.0);
     }
 }

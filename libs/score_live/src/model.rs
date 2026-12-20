@@ -2647,7 +2647,8 @@ fn read(source: &str, evaluated: Evaluated, control: &PrepareControl, reuse: Opt
                     "piano" | "drums" => {}
                     // No `src`: the General MIDI SoundFont.
                     "soundfont" => {}
-                    other => r.err(n, Some("kind"), format!("`{other}` is not a native instrument: @piano, @drums, @soundfont, @midi or @input")),
+                    other if makepad_audio_synth::instruments::PhysicalKind::parse(other).is_some() => {}
+                    other => r.err(n, Some("kind"), format!("`{other}` is not a native instrument: @piano, @drums, @soundfont, @midi, @input or a physical model (@violin, @pajupilli, @trumpet ...)")),
                 }
                 let preset = obj.get("preset").and_then(V::text).map(str::to_string);
                 if let (Some(p), "piano") = (&preset, native.as_str()) {
@@ -2817,6 +2818,11 @@ fn read(source: &str, evaluated: Evaluated, control: &PrepareControl, reuse: Opt
                         r.err(n, None, "a Duck names what pushes it down: key: kick");
                     }
                     if !key.is_empty() { sides.push(("key".into(), key)); }
+                    // With no `in:` it is fed by sends alone, each from a loop
+                    // that keeps its own path: only its return is wanted.
+                    if let Some(dry) = kind.param_index("dry").filter(|_| inputs.is_empty() && obj.get("dry").is_none()) {
+                        params[dry] = 0.0;
+                    }
                     doc.fx.push(FxDef { name: name.clone(), kind, params, inputs, sides, shader: None, follow });
                 }
                 None => r.err(n, None, format!("`{other}` is not a score node")),

@@ -39,6 +39,9 @@ makepad-flow = { path = "../flow", default-features = false, features = ["live"]
 makepad-lock-free = { path = "../lock_free" }
 makepad-audio-engine = { path = "../audio_engine" }
 makepad-midi-file = { path = "../midi_file" }
+# `score_listen`'s picture of the sound, written as a PNG.
+makepad-audio-picture = { path = "../audio_picture" }
+makepad-fast-inflate = { path = "../fast_inflate" }
 # The AI tools' arguments and answers (`tools`).
 makepad-strict-json = { path = "../strict_json" }
 makepad-score-tools = { path = "tools" }

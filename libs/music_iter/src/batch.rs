@@ -11,6 +11,8 @@
 
 use crate::card::{self, Card};
 use crate::gen::{self, Progress, Request, SharedWriter};
+use crate::render::{Role, Song};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
@@ -139,6 +141,69 @@ fn next_id(root: &Path) -> u32 {
 /// Instructions per document read while reviewing history or composing a batch song.
 const SONG_INSTRUCTION_BUDGET: u64 = 4_000_000;
 
+/// What a revision must keep: the card's lines, the parts that play and the
+/// shapes of the hook.
+#[derive(Clone, Default)]
+struct Reading {
+    card: Card,
+    roles: Vec<Role>,
+    /// Four-note interval shapes of the lead line.
+    hook: HashSet<[i32; 3]>,
+    /// The same of every melodic loop, where a hook may have moved.
+    melodic: HashSet<[i32; 3]>,
+}
+
+impl Reading {
+    fn of(song: &Song, card: Card) -> Reading {
+        let roles = Role::ALL.into_iter().filter(|role| song.roles.iter().any(|(name, r)| r == role && song.mix.played.iter().any(|p| &p.loop_name == name))).collect();
+        let (mut hook, mut melodic, mut highest) = (HashSet::new(), HashSet::new(), f32::MIN);
+        for (name, _) in song.roles.iter().filter(|(_, r)| matches!(r, Role::Other | Role::Vocals)) {
+            let mut notes: Vec<(f64, f32)> = song.mix.played.iter().filter(|p| &p.loop_name == name && !p.hit).map(|p| (p.beat, p.note)).collect();
+            let all = notes.len();
+            // The top note of each onset.
+            notes.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+            notes.dedup_by(|b, a| (a.0 - b.0).abs() < 1e-6);
+            let shapes: HashSet<[i32; 3]> = notes.windows(4).map(|w| [0, 1, 2].map(|i| (w[i + 1].1 - w[i].1).round() as i32)).collect();
+            let height = notes.iter().map(|n| n.1).sum::<f32>() / notes.len().max(1) as f32;
+            if notes.len() >= 8 && all * 10 <= notes.len() * 13 && height > highest {
+                (hook, highest) = (shapes.clone(), height);
+            }
+            melodic.extend(shapes);
+        }
+        Reading { card, roles, hook, melodic }
+    }
+}
+
+/// Why a revision is not kept over the song it revises; None when it is
+/// better by the card and loses nothing.
+fn veto(before: &Reading, after: &Reading) -> Option<String> {
+    let verdict = card::compare(&before.card, &after.card);
+    if let Some((key, was, now)) = verdict.regressions.first() {
+        return Some(format!("{key} fell {was:.0} -> {now:.0}"));
+    }
+    for m in &before.card.metrics {
+        // "parts" is only there when something is buried.
+        if m.key != "parts" && after.card.get(&m.key).is_none() {
+            return Some(format!("{} can no longer be measured", m.key));
+        }
+    }
+    if let Some(buried) = after.card.get("parts").filter(|m| before.card.get("parts").is_none() && 100.0 - m.score > card::REGRESSION) {
+        return Some(format!("a part is buried: {}", buried.value));
+    }
+    if let Some(role) = before.roles.iter().find(|role| !after.roles.contains(role)) {
+        return Some(format!("the {} part is gone", role.name()));
+    }
+    if let (Some(was), Some(now)) = (before.card.get("peaks"), after.card.get("peaks")) {
+        if now.score < 99.0 && now.score < was.score {
+            return Some(format!("it breaks the peak ceiling: {}", now.value));
+        }
+    }
+    if !before.hook.is_empty() && before.hook.intersection(&after.melodic).count() * 2 < before.hook.len() {
+        return Some("the hook is gone".into());
+    }
+    (!verdict.keep).then(|| "no better".into())
+}
+
 /// One composer: write song `k` from its card, render, score and keep it.
 #[allow(clippy::too_many_arguments)]
 fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::Writer, system: &str, request: &Request, recent: &str, cancel: &makepad_score_live::PrepareControl, dir: &Path, tx: &std::sync::mpsc::Sender<Update>) {
@@ -152,25 +217,24 @@ fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::
     };
     match gen::write_song(writer, system, request, k, n, recent, concept.as_ref(), cancel, &progress) {
         Ok(w) => {
-            let card = card::score(&w.song, &card::Opts::default());
+            let opts = gen::card_opts(request);
+            let card = card::score(&w.song, &opts);
             // One producer's pass: the weak lines and the form, as notes for
-            // a revision, kept only when it scores at least as well.
+            // a revision, kept only when it scores better and loses nothing.
             let (w, card, revised) = match gen::critique(&w.song, &card) {
                 Some(notes) if !cancel.is_cancelled() => {
                     progress(Progress::Revising);
                     let mut turns = w.history.clone();
                     turns.push(notes.clone());
                     let _ = std::fs::write(dir.join(format!("s{}.notes", k + 1)), &notes);
-                    match gen::write_from(writer, system, request, turns, cancel, &|_| {}) {
+                    let images: Vec<_> = gen::picture(&w.song.mix).into_iter().collect();
+                    match gen::write_from(writer, system, request, turns, &images, cancel, &|_| {}) {
                         Ok(r) => {
-                            let rc = card::score(&r.song, &card::Opts::default());
-                            if rc.total() >= card.total() {
-                                {
-                                    let note = format!("revised: card {:.0} -> {:.0}", card.total(), rc.total());
-                                    (r, rc, note)
-                                }
-                            } else {
-                                (w, card.clone(), format!("revision kept out: card {:.0} -> {:.0}", card.total(), rc.total()))
+                            let rc = card::score(&r.song, &opts);
+                            let totals = format!("card {:.0} -> {:.0}", card.total(), rc.total());
+                            match veto(&Reading::of(&w.song, card.clone()), &Reading::of(&r.song, rc.clone())) {
+                                None => (r, rc, format!("revised: {totals}")),
+                                Some(why) => (w, card, format!("revision kept out: {totals} ({why})")),
                             }
                         }
                         Err(e) => {
@@ -231,7 +295,8 @@ impl Batch {
         let composers = dispatch.clone();
         dispatch(Box::new(move || {
             let (tx, writer, cancel, request, dir) = director;
-            let history = match history(&root, 3, &cancel) {
+            // The batches before this one: its own folder is already there.
+            let history = match history(&root, id - 1, 3, &cancel) {
                 Ok(history) => history,
                 Err(error) => {
                     let reason = match error {
@@ -243,7 +308,7 @@ impl Batch {
                 }
             };
             let system = Arc::new(gen::system());
-            let recent = Arc::new(recent_verdicts(&root));
+            let recent = Arc::new(verdicts_to(&root, id - 1));
             let planned = match cards {
                 Some(cards) => Ok(cards),
                 // a director that panics is a plan that failed: the composers still write
@@ -478,7 +543,11 @@ pub fn append_log(batch: &Batch, learned: Option<&Learned>) {
 
 /// The last two batches' verdicts, short, for the next batch's prompt.
 pub fn recent_verdicts(root: &Path) -> String {
-    let last = next_id(root) - 1;
+    verdicts_to(root, next_id(root) - 1)
+}
+
+/// [`recent_verdicts`] as of batch `last`.
+fn verdicts_to(root: &Path, last: u32) -> String {
     let mut out = String::new();
     for id in last.saturating_sub(1).max(1)..=last {
         let Some(b) = Batch::open(&root.join("batches").join(format!("b{id:03}"))) else { continue };
@@ -548,13 +617,13 @@ mod tests {
         assert!(std::fs::read_to_string(dir.join("log.md")).unwrap().contains("drums up"));
         assert!(recent_verdicts(&dir).contains("too busy"));
         let word = makepad_score_live::PrepareControl::default();
-        let h = history(&dir, 3, &word).unwrap();
+        let h = history(&dir, next_id(&dir) - 1, 3, &word).unwrap();
         let iterations = 512;
         let budgeted = word.with_instruction_budget(iterations);
         let slow = format!("use mod.score.*\nlet n = 0\nfor i in 0..{iterations} {{ n += i }}\nScore{{}}");
         let slow_path = batch.dir.join("s1.splash");
         std::fs::write(&slow_path, &slow).unwrap();
-        let short_history = history(&dir, 3, &budgeted).unwrap();
+        let short_history = history(&dir, next_id(&dir) - 1, 3, &budgeted).unwrap();
         let reason = makepad_score_live::model::evaluated_palette_controlled(&slow, &budgeted).unwrap_err();
         assert!(matches!(reason, makepad_score_live::LoadError::Unfinished { .. }), "the history fixture exceeds the caller's budget");
         let (_, after) = short_history.split_once(&reason.to_string()).expect("history records the unfinished read");
@@ -572,8 +641,29 @@ mod tests {
         assert_eq!(recorded, reason.to_string(), "the generated song records the same unfinished outcome");
 
         word.cancel();
-        assert!(matches!(history(&dir, 3, &word), Err(makepad_score_live::LoadError::Cancelled)), "stopping the batch stops its history read");
+        assert!(matches!(history(&dir, next_id(&dir) - 1, 3, &word), Err(makepad_score_live::LoadError::Cancelled)), "stopping the batch stops its history read");
         assert!(h.contains("(techno)") && h.contains("120 bpm") && h.contains("drums liked"), "{h}");
+        // The next batch reads the batches before it, not its own empty folder.
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let told = seen.clone();
+        let next: SharedWriter = Arc::new(Scripted(move |system: &str, turns: &[String]| {
+            if system.contains("You are the director") {
+                told.lock().unwrap().push_str(&turns[0]);
+                return Err("no plan".to_string());
+            }
+            told.lock().unwrap().push_str(&turns[0]);
+            Err("no song".to_string())
+        }));
+        let before = next_id(&dir) - 1;
+        let (mut after, mut run) = Batch::start(next, reopened.request.clone(), 1, &makepad_score_live::PrepareControl::default()).unwrap();
+        let t0 = std::time::Instant::now();
+        while !run.done() && t0.elapsed().as_secs() < 120 {
+            run.poll(&mut after);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let told = seen.lock().unwrap().clone();
+        assert!(told.contains(&format!("b{before:03} (")) && !told.contains(&format!("b{:03} (", after.id)), "{told}");
+        assert!(told.contains("too busy"), "the composer reads the last verdicts: {told}");
         assert!(std::fs::read_to_string(dir.join("log.md")).unwrap().contains("concept: techno"));
         // A director and composers that panic: each song fails with its panic's text and the
         // batch ends (a dead worker left its songs at Rendering, and its batch never ended).
@@ -600,13 +690,43 @@ mod tests {
     }
 }
 
-/// What the last `batches` batches made, for the director: per song its
+#[cfg(test)]
+mod veto_tests {
+    use super::*;
+    use crate::card::Metric;
+
+    fn reading(lines: &[(&str, f32)], roles: &[Role]) -> Reading {
+        let metrics = lines.iter().map(|(key, score)| Metric { key: (*key).into(), score: *score, value: String::new(), fix: String::new() }).collect();
+        Reading { card: Card { metrics }, roles: roles.to_vec(), ..Reading::default() }
+    }
+
+    #[test]
+    fn a_revision_is_kept_only_when_it_is_better_and_loses_nothing() {
+        let parts = [Role::Drums, Role::Bass, Role::Other];
+        let before = reading(&[("balance", 60.0), ("harmony", 90.0), ("peaks", 100.0)], &parts);
+        let with = |balance, harmony, peaks| reading(&[("balance", balance), ("harmony", harmony), ("peaks", peaks)], &parts);
+        assert_eq!(veto(&before, &with(80.0, 90.0, 100.0)), None);
+        assert_eq!(veto(&before, &with(60.0, 90.0, 100.0)).as_deref(), Some("no better"), "an equal total");
+        assert!(veto(&before, &with(100.0, 81.0, 100.0)).unwrap().contains("harmony fell"), "nine points");
+        assert!(veto(&before, &with(100.0, 90.0, 95.0)).unwrap().contains("ceiling"));
+        let mut dropped = with(100.0, 90.0, 100.0);
+        dropped.roles = vec![Role::Drums, Role::Other];
+        assert!(veto(&before, &dropped).unwrap().contains("bass part is gone"));
+        assert!(veto(&before, &reading(&[("balance", 100.0), ("peaks", 100.0)], &parts)).unwrap().contains("harmony"));
+        let (mut hooked, mut moved) = (before.clone(), with(80.0, 90.0, 100.0));
+        hooked.hook = [[2, 2, 1], [1, -1, 3]].into();
+        assert_eq!(veto(&hooked, &moved).as_deref(), Some("the hook is gone"));
+        moved.melodic = [[2, 2, 1], [5, 5, 5]].into();
+        assert_eq!(veto(&hooked, &moved), None, "half the hook's shapes, on another instrument");
+    }
+}
+
+/// What the `batches` batches up to batch `last` made, for the director: per song its
 /// title, sub-genre, key (the scorecard's reading), tempo, palette (the
 /// instruments it played) and the person's ratings.
-pub fn history(root: &Path, batches: u32, control: &makepad_score_live::PrepareControl) -> Result<String, makepad_score_live::LoadError> {
+pub fn history(root: &Path, last: u32, batches: u32, control: &makepad_score_live::PrepareControl) -> Result<String, makepad_score_live::LoadError> {
     let control = &control.with_instruction_budget(SONG_INSTRUCTION_BUDGET);
     if control.is_cancelled() { return Err(makepad_score_live::LoadError::Cancelled); }
-    let last = next_id(root) - 1;
     let mut out = String::new();
     for id in last.saturating_sub(batches - 1).max(1)..=last {
         let Some(b) = Batch::open(&root.join("batches").join(format!("b{id:03}"))) else { continue };

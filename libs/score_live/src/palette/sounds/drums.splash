@@ -14,8 +14,8 @@ let Kick = {tune: 50 sweep: 3.5 bend: 0.045 decay: 0.45 click: 0.3 noise: 0.1 to
 let kick = fn(p) { [
     {osc: @sine freq: p.tune * p.sweep to: p.tune glide: p.bend a: 0.0005 d: p.decay r: 0.05 drive: p.drive * 3 gain: p.level * 0.8}
     {osc: @sine freq: p.tune * p.sweep * 2 to: p.tune * 2 glide: p.bend * 0.6 a: 0.0005 d: p.decay * 0.25 gain: p.level * 0.8 * p.tone * 0.12}
-    {osc: @tri freq: 2000 + p.tone * 3500 to: 500 glide: 0.006 d: 0.006 + p.click * 0.006 gain: p.click * 0.35}
-    {noise: @pink lp: 600 + p.tone * 4000 d: 0.015 + p.decay * 0.04 gain: p.noise * 0.45}
+    {osc: @tri freq: 2000 + p.tone * 3500 to: 500 glide: 0.006 d: 0.006 + p.click * 0.006 gain: p.click * 0.35 * p.level}
+    {noise: @pink lp: 600 + p.tone * 4000 d: 0.015 + p.decay * 0.04 gain: p.noise * 0.45 * p.level}
 ] }
 
 let Snare = {tune: 190 sweep: 1.35 decay: 0.12 body: 0.5 noise: 0.6 color: 5000 noise_decay: 0.2 snap: 0.4 tone: 0.5 drive: 0 level: 1}

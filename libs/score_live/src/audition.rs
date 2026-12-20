@@ -300,7 +300,7 @@ mod tests {
         let neural = makepad_score_player::sung::neural::model_path().is_file().then_some("Neural singers");
         #[cfg(not(feature = "neural"))]
         let neural = None;
-        let groups = ["Synths", "Morph", "Drum kits", "Piano", "Ironfish", "Voices", "Shader instruments", "MIDI out", "Audio in"].into_iter().chain(neural);
+        let groups = ["Synths", "Morph", "Drum kits", "Piano", "Physical instruments", "Ironfish", "Voices", "Shader instruments", "MIDI out", "Audio in"].into_iter().chain(neural);
         for group in groups {
             let choice = all.iter().find(|c| c.group == group).unwrap_or_else(|| panic!("no {group}"));
             match render_phrase(choice, 24_000.0, &crate::PrepareControl::default()) {

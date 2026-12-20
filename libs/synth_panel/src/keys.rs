@@ -5,6 +5,7 @@
 //! cue or, when asked, the main output), never into the score.
 
 use crate::host as synth;
+use makepad_value_pickers::panel::control::DrawPanelShape;
 use makepad_widgets::*;
 
 script_mod! {
@@ -40,7 +41,7 @@ pub struct SynthKeys {
     #[live]
     draw_bg: DrawColor,
     #[live]
-    draw_key: DrawColor,
+    draw_key: DrawPanelShape,
     #[live]
     draw_text: DrawText,
     #[live]
@@ -50,16 +51,18 @@ pub struct SynthKeys {
     octave: f64,
     #[live]
     octaves: f64,
-    /// Each key's note and rectangle, black keys first (they are on top).
+    /// Keys in paint order. Hit-testing runs backwards, black keys first.
     #[rust]
     keys: Vec<(f32, Rect)>,
     #[rust]
     down: Option<f32>,
+    #[rust]
+    hover: Option<f32>,
 }
 
 impl SynthKeys {
     fn note_at(&self, abs: DVec2) -> Option<f32> {
-        self.keys.iter().find(|(_, r)| r.contains(abs)).map(|(n, _)| *n)
+        self.keys.iter().rev().find(|(_, r)| r.contains(abs)).map(|(n, _)| *n)
     }
 
     fn press(&mut self, cx: &mut Cx, note: Option<f32>) {
@@ -80,8 +83,20 @@ impl SynthKeys {
 impl Widget for SynthKeys {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         match event.hits(cx, self.draw_bg.area()) {
-            Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
+            Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
+                cx.set_cursor(MouseCursor::Hand);
+                let note = self.note_at(fe.abs);
+                if self.hover != note {
+                    self.hover = note;
+                    self.redraw(cx);
+                }
+            }
+            Hit::FingerHoverOut(_) => {
+                self.hover = None;
+                self.redraw(cx);
+            }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
+                self.hover = None;
                 synth::select(&self.node);
                 let note = self.note_at(fe.abs);
                 self.press(cx, note);
@@ -98,47 +113,52 @@ impl Widget for SynthKeys {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let p = makepad_look::palette::get(cx);
         let rect = cx.walk_turtle(walk);
-        self.draw_bg.color = color(p.well, 1.0);
+        self.draw_bg.color = color(p.glass, 1.0);
         self.draw_bg.draw_abs(cx, rect);
         let octaves = self.octaves.round().clamp(1.0, 6.0) as usize;
         let base = 12.0 * (self.octave.round().clamp(0.0, 8.0) as f32 + 1.0);
         let whites = octaves * 7 + 1;
         let w = rect.size.x / whites as f64;
         self.keys.clear();
-        let mut whites_drawn = Vec::new();
-        let mut k = 0usize;
-        for o in 0..=octaves {
-            for (i, black) in BLACK.iter().enumerate() {
-                if o == octaves && i > 0 {
-                    break;
-                }
-                let note = base + (o * 12 + i) as f32;
-                match black {
-                    Some(at) => {
-                        let x = rect.pos.x + (o as f64 * 7.0 + at) * w;
-                        self.keys.push((note, Rect { pos: dvec2(x, rect.pos.y), size: dvec2(w * 0.6, rect.size.y * 0.6) }));
-                    }
-                    None => {
-                        whites_drawn.push((note, Rect { pos: dvec2(rect.pos.x + k as f64 * w, rect.pos.y), size: dvec2(w - 1.0, rect.size.y) }));
-                        k += 1;
+        // A key's seam is visual only, so a glissando has no dead spots.
+        for black in [false, true] {
+            let mut k = 0;
+            for step in 0..=octaves * 12 {
+                let at = BLACK[step % 12];
+                if at.is_some() != black { continue; }
+                let note = base + step as f32;
+                let (x, width, h) = if let Some(at) = at {
+                    ((step / 12) as f64 * 7.0 + at, w * 0.6, rect.size.y * 0.6)
+                } else {
+                    k += 1;
+                    ((k - 1) as f64, w, rect.size.y)
+                };
+                let pos = rect.pos + dvec2(x * w, 0.0);
+                self.keys.push((note, Rect { pos, size: dvec2(width, h) }));
+                let down = self.down == Some(note);
+                let hover = self.hover == Some(note);
+                let face = match (black, down, hover) {
+                    (_, true, _) => p.glass_accent,
+                    (true, _, true) => p.glass_ink_dim,
+                    (true, _, _) => p.glass_dead,
+                    (false, _, true) => p.glass_accent_tint,
+                    _ => p.glass_ink,
+                };
+                let width = if black { width } else { (width - 1.0).max(0.0) };
+                let body = Rect { pos, size: dvec2(width, h) };
+                let lip = if down { 1.0 } else { 3.0 };
+                self.draw_key.fill_round(cx, body, color(if black { p.glass_deep } else { p.glass_ink_muted }, 1.0), 2.5);
+                self.draw_key.fill_round(cx, Rect { pos, size: dvec2(width, (h - lip).max(0.0)) }, color(face, 1.0), 2.0);
+                if !black && (step % 12 == 0 || down || hover) && h >= 40.0 {
+                    let label = makepad_score_live::theory::note_name(note).to_uppercase();
+                    let tw = makepad_widgets::badge::advance(&self.draw_text, cx, &label);
+                    if tw + 2.0 <= width {
+                        self.draw_text.color = color(p.glass, 0.9);
+                        self.draw_text.draw_abs(cx, pos + dvec2((width - tw) * 0.5, h - lip - 12.0), &label);
                     }
                 }
             }
         }
-        // Whites under blacks; hits look at blacks first.
-        for (note, r) in &whites_drawn {
-            self.draw_key.color = if self.down == Some(*note) { color(p.accent, 1.0) } else { color(p.text_hi, 0.88) };
-            self.draw_key.draw_abs(cx, *r);
-            if (*note as i32) % 12 == 0 {
-                self.draw_text.color = color(p.panel, 0.8);
-                self.draw_text.draw_abs(cx, dvec2(r.pos.x + 2.0, r.pos.y + r.size.y - 11.0), &format!("C{}", (*note as i32) / 12 - 1));
-            }
-        }
-        for (note, r) in &self.keys {
-            self.draw_key.color = if self.down == Some(*note) { color(p.accent, 1.0) } else { color(p.panel, 1.0) };
-            self.draw_key.draw_abs(cx, *r);
-        }
-        self.keys.extend(whites_drawn);
         DrawStep::done()
     }
 }

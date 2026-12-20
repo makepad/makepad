@@ -2,7 +2,7 @@
 //!
 //! The crate owns the product state, score surface, pianist experience,
 //! editing chrome, dialogs, keymap, playback bridge, and file seams. The
-//! `apps/score` crate is intentionally only a window and event adapter.
+//! `apps/apps/score` crate is intentionally only a window and event adapter.
 
 pub use makepad_widgets_core;
 pub use makepad_score_view::{

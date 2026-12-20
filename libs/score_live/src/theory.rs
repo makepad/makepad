@@ -126,6 +126,61 @@ pub fn chord(root: f32, kind: &[i32], inversion: i32) -> Vec<f32> {
     notes
 }
 
+/// Below this note (C3) a second or a third turns to mud.
+pub const LOW_LIMIT: f32 = 48.0;
+
+/// Lift the upper note of every second or third that starts below
+/// [`LOW_LIMIT`] by an octave, until none is left; sorted.
+pub fn clear_low_thirds(notes: &mut [f32]) {
+    loop {
+        notes.sort_by(f32::total_cmp);
+        let muddy = (1..notes.len()).find(|&j| notes[..j].iter().any(|&low| low < LOW_LIMIT && notes[j] - low > 0.5 && notes[j] - low < 4.5));
+        let Some(j) = muddy else { break };
+        notes[j] += 12.0;
+    }
+}
+
+/// A progression voiced so each chord moves as little as it can from the one
+/// before: the inversion and octave with the least total motion, notes held
+/// where two chords share them, the register kept near the first chord's,
+/// and no low thirds ([`clear_low_thirds`]).
+pub fn voice_lead(chords: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let mean = |notes: &[f32]| notes.iter().sum::<f32>() / notes.len().max(1) as f32;
+    let mut out: Vec<Vec<f32>> = Vec::with_capacity(chords.len());
+    for chord in chords {
+        let mut first = chord.clone();
+        clear_low_thirds(&mut first);
+        let Some(last) = out.last() else {
+            out.push(first);
+            continue;
+        };
+        let home = mean(&out[0]);
+        let cost = |notes: &[f32]| {
+            let moved: f32 = notes.iter().zip(last).map(|(a, b)| (a - b).abs()).sum();
+            let held = notes.iter().filter(|n| last.contains(n)).count();
+            moved - 0.5 * held as f32 + 0.3 * (mean(notes) - home).abs()
+        };
+        let mut best = (cost(&first), first);
+        let mut inversion = chord.clone();
+        for _ in 0..chord.len() {
+            for octave in -2..=2 {
+                let mut notes: Vec<f32> = inversion.iter().map(|n| n + 12.0 * octave as f32).collect();
+                clear_low_thirds(&mut notes);
+                if notes.iter().all(|n| (24.0..=108.0).contains(n)) {
+                    let c = cost(&notes);
+                    if c < best.0 {
+                        best = (c, notes);
+                    }
+                }
+            }
+            inversion.sort_by(f32::total_cmp);
+            inversion[0] += 12.0;
+        }
+        out.push(best.1);
+    }
+    out
+}
+
 /// `octaves` octaves of a scale from `root`, plus the top root.
 pub fn scale(root: f32, kind: &[i32], octaves: i32) -> Vec<f32> {
     let octaves = octaves.clamp(1, 8);

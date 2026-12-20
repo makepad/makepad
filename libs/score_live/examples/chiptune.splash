@@ -9,12 +9,25 @@ let lead = Synth{preset: @square_lead cutoff: 6000}
 let arp = Synth{preset: @chip}
 let bass = Synth{osc: @tri attack: 0.002 decay: 0.1 sustain: 0.8 release: 0.05 gain: 1.2}
 
-let drums = Loop{play: kit hits: "x...o.x.x...o..." amp: 0.8}
+let kick = Loop{play: kit hits: "x.....x.x......." amp: 0.8}
+let drums = Loop{play: kit hits: "....o.......o..." amp: 0.8}
 let snare = Loop{play: kit hits: "....x.......x..x" note: @snare amp: 0.6}
+
+/// A snare run into every fourth bar.
+let fill = Loop{play: kit beats: 16 amp: 0.5
+    code: fn(i) {
+        sleep(15)
+        for s in 0..4 {
+            hit(@snare, {amp: 0.4 + s * 0.15})
+            sleep(0.25)
+        }
+    }
+}
 
 let arps = Loop{play: arp beats: 8 amp: 0.3
     code: fn(i) {
-        let progression = [chord(@c4, @major) chord(@a3, @minor) chord(@f3, @major) chord(@g3, @major)]
+        // C, Am, F, G, each the nearest inversion to the last.
+        let progression = [[@c4 @e4 @g4] [@c4 @e4 @a4] [@c4 @f4 @a4] [@b3 @d4 @g4]]
         for c in 0..4 {
             for s in 0..8 {
                 play(at(progression[c], s), {dur: 0.2})
@@ -24,7 +37,7 @@ let arps = Loop{play: arp beats: 8 amp: 0.3
     }
 }
 
-let bassline = Loop{play: bass beats: 8 amp: 0.55
+let bassline = Loop{play: bass beats: 8 amp: 0.3
     code: fn(i) {
         for root in [@c2 @a1 @f1 @g1] {
             for s in 0..4 {
@@ -49,7 +62,10 @@ let tune = Loop{play: lead beats: 16 amp: 0.4
 
 let crunch = Crush{in: [tune arps] bits: 7 down: 2 mix: 0.5}
 
-let start = Section{bars: 4 loops: [drums arps bassline]}
-let theme = Section{bars: 16 loops: [drums snare arps bassline tune]}
+let pump = Duck{in: [bassline arps] key: kick depth: 6 release: 0.12}
 
-Score{label: "Pixel Quest" clock kit lead arp bass drums snare arps bassline tune crunch start theme arrange: [start theme]}
+let start = Section{bars: 4 loops: [kick drums arps bassline]}
+let theme = Section{bars: 16 loops: [kick drums snare fill arps bassline tune]}
+let outro = Section{bars: 4 loops: [kick arps bassline] next: @stop}
+
+Score{label: "Pixel Quest" clock kit lead arp bass kick drums snare fill arps bassline tune crunch pump start theme outro arrange: [start theme outro] master: 2.0 ceiling: -1}

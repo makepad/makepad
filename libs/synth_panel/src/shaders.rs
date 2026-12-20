@@ -52,17 +52,21 @@ script_mod! {
             let uv = (p - lo) / wh
             var col = self.screen.rgb * mix(1.0, (1.0 + 0.35 * (1.0 - uv.y)) * (1.0 - 0.25 * length(uv - vec2(0.5, 0.5))), bz)
             let ink = self.ink.rgb
-            // The graticule.
-            let g = abs(fract(vec2(uv.x * 8.0, uv.y * 4.0)) - vec2(0.5, 0.5))
-            let gl = max(Finish.cover((0.5 - g.x) * wh.x / 8.0 - px * 0.5, px), Finish.cover((0.5 - g.y) * wh.y / 4.0 - px * 0.5, px))
-            col = col + ink * gl * 0.055
-            if k < 2.5 || (k > 4.5 && k < 5.5) {
-                col = col + ink * Finish.cover(abs(uv.y - 0.5) * wh.y - px * 0.5, px) * 0.1
+            // The graticule shares the trace's origin and span. The filter
+            // runs from +18 to −36 dB over three decades of frequency.
+            let top = lo.y + self.band * s
+            let span = max(wh.y - (self.band + 4.0) * s, 1.0)
+            let filter = step(2.5, k) * step(k, 3.5)
+            let divs = mix(vec2(8.0, 4.0), vec2(3.0, 6.0), filter)
+            let g = abs(fract(vec2(uv.x, (p.y - top) / span) * divs) - vec2(0.5, 0.5))
+            let gl = min((0.5 - g.x) * wh.x / divs.x, (0.5 - g.y) * span / divs.y)
+            let plot = step(top, p.y) * step(p.y, top + span)
+            col = col + vec3(0.10, 0.12, 0.14) * Finish.cover(gl - px * 0.5, px) * plot
+            if k < 3.5 || (k > 4.5 && k < 5.5) {
+                let zero = top + span * mix(0.5, 1.0 / 3.0, filter)
+                col = col + ink * Finish.cover(abs(p.y - zero) - px * 0.5, px) * 0.16
             }
             let du = 1.0 / max(wh.x, 1.0)
-            // Below the caption line, above the bottom edge.
-            let top = lo.y + self.band * s
-            let span = wh.y - (self.band + 4.0) * s
             if self.under > -0.5 {
                 // A spectrum under the curve, dim.
                 let un = max(self.count, 1.0)
@@ -93,13 +97,13 @@ script_mod! {
                 let y2 = top + (1.0 - self.at(u + du)) * span
                 let d0 = abs(p.y - clamp(p.y, min(y0, y1), max(y0, y1)))
                 let d2 = abs(p.y - clamp(p.y, min(y1, y2), max(y1, y2)))
-                let d = max(min(d0, d2) - 0.9 * s, 0.0)
+                let d = min(d0, d2)
                 // Filled under the curve for the shapes of a field.
                 if k > 2.5 && k < 4.5 {
-                    let under = step(y1, p.y) * (0.16 + 0.1 * (1.0 - (p.y - y1) / max(span, 1.0)))
+                    let under = step(y1, p.y) * (0.04 + 0.14 * (1.0 - (p.y - y1) / span))
                     col = col + ink * under
                 }
-                let line = Finish.cover(d - 0.25 * s, px)
+                let line = Finish.cover(d - 0.8 * s, px)
                 col = mix(col, ink + vec3(0.25, 0.25, 0.25) * line, line)
                 col = col + ink * Finish.glow(d, 3.2 * s) * 0.45 * self.glow
                 // Markers: the cutoff (3), the envelope's corners (4), the
@@ -107,10 +111,11 @@ script_mod! {
                 if k > 2.5 && k < 3.5 {
                     let mx = lo.x + self.marks.x * wh.x
                     let dash = step(0.5, fract(p.y / (4.0 * s)))
-                    col = mix(col, ink, Finish.cover(abs(p.x - mx) - 0.5 * s, px) * dash * 0.4)
+                    col = mix(col, ink, Finish.cover(abs(p.x - mx) - 0.5 * s, px) * dash * plot * (0.5 + 0.4 * self.hover))
                     let my = top + (1.0 - self.at(self.marks.x)) * span
-                    let hd = length(p - vec2(mx, my)) - 3.5 * s
-                    col = mix(col, ink + vec3(0.3, 0.3, 0.3), Finish.cover(hd, px) * (0.7 + self.hover * 0.3))
+                    let hd = length(p - vec2(mx, my)) - (3.5 + 1.0 * self.hover) * s
+                    col = mix(col, self.screen.rgb, Finish.cover(hd - 1.4 * s, px))
+                    col = mix(col, ink + vec3(0.25, 0.25, 0.25), Finish.cover(hd, px))
                 }
                 if k > 3.5 && k < 4.5 {
                     let ya = top

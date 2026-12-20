@@ -27,7 +27,7 @@
 
 use crate::host as synth;
 use makepad_score_live::browse::{self, Entry, Facets, Index, Thumb};
-use makepad_value_pickers::panel::control::{DrawPanelShape, R_CONTROL, R_GROUP};
+use makepad_value_pickers::panel::control::{fit_text, DrawPanelShape, R_CONTROL, R_GROUP};
 use makepad_widgets::badge::advance;
 use makepad_widgets::makepad_platform::{a11y::semantic_rect, a11y_tree};
 use makepad_widgets::*;
@@ -238,6 +238,8 @@ pub struct Browser {
     #[rust]
     mouse: Option<DVec2>,
     #[rust]
+    pressed_pad: Option<(usize, Name)>,
+    #[rust]
     hits: Vec<(Rect, Hit)>,
     #[rust]
     rect: Rect,
@@ -347,6 +349,7 @@ impl Browser {
             self.stop_preview();
         }
         self.open = false;
+        self.pressed_pad = None;
     }
 
     /// The score changed: what the node is now, the score's own entries.
@@ -745,6 +748,7 @@ impl Browser {
                     Some(Hit::Pad(i, drum)) => {
                         if let Some(e) = self.entry(i).cloned() {
                             let current = self.current.as_deref() == Some(e.choice.key().as_str());
+                            self.pressed_pad = Some((i, drum));
                             synth::pad(&self.node, if current { None } else { Some(&e.choice) }, drum);
                         }
                     }
@@ -759,8 +763,8 @@ impl Browser {
                 }
             }
             Event::MouseMove(e) => {
-                self.mouse = Some(e.abs);
                 if self.rect.contains(e.abs) {
+                    self.mouse = Some(e.abs);
                     out.consumed = true;
                     let over = self.hits.iter().rev().find(|(r, _)| r.contains(e.abs) && self.list.contains(e.abs)).and_then(|(_, h)| match h {
                         Hit::Row(at) => self.view.get(*at).copied(),
@@ -777,8 +781,8 @@ impl Browser {
                         cx.set_cursor(MouseCursor::Hand);
                     }
                     out.redraw = true;
-                } else if self.hover.is_some() {
-                    self.stop_preview();
+                } else if self.mouse.take().is_some() {
+                    if self.hover.is_some() { self.stop_preview(); }
                     out.redraw = true;
                 }
             }
@@ -792,7 +796,10 @@ impl Browser {
                 out.consumed = true;
                 out.redraw = true;
             }
-            Event::MouseUp(e) if self.rect.contains(e.abs) => out.consumed = true,
+            Event::MouseUp(e) => {
+                out.redraw = self.pressed_pad.take().is_some();
+                out.consumed = out.redraw || self.rect.contains(e.abs);
+            }
             _ => {}
         }
         out
@@ -877,11 +884,11 @@ impl Browser {
 
     /// Where an anchored browser goes for an anchor at `at` within `clip`.
     pub fn place(at: DVec2, clip: Rect) -> Rect {
-        let w = (clip.size.x - 16.0).clamp(420.0, 900.0);
-        let h = (clip.size.y - 12.0).clamp(240.0, 480.0);
+        let w = (clip.size.x - 16.0).clamp(0.0, 900.0);
+        let h = (clip.size.y - 12.0).clamp(0.0, 480.0);
         let x = at.x.min(clip.pos.x + clip.size.x - w - 8.0).max(clip.pos.x + 8.0);
         let below = at.y + h <= clip.pos.y + clip.size.y - 6.0;
-        let y = if below { at.y } else { (at.y - h - 24.0).max(clip.pos.y + 6.0) };
+        let y = (if below { at.y } else { at.y - h - 24.0 }).max(clip.pos.y + 6.0);
         Rect { pos: dvec2(x, y), size: dvec2(w, h) }
     }
 
@@ -924,6 +931,8 @@ impl Browser {
         self.rect = rect;
         self.hits.clear();
         self.cards.clear();
+        self.left_rect = Rect::default();
+        self.list = Rect::default();
         if !self.popped && !self.inline {
             // A shadow, then the panel.
             self.draw_shape.fill_round(cx, Rect { pos: rect.pos + dvec2(0.0, 3.0), size: rect.size }, color(0, 0.35), R_GROUP + 2.0);
@@ -933,20 +942,6 @@ impl Browser {
         // tools.
         let x0 = rect.pos.x + 12.0;
         let hy = rect.pos.y + 8.0;
-        // Narrow (a panel's column, a small window): the search on a row of
-        // its own.
-        let narrow = rect.size.x < 520.0;
-        self.draw_bold.color = color(p.text_bright, 1.0);
-        let title = self.title.clone().unwrap_or_else(|| self.node.clone());
-        self.draw_bold.draw_abs(cx, dvec2(x0, hy + 2.0), &title);
-        let mut x = x0 + advance(&self.draw_bold, cx, &title) + 12.0;
-        let now = self.current.as_ref().and_then(|k| self.by_key.get(k)).and_then(|i| self.entry(*i)).map(|e| format!("{} · {}", e.choice.label, engine_name(e.engine)));
-        if let (Some(now), false) = (now, narrow) {
-            self.draw_small.color = color(p.secondary, 1.0);
-            let (now, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &now, 160.0);
-            self.draw_small.draw_abs(cx, dvec2(x, hy + 4.0), &now);
-            x += advance(&self.draw_small, cx, &now) + 12.0;
-        }
         // The tools at the right.
         let mut rx = rect.pos.x + rect.size.x - 10.0;
         let pop = if self.popped { "Dock" } else { "Pop out" };
@@ -966,17 +961,41 @@ impl Browser {
             self.button(cx, &p, dvec2(rx, hy), text, on, enabled, hit);
             rx -= 4.0;
         }
+        // Reserve the tools before fitting even a long node name. Move
+        // search down a row when there is too little space beside them.
+        let room = rx - x0 - 4.0;
+        let narrow = room < 300.0;
+        let title_room = if narrow { room } else { (room - 140.0) * 0.5 };
+        let mut x = x0;
+        if title_room >= 12.0 {
+            self.draw_bold.color = color(p.text_bright, 1.0);
+            let (title, _) = fit_text(&self.draw_bold, cx, self.title.as_deref().unwrap_or(&self.node), title_room);
+            self.draw_bold.draw_abs(cx, dvec2(x0, hy + 3.5), &title);
+            x += advance(&self.draw_bold, cx, &title) + 12.0;
+        }
+        let preset_room = rx - x - 160.0;
+        if !narrow && preset_room >= 50.0 {
+            let current = self.current.as_ref().and_then(|k| self.by_key.get(k)).and_then(|i| self.entry(*i));
+            if let Some(e) = current {
+                let now = format!("{} · {}", e.choice.label, engine_name(e.engine));
+                self.draw_small.color = color(p.secondary, 1.0);
+                let (now, _) = fit_text(&self.draw_small, cx, &now, preset_room.min(160.0));
+                self.draw_small.draw_abs(cx, dvec2(x, hy + 4.0), &now);
+                x += advance(&self.draw_small, cx, &now) + 12.0;
+            }
+        }
         // The search field: beside the name, or its own row when narrow.
         let search = if narrow {
             Rect { pos: dvec2(x0, hy + 26.0), size: dvec2(rect.size.x - 24.0, 20.0) }
         } else {
-            Rect { pos: dvec2(x, hy), size: dvec2((rx - 8.0 - x).max(80.0), 20.0) }
+            Rect { pos: dvec2(x, hy), size: dvec2(rx - 8.0 - x, 20.0) }
         };
         let head = if narrow { HEAD + 26.0 } else { HEAD };
         self.draw_shape.edged_round(cx, search, color(p.well, 1.0), color(if self.query.is_empty() { p.line } else { p.accent }, 1.0), 1.0, R_CONTROL);
-        let (text, ink) = if self.query.is_empty() { ("Type to search · arrows hear · Enter uses · Esc cancels".to_string(), p.dim) } else { (self.query.clone(), p.text_bright) };
+        let hint = if search.size.x < 208.0 { "Search presets" } else { "Search  ·  ↑↓ listen  ·  Enter to use" };
+        let (text, ink) = if self.query.is_empty() { (hint, p.secondary) } else { (self.query.as_str(), p.text_bright) };
         self.draw_text.color = color(ink, 1.0);
-        let (shown, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &text, search.size.x - 18.0);
+        let (shown, _) = fit_text(&self.draw_text, cx, text, search.size.x - 18.0);
         self.draw_text.draw_abs(cx, dvec2(search.pos.x + 8.0, search.pos.y + 3.5), &shown);
         self.caret = dvec2(search.pos.x + 8.0, search.pos.y + 16.0);
         if !self.query.is_empty() {
@@ -1014,6 +1033,7 @@ impl Browser {
         self.draw_shape.fill_round(cx, Rect { pos: dvec2(r.pos.x + r.size.x - 1.0, r.pos.y), size: dvec2(1.0, r.size.y) }, color(p.line_faint, 1.0), 0.0);
         cx.begin_turtle(Walk::abs_rect(r), Layout::default().with_clip(true, true));
         self.left_rect = r;
+        let first_hit = self.hits.len();
         let mut y = r.pos.y + 8.0 - self.left_scroll;
         let y0 = y;
         let x = r.pos.x + 8.0;
@@ -1024,14 +1044,17 @@ impl Browser {
             if on || under {
                 this.draw_shape.fill_round(cx, rr, color(if on { p.accent_wash } else { p.control_hover }, 1.0), R_CONTROL);
             }
-            this.draw_text.color = color(if on { p.accent } else { p.text }, 1.0);
-            this.draw_text.draw_abs(cx, dvec2(x + 4.0, y + 3.0), text);
+            let mut room = w - 8.0;
             if let Some(n) = count {
                 let t = n.to_string();
                 this.draw_small.color = color(p.muted, 1.0);
                 let tw = advance(&this.draw_small, cx, &t);
                 this.draw_small.draw_abs(cx, dvec2(x + w - tw - 2.0, y + 4.0), &t);
+                room -= tw + 6.0;
             }
+            let (text, _) = fit_text(&this.draw_text, cx, text, room);
+            this.draw_text.color = color(if on { p.accent_soft } else { p.text }, 1.0);
+            this.draw_text.draw_abs(cx, dvec2(x + 4.0, y + 3.0), &text);
             this.hit(rr, hit);
         };
         // A library not installed yet, plainly, before anything else.
@@ -1048,7 +1071,6 @@ impl Browser {
         }
         if let Some(Source::Similar(key)) = self.source.clone() {
             let label = self.by_key.get(&key).and_then(|i| self.entry(*i)).map_or_else(String::new, |e| format!("≈ {}", e.choice.label));
-            let (label, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &label, w - 8.0);
             row(self, cx, y, &label, None, true, Hit::Source(Source::Similar(key)));
             y += SIDE_ROW;
         }
@@ -1083,16 +1105,21 @@ impl Browser {
             self.draw_caps.color = color(p.muted, 1.0);
             self.draw_caps.draw_abs(cx, dvec2(x + 4.0, y), "PACKS");
             y += 14.0;
-            for (pack, n) in self.packs.clone() {
+            let packs = std::mem::take(&mut self.packs);
+            for (pack, n) in &packs {
                 let on = self.facets.pack.as_deref() == Some(pack.as_str());
-                let (label, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &pack, w - 30.0);
-                row(self, cx, y, &label, Some(n), on, Hit::Pack(Some(pack)));
+                row(self, cx, y, pack, Some(*n), on, Hit::Pack(Some(pack.clone())));
                 y += SIDE_ROW;
             }
+            self.packs = packs;
         }
         // As far as it scrolls: its end at the bottom.
         let content = y - y0 + 8.0;
         self.left_scroll = self.left_scroll.min((content - r.size.y).max(0.0));
+        // A scrolled row must never intercept the header above its clip.
+        for (hit, _) in &mut self.hits[first_hit..] {
+            hit.clip_y_between(r.pos.y, r.pos.y + r.size.y);
+        }
         cx.end_turtle();
     }
 
@@ -1123,12 +1150,17 @@ impl Browser {
         } else {
             self.tags.iter().map(|(t, _)| (t.replace('_', " "), self.facets.tags.contains(t), Hit::Tag(t.clone()))).collect()
         };
+        let count = self.view.len().to_string();
+        let cw = advance(&self.draw_small, cx, &count);
+        let filtered = !self.query.is_empty() || self.facets != Facets::default() || self.source.is_some();
+        let tools = cw + if filtered { 56.0 } else { 14.0 };
         let mut x = x0;
         let ty = r.pos.y + 7.0;
         let mut cy = ty;
         for (label, on, hit) in chips {
             let w = advance(&self.draw_small, cx, &label) + 12.0;
-            if x + w > r.pos.x + r.size.x - 70.0 {
+            let right = r.pos.x + r.size.x - if cy == ty { tools } else { 10.0 };
+            if x + w > right {
                 if !cards {
                     break;
                 }
@@ -1143,11 +1175,8 @@ impl Browser {
             self.hit(rr, hit);
             x += w + 4.0;
         }
-        let count = format!("{}", self.view.len());
-        self.draw_small.color = color(p.muted, 1.0);
-        let cw = advance(&self.draw_small, cx, &count);
+        self.draw_small.color = color(p.secondary, 1.0);
         self.draw_small.draw_abs(cx, dvec2(r.pos.x + r.size.x - cw - 10.0, ty + 3.0), &count);
-        let filtered = !self.query.is_empty() || self.facets != Facets::default() || self.source.is_some();
         if filtered {
             let cr = Rect { pos: dvec2(r.pos.x + r.size.x - cw - 56.0, ty), size: dvec2(40.0, 17.0) };
             self.draw_small.color = color(p.link, 1.0);
@@ -1200,17 +1229,18 @@ impl Browser {
             let thumb = Rect { pos: dvec2(row.pos.x + 10.0, y + 4.0), size: dvec2(40.0, ROW - 10.0) };
             self.draw_thumb(cx, p, &e, thumb);
             self.draw_text.color = color(if current { p.accent } else if selected { p.text_bright } else { p.text }, 1.0);
+            let name_x = thumb.pos.x + thumb.size.x + 10.0;
+            let room = row.pos.x + row.size.x - 28.0 - name_x;
             let name_w = (w * 0.42).max(120.0);
-            let (name, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &e.choice.label, name_w);
-            self.draw_text.draw_abs(cx, dvec2(thumb.pos.x + thumb.size.x + 10.0, y + 5.5), &name);
-            let meta = format!("{} · {}", category_name(e.category), engine_name(e.engine));
-            let mx = thumb.pos.x + thumb.size.x + 20.0 + name_w;
-            self.draw_small.color = color(p.muted, 1.0);
-            // Too little room to read it: the name alone.
-            let meta_w = row.pos.x + row.size.x - 30.0 - mx;
-            let meta = if meta_w < 70.0 { String::new() } else { meta };
-            let (meta, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &meta, (row.pos.x + row.size.x - 30.0 - mx).max(0.0));
-            self.draw_small.draw_abs(cx, dvec2(mx, y + 7.0), &meta);
+            let show_meta = room - name_w >= 80.0;
+            let (name, _) = fit_text(&self.draw_text, cx, &e.choice.label, if show_meta { name_w } else { room });
+            self.draw_text.draw_abs(cx, dvec2(name_x, y + 5.5), &name);
+            if show_meta {
+                let meta = format!("{} · {}", category_name(e.category), engine_name(e.engine));
+                let (meta, _) = fit_text(&self.draw_small, cx, &meta, room - name_w - 10.0);
+                self.draw_small.color = color(p.secondary, 1.0);
+                self.draw_small.draw_abs(cx, dvec2(name_x + name_w + 10.0, y + 7.0), &meta);
+            }
             // The star.
             let fav = self.favourites.contains(&key);
             let sr = Rect { pos: dvec2(row.pos.x + row.size.x - 22.0, y + 3.0), size: dvec2(18.0, ROW - 8.0) };
@@ -1218,8 +1248,9 @@ impl Browser {
                 self.draw_small.color = color(if fav { p.amber } else { p.dim }, 1.0);
                 self.draw_small.draw_abs(cx, dvec2(sr.pos.x + 4.0, y + 6.0), if fav { "★" } else { "☆" });
             }
-            self.hit(row, Hit::Row(at));
-            self.hit(sr, Hit::Star(i));
+            let clip = (list.pos, list.pos + list.size);
+            self.hit(row.clip(clip), Hit::Row(at));
+            self.hit(sr.clip(clip), Hit::Star(i));
         }
         cx.end_turtle();
         // The scroll's place.
@@ -1246,12 +1277,12 @@ impl Browser {
         self.draw_thumb(cx, p, &e, Rect { pos: big.pos + dvec2(6.0, 6.0), size: big.size - dvec2(12.0, 12.0) });
         y += 62.0;
         self.draw_title.color = color(p.text_bright, 1.0);
-        let (name, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_title, cx, &e.choice.label, w);
+        let (name, _) = fit_text(&self.draw_title, cx, &e.choice.label, w);
         self.draw_title.draw_abs(cx, dvec2(x, y), &name);
         y += 18.0;
         self.draw_small.color = color(p.secondary, 1.0);
         let meta = format!("{} · {} · {}", category_name(e.category), engine_name(e.engine), e.pack);
-        let (meta, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &meta, w);
+        let (meta, _) = fit_text(&self.draw_small, cx, &meta, w);
         self.draw_small.draw_abs(cx, dvec2(x, y), &meta);
         y += 16.0;
         // What it is, wrapped.
@@ -1273,7 +1304,7 @@ impl Browser {
         // A kit's voices: a pad each, played on a click.
         if let Thumb::Kit { slots } = e.thumb {
             self.draw_caps.color = color(p.muted, 1.0);
-            self.draw_caps.draw_abs(cx, dvec2(x, y), "VOICES (a click plays one)");
+            self.draw_caps.draw_abs(cx, dvec2(x, y), "PADS  ·  CLICK TO PLAY");
             y += 12.0;
             let cols = 4.0;
             let pw = (w - 3.0 * (cols - 1.0)) / cols;
@@ -1282,9 +1313,14 @@ impl Browser {
                 let pad = Rect { pos: dvec2(x + c * (pw + 3.0), y + rr * 21.0), size: dvec2(pw, 18.0) };
                 let filled = slots & (1 << s) != 0;
                 let under = self.mouse.is_some_and(|m| pad.contains(m));
-                self.draw_shape.edged_round(cx, pad, color(if under && filled { p.control_hover } else if filled { p.raised } else { p.well }, 1.0), color(if self.voice == Some(s as u8) && filled { p.accent } else { p.line_faint }, 1.0), 1.0, 3.0);
-                self.draw_caps.color = color(if self.voice == Some(s as u8) && filled { p.accent } else if filled { p.text } else { p.dim }, 1.0);
-                let label = name.replace('_', " ").to_uppercase();
+                let on = self.voice == Some(s as u8) && filled;
+                let down = self.pressed_pad == Some((i, *name));
+                let face = p.pick(on, under && filled, if filled { p.control } else { p.well });
+                let fill = if down { p.live_fill } else { face.fill };
+                let edge = if under && filled { p.teal } else { face.edge };
+                self.draw_shape.edged_round(cx, pad, color(fill, 1.0), color(edge, 1.0), 1.0, R_CONTROL);
+                self.draw_caps.color = color(if down { p.on_live } else if filled { face.ink } else { p.dim }, 1.0);
+                let (label, _) = fit_text(&self.draw_caps, cx, &name.replace('_', " ").to_uppercase(), pw - 3.0);
                 let tw = advance(&self.draw_caps, cx, &label);
                 self.draw_caps.draw_abs(cx, dvec2(pad.pos.x + (pad.size.x - tw) * 0.5, pad.pos.y + 5.0), &label);
                 if filled {
@@ -1336,7 +1372,7 @@ impl Browser {
                 let on = self.licence_for.as_deref() == Some(lib.engine.as_str());
                 let r = self.button(cx, p, dvec2(x, y), "Get", on, true, Hit::Library(LibraryHit::Download(lib.engine.clone())));
                 self.draw_small.color = color(p.secondary, 1.0);
-                let (title, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &lib.title, w - r.size.x - 6.0);
+                let (title, _) = fit_text(&self.draw_small, cx, &lib.title, w - r.size.x - 6.0);
                 self.draw_small.draw_abs(cx, dvec2(x + r.size.x + 6.0, y + 4.0), &title);
                 self.cards.push(LibraryCard {
                     engine: lib.engine,

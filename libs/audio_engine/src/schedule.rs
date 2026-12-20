@@ -1670,6 +1670,23 @@ pub fn compile_with_note_labels_controlled<E: Ext, B: Default>(slice: &OwnerSlic
     for ((node, port), index) in &spans.named {
         layout.audio_probes.insert(format!("{node}.{port}"), *index);
     }
+    // A fresh start or rewind opens loops at their configured gain so beat 0
+    // is not muffled relative to a loop that settled while stopped; hot-reloaded
+    // additions (base.is_some()) still ramp from 0 to avoid clicks.
+    if base.is_none() {
+        let any_solo = ops.iter().any(|op| matches!(op, Op::Loop { solo, mute, .. } if bank[*solo as usize] >= 0.5 && bank[*mute as usize] < 0.5));
+        for op in &ops {
+            if let Op::Loop { state, amp, pan, mute, solo, .. } = op {
+                if let NodeState::Loop(this) = &mut states[*state as usize] {
+                    let audible = bank[*mute as usize] < 0.5 && (!any_solo || bank[*solo as usize] >= 0.5);
+                    let level = if audible { bank[*amp as usize].max(0.0) } else { 0.0 };
+                    let (l, r) = crate::run::stereo_gain(level, bank[*pan as usize]);
+                    this.gain_l = GainRamp::new(l);
+                    this.gain_r = GainRamp::new(r);
+                }
+            }
+        }
+    }
 
     // State transfer is only defined against the exact base this was
     // prepared for, at the same device rate.
@@ -1941,7 +1958,7 @@ fn loop_inst(node: &LiveNode, prepared: Option<ShaderSettings>) -> Result<makepa
             Inst::Voice { key, profiles: vec![profile].into(), singers, style }
         }
         "native" => {
-            use makepad_audio_synth::instruments::InstrumentKind;
+            use makepad_audio_synth::instruments::{InstrumentKind, PhysicalKind};
             let programs: Vec<u8> = match node.param("programs") {
                 Some(Literal::Arr(items)) => items.iter().filter_map(|i| match i { Literal::Num(n) => Some(n.clamp(0.0, 127.0) as u8), _ => None }).collect(),
                 _ => Vec::new(),
@@ -1959,7 +1976,10 @@ fn loop_inst(node: &LiveNode, prepared: Option<ShaderSettings>) -> Result<makepa
                     // Not loaded (yet): silent, never an error.
                     None => return Ok(Inst::Silent),
                 },
-                other => return Err(PlanError::at(&node.id, Some("native"), format!("`{other}` is not a native instrument: piano, drums or soundfont"))),
+                other => match PhysicalKind::parse(other) {
+                    Some(kind) => vec![(programs[0], InstrumentKind::Physical { kind })],
+                    None => return Err(PlanError::at(&node.id, Some("native"), format!("`{other}` is not a native instrument: piano, drums, soundfont or a physical model (violin, pajupilli, trumpet ...)"))),
+                },
             };
             Inst::Native { key, kinds: kinds.into(), gain: number(node, "gain").unwrap_or(1.0).clamp(0.0, 4.0) as f32 }
         }

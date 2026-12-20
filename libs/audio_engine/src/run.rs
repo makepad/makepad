@@ -46,7 +46,7 @@ fn sum_side(arena: &[f32], sources: &[u16], l: &mut [f32], r: &mut [f32]) {
     }
 }
 
-fn stereo_gain(level: f32, pan: f32) -> (f32, f32) {
+pub(crate) fn stereo_gain(level: f32, pan: f32) -> (f32, f32) {
     let angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
     (level * angle.cos() * std::f32::consts::SQRT_2, level * angle.sin() * std::f32::consts::SQRT_2)
 }

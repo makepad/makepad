@@ -1,6 +1,5 @@
 //! The shipped shader library: every document compiles, audits clean with
-//! `check`, and does its technique better than the native voice it
-//! replaces or extends (tuning, aliasing), with CPU numbers. That it plays
+//! `check`, and meets tuning and aliasing targets. That it plays
 //! the same bits on every backend is tested with the examples, in the
 //! audio shader crate's tests.
 
@@ -105,36 +104,33 @@ fn alias_db(x: &[f32], f0: f32) -> f32 {
 }
 
 #[test]
-fn oversampled_drive_aliases_less_than_the_native_drive() {
+fn oversampled_drives_alias_less_than_single_rate_saturation() {
+    use makepad_audio_synth::dsp::{soft_clip, OnePole};
+    use makepad_score_player::{fx::FxState, FxKind};
+
     let n = 8192;
     let f0 = 4987.0;
     let x: Vec<f32> = (0..n).map(|i| (TAU * f0 * i as f32 / RATE).sin() * 0.8).collect();
-    // The native Score Drive's algorithm (soft clip at 1x, then its tone
-    // low-pass), at the same drive.
     let gain = 1.0 + 0.8 * 24.0;
-    let soft = |x: f32| {
-        let x = x.clamp(-3.0, 3.0);
-        x * (27.0 + x * x) / (27.0 + 9.0 * x * x)
-    };
-    let norm = 1.0 / soft(gain);
-    let k = 1.0 - (-TAU * 18000.0 / RATE).exp();
-    let mut lp = 0.0f32;
-    let native: Vec<f32> = x
-        .iter()
-        .map(|v| {
-            lp += (soft(v * gain) * norm - lp) * k;
-            lp
-        })
-        .collect();
+    let norm = 1.0 / soft_clip(gain);
+    let mut tone = OnePole::new(18000.0, RATE);
+    let direct: Vec<f32> = x.iter().map(|v| tone.lp(soft_clip(v * gain) * norm)).collect();
+    let mut native = x.clone();
+    let mut fx = FxState::new(FxKind::Drive, RATE);
+    let mut p = FxKind::Drive.defaults();
+    p[0] = 0.8;
+    p[2] = 18000.0;
+    fx.process(FxKind::Drive, &p, &mut native, &mut x.clone(), RATE, 0.5, 0.0, None);
     let shader = compile_with(library("drive").unwrap(), Backend::Native).unwrap();
     let mut i = Instance::new(shader, RATE);
     i.set_param("amount", 0.9);
     i.set_param("tone", 18000.0);
     let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
     i.process(&x, &x, &mut l, &mut r);
-    let (a_native, a_shader) = (alias_db(&native[1024..], f0), alias_db(&l[1024..], f0));
-    eprintln!("alias energy: native 1x drive {:.1} dB, shader 4x drive {:.1} dB", a_native, a_shader);
-    assert!(a_shader < a_native - 15.0, "4x drive {:.1} dB vs 1x {:.1} dB", a_shader, a_native);
+    let [base, native, shader] = [&direct, &native, &l].map(|signal| alias_db(&signal[1024..], f0));
+    eprintln!("alias energy: 1x {base:.1} dB, native 4x {native:.1} dB, shader 4x {shader:.1} dB");
+    assert!(shader < base - 15.0, "4x shader {shader:.1} dB vs 1x {base:.1} dB");
+    assert!(native < base - 12.0, "4x native {native:.1} dB vs 1x {base:.1} dB");
 }
 
 #[test]

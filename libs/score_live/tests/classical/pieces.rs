@@ -4,7 +4,7 @@ use makepad_score_live::midi::{self, Piece, SectionSpec, Spelling, VoiceSpec};
 use std::path::PathBuf;
 
 pub fn performances() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/score/resources/performances")
+    examples().join("performances")
 }
 
 pub fn examples() -> PathBuf {

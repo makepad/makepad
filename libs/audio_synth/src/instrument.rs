@@ -25,6 +25,10 @@ pub enum Control {
     PitchBend,
     /// Filter cutoff / brightness, 0..1.
     Brightness,
+    /// Breath or bow-drive pressure, 0..1 (physical winds, brass and bowed strings).
+    Breath,
+    /// End stop, 0 open .. 1 stopped (a finger over the willow flute's bore end).
+    Stopped,
 }
 
 impl Control {
@@ -37,6 +41,8 @@ impl Control {
             "mod" | "modulation" => Control::Modulation,
             "bend" | "pitch_bend" => Control::PitchBend,
             "brightness" | "cutoff" => Control::Brightness,
+            "breath" => Control::Breath,
+            "stopped" | "stop" => Control::Stopped,
             _ => return None,
         })
     }

@@ -66,12 +66,10 @@ pub fn write_learned(rules: &[String]) -> Result<String, String> {
     Ok(before)
 }
 
-/// The composer's system text: the Score guide with the guide as it is
-/// now in place of the copy built in.
+/// The batch composer's guide: the Score guide without what only the
+/// interactive chat can do, and the production guide as it is now.
 pub fn score_guide() -> String {
-    let built = makepad_score_live::guide::guide();
-    let base = built.strip_suffix(makepad_score_live::guide::MUSIC_AGENTS).unwrap_or(&built);
-    format!("{base}{}", read())
+    makepad_score_live::guide::composer_guide(&read())
 }
 
 /// The reference excerpts of imported covers (`midi_library refs`, a

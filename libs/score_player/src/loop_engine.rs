@@ -271,11 +271,42 @@ struct PhrasePlay {
     gain: f32,
 }
 
+/// An event queued for its frame of the pass.
 #[derive(Clone, Copy, Debug)]
 struct Act {
     frame: u16,
-    event: Option<Event>,
-    release: u8,
+    event: Event,
+}
+
+/// What a pass does next.
+#[derive(Clone, Copy)]
+enum Due {
+    /// A held note in this slot ends.
+    Off(usize),
+    Event(Event),
+}
+
+/// The next thing due in a pass and its frame: the earliest held note's end
+/// (`offs` as (slot, beat), those before `beat1`) or the next queued event,
+/// an end first on a shared frame. Ends are read from the notes held now, so
+/// a replaced note's end goes with it, and a note that starts and ends inside
+/// one pass is let go on its frame. The caller clears an end it is given.
+fn next_due(offs: impl Iterator<Item = (usize, f64)>, act: Option<&Act>, beat1: f64, frames: usize, t: &Tempo) -> Option<(usize, Due)> {
+    let off = offs.filter(|(_, off)| *off < beat1).min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(slot, off)| (((t.frame_of(off) - 1e-6).ceil().max(0.0) as usize).min(frames - 1), slot));
+    match (off, act) {
+        (Some((frame, slot)), act) if act.is_none_or(|act| frame <= act.frame as usize) => Some((frame, Due::Off(slot))),
+        (_, act) => act.map(|act| (act.frame as usize, Due::Event(act.event))),
+    }
+}
+
+/// The key a note-starting event plays, or `None` for a control event.
+fn note_key(event: &Event) -> Option<u8> {
+    match event.kind {
+        EventKind::Note | EventKind::Sample | EventKind::Sung(..) => Some(event.note.round().clamp(0.0, 127.0) as u8),
+        EventKind::Hit(_, gm) => Some(gm),
+        EventKind::Glide | EventKind::Release | EventKind::Program(_) | EventKind::Pedal | EventKind::Phrase(_) | EventKind::Cut => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -449,7 +480,7 @@ impl LoopEngine {
             key,
             voices: (0..MAX_LOOP_VOICES).map(|_| Voice::idle()).collect(),
             scratch: vec![0.0; MAX_LOOP_FRAMES].into_boxed_slice(),
-            acts: vec![Act { frame: 0, event: None, release: 0 }; MAX_LOOP_ACTS].into_boxed_slice(),
+            acts: vec![Act { frame: 0, event: Event { beat: 0.0, loop_key: 0, kind: EventKind::Pedal, note: 0.0, vel: 0.0, pan: 0.0, dur: 0.0, opts: Default::default() } }; MAX_LOOP_ACTS].into_boxed_slice(),
             nacts: 0,
             serial: 1,
             pending: vec![Event { beat: 0.0, loop_key: 0, kind: EventKind::Note, note: 0.0, vel: 0.0, pan: 0.0, dur: 0.0, opts: Default::default() }; MAX_LOOP_PENDING].into_boxed_slice(),
@@ -544,7 +575,9 @@ impl LoopEngine {
         }
         if let Inst::Native { kinds, .. } = inst {
             for (program, kind) in kinds.iter() {
-                engine.natives.push((*program, makepad_audio_synth::instruments::build(kind, rate)?));
+                // Each track plays its own individual physical instrument, the same every time.
+                let variation = (key ^ u64::from(*program).rotate_right(8)).max(1);
+                engine.natives.push((*program, makepad_audio_synth::instruments::build_with_variation(kind, rate, variation)?));
             }
             engine.native_offs = vec![(f64::INFINITY, 0, 0); 256].into_boxed_slice();
             engine.native_l = vec![0.0; MAX_LOOP_FRAMES].into_boxed_slice();
@@ -655,6 +688,12 @@ impl LoopEngine {
 
     /// Queue an event (in beat order or not).
     pub fn push(&mut self, event: Event) {
+        if matches!(event.kind, EventKind::Cut) {
+            self.npending = 0;
+            self.shader_controls.clear();
+            self.release_all();
+            return;
+        }
         if self.npending >= MAX_LOOP_PENDING {
             self.dropped += 1;
             return;
@@ -742,8 +781,8 @@ impl LoopEngine {
         }
     }
 
-    /// Queue the events that start in this chunk as acts; the chunk's end
-    /// beat.
+    /// Queue the events that start in this chunk as acts, in beat order (so
+    /// frame order, as pushed where they share a beat); the chunk's end beat.
     fn take_events(&mut self, frames: usize, t: &Tempo) -> f64 {
         let beat1 = t.end_beat(frames);
         let mut taken = 0;
@@ -753,10 +792,6 @@ impl LoopEngine {
                 break;
             }
             taken += 1;
-            if let EventKind::Release = event.kind {
-                self.release_held(&event);
-                continue;
-            }
             let f = (t.frame_of(event.beat) - 1e-6).ceil();
             let frame = if f < 0.0 {
                 if t.frame_of(event.beat) < -2.0 {
@@ -767,8 +802,11 @@ impl LoopEngine {
                 (f as usize).min(frames - 1)
             };
             if self.nacts < MAX_LOOP_ACTS {
-                self.acts[self.nacts] = Act { frame: frame as u16, event: Some(event), release: 0 };
+                self.acts[self.nacts] = Act { frame: frame as u16, event };
                 self.nacts += 1;
+            } else if let EventKind::Release = event.kind {
+                // Never lose a release: a note would hang.
+                self.release_held(&event);
             } else {
                 self.dropped += 1;
             }
@@ -898,55 +936,46 @@ impl LoopEngine {
         }
         let ch = channel & 15;
         let beat1 = self.take_events(frames, t);
-        for (index, (off, _)) in self.midi_offs.iter().enumerate() {
-            if *off < beat1 && self.nacts < MAX_LOOP_ACTS {
-                let f = (t.frame_of(*off) - 1e-6).ceil().max(0.0) as usize;
-                self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                self.nacts += 1;
-            }
-        }
-        // Offs before ons on a frame, so a repeated note sounds again.
-        self.acts[..self.nacts].sort_unstable_by_key(|a| (a.frame, a.event.is_some()));
-        for a in 0..self.nacts {
-            let act = self.acts[a];
-            let frame = act.frame as usize;
-            match act.event {
-                None => {
-                    let (off, note) = self.midi_offs[act.release as usize];
-                    if off.is_finite() {
-                        self.midi_offs[act.release as usize] = (f64::INFINITY, 0);
-                        self.send_midi(frame, [0x80 | ch, note, 0]);
+        let mut next = 0;
+        loop {
+            let offs = self.midi_offs.iter().enumerate().map(|(i, (off, _))| (i, *off));
+            let Some((frame, due)) = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t) else { break };
+            let event = match due {
+                Due::Off(slot) => {
+                    let (_, note) = self.midi_offs[slot];
+                    self.midi_offs[slot] = (f64::INFINITY, 0);
+                    self.send_midi(frame, [0x80 | ch, note, 0]);
+                    continue;
+                }
+                Due::Event(event) => event,
+            };
+            next += 1;
+            match event.kind {
+                EventKind::Program(program) => self.send_midi(frame, [0xc0 | ch, program & 127, 0]),
+                EventKind::Pedal => self.send_midi(frame, [0xb0 | ch, 64, (event.vel.clamp(0.0, 1.0) * 127.0).round() as u8]),
+                EventKind::Glide => {
+                    if event.vel.is_finite() {
+                        self.send_midi(frame, [0xb0 | ch, 7, (event.vel.clamp(0.0, 1.0) * 127.0).round() as u8]);
                     }
                 }
-                Some(event) => match event.kind {
-                    EventKind::Program(program) => self.send_midi(frame, [0xc0 | ch, program & 127, 0]),
-                    EventKind::Pedal => self.send_midi(frame, [0xb0 | ch, 64, (event.vel.clamp(0.0, 1.0) * 127.0).round() as u8]),
-                    EventKind::Glide => {
-                        if event.vel.is_finite() {
-                            self.send_midi(frame, [0xb0 | ch, 7, (event.vel.clamp(0.0, 1.0) * 127.0).round() as u8]);
+                EventKind::Release => self.release_held(&event),
+                _ => {
+                    let Some(note) = note_key(&event) else { continue };
+                    // The same note held ends first.
+                    for i in 0..self.midi_offs.len() {
+                        if self.midi_offs[i].0.is_finite() && self.midi_offs[i].1 == note {
+                            self.midi_offs[i] = (f64::INFINITY, 0);
+                            self.send_midi(frame, [0x80 | ch, note, 0]);
                         }
                     }
-                    kind => {
-                        let note = match kind {
-                            EventKind::Hit(_, gm) => gm,
-                            _ => event.note.round().clamp(0.0, 127.0) as u8,
-                        };
-                        // The same note held ends first.
-                        for i in 0..self.midi_offs.len() {
-                            if self.midi_offs[i].0.is_finite() && self.midi_offs[i].1 == note {
-                                self.midi_offs[i] = (f64::INFINITY, 0);
-                                self.send_midi(frame, [0x80 | ch, note, 0]);
-                            }
-                        }
-                        let velocity = (event.vel.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as u8;
-                        self.send_midi(frame, [0x90 | ch, note, velocity]);
-                        let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
-                        match self.midi_offs.iter_mut().find(|(o, _)| !o.is_finite()) {
-                            Some(slot) => *slot = (event.beat + len, note),
-                            None => self.send_midi(frame, [0x80 | ch, note, 0]),
-                        }
+                    let velocity = (event.vel.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as u8;
+                    self.send_midi(frame, [0x90 | ch, note, velocity]);
+                    let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
+                    match self.midi_offs.iter_mut().find(|(o, _)| !o.is_finite()) {
+                        Some(slot) => *slot = (event.beat + len, note),
+                        None => self.send_midi(frame, [0x80 | ch, note, 0]),
                     }
-                },
+                }
             }
         }
     }
@@ -958,20 +987,13 @@ impl LoopEngine {
             return;
         }
         let mut natives = std::mem::take(&mut self.natives);
-        if t.moving() {
-            let beat1 = self.take_events(frames, t);
-            for (index, (off, ..)) in self.native_offs.iter().enumerate() {
-                if *off < beat1 && self.nacts < MAX_LOOP_ACTS {
-                    let f = (t.frame_of(*off) - 1e-6).ceil().max(0.0) as usize;
-                    self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                    self.nacts += 1;
-                }
-            }
-        }
-        self.acts[..self.nacts].sort_unstable_by_key(|a| (a.frame, a.event.is_some()));
+        let beat1 = if t.moving() { self.take_events(frames, t) } else { f64::NEG_INFINITY };
+        let mut next = 0;
         let mut at = 0usize;
-        for a in 0..=self.nacts {
-            let end = if a < self.nacts { self.acts[a].frame as usize } else { frames };
+        loop {
+            let offs = self.native_offs.iter().enumerate().map(|(i, (off, ..))| (i, *off));
+            let due = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t);
+            let end = due.map_or(frames, |(frame, _)| frame);
             if end > at {
                 let n = end - at;
                 for (_, inst) in natives.iter_mut() {
@@ -987,39 +1009,34 @@ impl LoopEngine {
                 }
                 at = end;
             }
-            if a == self.nacts {
-                break;
-            }
-            let act = self.acts[a];
-            match act.event {
-                None => {
-                    let (off, note, inst) = self.native_offs[act.release as usize];
-                    if off.is_finite() {
-                        self.native_offs[act.release as usize] = (f64::INFINITY, 0, 0);
-                        if let Some((_, i)) = natives.get_mut(inst as usize) {
-                            i.note_off(note);
-                        }
+            let Some((_, due)) = due else { break };
+            let event = match due {
+                Due::Off(slot) => {
+                    let (_, note, inst) = self.native_offs[slot];
+                    self.native_offs[slot] = (f64::INFINITY, 0, 0);
+                    if let Some((_, i)) = natives.get_mut(inst as usize) {
+                        i.note_off(note);
+                    }
+                    continue;
+                }
+                Due::Event(event) => event,
+            };
+            next += 1;
+            match event.kind {
+                EventKind::Program(program) => {
+                    if let Some(index) = natives.iter().position(|(p, _)| *p == program) {
+                        self.native_current = index;
                     }
                 }
-                Some(event) => {
-                    let note = match event.kind {
-                        EventKind::Program(program) => {
-                            if let Some(index) = natives.iter().position(|(p, _)| *p == program) {
-                                self.native_current = index;
-                            }
-                            continue;
-                        }
-                        EventKind::Pedal => {
-                            // One foot on every instrument the loop plays.
-                            for (_, inst) in natives.iter_mut() {
-                                inst.control(Control::Sustain, event.vel.clamp(0.0, 1.0));
-                            }
-                            continue;
-                        }
-                        EventKind::Glide => continue,
-                        EventKind::Hit(_, gm) => gm,
-                        _ => event.note.round().clamp(0.0, 127.0) as u8,
-                    };
+                EventKind::Pedal => {
+                    // One foot on every instrument the loop plays.
+                    for (_, inst) in natives.iter_mut() {
+                        inst.control(Control::Sustain, event.vel.clamp(0.0, 1.0));
+                    }
+                }
+                EventKind::Release => self.release_held(&event),
+                _ => {
+                    let Some(note) = note_key(&event) else { continue };
                     let current = self.native_current.min(natives.len() - 1);
                     let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
                     // The same note held on this instrument ends first.
@@ -1043,45 +1060,36 @@ impl LoopEngine {
     /// choir renders the chunk.
     fn render_voice(&mut self, l: &mut [f32], r: &mut [f32], frames: usize, rate: f32, t: &Tempo) {
         let Some(mut choir) = self.choir.take() else { return };
-        if t.moving() {
-            let beat1 = self.take_events(frames, t);
-            for (index, (off, _)) in self.choir_offs.iter().enumerate() {
-                if *off < beat1 && self.nacts < MAX_LOOP_ACTS {
-                    let f = (t.frame_of(*off) - 1e-6).ceil().max(0.0) as usize;
-                    self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                    self.nacts += 1;
-                }
-            }
-        }
-        self.acts[..self.nacts].sort_unstable_by_key(|a| (a.frame, a.event.is_some()));
+        let beat1 = if t.moving() { self.take_events(frames, t) } else { f64::NEG_INFINITY };
         let seconds_per_beat = if t.moving() { 1.0 / (t.per_frame * rate as f64) } else { 0.5 };
-        for a in 0..self.nacts {
-            let act = self.acts[a];
-            match act.event {
-                None => {
-                    let (_, serial) = self.choir_offs[act.release as usize];
-                    self.choir_offs[act.release as usize] = (f64::INFINITY, 0);
-                    choir.release(act.frame as u32, serial);
+        let mut next = 0;
+        loop {
+            let offs = self.choir_offs.iter().enumerate().map(|(i, (off, _))| (i, *off));
+            let Some((frame, due)) = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t) else { break };
+            let event = match due {
+                Due::Off(slot) => {
+                    let (_, serial) = self.choir_offs[slot];
+                    self.choir_offs[slot] = (f64::INFINITY, 0);
+                    choir.release(frame as u32, serial);
+                    continue;
                 }
-                Some(event) => {
-                    if matches!(event.kind, EventKind::Program(_) | EventKind::Pedal | EventKind::Glide) {
-                        continue;
-                    }
-                    // A played note on a voice sings "ah".
-                    let (part, syl) = match event.kind {
-                        EventKind::Sung(part, syl) => (part, syl),
-                        _ => (0, PhonemeSeq::ipa("ɑ")),
-                    };
-                    let len = if event.dur > 0.0 { event.dur as f64 } else { 1.0 };
-                    let note = SungNote { note: event.note, vel: event.vel.clamp(0.0, 1.0), dur: (len * seconds_per_beat) as f32, syl };
-                    let serial = choir.note_on(act.frame as u32, note, part);
-                    match self.choir_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
-                        Some(slot) => *slot = (event.beat + len, serial),
-                        None => {
-                            choir.release(act.frame as u32, serial);
-                            self.dropped += 1;
-                        }
-                    }
+                Due::Event(event) => event,
+            };
+            next += 1;
+            // A played note on a voice sings "ah".
+            let (part, syl) = match event.kind {
+                EventKind::Sung(part, syl) => (part, syl),
+                EventKind::Note | EventKind::Sample | EventKind::Hit(..) => (0, PhonemeSeq::ipa("ɑ")),
+                EventKind::Glide | EventKind::Release | EventKind::Program(_) | EventKind::Pedal | EventKind::Phrase(_) | EventKind::Cut => continue,
+            };
+            let len = if event.dur > 0.0 { event.dur as f64 } else { 1.0 };
+            let note = SungNote { note: event.note, vel: event.vel.clamp(0.0, 1.0), dur: (len * seconds_per_beat) as f32, syl };
+            let serial = choir.note_on(frame as u32, note, part);
+            match self.choir_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
+                Some(slot) => *slot = (event.beat + len, serial),
+                None => {
+                    choir.release(frame as u32, serial);
+                    self.dropped += 1;
                 }
             }
         }
@@ -1105,7 +1113,7 @@ impl LoopEngine {
         }
         self.take_events(frames, t);
         for a in 0..self.nacts {
-            let Some(event) = self.acts[a].event else { continue };
+            let event = self.acts[a].event;
             let EventKind::Phrase(key) = event.kind else { continue };
             // Where in the phrase this chunk's first frame is (in its samples).
             let pos = -t.frame_of(event.beat) * step;
@@ -1158,7 +1166,7 @@ impl LoopEngine {
         let handle = event.opts.handle;
         let seed = event_seed(self.key, event.beat, event.note);
         match event.kind {
-            EventKind::Program(_) | EventKind::Pedal | EventKind::Release => return,
+            EventKind::Program(_) | EventKind::Pedal | EventKind::Release | EventKind::Phrase(_) | EventKind::Cut => return,
             EventKind::Glide => {
                 if handle == 0 { return; }
                 let seconds = if event.dur > 0.0 {
@@ -1173,7 +1181,7 @@ impl LoopEngine {
                 }
                 return;
             }
-            _ => {}
+            EventKind::Note | EventKind::Hit(..) | EventKind::Sample | EventKind::Sung(..) => {}
         }
         let slot = if mode.mono { 0 } else { shader.pick_voice() };
         let voice = slot as usize;
@@ -1281,54 +1289,45 @@ impl LoopEngine {
         if t.per_frame > 0.0 {
             morph.set_tempo((t.per_frame * rate as f64) as f32);
         }
-        if t.moving() {
-            let beat1 = self.take_events(frames, t);
-            for (index, (off, _)) in self.iron_offs.iter().enumerate() {
-                if *off < beat1 && self.nacts < MAX_LOOP_ACTS {
-                    let f = (t.frame_of(*off) - 1e-6).ceil().max(0.0) as usize;
-                    self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                    self.nacts += 1;
-                }
-            }
-        }
-        self.acts[..self.nacts].sort_unstable_by_key(|a| (a.frame, a.event.is_some()));
+        let beat1 = if t.moving() { self.take_events(frames, t) } else { f64::NEG_INFINITY };
+        let mut next = 0;
         let mut at = 0usize;
-        for a in 0..=self.nacts {
-            let end = if a < self.nacts { self.acts[a].frame as usize } else { frames };
+        loop {
+            let offs = self.iron_offs.iter().enumerate().map(|(i, (off, _))| (i, *off));
+            let due = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t);
+            let end = due.map_or(frames, |(frame, _)| frame);
             if end > at {
                 morph.render(&mut l[at..end], &mut r[at..end]);
                 at = end;
             }
-            if a < self.nacts {
-                let act = self.acts[a];
-                match act.event {
-                    None => {
-                        let (_, note) = self.iron_offs[act.release as usize];
-                        self.iron_offs[act.release as usize] = (f64::INFINITY, 0);
-                        morph.note_off(note);
-                    }
-                    Some(event) => {
-                        if matches!(event.kind, EventKind::Program(_) | EventKind::Pedal) {
-                            continue;
-                        }
-                        let note = event.note.round().clamp(0.0, 127.0) as u8;
-                        let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
-                        for off in self.iron_offs.iter_mut().filter(|(_, held)| *held == note) {
-                            if off.0.is_finite() {
-                                morph.note_off(note);
-                                *off = (f64::INFINITY, 0);
-                            }
-                        }
-                        morph.note_on(note, velocity);
-                        let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
-                        match self.iron_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
-                            Some(slot) => *slot = (event.beat + len, note),
-                            None => {
-                                morph.note_off(note);
-                                self.dropped += 1;
-                            }
-                        }
-                    }
+            let Some((_, due)) = due else { break };
+            let event = match due {
+                Due::Off(slot) => {
+                    let (_, note) = self.iron_offs[slot];
+                    self.iron_offs[slot] = (f64::INFINITY, 0);
+                    morph.note_off(note);
+                    continue;
+                }
+                Due::Event(event) => event,
+            };
+            next += 1;
+            if let EventKind::Release = event.kind {
+                self.release_held(&event);
+            }
+            let Some(note) = note_key(&event) else { continue };
+            let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
+            // A note already held ends where this one starts.
+            for held in self.iron_offs.iter_mut().filter(|(off, held)| off.is_finite() && *held == note) {
+                morph.note_off(note);
+                *held = (f64::INFINITY, 0);
+            }
+            morph.note_on(note, velocity);
+            let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
+            match self.iron_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
+                Some(slot) => *slot = (event.beat + len, note),
+                None => {
+                    morph.note_off(note);
+                    self.dropped += 1;
                 }
             }
         }
@@ -1342,54 +1341,45 @@ impl LoopEngine {
         if t.per_frame > 0.0 {
             synth.set_tempo(t.per_frame * synth.sample_rate() as f64 * 60.0);
         }
-        if t.moving() {
-            let beat1 = self.take_events(frames, t);
-            for (index, (off, _)) in self.iron_offs.iter().enumerate() {
-                if *off < beat1 && self.nacts < MAX_LOOP_ACTS {
-                    let f = (t.frame_of(*off) - 1e-6).ceil().max(0.0) as usize;
-                    self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                    self.nacts += 1;
-                }
-            }
-        }
-        self.acts[..self.nacts].sort_unstable_by_key(|a| (a.frame, a.event.is_some()));
+        let beat1 = if t.moving() { self.take_events(frames, t) } else { f64::NEG_INFINITY };
+        let mut next = 0;
         let mut at = 0usize;
-        for a in 0..=self.nacts {
-            let end = if a < self.nacts { self.acts[a].frame as usize } else { frames };
+        loop {
+            let offs = self.iron_offs.iter().enumerate().map(|(i, (off, _))| (i, *off));
+            let due = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t);
+            let end = due.map_or(frames, |(frame, _)| frame);
             if end > at {
                 synth.render(&mut l[at..end], &mut r[at..end]);
                 at = end;
             }
-            if a < self.nacts {
-                let act = self.acts[a];
-                match act.event {
-                    None => {
-                        let (_, note) = self.iron_offs[act.release as usize];
-                        self.iron_offs[act.release as usize] = (f64::INFINITY, 0);
-                        synth.note_off(0, note, 64);
-                    }
-                    Some(event) => {
-                        if matches!(event.kind, EventKind::Program(_) | EventKind::Pedal) {
-                            continue;
-                        }
-                        let note = event.note.round().clamp(0.0, 127.0) as u8;
-                        let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
-                        for off in self.iron_offs.iter_mut().filter(|(_, held)| *held == note) {
-                            if off.0.is_finite() {
-                                synth.note_off(0, note, 64);
-                                *off = (f64::INFINITY, 0);
-                            }
-                        }
-                        synth.note_on(0, note, velocity);
-                        let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
-                        match self.iron_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
-                            Some(slot) => *slot = (event.beat + len, note),
-                            None => {
-                                synth.note_off(0, note, 64);
-                                self.dropped += 1;
-                            }
-                        }
-                    }
+            let Some((_, due)) = due else { break };
+            let event = match due {
+                Due::Off(slot) => {
+                    let (_, note) = self.iron_offs[slot];
+                    self.iron_offs[slot] = (f64::INFINITY, 0);
+                    synth.note_off(0, note, 64);
+                    continue;
+                }
+                Due::Event(event) => event,
+            };
+            next += 1;
+            if let EventKind::Release = event.kind {
+                self.release_held(&event);
+            }
+            let Some(note) = note_key(&event) else { continue };
+            let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
+            // A note already held ends where this one starts.
+            for held in self.iron_offs.iter_mut().filter(|(off, held)| off.is_finite() && *held == note) {
+                synth.note_off(0, note, 64);
+                *held = (f64::INFINITY, 0);
+            }
+            synth.note_on(0, note, velocity);
+            let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
+            match self.iron_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
+                Some(slot) => *slot = (event.beat + len, note),
+                None => {
+                    synth.note_off(0, note, 64);
+                    self.dropped += 1;
                 }
             }
         }
@@ -1402,58 +1392,47 @@ impl LoopEngine {
         if iron.patch() != patch.sanitise() {
             iron.set_patch(*patch);
         }
-        if t.moving() {
-            let beat1 = self.take_events(frames, t);
-            for (index, (off, _)) in self.iron_offs.iter().enumerate() {
-                if *off < beat1 && self.nacts < MAX_LOOP_ACTS {
-                    let f = (t.frame_of(*off) - 1e-6).ceil().max(0.0) as usize;
-                    self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                    self.nacts += 1;
-                }
-            }
-        }
-        // Note offs first on a shared frame, so a repeated note restarts.
-        self.acts[..self.nacts].sort_unstable_by_key(|a| (a.frame, a.event.is_some()));
-        let mut t = 0usize;
-        for a in 0..=self.nacts {
-            let end = if a < self.nacts { self.acts[a].frame as usize } else { frames };
-            while t < end {
+        let beat1 = if t.moving() { self.take_events(frames, t) } else { f64::NEG_INFINITY };
+        let mut next = 0;
+        let mut at = 0usize;
+        loop {
+            let offs = self.iron_offs.iter().enumerate().map(|(i, (off, _))| (i, *off));
+            let due = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t);
+            let end = due.map_or(frames, |(frame, _)| frame);
+            while at < end {
                 let [fl, fr] = iron.next_frame();
-                l[t] = fl;
-                r[t] = fr;
-                t += 1;
+                l[at] = fl;
+                r[at] = fr;
+                at += 1;
             }
-            if a < self.nacts {
-                let act = self.acts[a];
-                match act.event {
-                    None => {
-                        let (_, note) = self.iron_offs[act.release as usize];
-                        self.iron_offs[act.release as usize] = (f64::INFINITY, 0);
-                        iron.note_off(note);
-                    }
-                    Some(event) => {
-                        if matches!(event.kind, EventKind::Program(_) | EventKind::Pedal) {
-                            continue;
-                        }
-                        let note = event.note.round().clamp(0.0, 127.0) as u8;
-                        let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
-                        // A note already held ends where this one starts.
-                        for off in self.iron_offs.iter_mut().filter(|(_, held)| *held == note) {
-                            if off.0.is_finite() {
-                                iron.note_off(note);
-                                *off = (f64::INFINITY, 0);
-                            }
-                        }
-                        iron.note_on(note, velocity);
-                        let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
-                        match self.iron_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
-                            Some(slot) => *slot = (event.beat + len, note),
-                            None => {
-                                iron.note_off(note);
-                                self.dropped += 1;
-                            }
-                        }
-                    }
+            let Some((_, due)) = due else { break };
+            let event = match due {
+                Due::Off(slot) => {
+                    let (_, note) = self.iron_offs[slot];
+                    self.iron_offs[slot] = (f64::INFINITY, 0);
+                    iron.note_off(note);
+                    continue;
+                }
+                Due::Event(event) => event,
+            };
+            next += 1;
+            if let EventKind::Release = event.kind {
+                self.release_held(&event);
+            }
+            let Some(note) = note_key(&event) else { continue };
+            let velocity = (event.vel * 127.0).round().clamp(1.0, 127.0) as u8;
+            // A note already held ends where this one starts.
+            for held in self.iron_offs.iter_mut().filter(|(off, held)| off.is_finite() && *held == note) {
+                iron.note_off(note);
+                *held = (f64::INFINITY, 0);
+            }
+            iron.note_on(note, velocity);
+            let len = if event.dur > 0.0 { event.dur as f64 } else { HELD_DEFAULT_BEATS };
+            match self.iron_offs.iter_mut().find(|(off, _)| !off.is_finite()) {
+                Some(slot) => *slot = (event.beat + len, note),
+                None => {
+                    iron.note_off(note);
+                    self.dropped += 1;
                 }
             }
         }
@@ -1495,42 +1474,36 @@ impl LoopEngine {
             }
             _ => {}
         }
-        if t.moving() {
-            let beat1 = self.take_events(frames, t);
-            let frame_of = |beat: f64| -> f64 { (t.frame_of(beat) - 1e-6).ceil() };
-            for (index, voice) in self.voices.iter().enumerate() {
-                if voice.active && voice.off_beat.is_finite() && voice.off_beat < beat1 && self.nacts < MAX_LOOP_ACTS {
-                    let f = frame_of(voice.off_beat).max(0.0) as usize;
-                    self.acts[self.nacts] = Act { frame: f.min(frames - 1) as u16, event: None, release: index as u8 };
-                    self.nacts += 1;
-                }
-            }
-        }
-        let acts = &mut self.acts[..self.nacts];
-        acts.sort_unstable_by_key(|a| a.frame);
-        let mut t = 0usize;
-        for a in 0..=self.nacts {
-            let end = if a < self.nacts { self.acts[a].frame as usize } else { frames };
-            if end > t {
+        let beat1 = if t.moving() { self.take_events(frames, t) } else { f64::NEG_INFINITY };
+        let mut next = 0;
+        let mut at = 0usize;
+        loop {
+            let offs = self.voices.iter().enumerate().filter(|(_, v)| v.active).map(|(i, v)| (i, v.off_beat));
+            let due = next_due(offs, self.acts[..self.nacts].get(next), beat1, frames, t);
+            let end = due.map_or(frames, |(frame, _)| frame);
+            if end > at {
                 for voice in self.voices.iter_mut().filter(|voice| voice.active) {
                     let sample = match inst {
                         Inst::Sampler { sample, .. } => Some(&**sample),
                         Inst::Drums { slots, .. } => slots.get(voice.slot as usize).and_then(|slot| slot.sample.as_deref()),
                         _ => None,
                     };
-                    voice.render(&mut l[t..end], &mut r[t..end], &mut self.scratch, rate, sample);
+                    voice.render(&mut l[at..end], &mut r[at..end], &mut self.scratch, rate, sample);
                 }
-                t = end;
+                at = end;
             }
-            if a < self.nacts {
-                let act = self.acts[a];
-                match act.event {
-                    None => self.voices[act.release as usize].release(),
-                    Some(event) => {
-                        self.start(inst, &event, rate, per_frame);
-                        let o = &event.opts;
-                        self.last_opts = [o.cutoff, o.res, o.attack, o.decay, o.sustain, o.release, o.drive];
+            let Some((_, due)) = due else { break };
+            match due {
+                Due::Off(slot) => self.voices[slot].release(),
+                Due::Event(event) => {
+                    next += 1;
+                    if let EventKind::Release = event.kind {
+                        self.release_held(&event);
+                        continue;
                     }
+                    self.start(inst, &event, rate, per_frame);
+                    let o = &event.opts;
+                    self.last_opts = [o.cutoff, o.res, o.attack, o.decay, o.sustain, o.release, o.drive];
                 }
             }
         }
@@ -1546,7 +1519,7 @@ impl LoopEngine {
     }
 
     fn start(&mut self, inst: &Inst, event: &Event, rate: f32, per_frame: f64) {
-        if matches!(event.kind, EventKind::Program(_) | EventKind::Pedal) {
+        if matches!(event.kind, EventKind::Program(_) | EventKind::Pedal | EventKind::Release | EventKind::Phrase(_) | EventKind::Cut) {
             return;
         }
         if let EventKind::Glide = event.kind {
@@ -1606,8 +1579,7 @@ impl LoopEngine {
                     return;
                 }
                 let voice = &mut self.voices[index];
-                voice.gain = event.vel * entry.gain;
-                voice.vel = event.vel;
+                voice.set_velocity(event.vel, entry.gain);
                 voice.env = event.opts.env;
                 voice.set_moves(&event.opts);
                 voice.cutoff_env = event.opts.cutoff_env;
@@ -1649,8 +1621,7 @@ impl LoopEngine {
         let voice = &mut self.voices[slot];
         voice.bend = self.bend[ch];
         voice.off_beat = off_beat;
-        voice.gain = event.vel;
-        voice.vel = event.vel;
+        voice.set_velocity(event.vel, 1.0);
         voice.env = event.opts.env;
         voice.set_moves(&event.opts);
         voice.cutoff_env = event.opts.cutoff_env;
@@ -2039,6 +2010,102 @@ mod tests {
         engine.render(&inst, &mut gate, &mut lift, 48_000.0, &tempo);
         assert_eq!(gate, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0], "gate releases on the pedal-up sample");
         assert_eq!(lift, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5], "release velocity follows the deferred release");
+    }
+
+    /// Beat `frame / 1024`: one beat per 1024 frames.
+    fn at_frame(frame: u32, kind: EventKind, note: f32, frames: u32) -> Event {
+        Event { beat: frame as f64 / 1024.0, loop_key: 8, kind, note, vel: 1.0, pan: 0.0, dur: frames as f32 / 1024.0, opts: Default::default() }
+    }
+
+    fn pass(e: &mut LoopEngine, inst: &Inst, chunk: usize) -> Vec<f32> {
+        let mut out = vec![0.0; 256];
+        let mut frame = 0;
+        for l in out.chunks_mut(chunk) {
+            let mut r = vec![0.0; l.len()];
+            e.render(inst, l, &mut r, 48_000.0, &Tempo::linear(frame as f64 / 1024.0, 1.0 / 1024.0));
+            frame += l.len();
+        }
+        out
+    }
+
+    #[test]
+    fn a_replaced_notes_end_leaves_the_replacement_playing() {
+        let recipe = Recipe::parse("saw freq=440 a=0 s=1 r=0.001").unwrap();
+        let inst = Inst::Synth { key: 8, recipe, mono: true };
+        // E4 takes the one voice at frame 10; C4 was due off at frame 40.
+        // Then E4 again as it ends (off and on share frame 100), then a note
+        // that starts and ends inside the pass.
+        for (second, third) in [(64.0, None), (60.0, Some((100, 64.0, 500)))] {
+            let play = |chunk| {
+                let mut e = LoopEngine::new(8);
+                e.push(at_frame(0, EventKind::Note, 60.0, 40));
+                e.push(at_frame(10, EventKind::Note, second, if third.is_some() { 90 } else { 500 }));
+                if let Some((frame, note, len)) = third {
+                    e.push(at_frame(frame, EventKind::Note, note, len));
+                }
+                let out = pass(&mut e, &inst, chunk);
+                assert!(e.voices[0].active && !e.voices[0].released, "chunk {chunk}");
+                assert_eq!(e.voices[0].note, 64.0);
+                out
+            };
+            assert_eq!(play(256), play(1));
+        }
+        let short = |chunk| {
+            let mut e = LoopEngine::new(8);
+            e.push(at_frame(20, EventKind::Note, 60.0, 30));
+            let out = pass(&mut e, &inst, chunk);
+            assert!(e.voices.iter().all(|v| !v.active || v.released), "chunk {chunk}");
+            out
+        };
+        let out = short(256);
+        assert!(out[20..50].iter().any(|x| x.abs() > 0.1) && out[120..].iter().all(|x| x.abs() < 0.05));
+        // (A finished voice stops at its pass's end, so the DC tail may differ.)
+        assert_eq!(out[..100], short(1)[..100]);
+    }
+
+    #[test]
+    fn a_control_event_starts_no_note_and_a_replaced_notes_end_is_dropped() {
+        let patch = Arc::new(MorphPatch::parse("fx=delay").unwrap());
+        let src = patch.sources([None, None, None]);
+        let insts = [
+            Inst::Morph { key: 8, patch, src },
+            Inst::Tandem { key: 8, prog: Arc::new(TandemProgram::compile(&makepad_audio_synth::tandem::Patch::init())) },
+            Inst::Ironfish { key: 8, patch: IronfishPatch::preset(0) },
+        ];
+        for inst in &insts {
+            let play = |glide: bool| {
+                let mut e = LoopEngine::for_inst(8, inst, 48_000.0, false).unwrap();
+                e.push(at_frame(0, EventKind::Note, 60.0, 500));
+                if glide {
+                    e.push(at_frame(16, EventKind::Glide, 72.0, 8));
+                    e.push(at_frame(17, EventKind::Glide, f32::NAN, 0));
+                    e.push(at_frame(18, EventKind::Phrase(1), 0.0, 0));
+                }
+                let out = pass(&mut e, inst, 256);
+                assert_eq!(e.iron_offs.iter().filter(|(off, _)| off.is_finite()).count(), 1);
+                out
+            };
+            assert_eq!(play(true), play(false));
+            // The same note again before the first one's end: it holds on.
+            let mut e = LoopEngine::for_inst(8, inst, 48_000.0, false).unwrap();
+            e.push(at_frame(0, EventKind::Note, 60.0, 40));
+            e.push(at_frame(10, EventKind::Note, 60.0, 500));
+            pass(&mut e, inst, 256);
+            let held: Vec<_> = e.iron_offs.iter().filter(|(off, _)| off.is_finite()).map(|(off, note)| (*off * 1024.0, *note)).collect();
+            assert_eq!(held, [(510.0, 60)]);
+        }
+    }
+
+    #[test]
+    fn a_midi_note_shorter_than_a_pass_ends_on_its_frame() {
+        let inst = Inst::Midi { key: 8, channel: 0, port: 0 };
+        let mut e = LoopEngine::for_inst(8, &inst, 48_000.0, false).unwrap();
+        e.push(at_frame(20, EventKind::Note, 60.0, 30));
+        e.push(at_frame(50, EventKind::Note, 60.0, 30));
+        pass(&mut e, &inst, 256);
+        let mut sent = Vec::new();
+        e.take_midi(|frame, data| sent.push((frame, data[0])));
+        assert_eq!(sent, [(20, 0x90), (50, 0x80), (50, 0x90), (80, 0x80)]);
     }
 
     #[test]
