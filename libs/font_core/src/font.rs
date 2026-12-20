@@ -7,8 +7,6 @@ use {
         intern::Intern,
     },
     fxhash::FxHashMap,
-    rustybuzz,
-    rustybuzz::ttf_parser,
     std::{
         cell::RefCell,
         hash::{Hash, Hasher},
@@ -105,16 +103,13 @@ impl Font {
         self.face.with_ttf_parser_face(f)
     }
 
-    pub fn with_rustybuzz_face<R>(&self, f: impl FnOnce(&rustybuzz::Face<'_>) -> R) -> R {
-        self.face.with_rustybuzz_face(f)
-    }
-
-    /// Same output as `rustybuzz::shape`, with each distinct shape plan compiled once per face.
+    /// Shapes `buffer` at this font's variations ([`FontFace::shape`]): each distinct shape plan
+    /// is compiled once per face.
     pub fn shape(
         &self,
-        features: &[rustybuzz::Feature],
-        buffer: rustybuzz::UnicodeBuffer,
-    ) -> rustybuzz::GlyphBuffer {
+        features: &[harfrust::Feature],
+        buffer: harfrust::UnicodeBuffer,
+    ) -> harfrust::GlyphBuffer {
         self.face.shape(features, buffer)
     }
 

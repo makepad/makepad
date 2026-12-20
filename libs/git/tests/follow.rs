@@ -1,32 +1,7 @@
 use makepad_git::follow::{self, FetchFrom, Plan, Upstream};
-use makepad_git::test_support::{build_pack_bytes, tempdir, PackEntry};
-use makepad_git::{config, GitHttpMethod, GitHttpResponse, NoopHttpSyncHooks, ObjectId, RefTarget, Repository, Signature, StatusOptions};
+use makepad_git::test_support::{build_pack_bytes, commit_files as commit, init_repo, tempdir, PackEntry};
+use makepad_git::{config, GitHttpMethod, GitHttpResponse, NoopHttpSyncHooks, RefTarget, Repository, StatusOptions};
 use std::fs;
-use std::path::Path;
-
-fn init_repo(dir: &Path) -> Repository {
-    let git = dir.join(".git");
-    fs::create_dir_all(git.join("objects")).unwrap();
-    fs::create_dir_all(git.join("refs/heads")).unwrap();
-    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    Repository::open(dir).unwrap()
-}
-
-fn commit(repo: &mut Repository, message: &str, edits: &[(&str, Option<&str>)]) -> ObjectId {
-    for &(name, contents) in edits {
-        let file = repo.workdir.join(name);
-        if let Some(contents) = contents {
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, contents).unwrap();
-            repo.stage_file(name).unwrap();
-        } else {
-            fs::remove_file(file).unwrap();
-            repo.unstage_file(name).unwrap();
-        }
-    }
-    let author = Signature { name: "Test".into(), email: "test@example.org".into(), timestamp: 0, tz_offset: "+0000".into() };
-    repo.commit(message, author).unwrap()
-}
 
 fn local_fetch(repo: &mut Repository, up: &Upstream) -> follow::Fetched {
     follow::fetch(repo, up, &mut |_| panic!("local fetch must use only the object store"), &mut NoopHttpSyncHooks).unwrap()

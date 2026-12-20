@@ -323,7 +323,13 @@ pub fn update_head(git_dir: &Path, target: &RefTarget) -> Result<(), GitError> {
 /// Write a shared ref durably. Pass its common dir, not a worktree admin dir.
 pub fn write_ref_durable(common_dir: &Path, name: &str, oid: &ObjectId) -> Result<(), GitError> {
     let path = crate::worktree::checked_worktree_path(common_dir, name)?;
-    durable_ref(common_dir, &path, format!("{oid}\n").as_bytes())
+    write_durable(common_dir, &path, format!("{oid}\n").as_bytes())
+}
+
+/// Point a shared ref at another ref, durably.
+pub fn write_symbolic_ref_durable(common_dir: &Path, name: &str, target: &str) -> Result<(), GitError> {
+    let path = crate::worktree::checked_worktree_path(common_dir, name)?;
+    write_durable(common_dir, &path, format!("ref: {target}\n").as_bytes())
 }
 
 /// Publish a worktree HEAD after syncing its bytes, then sync the admin dir.
@@ -332,10 +338,11 @@ pub fn update_head_durable(git_dir: &Path, target: &RefTarget) -> Result<(), Git
         RefTarget::Symbolic(name) => format!("ref: {name}\n"),
         RefTarget::Direct(oid) => format!("{oid}\n"),
     };
-    durable_ref(git_dir, &git_dir.join("HEAD"), content.as_bytes())
+    write_durable(git_dir, &git_dir.join("HEAD"), content.as_bytes())
 }
 
-fn durable_ref(root: &Path, path: &Path, content: &[u8]) -> Result<(), GitError> {
+/// Replace `path` (below `root`) through `<path>.lock`, synced before the rename and up to `root`.
+pub(crate) fn write_durable(root: &Path, path: &Path, content: &[u8]) -> Result<(), GitError> {
     use std::io::Write;
     let parent = path.parent().ok_or_else(|| GitError::InvalidRef("ref has no parent".into()))?;
     fs::create_dir_all(parent).map_err(|e| GitError::io_at("create", parent, e))?;

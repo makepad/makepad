@@ -312,6 +312,14 @@ pub enum TreeChange {
     },
 }
 
+impl TreeChange {
+    pub fn path(&self) -> &str {
+        match self {
+            TreeChange::Added { path, .. } | TreeChange::Deleted { path, .. } | TreeChange::Modified { path, .. } => path,
+        }
+    }
+}
+
 /// Myers diff algorithm on line-split text.
 ///
 /// Returns a list of DiffOps describing how to transform `old` into `new`.
@@ -1079,19 +1087,7 @@ pub fn diff_trees(
         }
     }
 
-    changes.sort_by(|a, b| {
-        let pa = match a {
-            TreeChange::Added { path, .. } => path,
-            TreeChange::Deleted { path, .. } => path,
-            TreeChange::Modified { path, .. } => path,
-        };
-        let pb = match b {
-            TreeChange::Added { path, .. } => path,
-            TreeChange::Deleted { path, .. } => path,
-            TreeChange::Modified { path, .. } => path,
-        };
-        pa.cmp(pb)
-    });
+    changes.sort_by(|a, b| a.path().cmp(b.path()));
 
     Ok(changes)
 }

@@ -1,5 +1,5 @@
 //! f64 maths with the same bits on every platform, built only from exactly-rounded operations.
-//! Ported from musl's maths library by way of rust-lang/libm 0.2.16 (`libs/rapier/vendor/libm`).
+//! Ported from musl's maths library by way of rust-lang/libm 0.2.16 (`libs/libm`).
 
 // Copyright (c) 2018 Jorge Aparicio
 // Copyright © 2005-2020 Rich Felker, et al.

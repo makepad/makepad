@@ -1,10 +1,10 @@
 //! Fetch a checkout's configured upstream and prepare its changed files under the index lock.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use crate::http_sync;
+use crate::http_sync::{self, UploadPackOptions};
 use crate::index::{read_index_for_update, IndexLock};
 use crate::worktree::checked_worktree_path;
 use crate::{
@@ -37,7 +37,7 @@ pub fn upstream(repo: &Repository) -> Result<Option<Upstream>, GitError> {
 }
 
 /// git's `url.<base>.insteadOf`: the longest value that `url` starts with is replaced by its base.
-fn instead_of(config: &str, url: &str) -> String {
+pub(crate) fn instead_of(config: &str, url: &str) -> String {
     config::subsection_values(config, "url", "insteadOf").into_iter()
         .filter(|(_, prefix)| !prefix.is_empty() && url.starts_with(prefix.as_str()))
         .max_by_key(|(_, prefix)| prefix.len())
@@ -104,14 +104,40 @@ fn file_url_path(rest: &str) -> Result<PathBuf, GitError> {
     }
 }
 
+/// A host only the local network answers for: a private, link-local or loopback address, or a
+/// name without a public suffix. A label that starts with a digit is refused, because resolvers
+/// read `134744072` as an address.
+fn is_lan_host(host: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let v4 = |ip: Ipv4Addr| ip.is_private() || ip.is_link_local() || ip.is_loopback();
+    let v6 = |ip: Ipv6Addr| ip.is_loopback() || matches!(ip.segments()[0] & 0xffc0, 0xfc00..=0xfdc0 | 0xfe80);
+    match host.trim_start_matches('[').trim_end_matches(']').parse() {
+        Ok(IpAddr::V4(ip)) => v4(ip),
+        Ok(IpAddr::V6(ip)) => ip.to_ipv4_mapped().map_or_else(|| v6(ip), v4),
+        Err(_) => {
+            let host = host.to_ascii_lowercase();
+            let name = [".local", ".lan", ".home.arpa"].iter().find_map(|s| host.strip_suffix(s)).unwrap_or(&host);
+            name.starts_with(|c: char| c.is_ascii_alphabetic()) && (name.len() < host.len() || !name.contains('.'))
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        }
+    }
+}
+
 pub fn fetch_from(url: &str) -> Result<FetchFrom, GitError> {
+    fetch_source(url, false)
+}
+
+/// [`fetch_from`], with plain HTTP to the local network as well when `insecure_lan`.
+pub(crate) fn fetch_source(url: &str, insecure_lan: bool) -> Result<FetchFrom, GitError> {
     if url.is_empty() || url.chars().any(char::is_control) { return Err(invalid_url()); }
     if let Some((scheme, rest)) = url.split_once("://") {
         match scheme {
             "https" | "http" | "ssh" => {
                 let (host, path) = host_path(rest).ok_or_else(invalid_url)?;
-                if scheme == "http" && !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1") {
-                    return Err(GitError::InvalidRef("http upstream must be on loopback".into()));
+                if scheme == "http" && !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+                    && !(insecure_lan && is_lan_host(host)) {
+                    let reach = if insecure_lan { "the local network" } else { "loopback" };
+                    return Err(GitError::InvalidRef(format!("http upstream must be on {reach}")));
                 }
                 return Ok(FetchFrom::Https(if scheme == "ssh" {
                     format!("https://{host}/{path}")
@@ -161,7 +187,7 @@ pub struct Fetched {
     pub tip: ObjectId,
 }
 
-fn optional_ref(result: Result<ObjectId, GitError>) -> Result<Option<ObjectId>, GitError> {
+pub(crate) fn optional_ref(result: Result<ObjectId, GitError>) -> Result<Option<ObjectId>, GitError> {
     match result {
         Ok(oid) => Ok(Some(oid)),
         Err(GitError::RefNotFound(_)) => Ok(None),
@@ -275,17 +301,51 @@ pub fn fetch(
     http: &mut dyn FnMut(&GitHttpRequest) -> Result<GitHttpResponse, String>,
     hooks: &mut dyn HttpSyncHooks,
 ) -> Result<Fetched, GitError> {
-    let branch = format!("refs/heads/{}", up.remote_branch);
     if up.tracking_ref != format!("refs/remotes/{}/{}", up.remote, up.remote_branch) {
         return Err(GitError::InvalidRef("unexpected upstream tracking ref".into()));
     }
-    checked_worktree_path(&repo.common_dir, &up.tracking_ref)?;
-    let old = optional_ref(repo.resolve_ref(&up.tracking_ref))?;
-    let tip = match fetch_from(&up.fetch_url)? {
+    let source = Source { from: fetch_from(&up.fetch_url)?, remote: &up.remote, branch: &up.remote_branch, history: History::Full };
+    let held: Vec<_> = optional_ref(repo.head_oid())?.into_iter().collect();
+    fetch_branch(repo, source, held, http, hooks)
+}
+
+/// How much of a fetched branch the repository keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum History {
+    Full,
+    /// The tip commit alone (`--depth=1`), recorded as a shallow boundary.
+    TipOnly,
+}
+
+pub(crate) struct Source<'a> {
+    pub from: FetchFrom,
+    pub remote: &'a str,
+    pub branch: &'a str,
+    pub history: History,
+}
+
+/// Fetch one branch and move its tracking ref to the new tip, wherever the remote moved it.
+/// `held`: commits the repository has whole, offered as delta bases beside the old tip.
+pub(crate) fn fetch_branch(
+    repo: &mut Repository,
+    source: Source,
+    mut held: Vec<ObjectId>,
+    http: &mut dyn FnMut(&GitHttpRequest) -> Result<GitHttpResponse, String>,
+    hooks: &mut dyn HttpSyncHooks,
+) -> Result<Fetched, GitError> {
+    let Source { from, remote, branch: name, history } = source;
+    let branch = format!("refs/heads/{name}");
+    let tracking_ref = format!("refs/remotes/{remote}/{name}");
+    checked_worktree_path(&repo.common_dir, &tracking_ref)?;
+    let old = optional_ref(repo.resolve_ref(&tracking_ref))?;
+    let tip = match from {
         FetchFrom::Local(path) => {
             let mut source = open_source(&repo.workdir.join(path))?;
             let tip = source.resolve_ref(&branch)?;
-            copy_objects(&mut source, repo, tip)?;
+            if history == History::TipOnly && !has_commit(repo, &tip)? && !source.read_commit(&tip)?.parents.is_empty() {
+                repo.add_shallow(&[tip])?;
+            }
+            copy_objects(&mut source, repo, tip, history)?;
             tip
         }
         FetchFrom::Https(url) => {
@@ -293,35 +353,66 @@ pub fn fetch(
             let resp = send(&http_sync::build_info_refs_request(&url, None))?;
             let head = http_sync::parse_info_refs_response(&resp, Some(&branch))
                 .map_err(|_| GitError::InvalidRef(format!("no usable advertisement for {branch} (HTTP {})", resp.status_code)))?;
-            match repo.read_commit(&head.oid) {
-                Ok(_) => {}
-                Err(GitError::ObjectNotFound(_)) => {
-                    let mut have: Vec<_> = optional_ref(repo.head_oid())?.into_iter().chain(old).collect();
-                    have.dedup();
-                    let req = http_sync::build_upload_pack_request(&url, head.oid, &head.capabilities, &have, None)?;
-                    let resp = send(&req)?;
-                    let pack = http_sync::extract_pack_from_response(&resp)
-                        .map_err(|_| GitError::CorruptPack(format!("invalid upload-pack response (HTTP {})", resp.status_code)))?
-                        .ok_or_else(|| GitError::CorruptPack("empty upload-pack response".into()))?;
-                    http_sync::import_fetch_pack(repo, &pack, hooks)?;
+            if !has_commit(repo, &head.oid)? {
+                held.extend(old);
+                let mut seen = HashSet::new();
+                held.retain(|oid| seen.insert(*oid));
+                let mut opts = UploadPackOptions::default();
+                if history == History::TipOnly {
+                    // Without the boundaries the server would leave out objects only older history
+                    // has; without the depth, one merge of a branch that forked before a boundary
+                    // would bring that branch's history down to the root.
+                    opts.shallow = boundaries_under(repo, &held)?;
+                    opts.depth = Some(1);
                 }
-                Err(e) => return Err(e),
+                opts.have = held;
+                let req = http_sync::build_upload_pack_request_with_options(&url, head.oid, &head.capabilities, &opts)?;
+                let resp = send(&req)?;
+                let pack = http_sync::extract_pack_from_response(&resp)
+                    .map_err(|_| GitError::CorruptPack(format!("invalid upload-pack response (HTTP {})", resp.status_code)))?
+                    .ok_or_else(|| GitError::CorruptPack("empty upload-pack response".into()))?;
+                let settled = http_sync::parse_negotiation(&resp)?;
+                // Before the objects: a commit that is present without its boundary breaks walks.
+                repo.add_shallow(&settled.shallow)?;
+                http_sync::import_fetch_pack(repo, &pack, settled.common.is_empty(), hooks)?;
             }
             head.oid
         }
     };
     repo.read_commit(&tip)?;
     if old != Some(tip) {
-        let log = ReflogUpdate::open(repo, &[(&repo.common_dir, &up.tracking_ref)], old.unwrap_or(ObjectId::ZERO),
-            tip, &format!("fetch: {} {}", up.remote, up.remote_branch))?;
-        refs::write_ref_durable(&repo.common_dir, &up.tracking_ref, &tip)?;
+        let log = ReflogUpdate::open(repo, &[(&repo.common_dir, &tracking_ref)], old.unwrap_or(ObjectId::ZERO),
+            tip, &format!("fetch: {remote} {name}"))?;
+        refs::write_ref_durable(&repo.common_dir, &tracking_ref, &tip)?;
         log.append()?;
     }
     Ok(Fetched { old, tip })
 }
 
+fn has_commit(repo: &mut Repository, oid: &ObjectId) -> Result<bool, GitError> {
+    match repo.read_commit(oid) {
+        Ok(_) => Ok(true),
+        Err(GitError::ObjectNotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The shallow boundaries the history of `tips` ends at.
+fn boundaries_under(repo: &mut Repository, tips: &[ObjectId]) -> Result<Vec<ObjectId>, GitError> {
+    let shallow = repo.shallow_boundary()?;
+    let mut found = Vec::new();
+    if shallow.is_empty() { return Ok(found); }
+    let mut seen = HashSet::new();
+    let mut stack = tips.to_vec();
+    while let Some(oid) = stack.pop() {
+        if !seen.insert(oid) { continue; }
+        if shallow.contains(&oid) { found.push(oid); } else { stack.extend(repo.read_commit(&oid)?.parents); }
+    }
+    Ok(found)
+}
+
 // Publish children first. After an interrupted copy a present tree or commit still closes its walk.
-fn copy_objects(source: &mut Repository, repo: &mut Repository, tip: ObjectId) -> Result<(), GitError> {
+fn copy_objects(source: &mut Repository, repo: &mut Repository, tip: ObjectId, history: History) -> Result<(), GitError> {
     let mut stack = vec![(tip, None::<crate::Object>)];
     while let Some((oid, object)) = stack.pop() {
         if let Some(object) = object {
@@ -339,7 +430,8 @@ fn copy_objects(source: &mut Repository, repo: &mut Repository, tip: ObjectId) -
         let children: Vec<_> = match object.kind {
             ObjectKind::Commit => {
                 let commit = crate::commit::parse_commit(&object.data)?;
-                commit.parents.into_iter().chain([commit.tree]).collect()
+                let parents = if history == History::Full { commit.parents } else { Vec::new() };
+                parents.into_iter().chain([commit.tree]).collect()
             }
             ObjectKind::Tree => crate::tree::parse_tree(&object.data)?.entries.into_iter()
                 .filter(|entry| !entry.is_gitlink()).map(|entry| entry.oid).collect(),

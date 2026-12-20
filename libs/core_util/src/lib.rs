@@ -4,6 +4,7 @@
 //!   has it (content digests, download verification, run identities).
 //! - [`file_name`]: what a file or folder name can't be on Windows.
 //! - [`netif`]: this machine's IPv4 interfaces and gateway candidates.
+//! - TCP connection racing with cancellation on Linux and Apple platforms.
 //! - [`udp`]: a UDP socket bound with address and port reuse, so several
 //!   processes on one machine can listen for the same LAN beacons.
 //! - [`process_end`]: how a process ends: its own exit work, the stdio
@@ -20,7 +21,11 @@ pub mod file_name;
 pub mod netif;
 pub mod node_label;
 pub mod once;
+#[cfg(unix)]
+mod poll;
 pub mod process_end;
 pub mod sha256;
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub mod tcp;
 pub mod udp;
 pub mod ui_thread;

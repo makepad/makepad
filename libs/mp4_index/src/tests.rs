@@ -202,6 +202,48 @@ fn tracks_keep_ticks_stsd_and_edits() {
     assert!(t.samples[0].sync && !t.samples[1].sync);
 }
 
+/// `file` with the linear part `[a, b, c, d]` of its first (version 0) `tkhd` matrix set.
+pub(super) fn with_matrix(mut file: Vec<u8>, matrix: [i32; 4]) -> Vec<u8> {
+    let tkhd = file.windows(4).position(|b| b == b"tkhd").unwrap();
+    // The type and the version with its flags, then the fields before the matrix.
+    let at = tkhd + 8 + 20 + 16;
+    for (value, offset) in matrix.into_iter().zip([0, 4, 12, 16]) {
+        file[at + offset..at + offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    file
+}
+
+#[test]
+fn a_tkhd_matrix_orients_the_track() {
+    use Rotation::*;
+    const ONE: i32 = 1 << 16;
+    let turned = |rotation, mirrored| TrackOrientation { rotation, mirrored };
+    for (matrix, want) in [
+        ([ONE, 0, 0, ONE], turned(Deg0, false)),
+        ([0, ONE, -ONE, 0], turned(Deg90, false)),
+        ([-ONE, 0, 0, -ONE], turned(Deg180, false)),
+        ([0, -ONE, ONE, 0], turned(Deg270, false)),
+        ([-ONE, 0, 0, ONE], turned(Deg0, true)),
+        ([0, -ONE, -ONE, 0], turned(Deg90, true)),
+        ([ONE, 0, 0, -ONE], turned(Deg180, true)),
+        ([0, ONE, ONE, 0], turned(Deg270, true)),
+        // Neither a quarter turn nor a mirror: shown as coded.
+        ([0, 0, 0, 0], turned(Deg0, false)),
+        ([ONE, ONE, 0, ONE], turned(Deg0, false)),
+        ([ONE, 0, 0, 0], turned(Deg0, false)),
+    ] {
+        let [a, b, c, d] = matrix;
+        assert_eq!(TrackOrientation::from_matrix(a, b, c, d), want, "{matrix:?}");
+        assert_eq!(parse_file(&with_matrix(synthetic(avc1()), matrix)).unwrap().orientation, want, "{matrix:?}");
+    }
+    let index = parse_file(&with_matrix(synthetic(avc1()), [0, ONE, -ONE, 0])).unwrap();
+    assert_eq!((index.width, index.height), (640, 360), "the coded size stays");
+    assert_eq!(index.orientation.display_size(index.width, index.height), (360, 640));
+    assert_eq!(turned(Deg180, true).display_size(640, 360), (640, 360));
+    let (fragmented, _) = fragment::tests::movie(1);
+    assert_eq!(parse_file(&with_matrix(fragmented, [-ONE, 0, 0, -ONE])).unwrap().orientation, turned(Deg180, false));
+}
+
 #[test]
 fn indexes_a_synthetic_file() {
     let file = synthetic(avc1());

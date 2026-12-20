@@ -3,16 +3,17 @@
 //! Accepts arbitrary chunk sizes from `SourceBuffer.appendBuffer()` (down to 1 byte at a time),
 //! handles out-of-order seek segments (backward `tfdt` jumps), ABR mid-stream `moov` re-init,
 //! `sidx` segment indexes, 64-bit `tfdt` v1, signed `trun` composition offsets, and cleanly
-//! rejects encrypted tracks or `pssh`/`sinf` boxes with [`Mp4Error::Encrypted`].
+//! rejects encrypted sample entries with [`Mp4Error::Encrypted`]. A `pssh` box only carries
+//! key system data, so a clear track beside one plays.
 
 use crate::codecs::{
-    has_encryption_child, parse_mse_audio_entry, parse_mse_video_entry, ColorBox, MseVideoCodec,
+    has_encryption_child, parse_mse_audio_entry, parse_mse_video_entry, ColorBox, FlacTrack, MseVideoCodec,
     OpusTrack,
 };
 use crate::tracks::MAX_EDITS;
 use crate::{
     be_i32, be_u16, be_u32, be_u64, child, children, full_box, need, parse_box_header, take,
-    track_dimensions, AacTrack, Mp4Error, PcmFormat,
+    track_dimensions, track_orientation, AacTrack, Mp4Error, PcmFormat, TrackOrientation,
 };
 use std::collections::HashMap;
 
@@ -35,16 +36,18 @@ pub enum MseTrackCodec {
         width: u32,
         height: u32,
         color: Option<ColorBox>,
+        orientation: TrackOrientation,
     },
     Aac(AacTrack),
     Opus(OpusTrack),
     Pcm(PcmFormat),
+    Flac(FlacTrack),
     Unsupported(String),
 }
 
 impl MseTrackCodec {
     pub fn is_audio(&self) -> bool {
-        matches!(self, Self::Aac(_) | Self::Opus(_) | Self::Pcm(_))
+        matches!(self, Self::Aac(_) | Self::Opus(_) | Self::Pcm(_) | Self::Flac(_))
     }
 
     pub fn is_video(&self) -> bool {
@@ -61,6 +64,11 @@ pub struct MseTrackInfo {
     pub default_size: u32,
     pub default_flags: u32,
     pub edit_media_time: i64,
+    /// What the edit list adds to every timestamp of the track: its leading empty edits less the
+    /// first edit's `media_time`.
+    pub edit_shift_ns: i64,
+    /// The `mdhd` ISO 639-2 language code, empty when absent.
+    pub language: String,
     pub codec: MseTrackCodec,
 }
 
@@ -119,6 +127,7 @@ struct PendingSampleMeta {
     size: u32,
     dts_ticks: u64,
     cts_ticks: i32,
+    edit_shift_ns: i64,
     duration_ticks: u32,
     is_keyframe: bool,
 }
@@ -157,6 +166,12 @@ impl MseMp4Parser {
     /// Current active init segment, if a `moov` has been parsed.
     pub fn init_segment(&self) -> Option<&MseInitSegment> {
         self.init.as_ref()
+    }
+
+    /// Whether an append stopped inside a media segment: a box is incomplete, or a
+    /// `moof` still waits for its `mdat`.
+    pub fn in_media_segment(&self) -> bool {
+        self.init.is_some() && (self.pending_moof.is_some() || !self.buf.is_empty())
     }
 
     /// Discard partial box / pending `moof` on `SourceBuffer.abort()` or reset-parser-state.
@@ -245,7 +260,6 @@ fn handle_top_box(
     events: &mut Vec<MseParseEvent>,
 ) -> Result<(), Mp4Error> {
     match kind {
-        b"pssh" => return Err(Mp4Error::Encrypted),
         b"moov" => {
             *pending_moof = None;
             let init = parse_mse_moov(payload)?;
@@ -346,7 +360,7 @@ fn parse_mse_moov(moov: &[u8]) -> Result<MseInitSegment, Mp4Error> {
 
     let mut tracks = Vec::new();
     for (_, trak) in kids.iter().filter(|(k, _)| k == b"trak") {
-        tracks.push(parse_mse_trak(trak, &trex_defaults)?);
+        tracks.push(parse_mse_trak(trak, movie_timescale, &trex_defaults)?);
     }
     if tracks.is_empty() {
         return Err(Mp4Error::Missing("trak"));
@@ -361,6 +375,7 @@ fn parse_mse_moov(moov: &[u8]) -> Result<MseInitSegment, Mp4Error> {
 
 fn parse_mse_trak(
     trak: &[u8],
+    movie_timescale: u32,
     trex_defaults: &HashMap<u32, (u32, u32, u32)>,
 ) -> Result<MseTrackInfo, Mp4Error> {
     let kids = children(trak)?;
@@ -379,6 +394,8 @@ fn parse_mse_trak(
     let tkhd_dims = track_dimensions(Some(tkhd))?;
 
     let mut edit_media_time = 0i64;
+    // Empty edits ahead of the first media edit, in movie timescale ticks.
+    let mut empty_ticks = 0i128;
     if let Some(edts) = child(&kids, b"edts") {
         if let Some(elst) = child(&children(edts)?, b"elst") {
             let (v, body) = full_box(elst, "elst")?;
@@ -391,15 +408,16 @@ fn parse_mse_trak(
             need(body, 4, count * entry_len, "elst entries")?;
             for i in 0..count {
                 let at = 4 + i * entry_len;
-                let media_time = if v == 1 {
-                    be_u64(body, at + 8) as i64
+                let (segment_duration, media_time) = if v == 1 {
+                    (be_u64(body, at), be_u64(body, at + 8) as i64)
                 } else {
-                    be_i32(body, at + 4) as i64
+                    (u64::from(be_u32(body, at)), i64::from(be_i32(body, at + 4)))
                 };
                 if media_time >= 0 {
                     edit_media_time = media_time;
                     break;
                 }
+                empty_ticks += i128::from(segment_duration);
             }
         }
     }
@@ -418,6 +436,13 @@ fn parse_mse_trak(
     if timescale == 0 {
         return Err(Mp4Error::Malformed("mdhd timescale"));
     }
+    // Three 5-bit letters after the timescale and duration.
+    let language_at = scale_at + if mdhd_ver == 0 { 8 } else { 12 };
+    let language = mdhd_body.get(language_at..language_at + 2).map_or_else(String::new, |b| {
+        let packed = u16::from_be_bytes([b[0], b[1]]);
+        let letters = [10, 5, 0].map(|shift| ((packed >> shift) & 31) as u8 + 0x60);
+        if letters.iter().all(u8::is_ascii_lowercase) { letters.iter().map(|&c| char::from(c)).collect() } else { String::new() }
+    });
 
     let hdlr = child(&mdia_kids, b"hdlr").ok_or(Mp4Error::Missing("hdlr"))?;
     let (_, hdlr_body) = full_box(hdlr, "hdlr")?;
@@ -438,11 +463,16 @@ fn parse_mse_trak(
                 width,
                 height,
                 color,
+                orientation: track_orientation(Some(tkhd))?,
             }
         }
         b"soun" => parse_mse_audio_entry(stsd, timescale)?,
         _ => MseTrackCodec::Unsupported(String::from_utf8_lossy(&handler).into_owned()),
     };
+
+    let edit_shift_ns = ticks_to_ns(empty_ticks, movie_timescale)?
+        .checked_sub(ticks_to_ns(i128::from(edit_media_time), timescale)?)
+        .ok_or(Mp4Error::Malformed("timestamp overflow"))?;
 
     let (default_duration, default_size, default_flags) =
         trex_defaults.get(&id).copied().unwrap_or((0, 0, 0));
@@ -454,6 +484,8 @@ fn parse_mse_trak(
         default_size,
         default_flags,
         edit_media_time,
+        edit_shift_ns,
+        language,
         codec,
     })
 }
@@ -660,6 +692,7 @@ fn parse_mse_moof(
                     size,
                     dts_ticks: cur_dts,
                     cts_ticks: cts,
+                    edit_shift_ns: track.edit_shift_ns,
                     duration_ticks: duration,
                     is_keyframe,
                 });
@@ -724,9 +757,13 @@ fn extract_mdat_samples(
             .get(start..end)
             .ok_or(Mp4Error::Malformed("sample outside mdat"))?;
 
-        let dts_ns = ticks_to_ns(i128::from(meta.dts_ticks), meta.timescale)?;
-        let pts_ticks = i128::from(meta.dts_ticks) + i128::from(meta.cts_ticks);
-        let pts_ns = ticks_to_ns(pts_ticks, meta.timescale)?;
+        let shifted = |ticks: i128| {
+            ticks_to_ns(ticks, meta.timescale)?
+                .checked_add(meta.edit_shift_ns)
+                .ok_or(Mp4Error::Malformed("timestamp overflow"))
+        };
+        let dts_ns = shifted(i128::from(meta.dts_ticks))?;
+        let pts_ns = shifted(i128::from(meta.dts_ticks) + i128::from(meta.cts_ticks))?;
         let duration_ns = ticks_to_ns(i128::from(meta.duration_ticks), meta.timescale)?;
 
         out.push(MseSample {

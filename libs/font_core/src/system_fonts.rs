@@ -140,8 +140,7 @@ pub fn needs_prewarm() -> bool {
 
 /// Builds the installed-font index (names, styles and every face's
 /// character coverage) on the calling thread. Called from a background
-/// thread after the first frame, so the first by-name lookup or OS fallback
-/// does not wait for the scan.
+/// thread once an OS fallback needs it, so the UI thread never waits for the scan.
 pub fn prewarm() {
     #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
     font_scan::prewarm();
@@ -159,22 +158,56 @@ pub fn index_ready() -> bool {
     return true;
 }
 
-/// The face of `data` (a font or a collection) named `postscript_name`.
+/// Whether [`fallback_candidates`] answers from every installed face: false until [`prewarm`]
+/// has run where the platform [`needs_prewarm`], also on Windows and Android, whose own tables
+/// answer before that ([`index_ready`]) without the faces the scan adds.
+pub fn full_index_ready() -> bool {
+    #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    return font_scan::prewarmed();
+    #[cfg(not(all(not(target_vendor = "apple"), not(target_arch = "wasm32"))))]
+    return true;
+}
+
+/// The face of `data` (a font or a collection) named `postscript_name`: by its own
+/// PostScript name or, for a variable face, one of its named instances' (CoreText names a
+/// variable system face by the instance it draws).
 #[allow(dead_code)]
 fn collection_index_of(data: &[u8], postscript_name: &str) -> Option<u32> {
-    let count = rustybuzz::ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
     (0..count).find(|&index| {
-        rustybuzz::ttf_parser::Face::parse(data, index).ok().is_some_and(|face| {
-            face.names().into_iter().any(|name| {
+        ttf_parser::Face::parse(data, index).ok().is_some_and(|face| {
+            let named = |id: u16| face.names().into_iter().any(|name| {
                 // Apple's own collections name their faces in Mac Roman
                 // records only, which ttf-parser does not decode: ASCII bytes.
-                name.name_id == rustybuzz::ttf_parser::name_id::POST_SCRIPT_NAME
+                name.name_id == id
                     && (name.to_string().is_some_and(|n| n == postscript_name)
-                        || (name.platform_id == rustybuzz::ttf_parser::PlatformId::Macintosh
+                        || (name.platform_id == ttf_parser::PlatformId::Macintosh
                             && name.name == postscript_name.as_bytes()))
-            })
+            });
+            named(ttf_parser::name_id::POST_SCRIPT_NAME) || instance_postscript_name_ids(&face).into_iter().any(named)
         })
     })
+}
+
+/// The `postScriptNameID`s of a variable face's named instances (its `fvar` instance records
+/// end in one when they have room for it).
+fn instance_postscript_name_ids(face: &ttf_parser::Face<'_>) -> Vec<u16> {
+    let Some(fvar) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"fvar")) else {
+        return Vec::new();
+    };
+    let field = |at: usize| fvar.get(at..at + 2).map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
+    // Header: axesArrayOffset at 4, axisCount at 8, axisSize at 10, instanceCount at 12,
+    // instanceSize at 14; the instance records follow the axis records.
+    let (axis_count, instance_size) = (field(8), field(14));
+    if instance_size != axis_count * 4 + 6 {
+        return Vec::new();
+    }
+    let records = fvar.get(field(4) + axis_count * field(10)..).unwrap_or_default();
+    records
+        .chunks_exact(instance_size)
+        .take(field(12))
+        .map(|record| u16::from_be_bytes([record[instance_size - 2], record[instance_size - 1]]))
+        .collect()
 }
 
 #[cfg(target_vendor = "apple")]
@@ -448,17 +481,13 @@ mod imp {
         Some(cf_to_string(path.0)?.into())
     }
 
-    /// Single fonts need no file read; collections identify their face by name.
+    /// The face of the font file at `path` (mapped, not read): a collection, told by its
+    /// header whatever the file is called, only by its face named `postscript_name`.
     fn font_from_path(path: std::path::PathBuf, postscript_name: Option<&str>) -> Option<SystemFont> {
-        let is_collection = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("ttc") || ext.eq_ignore_ascii_case("otc")
-        });
-        let index = if is_collection {
-            let name = postscript_name?;
-            let data = makepad_shared_bytes::HostBuf::from_file_mmap_or_read(&path).ok()?;
-            super::collection_index_of(data.as_slice(), name)?
-        } else {
-            0
+        let data = makepad_shared_bytes::HostBuf::from_file_mmap_or_read(&path).ok()?;
+        let index = match ttf_parser::fonts_in_collection(data.as_slice()) {
+            Some(_) => super::collection_index_of(data.as_slice(), postscript_name?)?,
+            None => 0,
         };
         Some(SystemFont { path, index })
     }
@@ -689,15 +718,9 @@ mod imp {
             if postscript_name.as_deref() == Some("LastResort") {
                 return Vec::new();
             }
-            let path = std::path::PathBuf::from(path);
-            let index = match &postscript_name {
-                Some(name) => std::fs::read(&path)
-                    .ok()
-                    .and_then(|data| super::collection_index_of(&data, name))
-                    .unwrap_or(0),
-                None => 0,
-            };
-            vec![SystemFont { path, index }]
+            // A collection without the face CoreText named offers none of its faces: glyph
+            // coverage cannot tell its regional forms or weights apart.
+            font_from_path(std::path::PathBuf::from(path), postscript_name.as_deref()).into_iter().collect()
         }
     }
 }
@@ -1106,6 +1129,17 @@ mod tests {
         assert_eq!(fallback_script('あ'), fallback_script('カ'));
         assert_eq!(fallback_script('क'), Script::Devanagari);
         assert_eq!(fallback_script('ি'), Script::Bengali);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_collections_resolve_the_face_coretext_names() {
+        // PingFang is a variable collection named by its instances; Apple SD Gothic Neo
+        // holds its UI faces after the regular ones.
+        for (text, bold) in [("中文", false), ("中文", true), ("한국어", false), ("한국어", true)] {
+            let fonts = fallback_candidates(text, bold);
+            assert_eq!(fonts.len(), 1, "{text} {bold}: {fonts:?}");
+        }
     }
 
     #[cfg(target_os = "macos")]

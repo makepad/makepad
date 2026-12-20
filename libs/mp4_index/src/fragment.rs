@@ -1,7 +1,8 @@
 use super::{
     aac_setup, be_u16, be_u32, be_u64, child, children, first_sample_entry, first_valid, full_box,
-    need, parse_box_header, take, track_dimensions, video_codec, whole_box, AacTrack, Mp4Error,
-    Mp4Index, Sample, TrackSample, HNS_PER_SECOND, MAX_MOOV_BYTES, MAX_SAMPLES,
+    need, parse_box_header, take, track_dimensions, track_orientation, video_codec, whole_box,
+    AacTrack, Mp4Error, Mp4Index, Sample, TrackOrientation, TrackSample, HNS_PER_SECOND,
+    MAX_MOOV_BYTES, MAX_SAMPLES,
 };
 use std::collections::HashMap;
 
@@ -60,6 +61,7 @@ pub struct FragmentTrack {
     /// Track dimensions in pixels.
     pub width: u32,
     pub height: u32,
+    pub orientation: TrackOrientation,
     pub runs: Vec<Run>,
     pub samples: Vec<FragmentSample>,
     /// Decode time after the last sample, in track ticks.
@@ -112,6 +114,7 @@ fn init_track(trak: &[u8]) -> Result<FragmentTrack, Mp4Error> {
     need(body, id_at, 4, "tkhd track ID")?;
     let id = be_u32(body, id_at);
     let (width, height) = track_dimensions(Some(tkhd))?;
+    let orientation = track_orientation(Some(tkhd))?;
     let mdia = children(required(&boxes, b"mdia", "mdia")?)?;
     let (version, mdhd) = full_box(required(&mdia, b"mdhd", "mdhd")?, "mdhd")?;
     let scale_at = match version {
@@ -131,7 +134,7 @@ fn init_track(trak: &[u8]) -> Result<FragmentTrack, Mp4Error> {
     let stsd = whole_box(b"stsd", required(&stbl, b"stsd", "stsd")?);
     Ok(FragmentTrack {
         id, handler: [hdlr[4], hdlr[5], hdlr[6], hdlr[7]], timescale,
-        enabled: tkhd[3] & 1 != 0, stsd, width, height, ..Default::default()
+        enabled: tkhd[3] & 1 != 0, stsd, width, height, orientation, ..Default::default()
     })
 }
 
@@ -552,7 +555,7 @@ impl FragmentTrack {
         }
         let first = self.runs.first().map_or(0, |run| run.time);
         let duration_100ns = hns(i128::from(self.end_time) - i128::from(first))?.max(samples.last().map_or(0, |s| s.pts_100ns));
-        Ok((Mp4Index { timescale: self.timescale, duration_100ns, width, height, codec, samples }, min_pts))
+        Ok((Mp4Index { timescale: self.timescale, duration_100ns, width, height, orientation: self.orientation, codec, samples }, min_pts))
     }
 }
 

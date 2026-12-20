@@ -1,5 +1,5 @@
 //! Codec box parsers for YouTube / MSE fMP4 (`avcC`, `vpcC`, `av1C`, `dOps`, `colr`)
-//! and DRM / encryption detection (`encv`, `enca`, `sinf`, `schm`, `tenc`, `pssh`).
+//! and DRM / encryption detection (`encv`, `enca`, `sinf`, `schm`, `tenc`).
 
 use crate::mse::MseTrackCodec;
 use crate::tracks::aac_setup_entry;
@@ -109,10 +109,10 @@ impl MseVideoCodec {
     }
 }
 
-/// Returns true if any child box signals encryption/DRM (`sinf`, `schm`, `tenc`, `pssh`).
+/// Returns true if any child box signals an encrypted sample entry (`sinf`, `schm`, `tenc`).
 pub(crate) fn has_encryption_child(kids: &[([u8; 4], &[u8])]) -> bool {
     kids.iter()
-        .any(|(k, _)| matches!(k, b"sinf" | b"schm" | b"tenc" | b"pssh"))
+        .any(|(k, _)| matches!(k, b"sinf" | b"schm" | b"tenc"))
 }
 
 /// Parse an `avcC` configuration record.
@@ -333,7 +333,39 @@ pub(crate) fn parse_mse_video_entry(
     Ok((codec, width, height, color))
 }
 
-/// Parse an audio track's `stsd` payload for MSE (`mp4a`, `Opus`, `ipcm`, rejecting `enca`/`sinf`).
+/// FLAC in ISOBMFF: the `dfLa` STREAMINFO of a `fLaC` sample entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlacTrack {
+    pub sample_rate: u32,
+    pub channels: u8,
+    /// A native FLAC stream header: any one frame appended to it is a decodable stream.
+    pub header: Vec<u8>,
+}
+
+/// Parse the payload of a `dfLa` box.
+fn parse_dfla(data: &[u8]) -> Result<FlacTrack, Mp4Error> {
+    let (version, blocks) = full_box(data, "dfLa")?;
+    need(blocks, 0, 38, "dfLa STREAMINFO")?;
+    // The first metadata block is always the 34 byte STREAMINFO.
+    if version != 0 || blocks[0] & 0x7f != 0 || blocks[1..4] != [0, 0, 34] {
+        return Err(Mp4Error::Malformed("dfLa STREAMINFO"));
+    }
+    let mut info = blocks[4..38].to_vec();
+    let packed = be_u32(&info, 10);
+    let (sample_rate, channels) = (packed >> 12, ((packed >> 9) & 7) as u8 + 1);
+    if sample_rate == 0 {
+        return Err(Mp4Error::Malformed("dfLa sample rate"));
+    }
+    // The total sample count and MD5 describe the whole stream, not the frames appended.
+    info[13] &= 0xf0;
+    info[14..].fill(0);
+    let mut header = Vec::with_capacity(42);
+    header.extend_from_slice(b"fLaC\x80\x00\x00\x22");
+    header.extend_from_slice(&info);
+    Ok(FlacTrack { sample_rate, channels, header })
+}
+
+/// Parse an audio track's `stsd` payload for MSE (`mp4a`, `Opus`, `fLaC`, `ipcm`, rejecting `enca`/`sinf`).
 pub(crate) fn parse_mse_audio_entry(
     stsd: &[u8],
     timescale: u32,
@@ -367,6 +399,14 @@ pub(crate) fn parse_mse_audio_entry(
             }
             let dops = child(&ext, b"dOps").ok_or(Mp4Error::Missing("dOps"))?;
             Ok(MseTrackCodec::Opus(parse_dops(dops, timescale)?))
+        }
+        b"fLaC" => {
+            need(entry, 0, 28, "fLaC")?;
+            let ext = children(&entry[28..])?;
+            if has_encryption_child(&ext) {
+                return Err(Mp4Error::Encrypted);
+            }
+            Ok(MseTrackCodec::Flac(parse_dfla(child(&ext, b"dfLa").ok_or(Mp4Error::Missing("dfLa"))?)?))
         }
         b"ipcm" => {
             need(entry, 0, 28, "ipcm")?;

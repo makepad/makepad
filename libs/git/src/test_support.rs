@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{error::GitError, object::ObjectKind, oid::ObjectId, sha1::Sha1};
+use crate::{error::GitError, object::ObjectKind, oid::ObjectId, sha1::Sha1, Repository, Signature};
 
 static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -44,6 +44,32 @@ pub fn tempdir() -> io::Result<TempDir> {
         io::ErrorKind::AlreadyExists,
         "failed to allocate a unique temp directory",
     ))
+}
+
+/// An empty repository in `dir` with an unborn `main` checked out.
+pub fn init_repo(dir: &Path) -> Repository {
+    let git = dir.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    Repository::open(dir).unwrap()
+}
+
+/// Write (`Some`) or delete (`None`) files in the worktree and commit them.
+pub fn commit_files(repo: &mut Repository, message: &str, edits: &[(&str, Option<&str>)]) -> ObjectId {
+    for &(name, contents) in edits {
+        let file = repo.workdir.join(name);
+        if let Some(contents) = contents {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+            repo.stage_file(name).unwrap();
+        } else {
+            fs::remove_file(file).unwrap();
+            repo.unstage_file(name).unwrap();
+        }
+    }
+    let author = Signature { name: "Test".into(), email: "test@example.org".into(), timestamp: 0, tz_offset: "+0000".into() };
+    repo.commit(message, author).unwrap()
 }
 
 /// One entry of a test pack.

@@ -1,6 +1,8 @@
-use crate::tests::{avc1, bx, full, u32s};
+use crate::codecs::parse_mse_audio_entry;
+use crate::tests::{avc1, bx, full, u32s, with_matrix};
 use crate::{
     ColorBox, Mp4Error, MseMp4Parser, MseParseEvent, MseSidxEntry, MseTrackCodec, MseVideoCodec,
+    Rotation, TrackOrientation,
 };
 
 fn flagged(kind: &[u8; 4], flags: u32, payload: &[u8]) -> Vec<u8> {
@@ -215,6 +217,7 @@ fn mp4_mse_parses_avc1_vp09_av01_mp4a_opus_init_and_fragments() {
             width,
             height,
             color,
+            ..
         } => {
             assert_eq!((*width, *height), (1920, 1080));
             assert_eq!((cfg.profile, cfg.level, cfg.bit_depth, cfg.chroma_subsampling), (0, 41, 10, 1));
@@ -289,6 +292,22 @@ fn mp4_mse_parses_avc1_vp09_av01_mp4a_opus_init_and_fragments() {
 }
 
 #[test]
+fn mp4_mse_reads_the_track_orientation() {
+    let init = mse_moov(&[(1, mse_trak(1, b"vide", 90_000, 640, 360, avc1()), 3000, 4, 0)], 0);
+    let mut p = MseMp4Parser::new();
+    p.push(&with_matrix(init, [0, -(1 << 16), 1 << 16, 0])).unwrap();
+    assert!(matches!(
+        p.init_segment().unwrap().tracks[0].codec,
+        MseTrackCodec::Video {
+            width: 640,
+            height: 360,
+            orientation: TrackOrientation { rotation: Rotation::Deg270, mirrored: false },
+            ..
+        }
+    ));
+}
+
+#[test]
 fn mp4_mse_allows_out_of_order_seek_and_abr_reinit() {
     let mut parser = MseMp4Parser::new();
     let init_360p = [
@@ -352,7 +371,7 @@ fn mp4_mse_allows_out_of_order_seek_and_abr_reinit() {
 }
 
 #[test]
-fn mp4_mse_rejects_encrypted_encv_enca_pssh() {
+fn mp4_mse_rejects_encrypted_entries_and_plays_clear_ones_beside_pssh() {
     // 1. encv + sinf
     let encv = visual_entry(b"encv", 640, 360, &[bx(b"sinf", &[0; 16])]);
     let moov_encv = mse_moov(&[(1, mse_trak(1, b"vide", 90_000, 640, 360, encv), 3000, 0, 0)], 0);
@@ -365,7 +384,13 @@ fn mp4_mse_rejects_encrypted_encv_enca_pssh() {
     let mut p = MseMp4Parser::new();
     assert_eq!(p.push(&moov_enca), Err(Mp4Error::Encrypted));
 
-    // 3. Clear avc1 inside moov that also carries a pssh box
+    // 3. A clear entry name with a protection box inside is still encrypted
+    let sinf = visual_entry(b"avc1", 640, 360, &[bx(b"sinf", &[0; 16])]);
+    let moov_sinf = mse_moov(&[(1, mse_trak(1, b"vide", 90_000, 640, 360, sinf), 3000, 0, 0)], 0);
+    let mut p = MseMp4Parser::new();
+    assert_eq!(p.push(&moov_sinf), Err(Mp4Error::Encrypted));
+
+    // 4. Clear avc1 inside moov that also carries a pssh box
     let mut moov_pssh_payload = Vec::new();
     let mut mvhd = u32s(&[0, 0, 1000, 0]);
     mvhd.extend_from_slice(&[0u8; 80]);
@@ -374,11 +399,13 @@ fn mp4_mse_rejects_encrypted_encv_enca_pssh() {
     moov_pssh_payload.extend(full(b"pssh", 0, &[0u8; 24]));
     let moov_pssh = bx(b"moov", &moov_pssh_payload);
     let mut p = MseMp4Parser::new();
-    assert_eq!(p.push(&moov_pssh), Err(Mp4Error::Encrypted));
+    assert!(matches!(p.push(&moov_pssh).unwrap()[..], [MseParseEvent::InitSegment(_)]));
 
-    // 4. Top-level pssh box
+    // 5. Top-level pssh box, then a clear moov
     let mut p = MseMp4Parser::new();
-    assert_eq!(p.push(&full(b"pssh", 0, &[0u8; 24])), Err(Mp4Error::Encrypted));
+    assert_eq!(p.push(&full(b"pssh", 0, &[0u8; 24])), Ok(vec![]));
+    let clear = mse_moov(&[(1, mse_trak(1, b"vide", 90_000, 640, 360, avc1()), 3000, 0, 0)], 0);
+    assert!(matches!(p.push(&clear).unwrap()[..], [MseParseEvent::InitSegment(_)]));
 }
 
 #[test]
@@ -479,4 +506,47 @@ fn mp4_mse_parses_sidx_and_bounds_hostile_inputs() {
         let _ = fp.push(&junk);
         fp.reset_parser_state();
     }
+}
+
+#[test]
+fn mp4_mse_edit_lists_shift_every_timestamp() {
+    // (segment_duration in 1/1000 s, media_time in the track's 90 kHz ticks)
+    let shifted = |edits: &[(u32, i32)]| {
+        let mut elst = u32s(&[edits.len() as u32]);
+        for &(duration, media_time) in edits {
+            elst.extend(u32s(&[duration, media_time as u32, 0x0001_0000]));
+        }
+        let trak = mse_trak(1, b"vide", 90_000, 640, 360, avc1());
+        let trak = bx(b"trak", &[&trak[8..], &bx(b"edts", &full(b"elst", 0, &elst))].concat());
+        let init = [ftyp_dash(), mse_moov(&[(1, trak, 9000, 0, 0)], 1000)].concat();
+        let fragment = build_fragment(1, 0, &[(9000, 0x0200_0000, 9000, b"K")]);
+        let mut parser = MseMp4Parser::new();
+        let events = parser.push(&[init, fragment].concat()).expect("edit list stream");
+        let Some(MseParseEvent::Samples(samples)) = events.last() else {
+            panic!("expected samples");
+        };
+        (samples[0].dts_ns, samples[0].pts_ns, samples[0].duration_ns)
+    };
+    assert_eq!(shifted(&[(500, -1)]), (500_000_000, 600_000_000, 100_000_000));
+    assert_eq!(shifted(&[(0, 9000)]), (-100_000_000, 0, 100_000_000));
+    assert_eq!(shifted(&[(500, -1), (0, 9000)]), (400_000_000, 500_000_000, 100_000_000));
+}
+
+#[test]
+fn mp4_mse_reads_flac_with_a_frame_ready_stream_header() {
+    let mut info = vec![0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0];
+    // 44100 Hz, 2 channels, 16 bits, then a total sample count and an MD5.
+    info.extend_from_slice(&((44_100u32 << 12) | (1 << 9) | (15 << 4) | 0x1).to_be_bytes());
+    info.extend_from_slice(&[0, 0, 0, 5]);
+    info.extend_from_slice(&[0xAB; 16]);
+    let mut dfla = vec![0, 0, 0, 0, 0x80, 0, 0, 34];
+    dfla.extend_from_slice(&info);
+    let entry = audio_entry(b"fLaC", 2, 44_100, &[bx(b"dfLa", &dfla)]);
+    let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    stsd.extend_from_slice(&entry);
+    let Ok(MseTrackCodec::Flac(flac)) = parse_mse_audio_entry(&stsd, 44_100) else { panic!("fLaC entry") };
+    assert_eq!((flac.sample_rate, flac.channels, flac.header.len()), (44_100, 2, 42));
+    assert_eq!(&flac.header[..8], b"fLaC\x80\0\0\x22");
+    assert_eq!(flac.header[21] & 0x0f, 0, "the total sample count is cleared");
+    assert!(flac.header[22..].iter().all(|&b| b == 0), "so is the rest of it and the MD5");
 }

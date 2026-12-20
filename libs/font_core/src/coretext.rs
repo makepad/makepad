@@ -6,7 +6,7 @@
 //! `ttf_parser::Face::outline_glyph` returns `None` for every glyph and the
 //! text stack renders nothing. Everything else in such fonts (`cmap`,
 //! `hmtx`/`HVAR`, `GSUB`) is standard and keeps working through ttf_parser /
-//! rustybuzz.
+//! harfrust.
 //!
 //! This module fills exactly that gap: when ttf_parser yields no outline,
 //! `Font::glyph_outline` asks CoreText — whose in-OS decoder understands
@@ -39,9 +39,8 @@
 
 use {
     super::glyph_outline::{Builder, GlyphOutline},
-    rustybuzz,
-    rustybuzz::ttf_parser,
-    rustybuzz::ttf_parser::OutlineBuilder,
+    ttf_parser,
+    ttf_parser::OutlineBuilder,
     std::ffi::c_void,
     std::path::PathBuf,
 };
@@ -333,12 +332,12 @@ impl CoreTextFace {
     /// so glyph paths come back in font units. `variations` (e.g. the `wght`
     /// axis for bold) are applied through a font descriptor, keeping outline
     /// weights consistent with the HVAR-adjusted metrics ttf_parser /
-    /// rustybuzz produce for the same variations.
+    /// harfrust produce for the same variations (`(tag, value)`).
     pub(super) fn new(
         data: &[u8],
         index: u32,
         units_per_em: f32,
-        variations: &[rustybuzz::Variation],
+        variations: &[(u32, f32)],
     ) -> Option<Self> {
         let face = ttf_parser::Face::parse(data, index).ok()?;
         let reference = FaceReference::from_face(&face);
@@ -586,12 +585,12 @@ unsafe fn create_ct_font_from_temp_sfnt(
 
 /// Build a `CTFontDescriptor` carrying `kCTFontVariationAttribute`: a
 /// dictionary of axis tag (CFNumber) → axis value (CFNumber).
-unsafe fn variation_descriptor(variations: &[rustybuzz::Variation]) -> Option<*const c_void> {
+unsafe fn variation_descriptor(variations: &[(u32, f32)]) -> Option<*const c_void> {
     let mut keys = Vec::with_capacity(variations.len());
     let mut values = Vec::with_capacity(variations.len());
-    for variation in variations {
-        let tag = variation.tag.0 as i64;
-        let value = variation.value as f64;
+    for &(tag, value) in variations {
+        let tag = tag as i64;
+        let value = value as f64;
         let key = CFNumberCreate(
             std::ptr::null(),
             KCF_NUMBER_SINT64_TYPE,
@@ -668,10 +667,7 @@ mod tests {
         let glyph = face.glyph_index('B').expect("B should map").0;
 
         let regular = CoreTextFace::new(data, 0, upem, &[]).unwrap();
-        let bold_variation = [rustybuzz::Variation {
-            tag: ttf_parser::Tag::from_bytes(b"wght"),
-            value: 700.0,
-        }];
+        let bold_variation = [(u32::from_be_bytes(*b"wght"), 700.0)];
         let bold = CoreTextFace::new(data, 0, upem, &bold_variation).unwrap();
 
         let fmt = |o: &GlyphOutline| format!("{:?}", o.commands());

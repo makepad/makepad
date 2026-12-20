@@ -1,8 +1,52 @@
 //! UDP sockets: one several processes on one machine can bind at once, one tied to a
 //! network interface, and waits until one has a datagram to read.
 
+#[cfg(unix)]
+use crate::poll;
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
+
+/// Request queue space for bursts of datagrams, in bytes. Zero just
+/// queries the queue. Return what the kernel granted, including its
+/// accounting overhead. System limits may be lower than the request.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub fn reserve_udp_buffers(socket: &UdpSocket, receive: usize, send: usize) -> io::Result<(usize, usize)> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::{c_int, c_void};
+    #[cfg(target_vendor = "apple")]
+    let (level, rcv, snd) = (0xffff, 0x1002, 0x1001);
+    #[cfg(not(target_vendor = "apple"))]
+    let (level, rcv, snd) = (1, 8, 7);
+    extern "C" {
+        fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int;
+        fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+    }
+    let reserve = |option, bytes: usize| {
+        let read = || {
+            let mut size: c_int = 0;
+            let mut len = std::mem::size_of_val(&size) as u32;
+            // SAFETY: socket owns the fd, both options read an int, and len
+            // points to the writable socklen_t for that int.
+            if unsafe { getsockopt(socket.as_raw_fd(), level, option, (&mut size as *mut c_int).cast(), &mut len) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(size.max(0) as usize)
+        };
+        let current = read()?;
+        let mut size = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+        while size as usize > current {
+            let len = std::mem::size_of_val(&size) as u32;
+            // SAFETY: the live fd is borrowed, the option takes the supplied int by value.
+            if unsafe { setsockopt(socket.as_raw_fd(), level, option, (&size as *const c_int).cast(), len) } == 0 {
+                return read();
+            }
+            // Some kernels reject a request over the limit instead of clamping it.
+            size /= 2;
+        }
+        Ok(current)
+    };
+    Ok((reserve(rcv, receive)?, reserve(snd, send)?))
+}
 
 /// Bind the discovery port so several clients on ONE host can listen at
 /// once (VJ + AI Content + a game all discover the same server / fleet).
@@ -261,34 +305,6 @@ pub fn wait_readable_within(socket: &UdpSocket, wait: std::time::Duration) -> io
     }
 }
 
-#[cfg(unix)]
-mod poll {
-    #[repr(C)]
-    pub(super) struct PollFd {
-        fd: i32,
-        events: i16,
-        pub(super) revents: i16,
-    }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    type NFds = std::ffi::c_uint;
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    type NFds = std::ffi::c_ulong;
-    extern "C" {
-        fn poll(fds: *mut PollFd, n: NFds, timeout: i32) -> i32;
-    }
-    const POLLIN: i16 = 1;
-
-    pub(super) fn readable(fd: i32) -> PollFd {
-        PollFd { fd, events: POLLIN, revents: 0 }
-    }
-
-    /// One poll(2) over `fds` (-1: no timeout): how many are ready.
-    pub(super) fn ready(fds: &mut [PollFd], timeout_ms: i32) -> std::io::Result<usize> {
-        let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as NFds, timeout_ms) };
-        if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(r as usize) }
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -296,6 +312,19 @@ mod tests {
 
     extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn udp_queue_requests_preserve_larger_defaults_and_report_system_limits() -> io::Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let initial = reserve_udp_buffers(&socket, 0, 0)?;
+        assert!(initial.0 > 0 && initial.1 > 0);
+        let granted = reserve_udp_buffers(&socket, 4 * 1024 * 1024, 0)?;
+        assert!(granted.0 >= initial.0);
+        assert_eq!(granted.1, initial.1);
+        assert_eq!(reserve_udp_buffers(&socket, 1, 1)?, granted);
+        Ok(())
     }
 
     #[test]

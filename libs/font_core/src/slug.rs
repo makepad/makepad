@@ -326,7 +326,7 @@ fn cubic_to_quads_recursive(
 mod tests {
     use super::*;
     use crate::glyph_outline::Builder;
-    use crate::rustybuzz::ttf_parser::OutlineBuilder;
+    use ttf_parser::OutlineBuilder;
 
     #[test]
     fn cubic_to_quad_deviation_within_half_unit_per_1000_upm() {

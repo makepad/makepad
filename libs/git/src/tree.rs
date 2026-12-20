@@ -105,6 +105,28 @@ pub fn parse_tree(data: &[u8]) -> Result<Tree, GitError> {
     Ok(Tree { entries })
 }
 
+/// The object at `path` (`a/b/c`, a tree or a blob) under `tree`, reading one tree per path
+/// component; the empty path is `tree` itself. Equal ids at a path in two trees: nothing under it
+/// differs.
+pub fn entry_at(
+    tree: ObjectId,
+    path: &str,
+    read_tree: &mut dyn FnMut(&ObjectId) -> Result<Tree, GitError>,
+) -> Result<Option<ObjectId>, GitError> {
+    let mut at = tree;
+    let mut parts = path.split('/').filter(|c| !c.is_empty()).peekable();
+    while let Some(component) = parts.next() {
+        let tree = read_tree(&at)?;
+        let Some(entry) = tree.entries.iter().find(|e| e.name == component) else { return Ok(None) };
+        if !entry.is_tree() && parts.peek().is_some() {
+            // a file where the path goes on: nothing is there
+            return Ok(None);
+        }
+        at = entry.oid;
+    }
+    Ok(Some(at))
+}
+
 /// Serialize a tree to the binary format git expects.
 ///
 /// Entries must be sorted. Git sorts tree entries by name, with directories

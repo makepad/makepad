@@ -613,6 +613,43 @@ pub fn extract_pack_from_response(response: &GitHttpResponse) -> Result<Option<V
     Ok(None)
 }
 
+/// What the server settled before the pack of an upload-pack response (protocol v1 or v2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Negotiation {
+    /// Offered `have`s the server has too. Empty: the pack leans on nothing the client holds.
+    pub common: Vec<ObjectId>,
+    /// Commits sent without their parents; they belong in the client's `shallow` file.
+    pub shallow: Vec<ObjectId>,
+    /// Former boundaries whose parents are in the pack.
+    pub unshallow: Vec<ObjectId>,
+}
+
+pub fn parse_negotiation(response: &GitHttpResponse) -> Result<Negotiation, GitError> {
+    let mut out = Negotiation::default();
+    let mut reader = PktLineReader::new(&response.body);
+    // without side-band the pack follows the negotiation lines unframed
+    while !response.body[reader.pos..].starts_with(b"PACK") {
+        let data = match reader.next()? {
+            None => break,
+            Some(PktLine::Data(data)) => trim_line_end(data),
+            Some(_) => continue,
+        };
+        let (word, rest) = data.split_at(data.iter().position(|b| *b == b' ').unwrap_or(data.len()));
+        let list = match word {
+            b"ACK" => &mut out.common,
+            b"shallow" => &mut out.shallow,
+            b"unshallow" => &mut out.unshallow,
+            b"NAK" | b"ready" | b"acknowledgments" | b"shallow-info" | b"wanted-refs" => continue,
+            _ => break,
+        };
+        let hex = rest.get(1..41).and_then(|hex| str::from_utf8(hex).ok())
+            .ok_or_else(|| GitError::InvalidRef("invalid upload-pack negotiation line".into()))?;
+        let oid = ObjectId::from_hex(hex)?;
+        if !list.contains(&oid) { list.push(oid); }
+    }
+    Ok(out)
+}
+
 pub fn apply_pack_and_checkout(
     dst: &Path,
     remote_url: &str,
@@ -656,10 +693,7 @@ pub fn apply_pack_and_checkout(
     }
 
     // `shallow` and `config` are shared state of the repository.
-    fs::write(
-        repo.common_dir.join("shallow"),
-        format!("{}\n", target_oid.to_hex()),
-    )?;
+    repo.add_shallow(&[target_oid])?;
 
     write_basic_config_if_missing(&repo.common_dir, remote_url)?;
 
@@ -1023,13 +1057,15 @@ pub fn import_thin_pack_as_overlay(
     crate::pack::verify_and_index_thin_pack(pack_bytes, base_lookup)
 }
 
-/// Import a fetch into an existing object store, resolving thin deltas there.
+/// Import a fetch into an existing object store, resolving thin deltas there. `fresh`: the server
+/// shares nothing with the store, so its pack is a whole snapshot and stays packed.
 pub(crate) fn import_fetch_pack(
     repo: &mut Repository,
     pack: &[u8],
+    fresh: bool,
     hooks: &mut dyn HttpSyncHooks,
 ) -> Result<(), GitError> {
-    import_pack(&repo.common_dir.clone(), pack, Some(repo), false, hooks)?;
+    import_pack(&repo.common_dir.clone(), pack, Some(repo), fresh, hooks)?;
     Ok(())
 }
 
@@ -1061,8 +1097,15 @@ fn import_pack(
         // A thin fetch can depend on objects outside this pack; preserve the
         // general HTTP fetch path until it has a self-contained pack.
         hooks.on_import_progress(ImportPhase::Write, 0, num_objects);
-        for (ordinal, offset) in parsed_offsets.iter().enumerate() {
-            let obj = &resolved_by_offset[offset];
+        // A present commit counts as fetched whole, so an import cut short must not leave one:
+        // blobs first, commits last, and the tip (first in git's pack order) after its parents.
+        let mut children_first: Vec<_> = parsed_offsets.iter().rev().map(|offset| &resolved_by_offset[offset]).collect();
+        children_first.sort_by_key(|obj| match obj.kind {
+            ObjectKind::Blob => 0,
+            ObjectKind::Tree => 1,
+            ObjectKind::Commit | ObjectKind::Tag => 2,
+        });
+        for (ordinal, obj) in children_first.into_iter().enumerate() {
             if write_loose_object_fast(git_dir, obj.kind, &obj.data)? != obj.oid {
                 return Err(GitError::CorruptPack("object hash mismatch".into()));
             }
@@ -1530,6 +1573,30 @@ mod tests {
     }
 
     #[test]
+    fn negotiation_lines_end_where_the_pack_starts() {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let settled = |lines: &[&str], pack: &[u8]| {
+            let mut body = Vec::new();
+            for line in lines {
+                if line.is_empty() { write_flush(&mut body) } else { write_pkt_line(&mut body, line.as_bytes()).unwrap() }
+            }
+            body.extend_from_slice(pack);
+            parse_negotiation(&GitHttpResponse { status_code: 200, headers: vec![], body })
+        };
+        let oid = |hex: &str| ObjectId::from_hex(hex).unwrap();
+        let shallow = format!("shallow {a}\n");
+        let unshallow = format!("unshallow {b}\n");
+        let ack = format!("ACK {c} common\n");
+        let expected = Negotiation { common: vec![oid(&c)], shallow: vec![oid(&a)], unshallow: vec![oid(&b)] };
+        // v1 with the pack unframed and in side-band frames, and v2 with its section headers
+        assert_eq!(settled(&[&shallow, &unshallow, "", &ack, &ack], b"PACKraw").unwrap(), expected);
+        assert_eq!(settled(&[&shallow, &unshallow, "", &ack, "\u{1}PACK", ""], b"").unwrap(), expected);
+        assert_eq!(settled(&["acknowledgments\n", &ack, "ready\n", "shallow-info\n", &shallow, &unshallow, "packfile\n", "\u{1}PACK"], b"").unwrap(), expected);
+        assert_eq!(settled(&["NAK\n"], b"PACKraw").unwrap(), Negotiation::default());
+        assert!(settled(&["shallow 1234\n"], b"PACKraw").is_err());
+    }
+
+    #[test]
     fn git_http_shallow_thin_pack_fetch_delta_only() {
         use std::collections::BTreeMap;
         use std::io::{Read, Write};
@@ -1558,13 +1625,13 @@ mod tests {
         };
 
         // 1. Build a real Git repo with commit #1 (large realistic kernel main.rs + sibling files)
-        //    and commit #2 (a 1-line edit to os/makepad_os/kernel/src/main.rs).
+        //    and commit #2 (a 1-line edit to os/kernel/src/main.rs).
         let remote_dir = crate::test_support::tempdir().unwrap();
         let root = remote_dir.path();
         git(root, &["init", "-b", "main"]);
         git(root, &["config", "uploadpack.allowFilter", "true"]);
 
-        let kernel_main = root.join("os/makepad_os/kernel/src/main.rs");
+        let kernel_main = root.join("os/kernel/src/main.rs");
         fs::create_dir_all(kernel_main.parent().unwrap()).unwrap();
         let mut kernel_src = String::new();
         for i in 0..400 {
@@ -1614,7 +1681,7 @@ mod tests {
         base_objects.insert(commit1, (c1_obj.kind, c1_obj.data));
         collect_tree_objs(&mut base_repo, c1_parsed.tree, &mut base_objects);
 
-        // Make commit #2: 1-line edit to os/makepad_os/kernel/src/main.rs.
+        // Make commit #2: 1-line edit to os/kernel/src/main.rs.
         let kernel_src_v2 = kernel_src.replace("MakepadOS commit-1", "MakepadOS commit-2");
         assert_ne!(kernel_src, kernel_src_v2);
         fs::write(&kernel_main, &kernel_src_v2).unwrap();
@@ -1622,7 +1689,7 @@ mod tests {
         git(root, &["commit", "-m", "commit 2: 1-line edit"]);
         let commit2_hex = git(root, &["rev-parse", "HEAD"]);
         let commit2 = ObjectId::from_hex(&commit2_hex).unwrap();
-        let blob2_hex = git(root, &["rev-parse", "HEAD:os/makepad_os/kernel/src/main.rs"]);
+        let blob2_hex = git(root, &["rev-parse", "HEAD:os/kernel/src/main.rs"]);
         let blob2_oid = ObjectId::from_hex(&blob2_hex).unwrap();
 
         // 2. Spawn a real loopback Smart HTTP server delegating to `git upload-pack --stateless-rpc`.

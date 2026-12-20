@@ -8,6 +8,7 @@ pub mod coretext;
 pub mod font;
 pub mod font_atlas;
 pub mod font_face;
+pub mod font_files;
 pub mod geom;
 pub mod glyph_outline;
 pub mod glyph_raster_image;
@@ -21,4 +22,5 @@ pub mod slug;
 pub mod system_fonts;
 
 pub use makepad_shared_bytes::{MappedBytes, HostBuf};
-pub use rustybuzz;
+pub use harfrust;
+pub use ttf_parser;

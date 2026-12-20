@@ -182,22 +182,22 @@ mod tests {
             assert_eq!(picker_index(&settings), i + 1);
             assert!(sheet_at(picker_index(&settings)).is_some_and(|s| std::ptr::eq(s, entry)));
         }
-        let unknown = Settings { theme: Some("blackorange".into()), ..Default::default() };
+        let unknown = Settings { theme: Some("windows2000".into()), ..Default::default() };
         assert_eq!(picker_index(&unknown), 0);
         assert_eq!(ThemeChoice::from_settings(&unknown, DesktopStyle::Macos, None).sheet.id, "macos");
-        let black_orange = Settings { theme: Some("black-orange".into()), ..Default::default() };
-        let row = picker_index(&black_orange);
+        let classic = Settings { theme: Some("windows-2000".into()), ..Default::default() };
+        let row = picker_index(&classic);
         assert!(row > 0);
-        assert_eq!(sheet_at(row).unwrap().id, "black-orange");
-        assert_eq!(ThemeChoice::from_settings(&black_orange, DesktopStyle::Macos, None).sheet.id, "black-orange");
+        assert_eq!(sheet_at(row).unwrap().id, "windows-2000");
+        assert_eq!(ThemeChoice::from_settings(&classic, DesktopStyle::Macos, None).sheet.id, "windows-2000");
 
-        let s = Settings { theme: Some("nextstep".into()), dark: true, ..Default::default() };
-        let row = picker_sheets().position(|entry| entry.id == "nextstep").map(|i| i + 1);
+        let s = Settings { theme: Some("omarchy".into()), dark: true, ..Default::default() };
+        let row = picker_sheets().position(|entry| entry.id == "omarchy").map(|i| i + 1);
         assert_eq!(Some(picker_index(&s)), row);
         let c = ThemeChoice::from_settings(&s, DesktopStyle::Macos, Some(true));
-        assert_eq!(c.sheet.id, "nextstep");
+        assert_eq!(c.sheet.id, "omarchy");
         assert!(!c.dark, "a sheet without a dark variant stays light");
-        assert_eq!(c.name(), "nextstep");
+        assert_eq!(c.name(), "omarchy");
 
         let follow = Settings { theme: None, dark: true, ..Default::default() };
         assert_eq!(picker_index(&follow), 0);

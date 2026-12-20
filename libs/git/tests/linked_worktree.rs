@@ -554,6 +554,8 @@ fn http_sync_into_a_linked_worktree_routes_shared_state_to_the_common_dir() {
         .collect();
     let (pack, _) = build_pack_bytes(&entries);
 
+    // Another ref's boundary: the sync adds its own beside it.
+    fs::write(main.join(".git/shallow"), format!("{feature}\n")).unwrap();
     let report = apply_pack_and_checkout(
         &wt,
         "http://example.invalid/repo.git",
@@ -581,7 +583,7 @@ fn http_sync_into_a_linked_worktree_routes_shared_state_to_the_common_dir() {
     assert!(!main.join(".git/index").exists());
     assert_eq!(Repository::open(&main).unwrap().current_branch().unwrap().as_deref(), Some("main"));
     // `shallow` and `config` are shared; the existing config is preserved.
-    assert!(main.join(".git/shallow").is_file());
+    assert_eq!(wt_repo.shallow_boundary().unwrap(), [feature, commit].into());
     assert!(!private.join("shallow").exists());
     assert_eq!(fs::read_to_string(main.join(".git/config")).unwrap(), config);
     // Layout directories were not created in the private dir.

@@ -7,8 +7,8 @@
 //! (app → WM) and `StudioToApp::Custom` (WM → app), both carrying one JSON
 //! object: `{"wm": <WmRequest>}` upward, `{"wm": <WmEvent>}` downward.
 //!
-//! Standalone (not hosted) the requests fall back: a preview/open spawns
-//! the associated app as its own window, title/cwd are no-ops.
+//! Standalone, Open and external previews can launch a sibling viewer.
+//! Local Quick Look content stays with the caller. Title and cwd are no-ops.
 //! [`screens`]/[`set_fullscreen_span`] fall back too -- on Linux
 //! (direct or windowed; only the direct backend actually ever
 //! reports screens, so a span only ever resolves there) a span is
@@ -25,6 +25,7 @@ use makepad_widgets_core::makepad_platform::studio::AppToStudio;
 use makepad_widgets_core::*;
 use std::path::{Path, PathBuf};
 
+pub mod os_settings;
 mod span;
 pub use span::{
     primary_or_first_index, resolve_standalone_current_span, resolve_standalone_span,
@@ -60,6 +61,24 @@ pub enum WmRequest {
     /// same as `Current` / `None`. The WM answers with a fresh
     /// [`WmEvent::Screens`] whose `span` says what it actually did.
     SetFullscreenSpan { span: Option<ScreenSpan> },
+    /// Ask the file browser to select an item in its containing directory.
+    Reveal { path: String },
+    /// Ask for the desktop's settings. The WM answers with a
+    /// [`WmEvent::SettingsSnapshot`] and sends a fresh one to this window
+    /// whenever they change.
+    SettingsGet,
+    /// Change settings: `patch_json` is an
+    /// [`os_settings::OsSettingsCommand`] as JSON.
+    SettingsApply { patch_json: String },
+    /// Show the settings, on `pane` if it has one of that name.
+    SettingsOpen { pane: Option<String> },
+    /// Start listening with the desktop's voice, or stop: what is heard comes
+    /// back as [`WmEvent::VoiceDictate`].
+    VoiceToggle,
+    /// The assistant waits for the person to allow a call: ask it where they
+    /// are speaking, too. An empty `title` withdraws the question. Only the
+    /// assistant's pane is heard; the answer is [`WmEvent::VoiceConfirmed`].
+    VoiceConfirm { call_id: String, title: String, detail: String },
 }
 
 /// What the window manager tells an app.
@@ -108,6 +127,17 @@ pub enum WmEvent {
         screens: Vec<WmScreen>,
         span: Option<Vec<String>>,
     },
+    /// Select this item without opening it.
+    Reveal { path: String },
+    /// The desktop's settings as they are now: an
+    /// [`os_settings::OsSettings`] as JSON.
+    SettingsSnapshot { settings_json: String },
+    /// Speech for this app. `final_` false: the desktop is listening, `text`
+    /// is what it has so far (often empty). `final_` true: the listening is
+    /// over and `text` is what was said, empty when nothing was.
+    VoiceDictate { text: String, final_: bool },
+    /// The person's answer to a [`WmRequest::VoiceConfirm`].
+    VoiceConfirmed { call_id: String, allow: bool },
 }
 
 // The wire envelope: `{"wm": ...}`. (The derives don't bound generics,
@@ -347,10 +377,27 @@ pub fn send(cx: &Cx, req: &WmRequest) -> bool {
     true
 }
 
-/// Quick Look `path`. Hosted: the WM floats the associated viewer over the
-/// desk. Standalone: spawn the viewer's binary with `--preview` next to
-/// this executable (best effort; false when nothing could be started).
+/// Ask the host to select an item without launching its associated app.
+pub fn reveal(cx: &Cx, path: &Path) -> bool {
+    send(cx, &WmRequest::Reveal { path: path.to_string_lossy().into_owned() })
+}
+
+/// Only these formats need a separate preview viewer. For everything
+/// else the caller can show the shared in-process Quick Look sheet.
+pub fn preview_viewer_for(path: &Path) -> Option<&'static str> {
+    match viewer_for(path) {
+        app @ ("video" | "pdf" | "sheets") => Some(app),
+        _ => None,
+    }
+}
+
+/// Ask the host for Quick Look, falling back to a sibling for heavy media.
+/// False asks the caller to show its own panel. A host using the ordinary
+/// Open associations would send unassociated content to a terminal.
 pub fn preview(cx: &Cx, path: &Path) -> bool {
+    if viewer_for(path) == "terminal" {
+        return false;
+    }
     let req = WmRequest::Preview {
         app: None,
         path: path.to_string_lossy().to_string(),
@@ -358,7 +405,9 @@ pub fn preview(cx: &Cx, path: &Path) -> bool {
     if send(cx, &req) {
         return true;
     }
-    spawn_sibling(viewer_for(path), &["--preview", &path.to_string_lossy()])
+    preview_viewer_for(path).is_some_and(|app| {
+        spawn_sibling(app, &["--preview", &path.to_string_lossy()])
+    })
 }
 
 /// Open `path` in its associated app: hosted = a new tile; standalone = a
@@ -394,8 +443,8 @@ pub fn set_cwd(cx: &Cx, path: &Path) {
     );
 }
 
-/// The file associations, shared by the WM and the file browser:
-/// extension → viewer app id (a registry id; `spawn_sibling` finds its binary).
+/// Ordinary Open associations map extensions to registry app ids.
+/// For Quick Look use [`preview_viewer_for`] instead.
 pub fn viewer_for(path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -405,6 +454,7 @@ pub fn viewer_for(path: &Path) -> &'static str {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "qoi" | "ico" | "svg" => "image",
         "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => "video",
         "csv" | "tsv" => "sheets",
+        "md" | "markdown" | "rtf" | "txt" => "write",
         "pdf" => "pdf",
         "html" | "htm" | "url" | "webloc" => "browser",
         _ => "terminal",
@@ -498,6 +548,26 @@ mod tests {
     }
 
     #[test]
+    fn reveal_round_trip() {
+        let path = "/docs/a \"quoted\" file.md".to_string();
+        let request = WmRequest::Reveal { path: path.clone() };
+        let event = WmEvent::Reveal { path };
+        assert_eq!(WmRequest::parse(&request.to_json()), Some(request));
+        assert_eq!(WmEvent::parse(&event.to_json()), Some(event));
+    }
+
+    #[test]
+    fn preview_associations() {
+        for name in ["README.md", "main.rs", "log.txt", "a.png", "a.wav", "data", "a.html"] {
+            assert_eq!(preview_viewer_for(Path::new(name)), None);
+        }
+        for name in ["paper.PDF", "clip.mov", "data.csv"] {
+            let path = Path::new(name);
+            assert_eq!(preview_viewer_for(path), Some(viewer_for(path)));
+        }
+    }
+
+    #[test]
     fn preview_protocol_round_trip() {
         let retarget = WmEvent::PreviewFile {
             path: "/a/b.png".into(),
@@ -519,6 +589,27 @@ mod tests {
             WmRequest::parse(&WmRequest::PreviewClose.to_json()),
             Some(WmRequest::PreviewClose)
         );
+    }
+
+    #[test]
+    fn settings_protocol_round_trip() {
+        let command = os_settings::OsSettingsCommand::SetReduceMotion(true);
+        for request in [
+            WmRequest::SettingsGet,
+            WmRequest::SettingsApply { patch_json: command.to_json() },
+            WmRequest::VoiceToggle,
+            WmRequest::VoiceConfirm { call_id: "c1".into(), title: "Run it?".into(), detail: "{}".into() },
+            WmRequest::SettingsOpen { pane: None },
+            WmRequest::SettingsOpen { pane: Some("menubar".into()) },
+        ] {
+            assert_eq!(WmRequest::parse(&request.to_json()), Some(request));
+        }
+        let heard = WmEvent::VoiceDictate { text: "say \"hi\"".into(), final_: true };
+        assert_eq!(WmEvent::parse(&heard.to_json()), Some(heard));
+        let answered = WmEvent::VoiceConfirmed { call_id: "c1".into(), allow: false };
+        assert_eq!(WmEvent::parse(&answered.to_json()), Some(answered));
+        let event = WmEvent::SettingsSnapshot { settings_json: os_settings::OsSettings::default().to_json() };
+        assert_eq!(WmEvent::parse(&event.to_json()), Some(event));
     }
 
     #[test]
@@ -592,7 +683,9 @@ mod tests {
         assert_eq!(viewer_for(Path::new("clip.mov")), "video");
         assert_eq!(viewer_for(Path::new("data.csv")), "sheets");
         assert_eq!(viewer_for(Path::new("paper.PDF")), "pdf");
-        assert_eq!(viewer_for(Path::new("README.md")), "terminal");
+        for name in ["README.md", "notes.Markdown", "draft.RTF", "todo.txt"] {
+            assert_eq!(viewer_for(Path::new(name)), "write");
+        }
         assert_eq!(viewer_for(Path::new("noext")), "terminal");
     }
 

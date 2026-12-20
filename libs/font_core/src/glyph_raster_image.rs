@@ -3,8 +3,7 @@ use {
         geom::{Point, Rect, Size},
         image::{Bgra, SubimageMut},
     },
-    rustybuzz,
-    rustybuzz::ttf_parser,
+    ttf_parser,
 };
 
 use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;

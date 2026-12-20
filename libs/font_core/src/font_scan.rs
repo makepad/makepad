@@ -8,6 +8,7 @@
 //! Work runs on the caller, so prewarm the metadata on a background thread.
 
 use super::SystemFont;
+use relax_attr::relax;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -301,6 +302,8 @@ pub(super) fn find(name: &str, weight: u16, italic: bool) -> Option<SystemFont> 
     })
 }
 
+// Whether the first matches repeat a face depends on the text, so the next run can meet one.
+#[relax(keep_reachable)]
 pub(super) fn covering(text: &str, bold: bool, limit: usize) -> Vec<SystemFont> {
     if text.is_empty() || limit == 0 {
         return Vec::new();

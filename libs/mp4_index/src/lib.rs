@@ -12,7 +12,7 @@
 //! For browser Media Source Extensions (MSE / YouTube fMP4), [`MseMp4Parser`]
 //! parses arbitrary chunked byte streams containing `ftyp`/`moov`/`sidx`/`moof`/`mdat`
 //! with `avc1`/`avc3`, `hvc1`/`hev1`, `vp09` (`vpcC`), `av01` (`av1C`), `mp4a` (`esds`),
-//! and `Opus` (`dOps`), rejecting encrypted content (`encv`/`enca`/`sinf`/`pssh`) cleanly.
+//! and `Opus` (`dOps`), rejecting encrypted content (`encv`/`enca`/`sinf`) cleanly.
 //! Everything is bounds-checked; a hostile file yields an error, never a panic.
 
 mod codecs;
@@ -27,7 +27,7 @@ mod tests;
 
 pub use codecs::{
     parse_av1c, parse_avcc_with, parse_colr, parse_dops, parse_vpcc, Av1Config, ColorBox,
-    MseVideoCodec, OpusTrack, Vp9Config,
+    MseVideoCodec, OpusTrack, Vp9Config, FlacTrack,
 };
 pub use fragment::{
     FragmentSample, FragmentTrack, Fragments, PcmFormat, PcmRun, Run, SampleAt, MAX_MOOF_BYTES,
@@ -64,7 +64,7 @@ pub enum Mp4Error {
     Fragmented,
     /// No track with a video handler.
     NoVideoTrack,
-    /// An encrypted media track or DRM protection box (`encv`/`enca`/`sinf`/`pssh`).
+    /// An encrypted media track (`encv`/`enca`/`sinf`).
     Encrypted,
     TooLarge,
 }
@@ -180,12 +180,64 @@ pub struct Sample {
     pub sync: bool,
 }
 
+/// A clockwise turn in quarter turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+/// How a track's coded pictures are shown, from its `tkhd` matrix: mirrored left to right
+/// (when `mirrored`), then turned clockwise by `rotation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TrackOrientation {
+    pub rotation: Rotation,
+    pub mirrored: bool,
+}
+
+impl TrackOrientation {
+    /// From the linear part of a `tkhd` matrix, which shows the picture point `(x, y)` at
+    /// `(a*x + c*y, b*x + d*y)`, y down. Only the signs count; a matrix that is no quarter turn
+    /// with or without a mirror (a skew, a free rotation, all zero) reads as upright.
+    pub fn from_matrix(a: i32, b: i32, c: i32, d: i32) -> Self {
+        let mirrored = if a != 0 && d != 0 && b == 0 && c == 0 {
+            (a < 0) != (d < 0)
+        } else if b != 0 && c != 0 && a == 0 && d == 0 {
+            (b < 0) == (c < 0)
+        } else {
+            return Self::default();
+        };
+        // Where the x axis of the picture points once the mirror is taken out.
+        let flip = if mirrored { -1 } else { 1 };
+        let rotation = match (a.signum() * flip, b.signum() * flip) {
+            (1, _) => Rotation::Deg0,
+            (_, 1) => Rotation::Deg90,
+            (-1, _) => Rotation::Deg180,
+            _ => Rotation::Deg270,
+        };
+        Self { rotation, mirrored }
+    }
+
+    /// The size a `width` x `height` coded picture is shown at.
+    pub fn display_size(self, width: u32, height: u32) -> (u32, u32) {
+        match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (width, height),
+            Rotation::Deg90 | Rotation::Deg270 => (height, width),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mp4Index {
     pub timescale: u32,
     pub duration_100ns: i64,
+    /// The coded size; [`TrackOrientation::display_size`] gives the size it is shown at.
     pub width: u32,
     pub height: u32,
+    pub orientation: TrackOrientation,
     pub codec: VideoCodec,
     /// Video samples in decode order.
     pub samples: Vec<Sample>,
@@ -322,9 +374,6 @@ fn video_tracks(moov: &[u8]) -> Result<impl Iterator<Item = Result<VideoTrack<'_
         return Err(Mp4Error::TooLarge);
     }
     let kids = children(moov)?;
-    if kids.iter().any(|(k, _)| k == b"pssh") {
-        return Err(Mp4Error::Encrypted);
-    }
     if kids.iter().any(|(k, _)| k == b"mvex") {
         return Err(Mp4Error::Fragmented);
     }
@@ -386,6 +435,17 @@ pub(crate) fn track_dimensions(tkhd: Option<&[u8]>) -> Result<(u32, u32), Mp4Err
     Ok((width, height))
 }
 
+pub(crate) fn track_orientation(tkhd: Option<&[u8]>) -> Result<TrackOrientation, Mp4Error> {
+    let Some(tkhd) = tkhd else { return Ok(TrackOrientation::default()) };
+    let (version, tkhd) = full_box(tkhd, "tkhd")?;
+    // reserved(8) layer(2) alt_group(2) volume(2) reserved(2), then the matrix {a b u c d v x y w}
+    let at = if version == 1 { 32 } else { 20 } + 8 + 2 + 2 + 2 + 2;
+    if tkhd.len() < at + 36 {
+        return Ok(TrackOrientation::default());
+    }
+    Ok(TrackOrientation::from_matrix(be_i32(tkhd, at), be_i32(tkhd, at + 4), be_i32(tkhd, at + 12), be_i32(tkhd, at + 16)))
+}
+
 impl<'a> VideoTrack<'a> {
     fn sample_boxes(&self) -> Result<Vec<([u8; 4], &'a [u8])>, Mp4Error> {
         let minf = self.minf.ok_or(Mp4Error::Missing("minf"))?;
@@ -413,6 +473,7 @@ impl<'a> VideoTrack<'a> {
             duration_100ns,
             width,
             height,
+            orientation: track_orientation(self.tkhd)?,
             codec,
             samples,
         })

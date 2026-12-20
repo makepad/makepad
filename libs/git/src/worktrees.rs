@@ -411,7 +411,7 @@ fn absolute(path: &Path) -> Result<PathBuf, GitError> {
     Ok(out)
 }
 
-fn validate_branch_name(name: &str) -> Result<(), GitError> {
+pub(crate) fn validate_branch_name(name: &str) -> Result<(), GitError> {
     let bad = name.is_empty()
         || name.starts_with('/')
         || name.ends_with('/')

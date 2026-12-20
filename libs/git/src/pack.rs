@@ -637,17 +637,17 @@ mod tests {
             PackInputObject {
                 kind: ObjectKind::Blob,
                 data: base_src.clone(),
-                path_hint: Some("os/makepad_os/kernel/src/main.rs".into()),
+                path_hint: Some("os/kernel/src/main.rs".into()),
             },
             PackInputObject {
                 kind: ObjectKind::Blob,
                 data: edited_src.clone(),
-                path_hint: Some("os/makepad_os/kernel/src/main_v2.rs".into()),
+                path_hint: Some("os/kernel/src/main_v2.rs".into()),
             },
             PackInputObject {
                 kind: ObjectKind::Blob,
                 data: edited_src2.clone(),
-                path_hint: Some("os/makepad_os/kernel/src/main_v3.rs".into()),
+                path_hint: Some("os/kernel/src/main_v3.rs".into()),
             },
         ];
 

@@ -4,8 +4,7 @@ use {
         image::{SubimageMut, R},
         num::Zero,
     },
-    rustybuzz,
-    rustybuzz::ttf_parser,
+    ttf_parser,
 };
 
 #[derive(Clone, Debug)]

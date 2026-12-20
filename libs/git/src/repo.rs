@@ -876,6 +876,18 @@ impl Repository {
         }
     }
 
+    /// Add `commits` to `<common>/shallow`, keeping the boundaries already there: other refs may
+    /// still point at them.
+    pub(crate) fn add_shallow(&self, commits: &[ObjectId]) -> Result<(), GitError> {
+        let mut set = self.shallow_boundary()?;
+        let known = set.len();
+        set.extend(commits);
+        if set.len() == known { return Ok(()); }
+        let mut lines: Vec<String> = set.iter().map(|oid| format!("{oid}\n")).collect();
+        lines.sort();
+        refs::write_durable(&self.common_dir, &self.common_dir.join("shallow"), lines.concat().as_bytes())
+    }
+
     // --- Diff Operations ---
 
     /// Blob-free, admitted tree comparison. `None` is the empty tree. All
@@ -1157,21 +1169,9 @@ impl Repository {
         Ok(out)
     }
 
-    /// The object at `path` (`a/b/c`, a tree or a blob) under the tree `tree`; the empty path is
-    /// `tree` itself. Equal ids at a path in two trees: nothing under it differs.
+    /// The object at `path` under the tree `tree` ([`crate::tree::entry_at`]).
     pub fn entry_at(&mut self, tree: &ObjectId, path: &str) -> Result<Option<ObjectId>, GitError> {
-        let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
-        let mut at = *tree;
-        for (i, component) in parts.iter().enumerate() {
-            let tree = self.read_tree(&at)?;
-            let Some(entry) = tree.entries.iter().find(|e| e.name == *component) else { return Ok(None) };
-            if !entry.is_tree() && i + 1 < parts.len() {
-                // a file where the path goes on: nothing is there
-                return Ok(None);
-            }
-            at = entry.oid;
-        }
-        Ok(Some(at))
+        crate::tree::entry_at(*tree, path, &mut |oid| self.read_tree(oid))
     }
 
     fn head_blob_oid_for_path(&mut self, path: &str) -> Result<Option<ObjectId>, GitError> {

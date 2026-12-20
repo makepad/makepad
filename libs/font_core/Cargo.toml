@@ -13,7 +13,7 @@ include = ["../../widgets/resources/RobotoFlex.ttf"]
 
 [dependencies]
 makepad-shared-bytes = { path = "../shared_bytes", version = "1.0.0" }
-rustybuzz = { version = "0.18.0", path = "../rustybuzz" }
+harfrust = { version = "0.13.3", path = "../harfrust" }
 # Multi-axis UI fonts such as Roboto Flex exceed the 32-tuple stack buffer.
 # Enable the parser's heap fallback so valid glyph outlines are not discarded.
 ttf-parser = { version = "0.24.1", path = "../ttf-parser", features = ["gvar-alloc"] }
@@ -21,5 +21,9 @@ ab_glyph_rasterizer = { version = "0.1.8", path = "../ab_glyph_rasterizer" }
 sdfer = { path = "../sdfer", version = "0.2.1" }
 fxhash = { version = "0.2.1", path = "../fxhash" }
 makepad-zune-png = { version = "0.5.2", path = "../zune/zune-png" }
-# Already built for rustybuzz: groups characters by script for the OS font fallback.
+# Groups characters by script for the OS font fallback (the text layout in draw builds it too).
 unicode-script = { version = "0.5.2", path = "../unicode/unicode-script" }
+
+# The font scan (system_fonts.rs) of the targets without the OS font service.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+relax-attr = { workspace = true }
