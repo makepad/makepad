@@ -24,6 +24,7 @@ use crate::{
     shaders::*,
 };
 use makepad_draw::*;
+use crate::gpu_lightmap::ShadowMask;
 use std::hash::{Hash, Hasher};
 
 /// Hard cap on faces per frame (metadata rows, draw lists).
@@ -210,6 +211,15 @@ struct MoverBox {
     live: bool,
 }
 
+/// What a masked caster's face depends on besides its geometry.
+fn hash_mask(mask: Option<&ShadowMask>, h: &mut std::collections::hash_map::DefaultHasher) {
+    let Some(mask) = mask else { return };
+    mask.texture.texture_id().hash(h);
+    for v in mask.ctl() {
+        v.to_bits().hash(h);
+    }
+}
+
 fn mover_box(m: &GpuLmMover) -> MoverBox {
     let (lo, hi) = crate::lightmap::world_bounds(&m.transform, (m.min, m.max));
     let live = m.skin.is_some() || m.morph.is_some();
@@ -218,6 +228,7 @@ fn mover_box(m: &GpuLmMover) -> MoverBox {
     for v in m.transform.v {
         v.to_bits().hash(&mut h);
     }
+    hash_mask(m.cutout.as_ref(), &mut h);
     let (min, max) = if live {
         let pad = (hi - lo) * 0.5 + vec3f(1.0, 1.0, 1.0);
         (lo - pad, hi + pad)
@@ -326,6 +337,8 @@ pub(crate) struct LocalShadows {
     /// `rigid` without the face clip, for draws scissored to their tile.
     inside: Option<DrawLmLampDepthInside>,
     skinned: Option<DrawLocalShadowSkinned>,
+    masked: Option<DrawLmLampDepthCutout>,
+    masked_skinned: Option<DrawLocalShadowSkinnedCutout>,
     clear: Option<DrawLmLampDepth>,
     clear_quad: Option<Geometry>,
     pub stats: LocalShadowStats,
@@ -365,6 +378,8 @@ impl Default for LocalShadows {
             rigid: None,
             inside: None,
             skinned: None,
+            masked: None,
+            masked_skinned: None,
             clear: None,
             clear_quad: None,
             stats: LocalShadowStats::default(),
@@ -468,6 +483,20 @@ impl LocalShadows {
         }
         // Each face already carries the full depth window in its fifth texel.
         self.metadata.extend_from_slice(&self.data);
+    }
+    /// Whether an atlas of this backend's kind exists to be sampled.
+    pub(crate) fn has_map(&self) -> bool {
+        if hardware_shadow_maps() { self.depth.is_some() } else { self.texture.is_some() }
+    }
+    /// For a history-keeping reader of lamp `light`'s shadow: None when it
+    /// casts none; else how much of its last frame still holds (1 unchanged,
+    /// less while movers redraw it, 0 when its faces were made anew).
+    pub(crate) fn lamp_history(&self, light: usize) -> Option<f32> {
+        if !self.has_map() || self.records.get(light).map_or(true, |r| r.count <= 0) {
+            return None;
+        }
+        let (anew, moved, _) = self.gi_faces(light);
+        Some(if anew { 0.0 } else if moved { 0.65 } else { 1.0 })
     }
     /// Whether `bind` switches the lamps' shadows on (`local_shadow_on`).
     pub fn active(&self) -> bool {
@@ -795,12 +824,14 @@ impl LocalShadows {
     /// shadowed lamp, which made them otherwise. False while the script VM is held elsewhere.
     pub(crate) fn prepare_draws(&mut self, cx: &mut Cx) -> bool {
         if self.rigid.is_none() {
-            let Some((rigid, inside, skinned, mut clear)) = cx.try_with_vm(|vm| {
+            let Some((mut rigid, mut inside, mut skinned, mut clear, mut masked, mut masked_skinned)) = cx.try_with_vm(|vm| {
                 (
                     DrawLmLampDepth::script_new_with_default(vm),
                     DrawLmLampDepthInside::script_new_with_default(vm),
                     DrawLocalShadowSkinned::script_new_with_default(vm),
                     DrawLmLampDepth::script_new_with_default(vm),
+                    DrawLmLampDepthCutout::script_new_with_default(vm),
+                    DrawLocalShadowSkinnedCutout::script_new_with_default(vm),
                 )
             }) else {
                 return false;
@@ -812,10 +843,18 @@ impl LocalShadows {
             clear.face_rz = vec4(0.0, 0.0, 0.0, 1.0);
             clear.transform = Mat4f::identity();
             clear.lamp_range = vec4(0.0, 1.0, 1.0 - scale, offset);
+            for vars in [
+                &mut rigid.draw_vars, &mut inside.depth.draw_vars, &mut skinned.base.draw_vars,
+                &mut clear.draw_vars, &mut masked.depth.draw_vars, &mut masked_skinned.base.base.draw_vars,
+            ] {
+                vars.ensure_compiled(cx);
+            }
             self.clear = Some(clear);
             self.rigid = Some(rigid);
             self.inside = Some(inside);
             self.skinned = Some(skinned);
+            self.masked = Some(masked);
+            self.masked_skinned = Some(masked_skinned);
         }
         true
     }
@@ -836,6 +875,8 @@ impl LocalShadows {
             && settled(self.inside.as_ref().map(|d| &d.depth.draw_vars))
             && settled(self.skinned.as_ref().map(|d| &d.base.draw_vars))
             && settled(self.clear.as_ref().map(|d| &d.draw_vars))
+            && settled(self.masked.as_ref().map(|d| &d.depth.draw_vars))
+            && settled(self.masked_skinned.as_ref().map(|d| &d.base.base.draw_vars))
     }
 
     /// Whether this frame's shadowed lamps wait for a depth pipeline: until it answers their
@@ -848,6 +889,21 @@ impl LocalShadows {
     /// together, so only missing draws or depth pipelines need another recording.
     pub(crate) fn settled(&self) -> bool {
         !self.drew_unready
+    }
+
+    /// This frame's planned shadows are not drawn: no faces, and records
+    /// that say unshadowed.
+    fn omit_shadows(&mut self) {
+        self.stats.omitted_lights += self.stats.lights;
+        self.stats.lights = 0;
+        self.stats.faces = 0;
+        self.stats.offscreen_lights = 0;
+        for record in &mut self.records {
+            if record.count > 0 {
+                record.count = -1;
+            }
+        }
+        self.faces.clear();
     }
 
     pub fn render(
@@ -868,6 +924,12 @@ impl LocalShadows {
         }
         self.prepare(lights, active, eye);
         self.stats.gpu_ms = self.gpu_ms;
+        // Without float targets the legacy atlas, whose colour holds the
+        // depth, cannot be rendered: the lamps light unshadowed.
+        let float_targets = cx.cx.gpu_info().float_color_targets;
+        if !float_targets && !hardware_shadow_maps() {
+            self.omit_shadows();
+        }
         if self.faces.is_empty() && (!hardware_shadow_maps() || self.depth.is_some()) {
             self.gpu_ms = 0.0;
             self.stats.gpu_ms = 0.0;
@@ -879,16 +941,7 @@ impl LocalShadows {
         if !self.faces.is_empty() && !self.prepare_draws(cx.cx) {
             // The lamps light unshadowed this frame (the VM is held): not a whole frame either.
             self.drew_unready = true;
-            self.stats.omitted_lights += self.stats.lights;
-            self.stats.lights = 0;
-            self.stats.faces = 0;
-            self.stats.offscreen_lights = 0;
-            for record in &mut self.records {
-                if record.count > 0 {
-                    record.count = -1;
-                }
-            }
-            self.faces.clear();
+            self.omit_shadows();
             self.pack_metadata();
             return;
         }
@@ -899,12 +952,16 @@ impl LocalShadows {
         if self.texture.is_none() || self.allocation_size != (width, height) {
             self.allocation_size = (width, height);
             self.atlas_valid = false;
+            // Hardware maps only need the colour attachment as scratch.
             self.texture = Some(Texture::new_with_format(
                 cx.cx,
-                TextureFormat::RenderRf32 {
+                if float_targets { TextureFormat::RenderRf32 {
                     size: TextureSize::Fixed { width, height },
                     initial: true,
-                },
+                }} else { TextureFormat::RenderBGRAu8 {
+                    size: TextureSize::Fixed { width, height },
+                    initial: true,
+                }},
             ));
             self.depth = Some(Texture::new_with_format(
                 cx.cx,
@@ -925,12 +982,23 @@ impl LocalShadows {
             for v in m.transform.v {
                 v.to_bits().hash(&mut hasher);
             }
+            hash_mask(m.cutout.as_ref(), &mut hasher);
+            // A mask's texels can arrive after its face was cached.
+            if let Some(mask) = &m.cutout {
+                mask.texture.uploaded_texel_generation(cx.cx).hash(&mut hasher);
+            }
         }
         let statics_hash = hasher.finish();
         let statics_changed = statics_hash != self.statics_hash;
         self.statics_hash = statics_hash;
         self.movers.clear();
-        self.movers.extend(movers.iter().map(mover_box));
+        self.movers.extend(movers.iter().map(|m| {
+            let mut held = mover_box(m);
+            if let Some(generation) = m.cutout.as_ref().and_then(|mask| mask.texture.uploaded_texel_generation(cx.cx)) {
+                held.id = held.id.wrapping_add(generation.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            }
+            held
+        }));
         let full = self.plan_cache(statics_changed);
         self.stats.rendered_faces = self.dirty.len();
         self.frames += 1;
@@ -1004,6 +1072,8 @@ impl LocalShadows {
         let rigid = self.rigid.as_mut().unwrap();
         let inside = self.inside.as_mut().unwrap();
         let skinned = self.skinned.as_mut().unwrap();
+        let masked = self.masked.as_mut().unwrap();
+        let masked_skinned = &mut self.masked_skinned.as_mut().unwrap().base;
         // Where the backend applies a per-draw scissor, every draw into a
         // face is confined to the face's tile, so a caster that spans far
         // past the face (a wall beside the lamp) rasterizes only the tile,
@@ -1032,6 +1102,14 @@ impl LocalShadows {
             rigid.draw_vars.options.scissor = scissor;
             inside.draw_vars.options.scissor = scissor;
             skinned.base.draw_vars.options.scissor = scissor;
+            masked.depth.draw_vars.options.scissor = scissor;
+            masked_skinned.base.draw_vars.options.scissor = scissor;
+            masked.depth.face_rx = face.rx;
+            masked.depth.face_ry = face.ry;
+            masked.depth.face_rz = face.rz;
+            masked.depth.tile_a = face.tile;
+            masked.depth.lamp_range = vec4(record.near, far, 1.0 - scale, offset);
+            masked.depth.set_morph(cx.cx, None);
             rigid.tile_a = face.tile;
             rigid.set_morph(cx.cx, None);
             rigid.face_rx = face.rx;
@@ -1048,7 +1126,10 @@ impl LocalShadows {
                 if !in_face(&face, record.near, far, m.min, m.max) {
                     continue;
                 }
-                let draw = if scissored { &mut inside.depth } else { &mut *rigid };
+                let draw = if let Some(mask) = &m.cutout {
+                    mask.bind(cx.cx, &mut masked.depth.draw_vars);
+                    &mut masked.depth
+                } else if scissored { &mut inside.depth } else { &mut *rigid };
                 draw.transform = m.transform;
                 draw.draw_vars.geometry_id = Some(m.geometry);
                 if draw.draw_vars.can_instance() {
@@ -1062,6 +1143,13 @@ impl LocalShadows {
                     continue;
                 }
                 if let Some(skin) = &m.skin {
+                    let skinned = match &m.cutout {
+                        Some(mask) => {
+                            mask.bind(cx.cx, &mut masked_skinned.base.draw_vars);
+                            &mut *masked_skinned
+                        }
+                        None => &mut *skinned,
+                    };
                     skinned.base.set_morph(cx.cx,m.morph.as_ref());
                     skinned.base.sun_rx = face.rx;
                     skinned.base.sun_ry = face.ry;
@@ -1077,7 +1165,10 @@ impl LocalShadows {
                         self.stats.caster_draws += 1;
                     }
                 } else {
-                    let draw = if scissored { &mut inside.depth } else { &mut *rigid };
+                    let draw = if let Some(mask) = &m.cutout {
+                        mask.bind(cx.cx, &mut masked.depth.draw_vars);
+                        &mut masked.depth
+                    } else if scissored { &mut inside.depth } else { &mut *rigid };
                     draw.set_morph(cx.cx,m.morph.as_ref());
                     draw.transform = m.transform;
                     draw.draw_vars.geometry_id = Some(m.geometry);
@@ -1116,6 +1207,41 @@ pub(crate) mod sampling {
             local_shadow_tex: uniform(vec4(0.0,0.0,0.00048828125,0.0009765625))
             local_shadow_fetch: fn(at: float) -> vec4 {
                 return self.cluster_fetch(self.local_shadow_tex.x + at)
+            }
+            // The face of a lamp's record that sees `dir`: 0 for a spot, the
+            // dominant axis (+X,-X,+Y,-Y,+Z,-Z) for a cube.
+            local_shadow_face: fn(count: float, dir: vec3) -> float {
+                if count<=1.5 {return 0.0}
+                let a=abs(dir)
+                if a.x>=a.y && a.x>=a.z {
+                    if dir.x<0.0 {return 1.0}
+                    return 0.0
+                }
+                if a.y>=a.z {
+                    if dir.y<0.0 {return 3.0}
+                    return 2.0
+                }
+                if dir.z<0.0 {return 5.0}
+                return 4.0
+            }
+            // One comparison at a point in air (volume fog): no surface to
+            // offset from, no slope bias, no blocker search.
+            local_shadow_point: fn(index: float, p: vec3, light_pos: vec3, radius: float) -> float {
+                let record=self.local_shadow_fetch(index)
+                if record.x<0.5 {return 1.0}
+                let at=record.z+self.local_shadow_face(record.x,p-light_pos)*5.0
+                let h=vec4(p.x,p.y,p.z,1.0)
+                let z=dot(self.local_shadow_fetch(at+2.0),h)
+                if z<=record.y || radius<=record.y {return 1.0}
+                let q=vec2(dot(self.local_shadow_fetch(at),h)/z,dot(self.local_shadow_fetch(at+1.0),h)/z)
+                if abs(q.x)>1.0 || abs(q.y)>1.0 {return 0.0}
+                let tile=self.local_shadow_fetch(at+3.0)
+                let texel=self.local_shadow_tex.zw
+                let uv=clamp(tile.xy+vec2(q.x*0.5+0.5,0.5-q.y*0.5)*tile.zw,tile.xy+texel*0.5,tile.xy+tile.zw-texel*0.5)
+                return self.local_shadow_point_compare(uv,at,z,record.y,radius)
+            }
+            local_shadow_point_compare: fn(uv: vec2, at: float, z: float, near: float, radius: float) -> float {
+                return step((z-near)/(radius-near),self.local_shadow_map.sample_nearest(uv).x)
             }
             local_shadow_compare: fn(uv:vec2,lo:vec2,hi:vec2,depth:float)->float {
                 // Bilinear PCF at an arbitrary sub-texel position. Filtering
@@ -1165,19 +1291,7 @@ pub(crate) mod sampling {
                 // cross a face boundary, particularly on horizontal ground.
                 let receiver=wp+normal*max(0.01,length(delta)*record.w*1.5)
                 let shadow_delta=receiver-light_pos
-                var face=0.0
-                if record.x>1.5 {
-                    let a=abs(shadow_delta)
-                    if a.x>=a.y && a.x>=a.z {
-                        if shadow_delta.x<0.0 {face=1.0}
-                    } else if a.y>=a.z {
-                        face=2.0
-                        if shadow_delta.y<0.0 {face=3.0}
-                    } else {
-                        face=4.0
-                        if shadow_delta.z<0.0 {face=5.0}
-                    }
-                }
+                let face=self.local_shadow_face(record.x,shadow_delta)
                 let at=record.z+face*5.0
                 let p=vec4(receiver.x,receiver.y,receiver.z,1.0)
                 let z=dot(self.local_shadow_fetch(at+2.0),p)
@@ -1278,6 +1392,11 @@ pub(crate) mod hardware_sampling {
     script_mod! {
         use mod.prelude.widgets_internal.*
         mod.draw.LocalShadowSampling.local_shadow_map = texture_depth(float)
+        mod.draw.LocalShadowSampling.local_shadow_point_compare = fn(uv: vec2, at: float, z: float, near: float, radius: float) -> float {
+            let projected = radius * (z - near) / max(z * (radius - near), 0.000001)
+            let window = self.local_shadow_fetch(at+4.0)
+            return self.local_shadow_map.sample_compare(uv, projected * window.x + window.y)
+        }
         mod.draw.LocalShadowSampling.local_shadow_pcf = fn(uv: vec2, lo: vec2, hi: vec2, depth: float) -> float {
             // A separable 1:2:1 kernel, regrouped into two bilinear samples
             // per axis. Hardware compares before interpolation.
@@ -1309,19 +1428,7 @@ pub(crate) mod hardware_sampling {
                 // cross a face boundary, particularly on horizontal ground.
                 let receiver=wp+normal*max(0.01,length(delta)*record.w*1.5)
                 let shadow_delta=receiver-light_pos
-                var face=0.0
-                if record.x>1.5 {
-                    let a=abs(shadow_delta)
-                    if a.x>=a.y && a.x>=a.z {
-                        if shadow_delta.x<0.0 {face=1.0}
-                    } else if a.y>=a.z {
-                        face=2.0
-                        if shadow_delta.y<0.0 {face=3.0}
-                    } else {
-                        face=4.0
-                        if shadow_delta.z<0.0 {face=5.0}
-                    }
-                }
+                let face=self.local_shadow_face(record.x,shadow_delta)
                 let at=record.z+face*5.0
                 let p=vec4(receiver.x,receiver.y,receiver.z,1.0)
                 let z=dot(self.local_shadow_fetch(at+2.0),p)
@@ -1368,6 +1475,9 @@ script_mod! {
         ..mod.draw.DrawLmSunDepthSkinned
         v_local_view: varying(vec3f)
         vertex: fn() {
+            self.vertex_pos=self.local_clip()
+        }
+        local_clip: fn() -> vec4f {
             let pos=self.skinned_pos()
             let wp=self.transform*vec4(pos.x,pos.y,pos.z,1.0)
             let vx=dot(self.sun_rx,wp)
@@ -1375,7 +1485,7 @@ script_mod! {
             let vz=dot(self.sun_rz,wp)
             self.v_local_view=vec3(vx,vy,vz)
             // DrawLmLampDepth uses the same full depth window.
-            self.vertex_pos=vec4(vx*self.tile_a.x+vz*self.tile_a.z,vy*self.tile_a.y+vz*self.tile_a.w,
+            return vec4(vx*self.tile_a.x+vz*self.tile_a.z,vy*self.tile_a.y+vz*self.tile_a.w,
                 (vz-self.lamp_range.x)*self.lamp_range.y/max(self.lamp_range.y-self.lamp_range.x,0.0001)*(1.0-self.lamp_range.z)+self.lamp_range.w*vz,vz)
         }
         pixel: fn() {
@@ -1385,6 +1495,27 @@ script_mod! {
         }
         fragment: fn() {self.fb0=self.pixel()}
     }
+    mod.draw.DrawLocalShadowSkinnedCutout = mod.std.set_type_default() do #(DrawLocalShadowSkinnedCutout::script_shader(vm)) {
+        ..mod.draw.DrawLocalShadowSkinned,
+        ..mod.draw.ShadowCoverage,
+        vertex: fn() {
+            self.v_mask=vec3(unpack2f16(self.geom.uv),unpack4u8(self.geom.color).w)
+            self.vertex_pos=self.local_clip()
+        }
+        pixel: fn() {
+            self.mask_cut()
+            let vz=max(self.v_local_view.z,0.0001)
+            if abs(self.v_local_view.x/vz)>0.999 || abs(self.v_local_view.y/vz)>0.999 {discard()}
+            return vec4((self.v_local_view.z-self.lamp_range.x)/max(self.lamp_range.y-self.lamp_range.x,0.0001),0.0,0.0,1.0)
+        }
+    }
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawLocalShadowSkinnedCutout {
+    #[deref]
+    pub base: DrawLocalShadowSkinned,
 }
 
 #[cfg(test)]

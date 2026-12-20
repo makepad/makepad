@@ -1,6 +1,7 @@
 //! Light-map gather passes: sun/lamp gathers, despeckle, downsample, chamfer.
 
 use super::*;
+use crate::gpu_lightmap::{DrawLmBounceGatherGround, DrawLmBounceGatherMesh};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -825,6 +826,126 @@ script_mod! {
             let wy = self.hf_h(wx, wz)
             let n = self.hf_n(wx, wz)
             return self.lamp_term(vec3(wx, wy, wz), n)
+        }
+
+        fragment: fn() {
+            self.fb0 = self.pixel()
+        }
+    }
+
+    // Settled gather (the lightmap's sky + bounce halves, bounce == true): one
+    // texel of a chart HALF takes the converged settled GI field at its
+    // surface point and normal. Layer 0 (top half) is the sky the surface
+    // sees (the field's open share over the bake's hemisphere), layer 1
+    // (bottom half) the field's bounce. Output: RGB = sqrt(E / 4) — the
+    // lightmap::LM_SETTLED_CEIL encode — and A = 1 where the chart holds a
+    // texel, so the lamp dilate can repair the chart edges in it.
+    let LmBounceTerm = {
+        settled_term: fn(wp: vec3, n: vec3) -> vec4 {
+            let g = self.gi_gather_split(wp, n, 0.0)
+            var e = g.xyz
+            if self.sky_c.w < 0.5 {
+                e = mix(self.gnd_c.xyz, self.sky_c.xyz, clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) * g.w
+            }
+            return vec4(sqrt(clamp(e * 0.25, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))), 1.0)
+        }
+    }
+
+    mod.draw.DrawLmBounceGatherMesh = mod.std.set_type_default() do #(DrawLmBounceGatherMesh::script_shader(vm)){
+        ..LmBounceTerm,
+        alpha_blend: false
+        cull_mode: @None
+        color_format: @Bgra8NoBlend
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        draw_call: uniform_buffer(draw.DrawCallUniforms)
+        draw_pass: uniform_buffer(draw.DrawPassUniforms)
+        draw_list: uniform_buffer(draw.DrawListUniforms)
+        geom: vertex_buffer(geom.GameMeshVertexAo, geom.GameMeshAoGeom)
+        v_world: varying(vec3f)
+        v_normal: varying(vec3f),
+        ..mod.draw.FastGiSampling,
+
+        oct_decode: fn(e: vec2f) -> vec3f {
+            let nz = 1.0 - abs(e.x) - abs(e.y)
+            let t = max(0.0 - nz, 0.0)
+            let sx = step(0.0, e.x) * 2.0 - 1.0
+            let sy = step(0.0, e.y) * 2.0 - 1.0
+            return normalize(vec3(e.x - t * sx, e.y - t * sy, nz))
+        }
+
+        vertex: fn() {
+            let ao_uv_b = unpack4u8(self.geom.ao_uv)
+            let cu = (ao_uv_b.x + ao_uv_b.y * 256.0) / 257.0
+            let cv = (ao_uv_b.z + ao_uv_b.w * 256.0) / 257.0
+            let tp = self.target_a.xy + vec2(cu, cv) * self.target_a.zw
+            let wp = self.transform * vec4(self.geom.px, self.geom.py, self.geom.pz, 1.0)
+            self.v_world = wp.xyz
+            let n = self.oct_decode(unpack2f16(self.geom.nrm))
+            self.v_normal = (self.transform * vec4(n.x, n.y, n.z, 0.0)).xyz
+            self.vertex_pos = vec4(tp.x * 2.0 - 1.0, 1.0 - 2.0 * tp.y, 0.5, 1.0)
+        }
+
+        pixel: fn() {
+            return self.settled_term(self.v_world, normalize(self.v_normal))
+        }
+
+        fragment: fn() {
+            self.fb0 = self.pixel()
+        }
+    }
+
+    mod.draw.DrawLmBounceGatherGround = mod.std.set_type_default() do #(DrawLmBounceGatherGround::script_shader(vm)){
+        ..LmBounceTerm,
+        alpha_blend: false
+        cull_mode: @None
+        color_format: @Bgra8NoBlend
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        draw_call: uniform_buffer(draw.DrawCallUniforms)
+        draw_pass: uniform_buffer(draw.DrawPassUniforms)
+        draw_list: uniform_buffer(draw.DrawListUniforms)
+        geom: vertex_buffer(geom.QuadVertex, geom.QuadGeom)
+        height_tex: texture_2d(float)
+        v_uv: varying(vec2f),
+        ..mod.draw.FastGiSampling,
+
+        hf_h: fn(x: float, z: float) -> float {
+            let n = self.hf_a.w
+            let fx = clamp((x - self.hf_a.x) / self.hf_a.z, 0.0, n - 1.0001)
+            let fz = clamp((z - self.hf_a.y) / self.hf_a.z, 0.0, n - 1.0001)
+            let ix = floor(fx)
+            let iz = floor(fz)
+            let tx = fx - ix
+            let tz = fz - iz
+            let inv = 1.0 / n
+            let h00 = self.height_tex.sample_nearest(vec2((ix + 0.5) * inv, (iz + 0.5) * inv)).x
+            let h10 = self.height_tex.sample_nearest(vec2((ix + 1.5) * inv, (iz + 0.5) * inv)).x
+            let h01 = self.height_tex.sample_nearest(vec2((ix + 0.5) * inv, (iz + 1.5) * inv)).x
+            let h11 = self.height_tex.sample_nearest(vec2((ix + 1.5) * inv, (iz + 1.5) * inv)).x
+            let a = h00 * (1.0 - tx) + h10 * tx
+            let b = h01 * (1.0 - tx) + h11 * tx
+            return a * (1.0 - tz) + b * tz
+        }
+
+        hf_n: fn(x: float, z: float) -> vec3 {
+            let e = self.hf_a.z * 0.5
+            let dx = self.hf_h(x + e, z) - self.hf_h(x - e, z)
+            let dz = self.hf_h(x, z + e) - self.hf_h(x, z - e)
+            return normalize(vec3(0.0 - dx, 2.0 * e, 0.0 - dz))
+        }
+
+        vertex: fn() {
+            let tp = self.quad_a.xy + self.geom.pos * self.quad_a.zw
+            self.v_uv = self.geom.pos
+            self.vertex_pos = vec4(tp.x * 2.0 - 1.0, 1.0 - 2.0 * tp.y, 0.5, 1.0)
+        }
+
+        pixel: fn() {
+            let wx = self.ground_a.x + self.v_uv.x * self.ground_a.z
+            let wz = self.ground_a.y + self.v_uv.y * self.ground_a.w
+            let wy = self.hf_h(wx, wz)
+            return self.settled_term(vec3(wx, wy, wz), self.hf_n(wx, wz))
         }
 
         fragment: fn() {

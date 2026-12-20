@@ -5,10 +5,12 @@
 //! eye-projection snapshot (the backend late-latches it), so it uses a conservative
 //! world-space grid over light influence instead of incorrectly using the flat
 //! camera. The same fragment lookup works for both eyes and for MR stage scaling.
-use crate::lightmap::LmLight;
+use crate::lightmap::{AreaEmitter, LmLight};
 use makepad_draw::*;
 
 const TEXTURE_WIDTH: usize = 256;
+/// A put-back that leaves the texture's pending upload as it was.
+const NO_TEXELS_CHANGED: RectUsize = RectUsize::new(PointUsize::new(0, 0), SizeUsize::new(0, 0));
 pub const MAX_CLUSTER_LIGHTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,9 +97,22 @@ fn valid_light(l: &LmLight) -> bool {
         && l.pos.length().is_finite()
         && (l.radius * l.radius).is_finite()
         && l.color.x.max(l.color.y).max(l.color.z) > 0.0
-        && l.area.map_or(true, |a| finite(a.tangent) && a.tangent.length() > 1.0e-6
-            && a.half_width.is_finite() && a.half_height.is_finite()
-            && a.half_width > 0.0 && a.half_height >= 0.0 && l.dir.length() > 1.0e-6)
+        && l.area.map_or(true, |area| valid_area(area, l.dir))
+}
+/// The table keeps a tube's radius and a rectangle's half height as `-5 -
+/// size`: one that rounds away there is not a size the shader can read.
+fn valid_area(area: AreaEmitter, dir: Vec3f) -> bool {
+    let axis = |a: Vec3f| finite(a) && a.length() > 1.0e-6;
+    let span = |v: f32| v.is_finite() && v > 0.0;
+    let valid = match area {
+        AreaEmitter::LegacyRect(a) => axis(a.tangent) && axis(dir) && span(a.half_width) && a.half_height.is_finite() && a.half_height >= 0.0,
+        AreaEmitter::Rect(a) => axis(a.tangent) && axis(dir) && span(a.half_width) && span(a.half_height) && -5.0 - a.half_height < -5.0,
+        AreaEmitter::Tube { axis: a, half_length, radius } => axis(a) && span(half_length) && span(radius) && -5.0 - radius < -5.0,
+    };
+    if !valid && first_report(live_id!(clustered_area_size).0) {
+        log!("clustered lighting: an area light with no representable size or axis is omitted");
+    }
+    valid
 }
 fn row(m: &Mat4f, i: usize) -> Vec4f {
     vec4(m.v[i], m.v[4 + i], m.v[8 + i], m.v[12 + i])
@@ -119,6 +134,48 @@ fn valid_camera(camera: Option<(Mat4f, Mat4f)>) -> Option<(Mat4f, Mat4f)> {
         .filter(|(_, p)| p.v[0].abs() > 1.0e-6 && p.v[5].abs() > 1.0e-6)
 }
 
+/// A lamp's three table texels (position and range, colour and angular
+/// term, direction and mode), as `cluster_falloff` and the lit lanes decode them.
+pub(crate) fn light_texels(l: &LmLight) -> [f32; 12] {
+    let dir = if l.dir.length() > 1.0e-8 {
+        l.dir.normalize()
+    } else {
+        vec3f(0.0, -1.0, 0.0)
+    };
+    let (angular, mode) = match (l.spot < 0.0, l.cone) {
+        (true, None) => (0.0, -2.0),
+        (true, Some((inner, outer))) => (outer.to_radians().cos(), inner.to_radians().cos()),
+        (false, Some((inner, outer))) => (outer.to_radians().cos(), -3.0-inner.to_radians().cos()),
+        (false, None) => (l.spot.clamp(0.0,1.0), -1.0),
+    };
+    // Area emitters are mode < -4.5 and told apart by the colour's w:
+    // below 3.5 a world rectangle (w = its tangent's angle about the
+    // normal), 4 a tube, above 4.5 a rectangle (w = 8 + the angle).
+    // A rectangle's direction is its normal times the half width and
+    // mode = -5 - half height; a tube's is its axis times the half
+    // length and mode = -5 - radius (see cluster_area, cluster_emitter).
+    let (angular, mode, dir) = match l.area {
+        Some(AreaEmitter::LegacyRect(a)) => (a.angle_about(dir), -5.0 - a.half_height, dir * a.half_width),
+        Some(AreaEmitter::Rect(a)) => (8.0 + a.angle_about(dir), -5.0 - a.half_height, dir * a.half_width),
+        Some(AreaEmitter::Tube { axis, half_length, radius }) => (4.0, -5.0 - radius, axis.normalize() * half_length),
+        None => (angular, mode, dir),
+    };
+    [
+        l.pos.x,
+        l.pos.y,
+        l.pos.z,
+        l.radius,
+        l.color.x.max(0.0),
+        l.color.y.max(0.0),
+        l.color.z.max(0.0),
+        angular,
+        dir.x,
+        dir.y,
+        dir.z,
+        mode,
+    ]
+}
+
 /// Per-view data. Reuses all list storage; no allocations per object or cluster.
 pub(crate) struct ClusterGrid {
     camera: Option<(Mat4f, Mat4f)>,
@@ -132,12 +189,23 @@ pub(crate) struct ClusterGrid {
     near: f32,
     far: f32,
     log_scale: f32,
+    /// The lens (projection bits) and grid `bounds` holds the view-space
+    /// cluster boxes of: they follow nothing else, so a camera that moves
+    /// under a steady lens reuses them. None while unbuilt, or holding a
+    /// world grid's boxes (those follow the lights).
+    bounds_lens: Option<([u32; 16], ClusterConfig)>,
     world_grid: bool,
     texture: Option<Texture>,
     texture_height: usize,
     light_texel: usize,
+    /// The lamps' cookie records (one texel each after their three), or
+    /// `shadow_texel` when no lamp wears a cookie.
+    cookie_texel: usize,
     shadow_texel: usize,
     wrote_shadow_rows: bool,
+    /// The buffer the next table is packed into: after an upload it holds the table the
+    /// texture held before, so each frame packs without allocating.
+    scratch: Vec<f32>,
     stats: ClusterStats,
     /// The texture holds an empty grid (no light in any cluster): a frame
     /// with no lights again has nothing new to pack or upload.
@@ -156,6 +224,9 @@ pub struct ClusteredLights {
     lights: Vec<LmLight>,
     active: Vec<bool>,
     scene: ClusterGrid,
+    /// The lights per cluster the host asked for, and the tier's ceiling on them.
+    asked_per_cluster: usize,
+    tier_per_cluster: usize,
     views: Vec<ViewGrid>,
     /// The view grid `bind` takes (None: the scene's), for one draw.
     bound: Option<usize>,
@@ -179,6 +250,11 @@ pub struct ClusteredLights {
     /// The water every lit surface below it is seen through (`uw_ctl`,
     /// `uw_rect`, `uw_color`; renderer/water.rs `water_column`).
     pub(crate) uw: [[f32; 4]; 3],
+    /// The scene's weather (`weather`, `weather_ctl`; shaders/weathering.rs).
+    pub(crate) weather: [[f32; 4]; 2],
+    /// The light cookie atlas, the sun's and the lamps' cookies and the
+    /// water's caustic tile (cookies.rs), bound with the cluster uniforms.
+    pub cookies: crate::cookies::Cookies,
 }
 
 impl Default for ClusterGrid {
@@ -195,12 +271,15 @@ impl Default for ClusterGrid {
             near: 2.0,
             far: 1000.0,
             log_scale: 1.0,
+            bounds_lens: None,
             world_grid: false,
             texture: None,
             texture_height: 0,
             light_texel: 0,
+            cookie_texel: 0,
             shadow_texel: 0,
             wrote_shadow_rows: false,
+            scratch: Vec::new(),
             stats: ClusterStats::default(),
             uploaded_empty: false,
         }
@@ -214,6 +293,8 @@ impl Default for ClusteredLights {
             lights: Vec::new(),
             active: Vec::new(),
             scene: ClusterGrid::default(),
+            asked_per_cluster: ClusterConfig::default().lights_per_cluster,
+            tier_per_cluster: MAX_CLUSTER_LIGHTS,
             views: Vec::new(),
             bound: None,
             drawing: None,
@@ -225,6 +306,8 @@ impl Default for ClusteredLights {
             fog_sun: [0.0; 4],
             fog_glow: [0.0; 4],
             uw: [[0.0; 4]; 3],
+            weather: [[0.0; 4]; 2],
+            cookies: Default::default(),
         }
     }
 }
@@ -249,14 +332,24 @@ impl ClusteredLights {
         let Some(texture) = &self.scene.texture else { return &[] };
         match texture.get_format(cx) {
             TextureFormat::VecRGBAf32 { data: Some(table), .. } => {
-                table.get(self.scene.light_texel * 4..self.scene.shadow_texel * 4).unwrap_or(&[])
+                table.get(self.scene.light_texel * 4..self.scene.cookie_texel * 4).unwrap_or(&[])
             }
             _ => &[],
         }
     }
     pub(crate) fn parent_shadows(&self,cx:&mut Cx,parent:DrawPassId){self.shadows.parent_to(cx,parent);}
     pub fn set_config(&mut self, config: ClusterConfig) {
-        self.scene.config = config.clamped();
+        let config = config.clamped();
+        self.asked_per_cluster = config.lights_per_cluster;
+        self.scene.config = ClusterConfig { lights_per_cluster: config.lights_per_cluster.min(self.tier_per_cluster), ..config };
+    }
+
+    /// The tier's ceiling on the lights one cluster lists (`TierBudget::lights_per_cluster`); a
+    /// host's own [`ClusterConfig`] may ask for fewer. A cluster over it keeps its strongest
+    /// lights (see `assign`), and the frame's budget its most visible (`filter_lights`).
+    pub fn set_tier_lights_per_cluster(&mut self, cap: usize) {
+        self.tier_per_cluster = cap.clamp(1, MAX_CLUSTER_LIGHTS);
+        self.scene.config.lights_per_cluster = self.asked_per_cluster.min(self.tier_per_cluster);
     }
     pub fn config(&self) -> ClusterConfig {
         self.scene.config
@@ -276,11 +369,12 @@ impl ClusteredLights {
         }
         self.shadows.render(cx, &self.lights, &self.active, eye, statics, movers);
         grid.stats.shadows = self.shadows.stats;
-        let Some(texture) = &grid.texture else { return };
+        if grid.texture.is_none() { return; }
         let metadata = self.shadows.metadata();
         if metadata.is_empty() && !grid.wrote_shadow_rows { return; }
         let old_height = grid.texture_height;
-        let mut data = texture.take_vec_f32(cx.cx);
+        let mut data = grid.take_data();
+        grid.copy_table(cx.cx, &mut data);
         grid.write_shadow_metadata(&mut data, metadata);
         grid.upload(cx.cx, data, old_height);
     }
@@ -318,6 +412,7 @@ impl ClusteredLights {
 
     fn build(&mut self, lights: &[LmLight], camera: Option<(Mat4f, Mat4f)>) {
         let rejected = self.filter_lights(lights, camera);
+        self.cookies.match_lights(&self.lights);
         self.scene.assign(&self.lights, camera);
         self.scene.stats.rejected_lights = rejected;
     }
@@ -330,6 +425,7 @@ impl ClusteredLights {
     ) -> ClusterStats {
         let start = Cx::monotonic_now();
         self.build(lights, view);
+        self.cookies.prepare(cx);
         self.unbind();
         if let Some(previous) = self.drawing.replace(cx.drawing_id()) {
             self.views.retain(|view| view.drawing >= previous);
@@ -344,8 +440,8 @@ impl ClusteredLights {
         }
         grid.uploaded_empty = empty;
         let old_height = grid.texture_height;
-        let mut data = grid.take_data(cx);
-        grid.pack(&mut data, &self.lights, self.shadows.metadata());
+        let mut data = grid.take_data();
+        grid.pack(&mut data, &self.lights, &self.cookies.rows, self.shadows.metadata());
         grid.upload(cx, data, old_height);
         grid.stats.build_us = ((Cx::monotonic_now() - start) * 1_000_000.0) as u64;
         grid.stats
@@ -381,9 +477,8 @@ impl ClusteredLights {
         grid.assign(&self.lights, camera);
         let old_height = grid.texture_height;
         let metadata = self.shadows.metadata();
-        let mut data = grid.take_data(cx);
-        grid.pack(&mut data, &self.lights, metadata);
-        grid.write_shadow_metadata(&mut data, metadata);
+        let mut data = grid.take_data();
+        grid.pack(&mut data, &self.lights, &self.cookies.rows, metadata);
         grid.upload(cx, data, old_height);
         grid.stats.build_us = ((Cx::monotonic_now() - start) * 1_000_000.0) as u64;
         view.drawing = drawing;
@@ -419,8 +514,40 @@ impl ClusteredLights {
         self.active(enabled) && self.shadows.active()
     }
 
-    pub fn bind(&self, cx: &Cx, vars: &mut DrawVars, enabled: bool) {
+    pub fn bind(&self, cx: &mut Cx, vars: &mut DrawVars, enabled: bool) {
+        vars.ensure_compiled(cx);
         self.bind_grid(cx, vars, enabled, self.bound_grid());
+    }
+
+    /// The frame's retained lamps, in the order the shadow records index.
+    pub(crate) fn final_lights(&self) -> &[LmLight] {
+        &self.lights
+    }
+
+    /// Whether the bound grid lists every lamp in each cluster its reach
+    /// touches out to `depth` metres from the eye: no cluster dropped one
+    /// over its budget, and the grid extends that far (a world grid spans
+    /// every lamp's reach). A reader walking the lists then misses no lamp.
+    pub(crate) fn lists_every_lamp_to(&self, depth: f32) -> bool {
+        let grid = self.bound_grid();
+        grid.stats.overflow_references == 0 && (grid.world_grid || grid.far >= depth)
+    }
+
+    /// The table, its cells and the shadow atlas without the lit lanes'
+    /// switches, for a pass that evaluates lamps its own way (volume fog).
+    /// `colour` and `depth` are type-matched stand-ins the shader never
+    /// reads while the table or the shadows are off.
+    pub(crate) fn bind_shadow_table(&self, cx: &mut Cx, vars: &mut DrawVars, enabled: bool, colour: &Texture, depth: &Texture) {
+        vars.ensure_compiled(cx);
+        let grid = self.bound_grid();
+        let table = grid.texture.as_ref().filter(|_| enabled);
+        let fallback = if crate::local_shadows::hardware_shadow_maps() { depth } else { colour };
+        self.shadows.bind(cx, vars, fallback, grid.shadow_texel);
+        grid.bind(cx, vars, table.unwrap_or(colour));
+        self.cookies.bind(cx, vars, self.fog_eye);
+        if table.is_none() || !self.shadows.has_map() {
+            vars.set_uniform(cx, live_id!(local_shadow_on), &[0.0]);
+        }
     }
 
     pub(crate) fn bind_scene(&self, cx: &Cx, vars: &mut DrawVars, enabled: bool) {
@@ -439,6 +566,9 @@ impl ClusteredLights {
         vars.set_uniform(cx, live_id!(uw_ctl), &self.uw[0]);
         vars.set_uniform(cx, live_id!(uw_rect), &self.uw[1]);
         vars.set_uniform(cx, live_id!(uw_color), &self.uw[2]);
+        vars.set_uniform(cx, live_id!(weather), &self.weather[0]);
+        vars.set_uniform(cx, live_id!(weather_ctl), &self.weather[1]);
+        self.cookies.bind(cx, vars, self.fog_eye);
         vars.set_uniform(cx, live_id!(cluster_on), &[if texture.is_some() { 1.0 } else { 0.0 }]);
         let Some(texture) = texture else { return };
         self.shadows.bind(cx, vars, texture, grid.shadow_texel);
@@ -552,8 +682,14 @@ impl ClusterGrid {
             self.near = 2.0f32.min(self.far * 0.1);
             self.log_scale = (c.slices - 1) as f32 / (self.far / self.near).log2();
             let ortho = p.v[15].abs() > 0.5;
-            // Cluster bounds only place lights: none, nothing to place.
-            for z in (0..c.slices).filter(|_| !lights.is_empty()) {
+            // Cluster bounds only place lights: none, nothing to place. They
+            // are view-space boxes of this lens: a steady one keeps them.
+            let lens = Some((p.v.map(f32::to_bits), c));
+            let rebuild = !lights.is_empty() && self.bounds_lens != lens;
+            if rebuild {
+                self.bounds_lens = lens;
+            }
+            for z in (0..c.slices).filter(|_| rebuild) {
                 let (z0, z1) = (self.slice_start(z), self.slice_start(z + 1));
                 for y in 0..c.tiles_y {
                     for x in 0..c.tiles_x {
@@ -582,6 +718,7 @@ impl ClusterGrid {
                 }
             }
         } else {
+            self.bounds_lens = None;
             box_bounds = Self::world_bounds(lights);
             let b = box_bounds;
             let s = b.max - b.min;
@@ -750,10 +887,13 @@ impl ClusterGrid {
         self.wrote_shadow_rows = !metadata.is_empty();
     }
 
-    fn pack(&mut self, data: &mut Vec<f32>, lights: &[LmLight], metadata: &[f32]) {
+    fn pack(&mut self, data: &mut Vec<f32>, lights: &[LmLight], cookies: &[[f32; 4]], metadata: &[f32]) {
         let c = self.config;
         self.light_texel = c.count() + (self.stats.references + 3) / 4;
-        self.shadow_texel = self.light_texel + lights.len() * 3;
+        self.cookie_texel = self.light_texel + lights.len() * 3;
+        // A record a lamp when any wears a cookie, none otherwise.
+        let cookies = if cookies.len() == lights.len() { cookies } else { &[] };
+        self.shadow_texel = self.cookie_texel + cookies.len();
         self.resize_table(data, metadata);
         data.fill(0.0);
         let mut offset = 0;
@@ -767,46 +907,45 @@ impl ClusterGrid {
         }
         for (i, l) in lights.iter().enumerate() {
             let at = (self.light_texel + i * 3) * 4;
-            let dir = if l.dir.length() > 1.0e-8 {
-                l.dir.normalize()
-            } else {
-                vec3f(0.0, -1.0, 0.0)
-            };
-            let (angular, mode) = match (l.spot < 0.0, l.cone) {
-                (true, None) => (0.0, -2.0),
-                (true, Some((inner, outer))) => (outer.to_radians().cos(), inner.to_radians().cos()),
-                (false, Some((inner, outer))) => (outer.to_radians().cos(), -3.0-inner.to_radians().cos()),
-                (false, None) => (l.spot.clamp(0.0,1.0), -1.0),
-            };
-            // A rectangle: the direction carries the normal scaled by the
-            // half width, mode = -5 - half height, and the colour's w the
-            // tangent's angle about the normal (see cluster_area).
-            let (angular, mode, dir) = match l.area {
-                Some(a) => (a.angle_about(dir), -5.0 - a.half_height, dir * a.half_width),
-                None => (angular, mode, dir),
-            };
-            data[at..at + 12].copy_from_slice(&[
-                l.pos.x,
-                l.pos.y,
-                l.pos.z,
-                l.radius,
-                l.color.x.max(0.0),
-                l.color.y.max(0.0),
-                l.color.z.max(0.0),
-                angular,
-                dir.x,
-                dir.y,
-                dir.z,
-                mode,
-            ]);
+            data[at..at + 12].copy_from_slice(&light_texels(l));
         }
+        for (i, record) in cookies.iter().enumerate() {
+            let at = (self.cookie_texel + i) * 4;
+            data[at..at + 4].copy_from_slice(record);
+        }
+        self.write_shadow_metadata(data, metadata);
     }
 
-    fn take_data(&self, cx: &mut Cx) -> Vec<f32> {
-        self.texture.as_ref().map(|texture| texture.take_vec_f32(cx)).unwrap_or_default()
+    fn take_data(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.scratch)
     }
 
+    /// The table the texture holds (or is about to upload), copied into `into`.
+    fn copy_table(&self, cx: &mut Cx, into: &mut Vec<f32>) {
+        into.clear();
+        let Some(texture) = &self.texture else { return };
+        let held = texture.take_vec_f32(cx);
+        into.extend_from_slice(&held);
+        texture.put_back_vec_f32(cx, held, Some(NO_TEXELS_CHANGED));
+    }
+
+    /// Replace the texture's table with `data` when it differs: a camera and lights that did not
+    /// move pack the same table, which costs no upload. A reallocated texture (a lost context)
+    /// is marked for a full upload by the platform whatever is skipped here.
     fn upload(&mut self, cx: &mut Cx, data: Vec<f32>, old_height: usize) {
+        if let Some(texture) = self.texture.as_ref().filter(|_| old_height == self.texture_height) {
+            let held = texture.take_vec_f32(cx);
+            if held.len() == data.len() && held.iter().zip(&data).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                texture.put_back_vec_f32(cx, held, Some(NO_TEXELS_CHANGED));
+                self.stats.upload_bytes = 0;
+                self.scratch = data;
+            } else {
+                self.stats.upload_bytes = data.len() * 4;
+                texture.put_back_vec_f32(cx, data, None);
+                self.scratch = held;
+            }
+            return;
+        }
         self.stats.upload_bytes = data.len() * 4;
         if self.texture.is_none() || old_height != self.texture_height {
             self.texture = Some(Texture::new_with_format(
@@ -826,7 +965,7 @@ impl ClusterGrid {
         }
     }
 
-    fn bind(&self, cx: &Cx, vars: &mut DrawVars, texture: &Texture) {
+    fn bind_table(&self, cx: &Cx, vars: &mut DrawVars, texture: &Texture) {
         if let Some(id) = vars.draw_shader_id {
             if let Some(slot) = cx.draw_shaders[id.index]
                 .mapping
@@ -837,6 +976,21 @@ impl ClusterGrid {
                 vars.set_texture(slot, texture);
             }
         }
+        vars.set_uniform(
+            cx,
+            live_id!(cluster_tex),
+            &[
+                1.0 / TEXTURE_WIDTH as f32,
+                1.0 / self.texture_height as f32,
+                self.config.count() as f32,
+                // The lamps' cookie records, 0 when none wears one.
+                if self.shadow_texel > self.cookie_texel { self.cookie_texel as f32 } else { 0.0 },
+            ],
+        );
+    }
+
+    fn bind(&self, cx: &Cx, vars: &mut DrawVars, texture: &Texture) {
+        self.bind_table(cx, vars, texture);
         for (id, r) in [
             (live_id!(cluster_x), self.rows[0]),
             (live_id!(cluster_y), self.rows[1]),
@@ -861,16 +1015,6 @@ impl ClusterGrid {
             live_id!(cluster_z),
             &[self.near, self.far, self.log_scale, self.light_texel as f32],
         );
-        vars.set_uniform(
-            cx,
-            live_id!(cluster_tex),
-            &[
-                1.0 / TEXTURE_WIDTH as f32,
-                1.0 / self.texture_height as f32,
-                c.count() as f32,
-                0.0,
-            ],
-        );
     }
 }
 
@@ -887,8 +1031,96 @@ script_mod! {
     }
     // Spread AFTER each family's existing texture declarations to preserve
     // their binding ABI. Derived materials bind their own later textures.
+    // Texel addressing of the cluster table; the reader declares
+    // `cluster_data` among its own textures.
+    mod.draw.ClusterTable = {
+        cluster_tex: uniform(vec4(0.00390625,1.0,0.0,0.0))
+        cluster_fetch: fn(at: float) -> vec4 {
+            let row = floor(at * self.cluster_tex.x)
+            let col = at - row / self.cluster_tex.x
+            return self.cluster_data.sample_nearest(vec2((col+0.5)*self.cluster_tex.x,(row+0.5)*self.cluster_tex.y))
+        }
+    }
+    // The grid's cells and the lamp decode, for every reader of the table
+    // (the lit lanes, the fog march); the reader also spreads ClusterTable.
+    mod.draw.ClusterCells = {
+        cluster_x: uniform(vec4(1.0,0.0,0.0,0.0))
+        cluster_y: uniform(vec4(0.0,1.0,0.0,0.0))
+        cluster_w: uniform(vec4(0.0,0.0,0.0,1.0))
+        cluster_d: uniform(vec4(0.0,0.0,-1.0,0.0))
+        cluster_grid: uniform(vec4(16.0,9.0,24.0,1.0))
+        cluster_z: uniform(vec4(2.0,1000.0,1.0,0.0))
+        // The header (index list offset, light count) of the cluster
+        // holding `wp`; zero outside the grid.
+        cluster_header: fn(wp: vec3) -> vec4 {
+            let p=vec4(wp.x,wp.y,wp.z,1.0)
+            let w=dot(self.cluster_w,p)
+            if w <= 0.0 { return vec4(0.0,0.0,0.0,0.0) }
+            let u=dot(self.cluster_x,p)/w*0.5+0.5
+            let v=dot(self.cluster_y,p)/w*0.5+0.5
+            let depth=dot(self.cluster_d,p)
+            if u<0.0 || u>1.0 || v<0.0 || v>1.0 || depth<0.0 { return vec4(0.0,0.0,0.0,0.0) }
+            var z=0.0
+            if self.cluster_grid.w>1.5 {
+                if depth>1.0 { return vec4(0.0,0.0,0.0,0.0) }
+                z=floor(depth*self.cluster_grid.z)
+            } else {
+                if depth>self.cluster_z.y { return vec4(0.0,0.0,0.0,0.0) }
+                if depth>=self.cluster_z.x { z=1.0+floor(log2(depth/self.cluster_z.x)*self.cluster_z.z) }
+            }
+            let x=min(floor(u*self.cluster_grid.x),self.cluster_grid.x-1.0)
+            let y=min(floor(v*self.cluster_grid.y),self.cluster_grid.y-1.0)
+            z=clamp(z,0.0,self.cluster_grid.z-1.0)
+            return self.cluster_fetch(x+self.cluster_grid.x*(y+self.cluster_grid.y*z))
+        }
+        // A point or spot lamp's attenuation times its cone at `distance`,
+        // `light` the unit vector toward it (the modes ClusterGrid::pack writes).
+        cluster_falloff: fn(pos: vec4, color: vec4, direction: vec4, distance: float, light: vec3) -> float {
+            var attenuation=pow(max(1.0-distance/pos.w,0.0),2.0)
+            var cone=1.0
+            if direction.w>=0.0 || (direction.w < -1.5 && direction.w > -2.5) {
+                let ratio=distance/pos.w
+                let cutoff=max(1.0-ratio*ratio*ratio*ratio,0.0)
+                attenuation=cutoff*cutoff/max(distance*distance,0.0001)
+            }
+            if direction.w>=0.0 || direction.w < -2.5 {
+                var inner=direction.w
+                if direction.w < -2.5 { inner=(0.0-3.0)-direction.w }
+                let cosine=dot(direction.xyz,light*(-1.0))
+                let angular=clamp((cosine-color.w)/max(inner-color.w,0.00001),0.0,1.0)
+                cone=angular*angular
+            } else if direction.w > -1.5 && color.w>0.001 {
+                let cosine=max(dot(direction.xyz,light*(-1.0)),0.0)
+                cone=mix(1.0,cosine*cosine,color.w)
+            }
+            return attenuation*cone
+        }
+        // A rectangle's or tube's irradiance proxy from its centre (no
+        // rectangle roll, no closest point) for readers without a surface:
+        // the emitters' area / (d^2 + area) and range window. Only for
+        // `direction.w < -4.5 && color.w > 3.5`; a world rectangle keeps
+        // cluster_falloff.
+        cluster_emitter_proxy: fn(pos: vec4, color: vec4, direction: vec4, distance: float, light: vec3) -> float {
+            let size=(0.0-5.0)-direction.w
+            let half=length(direction.xyz)
+            let axis=direction.xyz/max(half,0.000001)
+            var area=4.0*half*size
+            var facing=1.0
+            if color.w<4.5 {
+                let axial=dot(axis,light)
+                area=4.0*half*size*sqrt(max(1.0-axial*axial,0.0))+3.14159265*size*size
+            } else {
+                facing=max(0.0-dot(axis,light),0.0)
+            }
+            let ratio=distance/pos.w
+            let window=max(1.0-ratio*ratio*ratio*ratio,0.0)
+            return facing*area/(distance*distance+area)*window*window
+        }
+    }
     mod.draw.ClusteredLighting = {
         cluster_data: texture_2d(float),
+        ..mod.draw.ClusterTable,
+        ..mod.draw.ClusterCells,
         ..mod.draw.LocalShadowSampling,
         ..mod.draw.KeyLobe
         cluster_on: uniform(0.0)
@@ -940,7 +1172,9 @@ script_mod! {
                     col = mix(c * 0.6, self.uw_color.xyz, (1.0 - t) * w)
                 }
             }
-            let f = self.scene_fog(legacy, wp, density)
+            return self.air_fogged(col, self.scene_fog(legacy, wp, density), wp)
+        }
+        air_fogged: fn(col: vec3, f: float, wp: vec3) -> vec3 {
             if self.fog_sun.w <= 0.0 || self.lin_ctl.x < 0.5 { return mix(col, self.fog_color, f) }
             // Aerial perspective, at the cost of a few ALU per pixel: the
             // same optical depth, but short wavelengths scatter more, so a
@@ -987,25 +1221,21 @@ script_mod! {
             let layer = exp(min(max(a, a - dy), 30.0)) * slope
             return 1.0 - exp(0.0 - length(d) * density * layer)
         }
-        cluster_x: uniform(vec4(1.0,0.0,0.0,0.0))
-        cluster_y: uniform(vec4(0.0,1.0,0.0,0.0))
-        cluster_w: uniform(vec4(0.0,0.0,0.0,1.0))
-        cluster_d: uniform(vec4(0.0,0.0,-1.0,0.0))
-        cluster_grid: uniform(vec4(16.0,9.0,24.0,1.0))
-        cluster_z: uniform(vec4(2.0,1000.0,1.0,0.0))
-        cluster_tex: uniform(vec4(0.00390625,1.0,0.0,0.0))
-
-        cluster_fetch: fn(at: float) -> vec4 {
-            let row = floor(at * self.cluster_tex.x)
-            let col = at - row / self.cluster_tex.x
-            return self.cluster_data.sample_nearest(vec2((col+0.5)*self.cluster_tex.x,(row+0.5)*self.cluster_tex.y))
-        }
         // One light's contribution at `wp` (index into the light texels).
         // `view`, `f0` and `dalb` (the diffuse albedo over pi) and `pa`
         // (ndv, the geometry term's k, the view half of that term, the HDR
         // lobe scale) depend on the pixel only: cluster_lights computes them
         // once, not once per light.
-        cluster_light: fn(index: float, wp: vec3, n: vec3, view: vec3, f0: vec3, dalb: vec3, a2: float, pa: vec4, pbr: float) -> vec3 {
+        // `front` scales the diffuse a lit side keeps and `back` is what a
+        // sheet lets through from the far side, per unit radiance
+        // (see sheet_response).
+        // What a lamp's gobo, the sun's cookie and the water let through,
+        // and the sun the water throws up: none here. A lane that binds the
+        // cookie atlas installs SceneCookies' (cookies.rs) over these.
+        cluster_cookie: fn(index: float, wp: vec3, pos: vec4, color: vec4, direction: vec4) -> vec3 { return vec3(1.0, 1.0, 1.0) }
+        sun_cookie: fn(wp: vec3, n: vec3) -> vec3 { return vec3(1.0, 1.0, 1.0) }
+        caustic_lift: fn(wp: vec3, n: vec3) -> vec3 { return vec3(0.0, 0.0, 0.0) }
+        cluster_light: fn(index: float, wp: vec3, n: vec3, view: vec3, f0: vec3, dalb: vec3, a2: float, pa: vec4, pbr: float, front: float, back: vec3) -> vec3 {
             let pos=self.cluster_fetch(self.cluster_z.w+index*3.0)
             let delta=pos.xyz-wp
             let distance=length(delta)
@@ -1016,32 +1246,24 @@ script_mod! {
                 let light=delta/max(distance,0.0001)
                 let direction=self.cluster_fetch(self.cluster_z.w+index*3.0+2.0)
                 if direction.w < -4.5 {
-                    return self.cluster_area(pos,color,direction,wp,n,view,f0,dalb,a2,pa,pbr)
+                    // An opaque surface under a world rectangle keeps that
+                    // light's own evaluator.
+                    if color.w<3.5 && front>0.999999 && max(back.x,max(back.y,back.z))<=0.0 {
+                        return self.cluster_area(pos,color,direction,wp,n,view,f0,dalb,a2,pa,pbr)
+                    }
+                    return self.cluster_emitter(index,pos,color,direction,wp,n,view,f0,dalb,a2,pa,pbr,front,back)
                 }
-                var attenuation=pow(max(1.0-distance/pos.w,0.0),2.0)
-                var cone=1.0
-                if direction.w>=0.0 || (direction.w < -1.5 && direction.w > -2.5) {
-                    let ratio=distance/pos.w
-                    let cutoff=max(1.0-ratio*ratio*ratio*ratio,0.0)
-                    attenuation=cutoff*cutoff/max(distance*distance,0.0001)
-                }
-                if direction.w>=0.0 || direction.w < -2.5 {
-                    var inner=direction.w
-                    if direction.w < -2.5 { inner=-3.0-direction.w }
-                    let cosine=dot(direction.xyz,light*(-1.0))
-                    let angular=clamp((cosine-color.w)/max(inner-color.w,0.00001),0.0,1.0)
-                    cone=angular*angular
-                } else if direction.w > -1.5 && color.w>0.001 {
-                    let cosine=max(dot(direction.xyz,light*(-1.0)),0.0)
-                    cone=mix(1.0,cosine*cosine,color.w)
-                }
-                let ndl=max(dot(n,light),0.0)
-                // Every term below carries ndl and attenuation*cone: a
-                // light behind the surface or outside its cone adds
+                let falloff=self.cluster_falloff(pos,color,direction,distance,light)
+                let x=dot(n,light)
+                let ndl=max(x,0.0)
+                let through=x<0.0 && max(back.x,max(back.y,back.z))>0.0
+                // Every term below carries ndl and the falloff: a light
+                // behind an opaque surface or outside its cone adds
                 // exactly zero, so it skips the BRDF and, above all, the
                 // shadow lookup.
-                if ndl>0.0 && attenuation*cone>0.0 {
-                var response=vec3(ndl,ndl,ndl)
+                if (ndl>0.0 || through) && falloff>0.0 {
+                var bias_n=n
+                var response=vec3(ndl,ndl,ndl)*front
                 if pbr>0.5 {
                     let halfdir=normalize(light+view)
                     let ndh=max(dot(n,halfdir),0.0)
@@ -1052,14 +1274,24 @@ script_mod! {
                     let k=pa.y
                     let geometry=pa.z*(ndl/max(ndl*(1.0-k)+k,0.0001))
                     let spec=f*(distribution*geometry/max(4.0*pa.x*ndl,0.0001))
-                    let diffuse=(vec3(1.0,1.0,1.0)-f)*dalb
+                    let diffuse=(vec3(1.0,1.0,1.0)-f)*dalb*front
                     // Light colours are irradiance/pi units; the HDR
                     // lane restores the pi the 1/pi BRDF divides out.
                     response=(diffuse+spec)*(ndl*pa.w)
                 }
+                if through {
+                    // The far side: Fresnel at the light folded into the
+                    // near hemisphere, no specular.
+                    let half_sum=light-n*(2.0*x)+view
+                    let halfdir=half_sum/max(length(half_sum),0.0001)
+                    let vdh=clamp(dot(view,halfdir),0.0,1.0)
+                    let f=f0+(vec3(1.0,1.0,1.0)-f0)*pow(1.0-vdh,5.0)
+                    response=(vec3(1.0,1.0,1.0)-f)*back*((0.0-x)*pa.w)
+                    bias_n=vec3(0.0,0.0,0.0)-n
+                }
                 // The material's `light` hook (render-material); the stock
                 // body is radiance * response, this very product.
-                return self.mat_light(color.xyz*(attenuation*cone*self.local_shadow_visibility(index,wp,n,pos.xyz,pos.w)),light,n,view,response)
+                return self.mat_light(color.xyz*self.cluster_cookie(index,wp,pos,color,direction)*(falloff*self.local_shadow_visibility(index,wp,bias_n,pos.xyz,pos.w)),light,n,view,response)
                 }
             }
             return vec3(0.0,0.0,0.0)
@@ -1121,6 +1353,113 @@ script_mod! {
             }
             return self.mat_light(color.xyz*irr,light,n,view,response)
         }
+        // The positive part of a cosine that varies linearly across a
+        // projected half span `w` around `x`.
+        horizon: fn(x: f32, w: f32) -> f32 {
+            if w<0.00001 { return max(x,0.0) }
+            if x>=w { return x }
+            if x<=0.0-w { return 0.0 }
+            return (x+w)*(x+w)/(4.0*w)
+        }
+        // Rectangles and tubes: irradiance from the point of the emitter
+        // nearest the surface over its whole projected area, the diffuse
+        // integrated across the horizon, the specular from the point nearest
+        // the reflected ray (both finite approximations), one shadow lookup
+        // toward the centre. A tube (colour w = 4) is a capsule with its half
+        // length along `direction` and its radius in the mode.
+        cluster_emitter: fn(index: float, pos: vec4, color: vec4, direction: vec4, wp: vec3, n: vec3, view: vec3, f0: vec3, dalb: vec3, a2: float, pa: vec4, pbr: float, front: float, back: vec3) -> vec3 {
+            let h=length(direction.xyz)
+            let s=(0.0-5.0)-direction.w
+            let u=direction.xyz/max(h,0.000001)
+            let d=pos.xyz-wp
+            let r=n*(2.0*dot(n,view))-view
+            var q=d
+            var sp=d
+            var span=0.0
+            var area=4.0*h*s
+            var facing=1.0
+            if color.w>3.5 && color.w<4.5 {
+                let c=dot(r,u)
+                let e=dot(u,d)
+                var t=clamp(0.0-e,0.0-h,h)
+                q=d+u*t
+                let denom=1.0-c*c
+                if denom>0.00001 {
+                    let trial=clamp((c*dot(r,d)-e)/denom,0.0-h,h)
+                    if dot(r,d+u*trial)>0.0 { t=trial }
+                }
+                let centre=d+u*t
+                let shift=r*max(dot(r,centre),0.0)-centre
+                sp=centre+shift*min(s/max(length(shift),0.000001),1.0)
+                let axial=dot(u,q)/max(length(q),0.0001)
+                area=4.0*h*s*sqrt(max(1.0-axial*axial,0.0))+3.14159265*s*s
+                span=h*abs(dot(n,u))+s
+            } else {
+                // Behind the emitting side: no light.
+                if dot(u,d)>=0.0 { return vec3(0.0,0.0,0.0) }
+                var helper=vec3(1.0,0.0,0.0)
+                if abs(u.y)<0.9 { helper=vec3(0.0,1.0,0.0) }
+                let b0=normalize(cross(helper,u))
+                var angle=color.w
+                if angle>4.5 { angle=angle-8.0 }
+                let t=b0*cos(angle)+cross(u,b0)*sin(angle)
+                let b=cross(u,t)
+                q=d-t*clamp(dot(d,t),0.0-h,h)-b*clamp(dot(d,b),0.0-s,s)
+                sp=q
+                if dot(r,u)<(0.0-0.0001) {
+                    let hit=r*(dot(d,u)/dot(r,u))-d
+                    sp=d+t*clamp(dot(hit,t),0.0-h,h)+b*clamp(dot(hit,b),0.0-s,s)
+                }
+                facing=max((0.0-dot(u,q))/max(length(q),0.0001),0.0)
+                span=h*abs(dot(n,t))+s*abs(dot(n,b))
+            }
+            let dist=max(length(q),0.0001)
+            let light=q/dist
+            let x=dot(n,light)
+            let width=min(span/max(length(d),0.0001),1.0)
+            var nd=self.horizon(x,width)
+            var nb=self.horizon(0.0-x,width)
+            var ratio=length(d)/pos.w
+            let back_peak=max(back.x,max(back.y,back.z))
+            if color.w<3.5 {
+                ratio=dist/pos.w
+                nd=max(x,0.0)
+                nb=max(0.0-x,0.0)
+            }
+            let window=max(1.0-ratio*ratio*ratio*ratio,0.0)
+            let irr=facing*area/(dist*dist+area)*window*window
+            if irr<=0.0 { return vec3(0.0,0.0,0.0) }
+            let sd=max(length(sp),0.0001)
+            let sl=sp/sd
+            let nl=max(dot(n,sl),0.0)
+            if nd<=0.0 && nb*back_peak<=0.0 && (pbr<=0.5 || nl<=0.0) { return vec3(0.0,0.0,0.0) }
+            var response=vec3(nd,nd,nd)*front
+            if pbr>0.5 {
+                let half_sum=sl+view
+                let hv=half_sum/max(length(half_sum),0.0001)
+                let nh=clamp(dot(n,hv),0.0,1.0)
+                let vh=clamp(dot(view,hv),0.0,1.0)
+                let alpha=sqrt(a2)
+                let norm=alpha/max(min(alpha+max(h,s)/(2.0*sd),1.0),0.0001)
+                let den=nh*nh*(a2-1.0)+1.0
+                let dist_ggx=a2/max(3.14159265*den*den,0.000001)
+                let geom=pa.z*nl/max(nl*(1.0-pa.y)+pa.y,0.0001)
+                let f=f0+(vec3(1.0,1.0,1.0)-f0)*pow(1.0-vh,5.0)
+                let spec=f*(dist_ggx*geom*norm*norm*nl/max(4.0*pa.x*nl,0.0001))
+                let diffuse=(vec3(1.0,1.0,1.0)-f)*(dalb*(front*nd)+back*nb)
+                response=(diffuse+spec)*pa.w
+            }
+            var bias_n=n
+            if dot(n,d)<0.0 { bias_n=vec3(0.0,0.0,0.0)-n }
+            let vis=self.local_shadow_visibility(index,wp,bias_n,pos.xyz,pos.w)
+            return self.mat_light(color.xyz*(irr*vis),light,n,view,response)
+        }
+        // The sheet this pixel is: rgb what it transmits, w the share of its
+        // diffuse light that leaves by the far side. Lanes without one: zero.
+        sheet_response: fn() -> vec4 { return vec4(0.0,0.0,0.0,0.0) }
+        // The share of this pixel's nonmetal light that shows what is behind
+        // it (realtime glass): the diffuse lobe loses it.
+        glass_share: fn() -> f32 { return 0.0 }
         // One light's contribution: the material `light` hook's stock body.
         // `radiance` arrives with falloff, cone and shadow applied; `brdf`
         // is the lane's response per unit radiance (N.L included).
@@ -1129,25 +1468,7 @@ script_mod! {
         }
         cluster_lights_f0: fn(wp: vec3, normal: vec3, eye: vec3, albedo: vec3, roughness: float, metallic: float, pbr: float, f0: vec3) -> vec3 {
             if self.cluster_on < 0.5 { return vec3(0.0,0.0,0.0) }
-            let p=vec4(wp.x,wp.y,wp.z,1.0)
-            let w=dot(self.cluster_w,p)
-            if w <= 0.0 { return vec3(0.0,0.0,0.0) }
-            let u=dot(self.cluster_x,p)/w*0.5+0.5
-            let v=dot(self.cluster_y,p)/w*0.5+0.5
-            let depth=dot(self.cluster_d,p)
-            if u<0.0 || u>1.0 || v<0.0 || v>1.0 || depth<0.0 { return vec3(0.0,0.0,0.0) }
-            var z=0.0
-            if self.cluster_grid.w>1.5 {
-                if depth>1.0 { return vec3(0.0,0.0,0.0) }
-                z=floor(depth*self.cluster_grid.z)
-            } else {
-                if depth>self.cluster_z.y { return vec3(0.0,0.0,0.0) }
-                if depth>=self.cluster_z.x { z=1.0+floor(log2(depth/self.cluster_z.x)*self.cluster_z.z) }
-            }
-            let x=min(floor(u*self.cluster_grid.x),self.cluster_grid.x-1.0)
-            let y=min(floor(v*self.cluster_grid.y),self.cluster_grid.y-1.0)
-            z=clamp(z,0.0,self.cluster_grid.z-1.0)
-            let header=self.cluster_fetch(x+self.cluster_grid.x*(y+self.cluster_grid.y*z))
+            let header=self.cluster_header(wp)
             // Most pixels sit in clusters no light reaches.
             if header.y < 0.5 { return vec3(0.0,0.0,0.0) }
             let n=normalize(normal)
@@ -1160,6 +1481,10 @@ script_mod! {
             let k=(rough+1.0)*(rough+1.0)*0.125
             let pa=vec4(ndv,k,ndv/max(ndv*(1.0-k)+k,0.0001),mix(1.0,3.14159265,self.lin_ctl.x))
             let dalb=albedo*((1.0-metal)/3.14159265)
+            let sheet=self.sheet_response()
+            let glass=self.glass_share()
+            let front=(1.0-glass)*(1.0-sheet.w)
+            let back=sheet.xyz*((1.0-metal)*(1.0-glass)*sheet.w/3.14159265)
             var total=vec3(0.0,0.0,0.0)
             var i=0.0
             // Four light indices per texel: fetched once per four lights.
@@ -1174,7 +1499,7 @@ script_mod! {
                 if lane>0.5 { index=packed.y }
                 if lane>1.5 { index=packed.z }
                 if lane>2.5 { index=packed.w }
-                total=total+self.cluster_light(index,wp,n,view,f0,dalb,a2,pa,pbr)
+                total=total+self.cluster_light(index,wp,n,view,f0,dalb,a2,pa,pbr,front,back)
                 i=i+1.0
             }
             return total
@@ -1232,6 +1557,42 @@ mod tests {
         assert_eq!(c.stats().overflow_references, 0);
     }
     #[test]
+    fn a_steady_lens_keeps_its_boxes_and_lists_what_a_fresh_grid_lists() {
+        let lights = [
+            light(vec3f(0.0, 0.0, -6.0), 3.0),
+            light(vec3f(5.0, 1.0, -20.0), 6.0),
+            light(vec3f(-8.0, -2.0, -45.0), 12.0),
+            light(vec3f(30.0, 0.0, 10.0), 4.0),
+        ];
+        let lens = Mat4f::perspective(70.0, 1.5, 0.1, 200.0);
+        let wide = Mat4f::perspective(95.0, 1.5, 0.1, 200.0);
+        let moved = Mat4f::look_at(vec3f(4.0, 1.0, 3.0), vec3f(10.0, 0.5, -30.0), vec3f(0.0, 1.0, 0.0));
+        let lists = |g: &ClusterGrid| -> Vec<Vec<usize>> {
+            (0..g.config.count()).map(|i| {
+                let start = i * g.config.lights_per_cluster;
+                g.indices[start..start + g.counts[i]].to_vec()
+            }).collect()
+        };
+        let mut warm = ClusterGrid::default();
+        warm.assign(&lights, Some((Mat4f::identity(), lens)));
+        assert!(warm.bounds_lens.is_some());
+        for (view, projection) in [(moved, lens), (moved, wide), (Mat4f::identity(), lens)] {
+            warm.assign(&lights, Some((view, projection)));
+            let mut fresh = ClusterGrid::default();
+            fresh.assign(&lights, Some((view, projection)));
+            assert_eq!(lists(&warm), lists(&fresh));
+            assert_eq!(warm.stats.references, fresh.stats.references);
+            assert!(warm.stats.references > 0);
+        }
+        // A world grid's boxes follow its lights: the next lens builds its own.
+        warm.assign(&lights, None);
+        assert!(warm.bounds_lens.is_none());
+        warm.assign(&lights, Some((moved, lens)));
+        let mut fresh = ClusterGrid::default();
+        fresh.assign(&lights, Some((moved, lens)));
+        assert_eq!(lists(&warm), lists(&fresh));
+    }
+    #[test]
     fn depth_slices_separate_near_and_far_lights() {
         let mut c = ClusteredLights::default();
         c.build(
@@ -1284,6 +1645,56 @@ mod tests {
         assert!(c.stats().world_grid);
     }
     #[test]
+    fn area_emitters_pack_their_kind_in_the_colour_and_mode_lanes() {
+        use crate::lightmap::{AreaEmitter, AreaRect};
+        let rect = AreaRect { tangent: vec3f(1.0, 0.0, 0.0), half_width: 2.0, half_height: 0.5 };
+        let tube = AreaEmitter::Tube { axis: vec3f(3.0, 0.0, 0.0), half_length: 1.5, radius: 0.25 };
+        let lights: Vec<_> = [AreaEmitter::LegacyRect(rect), AreaEmitter::Rect(rect), tube]
+            .into_iter()
+            .map(|area| LmLight { area: Some(area), dir: vec3f(0.0, -1.0, 0.0), ..light(vec3f(0.0, 0.0, -8.0), 5.0) })
+            .collect();
+        let mut c = ClusteredLights::default();
+        c.build(&lights, camera());
+        let mut data = Vec::new();
+        c.scene.pack(&mut data, &c.lights, &[], &[]);
+        let row = |i: usize| -> &[f32] { &data[(c.scene.light_texel + i * 3) * 4..][..12] };
+        let angle = rect.angle_about(vec3f(0.0, -1.0, 0.0));
+        for (i, (kind, mode, extent)) in [(angle, -5.5, 2.0), (8.0 + angle, -5.5, 2.0), (4.0, -5.25, 1.5)].into_iter().enumerate() {
+            let row = row(i);
+            assert_eq!((row[7], row[11]), (kind, mode), "light {i}");
+            assert!((vec3f(row[8], row[9], row[10]).length() - extent).abs() < 1e-6, "light {i}");
+        }
+        assert!(row(0)[7] < 3.5 && row(1)[7] > 4.5, "a legacy rectangle never decodes as a tube or a new one");
+    }
+
+    #[test]
+    fn a_spot_wearing_a_cookie_packs_its_record_between_the_lights_and_the_shadows() {
+        let at = vec3f(0.0, 0.0, -8.0);
+        let spot = LmLight { dir: vec3f(0.0, 0.0, -1.0), cone: Some((10.0, 25.0)), ..light(at, 5.0) };
+        let lights = vec![spot, light(vec3f(1.0, 0.0, -8.0), 5.0)];
+        let id = crate::cookies::CookieAtlas::default().insert(&crate::cookies::CookiePattern::Bars { count: 4, width: 0.3 }).unwrap();
+        let mut c = ClusteredLights::default();
+        c.cookies.set_lamp(at, Some((id, 0.5)));
+        // A gobo on the omni's place is ignored: only a spot projects one.
+        c.cookies.add_frame_lamp(vec3f(1.0, 0.0, -8.0), id, 0.0);
+        c.build(&lights, camera());
+        let mut data = Vec::new();
+        c.scene.pack(&mut data, &c.lights, &c.cookies.rows, &[]);
+        assert_eq!(c.scene.cookie_texel, c.scene.light_texel + c.lights.len() * 3, "the records follow the light rows");
+        assert_eq!(c.scene.shadow_texel, c.scene.cookie_texel + c.lights.len(), "one record a light, then the shadow rows");
+        let record = |i: usize| -> &[f32] { &data[(c.scene.cookie_texel + i) * 4..][..4] };
+        let worn = c.lights.iter().position(|l| l.cone.is_some()).expect("the spot is kept");
+        let r = id.rect();
+        assert_eq!(record(worn), &[r[0], r[1], r[2], 0.5]);
+        assert_eq!(record(1 - worn), &[0.0; 4], "an omni wears no gobo");
+        // No lamp wearing one: no records, and the table's offset reads none.
+        c.cookies.set_lamp(at, None);
+        c.build(&lights, camera());
+        c.scene.pack(&mut data, &c.lights, &c.cookies.rows, &[]);
+        assert_eq!(c.scene.shadow_texel, c.scene.cookie_texel);
+    }
+
+    #[test]
     fn overflow_is_bounded_reported_and_prefers_stronger_lights() {
         let mut c = ClusteredLights::default();
         c.set_config(ClusterConfig {
@@ -1296,6 +1707,22 @@ mod tests {
         assert!(c.stats().overflow_references > 0);
         assert_eq!(c.stats().max_lights_in_cluster, 8);
         assert!(contains(&c.scene, vec3f(0.0, 0.0, -8.0), 19));
+    }
+    /// A reader walking the lists for its lamps (the fog march's flagged
+    /// ones) may do so only where no cluster dropped one and the grid
+    /// reaches as far as it reads.
+    #[test]
+    fn the_lists_hold_every_lamp_without_overflow_and_inside_the_grid() {
+        let mut c = ClusteredLights::default();
+        c.build(&vec![light(vec3f(0.0, 1.0, -8.0), 5.0); 20], camera());
+        assert!(c.lists_every_lamp_to(76.0) && c.lists_every_lamp_to(150.0));
+        assert!(!c.lists_every_lamp_to(400.0), "past the camera's far plane");
+        c.set_config(ClusterConfig { lights_per_cluster: 8, ..Default::default() });
+        c.build(&vec![light(vec3f(0.0, 0.0, -8.0), 5.0); 20], camera());
+        assert!(!c.lists_every_lamp_to(76.0), "an overflowing cluster dropped lamps");
+        c.set_config(ClusterConfig::default());
+        c.build(&[light(vec3f(0.0, 0.0, 8.0), 4.0)], None);
+        assert!(c.lists_every_lamp_to(1.0e6), "a world grid spans every lamp's reach");
     }
     #[test]
     fn frame_budget_keeps_the_strongest_lights_for_the_view() {
@@ -1340,7 +1767,7 @@ mod tests {
         c.shadows.prepare(&c.lights, &[true], Vec3f::default());
         c.shadows.pack_metadata();
         let mut data = Vec::new();
-        c.scene.pack(&mut data, &c.lights, c.shadows.metadata());
+        c.scene.pack(&mut data, &c.lights, &[], c.shadows.metadata());
         assert_eq!(c.scene.shadow_texel, c.scene.light_texel + c.lights.len() * 3, "shadow headers follow the light rows");
         let start = c.scene.shadow_texel * 4;
         let end = start + c.shadows.metadata().len();
@@ -1361,7 +1788,7 @@ mod tests {
             }
         }
         c.build(&[], camera());
-        c.scene.pack(&mut data, &c.lights, c.shadows.metadata());
+        c.scene.pack(&mut data, &c.lights, &[], c.shadows.metadata());
         c.shadows.prepare(&c.lights, &[], Vec3f::default());
         c.shadows.pack_metadata();
         c.scene.write_shadow_metadata(&mut data, c.shadows.metadata());
@@ -1434,6 +1861,7 @@ mod tests {
         assert_eq!(&view_bits[shadow..shadow + size],
             &scene_bits[c.scene.shadow_texel * 4..c.scene.shadow_texel * 4 + size], "the view copies the frame's shadow rows at its own offset");
         let vars = &mut material.cube.draw_vars;
+        vars.ensure_compiled(draw.cx);
         let shader = vars.draw_shader_id.expect("the cube has its lighting shader");
         let slot = draw.draw_shaders[shader.index].mapping.textures.iter()
             .position(|input| input.id == live_id!(cluster_data)).expect("the cube samples a cluster table");
@@ -1535,6 +1963,58 @@ mod tests {
             .rows
             .iter()
             .all(|r| r.x.is_finite() && r.y.is_finite() && r.z.is_finite() && r.w.is_finite()));
+    }
+
+    #[test]
+    fn the_tier_caps_the_lights_a_cluster_lists_below_the_hosts_own_ask() {
+        let mut c = ClusteredLights::default();
+        let mut lights = vec![light(vec3f(0.0, 0.0, -8.0), 5.0); 20];
+        lights[19].color = vec3f(5.0, 5.0, 5.0);
+        c.set_tier_lights_per_cluster(4);
+        assert_eq!(c.config().lights_per_cluster, 4, "the default 32 is capped");
+        c.build(&lights, camera());
+        assert_eq!(c.stats().max_lights_in_cluster, 4);
+        assert!(c.stats().overflow_references > 0);
+        assert!(contains(&c.scene, vec3f(0.0, 0.0, -8.0), 19), "the strongest light survives the cap");
+        c.set_config(ClusterConfig { lights_per_cluster: 2, ..Default::default() });
+        assert_eq!(c.config().lights_per_cluster, 2, "a host may ask for fewer");
+        c.set_config(ClusterConfig { lights_per_cluster: 32, ..Default::default() });
+        c.set_tier_lights_per_cluster(8);
+        assert_eq!(c.config().lights_per_cluster, 8);
+        c.set_tier_lights_per_cluster(MAX_CLUSTER_LIGHTS);
+        assert_eq!(c.config().lights_per_cluster, 32, "lifting the cap restores the host's ask");
+    }
+
+    #[test]
+    fn an_unchanged_table_is_not_uploaded_again() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut c = ClusteredLights::default();
+        let lights = [light(vec3f(0.0, 0.0, -8.0), 5.0), light(vec3f(3.0, 0.0, -9.0), 4.0)];
+        let pending = |c: &ClusteredLights, cx: &mut Cx| {
+            let texture = c.scene.texture.clone().expect("the table exists");
+            let pending = texture.upload_pending(cx);
+            // The platform would upload it before the next frame.
+            let TextureFormat::VecRGBAf32 { updated, .. } = texture.get_format(cx) else { unreachable!() };
+            *updated = TextureUpdated::Empty;
+            pending
+        };
+        c.update(&mut cx, &lights, camera());
+        assert!(pending(&c, &mut cx) && c.stats().upload_bytes > 0, "the first table goes up");
+        c.update(&mut cx, &lights, camera());
+        assert!(!pending(&c, &mut cx) && c.stats().upload_bytes == 0, "the same camera and lights pack the same table");
+        let mut moved = lights.clone();
+        moved[1].pos.x += 0.5;
+        c.update(&mut cx, &moved, camera());
+        assert!(pending(&c, &mut cx) && c.stats().upload_bytes > 0, "a moved light");
+        let mut view = camera().unwrap();
+        view.0.v[12] += 20.0;
+        c.update(&mut cx, &moved, Some(view));
+        assert!(pending(&c, &mut cx), "a moved camera");
+        c.update(&mut cx, &moved, Some(view));
+        assert!(!pending(&c, &mut cx), "and still again");
+        c.set_config(ClusterConfig { lights_per_cluster: 16, ..c.config() });
+        c.update(&mut cx, &moved, Some(view));
+        assert!(!pending(&c, &mut cx), "the table's texels follow what it lists, not the cap's room for more");
     }
 
 }

@@ -196,8 +196,9 @@ impl Renderer {
     }
 
     pub fn set_model_casts_shadow(&mut self, id: &str, casts: bool) {
-        if self.model_casts_shadow.insert(id.to_string(), casts) != Some(casts) {
-            self.placed_scene_signature = None;
+        if self.model_casts_shadow.insert(id.to_string(), casts) != Some(casts)
+            && self.placed_models.live().any(|(_, m)| !m.dynamic && m.model == id)
+        {
             self.models_rev = self.models_rev.wrapping_add(1);
             self.rebuild_csm_static_casters();
         }
@@ -272,11 +273,16 @@ impl Renderer {
         let target=target.into();let id=self.target_model_id(&target).map(str::to_owned).ok_or("model clip target is not resident")?;
         let model=self.static_models.iter().find(|(key,_)|key==&id).map(|(_,m)|m).ok_or("model clip target is not resident")?;
         if let Some(name)=&name{if !model.anim_parts.iter().any(|p|p.def.clip.hierarchy.as_ref().is_some_and(|h|h.has_clip(name)))&&!model.morph.as_ref().is_some_and(|m|m.source.clips.iter().any(|c|&c.name==name)){return Err(format!("model has no imported clip '{name}'"))}}
-        let key=StateTarget::from(&target);
+        let key=StateTarget::resolve(&target, &id);
         if !self.model_anim_state.clips.contains_key(&key)&&self.model_anim_state.clips.len()>=1024{return Err("model clip bindings exceed1024".into())}
         self.model_anim_state.clips.insert(key,ModelClipPlayback{name,time,looping,weight});Ok(())
     }
-    pub fn remove_model_clip(&mut self,target:impl Into<ModelTarget>){self.model_anim_state.clips.remove(&StateTarget::from(&target.into()));}
+    pub fn remove_model_clip(&mut self, target: impl Into<ModelTarget>) {
+        let target = target.into();
+        let Some(id) = self.target_model_id(&target) else { return };
+        let key = StateTarget::resolve(&target, id);
+        self.model_anim_state.clips.remove(&key);
+    }
 
     pub fn set_model_state(
         &mut self,
@@ -300,7 +306,7 @@ impl Renderer {
         else {
             return false;
         };
-        self.model_anim_state.set(target, def, state, blend_secs)
+        self.model_anim_state.set(StateTarget::resolve(&target, &model_id), def, state, blend_secs)
     }
 
     /// Advance every triggered part by `dt` seconds of wall clock. Motion is

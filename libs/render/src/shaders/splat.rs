@@ -29,14 +29,14 @@ script_mod! {
     // paint order wins, else the heaviest. Walking the layers from the last
     // down, the first that covers is the one; the dominant one needs no
     // test. Layer reads sit in branches that differ between pixels, so they
-    // take explicit gradients (sample_grad_repeat). What the pixel shows (its
+    // take explicit gradients. What the pixel shows (its
     // colour, normal and far anti-tiling read) is filtered anisotropically:
     // a ground seen at a grazing angle keeps its detail along the view.
     //
     // Bindings (the PBR lane's seventeen texture slots, retyped where the
     // lane does not read them): `tex` is the layers' albedo array (height
     // in alpha), `normal_map` their normals with relative roughness in alpha,
-    // `occlusion_map` the tile's weight map (no occlusion: occlusion_strength stays 0)
+    // `cookie_atlas` the tile's weight map (the cookies stay off: the hooks are ClusteredLighting's)
     // or a worn road part's band map (`splat_band_texel`; renderer
     // draw_items.rs SPLAT_MAP_SLOT), and the ORM slot the grass field's
     // cover raster (`grass_cover_at`). Per layer, splat_l<i> = (UV scale
@@ -54,6 +54,10 @@ script_mod! {
         ..mod.draw.DrawScenePbr,
         tex: texture_2d_array(float)
         normal_map: texture_2d_array(float)
+        // The cookie slot holds the weight map: no cookies here.
+        sun_cookie: mod.draw.ClusteredLighting.sun_cookie
+        cluster_cookie: mod.draw.ClusteredLighting.cluster_cookie
+        caustic_lift: mod.draw.ClusteredLighting.caustic_lift
         // Weight map: world x, z of texel 0; texels per metre.
         splat_map: uniform(vec4(0.0, 0.0, 1.0, 0.0))
         // Weight map: texels per row, rows per page, pages; layers.
@@ -141,6 +145,15 @@ script_mod! {
             return self.orm_map.sample_lod(u, 0.0)
         }
 
+        // The layers carry neither an occlusion map nor an emissive one: the
+        // ORM slot holds the grass's cover and the emissive slot the trampled
+        // field. The stock reads (shade_mr_surface) would take them for maps,
+        // each through a second (repeating) sampler: a texture unit apiece,
+        // past WebGL2's sixteen in a lit world, where the lane then fails to
+        // link and the ground goes missing.
+        material_occlusion_at: fn(uv: vec2) -> float { return 1.0 }
+        mesh_emission_at: fn(uv: vec2) -> vec3 { return self.emissive }
+
         // Where the grass's blades end, the meadow carries on as a carpet
         // on the ground: its cover texel at wp (density x, dryness y), in z
         // how flat it was pressed (the trampled field, faded out over its
@@ -207,9 +220,10 @@ script_mod! {
             let n = normalize(vec3(v.x, 0.0, v.z) * 0.64 + vec3(0.0, 0.9 + 1.5 * cover.z, 0.0))
             let l = normalize(self.light_dir)
             let ndl = max(dot(n, l), 0.0)
-            let vis = self.csm_vis_fast(wp, n, ndl)
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let vis = self.csm_vis_fast(wp, n, ndl) * self.screen_ao_contact(self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)))
             let occ = mix(0.35, 1.0, t)
-            let ambient = self.gi_ambient(wp, n, mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))) * occ
+            let ambient = self.gi_ambient(wp, n, mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))) * self.brdf_multi_bounce_ao(occ, albedo)
             let back = max(dot(v * (0.0 - 1.0), l), 0.0)
             let through = back * back * back * 0.45 * t
             let sheen = pow(max(dot(n, normalize(l + v)), 0.0), 24.0) * 0.16 * t
@@ -232,7 +246,7 @@ script_mod! {
             let t = clamp(a / m.x, 0.0, (m.y - 1.0) * m.z)
             let r = min(floor(t / (m.y - 1.0)), m.z - 1.0)
             let x = t - r * (m.y - 1.0)
-            return self.occlusion_map.sample_lod(vec2((x + 0.5) / m.y, (r + 0.5) / m.z), 0.0)
+            return self.cookie_atlas.sample_lod(vec2((x + 0.5) / m.y, (r + 0.5) / m.z), 0.0)
         }
 
         // A sine-free hash of a lattice point (exact for any arc a road
@@ -474,13 +488,17 @@ script_mod! {
             return self.splat_l7
         }
 
-        // A layer read: anisotropic when `af` is 1 (what the pixel shows),
-        // trilinear when 0 (the cover test, the relief trace and its shadow
-        // taps: heights that need no sharpness, where sixteen taps a read
-        // would be the real cost).
+        // Share one sampler. For cover and relief heights, use a square
+        // footprint at the coarser gradient to avoid long anisotropic taps.
         splat_read: fn(p: vec3, d1: vec2, d2: vec2, af: float) -> vec4 {
-            if af > 0.5 { return self.tex.sample_grad_aniso_repeat(p, d1, d2) }
-            return self.tex.sample_grad_repeat(p, d1, d2)
+            var dx = d1
+            var dy = d2
+            if af < 0.5 {
+                let width = max(length(d1), length(d2))
+                dx = vec2(width, 0.0)
+                dy = vec2(0.0, width)
+            }
+            return self.tex.sample_grad_aniso_repeat(p, dx, dy)
         }
 
         splat_weight: fn(l: float, wa: vec4, wb: vec4) -> float {
@@ -694,9 +712,9 @@ script_mod! {
             let g = clamp((vec2(wp.x, wp.z) - self.splat_map.xy) * self.splat_map.z, vec2(0.0, 0.0), vec2(sz.x - 1.0, sz.y - 1.0)) + vec2(0.5, 0.5)
             let rows = sz.y * sz.z
             var wa = vec4(1.0, 0.0, 0.0, 0.0)
-            if sz.w > 1.5 { wa = self.occlusion_map.sample_lod(vec2(g.x / sz.x, g.y / rows), 0.0) }
+            if sz.w > 1.5 { wa = self.cookie_atlas.sample_lod(vec2(g.x / sz.x, g.y / rows), 0.0) }
             var wb = vec4(0.0, 0.0, 0.0, 0.0)
-            if sz.z > 1.5 { wb = self.occlusion_map.sample_lod(vec2(g.x / sz.x, (g.y + sz.y) / rows), 0.0) }
+            if sz.z > 1.5 { wb = self.cookie_atlas.sample_lod(vec2(g.x / sz.x, (g.y + sz.y) / rows), 0.0) }
             // The heaviest layer: what shows where none covers.
             var dom = 0.0
             var best = wa.x
@@ -782,7 +800,7 @@ script_mod! {
             // Uniform gate: no ray construction, march or shadow taps for
             // draws without relief. Only the visible winning layer marches.
             if self.splat_relief_on > 0.5 {
-                if surface_param.x > 0.0 && dist < 20.0 {
+                if surface_param.x > 0.0 && dist < 20.0 && self.splat_relief_steps > 0.5 {
                     var grad_u = axis_u * s
                     var grad_v = axis_v * s
                     if self.triplanar == 0.0 {
@@ -823,7 +841,8 @@ script_mod! {
                             let hit_sample = self.splat_relief_sample(l, hit_wp, uv, bw, dx, dy, du1, du2, hex, 1.0)
                             tex = hit_sample.texel
                             hex_weights = hit_sample.hex_weights
-                            if dist < 8.0 {
+                            // The tier's cheap relief (4 steps or fewer) leaves its self shadow out.
+                            if dist < 8.0 && self.splat_relief_steps > 4.5 {
                                 let light = normalize(self.light_dir)
                                 let nl = dot(n, light)
                                 if nl > 0.0 {

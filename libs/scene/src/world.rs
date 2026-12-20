@@ -14,6 +14,8 @@ pub struct World {
     pub voxel: Option<Arc<VoxelView>>,
     pub water: Option<Arc<WaterView>>,
     pub water_time: f32,
+    /// Live boat wakes and splashes on Sierra water, by value (no heap).
+    pub water_pulses: WaterPulses,
     pub sky: Option<SkyConfig>,
     pub gi: Option<GiSettings>,
     pub fog_volume: VolumeFog,
@@ -22,6 +24,8 @@ pub struct World {
     pub camera: CameraState,
     pub render_rev: u64,
     pub paint_rev: u64,
+    /// Presentation changes for retained views, independent of static geometry and paint.
+    pub present_rev: u64,
     pub content_generation: u64,
     // --- generic items (KERNELS.md §3.2). Empty for a host that fills only
     // the game features above; the renderer draws nothing new from them yet.
@@ -31,6 +35,12 @@ pub struct World {
     pub materials: Vec<MaterialFrame>,
     pub items: Vec<Item>,
     pub anchors: Vec<Anchor>,
+    /// How the world is lit: dynamic, baked on change, or settled.
+    pub lighting: LightingConfig,
+    /// Interior spaces (GI anti-leak, reflection probes, acoustics).
+    pub rooms: Vec<RoomBox>,
+    /// Bumped by [`Self::mark_rooms_dirty`] whenever `rooms` changes.
+    pub rooms_rev: u64,
 }
 impl World {
     pub fn new() -> Self { Self::default() }
@@ -46,8 +56,15 @@ impl World {
         match self.entities.binary_search_by_key(&entity.id, |e| e.id) {
             Ok(_) => Err(format!("duplicate scene entity id {}", entity.id)),
             Err(index) => {
+                if entity.kind == BodyKind::Static && (!entity.hidden || entity.faces_drawn) {
+                    if entity.bake_skip {
+                        // Visible, unbaked primitives still belong to the packed slabs.
+                        self.mark_paint_dirty();
+                    } else {
+                        self.mark_render_dirty();
+                    }
+                }
                 self.entities.insert(index, entity);
-                self.mark_render_dirty();
                 Ok(())
             }
         }
@@ -91,10 +108,16 @@ impl World {
                 return Err(format!("anchors[{i}] '{}': position must be finite", a.name));
             }
         }
+        self.lighting.validate().map_err(|e| format!("lighting: {e}"))?;
+        for (i, room) in self.rooms.iter().enumerate() {
+            room.validate(i, self.rooms.len()).map_err(|e| format!("rooms[{i}] '{}': {e}", room.name))?;
+        }
         Ok(())
     }
     pub fn mark_render_dirty(&mut self) { self.render_rev = self.render_rev.wrapping_add(1); }
     pub fn mark_paint_dirty(&mut self) { self.paint_rev = self.paint_rev.wrapping_add(1); }
+    pub fn mark_present_dirty(&mut self) { self.present_rev = self.present_rev.wrapping_add(1); }
+    pub fn mark_rooms_dirty(&mut self) { self.rooms_rev = self.rooms_rev.wrapping_add(1); }
 }
 pub fn entity_index_sorted(entities: &[Entity], id: u64) -> Option<usize> {
     entities.binary_search_by_key(&id, |e| e.id).ok()
@@ -114,6 +137,21 @@ mod tests {
         w.mark_render_dirty();
         assert_eq!(w.render_rev, render.wrapping_add(1));
         assert_eq!(w.paint_rev, paint.wrapping_add(1));
+    }
+
+    #[test]
+    fn only_static_surfaces_dirty_the_bake() {
+        let mut world = World::new();
+        for (id, kind) in [BodyKind::Mover, BodyKind::Rigid, BodyKind::Kinematic].into_iter().enumerate() {
+            world.push_entity(Entity { kind, ..ent(id as u64) }).unwrap();
+        }
+        world.push_entity(Entity { hidden: true, ..ent(3) }).unwrap();
+        world.push_entity(Entity { bake_skip: true, ..ent(4) }).unwrap();
+        world.mark_present_dirty();
+        assert_eq!((world.render_rev, world.paint_rev, world.present_rev), (0, 1, 1));
+        world.push_entity(ent(5)).unwrap();
+        assert!(world.push_entity(ent(5)).is_err());
+        assert_eq!(world.render_rev, 1);
     }
 
     #[test]
@@ -157,6 +195,28 @@ mod tests {
         assert!(w.entity(5).is_none());
         assert_eq!(w.entity_mut(12).map(|e| e.id), Some(12));
         assert_eq!(entity_index_sorted(&w.entities, 9), Some(2));
+    }
+
+    #[test]
+    fn the_frame_check_covers_the_lighting_and_the_rooms() {
+        use makepad_math::vec3f;
+        let mut w = World::new();
+        w.lighting.mode = LightingMode::Settled;
+        w.rooms.push(RoomBox::new("hall", vec3f(0.0, 0.0, 0.0), vec3f(8.0, 4.0, 8.0)));
+        w.rooms.push(RoomBox::new("hut", vec3f(10.0, 0.0, 0.0), vec3f(14.0, 3.0, 4.0)));
+        w.rooms[0].portals.push(RoomPortal { to_room: Some(1), ..Default::default() });
+        let rev = w.rooms_rev;
+        w.mark_rooms_dirty();
+        assert_eq!(w.rooms_rev, rev.wrapping_add(1));
+        assert!(w.validate_frame().is_ok());
+        w.rooms[1].absorption = 1.0;
+        assert!(w.validate_frame().unwrap_err().starts_with("rooms[1] 'hut'"));
+        w.rooms[1].absorption = 0.3;
+        w.rooms[0].portals[0].to_room = Some(7);
+        assert!(w.validate_frame().unwrap_err().contains("to_room 7"));
+        w.rooms[0].portals.clear();
+        w.lighting.probe_spacing = f32::NAN;
+        assert!(w.validate_frame().unwrap_err().starts_with("lighting"));
     }
 
 }

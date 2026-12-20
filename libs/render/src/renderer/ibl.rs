@@ -34,8 +34,9 @@ use super::*;
 
 use crate::env_map::prepare::{prepare_ibl_until, KeyRemoval, PrepareSizes, PreparedIbl, ATLAS_WIDTH, DOME_MAX_WIDTH, LIGHTING_MAX_WIDTH};
 use makepad_draw::makepad_platform::thread::{checkpoint, CancellationToken, Class, SubmitError, TaskHandle};
-use makepad_render_material::ibl::{EnvMap, EnvPreset};
-use makepad_scene::{Background, EnvSun, Environment, IblSource, KeyReflection, TextureRef};
+use crate::reflection_probes::FillKey;
+use makepad_render_material::ibl::{prefilter_octahedral_probe, EnvMap, EnvPreset, IblTexture, OctProbe};
+use makepad_scene::{Background, EnvSun, Environment, IblSource, KeyReflection, RoomBox, TextureRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -106,7 +107,8 @@ script_mod! {
         vertex: fn() {
             let p = self.geom.pos * 2.0 - vec2(1.0, 1.0)
             self.v_ndc = p
-            self.vertex_pos = vec4(p.x, p.y, 0.9999, 1.0)
+            // On the far plane (depth 1, the cleared value): it fills what nothing nearer covers.
+            self.vertex_pos = vec4(p.x, p.y, 1.0, 1.0)
         }
         pixel: fn() {
             // The view ray through this pixel, in world space.
@@ -264,6 +266,36 @@ struct JobStanding {
     current: bool,
     /// It prepared the map registered now (not an earlier bake).
     registered: bool,
+}
+
+/// The background job that prefilters the bound environment into the local
+/// reflection probes' content, and the key whose job failed (not retried
+/// every frame).
+#[derive(Default)]
+pub(super) struct ProbeFill {
+    job: Option<(TaskHandle<Arc<OctProbe>>, FillKey)>,
+    failed: Option<FillKey>,
+}
+
+/// Hammersley draws per rough texel of a probe: the background job's, and the
+/// closed pool's synchronous one (small, as `SYNC_SIZES`).
+const PROBE_FILL_SAMPLES: u32 = 64;
+const SYNC_PROBE_FILL_SAMPLES: u32 = 16;
+
+/// The environment as local probes hold it: the map turned by the lane's
+/// rotation (`mat_ibl_dir`) and at its intensity, prefiltered over the
+/// octahedron. Black for a procedural index that names no look.
+fn prefilter_environment_probe(map: Option<Arc<EnvMap>>, procedural: Option<u32>, intensity: f32, rotation_deg: f32, samples: u32) -> Arc<OctProbe> {
+    let map = map.or_else(|| procedural.and_then(procedural_env_map).map(Arc::new));
+    let (s, c) = rotation_deg.to_radians().sin_cos();
+    let radiance = move |d: [f32; 3]| match &map {
+        Some(map) => {
+            let v = map.sample([d[0] * c - d[2] * s, d[1], d[0] * s + d[2] * c]);
+            [v[0] * intensity, v[1] * intensity, v[2] * intensity]
+        }
+        None => [0.0; 3],
+    };
+    Arc::new(prefilter_octahedral_probe(&radiance, samples))
 }
 
 #[derive(Default)]
@@ -631,6 +663,16 @@ impl Renderer {
         }
     }
 
+    /// The full-resolution HDR map behind the bound environment, once the
+    /// world's wanted preparation is the bound one. None for a procedural
+    /// source, no environment, or a preparation still on its way. Compare by
+    /// `Arc` identity: a re-bake reuses the texture handle.
+    pub fn bound_environment_map(&self) -> Option<Arc<EnvMap>> {
+        if self.environment_pending() { return None; }
+        let IblSource::Hdri(texture) = self.ibl.bound?.0.source else { return None };
+        self.ibl.maps.get(&texture).map(|registered| registered.map.clone())
+    }
+
     /// The IBL lane texture for this frame, when the environment asks for one.
     pub fn ibl_texture(&self) -> Option<&Texture> {
         self.ibl.texture.as_ref()
@@ -840,6 +882,7 @@ impl Renderer {
         s.key_levels = None;
         s.key_tint = [0.0; 4];
         s.daylight_sun = None;
+        self.reflection_probes.texture_replaced();
     }
 
     /// Submit the Heavy job for `wanted` (only called with no job in
@@ -977,6 +1020,7 @@ impl Renderer {
         s.key_levels = (p.key_levels > 0).then_some((p.key_levels, p.levels));
         s.key_tint = if p.key_levels > 0 { p.key_tint } else { [0.0; 4] };
         s.daylight_sun = r.key.daylight_sun;
+        self.reflection_probes.texture_replaced();
     }
 
     /// Rewrite meta texel 9's intensity and rotation in the resident lane
@@ -992,6 +1036,115 @@ impl Renderer {
             data[at + 3] = rotation_deg.to_radians();
         }
         texture.put_back_vec_f32(cx, data, Some(RectUsize::new(PointUsize::new(9, 0), SizeUsize::new(1, 1))));
+    }
+
+    /// Turn the local reflection probes on or off: each room then gets a
+    /// box-projected probe. The probes hold the bound environment until a
+    /// capture of their own room replaces it (`ReflectionProbes::set_probe`),
+    /// so a host opts in. Off, no job runs, no upload happens and every lane
+    /// reads none (`ibl_active_probes` -1).
+    pub fn set_reflection_probes_enabled(&mut self, on: bool) {
+        self.reflection_probes.set_enabled(on);
+        if !on {
+            if let Some((handle, _)) = self.reflection_fill.job.take() {
+                handle.cancel();
+            }
+        }
+    }
+
+    /// Probes captured over probes placed, `None` while the probes are off or
+    /// the world has no rooms.
+    pub fn reflection_probes_progress(&self) -> Option<f32> {
+        self.reflection_probes.progress()
+    }
+
+    /// Once per scene draw, after the environment resolved: place the rooms'
+    /// probes, fill them from the bound environment in the background, pack
+    /// what is filled into the lane texture and choose the probes this eye
+    /// reads. Nothing happens while the probes are off and none are packed.
+    pub(super) fn update_reflection_probes(&mut self, cx: &mut Cx, rooms: &[RoomBox], rooms_rev: u64, eye: Vec3f) {
+        if self.ibl.mirror {
+            return;
+        }
+        self.reflection_probes.sync_placement(rooms, rooms_rev, eye);
+        self.adopt_probe_fill();
+        self.submit_probe_fill(cx);
+        self.pack_reflection_probes(cx);
+        self.reflection_probes.update_active(eye);
+    }
+
+    /// What the probes would be filled from now: the bound preparation's
+    /// source, at the intensity and rotation its meta row holds. `None`
+    /// while nothing is bound or its map is still preparing.
+    fn probe_fill_request(&self) -> Option<(FillKey, Option<Arc<EnvMap>>, Option<u32>, f32, f32)> {
+        let (prepared, generation) = self.ibl.bound?;
+        let (source, intensity, rotation) = self.ibl.key?;
+        let key = FillKey { source, intensity, rotation, generation };
+        let (map, procedural) = match prepared.source {
+            IblSource::Hdri(_) => (Some(self.bound_environment_map()?), None),
+            IblSource::Procedural(i) => (None, Some(i)),
+        };
+        Some((key, map, procedural, f32::from_bits(intensity), f32::from_bits(rotation)))
+    }
+
+    fn adopt_probe_fill(&mut self) {
+        let Some((handle, _)) = self.reflection_fill.job.as_mut() else { return };
+        let Some(result) = handle.try_take() else { return };
+        let Some((_, key)) = self.reflection_fill.job.take() else { return };
+        match result {
+            Ok(probe) if self.reflection_probes.enabled() => self.reflection_probes.set_fill(key, probe),
+            Ok(_) => {}
+            Err(e) => {
+                log!("reflection probes: filling from the environment failed: {e:?}");
+                self.reflection_fill.failed = Some(key);
+            }
+        }
+    }
+
+    fn submit_probe_fill(&mut self, cx: &mut Cx) {
+        if self.reflection_fill.job.is_some() {
+            return;
+        }
+        let Some((key, map, procedural, intensity, rotation_deg)) = self.probe_fill_request() else { return };
+        if !self.reflection_probes.wants_fill(key) || self.reflection_fill.failed == Some(key) {
+            return;
+        }
+        let (work_map, work_procedural) = (map.clone(), procedural);
+        let submitted = cx.task_pool().submit(Class::Background, move || {
+            prefilter_environment_probe(work_map, work_procedural, intensity, rotation_deg, PROBE_FILL_SAMPLES)
+        });
+        match submitted {
+            Ok(handle) => self.reflection_fill.job = Some((handle, key)),
+            Err(SubmitError::Closed) => {
+                let probe = prefilter_environment_probe(map, procedural, intensity, rotation_deg, SYNC_PROBE_FILL_SAMPLES);
+                self.reflection_probes.set_fill(key, probe);
+            }
+        }
+    }
+
+    /// Put the filled probes into the lane texture: a new texture of the
+    /// packed size (the old one's data, the meta row untouched), bound from
+    /// the next draw on. Nothing is uploaded unless the probes changed.
+    fn pack_reflection_probes(&mut self, cx: &mut Cx) {
+        if !self.reflection_probes.needs_pack() {
+            return;
+        }
+        let Some(old) = self.ibl.texture.clone() else { return };
+        let TextureFormat::VecRGBAf32 { width, height, data: Some(data), .. } = old.get_format(cx) else { return };
+        let mut ibl = IblTexture { width: *width, height: *height, data: data.clone() };
+        self.reflection_probes.pack(&mut ibl);
+        self.ibl.texture = Some(Texture::new_with_format(cx, TextureFormat::VecRGBAf32 {
+            width: ibl.width,
+            height: ibl.height,
+            data: Some(ibl.data),
+            updated: TextureUpdated::Full,
+        }));
+    }
+
+    /// `ibl_active_probes` for a draw that takes the lane's local reflection
+    /// lookup: the probes this frame's eye reads, none off.
+    pub(super) fn bind_ibl_probes(&self, cx: &Cx, vars: &mut DrawVars) {
+        vars.set_uniform(cx, live_id!(ibl_active_probes), &self.reflection_probes.active());
     }
 
     /// Draw the environment as the background when the world asks for it
@@ -1125,6 +1278,56 @@ mod tests {
     }
     fn meta_texel(texture: &Texture, cx: &mut Cx) -> [f32; 4] {
         meta_texel_at(texture, cx, 9)
+    }
+
+    /// Local reflection probes ride the lane texture: off, nothing is added
+    /// and no lane reads one; on, each room's probe is filled in the
+    /// background, packed below the atlas (meta row intact), and the eye's
+    /// rooms are named to the lanes; a new preparation replaces the texture
+    /// and the probes are packed into the new one; off again, the texture is
+    /// as it was.
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn reflection_probes_are_filled_packed_and_named_for_the_eye() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut renderer = Renderer::default();
+        renderer.register_environment(TextureRef(1), grey(32, 0.25));
+        let env = env_of(IblSource::Hdri(TextureRef(1)), 1.0, 0.0);
+        settle(&mut renderer, &mut cx, &env);
+        let rooms = vec![
+            RoomBox::new("a", vec3f(0.0, 0.0, 0.0), vec3f(8.0, 4.0, 8.0)),
+            RoomBox::new("b", vec3f(10.0, 0.0, 0.0), vec3f(18.0, 4.0, 8.0)),
+        ];
+        let eye = vec3f(14.0, 1.6, 4.0);
+        let lane = renderer.ibl_texture().cloned().unwrap();
+        let plain = size_of(&lane, &mut cx);
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+        assert_eq!((renderer.reflection_probes_progress(), renderer.reflection_probes.active()), (None, [-1.0; 4]), "off: nothing placed, nothing named");
+        assert_eq!(renderer.ibl_texture().map(Texture::texture_id), Some(lane.texture_id()), "off: no upload");
+
+        renderer.set_reflection_probes_enabled(true);
+        let start = std::time::Instant::now();
+        while renderer.reflection_probes_progress() != Some(1.0) {
+            renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+            assert!(start.elapsed().as_secs() < 180, "the probes did not fill within 180 s");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+        let packed = renderer.ibl_texture().cloned().unwrap();
+        assert_eq!(size_of(&packed, &mut cx), (plain.0, plain.1 + crate::reflection_probes::LOCAL_SLOT_ROWS), "two probes share one band under the atlas");
+        assert_eq!(meta_texel(&packed, &mut cx), [6.0, 128.0, 1.0, 0.0], "the global meta texel is as it was");
+        assert_eq!(meta_texel_at(&packed, &mut cx, 10), [2.0, plain.1 as f32, 128.0, 68.0], "count, first slot row, slot size");
+        assert_eq!(renderer.reflection_probes.active(), [1.0, 0.0, -1.0, -1.0], "the room holding the eye leads");
+
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, vec3f(4.0, 1.6, 4.0));
+        assert_eq!(renderer.reflection_probes.active(), [0.0, 1.0, -1.0, -1.0], "the eye moved to the other room");
+        assert_eq!(renderer.ibl_texture().map(Texture::texture_id), Some(packed.texture_id()), "and nothing was uploaded for it");
+
+        renderer.unbind_ibl();
+        assert_eq!(renderer.reflection_probes.active(), [-1.0; 4], "no texture, none named");
+        renderer.set_reflection_probes_enabled(false);
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+        assert_eq!(renderer.reflection_probes_progress(), None);
     }
 
     /// The whole life of one environment: nothing until a world asks; a

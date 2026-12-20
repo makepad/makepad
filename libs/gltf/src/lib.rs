@@ -35,7 +35,7 @@ pub use crate::image::load_image_bytes;
 pub use crate::loader::{load_gltf_from_bytes, load_gltf_from_path, GltfContainerKind, LoadedGltf};
 pub use crate::parser::{is_glb_bytes, parse_glb_bytes, parse_gltf_json, GlbChunk, ParsedGlb};
 pub use crate::skin_augmentation::{
-    augment_glb_skin, GlbPrimitiveSkin, GlbSkinJoint,
+    augment_glb_skin, augment_glb_skin_packed, GlbPackedSkin, GlbPrimitiveSkin, GlbSkinJoint,
 };
 pub use crate::writer::{
     compute_vertex_normals, write_glb_mesh, write_glb_mesh_colored, write_glb_mesh_skinned,

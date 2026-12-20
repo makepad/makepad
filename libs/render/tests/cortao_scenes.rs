@@ -255,7 +255,8 @@ fn analytic_scenes_preserve_planes_and_resolve_a_crease() {
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().expect("startup creates the scene state");
-            let mut ready = s.cells.iter().all(|cell| {
+            let mut ready = s.cells.iter_mut().all(|cell| {
+                cell.display.draw_vars.ensure_compiled(cx);
                 cell.display
                     .draw_vars
                     .draw_shader_id

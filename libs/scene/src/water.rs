@@ -7,8 +7,15 @@
 //! so every machine shows the same sea; the small ripples are a tiling
 //! detail normal map made from the same spectrum ([`SeaLook::detail_map`]).
 //! The waves are deterministic (`makepad_math::deterministic`).
+//!
+//! A surface with a [`Sierra`] record is Sierra water (`sierra`): a river's
+//! solved flow field sets its stage and current, and boat wakes and splashes
+//! ([`WaterPulses`]) ride on top.
 use makepad_math::deterministic as dm;
 use makepad_math::*;
+
+pub mod sierra;
+pub use sierra::*;
 
 /// One analytic wave component. All fields are the RAW coefficients the
 /// canonical expression consumes — the render path uploads them unmodified
@@ -97,6 +104,38 @@ pub struct SeaLook {
     pub caustics: f32,
     /// Light the liquid gives off itself, linear (lava, glowing slime).
     pub glow: [f32; 3],
+    /// Whether a desktop High or Ultra view may reflect the scene in this
+    /// water with a planar mirror (libs/render planar_mirror.rs).
+    pub mirror: WaterMirror,
+}
+
+/// A water's planar mirror policy. A view mirrors at most one plane a frame,
+/// and only on tiers that afford it; elsewhere the water keeps its
+/// screen-space and environment reflections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaterMirror {
+    /// Mirror it while it lies calm: its swell at most
+    /// [`WaterMirror::CALM_AMPLITUDE`] and it gives off no light.
+    #[default]
+    Auto,
+    /// Mirror it whatever its swell.
+    On,
+    /// Never mirror it.
+    Off,
+}
+
+impl WaterMirror {
+    /// The summed swell amplitude (m) up to which `Auto` water counts as calm.
+    pub const CALM_AMPLITUDE: f32 = 0.08;
+
+    /// Whether a water of this summed swell amplitude and glow may be mirrored.
+    pub fn allows(self, amplitude: f32, glow: [f32; 3]) -> bool {
+        match self {
+            WaterMirror::On => true,
+            WaterMirror::Off => false,
+            WaterMirror::Auto => amplitude <= Self::CALM_AMPLITUDE && glow == [0.0; 3],
+        }
+    }
 }
 
 impl Default for SeaLook {
@@ -149,6 +188,7 @@ impl SeaLook {
             clarity: 1.0,
             caustics: 0.0,
             glow: [0.0; 3],
+            mirror: WaterMirror::Auto,
         };
         look.set_biome("temperate");
         Some(look)
@@ -358,6 +398,8 @@ impl WaterMesh {
 pub struct WaterSurface {
     pub min: Vec3f,
     pub max: Vec3f,
+    /// Transport of surface foam in world metres per second (XZ).
+    pub current: Vec3f,
     pub waves: Vec<WaterWave>,
     pub color: Vec4f,
     pub entity: u64,
@@ -368,15 +410,25 @@ pub struct WaterSurface {
     pub unbounded: bool,
     /// Drawn as this mesh (world positions) instead of the box's top.
     pub mesh: Option<std::sync::Arc<WaterMesh>>,
+    /// Sierra water: its controls and, for a river, its flow field.
+    pub sierra: Option<Sierra>,
 }
 impl WaterSurface {
     pub fn level(&self) -> f32 { self.max.y }
     pub fn amp_sum(&self) -> f32 { self.waves.iter().map(|w| w.amp).sum() }
+    /// The still surface at (x, z): a Sierra river's stage plus its standing
+    /// waves where its field covers, else the level.
+    pub fn base_height(&self, x: f32, z: f32) -> f32 {
+        match self.sierra.as_ref().and_then(|s| s.sample(x, z)) {
+            Some(f) => f.stage + f.stand,
+            None => self.level(),
+        }
+    }
     /// The swell's height at (x, z, t): the canonical sum (the sim's own
     /// expression; the renderer uses it to know whether the eye is under
-    /// water).
+    /// water). Wakes and splashes are not in it (see [`WaterPulses`]).
     pub fn swell_height(&self, x: f32, z: f32, t: f32) -> f32 {
-        let mut h = self.level();
+        let mut h = self.base_height(x, z);
         for w in &self.waves {
             let phase = w.k * (w.dir_x * x + w.dir_z * z) - w.omega * t + w.phase;
             let (s, _) = dm::sincos(phase);
@@ -391,11 +443,13 @@ impl WaterSurface {
         h
     }
     /// Does the surface cover (x, z)? A mesh-drawn one only where its
-    /// mesh is (a level's pool, not the box around all of its pools).
+    /// mesh is (a level's pool, not the box around all of its pools), a
+    /// Sierra river only where its field is wet.
     pub fn covers_xz(&self, x: f32, z: f32) -> bool {
         self.unbounded
             || (x >= self.min.x && x <= self.max.x && z >= self.min.z && z <= self.max.z
-                && self.mesh.as_ref().is_none_or(|m| m.covers_xz(x, z)))
+                && self.mesh.as_ref().is_none_or(|m| m.covers_xz(x, z))
+                && sierra_covers(self.sierra.as_ref(), x, z))
     }
 }
 #[derive(Clone, Default)]
@@ -405,6 +459,14 @@ pub struct WaterView {
     /// The ground under the water (the sim's heightfield, drawn or not):
     /// the renderer's depth colour, shore foam and caustics read it.
     pub bed: Option<std::sync::Arc<crate::Terrain>>,
+}
+
+/// A Sierra river owns only its wet cells; any other water its whole box.
+pub fn sierra_covers(sierra: Option<&Sierra>, x: f32, z: f32) -> bool {
+    match sierra.and_then(|s| s.field.as_ref()) {
+        Some(field) => field.raw(x, z).is_some_and(|c| c.depth > 0.02),
+        None => true,
+    }
 }
 
 /// Wave-sum time for a tick. f32 on purpose: the shader receives the same
@@ -428,6 +490,15 @@ mod tests {
         let (calm, choppy, storm) = (hs("calm"), hs("choppy"), hs("storm"));
         assert!(calm < choppy && choppy < storm, "Hs calm {calm} choppy {choppy} storm {storm}");
         assert!(calm > 0.01 && storm < 6.0, "Hs calm {calm} storm {storm}");
+    }
+
+    #[test]
+    fn auto_mirrors_only_calm_unlit_water() {
+        assert_eq!(SeaLook::default().mirror, WaterMirror::Auto);
+        let calm = WaterMirror::CALM_AMPLITUDE;
+        assert!(WaterMirror::Auto.allows(calm, [0.0; 3]) && !WaterMirror::Auto.allows(calm + 0.01, [0.0; 3]));
+        assert!(!WaterMirror::Auto.allows(0.0, [3.0, 0.9, 0.12]), "a glowing liquid lights itself");
+        assert!(WaterMirror::On.allows(2.0, [1.0; 3]) && !WaterMirror::Off.allows(0.0, [0.0; 3]));
     }
 
     #[test]

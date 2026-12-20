@@ -24,7 +24,10 @@ pub mod custom_material;
 pub mod traced_volume;
 pub mod custom_sky;
 pub mod clustered;
+pub mod cookies;
+pub mod caustics;
 pub mod fast_gi;
+pub mod settled_gi;
 pub mod entity_lights;
 pub mod local_shadows;
 pub mod ao_atlas;
@@ -32,6 +35,7 @@ pub mod ao_lightmapper;
 pub mod aobaker_port;
 pub mod bakerboy;
 pub mod bake;
+pub mod bake_blob;
 pub mod firework;
 pub mod geometry;
 pub mod grass;
@@ -51,6 +55,7 @@ pub mod shaders;
 pub mod skin;
 pub mod stage;
 pub mod particles;
+pub mod planar_mirror;
 pub mod quality_tier;
 pub mod play;
 pub mod preview;
@@ -67,8 +72,11 @@ pub mod ssao;
 pub mod cortao;
 pub mod volume_fog;
 pub mod ssr;
+pub mod radiance_pyramid;
+pub mod reflection_probes;
 pub mod trample;
 pub mod still_aa;
+pub mod taa;
 pub mod stream;
 pub mod sun;
 pub mod thermometer;
@@ -81,7 +89,7 @@ pub use clustered::{ClusterConfig, ClusterStats};
 pub use fast_gi::{GiMode, GiConfig, GiStats, GiDebug, GiReceivers, GiScreenView, GiScreenCache, GiInstance, GiMesh, GiField};
 pub use local_shadows::{LocalShadowConfig, LocalShadowStats};
 pub use gpu_lightmap::{
-    dynamic_shadow_tiers, CascadeCasters, CascadeTile, CsmConfig, DynamicShadowTiers, GpuLightmapMode, GpuLmMover,
+    ShadowMask, dynamic_shadow_tiers, CascadeCasters, CascadeTile, CsmConfig, DynamicShadowTiers, GpuLightmapMode, GpuLmMover,
     GpuLmSkin, DEFAULT_CSM_CONFIG,
 };
 pub use geometry::*;
@@ -98,6 +106,7 @@ pub use shadow_mesh::*;
 pub use ssao::*;
 pub use ssr::SsrSettings;
 pub use still_aa::{jittered_projection, still_aa_offset, DrawStillAaBlend, StillAa, STILL_AA_SAMPLES};
+pub use taa::{taa_blue_noise_phase, taa_jitter, DrawTaaResolve, TaaMode, TaaSettings, TaaState, TaaView};
 pub use smoke::SmokeVolume;
 pub use sun::*;
 // `sun::solar_dir` (axis-mapped game-space wrapper) and
@@ -131,17 +140,23 @@ pub fn script_mod_steps() -> impl Iterator<Item = ScriptModStep> {
         ("shadow sampling", local_shadows::sampling::script_mod),
         ("hardware shadow sampling", hardware_sampling),
         ("clustered", clustered::script_mod),
+        ("cookies", cookies::script_mod),
         ("fast_gi", fast_gi::script_mod),
         ("ssao", ssao::script_mod),
         ("cortao", cortao::script_mod),
         ("still_aa", still_aa::script_mod),
+        ("taa", taa::script_mod),
         ("render_graph", makepad_render_graph::script_mod),
         ("smoke", smoke::script_mod),
         ("vfx", vfx::shader::script_mod),
     ];
     const AFTER_SHADERS: &[ScriptModStep] = &[
         ("volume_fog", volume_fog::script_mod),
+        ("caustics", caustics::script_mod),
+        ("glass", renderer::glass::script_mod),
+        ("area emitters", renderer::emitters::script_mod),
         ("gi screen fill", fast_gi::screen_fill_script_mod),
+        ("radiance pyramid", radiance_pyramid::script_mod),
         ("ssr", ssr::script_mod),
         ("trample", trample::script_mod),
         ("local_shadows", local_shadows::script_mod),

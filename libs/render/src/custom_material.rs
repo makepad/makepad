@@ -6,8 +6,8 @@
 //! and fog run unchanged, and the hooks replace only what they name (their
 //! stock bodies are in shaders/pbr.rs, skinned.rs and clustered.rs). A
 //! recoloured car keeps the clear-coat response of its stock material. A
-//! host passes the hooks it allows: Sandbox's game.material allows the
-//! albedo `surface` hook only (`HookMask::ALBEDO`).
+//! host passes the hooks it allows. A vertex hook is shared with the
+//! shadow caster, including the organic deformation helpers.
 use makepad_draw::*;
 use makepad_draw::makepad_platform::makepad_script::makepad_shader::ReturnComponent;
 use makepad_render_material::{self as material, builtin, Builtin, HookMask, HookSet, MaterialDesc, MaterialError, ShadowVariant, VariantPlan};
@@ -62,7 +62,8 @@ script_mod! {
     // Linear-light output decodes using the draw's premultiplied flag; data-format declarations always write raw.
     // Earlier draws in this pass supply colour only through blending, never target reads; auxiliary MRT alpha is payload.
     mod.draw.DrawSceneCustom = mod.std.set_type_default() do #(DrawSceneCustom::script_shader(vm)) {
-        ..mod.draw.DrawScenePbr
+        ..mod.draw.DrawScenePbr,
+        ..mod.draw.SceneOrganic,
         // The material's four keyable floats (`self.params` in the hooks),
         // the whole per-draw budget; more data rides textures. A uniform: on
         // the instance stream they took the lane one output register past
@@ -79,6 +80,10 @@ script_mod! {
         // the lookups as they are without a lane: the map's own scale, its
         // fill. Only a program with Builtin::Ibl reads it.
         ibl_ctl: uniform(vec4(1.0, 1.0, 1.0, 0.0))
+        // The up to four local reflection probes this draw reads (indices
+        // into the lane texture's probe records, -1 none): the renderer
+        // writes it per draw (renderer/ibl.rs), `sky_env_lit_at` reads it.
+        ibl_active_probes: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         surface: fn(base: vec4) -> vec4 { return base }
         // Mesh hook ABI: these values belong to the interpolated surface.
         // The shared PBR composition takes its own point and normal.
@@ -88,10 +93,33 @@ script_mod! {
         mat_pos: fn() -> vec3 { return self.v_csm.xyz }
         mat_uv: fn() -> vec2 { return self.v_uv }
         mat_geo_normal: fn() -> vec3 { return normalize(self.v_csm_n) }
+
+        // The unbent root position holds the pulse to the material as the
+        // silhouette moves. Preserve the layer's HDR emission and its map.
+        emissive_pulse: fn(e: vec3) -> vec3 {
+            return self.emissive_pulse_at(e, self.mat_time())
+        }
+        emissive_pulse_at: fn(e: vec3, seconds: float) -> vec3 {
+            let du = abs(dFdx(self.v_uv.x)) + abs(dFdy(self.v_uv.x))
+            if self.params.w <= 0.0 || dot(e, e) <= 0.0 { return e }
+            let h = self.v_fur_root.y / max(self.params.x, 0.0001)
+            let phase = dot(self.v_csm.xz, vec2(0.83, 1.37))
+            // Six waves across U. Fade unresolved veins to their mean
+            // brightness so distant narrow stems keep a steady glow.
+            let resolved = 1.0 - smoothstep(0.125, 0.5, 6.0 * du)
+            let veins = sin(37.699112 * self.v_uv.x + 1.7 * sin(h * 8.0))
+            let wave = 0.5 + 0.5 * cos(h * 9.0 - seconds * 2.23 - phase + veins * (0.7 * resolved))
+            let peak = wave * wave
+            let v = normalize(self.toward_eye(self.v_csm.xyz))
+            let rim = 1.0 - abs(dot(self.mat_geo_normal(), v))
+            let gain = 0.1 + (0.25 + 2.6 * peak * peak) * (mix(0.75, 0.5 + 0.5 * veins * veins, resolved) + rim * rim)
+            return e * mix(1.0, gain, clamp(self.params.w, 0.0, 1.0))
+        }
     }
 
     mod.draw.DrawMaterialShadow = mod.std.set_type_default() do #(DrawMaterialShadow::script_shader(vm)) {
-        ..mod.draw.DrawLmSunDepthCutout
+        ..mod.draw.DrawLmSunDepthCutout,
+        ..mod.draw.SceneOrganic,
         v_csm: varying(vec4f)
         v_csm_n: varying(vec3f)
         // What a colour lane's hooks may read for their alpha: the vertex
@@ -122,10 +150,11 @@ script_mod! {
             let n = self.oct_decode(unpack2f16(self.geom.nrm))
             self.v_uv = unpack2f16(self.geom.uv)
             self.v_tint = unpack4u8(self.geom.color)
+            self.v_csm_n = n
             pos = self.mat_vertex(pos, n, self.v_uv)
             let wp = self.transform * vec4(pos, 1.0)
             self.v_csm = vec4(wp.xyz, 0.0)
-            self.v_csm_n = (self.transform * vec4(n, 0.0)).xyz
+            self.v_csm_n = (self.transform * vec4(self.v_csm_n, 0.0)).xyz
             let nx = dot(self.sun_rx.xyz, wp.xyz) + self.sun_rx.w
             let ny = dot(self.sun_ry.xyz, wp.xyz) + self.sun_ry.w
             let nz = dot(self.sun_rz.xyz, wp.xyz) + self.sun_rz.w
@@ -147,6 +176,7 @@ script_mod! {
             return self.surface(texel).w
         }
         pixel: fn() {
+            self.shadow_lod()
             if abs(self.v_clip.x) > 1.001 || abs(self.v_clip.y) > 1.001 {
                 discard()
             }
@@ -284,7 +314,7 @@ pub(crate) fn device_volume_support(cx: &Cx) -> Option<Result<(), &'static str>>
         return Some(support);
     }
     #[cfg(target_arch = "wasm32")]
-    { Some(Err(TRACED_WEBGL_FAILURE)) }
+    { Some(Err(if cx.gpu_backend().is_webgl2() { TRACED_WEBGL_FAILURE } else { "the device lacks sampled R8 volume textures" })) }
     #[cfg(not(target_arch = "wasm32"))]
     { None }
 }
@@ -425,7 +455,7 @@ impl TracedSurfaceRecipe {
         draw.skinned.draw_vars.draw_shader_id = None;
         draw.script_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
         let vars = &mut draw.skinned.draw_vars;
-        let id = vars.draw_shader_id.ok_or_else(|| makepad_draw::makepad_platform::shader_error::take()
+        let id = vars.shader_id_in(vm).ok_or_else(|| makepad_draw::makepad_platform::shader_error::take()
             .unwrap_or_else(|| "traced scene shader did not compile".to_owned()))?;
         Self::bind_textures(vm.cx(), vars, id, &self.textures)?;
         self.set_tile_uniforms(vm.cx(), vars);
@@ -459,7 +489,7 @@ impl TracedSurfaceRecipe {
         draw.draw_vars.draw_shader_id = None;
         draw.script_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
         let vars = &mut draw.draw_vars;
-        let id = vars.draw_shader_id.ok_or_else(|| makepad_draw::makepad_platform::shader_error::take()
+        let id = vars.shader_id_in(vm).ok_or_else(|| makepad_draw::makepad_platform::shader_error::take()
             .unwrap_or_else(|| "traced Sun shader did not compile".to_owned()))?;
         for binding in bindings {
             Self::bind_textures(vm.cx(), vars, id, std::slice::from_ref(&self.textures[binding]))?;
@@ -1125,7 +1155,7 @@ fn instance_custom(vm: &mut ScriptVm, obj: ScriptObject) -> Result<DrawSceneCust
     draw.draw_vars.draw_shader_id = None;
     draw.draw_vars.geometry_id = None;
     draw.script_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
-    if !draw.draw_vars.can_instance() {
+    if draw.draw_vars.shader_id_in(vm).is_none() {
         let detail = makepad_draw::makepad_platform::shader_error::take().unwrap_or_else(|| "the compiler gave no message".into());
         return Err(MaterialError::new(format!("the material's shader did not build: {detail}")));
     }
@@ -1256,7 +1286,7 @@ impl DrawSceneCustom {
         draw.draw_vars.draw_shader_id = None;
         draw.draw_vars.geometry_id = None;
         draw.script_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
-        draw.draw_vars.draw_shader_id.filter(|_| draw.draw_vars.can_instance())
+        draw.draw_vars.shader_id_in(vm)
             .ok_or_else(|| MaterialError::new("the shadow caster's shader did not build"))
     }
 
@@ -1509,6 +1539,7 @@ mod tests {
                 assert!(body("shade_mr_surface_at").contains("io_clear_coat_layer("), "{name}: per-material clearcoat");
                 for (hook, lane, lookup) in [
                     ("sky_env_lit", "mat_ibl_lane_sky_env_lit", "mat_ibl_lookup"),
+                    ("sky_env_lit_at", "mat_ibl_lane_sky_env_local", "mat_local_probe_lookup"),
                     ("mat_ambient", "mat_ibl_lane_ambient", "mat_ibl_ambient"),
                 ] {
                     let dispatch = body(hook);
@@ -1732,6 +1763,74 @@ mod tests {
         });
     }
 
+    #[test]
+    fn organic_vertex_anchors_the_root_and_turns_the_normal_with_the_stem() {
+        with_vm(|vm| {
+            let identity = Mat4f::identity().script_to_value(vm);
+            let valid = script_eval!(vm, {
+                use mod.prelude.widgets_internal.*
+                let plant = {
+                    ..mod.draw.SceneOrganic,
+                    transform: #(identity)
+                    params: vec4(2.0, 0.9, 0.75, 1.0)
+                    v_csm_n: vec3(0.0)
+                }
+                let n = vec3(0.0, 0.0, 1.0)
+                let root = vec3(0.0, 0.0, 0.15)
+                let p = vec3(0.0, 1.3, 0.15)
+                let anchored = length(plant.organic_vertex_at(root, n, 0.4) - root) < 0.00001
+                let moved = plant.organic_vertex_at(p, n, 0.4)
+                let normal = plant.v_csm_n
+                let dx = plant.organic_vertex_at(p + vec3(0.001, 0.0, 0.0), n, 0.4) - moved
+                let dy = plant.organic_vertex_at(p + vec3(0.0, 0.001, 0.0), n, 0.4) - moved
+                anchored && length(plant.organic_vertex_at(p, n, 1.7) - moved) > 0.01
+                    && dot(normal, normalize(cross(dx, dy))) > 0.999
+            });
+            assert_eq!(valid.as_bool(), Some(true), "organic vertex frame: {:?}", vm.take_errors());
+        });
+    }
+
+    #[test]
+    fn organic_pbr_deforms_the_caster_and_keeps_mesh_lighting() {
+        use crate::shaders::{check_scene_backends, compile_scene_webgl2, lowered_fn_body};
+        with_vm(|vm| {
+            let obj = spec(vm, "test://organic.splash", r#"
+                vertex: fn(p: vec3, n: vec3, uv: vec2) -> vec3 { return self.organic_vertex(p, n) }
+                emission: fn(e: vec3) -> vec3 { return self.emissive_pulse(e) }
+                bounds_pad: 0.65
+            "#);
+            let hooks = HookSet::from_spec(vm, obj, HookMask::ALL).unwrap();
+            let m = DrawSceneCustom::build(vm, &MaterialDesc::default(), &hooks, HookMask::ALL, vec4(2.0, 0.9, 0.75, 1.0))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(m.cuts_no_pixel(vm.cx()) && m.plan.builtins.is_empty());
+            let shadow = m.shadow.unwrap_or_else(|| panic!("missing organic caster: {:?}", m.warnings));
+            let caster = vm.cx().draw_shaders[shadow.index].mapping.source.as_object();
+            check_scene_backends(vm, caster, "organic shadow");
+            let depth = compile_scene_webgl2(vm, caster, "organic shadow");
+            let program = m.program.as_ref().unwrap().as_object();
+            let lit = Features { csm: true, cluster: true, local_shadows: true, gi: true, reflections: true, ..Default::default() };
+            let color = variants::variant_object(vm, program, lit, true).unwrap();
+            check_scene_backends(vm, color, "organic PBR");
+            let compiled = compile_scene_webgl2(vm, color, "organic PBR");
+            let view = compiled.view();
+            for source in [depth.view().glsl_vertex, view.glsl_vertex] {
+                assert!(lowered_fn_body(source, "mat_vertex").unwrap().contains("io_organic_vertex("));
+                assert!(source.contains("io_organic_vertex_at("));
+            }
+            for term in ["io_emissive_pulse(", "tex_normal_map", "io_clear_coat_layer(", "io_cluster_light("] {
+                assert!(view.glsl_fragment.contains(term), "organic PBR lost {term}");
+            }
+            for receiver in ["shade_mr_surface_at", "cluster_lights_f0"] {
+                assert!(lowered_fn_body(view.glsl_fragment, receiver).unwrap().contains("io_sheet_response("),
+                    "{receiver} must still transmit light from the back");
+            }
+            let stock = vm.heap().type_default_for_id(DrawScenePbr::script_type_id_static()).unwrap();
+            let plain = compile_scene_webgl2(vm, stock, "stock PBR");
+            assert!(!plain.view().glsl_vertex.contains("organic_vertex") && !plain.view().glsl_fragment.contains("emissive_pulse"));
+            assert!(vm.take_errors().is_empty());
+        });
+    }
+
     const EVERY_HOOK: &str = r#"
         vertex: fn(p: vec3, n: vec3, uv: vec2) -> vec3 { return p + n * (0.05 * sin(p.y * 8.0 + self.mat_vtime())) }
         surface: fn(base: vec4) -> vec4 { return vec4(base.xyz * vec3(1.0, 0.5, 0.2), base.w) }
@@ -1826,18 +1925,25 @@ mod tests {
                 // `sky_env_lit` (the reflection of the surface and of the
                 // clear coat, beside the key's lobe) and `mat_ambient` (the
                 // fill) are the lane functions.
-                let reflection = lowered_fn_body(&source, "sky_env_lit").unwrap_or_else(|| panic!("glsl {glsl}: no sky_env_lit"));
+                // The lane function answers to both names; the lowering names it by the one the program lists first.
+                let reflection = lowered_fn_body(&source, "mat_ibl_lane_sky_env_lit").or_else(|| lowered_fn_body(&source, "sky_env_lit")).unwrap_or_else(|| panic!("glsl {glsl}: no sky_env_lit"));
                 assert!(reflection.contains("mat_ibl_lookup(p_r, p_rough)") && reflection.contains("ibl_ctl.y"), "glsl {glsl}: the reflection carries the lane's scale: {reflection}");
                 assert!(reflection.contains("key_spec.y") && reflection.contains("p_vis"), "glsl {glsl}: the reflection takes the key's share out by the lobe's visibility, only with a Map key: {reflection}");
                 assert!(reflection.contains("key_tint"), "glsl {glsl}: the reflection uses the key's colour and measured fit: {reflection}");
                 assert!(reflection.contains("l_e.xyz - ((l_d * l_lum) * l_kk)"), "glsl {glsl}: the removal is the exact-at-zero form e - (d L) kk: {reflection}");
+                // The surface reflects through the position-aware form, which
+                // takes the local probes the draw names before the map.
+                let local = lowered_fn_body(&source, "sky_env_lit_at").unwrap_or_else(|| panic!("glsl {glsl}: no sky_env_lit_at"));
+                assert!(local.contains("mat_local_probe_lookup(") && local.contains("mat_ibl_lane_sky_env_lit(") && local.contains("ibl_ctl.y"), "glsl {glsl}: the local reflection takes the probes under the lane's scale, then the map: {local}");
+                let surface = lowered_fn_body(&source, "shade_mr_surface_at").unwrap_or_else(|| panic!("glsl {glsl}: no shade_mr_surface_at"));
+                assert!(surface.contains("sky_env_lit_at("), "glsl {glsl}: the surface reflects at its own position: {surface}");
                 let fill = lowered_fn_body(&source, "mat_ambient").unwrap_or_else(|| panic!("glsl {glsl}: no mat_ambient"));
                 assert!(fill.contains("mat_ibl_ambient(p_n, p_a) * ") && fill.contains("ibl_ctl.y"), "glsl {glsl}: the fill carries the lane's scale: {fill}");
                 assert!(fill.contains("ibl_ctl.z > 0.5") && fill.contains("return p_a;"), "glsl {glsl}: the fill is the map's only while the switch is set, else the lane's own: {fill}");
                 // Nothing in the lit surface or the coat reads the map past them.
                 for stage in ["shade_mr_surface_at", "clear_coat", "clear_coat_layer"] {
                     let body = lowered_fn_body(&source, stage).unwrap_or_else(|| panic!("glsl {glsl}: no {stage}"));
-                    assert!(!body.contains("mat_ibl_"), "glsl {glsl}: {stage} takes a lookup at the map's raw scale");
+                    assert!(!["mat_ibl_lookup(", "mat_ibl_sky_env(", "mat_ibl_ambient(", "mat_local_probe_"].iter().any(|raw| body.contains(raw)), "glsl {glsl}: {stage} takes a lookup at the map's raw scale");
                 }
             }
             // No environment, no change: the stock PBR lane's program has
@@ -1845,7 +1951,7 @@ mod tests {
             let stock = script_eval!(vm, { mod.shader.test_compile_draw_source(mod.draw.DrawScenePbr, "glsl", false) });
             let stock = vm.heap().string_with(stock, |_, s| s.to_string()).unwrap_or_default();
             assert!(!stock.is_empty() && !stock.starts_with("ERRORS:"));
-            assert!(!stock.contains("ibl_ctl") && !stock.contains("mat_ibl_"), "the stock PBR lane's program is as it was");
+            assert!(!stock.contains("ibl_ctl") && !stock.contains("mat_ibl_") && !stock.contains("ibl_active_probes") && !stock.contains("mat_local_probe"), "the stock PBR lane's program is as it was");
             assert!(vm.take_errors().is_empty());
         });
     }
@@ -1904,7 +2010,7 @@ mod tests {
                 // GLSL and HLSL name a shader function alike (`io_<name>`).
                 let call = "if ((p_rim < 0.5)) {\nl_env = io_coat_treeline(l_env, l_r);\n}\n";
                 assert!(stock_coat.contains(call) && !stock_coat.contains("tn_noise("), "glsl {glsl}: the coat paints the band through the function, on car paint: {stock_coat}");
-                assert_eq!(coat, stock_coat, "glsl {glsl}: an IBL program's coat is the stock coat");
+                assert_eq!(coat.replace("io_mat_ibl_lane_sky_env_lit(", "io_sky_env_lit("), stock_coat, "glsl {glsl}: an IBL program's coat is the stock coat");
                 assert_eq!(body(&ibl, "the IBL program", "clear_coat"), body(&stock, "the stock PBR program", "clear_coat"),
                     "glsl {glsl}: both programs decode the same packed coat");
             }
@@ -1923,7 +2029,7 @@ mod tests {
             let program = m.program.as_ref().unwrap().as_object();
             // Every feature on but `clip`, and every feature off: each has
             // the stock layout (build_variant checks it).
-            let all = Features { clip: false, gi: true, gi_screen: true, gi_debug: true, csm: true, settled: false, csm_debug: true, cluster: true, local_shadows: true, reflections: false };
+            let all = Features { clip: false, gi: true, gi_screen: true, gi_debug: true, csm: true, settled: false, csm_debug: true, cluster: true, local_shadows: true, ssao: true, element_lookup: true, reflections: false };
             for features in [all, Features { settled: true, ..all }, Features::default()] {
                 let variant = build_variant(vm, program, stock, features, true).ok().flatten().expect("the stock layout");
                 assert_ne!(stock, variant);
@@ -1984,7 +2090,7 @@ mod tests {
             let surface = HookSet::from_spec(vm, obj, HookMask::ALBEDO).unwrap().get(Hook::Surface).unwrap();
             let albedo = DrawSceneCustom::from_surface(vm, surface, vec4(1.0, 2.0, 3.0, 4.0)).unwrap();
             assert_eq!(albedo.draw.params(vm.cx()), vec4(1.0, 2.0, 3.0, 4.0));
-            let stock = DrawSceneCustom::script_new_with_default(vm).draw_vars.draw_shader_id;
+            let stock = DrawSceneCustom::script_new_with_default(vm).draw_vars.shader_id_in(vm);
             assert_ne!(albedo.draw.draw_vars.draw_shader_id, stock);
             // The unlit programs' variants drop the lighting with the
             // features; the lit one keeps it.

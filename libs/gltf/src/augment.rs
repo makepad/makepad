@@ -161,6 +161,17 @@ impl GlbRewrite {
         self.root.insert(name.to_string(), value);
     }
 
+    pub(crate) fn set_copyright(&mut self, notice: &str) -> Result<(), GltfError> {
+        let Some(JsonValue::Object(asset)) = self.root.get_mut("asset") else {
+            return Err(validation("missing GLB asset object"));
+        };
+        if self.document.asset.copyright.as_deref().is_some_and(|existing| existing != notice) {
+            return Err(validation("conflicting GLB copyright notices"));
+        }
+        asset.insert("copyright".into(), string(notice));
+        Ok(())
+    }
+
     /// Append one tightly-packed accessor and its buffer view.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_accessor(

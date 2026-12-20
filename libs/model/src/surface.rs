@@ -188,6 +188,8 @@ pub struct SurfaceMaterial {
     pub fur: Option<makepad_gltf::GlbFurMaterial>,
     /// Foliage wind / clear-coat paint terms (`makepadShading`).
     pub shading: Option<makepad_gltf::GlbShading>,
+    /// Glass, subsurface and coat-roughness terms (standard glTF extensions).
+    pub optics: makepad_gltf::GlbOptics,
     pub base_color: [f64; 4],
     pub metallic: f64,
     pub roughness: f64,
@@ -205,6 +207,7 @@ impl Default for SurfaceMaterial {
         Self {
             fur: None,
             shading: None,
+            optics: Default::default(),
             base_color: [1.; 4],
             metallic: 0.,
             roughness: 1.,
@@ -398,6 +401,9 @@ impl SurfaceMaterial {
         }
         if self.shading.is_some_and(|s| !s.valid()) {
             return Err(Error::Invalid("shading: wind, clearcoat, flake and rim are 0..1, impostor a distance in metres"));
+        }
+        if !self.optics.valid() {
+            return Err(Error::Invalid("material optics: transmission, subsurface, colours and clearcoat_roughness are 0..1, ior 1..2.5, thickness >= 0, attenuation_distance > 0"));
         }
         if !color_valid(&self.base_color)
             || !unit(self.metallic)

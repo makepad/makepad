@@ -160,11 +160,41 @@ impl Renderer {
         }
     }
 
+    /// Shadows Off turn the lamps' shadows off with the sun's: the frame's lights light
+    /// unshadowed, so no atlas face is drawn and the lit lanes drop their `local_shadows` code.
+    pub(super) fn omit_lamp_shadows_when_off(&mut self) {
+        if self.gpu_baker.mode() != crate::gpu_lightmap::GpuLightmapMode::Off { return; }
+        for light in &mut self.frame_lights { light.shadows = false; }
+    }
+
+    /// Contact-hardening sun shadows ([`makepad_scene::PcssConfig`]) on the
+    /// soft receive path: a shadow's edge widens with its distance from the
+    /// caster. `None` (the default) keeps the fixed 2.5 cm filter. While the
+    /// temporal resolve runs, its frame turns the filter's taps; without it
+    /// they hold still on the world's texel grid.
+    pub fn set_pcss(&mut self, pcss: Option<makepad_scene::PcssConfig>) {
+        self.gpu_baker.set_pcss(pcss);
+    }
+
+    /// How the world is lit ([`makepad_scene::LightingMode`]). `Settled`
+    /// keeps the static play area `bounds` (`None`: the static casters'
+    /// bounds) in one sun cascade tile drawn once, and the movers that can
+    /// shadow it in a tile fitted around them each frame
+    /// ([`crate::shadow_csm::CsmLayout::PlayArea`]): no cascade seam crosses
+    /// the play area, and a mover's shadow darkens only the direct sun.
+    pub fn set_lighting_mode(&mut self, mode: makepad_scene::LightingMode, bounds: Option<(Vec3f, Vec3f)>) {
+        self.gpu_baker.set_sun_play_area(mode, bounds);
+    }
+
     /// The whole final rig of [`Self::frame_sun_dir`] (direction, colour,
     /// hemisphere): for a host pass that shades next to the renderer's own
     /// (a ray-marched surface) under the same light.
     pub fn frame_sun(&self, world: &World) -> SunLight {
         crate::world_lights::apply_world_sun(world, self.lane_rig(world, self.frame_start_sun(world)))
+    }
+
+    pub(super) fn atlas_daylight_key(&self, sun: &SunLight) -> u32 {
+        if self.clustered_enabled { 0 } else { self.lamp_daylight_key(sun) }
     }
 
     /// The frame's rig in its lane (HDR: `to_hdr` and the analytic fill
@@ -348,6 +378,9 @@ impl Renderer {
         self.apply_pending_sampler_clamp(cx.cx);
         self.restore_textures(cx.cx);
         self.resolve_ibl_for(cx.cx, &world.environment, scope);
+        if matches!(scope, EnvScope::Scene) {
+            self.update_reflection_probes(cx.cx, &world.rooms, world.rooms_rev, scene_state.camera_pos);
+        }
         let pass_id = cx.current_pass_id();
         self.prepare_stock_ibl(cx.cx, pass_id);
         self.push_item_instances(cx.cx, world, pass_id);
@@ -419,6 +452,7 @@ impl Renderer {
         // precede the scene.
         let build_lights = cascades || self.clustered.drawing.is_none();
         self.blended_models.clear();
+        self.glass_models.clear();
         let mut stats = RenderStats::default();
         // The placed list's static blocks for this frame (draw_models.rs):
         // the cascades' mover collection and the model lanes' cull read them.
@@ -569,17 +603,18 @@ impl Renderer {
             crate::world_lights::append_world_lights(world, &mut self.frame_lights);
             if let Some(lights) = &self.review_lights { self.frame_lights.clone_from(lights); }
         }
-        self.prepare_volume_fog_lighting(cx.current_pass_id(), sun, camera_pos);
+        self.apply_lighting(&world.lighting);
         self.prepare_ssr_camera(cx.current_pass_id(), camera_pos);
         self.clustered.lin_ctl = self.lin_ctl();
         self.clustered.key_spec = self.key_spec(world, sun.dir);
         self.clustered.key_tint = self.ibl_key_tint();
+        if build_lights { self.omit_lamp_shadows_when_off(); }
         let local_shadows = self.clustered_enabled && self.frame_lights.iter().any(|l| l.shadows);
         // Character palettes pack BEFORE the cascades encode: the skinned
         // depth passes bind the same texture the visible draw does.
         match &skinned {
             Some(batch) => self.pack_skin_palettes(cx.cx, &batch.items, &mut stats),
-            None => self.skin_joint_bases.clear(),
+            None => { self.skin_joint_bases.clear(); self.skin_morph_bases.clear(); }
         }
         // The frame's caster lists reuse the renderer's buffers (taken here, put back below).
         let mut lm_movers = std::mem::take(&mut self.frame_movers);
@@ -645,6 +680,8 @@ impl Renderer {
             self.stream_prepare(cx.cx, camera_pos, clip.as_ref(), frustum);
         }
         if cascades {
+            // Contact-hardening shadows turn with the temporal resolve's frame.
+            self.gpu_baker.set_csm_temporal_phase(self.taa_active().then(|| self.taa_frame_index()));
             let sun_movers = if tiers.csm { lm_movers.as_slice() } else { &[] };
             self.run_gpu_lightmap(cx.cx, world, sun_movers, csm_view.as_ref(), camera_pos);
             let (csm_statics, csm_movers, csm_us) = self.gpu_baker.csm_frame_stats();
@@ -684,12 +721,22 @@ impl Renderer {
             // The legacy lane's list: the drawing's later draws take it.
             self.clustered.drawing = Some(cx.drawing_id());
         }
+        // After the cluster list and its shadows are this frame's.
+        self.prepare_volume_fog_lighting(cx.current_pass_id(), sun, camera_pos);
+        self.screen_ao_sun = Some(sun);
         self.frame_movers = lm_movers;
+        if !self.review_gi { self.update_settled_gi(world, &sun, camera_pos); }
         if !self.review_gi { self.gi.flush_retired(cx.cx); }
         if !self.review_gi && self.gi.mode()!=crate::GiMode::Off && self.clustered_enabled && cx.gpu_info().float_color_targets {
             self.run_fast_gi(cx, world, camera_pos, &scene_state, skinned.as_ref().map(|b| b.items.as_slice()), &sun, &mut stats);
         }
-        draw_list.begin_always(cx);
+        // Glass and refracting water share the same opaque scene copy.
+        let refract = draws.water.is_some() && super::water::reflective_water(world);
+        let mut split = self.open_glass_view(cx, cascades, refract);
+        if split.is_none() {
+            draw_list.begin_always(cx);
+        }
+        let list_id = split.as_ref().map_or(draw_list.id(), |view| view.opaque_list.id());
         cx.begin_scene_3d(scene_state);
         // The environment as the background, first (a world that asks). It
         // replaces the dome below once its full-resolution map is up; the
@@ -713,9 +760,6 @@ impl Renderer {
             let dir = sky_sun.normalize();
             vec4(dir.x, dir.y, dir.z, if self.hdr_output { 1.0 } else { 0.0 })
         });
-        let owner = cx.enter_draw_name("sky");
-        let env_dome = self.draw_environment_background(cx, world, &scene_state.projection, exposure_ev, sky_control);
-        cx.exit_draw_label(owner);
         // Camera-relative rendering: world geometry shifts by the render
         // origin on the GPU (the pass view was rebuilt around it by the
         // host's `Renderer::set_pass_camera`); CPU-side culling, cascades
@@ -737,13 +781,13 @@ impl Renderer {
         // is why the cached static slabs survive a stage change untouched.
         // (The view matrix cannot carry this — in XR the runtime overwrites
         // camera_view/_r with its own eye matrices every frame.)
-        cx.cx.draw_lists[draw_list.id()]
+        cx.cx.draw_lists[list_id]
             .draw_list_uniforms
             .view_transform = scene_view_transform;
         // An MR box stage clips the scene list to its box (the XR shader variant's depth_clip;
         // every other stage and the window variant never test it).
         {
-            let uniforms = &mut cx.cx.draw_lists[draw_list.id()].draw_list_uniforms;
+            let uniforms = &mut cx.cx.draw_lists[list_id].draw_list_uniforms;
             match self.clip_box_from_world() {
                 Some(clip) => {
                     uniforms.xr_clip_on = 1.0;
@@ -809,7 +853,9 @@ impl Renderer {
         // HDR lane: per-pixel exponential height fog (clustered.rs
         // scene_fog) with the game's density at the base height.
         // A world's linear or exp2 fog is fogged with distance as it says.
-        let volume_fog_on = self.volume_fog_active_for(cx.current_pass_id());
+        // The post pass belongs to the host even when opaque draws are
+        // currently recording into the refraction child.
+        let volume_fog_on = self.volume_fog_active_for(pass_id);
         let fog_density = if volume_fog_on { 0.0 } else { fog_density };
         let fog_on = self.hdr_output && fog_density > 0.0;
         self.clustered.fog_ctl = match (fog_on, &world.environment.fog) {
@@ -823,7 +869,7 @@ impl Renderer {
         // (exp2, as far as the water is clear) — no extra pass.
         let underwater = world.water.as_deref()
             .filter(|_| shows_environment)
-            .and_then(|w| super::water::eye_under_water(w, camera_pos, world.water_time));
+            .and_then(|w| super::water::eye_under_surface(w, eye_pos, world.water_time, Some(&world.water_pulses)));
         // An MR box: the world is seen from the room, not through the air of the world (the eye
         // stands kilometres off at a small scale): no fog.
         let fog_density = if self.stage.mode == StageMode::MrBox { 0.0 } else { fog_density };
@@ -844,8 +890,8 @@ impl Renderer {
         // otherwise pick the underwater analytic override above.
         let fog_density = if volume_fog_on { 0.0 } else { fog_density };
         if volume_fog_on { self.clustered.fog_ctl = [0.0; 4]; }
-        self.clustered.uw = if shows_environment {
-            super::water::water_column(world.water.as_deref(), camera_pos, world.water_time, &sun)
+        self.clustered.uw = if shows_environment && underwater.is_none() && !(refract && split.is_some()) {
+            super::water::water_column(world.water.as_deref(), camera_pos, &sun)
         } else {
             [[0.0; 4]; 3]
         };
@@ -899,6 +945,7 @@ impl Renderer {
                     live_id!(lm_top_decode),
                     &[top_base, top_range, 0.0, 0.0],
                 );
+                dv.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
             }
         }
         // This frame's dynamic light list (lamps + firework flashes + host
@@ -988,101 +1035,8 @@ impl Renderer {
                     0.0
                 }
             };
-            dv.set_uniform(cx.cx, live_id!(ssao_ctl), &[strength, 0.0, 0.0, 0.0]);
+            dv.set_uniform(cx.cx, live_id!(ssao_ctl), &self.ssao_ctl(strength));
         }
-
-        // 1. Sky dome around the camera (depth-tested at radius, drawn
-        // first). Default-sky worlds and worlds on a running clock draw
-        // the ANALYTIC dome (Preetham + setting sun + stars, tinted by an
-        // authored palette); authored gradients under a fixed hour keep
-        // DrawSceneSky.
-        let owner = cx.enter_draw_name("sky dome");
-        if let Some(sky) = world.sky.as_ref().filter(|_| self.stage.shows_sky() && !env_dome) {
-            let mut transform = Mat4f::identity();
-            transform.v[12] = camera_pos.x;
-            transform.v[13] = camera_pos.y;
-            transform.v[14] = camera_pos.z;
-            let hdr = self.hdr_output;
-            let exposure = self.hdr_exposure;
-            match self.dome_draw(cx.cx, sky_frame.as_ref(), sky_control, draws.sky, draws.sky_analytic.as_deref_mut()) {
-                DomeDraw::Analytic(sa, f, gain) => {
-                    sa.cube.transform = transform;
-                    sa.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                    sa.cube.cube_size = vec3(800.0, 800.0, 800.0);
-                    // rgb: the authored palette's tint of the day dome.
-                    sa.cube.color = vec4(f.dome_tint.x, f.dome_tint.y, f.dome_tint.z, 1.0);
-                    sa.cube.depth_clip = 1.0;
-                    sa.pz_y = f.pz_y;
-                    sa.pz_x = f.pz_x;
-                    sa.pz_yc = f.pz_yc;
-                    sa.pz_e = f.pz_e;
-                    sa.pz_f0 = f.pz_f0;
-                    sa.zenith = f.zenith;
-                    sa.sun_e = f.sun;
-                    sa.sun_true = f.sun_true;
-                    // w > 0: the HDR lane's linear radiance dome at this gain.
-                    sa.sun_true.w = if hdr { HDR_SKY_GAIN } else { 0.0 };
-                    // The star dome: panorama texture (or the 1x1 black
-                    // stand-in) plus the celestial rotation, derived from
-                    // the SAME hour that placed the sun — no host has to
-                    // drive it, so every path that sets a time of day gets
-                    // a sky that wheels correctly. A world with no hour
-                    // (an authored sun direction) keeps a fixed dome.
-                    let rows = match world.sun.time_of_day {
-                        Some(hours) => crate::sun::star_rows(hours, world.sun.latitude),
-                        None => [
-                            vec4(1.0, 0.0, 0.0, 0.0),
-                            vec4(0.0, 1.0, 0.0, 0.0),
-                            vec4(0.0, 0.0, 1.0, 0.0),
-                        ],
-                    };
-                    sa.star_r0 = vec4(rows[0].x, rows[0].y, rows[0].z, gain);
-                    sa.star_r1 = rows[1];
-                    sa.star_r2 = rows[2];
-                    // The dome takes the world's height fog toward the
-                    // horizon (HDR lane), so sky and haze meet without a seam.
-                    let sky_fog = if fog_on {
-                        fog_density * HDR_FOG_SCALE_HEIGHT
-                            * ((HDR_FOG_BASE - camera_pos.y) / HDR_FOG_SCALE_HEIGHT).min(30.0).exp()
-                    } else {
-                        0.0
-                    };
-                    // y: one screen pixel's angle (radians), which sizes the
-                    // point stars to a pixel at any resolution and lens.
-                    let pixel_angle = 2.0
-                        / (scene_state.projection.v[5].abs()
-                            * (scene_state.viewport_rect.size.y * cx.current_dpi_factor()).max(1.0) as f32)
-                            .max(1.0e-3);
-                    sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog), &[sky_fog, pixel_angle, 0.0, if fog_on { 1.0 } else { 0.0 }]);
-                    sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
-                    sa.cube.draw(cx);
-                }
-                DomeDraw::Gradient(draw) => {
-                    draw.cube.transform = transform;
-                    draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                    draw.cube.cube_size = vec3(800.0, 800.0, 800.0);
-                    draw.cube.color = vec4(1.0, 1.0, 1.0, 1.0);
-                    draw.cube.depth_clip = 1.0;
-                    // An authored dome is art: the HDR lane shows it at its
-                    // authored brightness (linear, pre-divided by exposure).
-                    let dome = |c: Vec3f| {
-                        if hdr { srgb_to_linear(c) * (1.0 / exposure) } else { c }
-                    };
-                    draw.sky_top = dome(vec3(sky.top.x, sky.top.y, sky.top.z));
-                    draw.sky_horizon =
-                        dome(vec3(sky.horizon.x, sky.horizon.y, sky.horizon.z));
-                    draw.sky_ground = dome(vec3(sky.ground.x, sky.ground.y, sky.ground.z));
-                    draw.sky_bottom =
-                        dome(vec3(sky.ground_bottom.x, sky.ground_bottom.y, sky.ground_bottom.z));
-                    draw.cube.draw(cx);
-                }
-            }
-            stats.sky_drawn = true;
-        }
-        if env_dome {
-            stats.sky_drawn = true;
-        }
-        cx.exit_draw_label(owner);
 
         // 2. The smooth terrain mesh, in CHUNK_SIZE tiles so the hills
         // behind the camera cost nothing. One draw item per visible tile —
@@ -1102,6 +1056,7 @@ impl Renderer {
             let (lm_rect, lm_world) = self.lm_ground.unwrap_or_default();
             draw_terrain.lm_rect = lm_rect;
             draw_terrain.lm_world = lm_world;
+            draw_terrain.draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
             let lm_tex = self.lightmap_texture(cx.cx);
             draw_terrain.draw_vars.set_texture(0, &lm_tex);
             let csm = self.gpu_baker.csm_binding();
@@ -1138,6 +1093,7 @@ impl Renderer {
             let (lm_rect, lm_world) = self.lm_ground.unwrap_or_default();
             draw_terrain.lm_rect = lm_rect;
             draw_terrain.lm_world = lm_world;
+            draw_terrain.draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
             let lm_tex = self.lightmap_texture(cx.cx);
             draw_terrain.draw_vars.set_texture(0, &lm_tex);
             let csm = self.gpu_baker.csm_binding();
@@ -1174,11 +1130,7 @@ impl Renderer {
             draw.cube.fog_density = fog_density;
         }
 
-        // CPU light bake (bake.rs). Geometry-dependent occlusion is baked
-        // once per world edit; the sun term is one ray per target and
-        // refreshes whenever the sun swings, so a day cycle moves the baked
-        // shadows instead of freezing them at dawn. Both land in the colours
-        // packed below — the GPU never learns this happened.
+        // Static slabs use baked occlusion. Moving sunlight only updates probes.
         if !self.atlas_borrowed && self.world_atlas_required() {
             self.bake.update(world, &sun);
         }
@@ -1233,28 +1185,24 @@ impl Renderer {
         // what keeps OnChange at zero bake passes in steady state (the
         // two-mode invariant; gpu_lightmap.rs pins it).
         if self.world_atlas_required() {
-            // The DAYLIGHT quantum is in the key: a lamp's strength is a
-            // function of the sky (the headroom rail), so a sun that moves
-            // enough to change it has changed the atlas, not just the shade
-            // term. Quantized, so a day cycle pays a bake per 3% of pool —
-            // not one per frame.
+            // Only legacy lamps contribute their daylight factor to atlas pixels.
             self.sync_csm_custom_casters();
             self.rekey_lm_remaps();
             self.gpu_baker.poll_caster_readiness(cx.cx);
-            let day_key = self.lamp_daylight_key(&sun);
-            let models = if self.world_atlas_required() { self.bake_models_revision() } else { self.models_rev }
-                ^ self.gpu_baker.caster_bindings.key;
+            let day_key = self.atlas_daylight_key(&sun);
+            let models = self.bake_models_revision()
+                ^ self.gpu_baker.caster_bindings.key ^ self.settled_lightmap_key();
             let key = (
                 world.render_rev,
                 self.bake.generation().wrapping_add(self.gpu_baker.caster_ready_revision),
                 models,
                 day_key,
             );
-            if self
-                .shadow_gate
-                .should_rebuild(key, Cx::monotonic_now(), SHADOW_SETTLE)
-            {
-                self.refresh_shadow_receivers(world);
+            let sun_changed = !self.clustered_enabled
+                && lightmap_sun_changed(self.lm_kick_sun, sun.dir, self.gpu_baker.mode());
+            let rebuild = self.shadow_gate.should_rebuild(key, Cx::monotonic_now(), SHADOW_SETTLE);
+            if rebuild || (sun_changed && self.shadow_gate.built == Some(key)) {
+                if rebuild { self.refresh_shadow_receivers(world); }
                 // Same settle cadence: the light bake becomes GPU render
                 // passes on the next frame (gpu_lightmap.rs). In Realtime
                 // the baker re-bakes visible regions per frame on its own —
@@ -1262,8 +1210,8 @@ impl Renderer {
                 // re-schedules the whole job; OnChange re-kicks on every
                 // settle, sun changes included.
                 let world_key = lightmap_world_key(world, models, day_key);
-                if self.world_atlas_required() && (self.lm_kick_key != Some(world_key)
-                    || self.gpu_baker.caster_ready_kick || lightmap_sun_changed(self.lm_kick_sun, sun.dir, self.gpu_baker.mode()))
+                if self.lm_kick_key != Some(world_key)
+                    || self.gpu_baker.caster_ready_kick || sun_changed
                 {
                     // Name the cause in the bake's own log line: a blowout
                     // that pops in has to be attributable to the run that
@@ -1984,6 +1932,113 @@ impl Renderer {
             self.world_attachments = attachments;
         }
 
+        // 3e. The lit faces of the area lamps, part of the opaque world.
+        if !matches!(scope, EnvScope::Aux) {
+            let owner = cx.enter_draw_name("area emitters");
+            self.draw_area_emitters(cx);
+            cx.exit_draw_label(owner);
+        }
+
+        let owner = cx.enter_draw_name("sky");
+        let env_dome = self.draw_environment_background(cx, world, &scene_state.projection, exposure_ev, sky_control);
+        cx.exit_draw_label(owner);
+        // 3d. The sky, after every opaque draw so it shades only the pixels nothing nearer
+        // covers (far-plane depth, depth_write off), and before the glass split below so
+        // refraction still captures it. Default-sky worlds and worlds on a running clock draw
+        // the ANALYTIC dome (Preetham + setting sun + stars, tinted by an
+        // authored palette); authored gradients under a fixed hour keep
+        // DrawSceneSky.
+        let owner = cx.enter_draw_name("sky dome");
+        if let Some(sky) = world.sky.as_ref().filter(|_| self.stage.shows_sky() && !env_dome) {
+            let mut transform = Mat4f::identity();
+            transform.v[12] = camera_pos.x;
+            transform.v[13] = camera_pos.y;
+            transform.v[14] = camera_pos.z;
+            let hdr = self.hdr_output;
+            let exposure = self.hdr_exposure;
+            match self.dome_draw(cx.cx, sky_frame.as_ref(), sky_control, draws.sky, draws.sky_analytic.as_deref_mut()) {
+                DomeDraw::Analytic(sa, f, gain) => {
+                    sa.cube.transform = transform;
+                    sa.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    sa.cube.cube_size = vec3(800.0, 800.0, 800.0);
+                    // rgb: the authored palette's tint of the day dome.
+                    sa.cube.color = vec4(f.dome_tint.x, f.dome_tint.y, f.dome_tint.z, 1.0);
+                    sa.cube.depth_clip = 1.0;
+                    // The sun-dependent terms are the dome's uniforms (shaders.rs).
+                    let vars = &mut sa.cube.draw_vars;
+                    let lanes = |v: Vec4f| [v.x, v.y, v.z, v.w];
+                    vars.set_uniform(cx.cx, live_id!(pz_y), &lanes(f.pz_y));
+                    vars.set_uniform(cx.cx, live_id!(pz_x), &lanes(f.pz_x));
+                    vars.set_uniform(cx.cx, live_id!(pz_yc), &lanes(f.pz_yc));
+                    vars.set_uniform(cx.cx, live_id!(pz_e), &lanes(f.pz_e));
+                    vars.set_uniform(cx.cx, live_id!(pz_f0), &lanes(f.pz_f0));
+                    vars.set_uniform(cx.cx, live_id!(zenith), &lanes(f.zenith));
+                    vars.set_uniform(cx.cx, live_id!(sun_e), &lanes(f.sun));
+                    // w > 0: the HDR lane's linear radiance dome at this gain.
+                    let sun_true = vec4(f.sun_true.x, f.sun_true.y, f.sun_true.z, if hdr { HDR_SKY_GAIN } else { 0.0 });
+                    vars.set_uniform(cx.cx, live_id!(sun_true), &lanes(sun_true));
+                    // The star dome: panorama texture (or the 1x1 black
+                    // stand-in) plus the celestial rotation, derived from
+                    // the SAME hour that placed the sun — no host has to
+                    // drive it, so every path that sets a time of day gets
+                    // a sky that wheels correctly. A world with no hour
+                    // (an authored sun direction) keeps a fixed dome.
+                    let rows = match world.sun.time_of_day {
+                        Some(hours) => crate::sun::star_rows(hours, world.sun.latitude),
+                        None => [
+                            vec4(1.0, 0.0, 0.0, 0.0),
+                            vec4(0.0, 1.0, 0.0, 0.0),
+                            vec4(0.0, 0.0, 1.0, 0.0),
+                        ],
+                    };
+                    vars.set_uniform(cx.cx, live_id!(star_r0), &[rows[0].x, rows[0].y, rows[0].z, gain]);
+                    vars.set_uniform(cx.cx, live_id!(star_r1), &lanes(rows[1]));
+                    vars.set_uniform(cx.cx, live_id!(star_r2), &lanes(rows[2]));
+                    // The dome takes the world's height fog toward the
+                    // horizon (HDR lane), so sky and haze meet without a seam.
+                    let sky_fog = if fog_on {
+                        fog_density * HDR_FOG_SCALE_HEIGHT
+                            * ((HDR_FOG_BASE - camera_pos.y) / HDR_FOG_SCALE_HEIGHT).min(30.0).exp()
+                    } else {
+                        0.0
+                    };
+                    // y: one screen pixel's angle (radians), which sizes the
+                    // point stars to a pixel at any resolution and lens.
+                    let pixel_angle = 2.0
+                        / (scene_state.projection.v[5].abs()
+                            * (scene_state.viewport_rect.size.y * cx.current_dpi_factor()).max(1.0) as f32)
+                            .max(1.0e-3);
+                    sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog), &[sky_fog, pixel_angle, 0.0, if fog_on { 1.0 } else { 0.0 }]);
+                    sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
+                    sa.cube.draw(cx);
+                }
+                DomeDraw::Gradient(draw) => {
+                    draw.cube.transform = transform;
+                    draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    draw.cube.cube_size = vec3(800.0, 800.0, 800.0);
+                    draw.cube.color = vec4(1.0, 1.0, 1.0, 1.0);
+                    draw.cube.depth_clip = 1.0;
+                    // An authored dome is art: the HDR lane shows it at its
+                    // authored brightness (linear, pre-divided by exposure).
+                    let dome = |c: Vec3f| {
+                        if hdr { srgb_to_linear(c) * (1.0 / exposure) } else { c }
+                    };
+                    draw.sky_top = dome(vec3(sky.top.x, sky.top.y, sky.top.z));
+                    draw.sky_horizon =
+                        dome(vec3(sky.horizon.x, sky.horizon.y, sky.horizon.z));
+                    draw.sky_ground = dome(vec3(sky.ground.x, sky.ground.y, sky.ground.z));
+                    draw.sky_bottom =
+                        dome(vec3(sky.ground_bottom.x, sky.ground_bottom.y, sky.ground_bottom.z));
+                    draw.cube.draw(cx);
+                }
+            }
+            stats.sky_drawn = true;
+        }
+        if env_dome {
+            stats.sky_drawn = true;
+        }
+        cx.exit_draw_label(owner);
+
         // 3s. The map's own sky surfaces, after the opaque world so they are
         // depth-rejected behind it rather than shading over it. Drawn even
         // when a host lends no models_draw: the sky lane owns its shader.
@@ -1991,8 +2046,36 @@ impl Renderer {
         self.draw_sky_faces(cx, eye_pos, frustum, &mut stats);
         cx.exit_draw_label(owner);
 
+        if let Some(water) = world.water.as_deref().filter(|_| shows_environment && draws.water.is_some()) {
+            self.water.sierra.prepare(cx.cx, water, &world.water_pulses);
+        }
+
+        // 3g. The split: the opaque world is complete. Blur it, copy it into
+        // the host's pass and draw the glass over it.
+        if let Some(mut view) = split.take() {
+            self.close_glass_opaque(cx, &mut view);
+            draw_list.begin_always(cx);
+            {
+                let lists = &mut cx.cx.draw_lists;
+                let uniforms = &mut lists[draw_list.id()].draw_list_uniforms;
+                uniforms.view_transform = scene_view_transform;
+                uniforms.xr_clip_on = 0.0;
+            }
+            let owner = cx.enter_draw_name("glass");
+            let shore = world.water.as_deref().filter(|_| refract && underwater.is_none());
+            self.seed_glass(cx, &view, shore, eye_pos, sun.sky);
+            if !self.glass_models.is_empty() {
+                if let Some(draw) = models_draw.as_deref_mut() {
+                    self.draw_deferred_models(super::draw_models::LayerPhase::Transmission, cx, draw, eye_pos, lod_scale, (fog_color, fog_density), &sun, frustum, &mut stats);
+                }
+            }
+            cx.exit_draw_label(owner);
+            split = Some(view);
+        }
+
         let owner = cx.enter_draw_name("water");
-        self.draw_water(cx, draws, world, &sun, sky_frame.as_ref(), (fog_color, fog_density), frustum, shows_environment, eye_pos);
+        self.draw_water(cx, draws, world, &sun, sky_frame.as_ref(), (fog_color, fog_density), frustum,
+            shows_environment, eye_pos, matches!(scope, EnvScope::Scene), underwater.is_some(), split.as_ref());
         cx.exit_draw_label(owner);
 
         // 4. Alpha pass, one batch per shape: static sensors from the slab,
@@ -2194,7 +2277,7 @@ impl Renderer {
         if !self.blended_models.is_empty() {
             if let Some(draw) = models_draw.as_deref_mut() {
                 let owner = cx.enter_draw_name("blended models");
-                self.draw_blended_models(cx, draw, eye_pos, lod_scale, (fog_color, fog_density), &sun, frustum, &mut stats);
+                self.draw_deferred_models(super::draw_models::LayerPhase::Blended, cx, draw, eye_pos, lod_scale, (fog_color, fog_density), &sun, frustum, &mut stats);
                 cx.exit_draw_label(owner);
             }
         }
@@ -2240,13 +2323,16 @@ impl Renderer {
         }
         cx.end_scene_3d();
         draw_list.end(cx);
+        if let Some(view) = split {
+            self.close_glass_view(view);
+        }
         stats
     }
 }
 
 /// Binds `texture` to the texture input `name` of the shader `vars` draws with (no slot number:
 /// a lane's inherited textures fix the others).
-fn bind_texture_named(cx: &Cx, vars: &mut DrawVars, name: LiveId, texture: &Texture) {
+pub(super) fn bind_texture_named(cx: &Cx, vars: &mut DrawVars, name: LiveId, texture: &Texture) {
     if let Some(id) = vars.draw_shader_id {
         if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name) {
             vars.set_texture(slot, texture);

@@ -57,6 +57,16 @@
 //   keeps the depth and the normal.
 // - Half-resolution AO ends with a four-tap depth-aware upsample, reusing the
 //   prepass's host surface hook and bindings at full-resolution pixel centres.
+// - Not in CORTAO: the chain carries a four-channel pack, (visibility, world
+//   bent normal as octahedral fields, contact visibility). The bent normal sums
+//   the unoccluded rays of the tap loop's mask; an optional screen-space march
+//   toward one directional light (CortaoConfig::contact) gives the contact
+//   visibility. Filter, resolve and upsample weigh every channel alike (the bent
+//   normal as a vector); the resolve keeps the pack and its geometry apart.
+// - Not in CORTAO: with a near light (CortaoNearLight) the tap loop also gathers
+//   one bounce: each ray a tap newly blocks brings the light of the surface that
+//   blocks it (the previous frame's picture, at the tap's footprint), and the pack's
+//   rgb becomes the ambient's colour visibility over the receivers' hemisphere.
 
 //! The only host hooks are the prepass's `surface` and `surface_normal`
 //! (which may take `depth_normal`, the normal of `surface`'s positions).
@@ -182,6 +192,47 @@ script_mod! {
     // within a factor of two of each other.
     let cortao_outlier = fn(a: float, b: float) -> bool {
         return a * b > 0.0 && min(abs(a), abs(b)) > 0.5 * max(abs(a), abs(b))
+    }
+    // World directions travel as octahedral fields in [0, 1] folded at -y (straight
+    // down): fields of upward and sideways directions blend and filter as vectors do,
+    // where a z fold would split every wall facing -z.
+    let cortao_dir_encode = fn(d: vec3f) -> vec2f {
+        let v = vec3(d.x, d.z, d.y) / max(abs(d.x) + abs(d.y) + abs(d.z), 0.000001)
+        var oct = v.xy
+        if v.z < 0.0 {
+            oct = (vec2(1.0, 1.0) - abs(oct.yx)) * cortao_sign(oct)
+        }
+        return oct * 0.5 + vec2(0.5, 0.5)
+    }
+    let cortao_dir_decode = fn(f: vec2f) -> vec3f {
+        let e = f * 2.0 - vec2(1.0, 1.0)
+        var n = vec3(e, 1.0 - abs(e.x) - abs(e.y))
+        if n.z < 0.0 {
+            n = vec3((vec2(1.0, 1.0) - abs(e.yx)) * cortao_sign(e), n.z)
+        }
+        return normalize(vec3(n.x, n.z, n.y))
+    }
+    // A pack as values that weigh and sum linearly, and its bent normal as a vector
+    // (none in the colour pack, whose four channels are all linear); `colored` > 0.5
+    // for the colour pack.
+    let cortao_pack_linear = fn(v: vec4f, colored: float) -> vec4f {
+        if colored > 0.5 { return v }
+        return vec4(v.x, 0.0, 0.0, v.w)
+    }
+    let cortao_pack_dir = fn(v: vec4f, colored: float) -> vec3f {
+        if colored > 0.5 { return vec3(0.0, 0.0, 0.0) }
+        return cortao_dir_decode(v.yz)
+    }
+    // An unoccluded pixel's pack.
+    let cortao_pack_open = fn(colored: float) -> vec4f {
+        if colored > 0.5 { return vec4(#(super::COLOR_PACK_SCALE), #(super::COLOR_PACK_SCALE), #(super::COLOR_PACK_SCALE), 1.0) }
+        return vec4(1.0, 0.5, 0.5, 1.0)
+    }
+    let cortao_pack_close = fn(linear: vec4f, bent: vec3f, colored: float) -> vec4f {
+        if colored > 0.5 { return linear }
+        var dir = vec3(0.0, 1.0, 0.0)
+        if dot(bent, bent) > 0.00000001 { dir = bent }
+        return vec4(linear.x, cortao_dir_encode(dir), linear.w)
     }
     let cortao_popcount = fn(bits: u32) -> u32 {
         var x = bits - ((bits >> 1u) & 1431655765u)
@@ -319,10 +370,16 @@ script_mod! {
 
     mod.draw.DrawCortaoMain = mod.std.set_type_default() do #(DrawCortaoMain::script_shader(vm)){
         ..mod.draw.DrawQuad
-        color_format: @Ru8
+        // The pack: visibility, bent normal fields, contact visibility.
+        color_format: @Bgra8NoBlend
         atlas_tex: texture_2d(float)
         normals_tex: texture_2d(float)
         table_tex: texture_2d(float)
+        // The near light's picture (radiance_pyramid.rs): 1/2, 1/4, 1/8 and 1/16 size.
+        radiance0: texture_2d(float)
+        radiance1: texture_2d(float)
+        radiance2: texture_2d(float)
+        radiance3: texture_2d(float)
         taps: uniform_buffer(draw.CortaoTaps)
         u_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
         u_depth_code: uniform(vec4(1.0, 0.0, 1.0, 1.0))
@@ -340,6 +397,19 @@ script_mod! {
         u_backface_boost: uniform(0.5)
         // The smallest relief that occludes (CortaoConfig::min_occluder), world units.
         u_min_occluder: uniform(0.0)
+        // World from view: the rows of the view rotation's transpose (xyz).
+        u_world_x: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        u_world_y: uniform(vec4(0.0, 1.0, 0.0, 0.0))
+        u_world_z: uniform(vec4(0.0, 0.0, 1.0, 0.0))
+        // Contact march (CortaoConfig::contact): xyz the view direction toward the
+        // light, w the steps (0: none); then length and thickness in world units.
+        u_contact_dir: uniform(vec4(0.0, 0.0, 1.0, 0.0))
+        u_contact: uniform(vec4(0.45, 0.06, 0.0, 0.0))
+        // Near light: x = on (the colour pack), y = the radiance level of atlas level 0
+        // (-1 at full size, 0 at half); the receivers' hemisphere from above and below.
+        u_near: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        u_sky: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        u_ground: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         frag: fragment_position()
         depth_clip: 0.0
 
@@ -352,6 +422,49 @@ script_mod! {
                 0.0
                 1.0
             )
+        }
+
+        // The near light's radiance at `uv` from the pyramid level nearest `level`.
+        radiance_at: fn(uv: vec2f, level: float) -> vec3f {
+            let j = clamp(level + self.u_near.y, 0.0, 3.0)
+            if j < 0.5 { return self.radiance0.sample_lod(uv, 0.0).xyz }
+            if j < 1.5 { return self.radiance1.sample_lod(uv, 0.0).xyz }
+            if j < 2.5 { return self.radiance2.sample_lod(uv, 0.0).xyz }
+            return self.radiance3.sample_lod(uv, 0.0).xyz
+        }
+
+        // The light a tap's surface sends back toward the centre: its radiance where
+        // it faces the centre, fading toward the AO radius (and where it faces away)
+        // into the receivers' hemisphere ambient from its direction, so a blocked ray
+        // never loses the light it would have brought. Recomputes the tap's
+        // footprint (`tap`'s first lines).
+        near_tap: fn(spirals: vec4f, mip: float, dither: float, m0: vec3f, m1: vec3f, m2: vec3f,
+                     mip_bias: float, atlas_size: vec2f, position: vec3f, radius: float) -> vec3f {
+            let offset = fma(spirals.zw - spirals.xy, vec2(dither, dither), spirals.xy)
+            let projected = m0 * offset.x + m1 * offset.y + m2
+            var coords = projected.xy
+            if self.u_proj_mode < 0.5 { coords = coords / projected.z }
+            if coords.x < 0.0 || coords.y < 0.0 || coords.x > 1.0 || coords.y > 1.0 { return vec3(0.0, 0.0, 0.0) }
+            let level = clamp(floor(mip_bias + mip + 0.5), 0.0, self.u_size.z - 1.0)
+            let k = u32(level)
+            let size = cortao_level_size(self.u_size.xy, k)
+            var origin = vec2(0.0, 0.0)
+            if k > 0u { origin = vec2(cortao_level_x(k, self.u_offsets_a, self.u_offsets_b), self.u_size.y) }
+            let texel = min(floor(coords * size), size - vec2(1.0, 1.0)) + origin
+            let packed = asuint(self.atlas_tex.sample_nearest((texel + vec2(0.5, 0.5)) / atlas_size).x)
+            if packed == 0u { return vec3(0.0, 0.0, 0.0) }
+            let delta = cortao_unproject_offset(coords, cortao_depth_unpack(packed, self.u_depth_code), self.u_unproject, self.u_geometry.x, self.u_proj_mode, -position)
+            let d = length(delta)
+            if d <= 0.000001 { return vec3(0.0, 0.0, 0.0) }
+            let facing = smoothstep(0.0, 0.25, dot(cortao_decode_normal(packed), delta * (-1.0 / d)))
+            let fade = 1.0 - smoothstep(radius * 0.65, radius, d)
+            let toward = vec3(dot(self.u_world_x.xyz, delta), dot(self.u_world_y.xyz, delta), dot(self.u_world_z.xyz, delta)) * (1.0 / d)
+            return mix(self.hemisphere(toward), self.radiance_at(coords, level), facing * fade)
+        }
+
+        // The receivers' hemisphere ambient toward world direction `d`.
+        hemisphere: fn(d: vec3f) -> vec3f {
+            return mix(self.u_ground.xyz, self.u_sky.xyz, clamp(d.y * 0.5 + 0.5, 0.0, 1.0))
         }
 
         // The view-space step from the centre to the atlas surface at pixel `q` (xyz) and that
@@ -389,6 +502,56 @@ script_mod! {
                 return -lo.xyz
             }
             return vec3(0.0, 0.0, 0.0)
+        }
+
+        // The atlas's level-0 surface depth at view point `p`'s pixel; 0 off the image or
+        // where nothing was drawn.
+        depth_at: fn(p: vec3f, atlas_size: vec2f) -> float {
+            var uv = vec2(self.u_projection.x * p.x + self.u_geometry.y * p.y + self.u_projection.z,
+                          self.u_projection.y * p.y + self.u_projection.w)
+            if self.u_proj_mode < 0.5 {
+                if p.z > -0.000001 { return 0.0 }
+                uv = vec2(self.u_projection.x * p.x + self.u_geometry.y * p.y + self.u_projection.z * p.z,
+                          self.u_projection.y * p.y + self.u_projection.w * p.z) / (-p.z)
+            }
+            if uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0 { return 0.0 }
+            let texel = min(floor(uv * self.u_size.xy), self.u_size.xy - vec2(1.0, 1.0))
+            let packed = asuint(self.atlas_tex.sample_nearest((texel + vec2(0.5, 0.5)) / atlas_size).x)
+            if packed == 0u { return 0.0 }
+            return cortao_depth_unpack(packed, self.u_depth_code)
+        }
+
+        // Contact visibility toward the light: a short march from the surface whose samples
+        // count as blocked where they pass less than a thickness behind the depth. The
+        // centimetre to half-metre shadows a cascade cannot hold (a foot, a stone, a rail).
+        contact: fn(position: vec3f, normal: vec3f, depth: float, atlas_size: vec2f, jitter: float) -> float {
+            let steps = self.u_contact_dir.w
+            let l = self.u_contact_dir.xyz
+            let facing = dot(normal, l)
+            if steps < 0.5 || facing <= 0.02 { return 1.0 }
+            // Shorter close up, so a thin prop is not overshot.
+            let reach = min(self.u_contact.x, 0.08 * depth + 0.12)
+            let bias = max(0.012, 0.004 * depth)
+            let start = position + normal * bias
+            let thickness = max(self.u_contact.y, 0.035 * depth)
+            // The depth's own texel steps, on ground seen at a low angle, are not an occluder.
+            let near = max(0.008, 0.002 * depth)
+            var occluded = 0.0
+            for i in 0..16 {
+                if f32(i) >= steps { break }
+                let f = (f32(i) + jitter) / steps
+                let p = start + l * (reach * f)
+                let scene = self.depth_at(p, atlas_size)
+                if scene > 0.0 {
+                    let behind = -p.z - scene
+                    if behind > near && behind < thickness {
+                        let hit = smoothstep(near, near * 3.0, behind) * (1.0 - smoothstep(thickness * 0.55, thickness, behind))
+                        // Softer toward the march's tip.
+                        occluded = max(occluded, hit * (1.0 - smoothstep(0.75, 1.0, f)))
+                    }
+                }
+            }
+            return 1.0 - occluded * smoothstep(0.02, 0.15, facing)
         }
 
         tap: fn(spirals: vec4f, weight: float, mip: float,
@@ -442,7 +605,7 @@ script_mod! {
         }
 
         fragment: fn() {
-            self.fb0 = vec4(1.0, 0.0, 0.0, 1.0)
+            self.fb0 = cortao_pack_open(self.u_near.x)
             let pixel = floor(self.frag.xy)
             let atlas_size = vec2(self.u_size.x, self.u_size.w)
             let center_uv = (pixel + vec2(0.5, 0.5)) / atlas_size
@@ -452,6 +615,8 @@ script_mod! {
                 var normal = cortao_oct_decode(asuint(self.normals_tex.sample_nearest(center_uv).x))
                 let uv = (pixel + vec2(0.5, 0.5)) / self.u_size.xy
                 var position = cortao_unproject_offset(uv, depth, self.u_unproject, self.u_geometry.x, self.u_proj_mode, vec3(0.0, 0.0, 0.0))
+                let surface_position = position
+                let surface_normal = normal
                 if self.u_min_occluder > 0.0 {
                     // Relief under the floor must not tilt the centre's plane either (a bead's
                     // flank would see the flat face beyond it as an occluder): the normal comes
@@ -516,27 +681,78 @@ script_mod! {
                 let tangent = c * t + s * b
                 let bitangent = c * b - s * t
                 var ray_bits = 0u
+                var near = vec3(0.0, 0.0, 0.0)
                 let count = u32(self.u_counts.x)
                 for i in 0..24 {
                     if i >= count { break }
                     let spirals = self.taps.taps[2u * i]
                     let tap = self.taps.taps[2u * i + 1u]
-                    ray_bits = ray_bits | self.tap(spirals, tap.x, tap.y, dither, m0, m1, m2, mip_bias, atlas_size, position, normal, view_direction, radius, tangent, bitangent)
+                    let bits = self.tap(spirals, tap.x, tap.y, dither, m0, m1, m2, mip_bias, atlas_size, position, normal, view_direction, radius, tangent, bitangent)
+                    // The taps run from the centre outward, so the rays a tap blocks that no
+                    // nearer tap blocked are the ones its surface is the first hit of: their
+                    // cosine-weighted share of the hemisphere is its form factor, and a
+                    // nearer occluder already hides whatever lies behind it.
+                    if self.u_near.x > 0.5 {
+                        let fresh = bits & (4294967295u ^ ray_bits)
+                        if fresh != 0u {
+                            near = near + self.near_tap(spirals, tap.y, dither, m0, m1, m2, mip_bias, atlas_size, position, radius)
+                                * (f32(cortao_popcount(fresh)) / self.u_counts.y)
+                        }
+                    }
+                    ray_bits = ray_bits | bits
                 }
-                self.fb0 = vec4(1.0 - f32(cortao_popcount(ray_bits)) / self.u_counts.y, 0.0, 0.0, 1.0)
+                // The bent normal: the mean of the rays nothing blocked, as tables.rs lays
+                // them out (golden-angle spiral, radius sqrt((i + 0.5) / n)) in the frame
+                // the taps classified them in, turned into the world.
+                let rays = u32(self.u_counts.y)
+                var bent = vec3(0.0, 0.0, 0.0)
+                var rc = 1.0
+                var rs = 0.0
+                for i in 0..32 {
+                    if i >= rays { break }
+                    if ((ray_bits >> i) & 1u) == 0u {
+                        let r = sqrt((f32(i) + 0.5) / self.u_counts.y)
+                        let x = rc * r
+                        let y = rs * r
+                        bent = bent + vec3(x, y, sqrt(max(1.0 - x * x - y * y, 0.0)))
+                    }
+                    // Turn by the golden angle (tables.rs GOLDEN_TURN: its cosine is negative).
+                    let next = rc * #(super::tables::GOLDEN_TURN[0]) - rs * #(super::tables::GOLDEN_TURN[1])
+                    rs = rs * #(super::tables::GOLDEN_TURN[0]) + rc * #(super::tables::GOLDEN_TURN[1])
+                    rc = next
+                }
+                var bent_view = normal
+                if dot(bent, bent) > 0.00000001 {
+                    bent_view = normalize(tangent * bent.x + bitangent * bent.y + normal * bent.z)
+                }
+                let bent_world = vec3(dot(self.u_world_x.xyz, bent_view), dot(self.u_world_y.xyz, bent_view), dot(self.u_world_z.xyz, bent_view))
+                let contact = self.contact(surface_position, surface_normal, depth, atlas_size, fract(dither + 0.5))
+                let visibility = 1.0 - f32(cortao_popcount(ray_bits)) / self.u_counts.y
+                self.fb0 = vec4(visibility, cortao_dir_encode(bent_world), contact)
+                if self.u_near.x > 0.5 {
+                    // The colour pack: what the receivers' hemisphere ambient toward the
+                    // normal must be scaled by to become the open sky through the bent
+                    // normal plus the near bounce, per channel times pass.rs COLOR_PACK_SCALE.
+                    let normal_world = vec3(dot(self.u_world_x.xyz, surface_normal), dot(self.u_world_y.xyz, surface_normal), dot(self.u_world_z.xyz, surface_normal))
+                    let open = self.hemisphere(normal_world)
+                    let color = (self.hemisphere(bent_world) * visibility + near) / max(open, vec3(0.0001, 0.0001, 0.0001))
+                    self.fb0 = vec4(clamp(color * #(super::COLOR_PACK_SCALE), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), contact)
+                }
             }
         }
     }
 
     mod.draw.DrawCortaoFilter = mod.std.set_type_default() do #(DrawCortaoFilter::script_shader(vm)){
         ..mod.draw.DrawQuad
-        color_format: @Ru8
+        color_format: @Bgra8NoBlend
         atlas_tex: texture_2d(float)
         ao_tex: texture_2d(float)
         u_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
         u_depth_code: uniform(vec4(1.0, 0.0, 1.0, 1.0))
         // Depth sensitivity, normal sensitivity / 32, large, symmetric.
         u_filter: uniform(vec4(512.0, 0.5, 1.0, 1.0))
+        // x = the colour pack (a near light), else (visibility, bent normal, contact).
+        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         frag: fragment_position()
         depth_clip: 0.0
 
@@ -552,7 +768,7 @@ script_mod! {
         }
 
         fragment: fn() {
-            self.fb0 = vec4(1.0, 0.0, 0.0, 1.0)
+            self.fb0 = cortao_pack_open(self.u_pack.x)
             let p = floor(self.frag.xy)
             let atlas_size = vec2(self.u_size.x, self.u_size.w)
             let packed = asuint(self.atlas_tex.sample_nearest((p + vec2(0.5, 0.5)) / atlas_size).x)
@@ -583,7 +799,10 @@ script_mod! {
                     if bottom_packed != 0u { bottom = cortao_depth_unpack(bottom_packed, self.u_depth_code) }
                 }
                 let gradient = vec2(left - right, top - bottom) * (self.u_filter.x / depth)
-                var sum = self.ao_tex.sample_nearest((p + vec2(0.5, 0.5)) / self.u_size.xy).x
+                let colored = self.u_pack.x
+                let centre = self.ao_tex.sample_nearest((p + vec2(0.5, 0.5)) / self.u_size.xy)
+                var sum = cortao_pack_linear(centre, colored)
+                var bent = cortao_pack_dir(centre, colored)
                 var weight_sum = 1.0
                 var count = 2u
                 if self.u_filter.z > 0.5 { count = 6u }
@@ -600,7 +819,8 @@ script_mod! {
                             if i == 1u { offset = vec2(0.0, 3.0) }
                         }
                         var weights = vec2(0.0, 0.0)
-                        var values = vec2(0.0, 0.0)
+                        var value0 = cortao_pack_open(colored)
+                        var value1 = cortao_pack_open(colored)
                         for side in 0..2 {
                             var o = -offset
                             if side == 1u { o = offset }
@@ -611,9 +831,9 @@ script_mod! {
                                     let dn = cortao_normal_fields(data) - normal
                                     let error = abs(dot(gradient, o) + self.u_filter.x * (cortao_depth_unpack(data, self.u_depth_code) / depth - 1.0)) + dot(dn, dn) * self.u_filter.y
                                     let weight = exp2(-error)
-                                    let ao = self.ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / self.u_size.xy).x
-                                    if side == 0u { weights.x = weight; values.x = ao }
-                                    else { weights.y = weight; values.y = ao }
+                                    let value = self.ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / self.u_size.xy)
+                                    if side == 0u { weights.x = weight; value0 = value }
+                                    else { weights.y = weight; value1 = value }
                                 }
                             }
                         }
@@ -621,18 +841,19 @@ script_mod! {
                             let weight = min(weights.x, weights.y)
                             weights = vec2(weight, weight)
                         }
-                        sum = sum + dot(values, weights)
+                        sum = sum + cortao_pack_linear(value0, colored) * weights.x + cortao_pack_linear(value1, colored) * weights.y
+                        bent = bent + cortao_pack_dir(value0, colored) * weights.x + cortao_pack_dir(value1, colored) * weights.y
                         weight_sum = weight_sum + weights.x + weights.y
                     }
                 }
-                self.fb0 = vec4(sum / weight_sum, 0.0, 0.0, 1.0)
+                self.fb0 = cortao_pack_close(sum / weight_sum, bent, colored)
             }
         }
     }
 
     mod.draw.DrawCortaoUpsample = mod.std.set_type_default() do #(DrawCortaoUpsample::script_shader(vm)){
         ..mod.draw.DrawQuad
-        color_format: @Ru8
+        color_format: @Bgra8NoBlend
         alpha_blend: false
         depth_tex: texture_2d(float)
         upsample_atlas_tex: texture_2d(float)
@@ -644,6 +865,8 @@ script_mod! {
         u_view_from_clip: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
         // xy = internal pixels, w = internal atlas height.
         u_upsample_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
+        // x = the colour pack (DrawCortaoFilter's u_pack).
+        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         frag: fragment_position()
         depth_clip: 0.0
 
@@ -651,7 +874,8 @@ script_mod! {
         surface: mod.draw.DrawCortaoPrepass.surface
 
         fragment: fn() {
-            self.fb0 = vec4(1.0, 0.0, 0.0, 1.0)
+            let colored = self.u_pack.x
+            self.fb0 = cortao_pack_open(colored)
             let pixel = floor(self.frag.xy)
             let surface = self.surface(pixel)
             if surface.w > 0.0 && surface.z < 0.0 {
@@ -665,9 +889,10 @@ script_mod! {
                 // Squaring this linear falloff keeps silhouettes from bleeding.
                 let depth_falloff = 20.0
                 let depth_epsilon = 0.000001
-                var sum = 0.0
+                var sum = vec4(0.0, 0.0, 0.0, 0.0)
+                var bent = vec3(0.0, 0.0, 0.0)
                 var weight_sum = 0.0
-                var nearest = 1.0
+                var nearest = cortao_pack_open(colored)
                 var nearest_error = 0.0
                 var have_nearest = false
                 for i in 0..4 {
@@ -677,7 +902,7 @@ script_mod! {
                     let packed = asuint(self.upsample_atlas_tex.sample_nearest(atlas_uv).x)
                     // Use atlas depth even with temporal AO; unpack ignores the normal bits.
                     let sample_depth = cortao_depth_unpack(packed, self.u_depth_code)
-                    let ao = self.upsample_ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / size).x
+                    let ao = self.upsample_ao_tex.sample_nearest((q + vec2(0.5, 0.5)) / size)
                     let error = abs(sample_depth - depth)
                     let bilinear = mix(vec2(1.0, 1.0) - fraction, fraction, offset)
                     var similarity = 0.0
@@ -692,27 +917,30 @@ script_mod! {
                         similarity = max(1.0 - depth_falloff * error / max(depth, depth_epsilon), 0.0)
                     }
                     let weight = bilinear.x * bilinear.y * similarity * similarity
-                    sum = sum + weight * ao
+                    sum = sum + cortao_pack_linear(ao, colored) * weight
+                    bent = bent + cortao_pack_dir(ao, colored) * weight
                     weight_sum = weight_sum + weight
                 }
                 var result = nearest
-                if weight_sum > 0.0 { result = sum / weight_sum }
-                self.fb0 = vec4(result, 0.0, 0.0, 1.0)
+                if weight_sum > 0.0 { result = cortao_pack_close(sum / weight_sum, bent, colored) }
+                self.fb0 = result
             }
         }
     }
 
     mod.draw.DrawCortaoResolve = mod.std.set_type_default() do #(DrawCortaoResolve::script_shader(vm)){
         ..mod.draw.DrawQuad
-        // r = visibility (the output contract), g = the linear depth it is for (0: background),
-        // ba = its view normal's octahedral fields in [0, 1].
+        // fb0 = the pack (the output contract: visibility, bent normal fields, contact);
+        // fb1 = the geometry it is for: linear depth (0: background) and the view
+        // normal's octahedral fields in [0, 1].
         color_format: @Rgba16F
-        // ba carries the normal: a raw write, never blended over the old history.
+        // Raw writes, never blended over the old history.
         alpha_blend: false
         atlas_tex: texture_2d(float)
         ao_tex: texture_2d(float)
         history_tex: texture_2d(float)
         normals_tex: texture_2d(float)
+        history_geometry_tex: texture_2d(float)
         // xy = pixels, w = atlas height.
         u_size: uniform(vec4(1.0, 1.0, 1.0, 1.0))
         u_depth_code: uniform(vec4(1.0, 0.0, 1.0, 1.0))
@@ -724,7 +952,10 @@ script_mod! {
         u_previous_mode: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // Current view -> previous view (rigid, column-major).
         u_previous_from_view: uniform(mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+        // x = the colour pack (DrawCortaoFilter's u_pack).
+        u_pack: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         frag: fragment_position()
+        fb1: fragment_output(1, vec4f)
         depth_clip: 0.0
 
         vertex: fn() {
@@ -742,16 +973,16 @@ script_mod! {
             let p = floor(self.frag.xy)
             let size = self.u_size.xy
             let uv = (p + vec2(0.5, 0.5)) / size
-            let current = self.ao_tex.sample_nearest(uv).x
+            let current = self.ao_tex.sample_nearest(uv)
             let atlas_uv = (p + vec2(0.5, 0.5)) / vec2(size.x, self.u_size.w)
             let packed = asuint(self.atlas_tex.sample_nearest(atlas_uv).x)
-            self.fb0 = vec4(current, 0.0, 0.0, 1.0)
+            self.fb0 = current
+            self.fb1 = vec4(0.0, 0.0, 0.0, 1.0)
             if packed != 0u {
                 let depth = cortao_depth_unpack(packed, self.u_depth_code)
                 let normal_bits = asuint(self.normals_tex.sample_nearest(atlas_uv).x)
                 let normal = cortao_oct_decode(normal_bits)
                 let fields = vec2(f32((normal_bits >> 11u) & 2047u), f32(normal_bits & 2047u)) * (1.0 / 2047.0)
-                var result = current
                 if self.u_current.z > 0.0 {
                     let view = cortao_unproject_offset(uv, depth, self.u_unproject, self.u_current.x, self.u_current.y, vec3(0.0, 0.0, 0.0))
                     let q = (self.u_previous_from_view * vec4(view, 1.0)).xyz
@@ -765,24 +996,26 @@ script_mod! {
                                                projection.y * q.y + projection.w * q.z) / expected
                         }
                         if previous_uv.x >= 0.0 && previous_uv.y >= 0.0 && previous_uv.x <= 1.0 && previous_uv.y <= 1.0 {
-                            let history = self.history_tex.sample_nearest(previous_uv)
-                            let history_bits = 1065353216u | (u32(round(history.z * 2047.0)) << 11u) | u32(round(history.w * 2047.0))
+                            let geometry = self.history_geometry_tex.sample_nearest(previous_uv)
+                            let history_bits = 1065353216u | (u32(round(geometry.y * 2047.0)) << 11u) | u32(round(geometry.z * 2047.0))
                             // The surface it saw must face as this one does: a floor's history never
                             // lands on the side of a box that arrived over it, nor the reverse.
                             let turned = (self.u_previous_from_view * vec4(normal, 0.0)).xyz
-                            if history.y > 0.0 && abs(history.y - expected) <= 0.05 * expected && dot(turned, cortao_oct_decode(history_bits)) > 0.8 {
-                                // The current 3x3 neighbourhood bounds what the history may say: its
-                                // mean within one deviation, inside its range. A contact shadow left by
-                                // a moved actor falls back in a frame; one noisy dark neighbour does
-                                // not hold it there (a bare min/max range would).
-                                var low = current
-                                var high = current
-                                var m1 = 0.0
-                                var m2 = 0.0
+                            if geometry.x > 0.0 && abs(geometry.x - expected) <= 0.05 * expected && dot(turned, cortao_oct_decode(history_bits)) > 0.8 {
+                                // The current 3x3 neighbourhood bounds what the history may say, per
+                                // channel: its mean within one deviation, inside its range. A contact
+                                // shadow left by a moved actor falls back in a frame; one noisy dark
+                                // neighbour does not hold it there (a bare min/max range would).
+                                let colored = self.u_pack.x
+                                let mine = cortao_pack_linear(current, colored)
+                                var low = mine
+                                var high = mine
+                                var m1 = vec4(0.0, 0.0, 0.0, 0.0)
+                                var m2 = vec4(0.0, 0.0, 0.0, 0.0)
                                 for dy in 0..3 {
                                     for dx in 0..3 {
                                         let q2 = clamp(p + vec2(f32(dx) - 1.0, f32(dy) - 1.0), vec2(0.0, 0.0), size - vec2(1.0, 1.0))
-                                        let v = self.ao_tex.sample_nearest((q2 + vec2(0.5, 0.5)) / size).x
+                                        let v = cortao_pack_linear(self.ao_tex.sample_nearest((q2 + vec2(0.5, 0.5)) / size), colored)
                                         low = min(low, v)
                                         high = max(high, v)
                                         m1 = m1 + v
@@ -790,15 +1023,21 @@ script_mod! {
                                     }
                                 }
                                 let mean = m1 * (1.0 / 9.0)
-                                let deviation = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, 0.0))
+                                let deviation = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec4(0.0, 0.0, 0.0, 0.0)))
                                 low = max(low, mean - deviation)
                                 high = min(high, mean + deviation)
-                                result = mix(current, clamp(history.x, low, high), self.u_current.z)
+                                let history = self.history_tex.sample_nearest(previous_uv)
+                                let weight = self.u_current.z
+                                let linear = mix(mine, clamp(cortao_pack_linear(history, colored), low, high), vec4(weight, weight, weight, weight))
+                                // The bent normal is a world direction: the history's still holds
+                                // for a static surface, whatever the camera did.
+                                let bent = mix(cortao_pack_dir(current, colored), cortao_pack_dir(history, colored), weight)
+                                self.fb0 = cortao_pack_close(linear, bent, colored)
                             }
                         }
                     }
                 }
-                self.fb0 = vec4(result, depth, fields.x, fields.y)
+                self.fb1 = vec4(depth, fields.x, fields.y, 1.0)
             }
         }
     }
@@ -876,7 +1115,7 @@ impl DrawCortaoUpsample {
         let mut draw = Self::script_new(vm);
         draw.draw_vars.draw_shader_id = None;
         draw.script_apply(vm, &Apply::New, &mut Scope::empty(), object.into());
-        draw.draw_vars.draw_shader_id?;
+        draw.draw_vars.shader_id_in(vm)?;
         Some(Box::new(draw))
     }
 }

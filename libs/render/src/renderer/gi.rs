@@ -4,6 +4,11 @@
 use super::*;
 use crate::GiReceivers;
 
+/// How much of the screen AO's contact visibility the sun takes (tuning knob).
+const CONTACT_STRENGTH: f32 = 1.0;
+/// How far the ambient turns toward the screen AO's bent normal (tuning knob).
+const BENT_NORMAL_WEIGHT: f32 = 1.0;
+
 /// Screen AO for one view. The host supplies its frame/sample index and
 /// resets history on camera cuts; radius is in world units.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +21,15 @@ pub struct ScreenAoParams {
     pub history: bool,
     pub frame: u64,
     pub reset: bool,
+}
+
+/// Everything a settled bake reads, kept to compare the next frame's with.
+pub(super) struct SettledInputs {
+    scene: [u64; 6],
+    sun: [[u32; 3]; 4],
+    lights: Vec<makepad_scene::Light>,
+    grid: crate::settled_gi::SettledGrid,
+    passes: u8,
 }
 
 impl Renderer {
@@ -34,13 +48,111 @@ impl Renderer {
         }
     }
 
+    /// Apply how the world is lit (`World::lighting`, the one place it is
+    /// said; every frame, a change only when it changed): the sun's play
+    /// area and contact-hardening filter (`set_lighting_mode`, `set_pcss`),
+    /// and in `Settled` the lightmap's sky + bounce encoding and the frozen
+    /// ambient-cube field (settled_gi.rs) over `bounds` (`None`: the static
+    /// scene's). The field bakes through fast GI's tracer, so it bakes while
+    /// fast GI is on (`set_gi_settings`); a field loaded with
+    /// `load_settled_probes` binds in any GI mode.
+    pub(super) fn apply_lighting(&mut self, lighting: &makepad_scene::LightingConfig) {
+        let lighting = lighting.sanitized();
+        if self.lighting == lighting { return; }
+        let had_atlas = self.world_atlas_required();
+        self.set_pcss(lighting.pcss);
+        self.set_lighting_mode(lighting.mode, lighting.bounds);
+        self.lighting = lighting;
+        if had_atlas != self.world_atlas_required() {
+            self.clear_world_atlas();
+            self.rebuild_csm_static_casters();
+        }
+    }
+
+    /// Whether the settled field and lightmap are in place: `None` outside
+    /// `LightingMode::Settled`, else `0..1`, 1 once the probe field (when
+    /// fast GI bakes it or one was loaded) and the lightmap are done. A
+    /// host may hold its view behind a loading screen until 1.
+    pub fn settled_bake_progress(&self) -> Option<f32> {
+        if !self.lighting.settled() { return None; }
+        let field = self.gi.settled.progress()
+            .filter(|p| *p >= 1.0 || self.gi.mode() == crate::GiMode::Fast)
+            .unwrap_or(1.0);
+        let lightmap = self.gpu_baker.bake_progress().map_or(1.0, |(done, total)| if total == 0 { 1.0 } else { done as f32 / total as f32 });
+        Some(field.min(lightmap))
+    }
+
+    /// Adopt a settled field baked before ([`crate::bake_blob::encode_probes`],
+    /// `probes.bin`) for the current settled world: it replaces the bake
+    /// and binds at once. `expected` is the host's signature of the bake
+    /// inputs ([`crate::bake_blob::bake_signature`]); a blob of other
+    /// inputs is refused and the field bakes as before.
+    pub fn load_settled_probes(&mut self, cx: &mut Cx, bytes: &[u8], expected: &crate::bake_blob::BakeSignature) -> Result<(), String> {
+        let token = self.gi.settled.request_token().ok_or("load_settled_probes: the world is not settled")?;
+        let blob = crate::bake_blob::decode_probes(bytes, expected).map_err(|e| format!("probes.bin: {e:?}"))?;
+        self.gi.settled.load(cx, &blob, token)
+    }
+
+    /// Start reading the baked settled field back for export (a GPU bake;
+    /// a loaded field is its file already). Collect it with
+    /// `take_settled_probes_export`.
+    pub fn export_settled_probes(&mut self, cx: &mut Cx) -> Result<(), makepad_platform::ReadbackError> {
+        self.gi.settled.request_export(cx)
+    }
+
+    /// The exported field as `probes.bin` bytes signed with `sig`, once its
+    /// readback landed; `None` while it is in flight or none was asked for.
+    pub fn take_settled_probes_export(&mut self, cx: &mut Cx, sig: &crate::bake_blob::BakeSignature) -> Option<Result<Vec<u8>, makepad_platform::ReadbackError>> {
+        self.gi.settled.poll_export(cx).map(|r| r.map(|blob| crate::bake_blob::encode_probes(sig, &blob)))
+    }
+
+    /// What the lightmap's bake depends on beyond the world: its encoding
+    /// (settled or not) and the settled field its bounce gathers from. In
+    /// the lightmap kick key, so either change bakes it again.
+    pub(super) fn settled_lightmap_key(&self) -> u64 {
+        match (self.lighting.settled(), self.gi.settled.published_token()) {
+            (false, _) => 0,
+            (true, None) => 1,
+            (true, Some(token)) => token.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 2,
+        }
+    }
+
+    /// This frame's settled request (or none) and the rooms around the eye.
+    /// The inputs are compared, never hashed: a change names a new bake.
+    pub(super) fn update_settled_gi(&mut self, world: &World, sun: &SunLight, eye: Vec3f) {
+        let request = self.lighting.settled().then(|| self.settled_grid(world)).flatten().map(|grid| {
+            let [_, _, terrain, voxel, models, models_gi] = self.gi_scene_key(world);
+            let scene = [terrain, voxel, models, models_gi, world.content_generation, world.rooms_rev];
+            let sun_bits = [sun.dir, sun.color, sun.sky, sun.ground].map(|v| [v.x, v.y, v.z].map(f32::to_bits));
+            let passes = self.lighting.bounce_passes;
+            let same = self.settled_inputs.as_ref().is_some_and(|i| i.scene == scene && i.sun == sun_bits && i.grid == grid && i.passes == passes && i.lights == world.lights);
+            if !same {
+                self.settled_inputs = Some(SettledInputs { scene, sun: sun_bits, lights: world.lights.clone(), grid, passes });
+                self.settled_token = self.settled_token.wrapping_add(1);
+            }
+            crate::settled_gi::SettledRequest { grid, bounce_passes: passes, token: self.settled_token, auto_bake: self.lighting.auto_bake }
+        });
+        self.gi.settled.set_request(request);
+        self.gi.settled.set_rooms(&world.rooms, world.rooms_rev, eye);
+    }
+
+    /// The probe lattice over the settled play area: the host's bounds, else
+    /// the lightmap's static scene, else the rooms.
+    fn settled_grid(&self, world: &World) -> Option<crate::settled_gi::SettledGrid> {
+        let rooms = world.rooms.iter().map(|r| (r.min, r.max)).reduce(|(a, b), (lo, hi)| (Vec3f::min_componentwise(a, lo), Vec3f::max_componentwise(b, hi)));
+        let (min, max) = self.lighting.bounds.or_else(|| self.gpu_baker.static_scene_bounds()).or(rooms)?;
+        crate::settled_gi::SettledGrid::plan(min, max, self.lighting.probe_spacing, crate::settled_gi::settled_probe_cap(self.graphics_tier))
+    }
+
     /// The GPU device was replaced (`Event::GpuReset`): the GI field and cascades, and the
     /// baked lightmaps, lived only on the GPU. GI starts over; the lightmap bakes again into
     /// its regions.
     pub fn gpu_reset(&mut self) {
         self.gi.release();
+        self.gi.settled.release();
         self.volume_fog.reset();
         self.ssr.reset();
+        self.radiance.reset();
         self.gpu_baker.debug_redirty();
     }
 
@@ -54,16 +166,72 @@ impl Renderer {
     /// `draw_scene_full`. `depth` is the scene pass's depth target
     /// (`TextureFormat::DepthD32Sampled`); it still holds the previous
     /// frame, so the occlusion trails the image by one frame. It is bound
-    /// through `set_ssao`: the model lanes apply it to their ambient term
-    /// only (never sun or lamps), as dark as `params.strength` (0 turns
+    /// through `set_ssao`: the model lanes apply its visibility to their ambient
+    /// term only (never sun or lamps), as dark as `params.strength` (0 turns
     /// it off) over `params.radius` metres. CORTAO returns full-resolution
     /// visibility, with optional temporal history owned by this view.
+    ///
+    /// The pack it binds also turns the ambient toward the open sky (its bent
+    /// normal) and, on tiers with contact shadows (`TierBudget::contact_shadows`)
+    /// while the sun casts shadows, takes the sun's contact shadows off the last
+    /// frame's sun.
     pub fn run_screen_ao(&mut self, cx: &mut Cx2d, scene_pass: &DrawPass, depth: &Texture, size: DVec2, mut params: ScreenAoParams) {
         let strength = params.strength;
         // Re-enabling AO must not blend a history from before it was off.
         params.reset |= self.ssao.is_none();
-        let out = if strength > 0.0 { self.gi.run_screen_ao(cx, scene_pass.draw_pass_id(), depth, size, params) } else { None };
+        let contact = self.screen_contact();
+        let near = self.screen_near_light();
+        let colored = near.is_some();
+        let out = if strength > 0.0 && crate::ssao::ssao_available(cx.cx.gpu_info().float16_blend_targets) { self.gi.run_screen_ao(cx, scene_pass.draw_pass_id(), depth, size, params, contact, near) } else { None };
+        let bound = out.is_some();
         self.set_ssao(out.map(|t| (t, strength.min(1.0))));
+        if bound {
+            // The colour pack holds the bent normal's sky in its colour, not as a direction.
+            let bent = if colored { 0.0 } else { BENT_NORMAL_WEIGHT };
+            self.ssao_terms = [if contact.steps > 0 { CONTACT_STRENGTH } else { 0.0 }, bent, if colored { 1.0 } else { 0.0 }];
+        }
+    }
+
+    /// The near bounce the tier allows (`TierBudget::ssgi`), over the picture the
+    /// last frame's post chain halved: only while the probe GI is off, whose field
+    /// already carries the bounce (the lanes would count it twice), and only for a
+    /// pyramid that frame rebuilt.
+    fn screen_near_light(&mut self) -> Option<crate::cortao::CortaoNearLight> {
+        let sun = self.screen_ao_sun?;
+        // The settled lightmap carries the bounce too.
+        let wanted = self.graphics_tier.budget().ssgi && !self.gi.shader_features().0 && !self.gpu_baker.settled_active();
+        let radiance = self.radiance.take_recorded()?;
+        wanted.then(|| crate::cortao::CortaoNearLight {
+            radiance: radiance.clone(),
+            sky: [sun.sky.x, sun.sky.y, sun.sky.z],
+            ground: [sun.ground.x, sun.ground.y, sun.ground.z],
+        })
+    }
+
+    /// The contact march the tier allows, toward the last frame's sun while it
+    /// is up (a sun under the horizon lights nothing a contact could shadow)
+    /// and casts shadows: with them off (`GpuLightmapMode::Off`) every receiver
+    /// sees the full sun, so a contact has no shadow to finish.
+    fn screen_contact(&self) -> crate::cortao::CortaoContact {
+        let budget = self.graphics_tier.budget();
+        let shadows = self.gpu_baker.mode() != crate::gpu_lightmap::GpuLightmapMode::Off;
+        match self.screen_ao_sun {
+            Some(sun) if budget.contact_shadows && budget.contact_taps > 0 && shadows && sun.dir.y > 0.0 => crate::cortao::CortaoContact {
+                steps: budget.contact_taps,
+                toward_light: [sun.dir.x, sun.dir.y, sun.dir.z],
+                ..Default::default()
+            },
+            _ => crate::cortao::CortaoContact::default(),
+        }
+    }
+
+    /// The lanes' `ssao_ctl` for the bound occlusion pack at `strength`
+    /// (shaders/brdf.rs `SceneScreenAo`): (ambient strength, contact strength,
+    /// bent-normal weight, 1 for the colour pack).
+    pub(super) fn ssao_ctl(&self, strength: f32) -> [f32; 4] {
+        if strength <= 0.0 { return [strength, 0.0, 0.0, 0.0]; }
+        let [contact, bent, colored] = self.ssao_terms;
+        [strength, contact, bent, colored]
     }
 
     /// Choose how the scene's receivers obtain their GI ambient.
@@ -115,7 +283,7 @@ impl Renderer {
 
     /// Binds what a host's own shader needs to sample the GI
     /// (`mod.draw.FastGiSampling`); `gi_shading` says whether it reads anything.
-    pub fn bind_gi(&self, cx: &Cx, draw: &mut DrawVars) {
+    pub fn bind_gi(&self, cx: &mut Cx, draw: &mut DrawVars) {
         self.gi.bind(cx, draw);
         self.gi.bind_host_screen(cx, draw);
     }
@@ -155,7 +323,7 @@ impl Renderer {
             [key.x as u64, key.y as u64, key.z as u64, mesh.rev].into_iter().fold(h, |h, value| h.wrapping_mul(1099511628211) ^ value)
         }));
         let models_gi = self.models_gi_rev.wrapping_mul(1099511628211) ^ self.gi_extra_key;
-        [world.render_rev, world.paint_rev, terrain_rev, voxel_rev, self.models_rev, models_gi]
+        [world.render_rev, world.content_generation, terrain_rev, voxel_rev, self.models_rev, models_gi]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -176,10 +344,11 @@ impl Renderer {
             camera_pos-vec3f(scene_state.view.v[2],scene_state.view.v[6],scene_state.view.v[10])*focus
         }else if let Some(e)=world.entity(world.camera.third).or_else(||world.entity(world.camera.follow)) {e.pos+vec3f(0.0,1.0,0.0)}
         else if self.stage.mode==StageMode::Flat {world.camera.target}else{camera_pos};
-        // A paint revision takes a new snapshot. Its diff re-voxelizes the
-        // changed bricks and nearby probes get the first re-traces.
+        // Primitive paint and analytic lamps do not change the voxel layout.
         let key=self.gi_scene_key(world);
         let center=self.gi.config().anchor.unwrap_or(center);
+        // A settled field's voxel windows stay on its play area.
+        let center=self.gi.settled.center().unwrap_or(center);
         // A host's scene has its own key: nothing of the world's enters it.
         let key=self.gi_host_scene.as_ref().map_or(key,|(host,_)|[*host,0,0,0,0,0]);
         if self.gi.wants_scene(key,center) {
@@ -261,5 +430,21 @@ mod tests {
         renderer.set_gi_settings(None);
         assert_eq!(renderer.gi_mode(), crate::GiMode::Off);
         assert!(renderer.clustered.shadows.soft_filter, "disabling GI keeps shadow quality");
+    }
+
+    #[test]
+    fn the_contact_march_follows_the_suns_shadows() {
+        use crate::gpu_lightmap::GpuLightmapMode;
+        let mut renderer = Renderer::default();
+        let taps = renderer.graphics_tier.budget().contact_taps;
+        assert!(taps > 0, "the default tier marches contacts");
+        renderer.screen_ao_sun = Some(SunLight { dir: vec3f(0.3, 0.8, 0.5).normalize(), ..Default::default() });
+        for (mode, steps) in [(GpuLightmapMode::Realtime, taps), (GpuLightmapMode::OnChange, taps), (GpuLightmapMode::Off, 0)] {
+            renderer.set_gpu_lightmap_mode(mode);
+            assert_eq!(renderer.screen_contact().steps, steps, "{mode:?}: contact shadows only while the sun casts shadows");
+        }
+        renderer.set_gpu_lightmap_mode(GpuLightmapMode::Realtime);
+        renderer.screen_ao_sun = Some(SunLight { dir: vec3f(0.3, -0.8, 0.5).normalize(), ..Default::default() });
+        assert_eq!(renderer.screen_contact().steps, 0, "a sun under the horizon shadows no contact");
     }
 }

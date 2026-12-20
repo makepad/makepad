@@ -51,6 +51,32 @@ fn shape_distance_test() {
 }
 
 #[test]
+fn point_inside_segment_has_one_witness() {
+    // At one third along this edge, blending the two witnesses separately
+    // can round them to adjacent floats even though their separation is zero.
+    let check = |x, start, end| {
+        let point = [vec3(x, 0.0, 0.0)];
+        let edge = [vec3(start, 0.0, 0.0), vec3(end, 0.0, 0.0)];
+        let input = DistanceInput {
+            proxy_a: ShapeProxy { points: &point, radius: 0.0 },
+            proxy_b: ShapeProxy { points: &edge, radius: 0.0 },
+            transform: Transform::IDENTITY,
+            use_radii: false,
+        };
+        let swapped = DistanceInput { proxy_a: input.proxy_b, proxy_b: input.proxy_a, ..input };
+        for pair in [input, swapped] {
+            let output = shape_distance(&pair, &mut SimplexCache::default(), None);
+            assert_eq!(output.distance, 0.0);
+            assert_eq!(output.point_a, point[0]);
+            assert_eq!(output.point_b, point[0]);
+        }
+    };
+    check(7.0, 6.0, 9.0);
+    // On a longer edge even the weighted difference can round away from zero.
+    check(2.0, -4.0, 9.0);
+}
+
+#[test]
 fn shape_cast_test() {
     let vas = [
         vec3(-1.0, -1.0, 0.0),

@@ -12,10 +12,18 @@
 //! attr  (4/tri):  (n0.xyz, u0) (n1.xyz, v0) (n2.xyz, u1)
 //!                 (v1, u2, v2, coplanar-group/priority code)
 //! bvh   (2/node): see bvh.rs (threaded skip-link layout)
-//! mat   (5/mat):  (albedo.rgb, roughness) (emission.rgb, metal)
-//!                 (ior, transmission, texture, two_sided)
-//!                 (atlas rect x, y, w, h) (absorption.rgb, solid)
-//!                 Booleans are 0/1; absorption is clamped to [0,1].
+//! mat  (17/mat):  (albedo.rgb, roughness) (emission.rgb, metal)
+//!                 (ior, transmission, base map present +1/-1, two_sided)
+//!                 (base atlas rect x, y, w, h) (absorption.rgb, solid)
+//!                 (normal map rect) (metal-rough map rect)
+//!                 (alpha cutoff or -1, base alpha, normal scale, subsurface)
+//!                 (subsurface colour.rgb, 0)
+//!                 (specular tint.rgb, IOR level) (anisotropy, rotation, alpha, 0)
+//!                 (coat tint.rgb, weight) (coat roughness, IOR, sheen weight, roughness)
+//!                 (sheen tint.rgb, SSS weight) (SSS mean free path.rgb, anisotropy)
+//!                 (roughness map rect) (shadow catcher, extended BSDF, transmission roughness, 0)
+//!                 Booleans are 0/1; absorption is clamped to [0,1]. An absent
+//!                 map's rect is all zero; a present one has x > 0.
 //! light (1/emissive or grouped tri): (triangle, area, selection pdf, cdf)
 //!       (then 6 normal-conditioned sky CDFs/cell):
 //!                 (direction bin, solid angle, selection pdf, cdf)
@@ -24,12 +32,12 @@
 //! Triangles are in BVH order; `tri_material`/attributes follow.
 
 use crate::bvh::{Bvh, Tri};
-use crate::scene::{thin_glass_haze, Image, SceneInput};
+use crate::scene::{thin_glass_haze, Image, Material, SceneInput, VolumeMedium};
 use makepad_draw::*;
 
 pub const DATA_W: usize = 2048;
 pub const DATA_SHIFT: u32 = 11;
-pub(crate) const MATERIAL_ROWS: usize = 14;
+pub(crate) const MATERIAL_ROWS: usize = 17;
 pub(crate) const MATERIAL_FLOATS: usize = MATERIAL_ROWS * 4;
 pub const ATLAS_MAX: usize = 4096;
 const ATLAS_GUTTER: usize = 1;
@@ -39,6 +47,9 @@ pub const ENV_DIR_BINS: usize = ENV_THETA_BINS * ENV_PHI_BINS;
 /// Eight interfaces allow four solid walls (two interfaces each). The ninth
 /// trace may only prove escape; a ninth boundary is conservatively occluded.
 pub(crate) const MAX_SHADOW_GLASS_HITS: usize = 8;
+/// A medium segment takes its next event at `scatter * MEDIUM_NEE_GAIN` odds (one at most):
+/// a segment whose scattering chance is 1/16 or more always does (the shader's literal 16.0).
+pub(crate) const MEDIUM_NEE_GAIN: f32 = 16.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct DataTex {
@@ -82,6 +93,10 @@ pub struct PackedScene {
     pub env_min: Vec3f,
     pub env_inv_extent: Vec3f,
     pub atlas: Option<Image>,
+    /// The validated medium, its bounds always present and rebased by `origin`.
+    pub volume: Option<VolumeMedium>,
+    /// Some triangle is coverage-masked, so every walk tests its candidates.
+    pub has_masks: bool,
     /// `DepthMeshVertex` stream: (x,y,z,priority) (b0,b1,b2,tri) per vertex,
     /// 3 per triangle.
     pub raster_verts: Vec<f32>,
@@ -128,13 +143,81 @@ impl PackedScene {
         self.scene_scale * 5.0e6
     }
 
+    /// One material row's four floats.
+    pub(crate) fn material_row(&self, material: usize, row: usize) -> [f32; 4] {
+        let at = (material * MATERIAL_ROWS + row) * 4;
+        match self.mat.data.get(at..at + 4) {
+            Some(r) => [r[0], r[1], r[2], r[3]],
+            None => [0.0; 4],
+        }
+    }
+
+    /// Texture coordinates at barycentrics (u, v) of triangle `ti` (BVH order).
+    pub(crate) fn tri_uv(&self, ti: usize, u: f32, v: f32) -> Vec2f {
+        let a = &self.attr.data[ti * 16..ti * 16 + 16];
+        let w0 = 1.0 - u - v;
+        vec2f(a[3] * w0 + a[11] * u + a[13] * v, a[7] * w0 + a[12] * u + a[14] * v)
+    }
+
+    /// The nearest atlas texel of map `rect` at `uv`, repeating; `None` for an
+    /// absent map. The shader's `sample_nearest` of `rect.xy + fract(uv) * rect.zw`.
+    pub(crate) fn map_texel(&self, rect: [f32; 4], uv: Vec2f) -> Option<u32> {
+        let atlas = self.atlas.as_ref()?;
+        if !(rect[0] > 0.0) {
+            return None;
+        }
+        let fu = uv.x - uv.x.floor();
+        let fv = uv.y - uv.y.floor();
+        let x = ((rect[0] + fu * rect[2]) * atlas.width as f32).floor() as usize;
+        let y = ((rect[1] + fv * rect[3]) * atlas.height as f32).floor() as usize;
+        Some(atlas.data[y.min(atlas.height - 1) * atlas.width + x.min(atlas.width - 1)])
+    }
+
+    /// Whether barycentrics (u, v) of triangle `ti` (BVH order) are covered. Every walk of a
+    /// masked scene rejects the holes as though the ray had missed (shader `covers`).
+    pub fn covers(&self, ti: u32, u: f32, v: f32) -> bool {
+        if !self.has_masks {
+            return true;
+        }
+        let ti = ti as usize;
+        let material = self.tri_material[ti] as usize;
+        let mask = self.material_row(material, 7);
+        if mask[0] < 0.0 {
+            return true;
+        }
+        let alpha = self
+            .map_texel(self.material_row(material, 3), self.tri_uv(ti, u, v))
+            .map_or(1.0, |texel| (texel >> 24) as f32 / 255.0);
+        mask[1] * alpha >= mask[0]
+    }
+
+    /// Every data texture and the atlas fit a device whose longest side is `limit`.
+    pub fn fits_textures(&self, limit: usize) -> bool {
+        [&self.tri, &self.attr, &self.bvh, &self.mat, &self.light, &self.area_lights.light_tex, &self.area_lights.tree_tex]
+            .iter().all(|t| t.width <= limit && t.height <= limit)
+            && self.atlas.as_ref().is_none_or(|a| a.width <= limit && a.height <= limit)
+    }
+
     pub fn pack(scene: &SceneInput) -> PackedScene {
+        Self::pack_with_limit(scene, ATLAS_MAX)
+    }
+
+    /// `pack` with the atlas kept within a device's `max_texture_size`.
+    pub fn pack_with_limit(scene: &SceneInput, max_texture_size: usize) -> PackedScene {
         let tri_count = scene.tri_count();
         assert!(tri_count < (1 << 24), "path tracer supports fewer than 2^24 triangles (f32 exact-index limit)");
         let bounds = scene.bounds();
-        let scene_scale = (bounds.1 - bounds.0).length();
-        let scene_area = scene_scale * scene_scale;
+        let mut scene_scale = (bounds.1 - bounds.0).length();
         let origin = bounds.0 + (bounds.1 - bounds.0) * 0.5;
+        let volume = scene.volume.and_then(|v| validate_volume(v, bounds)).map(|v| {
+            let (lo, hi) = v.bounds.unwrap();
+            if scene_scale <= 0.0 {
+                // No geometry extent: the box scales the ray sentinel and error bounds.
+                scene_scale = (hi - lo).length();
+            }
+            VolumeMedium { bounds: Some((lo - origin, hi - origin)), ..v }
+        });
+        let scene_area = scene_scale * scene_scale;
         let p = |i: u32| {
             let v = scene.positions[i as usize];
             vec3f(v[0], v[1], v[2]) - origin
@@ -196,7 +279,7 @@ impl PackedScene {
         // keyed as the CPU walk keys it or clamped as the ray shader's code holds it.
         let opaque = |m: u32| {
             scene.materials.get(m as usize).is_some_and(|mm| {
-                !(mm.transmission.clamp(0.0, 1.0) > 0.0) && mm.alpha.clamp(0.0, 1.0) >= 1.0
+                mm.alpha_cutoff.is_none() && !(mm.transmission.clamp(0.0, 1.0) > 0.0) && mm.alpha.clamp(0.0, 1.0) >= 1.0
             })
         };
         let mut mixed_groups = std::collections::HashSet::new();
@@ -408,95 +491,17 @@ impl PackedScene {
         }
 
         // Atlas + materials.
-        let (atlas, rects) = build_atlas(&scene.images);
-        let mut mat = Vec::with_capacity(scene.materials.len() * MATERIAL_FLOATS);
+        let (atlas, rects) = build_atlas(&scene.images, max_texture_size);
+        let mut mat = Vec::with_capacity(scene.materials.len().max(1) * MATERIAL_FLOATS);
         let mut rough_thin_glass = false;
         for m in &scene.materials {
             rough_thin_glass |= m.transmission > 0.0 && !m.solid && thin_glass_haze(m.roughness) > 0.0;
-            let (tex, rect) = match m.texture.and_then(|t| rects.get(t).copied().flatten()) {
-                Some(r) => (1.0, r),
-                None => (-1.0, [0.0; 4]),
-            };
-            let normal_rect = m.normal_texture.and_then(|t| rects.get(t).copied().flatten()).unwrap_or([0.0; 4]);
-            let rough_rect = m.roughness_texture.and_then(|t| rects.get(t).copied().flatten()).unwrap_or([0.0; 4]);
-            let sss_scale = m.subsurface_scale.max(0.0);
-            let rows: [[f32; 4]; MATERIAL_ROWS] = [
-                [m.albedo[0], m.albedo[1], m.albedo[2], m.roughness.clamp(0.0, 1.0)],
-                [m.emission[0], m.emission[1], m.emission[2], m.metal.clamp(0.0, 1.0)],
-                [m.ior.max(1.0), m.transmission.clamp(0.0, 1.0), tex, if m.two_sided { 1.0 } else { 0.0 }],
-                rect,
-                [
-                    m.absorption[0].clamp(0.0, 1.0),
-                    m.absorption[1].clamp(0.0, 1.0),
-                    m.absorption[2].clamp(0.0, 1.0),
-                    if m.solid { 1.0 } else { 0.0 },
-                ],
-                [
-                    m.specular_tint[0].clamp(0.0, 1.0),
-                    m.specular_tint[1].clamp(0.0, 1.0),
-                    m.specular_tint[2].clamp(0.0, 1.0),
-                    m.specular_ior_level.clamp(0.0, 2.0),
-                ],
-                [
-                    m.anisotropy.clamp(0.0, 0.99),
-                    m.anisotropy_rotation,
-                    m.alpha.clamp(0.0, 1.0),
-                    m.normal_strength.clamp(0.0, 4.0),
-                ],
-                [
-                    m.coat_tint[0].clamp(0.0, 1.0),
-                    m.coat_tint[1].clamp(0.0, 1.0),
-                    m.coat_tint[2].clamp(0.0, 1.0),
-                    m.coat_weight.clamp(0.0, 1.0),
-                ],
-                [
-                    m.coat_roughness.clamp(0.0, 1.0),
-                    m.coat_ior.clamp(1.0, 3.0),
-                    m.sheen_weight.clamp(0.0, 1.0),
-                    m.sheen_roughness.clamp(0.0, 1.0),
-                ],
-                [
-                    m.sheen_tint[0].clamp(0.0, 1.0),
-                    m.sheen_tint[1].clamp(0.0, 1.0),
-                    m.sheen_tint[2].clamp(0.0, 1.0),
-                    m.subsurface_weight.clamp(0.0, 1.0),
-                ],
-                [
-                    (m.subsurface_radius[0].max(0.0) * sss_scale),
-                    (m.subsurface_radius[1].max(0.0) * sss_scale),
-                    (m.subsurface_radius[2].max(0.0) * sss_scale),
-                    m.subsurface_anisotropy.clamp(-0.9, 0.9),
-                ],
-                normal_rect,
-                rough_rect,
-                [
-                    if m.shadow_catcher { 1.0 } else { 0.0 },
-                    if m.uses_extended_bsdf() { 1.0 } else { 0.0 },
-                    m.transmission_roughness.clamp(0.0, 1.0),
-                    0.0,
-                ],
-            ];
-            mat.extend(rows.into_iter().flatten());
+            mat.extend(material_rows(m, &rects).into_iter().flatten());
         }
         if mat.is_empty() {
-            let rows: [[f32; 4]; MATERIAL_ROWS] = [
-                [0.8, 0.8, 0.8, 1.0],
-                [0.0; 4],
-                [1.5, 0.0, -1.0, 0.0],
-                [0.0; 4],
-                [1.0, 1.0, 1.0, 0.0],
-                [1.0, 1.0, 1.0, 0.5],
-                [0.0, 0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0, 0.0],
-                [0.03, 1.5, 0.0, 0.5],
-                [1.0, 1.0, 1.0, 0.0],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-            ];
-            mat.extend(rows.into_iter().flatten());
+            mat.extend(material_rows(&Material::diffuse([0.8; 3]), &rects).into_iter().flatten());
         }
+        let has_masks = tri_material.iter().any(|&m| scene.materials.get(m as usize).is_some_and(|mm| mm.alpha_cutoff.is_some()));
 
         let area_lights = crate::lights::PackedLights::build(&scene.lights, origin, scene_scale);
 
@@ -515,6 +520,8 @@ impl PackedScene {
             env_min,
             env_inv_extent,
             atlas,
+            volume,
+            has_masks,
             raster_verts,
             raster_indices,
             accel,
@@ -531,6 +538,102 @@ impl PackedScene {
             inv_light_power,
         }
     }
+}
+
+/// A medium the tracer can integrate, its box resolved: finite positive extents, finite
+/// positive density, unit albedo and |g| below one. Anything else is reported and dropped.
+fn validate_volume(volume: VolumeMedium, scene_bounds: (Vec3f, Vec3f)) -> Option<VolumeMedium> {
+    let (lo, hi) = volume.bounds.unwrap_or(scene_bounds);
+    let extent = hi - lo;
+    let finite = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, volume.density, volume.anisotropy]
+        .iter()
+        .chain(&volume.albedo)
+        .all(|v| v.is_finite());
+    if !finite || !(extent.x > 0.0 && extent.y > 0.0 && extent.z > 0.0) || !extent.length().is_finite() || !(volume.density > 0.0) {
+        if volume.density != 0.0 {
+            log!("raytrace: volume disabled, it needs a finite box of positive extent, a positive density and finite albedo and anisotropy: {volume:?}");
+        }
+        return None;
+    }
+    Some(VolumeMedium {
+        bounds: Some((lo, hi)),
+        density: volume.density,
+        albedo: volume.albedo.map(|a| a.clamp(0.0, 1.0)),
+        anisotropy: volume.anisotropy.clamp(-0.999, 0.999),
+    })
+}
+
+/// The shared CPU and GPU material layout.
+fn material_rows(m: &Material, rects: &[Option<[f32; 4]>]) -> [[f32; 4]; MATERIAL_ROWS] {
+    let rect = |image: Option<usize>| image.and_then(|t| rects.get(t).copied().flatten());
+    let unit = |v: f32, or: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { or };
+    let base = rect(m.texture);
+    let sss_scale = m.subsurface_scale.max(0.0);
+    let normal_scale = if m.normal_scale.is_finite() { m.normal_scale } else { 1.0 };
+    let strength = if m.normal_strength.is_finite() { m.normal_strength.clamp(0.0, 4.0) } else { 1.0 };
+    let cutoff = match m.alpha_cutoff {
+        Some(c) if c.is_finite() => c.max(0.0),
+        _ => -1.0,
+    };
+    [
+        [m.albedo[0], m.albedo[1], m.albedo[2], m.roughness.clamp(0.0, 1.0)],
+        [m.emission[0], m.emission[1], m.emission[2], m.metal.clamp(0.0, 1.0)],
+        [m.ior.max(1.0), m.transmission.clamp(0.0, 1.0), if base.is_some() { 1.0 } else { -1.0 }, if m.two_sided { 1.0 } else { 0.0 }],
+        base.unwrap_or([0.0; 4]),
+        [
+            m.absorption[0].clamp(0.0, 1.0),
+            m.absorption[1].clamp(0.0, 1.0),
+            m.absorption[2].clamp(0.0, 1.0),
+            if m.solid { 1.0 } else { 0.0 },
+        ],
+        rect(m.normal_texture).unwrap_or([0.0; 4]),
+        rect(m.metal_rough_texture).unwrap_or([0.0; 4]),
+        [cutoff, unit(m.base_alpha, 1.0), normal_scale * strength, unit(m.subsurface, 0.0)],
+        [unit(m.subsurface_color[0], 1.0), unit(m.subsurface_color[1], 1.0), unit(m.subsurface_color[2], 1.0), 0.0],
+        [
+            m.specular_tint[0].clamp(0.0, 1.0),
+            m.specular_tint[1].clamp(0.0, 1.0),
+            m.specular_tint[2].clamp(0.0, 1.0),
+            m.specular_ior_level.clamp(0.0, 2.0),
+        ],
+        [
+            m.anisotropy.clamp(0.0, 0.99),
+            m.anisotropy_rotation,
+            m.alpha.clamp(0.0, 1.0),
+            0.0,
+        ],
+        [
+            m.coat_tint[0].clamp(0.0, 1.0),
+            m.coat_tint[1].clamp(0.0, 1.0),
+            m.coat_tint[2].clamp(0.0, 1.0),
+            m.coat_weight.clamp(0.0, 1.0),
+        ],
+        [
+            m.coat_roughness.clamp(0.0, 1.0),
+            m.coat_ior.clamp(1.0, 3.0),
+            m.sheen_weight.clamp(0.0, 1.0),
+            m.sheen_roughness.clamp(0.0, 1.0),
+        ],
+        [
+            m.sheen_tint[0].clamp(0.0, 1.0),
+            m.sheen_tint[1].clamp(0.0, 1.0),
+            m.sheen_tint[2].clamp(0.0, 1.0),
+            m.subsurface_weight.clamp(0.0, 1.0),
+        ],
+        [
+            (m.subsurface_radius[0].max(0.0) * sss_scale),
+            (m.subsurface_radius[1].max(0.0) * sss_scale),
+            (m.subsurface_radius[2].max(0.0) * sss_scale),
+            m.subsurface_anisotropy.clamp(-0.9, 0.9),
+        ],
+        rect(m.roughness_texture).unwrap_or([0.0; 4]),
+        [
+            if m.shadow_catcher { 1.0 } else { 0.0 },
+            if m.uses_extended_bsdf() { 1.0 } else { 0.0 },
+            m.transmission_roughness.clamp(-1.0, 1.0),
+            0.0,
+        ],
+    ]
 }
 
 /// Hit-time selection density, mirrored literally in the GPU shader. A
@@ -575,7 +678,8 @@ fn ray_reaches_environment(
         let hit_tri = hit.tri as usize;
         let old_tri = accel.tri_order[hit_tri] as usize;
         let material = scene.tri_material.get(old_tri).copied().unwrap_or(0) as usize;
-        if scene.materials.get(material).map_or(0.0, |m| m.transmission) <= 0.0 {
+        // Importance only: a mask counts as a portal, never as proof of occlusion.
+        if scene.materials.get(material).map_or(true, |m| m.transmission <= 0.0 && m.alpha_cutoff.is_none() && m.alpha >= 1.0) {
             return false;
         }
         origin = origin + direction * (hit.t + accel.scene_scale * 5.0e-7);
@@ -584,14 +688,32 @@ fn ray_reaches_environment(
     false
 }
 
-/// Shelf-pack the images into one atlas (downscaling by 2 until it fits
-/// `ATLAS_MAX`²). Every image gets a duplicated one-texel gutter; returned
-/// rects address texel centres from the first through the last source texel.
-fn build_atlas(images: &[Image]) -> (Option<Image>, Vec<Option<[f32; 4]>>) {
-    if images.is_empty() {
-        return (None, Vec::new());
+/// Shelf-pack the images into one atlas (downscaling by 2 until it fits the
+/// limit: `ATLAS_MAX` or the device's, a power of two). Every image gets a
+/// duplicated one-texel gutter; returned rects address texel centres from the
+/// first through the last source texel. An image of the wrong size is reported
+/// and left out.
+fn build_atlas(images: &[Image], max_texture_size: usize) -> (Option<Image>, Vec<Option<[f32; 4]>>) {
+    let none = vec![None; images.len()];
+    let valid: Vec<usize> = (0..images.len())
+        .filter(|&i| {
+            let im = &images[i];
+            let ok = im.width > 0 && im.height > 0 && im.width.checked_mul(im.height) == Some(im.data.len());
+            if !ok {
+                log!("raytrace: image {i} left out, {}x{} with {} pixels", im.width, im.height, im.data.len());
+            }
+            ok
+        })
+        .collect();
+    if valid.is_empty() {
+        return (None, none);
     }
-    let mut imgs: Vec<Image> = images.to_vec();
+    let mut limit = 1usize;
+    while limit * 2 <= max_texture_size.min(ATLAS_MAX) {
+        limit *= 2;
+    }
+    let mut imgs: Vec<Image> = valid.iter().map(|&i| images[i].clone()).collect();
+    let mut reductions = 0u32;
     loop {
         // Sort by height for shelves, remembering original indices.
         let mut order: Vec<usize> = (0..imgs.len()).collect();
@@ -603,16 +725,16 @@ fn build_atlas(images: &[Image]) -> (Option<Image>, Vec<Option<[f32; 4]>>) {
             let im = &imgs[i];
             let outer_w = im.width + 2 * ATLAS_GUTTER;
             let outer_h = im.height + 2 * ATLAS_GUTTER;
-            if im.width == 0 || im.height == 0 || outer_w > ATLAS_MAX || outer_h > ATLAS_MAX {
+            if outer_w > limit || outer_h > limit {
                 fits = false;
                 break;
             }
-            if x + outer_w > ATLAS_MAX {
+            if x + outer_w > limit {
                 x = 0;
                 y += shelf_h;
                 shelf_h = 0;
             }
-            if y + outer_h > ATLAS_MAX {
+            if y + outer_h > limit {
                 fits = false;
                 break;
             }
@@ -622,16 +744,16 @@ fn build_atlas(images: &[Image]) -> (Option<Image>, Vec<Option<[f32; 4]>>) {
         }
         if fits {
             let total_h = (y + shelf_h).max(1);
-            let w = ATLAS_MAX.min(next_pow2(
+            let w = limit.min(next_pow2(
                 order
                     .iter()
                     .map(|&i| placed[i].unwrap().0 + imgs[i].width + 2 * ATLAS_GUTTER)
                     .max()
                     .unwrap_or(1),
             ));
-            let h = next_pow2(total_h).min(ATLAS_MAX);
+            let h = next_pow2(total_h).min(limit);
             let mut data = vec![0u32; w * h];
-            let mut rects = vec![None; imgs.len()];
+            let mut rects = none;
             for (i, im) in imgs.iter().enumerate() {
                 let (px, py) = placed[i].unwrap();
                 for oy in 0..im.height + 2 * ATLAS_GUTTER {
@@ -660,22 +782,27 @@ fn build_atlas(images: &[Image]) -> (Option<Image>, Vec<Option<[f32; 4]>>) {
                 let enc = |v: f64| ((v / n).powf(1.0 / 2.2) * 255.0 + 0.5) as u32;
                 data[py * w + px] =
                     0xff00_0000 | (enc(sum[0]) << 16) | (enc(sum[1]) << 8) | enc(sum[2]);
-                rects[i] = Some([
+                rects[valid[i]] = Some([
                     (px + ATLAS_GUTTER) as f32 / w as f32 + 0.5 / w as f32,
                     (py + ATLAS_GUTTER) as f32 / h as f32 + 0.5 / h as f32,
                     im.width.saturating_sub(1) as f32 / w as f32,
                     im.height.saturating_sub(1) as f32 / h as f32,
                 ]);
             }
+            if reductions > 0 {
+                log!("raytrace: {} images halved {reductions} times to fit a {limit} px atlas", imgs.len());
+            }
             return (Some(Image { width: w, height: h, data }), rects);
+        }
+        if imgs.iter().all(|im| im.width <= 1 && im.height <= 1) {
+            log!("raytrace: {} images do not fit a {limit} px atlas; textures are off", imgs.len());
+            return (None, none);
         }
         // Halve everything and retry.
         for im in imgs.iter_mut() {
             *im = downscale2(im);
         }
-        if imgs.iter().all(|im| im.width <= 1 && im.height <= 1) {
-            return (None, vec![None; images.len()]);
-        }
+        reductions += 1;
     }
 }
 
@@ -770,7 +897,7 @@ mod tests {
             Image { width: 1, height: 1, data: vec![red] },
             Image { width: 1, height: 1, data: vec![blue] },
         ];
-        let (atlas, rects) = build_atlas(&images);
+        let (atlas, rects) = build_atlas(&images, ATLAS_MAX);
         let atlas = atlas.unwrap();
         for (i, expected) in [red, blue].into_iter().enumerate() {
             let r = rects[i].unwrap();
@@ -799,7 +926,7 @@ mod tests {
             height: 1,
             data: vec![0xff00_0000, 0xffff_ffff],
         }];
-        let (atlas, rects) = build_atlas(&images);
+        let (atlas, rects) = build_atlas(&images, ATLAS_MAX);
         let atlas = atlas.unwrap();
         let r = rects[0].unwrap();
         let x = (r[0] * atlas.width as f32).floor() as usize;
@@ -862,5 +989,66 @@ mod tests {
         let mut pdfs: Vec<f32> = p.light.data[..8].chunks_exact(4).map(|l| l[2]).collect();
         pdfs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert!((pdfs[0] - 0.1).abs() < 1.0e-6 && (pdfs[1] - 0.9).abs() < 1.0e-6, "{pdfs:?}");
+    }
+
+    #[test]
+    fn material_rows_hold_every_map_and_factor() {
+        let flat = |w: usize, h: usize, c: u32| Image { width: w, height: h, data: vec![c; w * h] };
+        let second = Material {
+            albedo: [0.1, 0.2, 0.3], roughness: 0.4, emission: [1.0, 2.0, 3.0], metal: 0.5, ior: 1.25,
+            transmission: 0.75, two_sided: true, texture: Some(0), absorption: [0.5, 0.25, 0.125], solid: true,
+            normal_texture: Some(1), metal_rough_texture: Some(2), alpha_cutoff: Some(0.5), base_alpha: 0.875,
+            normal_scale: 4.0, normal_strength: 0.5, roughness_texture: Some(2),
+            transmission_roughness: 0.25, alpha: 0.75, coat_weight: 0.5, subsurface: 0.625, subsurface_color: [0.25, 0.5, 0.75], ..Default::default()
+        };
+        let mut scene = SceneInput {
+            materials: vec![Material { texture: Some(0), ..Default::default() }, second],
+            images: vec![flat(1, 1, 0x80ff_0000), flat(2, 2, 0xff00_ff00), flat(3, 1, 0xff00_00ff)],
+            ..Default::default()
+        };
+        scene.push_mesh(&[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], None, Some(&[[-0.25, 0.0], [-0.25, 0.0], [-0.25, 0.0]]), &[0, 1, 2], 1);
+        let p = PackedScene::pack(&scene);
+        let row = |m: usize, r: usize| p.material_row(m, r);
+        assert_eq!(row(1, 0), [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(row(1, 1), [1.0, 2.0, 3.0, 0.5]);
+        assert_eq!(row(1, 2), [1.25, 0.75, 1.0, 1.0]);
+        assert_eq!(row(1, 3), row(0, 3), "one image, one rect");
+        assert_eq!(row(1, 4), [0.5, 0.25, 0.125, 1.0]);
+        assert_eq!(row(1, 7), [0.5, 0.875, 2.0, 0.625]);
+        assert_eq!(row(1, 8), [0.25, 0.5, 0.75, 0.0]);
+        assert_eq!(row(1, 10), [0.0, 0.0, 0.75, 0.0]);
+        assert_eq!(row(1, 11), [1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(row(1, 15), row(1, 6));
+        assert_eq!(row(1, 16), [0.0, 1.0, 0.25, 0.0]);
+        assert_eq!(row(0, 16), [0.0, 0.0, -1.0, 0.0]);
+        assert_eq!(row(0, 5), [0.0; 4]);
+        assert_eq!(row(0, 6), [0.0; 4]);
+        assert_eq!(row(0, 7), [-1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(row(0, 8), [1.0, 1.0, 1.0, 0.0]);
+        // Every map's rect reads its own image, repeating, negative coordinates included.
+        for (r, colour) in [(3, 0x80ff_0000), (5, 0xff00_ff00), (6, 0xff00_00ff)] {
+            for uv in [vec2f(0.0, 0.0), vec2f(-0.25, 1.5), vec2f(0.999, -3.0)] {
+                assert_eq!(p.map_texel(row(1, r), uv), Some(colour), "row {r} at {uv:?}");
+            }
+        }
+        assert!(!p.covers(0, 0.2, 0.2), "alpha 128/255 times 0.875 is under the 0.5 cutoff");
+    }
+
+    #[test]
+    fn atlas_respects_the_device_limit_and_leaves_bad_images_out() {
+        let flat = |w: usize, h: usize| Image { width: w, height: h, data: vec![0xffff_ffff; w * h] };
+        let bad = Image { width: 4, height: 4, data: vec![0; 3] };
+        for limit in [64, 2048, 4096] {
+            // Two images that only fit after halving, and a last shelf of 1x1 images.
+            let images = vec![flat(limit, limit / 2), flat(limit, limit / 2), bad.clone(), flat(1, 1)];
+            let (atlas, rects) = build_atlas(&images, limit);
+            let atlas = atlas.unwrap();
+            assert!(atlas.width <= limit && atlas.height <= limit, "{}x{} within {limit}", atlas.width, atlas.height);
+            assert!(rects[0].is_some() && rects[1].is_some() && rects[3].is_some());
+            assert_eq!(rects[2], None);
+        }
+        let ones = vec![flat(1, 1); 4];
+        assert!(build_atlas(&ones, 8).0.is_some(), "2 x 2 shelves of 1x1 images fit 8 px");
+        assert!(build_atlas(&ones, 4).0.is_none(), "four do not fit 4 px");
     }
 }

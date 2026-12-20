@@ -1,6 +1,7 @@
 //! Light-map finishing passes: lamp dilate, atlas encode, top-plane passes.
 
 use super::*;
+use crate::gpu_lightmap::DrawLmEncodeSettled;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -526,6 +527,75 @@ script_mod! {
             best = min(best, self.tp_at(vec2(0.0, 1.0)))
             best = min(best, self.tp_at(vec2(1.0, 1.0)))
             return vec4(best, best, best, 1.0)
+        }
+
+        fragment: fn() {
+            self.fb0 = self.pixel()
+        }
+    }
+
+    // Settled encode of one chart HALF (lightmap::settled_halves). gi_tex
+    // holds the dilated sqrt(sky / 4) top half and sqrt(bounce / 4) bottom
+    // half; lamp_tex the dilated lamps / LM_LAMP_CEIL over the top half. The
+    // top half writes sqrt((sky + lamps) / 4) with the signed U gradient of
+    // the total irradiance (sky + lamps + bounce) in A, the bottom half
+    // sqrt(bounce / 4) with the V gradient: a = 0.5 + 0.5 clamp(d / (luma +
+    // 0.05), -1, 1), d the central difference per texel, taken inside the
+    // half's rect so no neighbour crosses a chart.
+    // misc_a = (1/atlas_size, row offset to the other half, ceiling, 1 = bottom).
+    mod.draw.DrawLmEncodeSettled = mod.std.set_type_default() do #(DrawLmEncodeSettled::script_shader(vm)){
+        alpha_blend: false
+        cull_mode: @None
+        color_format: @Bgra8NoBlend
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        draw_call: uniform_buffer(draw.DrawCallUniforms)
+        draw_pass: uniform_buffer(draw.DrawPassUniforms)
+        draw_list: uniform_buffer(draw.DrawListUniforms)
+        geom: vertex_buffer(geom.QuadVertex, geom.QuadGeom)
+        gi_tex: texture_2d(float)
+        lamp_tex: texture_2d(float)
+        v_local: varying(vec2f)
+
+        // Total irradiance at the half-local texel centre `c`, clamped inside the rect.
+        irr: fn(c: vec2) -> vec3 {
+            let cl = clamp(c, vec2(0.5, 0.5), self.rect_px.zw - vec2(0.5, 0.5))
+            let own = (self.rect_px.xy + cl) * vec2(self.misc_a.x, self.misc_a.x)
+            let other = (self.rect_px.xy + cl + vec2(0.0, self.misc_a.y)) * vec2(self.misc_a.x, self.misc_a.x)
+            let a = self.gi_tex.sample_nearest(own).xyz
+            let b = self.gi_tex.sample_nearest(other).xyz
+            var top = own
+            if self.misc_a.w > 0.5 {
+                top = other
+            }
+            // 0.9 = lightmap::LM_LAMP_CEIL, the lamp scratch's decode.
+            let lamps = self.lamp_tex.sample_nearest(top).xyz * 0.9
+            return (a * a + b * b) * self.misc_a.z + lamps
+        }
+
+        vertex: fn() {
+            let tp = self.quad_a.xy + self.geom.pos * self.quad_a.zw
+            self.v_local = self.geom.pos * self.rect_px.zw
+            self.vertex_pos = vec4(tp.x * 2.0 - 1.0, 1.0 - 2.0 * tp.y, 0.5, 1.0)
+        }
+
+        pixel: fn() {
+            let luma = vec3(0.2126, 0.7152, 0.0722)
+            let e = self.irr(self.v_local)
+            var step_dir = vec2(1.0, 0.0)
+            if self.misc_a.w > 0.5 {
+                step_dir = vec2(0.0, 1.0)
+            }
+            let d = dot(self.irr(self.v_local + step_dir) - self.irr(self.v_local - step_dir), luma) * 0.5
+            let g = 0.5 + 0.5 * clamp(d / (dot(e, luma) + 0.05), -1.0, 1.0)
+            let own = (self.rect_px.xy + self.v_local) * vec2(self.misc_a.x, self.misc_a.x)
+            var rgb = self.gi_tex.sample_nearest(own).xyz
+            if self.misc_a.w < 0.5 {
+                // Sky + lamps: the sky's sqrt decode plus the lamps' share.
+                let lamps = self.lamp_tex.sample_nearest(own).xyz * (0.9 / self.misc_a.z)
+                rgb = sqrt(clamp(rgb * rgb + lamps, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)))
+            }
+            return vec4(rgb, g)
         }
 
         fragment: fn() {

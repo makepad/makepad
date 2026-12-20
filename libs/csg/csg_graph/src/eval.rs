@@ -6,17 +6,18 @@ use makepad_csg_cad::Region;
 use makepad_csg_math::{dvec3, Vec3d};
 use makepad_csg_mesh::subdiv::{catmull_clark, Levels};
 use makepad_csg_mesh::transfer_tags;
+use makepad_font_core::font_face::FontData;
 use std::collections::{HashMap, HashSet};
 
 /// Bundled TrueType font bytes for legacy callers (prefer `crate::font::resolve`).
-pub fn font_bytes(font: &Font) -> Arc<[u8]> {
-    crate::font::resolve(font).bytes
+pub fn font_bytes(font: &Font) -> Result<FontData, String> {
+    Ok(crate::font::resolve(font)?.bytes)
 }
 
 /// The width of a [`Op::Text`]'s widest line, `size` its capitals' height: a layout places text
 /// by it without building the text.
 pub fn text_width(text: &str, size: f64, spacing: f64, font: Font) -> Result<f64, String> {
-    let resolved = crate::font::resolve(&font);
+    let resolved = crate::font::resolve(&font)?;
     cad::text_width_with(resolved.as_ref(), text, &cad::TextStyle { cap_height: size, spacing, ..Default::default() })
 }
 
@@ -639,7 +640,7 @@ impl Evaluator {
                 Ok(place(cad::loft(&out, &tol)?, plane_frame(*plane)))
             }
             Op::Text { text, size, depth, spacing, line_height, align, valign, font, kerning, uppercase, plane } => {
-                let resolved = crate::font::resolve(font);
+                let resolved = crate::font::resolve(font)?;
                 let align_f = match align {
                     Align::Left => 0.0,
                     Align::Center => 0.5,

@@ -441,7 +441,13 @@ impl Bvh {
         any_hit: bool,
         skip: i32,
     ) -> Hit {
-        self.trace_from_limit(ro, rd, tmin, tmax, if any_hit { Walk::Any } else { Walk::Closest }, MAX_STEPS, skip).0
+        self.trace_from_limit(ro, rd, tmin, tmax, if any_hit { Walk::Any } else { Walk::Closest }, MAX_STEPS, skip, |_, _, _| true).0
+    }
+
+    /// The closest hit among the candidates `accept(tri, u, v)` takes. A rejected
+    /// candidate leaves the walk as though the ray had missed it.
+    pub fn trace_skip_accept(&self, ro: Vec3f, rd: Vec3f, tmin: f32, tmax: f32, skip: i32, accept: impl Fn(u32, f32, f32) -> bool) -> Hit {
+        self.trace_from_limit(ro, rd, tmin, tmax, Walk::Closest, MAX_STEPS, skip, accept).0
     }
 
     /// The closest hit, unless a certain blocker of `block` is met first: then `Hit::BLOCKED`.
@@ -474,7 +480,12 @@ impl Bvh {
     }
 
     pub fn trace_shadow(&self, ro: Vec3f, rd: Vec3f, tmin: f32, tmax: f32, skip: i32, block: &ShadowBlock) -> Hit {
-        self.trace_from_limit(ro, rd, tmin, tmax, Walk::Shadow(block), MAX_STEPS, skip).0
+        self.trace_from_limit(ro, rd, tmin, tmax, Walk::Shadow(block), MAX_STEPS, skip, |_, _, _| true).0
+    }
+
+    /// `trace_shadow` over the candidates `accept` takes.
+    pub fn trace_shadow_accept(&self, ro: Vec3f, rd: Vec3f, tmin: f32, tmax: f32, skip: i32, block: &ShadowBlock, accept: impl Fn(u32, f32, f32) -> bool) -> Hit {
+        self.trace_from_limit(ro, rd, tmin, tmax, Walk::Shadow(block), MAX_STEPS, skip, accept).0
     }
 
     fn trace_from_limit(
@@ -486,6 +497,7 @@ impl Bvh {
         walk: Walk,
         max_steps: u32,
         skip: i32,
+        accept: impl Fn(u32, f32, f32) -> bool,
     ) -> (Hit, u32) {
         let any_hit = matches!(walk, Walk::Any);
         let block = if let Walk::Shadow(block) = walk { Some(block) } else { None };
@@ -542,7 +554,7 @@ impl Bvh {
                         let certain = block.filter(|b| b.certain.get(k as usize).copied().unwrap_or(false));
                         let limit = certain.map_or(tri_limit, |b| tri_limit.max(b.max));
                         if let Some((t, u, v, front)) = ray.intersect(&self.tris[k as usize], limit) {
-                            if t <= tmin || t > tmax {
+                            if t <= tmin || t > tmax || !accept(k, u, v) {
                                 continue;
                             }
                             if certain.is_some_and(|b| {
@@ -594,7 +606,7 @@ impl Bvh {
     /// nodes actually visited. Lets a harness histogram traversal cost on a
     /// real model instead of guessing at `MAX_STEPS`.
     pub fn trace_counted(&self, ro: Vec3f, rd: Vec3f, tmax: f32, max_steps: u32) -> (Hit, u32) {
-        self.trace_from_limit(ro, rd, 0.0, tmax, Walk::Closest, max_steps, -1)
+        self.trace_from_limit(ro, rd, 0.0, tmax, Walk::Closest, max_steps, -1, |_, _, _| true)
     }
 
     /// Brute force over every triangle (the oracle for the traversal test).
@@ -874,8 +886,7 @@ mod tests {
             1.0e30,
             Walk::Closest,
             1,
-            -1,
-        );
+            -1, |_, _, _| true);
         assert!(h.truncated, "a capped traversal must be diagnosed");
     }
 

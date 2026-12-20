@@ -332,7 +332,6 @@ impl Role {
             (Role::Inner(Some(a)), Role::Inner(Some(b))) => a.role.matches_durable(&b.role),
             (Role::Blend(a0, a1), Role::Blend(b0, b1)) => a0.role.matches_durable(&b0.role) && a1.role.matches_durable(&b1.role),
             (Role::Corner(a), Role::Corner(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.role.matches_durable(&b.role)),
-            (Role::Operand(a), Role::Operand(b)) => a == b,
             _ => false,
         }
     }

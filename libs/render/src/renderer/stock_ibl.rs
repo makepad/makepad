@@ -206,18 +206,20 @@ impl Renderer {
     /// while the frame routes nothing through the map (the PBR lane off),
     /// the lookups are off (`ibl_ctl.x` = 0) and the draw keeps its own
     /// hemisphere. Valid after this frame's `draw_scene_full`.
-    pub fn bind_ibl(&self, cx: &Cx, vars: &mut DrawVars) {
-        let slot = vars.draw_shader_id.and_then(|s| cx.draw_shaders[s.index].mapping.textures.iter().position(|t| t.id == live_id!(detail_map)));
+    pub fn bind_ibl(&self, cx: &mut Cx, vars: &mut DrawVars) {
+        let slot = vars.texture_slot(cx, live_id!(detail_map));
         let Some(slot) = slot else { return };
         match self.ibl_texture().filter(|_| self.environment_ready() && self.pbr_materials_enabled) {
             Some(texture) => {
                 vars.set_texture(slot, texture);
                 let ctl = self.ibl_lane_ctl(true);
                 vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
+                self.bind_ibl_probes(cx, vars);
             }
             None => {
                 vars.empty_texture(slot);
                 vars.set_uniform(cx, live_id!(ibl_ctl), &[0.0, 0.0, 0.0, 0.0]);
+                vars.set_uniform(cx, live_id!(ibl_active_probes), &[-1.0; 4]);
             }
         }
     }
@@ -227,6 +229,7 @@ impl Renderer {
     pub(super) fn bind_ibl_lane(&self, cx: &Cx, name: &str, vars: &mut DrawVars) {
         let ctl = self.ibl_lane_ctl(name == STOCK_IBL_MATERIAL);
         vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
+        self.bind_ibl_probes(cx, vars);
     }
 
     /// A layer owns its program while it is installed, including during a walk
@@ -896,7 +899,7 @@ pub(super) mod tests {
     /// What the three lanes that take the IBL lookups write on their draws
     /// this frame, each bound as its pass binds it. A program's draw is out
     /// of `custom_draws` for its pass, as in `draw_custom_models`.
-    fn lane_ctls(cx: &Cx, renderer: &mut Renderer, skin: &mut DrawSceneSkinnedGpu) -> [(&'static str, [f32; 4]); 3] {
+    fn lane_ctls(cx: &mut Cx, renderer: &mut Renderer, skin: &mut DrawSceneSkinnedGpu) -> [(&'static str, [f32; 4]); 3] {
         let program = |renderer: &mut Renderer, name: &str| {
             let mut m = renderer.custom_draws.remove(name).expect("installed");
             renderer.bind_ibl_lane(cx, name, &mut m.draw.draw_vars);
@@ -939,7 +942,7 @@ pub(super) mod tests {
                 renderer.hdr_output = hdr;
                 let rig = frame_rig(&mut renderer, &world);
                 assert!(rig.sky.y > rig.ground.y && rig.ground.y > 0.0, "premise: {label}, hdr {hdr}: the map fills both hemispheres, {:?} over {:?}", rig.sky, rig.ground);
-                for (lane, ctl) in lane_ctls(&cx, &mut renderer, &mut skin) {
+                for (lane, ctl) in lane_ctls(&mut cx, &mut renderer, &mut skin) {
                     for (n, fill) in [([0.0, 1.0, 0.0], rig.sky), ([0.0, -1.0, 0.0], rig.ground)] {
                         let lookup = mat_ibl_ambient(&lighting, n) * ctl[1];
                         let off = fill - lookup;
@@ -965,18 +968,18 @@ pub(super) mod tests {
         let mut skin = cx.with_vm(|vm| DrawSceneSkinnedGpu::script_new_with_default(vm));
         let lighting = renderer.env_lighting(&world).expect("the bound map lights the world");
         let exposure = crate::sun::env_exposure(&lighting);
-        let item = |cx: &Cx, renderer: &mut Renderer, skin: &mut DrawSceneSkinnedGpu| lane_ctls(cx, renderer, skin)[1].1;
+        let item = |cx: &mut Cx, renderer: &mut Renderer, skin: &mut DrawSceneSkinnedGpu| lane_ctls(cx, renderer, skin)[1].1;
         frame_rig(&mut renderer, &world);
-        assert_eq!(item(&cx, &mut renderer, &mut skin), [1.0, exposure, 1.0, 0.0], "the legacy lane: the map's exposure on both lookups");
+        assert_eq!(item(&mut cx, &mut renderer, &mut skin), [1.0, exposure, 1.0, 0.0], "the legacy lane: the map's exposure on both lookups");
         renderer.hdr_output = true;
         frame_rig(&mut renderer, &world);
-        assert_eq!(item(&cx, &mut renderer, &mut skin), [1.0, 1.0, 1.0, 0.0], "HDR output: the composite exposes");
+        assert_eq!(item(&mut cx, &mut renderer, &mut skin), [1.0, 1.0, 1.0, 0.0], "HDR output: the composite exposes");
         // An authored ambient is the stock lanes' to keep.
         renderer.hdr_output = false;
         let mut authored = world.clone();
         authored.sun.ambient = Some(vec3f(0.55, 0.55, 0.55));
         frame_rig(&mut renderer, &authored);
-        assert_eq!(item(&cx, &mut renderer, &mut skin), [1.0, exposure, 1.0, 0.0], "an item fills from the map whatever the world authors");
+        assert_eq!(item(&mut cx, &mut renderer, &mut skin), [1.0, exposure, 1.0, 0.0], "an item fills from the map whatever the world authors");
     }
 
     /// Decision 2. While the world authors its fill (a script's
@@ -1002,23 +1005,23 @@ pub(super) mod tests {
             }
         };
         let from_map = frame_rig(&mut renderer, &world);
-        want(lane_ctls(&cx, &mut renderer, &mut skin), 1.0, "nothing authored: the fill is the map's");
+        want(lane_ctls(&mut cx, &mut renderer, &mut skin), 1.0, "nothing authored: the fill is the map's");
 
         let mut ambient = world.clone();
         ambient.sun.ambient = Some(vec3f(0.55, 0.55, 0.55));
         let rig = frame_rig(&mut renderer, &ambient);
         assert_eq!((rig.sky, rig.ground), (vec3f(0.55, 0.55, 0.55), vec3f(0.55, 0.55, 0.55)), "premise: the script's ambient is the rig's fill");
-        want(lane_ctls(&cx, &mut renderer, &mut skin), 0.0, "SunConfig.ambient: the script's fill stays, the reflection is the map's");
+        want(lane_ctls(&mut cx, &mut renderer, &mut skin), 0.0, "SunConfig.ambient: the script's fill stays, the reflection is the map's");
 
         let mut sky = world.clone();
         sky.lights.push(Light::Sky { top: vec3f(0.2, 0.3, 0.4), ground: vec3f(0.1, 0.1, 0.1), intensity: 1.0 });
         let rig = frame_rig(&mut renderer, &sky);
         assert_eq!((rig.sky, rig.ground), (vec3f(0.2, 0.3, 0.4), vec3f(0.1, 0.1, 0.1)), "premise: the world's Sky is the rig's fill");
-        want(lane_ctls(&cx, &mut renderer, &mut skin), 0.0, "a Light::Sky: the world's fill stays, the reflection is the map's");
+        want(lane_ctls(&mut cx, &mut renderer, &mut skin), 0.0, "a Light::Sky: the world's fill stays, the reflection is the map's");
 
         // The next draw's world authors nothing: the map's fill again.
         assert_eq!(frame_rig(&mut renderer, &world).sky, from_map.sky);
-        want(lane_ctls(&cx, &mut renderer, &mut skin), 1.0, "the authored fill gone");
+        want(lane_ctls(&mut cx, &mut renderer, &mut skin), 1.0, "the authored fill gone");
     }
 
     /// No environment: no draw's control differs from the uniform's
@@ -1045,7 +1048,7 @@ pub(super) mod tests {
                 renderer.bind_ibl_lane(&cx, "a host's IBL material", &mut m.draw.draw_vars);
                 assert_eq!(ctl_on(&cx, &m.draw.draw_vars), default, "hdr {hdr}: no environment, nothing to scale");
                 renderer.custom_draws.insert(STOCK_IBL_MATERIAL.to_string(), m);
-                renderer.bind_skin_ibl(&cx, &mut skin.draw_vars);
+                renderer.bind_skin_ibl(&mut cx, &mut skin.draw_vars);
                 assert_eq!(ctl_on(&cx, &skin.draw_vars), [0.0; 4], "hdr {hdr}: no environment, the skin lane's switch off");
             }
         }

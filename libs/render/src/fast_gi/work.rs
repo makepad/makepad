@@ -137,7 +137,8 @@ impl ScatterCache {
         (self.instances.as_ref().expect("prepared scatter instances"), rows * 3)
     }
 
-    pub fn prepare(&mut self, draw: &mut DrawGiScatter, capacity: usize) -> usize {
+    pub fn prepare(&mut self, cx: &mut Cx, draw: &mut DrawGiScatter, capacity: usize) -> usize {
+        draw.quad.draw_vars.ensure_compiled(cx);
         let slots = draw.quad.draw_vars.as_slice().len();
         if self.instances.as_ref().is_some_and(|r| r.slots() == slots && r.count() == capacity * 3) {
             return 0;

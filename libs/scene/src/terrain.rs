@@ -4,7 +4,7 @@
 use makepad_math::*;
 
 /// Smooth heightfield: vertex heights on an N×N grid (row-major z*cells+x),
-/// rendered as one triangulated mesh (flat per-tri normals, Godot-style) and
+/// rendered with shared vertex colours and smooth normals and
 /// collided by height lookup instead of per-column AABBs.
 #[derive(Clone)]
 pub struct Terrain {

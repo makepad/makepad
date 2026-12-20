@@ -3,11 +3,12 @@
 //! the renderer (which simulates and draws them). Like the particle requests
 //! these are tier-3 Local: nothing here touches the world or its RNG.
 //!
-//! A preset is a list of particle [`VfxLayer`]s plus an optional light flash
-//! and an optional surface mark. The built-in library ([`vfx_preset`]) holds
-//! the effects every game needs — sparks, muzzle flash, impacts per surface,
-//! explosions, tyre smoke, splashes, fire, weather — and a script may name
-//! one, override it, or hand over a whole preset of its own.
+//! A preset is a list of particle [`VfxLayer`]s plus an optional light flash,
+//! an optional surface mark and an optional volumetric plume. The built-in
+//! library ([`vfx_preset`]) holds the effects every game needs — sparks,
+//! muzzle flash, impacts per surface, explosions, tyre smoke, splashes, fire,
+//! weather — and a script may name one, override it, or hand over a whole
+//! preset of its own.
 
 use crate::particles::{EmitterAnchor, ParticleKind, ParticleSpec};
 use makepad_math::*;
@@ -149,6 +150,10 @@ pub struct VfxLayer {
     /// particles at spread ages, so a cloud bank or a fire is there from the
     /// first frame instead of growing in over one lifetime.
     pub prewarm: bool,
+    /// A ring's pressure wave bends the picture behind it: peak strength of
+    /// the screen-space refraction along the ring (1 = a few pixels), fading
+    /// over its life. 0 = none.
+    pub refract: f32,
 }
 
 impl Default for VfxLayer {
@@ -181,6 +186,7 @@ impl Default for VfxLayer {
             tint: true,
             inherit: 0.0,
             prewarm: false,
+            refract: 0.0,
         }
     }
 }
@@ -350,12 +356,35 @@ impl VfxDecal {
     }
 }
 
+/// The raymarched smoke cloud a one-shot effect leaves (a blast's
+/// pyroclastic plume): it swells over its first moments, rises, cools from
+/// `temperature` (a glowing core inside a dark shell) and thins out over the
+/// last part of its life.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VfxSmokeVolume {
+    /// Full-grown radius, metres (times the request's scale).
+    pub radius: f32,
+    /// Opacity: 1 = its core blocks sight.
+    pub density: f32,
+    /// Seconds it lives.
+    pub life: f32,
+    /// Heat at birth, 0..1: 0 is cool smoke, 1 a white-hot core that cools
+    /// through glowing embers to soot.
+    pub temperature: f32,
+    /// Soot colour (sRGB).
+    pub color: Vec3f,
+    /// Rise speed, m/s (hot gas climbs).
+    pub rise: f32,
+}
+
 /// A whole effect as data.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VfxPreset {
     pub layers: Vec<VfxLayer>,
     pub light: Option<VfxLight>,
     pub decal: Option<VfxDecal>,
+    /// A volumetric cloud left where a one-shot effect went off.
+    pub smoke_volume: Option<VfxSmokeVolume>,
     /// Runs until stopped (fire, tyre smoke, rain); its layers emit `rate`
     /// per second instead of one `count` burst.
     pub looping: bool,
@@ -596,33 +625,35 @@ fn ring(size: (f32, f32), life: f32, hex: u32, alpha: f32, intensity: f32, flat:
 fn impact(surface: &str) -> VfxPreset {
     let bullet = Some(VfxDecal::new(VfxDecalKind::Bullet));
     match surface {
+        // A ricochet: a tight hot cone of sparks that skip off the floor,
+        // a white flash and a brief light, grey grit.
         "metal" => VfxPreset {
             layers: vec![
-                sparks(26.0, (3.0, 9.0), 0xfff0c8, 0xff6a18),
-                flash(0.22, 0.05, 0xfff4d8, 6.0),
+                VfxLayer { spread: 0.55, life: (0.25, 0.6), gravity: 12.0, ..sparks(30.0, (4.0, 12.0), 0xfff0c8, 0xff6a18) },
+                flash(0.26, 0.05, 0xfff4d8, 8.0),
+                glow(0.45, 0.07, 0xffd090, 2.5),
+                VfxLayer { lit: 0.8, ..debris(4.0, 0x6e6a66, 0.014, (2.0, 5.0)) },
                 smoke(2.0, 0x8a8680, 0.35, (0.08, 0.5), (0.4, 0.8), (0.4, 1.0)),
             ],
-            light: light(0xffc070, 1.5, 3.0, 0.06),
+            light: light(0xffc070, 2.2, 3.5, 0.06),
             decal: bullet,
-            looping: false,
+            ..Default::default()
         },
         "wood" => VfxPreset {
             layers: vec![
-                debris(10.0, 0x8a5a2e, 0.035, (2.0, 5.0)),
+                VfxLayer { spread: 0.7, ..debris(12.0, 0x8a5a2e, 0.035, (2.0, 5.5)) },
                 dust(5.0, 0xa88862, 0.55, (0.1, 0.55), (0.6, 2.0)),
             ],
-            light: None,
             decal: bullet,
-            looping: false,
+            ..Default::default()
         },
         "dirt" | "sand" | "grass" => VfxPreset {
             layers: vec![
-                dust(10.0, 0x9a7d58, 0.75, (0.15, 0.9), (1.0, 3.5)),
-                debris(8.0, 0x6a5238, 0.03, (2.0, 5.0)),
+                VfxLayer { spread: 0.6, ..dust(12.0, 0x9a7d58, 0.75, (0.15, 1.0), (1.2, 4.0)) },
+                VfxLayer { spread: 0.65, ..debris(10.0, 0x6a5238, 0.03, (2.0, 5.5)) },
             ],
-            light: None,
             decal: Some(VfxDecal::new(VfxDecalKind::Dirt)),
-            looping: false,
+            ..Default::default()
         },
         "water" => water_splash(0.6),
         "flesh" | "blood" => VfxPreset {
@@ -630,29 +661,29 @@ fn impact(surface: &str) -> VfxPreset {
                 droplets(16.0, 0x7a0a0a, 0.95, 0.045, (1.5, 4.5)),
                 VfxLayer { color: rgb(0x8a1010, 0.45), ..smoke(4.0, 0x8a1010, 0.45, (0.08, 0.45), (0.25, 0.45), (0.5, 1.5)) },
             ],
-            light: None,
             decal: Some(VfxDecal::new(VfxDecalKind::Blood)),
-            looping: false,
+            ..Default::default()
         },
         "glass" => VfxPreset {
             layers: vec![
                 VfxLayer { lit: 0.6, intensity: 1.5, ..debris(14.0, 0xd8f0ff, 0.025, (1.5, 4.0)) },
                 flash(0.15, 0.04, 0xe8f6ff, 4.0),
             ],
-            light: None,
             decal: Some(VfxDecal::new(VfxDecalKind::Crack)),
-            looping: false,
+            ..Default::default()
         },
-        // Concrete, stone, plaster: the default.
+        // Concrete, stone, plaster: the default. A puff of grit and chips
+        // thrown back along the hit, a few sparks, a small flash.
         _ => VfxPreset {
             layers: vec![
-                dust(8.0, 0xb0a590, 0.7, (0.1, 0.7), (0.8, 2.8)),
-                debris(7.0, 0x8c8578, 0.028, (2.0, 5.5)),
-                sparks(4.0, (2.0, 5.0), 0xffe0b0, 0xff7020),
+                VfxLayer { spread: 0.6, ..dust(9.0, 0xb0a590, 0.7, (0.1, 0.75), (1.0, 3.2)) },
+                VfxLayer { spread: 0.6, ..debris(9.0, 0x8c8578, 0.028, (2.5, 6.5)) },
+                VfxLayer { spread: 0.5, ..sparks(6.0, (3.0, 7.0), 0xffe0b0, 0xff7020) },
+                flash(0.16, 0.04, 0xfff0d8, 4.0),
             ],
-            light: None,
+            light: light(0xffd8a0, 0.8, 2.0, 0.05),
             decal: bullet,
-            looping: false,
+            ..Default::default()
         },
     }
 }
@@ -668,34 +699,36 @@ fn water_splash(scale: f32) -> VfxPreset {
             },
             ring((0.3, 2.4), 0.8, 0xeaf4ff, 0.7, 0.8, true),
         ],
-        light: None,
         decal: Some(VfxDecal::new(VfxDecalKind::Wet)),
-        looping: false,
+        ..Default::default()
     }
 }
 
 fn explosion() -> VfxPreset {
     VfxPreset {
         layers: vec![
-            flash(5.0, 0.12, 0xfff2d0, 12.0),
+            // A blinding white spike for a few frames.
+            flash(5.5, 0.08, 0xfff6e4, 18.0),
+            // The fireball: burning gas thrown out fast and held back by its
+            // own drag; the shader cools it along a blackbody ramp into soot.
             VfxLayer {
                 sprite: VfxSprite::Fireball,
                 blend: VfxBlend::Alpha,
-                count: 20.0,
-                duration: 0.08,
-                life: (0.7, 1.3),
-                speed: (2.0, 7.0),
-                size: (1.2, 3.6),
-                color: rgb(0xffe6a8, 1.0),
-                color_end: rgb(0x2a2420, 0.0),
+                count: 18.0,
+                duration: 0.06,
+                life: (0.8, 1.5),
+                speed: (3.0, 9.0),
+                size: (1.4, 4.2),
+                color: rgb(0xfff4e6, 1.0),
+                color_end: rgb(0x1c1814, 0.0),
                 intensity: 9.0,
-                lit: 0.8,
+                lit: 0.25,
                 spread: PI,
-                gravity: -1.5,
-                drag: 3.5,
+                gravity: -1.8,
+                drag: 4.2,
                 spin: 1.0,
-                radius: 0.4,
-                soft: 0.8,
+                radius: 0.45,
+                soft: 0.9,
                 ..VfxLayer::default()
             },
             VfxLayer {
@@ -703,22 +736,40 @@ fn explosion() -> VfxPreset {
                 duration: 0.4,
                 spread: 1.2,
                 gravity: -1.4,
-                ..smoke(26.0, 0x3a3632, 0.85, (1.6, 5.5), (2.5, 4.5), (1.5, 4.5))
+                ..smoke(22.0, 0x2e2a27, 0.85, (1.6, 5.5), (2.5, 4.5), (1.5, 4.5))
             },
-            VfxLayer { spread: 1.1, life: (1.2, 2.4), ..debris(26.0, 0x4a4038, 0.12, (7.0, 17.0)) },
-            VfxLayer { count: 70.0, spread: 1.4, life: (0.5, 1.3), ..sparks(70.0, (9.0, 24.0), 0xffe6b0, 0xff5010) },
-            ring((0.6, 16.0), 0.45, 0xfff4e0, 0.55, 2.0, true),
-            VfxLayer { spread: 1.3, ..dust(18.0, 0x9a8a74, 0.6, (1.0, 4.5), (3.0, 8.0)) },
+            // The ground's dust: a flat ring racing out and billows rolling
+            // along the floor.
+            VfxLayer { blend: VfxBlend::Alpha, lit: 1.0, tint: false, ..ring((1.2, 15.0), 0.75, 0x9a8a74, 0.5, 0.0, true) },
+            VfxLayer { spread: 1.45, life: (0.9, 1.8), gravity: 0.4, drag: 2.6, ..dust(20.0, 0x9a8a74, 0.6, (1.2, 5.0), (5.0, 11.0)) },
+            // The pressure wave: a bright ring that bends the picture behind it.
+            VfxLayer { refract: 1.0, ..ring((0.6, 18.0), 0.35, 0xfff4e0, 0.5, 2.2, true) },
+            // Hot sparks that ricochet off the floor, and burning debris.
+            VfxLayer { spread: 1.4, life: (0.6, 1.6), gravity: 16.0, ..sparks(85.0, (12.0, 30.0), 0xffe6b0, 0xff5010) },
+            VfxLayer { spread: 1.1, life: (1.2, 2.4), ..debris(28.0, 0x4a4038, 0.12, (7.0, 17.0)) },
         ],
-        light: light(0xffa050, 14.0, 24.0, 0.9),
-        decal: Some(VfxDecal::new(VfxDecalKind::Scorch)),
+        light: light(0xffa050, 22.0, 22.0, 0.45),
+        decal: Some(VfxDecal { size: 2.8, ..VfxDecal::new(VfxDecalKind::Scorch) }),
+        smoke_volume: Some(VfxSmokeVolume {
+            radius: 2.8,
+            density: 1.3,
+            life: 3.2,
+            temperature: 1.0,
+            color: srgb(0x2a2622),
+            rise: 0.6,
+        }),
         looping: false,
     }
 }
 
+fn srgb(hex: u32) -> Vec3f {
+    let c = rgb(hex, 1.0);
+    vec3f(c.x, c.y, c.z)
+}
+
 fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
-    let one = |layers: Vec<VfxLayer>, light: Option<VfxLight>| VfxPreset { layers, light, decal: None, looping: false };
-    let looping = |layers: Vec<VfxLayer>, light: Option<VfxLight>| VfxPreset { layers, light, decal: None, looping: true };
+    let one = |layers: Vec<VfxLayer>, light: Option<VfxLight>| VfxPreset { layers, light, ..Default::default() };
+    let looping = |layers: Vec<VfxLayer>, light: Option<VfxLight>| VfxPreset { layers, light, looping: true, ..Default::default() };
     let mut v: Vec<(&'static str, VfxPreset)> = vec![
         ("hit_spark", one(vec![
             sparks(22.0, (3.0, 8.0), 0xfff0c8, 0xff7020),
@@ -737,15 +788,18 @@ fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
             flash(0.5, 0.07, 0xd8f4ff, 6.0),
             ring((0.2, 1.1), 0.16, 0x9adcff, 0.9, 3.0, false),
         ], light(0x80c8ff, 1.5, 3.0, 0.08))),
+        // Petals thrown forward along the shot, a star across the barrel,
+        // a brief light on the weapon and the walls, fast sparks, and a
+        // wisp of smoke curling off the barrel after it.
         ("muzzle_flash", one(vec![
-            VfxLayer { stretch: 0.012, speed: (5.0, 9.0), spread: 0.18, life: (0.03, 0.05), size: (0.1, 0.06),
-                intensity: 9.0, sprite: VfxSprite::Flash, count: 3.0, drag: 8.0, ..flash(0.1, 0.04, 0xffd898, 9.0) },
-            flash(0.22, 0.045, 0xfff0c8, 10.0),
+            VfxLayer { stretch: 0.012, speed: (5.0, 9.0), spread: 0.18, life: (0.03, 0.05), size: (0.12, 0.06),
+                intensity: 10.0, sprite: VfxSprite::Flash, count: 4.0, drag: 8.0, ..flash(0.1, 0.04, 0xffd898, 9.0) },
+            flash(0.26, 0.045, 0xfff0c8, 12.0),
             glow(0.5, 0.06, 0xffb060, 3.0),
-            VfxLayer { count: 5.0, spread: 0.35, gravity: 3.0, collide: false, ..sparks(5.0, (6.0, 14.0), 0xffe0a0, 0xff6010) },
-            VfxLayer { sprite: VfxSprite::Wisp, spread: 0.5, gravity: -0.5, drag: 4.0,
-                ..smoke(3.0, 0xb8b4ae, 0.3, (0.05, 0.4), (0.5, 1.0), (0.6, 1.6)) },
-        ], light(0xffb060, 3.5, 6.0, 0.06))),
+            VfxLayer { count: 6.0, spread: 0.3, gravity: 3.0, collide: false, ..sparks(6.0, (8.0, 16.0), 0xffe0a0, 0xff6010) },
+            VfxLayer { sprite: VfxSprite::Wisp, spread: 0.45, gravity: -0.6, drag: 4.0, wobble: 0.04, delay: 0.03,
+                ..smoke(3.0, 0xb8b4ae, 0.32, (0.05, 0.45), (0.7, 1.4), (0.5, 1.4)) },
+        ], light(0xffb060, 4.0, 6.0, 0.05))),
         ("shell_smoke", one(vec![
             VfxLayer { sprite: VfxSprite::Wisp, spread: 0.4, gravity: -0.8, drag: 2.5, wobble: 0.05,
                 ..smoke(4.0, 0xc8c4be, 0.35, (0.05, 0.5), (0.8, 1.6), (0.3, 0.9)) },
@@ -768,11 +822,12 @@ fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
                 l.size = (l.size.0 * 0.5, l.size.1 * 0.5);
                 l.speed = (l.speed.0 * 0.55, l.speed.1 * 0.55);
             }
-            p.light = light(0xffa050, 7.0, 12.0, 0.6);
-            p.decal = Some(VfxDecal { size: 1.2, ..VfxDecal::new(VfxDecalKind::Scorch) });
+            p.light = light(0xffa050, 9.0, 12.0, 0.35);
+            p.decal = Some(VfxDecal { size: 1.3, ..VfxDecal::new(VfxDecalKind::Scorch) });
+            p.smoke_volume = p.smoke_volume.map(|s| VfxSmokeVolume { radius: 1.4, density: 1.1, life: 2.2, temperature: 0.85, ..s });
             p
         }),
-        ("shockwave", one(vec![ring((0.5, 12.0), 0.5, 0xfff4e0, 0.7, 2.5, true)], None)),
+        ("shockwave", one(vec![VfxLayer { refract: 0.8, ..ring((0.5, 12.0), 0.5, 0xfff4e0, 0.7, 2.5, true) }], None)),
         ("smoke", one(vec![smoke(10.0, 0x6e6a66, 0.6, (0.4, 2.2), (1.5, 3.0), (0.4, 1.4))], None)),
         ("smoke_puff", one(vec![smoke(6.0, 0xd8d4ce, 0.5, (0.2, 1.1), (0.5, 1.0), (0.5, 1.5))], None)),
         ("dust", one(vec![dust(14.0, 0xa89478, 0.6, (0.2, 1.2), (0.6, 2.0))], None)),
@@ -789,16 +844,14 @@ fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
                 life: (1.6, 3.2),
                 ..smoke(2.0, 0xe4e2de, 0.5, (0.35, 3.2), (1.6, 3.2), (0.4, 1.6))
             }],
-            light: None,
-            decal: None,
             looping: true,
+            ..Default::default()
         }),
-        ("skid", VfxPreset { layers: Vec::new(), light: None, decal: Some(VfxDecal::new(VfxDecalKind::Skid)), looping: false }),
+        ("skid", VfxPreset { decal: Some(VfxDecal::new(VfxDecalKind::Skid)), ..Default::default() }),
         ("dust_trail", VfxPreset {
             layers: vec![VfxLayer { count: 2.0, rate: 30.0, inherit: 0.15, life: (0.9, 1.8), ..dust(2.0, 0xb09a78, 0.5, (0.3, 1.8), (0.3, 1.2)) }],
-            light: None,
-            decal: None,
             looping: true,
+            ..Default::default()
         }),
         ("water_splash", water_splash(1.0)),
         // A swimmer's hand going in: a few drops and a small ring, no mark.
@@ -866,9 +919,8 @@ fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
                 prewarm: true,
                 ..VfxLayer::default()
             }],
-            light: None,
-            decal: None,
             looping: true,
+            ..Default::default()
         }),
         ("rain", VfxPreset {
             layers: vec![VfxLayer {
@@ -893,9 +945,8 @@ fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
                 tint: false,
                 ..VfxLayer::default()
             }],
-            light: None,
-            decal: None,
             looping: true,
+            ..Default::default()
         }),
         ("snow", VfxPreset {
             layers: vec![VfxLayer {
@@ -922,9 +973,8 @@ fn build_library() -> Vec<(&'static str, Arc<VfxPreset>)> {
                 tint: false,
                 ..VfxLayer::default()
             }],
-            light: None,
-            decal: None,
             looping: true,
+            ..Default::default()
         }),
     ];
     v.sort_by(|a, b| a.0.cmp(b.0));
@@ -990,7 +1040,13 @@ mod tests {
         assert_eq!(e.decal.map(|d| d.kind), Some(VfxDecalKind::Scorch));
         assert!(e.layers.iter().any(|l| l.sprite == VfxSprite::Fireball));
         assert!(e.layers.iter().any(|l| l.flat && l.sprite == VfxSprite::Ring), "a ground shockwave");
+        assert!(e.layers.iter().any(|l| l.refract > 0.0), "its pressure wave bends the picture");
+        let plume = e.smoke_volume.expect("a blast leaves a volumetric plume");
+        assert!(plume.temperature > 0.5 && plume.radius > 1.0 && plume.life > 1.0);
+        let small = vfx_preset("explosion_small").unwrap().smoke_volume.unwrap();
+        assert!(small.radius < plume.radius);
         assert!(vfx_preset("fire").unwrap().looping);
+        assert!(vfx_preset("smoke").unwrap().smoke_volume.is_none(), "only presets that ask for a plume get one");
     }
 
     #[test]

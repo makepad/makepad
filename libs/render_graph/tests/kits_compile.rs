@@ -73,6 +73,25 @@ fn registering_the_passes_keeps_the_callers_error_capture() {
 }
 
 #[test]
+fn scene_bloom_and_composite_with_camera_shutter_compile_everywhere() {
+    use makepad_draw::makepad_platform::makepad_script::script_eval;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        makepad_draw::script_mod(vm);
+        vm.heap_mut().new_module(id!(prelude));
+        script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw: mod.draw } });
+        vm.heap_mut().new_module(id!(widgets));
+        makepad_render_graph::script_mod(vm);
+        for name in ["DrawBloomDown", "DrawBloomUp", "DrawSceneTexture"] {
+            for backend in BACKENDS {
+                let code = format!("use mod.draw\nmod.shader.test_compile_draw_source(mod.draw.{name}, \"{backend}\", false)\n");
+                compile_value(vm, name, code).unwrap_or_else(|e| panic!("{name} ({backend}): {e}"));
+            }
+        }
+    });
+}
+
+#[test]
 fn every_kit_builds_passes_that_compile_everywhere() {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.with_vm(|vm| {

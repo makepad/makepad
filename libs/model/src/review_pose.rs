@@ -193,7 +193,7 @@ impl Document {
             draft.state.objects.insert(name.into(), crate::ObjectGeometry::Baked(baked));
         }
         let emitters=std::mem::take(&mut draft.state.scene.emitters);
-        draft.state.scene=SceneState{emitters,..Default::default()};
+        draft.state.scene=SceneState{emitters,humanoid_source:self.scene().humanoid_source,..Default::default()};
         draft.state.soft_body=None;draft.state.skeleton=None;draft.state.clips.clear();draft.state.rig=RigState::default();
         draft.compile_preview(cancelled)
     }

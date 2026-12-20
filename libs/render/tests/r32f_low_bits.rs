@@ -10,6 +10,7 @@
 //! on the right), compared exactly on the CPU. Native HAL GPU backend.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod support;
 use makepad_draw::*;
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
@@ -143,7 +144,10 @@ fn an_r32f_target_keeps_every_low_mantissa_bit() {
         }
         if let Event::Draw(event) = event {
             let s = state.as_mut().unwrap();
-            let ready = [&s.write, &s.read].iter().all(|d| d.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true)));
+            let ready = [&mut s.write, &mut s.read].into_iter().all(|d| {
+                d.draw_vars.ensure_compiled(cx);
+                d.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, true))
+            });
             let mut draw = CxDraw::new(cx, event);
             let mut cx = Cx2d::new(&mut draw);
             cx.begin_pass(&s.pass, None);
@@ -174,7 +178,7 @@ fn an_r32f_target_keeps_every_low_mantissa_bit() {
         }
     }))));
     cx.borrow_mut().init_cx_os();
-    let (backend, w, rgba) = capture(&cx, &done, &frames);
+    let (backend, w, rgba) = support::capture(&cx, &done, &frames);
     assert!(w >= WIDTH && rgba.len() >= w * HEIGHT * 4, "the window is {w} wide, {} bytes", rgba.len());
     let mut wrong = Vec::new();
     let mut count = 0;
@@ -194,35 +198,4 @@ fn an_r32f_target_keeps_every_low_mantissa_bit() {
     }
     println!("r32f low bits: backend {backend}, {} texels, {count} differ", SIDE * SIDE);
     assert!(wrong.is_empty(), "{count} of {} texels read back other bits than were written (the first: {wrong:#?})", SIDE * SIDE);
-}
-
-/// The window's pixels once `done` holds and the frame that drew it finished: the backend, its
-/// width and RGBA rows, top first. The wait is 30 s from the first frame drawn (a cold start's
-/// shader builds come before it).
-fn capture(cx: &Rc<RefCell<Cx>>, done: &Cell<bool>, frames: &Cell<(u32, u32)>) -> (u32, usize, Vec<u8>) {
-    use makepad_draw::makepad_platform::makepad_hal::{self as hal_api, Hal, OpenReq, open_flags};
-    let hal = Hal::global();
-    let mut req = OpenReq::from_env(0, open_flags::OFFSCREEN_WINDOWS, 1.0);
-    req.flags |= open_flags::OFFSCREEN_WINDOWS | open_flags::RETAIN_WINDOWS;
-    let info = hal.open(&req);
-    assert_ne!(info.backend, hal_api::backend_id::HEADLESS, "pixel comparisons require a GPU");
-    cx.borrow_mut().hal_attach_session(info);
-    let mut deadline = None;
-    let pixels = loop {
-        if frames.get().0 > 0 {
-            let at = *deadline.get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
-            let (drawn, ready) = frames.get();
-            assert!(std::time::Instant::now() < at, "the passes never painted whole: {drawn} frames drawn, the last {ready} with every pipeline in, {} pipelines pending", cx.borrow().pipelines_pending());
-        }
-        let mut cx = cx.borrow_mut();
-        assert!(cx.hal_session_turn(1_000_000, true));
-        let submitted = cx.frame_submission_serial();
-        if done.get() && submitted != 0 && cx.frame_completion_serial() == submitted && cx.pipelines_pending() == 0 {
-            if let Some(pixels) = hal.window_pixels(info.session, None) {
-                break pixels;
-            }
-        }
-    };
-    hal.close(info.session);
-    (info.backend, pixels.w as usize, pixels.rgba)
 }

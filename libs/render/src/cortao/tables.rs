@@ -26,10 +26,16 @@
 // - Generate vectors at runtime; omit file/DDS output and console messages.
 // - Encode masks as exact floats or pairs of 16-bit float halves for textures.
 // - Add property tests. The upstream generator's header still says v1.0.1.
+// - The golden angle's cosine and sine, with which the main pass turns from one
+//   ray to the next when it sums the unoccluded rays into a bent normal.
 
 //! Runtime occluder lookup tables with the reference generator's texel order.
 
 use std::f64::consts::PI;
+
+/// The cosine and sine of the golden angle, pi * (3 - sqrt 5): the turn from ray
+/// `i` to ray `i + 1` of [`ray_direction`], as the main pass walks the rays.
+pub const GOLDEN_TURN: [f64; 2] = [-0.7373688780783197, 0.6754902942615238];
 
 /// CORTAO's golden-angle spiral ray directions, cosine distributed over +z.
 /// Panics unless `ray_count` is in 8..=32 and `index < ray_count`.
@@ -210,6 +216,28 @@ mod tests {
             }
         }
         assert_eq!(occluder_table(1, 1, 32), vec![u32::MAX]);
+    }
+
+    #[test]
+    fn the_main_pass_walks_the_rays_by_the_golden_turn() {
+        let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
+        assert!((GOLDEN_TURN[0] - golden_angle.cos()).abs() < 1e-15);
+        assert!((GOLDEN_TURN[1] - golden_angle.sin()).abs() < 1e-15);
+        // The shader's walk, in f32: turn by the constants, scale by sqrt((i + 0.5) / n).
+        let [c, s] = GOLDEN_TURN.map(|v| v as f32);
+        for ray_count in [8, 16, 32] {
+            let (mut rc, mut rs) = (1.0_f32, 0.0_f32);
+            for i in 0..ray_count {
+                let r = ((i as f32 + 0.5) / ray_count as f32).sqrt();
+                let (x, y) = (rc * r, rs * r);
+                let walked = [x, y, (1.0 - x * x - y * y).max(0.0).sqrt()];
+                let exact = ray_direction(i, ray_count);
+                for k in 0..3 {
+                    assert!((walked[k] as f64 - exact[k]).abs() < 2e-5, "ray {i} of {ray_count}: {walked:?} vs {exact:?}");
+                }
+                (rc, rs) = (rc * c - rs * s, rs * c + rc * s);
+            }
+        }
     }
 
     #[test]

@@ -42,8 +42,8 @@ fn shadow_gate_coalesces_an_edit_burst() {
 }
 
 /// Tiling must regroup the terrain mesh, not change it: the union of
-/// every tile's triangles is byte-identical (as a multiset of emitted
-/// vertices) to the whole-mesh emission.
+/// every tile's triangles is byte-identical (as a multiset of oriented
+/// triangles, including every emitted vertex) to the whole-mesh emission.
 #[test]
 fn terrain_tiles_union_to_the_whole_mesh() {
     let n = 5;
@@ -57,19 +57,25 @@ fn terrain_tiles_union_to_the_whole_mesh() {
             .collect(),
         revision: 1,
     };
-    let vertex_multiset = |vertices: &[f32]| {
-        let mut set: Vec<Vec<u32>> = vertices
-            .chunks_exact(16)
-            .map(|v| v.iter().map(|f| f.to_bits()).collect())
-            .collect();
-        set.sort();
-        set
+    let triangles = |vertices: &[f32], indices: &[u32]| {
+        assert_eq!(indices.len() % 3, 0);
+        indices.chunks_exact(3).map(|tri| {
+            let mut corners = Vec::new();
+            for index in tri {
+                let start = *index as usize * 16;
+                corners.extend(vertices[start..start + 16].iter().map(|f| f.to_bits()));
+            }
+            corners
+        }).collect::<Vec<_>>()
     };
     let (whole_verts, whole_idx, ..) = terrain_tile_data(&terrain, None, 0, n - 1, 0, n - 1);
     // 30-unit cells against 48-unit tiles: one cell per tile, 4x4 tiles.
     let cells_per_tile = ((CHUNK_SIZE / terrain.cell_size) as usize).max(1);
     assert_eq!(cells_per_tile, 1);
-    let mut tiled_verts = Vec::new();
+    assert_eq!(whole_verts.len(), n * n * 16);
+    assert_eq!(whole_idx.len(), 6 * (n - 1) * (n - 1));
+    let mut whole = triangles(&whole_verts, &whole_idx);
+    let mut tiled = Vec::new();
     let mut tiled_idx_count = 0;
     for gz in (0..n - 1).step_by(cells_per_tile) {
         for gx in (0..n - 1).step_by(cells_per_tile) {
@@ -88,9 +94,32 @@ fn terrain_tiles_union_to_the_whole_mesh() {
                 assert!(p[2] >= min.z && p[2] <= max.z);
             }
             tiled_idx_count += i.len();
-            tiled_verts.extend_from_slice(&v);
+            tiled.extend(triangles(&v, &i));
         }
     }
     assert_eq!(tiled_idx_count, whole_idx.len());
-    assert_eq!(vertex_multiset(&tiled_verts), vertex_multiset(&whole_verts));
+    tiled.sort();
+    whole.sort();
+    assert_eq!(tiled, whole);
+}
+
+#[test]
+fn terrain_preserves_vertex_colours_slopes_and_holes() {
+    let terrain = Terrain {
+        cells: 3, cell_size: 2.0, origin: 0.0,
+        heights: (0..9).map(|i| (i % 3 + 2 * (i / 3)) as f32).collect(),
+        colors: (0..9).map(|i| vec4(i as f32 / 10.0, 0.5, 0.25, 1.0)).collect(),
+        revision: 1,
+    };
+    let holes = TerrainMaterials { indices: vec![0, 0xFF, 0xFF, 0xFF] };
+    let (v, i, min, max) = terrain_tile_data(&terrain, Some(&holes), 0, 2, 0, 2);
+    assert_eq!(min, vec3f(0.0, 0.0, 0.0));
+    assert_eq!(max, vec3f(2.0, 3.0, 2.0));
+    assert_eq!(i, [0, 2, 1, 1, 2, 3]);
+    assert_eq!(v.len(), 4 * 16);
+    let normal = vec3f(-1.0, 2.0, -2.0).normalize();
+    for (p, source) in v.chunks_exact(16).zip([0, 1, 3, 4]) {
+        assert_eq!(p[8], terrain.colors[source].x);
+        assert_eq!(p[3..6], [normal.x, normal.y, normal.z]);
+    }
 }

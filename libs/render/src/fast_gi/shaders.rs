@@ -66,7 +66,124 @@ script_mod! {
         gi_debug: uniform(0.0)
         // Atlas: width, height, tiles per row, tile rows per cascade.
         gi_atlas: uniform(vec4(640.0,1824.0,64.0,32.0))
-        // Texel origin of probe `slot`'s tile in region `region` (0 irradiance
+        // Settled ambient cubes (gi_on > 1.5, settled_gi.rs): gi_field holds
+        // per probe a 2x3 tile of six cardinal lobes (+X -X / +Y -Y / +Z -Z
+        // rows). Grid: probes x, y, z and y slices per atlas row; origin:
+        // the first probe's centre and the spacing; atlas: width, height,
+        // 1 for linear RGB (0: sqrt-encoded bytes) and the byte ceiling.
+        gi_settled_grid: uniform(vec4(1.0,1.0,1.0,1.0))
+        gi_settled_origin: uniform(vec4(0.0,0.0,0.0,1.0))
+        gi_settled_atlas: uniform(vec4(2.0,3.0,1.0,4.0))
+        // Up to four rooms around the eye (min xyz + wall margin, max xyz +
+        // 1 when active): a receiver inside one interpolates only inside it.
+        gi_room_min0: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_min1: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_min2: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_min3: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_max0: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_max1: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_max2: uniform(vec4(0.0,0.0,0.0,0.0))
+        gi_room_max3: uniform(vec4(0.0,0.0,0.0,0.0))
+        // The receivers' GI blend: gi_on in 0..1 for the cascades, 2 + the
+        // blend for the settled field.
+        gi_strength: fn()->float {
+            if self.gi_on>1.5 {return clamp(self.gi_on-2.0,0.0,1.0)}
+            return min(self.gi_on,1.0)
+        }
+        gi_room_min: fn(i:float)->vec4 {
+            if i<0.5 {return self.gi_room_min0}
+            if i<1.5 {return self.gi_room_min1}
+            if i<2.5 {return self.gi_room_min2}
+            return self.gi_room_min3
+        }
+        gi_room_max: fn(i:float)->vec4 {
+            if i<0.5 {return self.gi_room_max0}
+            if i<1.5 {return self.gi_room_max1}
+            if i<2.5 {return self.gi_room_max2}
+            return self.gi_room_max3
+        }
+        // Lobe `lobe` (0..5: +X -X +Y -Y +Z -Z) of probe `cell`, raw.
+        gi_settled_lobe: fn(cell:vec3,lobe:float)->vec4 {
+            let g=self.gi_settled_grid
+            let row=floor(cell.y/g.w)
+            let col=cell.y-row*g.w
+            let ly=floor(lobe*0.5)
+            let lx=lobe-ly*2.0
+            let p=vec2(col*g.x*2.0+cell.x*2.0+lx+0.5,row*g.z*3.0+cell.z*3.0+ly+0.5)
+            return self.gi_field.sample_lod(p/self.gi_settled_atlas.xy,0.0)
+        }
+        gi_settled_rgb: fn(t:vec4)->vec3 {
+            if self.gi_settled_atlas.z>0.5 {return max(t.xyz,vec3(0.0,0.0,0.0))}
+            return t.xyz*t.xyz*self.gi_settled_atlas.w
+        }
+        // (bounce, open share) from the settled field: the receiver's room
+        // clamps the lookup inside its walls, A == 0 marks a probe inside
+        // geometry (skipped), and each corner reads only the three lobes
+        // facing n.
+        gi_settled_split: fn(wp:vec3,n:vec3)->vec4 {
+            let o=self.gi_settled_origin
+            let g=self.gi_settled_grid
+            // The smallest active room holding the receiver: the lookup stays
+            // inside its walls (lo..hi) and reads only probes inside it (rlo..rhi).
+            var lo=vec3(-1000000.0,-1000000.0,-1000000.0)
+            var hi=vec3(1000000.0,1000000.0,1000000.0)
+            var rlo=lo
+            var rhi=hi
+            var best=1000000000000.0
+            for i in 0..4 {
+                let fi=float(i)
+                let mn=self.gi_room_min(fi)
+                let mx=self.gi_room_max(fi)
+                if mx.w>0.5 && wp.x>=mn.x && wp.y>=mn.y && wp.z>=mn.z && wp.x<=mx.x && wp.y<=mx.y && wp.z<=mx.z {
+                    let size=mx.xyz-mn.xyz
+                    let volume=size.x*size.y*size.z
+                    if volume<best {
+                        best=volume
+                        let m=min(vec3(mn.w,mn.w,mn.w),size*0.5)
+                        lo=mn.xyz+m
+                        hi=mx.xyz-m
+                        rlo=mn.xyz
+                        rhi=mx.xyz
+                    }
+                }
+            }
+            let p=clamp(wp+n*(o.w*0.25),lo,hi)
+            let local=(p-o.xyz)/o.w
+            let base=floor(local)
+            let f=local-base
+            let n2=n*n
+            let lx=1.0-step(0.0,n.x)
+            let ly=3.0-step(0.0,n.y)
+            let lz=5.0-step(0.0,n.z)
+            var sum=vec4(0.0,0.0,0.0,0.0)
+            var total=0.0
+            for corner in 0..8 {
+                let q=float(corner)
+                let off=vec3(fract(q*0.5)*2.0,fract(floor(q*0.5)*0.5)*2.0,floor(q*0.25))
+                let cell=base+off
+                let tw=mix(vec3(1.0,1.0,1.0)-f,f,off)
+                let w=tw.x*tw.y*tw.z
+                if w>0.0 && cell.x>=0.0 && cell.y>=0.0 && cell.z>=0.0 && cell.x<g.x && cell.y<g.y && cell.z<g.z {
+                    let probe=o.xyz+cell*o.w
+                    let tx=self.gi_settled_lobe(cell,lx)
+                    let inside=probe.x>=rlo.x && probe.y>=rlo.y && probe.z>=rlo.z && probe.x<=rhi.x && probe.y<=rhi.y && probe.z<=rhi.z
+                    if tx.w>0.0 && inside {
+                        let ty=self.gi_settled_lobe(cell,ly)
+                        let tz=self.gi_settled_lobe(cell,lz)
+                        let to_probe=probe-wp
+                        let facing=pow(clamp(dot(n,to_probe)/max(length(to_probe),o.w*0.25)*0.5+0.5,0.0,1.0),2.0)
+                        let pw=w*max(facing,0.05)
+                        let rgb=self.gi_settled_rgb(tx)*n2.x+self.gi_settled_rgb(ty)*n2.y+self.gi_settled_rgb(tz)*n2.z
+                        let open=(max(tx.w*255.0-1.0,0.0)*n2.x+max(ty.w*255.0-1.0,0.0)*n2.y+max(tz.w*255.0-1.0,0.0)*n2.z)/254.0
+                        sum=sum+vec4(rgb,clamp(open,0.0,1.0))*pw
+                        total=total+pw
+                    }
+                }
+            }
+            // No valid probe around: the receiver keeps its own ambient.
+            if total<=0.000001 {return vec4(0.0,0.0,0.0,1.0)}
+            return sum/total
+        }
         // 8x8, 1 moments 10x10, 2 info 1x1) of cascade k.
         gi_tile: fn(k:float,slot:float,region:float)->vec2 {
             let r=self.gi_atlas.z
@@ -147,6 +264,12 @@ script_mod! {
         // hold (rgb, a) and each pixel add its own F. `weights` 1 returns
         // each cascade's share instead (the debug views): one loop serves both.
         gi_gather_split: fn(wp:vec3,n:vec3,weights:float)->vec4 {
+            if self.gi_on>1.5 {
+                if weights>0.5 {return vec4(1.0,0.0,0.0,0.0)}
+                let settled=self.gi_settled_split(wp,n)
+                let gs=self.gi_strength()
+                return vec4(gs*settled.xyz,(1.0-gs)+gs*settled.w)
+            }
             var acc=vec4(0.0,0.0,0.0,0.0)
             var shares=vec3(0.0,0.0,0.0)
             var remain=1.0
@@ -230,7 +353,7 @@ script_mod! {
             if self.gi_on<=0.0 {return 1.0}
             let luma=vec3(0.2126,0.7152,0.0722)
             let spec_occ=clamp(dot(ambient,luma)/max(dot(hemisphere,luma),0.0001),0.0,1.0)
-            return mix(1.0,spec_occ,min(self.gi_on,1.0))
+            return mix(1.0,spec_occ,self.gi_strength())
         }
         // Display receivers supply output_dither; debug views keep their exact colour.
         gi_display: fn(color:vec4,wp:vec3,n:vec3)->vec4 {
@@ -753,6 +876,26 @@ script_mod! {
             let distance=max(length(delta),0.02)
             if distance>=pos.w{return vec3(0.0,0.0,0.0)}
             let l=delta/distance
+            // A rectangle or tube: the diffuse proxy from its centre, without
+            // the rectangle's roll. A world rectangle keeps the decode below.
+            if direction.w < -4.5 && color.w>3.5 {
+                let size=(0.0-5.0)-direction.w
+                let half=length(direction.xyz)
+                let axis=direction.xyz/max(half,0.000001)
+                var area=4.0*half*size
+                var facing=1.0
+                if color.w<4.5 {
+                    let axial=dot(axis,l)
+                    area=4.0*half*size*sqrt(max(1.0-axial*axial,0.0))+3.14159265*size*size
+                } else {
+                    facing=max(0.0-dot(axis,l),0.0)
+                }
+                let ratio=distance/pos.w
+                let window=max(1.0-ratio*ratio*ratio*ratio,0.0)
+                let irr=facing*area/(distance*distance+area)*window*window
+                if irr<=0.0 {return vec3(0.0,0.0,0.0)}
+                return color.xyz*(irr*max(dot(n,l),0.0)*self.local_shadow_visibility(index,p,n,pos.xyz,pos.w))
+            }
             var attenuation=pow(max(1.0-distance/pos.w,0.0),2.0)
             if direction.w>=0.0 || (direction.w < -1.5 && direction.w > -2.5) {
                 let ratio=distance/pos.w
@@ -762,7 +905,7 @@ script_mod! {
             var cone=1.0
             if direction.w>=0.0 || direction.w < -2.5 {
                 var inner=direction.w
-                if direction.w < -2.5 {inner=-3.0-direction.w}
+                if direction.w < -2.5 {inner=(0.0-3.0)-direction.w}
                 cone=pow(clamp((dot(direction.xyz,l*(-1.0))-color.w)/max(inner-color.w,0.00001),0.0,1.0),2.0)
             } else if direction.w > -1.5 && color.w>0.001 {
                 cone=mix(1.0,pow(max(dot(direction.xyz,l*(-1.0)),0.0),2.0),color.w)
@@ -956,6 +1099,58 @@ script_mod! {
         }
         fragment: fn(){self.fb0=self.pixel()}
     }
+    // Settled ambient cubes (settled_gi.rs): one 2x3 tile per probe, drawn
+    // where the probe's tile sits in the settled atlas. A probe's four batch
+    // rows (gi_cube.x the first) are four rotations of the same 64 rays;
+    // each texel is one cardinal lobe (+X -X / +Y -Y / +Z -Z rows): the
+    // cosine-squared weighted mean of the 256 rays' radiance, and in A the
+    // open share as (1 + 254 open) / 255. A == 0 marks a probe inside
+    // geometry.
+    mod.draw.DrawGiGatherAmbientCube = set_type_default() do #(DrawGiGatherAmbientCube::script_shader(vm)) {
+        ..mod.draw.DrawQuad,
+        ..GiBatch,
+        alpha_blend: false
+        color_format: @Rgba16F
+        gi_hits: texture_2d(float)
+        gi_radiance: texture_2d(float)
+        pixel: fn(){
+            let lx=min(floor(self.pos.x*2.0),1.0)
+            let ly=min(floor(self.pos.y*3.0),2.0)
+            let s=1.0-lx*2.0
+            var d=vec3(s,0.0,0.0)
+            if ly>0.5 {d=vec3(0.0,s,0.0)}
+            if ly>1.5 {d=vec3(0.0,0.0,s)}
+            var sum=vec3(0.0,0.0,0.0)
+            var open=0.0
+            var total=0.0
+            var back=0.0
+            var placed=1.0
+            for k in 0..4 {
+                let row=self.gi_cube.x+float(k)
+                let target_y=self.target_y(row)
+                let a=self.batch_a(row)
+                if self.gi_hits.sample_nearest(vec2(64.5/65.0,target_y)).w<0.0 {placed=0.0}
+                let axis=self.gi_ray_axis(d,a)
+                var r=0.0
+                loop {
+                    if r>63.5 {break}
+                    let sample=self.gi_radiance.sample_nearest(vec2((r+0.5)/64.0,target_y))
+                    if sample.w>=0.0 {
+                        let c=max(dot(axis,self.gi_fib(r)),0.0)
+                        let w=c*c
+                        if sample.x<0.0 {open=open+w} else {sum=sum+sample.xyz*w}
+                        total=total+w
+                    } else if sample.w<(-0.5) && sample.w>(-1.5) {back=back+1.0}
+                    r=r+1.0
+                }
+            }
+            // No free spot for the probe, or mostly backfaces (inside closed
+            // geometry): the invalid sentinel.
+            if placed<0.5 || back>64.0 || total<=0.0001 {return vec4(0.0,0.0,0.0,0.0)}
+            return vec4(min(sum/total,vec3(64.0,64.0,64.0)),(1.0+floor(clamp(open/total,0.0,1.0)*254.0+0.5))/255.0)
+        }
+        fragment: fn(){self.fb0=self.pixel()}
+    }
     // Copies one gathered tile (x = batch row, y = first column, z = tile
     // width) into the persistent field; a negative row writes zeros (the
     // info texel of a slot that just changed cells).
@@ -1099,4 +1294,5 @@ pub mod screen_fill {
 #[derive(Script,ScriptHook)] #[repr(C)] pub struct DrawGiGather {#[deref] pub quad:DrawQuad}
 #[derive(Script,ScriptHook)] #[repr(C)] pub struct DrawGiScatter {#[deref] pub quad:DrawQuad, #[live(vec4(0.0,0.0,1.0,0.0))] pub gi_tile:Vec4f}
 #[derive(Script,ScriptHook)] #[repr(C)] pub struct DrawGiProbeCounts {#[deref] pub quad:DrawQuad}
+#[derive(Script,ScriptHook)] #[repr(C)] pub struct DrawGiGatherAmbientCube {#[deref] pub quad:DrawQuad, #[live(vec4(0.0,0.0,0.0,0.0))] pub gi_cube:Vec4f}
 #[derive(Script,ScriptHook)] #[repr(C)] pub struct DrawGiScreenFill {#[deref] pub quad:DrawQuad}

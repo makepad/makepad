@@ -12,6 +12,7 @@ makepad-csg-mesh = { path = "../csg_mesh" }
 makepad-csg-primitives = { path = "../csg_primitives" }
 makepad-csg-cad = { path = "../csg_cad" }
 makepad-csg-sdf = { path = "../csg_sdf" }
+# The font files text is cut from, read at run time.
 makepad-font-core = { path = "../../font_core" }
 
 [dev-dependencies]

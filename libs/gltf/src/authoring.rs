@@ -25,6 +25,7 @@ pub struct GlbBoneRest {pub transform:GlbTransform,pub inverse_bind:[f32;16]}
 pub struct GlbAuthoring {
     pub objects:Vec<GlbAuthoringObject>,pub lights:Vec<GlbPunctualLight>,pub sockets:Vec<GlbSocket>,
     pub rests:Vec<GlbBoneRest>,pub metadata:Option<JsonValue>,
+    pub copyright:Option<String>,
 }
 fn fields(v:&mut JsonValue)->Result<&mut HashMap<String,JsonValue>,GltfError>{match v{JsonValue::Object(f)=>Ok(f),_=>Err(validation("authoring expected object"))}}
 fn index(v:&JsonValue)->Option<usize>{match v{JsonValue::U64(v)=>usize::try_from(*v).ok(),JsonValue::I64(v)=>usize::try_from(*v).ok(),_=>None}}
@@ -48,6 +49,7 @@ fn target(a:&GlbAttachment,objects:&[usize],joints:&[usize],root:usize)->Result<
 /// retains its common skin mesh; object nodes still carry attached emitters.
 pub fn augment_glb_authoring(input:&[u8],authoring:&GlbAuthoring)->Result<Vec<u8>,GltfError>{
     let mut rewrite=GlbRewrite::begin(input)?;
+    if let Some(notice)=&authoring.copyright{rewrite.set_copyright(notice)?;}
     let mut root_extensions=rewrite.document.extensions.clone().unwrap_or_else(||object([]));
     let mut nodes=rewrite.take_array("nodes")?;let mut scenes=rewrite.take_array("scenes")?;
     let mut meshes=rewrite.take_array("meshes")?;let mut skins=rewrite.take_array("skins")?;

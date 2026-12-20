@@ -126,6 +126,7 @@ pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],del
     if doc.scene().is_empty()&&doc.rig().is_empty(){return Ok(glb);}
     let scene=doc.scene();let names=doc.geometries().enumerate().map(|(i,(n,_))|(n.to_string(),i)).collect::<BTreeMap<_,_>>();
     let mut export=GlbAuthoring::default();
+    export.copyright=scene.humanoid_source.map(|source|source.credits().into());
     let frame=vehicle_frame(doc)?;let yaw=frame.as_ref().and_then(|f|f.yaw);
     // A vehicle laid out facing another way is turned to face +Z at its
     // roots: every node below, its wheels too, follows its root.
@@ -196,7 +197,7 @@ pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],del
     }
     ctx.checkpoint(glb.len() as u64)?;
     let glb=augment_glb_authoring(&glb,&export).map_err(|_|Error::Invalid("authoring GLB augmentation"))?;
-    crate::morph_export::finish(doc,glb,primitives,ctx)
+    Ok(glb)
 }
 
 /// How an exported vehicle is turned and which corner each wheel is.

@@ -76,14 +76,31 @@ fn a_known_solid_casts_above_the_fallback_span() {
 #[test]
 fn changing_the_answer_re_kicks_the_bake() {
     let mut renderer = Renderer::default();
-    renderer.placed_scene_signature = Some(7);
+    let rev = renderer.models_rev;
+    renderer.set_model_casts_shadow("unused", true);
+    assert_eq!(renderer.models_rev, rev);
+    let mut placed = ModelInstance::on_body("maps/e1m1".into(), bounds(1.0), 1.0, 1.0, &Mat4f::identity());
+    placed.dynamic = false;
+    renderer.set_models(vec![placed]);
+    let signature = renderer.placed_scene_signature;
     let rev = renderer.models_rev;
     renderer.set_model_casts_shadow("maps/e1m1", false);
-    assert_eq!(renderer.placed_scene_signature, None);
+    assert_eq!(renderer.placed_scene_signature, signature);
     assert_eq!(renderer.models_rev, rev.wrapping_add(1));
 
-    renderer.placed_scene_signature = Some(9);
     renderer.set_model_casts_shadow("maps/e1m1", false);
-    assert_eq!(renderer.placed_scene_signature, Some(9), "no needless re-kick");
+    assert_eq!(renderer.placed_scene_signature, signature, "no needless re-kick");
     assert_eq!(renderer.models_rev, rev.wrapping_add(1));
+}
+
+/// The tier moves the cascades' stand-in switch with the visible one: the
+/// baker holds the one impostor scale both read.
+#[test]
+fn the_graphics_tier_reaches_the_shadow_stand_in_switch() {
+    use crate::quality_tier::GraphicsTier;
+    let mut renderer = Renderer::default();
+    for tier in [GraphicsTier::Low, GraphicsTier::Ultra, GraphicsTier::High] {
+        renderer.set_graphics_tier(tier);
+        assert_eq!(renderer.gpu_baker.impostor_scale(), tier.budget().impostor_scale, "{tier:?}");
+    }
 }

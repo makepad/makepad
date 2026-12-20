@@ -517,11 +517,9 @@ pub(super) struct VoxelTile {
     pub(super) shadow_geometry: Option<Geometry>,
 }
 
-/// Emit terrain triangles for grid cells [gx0..gx1) x [gz0..gz1) — exactly
-/// the primitives the single-mesh builder produced for those cells, in the
-/// same per-cell order, so tiling regroups the mesh without changing one
-/// triangle. Returns (vertices, indices, min, max); bounds come from the
-/// emitted vertices, heights included.
+/// Indexed patch of the smooth heightfield. Shared edges read the same
+/// colour and slope from the whole field, including across tile boundaries.
+/// Collision still uses the two planes of each cell.
 pub(super) fn terrain_tile_data(
     terrain: &Terrain,
     materials: Option<&TerrainMaterials>,
@@ -531,59 +529,50 @@ pub(super) fn terrain_tile_data(
     gz1: usize,
 ) -> (Vec<f32>, Vec<u32>, Vec3f, Vec3f) {
     let n = terrain.cells;
-    let mut vertices: Vec<f32> = Vec::with_capacity((gx1 - gx0) * (gz1 - gz0) * 2 * 3 * 16);
-    let mut indices: Vec<u32> = Vec::with_capacity((gx1 - gx0) * (gz1 - gz0) * 6);
+    let stride = gx1 - gx0 + 1;
+    let count = stride * (gz1 - gz0 + 1);
+    let mut slots = vec![u32::MAX; count];
+    let mut vertices = Vec::with_capacity(count * 16);
+    let mut indices = Vec::with_capacity((gx1 - gx0) * (gz1 - gz0) * 6);
     let mut min = vec3f(f32::MAX, f32::MAX, f32::MAX);
     let mut max = vec3f(f32::MIN, f32::MIN, f32::MIN);
-    let world_pos = |gx: usize, gz: usize| -> Vec3f {
-        vec3f(
-            terrain.origin + gx as f32 * terrain.cell_size,
-            terrain.heights[gz * n + gx],
-            terrain.origin + gz as f32 * terrain.cell_size,
-        )
-    };
-    let mut push_tri = |vertices: &mut Vec<f32>, indices: &mut Vec<u32>, a: Vec3f, b: Vec3f, c: Vec3f, color: Vec4f| {
-        let normal = Vec3f::cross(b - a, c - a).normalize();
-        for p in [a, b, c] {
-            // PbrVertex: pos_nx, ny_nz_uv, color, tangent — 16 floats.
-            vertices.extend_from_slice(&[
-                p.x, p.y, p.z, normal.x, normal.y, normal.z, 0.0, 0.0, color.x, color.y,
-                color.z, color.w, 1.0, 0.0, 0.0, 1.0,
-            ]);
-            indices.push(vertices.len() as u32 / 16 - 1);
-            min = vec3f(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
-            max = vec3f(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
-        }
+    let height = |x: usize, z: usize| terrain.heights[z * n + x];
+    let mut corner = |gx: usize, gz: usize| {
+        let index = &mut slots[(gz - gz0) * stride + gx - gx0];
+        if *index != u32::MAX { return *index; }
+        *index = (vertices.len() / 16) as u32;
+        let x = terrain.origin + gx as f32 * terrain.cell_size;
+        let y = height(gx, gz);
+        let z = terrain.origin + gz as f32 * terrain.cell_size;
+        let (left, right) = (gx.saturating_sub(1), (gx + 1).min(n - 1));
+        let (back, front) = (gz.saturating_sub(1), (gz + 1).min(n - 1));
+        // Central differences in the interior, one-sided at the outer rim.
+        let normal = vec3f(
+            (height(left, gz) - height(right, gz)) / (right - left) as f32,
+            terrain.cell_size,
+            (height(gx, back) - height(gx, front)) / (front - back) as f32,
+        ).normalize();
+        let color = terrain.colors[gz * n + gx];
+        vertices.extend_from_slice(&[
+            x, y, z, normal.x, normal.y, normal.z, 0.0, 0.0,
+            color.x, color.y, color.z, 1.0, 1.0, 0.0, 0.0, 1.0,
+        ]);
+        min = vec3f(min.x.min(x), min.y.min(y), min.z.min(z));
+        max = vec3f(max.x.max(x), max.y.max(y), max.z.max(z));
+        *index
     };
     for gz in gz0..gz1 {
         for gx in gx0..gx1 {
-            // 0xFF is the hole value (mix.md T4): the voxel field took over
-            // this cell's surface — box3d skips it, and so do we.
-            if let Some(m) = materials {
-                if m.indices.get(gz * (n - 1) + gx) == Some(&0xFF) {
-                    continue;
-                }
+            // Emit only referenced corners. Voxel holes contribute no bounds.
+            if materials.is_some_and(|m| m.indices.get(gz * (n - 1) + gx) == Some(&0xFF)) {
+                continue;
             }
-            let a = world_pos(gx, gz);
-            let b = world_pos(gx + 1, gz);
-            let c = world_pos(gx, gz + 1);
-            let d = world_pos(gx + 1, gz + 1);
-            let color_at = |gx: usize, gz: usize| terrain.colors[gz * n + gx];
-            let c0 = color_at(gx, gz);
-            let c1 = color_at(gx + 1, gz);
-            let c2 = color_at(gx, gz + 1);
-            let c3 = color_at(gx + 1, gz + 1);
-            let avg3 = |x: Vec4f, y: Vec4f, z: Vec4f| {
-                vec4(
-                    (x.x + y.x + z.x) / 3.0,
-                    (x.y + y.y + z.y) / 3.0,
-                    (x.z + y.z + z.z) / 3.0,
-                    1.0,
-                )
-            };
+            let a = corner(gx, gz);
+            let b = corner(gx + 1, gz);
+            let c = corner(gx, gz + 1);
+            let d = corner(gx + 1, gz + 1);
             // Same diagonal split as Terrain::height_at, CCW seen from +y.
-            push_tri(&mut vertices, &mut indices, a, c, b, avg3(c0, c2, c1));
-            push_tri(&mut vertices, &mut indices, b, c, d, avg3(c1, c2, c3));
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
     (vertices, indices, min, max)
@@ -717,8 +706,9 @@ pub(super) fn sky_exposure() -> f32 {
 }
 
 /// Desktop-class default; see [`Renderer::set_shadow_budget`].
-/// Default bloom share of the HDR composite.
-pub(super) const DEFAULT_BLOOM: f32 = 0.05;
+/// Default bloom share of the HDR composite: a restrained glow around the
+/// brightest light, not a veil over the frame.
+pub(super) const DEFAULT_BLOOM: f32 = 0.04;
 
 pub const DEFAULT_SHADOW_BUDGET: usize = 24;
 

@@ -869,9 +869,20 @@ pub fn shape_distance(
             let mut local_point_a = Vec3::ZERO;
             let mut local_point_b = Vec3::ZERO;
             compute_witness_points(&simplex, &mut local_point_a, &mut local_point_b);
-            distance_output.point_a = local_point_a;
-            distance_output.point_b = local_point_b;
-            b3_validate!(distance(local_point_a, local_point_b) < f32::EPSILON);
+            if simplex.count == 2 {
+                // Check the distance to the edge before rounding two separate
+                // blends. Both shapes share one contact when the edge spans zero.
+                let a = simplex.vertices[0].w;
+                let ab = sub(simplex.vertices[1].w, a);
+                b3_validate!(length(cross(ab, a)) < f32::EPSILON * length(ab));
+                let contact = blend2(0.5, local_point_a, 0.5, local_point_b);
+                distance_output.point_a = contact;
+                distance_output.point_b = contact;
+            } else {
+                distance_output.point_a = local_point_a;
+                distance_output.point_b = local_point_b;
+                b3_validate!(distance(local_point_a, local_point_b) < f32::EPSILON);
+            }
             return distance_output;
         }
 

@@ -76,7 +76,7 @@ const GOLDEN: &[(&str, u64)] = &[
     ("sphere+cylinder", 0x73f3_858b_4f3d_f1cd),
     ("lathe+sweep", 0x0dc2_4fc8_8b97_c245),
     ("shapes", 0x5ab4_22fe_2c4c_dd09),
-    ("character", 0x1f51_f2ba_c194_bafe),
+    ("character", 0xfe39_3ede_c0e5_a53a),
 ];
 
 #[test]

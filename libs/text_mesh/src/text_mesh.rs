@@ -3149,6 +3149,7 @@ mod tests {
                     font_ids: vec![font_id],
                     expected_member_count: 1,
                     diagnostics: Default::default(),
+                    after_system_fallbacks: 0,
                 },
             );
             families.push(family_id);

@@ -2,10 +2,26 @@
 
 use super::*;
 
+/// A morphing character's 32 target weights in the joint palette texture.
+const MORPH_WEIGHT_TEXELS: usize = 8;
+
 impl Renderer {
     /// Is this rig's rest mesh resident? See [`Self::upload_skin_rig`].
     pub fn skin_rig_loaded(&self, rig: u64) -> bool {
         self.skin_rig_geometries.iter().any(|(k, _, _)| *k == rig)
+    }
+
+    /// The animation belongs to the rig's nodes, shared by its geometry LODs.
+    pub fn skin_morph_pose(&self, rig: u64) -> Option<crate::asset_morph::MorphPose<'_>> {
+        Some(crate::asset_morph::MorphPose::new(self.skin_morph_source(rig)?))
+    }
+
+    /// The morph source a rig's pose is sampled from: its own, or its first
+    /// LOD's. The LODs share the rig's nodes and so its weights.
+    fn skin_morph_source(&self, rig: u64) -> Option<&crate::asset_morph::AssetMorph> {
+        let morph = self.skin_morphs.get(&rig).or_else(||
+            self.skin_lods.get(&rig)?.iter().find_map(|(_, lod)| lod.morph.as_ref()))?;
+        Some(&morph.source)
     }
 
     /// Upload a rig's GPU rest bundle once (`SkinnedModel::rest_gpu`): the
@@ -28,6 +44,21 @@ impl Renderer {
             self.skin_material_draws.insert(rig,uploaded.materials);
             self.skin_rig_geometries.push((rig, uploaded.geometry, uploaded.ao_map));
         }
+    }
+
+    /// Retire the rig between batches, after the caller has stopped issuing
+    /// draws for its old key. Forks keep their own handles. Recorded draw lists
+    /// pin their geometries and textures through normal platform retirement.
+    pub fn unload_skin_rig(&mut self, rig: u64) -> bool {
+        let Some(at) = self.skin_rig_geometries.iter().position(|(key, _, _)| *key == rig) else { return false };
+        self.skin_rig_geometries.swap_remove(at);
+        self.skin_lods.remove(&rig);
+        self.skin_morphs.remove(&rig);
+        self.skin_material_draws.remove(&rig);
+        self.skin_prepared_sdf.remove(&rig);
+        self.sdf_atlas_tex.retain(|(key, _)| *key != rig);
+        self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
+        true
     }
 
     /// Upload one delivered SDF atlas as an R8 texture + its addressing
@@ -177,9 +208,15 @@ impl Renderer {
             Self::sun_len_compatible(atlas.len_per_unit, sun.shadow_len_per_unit())
                 .then_some(atlas)
         });
-        let glb = Self::models_root().join(format!("{key}.glb"));
-        let sidecar = Self::models_root().join(format!("{key}.shadowsdf"));
-        let payload = match streamed.or_else(|| Self::load_shadow_sdf_sidecar(&sidecar, &glb, None, sun)) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let from_disk = || {
+            let glb = Self::models_root().join(format!("{key}.glb"));
+            let sidecar = Self::models_root().join(format!("{key}.shadowsdf"));
+            Self::load_shadow_sdf_sidecar(&sidecar, &glb, None, sun)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let from_disk = || None;
+        let payload = match streamed.or_else(from_disk) {
             Some(atlas) => {
                 log!(
                     "shadow sdf: model {} atlas from sidecar ({}x{} R8, {} rows, {} bytes)",
@@ -206,7 +243,10 @@ impl Renderer {
     /// once per frame, BEFORE the GPU lightmap encodes its passes: the
     /// bake's skinned depth passes and the visible skinned draw bind this
     /// same texture, so a character shadows in exactly the pose it draws
-    /// in. Fills [`Self::skin_joint_bases`] (-1 = no palette).
+    /// in. Fills [`Self::skin_joint_bases`] (-1 = no palette). A character
+    /// whose rig morphs also gets its 32 morph weights, eight texels after
+    /// its joints ([`Self::skin_morph_bases`]): on the instance stream they
+    /// took the record past WebGL2's attribute limits.
     ///
     /// Deliberately un-culled: an off-screen character still casts into a
     /// visible region (Realtime), and a palette is ~2 KB — the whole
@@ -218,14 +258,19 @@ impl Renderer {
         stats: &mut RenderStats,
     ) {
         self.skin_joint_bases.clear();
+        self.skin_morph_bases.clear();
         // Power-of-two width and height keep texel-centre uvs exact in f32;
         // capacity only grows, so a steady crowd re-uses the allocation.
+        let morph_texels = |item: &SkinnedDraw| {
+            if !item.palette.is_empty() && self.skin_morph_source(item.rig).is_some() { MORPH_WEIGHT_TEXELS } else { 0 }
+        };
         let needed: usize = items
             .iter()
-            .map(|i| i.palette.len() * crate::skin::PALETTE_TEXELS_PER_JOINT)
+            .map(|i| i.palette.len() * crate::skin::PALETTE_TEXELS_PER_JOINT + morph_texels(i))
             .sum();
         if needed == 0 {
             self.skin_joint_bases.resize(items.len(), -1.0);
+            self.skin_morph_bases.resize(items.len(), -1.0);
             return;
         }
         let rows = needed.div_ceil(JOINT_TEX_WIDTH).next_power_of_two();
@@ -247,14 +292,24 @@ impl Renderer {
         // encode, after this has finished writing every palette.
         let mut texels = palette_tex.take_vec_f32(cx);
         texels.clear();
+        let (mut joint_bases, mut morph_bases) = (std::mem::take(&mut self.skin_joint_bases), std::mem::take(&mut self.skin_morph_bases));
         for item in items {
             if item.palette.is_empty() {
-                self.skin_joint_bases.push(-1.0);
+                joint_bases.push(-1.0);
+                morph_bases.push(-1.0);
                 continue;
             }
-            self.skin_joint_bases.push((texels.len() / 4) as f32);
+            joint_bases.push((texels.len() / 4) as f32);
             crate::skin::palette_texels(&item.palette, &mut texels);
+            match self.skin_morph_source(item.rig) {
+                Some(source) => {
+                    morph_bases.push((texels.len() / 4) as f32);
+                    texels.extend_from_slice(&item.morph_weights(source));
+                }
+                None => morph_bases.push(-1.0),
+            }
         }
+        (self.skin_joint_bases, self.skin_morph_bases) = (joint_bases, morph_bases);
         stats.skin_upload_bytes += (texels.len() * 4) as u64;
         // The texture's storage is its full capacity.
         texels.resize(self.skin_palette_texels * 4, 0.0);
@@ -270,23 +325,17 @@ impl Renderer {
     /// clear the slot: after an environment is dropped the atlas bound last
     /// stays on it, unread (the switch is off) and alive, until the next
     /// environment's atlas replaces it.
-    pub(super) fn bind_skin_ibl(&self, cx: &Cx, vars: &mut DrawVars) {
-        let bound = match (self.ibl_texture(), vars.draw_shader_id) {
-            (Some(texture), Some(shader)) => {
-                let slot = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(detail_map))
-                    .filter(|slot| *slot < vars.texture_slots.len());
-                match slot {
-                    Some(slot) => {
-                        vars.set_texture(slot, texture);
-                        true
-                    }
-                    None => false,
-                }
-            }
-            _ => false,
+    pub(super) fn bind_skin_ibl(&self, cx: &mut Cx, vars: &mut DrawVars) {
+        let slot = vars.texture_slot(cx, live_id!(detail_map)).filter(|slot| *slot < vars.texture_slots.len());
+        let bound = if let (Some(texture), Some(slot)) = (self.ibl_texture(), slot) {
+            vars.set_texture(slot, texture);
+            true
+        } else {
+            false
         };
         let ctl = if bound { self.ibl_lane_ctl(true) } else { [0.0; 4] };
         vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
+        self.bind_ibl_probes(cx, vars);
     }
 
     /// Draw the skinned batch inside the already-open scene pass.
@@ -327,6 +376,19 @@ impl Renderer {
         self.gi.bind(cx.cx, &mut batch.skinned.draw_vars);
         self.bind_output_dither(cx.cx, &mut batch.skinned.draw_vars);
         self.bind_skin_ibl(cx.cx, &mut batch.skinned.draw_vars);
+        // The screen-space occlusion pack, as the model lanes take it
+        // (draw_models.rs): strength 0 and unbound when the view has none.
+        match &self.ssao {
+            Some((texture, strength)) => {
+                super::frame::bind_texture_named(cx.cx, &mut batch.skinned.draw_vars, live_id!(ssao_map), texture);
+                let ctl = self.ssao_ctl(*strength);
+                batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(ssao_ctl), &ctl);
+            }
+            None => {
+                super::frame::unbind_texture_named(cx.cx, &mut batch.skinned.draw_vars, live_id!(ssao_map));
+                batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(ssao_ctl), &[0.0, 0.0, 0.0, 0.0]);
+            }
+        }
         sun.write_uniforms(cx.cx, &mut batch.skinned.draw_vars);
         batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
         batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(depth_clip), &[1.0]);
@@ -363,6 +425,7 @@ impl Renderer {
                 live_id!(lm_top_decode),
                 &[top_base, top_range, 0.0, 0.0],
             );
+            batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &self.gpu_baker.settled_uniform());
             let (g_rect, g_world) = self.lm_ground.unwrap_or_default();
             batch.skinned.draw_vars.set_uniform(
                 cx.cx,
@@ -382,23 +445,17 @@ impl Renderer {
             return;
         };
 
-        // Copies of one rig sort adjacent: consecutive add_instance calls
-        // with unchanged geometry and textures merge into one draw item.
-        let mut order: Vec<usize> = (0..batch.items.len()).collect();
-        order.sort_by_key(|i| (batch.items[*i].rig, batch.items[*i].texture));
-        for i in order {
-            let item = &batch.items[i];
-            let Some(base) = self.skin_joint_bases.get(i).copied().filter(|b| *b >= 0.0)
-            else {
+        // Cull and pick each character's level first, then draw. The batcher
+        // appends only to the previous draw item, so characters of one rig and
+        // level draw part-major where nothing per character is a uniform:
+        // every character's first material part, then every character's
+        // second. Character by character, P parts alternated geometry and a
+        // crowd opened P draw items per character instead of P in all.
+        let mut visible: Vec<(usize, Option<usize>, f32)> = Vec::with_capacity(batch.items.len());
+        for (i, item) in batch.items.iter().enumerate() {
+            if self.skin_joint_bases.get(i).is_none_or(|b| *b < 0.0) || !self.skin_rig_loaded(item.rig) {
                 continue;
-            };
-            let Some(at) = self
-                .skin_rig_geometries
-                .iter()
-                .position(|(k, _, _)| *k == item.rig)
-            else {
-                continue;
-            };
+            }
             // Cull BEFORE packing the palette — an offscreen character then
             // costs its pose math and nothing else. Bounds come from the
             // joint spheres (posed_bounds), conservative for any pose.
@@ -409,154 +466,148 @@ impl Renderer {
                     continue;
                 }
             }
-            // This character's OWN light block (cell lookup + strength
-            // merge — light_grid.rs), written BEFORE the draw item opens so
-            // the capture is deterministic. Characters sharing a cell (and
-            // rig/atlas) still merge into one item.
-            if !self.clustered_enabled {
-                let (x, z) = (item.transform.v[12], item.transform.v[14]);
-                let cell = self.stable_light_cell(0x8000_0000_0000_0000 | item.key, x, z);
-                let block = match cell {
-                    Some(c) => self.light_grid.block_of(c),
-                    // (-1,-1) is out of range: the empty block.
-                    None => self.light_grid.block_of((-1, -1)),
-                };
-                let split = merge_transients_into_block(
-                    block,
-                    &self.frame_lights,
-                    self.frame_baked_count..self.frame_lights.len(),
-                    vec3f(x, item.transform.v[13], z),
-                    &mut self.light_rank,
-                    &mut self.light_block_scratch,
-                );
-                write_light_block(
-                    cx.cx,
-                    &mut batch.skinned.draw_vars,
-                    &self.light_block_scratch,
-                    split,
-                );
-            }
-            // Ground plane under this character, for the sun-ray-projected
-            // baked-shadow sample (OnChange; the Realtime cascades need no
-            // ground plane and no own-shadow bookkeeping — a character
-            // simply is one more caster and receiver in the maps).
-            batch.skinned.ground_y = self.char_ground.get(i).copied().unwrap_or(0.0);
-            batch.skinned.joint_base = base;
             let distance=crate::asset_lod::instance_distance(&item.transform,eye);
             let lod_distance=distance*lod_scale;
-            let mut fur_budget = 12_000usize.min(96_000usize.saturating_sub(stats.fur_triangles));
-            let lod=self.skin_lods.get(&item.rig).and_then(|levels|{let n=levels.partition_point(|(threshold,_)|*threshold<=lod_distance);n.checked_sub(1).map(|i|&levels[i].1)});
-            batch.skinned.draw_vars.geometry_id =
-                Some(lod.map_or_else(||self.skin_rig_geometries[at].1.geometry_id(),|lod|lod.geometry.geometry_id()));
-            batch.skinned.transform = item.transform;
-            batch.skinned.tint = item.tint;
-            batch.skinned.color_adjust_ctl = item.color_adjust;
-            // Clamp rather than index blindly: a bad texture index would
-            // otherwise panic mid-frame, and a character wearing the wrong
-            // atlas is a visible bug worth surviving to see.
-            if let Some(tex) = batch
-                .textures
-                .get(item.texture)
-                .or_else(|| batch.textures.first())
-            {
-                batch.skinned.draw_vars.set_texture(0, tex);
-            }
-            if let Some(texture)=lod.and_then(|lod|lod.base_texture.as_ref()){batch.skinned.draw_vars.set_texture(0,texture);}
-            batch.skinned.draw_vars.set_texture(1, &palette_tex);
-            // The rig's rest-pose AO atlas — per rig, so it changes exactly
-            // when the geometry does and never breaks the rig batching.
-            batch.skinned.draw_vars.set_texture(2, lod.map_or(&self.skin_rig_geometries[at].2,|lod|&lod.ao_map));
-            batch.skinned.morph_ctl=Vec4f::default();
-            let morph=if let Some(lod)=lod{lod.morph.as_ref()}else{self.skin_morphs.get(&item.rig)};
-            if let Some(morph)=morph{
-                let weights=morph.source.sample_playback(item.morph_clip.as_deref(),item.morph_time,item.morph_looping);
-                batch.skinned.morph_ctl=vec4(morph.source.width as f32,morph.source.height as f32,morph.source.vertices as f32,morph.source.targets as f32);
-                batch.skinned.morph_weights0=vec4(weights[0],weights[1],weights[2],weights[3]);
-                batch.skinned.morph_weights1=vec4(weights[4],weights[5],weights[6],weights[7]);
-                batch.skinned.morph_weights2=vec4(weights[8],weights[9],weights[10],weights[11]);
-                batch.skinned.morph_weights3=vec4(weights[12],weights[13],weights[14],weights[15]);
-                batch.skinned.morph_weights4=vec4(weights[16],weights[17],weights[18],weights[19]);
-                batch.skinned.morph_weights5=vec4(weights[20],weights[21],weights[22],weights[23]);
-                batch.skinned.morph_weights6=vec4(weights[24],weights[25],weights[26],weights[27]);
-                batch.skinned.morph_weights7=vec4(weights[28],weights[29],weights[30],weights[31]);
-                if let Some(shader)=batch.skinned.draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(morph_map)){batch.skinned.draw_vars.set_texture(slot,&morph.texture);}}
-            }
-            let materials=if let Some(lod)=lod{Some(&lod.materials)}else{self.skin_material_draws.get(&item.rig)};
-            if let Some(parts)=materials.filter(|parts|!parts.is_empty()) {
-                for part in parts {
-                    let definition=&part.surface.definition;
-                    let vars=&mut batch.skinned.draw_vars;
-                    if let Some(text) = definition.msdf {
-                        let size=part.base.allocated_size(cx.cx).unwrap_or((0,0));
-                        vars.set_uniform(cx.cx,live_id!(msdf_fill),&text.fill);
-                        vars.set_uniform(cx.cx,live_id!(msdf_border),&text.border);
-                        vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[text.border_width,text.range,size.0 as f32,size.1 as f32]);
-                        vars.set_uniform(cx.cx,live_id!(msdf_plate_cells),&text.plate_cells.unwrap_or([0.0;4]));
-                        vars.set_uniform(cx.cx,live_id!(msdf_ink_alpha),&[definition.base_alpha]);
-                    } else { vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[0.0;4]); }
-                    batch.skinned.fur = crate::material_surface::fur_params(definition.fur);
-                    // The part's material: uniforms, written beside the part's
-                    // own geometry and textures, so no two characters sharing a
-                    // draw item can disagree about them.
-                    let vars=&mut batch.skinned.draw_vars;
-                    vars.set_uniform(cx.cx,live_id!(surface_on),&[1.0]);vars.set_uniform(cx.cx,live_id!(metallic),&[part.metallic]);vars.set_uniform(cx.cx,live_id!(roughness),&[part.roughness]);
-                    vars.set_uniform(cx.cx,live_id!(crown),&[if definition.crown{1.0}else{0.0}]);
-                    // Toy gloss (clear coat and rim) in the spare lane.
-                    batch.skinned.fur_layer.y=definition.packed_shading();
-                    let vars=&mut batch.skinned.draw_vars;
-                    vars.set_uniform(cx.cx,live_id!(material_alpha),&[if definition.msdf.is_some(){1.0}else{definition.base_alpha}]);vars.set_uniform(cx.cx,live_id!(alpha_mode),&[definition.alpha_mode as f32]);vars.set_uniform(cx.cx,live_id!(alpha_cutoff),&[definition.alpha_cutoff]);
-                    vars.set_uniform(cx.cx,live_id!(normal_scale),&[definition.normal_scale]);vars.set_uniform(cx.cx,live_id!(occlusion_strength),&[definition.occlusion_strength]);
-                    vars.set_uniform(cx.cx,live_id!(emissive),&[definition.emissive[0],definition.emissive[1],definition.emissive[2]]);vars.set_uniform(cx.cx,live_id!(double_sided),&[if definition.double_sided{1.0}else{0.0}]);
-                    batch.skinned.draw_vars.options.alpha_blend=definition.alpha_mode==2;batch.skinned.draw_vars.options.depth_write=definition.alpha_mode!=2;
-                    batch.skinned.draw_vars.options.cull_mode = if definition.double_sided { CullMode::None } else { CullMode::Back };
-                    batch.skinned.draw_vars.geometry_id=Some(part.geometry.geometry_id());
-                    batch.skinned.draw_vars.set_texture(0,&part.base);
-                    if let Some(shader)=batch.skinned.draw_vars.draw_shader_id {
-                        for(name,texture)in [(live_id!(orm_map),&part.orm),(live_id!(normal_map),&part.surface.normal),(live_id!(occlusion_map),&part.surface.occlusion),(live_id!(emissive_map),&part.surface.emissive)] {
-                            if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==name){batch.skinned.draw_vars.set_texture(slot,texture);}
-                        }
+            let level=self.skin_lods.get(&item.rig).and_then(|levels|levels.partition_point(|(threshold,_)|*threshold<=lod_distance).checked_sub(1));
+            visible.push((i, level, distance));
+        }
+        // Copies of one rig and level sort adjacent, then by atlas:
+        // consecutive add_instance calls with unchanged geometry and textures
+        // merge into one draw item.
+        visible.sort_by_key(|&(i, level, _)| (batch.items[i].rig, level, batch.items[i].texture));
+        let shaders = (full, opaque);
+        let mut run_start = 0;
+        while run_start < visible.len() {
+            let (first, level, _) = visible[run_start];
+            let rig = batch.items[first].rig;
+            let run_end = run_start + visible[run_start..].iter().take_while(|&&(i, l, _)| batch.items[i].rig == rig && l == level).count();
+            let run = &visible[run_start..run_end];
+            run_start = run_end;
+            let Some(at) = self.skin_rig_geometries.iter().position(|(k, _, _)| *k == rig) else {
+                continue;
+            };
+            let lod = level.map(|n| &self.skin_lods[&rig][n].1);
+            let parts = if let Some(lod) = lod { Some(&lod.materials) } else { self.skin_material_draws.get(&rig) };
+            // A character's own light block (clustering off) is a uniform, and
+            // its fur shells share one budget across its parts: those draw
+            // character by character.
+            let part_major = self.clustered_enabled && parts.is_some_and(|parts| !parts.is_empty()
+                && parts.iter().all(|part| crate::material_surface::fur_params(part.surface.definition.fur).x <= 0.0));
+            if part_major {
+                for part in parts.unwrap() {
+                    bind_skin_part(cx.cx, batch.skinned, part);
+                    let triangles = cx.cx.geometries[part.geometry.geometry_id()].indices.len() / 3;
+                    for &(i, _, _) in run {
+                        self.bind_skin_copy(cx.cx, batch.skinned, &palette_tex, i, &batch.items[i], at, lod);
+                        submit_skin_part(cx, batch.skinned, triangles, 0, part.surface.definition.alpha_mode != 0, shaders, stats);
                     }
-                    if batch.skinned.draw_vars.can_instance() {
+                }
+                continue;
+            }
+            for &(i, level, distance) in run {
+                let item = &batch.items[i];
+                // This character's OWN light block (cell lookup + strength
+                // merge — light_grid.rs), written BEFORE the draw item opens so
+                // the capture is deterministic. Characters sharing a cell (and
+                // rig/atlas) still merge into one item.
+                if !self.clustered_enabled {
+                    let (x, z) = (item.transform.v[12], item.transform.v[14]);
+                    let cell = self.stable_light_cell(0x8000_0000_0000_0000 | item.key, x, z);
+                    let block = match cell {
+                        Some(c) => self.light_grid.block_of(c),
+                        // (-1,-1) is out of range: the empty block.
+                        None => self.light_grid.block_of((-1, -1)),
+                    };
+                    let split = merge_transients_into_block(
+                        block,
+                        &self.frame_lights,
+                        self.frame_baked_count..self.frame_lights.len(),
+                        vec3f(x, item.transform.v[13], z),
+                        &mut self.light_rank,
+                        &mut self.light_block_scratch,
+                    );
+                    write_light_block(
+                        cx.cx,
+                        &mut batch.skinned.draw_vars,
+                        &self.light_block_scratch,
+                        split,
+                    );
+                }
+                let lod = level.map(|n| &self.skin_lods[&rig][n].1);
+                self.bind_skin_copy(cx.cx, batch.skinned, &palette_tex, i, item, at, lod);
+                batch.skinned.draw_vars.geometry_id =
+                    Some(lod.map_or_else(||self.skin_rig_geometries[at].1.geometry_id(),|lod|lod.geometry.geometry_id()));
+                // Clamp rather than index blindly: a bad texture index would
+                // otherwise panic mid-frame, and a character wearing the wrong
+                // atlas is a visible bug worth surviving to see.
+                if let Some(tex) = batch
+                    .textures
+                    .get(item.texture)
+                    .or_else(|| batch.textures.first())
+                {
+                    batch.skinned.draw_vars.set_texture(0, tex);
+                }
+                if let Some(texture)=lod.and_then(|lod|lod.base_texture.as_ref()){batch.skinned.draw_vars.set_texture(0,texture);}
+                let mut fur_budget = 12_000usize.min(96_000usize.saturating_sub(stats.fur_triangles));
+                let materials=if let Some(lod)=lod{Some(&lod.materials)}else{self.skin_material_draws.get(&rig)};
+                if let Some(parts)=materials.filter(|parts|!parts.is_empty()) {
+                    for part in parts {
+                        bind_skin_part(cx.cx, batch.skinned, part);
                         let triangles = cx.cx.geometries[part.geometry.geometry_id()].indices.len() / 3;
                         let shells = crate::material_surface::fur_shell_count(batch.skinned.fur.x, &item.transform, distance, triangles, &mut fur_budget);
-                        // The base layer of an unmasked material never cuts a
-                        // pixel (fur_mask is 1 on layer 0); fur shells and
-                        // masked or blended parts keep the stock pipeline.
-                        let cuts = definition.alpha_mode != 0;
-                        for layer in 0..=shells {
-                            batch.skinned.fur_layer.x = layer as f32 / shells.max(1) as f32;
-                            batch.skinned.draw_vars.draw_shader_id = if layer == 0 && !cuts { opaque.or(full) } else { full };
-                            let area = cx.add_instance(&mut batch.skinned.draw_vars);
-                            stats.skinned_draws += opened_draw(&area);
-                            batch.skinned.draw_vars.area = cx.update_area_refs(batch.skinned.draw_vars.area, area);
-                        }
-                        stats.skinned_triangles += triangles;
-                        batch.skinned.draw_vars.draw_shader_id = full;
-                        stats.fur_triangles += shells * triangles;
-                        batch.skinned.fur_layer.x = 0.0;
+                        submit_skin_part(cx, batch.skinned, triangles, shells, part.surface.definition.alpha_mode != 0, shaders, stats);
                     }
+                } else {
+                    batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[0.0;4]);
+                    batch.skinned.fur = Default::default(); batch.skinned.fur_layer.x = 0.0;
+                    batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(surface_on),&[0.0]);batch.skinned.fur_layer.y=0.0;batch.skinned.draw_vars.options.alpha_blend=false;batch.skinned.draw_vars.options.depth_write=true;
+                    batch.skinned.draw_vars.options.cull_mode = CullMode::Back;
+                    batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(crown),&[0.0]);
+                if batch.skinned.draw_vars.can_instance() {
+                    // No material, no fur: nothing cuts a pixel.
+                    batch.skinned.draw_vars.draw_shader_id = opaque.or(full);
+                    let new_area = cx.add_instance(&mut batch.skinned.draw_vars);
+                    stats.skinned_draws += opened_draw(&new_area);
+                    if let Some(geometry) = batch.skinned.draw_vars.geometry_id {
+                        stats.skinned_triangles += cx.cx.geometries[geometry].indices.len() / 3;
+                    }
+                    batch.skinned.draw_vars.area =
+                        cx.update_area_refs(batch.skinned.draw_vars.area, new_area);
+                    batch.skinned.draw_vars.draw_shader_id = full;
                 }
-            } else {
-                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[0.0;4]);
-                batch.skinned.fur = Default::default(); batch.skinned.fur_layer.x = 0.0;
-                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(surface_on),&[0.0]);batch.skinned.fur_layer.y=0.0;batch.skinned.draw_vars.options.alpha_blend=false;batch.skinned.draw_vars.options.depth_write=true;
-                batch.skinned.draw_vars.options.cull_mode = CullMode::Back;
-                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(crown),&[0.0]);
-            if batch.skinned.draw_vars.can_instance() {
-                // No material, no fur: nothing cuts a pixel.
-                batch.skinned.draw_vars.draw_shader_id = opaque.or(full);
-                let new_area = cx.add_instance(&mut batch.skinned.draw_vars);
-                stats.skinned_draws += opened_draw(&new_area);
-                if let Some(geometry) = batch.skinned.draw_vars.geometry_id {
-                    stats.skinned_triangles += cx.cx.geometries[geometry].indices.len() / 3;
                 }
-                batch.skinned.draw_vars.area =
-                    cx.update_area_refs(batch.skinned.draw_vars.area, new_area);
-                batch.skinned.draw_vars.draw_shader_id = full;
-            }
             }
         }
     }
+
+    /// One character's own state: its instance fields (pose, palette and
+    /// morph bases, ground plane), and its rig level's AO atlas and morph
+    /// source, the same for every copy of that level.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_skin_copy(&self, cx: &Cx, skinned: &mut DrawSceneSkinnedGpu, palette_tex: &Texture, i: usize, item: &SkinnedDraw, at: usize, lod: Option<&UploadedSkinRig>) {
+        // Ground plane under this character, for the sun-ray-projected
+        // baked-shadow sample (OnChange; the Realtime cascades need no
+        // ground plane and no own-shadow bookkeeping — a character
+        // simply is one more caster and receiver in the maps).
+        skinned.ground_y = self.char_ground.get(i).copied().unwrap_or(0.0);
+        skinned.joint_base = self.skin_joint_bases[i];
+        skinned.morph_base = self.skin_morph_bases.get(i).copied().unwrap_or(-1.0);
+        skinned.transform = item.transform;
+        skinned.tint = item.tint;
+        skinned.color_adjust_ctl = item.color_adjust;
+        skinned.draw_vars.set_texture(1, palette_tex);
+        // The rig's rest-pose AO atlas — per rig, so it changes exactly
+        // when the geometry does and never breaks the rig batching.
+        skinned.draw_vars.set_texture(2, lod.map_or(&self.skin_rig_geometries[at].2,|lod|&lod.ao_map));
+        skinned.morph_ctl=Vec4f::default();
+        let morph=if let Some(lod)=lod{lod.morph.as_ref()}else{self.skin_morphs.get(&item.rig)};
+        // The weights were packed beside the palette (`morph_base`).
+        if let Some(morph)=morph.filter(|_|skinned.morph_base>=0.0){
+            skinned.morph_ctl=vec4(morph.source.width as f32,morph.source.height as f32,morph.source.vertices as f32,morph.source.targets as f32);
+            if let Some(shader)=skinned.draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(morph_map)){skinned.draw_vars.set_texture(slot,&morph.texture);}}
+        }
+    }
+
 
     /// Hysteresis-stable grid cell for a dynamic object: keeps the object's
     /// previous cell while it is still inside it plus a 1-unit margin, so
@@ -610,6 +661,66 @@ impl Renderer {
     }
 }
 
+/// One material part's uniforms, raster options, geometry and textures: the
+/// same for every character of a rig level, so no two characters sharing a
+/// draw item can disagree about them.
+fn bind_skin_part(cx: &Cx, skinned: &mut DrawSceneSkinnedGpu, part: &UploadedSkinMaterial) {
+    let definition=&part.surface.definition;
+    let vars=&mut skinned.draw_vars;
+    if let Some(text) = definition.msdf {
+        let size=part.base.allocated_size(cx).unwrap_or((0,0));
+        vars.set_uniform(cx,live_id!(msdf_fill),&text.fill);
+        vars.set_uniform(cx,live_id!(msdf_border),&text.border);
+        vars.set_uniform(cx,live_id!(msdf_ctl),&[text.border_width,text.range,size.0 as f32,size.1 as f32]);
+        vars.set_uniform(cx,live_id!(msdf_plate_cells),&text.plate_cells.unwrap_or([0.0;4]));
+        vars.set_uniform(cx,live_id!(msdf_ink_alpha),&[definition.base_alpha]);
+    } else { vars.set_uniform(cx,live_id!(msdf_ctl),&[0.0;4]); }
+    skinned.fur = crate::material_surface::fur_params(definition.fur);
+    let vars=&mut skinned.draw_vars;
+    vars.set_uniform(cx,live_id!(surface_on),&[1.0]);vars.set_uniform(cx,live_id!(metallic),&[part.metallic]);vars.set_uniform(cx,live_id!(roughness),&[part.roughness]);
+    vars.set_uniform(cx,live_id!(crown),&[if definition.crown{1.0}else{0.0}]);
+    // Toy gloss (clear coat and rim) in the spare lane.
+    skinned.fur_layer.y=definition.packed_shading();
+    let vars=&mut skinned.draw_vars;
+    vars.set_uniform(cx,live_id!(material_alpha),&[if definition.msdf.is_some(){1.0}else{definition.base_alpha}]);vars.set_uniform(cx,live_id!(alpha_mode),&[definition.alpha_mode as f32]);vars.set_uniform(cx,live_id!(alpha_cutoff),&[definition.alpha_cutoff]);
+    vars.set_uniform(cx,live_id!(normal_scale),&[definition.normal_scale]);vars.set_uniform(cx,live_id!(occlusion_strength),&[definition.occlusion_strength]);
+    vars.set_uniform(cx,live_id!(emissive),&[definition.emissive[0],definition.emissive[1],definition.emissive[2]]);vars.set_uniform(cx,live_id!(double_sided),&[if definition.double_sided{1.0}else{0.0}]);
+    vars.options.alpha_blend=definition.alpha_mode==2;vars.options.depth_write=definition.alpha_mode!=2;
+    vars.options.cull_mode = if definition.double_sided { CullMode::None } else { CullMode::Back };
+    vars.geometry_id=Some(part.geometry.geometry_id());
+    vars.set_texture(0,&part.base);
+    if let Some(shader)=vars.draw_shader_id {
+        for(name,texture)in [(live_id!(orm_map),&part.orm),(live_id!(normal_map),&part.surface.normal),(live_id!(emissive_map),&part.surface.emissive)] {
+            if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==name){vars.set_texture(slot,texture);}
+        }
+        // Occlusion rides the ORM's red: this slot keeps the
+        // frame's cookie atlas (`clustered.bind` above), the
+        // ORM standing in while none is bound yet.
+        if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(cookie_atlas)).filter(|slot|vars.texture_slots[*slot].is_none()){vars.set_texture(slot,&part.orm);}
+    }
+}
+
+/// Submit the bound part for the bound character: its base layer, and its
+/// `shells` fur shells. The base layer of an unmasked material never cuts a
+/// pixel (fur_mask is 1 on layer 0) and draws through the `opaque` variant;
+/// fur shells and masked or blended parts (`cuts`) keep the stock pipeline.
+fn submit_skin_part(cx: &mut Cx3d, skinned: &mut DrawSceneSkinnedGpu, triangles: usize, shells: usize, cuts: bool,
+    (full, opaque): (Option<DrawShaderId>, Option<DrawShaderId>), stats: &mut RenderStats,
+) {
+    if !skinned.draw_vars.can_instance() { return; }
+    for layer in 0..=shells {
+        skinned.fur_layer.x = layer as f32 / shells.max(1) as f32;
+        skinned.draw_vars.draw_shader_id = if layer == 0 && !cuts { opaque.or(full) } else { full };
+        let area = cx.add_instance(&mut skinned.draw_vars);
+        stats.skinned_draws += opened_draw(&area);
+        skinned.draw_vars.area = cx.update_area_refs(skinned.draw_vars.area, area);
+    }
+    stats.skinned_triangles += triangles;
+    skinned.draw_vars.draw_shader_id = full;
+    stats.fur_triangles += shells * triangles;
+    skinned.fur_layer.x = 0.0;
+}
+
 /// A submission's share of `RenderStats::skinned_draws`: one when it opened a
 /// draw item (its instances start the item), none when an open item took it in.
 fn opened_draw(area: &Area) -> u64 {
@@ -625,6 +736,190 @@ mod tests {
     use makepad_draw::makepad_platform::makepad_script::script_eval;
     use makepad_render_material::ibl::EnvMap;
     use makepad_scene::{Environment, Ibl, IblSource, TextureRef};
+
+    #[test]
+    fn skinned_morph_blends_on_the_joint_clock_for_color_and_depth() {
+        let bytes = crate::asset_morph::tests::fixture(true, false);
+        let mut model = crate::skin::SkinnedModel::parse_glb_validated(&bytes).unwrap();
+        let source = crate::asset_morph::AssetMorph::parse(&bytes, true).unwrap().unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut renderer = Renderer::default();
+        assert!(renderer.skin_morph_pose(2).is_none());
+        renderer.skin_morphs.insert(2, source.upload(&mut cx));
+        let mut pose = renderer.skin_morph_pose(2).unwrap();
+        let clip = &mut model.clips[0];
+        clip.duration = 2.; // The last weight key is at one second.
+        pose.play(clip, 1.5, true, 0.);
+        assert_eq!(pose.weights[0], 0.25);
+        pose.play(clip, 1.5, true, 0.5);
+        assert_eq!(pose.weights[0], 0.625);
+        let item = SkinnedDraw::new(1, 2, Mat4f::default())
+            .with_sampled_pose(Vec::new().into(), Some(pose.weights.into()));
+        let morph = &renderer.skin_morphs[&2];
+        let visible = item.morph_weights(&morph.source);
+        let depth = item.clone().morph_weights(&morph.source);
+        assert_eq!(visible, pose.weights);
+        assert_eq!(morph.depth(depth).weights[0].x, visible[0]);
+        pose.play(clip, 2.5, true, 1.);
+        assert_eq!(pose.weights[0], 0.5);
+        pose.play(clip, 2.5, false, 1.);
+        assert_eq!(pose.weights[0], 1.);
+        pose.play(clip, -0.5, true, 1.);
+        assert_eq!(pose.weights[0], 1.);
+        let simple = item.with_morph_time(Some(clip.name.clone()), 0.75, true);
+        assert_eq!(simple.morph_weights(&morph.source)[0], 0.75);
+    }
+
+    /// A morphing character's weights ride the joint palette texture right
+    /// after its joints (`morph_base`), not its instance record; a rig with
+    /// no morph source packs none.
+    #[test]
+    fn morph_weights_pack_beside_the_joint_palette() {
+        let bytes = crate::asset_morph::tests::fixture(true, false);
+        let source = crate::asset_morph::AssetMorph::parse(&bytes, true).unwrap().unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut renderer = Renderer::default();
+        renderer.skin_morphs.insert(2, source.upload(&mut cx));
+        let mut weights = [0.0f32; 32];
+        (weights[0], weights[31]) = (0.5, 0.25);
+        let joints: Vec<Mat4f> = vec![Mat4f::identity(); 2];
+        let items = [
+            SkinnedDraw::new(1, 2, Mat4f::identity()).with_sampled_pose(joints.clone().into(), Some(weights.into())),
+            SkinnedDraw::new(3, 4, Mat4f::identity()).with_sampled_pose(joints.into(), None),
+        ];
+        renderer.pack_skin_palettes(&mut cx, &items, &mut RenderStats::default());
+        let joint_texels = 2.0 * crate::skin::PALETTE_TEXELS_PER_JOINT as f32;
+        assert_eq!(renderer.skin_joint_bases, [0.0, joint_texels + MORPH_WEIGHT_TEXELS as f32]);
+        assert_eq!(renderer.skin_morph_bases, [joint_texels, -1.0]);
+        let texels = renderer.skin_palette_tex.as_ref().unwrap().take_vec_f32(&mut cx);
+        let at = joint_texels as usize * 4;
+        assert_eq!(texels[at..at + 32], weights);
+    }
+
+    #[test]
+    fn skin_parts_share_images_but_keep_their_own_geometry_and_factors() {
+        use crate::material_surface::PreparedSurface;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let rest = crate::skin::SkinRestGpu {
+            vertices: vec![0.0; 3 * crate::skin::SKIN_GPU_VERTEX_FLOATS], indices: vec![0, 1, 2],
+            source: Vec::new(), ao_size: 1, ao_pixels: vec![255], source_hash: 0,
+        };
+        let mut budget = 1024;
+        let surface = PreparedSurface::prepare(Default::default(), &mut budget).unwrap();
+        let part = |roughness| crate::skin::PreparedSkinPart {
+            vertices: rest.vertices.clone(), indices: rest.indices.clone(),
+            base: surface.emissive.clone(), orm: surface.occlusion.clone(), surface: surface.clone(),
+            metallic: 0., roughness,
+        };
+        let parts = vec![part(0.25), part(0.75)];
+        let rig = UploadedSkinRig::upload_with_materials(&mut cx, rest, parts);
+        let (a, b) = (&rig.materials[0], &rig.materials[1]);
+        assert_eq!(a.base.texture_id(), b.base.texture_id());
+        assert_eq!(a.orm.texture_id(), b.orm.texture_id());
+        assert_eq!(a.surface.normal.texture_id(), b.surface.normal.texture_id());
+        assert_ne!(a.surface.normal.texture_id(), b.orm.texture_id());
+        assert!(!std::rc::Rc::ptr_eq(&a.geometry, &b.geometry));
+        assert_eq!((a.roughness, b.roughness), (0.25, 0.75));
+    }
+
+    /// Characters of one rig and level draw part-major: every character's
+    /// first material part, then every character's second. Three characters
+    /// wearing two parts are two draw items, not two per character.
+    #[test]
+    fn a_crowd_of_one_rig_is_one_draw_item_per_material_part() {
+        use crate::material_surface::PreparedSurface;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut skin = cx.with_vm(|vm| {
+            vm.capture_errors();
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw } });
+            vm.heap_mut().new_module(id!(widgets));
+            crate::script_mod(vm);
+            DrawSceneSkinnedGpu::script_new_with_default(vm)
+        });
+        let rest = crate::skin::SkinRestGpu {
+            vertices: vec![0.0; 3 * crate::skin::SKIN_GPU_VERTEX_FLOATS], indices: vec![0, 1, 2],
+            source: Vec::new(), ao_size: 1, ao_pixels: vec![255], source_hash: 0,
+        };
+        let mut budget = 1024;
+        let surface = PreparedSurface::prepare(Default::default(), &mut budget).unwrap();
+        let part = |roughness| crate::skin::PreparedSkinPart {
+            vertices: rest.vertices.clone(), indices: rest.indices.clone(),
+            base: surface.emissive.clone(), orm: surface.occlusion.clone(), surface: surface.clone(),
+            metallic: 0., roughness,
+        };
+        let materials = vec![part(0.25), part(0.75)];
+        let rig = UploadedSkinRig::upload_with_materials(&mut cx, rest, materials);
+        let parts: Vec<_> = rig.materials.iter().map(|m| m.geometry.geometry_id()).collect();
+        let mut renderer = Renderer::default();
+        renderer.set_clustered_lighting(true);
+        renderer.install_uploaded_skin_rig(2, rig);
+        let joints: Vec<Mat4f> = vec![Mat4f::identity(); 2];
+        let items: Vec<_> = (0..3u64).map(|key| {
+            let mut transform = Mat4f::identity();
+            transform.v[12] = key as f32;
+            SkinnedDraw::new(key, 2, transform).with_sampled_pose(joints.clone().into(), None)
+        }).collect();
+        let mut stats = RenderStats::default();
+        renderer.pack_skin_palettes(&mut cx, &items, &mut stats);
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&pass, Some(1.0));
+        list.begin_always(&mut draw);
+        let mut cx3d = Cx3d::new(&mut draw);
+        let batch = SkinnedBatch { skinned: &mut skin, textures: Vec::new(), items };
+        renderer.draw_skinned_inner(&mut cx3d, batch, (Vec3f::default(), 0.0), &SunLight::default(), None, &mut stats, Vec3f::default(), 1.0);
+        let drawn = &cx3d.draw_lists[list.id()].draw_items;
+        for (index, geometry) in parts.iter().enumerate() {
+            let calls: Vec<usize> = (0..drawn.len()).filter_map(|i| {
+                let call = drawn[i].draw_call().filter(|call| call.geometry_id == Some(*geometry))?;
+                Some(drawn[i].instances.as_ref().unwrap().len() / call.total_instance_slots)
+            }).collect();
+            assert_eq!(calls, [3], "part {index}: one item of three characters");
+        }
+        assert_eq!(stats.skinned_draws, 2);
+        list.end(&mut draw);
+        draw.end_pass(&pass);
+    }
+
+    #[test]
+    fn retiring_a_skin_rig_releases_its_layers_but_preserves_a_fork() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let upload = |cx: &mut Cx| UploadedSkinRig::upload(cx, crate::skin::SkinRestGpu {
+            vertices: vec![0.0; 3 * crate::skin::SKIN_GPU_VERTEX_FLOATS], indices: vec![0, 1, 2],
+            source: Vec::new(), ao_size: 1, ao_pixels: vec![255], source_hash: 0,
+        });
+        let mut renderer = Renderer::default();
+        let first = upload(&mut cx).with_prepared_sdf(&mut cx, None).with_morph(&mut cx, Some(crate::asset_morph::AssetMorph {
+            targets: 1, vertices: 3, width: 6, height: 1, pixels: vec![0.; 24],
+            defaults: [0.; 32], clips: Vec::new(), extent: 0.0,
+        }));
+        let geometry = std::rc::Rc::downgrade(&first.geometry);
+        renderer.install_uploaded_skin_rig(2, first);
+        renderer.install_uploaded_skin_rig(3, upload(&mut cx));
+        renderer.sdf_atlas_tex.extend([(2, None), (3, None)]);
+        let fork = renderer.fork_scene_for_review();
+        let revision = renderer.model_asset_revision();
+        assert!(renderer.unload_skin_rig(2));
+        assert!(!renderer.unload_skin_rig(2));
+        assert_eq!(renderer.model_asset_revision(), revision + 1);
+        assert!(!renderer.skin_rig_loaded(2) && renderer.skin_rig_loaded(3));
+        assert!(!renderer.skin_material_draws.contains_key(&2));
+        assert!(!renderer.skin_lods.contains_key(&2) && !renderer.skin_morphs.contains_key(&2));
+        assert!(!renderer.skin_prepared_sdf.contains_key(&2));
+        assert_eq!(renderer.sdf_atlas_tex.len(), 1);
+        assert_eq!(renderer.sdf_atlas_tex[0].0, 3);
+        renderer.install_uploaded_skin_rig(2, upload(&mut cx));
+        assert!(renderer.skin_rig_loaded(2) && !renderer.skin_morphs.contains_key(&2));
+        assert!(fork.skin_rig_loaded(2) && fork.skin_morphs.contains_key(&2));
+        assert!(geometry.upgrade().is_some());
+        drop(fork);
+        assert!(geometry.upgrade().is_none());
+    }
 
     /// What `draw_skinned_inner` binds for the environment
     /// (`bind_skin_ibl`): under a bound one the skin draw carries the
@@ -650,6 +945,7 @@ mod tests {
             assert!(errors.is_empty(), "script errors: {errors:#?}");
             skin
         });
+        skin.draw_vars.ensure_compiled(&mut cx);
         let shader = skin.draw_vars.draw_shader_id.expect("registered skin shader");
         let slot = cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(detail_map)).expect("the IBL atlas slot");
         let flag = |cx: &Cx, skin: &DrawSceneSkinnedGpu| {
@@ -658,7 +954,7 @@ mod tests {
         };
 
         let mut renderer = Renderer::default();
-        renderer.bind_skin_ibl(&cx, &mut skin.draw_vars);
+        renderer.bind_skin_ibl(&mut cx, &mut skin.draw_vars);
         assert!(skin.draw_vars.texture_slots[slot].is_none(), "no environment: nothing bound");
         assert_eq!(flag(&cx, &skin), [0.0; 4], "no environment: the flag off");
 
@@ -668,7 +964,7 @@ mod tests {
         let env = Environment { ibl: Some(Ibl { key_reflection: makepad_scene::KeyReflection::Light, source: IblSource::Hdri(TextureRef(1)), intensity: 1.0, rotation_deg: 0.0 }), ..Default::default() };
         renderer.resolve_ibl(&mut cx, &env);
         let lane = renderer.ibl_texture().expect("premise: the environment is bound").texture_id();
-        renderer.bind_skin_ibl(&cx, &mut skin.draw_vars);
+        renderer.bind_skin_ibl(&mut cx, &mut skin.draw_vars);
         assert_eq!(skin.draw_vars.texture_slots[slot].as_ref().map(|t| t.texture_id()), Some(lane), "an environment: its lane texture on the detail slot");
         assert_eq!(flag(&cx, &skin), [1.0, 1.0, 1.0, 0.0], "an environment: the flag on, the map's own scale and its fill until a draw resolves the lane");
         for numbered in 0..=5 {
@@ -679,7 +975,7 @@ mod tests {
         // surface path back to the hemisphere.
         renderer.resolve_ibl(&mut cx, &Environment::default());
         assert!(renderer.ibl_texture().is_none(), "premise: the environment is dropped");
-        renderer.bind_skin_ibl(&cx, &mut skin.draw_vars);
+        renderer.bind_skin_ibl(&mut cx, &mut skin.draw_vars);
         assert_eq!(flag(&cx, &skin), [0.0; 4], "the environment dropped: the flag off again");
     }
 }

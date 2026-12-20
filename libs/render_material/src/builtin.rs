@@ -13,11 +13,16 @@
 //! `v_csm` is the true world position; `detail_map` is free on the lane;
 //! `ibl_ctl` is the lane's control of the IBL lookups (y: its scale on the
 //! map, z: 1 while the fill comes from the map), written per draw;
+//! `ibl_active_probes` names up to four local probes for the draw (-1
+//! none), read by `sky_env_lit_at(wp, r, rough, vis)`;
 //! `coat_treeline(env, r)` is what the lane's clear coat paints over the
 //! horizon of its reflection `env` along `r`.
 use makepad_draw::*;
 use makepad_draw::makepad_platform::makepad_script::script_eval;
-use crate::ibl::LUMINANCE;
+use crate::ibl::{
+    LOCAL_PROBE_LEVELS, LOCAL_PROBE_LEVEL_ORIGINS, LOCAL_PROBE_LEVEL_SIZES, LOCAL_PROBE_META_TEXEL, LOCAL_PROBE_RECORD_TEXEL,
+    LOCAL_PROBE_SLOT_W, LUMINANCE,
+};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -55,8 +60,14 @@ script_mod! {
     // ---- IBL (ibl.rs builds the texture) ------------------------------
     // detail_map holds one meta row: texels 0..8 the SH9 irradiance
     // coefficients, texel 9 = (levels, level_height, intensity, rotation in
-    // radians); then the prefiltered atlas: `levels` equirect levels of
-    // `level_height` rows (roughness k / (levels - 1)).
+    // radians), texel 10 = the local probes' (count, y0, slot width, slot
+    // height), all zero without any, and from texel 16 three per local
+    // probe: (pos, blend margin), (box min, flags), (box max, gain); then the
+    // prefiltered atlas: `levels` equirect levels of `level_height` rows
+    // (roughness k / (levels - 1)); then from row y0 the local probes'
+    // slots, as many to a band of slot-height rows as fit the width, each
+    // four octahedral levels (roughness k / 3) in wrap-bordered tiles
+    // (ibl.rs `LOCAL_PROBE_*`).
     mod.draw.mat_ibl_meta = fn(i: float) -> vec4 {
         let size = self.detail_map.size()
         return self.detail_map.sample_nearest(vec2((i + 0.5) / size.x, 0.5 / size.y))
@@ -120,6 +131,86 @@ script_mod! {
         return max(e, vec3(0.0, 0.0, 0.0)) * (self.mat_ibl_meta(9.0).z / 3.14159265)
     }
 
+    // ---- local probes (ibl.rs `pack_local_probes`) --------------------
+    // One texel of detail_map, at level zero: the probe reads run under
+    // per-pixel branches, where implicit derivatives are undefined.
+    mod.draw.mat_local_probe_texel = fn(x: float, y: float) -> vec4 {
+        let size = self.detail_map.size()
+        return self.detail_map.sample_nearest(vec2((x + 0.5) / size.x, (y + 0.5) / size.y), 0.0)
+    }
+    // Level k of the probe slot at `slot`, bilinear by hand inside the
+    // level's wrap border (ibl.rs `fill_oct_border`): no read leaves its tile.
+    mod.draw.mat_local_probe_level = fn(slot: vec2, uv: vec2, k: float) -> vec3 {
+        var tile = vec3(#(LOCAL_PROBE_LEVEL_ORIGINS[0][0] as f64), #(LOCAL_PROBE_LEVEL_ORIGINS[0][1] as f64), #(LOCAL_PROBE_LEVEL_SIZES[0] as f64))
+        if k > 0.5 { tile = vec3(#(LOCAL_PROBE_LEVEL_ORIGINS[1][0] as f64), #(LOCAL_PROBE_LEVEL_ORIGINS[1][1] as f64), #(LOCAL_PROBE_LEVEL_SIZES[1] as f64)) }
+        if k > 1.5 { tile = vec3(#(LOCAL_PROBE_LEVEL_ORIGINS[2][0] as f64), #(LOCAL_PROBE_LEVEL_ORIGINS[2][1] as f64), #(LOCAL_PROBE_LEVEL_SIZES[2] as f64)) }
+        if k > 2.5 { tile = vec3(#(LOCAL_PROBE_LEVEL_ORIGINS[3][0] as f64), #(LOCAL_PROBE_LEVEL_ORIGINS[3][1] as f64), #(LOCAL_PROBE_LEVEL_SIZES[3] as f64)) }
+        let p = slot + tile.xy + vec2(1.0, 1.0) + uv * tile.z - vec2(0.5, 0.5)
+        let b = floor(p)
+        let f = p - b
+        let top = mix(self.mat_local_probe_texel(b.x, b.y), self.mat_local_probe_texel(b.x + 1.0, b.y), f.x)
+        let bottom = mix(self.mat_local_probe_texel(b.x, b.y + 1.0), self.mat_local_probe_texel(b.x + 1.0, b.y + 1.0), f.x)
+        return mix(top, bottom, f.y).xyz
+    }
+    // Probe p's prefiltered radiance along world dir at this roughness, the
+    // octahedral uv as the GI probes' gi_oct. No rotation: probes are
+    // captured in world space.
+    mod.draw.mat_local_probe_sample = fn(p: float, dir: vec3, rough: float) -> vec3 {
+        let meta = self.mat_local_probe_texel(#(LOCAL_PROBE_META_TEXEL as f64), 0.0)
+        let size = self.detail_map.size()
+        let per_band = floor(size.x / meta.z)
+        let band = floor((p + 0.5) / per_band)
+        let slot = vec2((p - band * per_band) * meta.z, meta.y + band * meta.w)
+        var o = dir.xy / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 0.00001)
+        if dir.z < 0.0 { o = (vec2(1.0, 1.0) - abs(o.yx)) * (step(vec2(0.0, 0.0), o) * 2.0 - vec2(1.0, 1.0)) }
+        let uv = o * 0.5 + vec2(0.5, 0.5)
+        let lf = clamp(rough, 0.0, 1.0) * #((LOCAL_PROBE_LEVELS - 1) as f64)
+        let k0 = floor(lf)
+        let k1 = min(k0 + 1.0, #((LOCAL_PROBE_LEVELS - 1) as f64))
+        return mix(self.mat_local_probe_level(slot, uv, k0), self.mat_local_probe_level(slot, uv, k1), lf - k0)
+    }
+    // The local probes' share of the reflection at wp along r, as (rgb, w):
+    // each of up to four probes ibl_active_probes names (-1 none) whose box
+    // holds wp adds its box-projected sample x its weight x its gain. Summed
+    // weights above 1 normalize to 1; below, the caller fills 1 - w from the
+    // map. Without local probes it returns at once. ibl.rs
+    // `local_probe_lookup` mirrors it.
+    mod.draw.mat_local_probe_lookup = fn(wp: vec3, r: vec3, rough: float) -> vec4 {
+        let meta = self.mat_local_probe_texel(#(LOCAL_PROBE_META_TEXEL as f64), 0.0)
+        let size = self.detail_map.size()
+        if meta.x < 0.5 || size.x < #(LOCAL_PROBE_SLOT_W as f64) { return vec4(0.0, 0.0, 0.0, 0.0) }
+        let active = self.ibl_active_probes
+        var sum = vec3(0.0, 0.0, 0.0)
+        var sum_w = 0.0
+        for i in 0..4 {
+            let q = float(i)
+            var pick = active.x
+            if q > 0.5 { pick = active.y }
+            if q > 1.5 { pick = active.z }
+            if q > 2.5 { pick = active.w }
+            if pick > -0.5 && pick < meta.x - 0.5 {
+                let p = floor(pick + 0.5)
+                let t = #(LOCAL_PROBE_RECORD_TEXEL as f64) + 3.0 * p
+                let at = self.mat_local_probe_texel(t, 0.0)
+                let lo = self.mat_local_probe_texel(t + 1.0, 0.0)
+                let hi = self.mat_local_probe_texel(t + 2.0, 0.0)
+                let e = min(wp - lo.xyz, hi.xyz - wp)
+                let w = smoothstep(0.0, max(at.w, 0.001), min(min(e.x, e.y), e.z))
+                if w > 0.001 {
+                    // Lagarde's box projection: from the probe toward where
+                    // the ray leaves its box.
+                    let inv = vec3(1.0, 1.0, 1.0) / (r + (step(vec3(0.0, 0.0, 0.0), r) * 2.0 - vec3(1.0, 1.0, 1.0)) * 0.00001)
+                    let tm = max((lo.xyz - wp) * inv, (hi.xyz - wp) * inv)
+                    let d = normalize(wp + r * max(min(min(tm.x, tm.y), tm.z), 0.01) - at.xyz)
+                    sum = sum + self.mat_local_probe_sample(p, d, rough) * (w * hi.w)
+                    sum_w = sum_w + w
+                }
+            }
+        }
+        if sum_w > 1.0 { return vec4(sum / sum_w, 1.0) }
+        return vec4(sum, sum_w)
+    }
+
     // ---- the two lookups as a lane takes them -------------------------
     // The functions above return the map at its own scale x Ibl.intensity,
     // the same in every lane (the dome and a preview read them as they
@@ -148,6 +239,13 @@ script_mod! {
         let d = (1.0 - q) * (1.0 - vis) * step(0.5, self.key_spec.y)
         let kk = mix(e.xyz / lum, self.key_tint.xyz, self.key_tint.w)
         return max(e.xyz - (d * lum) * kk, vec3(0.0, 0.0, 0.0)) * self.ibl_ctl.y
+    }
+    // The lane's reflection at a surface point (`sky_env_lit_at`): the local
+    // probes holding wp, under the lane's scale, and the map beside a
+    // shadowed key lobe for the weight they leave.
+    mod.draw.mat_ibl_lane_sky_env_local = fn(wp: vec3, r: vec3, rough: float, vis: float) -> vec3 {
+        let local = self.mat_local_probe_lookup(wp, r, rough)
+        return local.xyz * self.ibl_ctl.y + self.mat_ibl_lane_sky_env_lit(r, rough, vis) * (1.0 - local.w)
     }
     mod.draw.mat_ibl_lane_ambient = fn(n: vec3, a: vec3) -> vec3 {
         if self.ibl_ctl.z > 0.5 { return self.mat_ibl_ambient(n, a) * self.ibl_ctl.y }
@@ -213,14 +311,69 @@ pub fn overrides(vm: &mut ScriptVm, builtin: Builtin) -> Vec<(LiveId, ScriptObje
             (id!(mat_ibl_lookup), f(script_eval!(vm, { mod.draw.mat_ibl_lookup }))),
             (id!(mat_ibl_sky_env), f(script_eval!(vm, { mod.draw.mat_ibl_sky_env }))),
             (id!(mat_ibl_ambient), f(script_eval!(vm, { mod.draw.mat_ibl_ambient }))),
+            (id!(mat_local_probe_texel), f(script_eval!(vm, { mod.draw.mat_local_probe_texel }))),
+            (id!(mat_local_probe_level), f(script_eval!(vm, { mod.draw.mat_local_probe_level }))),
+            (id!(mat_local_probe_sample), f(script_eval!(vm, { mod.draw.mat_local_probe_sample }))),
+            (id!(mat_local_probe_lookup), f(script_eval!(vm, { mod.draw.mat_local_probe_lookup }))),
+            (id!(mat_ibl_lane_sky_env_lit), f(script_eval!(vm, { mod.draw.mat_ibl_lane_sky_env_lit }))),
+            (id!(mat_ibl_lane_sky_env_local), f(script_eval!(vm, { mod.draw.mat_ibl_lane_sky_env_local }))),
             // The lane's reflection and fill: the two lookups under ibl_ctl.
             (id!(sky_env), f(script_eval!(vm, { mod.draw.mat_ibl_lane_sky_env }))),
-            // ... and the reflection beside a shadowed key lobe.
+            // ... the reflection beside a shadowed key lobe ...
             (id!(sky_env_lit), f(script_eval!(vm, { mod.draw.mat_ibl_lane_sky_env_lit }))),
+            // ... and at a surface point, through the local probes holding it.
+            (id!(sky_env_lit_at), f(script_eval!(vm, { mod.draw.mat_ibl_lane_sky_env_local }))),
             (id!(mat_ambient), f(script_eval!(vm, { mod.draw.mat_ibl_lane_ambient }))),
             // No analytic treeline over the map's reflection in the clear coat.
             (id!(coat_treeline), f(script_eval!(vm, { mod.draw.mat_ibl_coat_treeline }))),
         ],
     };
     pairs.into_iter().filter_map(|(id, o)| o.filter(|o| vm.is_fn(*o)).map(|o| (id, o))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_draw::makepad_platform::makepad_script::{
+        shader_backend::ShaderBackend, shader_compile::{compile_shader, ShaderCompileOptions},
+    };
+
+    /// The IBL overrides lower on every backend for a lane that reflects
+    /// through `sky_env_lit_at`, the local probes' reads included.
+    #[test]
+    fn the_ibl_overrides_lower_on_every_backend() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw } });
+            vm.heap_mut().new_module(id!(widgets));
+            let base = script_eval!(vm, {
+                use mod.prelude.widgets_internal.*
+                mod.draw.DrawQuad{
+                    detail_map: texture_2d(float)
+                    ibl_ctl: uniform(vec4(1.0, 1.0, 1.0, 0.0))
+                    key_spec: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+                    key_tint: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+                    ibl_active_probes: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
+                    sky_env_lit_at: fn(wp: vec3, r: vec3, rough: float, vis: float) -> vec3 {
+                        return vec3(0.0, 0.0, 0.0)
+                    }
+                    pixel: fn() {
+                        let r = normalize(vec3(self.pos.x - 0.5, 0.3, -1.0))
+                        return vec4(self.sky_env_lit_at(vec3(self.pos * 4.0, 1.0), r, self.pos.y, 1.0), 1.0)
+                    }
+                }
+            }).as_object().expect("the test lane");
+            let program = vm.heap_mut().new_with_proto_no_vec(base.into());
+            for (id, f) in overrides(vm, Builtin::Ibl) {
+                assert!(vm.set_value(program, id, f).is_nil(), "install {id}");
+            }
+            for (backend, vulkan) in [(ShaderBackend::Metal, false), (ShaderBackend::Hlsl, false), (ShaderBackend::Glsl, false), (ShaderBackend::Wgsl, true)] {
+                let compiled = compile_shader(vm, program, &ShaderCompileOptions::new(backend, false, vulkan, backend == ShaderBackend::Glsl, false));
+                let view = compiled.view();
+                assert!(!view.has_errors, "{backend:?}: {}", view.error_report);
+            }
+        });
+    }
 }

@@ -6,6 +6,7 @@
 mod codec;
 mod context;
 mod geometry;
+pub mod fracture;
 mod mesh;
 mod modifiers;
 mod topology;

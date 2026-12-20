@@ -65,6 +65,8 @@ pub struct SkinnedDraw {
     pub morph_clip: Option<SkinnedDrawData<str>>,
     pub morph_time:f32,
     pub morph_looping:bool,
+    /// Host-resolved crossfades shared by every draw of this pose.
+    pub morph_pose: Option<Arc<[f32; 32]>>,
     /// 0 = idle stance, 1 = full walk; mixes the idle row toward the
     /// phase rows exactly the way the pose blend does.
     pub gait_blend: f32,
@@ -89,13 +91,14 @@ impl SkinnedDraw {
             palette: SkinnedDrawData::Owned(Vec::new()),
             bounds: None,
             gait_phase: 0.0,
-            morph_clip:None,morph_time:0.0,morph_looping:true,
+            morph_clip:None,morph_time:0.0,morph_looping:true,morph_pose:None,
             gait_blend: 0.0,
             sdf_sidecar: None,
         }
     }
 
     pub fn with_morph_time(mut self, clip: Option<String>, time: f32, looping: bool) -> Self {
+        self.morph_pose = None;
         self.morph_clip = clip.map(SkinnedDrawData::Owned);
         self.morph_time = time;
         self.morph_looping = looping;
@@ -128,10 +131,23 @@ impl SkinnedDraw {
         mut self, palette: Arc<[Mat4f]>, clip: Arc<str>, time: f32, looping: bool,
     ) -> Self {
         self.palette = SkinnedDrawData::Shared(palette);
+        self.morph_pose = None;
         self.morph_clip = Some(SkinnedDrawData::Shared(clip));
         self.morph_time = time;
         self.morph_looping = looping;
         self
+    }
+
+    /// Submit both halves of a sampled pose without resampling in each pass.
+    pub fn with_sampled_pose(mut self, palette: Arc<[Mat4f]>, morph: Option<Arc<[f32; 32]>>) -> Self {
+        self.palette = SkinnedDrawData::Shared(palette);
+        self.morph_pose = morph;
+        self
+    }
+
+    pub(super) fn morph_weights(&self, source: &crate::asset_morph::AssetMorph) -> [f32; 32] {
+        self.morph_pose.as_deref().copied().unwrap_or_else(||
+            source.sample_playback(self.morph_clip.as_deref(), self.morph_time, self.morph_looping))
     }
 
     pub fn with_bounds(mut self, bounds: Option<(Vec3f, Vec3f)>) -> Self {
@@ -204,10 +220,10 @@ pub(super) struct SdfMeta {
 /// a shadow is cast by the head and blurs wider than the feet's contact).
 /// The paint lane's map slot: a terrain tile's weight map, or a worn road
 /// part's band map (material_surface.rs `SplatBand`). It is the PBR lane's
-/// occlusion slot, which the paint lane never reads as occlusion
-/// (occlusion_strength stays 0); shaders/splat.rs reads it only through
-/// the weight lookup and `splat_band_texel`.
-const SPLAT_MAP_SLOT: LiveId = live_id!(occlusion_map);
+/// cookie atlas slot, which the paint lane never reads as cookies (it keeps
+/// the no-cookie hooks); shaders/splat.rs reads it only through the weight
+/// lookup and `splat_band_texel`.
+const SPLAT_MAP_SLOT: LiveId = live_id!(cookie_atlas);
 
 pub(super) const SDF_SOFT_BASE: f32 = 0.05;
 pub(super) const SDF_SOFT_HARDEN: f32 = 0.10;
@@ -388,6 +404,43 @@ pub(super) fn sdf_quad_ground(anchor: Vec3f, receiver: &Receiver, gx: f32, gz: f
     y
 }
 
+/// A layer's glass, sheet and coat terms as the PBR shader's three uniforms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MaterialOptics {
+    /// transmission, ior, thickness (mesh units), coat roughness.
+    pub(super) optics: [f32; 4],
+    /// attenuation colour, 1 / attenuation distance (0: none).
+    pub(super) retention: [f32; 4],
+    /// sheet transmission colour, sheet share.
+    pub(super) sheet: [f32; 4],
+    /// The weather's grip: porosity, wear (`weather_mat`, shaders/weathering.rs).
+    pub(super) weathering: [f32; 4],
+}
+
+impl Default for MaterialOptics {
+    fn default() -> Self {
+        Self { optics: [0.0, 1.5, 0.0, 0.03], retention: [1.0, 1.0, 1.0, 0.0], sheet: [1.0, 1.0, 1.0, 0.0], weathering: [-1.0, -1.0, 0.0, 0.0] }
+    }
+}
+
+impl MaterialOptics {
+    /// Light passes through the surface (glass, water in a vessel).
+    pub(super) fn transmits(&self) -> bool {
+        self.optics[0] > 0.0
+    }
+
+    pub(super) fn of(pbr: &crate::model::PbrMaterial) -> Self {
+        let d = pbr.attenuation_distance;
+        let (a, s) = (pbr.attenuation_color, pbr.subsurface_color);
+        Self {
+            optics: [pbr.transmission, pbr.ior, pbr.thickness, pbr.clearcoat_roughness],
+            retention: [a.x, a.y, a.z, if d.is_finite() && d > 0.0 { 1.0 / d } else { 0.0 }],
+            sheet: [s.x, s.y, s.z, pbr.subsurface],
+            weathering: pbr.weathering,
+        }
+    }
+}
+
 /// One draw layer's metallic-roughness material, resident.
 ///
 /// Neutral (`metallic 0, roughness 1, orm_on false`) is exactly the shading
@@ -412,6 +465,7 @@ pub(super) struct LayerMaterial {
     /// The layer's base texture can fail the alpha test, so the layer
     /// needs the shader that can discard (opaque.rs).
     pub(super) cutout: bool,
+    pub(super) optics: MaterialOptics,
 }
 
 /// Which shader a model pass drives.
@@ -569,6 +623,10 @@ impl ModelDraw<'_> {
                     _ => {}
                 }
             }
+            vars.set_uniform(cx, live_id!(optics), &m.optics.optics);
+            vars.set_uniform(cx, live_id!(retention), &m.optics.retention);
+            vars.set_uniform(cx, live_id!(sheet), &m.optics.sheet);
+            vars.set_uniform(cx, live_id!(weather_mat), &m.optics.weathering);
             vars.set_uniform(cx, live_id!(metallic), &[m.metallic]);
             vars.set_uniform(cx, live_id!(roughness), &[m.roughness]);
             vars.set_uniform(cx, live_id!(orm_on), &[if m.orm_on { 1.0 } else { 0.0 }]);
@@ -586,8 +644,18 @@ impl ModelDraw<'_> {
             // occlusion (shaders/foliage.rs); the other lanes have no `crown`.
             vars.set_uniform(cx, live_id!(crown), &[crown]);
             if let Some(id)=d.skinned.draw_vars.draw_shader_id {
-                for (name,texture) in [(live_id!(normal_map),m.surface.as_ref().map(|s|&s.normal)),(live_id!(occlusion_map),m.surface.as_ref().map(|s|&s.occlusion)),(live_id!(emissive_map),m.surface.as_ref().map(|s|&s.emissive))] {
+                for (name,texture) in [(live_id!(normal_map),m.surface.as_ref().map(|s|&s.normal)),(live_id!(emissive_map),m.surface.as_ref().map(|s|&s.emissive))] {
                     if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==name).filter(|slot|*slot<d.skinned.draw_vars.texture_slots.len()){d.skinned.draw_vars.set_texture(slot,texture.unwrap_or(&m.orm));}
+                }
+                // The occlusion rides the ORM's red, so this slot holds the
+                // frame's cookie atlas (clustered.rs binds it with the lane),
+                // or a stand-in's depth atlas (shaders/impostor.rs); the ORM
+                // only stands in while no atlas is bound yet.
+                if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==live_id!(cookie_atlas)).filter(|slot|*slot<d.skinned.draw_vars.texture_slots.len()){
+                    match m.surface.as_ref().filter(|s|s.definition.impostor>0.0) {
+                        Some(s)=>d.skinned.draw_vars.set_texture(slot,&s.occlusion),
+                        None=>if d.skinned.draw_vars.texture_slots[slot].is_none(){d.skinned.draw_vars.set_texture(slot,&m.orm);}
+                    }
                 }
             }
 
@@ -605,7 +673,7 @@ impl ModelDraw<'_> {
         // instances a layer emits, and that stays on the instance stream.
         self.base().draw_vars.set_uniform(cx, live_id!(fur), &[fur.x, fur.y, fur.z, fur.w]);
         // A terrain tile's paint: the layer arrays, the weight map (on the
-        // occlusion slot: the lane reads no occlusion) and the per-layer
+        // cookie atlas slot: the lane reads no cookie) and the per-layer
         // terms. Slot 0 (the albedo array) is bound per draw by the lane.
         if let (ModelDraw::Splat(d), Some(p)) = (&mut *self, m.surface.as_ref().and_then(|s| s.splat.as_ref())) {
             let vars = &mut d.pbr.skinned.draw_vars;

@@ -87,7 +87,7 @@ fn build_draw<T: ScriptNew>(
     vars(&mut draw).draw_shader_id = None;
     vars(&mut draw).geometry_id = None;
     draw.script_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
-    if !vars(&mut draw).can_instance() {
+    if vars(&mut draw).shader_id_in(vm).is_none() {
         let detail = makepad_draw::makepad_platform::shader_error::take();
         diagnose(vm, obj, &HookSet::new())?;
         return Err(MaterialError::new(detail.unwrap_or_else(|| "sky shader did not build".into())));

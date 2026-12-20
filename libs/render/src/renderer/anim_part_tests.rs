@@ -30,7 +30,7 @@ fn closing_travels_the_clip_in_the_blend_time() {
     let part = door();
     let mut states = ModelStates::default();
     let key = ModelTarget::Model("map".into());
-    assert!(states.set(key.clone(), &part, "closed", 1.0));
+    assert!(states.set(StateTarget::resolve(&key, "map"), &part, "closed", 1.0));
 
     // Half the blend, half the travel — linear in time, by contract.
     states.tick(0.5);
@@ -54,13 +54,13 @@ fn a_command_mid_move_reverses_from_where_the_part_is() {
     let part = door();
     let mut states = ModelStates::default();
     let key = ModelTarget::Model("map".into());
-    states.set(key.clone(), &part, "closed", 1.0);
+    states.set(StateTarget::resolve(&key, "map"), &part, "closed", 1.0);
     states.tick(0.5);
     let (_, half, _) = states.clock(&key, "map", &part);
 
     // Re-aimed at open from exactly half way: no jump, and the reversal
     // takes its own blend rather than resuming the old one.
-    states.set(key.clone(), &part, "open", 1.0);
+    states.set(StateTarget::resolve(&key, "map"), &part, "open", 1.0);
     let (state, time, target) = states.clock(&key, "map", &part);
     assert_eq!(state, 1);
     assert!((time - half).abs() < 1.0e-6, "the door jumped: {time} vs {half}");
@@ -89,7 +89,7 @@ fn localgen_manifest_clip_loops_until_a_game_command_overrides_it() {
     let (_, wrapped, _) = states.clock(&key, "prop", &part);
     assert!((wrapped - 0.25).abs() < 1.0e-6);
 
-    assert!(states.set(key.clone(), &part, "closed", 0.0));
+    assert!(states.set(StateTarget::resolve(&key, "prop"), &part, "closed", 0.0));
     states.tick(0.25);
     let (_, overridden, _) = states.clock(&key, "prop", &part);
     assert!(overridden.abs() < 1.0e-6);
@@ -100,11 +100,11 @@ fn a_zero_blend_snaps_and_an_unknown_state_changes_nothing() {
     let part = door();
     let mut states = ModelStates::default();
     let key = ModelTarget::Model("map".into());
-    assert!(states.set(key.clone(), &part, "closed", 0.0));
+    assert!(states.set(StateTarget::resolve(&key, "map"), &part, "closed", 0.0));
     let (_, time, _) = states.clock(&key, "map", &part);
     assert!(time.abs() < 1.0e-6, "zero blend is instant");
 
-    assert!(!states.set(key.clone(), &part, "ajar", 1.0), "no such state");
+    assert!(!states.set(StateTarget::resolve(&key, "map"), &part, "ajar", 1.0), "no such state");
     let (state, time, _) = states.clock(&key, "map", &part);
     assert_eq!(state, 0);
     assert!(time.abs() < 1.0e-6);
@@ -159,8 +159,8 @@ fn a_slot_command_wins_over_a_model_command() {
         ..Default::default()
     }.into());
     let mut states = ModelStates::default();
-    states.set(ModelTarget::Model("map".into()), part, "closed", 0.0);
-    states.set(ModelTarget::Instance(2), part, "open", 0.0);
+    states.set(StateTarget::Model(LiveId::from_str("map")), part, "closed", 0.0);
+    states.set(StateTarget::Instance(2, LiveId::from_str("map")), part, "open", 0.0);
 
     // Slot 2 asked for open; every other copy follows the model command.
     let (state, _, _) = states.clock(&ModelTarget::Instance(2), "map", part);
@@ -168,7 +168,7 @@ fn a_slot_command_wins_over_a_model_command() {
     let (state, _, _) = states.clock(&ModelTarget::Instance(3), "map", part);
     assert_eq!(state, 0, "an unaddressed slot follows the model command");
 
-    states.set(ModelTarget::Instance(2), part, "closed", 1.0);
+    states.set(StateTarget::Instance(2, LiveId::from_str("map")), part, "closed", 1.0);
     states.tick(0.5);
     let mut frame = Mat4f::rotation(vec3f(0.0, 0.0, 0.5));
     frame.v[12] = 7.0;
@@ -217,6 +217,11 @@ fn a_slot_command_wins_over_a_model_command() {
     // Place the same doors as ordinary static layers before their program arrives.
     let mut fixed = uploaded.clone();
     fixed.extra_draws.extend(fixed.anim_parts.pop().unwrap().draws);
+    // A blended layer casts no solid shadow.
+    renderer.install_uploaded_static("map", fixed.clone());
+    renderer.set_models(rooms.clone());
+    assert!(renderer.csm_static_casters.iter().all(|m| m.geometry != door_geometry));
+    std::sync::Arc::make_mut(&mut fixed.extra_draws.last_mut().unwrap().4.surface.as_mut().unwrap().definition).alpha_mode = 0;
     let pad = Vec3f::all(program.bounds_pad);
     let padded = crate::lightmap::world_bounds(&rooms[2].transform, (fixed.min - pad, fixed.max + pad));
     renderer.install_uploaded_static("map", fixed.clone());
@@ -311,7 +316,7 @@ fn a_slot_command_wins_over_a_model_command() {
             // Another draw can use this program before the blended door replays.
             let program = renderer.custom_draws.get_mut("door_glass").unwrap();
             program.draw.set_params(&cx3d, Vec4f::default());
-            renderer.draw_blended_models(&mut cx3d, &mut diffuse, eye, 1.0, fog, &sun, None, &mut stats);
+            renderer.draw_deferred_models(super::draw_models::LayerPhase::Blended, &mut cx3d, &mut diffuse, eye, 1.0, fog, &sun, None, &mut stats);
             list.end(&mut draw);
             draw.end_pass(&pass);
             stock_items
@@ -373,8 +378,8 @@ fn a_slot_command_wins_over_a_model_command() {
 fn a_changed_placed_scene_drops_slot_commands_but_keeps_model_ones() {
     let part = door();
     let mut renderer = Renderer::default();
-    renderer.model_anim_state.set(ModelTarget::Model("map".into()), &part, "closed", 0.0);
-    renderer.model_anim_state.set(ModelTarget::Instance(0), &part, "closed", 0.0);
+    renderer.model_anim_state.set(StateTarget::Model(LiveId::from_str("map")), &part, "closed", 0.0);
+    renderer.model_anim_state.set(StateTarget::Instance(0, LiveId::from_str("map")), &part, "closed", 0.0);
 
     let mut transform = Mat4f::identity();
     transform.v[12] = 7.0;

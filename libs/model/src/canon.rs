@@ -121,7 +121,7 @@ fn attachment(value: &crate::Attachment) { match value { crate::Attachment::Root
 impl CanonicalZeros for crate::SceneState {
     fn canonicalize_zeros(&mut self) {
         use crate::*;
-        let Self { nodes, emitters, sockets, lods, colliders, modifiers, wheels, paint: _ } = self;
+        let Self { nodes, emitters, sockets, lods, colliders, modifiers, wheels, paint: _, humanoid_source: _ } = self;
         for SceneNode { parent: _, linked_to: _, transform } in nodes.values_mut() { zeros!(transform); }
         for LightEmitter { name: _, attachment: at, transform, kind, color, intensity, range } in emitters.values_mut() {
             attachment(at);
@@ -194,13 +194,15 @@ impl CanonicalZeros for crate::SurfaceState {
         use crate::*;
         let Self { materials, vertex_colors } = self;
         zeros!(vertex_colors);
-        for SurfaceMaterial { fur, shading, base_color, metallic, roughness, normal_scale, occlusion_strength, emissive,
+        for SurfaceMaterial { fur, shading, optics, base_color, metallic, roughness, normal_scale, occlusion_strength, emissive,
             emissive_strength, alpha: _, alpha_cutoff, double_sided: _, channels } in materials.values_mut() {
             if let Some(GlbFurMaterial { length, density, scale, seed: _ }) = fur { zeros!(length, density, scale); }
             if let Some(GlbShading { wind, clearcoat, flake, impostor, rim, crown, plate, msdf, msdf_fill, msdf_border,
                 msdf_border_width, msdf_range, msdf_plate_cells, lamp: _ }) = shading {
                 zeros!(wind, clearcoat, flake, impostor, rim, crown, plate, msdf, msdf_fill, msdf_border, msdf_border_width, msdf_range, msdf_plate_cells);
             }
+            let GlbOptics { transmission, ior, thickness, attenuation_color, attenuation_distance, subsurface, subsurface_color, clearcoat_roughness } = optics;
+            zeros!(transmission, ior, thickness, attenuation_color, attenuation_distance, subsurface, subsurface_color, clearcoat_roughness);
             zeros!(base_color, metallic, roughness, normal_scale, occlusion_strength, emissive, emissive_strength, alpha_cutoff);
             for SurfaceLayer { id: _, image: _, mask: _, opacity, blend: _, visible: _, pattern, derived, mips: _ } in channels.values_mut().flatten() {
                 zeros!(opacity);

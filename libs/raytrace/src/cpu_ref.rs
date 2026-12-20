@@ -13,11 +13,12 @@ use crate::bsdf::{
 use crate::bvh::{ray_error, Hit, ShadowBlock};
 use crate::env_map::{EnvironmentFrame, EnvironmentLight};
 use crate::lights::{eval_distant_lights, intersect_area_lights, sample_light};
-use crate::pack::{emission_pdf, PackedScene, ENV_DIR_BINS, ENV_PHI_BINS, ENV_THETA_BINS, MATERIAL_FLOATS, MAX_SHADOW_GLASS_HITS};
-use crate::rng::{bounce_pairs, hash2, pixel_seed, sobol_2d, u32_to_unit};
-use crate::scene::{thin_glass_haze, Camera, Material, SceneInput};
+use crate::pack::{emission_pdf, PackedScene, ENV_DIR_BINS, ENV_PHI_BINS, ENV_THETA_BINS, MAX_SHADOW_GLASS_HITS, MEDIUM_NEE_GAIN};
+use crate::rng::{bounce_pairs, hash2, medium_pairs, pixel_seed, sobol_2d, split_pair, u32_to_unit};
+use crate::scene::{thin_glass_haze, Camera, Material, SceneInput, VolumeMedium};
 use crate::sky::SkyUniforms;
 use makepad_draw::*;
+use makepad_draw::shader::ggx::ggx_split_sum;
 
 /// CPU-only transport counters. They do not participate in sampling, so the
 /// reference estimator stays a line-for-line twin of the GPU shader.
@@ -145,6 +146,35 @@ fn to_world(n: Vec3f, l: Vec3f) -> Vec3f {
     t * l.x + bt * l.y + n * l.z
 }
 
+fn ggx_d(nh: f32, a2: f32) -> f32 {
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    a2 / (std::f32::consts::PI * d * d)
+}
+
+fn leaf_front_eval(n: Vec3f, v: Vec3f, l: Vec3f, kd: Vec3f, f0: Vec3f, alpha: f32) -> Vec3f {
+    let h = unit(v + l);
+    let nl = n.dot(l).max(0.0001);
+    let nv = n.dot(v).max(0.0001);
+    let nh = n.dot(h).max(0.0);
+    let vh = v.dot(h).max(0.0);
+    let a2 = alpha * alpha;
+    let one = vec3f(1.0, 1.0, 1.0);
+    let fr = f0 + (one - f0) * (1.0 - vh).clamp(0.0, 1.0).powi(5);
+    let gv = nl * (nv * nv * (1.0 - a2) + a2).sqrt();
+    let gl = nv * (nl * nl * (1.0 - a2) + a2).sqrt();
+    let vis = 0.5 / (gv + gl).max(1.0e-6);
+    let ms = one + f0 * (1.0 / ggx_split_sum(nv, alpha.sqrt())[0] - 1.0);
+    kd * (one - fr) * std::f32::consts::FRAC_1_PI + fr * (ggx_d(nh, a2) * vis) * ms
+}
+
+fn spec_prob(f0: Vec3f, kd: Vec3f, nv: f32) -> f32 {
+    let one = vec3f(1.0, 1.0, 1.0);
+    let fr = f0 + (one - f0) * (1.0 - nv).clamp(0.0, 1.0).powi(5);
+    let lf = fr.x.max(fr.y).max(fr.z);
+    let lk = kd.x.max(kd.y).max(kd.z);
+    (lf / (lf + lk + 0.0001)).clamp(0.05, 0.95)
+}
+
 fn fresnel_dielectric(cosi: f32, ior: f32) -> f32 {
     let cosi = cosi.clamp(0.0, 1.0);
     let sint2 = (1.0 - cosi * cosi) / (ior * ior);
@@ -176,6 +206,38 @@ fn solid_interface(rd: Vec3f, ng: Vec3f, ior: f32, sample: f32) -> (Vec3f, bool)
     }
     let cost = (1.0 - eta * eta * (1.0 - cosi * cosi)).max(0.0).sqrt();
     (unit(rd * eta + n * (eta * cosi - cost)), false)
+}
+
+/// GGX microfacet boundary with shading normal `n`: (direction, reflected, masking weight), or
+/// `None` where the sampled microfacet leaves no legal direction. `eta` is incident IOR over
+/// transmitted IOR.
+fn rough_interface(rd: Vec3f, n: Vec3f, ng: Vec3f, eta: f32, rough: f32, lobe: f32, r: (f32, f32)) -> Option<(Vec3f, bool, f32)> {
+    let v = -rd;
+    let a2 = (rough * rough) * (rough * rough);
+    let k = ((1.0 - r.0) + a2 * r.0).sqrt();
+    let ct = (1.0 - r.0).sqrt() / k;
+    let st = rough * rough * r.0.sqrt() / k;
+    let phi = std::f32::consts::TAU * r.1;
+    let m = to_world(n, vec3f(st * phi.cos(), st * phi.sin(), ct));
+    if v.dot(m) <= 0.0 {
+        return None;
+    }
+    let c = v.dot(m).clamp(0.0, 1.0);
+    let reflected = lobe < solid_fresnel(c, eta);
+    let ld = if reflected {
+        m * (2.0 * c) - v
+    } else {
+        let cost = (1.0 - eta * eta * (1.0 - c * c)).max(0.0).sqrt();
+        unit(rd * eta + m * (eta * c - cost))
+    };
+    let side = if reflected { 1.0 } else { -1.0 };
+    if !(n.dot(ld) * side > 0.0 && ng.dot(ld) * side > 0.0 && m.dot(ld) * side > 0.0) {
+        return None;
+    }
+    let g1 = |x: f32| 2.0 * x / (x + (a2 + (1.0 - a2) * x * x).sqrt());
+    let (nv, nl) = (n.dot(v).abs(), n.dot(ld).abs());
+    let denominator = nv * n.dot(m);
+    (denominator > 0.0).then(|| (ld, reflected, g1(nv) * g1(nl) * c / denominator))
 }
 
 fn medium_transmittance(absorption: [f32; 3], distance: f32) -> Vec3f {
@@ -218,6 +280,98 @@ fn shading_normal_correction(ng: Vec3f, ns: Vec3f, v: Vec3f, l: Vec3f) -> f32 {
     ((v.dot(ns) * l.dot(ng)) / (v.dot(ng) * l.dot(ns)).max(1.0e-6)).abs().min(4.0)
 }
 
+/// Power heuristic of `a` against `b`, scaled so large densities cannot overflow.
+fn mis(a: f32, b: f32) -> f32 {
+    let scale = a.max(b);
+    if !(scale > 0.0) {
+        return 0.0;
+    }
+    let (a, b) = (a / scale, b / scale);
+    a * a / (a * a + b * b)
+}
+
+/// A thin sheet that sends `through` of its diffuse energy to the far side (shader `leaf_eval`).
+struct LeafSheet {
+    n: Vec3f,
+    ng: Vec3f,
+    v: Vec3f,
+    kd: Vec3f,
+    kt: Vec3f,
+    f0: Vec3f,
+    alpha: f32,
+    through: f32,
+    ps: f32,
+}
+
+impl LeafSheet {
+    /// (BSDF value, shading-corrected cosine, sampling density) toward `l`.
+    fn eval(&self, l: Vec3f) -> Option<(Vec3f, f32, f32)> {
+        let (n, ng, v) = (self.n, self.ng, self.v);
+        let (nl, gl) = (n.dot(l), ng.dot(l));
+        let corr = ((v.dot(n) * gl).abs() / (v.dot(ng) * nl).abs().max(1.0e-6)).min(4.0);
+        let pi = std::f32::consts::FRAC_1_PI;
+        if nl > 0.0 && gl > 0.0 {
+            let h = unit(v + l);
+            let spec = ggx_d(n.dot(h).max(0.0), self.alpha * self.alpha) * n.dot(h).max(0.0) / (4.0 * v.dot(h).max(0.0001));
+            let f = leaf_front_eval(n, v, l, self.kd * (1.0 - self.through), self.f0, self.alpha);
+            let pb = self.ps * spec + (1.0 - self.ps) * (1.0 - self.through) * nl * pi;
+            return (pb > 0.0).then_some((f, nl * corr, pb));
+        }
+        if nl < 0.0 && gl < 0.0 {
+            let mirrored = l - n * (2.0 * nl);
+            let vh = v.dot(unit(v + mirrored));
+            let one = vec3f(1.0, 1.0, 1.0);
+            let fr = self.f0 + (one - self.f0) * (1.0 - vh).clamp(0.0, 1.0).powi(5);
+            let f = (one - fr) * self.kt * (self.through * pi);
+            let pb = (1.0 - self.ps) * self.through * -nl * pi;
+            return (pb > 0.0).then_some((f, -nl * corr, pb));
+        }
+        None
+    }
+
+    /// A direction and whether it was drawn for the far side.
+    fn sample(&self, lobe: f32, r: (f32, f32)) -> (Vec3f, bool, bool) {
+        let phi = std::f32::consts::TAU * r.1;
+        if lobe < self.ps {
+            let a2 = self.alpha * self.alpha;
+            let ct = ((1.0 - r.0) / (1.0 + (a2 - 1.0) * r.0)).sqrt();
+            let st = (1.0 - ct * ct).max(0.0).sqrt();
+            let h = to_world(self.n, vec3f(st * phi.cos(), st * phi.sin(), ct));
+            return (h * (2.0 * self.v.dot(h)) - self.v, false, false);
+        }
+        let back = !(lobe < self.ps + (1.0 - self.ps) * (1.0 - self.through));
+        let rr = r.0.sqrt();
+        let around = if back { -self.n } else { self.n };
+        let l = to_world(around, vec3f(rr * phi.cos(), rr * phi.sin(), (1.0 - r.0).max(0.0).sqrt()));
+        (l, back, true)
+    }
+}
+
+/// The part of the segment `o + t d`, `0 <= t <= far`, inside the medium's box.
+fn medium_slab(volume: &VolumeMedium, o: Vec3f, d: Vec3f, far: f32) -> Option<(f32, f32)> {
+    let (lo, hi) = volume.bounds?;
+    let (mut a, mut b) = (0.0f32, far);
+    for (o, d, lo, hi) in [(o.x, d.x, lo.x, hi.x), (o.y, d.y, lo.y, hi.y), (o.z, d.z, lo.z, hi.z)] {
+        if d == 0.0 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let (t0, t1) = ((lo - o) / d, (hi - o) / d);
+            a = a.max(t0.min(t1));
+            b = b.min(t0.max(t1));
+        }
+    }
+    (b > a).then_some((a, b))
+}
+
+/// Henyey-Greenstein phase function; `mu` is the cosine between the ray and the light.
+fn henyey_greenstein(mu: f32, g: f32) -> f32 {
+    let mu = mu.clamp(-1.0, 1.0);
+    let d = if g >= 0.0 { (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - mu) } else { (1.0 + g) * (1.0 + g) - 2.0 * g * (1.0 + mu) };
+    (1.0 - g * g) / (4.0 * std::f32::consts::PI * d * d.sqrt())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ShadowVisibility {
     transmittance: Vec3f,
@@ -228,6 +382,26 @@ struct EnvironmentSample {
     direction: Vec3f,
     radiance: Vec3f,
     pdf: f32,
+}
+
+/// A next-event sample, including the probability of choosing its source.
+struct DirectSample {
+    direction: Vec3f,
+    radiance: Vec3f,
+    pdf: f32,
+    tmax: f32,
+    bsdf_visible: bool,
+    analytical: bool,
+}
+
+impl DirectSample {
+    fn weight(&self, bsdf_pdf: f32) -> f32 {
+        if self.bsdf_visible {
+            self.pdf * self.pdf / (self.pdf * self.pdf + bsdf_pdf * bsdf_pdf)
+        } else {
+            1.0
+        }
+    }
 }
 
 impl<'a> CpuTracer<'a> {
@@ -247,7 +421,75 @@ impl<'a> CpuTracer<'a> {
 
     fn trace(&self, ro: Vec3f, rd: Vec3f, tmax: f32, any: bool, tmin: f32, skip: i32) -> Hit {
         self.rays.set(self.rays.get() + 1);
-        self.packed.accel.trace_skip(ro, rd, tmin, tmax, any, skip)
+        if any || !self.packed.has_masks {
+            return self.packed.accel.trace_skip(ro, rd, tmin, tmax, any, skip);
+        }
+        self.packed.accel.trace_skip_accept(ro, rd, tmin, tmax, skip, |tri, u, v| self.packed.covers(tri, u, v))
+    }
+
+    /// Whether the triangle's material is coverage-masked.
+    fn masked(&self, ti: usize) -> bool {
+        self.packed.has_masks && self.packed.material_row(self.packed.tri_material[ti] as usize, 7)[0] >= 0.0
+    }
+
+    /// (roughness before the lobe floor, metal) after both texture factors.
+    fn rough_metal(&self, ti: usize, u: f32, v: f32) -> (f32, f32) {
+        let p = self.packed;
+        let material = p.tri_material[ti] as usize;
+        let mut rough = p.material_row(material, 0)[3];
+        let mut metal = p.material_row(material, 1)[3];
+        let uv = p.tri_uv(ti, u, v);
+        if let Some(texel) = p.map_texel(p.material_row(material, 6), uv) {
+            rough *= ((texel >> 8) & 255) as f32 / 255.0;
+            metal *= (texel & 255) as f32 / 255.0;
+        }
+        if let Some(texel) = p.map_texel(p.material_row(material, 15), uv) {
+            rough *= ((texel >> 8) & 255) as f32 / 255.0;
+        }
+        (rough.clamp(0.0, 1.0), metal.clamp(0.0, 1.0))
+    }
+
+    /// The normal map's shading normal, or `None` where it does not apply: no map, a
+    /// collapsed UV frame, or a result below the surface or facing away from `view`.
+    fn mapped_normal(&self, ti: usize, u: f32, v: f32, ng: Vec3f, ns: Vec3f, view: Vec3f) -> Option<Vec3f> {
+        let p = self.packed;
+        let material = p.tri_material[ti] as usize;
+        let rect = p.material_row(material, 5);
+        let scale = p.material_row(material, 7)[2];
+        if !(rect[0] > 0.0) || scale == 0.0 {
+            return None;
+        }
+        let tri = &p.accel.tris[ti];
+        let (e1, e2) = (tri.v1 - tri.v0, tri.v2 - tri.v0);
+        let a = &p.attr.data[ti * 16..ti * 16 + 16];
+        let d1 = vec2f(a[11] - a[3], a[12] - a[7]);
+        let d2 = vec2f(a[13] - a[3], a[14] - a[7]);
+        let det = d1.x * d2.y - d1.y * d2.x;
+        if !(det.abs() > 1.0e-8) {
+            return None;
+        }
+        let sign = if det > 0.0 { 1.0 } else { -1.0 };
+        let tangent = (e1 * d2.y - e2 * d1.y) * sign;
+        let bitangent = (e2 * d1.x - e1 * d2.x) * sign;
+        let t = tangent - ns * ns.dot(tangent);
+        if !(t.dot(t) > 1.0e-12 * tangent.dot(tangent)) {
+            return None;
+        }
+        let t = unit(t);
+        let b = Vec3f::cross(ns, t);
+        let h = b.dot(bitangent);
+        if !(h * h > 1.0e-12 * bitangent.dot(bitangent)) {
+            return None;
+        }
+        let b = if h > 0.0 { b } else { -b };
+        let texel = p.map_texel(rect, p.tri_uv(ti, u, v))?;
+        let channel = |shift: u32| 2.0 * (((texel >> shift) & 255) as f32 / 255.0) - 1.0;
+        let m = t * (channel(16) * scale) + b * (channel(8) * scale) + ns * channel(0);
+        if !(m.dot(m) > 1.0e-12) {
+            return None;
+        }
+        let m = unit(m);
+        (m.dot(ng) >= 0.05 && m.dot(view) > 0.0).then_some(m)
     }
 
     /// Secondary/shadow spawn: offset along ng and the ray, skip the source
@@ -268,7 +510,11 @@ impl<'a> CpuTracer<'a> {
                 Some((min, max)) => {
                     self.rays.set(self.rays.get() + 1);
                     let block = ShadowBlock { min, max, certain: &self.packed.tri_certain_blocker };
-                    self.packed.accel.trace_shadow(ro, rd, tmin, tmax, skip, &block)
+                    if self.packed.has_masks {
+                        self.packed.accel.trace_shadow_accept(ro, rd, tmin, tmax, skip, &block, |tri, u, v| self.packed.covers(tri, u, v))
+                    } else {
+                        self.packed.accel.trace_shadow(ro, rd, tmin, tmax, skip, &block)
+                    }
                 }
                 None => self.trace(ro, rd, tmax, false, tmin, skip),
             };
@@ -284,7 +530,8 @@ impl<'a> CpuTracer<'a> {
             // A nearby solid exit is a real medium boundary, not a BIM
             // reconstruction artefact. Never skip it, however thin the wall.
             let m = &self.materials[self.packed.tri_material[hit.tri as usize] as usize];
-            if m.solid && m.transmission > 0.0 {
+            // Nor is a covered texel of a masked card a neighbour artefact.
+            if (m.solid && m.transmission > 0.0) || self.masked(hit.tri as usize) {
                 return hit;
             }
             let tri = &self.packed.accel.tris[hit.tri as usize];
@@ -391,7 +638,7 @@ impl<'a> CpuTracer<'a> {
     /// blend in `PtTrace`'s albedo fetch.
     fn atlas_albedo(&self, ti: usize, w0: f32, u: f32, v: f32, base: Vec3f, footprint_m: f32) -> Vec3f {
         let mi = self.packed.tri_material[ti] as usize;
-        let m2 = &self.packed.mat.data[mi * MATERIAL_FLOATS + 8..mi * MATERIAL_FLOATS + 12];
+        let m2 = self.packed.material_row(mi, 2);
         if m2[2] <= 0.0 {
             return base;
         }
@@ -401,7 +648,7 @@ impl<'a> CpuTracer<'a> {
             a[3] * w0 + a[11] * u + a[13] * v,
             a[7] * w0 + a[12] * u + a[14] * v,
         );
-        let r = &self.packed.mat.data[mi * MATERIAL_FLOATS + 12..mi * MATERIAL_FLOATS + 16];
+        let r = self.packed.material_row(mi, 3);
         let fu = uv.x - uv.x.floor();
         let fv = uv.y - uv.y.floor();
         let x = ((r[0] + fu * r[2]) * atlas.width as f32).floor() as usize;
@@ -439,82 +686,6 @@ impl<'a> CpuTracer<'a> {
             }
         }
         base * vec3f(c.x.powf(2.2), c.y.powf(2.2), c.z.powf(2.2))
-    }
-
-    /// Fetch raw (un-gamma-decoded) RGB in `[0, 1]` from a material's auxiliary atlas rect
-    /// (row 11 = normal map, row 12 = roughness map). Returns `None` if no texture is bound.
-    fn atlas_aux_rgb(&self, ti: usize, w0: f32, u: f32, v: f32, row: usize) -> Option<Vec3f> {
-        let mi = self.packed.tri_material[ti] as usize;
-        let r = &self.packed.mat.data[mi * MATERIAL_FLOATS + row * 4..mi * MATERIAL_FLOATS + row * 4 + 4];
-        if r[2] <= 0.0 && r[3] <= 0.0 {
-            return None;
-        }
-        let atlas = self.packed.atlas.as_ref()?;
-        let a = &self.packed.attr.data[ti * 16..ti * 16 + 16];
-        let uv = vec2f(
-            a[3] * w0 + a[11] * u + a[13] * v,
-            a[7] * w0 + a[12] * u + a[14] * v,
-        );
-        let fu = uv.x - uv.x.floor();
-        let fv = uv.y - uv.y.floor();
-        let x = ((r[0] + fu * r[2]) * atlas.width as f32).floor() as usize;
-        let y = ((r[1] + fv * r[3]) * atlas.height as f32).floor() as usize;
-        let px = atlas.data[y.min(atlas.height - 1) * atlas.width + x.min(atlas.width - 1)];
-        Some(vec3f(
-            ((px >> 16) & 255) as f32,
-            ((px >> 8) & 255) as f32,
-            (px & 255) as f32,
-        ) * (1.0 / 255.0))
-    }
-
-    /// Perturb shading normal `ns` with a tangent-space normal map (row 11) if present.
-    fn perturb_normal(
-        &self,
-        ti: usize,
-        w0: f32,
-        u: f32,
-        v: f32,
-        e1: Vec3f,
-        e2: Vec3f,
-        ng: Vec3f,
-        ns: Vec3f,
-        strength: f32,
-    ) -> Vec3f {
-        if strength <= 0.0 {
-            return ns;
-        }
-        let Some(tex) = self.atlas_aux_rgb(ti, w0, u, v, 11) else {
-            return ns;
-        };
-        let nm_raw = vec3f(
-            (tex.x * 2.0 - 1.0) * strength,
-            (tex.y * 2.0 - 1.0) * strength,
-            (tex.z * 2.0 - 1.0).max(0.001),
-        );
-        let nm = unit(nm_raw);
-        let a = &self.packed.attr.data[ti * 16..ti * 16 + 16];
-        let duv1 = vec2f(a[11] - a[3], a[12] - a[7]);
-        let duv2 = vec2f(a[13] - a[3], a[14] - a[7]);
-        let det = duv1.x * duv2.y - duv1.y * duv2.x;
-        let (t, b) = if det.abs() > 1.0e-8 {
-            let inv_det = 1.0 / det;
-            let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det;
-            let t_orth = t_raw - ns * ns.dot(t_raw);
-            if t_orth.length() > 1.0e-6 {
-                let t = unit(t_orth);
-                let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det;
-                let sign = if Vec3f::cross(ns, t).dot(b_raw) < 0.0 { -1.0 } else { 1.0 };
-                (t, Vec3f::cross(ns, t) * sign)
-            } else {
-                let f = ShadingFrame::from_normal(ns, 0.0);
-                (f.t, f.b)
-            }
-        } else {
-            let f = ShadingFrame::from_normal(ns, 0.0);
-            (f.t, f.b)
-        };
-        let mapped = unit(t * nm.x + b * nm.y + ns * nm.z);
-        if mapped.dot(ng) > 0.05 { mapped } else { ns }
     }
 
     fn sun_is_on(&self) -> bool {
@@ -659,7 +830,47 @@ impl<'a> CpuTracer<'a> {
         }
     }
 
-    fn escape(&self, rd: Vec3f, prev_pdf: f32, delta: bool) -> Vec3f {
+    fn sample_area(&self, pt: Vec3f, ng: Vec3f, pseed: u32, sidx: u32, b: u32, probability: f32) -> Option<DirectSample> {
+        let p = self.packed;
+        if p.area_lights.is_empty() {
+            return None;
+        }
+        let r_al = self.sample2(pseed, sidx, 200 + b * 2);
+        let u_tree = self.sample2(pseed, sidx, 201 + b * 2).0;
+        let (li, tree_pdf) = p.area_lights.sample_tree(pt, ng, u_tree);
+        let al = &p.area_lights.lights[li];
+        let ls = sample_light(al, pt, r_al, p.ray_tmax())?;
+        let pdf = probability * tree_pdf * ls.pdf;
+        let tmax = if ls.dist < p.ray_tmax() * 0.5 {
+            (ls.dist - ray_error(pt + ls.dir * ls.dist, p.scene_scale)).max(1.0e-5)
+        } else {
+            p.ray_tmax()
+        };
+        (pdf > 0.0).then_some(DirectSample {
+            direction: ls.dir,
+            radiance: ls.radiance,
+            pdf,
+            tmax,
+            bsdf_visible: !ls.is_delta && al.visible_to_glossy(),
+            analytical: true,
+        })
+    }
+
+    fn direct_visibility(&self, ls: &DirectSample, pt: Vec3f, ng: Vec3f, ti: usize, far_sheet: bool) -> Option<Vec3f> {
+        let vis = self.shadow_from_sheet(pt, ng, ls.direction, ls.tmax, ti as i32, far_sheet, -1)?.transmittance;
+        if vis.x + vis.y + vis.z > 0.0 {
+            self.bump_stats(|stats| {
+                if ls.analytical {
+                    stats.emissive_nee_successes += 1;
+                } else {
+                    stats.sky_nee_successes += 1;
+                }
+            });
+        }
+        Some(vis)
+    }
+
+    fn escape(&self, rd: Vec3f, prev_pdf: f32, delta: bool, env_prob: f32) -> Vec3f {
         // Brute mode is the BSDF-only oracle: no NEE runs, so nothing may be
         // suppressed here — return the complete environment, sun included.
         if self.brute {
@@ -668,7 +879,7 @@ impl<'a> CpuTracer<'a> {
         // Camera rays see the disc; indirect BSDF bounces leave its tiny
         // solid angle to the explicit uniform-disc NEE sampler.
         let l = self.environment_radiance(rd, delta);
-        if delta {
+        if delta || env_prob <= 0.0 {
             return l;
         }
         // The visibility guide owns upper-hemisphere environment paths.
@@ -678,7 +889,7 @@ impl<'a> CpuTracer<'a> {
             // models ground haze and the guide has no support.
             return if rd.dot(up) < 0.0 { l } else { Vec3f::default() };
         }
-        let pe = self.sky_pdf(rd);
+        let pe = self.sky_pdf(rd) * env_prob;
         let w = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pe * pe);
         l * w
     }
@@ -692,10 +903,31 @@ impl<'a> CpuTracer<'a> {
 
     /// `shadow` from the far side of a rough sheet (`far_sheet`), toward a point on triangle
     /// `target` (a sampled light, never a blocker; -1 for none).
-    fn shadow_from_sheet(&self, mut p: Vec3f, mut ng: Vec3f, rd: Vec3f, mut tmax: f32, mut skip: i32, far_sheet: bool, target: i32) -> Option<ShadowVisibility> {
+    fn shadow_from_sheet(&self, p: Vec3f, ng: Vec3f, rd: Vec3f, tmax: f32, skip: i32, far_sheet: bool, target: i32) -> Option<ShadowVisibility> {
+        self.attenuate(self.shadow_walk(p, ng, rd, tmax, skip, far_sheet, target, false), p, rd, tmax)
+    }
+
+    /// Visibility from a point inside the medium, which lies on no surface.
+    fn medium_shadow(&self, x: Vec3f, rd: Vec3f, tmax: f32, target: i32) -> Option<ShadowVisibility> {
+        self.attenuate(self.shadow_walk(x, rd, rd, tmax, -1, false, target, true), x, rd, tmax)
+    }
+
+    /// The medium's transmittance over the whole shadow segment, applied once.
+    fn attenuate(&self, vis: Option<ShadowVisibility>, p: Vec3f, rd: Vec3f, tmax: f32) -> Option<ShadowVisibility> {
+        let mut vis = vis?;
+        if let Some(volume) = &self.packed.volume {
+            if let Some((a, b)) = medium_slab(volume, p, rd, tmax) {
+                vis.transmittance = vis.transmittance * (-volume.density * (b - a)).exp();
+            }
+        }
+        Some(vis)
+    }
+
+    fn shadow_walk(&self, mut p: Vec3f, mut ng: Vec3f, rd: Vec3f, mut tmax: f32, mut skip: i32, far_sheet: bool, target: i32, medium: bool) -> Option<ShadowVisibility> {
         self.bump_stats(|stats| stats.shadow_rays += 1);
         let mut tr = vec3f(1.0, 1.0, 1.0);
-        let mut travelled = 0.0f32;
+        // A medium point has no source surface, so no self-occlusion skin.
+        let mut travelled = if medium { self.shadow_skin } else { 0.0 };
         let mut previous_glass: Option<(u32, Vec3f)> = None;
         if far_sheet && skip >= 0 {
             let ti = skip as usize;
@@ -709,7 +941,13 @@ impl<'a> CpuTracer<'a> {
             let scale = self.packed.scene_scale;
             let min = (scale * 5.0e-5).max(self.shadow_skin - travelled) + 32.0 * ray_error(p, scale);
             let max = if tmax < scale * 2.5e6 { tmax - 32.0 * ray_error(p, scale).max(ray_error(p + rd * tmax, scale)) } else { tmax };
-            let h = self.secondary_trace_blocking(p, ng, rd, tmax, skip, Some((min, max)));
+            let h = if medium && layer == 0 {
+                self.rays.set(self.rays.get() + 1);
+                let block = ShadowBlock { min, max, certain: &self.packed.tri_certain_blocker };
+                self.packed.accel.trace_shadow_accept(p, rd, 0.0, tmax, -1, &block, |tri, u, v| self.packed.covers(tri, u, v))
+            } else {
+                self.secondary_trace_blocking(p, ng, rd, tmax, skip, Some((min, max)))
+            };
             if h.truncated {
                 return None;
             }
@@ -735,7 +973,7 @@ impl<'a> CpuTracer<'a> {
             // same construction assembly, not a shadow caster — step past
             // it. `travelled` is the distance from that surface, glass hops
             // included, so the skin never reaches past a layer of glass.
-            if !solid && travelled + h.t < self.shadow_skin {
+            if !solid && !self.masked(ti) && travelled + h.t < self.shadow_skin {
                 travelled += h.t;
                 let tri = &self.packed.accel.tris[ti];
                 ng = geom_ng(tri);
@@ -750,7 +988,7 @@ impl<'a> CpuTracer<'a> {
                 }
                 continue;
             }
-            let trans = m.transmission.clamp(0.0, 1.0);
+            let mut trans = m.transmission.clamp(0.0, 1.0);
             let mat_alpha = m.alpha.clamp(0.0, 1.0);
             if trans <= 0.0 && mat_alpha >= 1.0 {
                 return Some(ShadowVisibility::default());
@@ -775,6 +1013,13 @@ impl<'a> CpuTracer<'a> {
                 }
                 continue;
             }
+            let (rough, metal) = self.rough_metal(ti, h.u, h.v);
+            // A rough dielectric bends what it sends on: no straight light through it.
+            if solid && m.transmission_roughness < 0.0 && rough > 0.0 && m.ior.max(1.0) != 1.0 {
+                return Some(ShadowVisibility::default());
+            }
+            // The conductor share of the surface is opaque.
+            trans *= 1.0 - metal;
             self.bump_stats(|stats| stats.glass_shadow_hits += 1);
             let tri = &self.packed.accel.tris[ti];
             let w0 = 1.0 - h.u - h.v;
@@ -817,7 +1062,7 @@ impl<'a> CpuTracer<'a> {
             } else {
                 let tint = self.atlas_albedo(ti, w0, h.u, h.v, v3(m.albedo), 0.0);
                 let fr = fresnel_dielectric(ng.dot(-rd).abs(), m.ior.max(1.0));
-                tr = tr * tint * (trans * (1.0 - thin_glass_haze(m.roughness)) * (1.0 - fr));
+                tr = tr * tint * (trans * (1.0 - thin_glass_haze(rough)) * (1.0 - fr));
                 if tr == Vec3f::default() {
                     return Some(ShadowVisibility::default());
                 }
@@ -832,6 +1077,24 @@ impl<'a> CpuTracer<'a> {
             }
         }
         Some(ShadowVisibility::default())
+    }
+
+    /// The emitter record whose selection CDF holds `u`.
+    fn select_light(&self, u: f32) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.packed.n_lights;
+        for _ in 0..24 {
+            if lo >= hi {
+                break;
+            }
+            let mid = (lo + hi) / 2;
+            if u < self.packed.light.data[mid * 4 + 3] {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo.min(self.packed.n_lights - 1)
     }
 
     /// One path for pixel (px, py) with sample index `sidx` (the shader's
@@ -930,30 +1193,139 @@ impl<'a> CpuTracer<'a> {
             let lim = if is_direct { self.clamp_direct } else { self.clamp_indirect };
             *acc = *acc + clamp_contrib(term, lim);
         };
-        for b in 0..self.max_bounces.min(32) {
+        // The leaf-sheet vertex the current ray scattered at, kept through straight panes.
+        let mut split_at: Option<Vec3f> = None;
+        let bounces = self.max_bounces.min(32);
+        let area_prob = if p.area_lights.is_empty() {
+            0.0
+        } else if self.environment.is_some() || self.sky.uniform_value > 0.0 || self.sky.sky_strength > 0.0 {
+            0.8
+        } else {
+            1.0
+        };
+        let rand = |dim: u32| u32_to_unit(hash2(hash2(pseed, sidx), dim + 7777));
+        for b in 0..bounces {
             if hit.truncated {
                 return None;
             }
             if self.probe_bounce >= 0 && b == self.probe_bounce as u32 {
                 return Some(Split { base: vec3f(hit.tri as f32 + 1000.0, hit.t, tp.x), ..Default::default() });
             }
-            if !p.area_lights.is_empty() {
+            let light_hit = if p.area_lights.is_empty() {
+                None
+            } else {
                 let t_geo = if hit.is_hit() { hit.t } else { p.ray_tmax() };
                 let pdf_orig = if carry > 0.0 { prev_pt } else { ro };
-                if let Some(lhit) = intersect_area_lights(&p.area_lights, ro, rd, t_geo, b == 0, pdf_orig) {
-                    let wgt = if delta || self.brute || b == 0 {
-                        1.0
-                    } else {
-                        let pl = p.area_lights.pdf_tree(prev_pt, prev_ng, lhit.index) * lhit.pdf;
-                        prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl)
-                    };
-                    add_clamped(&mut lsum, tp * lhit.radiance * wgt, b <= 1);
-                    break;
+                intersect_area_lights(&p.area_lights, ro, rd, t_geo, b == 0, pdf_orig)
+            };
+            if let Some(volume) = p.volume {
+                // Only the segment up to the nearest visible light or surface attenuates the ray.
+                let far = if let Some(lhit) = light_hit {
+                    lhit.t
+                } else if hit.is_hit() {
+                    let tri = &p.accel.tris[hit.tri as usize];
+                    (tri.v0 * (1.0 - hit.u - hit.v) + tri.v1 * hit.u + tri.v2 * hit.v - ro).length()
+                } else {
+                    1.0e30
+                };
+                if let Some((a, z)) = medium_slab(&volume, ro, rd, far) {
+                    let ell = z - a;
+                    let tau = volume.density * ell;
+                    let transmittance = (-tau).exp();
+                    let scatter = if tau < 0.001 { tau * (1.0 - tau * (0.5 - tau / 6.0)) } else { 1.0 - transmittance };
+                    let before = tp;
+                    tp = tp * transmittance;
+                    let albedo = v3(volume.albedo);
+                    let pairs = medium_pairs(b);
+                    let flight = self.sample2(pseed, sidx, pairs[0]);
+                    // The segments that scatter least take their next event at their odds
+                    // (`MEDIUM_NEE_GAIN`), and each takes one family of light at even odds: one
+                    // shadow walk at most, where three a segment made the paths the GPU could
+                    // not finish in a frame.
+                    let keep = (scatter * MEDIUM_NEE_GAIN).min(1.0);
+                    if scatter > 0.0 && albedo.x + albedo.y + albedo.z > 0.0 && flight.1 < keep {
+                        let x = flight.0.min(0.999_999_94) * scatter;
+                        let distance = if x < 0.001 { x * (1.0 + x * (0.5 + x / 3.0)) } else { -(1.0 - x).ln() };
+                        let point = ro + rd * (a + (distance / volume.density).clamp(0.0, ell));
+                        let lights = p.n_lights > 0 && p.inv_light_power > 0.0;
+                        let mut families = 1.0f32;
+                        if lights {
+                            families += 1.0;
+                        }
+                        if self.sun_is_on() {
+                            families += 1.0;
+                        }
+                        let pick = flight.1 / keep * families;
+                        let slot = pick.floor().min(families - 1.0);
+                        // The families in order: the emitters (when any), the sky, the sun (when on).
+                        let family = if lights { slot } else { slot + 1.0 };
+                        let weight = before * albedo * (scatter / keep * families);
+                        let phase = |l: Vec3f| henyey_greenstein(rd.dot(l), volume.anisotropy);
+                        if family < 0.5 {
+                            let li = self.select_light(pick - slot);
+                            let lrec = &p.light.data[li * 4..li * 4 + 4];
+                            let lt = &p.accel.tris[lrec[0] as usize];
+                            let r = self.sample2(pseed, sidx, pairs[1]);
+                            let su = r.0.sqrt();
+                            let (bw1, bw2) = (su * (1.0 - r.1), su * r.1);
+                            let lp = lt.v0 * (1.0 - su) + lt.v1 * bw1 + lt.v2 * bw2;
+                            let lnrm = unit(Vec3f::cross(lt.v1 - lt.v0, lt.v2 - lt.v0));
+                            let dist = (lp - point).length();
+                            let ld = unit(lp - point);
+                            let light = p.tri_material[lrec[0] as usize] as usize;
+                            let two_sided = self.materials[light].two_sided;
+                            let cosl = if two_sided { lnrm.dot(-ld).abs() } else { lnrm.dot(-ld).max(0.0) };
+                            if lrec[2] > 0.0 && cosl > 0.0001 && dist > ray_error(point, p.scene_scale) + ray_error(lp, p.scene_scale)
+                                && p.covers(lrec[0] as u32, bw1, bw2)
+                            {
+                                let vis = self.medium_shadow(point, ld, dist - ray_error(lp, p.scene_scale), lrec[0] as i32)?.transmittance;
+                                let pl = dist * dist * lrec[2] / (cosl * lrec[1]).max(p.scene_area * 2.5e-13);
+                                let row = p.material_row(light, 1);
+                                let emitted = vec3f(row[0], row[1], row[2]);
+                                routing.add(&mut lsum, &mut groups, self.materials[light].light_group,
+                                    weight * emitted * vis * (phase(ld) / pl), self.preview_clamp);
+                            }
+                        } else if family < 1.5 {
+                            let r = self.sample2(pseed, sidx, pairs[2]);
+                            let sky = if self.environment.is_some() {
+                                self.sample_environment(point, rd, r)
+                            } else {
+                                let z = 1.0 - 2.0 * r.0;
+                                let rr = (1.0 - z * z).max(0.0).sqrt();
+                                let phi = std::f32::consts::TAU * r.1;
+                                let up = vec3f(self.sky.up.x, self.sky.up.y, self.sky.up.z);
+                                let direction = to_world(up, vec3f(rr * phi.cos(), rr * phi.sin(), z));
+                                EnvironmentSample {
+                                    direction,
+                                    radiance: self.environment_radiance(direction, false),
+                                    pdf: 0.25 * std::f32::consts::FRAC_1_PI,
+                                }
+                            };
+                            if sky.pdf > 0.0 {
+                                let vis = self.medium_shadow(point, sky.direction, p.ray_tmax(), -1)?.transmittance;
+                                lsum = lsum + weight * sky.radiance * vis * (phase(sky.direction) / sky.pdf);
+                            }
+                        } else {
+                            let ld = self.sample_sun(self.sample2(pseed, sidx, pairs[3]));
+                            let vis = self.medium_shadow(point, ld, p.ray_tmax(), -1)?.transmittance;
+                            lsum = lsum + weight * self.sun_irradiance() * vis * phase(ld);
+                        }
+                    }
                 }
+            }
+            if let Some(lhit) = light_hit {
+                let wgt = if delta || self.brute || b == 0 {
+                    1.0
+                } else {
+                    let pl = area_prob * p.area_lights.pdf_tree(prev_pt, prev_ng, lhit.index) * lhit.pdf;
+                    prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl)
+                };
+                add_clamped(&mut lsum, tp * lhit.radiance * wgt, b <= 1);
+                break;
             }
             if !hit.is_hit() {
                 self.bump_stats(|stats| stats.escaped_to_sky += 1);
-                let mut esc = self.escape(rd, prev_pdf, delta);
+                let mut esc = self.escape(rd, prev_pdf, delta, 1.0 - area_prob);
                 if !p.area_lights.is_empty() {
                     esc = esc + eval_distant_lights(
                         &p.area_lights,
@@ -962,7 +1334,8 @@ impl<'a> CpuTracer<'a> {
                         delta || self.brute || b == 0,
                         prev_pt,
                         prev_ng,
-                        prev_pdf,
+                        // The light evaluator uses the conditional light-tree PDF.
+                        prev_pdf / area_prob,
                     );
                 }
                 add_clamped(&mut lsum, tp * esc, b <= 1);
@@ -1014,7 +1387,7 @@ impl<'a> CpuTracer<'a> {
             } / ng.dot(rd).abs().max(0.1);
             let mat_alpha = m.alpha.clamp(0.0, 1.0);
             if mat_alpha < 1.0 {
-                let u_alpha = u32_to_unit(hash2(hash2(pseed, sidx), 170u32.wrapping_add(b)));
+                let u_alpha = rand(256 + b);
                 if u_alpha >= mat_alpha {
                     ro = pt;
                     carry += hit.t;
@@ -1022,18 +1395,16 @@ impl<'a> CpuTracer<'a> {
                     continue;
                 }
             }
-            ns = self.perturb_normal(ti, w0, hit.u, hit.v, e1, e2, ng, ns, m.normal_strength);
             let albedo = self.atlas_albedo(ti, w0, hit.u, hit.v, v3(m.albedo), footprint_m);
-            let rough_raw = match self.atlas_aux_rgb(ti, w0, hit.u, hit.v, 12) {
-                Some(rt) => (m.roughness * rt.y).clamp(0.0, 1.0),
-                None => m.roughness.clamp(0.0, 1.0),
-            };
-            let rough = rough_raw.max(0.03);
-            let mi = p.tri_material[ti] as usize * MATERIAL_FLOATS + 4;
-            let emission = v3(p.mat.data[mi..mi + 3].try_into().unwrap());
-            let mut metal = m.metal.clamp(0.0, 1.0);
+            let material = p.tri_material[ti] as usize;
+            let (haze_rough, mut metal) = self.rough_metal(ti, hit.u, hit.v);
+            let rough = haze_rough.max(0.03);
+            let row = p.material_row(material, 1);
+            let emission = vec3f(row[0], row[1], row[2]);
             let ior = m.ior.max(1.0);
-            let trans = m.transmission.clamp(0.0, 1.0);
+            let mut trans = m.transmission.clamp(0.0, 1.0);
+            let mut solid = m.solid && trans > 0.0;
+            let mut through = if m.solid { 0.0 } else { p.material_row(material, 7)[3] };
             if emission.x + emission.y + emission.z > 0.0 && (front || m.two_sided) {
                 let mut wgt = 1.0;
                 if !delta && !self.brute {
@@ -1041,9 +1412,16 @@ impl<'a> CpuTracer<'a> {
                     let raw_n = gn / gn.length().max(p.scene_area * 2.5e-25);
                     let cosl = if m.two_sided { raw_n.dot(-rd).abs() } else { raw_n.dot(-rd).max(0.0) };
                     let select_pdf = emission_pdf([emission.x, emission.y, emission.z], area, p.inv_light_power);
-                    let d = carry + hit.t;
+                    let d = match split_at {
+                        Some(from) => (pt - from).length(),
+                        None => carry + hit.t,
+                    };
                     let pl = d * d * select_pdf / (cosl * area).max(p.scene_area * 2.5e-11);
-                    wgt = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl);
+                    wgt = match split_at {
+                        Some(_) if cosl <= 0.0001 => 1.0,
+                        Some(_) => mis(prev_pdf, pl),
+                        None => prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl),
+                    };
                 }
                 let lim = if b <= 1 { self.clamp_direct } else { self.clamp_indirect };
                 routing.add(&mut lsum, &mut groups, m.light_group,
@@ -1055,6 +1433,24 @@ impl<'a> CpuTracer<'a> {
             let r_env = self.sample2(pseed, sidx, dims[2]);
             let r_light = self.sample2(pseed, sidx, dims[3]);
             let r_misc = self.sample2(pseed, sidx, dims[4]);
+            // The light tree and environment share one shadow ray. Both the explicit
+            // sample and its competing BSDF hit use the full mixture density.
+            let sample_direct = |point, normal| {
+                if area_prob > 0.0 && rand(288 + b) < area_prob {
+                    self.sample_area(point, normal, pseed, sidx, b, area_prob)
+                } else {
+                    let env = self.sample_environment(point, normal, r_env);
+                    let pdf = env.pdf * (1.0 - area_prob);
+                    (pdf > 0.0).then_some(DirectSample {
+                        direction: env.direction,
+                        radiance: env.radiance,
+                        pdf,
+                        tmax: p.ray_tmax(),
+                        bsdf_visible: self.env_grid_dim() == 0,
+                        analytical: false,
+                    })
+                }
+            };
             let mut v = -rd;
             // Shadow catcher on primary camera hit: compute real direct shadow ratio
             // against unoccluded lighting and modulate the backdrop radiance.
@@ -1085,28 +1481,13 @@ impl<'a> CpuTracer<'a> {
                         return None;
                     }
                 }
-                if !p.area_lights.is_empty() {
-                    let r_al = self.sample2(pseed, sidx, 200u32 + b * 2u32);
-                    let u_tree = self.sample2(pseed, sidx, 201u32 + b * 2u32).0;
-                    let (li, tree_pdf) = p.area_lights.sample_tree(pt, ng, u_tree);
-                    let al = &p.area_lights.lights[li];
-                    if let Some(ls) = sample_light(al, pt, r_al, p.ray_tmax()) {
-                        let nl_a = ng.dot(ls.dir);
-                        let total_pdf = tree_pdf * ls.pdf;
-                        if nl_a > 0.0 && total_pdf > 0.0 {
-                            let e = ls.radiance * (nl_a * std::f32::consts::FRAC_1_PI / total_pdf);
-                            unocc = unocc + e;
-                            let tmax = if ls.dist < p.ray_tmax() * 0.5 {
-                                (ls.dist - ray_error(pt + ls.dir * ls.dist, p.scene_scale)).max(1.0e-5)
-                            } else {
-                                p.ray_tmax()
-                            };
-                            if let Some(vis) = self.shadow_from_sheet(pt, ng, ls.dir, tmax, ti as i32, false, -1) {
-                                lit = lit + e * vis.transmittance;
-                            } else {
-                                return None;
-                            }
-                        }
+                if let Some(ls) = self.sample_area(pt, ng, pseed, sidx, b, 1.0) {
+                    let nl_a = ng.dot(ls.direction);
+                    if nl_a > 0.0 {
+                        let e = ls.radiance * (nl_a * std::f32::consts::FRAC_1_PI / ls.pdf);
+                        unocc = unocc + e;
+                        let vis = self.shadow_from_sheet(pt, ng, ls.direction, ls.tmax, ti as i32, false, -1)?;
+                        lit = lit + e * vis.transmittance;
                     }
                 }
                 let lum_lit = 0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z;
@@ -1115,7 +1496,55 @@ impl<'a> CpuTracer<'a> {
                 lsum = lsum + tp * self.environment_radiance(rd, false) * ratio;
                 break;
             }
-            if m.solid && trans > 0.0 {
+            // Partly metallic glass: one coin picks the opaque conductor or the dielectric.
+            if trans > 0.0 && metal > 0.0 {
+                if self.sample2(pseed, sidx, split_pair(b)).0 < metal {
+                    (metal, trans, through, solid) = (1.0, 0.0, 0.0, false);
+                } else {
+                    metal = 0.0;
+                }
+            }
+            let rough_solid = solid && m.transmission_roughness < 0.0 && haze_rough > 0.0 && ior != 1.0;
+            let mut mapped = false;
+            if !solid || rough_solid || m.transmission_roughness > SMOOTH_DIELECTRIC_ROUGHNESS {
+                if let Some(n) = self.mapped_normal(ti, hit.u, hit.v, ng, ns, v) {
+                    ns = n;
+                    mapped = true;
+                }
+            }
+            // A sheet with both transmissions takes one of them.
+            if trans > 0.0 && through > 0.0 {
+                if self.sample2(pseed, sidx, split_pair(b)).1 < trans {
+                    (trans, through) = (1.0, 0.0);
+                } else {
+                    trans = 0.0;
+                }
+            }
+            if rough_solid {
+                // GGX microfacet dielectric; no next event through it.
+                let n = if mapped { ns } else { ng };
+                let eta = if front { 1.0 / ior } else { ior };
+                let Some((ld, reflected, mut weight)) = rough_interface(rd, n, ng, eta, haze_rough, r_lobe.0, r_bsdf) else { break };
+                if reflected {
+                    nglossy += 1;
+                    if nglossy > self.max_glossy { break; }
+                } else {
+                    ntrans += 1;
+                    if ntrans > self.max_transmission { break; }
+                    weight *= trans * eta * eta;
+                }
+                tp = tp * weight;
+                delta = true;
+                carry = 0.0;
+                split_at = None;
+                rd = ld;
+                ro = pt;
+                prev_pt = pt;
+                prev_ng = ng;
+                hit = self.secondary_trace(pt, ng, rd, p.ray_tmax(), ti as i32);
+                continue;
+            }
+            if solid {
                 let tr_rough = m.transmission_roughness.clamp(0.0, 1.0);
                 if tr_rough <= SMOOTH_DIELECTRIC_ROUGHNESS {
                     let (direction, reflected) = solid_interface(rd, unit(gn), ior, r_lobe.0);
@@ -1133,6 +1562,7 @@ impl<'a> CpuTracer<'a> {
                     prev_pt = pt;
                     prev_ng = ng;
                     carry = 0.0;
+                    split_at = None;
                     hit = self.secondary_trace(pt, ng, rd, p.ray_tmax(), ti as i32);
                     continue;
                 }
@@ -1164,42 +1594,11 @@ impl<'a> CpuTracer<'a> {
                             }
                         }
                     }
-                    let env = self.sample_environment(pt, ng, r_env);
-                    let (fnl, pb) = eval_nee_refl(env.direction);
-                    if fnl > 0.0 && env.pdf > 0.0 {
-                        let Some(vis) = self.shadow_from_sheet(pt, ng, env.direction, p.ray_tmax(), ti as i32, false, -1) else { return None };
-                        let vis = vis.transmittance;
-                        if vis.x + vis.y + vis.z > 0.0 {
-                            self.bump_stats(|stats| stats.sky_nee_successes += 1);
-                            let wgt = if self.env_grid_dim() > 0 { 1.0 } else { env.pdf * env.pdf / (env.pdf * env.pdf + pb * pb) };
-                            add_clamped(&mut lsum, tp * env.radiance * vis * (fnl / env.pdf * wgt), b == 0);
-                        }
-                    }
-                    if !p.area_lights.is_empty() {
-                        let r_al = self.sample2(pseed, sidx, 200u32 + b * 2u32);
-                        let u_tree = self.sample2(pseed, sidx, 201u32 + b * 2u32).0;
-                        let (li, tree_pdf) = p.area_lights.sample_tree(pt, ng, u_tree);
-                        let al = &p.area_lights.lights[li];
-                        if let Some(ls) = sample_light(al, pt, r_al, p.ray_tmax()) {
-                            let (fnl, pb) = eval_nee_refl(ls.dir);
-                            let total_pdf = tree_pdf * ls.pdf;
-                            if fnl > 0.0 && total_pdf > 0.0 {
-                                let tmax = if ls.dist < p.ray_tmax() * 0.5 {
-                                    (ls.dist - ray_error(pt + ls.dir * ls.dist, p.scene_scale)).max(1.0e-5)
-                                } else {
-                                    p.ray_tmax()
-                                };
-                                let Some(vis) = self.shadow_from_sheet(pt, ng, ls.dir, tmax, ti as i32, false, -1) else { return None };
-                                let vis = vis.transmittance;
-                                if vis.x + vis.y + vis.z > 0.0 {
-                                    let wgt = if ls.is_delta || !al.visible_to_glossy() {
-                                        1.0
-                                    } else {
-                                        total_pdf * total_pdf / (total_pdf * total_pdf + pb * pb)
-                                    };
-                                    add_clamped(&mut lsum, tp * ls.radiance * vis * (fnl / total_pdf * wgt), b == 0);
-                                }
-                            }
+                    if let Some(ls) = sample_direct(pt, ng) {
+                        let (fnl, pb) = eval_nee_refl(ls.direction);
+                        if fnl > 0.0 {
+                            let vis = self.direct_visibility(&ls, pt, ng, ti, false)?;
+                            add_clamped(&mut lsum, tp * ls.radiance * vis * (fnl / ls.pdf * ls.weight(pb)), b == 0);
                         }
                     }
                 }
@@ -1230,6 +1629,99 @@ impl<'a> CpuTracer<'a> {
                 rd = ld;
                 ro = pt;
                 carry = 0.0;
+                split_at = None;
+                hit = self.secondary_trace(pt, ng, rd, p.ray_tmax(), ti as i32);
+                continue;
+            }
+            if through > 0.0 && trans <= 0.0 {
+                let n = if ns.dot(v) <= 0.0 { ng } else { ns };
+                let color = p.material_row(material, 8);
+                let kd = albedo * (1.0 - metal);
+                let kt = vec3f(color[0], color[1], color[2]) * (1.0 - metal);
+                let fd = (ior - 1.0) / (ior + 1.0);
+                let dielectric = vec3f(fd * fd, fd * fd, fd * fd);
+                let f0 = dielectric + (albedo - dielectric) * metal;
+                let leaf = LeafSheet {
+                    n, ng, v, kd, kt, f0, through,
+                    alpha: rough * rough,
+                    ps: spec_prob(f0, kd * (1.0 - through) + kt * through, n.dot(v).max(0.0001)),
+                };
+                // The last bounce has no continuation to share the estimate with.
+                let last = b + 1 >= bounces;
+                if !self.brute {
+                    if self.sun_is_on() {
+                        let ld = self.sample_sun(r_light);
+                        if let Some((f, c, _)) = leaf.eval(ld) {
+                            let vis = self.shadow_from_sheet(pt, ng, ld, p.ray_tmax(), ti as i32, false, -1)?.transmittance;
+                            if vis.x + vis.y + vis.z > 0.0 {
+                                self.bump_stats(|stats| stats.sun_nee_successes += 1);
+                                add_clamped(&mut lsum, tp * f * self.sun_irradiance() * vis * c, b == 0);
+                            }
+                        }
+                    }
+                    if let Some(ls) = sample_direct(pt, ng) {
+                        if let Some((f, c, pb)) = leaf.eval(ls.direction) {
+                            let vis = self.direct_visibility(&ls, pt, ng, ti, false)?;
+                            let wgt = if last || !ls.bsdf_visible { 1.0 } else { mis(ls.pdf, pb) };
+                            add_clamped(&mut lsum, tp * f * ls.radiance * vis * (c / ls.pdf * wgt), b == 0);
+                        }
+                    }
+                    if p.n_lights > 0 && p.inv_light_power > 0.0 {
+                        let li = self.select_light(r_misc.0);
+                        let lrec = &p.light.data[li * 4..li * 4 + 4];
+                        let lt = &p.accel.tris[lrec[0] as usize];
+                        let su = r_light.0.sqrt();
+                        let (bw1, bw2) = (su * (1.0 - r_light.1), su * r_light.1);
+                        let lp = lt.v0 * (1.0 - su) + lt.v1 * bw1 + lt.v2 * bw2;
+                        let lnrm = unit(Vec3f::cross(lt.v1 - lt.v0, lt.v2 - lt.v0));
+                        let dist = (lp - pt).length();
+                        let ld = unit(lp - pt);
+                        let light = p.tri_material[lrec[0] as usize] as usize;
+                        let cosl = if self.materials[light].two_sided { lnrm.dot(-ld).abs() } else { lnrm.dot(-ld).max(0.0) };
+                        let seen = lrec[2] > 0.0 && cosl > 0.0001 && dist > ray_error(pt, p.scene_scale) + ray_error(lp, p.scene_scale)
+                            && p.covers(lrec[0] as u32, bw1, bw2);
+                        if let Some((f, c, pb)) = leaf.eval(ld).filter(|_| seen) {
+                            let vis = self.shadow_from_sheet(pt, ng, ld, dist - ray_error(lp, p.scene_scale), ti as i32, false, lrec[0] as i32)?.transmittance;
+                            if vis.x + vis.y + vis.z > 0.0 {
+                                self.bump_stats(|stats| stats.emissive_nee_successes += 1);
+                                let row = p.material_row(light, 1);
+                                let emitted = vec3f(row[0], row[1], row[2]);
+                                let pl = dist * dist * lrec[2] / (cosl * lrec[1]).max(p.scene_area * 2.5e-11);
+                                let wgt = if last { 1.0 } else { mis(pl, pb) };
+                                let lim = if b == 0 { self.clamp_direct } else { self.clamp_indirect };
+                                routing.add(&mut lsum, &mut groups, self.materials[light].light_group,
+                                    clamp_contrib(tp * f * emitted * vis * (c / pl * wgt), lim), self.preview_clamp);
+                            }
+                        }
+                    }
+                }
+                let (ld, back, diffuse) = leaf.sample(r_lobe.0, r_bsdf);
+                if diffuse {
+                    ndiff += 1.0;
+                } else {
+                    nglossy += 1;
+                    if nglossy > self.max_glossy { break; }
+                }
+                let Some((f, c, pb)) = leaf.eval(ld).filter(|_| (leaf.n.dot(ld) < 0.0) == back) else { break };
+                tp = tp * f * (c / pb);
+                prev_pdf = pb;
+                prev_pt = pt;
+                prev_ng = ng;
+                delta = false;
+                if ndiff > self.max_diffuse as f32 {
+                    break;
+                }
+                if b >= 2 {
+                    let q = tp.x.max(tp.y).max(tp.z).min(0.95);
+                    if r_misc.1 >= q {
+                        break;
+                    }
+                    tp = tp / q;
+                }
+                rd = ld;
+                ro = pt;
+                carry = 0.0;
+                split_at = Some(pt);
                 hit = self.secondary_trace(pt, ng, rd, p.ray_tmax(), ti as i32);
                 continue;
             }
@@ -1249,7 +1741,7 @@ impl<'a> CpuTracer<'a> {
             let has_sss = m.subsurface_weight > 0.0 && (sss_mfp.x > 0.0 || sss_mfp.y > 0.0 || sss_mfp.z > 0.0);
             let mut eff_sss_w = if has_sss { m.subsurface_weight.clamp(0.0, 1.0) } else { 0.0 };
             if trans > 0.0 {
-                let haze = thin_glass_haze(rough_raw);
+                let haze = thin_glass_haze(haze_rough);
                 let fr = fresnel_dielectric(ng.dot(v).abs(), ior);
                 if r_lobe.1 >= haze {
                     ro = pt;
@@ -1261,6 +1753,7 @@ impl<'a> CpuTracer<'a> {
                         prev_pt = pt;
                         prev_ng = ng;
                         carry = 0.0;
+                        split_at = None;
                         hit = self.secondary_trace(pt, ng, rd, p.ray_tmax(), ti as i32);
                     } else {
                         ntrans += 1;
@@ -1342,73 +1835,22 @@ impl<'a> CpuTracer<'a> {
                         }
                     }
                 }
-                let env = self.sample_environment(pt, ng, r_env);
-                let ld = env.direction;
-                let n_nee = if ng.dot(ld) > 0.0 && ns.dot(ld) <= 0.0 { ng } else { ns };
-                let nl = n_nee.dot(ld);
-                if nl > 0.0 && ng.dot(ld) > 0.0 {
-                    let Some(vis) = self.shadow_from_sheet(pt, ng, ld, p.ray_tmax(), ti as i32, far_sheet, -1) else { return None };
-                    let vis = vis.transmittance;
-                    if env.pdf > 0.0 && vis.x + vis.y + vis.z > 0.0 {
-                        self.bump_stats(|stats| stats.sky_nee_successes += 1);
-                        let (f, pb) = eval_dir(n_nee, ld);
-                        let wgt = if self.env_grid_dim() > 0 {
-                            1.0
-                        } else {
-                            env.pdf * env.pdf / (env.pdf * env.pdf + pb * pb)
-                        };
-                        let corr = shading_normal_correction(ng, n_nee, v, ld);
-                        add_clamped(&mut lsum, tp * f * env.radiance * vis * (nl * corr / env.pdf * wgt), b == 0);
-                    }
-                }
-                if !p.area_lights.is_empty() {
-                    let r_al = self.sample2(pseed, sidx, 200u32 + b * 2u32);
-                    let u_tree = self.sample2(pseed, sidx, 201u32 + b * 2u32).0;
-                    let (li, tree_pdf) = p.area_lights.sample_tree(pt, ng, u_tree);
-                    let al = &p.area_lights.lights[li];
-                    if let Some(ls) = sample_light(al, pt, r_al, p.ray_tmax()) {
-                        let ld = ls.dir;
-                        let n_nee = if ng.dot(ld) > 0.0 && ns.dot(ld) <= 0.0 { ng } else { ns };
-                        let nl = n_nee.dot(ld);
-                        let total_pdf = tree_pdf * ls.pdf;
-                        if nl > 0.0 && ng.dot(ld) > 0.0 && total_pdf > 0.0 {
-                            let tmax = if ls.dist < p.ray_tmax() * 0.5 {
-                                (ls.dist - ray_error(pt + ld * ls.dist, p.scene_scale)).max(1.0e-5)
-                            } else {
-                                p.ray_tmax()
-                            };
-                            let Some(vis) = self.shadow_from_sheet(pt, ng, ld, tmax, ti as i32, far_sheet, -1) else { return None };
-                            let vis = vis.transmittance;
-                            if vis.x + vis.y + vis.z > 0.0 {
-                                self.bump_stats(|stats| stats.emissive_nee_successes += 1);
-                                let (f, pb) = eval_dir(n_nee, ld);
-                                let wgt = if ls.is_delta || !al.visible_to_glossy() {
-                                    1.0
-                                } else {
-                                    total_pdf * total_pdf / (total_pdf * total_pdf + pb * pb)
-                                };
-                                let corr = shading_normal_correction(ng, n_nee, v, ld);
-                                add_clamped(&mut lsum, tp * f * ls.radiance * vis * (nl * corr / total_pdf * wgt), b == 0);
-                            }
+                if let Some(ls) = sample_direct(pt, ng) {
+                    let ld = ls.direction;
+                    let n_nee = if ng.dot(ld) > 0.0 && ns.dot(ld) <= 0.0 { ng } else { ns };
+                    let nl = n_nee.dot(ld);
+                    if nl > 0.0 && ng.dot(ld) > 0.0 {
+                        let vis = self.direct_visibility(&ls, pt, ng, ti, far_sheet)?;
+                        if vis.x + vis.y + vis.z > 0.0 {
+                            let (f, pb) = eval_dir(n_nee, ld);
+                            let corr = shading_normal_correction(ng, n_nee, v, ld);
+                            add_clamped(&mut lsum, tp * f * ls.radiance * vis * (nl * corr / ls.pdf * ls.weight(pb)), b == 0);
                         }
                     }
                 }
             }
             if p.n_lights > 0 && p.inv_light_power > 0.0 && !self.brute {
-                let mut lo = 0usize;
-                let mut hi = p.n_lights;
-                for _ in 0..24 {
-                    if lo >= hi {
-                        break;
-                    }
-                    let mid = (lo + hi) / 2;
-                    if r_misc.0 < p.light.data[mid * 4 + 3] {
-                        hi = mid;
-                    } else {
-                        lo = mid + 1;
-                    }
-                }
-                let li = lo.min(p.n_lights - 1);
+                let li = self.select_light(r_misc.0);
                 let lrec = &p.light.data[li * 4..li * 4 + 4];
                 let lt = &p.accel.tris[lrec[0] as usize];
                 let su = r_light.0.sqrt();
@@ -1425,13 +1867,15 @@ impl<'a> CpuTracer<'a> {
                 let nl = n_nee.dot(ld);
                 let lm_ref = &self.materials[p.tri_material[lrec[0] as usize] as usize];
                 let cosl = if lm_ref.two_sided { lnrm.dot(-ld).abs() } else { lnrm.dot(-ld).max(0.0) };
-                if lrec[2] > 0.0 && nl > 0.0 && ng.dot(ld) > 0.0 && cosl > 0.0001 && dist > ray_error(pt, p.scene_scale) + ray_error(lp, p.scene_scale) {
+                if lrec[2] > 0.0 && nl > 0.0 && ng.dot(ld) > 0.0 && cosl > 0.0001 && dist > ray_error(pt, p.scene_scale) + ray_error(lp, p.scene_scale)
+                    && p.covers(lrec[0] as u32, bw1, bw2)
+                {
                     let Some(vis) = self.shadow_from_sheet(pt, ng, ld, dist - ray_error(lp, p.scene_scale), ti as i32, far_sheet, lrec[0] as i32) else { return None };
                     let vis = vis.transmittance;
                     if vis.x + vis.y + vis.z > 0.0 {
                         self.bump_stats(|stats| stats.emissive_nee_successes += 1);
-                        let mi = p.tri_material[lrec[0] as usize] as usize * MATERIAL_FLOATS + 4;
-                        let lm = v3(p.mat.data[mi..mi + 3].try_into().unwrap());
+                        let row = p.material_row(p.tri_material[lrec[0] as usize] as usize, 1);
+                        let lm = vec3f(row[0], row[1], row[2]);
                         let pl = dist * dist * lrec[2] / (cosl * lrec[1]).max(p.scene_area * 2.5e-13);
                         let (f, pb) = eval_dir(n_nee, ld);
                         let wgt = pl * pl / (pl * pl + pb * pb);
@@ -1458,8 +1902,10 @@ impl<'a> CpuTracer<'a> {
                 let g_sss = m.subsurface_anisotropy.clamp(-0.9, 0.9);
                 let in_n = -ng;
                 let mut cur_p = offset_ray(pt, in_n, in_n, p.scene_scale);
-                let u_in0 = u32_to_unit(hash2(hash2(pseed, sidx), 200u32 + b * 64u32));
-                let u_in1 = u32_to_unit(hash2(hash2(pseed, sidx), 201u32 + b * 64u32));
+                // Two dimensions for entry, then channel, distance, phase (2) and roulette per step.
+                let base = 320 + b * (2 + 5 * MAX_SSS_STEPS);
+                let u_in0 = rand(base);
+                let u_in1 = rand(base + 1);
                 let rr_in = u_in0.sqrt();
                 let phi_in = std::f32::consts::TAU * u_in1;
                 let mut cur_d = to_world(in_n, vec3f(rr_in * phi_in.cos(), rr_in * phi_in.sin(), (1.0 - u_in0).max(0.0).sqrt()));
@@ -1467,11 +1913,11 @@ impl<'a> CpuTracer<'a> {
                 let mut tp_sss = vec3f(1.0, 1.0, 1.0);
                 let mut exited: Option<(Vec3f, Vec3f, usize)> = None;
                 for step in 0..MAX_SSS_STEPS {
-                    let hbase = 202u32 + b * 64u32 + step * 4u32;
-                    let u_ch = u32_to_unit(hash2(hash2(pseed, sidx), hbase));
-                    let u_dist = u32_to_unit(hash2(hash2(pseed, sidx), hbase + 1u32));
-                    let u_ph0 = u32_to_unit(hash2(hash2(pseed, sidx), hbase + 2u32));
-                    let u_ph1 = u32_to_unit(hash2(hash2(pseed, sidx), hbase + 3u32));
+                    let hbase = base + 2 + step * 5;
+                    let u_ch = rand(hbase);
+                    let u_dist = rand(hbase + 1);
+                    let u_ph0 = rand(hbase + 2);
+                    let u_ph1 = rand(hbase + 3);
                     let sum_c = tp_sss.x + tp_sss.y + tp_sss.z;
                     if sum_c <= 1.0e-6 {
                         break;
@@ -1506,7 +1952,7 @@ impl<'a> CpuTracer<'a> {
                     skip_in = -1;
                     if step >= 4 {
                         let q = tp_sss.x.max(tp_sss.y).max(tp_sss.z).min(0.95);
-                        let u_rr = u32_to_unit(hash2(hash2(pseed, sidx), hbase + 999u32));
+                        let u_rr = rand(hbase + 4);
                         if u_rr >= q {
                             break;
                         }
@@ -1530,42 +1976,12 @@ impl<'a> CpuTracer<'a> {
                             }
                         }
                     }
-                    let env_e = self.sample_environment(ep, en, r_env);
-                    let nl_e = en.dot(env_e.direction);
-                    if env_e.pdf > 0.0 && nl_e > 0.0 {
-                        let Some(vis) = self.shadow_from_sheet(ep, en, env_e.direction, p.ray_tmax(), eti as i32, false, -1) else { return None };
-                        if vis.transmittance.x + vis.transmittance.y + vis.transmittance.z > 0.0 {
-                            self.bump_stats(|stats| stats.sky_nee_successes += 1);
+                    if let Some(ls) = sample_direct(ep, en) {
+                        let nl_e = en.dot(ls.direction);
+                        if nl_e > 0.0 {
+                            let vis = self.direct_visibility(&ls, ep, en, eti, false)?;
                             let pb_e = nl_e * std::f32::consts::FRAC_1_PI;
-                            let wgt = if self.env_grid_dim() > 0 { 1.0 } else { env_e.pdf * env_e.pdf / (env_e.pdf * env_e.pdf + pb_e * pb_e) };
-                            add_clamped(&mut lsum, tp * env_e.radiance * vis.transmittance * (pb_e / env_e.pdf * wgt), b == 0);
-                        }
-                    }
-                    if !p.area_lights.is_empty() {
-                        let r_al = self.sample2(pseed, sidx, 200u32 + b * 2u32);
-                        let u_tree = self.sample2(pseed, sidx, 201u32 + b * 2u32).0;
-                        let (li, tree_pdf) = p.area_lights.sample_tree(ep, en, u_tree);
-                        let al = &p.area_lights.lights[li];
-                        if let Some(ls) = sample_light(al, ep, r_al, p.ray_tmax()) {
-                            let nl_e = en.dot(ls.dir);
-                            let total_pdf = tree_pdf * ls.pdf;
-                            if nl_e > 0.0 && total_pdf > 0.0 {
-                                let tmax = if ls.dist < p.ray_tmax() * 0.5 {
-                                    (ls.dist - ray_error(ep + ls.dir * ls.dist, p.scene_scale)).max(1.0e-5)
-                                } else {
-                                    p.ray_tmax()
-                                };
-                                let Some(vis) = self.shadow_from_sheet(ep, en, ls.dir, tmax, eti as i32, false, -1) else { return None };
-                                if vis.transmittance.x + vis.transmittance.y + vis.transmittance.z > 0.0 {
-                                    let pb_e = nl_e * std::f32::consts::FRAC_1_PI;
-                                    let wgt = if ls.is_delta || !al.visible_to_glossy() {
-                                        1.0
-                                    } else {
-                                        total_pdf * total_pdf / (total_pdf * total_pdf + pb_e * pb_e)
-                                    };
-                                    add_clamped(&mut lsum, tp * ls.radiance * vis.transmittance * (pb_e / total_pdf * wgt), b == 0);
-                                }
-                            }
+                            add_clamped(&mut lsum, tp * ls.radiance * vis * (pb_e / ls.pdf * ls.weight(pb_e)), b == 0);
                         }
                     }
                 }
@@ -1592,6 +2008,7 @@ impl<'a> CpuTracer<'a> {
                 rd = ld_out;
                 ro = ep;
                 carry = 0.0;
+                split_at = None;
                 hit = self.secondary_trace(ep, en, rd, p.ray_tmax(), eti as i32);
                 continue;
             }
@@ -1652,6 +2069,7 @@ impl<'a> CpuTracer<'a> {
             rd = ld;
             ro = pt;
             carry = 0.0;
+            split_at = None;
             hit = if far_sheet {
                 self.thin_transmission_trace(pt, ng, rd, ti)
             } else {
@@ -1716,7 +2134,7 @@ impl<'a> CpuTracer<'a> {
             ro = ro + right * (ndc.x * (hh * 0.5 * aspect)) + up * (ndc.y * (hh * 0.5));
             rd = fwd;
         }
-        let hit = self.packed.accel.trace(ro, rd, self.packed.ray_tmax(), false);
+        let hit = self.trace(ro, rd, self.packed.ray_tmax(), false, 0.0, -1);
         vec3f(if hit.truncated { -2.0 } else { hit.tri as f32 }, hit.u, hit.v)
     }
 
@@ -2697,7 +3115,7 @@ mod tests {
     fn solid_total_internal_reflection_and_inside_camera() {
         let mut scene = SceneInput { up: vec3f(0.0, 1.0, 0.0), ..Default::default() };
         // Deliberately not two_sided: inside-solid primary rays still see exits.
-        scene.materials = vec![Material { solid: true, transmission: 1.0, roughness: 0.9, ..Default::default() }];
+        scene.materials = vec![Material { solid: true, transmission: 1.0, roughness: 0.0, ..Default::default() }];
         crate::scene::push_box(&mut scene, vec3f(0.0, -2.0, 0.0), vec3f(8.0, 4.0, 2.0), 0.0, 0);
         let packed = PackedScene::pack(&scene);
         let mut tracer = cpu_tracer(&scene, &packed);
@@ -2733,12 +3151,12 @@ mod tests {
         for thickness in [1.0f32, 2.0, 4.0] {
             let mut scene = SceneInput { up: vec3f(0.0, 1.0, 0.0), ..Default::default() };
             scene.materials = vec![Material {
-                solid: true, absorption, transmission: 1.0, albedo: [0.01; 3],
+                solid: true, absorption, transmission: 1.0, albedo: [0.01; 3], roughness: 0.0,
                 ..Default::default()
             }];
             crate::scene::push_box(&mut scene, vec3f(0.0, -0.2, 0.0), vec3f(0.4, 0.4, thickness), 0.0, 0);
             let packed = PackedScene::pack(&scene);
-            // Also guard the five-texel material layout/default-independent tint.
+            // Also guard the material row layout/default-independent tint.
             assert_eq!(&packed.mat.data[16..20], &[0.25, 0.5, 0.8, 1.0]);
             let mut tracer = cpu_tracer(&scene, &packed);
             let direction = vec3f(0.0, 0.0, -1.0);
@@ -3486,6 +3904,395 @@ mod tests {
         }
         println!("Cornell ACES RMSE vs 4096 spp: {table:?}");
         assert_eq!(wins, 3, "scrambled Sobol must win every checkpoint: {table:?}");
+    }
+
+    fn solid_image(rgba: [u8; 4]) -> crate::scene::Image {
+        crate::scene::Image { width: 1, height: 1, data: vec![u32::from_le_bytes([rgba[2], rgba[1], rgba[0], rgba[3]])] }
+    }
+
+    /// A quad in the plane `z`, `half` wide, facing +z, with texture coordinates `uv`.
+    fn pane(scene: &mut SceneInput, z: f32, half: f32, uv: [[f32; 2]; 4], material: u32) {
+        let c = [[-half, -half, z], [half, -half, z], [half, half, z], [-half, half, z]];
+        scene.push_mesh(&c, None, Some(&uv), &[0, 1, 2, 0, 2, 3], material);
+    }
+
+    const UV: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    const TOWARD: Vec3f = Vec3f { x: 0.0, y: 0.0, z: -1.0 };
+
+    fn lit(materials: Vec<Material>) -> SceneInput {
+        let mut scene = SceneInput { up: vec3f(0.0, 1.0, 0.0), materials, ..Default::default() };
+        scene.sun = crate::scene::Sun { sky_strength: 0.0, sun_strength: 0.0, ..Default::default() };
+        scene.camera = Camera { pos: vec3f(0.0, 0.0, 3.0), target: Vec3f::default(), f_stop: 0.0, ortho_height: Some(0.01), ..Default::default() };
+        scene
+    }
+
+    #[test]
+    fn mask_holes_are_missed_by_every_walk() {
+        for (alpha, covered) in [(0.0, false), (0.499, false), (0.5, true), (1.0, true)] {
+            let mut scene = lit(vec![
+                Material { alpha_cutoff: Some(0.5), base_alpha: alpha, ..Material::diffuse([0.5; 3]) },
+                Material::emissive([1.0; 3], 1.0),
+            ]);
+            pane(&mut scene, 0.0, 1.0, UV, 0);
+            pane(&mut scene, -1.0, 1.0, UV, 1);
+            scene.ensure_normals();
+            let packed = PackedScene::pack(&scene);
+            let tracer = cpu_tracer(&scene, &packed);
+            let origin = vec3f(0.1, 0.2, 3.0) - packed.origin;
+            let hit = tracer.trace(origin, TOWARD, packed.ray_tmax(), false, 0.0, -1);
+            let material = packed.tri_material[hit.tri as usize];
+            assert_eq!(material, if covered { 0 } else { 1 }, "alpha {alpha}");
+            let visible = tracer.shadow(origin, -TOWARD, TOWARD, 3.5, -1).unwrap().transmittance;
+            assert_eq!(visible.x, if covered { 0.0 } else { 1.0 }, "alpha {alpha}");
+            assert_eq!(tracer.primary_hit(0, 0, 1, 1, (0.0, 0.0)).x as i32, tracer.trace(vec3f(0.0, 0.0, 3.0) - packed.origin, TOWARD, packed.ray_tmax(), false, 0.0, -1).tri);
+            let depth = tracer.denoise_guide(vec3f(0.1, 0.2, 3.0), TOWARD).w;
+            assert!(depth > 0.0, "the guide sees the first covered surface");
+        }
+        // Holes consume no glass hit, and the skin steps past no masked layer.
+        let mut scene = lit(vec![
+            Material { alpha_cutoff: Some(0.5), base_alpha: 0.0, ..Default::default() },
+            Material::glass([1.0; 3]),
+            Material { alpha_cutoff: Some(0.5), ..Default::default() },
+        ]);
+        for i in 0..10 {
+            pane(&mut scene, 1.0 - 0.01 * i as f32, 1.0, UV, 0);
+        }
+        pane(&mut scene, 0.0, 1.0, UV, 1);
+        pane(&mut scene, -1.0, 1.0, UV, 0);
+        pane(&mut scene, -1.00001, 1.0, UV, 2);
+        scene.ensure_normals();
+        let packed = PackedScene::pack(&scene);
+        let tracer = cpu_tracer(&scene, &packed);
+        let origin = vec3f(0.1, 0.2, 2.0) - packed.origin;
+        let glass = tracer.shadow(origin, -TOWARD, TOWARD, 2.5, -1).unwrap().transmittance;
+        assert!((glass.x - 0.96).abs() < 1.0e-4, "one window after ten holes: {glass:?}");
+        let blocked = tracer.shadow(origin, -TOWARD, TOWARD, 4.0, -1).unwrap().transmittance;
+        assert_eq!(blocked.x, 0.0, "a covered card just behind a hole still blocks");
+        // A covered source surface: the nearby second card is no construction layer.
+        let from = vec3f(0.1, 0.2, -0.99999) - packed.origin;
+        assert!(tracer.shadow_skin > 0.00002);
+        assert_eq!(tracer.shadow(from, -TOWARD, TOWARD, 1.0, -1).unwrap().transmittance.x, 0.0);
+    }
+
+    #[test]
+    fn normal_maps_follow_the_texture_frame() {
+        let texel = [204, 128, 230, 255];
+        let mapped = |uv: [[f32; 2]; 4], scale: f32| {
+            let mut scene = lit(vec![Material { normal_texture: Some(0), normal_scale: scale, ..Default::default() }]);
+            scene.images = vec![solid_image(texel)];
+            pane(&mut scene, 0.0, 1.0, uv, 0);
+            scene.ensure_normals();
+            let packed = PackedScene::pack(&scene);
+            let z = vec3f(0.0, 0.0, 1.0);
+            cpu_tracer(&scene, &packed).mapped_normal(0, 0.25, 0.25, z, z, z)
+        };
+        let q = |c: u8| 2.0 * (c as f32 / 255.0) - 1.0;
+        let expect = |t: Vec3f, b: Vec3f| unit(t * q(texel[0]) + b * q(texel[1]) + vec3f(0.0, 0.0, 1.0) * q(texel[2]));
+        let (x, y) = (vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0));
+        let close = |a: Option<Vec3f>, b: Vec3f| a.is_some_and(|a| (a - b).length() < 1.0e-5);
+        assert!(close(mapped(UV, 1.0), expect(x, y)), "flat");
+        let mirrored = UV.map(|[u, v]| [1.0 - u, v]);
+        assert!(close(mapped(mirrored, 1.0), expect(-x, y)), "mirrored");
+        let rotated = UV.map(|[u, v]| [v, -u]);
+        assert!(close(mapped(rotated, 1.0), expect(y, -x)), "rotated");
+        assert!(mapped([[0.5, 0.5]; 4], 1.0).is_none(), "collapsed frame");
+        assert!(mapped([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]], 1.0).is_none(), "one-dimensional frame");
+        assert!(mapped(UV, 0.0).is_none(), "scale zero");
+        assert!(mapped(UV, 100.0).is_none(), "a normal below the surface falls back");
+    }
+
+    #[test]
+    fn roughness_and_metal_read_their_own_channels() {
+        // G scales roughness, B scales metal; a zero G leaves a perfectly smooth window.
+        for (green, blue, solid) in [(128u8, 64u8, false), (0, 0, false), (64, 255, true)] {
+            let material = Material {
+                roughness: 0.8, metal: 0.5, metal_rough_texture: Some(0), solid, ..Material::glass([1.0; 3])
+            };
+            let mut scene = lit(vec![material]);
+            scene.images = vec![solid_image([255, green, blue, 255])];
+            pane(&mut scene, 0.0, 1.0, UV, 0);
+            scene.ensure_normals();
+            let packed = PackedScene::pack(&scene);
+            let tracer = cpu_tracer(&scene, &packed);
+            let (rough, metal) = tracer.rough_metal(0, 0.25, 0.25);
+            assert_eq!((rough, metal), (0.8 * (green as f32 / 255.0), 0.5 * (blue as f32 / 255.0)));
+            let through = tracer.shadow(vec3f(0.1, 0.2, 1.0) - packed.origin, -TOWARD, TOWARD, 2.0, -1).unwrap().transmittance.x;
+            let expected = if solid {
+                0.0
+            } else {
+                (1.0 - metal) * (1.0 - thin_glass_haze(rough)) * (1.0 - fresnel_dielectric(1.0, 1.5))
+            };
+            assert!((through - expected).abs() < 1.0e-5, "green {green} blue {blue}: {through} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn roughness_textures_compose_and_solid_transmission_can_override_them() {
+        let glass = Material {
+            roughness: 0.8, metal: 0.5, metal_rough_texture: Some(0), roughness_texture: Some(1),
+            solid: true, ..Material::glass([1.0; 3])
+        };
+        let mut scene = lit(vec![glass]);
+        scene.images = vec![solid_image([0, 128, 255, 255]), solid_image([0, 64, 0, 255])];
+        pane(&mut scene, 0.0, 1.0, UV, 0);
+        for (transmission_roughness, expected) in [(-1.0, 0.0), (0.0, 0.48)] {
+            scene.materials[0].transmission_roughness = transmission_roughness;
+            let packed = PackedScene::pack(&scene);
+            let tracer = cpu_tracer(&scene, &packed);
+            let (rough, metal) = tracer.rough_metal(0, 0.25, 0.25);
+            assert!((rough - 0.8 * (128.0 / 255.0) * (64.0 / 255.0)).abs() < 1.0e-6);
+            assert_eq!(metal, 0.5);
+            let origin = vec3f(0.1, 0.2, 1.0) - packed.origin;
+            let vis = tracer.shadow(origin, -TOWARD, TOWARD, 2.0, -1).unwrap().transmittance;
+            assert!((vis.x - expected).abs() < 1.0e-5, "{transmission_roughness}: {vis:?}");
+        }
+    }
+
+    fn leaf(through: f32, kd: Vec3f, kt: Vec3f) -> LeafSheet {
+        let z = vec3f(0.0, 0.0, 1.0);
+        let v = unit(vec3f(0.3, 0.1, 0.9));
+        let f0 = vec3f(0.04, 0.04, 0.04);
+        LeafSheet { n: z, ng: z, v, kd, kt, f0, alpha: 0.36, through, ps: spec_prob(f0, kd * (1.0 - through) + kt * through, v.z) }
+    }
+
+    /// (front, back) reflectance of a sheet by its own sampling.
+    fn leaf_albedo(sheet: &LeafSheet) -> (Vec3f, Vec3f) {
+        let (mut front, mut back) = (Vec3f::default(), Vec3f::default());
+        let samples = 4096;
+        for i in 0..samples {
+            let lobe = (i as f32 + 0.5) / samples as f32;
+            let r = sobol_2d(i, 0x1234, 3);
+            let (l, far, _) = sheet.sample(lobe, r);
+            let Some((f, c, pb)) = sheet.eval(l).filter(|_| (sheet.n.dot(l) < 0.0) == far) else { continue };
+            let value = f * (c / pb / samples as f32);
+            if far { back = back + value } else { front = front + value }
+        }
+        (front, back)
+    }
+
+    #[test]
+    fn leaf_sheets_split_energy_between_their_sides_without_gain() {
+        let white = vec3f(1.0, 1.0, 1.0);
+        let mut previous = 0.0;
+        for through in [0.25, 0.5, 1.0] {
+            let (front, back) = leaf_albedo(&leaf(through, white, white));
+            assert!(front.x + back.x <= 1.03 && front.x + back.x > 0.85, "{through}: {front:?} + {back:?}");
+            assert!(back.x > previous, "more goes through");
+            previous = back.x;
+        }
+        let (front, back) = leaf_albedo(&leaf(0.5, vec3f(0.0, 0.8, 0.0), vec3f(0.8, 0.0, 0.0)));
+        assert!(front.y > front.x * 3.0 && back.x > 0.2 && back.y == 0.0, "{front:?} {back:?}");
+        for (a, b) in [(1.0, 1.0), (0.001, 7.0), (1.0e30, 3.0), (2.0e-30, 1.0e-30)] {
+            assert!((mis(a, b) + mis(b, a) - 1.0).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn leaf_sheet_next_event_agrees_with_bsdf_sampling_alone() {
+        let mut scene = lit(vec![
+            Material { subsurface: 0.5, subsurface_color: [0.9, 0.5, 0.2], two_sided: true, ..Material::diffuse([0.3, 0.8, 0.4]) },
+            Material { two_sided: true, ..Material::emissive([1.0; 3], 1.0) },
+        ]);
+        pane(&mut scene, 0.0, 0.5, UV, 0);
+        // Broad panels beside the camera and behind the sheet.
+        let panel = |scene: &mut SceneInput, x: f32, z: f32| {
+            scene.push_quad([[x - 1.0, -1.0, z], [x + 1.0, -1.0, z], [x + 1.0, 1.0, z], [x - 1.0, 1.0, z]], 1);
+        };
+        panel(&mut scene, 1.8, 1.0);
+        panel(&mut scene, -0.3, -1.0);
+        scene.ensure_normals();
+        let packed = PackedScene::pack(&scene);
+        let mut tracer = cpu_tracer(&scene, &packed);
+        tracer.max_bounces = 2;
+        let mut estimate = |brute: bool| {
+            tracer.brute = brute;
+            let (mut sum, mut square, n) = (0.0f64, 0.0f64, 4096u32);
+            for i in 0..n {
+                let l = tracer.radiance(0, 0, 1, 1, 11, i).y as f64;
+                (sum, square) = (sum + l, square + l * l);
+            }
+            let mean = sum / n as f64;
+            (mean, ((square / n as f64 - mean * mean).max(0.0) / n as f64).sqrt())
+        };
+        let (direct, direct_error) = estimate(false);
+        let (brute, brute_error) = estimate(true);
+        assert!(direct > 0.05);
+        let slack = 4.0 * direct_error.hypot(brute_error) + 0.002;
+        assert!((direct - brute).abs() < slack, "{direct} vs {brute} (allowed {slack})");
+    }
+
+    #[test]
+    fn rough_interfaces_keep_legal_directions_and_widen_with_roughness() {
+        let z = vec3f(0.0, 0.0, 1.0);
+        assert!((solid_fresnel(1.0, 1.0 / 1.5) - 0.04).abs() < 1.0e-6);
+        let rd = unit(vec3f(0.4, 0.0, -0.9));
+        let mut spread = [0.0f32; 2];
+        for (slot, rough) in [0.1f32, 0.6].into_iter().enumerate() {
+            let (mut weight_sum, mut count) = (0.0, 0);
+            for i in 0..1024 {
+                let (lobe, r) = ((i as f32 + 0.5) / 1024.0, sobol_2d(i, 7, 1));
+                let Some((l, reflected, weight)) = rough_interface(rd, z, z, 1.0 / 1.5, rough, lobe, r) else { continue };
+                assert!((l.length() - 1.0).abs() < 1.0e-5);
+                assert_eq!(l.z > 0.0, reflected);
+                assert!(weight >= 0.0 && weight.is_finite());
+                weight_sum += weight;
+                if !reflected {
+                    let smooth = solid_interface(rd, z, 1.5, 1.0).0;
+                    spread[slot] += l.dot(smooth).clamp(-1.0, 1.0).acos();
+                    count += 1;
+                }
+            }
+            spread[slot] /= count as f32;
+            assert!(weight_sum / 1024.0 <= 1.001, "no gain at roughness {rough}");
+        }
+        assert!(spread[1] > spread[0] * 3.0, "{spread:?}");
+        // The smooth limit has unit weight; past the critical angle only reflection remains.
+        let (_, _, weight) = rough_interface(rd, z, z, 1.0 / 1.5, 0.001, 0.5, (0.5, 0.5)).unwrap();
+        assert!((weight - 1.0).abs() < 1.0e-3);
+        let inside = unit(vec3f(0.9, 0.0, 0.44));
+        for i in 0..64 {
+            let sample = rough_interface(inside, -z, -z, 1.5, 0.01, (i as f32 + 0.5) / 64.0, sobol_2d(i, 9, 2));
+            assert!(sample.is_some_and(|(l, reflected, _)| reflected && l.z < 0.0));
+        }
+    }
+
+    fn fog(density: f32, albedo: f32) -> VolumeMedium {
+        VolumeMedium { bounds: Some((vec3f(-1.0, -1.0, -1.0), vec3f(1.0, 1.0, 1.0))), density, albedo: [albedo; 3], anisotropy: 0.0 }
+    }
+
+    #[test]
+    fn medium_slab_and_phase_function() {
+        let v = fog(1.0, 1.0);
+        let (o, x) = (vec3f(-3.0, 0.0, 0.0), vec3f(1.0, 0.0, 0.0));
+        assert_eq!(medium_slab(&v, o, x, 10.0), Some((2.0, 4.0)));
+        assert_eq!(medium_slab(&v, o, x, 3.0), Some((2.0, 3.0)), "clipped by the surface");
+        assert_eq!(medium_slab(&v, o, x, 1.0), None);
+        assert_eq!(medium_slab(&v, o, -x, 10.0), None);
+        assert_eq!(medium_slab(&v, Vec3f::default(), x, 10.0), Some((0.0, 1.0)), "from inside");
+        assert_eq!(medium_slab(&v, vec3f(-3.0, 2.0, 0.0), x, 10.0), None, "parallel outside");
+        for g in [0.0, 0.7, -0.7] {
+            let n = 20000;
+            let total: f32 = (0..n).map(|i| henyey_greenstein(-1.0 + 2.0 * (i as f32 + 0.5) / n as f32, g)).sum();
+            assert!((total * 2.0 / n as f32 * std::f32::consts::TAU - 1.0).abs() < 1.0e-3, "g {g}");
+        }
+        assert!(henyey_greenstein(1.0, 0.7) > henyey_greenstein(-1.0, 0.7), "positive g scatters forward");
+
+        // Explicit bounds turn with the scene to z up.
+        let mut scene = lit(Vec::new());
+        scene.volume = Some(VolumeMedium { bounds: Some((vec3f(-1.0, -2.0, -3.0), vec3f(4.0, 5.0, 6.0))), ..v });
+        scene.to_z_up();
+        assert_eq!(scene.volume.and_then(|v| v.bounds), Some((vec3f(-1.0, -6.0, -2.0), vec3f(4.0, 3.0, 5.0))));
+
+        // A medium of zero density changes no bit of any path.
+        let mut scene = lit(vec![Material::diffuse([0.6; 3]), Material::emissive([1.0; 3], 3.0)]);
+        pane(&mut scene, -1.0, 1.0, UV, 0);
+        pane(&mut scene, 4.0, 1.0, UV, 1);
+        scene.ensure_normals();
+        let paths = |scene: &SceneInput| {
+            let packed = PackedScene::pack(scene);
+            let tracer = cpu_tracer(scene, &packed);
+            (0..32).map(|i| tracer.radiance(0, 0, 1, 1, 3, i).x.to_bits()).collect::<Vec<_>>()
+        };
+        let clear = paths(&scene);
+        scene.volume = Some(fog(0.0, 1.0));
+        assert_eq!(paths(&scene), clear);
+    }
+
+    #[test]
+    fn medium_attenuates_once_and_scatters_the_light_it_sees() {
+        // An absorbing slab of optical depth one in front of an emitter.
+        let mut scene = lit(vec![Material::emissive([1.0; 3], 1.0)]);
+        pane(&mut scene, -1.0, 1.0, UV, 0);
+        scene.ensure_normals();
+        scene.volume = Some(fog(0.5, 0.0));
+        let packed = PackedScene::pack(&scene);
+        let tracer = cpu_tracer(&scene, &packed);
+        let seen = tracer.radiance(0, 0, 1, 1, 3, 0).x;
+        assert!((seen - (-1.0f32).exp()).abs() < 1.0e-5, "{seen}");
+        let shadow = tracer.shadow(vec3f(0.0, 0.0, 3.0) - packed.origin, -TOWARD, TOWARD, 3.5, -1).unwrap().transmittance.x;
+        assert!((shadow - (-0.75f32).exp()).abs() < 1.0e-5, "a segment 1.5 long inside the box: {shadow}");
+
+        // A thin white medium under a white sky keeps its energy.
+        let mut scene = lit(Vec::new());
+        scene.volume = Some(fog(0.01, 1.0));
+        let packed = PackedScene::pack(&scene);
+        let mut tracer = cpu_tracer(&scene, &packed);
+        tracer.sky = SkyUniforms::uniform_white(1.0);
+        let mean = (0..256).map(|i| tracer.radiance(0, 0, 1, 1, 3, i).x).sum::<f32>() / 256.0;
+        assert!((mean - 1.0).abs() < 0.01, "{mean}");
+
+        // Scattered emitter light: none from a masked-out or a blocked emitter.
+        let beside = |lamp: Material, blocker: bool| {
+            let mut scene = lit(vec![lamp, Material::diffuse([0.0; 3])]);
+            scene.push_quad([[2.0, -1.0, -1.0], [2.0, -1.0, 1.0], [2.0, 1.0, 1.0], [2.0, 1.0, -1.0]], 0);
+            if blocker {
+                scene.push_quad([[1.5, -3.0, -3.0], [1.5, -3.0, 3.0], [1.5, 3.0, 3.0], [1.5, 3.0, -3.0]], 1);
+            }
+            scene.ensure_normals();
+            scene.volume = Some(fog(0.5, 1.0));
+            let packed = PackedScene::pack(&scene);
+            let tracer = cpu_tracer(&scene, &packed);
+            (0..64).map(|i| tracer.radiance(0, 0, 1, 1, 3, i).x).sum::<f32>()
+        };
+        let lamp = Material { two_sided: true, ..Material::emissive([1.0; 3], 4.0) };
+        assert!(beside(lamp.clone(), false) > 0.1);
+        assert_eq!(beside(Material { alpha_cutoff: Some(0.5), base_alpha: 0.0, ..lamp.clone() }, false), 0.0);
+        assert_eq!(beside(lamp.clone(), true), 0.0);
+
+        // Grouped emission carries the scattered light too.
+        let mut scene = lit(vec![Material { light_group: 1, ..lamp }]);
+        scene.push_quad([[2.0, -1.0, -1.0], [2.0, -1.0, 1.0], [2.0, 1.0, 1.0], [2.0, 1.0, -1.0]], 0);
+        scene.ensure_normals();
+        scene.volume = Some(fog(0.5, 1.0));
+        let packed = PackedScene::pack(&scene);
+        let tracer = cpu_tracer(&scene, &packed);
+        for i in 0..16 {
+            let split = tracer.radiance_split(0, 0, 1, 1, 3, i);
+            let grouped = split.groups.iter().fold(split.base, |sum, (_, light)| sum + *light);
+            assert!((grouped - tracer.radiance(0, 0, 1, 1, 3, i)).length() < 1.0e-6);
+            assert_eq!(split.base, Vec3f::default());
+        }
+        assert_eq!(tracer.invalid_samples.get(), 0);
+    }
+
+    #[test]
+    fn analytical_disc_stops_volume_at_the_nearest_covered_hit() {
+        let mut scene = lit(vec![
+            Material { alpha_cutoff: Some(0.5), ..Material::diffuse([0.0; 3]) },
+            Material::emissive([1.0; 3], 2.0),
+        ]);
+        pane(&mut scene, 0.5, 1.0, UV, 0);
+        pane(&mut scene, -1.0, 1.0, UV, 1);
+        scene.ensure_normals();
+        scene.volume = Some(fog(0.5, 0.0));
+        let mut disc = crate::lights::Light::disc_aimed(Vec3f::default(), scene.camera.pos, 0.5, [1.0; 3], 1.0);
+        disc.visible_to_camera = true;
+        scene.lights = vec![disc];
+        for (alpha, expected) in [(0.0, (-0.5f32).exp()), (1.0, 0.0)] {
+            scene.materials[0].base_alpha = alpha;
+            let packed = PackedScene::pack(&scene);
+            let mut tracer = cpu_tracer(&scene, &packed);
+            tracer.max_bounces = 1;
+            let seen = tracer.radiance(0, 0, 1, 1, 3, 0).x;
+            assert!((seen - expected).abs() < 1.0e-5, "{alpha}: {seen}");
+            assert_eq!(tracer.invalid_samples.get(), 0);
+        }
+    }
+
+    #[test]
+    fn analytical_backlight_reaches_a_leaf_and_obeys_the_direct_clamp() {
+        let mut scene = lit(vec![Material { subsurface: 1.0, two_sided: true, ..Material::diffuse([0.0; 3]) }]);
+        pane(&mut scene, 0.0, 1.0, UV, 0);
+        scene.ensure_normals();
+        scene.lights = vec![crate::lights::Light::sphere(TOWARD, 0.0, [1.0; 3], 1.0)];
+        let packed = PackedScene::pack(&scene);
+        let mut tracer = cpu_tracer(&scene, &packed);
+        tracer.max_bounces = 1;
+        let seen = tracer.radiance(0, 0, 1, 1, 3, 0).x;
+        assert!((seen - 0.96 * std::f32::consts::FRAC_1_PI).abs() < 1.0e-4, "{seen}");
+        tracer.clamp_direct = 0.125;
+        let clamped = tracer.radiance(0, 0, 1, 1, 3, 0).x;
+        assert!((clamped - tracer.clamp_direct).abs() < 1.0e-6);
     }
 
     #[test]

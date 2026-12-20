@@ -234,6 +234,9 @@ pub fn import_glb(glb: &[u8], prefix: &str, material_base: u32, root: Matrix4, l
     let rig = build_rig(&loaded, root, &parents, &worlds, limits, &mut warnings)?;
     let skin_joints: Vec<usize> = doc.skins.as_deref().and_then(|s| s.first()).map(|s| array(s.key("joints")).iter().filter_map(num).map(|n| n as usize).collect()).unwrap_or_default();
     let mut operations = Vec::new(); let mut objects = Vec::new();
+    if let Some(source) = doc.asset.copyright.as_deref().and_then(crate::humanoid::HumanoidSource::from_credits) {
+        operations.push(Operation::Scene(crate::SceneOperation::CreditHumanoid(source)));
+    }
     let mut used_materials: BTreeMap<Option<usize>, u32> = BTreeMap::new();
     let mut bounds = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
     let mut names: HashMap<String, usize> = HashMap::new();

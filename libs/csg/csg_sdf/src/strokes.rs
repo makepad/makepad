@@ -780,13 +780,13 @@ impl Strokes {
     }
 
     /// Rebuild this stroke log with every applied stroke's points transformed by `map`
-    /// (preserving palette, stroke order, radii, strengths, colors, finishes, and brick spatial index).
+    /// (preserving palette, stroke order, radii, strengths, and brick spatial index).
     pub fn mapped(&self, mut map: impl FnMut(P3) -> P3) -> Strokes {
         let mut out = Strokes::new();
         out.palette = self.palette.clone();
         for (i, stroke) in self.applied() {
             let pts: Vec<P3> = self.stroke_points(i).iter().map(|&p| map(p)).collect();
-            out.begin_styled(stroke.op, stroke.radius, stroke.strength, stroke.gesture_plane, stroke.anchor_id, stroke.color, stroke.finish);
+            out.begin_anchored(stroke.op, stroke.radius, stroke.strength, stroke.gesture_plane, stroke.anchor_id);
             out.extend(&pts);
         }
         out

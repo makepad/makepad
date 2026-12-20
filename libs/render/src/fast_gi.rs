@@ -21,9 +21,8 @@
 //! Every host holds its converged field until transport inputs change.
 //! `GiConfig::settle` restricts coverage to probes a surface can read.
 //!
-//! Needs float colour targets (`GpuInfo::float_color_targets`, reported per
-//! device by every backend); a GPU without them stays off and allocates
-//! nothing.
+//! Needs float colour targets and a blendable half-float field. A GPU
+//! without both stays off and allocates nothing.
 use makepad_draw::*;
 use crate::cortao::{CortaoCamera, CortaoConfig, CortaoDepth, CortaoInput, CortaoOutput, CortaoPass, CortaoTable};
 use crate::volume_fog::VolumeFogCamera;
@@ -43,7 +42,7 @@ mod diagnostics;
 use work::{BatchController, FrameTimes, ScatterCache, StageTimes};
 pub use shaders::script_mod;
 pub use shaders::screen_fill::script_mod as screen_fill_script_mod;
-pub(crate) use shaders::{DrawGiTrace, DrawGiRelight, DrawGiGather, DrawGiScatter, DrawGiScreenFill};
+pub(crate) use shaders::{DrawGiTrace, DrawGiRelight, DrawGiGather, DrawGiScatter, DrawGiScreenFill, DrawGiGatherAmbientCube};
 pub use voxels::{Instance as GiInstance, Mesh as GiMesh, GiField};
 pub(crate) use voxels::{Instance, Mesh, Snapshot};
 use cascades::{BatchItem, Cascade};
@@ -535,12 +534,15 @@ pub(crate) struct FastGi {
     ao:CortaoPass,
     /// Lazily generated once per ray count (16 and 32).
     ao_tables:[Option<CortaoTable>;2],
+    /// The settled world's frozen ambient cubes (settled_gi.rs): baked
+    /// through this field's trace and relight, bound in its place.
+    pub(crate) settled:crate::settled_gi::SettledGi,
     pub stats:GiStats,
 }
 impl Default for FastGi {
     fn default()->Self{Self{scene_time:None,mode:GiMode::Off,config:GiConfig::default(),debug:GiDebug::Off,linear_albedo:false,emission_gain:1.0,gpu:None,probe_counts:diagnostics::ProbeCounts::default(),retired:Vec::new(),screen:None,receivers:GiReceivers::default(),screen_fill:None,last_scene_origin:Vec3f::default(),voxels:None,voxel_job:None,generation:0,
         scene_key:None,scene_center:None,pending_scene:None,scene_bounds:Default::default(),has_scene:false,requested:Vec::new(),committed:Vec::new(),cascades:Vec::new(),
-        controller:BatchController::default(),frame_times:FrameTimes::default(),stage_samples:Default::default(),batch:Vec::new(),frame:0,transport_key:None,shadow_faces:Default::default(),shadow_touched:Vec::new(),producer_recording:None,awake:None,wake_counts:WakeCounts::default(),recentred:None,scene_stale:false,center:None,worker_failed:false,meshes:MeshCache::default(),ao:CortaoPass::default(),ao_tables:[None,None],stats:GiStats::default()}}
+        controller:BatchController::default(),frame_times:FrameTimes::default(),stage_samples:Default::default(),batch:Vec::new(),frame:0,transport_key:None,shadow_faces:Default::default(),shadow_touched:Vec::new(),producer_recording:None,awake:None,wake_counts:WakeCounts::default(),recentred:None,scene_stale:false,center:None,worker_failed:false,meshes:MeshCache::default(),ao:CortaoPass::default(),ao_tables:[None,None],settled:Default::default(),stats:GiStats::default()}}
 }
 impl FastGi {
     pub(crate) fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
@@ -605,10 +607,13 @@ impl FastGi {
         self.wake_counts = WakeCounts::default();
         self.shadow_faces = Default::default();
         self.shadow_touched.clear();
+        // A published settled field outlives the cascades: it is bound in
+        // any mode. A bake in flight starts over on the new voxels.
+        self.settled.abort_bake();
     }
     /// Frees the storage of what `release` let go.
     pub(crate) fn flush_retired(&mut self,cx:&mut Cx){
-        for t in self.retired.drain(..){t.release(cx);}
+        for t in self.retired.drain(..).chain(self.settled.take_retired()){t.release(cx);}
     }
     fn coarsest_extent(&self)->Vec3f {
         let c=self.config;let s=c.cascade_spacing(c.cascades-1);
@@ -646,6 +651,7 @@ impl FastGi {
         if self.pending_scene.is_some()||self.scene_stale||self.left_snapshot_core(center){return Some("a scene snapshot");}
         if self.requested.is_empty()||self.committed.len()!=self.requested.len()||self.committed.iter().zip(&self.requested).any(|(c,r)|*c!=Some(*r)){return Some("voxel windows");}
         if self.gpu.as_ref().is_some_and(|g|!g.clears.is_empty()){return Some("window clears");}
+        if self.settled.wants_bake(){return Some("the settled bake");}
         if self.stats.pending_probes>0{return Some("first traces");}
         None
     }
@@ -660,10 +666,14 @@ impl FastGi {
     /// Draw while probes, a publication or its clears are due. A final draw
     /// withdraws the last producer recording so it cannot replay at rest.
     pub fn wants_frames(&self)->bool {
-        self.mode == GiMode::Fast && !self.stats.rejected_scene
-            && (self.pending_scene.is_some() || self.voxel_job.is_some() || self.scene_stale
-                || self.producer_recording.is_some() || self.cascades.iter().any(|c| c.owed() > 0)
-                || self.gpu.as_ref().is_some_and(|g| !g.clears.is_empty()))
+        if self.mode != GiMode::Fast || self.stats.rejected_scene { return false; }
+        let voxels = self.pending_scene.is_some() || self.voxel_job.is_some() || self.scene_stale;
+        // A settled field rests the cascades: only its bake asks for frames.
+        if self.settled.active() {
+            return voxels || self.settled.recorded.is_some() || (self.settled.wants_bake() && !self.worker_failed);
+        }
+        voxels || self.producer_recording.is_some() || self.cascades.iter().any(|c| c.owed() > 0)
+            || self.gpu.as_ref().is_some_and(|g| !g.clears.is_empty())
     }
     pub(crate) fn scene_is(&self,key:SceneKey)->bool{self.scene_key==Some(key)}
     pub(crate) fn set_scene_stale(&mut self,stale:bool){self.scene_stale=stale;if stale{self.stats.probe_counts_swept=false;}}
@@ -672,7 +682,11 @@ impl FastGi {
     fn ensure(&mut self,cx:&mut Cx)->bool {
         // f32 payload targets and a filterable f16 field: Metal and WebGL2.
         let info=cx.gpu_info();
-        if !info.float_color_targets||!(info.float16_blend_targets||cfg!(target_arch="wasm32")) {if !self.stats.rejected_scene{log!("fast GI unavailable: float render targets unsupported");}self.stats.rejected_scene=true;return false;}
+        if !info.float_color_targets || !info.float16_blend_targets {
+            if !self.stats.rejected_scene { log!("fast GI unavailable: float render targets unsupported"); }
+            self.stats.rejected_scene = true;
+            return false;
+        }
         if self.gpu.is_some(){return true;}
         let Some((trace,relight,gather,scatter))=cx.try_with_vm(|vm|(
             DrawGiTrace::script_new_with_default(vm),DrawGiRelight::script_new_with_default(vm),DrawGiGather::script_new_with_default(vm),DrawGiScatter::script_new_with_default(vm)
@@ -815,7 +829,7 @@ impl FastGi {
         gpu.capacity=cap;
         gpu.target_height=height;
         gpu.encode_key=None;
-        self.stats.static_encode_bytes+=gpu.scatter_cache.prepare(&mut gpu.scatter,height);
+        self.stats.static_encode_bytes+=gpu.scatter_cache.prepare(cx,&mut gpu.scatter,height);
     }
 
     fn cascade_uniforms(cx:&Cx,dv:&mut DrawVars,c:GiConfig,cascades:&[Cascade]) {
@@ -940,6 +954,13 @@ impl FastGi {
         }
         let c=self.config;let count=c.probe_count();
         let light_ids = self.update_transport(cx.cx, center, sun, clustered);
+        // A settled world's field replaces the cascades: while it bakes the
+        // trace and relight run its probes, and once it is published the
+        // cascades rest.
+        if self.settled.active() {
+            self.run_settled(cx, light_ids, sun, clustered, start);
+            return;
+        }
         let active = self.cascades.iter().any(|c| c.owed() > 0);
         let clears = !self.gpu.as_ref().unwrap().clears.is_empty();
         self.stats.probes=count*self.cascades.len();
@@ -1012,6 +1033,182 @@ impl FastGi {
             +l.width()*l.height()*4*3*2+self.meshes.bytes()+gpu.scatter_cache.instances.as_ref().map_or(0,|r|r.byte_len()*2)
     }
 
+    /// A settled frame: once the last recorded chunk was painted, move the
+    /// bake on and record the next one (trace, relight, ambient-cube
+    /// gather); with nothing to bake the cascades and the bake rest.
+    fn run_settled(&mut self,cx:&mut CxDraw,light_ids:[f32;MAX_LIGHTS],sun:&crate::sun::SunLight,clustered:&crate::clustered::ClusteredLights,start:f64) {
+        // The cascades' timings mean nothing for a settled chunk.
+        for (stage,out) in STAGE_NAMES.into_iter().zip(self.stage_samples.iter_mut()) {
+            out.clear();
+            makepad_platform::gpu_frame_timer::drain_watched(stage,out);
+        }
+        self.stats.batch=0;
+        if let Some((repaint,chunk))=self.settled.recorded {
+            // A draw can repeat before the frame paints: keep the recording.
+            if repaint==cx.repaint_id() {return;}
+            self.settled.recorded=None;
+            self.settled.advance(&chunk);
+        }
+        let voxels_ready=self.voxel_job.is_none()&&self.pending_scene.is_none()&&!self.scene_stale&&!self.worker_failed
+            &&!self.requested.is_empty()&&self.committed.len()==self.requested.len()
+            &&self.committed.iter().zip(&self.requested).all(|(c,r)|*c==Some(*r))
+            &&self.cascades.iter().all(|c|c.origin.is_some());
+        let max_probes=(self.config.probes_per_frame/crate::settled_gi::SETTLED_ROTATIONS).max(1);
+        let next=if voxels_ready {self.settled.next_chunk(cx.cx,max_probes)} else {None};
+        let Some((chunk,grid))=next else {
+            for stage in &self.gpu.as_ref().unwrap().stages {stage.pass.withdraw(cx.cx);}
+            self.settled.withdraw(cx.cx);
+            self.producer_recording=None;
+            self.stats.encode_us=0;
+            return;
+        };
+        if self.encode_settled(cx,chunk,grid,light_ids,sun,clustered) {
+            self.settled.recorded=Some((cx.repaint_id(),chunk));
+            self.producer_recording=Some(cx.repaint_id());
+            self.stats.batch=chunk.count*crate::settled_gi::SETTLED_ROTATIONS;
+            self.stats.traced_rays=self.stats.batch*RAYS;
+        }
+        self.stats.resident_bytes=self.resident_bytes();
+        self.stats.encode_us=((Cx::monotonic_now()-start)*1e6)as u64;
+    }
+
+    /// Record one settled chunk. Its probes go through the cascades' own
+    /// trace and relight, four batch rows (ray rotations) each, at the
+    /// finest voxel level whose window holds them; the gather writes each
+    /// probe's 2x3 tile. The first pass lights the hits with sun, lamps and
+    /// emission; a later pass adds the field the pass before left, so the
+    /// sky and further bounces arrive through it. False while the gather
+    /// shader is not ready.
+    fn encode_settled(&mut self,cx:&mut CxDraw,chunk:crate::settled_gi::SettledChunk,grid:crate::settled_gi::SettledGrid,light_ids:[f32;MAX_LIGHTS],sun:&crate::sun::SunLight,clustered:&crate::clustered::ClusteredLights)->bool {
+        use crate::settled_gi::{SettledGi,RoomUniforms,SETTLED_ROTATIONS};
+        if self.settled.gather.is_none() {
+            self.settled.gather=cx.cx.try_with_vm(DrawGiGatherAmbientCube::script_new_with_default);
+        }
+        if self.settled.stage.is_none() {
+            self.settled.stage=Some((crate::renderer::new_scene_pass(cx.cx,"gi settled",self.scene_time),DrawList::new(cx.cx)));
+        }
+        let Some((write,read))=self.settled.targets(&chunk) else {return false};
+        if self.settled.gather.is_none() {return false;}
+        let c=self.config;
+        let rows=chunk.count*SETTLED_ROTATIONS;
+        let layout=self.gpu.as_ref().unwrap().layout;
+        let level_for=|p:Vec3f|{
+            self.committed.iter().enumerate().find_map(|(k,w)|{
+                let o=(*w)?;
+                let v=layout.voxel_size(k);
+                let lo=vec3f(o[0]as f32+1.0,o[1]as f32+1.0,o[2]as f32+1.0)*v;
+                let hi=vec3f((o[0]+layout.dims[0]as i32)as f32-1.0,(o[1]+layout.dims[1]as i32)as f32-1.0,(o[2]+layout.dims[2]as i32)as f32-1.0)*v;
+                (p.x>=lo.x&&p.y>=lo.y&&p.z>=lo.z&&p.x<=hi.x&&p.y<=hi.y&&p.z<=hi.z).then_some(k)
+            }).unwrap_or(self.committed.len().saturating_sub(1))
+        };
+        // Rows (row, level, 0, 0), (position in cells less the home, 0): the
+        // trace places the probe at (b + home) * spacing as for a cascade.
+        let batch_rows:Vec<[f32;8]>=(0..chunk.count).flat_map(|j|{
+            let p=grid.probe_pos(grid.coords(chunk.first+j));
+            let k=level_for(p);
+            let s=c.cascade_spacing(k);
+            let b=[p.x/s-c.home[0],p.y/s-c.home[1],p.z/s-c.home[2]];
+            (0..SETTLED_ROTATIONS).map(move|r|[(j*SETTLED_ROTATIONS+r)as f32,k as f32,0.0,0.0,b[0],b[1],b[2],0.0])
+        }).collect();
+        self.ensure_capacity(cx.cx,rows);
+        self.stats.uploads_bytes+=rows*32;
+        self.stats.selected_lights=light_ids.iter().filter(|&&i|i>=0.0).count();
+        let FastGi{gpu,cascades,committed,scene_bounds,settled,frame,linear_albedo,emission_gain,..}=self;
+        let gpu=gpu.as_mut().unwrap();
+        let mut data=gpu.batch.take_vec_f32(cx.cx);
+        for (i,row) in batch_rows.iter().enumerate() {data[i*8..i*8+8].copy_from_slice(row);}
+        gpu.batch.put_back_vec_f32(cx.cx,data,Some(RectUsize::new(PointUsize::new(0,0),SizeUsize::new(2,rows))));
+        let (cap,height,band)=(gpu.capacity,gpu.target_height,band_rows(rows));
+        let pass_uniform=[band as f32,height as f32,c.ray_distance,(*frame%4096)as f32];
+        let gather=settled.gather.as_mut().unwrap();
+        {
+            let (batch_tex,field,hits,radiance,vox)=(gpu.batch.clone(),gpu.field.clone(),gpu.hits.clone(),gpu.radiance.clone(),gpu.vox.clone());
+            for dv in [&mut gpu.trace.quad.draw_vars,&mut gpu.relight.quad.draw_vars,&mut gather.quad.draw_vars] {
+                dv.ensure_compiled(cx.cx);
+                dv.set_uniform(cx.cx,live_id!(gi_pass),&pass_uniform);
+                dv.set_uniform(cx.cx,live_id!(gi_batch_height),&[cap as f32]);
+                bind_texture(cx.cx,dv,live_id!(gi_batch),&batch_tex);
+                Self::cascade_uniforms(cx.cx,dv,c,cascades);
+            }
+            for dv in [&mut gpu.trace.quad.draw_vars,&mut gpu.relight.quad.draw_vars] {
+                Self::voxel_uniforms(cx.cx,dv,layout,&vox,committed,*scene_bounds);
+            }
+            let dv=&mut gpu.trace.quad.draw_vars;
+            bind_texture(cx.cx,dv,live_id!(gi_skyline),&gpu.skyline);
+            dv.set_uniform(cx.cx,live_id!(gi_skyline_rect),&gpu.skyline_rect);
+            dv.set_uniform(cx.cx,live_id!(gi_skyline_size),&gpu.skyline_size.map(|n|n as f32));
+            gpu.skyline_dirty=false;
+            let dv=&mut gpu.relight.quad.draw_vars;
+            dv.set_uniform(cx.cx,live_id!(gi_fallback_floor),&[0.0]);
+            dv.set_uniform(cx.cx,live_id!(gi_back_cut),&[0.0]);
+            dv.set_uniform(cx.cx,live_id!(gi_screen_ctl),&[0.0,1.0,1.0,0.0]);
+            bind_texture(cx.cx,dv,live_id!(gi_screen),&field);
+            dv.set_uniform(cx.cx,live_id!(gi_debug),&[0.0]);
+            bind_texture(cx.cx,dv,live_id!(gi_hits),&hits);
+            // The last pass's field, rooms off: the bake sees through no wall it did not trace.
+            RoomUniforms::default().bind(cx.cx,dv);
+            match &read {
+                Some(previous)=>{
+                    dv.set_uniform(cx.cx,live_id!(gi_on),&[3.0]);
+                    SettledGi::bind_field(cx.cx,dv,previous,&grid,true);
+                }
+                None=>{
+                    dv.set_uniform(cx.cx,live_id!(gi_on),&[0.0]);
+                    bind_texture(cx.cx,dv,live_id!(gi_field),&field);
+                }
+            }
+            clustered.bind_scene(cx.cx,dv,true);
+            for (name,v) in [(live_id!(gi_sun_dir),sun.dir),(live_id!(gi_sun_color),sun.color),(live_id!(gi_sky),sun.sky),(live_id!(gi_ground),sun.ground)] {dv.set_uniform(cx.cx,name,&[v.x,v.y,v.z]);}
+            let feedback=if read.is_some(){1.0}else{0.0};
+            dv.set_uniform(cx.cx,live_id!(gi_relight),&[feedback,if *linear_albedo{1.0}else{0.0},*emission_gain,c.ray_distance]);
+            dv.set_uniform(cx.cx,live_id!(gi_bounce),&[c.bounce]);
+            dv.set_uniform(cx.cx,live_id!(gi_light_ids0),&light_ids[..4]);
+            dv.set_uniform(cx.cx,live_id!(gi_light_ids1),&light_ids[4..]);
+            let dv=&mut gather.quad.draw_vars;
+            bind_texture(cx.cx,dv,live_id!(gi_hits),&hits);
+            bind_texture(cx.cx,dv,live_id!(gi_radiance),&radiance);
+        }
+        // The cascades' uniforms were overwritten: their next frame binds all of them again.
+        gpu.encode_key=None;gpu.light_key=None;
+        let mut cx2=Cx2d::new(cx);
+        for i in 2..4 {gpu.stages[i].pass.withdraw(cx2.cx);}
+        let (stage_pass,stage_list)=settled.stage.as_mut().unwrap();
+        for i in 0..2 {
+            let (width,target)=if i==0 {(RAYS+1,gpu.hits.clone())} else {(RAYS,gpu.radiance.clone())};
+            let next=if i==0 {gpu.stages[1].pass.draw_pass_id()} else {stage_pass.draw_pass_id()};
+            let stage=&mut gpu.stages[i];
+            cx2.make_child_pass(&stage.pass);
+            stage.pass.set_pass_parent(cx2.cx,next);
+            cx2.begin_pass(&stage.pass,Some(1.0));
+            stage.pass.set_size(cx2.cx,dvec2(width as f64,height as f64));stage.pass.clear_color_textures(cx2.cx);
+            stage.pass.set_color_texture(cx2.cx,&target,DrawPassClearColor::InitWith(vec4(0.0,0.0,0.0,0.0)));
+            stage.list.begin_always(&mut cx2);
+            cx2.begin_root_turtle(dvec2(width as f64,height as f64),Layout::flow_overlay());
+            let quad=if i==0 {&mut gpu.trace.quad} else {&mut gpu.relight.quad};
+            quad.begin_many_instances(&mut cx2);
+            for rect in band_quads(rows,band,width) {quad.draw_abs(&mut cx2,rect);}
+            quad.end_many_instances(&mut cx2);
+            cx2.end_pass_sized_turtle();stage.list.end(&mut cx2);cx2.end_pass(&stage.pass);
+        }
+        // The write target keeps what earlier chunks gathered: retained, cleared once.
+        let [aw,ah]=grid.atlas_size();
+        cx2.make_child_pass(stage_pass);
+        cx2.begin_pass(stage_pass,Some(1.0));
+        stage_pass.set_size(cx2.cx,dvec2(aw as f64,ah as f64));stage_pass.clear_color_textures(cx2.cx);
+        stage_pass.set_color_texture(cx2.cx,&write,DrawPassClearColor::InitWith(vec4(0.0,0.0,0.0,0.0)));
+        stage_list.begin_always(&mut cx2);
+        cx2.begin_root_turtle(dvec2(aw as f64,ah as f64),Layout::flow_overlay());
+        gather.quad.begin_many_instances(&mut cx2);
+        for j in 0..chunk.count {
+            let [x,y]=grid.texel(grid.coords(chunk.first+j),0);
+            gather.gi_cube=vec4((j*SETTLED_ROTATIONS)as f32,0.0,0.0,0.0);
+            gather.quad.draw_abs(&mut cx2,Rect{pos:dvec2(x as f64,y as f64),size:dvec2(2.0,3.0)});
+        }
+        gather.quad.end_many_instances(&mut cx2);
+        cx2.end_pass_sized_turtle();stage_list.end(&mut cx2);cx2.end_pass(stage_pass);
+        true
+    }
+
     fn encode(&mut self,cx:&mut CxDraw,light_ids:[f32;MAX_LIGHTS],sun:&crate::sun::SunLight,clustered:&crate::clustered::ClusteredLights) {
         let c=self.config;
         let batch=&self.batch;
@@ -1043,7 +1240,7 @@ impl FastGi {
         let reloaded=gpu.encode_key.as_ref().is_some_and(|k|k.reload_generation!=key.reload_generation);
         if reloaded {
             gpu.scatter_cache=ScatterCache::default();
-            self.stats.static_encode_bytes+=gpu.scatter_cache.prepare(&mut gpu.scatter,height);
+            self.stats.static_encode_bytes+=gpu.scatter_cache.prepare(cx.cx,&mut gpu.scatter,height);
         }
         let static_dirty=gpu.encode_key.as_ref()!=Some(&key);
         let light_dirty=static_dirty||gpu.light_key!=Some(light_key);
@@ -1169,7 +1366,7 @@ impl FastGi {
     /// PREVIOUS frame) as child passes of `scene_pass`; returns visibility in
     /// red at the frame's size (the chain itself may run at half size). The scene pass's camera
     /// uniforms still hold the matrices that depth was drawn with.
-    pub fn run_screen_ao(&mut self,cx:&mut Cx2d,scene_pass:DrawPassId,depth:&Texture,size:DVec2,params:crate::renderer::ScreenAoParams)->Option<Texture> {
+    pub fn run_screen_ao(&mut self,cx:&mut Cx2d,scene_pass:DrawPassId,depth:&Texture,size:DVec2,params:crate::renderer::ScreenAoParams,contact:crate::cortao::CortaoContact,near:Option<crate::cortao::CortaoNearLight>)->Option<Texture> {
         let uniforms=&cx.passes[scene_pass].pass_uniforms;
         let p=uniforms.camera_projection;
         // Nothing is drawn before the first frame (no projection yet).
@@ -1178,9 +1375,10 @@ impl FastGi {
         let camera=CortaoCamera::from_clip(&clip_from_world.v)?;
         let rays=params.tier.rays();
         let table=self.ao_tables[usize::from(rays==32)].get_or_insert_with(||CortaoTable::new(cx.cx,rays));
+        self.ao.set_near_light(near);
         let output=self.ao.run(cx,&CortaoInput{
             size,depth,depth_frame:CortaoDepth::Previous,camera,tier:params.tier,
-            config:CortaoConfig{radius:params.radius,resolution:params.resolution,..Default::default()},
+            config:CortaoConfig{radius:params.radius,resolution:params.resolution,contact,..Default::default()},
             frame:params.frame,history:params.history,reset:params.reset,table,
         },scene_pass);
         self.stats.ao_gpu_ms=self.ao.gpu_ms();
@@ -1332,6 +1530,7 @@ impl FastGi {
     /// mode on): a lane draws through a shader variant without them when
     /// not (renderer/variants.rs).
     pub fn shader_features(&self)->(bool,bool){
+        if self.settled.ready() {return (self.config.strength>0.0,false);}
         let on=self.mode==GiMode::Fast&&self.gpu.is_some()&&!self.stats.rejected_scene&&self.cascades.iter().any(|c|c.origin.is_some());
         let sampling=on&&self.config.strength>0.0;
         (sampling,sampling&&(self.debug as u8)!=0)
@@ -1353,7 +1552,15 @@ impl FastGi {
         true
     }
 
-    pub fn bind(&self,cx:&Cx,dv:&mut DrawVars){
+    pub fn bind(&self,cx:&mut Cx,dv:&mut DrawVars){
+        dv.ensure_compiled(cx);
+        if self.settled.bind(cx,dv,self.config.strength) {
+            dv.set_uniform(cx,live_id!(gi_debug),&[0.0]);
+            dv.set_uniform(cx,live_id!(gi_fallback_floor),&[RECEIVER_FALLBACK_FLOOR]);
+            dv.set_uniform(cx,live_id!(gi_back_cut),&[0.0]);
+            Self::bind_screen(cx, dv, None, [0.0, 1.0, 1.0, 0.0], None);
+            return;
+        }
         let on=self.mode==GiMode::Fast&&self.gpu.is_some()&&!self.stats.rejected_scene&&self.cascades.iter().any(|c|c.origin.is_some());
         dv.set_uniform(cx,live_id!(gi_on),&[if on{self.config.strength}else{0.0}]);
         dv.set_uniform(cx,live_id!(gi_debug),&[self.debug as u8 as f32]);

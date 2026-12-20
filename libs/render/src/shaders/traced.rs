@@ -66,6 +66,18 @@ script_mod! {
         v_trace_aux: varying(vec4f)
         ibl_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         voxel_ao_strength: uniform(1.0)
+        // A traced pixel discards before it shades, and a program that takes
+        // screen derivatives keeps a discarded lane running for its quad
+        // neighbours (shader_ir_text.rs `Stmt::Discard`): the march's surfaces
+        // skip the derivative-widened specular (brdf.rs) so a miss exits at once.
+        brdf_aa_roughness: fn(n: vec3, rough: float) -> float {
+            return sqrt(clamp(rough * rough, 0.002, 1.0))
+        }
+        // Likewise the settled lightmap's tangent basis: a march's surface has
+        // no chart in the atlas (its lm uv is zero), so it reads no baked light.
+        model_lightmap_settled: fn(wp: vec3, geo_n: vec3, n: vec3, lm_uv: vec2) -> vec4 {
+            return vec4(0.0, 0.0, 0.0, 0.0)
+        }
         mat_ibl_meta: mod.draw.mat_ibl_meta
         mat_ibl_dir: mod.draw.mat_ibl_dir
         mat_ibl_level: mod.draw.mat_ibl_level
@@ -73,10 +85,20 @@ script_mod! {
         mat_ibl_sky_env: mod.draw.mat_ibl_sky_env
         mat_ibl_ambient: mod.draw.mat_ibl_ambient
         mat_ibl_lane_sky_env_lit: mod.draw.mat_ibl_lane_sky_env_lit
+        mat_local_probe_texel: mod.draw.mat_local_probe_texel
+        mat_local_probe_level: mod.draw.mat_local_probe_level
+        mat_local_probe_sample: mod.draw.mat_local_probe_sample
+        mat_local_probe_lookup: mod.draw.mat_local_probe_lookup
+        mat_ibl_lane_sky_env_local: mod.draw.mat_ibl_lane_sky_env_local
+        ibl_active_probes: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         mat_ibl_lane_ambient: mod.draw.mat_ibl_lane_ambient
 
         sky_env_lit: fn(r: vec3, rough: float, vis: float) -> vec3 {
             if self.ibl_ctl.x > 0.5 { return self.mat_ibl_lane_sky_env_lit(r, rough, vis) }
+            return self.sky_env(r, rough)
+        }
+        sky_env_lit_at: fn(wp: vec3, r: vec3, rough: float, vis: float) -> vec3 {
+            if self.ibl_ctl.x > 0.5 { return self.mat_ibl_lane_sky_env_local(wp, r, rough, vis) }
             return self.sky_env(r, rough)
         }
         mat_ambient: fn(n: vec3, fallback: vec3) -> vec3 {
@@ -125,7 +147,7 @@ script_mod! {
         traced_mr: fn(material: float) -> vec4 { return vec4(0.0, 0.5, 0.0, 0.0) }
         traced_emission: fn(material: float) -> vec3 { return vec3(0.0, 0.0, 0.0) }
 
-        csm_own_limit: fn(ci: float) -> float { return 2.0 }
+        csm_own_limit: fn(ci: float) -> vec2 { return vec2(2.0, 0.0) }
 
         vertex: fn() {
             let p = vec3(self.geom.px, self.geom.py, self.geom.pz)

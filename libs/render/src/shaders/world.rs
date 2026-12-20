@@ -280,6 +280,10 @@ script_mod! {
         geom: vertex_buffer(geom.PbrVertex, geom.PbrGeom)
         // The scene's baked-light atlas: A = sun-visibility SDF, RGB = lamps.
         light_map: texture_2d(float)
+        // x = 1: the atlas holds the settled sky + bounce encoding
+        // (gpu_lightmap.rs), which this lane does not read: no baked sun or
+        // lamps then, its ambient comes from the settled GI field.
+        lm_settled: uniform(vec4(0.0, 4.0, 1.0, 1.0))
         // Realtime cascades (see DrawSceneCube's block — same contract).
         csm_map: texture_depth(float)
         // Ambient and direct split into separate varyings so the PIXEL stage
@@ -318,12 +322,24 @@ script_mod! {
         ..mod.draw.ClusteredLighting,
         ..mod.draw.FastGiSampling,
         ..mod.draw.SceneOutputDither,
+        ..mod.draw.SceneWeathering,
         // Screen-space AO (CORTAO), as the model lanes take it (skinned.rs): the Renderer binds
-        // `set_ssao`'s visibility here; `ssao_ctl.x` is its strength on the AMBIENT light only
-        // (never the sun or lamps), 0 skips the sample. Declared after every inherited texture so
-        // the fixed slots before it keep their places.
+        // `set_ssao`'s occlusion pack here, read through SceneScreenAo (brdf.rs): `ssao_ctl.x`
+        // is its strength on the ambient light, `.y` the sun's contact shadow (never the lamps),
+        // 0 skips the sample. Declared after every inherited texture so the fixed slots before it
+        // keep their places.
         ssao_map: texture_2d(float)
-        ssao_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        ssao_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0)),
+        ..mod.draw.SceneScreenAo,
+        ..mod.draw.SceneBrdf,
+        // The light cookie atlas (cookies.rs), after every slot above: the
+        // sun's cookie (a canopy's dapple, a window's panes), the lamps'
+        // gobos and the water's caustics on the ground.
+        cookie_atlas: texture_2d(float),
+        ..mod.draw.SceneCookies,
+        sun_cookie: mod.draw.SceneCookies.cookie_sun
+        cluster_cookie: mod.draw.SceneCookies.cookie_lamp
+        caustic_lift: mod.draw.SceneCookies.cookie_lift
         v_spos: varying(vec4f)
 
         dl_term: fn(wp: vec3, n: vec3, lp: vec4, lc: vec4) -> vec3 {
@@ -437,10 +453,12 @@ script_mod! {
 
         pixel: fn() {
             let lm = self.light_map.sample(self.v_lm_uv)
-            let has_lm = step(0.000001, self.lm_rect.z) * self.v_lm_in
+            let has_lm = step(0.000001, self.lm_rect.z) * self.v_lm_in * (1.0 - step(0.5, self.lm_settled.x))
             let ndl_t = max(dot(normalize(self.v_dl_nrm), normalize(self.light_dir)), 0.0)
             let field = mix(1.0, smoothstep(0.2, 0.8, lm.w), has_lm)
-            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_dl_pos, self.v_dl_nrm, ndl_t))
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_dl_pos, self.v_dl_nrm, ndl_t)) * self.screen_ao_contact(ao_pack)
             // 0.9 = lightmap::LM_LAMP_CEIL — the atlas RGB decode.
             let lamps = lm.xyz * (0.9 * has_lm) * (1.0 - self.cluster_on)
             // Local light reaches the ground WITHOUT the sun's shadow term,
@@ -458,18 +476,15 @@ script_mod! {
             }
             let ambient=mix(self.sun_ground,self.sun_sky,clamp(self.v_dl_nrm.y*0.5+0.5,0.0,1.0))
             let gi = self.gi_ambient(self.v_dl_pos,self.v_dl_nrm,ambient)-ambient
-            var sao = 1.0
-            if self.ssao_ctl.x > 0.001 {
-                let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-                let suv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)
-                sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(suv).x) * self.ssao_ctl.x
-            }
             // lit_color holds albedo x the hemisphere ambient (the vertex's) and gi the rest of
-            // the ambient light: the screen AO scales both, nothing else. Not rebuilt from the
-            // interpolated albedo and normal: smooth voxel terrain varies both per vertex.
-            let c = (self.lit_color.xyz + self.v_albedo*gi) * sao
-                + self.v_direct_col * sun_lit
-                + self.v_albedo * local
+            // the ambient light: the screen AO (multi-bounce) scales both, nothing else. Not
+            // rebuilt from the interpolated albedo and normal: smooth voxel terrain varies both
+            // per vertex.
+            // Every term carries the albedo: the weather's share scales them all.
+            let n = normalize(self.v_dl_nrm)
+            let c = ((self.lit_color.xyz + self.v_albedo*gi) * self.screen_ao_diffuse(ao_pack, 1.0, self.v_albedo)
+                + self.v_direct_col * (self.sun_cookie(self.v_dl_pos, n) * sun_lit)
+                + self.v_albedo * (local + self.sun_color * self.caustic_lift(self.v_dl_pos, n))) * self.weather_shade_factor(self.v_dl_pos, n)
             return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(c, self.v_fog, self.v_dl_pos, self.fog_density), self.lit_color.w),self.v_dl_pos,self.v_dl_nrm),self.v_dl_pos,self.v_dl_nrm)
         }
 

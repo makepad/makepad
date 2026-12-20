@@ -267,7 +267,7 @@ impl Renderer {
     /// its fixed owner-local pose. Movers use this same path every frame, so
     /// translating/turning the body carries every part without simulation or
     /// script writes. Procedural gait is a rotation overlay only.
-    pub(super) fn part_transform(owner: &Entity, part: &Part) -> Mat4f {
+    pub fn part_transform(owner: &Entity, part: &Part) -> Mat4f {
         let mut owner_frame = Self::entity_rotation(owner);
         owner_frame.v[12] = owner.pos.x;
         owner_frame.v[13] = owner.pos.y;

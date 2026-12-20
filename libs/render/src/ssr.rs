@@ -17,12 +17,20 @@
 use makepad_draw::*;
 pub use makepad_scene::SsrSettings;
 use crate::volume_fog::VolumeFogCamera as SsrCamera;
+use crate::radiance_pyramid::RADIANCE_LEVELS;
 
 /// The surface target's alpha on a held model's pixels (the first-person view model). It is
 /// under the receiver flag's 0.5, so no pass takes the pixel as a receiver. The trace also
 /// refuses a hit on it: a held model's depth is squeezed into a near band, so it is no
 /// world position and never a reflection source. 0.25 is 64/255 in the 8-bit target.
 pub const SSR_HELD_SURFACE: f64 = 0.25;
+/// How far a coloured receiver's reflection takes its environment term's hue.
+pub const SSR_METAL_TINT: f64 = 0.85;
+/// The GGX lobe's cone half-angle tangent per unit alpha (roughness squared):
+/// about where the reflected lobe falls to 1/e of its peak (small angles).
+pub const SSR_CONE_SPREAD: f32 = 1.6;
+/// The resolve's denoising cross under cone tracing, relative to its plain size.
+pub const SSR_CONE_BLUR: f32 = 0.5;
 
 script_mod! {
     use mod.pod.*
@@ -40,6 +48,9 @@ script_mod! {
         // strength, max ray distance in metres, frame, history valid
         u_ssr: uniform(vec4(0.0, 30.0, 0.0, 0.0))
         u_ssr_gloss: uniform(0.35)
+        // Cone tracing over the radiance pyramid (radiance_pyramid.rs): on,
+        // cone half-angle tangent per GGX alpha, resolve blur scale.
+        u_cone: uniform(vec4(0.0, 1.6, 1.0, 0.0))
         ssr_uv: fn(h: vec4) -> vec2 {
             return vec2(h.x / h.w * 0.5 + 0.5, 0.5 - h.y / h.w * 0.5)
         }
@@ -58,6 +69,14 @@ script_mod! {
         ssr_distance: fn(p: vec3) -> float {
             return self.fog_scene_depth(p, self.u_eye, self.u_axis, self.u_ref)
         }
+        // A receiver's share of its reflection over the gloss range above the
+        // floor; cone tracing eases in with a Hermite step, whose zero slope
+        // at the floor hides where rough receivers stop reflecting.
+        ssr_rough_fade: fn(gloss: float) -> float {
+            let t = clamp((gloss - self.u_ssr_gloss) / (1.0 - self.u_ssr_gloss), 0.0, 1.0)
+            if self.u_cone.x > 0.5 { return t * t * (3.0 - 2.0 * t) }
+            return t
+        }
         vertex: fn() {
             self.pos = self.geom.pos
             self.world = vec4(self.geom.pos.x, self.geom.pos.y, 0.0, 1.0)
@@ -75,11 +94,42 @@ script_mod! {
         surface_tex: texture_2d(float)
         previous_scene: texture_2d(float)
         previous_depth: texture_2d(float)
+        // The previous frame's radiance pyramid, 1/2 to 1/16 resolution.
+        radiance0: texture_2d(float)
+        radiance1: texture_2d(float)
+        radiance2: texture_2d(float)
+        radiance3: texture_2d(float)
         frag: fragment_position()
         // Perspective-correct world point on a uniformly stepped screen ray.
         ssr_point: fn(a: vec4, b: vec4, t: float) -> vec3 {
             let h = mix(a, b, t)
             return h.xyz / max(h.w, 0.0000001)
+        }
+        // Pyramid level `level` (0 is the full-resolution previous scene).
+        ssr_level: fn(uv: vec2, level: float, sharp: vec3) -> vec3 {
+            if level < 0.5 { return sharp }
+            if level < 1.5 { return self.radiance0.sample(uv).xyz }
+            if level < 2.5 { return self.radiance1.sample(uv).xyz }
+            if level < 3.5 { return self.radiance2.sample(uv).xyz }
+            return self.radiance3.sample(uv).xyz
+        }
+        // The reflected radiance a receiver of `gloss` gathers from the hit
+        // `travel` metres along its ray: the GGX lobe's cone covers
+        // 2 travel tan(theta) there, and the level whose texels are that wide
+        // (blended between the two nearest) stands in for the lobe's average.
+        ssr_cone_radiance: fn(old_uv: vec2, gloss: float, travel: float, hit: vec3, hit_uv: vec2, hit_raw: float) -> vec3 {
+            let sharp = self.previous_scene.sample(old_uv).xyz
+            if self.u_cone.x < 0.5 { return sharp }
+            let rough = 1.0 - gloss
+            let spread = rough * rough * self.u_cone.y
+            // One full-resolution pixel's width at the hit's depth.
+            let pixel = length(self.unproject(hit_uv + vec2(1.0 / self.depth_tex.size().x, 0.0), hit_raw) - hit)
+            let footprint = 2.0 * travel * spread / max(pixel, 0.000001)
+            let level = clamp(log2(max(footprint, 1.0)), 0.0, 4.0)
+            let lo = floor(level)
+            let a = self.ssr_level(old_uv, lo, sharp)
+            let b = self.ssr_level(old_uv, min(lo + 1.0, 4.0), sharp)
+            return mix(a, b, level - lo)
         }
         ssr_hit_position: fn(uv: vec2) -> vec4 {
             if !self.ssr_inside(uv) { return vec4(0.0, 0.0, 0.0, 0.0) }
@@ -180,9 +230,10 @@ script_mod! {
                     if previous.y > 0.5 || abs(previous.x - expected) > max(expected, 0.001) * 0.1 { return none }
                     let edge_uv = min(min(hit_uv, vec2(1.0, 1.0) - hit_uv), min(old_uv, vec2(1.0, 1.0) - old_uv))
                     let edge = clamp(min(edge_uv.x, edge_uv.y) / 0.08, 0.0, 1.0)
-                    let length_fade = clamp(1.0 - length(hit - p) / self.u_ssr.y, 0.0, 1.0)
-                    let rough_fade = clamp((surface.z - self.u_ssr_gloss) / (1.0 - self.u_ssr_gloss), 0.0, 1.0)
-                    return vec4(self.previous_scene.sample(old_uv).xyz, edge * length_fade * rough_fade)
+                    let travel = length(hit - p)
+                    let length_fade = clamp(1.0 - travel / self.u_ssr.y, 0.0, 1.0)
+                    let radiance = self.ssr_cone_radiance(old_uv, surface.z, travel, hit, hit_uv, hit_raw)
+                    return vec4(radiance, edge * length_fade * self.ssr_rough_fade(surface.z))
                 }
                 before = along
                 before_gap = gap
@@ -209,8 +260,9 @@ script_mod! {
         }
         ssr_blurred_trace: fn(gloss: float, depth: float) -> vec4 {
             let center = self.trace_tex.sample_nearest(self.pos)
-            let rough_fade = clamp((gloss - self.u_ssr_gloss) / (1.0 - self.u_ssr_gloss), 0.0, 1.0)
-            let radius = mix(4.0, 0.0, rough_fade)
+            // The cone already widened a rough receiver's trace: a smaller
+            // cross only denoises it.
+            let radius = mix(4.0, 0.0, self.ssr_rough_fade(gloss)) * self.u_cone.z
             if radius < 0.5 { return center } // All five nearest taps hit the centre.
             let size = self.trace_tex.size()
             let step_uv = vec2(radius, radius) / size
@@ -282,7 +334,9 @@ script_mod! {
         reflection_depth: texture_2d(float)
         depth_tex: texture_2d(float)
         surface_tex: texture_2d(float)
-        envspec_tex: texture_2d(float)
+        envspec_tex: texture_2d(float),
+        // The planar mirror over a wet floor (planar_mirror.rs): slots 6 and 7.
+        ..mod.draw.PlanarMirror,
         // Upsample premultiplied radiance and confidence at the receiver's depth.
         ssr_upsample: fn(at: vec2, depth: float) -> vec4 {
             if !self.ssr_inside(at) { return vec4(0.0, 0.0, 0.0, 0.0) }
@@ -316,16 +370,47 @@ script_mod! {
             let surface = self.surface_tex.sample_nearest(self.pos)
             return surface.w <= 0.5 || surface.z <= self.u_ssr_gloss
         }
+        // The planar mirror at a level, glossy receiver on its plane (a wet
+        // floor), blurred down its mip chain with the receiver's roughness;
+        // alpha is its share, faded at the picture's edges, off the plane
+        // and over the gloss range the trace's own reflections fade over.
+        ssr_mirror: fn(p: vec3) -> vec4 {
+            let none = vec4(0.0, 0.0, 0.0, 0.0)
+            if self.mirror_ctl.x < 0.5 { return none }
+            let lift = abs(p.y - self.mirror_ctl.y)
+            if lift >= self.mirror_ctl.w { return none }
+            let surface = self.surface_tex.sample_nearest(self.pos)
+            let n = self.ssr_normal(surface.xy)
+            if n.y <= 0.85 { return none }
+            let v = self.ray_dir(self.pos) * -1.0
+            let sample = self.mirror_sample(p, n, max(dot(n, v), 0.0), (1.0 - surface.z) * 4.0)
+            let level = 1.0 - smoothstep(self.mirror_ctl.w * 0.5, self.mirror_ctl.w, lift)
+            return vec4(sample.xyz, sample.w * level * smoothstep(0.85, 0.95, n.y) * self.ssr_rough_fade(surface.z))
+        }
         ssr_replace: fn(scene: vec4, raw: float) -> vec4 {
             if self.background(raw) > 0.5 { return scene }
-            let depth = self.ssr_distance(self.unproject(self.pos, raw))
+            let p = self.unproject(self.pos, raw)
+            let depth = self.ssr_distance(p)
             let reflection = self.ssr_upsample(self.pos, depth)
-            let c = clamp(reflection.w * self.u_ssr.x, 0.0, 1.0)
+            var c = clamp(reflection.w * self.u_ssr.x, 0.0, 1.0)
+            var radiance = reflection.xyz / max(reflection.w, 0.000001)
+            // The mirror first, the trace where its picture ends.
+            let mirror = self.ssr_mirror(p)
+            if mirror.w > 0.0 {
+                let cover = mirror.w + c * (1.0 - mirror.w)
+                radiance = (mirror.xyz * mirror.w + radiance * (c * (1.0 - mirror.w))) / cover
+                c = cover
+            }
             if c <= 0.0 { return scene }
             let env = self.envspec_tex.sample_nearest(self.pos)
-            let radiance = reflection.xyz / max(reflection.w, 0.000001)
-            // ENVSPEC.a is achromatic, including for coloured metals.
-            return vec4(max(scene.xyz - env.xyz * c + radiance * (env.w * c), vec3(0.0, 0.0, 0.0)), scene.w)
+            // ENVSPEC.a is the largest component of the receiver's Fresnel,
+            // negative for a coloured one (pbr.rs `ssr_surface`): the
+            // replaced environment term's own hue tints what replaces it.
+            if env.w < 0.0 {
+                let peak = max(max(env.x, env.y), max(env.z, 0.000001))
+                radiance = radiance * mix(vec3(1.0, 1.0, 1.0), clamp(env.xyz / peak, vec3(0.25, 0.25, 0.25), vec3(1.0, 1.0, 1.0)), #(crate::ssr::SSR_METAL_TINT))
+            }
+            return vec4(max(scene.xyz - env.xyz * c + radiance * (abs(env.w) * c), vec3(0.0, 0.0, 0.0)), scene.w)
         }
         pixel: fn() -> vec4 {
             let scene = self.scene_tex.sample(self.pos)
@@ -363,6 +448,11 @@ pub struct DrawSsrApply { #[deref] pub draw_super: DrawQuad }
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawSsrFogApply { #[deref] pub draw_super: DrawQuad }
+
+/// The textures the reflection apply binds (scene, reflection and its depth,
+/// depth, surface, environment specular, the planar mirror's colour and
+/// depth); a program spreading `DrawSsrApply` declares its own after them.
+pub const SSR_APPLY_TEXTURES: usize = 8;
 
 #[derive(Default)]
 pub struct SsrHistory { previous: Option<SsrCamera>, frame: u32 }
@@ -424,6 +514,8 @@ struct Resources {
 pub struct SsrPass {
     scene_time: Option<f32>,
     resources: Option<Resources>, history: SsrHistory, size: DVec2, flip: usize, output_valid: bool,
+    /// The planar mirror over a wet floor, camera-relative like the apply's world.
+    mirror: Option<crate::planar_mirror::MirrorSample>,
 }
 impl SsrPass {
     pub(crate) fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
@@ -457,8 +549,10 @@ impl SsrPass {
                 stage.pass.withdraw(cx);
             }
         }
-        *self = Self { scene_time: self.scene_time, ..Self::default() };
+        *self = Self { scene_time: self.scene_time, mirror: self.mirror.take(), ..Self::default() };
     }
+    /// The wet floor's planar mirror the next recordings read (`None`: the trace alone).
+    pub(crate) fn set_mirror(&mut self, mirror: Option<crate::planar_mirror::MirrorSample>) { self.mirror = mirror; }
     pub fn applied(&self) -> Option<&Texture> {
         self.resources.as_ref().filter(|_| self.output_valid).map(|r| &r.applied[self.flip])
     }
@@ -492,12 +586,20 @@ impl SsrPass {
             dv.set_uniform(cx.cx, live_id!(u_previous_axis), &uniforms.previous.axis);
             dv.set_uniform(cx.cx, live_id!(u_previous_ref), &uniforms.previous.reference);
             uniforms.bind_settings(cx.cx, dv, frame.gloss_floor);
+            let cone = if frame.radiance.is_some() { [1.0, SSR_CONE_SPREAD, SSR_CONE_BLUR, 0.0] } else { [0.0, SSR_CONE_SPREAD, 1.0, 0.0] };
+            dv.set_uniform(cx.cx, live_id!(u_cone), &cone);
         }
         let dv = &mut r.draw_trace.draw_super.draw_vars;
         dv.set_texture(0, frame.depth);
         dv.set_texture(1, frame.surface);
         dv.set_texture(2, &r.applied[previous]);
         dv.set_texture(3, &r.depth[previous]);
+        for k in 0..RADIANCE_LEVELS {
+            match frame.radiance {
+                Some(levels) => dv.set_texture(4 + k, &levels[k]),
+                None => dv.empty_texture(4 + k),
+            }
+        }
         r.trace.record(cx, half, &[&r.raw], &mut r.draw_trace.draw_super);
         let dv = &mut r.draw_resolve.draw_super.draw_vars;
         dv.set_texture(0, &r.raw);
@@ -510,6 +612,7 @@ impl SsrPass {
             first: r.trace.pass.draw_pass_id(), pixels, uniforms, gloss_floor: frame.gloss_floor,
             scene: frame.scene.clone(), depth: frame.depth.clone(), surface: frame.surface.clone(), envspec: frame.envspec.clone(),
             reflection: r.reflection[self.flip].clone(), reflection_depth: r.depth[self.flip].clone(), target: r.applied[self.flip].clone(),
+            mirror: self.mirror.clone(),
         })
     }
 
@@ -542,6 +645,7 @@ impl SsrPass {
 pub(crate) struct SsrApply {
     pub first: DrawPassId, pub pixels: DVec2, pub uniforms: SsrUniforms, pub depth: Texture, pub target: Texture,
     gloss_floor: f32, scene: Texture, reflection: Texture, reflection_depth: Texture, surface: Texture, envspec: Texture,
+    mirror: Option<crate::planar_mirror::MirrorSample>,
 }
 impl SsrApply {
     pub(crate) fn bind(&self, cx: &Cx, dv: &mut DrawVars) {
@@ -549,17 +653,38 @@ impl SsrApply {
         for (slot, tex) in [&self.scene, &self.reflection, &self.reflection_depth, &self.depth, &self.surface, &self.envspec].into_iter().enumerate() {
             dv.set_texture(slot, tex);
         }
+        match &self.mirror {
+            Some(mirror) => mirror.bind(cx, dv, true),
+            None => {
+                dv.empty_texture(SSR_APPLY_TEXTURES - 2);
+                dv.empty_texture(SSR_APPLY_TEXTURES - 1);
+                crate::planar_mirror::unbind(cx, dv);
+            }
+        }
     }
 }
 pub struct SsrFrame<'a> {
     pub settings: SsrSettings, pub gloss_floor: f32, pub camera: SsrCamera,
     pub depth: &'a Texture, pub scene: &'a Texture, pub surface: &'a Texture, pub envspec: &'a Texture,
     pub size: DVec2, pub parent: DrawPassId,
+    /// A radiance pyramid of the frame the trace reads (the previous one):
+    /// the trace widens its gather with the receiver's roughness.
+    pub radiance: Option<&'a [Texture; RADIANCE_LEVELS]>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cone's spread per GGX alpha sits where the reflected lobe falls to
+    /// 1/e of its peak: the half vector's distribution at half the reflected
+    /// angle (small angles), relative to its peak.
+    #[test]
+    fn the_cone_spans_the_reflected_lobe_to_one_over_e() {
+        let half = SSR_CONE_SPREAD as f64 * 0.5;
+        let fall = (1.0 / (1.0 + half * half)).powi(2);
+        assert!((fall - (-1.0f64).exp()).abs() < 0.01, "the cone's edge sits at {fall} of the peak");
+    }
 
     #[test]
     fn capability_gate_and_previous_view_projection() {

@@ -638,11 +638,18 @@ const LEVELS: usize = 4;
 const STAGES: usize = LEVELS + 3;
 const STAGE_NAMES: [&str; STAGES] = ["ssao depth", "ssao depth 1", "ssao depth 2", "ssao depth 3", "ssao raw", "ssao blur h", "ssao blur v"];
 
+/// The chain's targets are RGBA16F: without half-float blendable targets
+/// the chain allocates nothing and occlusion stays off.
+pub fn ssao_available(float16_blend_targets: bool) -> bool { float16_blend_targets }
+
 impl SsaoPass {
     /// Create passes, targets and draw structs. Returns false while the
     /// script VM is held elsewhere (try again next frame) — the pbr-lane
     /// convention for lazily built draw structs.
     pub fn ensure(&mut self, cx: &mut Cx) -> bool {
+        if !ssao_available(cx.gpu_info().float16_blend_targets) {
+            return false;
+        }
         while self.stages.len() < STAGE_NAMES.len() {
             let name = STAGE_NAMES[self.stages.len()];
             let pass = DrawPass::new_with_name(cx, name);
@@ -941,6 +948,12 @@ pub fn tap_occlusion(ahead: f32, center_gap: f32, params: &SsaoParams, view_dist
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssao_needs_half_float_blend_targets() {
+        assert!(!ssao_available(false));
+        assert!(ssao_available(true));
+    }
 
     /// Law 1: coincident construction layers, millimetres apart, must never
     /// occlude one another — at any view distance a coplanar layer's

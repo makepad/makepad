@@ -7,7 +7,7 @@
 //!
 //! Apps do not use this fetcher. They download through the platform's own
 //! HTTP stack, which streams to disk and reports progress into their window
-//! (see `apps/route/src/testmap.rs`) and then run the same [`bake`] with
+//! (see `apps/apps/route/src/testmap.rs`) and then run the same [`bake`] with
 //! [`NoFetch`], because by then the extract is already on disk.
 
 use makepad_map_build::testmap::{bake, BakeOptions, Fetch, TestMapPaths};

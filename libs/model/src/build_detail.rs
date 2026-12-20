@@ -243,6 +243,7 @@ pub(crate) fn operation_kind(op: &Operation) -> &'static str {
             S::Socket(_) | S::DeleteSocket { .. } => "socket",
             S::RemoveModifier { .. } | S::ModifierOrder { .. } => "modifier",
             S::VehicleWheel { .. } | S::DeleteVehicleWheel { .. } => "vehicle_wheel",
+            S::CreditHumanoid(_) => "credit_humanoid",
         },
         Operation::SetMaterial { .. } | Operation::AssignMaterial { .. } => "material",
         Operation::Surface(SurfaceOperation::Material { .. }) => "material",

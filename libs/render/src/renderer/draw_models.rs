@@ -6,6 +6,8 @@ use super::realm::ModelList;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LayerPhase {
     Opaque,
+    /// A split view's glass, drawn over the seeded opaque world (glass.rs).
+    Transmission,
     Blended,
 }
 
@@ -49,6 +51,17 @@ enum ModelLayer {
     Body(usize),
     Animated(usize, usize),
     Driven(usize, usize),
+}
+
+impl ModelLayer {
+    /// Orders a model LOD's layers: the body, then each animated part's, then each driven part's.
+    fn order_key(self) -> (u8, usize, usize) {
+        match self {
+            ModelLayer::Body(layer) => (0, 0, layer),
+            ModelLayer::Animated(part, layer) => (1, part, layer),
+            ModelLayer::Driven(part, layer) => (2, part, layer),
+        }
+    }
 }
 
 impl LoadedModel {
@@ -195,6 +208,69 @@ pub(super) struct ModelOrder {
     /// and the later layer passes' entry list.
     layered: Vec<((usize, usize, f32), usize)>,
     pass_buf: Vec<(usize, usize, f32)>,
+    /// Scratch for [`order_batches_front_to_back`].
+    batch_ranges: Vec<(u32, usize, usize)>,
+    batch_buf: Vec<(usize, usize, f32)>,
+    /// Scratch for [`ModelOrder::build`]: the model slots sorted by name,
+    /// and whether each slot is an authored chain.
+    by_name: Vec<usize>,
+    chained: Vec<bool>,
+    /// The opaque walk's moving layers (animated and driven parts), gathered
+    /// in its first pass and drawn after it ([`order_moving_layers`]).
+    moving: Vec<((usize, usize, f32), ModelLayer)>,
+}
+
+/// Within each (model, LOD) group of `moving` (the groups keep their front-to-back
+/// order), every copy's first moving layer, then every copy's second, the copies
+/// nearest first. The batcher appends only to the previous draw item: drawn copy by
+/// copy, a part on every copy (a door in every room) alternated geometry and was one
+/// draw per copy and layer instead of one per layer.
+fn order_moving_layers(moving: &mut [((usize, usize, f32), ModelLayer)], slots: &[Option<usize>], distances: &[f32]) {
+    let group = |&((i, lod, _), _): &((usize, usize, f32), ModelLayer)| (slots[i], lod);
+    let mut start = 0;
+    while start < moving.len() {
+        let key = group(&moving[start]);
+        let end = start + moving[start..].iter().take_while(|m| group(m) == key).count();
+        moving[start..end].sort_unstable_by_key(|&((i, _, _), layer)| (layer.order_key(), distances[i].to_bits(), i));
+        start = end;
+    }
+}
+
+/// Fills `by_name` with the slots of `models` sorted by name, the last of
+/// equal names first ([`model_slot`] searches it).
+fn index_by_name<T>(by_name: &mut Vec<usize>, models: &[(String, T)]) {
+    by_name.clear();
+    by_name.extend(0..models.len());
+    by_name.sort_unstable_by(|&a, &b| models[a].0.cmp(&models[b].0).then(b.cmp(&a)));
+}
+
+/// The slot of model `id` among `models`, searched in `by_name`
+/// ([`index_by_name`]): the slot a name-keyed map built in slot order would hold.
+fn model_slot<T>(models: &[(String, T)], by_name: &[usize], id: &str) -> Option<usize> {
+    let at = by_name.partition_point(|&slot| models[slot].0.as_str() < id);
+    by_name.get(at).copied().filter(|&slot| models[slot].0 == id)
+}
+
+/// Sort draw entries into (model, LOD) batches, the batches nearest first by their nearest
+/// copy and the copies within one nearest first: a batch stays one contiguous run (one draw),
+/// while the hardware's early depth test rejects what a nearer batch already covers.
+/// Distances are non-negative, so their bits order like the floats.
+fn order_batches_front_to_back(
+    order: &mut Vec<(usize, usize, f32)>, scratch: &mut Vec<(usize, usize, f32)>, ranges: &mut Vec<(u32, usize, usize)>,
+    slots: &[Option<usize>], distances: &[f32],
+) {
+    order.sort_unstable_by_key(|&(i, lod, _)| (slots[i], lod, distances[i].to_bits(), i));
+    ranges.clear();
+    let mut start = 0;
+    for end in 1..=order.len() {
+        if end < order.len() && (slots[order[end].0], order[end].1) == (slots[order[start].0], order[start].1) { continue; }
+        ranges.push((distances[order[start].0].to_bits(), start, end));
+        start = end;
+    }
+    ranges.sort_unstable_by_key(|&(nearest, start, _)| (nearest, start));
+    scratch.clear();
+    for &(_, start, end) in ranges.iter() { scratch.extend_from_slice(&order[start..end]); }
+    std::mem::swap(order, scratch);
 }
 
 /// Loose slots are inserted in ascending order. Vacating their indexed cells
@@ -287,11 +363,26 @@ impl PlacedBlocks {
             }
             h.finish()
         };
-        let custom = instances.live().filter(|(_, inst)| inst.has_custom())
+        let custom = instances.live().filter(|(_, inst)| !inst.dynamic && inst.has_custom())
             .fold(0u64, |h, (i, _)| h ^ Self::custom_slot_key(i));
         let key = signature.map(|signature| (signature, fingerprint, custom, instances.len()));
-        if key.is_some() && key == self.key {
-            return;
+        if let (Some((scene, assets, materials, old)), Some(next)) = (self.key, key) {
+            if (scene, assets, materials) == (next.0, next.1, next.2) {
+                // With static slot identity unchanged, only loose dynamic slots
+                // can have appeared or disappeared at the end of the list.
+                self.key = key;
+                if old > next.3 {
+                    if let Some(PlacedMember::Loose(start)) = self.membership[next.3] {
+                        self.loose.0.truncate(start);
+                    }
+                    self.membership.truncate(next.3);
+                }
+                for i in old..next.3 {
+                    self.membership.push(Some(PlacedMember::Loose(self.loose.0.len())));
+                    self.loose.0.push(Some(i as u32));
+                }
+                return;
+            }
         }
         self.key = key;
         self.blocks.clear();
@@ -397,11 +488,12 @@ fn traced_cull_mode(det: f32, inside: bool) -> CullMode {
 impl ModelOrder {
     fn build(&mut self, models: &[(String, LoadedModel)], instances: &(impl ModelList + ?Sized), eye: Vec3f, lod_scale: f32, key: (usize, usize), chained: &dyn Fn(&str) -> bool, frustum: Option<&Frustum>, occluders: Option<&crate::stream::OcclusionRaster>, blocks: Option<&PlacedBlocks>) -> u64 {
         let instances = instances.view();
-        // Model slot per instance, resolved once through a map: a linear
-        // search per instance is O(instances x models), which a streamed or
-        // prop-heavy world turns into milliseconds.
-        let index: std::collections::HashMap<&str, usize> =
-            models.iter().enumerate().map(|(i, (k, _))| (k.as_str(), i)).collect();
+        // Model slot per instance, resolved once through a sorted index: a
+        // linear search per instance is O(instances x models), which a
+        // streamed or prop-heavy world turns into milliseconds. The index is
+        // scratch kept across frames, rebuilt in place.
+        index_by_name(&mut self.by_name, models);
+        let by_name = &self.by_name;
         let n = instances.len();
         self.slots.clear();
         self.slots.resize(n, None);
@@ -426,7 +518,7 @@ impl ModelOrder {
                 match last {
                     Some((prev, slot)) if prev == id => slot,
                     _ => {
-                        let slot = index.get(id).copied();
+                        let slot = model_slot(models, by_name, id);
                         last = Some((id, slot));
                         slot
                     }
@@ -454,7 +546,9 @@ impl ModelOrder {
             }
         }
         // Whether each model is an authored chain, once per model.
-        let chained: Vec<bool> = models.iter().map(|(k, _)| chained(k)).collect();
+        self.chained.clear();
+        self.chained.extend(models.iter().map(|(k, _)| chained(k)));
+        let chained = &self.chained;
         self.order.clear();
         for (i, (slot, (&lod, &distance))) in self.slots.iter().zip(self.lods.iter().zip(&self.distances)).enumerate() {
             if slot.is_none() { continue; }
@@ -503,13 +597,12 @@ impl ModelOrder {
                 shown
             });
         }
-        // Nearest first within each (model, LOD) group: a batch keeps its
+        // Nearest first within each (model, LOD) group and across groups: a batch keeps its
         // geometry, and a cut-out layer (leaves) that cannot use hidden-
         // surface removal still has its hidden fragments rejected by the
-        // early depth test instead of shaded and then covered. Distances
-        // are non-negative, so their bits order like the floats.
-        let (slots, distances) = (&self.slots, &self.distances);
-        self.order.sort_unstable_by_key(|&(i, lod, _)| (slots[i], lod, distances[i].to_bits(), i));
+        // early depth test instead of shaded and then covered. Deferred blended
+        // layers sort on their own, farthest first.
+        order_batches_front_to_back(&mut self.order, &mut self.batch_buf, &mut self.batch_ranges, &self.slots, &self.distances);
         self.ao.clear();
         self.ao.resize(models.len(), None);
         self.key = (key.0, key.1, lod_scale.to_bits());
@@ -570,15 +663,15 @@ impl Renderer {
     /// Replay only lanes that deferred a layer, in the opaque phase's order
     /// within each list. Both the queue storage and custom draw keys are reused.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_blended_models(
-        &mut self, cx: &mut Cx3d, diffuse: &mut DrawSceneSkinned, eye: Vec3f, lod_scale: f32,
+    pub(super) fn draw_deferred_models(
+        &mut self, phase: LayerPhase, cx: &mut Cx3d, diffuse: &mut DrawSceneSkinned, eye: Vec3f, lod_scale: f32,
         fog: (Vec3f, f32), sun: &SunLight, frustum: Option<&Frustum>, stats: &mut RenderStats,
     ) {
         enum Copies {
             Placed(super::realm::PlacedModels),
             Attachments(Vec<ModelInstance>),
         }
-        let active = std::mem::take(&mut self.blended_models.active);
+        let active = std::mem::take(&mut self.deferred_models(phase).active);
         for list in [WorldModelLane::Placed, WorldModelLane::Attachment] {
             let held = match list {
                 WorldModelLane::Placed => Copies::Placed(std::mem::take(&mut self.placed_models)),
@@ -589,36 +682,41 @@ impl Renderer {
                 Copies::Attachments(attachments) => attachments.view(),
             };
             for &at in &active {
-                if self.blended_models.lanes[at].list != list { continue; }
-                match &self.blended_models.lanes[at].lane {
+                // Borrow the queue's field only: the arms below take others.
+                let queue = if phase == LayerPhase::Transmission { &self.glass_models } else { &self.blended_models };
+                if queue.lanes[at].list != list { continue; }
+                match &queue.lanes[at].lane {
                     LayerLane::Diffuse => {
-                        self.draw_models_inner(cx, ModelDraw::Diffuse(diffuse), LayerPhase::Blended,
+                        self.draw_models_inner(cx, ModelDraw::Diffuse(diffuse), phase,
                             eye, lod_scale, &instances, list, fog, sun, frustum, stats);
                     }
                     LayerLane::Pbr => {
-                        let Some(mut draw) = self.pbr_draw.take() else { continue };
-                        self.draw_models_inner(cx, ModelDraw::Pbr(&mut draw), LayerPhase::Blended,
-                            eye, lod_scale, &instances, list, fog, sun, frustum, stats);
-                        self.pbr_draw = Some(draw);
+                        if let Some(mut draw) = self.pbr_draw.take() {
+                            self.draw_models_inner(cx, ModelDraw::Pbr(&mut draw), phase,
+                                eye, lod_scale, &instances, list, fog, sun, frustum, stats);
+                            self.pbr_draw = Some(draw);
+                        }
                     }
                     LayerLane::Splat => {
-                        let Some(mut draw) = self.splat_draw.take() else { continue };
-                        self.draw_models_inner(cx, ModelDraw::Splat(&mut draw), LayerPhase::Blended,
-                            eye, lod_scale, &instances, list, fog, sun, frustum, stats);
-                        self.splat_draw = Some(draw);
+                        if let Some(mut draw) = self.splat_draw.take() {
+                            self.draw_models_inner(cx, ModelDraw::Splat(&mut draw), phase,
+                                eye, lod_scale, &instances, list, fog, sun, frustum, stats);
+                            self.splat_draw = Some(draw);
+                        }
                     }
                     LayerLane::Foliage => {
-                        let Some(mut draw) = self.foliage_draw.take() else { continue };
-                        self.draw_models_inner(cx, ModelDraw::Foliage(&mut draw), LayerPhase::Blended,
-                            eye, lod_scale, &instances, list, fog, sun, frustum, stats);
-                        self.foliage_draw = Some(draw);
+                        if let Some(mut draw) = self.foliage_draw.take() {
+                            self.draw_models_inner(cx, ModelDraw::Foliage(&mut draw), phase,
+                                eye, lod_scale, &instances, list, fog, sun, frustum, stats);
+                            self.foliage_draw = Some(draw);
+                        }
                     }
                     LayerLane::Custom(name) => {
                         let mut programs = std::mem::take(&mut self.custom_draws);
                         // Borrow both the key and its draw so replay keeps the registry nodes.
                         let bound = std::ops::Bound::Included(name.as_str());
                         if let Some((name, draw)) = programs.range_mut::<str, _>((bound, bound)).next() {
-                            self.draw_models_inner(cx, ModelDraw::Custom(name, draw), LayerPhase::Blended,
+                            self.draw_models_inner(cx, ModelDraw::Custom(name, draw), phase,
                                 eye, lod_scale, &instances, list, fog, sun, frustum, stats);
                         }
                         self.custom_draws = programs;
@@ -630,7 +728,14 @@ impl Renderer {
                 Copies::Attachments(attachments) => self.world_attachments = attachments,
             }
         }
-        self.blended_models.active = active;
+        self.deferred_models(phase).active = active;
+    }
+
+    fn deferred_models(&mut self, phase: LayerPhase) -> &mut BlendedModels {
+        match phase {
+            LayerPhase::Transmission => &mut self.glass_models,
+            _ => &mut self.blended_models,
+        }
     }
 
     /// Install the lane's shader for this pass and return the optional no-clip variant. A draw
@@ -696,6 +801,10 @@ impl Renderer {
                 d.skinned.draw_vars.draw_shader_id = shader;
             }
             self.pbr_ready = shader.is_some_and(|id| cx.draw_shader_ready_here(id));
+            #[cfg(test)]
+            {
+                self.pbr_ready |= self.glass.assume_ready && shader.is_some();
+            }
             // Likewise shiny stock models leave the PBR lane for the
             // engine's IBL program only once its variant for this frame's
             // features can draw (renderer/stock_ibl.rs).
@@ -774,7 +883,8 @@ impl Renderer {
         // it as soon as a resident model has a stand-in (realm.rs
         // `prepare_impostor_lane`).
         let impostor_shader = if matches!(draw, ModelDraw::Foliage(_) | ModelDraw::Pbr(_)) { self.impostor_shader } else { None };
-        let impostor_scale = self.impostor_scale;
+        let impostor_scale = self.gpu_baker.impostor_scale();
+        let caster_eye = self.gpu_baker.caster_eye();
         let terrain_blend_reach = self.terrain_blend_reach;
         let relief_steps = self.relief_steps;
         let ssr_floor = self.ssr.gloss_floor;
@@ -820,7 +930,7 @@ impl Renderer {
         // after a dynamic instance changed it.
         let mut dynamic_block_active = true;
         let mut model_order = std::mem::take(&mut self.model_orders[which]);
-        let ModelOrder { slots, distances, order, inside_order, ao: model_ao, layered, pass_buf, .. } = &mut model_order;
+        let ModelOrder { slots, distances, order, inside_order, ao: model_ao, layered, pass_buf, moving, .. } = &mut model_order;
         let order = if traced_inside { inside_order } else { order };
         // Layer-major: every copy's first layer, then every copy's second.
         // A multi-layer model (a tree: trunk, then leaves) drawn copy by
@@ -845,34 +955,46 @@ impl Renderer {
         // per-copy lamp gain is written for every copy anyway.
         let mut held_material: *const LayerMaterial = std::ptr::null();
         let mut record_lane = None;
-        let blended_lane = if phase == LayerPhase::Blended {
-            self.blended_models.find(lane, &draw)
-        } else {
+        let mut glass_record_lane = None;
+        // A split view holds its glass back and gives it the backdrop when it
+        // replays; `backdrop_bound` while the draw carries it.
+        let split = self.glass.backdrop.clone();
+        let mut backdrop_bound = false;
+        let lane_ssao = self.ssao.clone();
+        let blended_lane = if phase == LayerPhase::Opaque {
             None
+        } else {
+            self.deferred_models(phase).find(lane, &draw)
         };
-        let mut blended = blended_lane.map(|at| std::mem::take(&mut self.blended_models.lanes[at].layers)).unwrap_or_default();
+        let mut blended = blended_lane.map(|at| std::mem::take(&mut self.deferred_models(phase).lanes[at].layers)).unwrap_or_default();
         // A sequence key preserves the recorded order at equal distances
         // while the in-place sort needs no temporary allocation.
         blended.sort_unstable_by_key(|layer| (std::cmp::Reverse(distances[layer.entry.0].to_bits()), layer.sequence));
         if phase == LayerPhase::Opaque {
             layered.clear();
+            moving.clear();
         }
-        let (mut layer_pass, mut entry_index) = (0, 0);
+        let (mut layer_pass, mut entry_index, mut moving_index) = (0, 0, 0);
         let mut fur_budget = 0;
-        let mut pending_parts = None;
         let mut last: Option<(usize, usize)> = None;
         let mut last_inside = None;
         // One body for the layer-major opaque walk and the distance-major
         // recorded walk. Advancing an opaque pass keeps the old entry order.
         loop {
-            let (entry, layer) = match (pending_parts.as_mut().and_then(Iterator::next), phase) {
-                (Some(part), _) => part,
-                (None, LayerPhase::Opaque) => {
-                    pending_parts = None;
+            let (entry, layer) = match phase {
+                LayerPhase::Opaque => {
                     let pass_order = if layer_pass == 0 { &order[..] } else { &pass_buf[..] };
                     if let Some(&entry) = pass_order.get(entry_index) {
                         entry_index += 1;
                         (entry, ModelLayer::Body(layer_pass))
+                    } else if moving_index < moving.len() {
+                        // The first pass gathered its moving layers: they follow it.
+                        if moving_index == 0 {
+                            order_moving_layers(moving, slots, distances);
+                            last = None;
+                        }
+                        moving_index += 1;
+                        moving[moving_index - 1]
                     } else {
                         layer_pass += 1;
                         if layer_pass >= layer_passes { break; }
@@ -884,7 +1006,7 @@ impl Renderer {
                         continue;
                     }
                 }
-                (None, LayerPhase::Blended) => {
+                LayerPhase::Transmission | LayerPhase::Blended => {
                     let Some(layer) = blended.get(entry_index) else { break };
                     entry_index += 1;
                     (layer.entry, layer.layer)
@@ -900,7 +1022,7 @@ impl Renderer {
             let root = &static_models[at].1;
             let inv_height = 1.0 / root.max.y.max(0.5);
             let distance=distances[i];
-            if phase == LayerPhase::Blended || matches!(layer, ModelLayer::Body(_)) {
+            if phase != LayerPhase::Opaque || matches!(layer, ModelLayer::Body(_)) {
                 fur_budget = 12_000usize.min(96_000usize.saturating_sub(stats.fur_triangles));
             }
             let loaded=if lod_index==0{root}else{&root.lods[lod_index-1].1};
@@ -910,9 +1032,7 @@ impl Renderer {
                     layered.push((entry, count));
                 }
                 // Schedule the moving layers before any lane can reject the body.
-                if !loaded.anim_parts.is_empty() || !loaded.driven_parts.is_empty() {
-                    pending_parts = Some(loaded.part_layers().map(move |part| (entry, part)));
-                }
+                moving.extend(loaded.part_layers().map(|part| (entry, part)));
             }
             let layer_draw = loaded.layer_draw(layer);
             let layer_material = layer_draw.map(|draw| draw.4);
@@ -954,7 +1074,10 @@ impl Renderer {
                 // name that is not draws through the stock lanes anyway.
                 let own_material = self.has_own_material(effective, custom_name);
                 // A painted terrain tile stays with the splat lane (its layers).
-                let takes_stock_ibl = !paints && stock_ibl::takes_stock_ibl(stock_ibl_on, uses_pbr_lane, own_material, sways);
+                // Glass of a split view stays on the stock PBR program, which
+                // reads the backdrop.
+                let split_glass = split.is_some() && !own_material && layer_material.is_some_and(|m| m.optics.transmits());
+                let takes_stock_ibl = !paints && !split_glass && stock_ibl::takes_stock_ibl(stock_ibl_on, uses_pbr_lane, own_material, sways);
                 if let Some(name) = custom_name {
                     if stock_ibl_lane {
                         // Its own instances, plus any that name the program
@@ -991,7 +1114,7 @@ impl Renderer {
             }
             // Per draw item: the morph source belongs to this model LOD, the
             // same `loaded` that picks the geometry and binds `morph_map`.
-            // The per-instance weights stay on the instance stream.
+            // The weights are uniforms too: copies posed alike share an item.
             draw.base().draw_vars.set_uniform(cx.cx,live_id!(morph_ctl),&[0.0,0.0,0.0,0.0]);
             // The host's element lookup, bound by name in whatever shader (lane, variant) this item draws
             // through: a slot-index bind into a shader whose slot 6 is another map reads garbage.
@@ -1012,14 +1135,7 @@ impl Renderer {
                 let target=match lane{WorldModelLane::Placed=>ModelTarget::Instance(i),WorldModelLane::Attachment=>ModelTarget::Attachment(i)};
                 let weights=self.model_anim_state.morph_weights(&target,&inst.model,&morph.source);
                 draw.base().draw_vars.set_uniform(cx.cx,live_id!(morph_ctl),&[morph.source.width as f32,morph.source.height as f32,morph.source.vertices as f32,morph.source.targets as f32]);
-                draw.base().morph_weights0=vec4(weights[0],weights[1],weights[2],weights[3]);
-                draw.base().morph_weights1=vec4(weights[4],weights[5],weights[6],weights[7]);
-                draw.base().morph_weights2=vec4(weights[8],weights[9],weights[10],weights[11]);
-                draw.base().morph_weights3=vec4(weights[12],weights[13],weights[14],weights[15]);
-                draw.base().morph_weights4=vec4(weights[16],weights[17],weights[18],weights[19]);
-                draw.base().morph_weights5=vec4(weights[20],weights[21],weights[22],weights[23]);
-                draw.base().morph_weights6=vec4(weights[24],weights[25],weights[26],weights[27]);
-                draw.base().morph_weights7=vec4(weights[28],weights[29],weights[30],weights[31]);
+                draw.base().set_morph_weights(cx.cx,&weights);
                 if let Some(shader)=draw.base().draw_vars.draw_shader_id{if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|t|t.id==live_id!(morph_map)){draw.base().draw_vars.set_texture(slot,&morph.texture);}}
             }
             let tri_count = loaded.triangles;
@@ -1059,6 +1175,7 @@ impl Renderer {
                 .find(|(m, _)| *m == inst.model)
                 .and_then(|(_, pack)| self.ao_textures.iter().position(|(k, _)| k == pack)));
             let ao_tex = ao_at.map(|k| &self.ao_textures[k].1);
+            let keeps_ao = ao_tex.is_some() && lod_index == 0 && traced_name.is_none();
             if let Some(t) = ao_tex.filter(|_| lod_index == 0 && traced_name.is_none()) {
                 draw.base().draw_vars.set_texture(1, t);
                 draw.base().draw_vars.set_uniform(cx.cx, live_id!(ao_enabled), &[1.0]);
@@ -1194,8 +1311,7 @@ impl Renderer {
             }
             // Only the fixed geometry crossfades to the model's far stand-in.
             let impostor_at = impostor_shader.filter(|_| body_layer.is_some()).map_or(0.0, |_| {
-                std::iter::once(&loaded.material).chain(loaded.extra_draws.iter().map(|l| &l.4))
-                    .filter(|m| m.traced_required.is_none()).filter_map(|m| m.surface.as_ref().map(|s| s.definition.impostor)).fold(0.0f32, f32::max) * impostor_scale
+                loaded.stand_in.map_or(0.0, |s| s.distance * impostor_scale)
             });
             'submit: {
                 let stand_in = traced_name.is_none() && body_layer.is_some() && material.surface.as_ref().is_some_and(|s| s.definition.impostor > 0.0);
@@ -1222,13 +1338,15 @@ impl Renderer {
                 };
                 draw.base().draw_vars.draw_shader_id = shader;
                 draw.base().draw_vars.geometry_id = Some(geometry_id);
-                // A static copy's own layers take no shadow from its stand-in,
-                // which casts for it past the first cascade (shaders/csm.rs
-                // `csm_own_limit`); a mover casts its own layers everywhere.
-                // The stand-in itself never takes its own shadow either, so
-                // mesh and stand-in agree where one takes over from the other
-                // (shaders/impostor.rs).
-                let own = match root.stand_in { Some(c) if body_layer.is_some() && (stand_in || !dynamic) => [c.x, c.y, c.z, 1.0], _ => [0.0; 4] };
+                // Fade the self-shadow comparison with this copy's caster,
+                // independently of the visible model's LOD.
+                let own = match (root.stand_in, caster_eye) {
+                    (Some(s), Some(eye)) if body_layer.is_some() && !dynamic => {
+                        let weight = crate::gpu_lightmap::stand_in_weight(&inst.transform, eye, s.distance * impostor_scale);
+                        [s.centre.x, s.centre.y, s.centre.z, weight]
+                    }
+                    _ => [0.0; 4],
+                };
                 draw.base().draw_vars.set_uniform(cx.cx, live_id!(csm_own), &own);
                 // Traced draws carry screen-cache sampling in their own shader.
                 let gi_cached = cached || traced_name.is_some();
@@ -1254,7 +1372,7 @@ impl Renderer {
                 // An IBL material reads its environment on the detail slot.
                 if let ModelDraw::Custom(_, m) = &mut draw { if let Some(t) = m.texture.clone() { m.draw.draw_vars.set_texture(5, &t); } else if let (true, Some(t)) = (m.ibl, self.ibl_texture()) { m.draw.draw_vars.set_texture(5, t); } }
                 draw.base().prelit = if prelit { 1.0 } else { 0.0 };
-                if !std::ptr::eq(held_material, material) || matches!(draw, ModelDraw::Custom(..)) {
+                if !std::ptr::eq(held_material, material) {
                     draw.set_material(cx.cx, material);
                     held_material = material;
                     if splat_lane { self.bind_grass_cover(cx.cx, &mut draw); }
@@ -1275,6 +1393,39 @@ impl Renderer {
                     base.draw_vars.set_uniform(cx.cx, live_id!(fur), &[0.0; 4]);
                 }
                 draw.light_lamp(cx.cx, material, inst.lamps, self.lamp_level);
+                // Transmissive layers under a stock program. In a split view
+                // they write depth over the seeded world (the nearest face
+                // wins), unless authored as blended; otherwise they blend as a
+                // surface of partial coverage and write no depth.
+                let glass = !loaded.prelit && material.optics.transmits()
+                    && (stock_ibl_lane || matches!(draw, ModelDraw::Pbr(_)));
+                if glass {
+                    let authored_blend = material.surface.as_ref().is_some_and(|s| s.definition.alpha_mode == 2);
+                    let blend = split.is_none() || authored_blend;
+                    let options = &mut draw.base().draw_vars.options;
+                    options.alpha_blend = blend;
+                    options.depth_write = !blend;
+                    if phase == LayerPhase::Opaque && split.is_some() && !blend {
+                        self.glass_models.record(&mut glass_record_lane, lane, &draw, entry, layer);
+                        break 'submit;
+                    }
+                }
+                match &split {
+                    Some((sharp, blurred)) if glass && phase != LayerPhase::Opaque => {
+                        let vars = &mut draw.base().draw_vars;
+                        super::frame::bind_texture_named(cx.cx, vars, live_id!(ssao_map), sharp);
+                        super::frame::bind_texture_named(cx.cx, vars, live_id!(ao_map), blurred);
+                        vars.set_uniform(cx.cx, live_id!(ssao_ctl), &[-1.0, 0.0, 0.0, 0.0]);
+                        vars.set_uniform(cx.cx, live_id!(ao_enabled), &[0.0]);
+                        backdrop_bound = true;
+                    }
+                    _ if backdrop_bound => {
+                        // The copy's own AO atlas, if any, is bound again above.
+                        self.unbind_backdrop(cx.cx, &mut draw.base().draw_vars, &lane_ssao, !keeps_ao);
+                        backdrop_bound = false;
+                    }
+                    _ => {}
+                }
                 if phase == LayerPhase::Opaque && draw.base().draw_vars.options.alpha_blend {
                     self.blended_models.record(&mut record_lane, lane, &draw, entry, layer);
                     break 'submit;
@@ -1299,12 +1450,10 @@ impl Renderer {
                     if morph_ctl[3] < 0.5 {
                         draw.base().draw_vars.set_uniform(cx.cx, live_id!(morph_ctl), &[morph_ctl[0], morph_ctl[1], morph_ctl[2], -1.0]);
                         let (state, scroll) = (self.wind_clock.state(), self.wind_clock.scroll());
-                        draw.base().morph_weights0 = vec4(d.wind * 0.35, inv_height, 0.0, flutter);
-                        draw.base().morph_weights1 = vec4(state[0], state[1], state[2], state[3]);
-                        draw.base().morph_weights2 = vec4(scroll[0], scroll[1], scroll[2], scroll[3]);
+                        draw.base().set_morph_lanes(cx.cx, &[[d.wind * 0.35, inv_height, 0.0, flutter], state, scroll]);
                     }
                 }
-                let cut = screen_clip || stand_in || layer_window > 0.0 || self.clip_plane.is_some() || self.host_box.is_some() || match &material.surface {
+                let cut = glass || screen_clip || stand_in || layer_window > 0.0 || self.clip_plane.is_some() || self.host_box.is_some() || match &material.surface {
                     // Masked layers discard; deferred blended layers keep
                     // the stock pipeline (the no-discard variant is opaque).
                     Some(surface) if pbr_lane => surface.definition.alpha_mode != 0,
@@ -1334,12 +1483,27 @@ impl Renderer {
                 draw.base().draw_vars.set_uniform(cx.cx, live_id!(csm_own), &[0.0; 4]);
             }
         }
-        if let Some(at) = blended_lane {
-            self.blended_models.lanes[at].layers = blended;
+        if backdrop_bound {
+            self.unbind_backdrop(cx.cx, &mut draw.base().draw_vars, &lane_ssao, true);
         }
-        drop(pending_parts);
+        if let Some(at) = blended_lane {
+            self.deferred_models(phase).lanes[at].layers = blended;
+        }
         self.static_models = static_models;
         self.model_orders[which] = model_order;
+    }
+
+    /// Give a draw that carried the glass backdrop its own AO inputs back: no
+    /// later draw, this frame or next, may hold a split view's targets.
+    fn unbind_backdrop(&self, cx: &Cx, vars: &mut DrawVars, ssao: &Option<(Texture, f32)>, ao_atlas: bool) {
+        super::frame::unbind_texture_named(cx, vars, live_id!(ssao_map));
+        if ao_atlas {
+            super::frame::unbind_texture_named(cx, vars, live_id!(ao_map));
+        }
+        if let Some((texture, _)) = ssao {
+            super::frame::bind_texture_named(cx, vars, live_id!(ssao_map), texture);
+        }
+        vars.set_uniform(cx, live_id!(ssao_ctl), &self.ssao_ctl(ssao.as_ref().map_or(0.0, |s| s.1)));
     }
 
     /// Everything a world-model lane binds ONCE before its instances: the
@@ -1357,6 +1521,7 @@ impl Renderer {
         sun: &SunLight,
     ) -> Option<[f32; 4]> {
         let pbr_lane = draw.is_pbr();
+        draw.base().draw_vars.ensure_compiled(cx.cx);
         // Mesh lanes share a fixed layout. A traced pass owns its binding
         // layout; resolve the lighting slots once for this list of instances.
         let [light_slot, top_slot, csm_slot, ssao_slot] = if matches!(draw, ModelDraw::Traced(..) | ModelDraw::TracedInside(..)) {
@@ -1424,11 +1589,12 @@ impl Renderer {
         // sampled. The visibility remains in ssao_map.x for both lanes.
         {
             let ssao = self.ssao.clone();
+            let ctl = self.ssao_ctl(ssao.as_ref().map_or(0.0, |s| s.1));
             let vars = &mut draw.base().draw_vars;
             match &ssao {
-                Some((tex, strength)) => {
+                Some((tex, _)) => {
                     if let Some(slot) = ssao_slot { vars.set_texture(slot, tex); }
-                    vars.set_uniform(cx.cx, live_id!(ssao_ctl), &[*strength, 0.0, 0.0, 0.0]);
+                    vars.set_uniform(cx.cx, live_id!(ssao_ctl), &ctl);
                 }
                 None => {
                     // Nor bound (by name: the slot differs between programs): no AO texture of an
@@ -1458,6 +1624,8 @@ impl Renderer {
                 live_id!(lm_top_decode),
                 &[top_base, top_range, 0.0, 0.0],
             );
+            let lm_settled = self.gpu_baker.settled_uniform();
+            draw.base().draw_vars.set_uniform(cx.cx, live_id!(lm_settled), &lm_settled);
             let (g_rect, g_world) = self.lm_ground.unwrap_or_default();
             draw.base().draw_vars.set_uniform(
                 cx.cx,
@@ -1531,7 +1699,7 @@ impl Renderer {
         };
         // Bound by name: a fixed slot index lands on another map when the shader's texture list
         // changes (slot 6 is `ssao_map`: the lookup shaded the PBR lane and its rows moved parts).
-        let elem_slot = draw.skinned.draw_vars.draw_shader_id.and_then(|shader| cx.draw_shaders[shader.index].mapping.textures.iter().position(|t| t.id == live_id!(elem_map)));
+        let elem_slot = draw.skinned.draw_vars.texture_slot(cx.cx, live_id!(elem_map));
         match (&self.element_lookup, elem_slot) {
             (Some((map, ctl)), Some(slot)) => {
                 draw.skinned.draw_vars.set_texture(slot, map);
@@ -1671,6 +1839,7 @@ impl Renderer {
                     ),
                     other => format!("{other:?}"),
                 };
+                draw.draw_vars.ensure_compiled(cx.cx);
                 let shader_textures = draw
                     .draw_vars
                     .draw_shader_id
@@ -1979,5 +2148,150 @@ mod chain_fade_tests {
         let cover = |d: f32| { let (_, next) = chain_fade_windows(90.0, d).unwrap(); (0..1000).filter(|k| shows(next, *k as f32 / 1000.0)).count() };
         assert!(cover(81.5) < 100 && cover(85.5) > 400 && cover(85.5) < 600 && cover(89.5) > 900);
         assert!(chain_fade_windows(90.0, 80.0).is_none() && chain_fade_windows(90.0, 90.0).is_none() && chain_fade_windows(90.0, 120.0).is_none());
+    }
+
+    /// A stand-in never shadows itself, so wherever the screen shows any of
+    /// a copy's stand-in, the cascades already cast that copy through its
+    /// stand-in alone: its mesh has no self-shadow left to lose at the swap.
+    /// The handover ends a crossfade's width early, so a caster eye that
+    /// trails the camera by that much still finishes first.
+    #[test]
+    fn the_cascades_hand_a_copy_to_its_stand_in_before_the_screen_does() {
+        use crate::gpu_lightmap::stand_in_weight;
+        for switch in [16.0f32, 36.8, 96.0] {
+            let weight = |d: f32| stand_in_weight(&Mat4f::translation(vec3f(d, 0.0, 0.0)), Vec3f::default(), switch);
+            assert!(weight(0.45 * switch) == 0.0, "{switch}: the mesh still casts alone well before the switch");
+            assert!(weight((1.0 - 2.0 * CHAIN_FADE) * switch) == 1.0, "{switch}: done a crossfade's width before the screen's");
+            for k in 0..=1500 {
+                let d = switch * k as f32 / 1000.0;
+                if chain_fade_windows(switch, d).is_some() || d >= switch {
+                    assert!(weight(d) == 1.0, "{switch}: the screen shows the stand-in at {d} m, the cascades cast {} of it", weight(d));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_order_tests {
+    use super::*;
+
+    #[test]
+    fn batches_run_nearest_first_and_stay_contiguous() {
+        // Copies of models 0, 1 and 2; copy 4 crossfades into LOD 1.
+        let slots = [Some(0), Some(1), Some(0), Some(1), Some(0), Some(2)];
+        let distances = [30.0, 5.0, 10.0, 50.0, 20.0, 5.0];
+        let mut order: Vec<_> = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (5, 0)].into_iter().map(|(i, lod)| (i, lod, 0.0)).collect();
+        let (mut scratch, mut ranges) = (Vec::new(), Vec::new());
+        order_batches_front_to_back(&mut order, &mut scratch, &mut ranges, &slots, &distances);
+        let drawn: Vec<_> = order.iter().map(|&(i, lod, _)| (i, lod)).collect();
+        // Model 1 and model 2 (nearest copies 5 m, the tie broken by slot), then model 0 (10 m),
+        // then model 0's LOD 1 batch (20 m); each batch's copies nearest first.
+        assert_eq!(drawn, [(1, 0), (3, 0), (5, 0), (2, 0), (4, 0), (0, 0), (4, 1)]);
+        let batches = drawn.windows(2).filter(|w| (slots[w[0].0], w[0].1) != (slots[w[1].0], w[1].1)).count() + 1;
+        assert_eq!(batches, 4, "no batch is split, so no draw call is added");
+    }
+}
+
+#[cfg(test)]
+mod moving_layer_tests {
+    use super::*;
+    use crate::model::tests::{rooms_and_door_glb, Door};
+    use makepad_draw::makepad_platform::makepad_script::script_eval;
+
+    /// Runs of one (model, LOD, layer): the draw items the batcher opens.
+    fn runs(moving: &[((usize, usize, f32), ModelLayer)], slots: &[Option<usize>]) -> usize {
+        let key = |&((i, lod, _), layer): &((usize, usize, f32), ModelLayer)| (slots[i], lod, layer.order_key());
+        moving.windows(2).filter(|w| key(&w[0]) != key(&w[1])).count() + usize::from(!moving.is_empty())
+    }
+
+    #[test]
+    fn moving_layers_follow_their_group_layer_by_layer() {
+        // Three copies of model 0 (two animated layers each), then two of
+        // model 1 (one driven layer), gathered copy by copy.
+        let slots = [Some(0), Some(0), Some(0), Some(1), Some(1)];
+        let distances = [3.0, 1.0, 2.0, 5.0, 4.0];
+        let mut moving: Vec<_> = [1, 2, 0].into_iter().flat_map(|i| {
+            [ModelLayer::Animated(0, 0), ModelLayer::Animated(0, 1)].map(|layer| ((i, 0, 0.0), layer))
+        }).chain([4, 3].map(|i| ((i, 0, 0.0), ModelLayer::Driven(0, 0)))).collect();
+        assert_eq!(runs(&moving, &slots), 7, "copy by copy: an item per copy and layer");
+        order_moving_layers(&mut moving, &slots, &distances);
+        let drawn: Vec<_> = moving.iter().map(|&((i, _, _), layer)| (i, layer.order_key())).collect();
+        assert_eq!(drawn, [
+            (1, (1, 0, 0)), (2, (1, 0, 0)), (0, (1, 0, 0)),
+            (1, (1, 0, 1)), (2, (1, 0, 1)), (0, (1, 0, 1)),
+            (4, (2, 0, 0)), (3, (2, 0, 0)),
+        ], "the groups keep their order; within one, layer by layer, nearest first");
+        assert_eq!(runs(&moving, &slots), 3, "an item per layer");
+    }
+
+    #[test]
+    fn a_name_resolves_to_the_slot_a_map_in_slot_order_would_hold() {
+        let models = ["b", "a", "c", "a"].map(|name| (name.to_string(), ()));
+        let mut by_name = vec![7, 7];
+        index_by_name(&mut by_name, &models);
+        assert_eq!(by_name, [3, 1, 0, 2], "rebuilt in place, the later duplicate first");
+        assert_eq!(model_slot(&models, &by_name, "a"), Some(3), "a later duplicate wins, as in a map built in order");
+        assert_eq!(model_slot(&models, &by_name, "b"), Some(0));
+        assert_eq!(model_slot(&models, &by_name, "c"), Some(2));
+        assert_eq!(model_slot(&models, &by_name, "d"), None);
+    }
+
+    /// Four rooms, each with the importer's animated door: the bodies are one
+    /// draw item and the doors another, not an item per room for each.
+    #[test]
+    fn the_same_moving_part_on_every_copy_is_one_draw_item() {
+        let model = StaticModel::parse_glb(&rooms_and_door_glb(Door::Animated)).unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut diffuse = cx.with_vm(|vm| {
+            vm.capture_errors();
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = {
+                ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw: mod.draw
+            } });
+            vm.heap_mut().new_module(id!(widgets));
+            crate::custom_material::register(vm);
+            DrawSceneSkinned::script_new_with_default(vm)
+        });
+        let mut renderer = Renderer::default();
+        renderer.pbr_materials_enabled = false;
+        let uploaded = renderer.upload_static_preview(&mut cx, PreparedStaticPreview::prepare(model).unwrap());
+        let (body, door) = (uploaded.geometry.geometry_id(), uploaded.anim_parts[0].draws[0].0.geometry_id());
+        renderer.install_uploaded_static("map", uploaded);
+        let mut room = ModelInstance::on_body_authored("map".into(), 1.0, Vec3f::default(), &Mat4f::identity());
+        room.dynamic = false;
+        let rooms: Vec<_> = (0..4).map(|k| {
+            let mut room = room.clone();
+            room.transform.v[12] = 7.0 * k as f32;
+            room
+        }).collect();
+        renderer.set_models(rooms);
+        renderer.placed_blocks.refresh(&renderer.static_models, &renderer.placed_models, renderer.placed_scene_signature);
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&pass, Some(1.0));
+        list.begin_always(&mut draw);
+        let mut cx3d = Cx3d::new(&mut draw);
+        let rooms = std::mem::take(&mut renderer.placed_models);
+        let mut stats = RenderStats::default();
+        renderer.draw_models_inner(
+            &mut cx3d, ModelDraw::Diffuse(&mut diffuse), LayerPhase::Opaque, Vec3f::default(), 1.0,
+            &rooms, WorldModelLane::Placed, (Vec3f::default(), 0.0), &SunLight::default(), None, &mut stats,
+        );
+        let items = &cx3d.draw_lists[list.id()].draw_items;
+        let drawn = |geometry| -> (usize, usize) {
+            (0..items.len()).filter_map(|i| {
+                let call = items[i].draw_call().filter(|call| call.geometry_id == Some(geometry))?;
+                Some(items[i].instances.as_ref().unwrap().len() / call.total_instance_slots)
+            }).fold((0, 0), |(items, copies), n| (items + 1, copies + n))
+        };
+        assert_eq!(drawn(body), (1, 4), "the room bodies: one item of four copies");
+        assert_eq!(drawn(door), (1, 4), "the doors: one item of four copies");
+        list.end(&mut draw);
+        draw.end_pass(&pass);
     }
 }

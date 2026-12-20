@@ -14,6 +14,10 @@ fn clustered_realtime_skips_world_bakes_and_mode_switch_clears_old_shading() {
     assert!(renderer.lm_kick_key.is_none());
 
     renderer.set_gpu_lightmap_mode(GpuLightmapMode::OnChange);
+    assert!(!renderer.world_atlas_required());
+    renderer.apply_lighting(&makepad_scene::LightingConfig {
+        mode: makepad_scene::LightingMode::Settled, ..Default::default()
+    });
     assert!(renderer.world_atlas_required());
     renderer.bake.update(&world, &SunLight::default());
     renderer.lm_ground = Some((Vec4f::default(), Vec4f::default()));
@@ -132,8 +136,96 @@ fn equal_length_static_content_changes_invalidate_placed_scene_caches() {
     assert_ne!(gi_after_replacement, gi_after_dynamic, "replacing a placed static model's asset must request a new GI snapshot");
     assert_eq!(bake_key(&renderer), bake_after_dynamic, "replacing an asset with the same chart must preserve the lightmap bake key");
 
+    let mut review = renderer.fork_scene_for_review();
+    let review_key = review.gi_scene_key(&world);
     renderer.install_static_preview(&mut cx, "kit/spare", prepare(), false).unwrap();
-    assert_eq!(renderer.gi_scene_key(&world), gi_after_replacement, "installing an unplaced asset must preserve the GI scene key");
+    review.mirror_review_assets_from(&renderer, true);
+    assert_eq!(review.gi_scene_key(&world), review_key);
+    let placed = renderer.placed_models().to_vec();
+    let mut dynamic = placed.clone();
+    dynamic.push(model("kit/spare", 4.0, true, 0.0));
+    renderer.set_models(dynamic.clone());
+    renderer.set_model_clip(0usize, None, 1.0, false).unwrap();
+    renderer.set_model_clip(2usize, None, 0.5, false).unwrap();
+    dynamic[2].model = "kit/lamp".into();
+    renderer.set_models(dynamic.clone());
+    assert_eq!(renderer.model_anim_state.clips.len(), 1);
+    dynamic[2].model = "kit/spare".into();
+    renderer.set_models(dynamic);
+    assert!(renderer.model_anim_state.clip(&ModelTarget::Instance(2), "kit/spare").is_none());
+    assert_eq!(renderer.gi_scene_key(&world), gi_after_replacement);
+    assert!(renderer.unload_model("kit/spare"));
+    assert!(!renderer.unload_model("kit/spare"));
+    review.mirror_review_assets_from(&renderer, true);
+    assert_eq!(review.gi_scene_key(&world), review_key);
+    assert!(renderer.model_anim_state.clip(&ModelTarget::Instance(0), "kit/lamp").is_some());
+    assert_eq!(bake_key(&renderer), bake_after_dynamic);
+    assert_eq!(renderer.gi_scene_key(&world), gi_after_replacement);
+    renderer.set_models(placed.clone());
+    assert_eq!(bake_key(&renderer), bake_after_dynamic);
+    assert_eq!(renderer.gi_scene_key(&world), gi_after_replacement, "a dynamic asset must preserve the GI scene key");
+    assert!(renderer.unload_model("kit/lamp"));
+    assert!(renderer.model_anim_state.clips.is_empty());
+    assert_ne!(renderer.gi_scene_key(&world), gi_after_replacement);
+    assert_ne!(bake_key(&renderer), bake_after_dynamic);
+    assert!(renderer.lightmap.is_none());
+    let unloaded = bake_key(&renderer);
+    renderer.set_models(placed);
+    assert_eq!(bake_key(&renderer), unloaded, "unload must not re-key the next identical submission");
+}
+
+#[test]
+fn dynamic_tails_keep_static_slots_retired_and_leave_blocks_intact() {
+    let mut r = Renderer::default();
+    let a = model("a", 0.0, false, 0.0);
+    let b = model("b", 1.0, false, 0.0);
+    let moving = model("moving", 2.0, true, 0.0);
+    r.set_models(vec![a.clone(), b.clone()]);
+    r.retire_placed_copy(0);
+    let before = (r.models_rev, r.bake_models_revision(), r.gi_scene_key(&World::new()));
+    for n in [0, 2, 1, 0] {
+        r.refill_models_with_prefix(1, |head| { head.push(&a); head.push(&b); }, |tail| {
+            for _ in 0..n { tail.push(&moving); }
+        });
+        r.placed_blocks.refresh(&r.static_models, &r.placed_models, r.placed_scene_signature);
+        assert!(r.placed_models.get(0).is_none());
+        assert_eq!(r.placed_blocks.snapshot(&r).1, (1..2 + n).collect::<Vec<u32>>());
+        assert_eq!((r.models_rev, r.bake_models_revision(), r.gi_scene_key(&World::new())), before);
+    }
+    r.set_models(vec![a, moving, b]);
+    assert_ne!(r.models_rev, before.0, "the second static now owns a different slot");
+}
+
+#[test]
+fn clustered_daylight_and_primitive_paint_do_not_rekey_static_lighting() {
+    let mut r = Renderer::default();
+    r.set_clustered_lighting(true);
+    r.set_gpu_lightmap_mode(crate::GpuLightmapMode::OnChange);
+    let mut world = World::new();
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    world.push_entity(Entity { id: 1, color: Vec4f::all(1.0), half: Vec3f::all(1.0), ..Default::default() }).unwrap();
+    r.sync_world_primitives(&mut cx, &world);
+    assert_eq!(r.csm_world_primitives.len(), 1);
+    let gi = r.gi_scene_key(&world);
+    let mut sun = SunLight::default();
+    let key = lightmap_world_key(&world, r.bake_models_revision(), r.atlas_daylight_key(&sun));
+    for step in 0..=32 {
+        sun.sky = Vec3f::all(step as f32 / 32.0);
+        sun.dir = SunLight::from_time_of_day(step as f32 * 0.75, 52.0).dir;
+        r.set_gpu_lightmap_mode(crate::GpuLightmapMode::OnChange);
+        assert!(!r.world_atlas_required());
+        r.kick_lightmap_bake(&world, &sun, crate::gpu_lightmap::BakeTrigger::SunChange);
+        assert!(!r.gpu_baker.has_state());
+        assert_eq!(r.shadow_gate.built, Some((world.render_rev, world.content_generation, 0, 0)));
+        world.mark_paint_dirty();
+        world.mark_present_dirty();
+        assert_eq!(r.gi_scene_key(&world), gi);
+        assert_eq!(lightmap_world_key(&world, r.bake_models_revision(), r.atlas_daylight_key(&sun)), key);
+    }
+    world.entities.clear();
+    world.mark_render_dirty();
+    r.sync_world_primitives(&mut cx, &world);
+    assert!(r.csm_world_primitives.is_empty());
 }
 
 #[test]
@@ -656,7 +748,7 @@ fn retire_placed_copy_keeps_other_slots_intact() {
     let material = |m: &MoverMaterial| (m.shader, [m.params.x, m.params.y, m.params.z, m.params.w].map(f32::to_bits),
         m.cutoff.to_bits(), m.texture.texture_id());
     let mesh = |m: &GpuBakeMesh| (m.geometry, m.transform.v.map(f32::to_bits), m.material.as_ref().map(material),
-        m.cutout.as_ref().map(|t| t.texture_id()), m.msdf, m.band);
+        m.cutout.as_ref().map(|mask| mask.texture.texture_id()), m.msdf, m.band);
     let light = |l: &crate::lightmap::LmLight| (slot(l.pos.z), (bits(l.pos), bits(l.color), l.radius.to_bits(),
         bits(l.dir), l.spot.to_bits(), l.cone, l.shadows, l.volumetric, l.area));
 
@@ -773,8 +865,18 @@ fn retire_placed_copy_keeps_other_slots_intact() {
         assert_eq!(r.placed_models.live().map(|(i, _)| i).collect::<Vec<_>>(),
             (0..copies.len()).filter(|i| !removed.contains(i)).collect::<Vec<_>>(), "live enumeration must preserve slot IDs");
         let (actual_blocks, actual_loose, actual_visible) = r.placed_blocks.snapshot(r);
-        assert_eq!(actual_visible, visible.iter().copied().filter(|i| !removed.contains(i)).collect::<Vec<_>>(),
-            "colour draw order must lose exactly the retired slots");
+        // Batches run nearest first by their nearest copy, so retiring a batch's nearest copy
+        // may move the batch; the copies of each model keep their order.
+        let survivors = visible.iter().copied().filter(|i| !removed.contains(i)).collect::<Vec<_>>();
+        let mut actual_set = actual_visible.clone();
+        actual_set.sort_unstable();
+        let mut survivor_set = survivors.clone();
+        survivor_set.sort_unstable();
+        assert_eq!(actual_set, survivor_set, "colour draw order must lose exactly the retired slots");
+        let per_model = |order: &[usize], model: &str| order.iter().copied().filter(|&i| copies[i].model == model).collect::<Vec<_>>();
+        for model in copies.iter().map(|c| c.model.as_str()) {
+            assert_eq!(per_model(&actual_visible, model), per_model(&survivors, model), "{model}: its copies keep their order");
+        }
         let mut expected_blocks = blocks.clone();
         for (_, _, members) in &mut expected_blocks { members.retain(|m| !removed.contains(&(m.0 as usize))); }
         assert_eq!(actual_blocks, expected_blocks, "only retired block members may change; conservative bounds and ordering survive");

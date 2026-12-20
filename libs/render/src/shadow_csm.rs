@@ -64,6 +64,10 @@ const SUN_STEP_RAD: f32 = 0.001_745;
 /// texels of a cascade's world grid ([`CsmCascade::grid`]).
 pub const CSM_CELL_PERIOD: f64 = 1024.0;
 
+/// The cascades render into an R32F colour target: a device without float
+/// colour targets keeps unshadowed lighting rather than an incomplete target.
+pub fn csm_available(float_color_targets: bool) -> bool { float_color_targets }
+
 /// Metre-sized floors shrink below the outdoor ladder's 10 m detail range.
 fn range_scale(range: f32) -> f32 {
     (range / 10.0).clamp(f32::EPSILON, 1.0)
@@ -92,14 +96,95 @@ pub fn csm_tile_origin(i: usize) -> (f32, f32) {
 /// Tile i as the depth shaders' clip-space mapping (sx, sy, ox, oy):
 /// ndc (x, y) of the cascade lands at (x*sx + ox, y*sy + oy) of the target.
 pub fn csm_tile_clip(i: usize) -> Vec4f {
-    let g = CSM_GRID as f32;
-    let (u, v) = csm_tile_origin(i);
-    Vec4f {
-        x: 1.0 / g,
-        y: 1.0 / g,
-        z: (2.0 * u + 1.0 / g) - 1.0,
-        w: 1.0 - (2.0 * v + 1.0 / g),
+    csm_layout_clip(CsmLayout::Grid, i)
+}
+
+/// How the four tiles share the cascade target (`2 * res` texels square).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CsmLayout {
+    /// Four equal tiles in a 2x2 grid ([`csm_tile_origin`]): every tier's
+    /// view- or eye-fitted ladder.
+    #[default]
+    Grid,
+    /// A settled world's play area ([`fit_play_area_frame`]): tile 0 holds
+    /// the static play area, drawn once and kept; tile 1 the movers that can
+    /// shadow it, fitted around them every frame; tiles 2 and 3 the rings
+    /// around the eye outside it. Tile 0 takes the half of the target (or
+    /// the quadrant) whose shape matches the area's along the sun.
+    PlayArea(PlayAreaAspect),
+}
+
+/// The play area's footprint along the sun, and with it tile 0's shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayAreaAspect {
+    /// More than sqrt(2) times wider (along the light basis's right) than
+    /// tall: tile 0 is the target's top half (2:1).
+    Wide,
+    /// More than sqrt(2) times taller than wide: the left half (1:2).
+    Tall,
+    /// Neither: the top left quadrant (1:1), as in the grid.
+    Square,
+}
+
+impl CsmLayout {
+    /// Does tile `i` draw the world's casters (everything but the movers)?
+    /// The play area's mover tile draws movers alone.
+    pub fn draws_world(self, i: usize) -> bool {
+        !matches!(self, Self::PlayArea(_)) || i != 1
     }
+
+    /// Does tile `i` draw the movers? The play area's static tile never does.
+    pub fn draws_movers(self, i: usize) -> bool {
+        !matches!(self, Self::PlayArea(_)) || i != 0
+    }
+
+    /// The tile that serves the shadows of tile `i`'s casters first, for
+    /// shadow LOD ([`cascade_holds_shadow`]): the next finer cascade in the
+    /// grid; in the play area the static tile for the world's casters and
+    /// the mover tile for movers, ahead of the inner ring.
+    pub fn finer(self, i: usize, mover: bool) -> Option<usize> {
+        match self {
+            Self::Grid => i.checked_sub(1),
+            Self::PlayArea(_) => match i {
+                0 | 1 => None,
+                2 => Some(if mover { 1 } else { 0 }),
+                _ => Some(i - 1),
+            },
+        }
+    }
+}
+
+/// Tile i of `layout` in the target's uv space: (u, v, width, height), v down.
+/// The play area's halves are powers of two of a power-of-two target: the
+/// static tile is the whole edge by half of it (or a quadrant), the far ring
+/// a quadrant, the mover tile and the inner ring a quarter of the edge square.
+pub fn csm_tile_rect(layout: CsmLayout, i: usize) -> [f32; 4] {
+    match layout {
+        CsmLayout::Grid | CsmLayout::PlayArea(PlayAreaAspect::Square) => {
+            let (u, v) = csm_tile_origin(i);
+            let g = 1.0 / CSM_GRID as f32;
+            [u, v, g, g]
+        }
+        CsmLayout::PlayArea(PlayAreaAspect::Wide) => {
+            [[0.0, 0.0, 1.0, 0.5], [0.75, 0.5, 0.25, 0.25], [0.5, 0.5, 0.25, 0.25], [0.0, 0.5, 0.5, 0.5]][i]
+        }
+        CsmLayout::PlayArea(PlayAreaAspect::Tall) => {
+            [[0.0, 0.0, 0.5, 1.0], [0.5, 0.75, 0.25, 0.25], [0.5, 0.5, 0.25, 0.25], [0.5, 0.0, 0.5, 0.5]][i]
+        }
+    }
+}
+
+/// Tile i of `layout` as the depth shaders' clip-space mapping (sx, sy, ox, oy).
+pub fn csm_layout_clip(layout: CsmLayout, i: usize) -> Vec4f {
+    let [u, v, du, dv] = csm_tile_rect(layout, i);
+    Vec4f { x: du, y: dv, z: 2.0 * u + du - 1.0, w: 1.0 - (2.0 * v + dv) }
+}
+
+/// Tile i of `layout` in target texels: (x, y, width, height) of the
+/// `res * CSM_GRID` square target.
+pub fn csm_tile_pixels(layout: CsmLayout, i: usize, res: usize) -> [u32; 4] {
+    let edge = (res * CSM_GRID) as f32;
+    csm_tile_rect(layout, i).map(|f| (f * edge).round() as u32)
 }
 
 /// Round a radius up to the quantized ladder.
@@ -204,6 +289,8 @@ pub struct CsmCascade {
 /// The frame's fitted cascade set.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CsmFrame {
+    /// The eye used for caster LOD, snapped together with the settled rings.
+    pub caster_eye: Vec3f,
     pub cascades: [CsmCascade; CSM_CASCADES],
     /// False for the off-tier binding (fallback texture, `csm_vis` = 1).
     pub on: bool,
@@ -213,6 +300,15 @@ pub struct CsmFrame {
     /// host averaging several recordings of a still view turns it per
     /// recording, so the penumbra's sampling noise averages out.
     pub seed: f32,
+    /// How the tiles share the target.
+    pub layout: CsmLayout,
+    /// The play area's mover tile holds movers this frame; without any it
+    /// is neither drawn nor read.
+    pub movers: bool,
+    /// The receivers' soft filter (`csm_pcss`): mode (0 the fixed 2.5 cm
+    /// disk, 1 contact-hardening, 2 the same turning each frame for the
+    /// temporal resolve), sun tangent, contact and widest penumbra (m).
+    pub pcss: [f32; 4],
 }
 
 /// The eye and the frustum's corners: what a view's footprint in a tile is the hull of.
@@ -288,6 +384,21 @@ fn focus_window(focus: f32, far: f32, scale: f32) -> (f32, f32) {
     ((z0 / far).clamp(0.0, 1.0), (z1 / far).clamp(0.0, 1.0))
 }
 
+/// The light basis (right, up, fwd) of a direction toward the sun: fwd is
+/// the direction sunlight TRAVELS (away from the sun), the same frame
+/// fit_sun_cam builds for the bake.
+fn light_basis(sun_dir: Vec3f) -> (Vec3f, Vec3f, Vec3f) {
+    let fwd = (sun_dir * -1.0).normalize();
+    let up_hint = if fwd.y.abs() > 0.99 {
+        v3(1.0, 0.0, 0.0)
+    } else {
+        v3(0.0, 1.0, 0.0)
+    };
+    let right = Vec3f::cross(up_hint, fwd).normalize();
+    let up = Vec3f::cross(fwd, right);
+    (right, up, fwd)
+}
+
 /// Fit one cascade around a sphere: ortho extents = radius, origin snapped
 /// to the texel grid in the sun's frame, z reaching back to the scene
 /// bounds toward the sun.
@@ -300,16 +411,7 @@ fn fit_cascade(
     scale: f32,
     res: f32,
 ) -> CsmCascade {
-    // fwd = the direction sunlight TRAVELS (away from the sun) — the same
-    // frame fit_sun_cam builds for the bake.
-    let fwd = (sun_dir * -1.0).normalize();
-    let up_hint = if fwd.y.abs() > 0.99 {
-        v3(1.0, 0.0, 0.0)
-    } else {
-        v3(0.0, 1.0, 0.0)
-    };
-    let right = Vec3f::cross(up_hint, fwd).normalize();
-    let up = Vec3f::cross(fwd, right);
+    let (right, up, fwd) = light_basis(sun_dir);
     // About one texel of pad so the PCF kernel never reads past the fitted
     // edge. The snap quantum must be the FINAL map texel (2*ex/res, pad
     // included) — snapping by any other stride leaves sub-texel phase
@@ -335,7 +437,11 @@ fn fit_cascade(
         );
         z_min = z_min.min(fwd.dot(p));
     }
-    let z0 = z_min - 0.5 * scale;
+    // The sun-side end steps outward on a world grid of `scale` along the
+    // sun, as the centre steps by texels: a scene bound that moves less than
+    // a step (a struck prop meshed on its voxel grid, a piece in flight)
+    // keeps every stored depth and its bias.
+    let z0 = ((z_min - 0.5 * scale) / scale).floor() * scale;
     let z1 = cf + radius + 0.5 * scale;
     let zr = (z1 - z0).max(0.01 * scale);
     let bias_world = texel * 0.75 + 0.002 * scale;
@@ -552,7 +658,7 @@ pub fn fit_cascades_reach(
     far_reach: f32,
     res: f32,
 ) -> CsmFrame {
-    let mut frame = CsmFrame::default();
+    let mut frame = CsmFrame { caster_eye: eye, ..Default::default() };
     let scale = range_scale(range);
     let base = range * FAR_REACH;
     let reach = if far_reach.is_finite() { far_reach.max(base) } else { base };
@@ -641,6 +747,156 @@ pub fn fit_near(frame: &mut CsmFrame, view: Option<&CsmView>, near_min: Vec3f, n
     frame.cascades[0] = c;
 }
 
+/// The share of its tile's half extent the play area (and the movers'
+/// union) fills: no receiver inside reads a cross-fade band (0.93 on the
+/// soft path, 0.9 on the fast one), and [`cascade_holds_shadow`]'s core is
+/// the same.
+const PLAY_AREA_CORE: f32 = 0.9;
+
+/// Light-space span (min, max) of an AABB along a basis axis.
+fn axis_span(axis: Vec3f, min: Vec3f, max: Vec3f) -> (f32, f32) {
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    let at = axis.dot(center);
+    let ext = axis.x.abs() * half.x + axis.y.abs() * half.y + axis.z.abs() * half.z;
+    (at - ext, at + ext)
+}
+
+/// The play area's shape along the sun (`sun_dir` toward it, as the
+/// cascades take it): its footprint's extent along the light basis's right
+/// against its up. A half of the target pays for halving the other tiles
+/// only where it more than doubles the texels on the area.
+pub fn play_area_aspect(min: Vec3f, max: Vec3f, sun_dir: Vec3f) -> PlayAreaAspect {
+    let (right, up, _) = light_basis(sun_dir);
+    let (r0, r1) = axis_span(right, min, max);
+    let (u0, u1) = axis_span(up, min, max);
+    let (w, h) = (r1 - r0, u1 - u0);
+    if w > h * std::f32::consts::SQRT_2 {
+        PlayAreaAspect::Wide
+    } else if h > w * std::f32::consts::SQRT_2 {
+        PlayAreaAspect::Tall
+    } else {
+        PlayAreaAspect::Square
+    }
+}
+
+/// A cascade over the light-space rectangle `r` x `u` (right, up) in a tile
+/// of `w` x `h` texels: square world texels, the larger of the two the
+/// rectangle needs to fill [`PLAY_AREA_CORE`] with texels to spare, the
+/// centre snapped to whole texels of the world grid (the texels stay put as
+/// the rectangle moves), depth from `z.0` (toward the sun) to `z.1`.
+#[allow(clippy::too_many_arguments)]
+fn fit_rect(basis: (Vec3f, Vec3f, Vec3f), r: (f32, f32), u: (f32, f32), w: u32, h: u32, z: (f32, f32), floor: f32, scale: f32) -> CsmCascade {
+    let (right, up, fwd) = basis;
+    let (wf, hf) = (w.max(8) as f32, h.max(8) as f32);
+    let texel = ((r.1 - r.0) / PLAY_AREA_CORE / (wf - 4.0))
+        .max((u.1 - u.0) / PLAY_AREA_CORE / (hf - 4.0))
+        .max(1.0e-4 * scale);
+    let (ex, ey) = (texel * wf * 0.5, texel * hf * 0.5);
+    let kr = ((r.0 + r.1) * 0.5 / texel).floor();
+    let ku = ((u.0 + u.1) * 0.5 / texel).floor();
+    // The sun-side end on the world grid of `scale`, as fit_cascade does.
+    let z0 = ((z.0 - 0.5 * scale) / scale).floor() * scale;
+    let zr = (z.1 + 0.5 * scale - z0).max(0.01 * scale);
+    let row = |axis: Vec3f, extent: f32, at: f32| Vec4f { x: axis.x / extent, y: axis.y / extent, z: axis.z / extent, w: -at / extent };
+    CsmCascade {
+        rx: row(right, ex, kr * texel),
+        ry: row(up, ey, ku * texel),
+        rz: row(fwd, zr, z0),
+        texel_world: texel,
+        bias01: (texel * 0.75 + (texel * 4.0).min(0.002 * scale)) / zr,
+        z_per_world: 1.0 / zr,
+        floor,
+        grid: [
+            (kr as f64 - wf as f64 * 0.5).rem_euclid(CSM_CELL_PERIOD) as f32,
+            (ku as f64 + hf as f64 * 0.5).rem_euclid(CSM_CELL_PERIOD) as f32,
+        ],
+        ..Default::default()
+    }
+}
+
+/// Fit a settled world's cascades ([`CsmLayout::PlayArea`]). Tile 0 holds
+/// the static play area `area` whole, inside its unblended core and free of
+/// the camera, so it stays drawn while the sun and the world stand still.
+/// Tile 1 holds the movers whose light-space footprint meets tile 0's (the
+/// others shadow only the rings, which draw every mover), a square on the
+/// radius ladder around them; with none, [`CsmFrame::movers`] is false and
+/// no receiver reads it. Tiles 2 and 3 are the inner and far rings around
+/// `eye` snapped to settled cells. `movers` are world AABBs; `sun_dir` is
+/// the light basis's direction as given ([`cascade_light_dir`]).
+#[allow(clippy::too_many_arguments)]
+pub fn fit_play_area_frame(
+    area: (Vec3f, Vec3f),
+    movers: &[(Vec3f, Vec3f)],
+    eye: Vec3f,
+    sun_dir: Vec3f,
+    scene_min: Vec3f,
+    scene_max: Vec3f,
+    range: f32,
+    far_reach: f32,
+    res: usize,
+) -> CsmFrame {
+    let scale = range_scale(range);
+    let lo = v3(area.0.x.min(area.1.x), area.0.y.min(area.1.y), area.0.z.min(area.1.z));
+    let hi = v3(area.0.x.max(area.1.x), area.0.y.max(area.1.y), area.0.z.max(area.1.z));
+    // The area's casters are part of the scene every depth window reaches back to.
+    let scene_min = v3(scene_min.x.min(lo.x), scene_min.y.min(lo.y), scene_min.z.min(lo.z));
+    let scene_max = v3(scene_max.x.max(hi.x), scene_max.y.max(hi.y), scene_max.z.max(hi.z));
+    let layout = CsmLayout::PlayArea(play_area_aspect(lo, hi, sun_dir));
+    let basis = light_basis(sun_dir);
+    let (right, up, fwd) = basis;
+    let (toward_sun, scene_far) = axis_span(fwd, scene_min, scene_max);
+    let texels = |i: usize| {
+        let [_, _, w, h] = csm_tile_pixels(layout, i, res);
+        (w, h)
+    };
+    let mut frame = CsmFrame { layout, ..Default::default() };
+    let (w, h) = texels(0);
+    frame.cascades[0] = fit_rect(basis, axis_span(right, lo, hi), axis_span(up, lo, hi), w, h, (toward_sun, axis_span(fwd, lo, hi).1), scene_min.y, scale);
+    let tile0 = frame.cascades[0];
+    let meets = |a: Vec3f, b: Vec3f| {
+        let span = |row: Vec4f| {
+            let (s0, s1) = axis_span(v3(row.x, row.y, row.z), a, b);
+            (s0 + row.w, s1 + row.w)
+        };
+        let ((x0, x1), (y0, y1)) = (span(tile0.rx), span(tile0.ry));
+        x0 <= 1.0 && x1 >= -1.0 && y0 <= 1.0 && y1 >= -1.0
+    };
+    // In light-space xy only: a mover above the world's highest static
+    // still shadows the area, and the mover tile's window reaches up to it.
+    let mut union: Option<((f32, f32), (f32, f32), f32)> = None;
+    for &(a, b) in movers.iter().filter(|(a, b)| meets(*a, *b)) {
+        let (r, u, z) = (axis_span(right, a, b), axis_span(up, a, b), axis_span(fwd, a, b).0);
+        union = Some(match union {
+            None => (r, u, z),
+            Some((r0, u0, z0)) => ((r0.0.min(r.0), r0.1.max(r.1)), (u0.0.min(u.0), u0.1.max(u.1)), z0.min(z)),
+        });
+    }
+    match union {
+        Some((r, u, z)) => {
+            // Movers walking about keep the tile's texel size (the radius
+            // ladder) and its world grid (the snap): their edges hold still.
+            let half = quantize_radius(((r.1 - r.0).max(u.1 - u.0) * 0.5).max(0.5 * scale));
+            let (cr, cu) = ((r.0 + r.1) * 0.5, (u.0 + u.1) * 0.5);
+            let (w, h) = texels(1);
+            frame.cascades[1] = fit_rect(basis, (cr - half, cr + half), (cu - half, cu + half), w, h, (toward_sun.min(z), scene_far), scene_min.y, scale);
+            frame.movers = true;
+        }
+        // Every receiver's depth falls before the window: nothing reads it.
+        None => frame.cascades[1].rz.w = -1.0,
+    }
+    let (_, ring_eye) = cascade_camera(None, eye, Some(settled_cell(range, res as f32)));
+    frame.caster_eye = ring_eye;
+    let base = range * FAR_REACH;
+    let reach = if far_reach.is_finite() { far_reach.max(base) } else { base };
+    let splits = split_fractions(base);
+    for (i, f) in splits.iter().enumerate().skip(2) {
+        let diameter = if i == CSM_CASCADES - 1 { reach } else { base * f };
+        frame.cascades[i] = fit_cascade(ring_eye, diameter * 0.5, sun_dir, scene_min, scene_max, scale, texels(i).0 as f32);
+    }
+    frame
+}
+
 /// The clip-space z window the cascade tiles render into:
 /// `z_clip = z01 * scale + offset` (the top sixteenth of the depth range).
 pub const CSM_DEPTH_WINDOW: (f32, f32) = (1.0 / 16.0, 15.0 / 16.0);
@@ -720,6 +976,12 @@ pub fn cascade_project(c: &CsmCascade, p: Vec3f) -> Vec3f {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascades_need_float_colour_targets() {
+        assert!(!csm_available(false));
+        assert!(csm_available(true));
+    }
 
     fn test_view() -> CsmView {
         // A camera at y=1.7 looking down +z with a ~60 degree fov, far 100.
@@ -852,7 +1114,7 @@ mod tests {
             );
             z_min = z_min.min(fwd.dot(p));
         }
-        let z0 = z_min - 0.5;
+        let z0 = (z_min - 0.5).floor();
         let z1 = cf + radius + 0.5;
         let expected = (cf - z0) / (z1 - z0);
         let actual = cascade_project(&c, center).z;
@@ -860,6 +1122,23 @@ mod tests {
             (actual - expected).abs() < 1.0e-6,
             "cascade z offset moved with its centre: actual {actual}, expected {expected}"
         );
+    }
+
+    /// A struck prop meshed on its voxel grid grows its bound by part of a
+    /// cell. Every other shadow in the scene must keep its depths: the
+    /// sun-side end of the z window moves only when the scene's bound
+    /// crosses a step of the grid.
+    #[test]
+    fn a_bound_moving_inside_one_step_keeps_the_depth_window() {
+        // Sunlight travels along (0, -0.6, -0.8): the sun-most corner is the
+        // scene's top at its +z side, -0.6 * top - 8 along the sun.
+        let sun_dir = v3(0.0, 0.6, 0.8);
+        let fit = |top: f32| {
+            let c = fit_cascade(v3(0.0, 1.0, 0.0), 3.0, sun_dir, v3(-10.0, 0.0, -10.0), v3(10.0, top, 10.0), 1.0, 2048.0);
+            [c.rz.x, c.rz.y, c.rz.z, c.rz.w, c.bias01, c.z_per_world].map(f32::to_bits)
+        };
+        assert_eq!(fit(5.04), fit(5.0), "4 cm of height moves the sun-most corner 2.4 cm, inside one step");
+        assert_ne!(fit(7.0), fit(5.0), "2 m of height moves it 1.2 m, past a step");
     }
 
     /// The one shared csm_vis (shaders/csm.rs, spread by every lit family)
@@ -871,7 +1150,8 @@ mod tests {
     fn shader_selection_requires_full_xyz_coverage() {
         let src = crate::shaders::SHADER_SOURCE;
         assert_eq!(src.matches("csm_vis: fn").count(), 1, "one shared receive path");
-        assert_eq!(src.matches("..mod.draw.SunCascades").count(), 4, "every lit family spreads it");
+        assert_eq!(src.matches("..mod.draw.SunCascades").count(), 5, "every lit family, including water, spreads it");
+        assert_eq!(src.matches("self.csm_vis_fast(p, vec3(0.0, 1.0, 0.0), max(l.y, 0.0))").count(), 2, "sea and Sierra");
         assert_eq!(
             src.matches("q.z < 0.0 || q.z > 1.0").count(),
             1,
@@ -1316,5 +1596,164 @@ mod tests {
             }
         }
         assert!(held > 0, "some casters are held");
+    }
+
+    fn area() -> (Vec3f, Vec3f) {
+        (v3(-30.0, 0.0, -12.0), v3(30.0, 6.0, 12.0))
+    }
+
+    fn fit_area(movers: &[(Vec3f, Vec3f)], eye: Vec3f) -> CsmFrame {
+        fit_play_area_frame(area(), movers, eye, sun(), v3(-400.0, -2.0, -400.0), v3(400.0, 40.0, 400.0), 80.0, 0.0, 2048)
+    }
+
+    fn inside_core(c: &CsmCascade, lo: Vec3f, hi: Vec3f) -> bool {
+        (0..8).all(|i| {
+            let p = v3(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            );
+            let q = cascade_project(c, p);
+            q.x.abs() <= PLAY_AREA_CORE && q.y.abs() <= PLAY_AREA_CORE && (0.0..=1.0).contains(&q.z)
+        })
+    }
+
+    /// The play area's tiles pack the target in power-of-two texel rects that
+    /// never overlap, where the depth shaders' clip mapping puts them: a
+    /// footprint more than sqrt(2) times wider than tall along the sun takes
+    /// the top half, a taller one the left half, a squarer one a quadrant.
+    /// The mover tile is square; the grid keeps its 2x2 quadrants.
+    #[test]
+    fn play_area_tiles_pack_by_the_areas_shape_along_the_sun() {
+        // With the sun overhead the light basis's right runs along -z, its up along +x.
+        let overhead = v3(0.0, 1.0, 0.0);
+        let aspect = |lo: Vec3f, hi: Vec3f| play_area_aspect(lo, hi, overhead);
+        assert_eq!(aspect(v3(-5.0, 0.0, -20.0), v3(5.0, 3.0, 20.0)), PlayAreaAspect::Wide);
+        assert_eq!(aspect(v3(-20.0, 0.0, -5.0), v3(20.0, 3.0, 5.0)), PlayAreaAspect::Tall);
+        assert_eq!(aspect(v3(-10.0, 0.0, -12.0), v3(10.0, 3.0, 12.0)), PlayAreaAspect::Square);
+        assert_eq!(aspect(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)), PlayAreaAspect::Square, "a degenerate area");
+        let res = 2048;
+        let edge = (res * CSM_GRID) as u32;
+        for layout in [CsmLayout::Grid, CsmLayout::PlayArea(PlayAreaAspect::Wide), CsmLayout::PlayArea(PlayAreaAspect::Tall), CsmLayout::PlayArea(PlayAreaAspect::Square)] {
+            let tiles: Vec<[u32; 4]> = (0..CSM_CASCADES).map(|i| csm_tile_pixels(layout, i, res)).collect();
+            for (i, a) in tiles.iter().enumerate() {
+                assert!(a[0] + a[2] <= edge && a[1] + a[3] <= edge, "{layout:?} tile {i} leaves the target");
+                assert!(a[2].is_power_of_two() && a[3].is_power_of_two(), "{layout:?} tile {i}: {a:?}");
+                for b in &tiles[i + 1..] {
+                    assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1], "{layout:?}: {a:?} overlaps {b:?}");
+                }
+                // ndc (-1, +1) of the cascade is its tile's top-left texel, (+1, -1) its bottom right.
+                let t = csm_layout_clip(layout, i);
+                let texel = |x: f32, y: f32| (((x * t.x + t.z) * 0.5 + 0.5) * edge as f32, (0.5 - (y * t.y + t.w) * 0.5) * edge as f32);
+                assert_eq!(texel(-1.0, 1.0), (a[0] as f32, a[1] as f32));
+                assert_eq!(texel(1.0, -1.0), ((a[0] + a[2]) as f32, (a[1] + a[3]) as f32));
+            }
+            assert_eq!(tiles[1][2], tiles[1][3], "{layout:?}: the second tile is square");
+        }
+        let static_tile = |aspect| csm_tile_pixels(CsmLayout::PlayArea(aspect), 0, res);
+        assert_eq!(static_tile(PlayAreaAspect::Wide)[2..], [4096, 2048]);
+        assert_eq!(static_tile(PlayAreaAspect::Tall)[2..], [2048, 4096]);
+        assert_eq!(static_tile(PlayAreaAspect::Square)[2..], [2048, 2048]);
+        for i in 0..CSM_CASCADES {
+            let (u, v) = csm_tile_origin(i);
+            assert_eq!(csm_tile_rect(CsmLayout::Grid, i), [u, v, 0.5, 0.5]);
+        }
+    }
+
+    /// The static tile holds the whole play area inside its unblended core
+    /// (no cascade seam crosses it) in square world texels, finer than a
+    /// grid tile fitted around it, and it is free of the camera: another eye
+    /// leaves it bit for bit while the rings follow the eye.
+    #[test]
+    fn the_static_tile_holds_the_play_area_inside_its_unblended_core() {
+        let (lo, hi) = area();
+        let frame = fit_area(&[], v3(0.0, 1.7, 0.0));
+        let c = &frame.cascades[0];
+        assert!(matches!(frame.layout, CsmLayout::PlayArea(_)));
+        assert!(inside_core(c, lo, hi), "the play area leaves the static tile's core");
+        let [_, _, w, h] = csm_tile_pixels(frame.layout, 0, 2048);
+        let extent = |r: Vec4f| 1.0 / v3(r.x, r.y, r.z).length();
+        let texel = (2.0 * extent(c.rx) / w as f32, 2.0 * extent(c.ry) / h as f32);
+        assert!((texel.0 - c.texel_world).abs() < 1e-4 * c.texel_world && (texel.1 - c.texel_world).abs() < 1e-4 * c.texel_world, "texels {texel:?} are not square");
+        let grid = fit_cascade((lo + hi) * 0.5, (hi - lo).length() * 0.5, sun(), lo, hi, 1.0, 2048.0);
+        assert!(c.texel_world < grid.texel_world, "the static tile {} is not finer than a grid tile {}", c.texel_world, grid.texel_world);
+        let moved = fit_area(&[], v3(25.0, 1.7, 9.0));
+        assert_eq!(moved.cascades[0], frame.cascades[0], "the static tile follows the camera");
+        assert_ne!(moved.cascades[2], frame.cascades[2], "the inner ring stays behind the eye");
+    }
+
+    /// The mover tile bounds exactly the movers that can shadow the play
+    /// area, much finer than the static tile, and keeps its texel size and
+    /// world grid while they step about; without such movers it is skipped
+    /// and no receiver reads it.
+    #[test]
+    fn the_mover_tile_bounds_the_movers_and_is_skipped_without_them() {
+        let boxed = |p: Vec3f| (p - v3(0.3, 0.0, 0.3), p + v3(0.3, 1.8, 0.3));
+        let walkers = [boxed(v3(-4.0, 0.0, 2.0)), boxed(v3(3.0, 0.0, -1.0))];
+        let far_away = boxed(v3(300.0, 0.0, 300.0));
+        let eye = v3(0.0, 1.7, 0.0);
+        let frame = fit_area(&[walkers[0], far_away, walkers[1]], eye);
+        assert!(frame.movers);
+        let tile = &frame.cascades[1];
+        for (lo, hi) in walkers {
+            assert!(inside_core(tile, lo, hi), "a walker leaves the mover tile's core");
+        }
+        assert_eq!(fit_area(&walkers, eye).cascades[1], *tile, "the far mover widened the tile");
+        assert!(tile.texel_world * 2.0 < frame.cascades[0].texel_world, "mover texels {} vs static {}", tile.texel_world, frame.cascades[0].texel_world);
+        // A 5 cm step keeps the texel size and the grid's phase in the world.
+        let step = v3(0.05, 0.0, 0.03);
+        let stepped = fit_area(&[(walkers[0].0 + step, walkers[0].1 + step), walkers[1]], eye).cascades[1];
+        assert_eq!(stepped.texel_world, tile.texel_world);
+        for c in [tile, &stepped] {
+            let k = c.rx.w * (1.0 / v3(c.rx.x, c.rx.y, c.rx.z).length()) / c.texel_world;
+            assert!((k - k.round()).abs() < 1e-2, "the tile's origin is off the world's texel grid: {k}");
+        }
+        for movers in [&[][..], &[far_away][..]] {
+            let skipped = fit_area(movers, eye);
+            assert!(!skipped.movers);
+            assert!(cascade_project(&skipped.cascades[1], eye).z < 0.0, "a skipped mover tile must reject every receiver");
+            assert_eq!(skipped.cascades[0], frame.cascades[0], "movers never touch the static tile");
+        }
+    }
+
+    /// The contact-hardening filter costs no texture slot and no raw depth
+    /// read: `csm_map` stays one hardware-compared depth texture (WebGL2's
+    /// sampler2DShadow has no raw read), read at one place; each filter's
+    /// taps are one call site in one loop (a D3D compile inlines every
+    /// site); and the lit PBR family compiles on every backend inside a
+    /// draw call's budgets with the new uniforms.
+    #[test]
+    fn pcss_takes_only_hardware_compares_and_fits_every_backend() {
+        let csm = include_str!("shaders/csm.rs");
+        assert_eq!(csm.matches("csm_map.").count(), 1, "one read of the cascade map");
+        assert!(csm.contains("self.csm_map.sample_compare("));
+        assert_eq!(csm.matches("self.csm_visibility_rect(").count(), 2, "the soft filter's disk tap and the one-tap path");
+        assert_eq!(csm.matches("self.csm_disk_vis(").count(), 4, "one disk tap site per loop of a tap group");
+        assert_eq!(csm.matches("self.csm_sample(").count(), 1, "one soft filter call site");
+        use makepad_draw::makepad_platform::makepad_script::script_eval;
+        use makepad_draw::makepad_platform::{DRAW_CALL_MAX_UNIFORM_FLOATS, DRAW_CALL_TEXTURE_SLOTS};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw } });
+            vm.heap_mut().new_module(id!(widgets));
+            crate::script_mod(vm);
+            let program = script_eval!(vm, { mod.draw.DrawScenePbr }).as_object().expect("DrawScenePbr declared");
+            crate::shaders::compile_scene_webgl2(vm, program, "DrawScenePbr");
+            crate::shaders::check_scene_backends(vm, program, "DrawScenePbr");
+            let mut draw = crate::shaders::DrawScenePbr::script_new_with_default(vm);
+            let id = draw.skinned.draw_vars.shader_id_in(vm).expect("DrawScenePbr registered");
+            let mapping = &vm.cx().draw_shaders[id.index].mapping;
+            for name in [live_id!(csm_pcss), live_id!(csm_rect0), live_id!(csm_rect3), live_id!(csm_mover_ctl)] {
+                assert!(mapping.dyn_uniforms.inputs.iter().any(|u| u.id == name), "{name:?} is not a uniform");
+            }
+            assert!(mapping.dyn_uniforms.total_slots <= DRAW_CALL_MAX_UNIFORM_FLOATS, "{} uniform floats", mapping.dyn_uniforms.total_slots);
+            assert!(mapping.textures.len() <= DRAW_CALL_TEXTURE_SLOTS);
+            assert!(mapping.textures.iter().filter(|t| t.id != live_id!(morph_map)).count() <= 16, "WebGL2 guarantees 16 fragment textures");
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "script errors: {errors:#?}");
+        });
     }
 }

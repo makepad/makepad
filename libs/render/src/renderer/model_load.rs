@@ -83,12 +83,17 @@ impl Renderer {
     /// Once per scene draw: on the first draw on a replaced GPU device, and after models were
     /// installed, the textures this renderer's models hold that dropped their CPU chain on an
     /// earlier device are remade from their stored forms ([`crate::texture_restore`]); finished
-    /// remakes land, and frames keep coming while they run.
+    /// remakes land, and frames keep coming while they run. The baked lighting went with the old
+    /// device's targets: the world bakes again, as on its first draw.
     pub(super) fn restore_textures(&mut self, cx: &mut Cx) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let generation = cx.gpu_device_generation();
-            let replaced = self.device_generation.replace(generation) != Some(generation);
+            let previous = self.device_generation.replace(generation);
+            let replaced = previous != Some(generation);
+            if replaced && previous.is_some() {
+                self.clear_world_atlas();
+            }
             if (std::mem::take(&mut self.restore_walk) || replaced) && crate::texture_restore::any_held() {
                 let mut textures = Vec::new();
                 self.for_each_model_texture(&mut |t| textures.push(t.clone()));
@@ -271,13 +276,12 @@ impl Renderer {
                 normal:shared(cx,cache,std::sync::Arc::new(s.normal),first_level),occlusion:shared(cx,cache,std::sync::Arc::new(s.occlusion),first_level),emissive:shared(cx,cache,std::sync::Arc::new(s.emissive),first_level),
                 splat:s.splat.map(|p|p.upload(cx,cache,first_level))});
             let material=LayerMaterial{name:layer.name,traced_required:None,surface,metallic:if shiny{layer.pbr.metallic}else{0.0},roughness:layer.pbr.roughness,
-                orm:shared(cx,cache,layer.orm,first_level),orm_on:layer.orm_on,mag_nearest:layer.pbr.mag_nearest,cutout:layer.cutout};
+                orm:shared(cx,cache,layer.orm,first_level),orm_on:layer.orm_on,mag_nearest:layer.pbr.mag_nearest,cutout:layer.cutout,optics:MaterialOptics::of(&layer.pbr)};
             (std::rc::Rc::new(geometry),shared(cx,cache,layer.texture,first_level),shared(cx,cache,layer.detail,first_level),layer.detail_scale,material)
         };
         let wants_pbr=!prepared.prelit&&(prepared.main.orm_on||prepared.main.pbr.is_shiny()||prepared.extra.iter().any(|l|l.orm_on||l.pbr.is_shiny())||prepared.anim_parts.iter().flat_map(|p|&p.draws).chain(prepared.driven_parts.iter().flat_map(|p|&p.draws)).any(|l|l.orm_on||l.pbr.is_shiny()));
-        let stand_in=std::iter::once(&prepared.main).chain(&prepared.extra)
-            .filter(|l|l.surface.as_ref().is_some_and(|s|s.definition.impostor>0.0))
-            .find_map(|l|super::prepared::stand_in_centre(&l.vertices));
+        let stand_in=super::prepared::model_stand_in(std::iter::once(&prepared.main).chain(&prepared.extra)
+            .filter_map(|l|Some((l.surface.as_ref()?.definition.impostor,l.vertices.as_slice()))));
         let (geometry,texture,detail,detail_scale,material)=upload(prepared.main);
         let extra_draws=prepared.extra.into_iter().map(&mut upload).collect();
         let anim_parts=prepared.anim_parts.into_iter().map(|part|LoadedAnimPart{def:part.def,collider:part.collider,
@@ -351,13 +355,15 @@ impl Renderer {
                 self.lm_model_charts.remove(id);
             }
         }
-        if placed_static && (chart_changed || layers_changed) {
+        if !placed_static { return; }
+        // Uncharted static geometry can still cast into other models' charts.
+        if chart_changed || layers_changed || chart.is_none() {
             self.models_rev = self.models_rev.wrapping_add(1);
         }
-        if placed_static && layers_changed {
+        if layers_changed || model.is_none() {
             // The old job can still *draw* its casters during the settle
             // debounce. Rejecting only its eventual delivery is too late.
-            self.gpu_baker.enter_realm();
+            self.gpu_baker.clear_atlas();
             self.clear_delivered_lightmap();
             self.lm_kick_key = None;
         }
@@ -390,7 +396,7 @@ impl Renderer {
     /// A cleared or unsupported draft restores its resident durable model
     /// without any synchronous network read or GLB/skin parse.
     pub fn restore_static_preview(&mut self, id: &str) {
-        if self.preview_new.remove(id) { self.static_models.retain(|(key, _)| key != id); self.static_model_changed(id, None); }
+        if self.preview_new.remove(id) { self.unload_model(id); }
         if let Some((original, ao_key)) = self.preview_originals.remove(id) {
             if let Some((_, model)) = self.static_models.iter_mut().find(|(key, _)| key == id) {
                 let previous_layers = std::mem::replace(model, original).ordinary_shadow_bounds;
@@ -560,9 +566,8 @@ impl Renderer {
         // finished lighting.
         let wants_pbr = !model.prelit
             && (model.pbr.is_shiny() || model.draw_layers.iter().any(|l| l.pbr.is_shiny()));
-        let stand_in = model.draw_layers.iter()
-            .filter(|l| l.pbr.surface.as_ref().is_some_and(|s| s.impostor > 0.0))
-            .find_map(|l| super::prepared::stand_in_centre(&l.vertices));
+        let stand_in = super::prepared::model_stand_in(model.draw_layers.iter()
+            .filter_map(|l| Some((l.pbr.surface.as_ref()?.impostor, l.vertices.as_slice()))));
         let extra_draws = if multi {
             let mut extra = Vec::with_capacity(model.draw_layers.len() - 1);
             for (i, layer) in model.draw_layers.iter().enumerate().skip(1) {
@@ -934,35 +939,34 @@ impl Renderer {
     /// Returns whether `id` was actually resident.
     pub fn unload_model(&mut self, id: &str) -> bool {
         self.preview_originals.remove(id);
-        let had = if let Some(at) = self.static_models.iter().position(|(k, _)| k == id) {
-            self.static_models.remove(at);
-            true
-        } else {
-            false
-        };
+        self.preview_new.remove(id);
+        let Some(at) = self.static_models.iter().position(|(k, _)| k == id) else { return false };
+        let previous_layers = self.static_models.remove(at).1.ordinary_shadow_bounds;
+        // Compact catalogue indices without rebuilding unrelated static casters.
+        let slots = &mut self.placed_models.static_by_model;
+        if at < slots.len() { slots.remove(at); }
+        for binding in &mut self.gpu_baker.caster_bindings.copies {
+            binding.model = binding.model.and_then(|index| {
+                if index == at { None } else { Some(index - usize::from(index > at)) }
+            });
+        }
+        for (base, chain) in &self.model_lod_chains {
+            if chain.iter().any(|(_, member)| member == id) {
+                if let Some((_, model)) = self.static_models.iter_mut().find(|(k, _)| k == base) {
+                    model.lods.clear();
+                }
+            }
+        }
         // Its doors go with it: a reload re-parses the GLB, and a clock aimed
         // at a state index of the OLD parse has no meaning against the new
         // one.
-        // Unloading forgets the old animation clocks even for slots the host could restore.
-        let slots: Vec<usize> = self.placed_models()
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.model == id)
-            .map(|(i, _)| i)
-            .collect();
-        self.model_anim_state.forget_model(id, &slots);
+        self.model_anim_state.forget_model(id, &self.world_attachments);
         self.model_pack.retain(|(k, _)| k != id);
         self.ao_textures.retain(|(k, _)| k != id);
         self.model_sdf_bytes.remove(id);
         self.model_sdf_tex.remove(id);
-        if had {
-            self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
-            self.lm_model_charts.remove(id);
-            self.placed_scene_signature = None;
-            self.models_rev = self.models_rev.wrapping_add(1);
-            self.rebuild_csm_static_casters();
-            self.prune_texture_cache();
-        }
-        had
+        self.static_model_changed(id, previous_layers);
+        self.prune_texture_cache();
+        true
     }
 }

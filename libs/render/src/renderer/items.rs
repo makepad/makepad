@@ -152,6 +152,9 @@ pub(super) struct ItemState {
     images: HashMap<TextureRef, (usize, usize, Arc<Vec<u8>>)>,
     /// Their mipped forms, by use.
     prepared: HashMap<(TextureRef, u8), Arc<PreparedTexture>>,
+    /// ORM maps with a separate occlusion map packed into red, mipped, by
+    /// (metallic-roughness map, occlusion map).
+    packed_orm: HashMap<(Option<TextureRef>, TextureRef), Arc<PreparedTexture>>,
 }
 
 /// What of a material the uploaded model carries (the base colour is the
@@ -166,8 +169,15 @@ fn material_key(m: &MaterialFrame) -> u64 {
             for v in [p.metallic, p.roughness, p.emissive.x, p.emissive.y, p.emissive.z, p.clearcoat, p.flake, p.rim, p.normal_scale, p.occlusion_strength] {
                 f(&mut h, v);
             }
+            let (a, s) = (p.attenuation_color, p.subsurface_color);
+            for v in [p.transmission, p.ior, p.thickness, a.x, a.y, a.z, p.attenuation_distance, p.subsurface, s.x, s.y, s.z, p.clearcoat_roughness] {
+                f(&mut h, v);
+            }
             for map in [p.base_map, p.normal_map, p.metal_rough_map, p.emissive_map, p.occlusion_map] {
                 map.hash(&mut h);
+            }
+            for v in [p.porosity, p.wear] {
+                v.map(f32::to_bits).hash(&mut h);
             }
         }
         MaterialKind::Unlit(u) => {
@@ -180,8 +190,12 @@ fn material_key(m: &MaterialFrame) -> u64 {
         }
     }
     (m.side == Side::Double).hash(&mut h);
+    std::mem::discriminant(&m.blend).hash(&mut h);
     match m.blend {
-        Blend::Mask { cutoff } => f(&mut h, cutoff),
+        Blend::Mask { cutoff } => {
+            f(&mut h, cutoff);
+            f(&mut h, base_color(m).w);
+        }
         // A blended material's alpha is the layer's (the lanes blend by it).
         Blend::Over | Blend::Add | Blend::Multiply | Blend::Screen => f(&mut h, base_color(m).w),
         Blend::Opaque => {}
@@ -239,6 +253,7 @@ impl Renderer {
     pub fn unregister_image(&mut self, r: TextureRef) {
         self.items.images.remove(&r);
         self.items.prepared.retain(|(k, _), _| *k != r);
+        self.items.packed_orm.retain(|(orm, occlusion), _| *orm != Some(r) && *occlusion != r);
     }
 
     pub fn has_image(&self, r: TextureRef) -> bool {
@@ -251,16 +266,37 @@ impl Renderer {
         if let Some(t) = self.items.prepared.get(&key) {
             return Some(t.clone());
         }
-        let (width, height, rgba) = self.items.images.get(&r)?;
-        let (width, height) = (*width, *height);
-        let mut image = ImageBuffer::default();
-        image.width = width;
-        image.height = height;
-        // 0xAARRGGBB words (the lanes sample them as BGRA), top row first
-        // at v = 0, as glTF's uv reads them.
-        image.data = rgba.chunks_exact(4).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
-        let t = Arc::new(PreparedTexture::prepare(image, semantic));
+        let t = Arc::new(PreparedTexture::prepare(self.item_pixels(r)?, semantic));
         self.items.prepared.insert(key, t.clone());
+        Some(t)
+    }
+
+    /// A registered image as 0xAARRGGBB words (the lanes sample them as
+    /// BGRA), top row first at v = 0, as glTF's uv reads them.
+    fn item_pixels(&self, r: TextureRef) -> Option<ImageBuffer> {
+        let (width, height, rgba) = self.items.images.get(&r)?;
+        let mut image = ImageBuffer::default();
+        image.width = *width;
+        image.height = *height;
+        image.data = rgba.chunks_exact(4).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+        Some(image)
+    }
+
+    /// A material's ORM map: `orm` (metallic-roughness) carrying `occlusion`
+    /// in red, glTF's packing, which the lanes sample for all three. A
+    /// separate occlusion map is packed in once per pair (texture_pack.rs
+    /// `pack_occlusion_into_orm`; green and blue white without a
+    /// metallic-roughness map); the same map for both is packed already.
+    fn item_orm(&mut self, orm: Option<TextureRef>, occlusion: Option<TextureRef>) -> Option<Arc<PreparedTexture>> {
+        let Some(occlusion) = occlusion.filter(|o| orm != Some(*o) && self.items.images.contains_key(o)) else {
+            return orm.and_then(|r| self.item_image(r, PixelSemantic::Data));
+        };
+        if let Some(t) = self.items.packed_orm.get(&(orm, occlusion)) {
+            return Some(t.clone());
+        }
+        let packed = crate::texture_pack::pack_occlusion_into_orm(orm.and_then(|r| self.item_pixels(r)).as_ref(), &self.item_pixels(occlusion)?);
+        let t = Arc::new(PreparedTexture::prepare(packed, PixelSemantic::Data));
+        self.items.packed_orm.insert((orm, occlusion), t.clone());
         Some(t)
     }
 
@@ -384,15 +420,27 @@ impl Renderer {
             pbr.roughness = p.roughness;
             surface.emissive = [p.emissive.x, p.emissive.y, p.emissive.z];
             surface.clearcoat = p.clearcoat;
+            pbr.transmission = p.transmission;
+            pbr.ior = p.ior;
+            pbr.thickness = p.thickness;
+            pbr.attenuation_color = p.attenuation_color;
+            pbr.attenuation_distance = p.attenuation_distance;
+            pbr.subsurface = p.subsurface;
+            pbr.subsurface_color = p.subsurface_color;
+            pbr.clearcoat_roughness = p.clearcoat_roughness;
+            pbr.weathering = crate::shaders::weathering::weather_material(p.porosity, p.wear);
             surface.flake = p.flake;
             surface.rim = p.rim;
             surface.normal_scale = if p.normal_map.is_some() { p.normal_scale } else { 0.0 };
-            surface.occlusion_strength = if p.occlusion_map.is_some() { p.occlusion_strength } else { 0.0 };
+            // The occlusion rides the ORM map's red channel (`item_orm`):
+            // without a resident occlusion map, red holds nothing to read.
+            surface.occlusion_strength = if p.occlusion_map.is_some_and(|r| self.items.images.contains_key(&r)) { p.occlusion_strength } else { 0.0 };
         }
         match material.blend {
             Blend::Mask { cutoff } => {
                 surface.alpha_mode = 1;
                 surface.alpha_cutoff = cutoff;
+                surface.base_alpha = base_color(material).w.clamp(0.0, 1.0);
             }
             // The lanes take a layer's opacity from its material, not the
             // instance tint.
@@ -445,22 +493,18 @@ impl Renderer {
             prepared.main.cutout = t.cutout();
             prepared.main.texture = t;
         }
-        if let Some(t) = orm.and_then(|r| self.item_image(r, PixelSemantic::Data)) {
+        if let Some(t) = self.item_orm(orm, occlusion) {
             prepared.main.orm = t;
             prepared.main.orm_on = true;
         }
         let normal = normal.and_then(|r| self.item_image(r, PixelSemantic::Normal));
         let emissive = emissive.and_then(|r| self.item_image(r, PixelSemantic::Color));
-        let occlusion = occlusion.and_then(|r| self.item_image(r, PixelSemantic::Data));
         if let Some(s) = prepared.main.surface.as_mut() {
             if let Some(t) = normal {
                 s.normal = (*t).clone();
             }
             if let Some(t) = emissive {
                 s.emissive = (*t).clone();
-            }
-            if let Some(t) = occlusion {
-                s.occlusion = (*t).clone();
             }
         }
         self.install_static_preview(cx, &id, prepared, false)?;

@@ -95,6 +95,10 @@ pub(crate) struct Features {
     pub cluster: bool,
     /// The lamps' shadow maps (`local_shadow_visibility`).
     pub local_shadows: bool,
+    /// The screen occlusion pack, independent of glass using the same slot.
+    pub ssao: bool,
+    /// Per-element paint and clipping from the host's lookup.
+    pub element_lookup: bool,
     /// Extra surface/specular outputs, installed only on opaque lit variants.
     pub reflections: bool,
 }
@@ -124,6 +128,11 @@ pub(super) struct LaneVariants {
     stock: HashMap<ModelLane, DrawShaderId>,
     no_receivers: HashMap<usize, VariantShader>,
     view_model_staged: bool,
+    /// Once the WebGL driver has a realtime cascade variant, use its
+    /// csm_p.x = 0 path when the cascades pause (night, no frame yet). Re-linking every lit
+    /// program together can stall the entire page. Shadows Off is a choice, not a pause:
+    /// it takes the cascade-free variant (see `web_csm_held`).
+    web_csm: bool,
     generation: u64,
 }
 
@@ -134,6 +143,15 @@ script_mod! {
     // the feature off.
     mod.draw.scene_variant = {
         clip: fn() {}
+        screen_ao_pack: fn(uv: vec2) -> vec4 { return vec4(1.0, 0.5, 0.5, 1.0) }
+        paint_texel: fn(i: u32) -> vec4 { return vec4(0.0) }
+        paint_header: fn() -> f32 { return -1.0 }
+        paint_metal: fn(hdr: f32, metal: f32) -> f32 { return metal }
+        paint_mix: fn(albedo: vec3) -> vec4 { return vec4(albedo, 0.0) }
+        glass_share: fn() -> float { return 0.0 }
+        glass_behind: fn(stage_p: vec4, geo_n: vec3, to_eye: vec3, n: vec3, screen_uv: vec2, ao_uv: vec2, albedo: vec3, rough: float, metal: float) -> vec3 {
+            return vec3(0.0)
+        }
         gi_ambient: fn(wp: vec3, normal: vec3, fallback: vec3) -> vec3 { return fallback }
         gi_ambient_at: fn(wp: vec3, n_geo: vec3, n: vec3, fallback: vec3) -> vec3 { return fallback }
         // Only the GI debug views read the screen cache's hit test.
@@ -197,8 +215,19 @@ impl Renderer {
     pub(super) fn lane_features(&self) -> Features {
         let (gi, gi_debug) = self.gi.shader_features();
         let settled = crate::gpu_lightmap::dynamic_shadow_tiers(self.gpu_baker.mode()).static_csm;
-        let csm = settled || self.gpu_baker.csm_binding().is_some_and(|(frame, _, _)| frame.on);
-        Features { clip: true, gi, gi_screen: false, gi_debug, csm, settled, csm_debug: csm && self.shadow_debug, cluster: self.clustered.active(self.clustered_enabled), local_shadows: self.clustered.shadows_active(self.clustered_enabled), reflections: self.ssr.active() }
+        let csm = settled || self.web_csm_held() || self.gpu_baker.csm_binding().is_some_and(|(frame, _, _)| frame.on);
+        Features {
+            clip: true, gi, gi_screen: false, gi_debug, csm, settled, csm_debug: csm && self.shadow_debug,
+            cluster: self.clustered.active(self.clustered_enabled), local_shadows: self.clustered.shadows_active(self.clustered_enabled),
+            ssao: self.ssao.is_some(), element_lookup: self.element_lookup.is_some(), reflections: self.ssr.active(),
+        }
+    }
+
+    /// Whether the latched cascade variant stands in for the cascade-free one: not while the
+    /// sun shadows are Off, where the program drops the cascade code (variants stay built, so
+    /// turning them back on finds the cascade variant again).
+    fn web_csm_held(&self) -> bool {
+        self.lane_variants.web_csm && self.gpu_baker.mode() != crate::gpu_lightmap::GpuLightmapMode::Off
     }
 
     /// A traced caster selects its Outside shader before the cascades, light grid
@@ -208,10 +237,11 @@ impl Renderer {
         let gi = self.gi.mode() == crate::GiMode::Fast && self.gi.config().strength > 0.0;
         Features {
             clip: true, gi, gi_screen: false, gi_debug: gi && self.gi.debug() != crate::GiDebug::Off,
-            // Keep realtime sampling available across Off and night. Both bind csm_p.x = 0.
-            csm: true, settled: crate::gpu_lightmap::dynamic_shadow_tiers(self.gpu_baker.mode()).static_csm,
+            // Keep realtime sampling available across night (csm_p.x = 0), but not with the
+            // sun shadows Off: those draw through the cascade-free variant.
+            csm: self.gpu_baker.mode() != crate::gpu_lightmap::GpuLightmapMode::Off, settled: crate::gpu_lightmap::dynamic_shadow_tiers(self.gpu_baker.mode()).static_csm,
             csm_debug: self.shadow_debug, cluster: self.clustered_enabled, local_shadows: self.clustered_enabled,
-            reflections: self.ssr.active(),
+            ssao: self.ssao.is_some(), element_lookup: self.element_lookup.is_some(), reflections: self.ssr.active(),
         }
     }
 
@@ -230,10 +260,10 @@ impl Renderer {
         let off = Features { csm: false, csm_debug: false, ..world };
         let on = Features { csm: true, csm_debug: self.shadow_debug, ..world };
         let tiers = crate::gpu_lightmap::dynamic_shadow_tiers(self.gpu_baker.mode());
-        if tiers.csm {
-            vec![on, off]
-        } else if tiers.static_csm {
+        if tiers.static_csm || self.web_csm_held() {
             vec![on]
+        } else if tiers.csm {
+            vec![on, off]
         } else {
             vec![off]
         }
@@ -255,7 +285,7 @@ impl Renderer {
             return Some(false);
         }
         if !self.lane_variants.view_model_staged && cx.gpu_info().mixed_output_passes {
-            let Some(stock) = cx.try_with_vm(|vm| DrawSceneViewModel::script_new_with_default(vm).draw_vars.draw_shader_id) else {
+            let Some(stock) = cx.try_with_vm(|vm| DrawSceneViewModel::script_new_with_default(vm).draw_vars.shader_id_in(vm)) else {
                 return Some(false);
             };
             let variant = stock.map_or(VariantShader::Unavailable, |id| self.no_receiver_variant(cx, id));
@@ -354,8 +384,26 @@ impl Renderer {
         &self, cx: &Cx, lane: ModelLane, full: Option<DrawShaderId>, held: Option<DrawShaderId>,
         ready: impl Fn(DrawShaderId) -> bool,
     ) -> Option<DrawShaderId> {
-        let fits = |id| held.is_none_or(|held| held == id || same_layout(cx, held, id));
-        let full = full.filter(|id| fits(*id)).or(held);
+        let full = full.filter(|&id| held.is_none_or(|old| old == id || same_layout(cx, old, id))).or(held);
+        self.ready_lane_shader(cx, lane, full, held, ready).or(full)
+    }
+
+    /// The decision to route a layer to its own pass must agree with the
+    /// draw. Keep the paint or wind while a new lighting variant compiles.
+    pub(super) fn material_lane_ready(&mut self, cx: &mut Cx, lane: ModelLane, held: Option<DrawShaderId>) -> bool {
+        if held.is_none() { return false; }
+        let (full, _) = self.lane_shaders(cx, lane, held);
+        self.ready_lane_shader(cx, lane, full, held, |id| {
+            super::stock_ibl::material_pipeline_ready(cx, id, self.items.recorded_pass, self.hdr_output)
+        }).is_some()
+    }
+
+    /// `full` already fits the held draw. Only fall back to a stock shader
+    /// that also fits, including across live edits.
+    fn ready_lane_shader(
+        &self, cx: &Cx, lane: ModelLane, full: Option<DrawShaderId>, held: Option<DrawShaderId>,
+        ready: impl Fn(DrawShaderId) -> bool,
+    ) -> Option<DrawShaderId> {
         if full.is_some_and(&ready) {
             return full;
         }
@@ -363,8 +411,7 @@ impl Renderer {
             return held;
         }
         let stock = self.lane_variants.stock.get(&lane).copied();
-        stock.filter(|id| Some(*id) != full && Some(*id) != held && fits(*id) && ready(*id))
-            .or(full)
+        stock.filter(|&id| Some(id) != full && Some(id) != held && held.is_none_or(|old| same_layout(cx, old, id)) && ready(id))
     }
 
     /// A level draw's shader (SceneDraws: slabs, blended slabs, terrain)
@@ -388,6 +435,7 @@ impl Renderer {
             if let Some(built) = cx.try_with_vm(|vm| build(vm, lane, features)) {
                 let shader = match built {
                     Some((stock, variant)) => {
+                        self.lane_variants.web_csm |= features.csm && !features.settled && cx.os_type().is_web();
                         self.lane_variants.stock.insert(lane, stock);
                         VariantShader::Built(variant)
                     }
@@ -431,8 +479,18 @@ pub(crate) fn scene_variant(vm: &mut ScriptVm, base: ScriptObject, features: Fea
     // The cascade debug view also samples visibility on unlit lanes.
     let sample_csm = features.csm && (lit || features.csm_debug);
     // (when to replace, the method, its replacement)
-    let replace: [(bool, LiveId, LiveId); 18] = [
+    let replace = [
         (!features.clip, id!(clip), id!(clip)),
+        // draw_models always routes glass through the clipped program.
+        (!features.clip, id!(glass_share), id!(glass_share)),
+        (!features.clip, id!(glass_behind), id!(glass_behind)),
+        (!features.ssao, id!(screen_ao_pack), id!(screen_ao_pack)),
+        // host_cut_at also reads paint_texel. Keep the vertex transform
+        // available to hosts that bind their own static draw.
+        (!features.element_lookup, id!(paint_texel), id!(paint_texel)),
+        (!features.element_lookup, id!(paint_header), id!(paint_header)),
+        (!features.element_lookup, id!(paint_metal), id!(paint_metal)),
+        (!features.element_lookup, id!(paint_mix), id!(paint_mix)),
         (!features.gi || !lit, id!(gi_ambient), id!(gi_ambient)),
         (!features.gi || !lit, id!(gi_ambient_at), id!(gi_ambient_at)),
         (!features.gi_debug, id!(gi_screen_hit), id!(gi_screen_hit)),
@@ -517,13 +575,13 @@ fn build_no_receiver(vm: &mut ScriptVm, base: ScriptObject) -> Option<DrawShader
         let value = vm.value(reflection, from);
         if !vm.set_value(obj, to, value).is_nil() { return None; }
     }
-    DrawVars::script_from_value(vm, obj.into()).draw_shader_id
+    DrawVars::script_from_value(vm, obj.into()).shader_id_in(vm)
 }
 
 /// A draw struct's shader: the type default's (`obj` None) or `obj`'s.
 fn shader_of<T: ScriptNew + ScriptApply>(vm: &mut ScriptVm, obj: Option<ScriptObject>, vars: fn(&mut T) -> &mut DrawVars) -> Option<DrawShaderId> {
     match obj {
-        None => vars(&mut T::script_new_with_default(vm)).draw_shader_id,
+        None => vars(&mut T::script_new_with_default(vm)).shader_id_in(vm),
         Some(obj) => {
             // As DrawSceneCustom::from_surface: construction applies the
             // stock defaults (and may compile the stock shader); clear it,
@@ -531,7 +589,7 @@ fn shader_of<T: ScriptNew + ScriptApply>(vm: &mut ScriptVm, obj: Option<ScriptOb
             let mut draw = T::script_new(vm);
             vars(&mut draw).draw_shader_id = None;
             draw.script_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
-            vars(&mut draw).draw_shader_id
+            vars(&mut draw).shader_id_in(vm)
         }
     }
 }
@@ -650,7 +708,7 @@ pub(crate) mod tests {
             }
             crate::volume_fog::script_mod(vm);
             crate::ssr::script_mod(vm);
-            DrawSceneViewModel::script_new_with_default(vm).draw_vars.draw_shader_id.unwrap()
+            DrawSceneViewModel::script_new_with_default(vm).draw_vars.shader_id_in(vm).unwrap()
         });
         let mut renderer = Renderer::default();
         renderer.set_hdr_output(true);
@@ -736,7 +794,7 @@ pub(crate) mod tests {
             for (clip, reflections) in [(false, false), (false, true), (true, true)] {
                 let features = Features {
                     clip, gi: true, gi_screen: false, gi_debug: true, csm: true, settled: false,
-                    csm_debug: true, cluster: true, local_shadows: true, reflections,
+                    csm_debug: true, cluster: true, local_shadows: true, ssao: true, element_lookup: true, reflections,
                 };
                 let label = format!("outside sphere {features:?}");
                 let obj = textured.scene_object(vm, features, false).expect("textured sphere variant");
@@ -748,7 +806,7 @@ pub(crate) mod tests {
                 assert!(same_layout(vm.cx(), base_id, id), "{features:?}: traced binding layout changed");
                 let textures = &vm.cx().draw_shaders[id.index].mapping.textures;
                 let names: Vec<_> = textures.iter().map(|t| t.id).collect();
-                for map in [live_id!(normal_map), live_id!(occlusion_map), live_id!(orm_map), live_id!(emissive_map)] {
+                for map in [live_id!(normal_map), live_id!(cookie_atlas), live_id!(orm_map), live_id!(emissive_map)] {
                     assert!(!names.contains(&map), "{features:?}: mesh texture {map} declared in traced layout");
                 }
                 assert!(names.len() <= makepad_draw::DRAW_CALL_TEXTURE_SLOTS);
@@ -801,6 +859,7 @@ pub(crate) mod tests {
         let mut renderer = Renderer::default();
         renderer.pbr_materials_enabled = false;
         let mut diffuse = cx.with_vm(|vm| DrawSceneSkinned::script_new_with_default(vm));
+        diffuse.draw_vars.ensure_compiled(&mut cx);
         let stock = diffuse.draw_vars.draw_shader_id.unwrap();
 
         // Separate footprints make a proxy observable in the chart, GI and contact inputs.
@@ -1562,6 +1621,7 @@ pub(crate) mod tests {
         makepad_render_graph::pass_stdlib(vm);
         crate::local_shadows::sampling::script_mod(vm);
         crate::clustered::script_mod(vm);
+        crate::cookies::script_mod(vm);
         crate::fast_gi::script_mod(vm);
         crate::shaders::script_mod(vm);
         crate::local_shadows::script_mod(vm);
@@ -1580,6 +1640,75 @@ pub(crate) mod tests {
         assert!(!renderer.splat_ready && !renderer.foliage_ready && renderer.impostor_shader.is_none());
         assert!(renderer.splat_draw.is_none() && renderer.foliage_draw.is_none());
         assert!(renderer.lane_variants.shaders.is_empty());
+    }
+
+    #[test]
+    fn web_reuses_the_realtime_shader_with_shadow_sampling_off() {
+        use crate::gpu_lightmap::GpuLightmapMode::{Off, OnChange};
+        let mut cx = shader_cx();
+        let mut renderer = Renderer::default();
+        renderer.gpu_baker.set_mode(Off);
+        let cold = renderer.lane_features();
+        assert!(!cold.csm && !cold.settled);
+        let lane = ModelLane::Splat;
+        let realtime = Features { csm: true, ..cold };
+        let held = renderer.variant(&mut cx, lane, realtime).unwrap();
+        assert_eq!(renderer.lane_features(), cold, "native keeps the dedicated off variant");
+        renderer.lane_variants.web_csm = true;
+        assert_eq!(renderer.lane_features(), cold, "shadows Off do not keep the cascade variant latched");
+        assert!(renderer.world_frame_features().iter().all(|f| !f.csm && !f.settled));
+        assert!(!renderer.traced_caster_features().csm);
+        renderer.gpu_baker.set_mode(crate::gpu_lightmap::GpuLightmapMode::Realtime);
+        assert_eq!(renderer.lane_features(), realtime, "Realtime pauses on the latched variant, not a relink");
+        assert_eq!(renderer.lane_shaders(&mut cx, lane, Some(held)).0, Some(held));
+        assert!(renderer.world_frame_features().iter().all(|f| f.csm && !f.settled));
+        assert!(renderer.traced_caster_features().csm);
+        let mut material = cx.with_vm(|vm| DrawScenePbr::script_new_with_default(vm));
+        let vars = &mut material.skinned.draw_vars;
+        vars.ensure_compiled(&mut cx);
+        let slot = cx.draw_shaders[vars.draw_shader_id.unwrap().index].mapping.textures.iter().position(|t| t.id == live_id!(csm_map)).unwrap();
+        let fallback = Texture::new(&mut cx);
+        vars.set_uniform(&cx, live_id!(csm_p), &[1.0, 0.001, 0.0, 0.0]);
+        Renderer::write_csm_uniforms(&mut cx, vars, &None, &fallback, slot, false);
+        let mut mode = [f32::NAN];
+        vars.get_uniform(&mut cx, live_id!(csm_p), &mut mode);
+        assert_eq!(mode[0], 0.0);
+        renderer.gpu_baker.set_mode(OnChange);
+        assert!(renderer.lane_features().settled);
+    }
+
+    #[test]
+    fn shadows_off_leave_the_lamps_unshadowed_and_the_lit_lanes_without_their_shadow_code() {
+        use crate::gpu_lightmap::GpuLightmapMode::{Off, Realtime};
+        let mut renderer = Renderer::default();
+        let lamp = crate::lightmap::LmLight { shadows: true, ..Default::default() };
+        renderer.frame_lights = vec![lamp.clone(), crate::lightmap::LmLight { shadows: false, ..lamp }];
+        renderer.gpu_baker.set_mode(Realtime);
+        renderer.omit_lamp_shadows_when_off();
+        assert_eq!(renderer.frame_lights.iter().map(|l| l.shadows).collect::<Vec<_>>(), [true, false], "a sun that shadows leaves the lamps' shadows to their own switch");
+        renderer.gpu_baker.set_mode(Off);
+        renderer.omit_lamp_shadows_when_off();
+        assert!(renderer.frame_lights.iter().all(|l| !l.shadows));
+    }
+
+    #[test]
+    fn paint_stays_visible_while_the_shadow_variant_changes() {
+        let mut cx = shader_cx();
+        let mut renderer = Renderer::default();
+        let lane = ModelLane::Splat;
+        let now = renderer.lane_features();
+        let held = renderer.variant(&mut cx, lane, Features { csm: !now.csm, ..now }).unwrap();
+        let full = renderer.lane_shaders(&mut cx, lane, Some(held)).0.unwrap();
+        assert_ne!(held, full);
+        let made = super::super::stock_ibl::tests::Made::none();
+        assert!(!renderer.material_lane_ready(&mut cx, lane, Some(held)));
+        made.pipeline(held);
+        assert!(renderer.material_lane_ready(&mut cx, lane, Some(held)));
+        let selected = || renderer.select_lane_shader(&cx, lane, Some(full), Some(held),
+            |id| super::super::stock_ibl::material_pipeline_ready(&cx, id, None, false));
+        assert_eq!(selected(), Some(held));
+        made.pipeline(full);
+        assert_eq!(selected(), Some(full));
     }
 
     /// A live edit of a lane's shader (its default registered again with
@@ -1603,6 +1732,8 @@ pub(crate) mod tests {
             let (pbr, sky) = (script_eval!(vm, { mod.draw.DrawScenePbr{} }), script_eval!(vm, { mod.draw.DrawSceneSky{} }));
             (DrawScenePbr::script_from_value(vm, pbr), DrawSceneSky::script_from_value(vm, sky))
         });
+        tree_pbr.skinned.draw_vars.ensure_compiled(&mut cx);
+        tree_sky.cube.draw_vars.ensure_compiled(&mut cx);
         let walk = |cx: &mut Cx, pbr: &mut DrawScenePbr, sky: &mut DrawSceneSky| cx.with_vm(|vm| {
             let (pbr_value, sky_value) = (script_eval!(vm, { mod.draw.DrawScenePbr{} }), script_eval!(vm, { mod.draw.DrawSceneSky{} }));
             pbr.script_apply(vm, &Apply::Reload, &mut Scope::empty(), pbr_value);
@@ -1871,6 +2002,24 @@ pub(crate) mod tests {
         }
         cx.with_vm(|vm| {
             let mut checked = std::collections::HashSet::new();
+            // WebGL2 charges a unit per (slot, sampler) read by this stage.
+            // Take the union across the stock program and each replacement
+            // body. Even combining all their reads must fit in 16 units.
+            let mut by_lane = HashMap::new();
+            let mut check_units = |vm: &ScriptVm, lane, compiled: &makepad_draw::makepad_platform::makepad_script::shader_compile::CompiledShader, label: &str| {
+                let desc = makepad_draw::makepad_platform::makepad_script::shader_reflection::DrawShaderDesc::from_output(vm.heap(), compiled);
+                let slots = by_lane.entry(lane).or_insert_with(HashMap::new);
+                let mut units = Vec::new();
+                for b in desc.glsl_texture_bindings().iter().filter(|b| b.stages() & 2 != 0) {
+                    let sampler = desc.samplers()[b.sampler_index() as usize];
+                    if let Some(previous) = slots.insert(b.texture_slot(), sampler) {
+                        assert_eq!(previous, sampler, "{label}: extra sampler for {}", b.uniform_name());
+                    }
+                    units.push(b.uniform_name().to_owned());
+                }
+                assert!(units.len() <= 16 && slots.len() <= 16, "{label}: WebGL2 fragment units {units:?}, union {slots:?}");
+                units
+            };
             let lit_world = Features { gi: true, gi_screen: true, csm: true, settled: true, cluster: true, local_shadows: true, reflections: true, ..Default::default() };
             // `build` checks the layout against the stock shader itself; the
             // GLSL program must define every function it calls (a stub
@@ -1887,7 +2036,7 @@ pub(crate) mod tests {
                 Features { clip: true, ..lit_world },
                 Features { settled: false, ..lit_world },
                 Features { gi_screen: false, ..lit_world },
-                Features { gi: true, gi_screen: true, gi_debug: true, csm: true, settled: false, csm_debug: true, cluster: true, local_shadows: true, clip: false, reflections: false },
+                Features { gi: true, gi_screen: true, gi_debug: true, csm: true, settled: false, csm_debug: true, cluster: true, local_shadows: true, clip: false, reflections: false, ssao: true, element_lookup: true },
             ] {
                 for (lane, _) in STAGED_LANES {
                     if features.reflections && !matches!(lane, ModelLane::Pbr | ModelLane::Splat) { continue }
@@ -1897,7 +2046,8 @@ pub(crate) mod tests {
                     let base = vm.heap().type_default_for_id(lane.type_id()).unwrap();
                     if checked.insert(stock_id.index) {
                         crate::shaders::check_scene_backends(vm, base, name);
-                        crate::shaders::compile_scene_webgl2(vm, base, name);
+                        let stock = crate::shaders::compile_scene_webgl2(vm, base, name);
+                        check_units(vm, lane, &stock, name);
                     }
                     for lit in [true, false] {
                         let Some(obj) = variant_object(vm, base, features, lit) else { continue };
@@ -1908,6 +2058,11 @@ pub(crate) mod tests {
                         }
                         let compiled = crate::shaders::compile_scene_webgl2(vm, obj, &label);
                         let view = compiled.view();
+                        let units = check_units(vm, lane, &compiled, &label);
+                        if lane == ModelLane::Pbr && lit {
+                            assert_eq!(units.iter().any(|u| u == "tex_elem_map"), features.element_lookup, "{label}: paint");
+                            assert_eq!(units.iter().any(|u| u == "tex_ssao_map"), features.ssao || features.clip, "{label}: screen AO or glass");
+                        }
                         let source = [view.glsl_vertex, view.glsl_fragment].concat();
                         // GLSL names the installed body after the hook. Only the hoisted body fetches GI here.
                         let hoisted = source.split_once("vec4 io_gi_receive_early(")

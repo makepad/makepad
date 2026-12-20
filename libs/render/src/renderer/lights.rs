@@ -409,6 +409,20 @@ impl Renderer {
         self.host_lights.extend(lights);
     }
 
+    /// The scene's weather: every lit lane wears its wetness, puddles,
+    /// run-off, rising damp and wear (shaders/weathering.rs); the default
+    /// is dry, which costs the lanes one uniform test.
+    pub fn set_weather(&mut self, weather: &makepad_scene::WeatherState) {
+        self.clustered.weather = crate::shaders::weathering::weather_uniforms(weather);
+    }
+
+    /// The light cookies (cookies.rs): patterns in the atlas, the sun's
+    /// cookie and the spot lamps' gobos, bound on every lit lane and the
+    /// volumetric fog.
+    pub fn cookies(&mut self) -> &mut crate::cookies::Cookies {
+        &mut self.clustered.cookies
+    }
+
     /// Rebuild this frame's dynamic light list: harvested lamps first (they
     /// are the `frame_baked_count` prefix — already in the baked atlas, so
     /// only dynamic geometry may add them analytically), then transients.
@@ -482,9 +496,13 @@ impl Renderer {
     ) {
         if self.atlas_borrowed || !self.world_atlas_required() { return; }
         self.gpu_baker.caster_ready_kick = false;
+        // A settled bake gathers its bounce from the bound settled field.
+        let field = if self.lighting.settled() { self.gi.settled.bounce_field(sun.sky, sun.ground) } else { None };
+        self.gpu_baker.set_bounce_field(field);
         if let Some(job) = self.lightmap_bake_job(world, sun, trigger) {
             self.gpu_baker.schedule(job);
         } else {
+            self.gpu_baker.clear_atlas();
             self.clear_delivered_lightmap();
         }
     }
@@ -623,36 +641,9 @@ impl Renderer {
                 let n = ((span * crate::lightmap::LM_PLANAR_TEXELS_PER_UNIT) as usize + 2)
                     .clamp(2, 1025);
                 let cell = span / (n - 1) as f32;
-                let mut heights = vec![0.0f32; n * n];
-                for gz in 0..n {
-                    for gx in 0..n {
-                        let x = lo_x + gx as f32 * cell;
-                        let z = lo_z + gz as f32 * cell;
-                        let mut h = world
-                            .terrain
-                            .as_ref()
-                            .and_then(|t| t.height_at(x, z))
-                            .unwrap_or(0.0);
-                        for (bmin, bmax) in &self.receiver_boxes {
-                            if x >= bmin.x - cell
-                                && x <= bmax.x + cell
-                                && z >= bmin.z - cell
-                                && z <= bmax.z + cell
-                                // GROUNDED boxes only: a road slab or crate
-                                // resting on the terrain IS the ground there
-                                // and should receive shadows at its top. A
-                                // FLOATING platform is not — hoisting the
-                                // field to its top swallowed the shadow it
-                                // casts on the grass below, leaving hollow
-                                // rim shadows around a lit footprint.
-                                && bmin.y - h <= 0.75
-                            {
-                                h = h.max(bmax.y);
-                            }
-                        }
-                        heights[gz * n + gx] = h;
-                    }
-                }
+                let heights = ground_heights(
+                    world.terrain.as_deref(), &self.receiver_boxes, lo_x, lo_z, cell, n,
+                );
                 terrain_world = Some(Vec4f { x: lo_x, y: lo_z, z: span, w: span });
                 planars.push(crate::lightmap::LmPlanar {
                     x0: lo_x,
@@ -684,9 +675,8 @@ impl Renderer {
             sun_dir: sun.dir,
             sun_color: sun.color,
             sun_sky: sun.sky,
-            // Bounce is the slow luxury tier; off unless asked for until the
-            // disk cache lands.
-            bounce: std::env::var("LM_BOUNCE").is_ok(),
+            // A settled world's atlas holds sky + bounce and their gradients.
+            bounce: self.lighting.settled(),
         };
         // The snapshot becomes render passes on the next frame
         // (gpu_lightmap.rs); delivery is a texture handle swap, no upload.
@@ -701,6 +691,76 @@ impl Renderer {
             terrain_world,
             trigger,
         })
+    }
+}
+
+/// Sample the terrain once, then stamp each grounded box over its own
+/// footprint. Preserve box order so a stack can rest on an earlier slab.
+fn ground_heights(
+    terrain: Option<&Terrain>, receivers: &[Bounds], lo_x: f32, lo_z: f32, cell: f32, n: usize,
+) -> Vec<f32> {
+    let offsets: Vec<_> = (0..n).map(|i| i as f32 * cell).collect();
+    let mut heights = vec![0.0; n * n];
+    if let Some(t) = terrain {
+        for (&dz, row) in offsets.iter().zip(heights.chunks_exact_mut(n)) {
+            let Some(samples) = t.row(lo_z + dz) else { continue };
+            for (&dx, height) in offsets.iter().zip(row) {
+                *height = samples.height_at(lo_x + dx).unwrap_or(0.0);
+            }
+        }
+    }
+    // Search in the same world coordinates the terrain sampler uses. An
+    // inverse transform can round an inclusive boundary past its texel.
+    let footprint = |lo: f32, min: f32, max: f32| {
+        let start = offsets.partition_point(|&d| lo + d < min - cell);
+        let end = offsets.partition_point(|&d| lo + d <= max + cell);
+        start..end
+    };
+    for &(min, max) in receivers {
+        let x = footprint(lo_x, min.x, max.x);
+        if x.is_empty() { continue; }
+        for z in footprint(lo_z, min.z, max.z) {
+            for h in &mut heights[z * n + x.start..z * n + x.end] {
+                // Floating platforms cast shadows on the ground below.
+                if min.y - *h <= 0.75 {
+                    *h = h.max(max.y);
+                }
+            }
+        }
+    }
+    heights
+}
+
+#[test]
+fn receiver_footprints_match_ground_sampling_at_edges_and_on_stacks() {
+    let terrain = Terrain {
+        cells: 3, cell_size: 1.0, origin: -1.0, revision: 1, colors: Vec::new(),
+        heights: vec![0.0, 0.1, 0.4, 0.3, 0.0, 0.0, -0.5, 0.0, 0.0],
+    };
+    let boxes = [
+        (vec3f(-0.75, 0.0, -0.25), vec3f(0.5, 0.6, 0.5)),
+        (vec3f(-0.25, 1.1, -0.25), vec3f(0.4, 2.0, 0.5)),
+        (vec3f(-1.0, 3.0, -1.0), vec3f(1.0, 4.0, 1.0)),
+        (vec3f(-2.0, 0.0, -1.5), vec3f(-1.0, 0.5, -0.9)),
+        (vec3f(5.0, 0.0, -2.0), vec3f(6.0, 0.25, 1.0)),
+    ];
+    for base in [None, Some(&terrain)] {
+        for cell in [0.25, 0.13] {
+            let n = 19;
+            let heights = ground_heights(base, &boxes, -1.25, -1.0, cell, n);
+            for (i, &got) in heights.iter().enumerate() {
+                let x = -1.25 + (i % n) as f32 * cell;
+                let z = -1.0 + (i / n) as f32 * cell;
+                let mut h = base.and_then(|t| t.height_at(x, z)).unwrap_or(0.0);
+                for (min, max) in boxes {
+                    if x >= min.x - cell && x <= max.x + cell && z >= min.z - cell
+                        && z <= max.z + cell && min.y - h <= 0.75 {
+                        h = h.max(max.y);
+                    }
+                }
+                assert_eq!(got.to_bits(), h.to_bits(), "at ({x}, {z})");
+            }
+        }
     }
 }
 

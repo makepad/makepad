@@ -313,6 +313,7 @@ impl TrampleField {
         g.pass.clear_color_textures(cx2.cx);
         g.pass.set_color_texture(cx2.cx, &g.targets[self.cur], DrawPassClearColor::ClearWith(vec4(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0)));
         // The field starts at rest once the feedback can draw into its target.
+        g.feedback.draw_vars.ensure_compiled(cx2.cx);
         let ready = g.feedback.draw_vars.draw_shader_id.is_some_and(|id| cx2.draw_shader_ready_here(id));
         g.list.begin_always(&mut cx2);
         cx2.begin_root_turtle(size, Layout::flow_overlay());

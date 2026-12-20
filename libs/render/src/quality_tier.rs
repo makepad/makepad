@@ -9,12 +9,13 @@
 //! the tier when the frame time runs over; the tier is where it starts.
 //!
 //! Auto picks the tier once from the GPU the backend reports
-//! ([`GraphicsTier::for_gpu`]); the host shows the choice as a direct
-//! control and the user's pick overrides it.
+//! ([`GraphicsTier::for_gpu`], in a browser [`GraphicsTier::web_profile`]);
+//! the host shows the choice as a direct control and the user's pick
+//! overrides it.
 
-use crate::cortao::CortaoTier;
+use crate::cortao::{CortaoResolution, CortaoTier};
 use crate::GiReceivers;
-use makepad_draw::Cx;
+use makepad_draw::{Cx, GpuBackend, GpuDeviceKind, GpuInfo, OsType};
 
 /// One of the quality tiers, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,6 +25,31 @@ pub enum GraphicsTier {
     High,
     Ultra,
 }
+
+/// The largest device-pixel ratio WebGL2 should render at: beyond it the
+/// pixel count grows faster than the picture improves.
+pub const WEB_MAX_DPR: f32 = 1.5;
+
+/// Below this texture side a web device cannot hold the Medium tier's targets.
+const WEB_MIN_TEXTURE_SIZE: usize = 4096;
+
+/// The sun cascade edges of the native Low and Medium tiers. On WebGL2 a budget whose
+/// cascades are no wider than Low's counts as the cheapest (its anisotropy stays at 4x), and
+/// one no wider than Medium's as the middle.
+const LOW_CSM_RESOLUTION: usize = 768;
+const MEDIUM_CSM_RESOLUTION: usize = 1024;
+
+/// The sharpest sun cascade WebGL2 renders (a 1536-texel target of four), and the
+/// cheapest budgets' cascade there (a 1024-texel target).
+const WEB_MAX_CSM_RESOLUTION: usize = 768;
+const WEB_LOW_CSM_RESOLUTION: usize = 512;
+
+/// The lights WebGL2's Low tier lists per cluster; Medium takes twice, High and up four times.
+const WEB_LOW_CLUSTER_LIGHTS: usize = 4;
+
+/// The deepest bloom pyramid WebGL2 records (five passes): the wider levels' glow is not
+/// worth two full passes each on its fill rate.
+const WEB_BLOOM_LEVELS: usize = 3;
 
 /// What a tier lets a scene spend.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,11 +65,25 @@ pub struct TierBudget {
     pub csm_range: f32,
     /// Screen-space ambient occlusion.
     pub ao: Option<CortaoTier>,
+    /// The occlusion chain's internal size (a host's own setting wins).
+    pub ao_resolution: CortaoResolution,
+    /// Sun contact shadows marched in the occlusion pass, and their steps per pixel.
+    pub contact_shadows: bool,
+    pub contact_taps: u32,
+    /// Near-field one-bounce light gathered in the occlusion pass (`ssao_map`'s companion).
+    pub ssgi: bool,
+    /// Reflections that widen with roughness over the scene's radiance pyramid.
+    pub ssr_rough_cone: bool,
+    /// The fog march takes the clustered and flash lights, not only volumetric ones.
+    pub volumetric_clustered: bool,
+    /// Drifting density noise in the fog march.
+    pub volumetric_wisps: bool,
     /// GI receivers for this tier's scenes: every tier reads the screen cache, whose grabs match
     /// the exact gather's within launch-to-launch noise at about 2 ms less scene time on an
     /// M-series Metal GPU. A host that records no fill (`run_gi_screen`) keeps the gather.
     pub gi_receivers: GiReceivers,
-    /// Receiver gloss at which screen-space reflection strength starts rising from zero.
+    /// Receiver gloss at which screen-space reflection strength starts rising from zero;
+    /// under [`PLAIN_REFLECTION_GLOSS_FLOOR`] only with cone reflections.
     pub reflection_gloss_floor: f32,
     /// The largest render scale the host's automatic scale may use.
     pub render_scale: f32,
@@ -55,11 +95,26 @@ pub struct TierBudget {
     /// `Cx::set_max_sampler_anisotropy`). Only the ground's splat lane samples
     /// anisotropically today; at play distance 8x looks the same as 16x.
     pub max_anisotropy: u32,
-    /// The most steps a pixel's relief march takes.
+    /// The most steps a pixel's relief march takes; 0 skips relief, and at 4 or fewer its
+    /// self shadow is left out.
     pub relief_steps: f32,
-    /// The steps of the height fog's half-resolution march. The march is jittered per frame
-    /// and its resolve keeps most of its history, so fewer steps still integrate over about ten frames.
+    /// Contact-hardening sun shadows when the lighting asks for them; off keeps the fixed disk
+    /// filter (its 24 taps are too expensive for the WebGL2 profile).
+    pub pcss_shadows: bool,
+    /// The most lights one cluster of the clustered forward grid lists, whatever a host's
+    /// `ClusterConfig` asks (`ClusteredLights::set_tier_lights_per_cluster`): every pixel walks
+    /// its cluster's list. A cluster over it keeps its strongest lights.
+    pub lights_per_cluster: usize,
+    /// The most levels of the bloom pyramid (`BloomPass::max_levels`): two passes each.
+    pub bloom_levels: usize,
+    /// The steps of the height fog's march across its whole distance; a march a nearer surface
+    /// ends takes fewer. The march is jittered per frame and its resolve keeps most of its
+    /// history, so fewer steps still integrate over about ten frames.
     pub fog_steps: f32,
+    /// The most pixels the height fog's march and resolve render: their target is the view
+    /// scaled evenly down to fit, never above half its side, so a dense display costs no more
+    /// than a plain one. The apply's depth-aware upsample keeps silhouettes sharp.
+    pub fog_march_pixels: f32,
     /// GPU time per frame GI's probe updates aim at, ms (`GiConfig::gpu_budget_ms`). Half the
     /// default bought 0.73 ms of p95 in a busy lit scene on an M-series GPU; the bounce light
     /// then settles in about twice the frames.
@@ -67,6 +122,53 @@ pub struct TierBudget {
     /// The trampled-grass field around the focus (crate::trample): its side
     /// in metres and texels; None: the blades are never pressed.
     pub trample: Option<crate::trample::TrampleBudget>,
+    /// Temporal anti-aliasing where the view asks for anti-aliasing
+    /// (`TaaMode::Auto`); FXAA alone without it.
+    pub temporal_aa: bool,
+    /// A planar mirror for the view's dominant calm water or wet floor
+    /// (planar_mirror.rs): the scene drawn again from below the plane, at
+    /// `planar_mirror_scale` of the view's pixels a side. Desktop High and
+    /// Ultra only; below them, and on WebGL2, the cone reflections and
+    /// the environment stand in.
+    pub planar_mirror: bool,
+    pub planar_mirror_scale: f32,
+}
+
+/// The roughest receivers mirror-sharp reflections reach: rougher ones need the
+/// cone's widening (`ssr_rough_cone`), or they read as chrome.
+pub const PLAIN_REFLECTION_GLOSS_FLOOR: f32 = 0.35;
+
+impl TierBudget {
+    /// The WebGL2 budget: shadow cascades up to 768 texels with up to 8x
+    /// anisotropy (the cheapest budgets, cascades no wider than Low's, at 512 texels and up
+    /// to 4x), a bloom pyramid of at most three levels, no
+    /// screen-space occlusion (so no contact shadows or near-field bounce either), no cone
+    /// reflections, planar mirror, contact-hardening shadows or clustered fog, relief of no more than 0, 4 or 8 steps
+    /// (Low, Medium, High and up), and no render scale above 1. A capable desktop GPU picked
+    /// High keeps the sharper shadows; the host also caps its device-pixel ratio at
+    /// [`WEB_MAX_DPR`].
+    pub fn clamp_for_web(mut self) -> TierBudget {
+        let cheapest = self.csm_resolution <= LOW_CSM_RESOLUTION;
+        let middle = self.csm_resolution <= MEDIUM_CSM_RESOLUTION;
+        // Low skips relief, Medium takes 4 steps, the rest 8.
+        self.relief_steps = self.relief_steps.min(if cheapest { 0.0 } else if middle { 4.0 } else { 8.0 });
+        self.pcss_shadows = false;
+        self.bloom_levels = self.bloom_levels.min(WEB_BLOOM_LEVELS);
+        self.lights_per_cluster = self.lights_per_cluster.min(if cheapest { WEB_LOW_CLUSTER_LIGHTS } else if middle { 2 * WEB_LOW_CLUSTER_LIGHTS } else { 4 * WEB_LOW_CLUSTER_LIGHTS });
+        self.csm_resolution = self.csm_resolution.min(if cheapest { WEB_LOW_CSM_RESOLUTION } else { WEB_MAX_CSM_RESOLUTION });
+        self.max_anisotropy = self.max_anisotropy.min(if cheapest { 4 } else { 8 });
+        self.ao = None;
+        self.contact_shadows = false;
+        self.ssgi = false;
+        self.ssr_rough_cone = false;
+        self.reflection_gloss_floor = self.reflection_gloss_floor.max(PLAIN_REFLECTION_GLOSS_FLOOR);
+        self.volumetric_clustered = false;
+        self.volumetric_wisps = false;
+        self.render_scale = self.render_scale.min(1.0);
+        self.planar_mirror = false;
+        self.planar_mirror_scale = 0.0;
+        self
+    }
 }
 
 impl GraphicsTier {
@@ -87,12 +189,93 @@ impl GraphicsTier {
         cx.set_max_sampler_anisotropy(self.budget().max_anisotropy as u8)
     }
 
+    pub fn auto(cx: &Cx) -> GraphicsTier {
+        let is_phone = matches!(cx.os_type(), OsType::Web(params) if params.is_phone);
+        Self::auto_profile(cx.gpu_backend(), cx.gpu_info(), is_phone, cx.cpu_cores()).0
+    }
+
+    /// The initial tier and render scale, before the frame-time governor takes over.
+    pub fn auto_profile(backend: GpuBackend, info: &GpuInfo, is_phone: bool, cpu_cores: usize) -> (GraphicsTier, f32) {
+        match backend {
+            GpuBackend::WebGl | GpuBackend::WebGpu => Self::web_profile(info, is_phone, cpu_cores, backend),
+            _ => (Self::for_gpu(&info.vendor, &info.renderer, info.discrete), 1.0),
+        }
+    }
+
+    /// A browser's starting tier and render scale (0.5..=1).
+    /// WebGPU starts desktop GPUs and masked desktops with at least four
+    /// cores at High, full scale. WebGL2 uses the more conservative defaults below.
+    /// - no blendable half-float targets, textures under 4096 texels or a software
+    ///   rasteriser: Low at 0.5;
+    /// - a phone, or a mobile or weak integrated GPU (Adreno, Mali, PowerVR, VideoCore,
+    ///   Intel HD/UHD/Iris, Apple A-series): Low at 0.67;
+    /// - a masked or ambiguous GPU name (privacy masking, Safari's bare "Apple GPU" on
+    ///   anything from a phone to a workstation): Medium at 0.85, 0.9 with eight cores or more,
+    ///   for the host's frame-time governor to adjust;
+    /// - an Apple M-series part or an AMD APU: Medium at 0.85; its Pro, Max or Ultra: High at 1;
+    /// - a discrete desktop card (NVIDIA, Radeon RX/Pro, Intel Arc): High at 1.
+    pub fn web_profile(info: &GpuInfo, is_phone: bool, cpu_cores: usize, backend: GpuBackend) -> (GraphicsTier, f32) {
+        let webgpu = backend == GpuBackend::WebGpu;
+        if !info.float16_blend_targets || info.max_texture_size < WEB_MIN_TEXTURE_SIZE || is_software_renderer(&info.vendor, &info.renderer)
+            || webgpu && (info.device_kind == GpuDeviceKind::Software || info.renderer.to_ascii_lowercase().contains("lavapipe")) {
+            return (GraphicsTier::Low, 0.5);
+        }
+        let name = format!("{} {}", info.vendor, info.renderer).to_ascii_lowercase();
+        let has = |keys: &[&str]| keys.iter().any(|k| name.contains(k));
+        let intel_arc = has(&["intel"]) && has(&["arc"]);
+        let weak = has(&["adreno", "mali", "powervr", "videocore", "uhd graphics", "hd graphics", "iris"]) && !intel_arc;
+        // A privacy-masked WebGPU adapter may expose only the vendor or architecture.
+        let mobile = webgpu && (has(&["qualcomm", "imagination", "apple-a"]) || info.vendor.eq_ignore_ascii_case("arm")
+            || has(&["intel"]) && !intel_arc && name.split_whitespace().any(|word| matches!(word, "uhd" | "hd")));
+        if is_phone || weak || mobile || apple_series(&name, 'a') {
+            return (GraphicsTier::Low, 0.67);
+        }
+        if webgpu && (apple_series(&name, 'm') || intel_arc || has(&["nvidia", "geforce", "radeon rx", "radeon pro"])
+            || info.discrete == Some(true) || cpu_cores >= 4) {
+            return (GraphicsTier::High, 1.0);
+        }
+        if !info.unmasked_gpu {
+            return (GraphicsTier::Medium, if cpu_cores >= 8 { 0.9 } else { 0.85 });
+        }
+        if apple_series(&name, 'm') {
+            return if has(&["pro", "max", "ultra"]) { (GraphicsTier::High, 1.0) } else { (GraphicsTier::Medium, 0.85) };
+        }
+        if intel_arc || has(&["nvidia", "geforce", "rtx", "gtx", "quadro", "radeon rx", "radeon pro"]) {
+            return (GraphicsTier::High, 1.0);
+        }
+        (GraphicsTier::Medium, 0.85)
+    }
+
+    /// A browser hides the real GPU, so Auto cannot rank it: Low for a device that lacks float
+    /// colour targets or 4096-texel textures, or that rasterises in software; Medium otherwise
+    /// (its [`Self::budget`] is clamped for the web there).
+    pub fn web_default(float_color_targets: bool, max_texture_size: usize, vendor: &str, renderer: &str) -> GraphicsTier {
+        if !float_color_targets || max_texture_size < WEB_MIN_TEXTURE_SIZE || is_software_renderer(vendor, renderer) {
+            GraphicsTier::Low
+        } else {
+            GraphicsTier::Medium
+        }
+    }
+
+    /// WebGPU uses the same scene budgets as native renderers.
     pub fn budget(self) -> TierBudget {
+        match GpuBackend::active_web() {
+            Some(backend) => self.budget_for_backend(backend),
+            None => self.native_budget(),
+        }
+    }
+
+    pub fn budget_for_backend(self, backend: GpuBackend) -> TierBudget {
+        let budget = self.native_budget();
+        if backend.is_webgl2() { budget.clamp_for_web() } else { budget }
+    }
+
+    fn native_budget(self) -> TierBudget {
         match self {
-            GraphicsTier::Low => TierBudget { impostor_scale: 0.8, grass_pixels: 6.0, csm_resolution: 1024, csm_range: 40.0, ao: None, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 0.75, terrain_blend_reach: 150.0, max_anisotropy: 8, relief_steps: 8.0, fog_steps: 12.0, gi_budget_ms: 1.0, trample: None },
-            GraphicsTier::Medium => TierBudget { impostor_scale: 1.25, grass_pixels: 4.0, csm_resolution: 1536, csm_range: 60.0, ao: None, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 1.0, terrain_blend_reach: 450.0, max_anisotropy: 8, relief_steps: 12.0, fog_steps: 12.0, gi_budget_ms: 1.0, trample: Some(crate::trample::TrampleBudget { extent: 64.0, texels: 512 }) },
-            GraphicsTier::High => TierBudget { impostor_scale: 1.6, grass_pixels: 2.5, csm_resolution: 2048, csm_range: 80.0, ao: Some(CortaoTier::High), gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.35, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, fog_steps: 24.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }) },
-            GraphicsTier::Ultra => TierBudget { impostor_scale: 2.4, grass_pixels: 1.6, csm_resolution: 4096, csm_range: 120.0, ao: Some(CortaoTier::Ultra), gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.35, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, fog_steps: 24.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }) },
+            GraphicsTier::Low => TierBudget { impostor_scale: 0.8, grass_pixels: 6.0, csm_resolution: LOW_CSM_RESOLUTION, csm_range: 40.0, ao: None, ao_resolution: CortaoResolution::Auto, contact_shadows: false, contact_taps: 0, ssgi: false, ssr_rough_cone: false, volumetric_clustered: false, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 0.75, terrain_blend_reach: 150.0, max_anisotropy: 8, relief_steps: 0.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 12.0, fog_march_pixels: 160_000.0, gi_budget_ms: 1.0, trample: None, temporal_aa: false, planar_mirror: false, planar_mirror_scale: 0.0 },
+            GraphicsTier::Medium => TierBudget { impostor_scale: 1.25, grass_pixels: 4.0, csm_resolution: MEDIUM_CSM_RESOLUTION, csm_range: 60.0, ao: Some(CortaoTier::Medium), ao_resolution: CortaoResolution::Half, contact_shadows: true, contact_taps: 6, ssgi: false, ssr_rough_cone: false, volumetric_clustered: false, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.6, render_scale: 1.0, terrain_blend_reach: 450.0, max_anisotropy: 8, relief_steps: 12.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 12.0, fog_march_pixels: 240_000.0, gi_budget_ms: 1.0, trample: Some(crate::trample::TrampleBudget { extent: 64.0, texels: 512 }), temporal_aa: true, planar_mirror: false, planar_mirror_scale: 0.0 },
+            GraphicsTier::High => TierBudget { impostor_scale: 1.6, grass_pixels: 2.5, csm_resolution: 1536, csm_range: 80.0, ao: Some(CortaoTier::High), ao_resolution: CortaoResolution::Auto, contact_shadows: true, contact_taps: 8, ssgi: true, ssr_rough_cone: true, volumetric_clustered: true, volumetric_wisps: false, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.2, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 16.0, fog_march_pixels: 300_000.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }), temporal_aa: true, planar_mirror: true, planar_mirror_scale: 0.45 },
+            GraphicsTier::Ultra => TierBudget { impostor_scale: 2.4, grass_pixels: 1.6, csm_resolution: 2048, csm_range: 120.0, ao: Some(CortaoTier::Ultra), ao_resolution: CortaoResolution::Full, contact_shadows: true, contact_taps: 12, ssgi: true, ssr_rough_cone: true, volumetric_clustered: true, volumetric_wisps: true, gi_receivers: GiReceivers::Fast, reflection_gloss_floor: 0.2, render_scale: 1.0, terrain_blend_reach: f32::MAX, max_anisotropy: 16, relief_steps: 24.0, pcss_shadows: true, lights_per_cluster: crate::clustered::MAX_CLUSTER_LIGHTS, bloom_levels: makepad_render_graph::bloom::MAX_BLOOM_LEVELS, fog_steps: 24.0, fog_march_pixels: 480_000.0, gi_budget_ms: 2.0, trample: Some(crate::trample::TrampleBudget { extent: 96.0, texels: 1024 }), temporal_aa: true, planar_mirror: true, planar_mirror_scale: 0.6 },
         }
     }
 
@@ -104,7 +287,7 @@ impl GraphicsTier {
     pub fn for_gpu(vendor: &str, renderer: &str, discrete: Option<bool>) -> GraphicsTier {
         let (v, r) = (vendor.to_ascii_lowercase(), renderer.to_ascii_lowercase());
         let any = |keys: &[&str]| keys.iter().any(|k| v.contains(k) || r.contains(k));
-        if any(&["llvmpipe", "softpipe", "swiftshader", "software", "adreno", "mali", "powervr", "qualcomm", "videocore"]) {
+        if is_software_renderer(vendor, renderer) || any(&["adreno", "mali", "powervr", "qualcomm", "videocore"]) {
             return GraphicsTier::Low;
         }
         if any(&["apple"]) {
@@ -127,6 +310,21 @@ impl GraphicsTier {
         }
         GraphicsTier::Medium
     }
+}
+
+/// A CPU rasteriser (llvmpipe, SwiftShader, ANGLE's software backend).
+pub fn is_software_renderer(vendor: &str, renderer: &str) -> bool {
+    let (v, r) = (vendor.to_ascii_lowercase(), renderer.to_ascii_lowercase());
+    ["llvmpipe", "softpipe", "swiftshader", "software", "microsoft basic render"].iter().any(|k| v.contains(k) || r.contains(k))
+}
+
+/// Whether a lowercase GPU name holds an Apple part of a series: `apple m1 ultra` for 'm',
+/// `apple a15 gpu` for 'a' (the letter, then a digit).
+fn apple_series(name: &str, series: char) -> bool {
+    name.match_indices("apple ").any(|(at, _)| {
+        let mut rest = name[at + 6..].chars();
+        rest.next() == Some(series) && rest.next().is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
 #[cfg(test)]
@@ -154,7 +352,170 @@ mod tests {
             assert!(a.max_anisotropy <= b.max_anisotropy, "scene anisotropy cap fell from {:?} to {:?}", w[0], w[1]);
             assert!(a.relief_steps <= b.relief_steps, "relief step ceiling fell from {:?} to {:?}", w[0], w[1]);
             assert!(a.fog_steps <= b.fog_steps, "fog step count fell from {:?} to {:?}", w[0], w[1]);
+            assert!(a.fog_march_pixels <= b.fog_march_pixels, "fog march pixels fell from {:?} to {:?}", w[0], w[1]);
             assert!(a.gi_budget_ms <= b.gi_budget_ms, "GI probe budget fell from {:?} to {:?}", w[0], w[1]);
+            assert!(a.contact_taps <= b.contact_taps && (!a.contact_shadows || b.contact_shadows), "contact shadows fell from {:?} to {:?}", w[0], w[1]);
+            assert!((!a.ssgi || b.ssgi) && (!a.ssr_rough_cone || b.ssr_rough_cone), "screen bounce or cone reflections fell from {:?} to {:?}", w[0], w[1]);
+            assert!((!a.volumetric_clustered || b.volumetric_clustered) && (!a.volumetric_wisps || b.volumetric_wisps), "fog lights fell from {:?} to {:?}", w[0], w[1]);
+            assert!(!a.temporal_aa || b.temporal_aa, "temporal anti-aliasing fell from {:?} to {:?}", w[0], w[1]);
+            assert!(!a.planar_mirror || b.planar_mirror, "the planar mirror fell from {:?} to {:?}", w[0], w[1]);
+            assert!(a.planar_mirror_scale <= b.planar_mirror_scale, "the mirror's resolution fell from {:?} to {:?}", w[0], w[1]);
         }
+        for t in GraphicsTier::ALL {
+            let b = t.native_budget();
+            assert!(b.ssr_rough_cone || b.reflection_gloss_floor >= PLAIN_REFLECTION_GLOSS_FLOOR, "{t:?} reflects rough receivers without the cone");
+        }
+    }
+
+    #[test]
+    fn every_native_tier_above_low_occludes_and_grounds_contacts() {
+        for t in [GraphicsTier::Medium, GraphicsTier::High, GraphicsTier::Ultra] {
+            let b = t.native_budget();
+            assert!(b.ao.is_some() && b.contact_shadows && b.contact_taps >= 6, "{t:?}");
+        }
+        let medium = GraphicsTier::Medium.native_budget();
+        assert_eq!(medium.ao, Some(CortaoTier::Medium));
+        assert_eq!(medium.ao_resolution, CortaoResolution::Half);
+        assert!(!medium.ssgi && !medium.ssr_rough_cone, "Medium keeps the bounce to multi-bounce AO");
+        let low = GraphicsTier::Low.native_budget();
+        assert!(low.ao.is_none() && !low.contact_shadows && !low.ssgi);
+        assert!(!low.temporal_aa && medium.temporal_aa, "Low keeps FXAA alone; every tier above resolves temporally");
+    }
+
+    #[test]
+    fn the_planar_mirror_is_desktop_high_and_ultra_only() {
+        for t in GraphicsTier::ALL {
+            let native = t.native_budget();
+            let desktop = matches!(t, GraphicsTier::High | GraphicsTier::Ultra);
+            assert_eq!(native.planar_mirror, desktop, "{t:?}");
+            assert_eq!(native.planar_mirror_scale > 0.0, desktop, "{t:?}: a mirror off draws nothing");
+            assert!(native.planar_mirror_scale <= 1.0, "{t:?}: never above the view's own resolution");
+            let web = native.clamp_for_web();
+            assert!(!web.planar_mirror && web.planar_mirror_scale == 0.0, "{t:?}: WebGL2 never mirrors");
+        }
+        assert_eq!(GraphicsTier::High.native_budget().planar_mirror_scale, 0.45);
+        assert_eq!(GraphicsTier::Ultra.native_budget().planar_mirror_scale, 0.6);
+    }
+
+    #[test]
+    fn web_defaults_start_low_on_weak_devices_and_clamp_medium() {
+        let web = |float, size, renderer| GraphicsTier::web_default(float, size, "Google Inc.", renderer);
+        let gpu = "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)";
+        assert_eq!(web(false, 16384, gpu), GraphicsTier::Low);
+        assert_eq!(web(true, 2048, gpu), GraphicsTier::Low);
+        assert_eq!(web(true, 16384, "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)"), GraphicsTier::Low);
+        assert_eq!(web(true, 16384, "ANGLE (Mesa, llvmpipe (LLVM 17), OpenGL 4.5)"), GraphicsTier::Low);
+        assert_eq!(web(true, 16384, "ANGLE (Microsoft, Microsoft Basic Render Driver Software, D3D11)"), GraphicsTier::Low);
+        let tier = web(true, 16384, gpu);
+        assert_eq!(tier, GraphicsTier::Medium);
+        let low = GraphicsTier::Low.native_budget().clamp_for_web();
+        assert_eq!((low.csm_resolution, low.max_anisotropy), (512, 4), "Low takes 512 texels (a 1024-texel target) and 4x on the web");
+        let high = GraphicsTier::High.native_budget().clamp_for_web();
+        assert_eq!((high.csm_resolution, high.max_anisotropy), (768, 8), "a High pick keeps sharper shadows and 8x");
+        for t in GraphicsTier::ALL {
+            let b = t.native_budget().clamp_for_web();
+            assert!(b.csm_resolution <= 768 && b.max_anisotropy <= 8 && b.ao.is_none() && b.render_scale <= 1.0, "{t:?}");
+            assert!(!b.contact_shadows && !b.ssgi && !b.ssr_rough_cone && !b.volumetric_clustered && !b.volumetric_wisps, "{t:?}");
+            assert!(b.reflection_gloss_floor >= PLAIN_REFLECTION_GLOSS_FLOOR, "{t:?} reflects rough receivers without the cone");
+        }
+        for w in GraphicsTier::ALL.windows(2) {
+            let (a, b) = (w[0].native_budget().clamp_for_web(), w[1].native_budget().clamp_for_web());
+            assert!(a.csm_resolution <= b.csm_resolution && a.max_anisotropy <= b.max_anisotropy, "{:?} -> {:?}", w[0], w[1]);
+        }
+        assert_eq!(WEB_MAX_DPR, 1.5, "above 1.5 the pixel count outgrows what a browser's GPU keeps up with");
+        let relief = |t: GraphicsTier| t.native_budget().clamp_for_web().relief_steps;
+        assert_eq!((relief(GraphicsTier::Low), relief(GraphicsTier::Medium), relief(GraphicsTier::High), relief(GraphicsTier::Ultra)), (0.0, 4.0, 8.0, 8.0));
+        assert_eq!(GraphicsTier::Low.native_budget().relief_steps, 0.0, "Low skips the relief march everywhere");
+        for t in GraphicsTier::ALL {
+            assert_eq!(t.native_budget().bloom_levels, makepad_render_graph::bloom::MAX_BLOOM_LEVELS, "{t:?}");
+            assert_eq!(t.native_budget().clamp_for_web().bloom_levels, 3, "{t:?}: five bloom passes, not seven");
+        }
+        let cluster = |t: GraphicsTier| t.native_budget().clamp_for_web().lights_per_cluster;
+        assert_eq!((cluster(GraphicsTier::Low), cluster(GraphicsTier::Medium), cluster(GraphicsTier::High)), (4, 8, 16));
+        for t in GraphicsTier::ALL {
+            assert_eq!(t.native_budget().lights_per_cluster, crate::clustered::MAX_CLUSTER_LIGHTS, "{t:?}: native lists what the host's config asks");
+            assert!(!t.native_budget().clamp_for_web().pcss_shadows, "{t:?}: WebGL2 keeps the fixed shadow disk");
+            assert!(t.native_budget().pcss_shadows, "{t:?}: native keeps contact hardening");
+        }
+    }
+
+    /// The sun cascades' target (four tiles, `2 * csm_resolution` a side) per tier: Ultra's
+    /// 4096-texel square, High's 3072, Medium's 2048, Low's 1536; on WebGL2 1536 at most and
+    /// 1024 for Low.
+    #[test]
+    fn sun_cascade_targets_fit_each_tier() {
+        let edges = |web: bool| GraphicsTier::ALL.map(|t| {
+            let b = if web { t.native_budget().clamp_for_web() } else { t.native_budget() };
+            2 * b.csm_resolution
+        });
+        assert_eq!(edges(false), [1536, 2048, 3072, 4096]);
+        assert_eq!(edges(true), [1024, 1536, 1536, 1536]);
+    }
+
+    fn gpu(vendor: &str, renderer: &str, unmasked: bool) -> GpuInfo {
+        let mut info = GpuInfo::default();
+        (info.float_color_targets, info.float16_blend_targets, info.max_texture_size, info.unmasked_gpu) = (true, true, 16384, unmasked);
+        info.vendor = vendor.to_ascii_lowercase();
+        info.renderer = renderer.to_ascii_lowercase();
+        info
+    }
+
+    #[test]
+    fn webgpu_keeps_desktop_budgets_and_ranks_weak_devices_first() {
+        for tier in GraphicsTier::ALL {
+            assert_eq!(tier.budget_for_backend(GpuBackend::WebGpu), tier.native_budget());
+            assert_eq!(tier.budget_for_backend(GpuBackend::WebGl), tier.native_budget().clamp_for_web());
+        }
+        let profile = |info: &GpuInfo, phone, cores| GraphicsTier::auto_profile(GpuBackend::WebGpu, info, phone, cores);
+        for (vendor, renderer, named) in [
+            ("Apple", "Apple M2", true), ("Apple", "Apple GPU", false), ("unknown", "unknown", false),
+            ("NVIDIA", "GeForce", true), ("AMD", "Radeon RX", true), ("Intel", "Arc(TM) Graphics", true),
+        ] {
+            let info = gpu(vendor, renderer, named);
+            assert_eq!(profile(&info, false, 4), (GraphicsTier::High, 1.0));
+            assert_eq!(profile(&info, true, 8).0, GraphicsTier::Low);
+        }
+        assert_eq!(profile(&gpu("unknown", "unknown", false), false, 2).0, GraphicsTier::Medium);
+        for (vendor, renderer) in [
+            ("Apple", "Apple A16 GPU"), ("ARM", "Mali"), ("Qualcomm", "Adreno"), ("Imagination", "PowerVR"),
+            ("Intel", "Intel(R) UHD Graphics"), ("Intel", "Intel(R) UHD 620"), ("Intel", "HD Graphics"),
+            ("Google", "SwiftShader"), ("Mesa", "lavapipe"),
+        ] {
+            assert_eq!(profile(&gpu(vendor, renderer, false), false, 12).0, GraphicsTier::Low, "{renderer}");
+        }
+    }
+
+    #[test]
+    fn web_profile_ranks_browser_gpus_and_picks_a_render_scale() {
+        let profile = |info: &GpuInfo, phone: bool, cores: usize| GraphicsTier::web_profile(info, phone, cores, GpuBackend::WebGl);
+        let low = (GraphicsTier::Low, 0.5);
+        assert_eq!(profile(&gpu("Google Inc. (Google)", "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)", true), false, 8), low);
+        assert_eq!(profile(&gpu("Mesa", "llvmpipe (LLVM 17.0.6, 256 bits)", true), false, 8), low);
+        assert_eq!(profile(&gpu("Google Inc. (Microsoft)", "ANGLE (Microsoft, Microsoft Basic Render Driver, D3D11)", true), false, 4), low);
+        let mut no_half = gpu("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)", true);
+        no_half.float16_blend_targets = false;
+        assert_eq!(profile(&no_half, false, 16), low, "no blendable half floats: no HDR targets");
+        let mut small = gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", true);
+        small.max_texture_size = 2048;
+        assert_eq!(profile(&small, false, 8), low);
+
+        let weak = (GraphicsTier::Low, 0.67);
+        assert_eq!(profile(&gpu("Qualcomm", "Adreno (TM) 740", true), false, 8), weak);
+        assert_eq!(profile(&gpu("ARM", "Mali-G78", true), false, 8), weak);
+        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 4), weak);
+        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 8), weak);
+        assert_eq!(profile(&gpu("Apple Inc.", "Apple A15 GPU", true), false, 6), weak);
+        assert_eq!(profile(&gpu("Apple Inc.", "Apple GPU", false), true, 6), weak, "a phone is a phone, masked or not");
+
+        assert_eq!(profile(&gpu("Apple Inc.", "Apple GPU", false), false, 4), (GraphicsTier::Medium, 0.85), "Safari's bare name could be any Apple part");
+        assert_eq!(profile(&gpu("Mozilla", "Mozilla", false), false, 12), (GraphicsTier::Medium, 0.9));
+
+        assert_eq!(profile(&gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)", true), false, 10), (GraphicsTier::Medium, 0.85));
+        assert_eq!(profile(&gpu("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 8), (GraphicsTier::Medium, 0.85));
+        let high = (GraphicsTier::High, 1.0);
+        assert_eq!(profile(&gpu("Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Ultra, Unspecified Version)", true), false, 16), high);
+        assert_eq!(profile(&gpu("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 16), high);
+        assert_eq!(profile(&gpu("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 16), high);
+        assert_eq!(profile(&gpu("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", true), false, 16), high);
     }
 }

@@ -44,15 +44,15 @@ impl From<usize> for ModelTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum StateTarget {
     Model(LiveId),
-    Instance(usize),
+    Instance(usize, LiveId),
     Attachment(usize),
 }
 
-impl From<&ModelTarget> for StateTarget {
-    fn from(target: &ModelTarget) -> Self {
+impl StateTarget {
+    pub(super) fn resolve(target: &ModelTarget, model: &str) -> Self {
         match target {
             ModelTarget::Model(id) => StateTarget::Model(LiveId::from_str(id)),
-            ModelTarget::Instance(i) => StateTarget::Instance(*i),
+            ModelTarget::Instance(i) => StateTarget::Instance(*i, LiveId::from_str(model)),
             ModelTarget::Attachment(i) => StateTarget::Attachment(*i),
         }
     }
@@ -94,7 +94,7 @@ impl ModelStates {
             if let Some(name)=&playback.name{let mut sampled=morph.sample_playback(Some(name),playback.time,playback.looping);for(i,value)in sampled.iter_mut().enumerate(){*value=morph.defaults[i]+(*value-morph.defaults[i])*playback.weight;}sampled}else{morph.defaults}
         }else{morph.sample(None,self.idle_time)}
     }
-    pub(super) fn clip(&self,target:&ModelTarget,id:&str)->Option<&ModelClipPlayback>{self.clips.get(&StateTarget::from(target)).or_else(||self.clips.get(&StateTarget::Model(LiveId::from_str(id))))}
+    pub(super) fn clip(&self,target:&ModelTarget,id:&str)->Option<&ModelClipPlayback>{self.clips.get(&StateTarget::resolve(target, id)).or_else(||self.clips.get(&StateTarget::Model(LiveId::from_str(id))))}
     pub(super) fn transform(&self,target:&ModelTarget,id:&str,def:&crate::model::AnimPart)->Mat4f{
         if let (Some(playback),Some(hierarchy))=(self.clip(target,id),def.clip.hierarchy.as_ref()){
             return hierarchy.transform_named_weighted(playback.name.as_deref(),playback.name.as_ref().map(|_|playback.time),playback.looping,playback.weight);
@@ -107,7 +107,7 @@ impl ModelStates {
     /// comparable pace instead of snapping or crawling.
     pub(super) fn set(
         &mut self,
-        target: ModelTarget,
+        target: StateTarget,
         def: &crate::model::AnimPart,
         state: &str,
         blend_secs: f32,
@@ -116,7 +116,7 @@ impl ModelStates {
             return false;
         };
         let goal = def.state_time(index);
-        let key = (StateTarget::from(&target), LiveId::from_str(&def.name));
+        let key = (target, LiveId::from_str(&def.name));
         let now = self
             .map
             .get(&key)
@@ -155,26 +155,26 @@ impl ModelStates {
         }
     }
 
-    /// Drop every clock addressed at `id`, plus the listed placed slots —
-    /// what a model going away means for its doors.
-    pub(super) fn forget_model(&mut self, id: &str, slots: &[usize]) {
-        let id = LiveId::from_str(id);
-        self.clips.retain(|target,_|match target{StateTarget::Model(model)=>*model!=id,StateTarget::Instance(i)=>!slots.contains(i),StateTarget::Attachment(_)=>false});
-        self.map.retain(|(target, _), _| match target {
-            StateTarget::Model(m) => *m != id,
-            StateTarget::Instance(i) => !slots.contains(i),
-            StateTarget::Attachment(_) => false,
-        });
+    pub(super) fn forget_model(&mut self, model: &str, attachments: &[ModelInstance]) {
+        let id = LiveId::from_str(model);
+        let keep = |target: &StateTarget| match target {
+            StateTarget::Model(m) | StateTarget::Instance(_, m) => *m != id,
+            StateTarget::Attachment(i) => attachments.get(*i).is_some_and(|m| m.model != model),
+        };
+        self.clips.retain(|target, _| keep(target));
+        self.map.retain(|(target, _), _| keep(target));
     }
 
-    /// Drop every per-slot clock. Slot numbers only mean anything against one
-    /// placed list, so a scene whose identity changed takes its per-slot
-    /// commands with it; per-MODEL commands (how an imported level addresses
-    /// its own doors) survive.
-    pub(super) fn forget_slots(&mut self) {
-        self.clips.retain(|target,_|matches!(target,StateTarget::Model(_)));
-        self.map
-            .retain(|(target, _), _| matches!(target, StateTarget::Model(_)));
+    /// The static signature deliberately ignores moving copies. Validate only
+    /// addressed slots so a replacement never inherits its predecessor's clock.
+    pub(super) fn retain_slots(&mut self, instances: &[ModelInstance], kept: usize, scene_changed: bool) {
+        let keep = |target: &StateTarget| match target {
+            StateTarget::Instance(i, id) => !scene_changed && (*i < kept ||
+                instances.get(*i).is_some_and(|m| LiveId::from_str(&m.model) == *id)),
+            _ => true,
+        };
+        self.clips.retain(|target, _| keep(target));
+        self.map.retain(|(target, _), _| keep(target));
     }
 
     /// (state index, clip time, target time) for one part. A per-slot command
@@ -188,7 +188,7 @@ impl ModelStates {
     ) -> (usize, f32, f32) {
         let part = LiveId::from_str(&def.name);
         let by_slot = matches!(target, ModelTarget::Instance(_)|ModelTarget::Attachment(_))
-            .then(|| self.map.get(&(StateTarget::from(target), part)))
+            .then(|| self.map.get(&(StateTarget::resolve(target, model_id), part)))
             .flatten();
         let run = by_slot.or_else(|| self.map.get(&(StateTarget::Model(LiveId::from_str(model_id)), part)));
         match run {
@@ -487,12 +487,11 @@ pub(super) fn lightmap_sun_changed(previous: Option<Vec3f>, dir: Vec3f, mode: cr
 
 #[cfg(test)]
 pub(super) fn placed_scene_signature(instances: &[ModelInstance]) -> u64 {
-    placed_scene_signatures(instances).0
+    extend_placed_signatures((0, 0), 0, instances).0
 }
 
 /// The baked scene signature and the static tint RGB signature used by GI.
-pub(super) fn placed_scene_signatures(instances: &[ModelInstance]) -> (u64, u64) {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(super) fn extend_placed_signatures((mut hash, mut paint_hash): (u64, u64), start: usize, instances: &[ModelInstance]) -> (u64, u64) {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     // Word at a time: this runs over every placed instance on every drawn
     // frame (4 % of kart's frame hashed byte by byte, 2026-09-28).
@@ -512,22 +511,20 @@ pub(super) fn placed_scene_signatures(instances: &[ModelInstance]) -> (u64, u64)
         word(hash, u64::from_le_bytes(tail) ^ ((rest.len() as u64) << 59));
     }
 
-    let mut hash = OFFSET;
-    let mut paint_hash = OFFSET;
-    word(&mut hash, instances.len() as u64);
-    for instance in instances {
+    // Remaps, retirement and animation use absolute slots. Tail length and
+    // dynamic model names are not inputs to any static bake.
+    for (offset, instance) in instances.iter().enumerate() {
+        if instance.dynamic { continue; }
+        word(&mut hash, (start + offset) as u64);
         word(&mut hash, instance.model.len() as u64);
         bytes(&mut hash, instance.model.as_bytes());
-        word(&mut hash, u64::from(instance.dynamic));
-        if !instance.dynamic {
-            for pair in instance.transform.v.chunks_exact(2) {
-                word(&mut hash, pair[0].to_bits() as u64 | (pair[1].to_bits() as u64) << 32);
-            }
-            word(&mut hash, instance.depth_order.to_bits() as u64);
-            let tint = instance.tint;
-            word(&mut paint_hash, u64::from(tint.x.to_bits()) | (u64::from(tint.y.to_bits()) << 32));
-            word(&mut paint_hash, u64::from(tint.z.to_bits()));
+        for pair in instance.transform.v.chunks_exact(2) {
+            word(&mut hash, pair[0].to_bits() as u64 | (pair[1].to_bits() as u64) << 32);
         }
+        word(&mut hash, instance.depth_order.to_bits() as u64);
+        let tint = instance.tint;
+        word(&mut paint_hash, u64::from(tint.x.to_bits()) | (u64::from(tint.y.to_bits()) << 32));
+        word(&mut paint_hash, u64::from(tint.z.to_bits()));
     }
     (hash, paint_hash)
 }

@@ -10,6 +10,10 @@
 //! independent channels, Z rebuilt in the shader), which beats every UASTC
 //! path on the angle that matters and goes to a GPU that samples BC with no
 //! transcode at all; others decode it to RGBA (X, Y, 0).
+//!
+//! A separate occlusion map is packed first into the red channel of its
+//! material's metallic-roughness image (glTF's ORM), so the PBR lanes sample
+//! one image for occlusion, roughness and metallic.
 
 use crate::material_surface::{PixelSemantic, PreparedTexture};
 use makepad_draw::ImageBuffer;
@@ -113,6 +117,55 @@ pub fn image_buffer(bytes: &[u8]) -> Result<ImageBuffer, String> {
 
 fn bgra(rgba: &[u8]) -> impl Iterator<Item = u32> + '_ {
     rgba.chunks_exact(4).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32)
+}
+
+/// glTF's ORM packing (R occlusion, G roughness, B metallic): `occlusion`'s
+/// red over `orm`'s alpha, green and blue (all 255 without an `orm`), at the
+/// larger of the two sizes on each axis. A source of another size is
+/// resampled bilinearly, texel centres aligned.
+pub fn pack_occlusion_into_orm(orm: Option<&ImageBuffer>, occlusion: &ImageBuffer) -> ImageBuffer {
+    let mut out = ImageBuffer::default();
+    out.width = orm.map_or(0, |orm| orm.width).max(occlusion.width);
+    out.height = orm.map_or(0, |orm| orm.height).max(occlusion.height);
+    let (width, height) = (out.width, out.height);
+    out.data = (0..width * height).map(|i| {
+        let (x, y) = (i % width, i / width);
+        let agb = orm.map_or(0xff00_ffff, |orm| resampled(orm, x, y, width, height) & 0xff00_ffff);
+        agb | (resampled(occlusion, x, y, width, height) & 0x00ff_0000)
+    }).collect();
+    out
+}
+
+/// Texel (x, y) of `image` resampled to `width` x `height`: the texel itself
+/// at that size, else bilinear between texel centres, per channel. Texels
+/// past the image's data read white.
+fn resampled(image: &ImageBuffer, x: usize, y: usize, width: usize, height: usize) -> u32 {
+    let texel = |x: usize, y: usize| image.data.get(y * image.width + x).copied().unwrap_or(u32::MAX);
+    if (image.width, image.height) == (width, height) { return texel(x, y); }
+    if image.width == 0 || image.height == 0 { return u32::MAX; }
+    let axis = |at: usize, to: usize, from: usize| {
+        let p = ((at as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
+        let p0 = p as usize;
+        (p0, (p0 + 1).min(from - 1), p - p0 as f32)
+    };
+    let ((x0, x1, fx), (y0, y1, fy)) = (axis(x, width, image.width), axis(y, height, image.height));
+    let [a, b, c, d] = [texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1)];
+    (0..4u32).fold(0u32, |out, s| {
+        let channel = |t: u32| ((t >> (s * 8)) & 0xff) as f32;
+        let top = channel(a) + (channel(b) - channel(a)) * fx;
+        let bottom = channel(c) + (channel(d) - channel(c)) * fx;
+        out | (((top + (bottom - top) * fy).round() as u32) << (s * 8))
+    })
+}
+
+/// [`pack_occlusion_into_orm`] on image bytes (PNG, or a KTX2's level 0),
+/// encoded as a PNG.
+pub fn repack_occlusion_png(orm: Option<&[u8]>, occlusion: &[u8]) -> Result<Vec<u8>, String> {
+    let orm = orm.map(image_buffer).transpose().map_err(|e| format!("metallic-roughness image: {e}"))?;
+    let occlusion = image_buffer(occlusion).map_err(|e| format!("occlusion image: {e}"))?;
+    let packed = pack_occlusion_into_orm(orm.as_ref(), &occlusion);
+    let rgba: Vec<u8> = packed.data.iter().flat_map(|t| [(t >> 16) as u8, (t >> 8) as u8, *t as u8, (t >> 24) as u8]).collect();
+    makepad_draw::Cx::encode_rgba_as_png(packed.width as u32, packed.height as u32, &rgba)
 }
 
 // ── build time ──────────────────────────────────────────────────────────
@@ -333,6 +386,126 @@ pub struct LoadReadyImageTiming {
     pub format: &'static str,
 }
 
+/// Build time: glTF's ORM packing for materials that sample occlusion from
+/// an image of its own. Their metallic-roughness image takes the occlusion
+/// in red ([`pack_occlusion_into_orm`]) and their `occlusionTexture` names
+/// their metallic-roughness texture, so the PBR lanes sample one image for
+/// both. Only where that is unambiguous: the metallic-roughness image is an
+/// embedded PNG in a buffer view of its own that no material uses as
+/// anything else, and every material using it that names an occlusion map
+/// names one embedded PNG, on the same UV set and sampler, without texture
+/// extensions. Images of far stand-ins (their occlusion slot is a depth
+/// atlas), splat paint, authored mip chains, NEAREST-sampled images and
+/// material extensions are left alone, as is a material with an occlusion
+/// map but no metallic-roughness map: the load packs whatever is left
+/// (model.rs `gltf_material_orm`). The occlusion image stays in the GLB,
+/// unnamed by the materials packed. Returns the rewritten GLB and the
+/// occlusion images packed; `None` when nothing was.
+fn pack_occlusion_images(glb: &[u8], doc: &makepad_gltf::GltfDocument) -> Result<Option<(Vec<u8>, Vec<usize>)>, String> {
+    use makepad_draw::makepad_micro_serde::{DeJson, SerJson};
+    use makepad_gltf::JsonValue;
+    fn metallic_roughness(material: &makepad_gltf::GltfMaterial) -> Option<&makepad_gltf::GltfTextureInfo> {
+        material.pbr_metallic_roughness.as_ref()?.metallic_roughness_texture.as_ref()
+    }
+    // Texture indices a material extension names (its texture infos' `index`).
+    fn extension_textures(value: &JsonValue, out: &mut Vec<Option<usize>>) {
+        match value {
+            JsonValue::Object(fields) => {
+                out.push(fields.get("index").and_then(JsonValue::as_u64).and_then(|i| usize::try_from(i).ok()));
+                for value in fields.values() { extension_textures(value, out); }
+            }
+            JsonValue::Array(values) => for value in values { extension_textures(value, out); },
+            _ => {}
+        }
+    }
+    let materials = doc.materials.as_deref().unwrap_or(&[]);
+    let textures = doc.textures.as_deref().unwrap_or(&[]);
+    let source = |texture: usize| textures.get(texture).and_then(|t| t.source);
+    // Most models have nothing to pack, which the typed document tells.
+    if !materials.iter().any(|m| m.occlusion_texture.as_ref().zip(metallic_roughness(m)).is_some_and(|(o, mr)| source(o.index) != source(mr.index))) {
+        return Ok(None);
+    }
+    let mut pinned = nearest_images(doc);
+    pinned.extend(impostor_images(doc));
+    pinned.extend(splat_images(doc));
+    pinned.extend(authored_mip_images(glb, doc)?);
+    // Images used as anything but metallic-roughness, and each
+    // metallic-roughness image's materials.
+    let mut other = std::collections::HashSet::new();
+    let mut users = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (index, m) in materials.iter().enumerate() {
+        let extras = m.extras.as_ref();
+        let kept = extras.is_some_and(|e| e.key("makepadSplat").is_some() || e.key("makepadMips").is_some())
+            || extras.and_then(|e| e.key("makepadShading")).and_then(|s| s.key("impostor")).and_then(JsonValue::as_f64).is_some_and(|d| d > 0.0);
+        let mut uses = vec![
+            m.pbr_metallic_roughness.as_ref().and_then(|p| p.base_color_texture.as_ref()).map(|t| t.index),
+            m.normal_texture.as_ref().map(|t| t.index),
+            m.occlusion_texture.as_ref().map(|t| t.index),
+            m.emissive_texture.as_ref().map(|t| t.index),
+        ];
+        if let Some(extensions) = &m.extensions { extension_textures(extensions, &mut uses); }
+        other.extend(uses.into_iter().flatten().filter_map(source));
+        let Some(image) = metallic_roughness(m).and_then(|t| source(t.index)) else { continue };
+        if kept { other.insert(image); } else { users.entry(image).or_default().push(index); }
+    }
+    let chunks = makepad_gltf::split_glb(glb).map_err(|e| format!("GLB: {e:?}"))?;
+    let mut root = JsonValue::deserialize_json_lenient(chunks.json.trim_end_matches(['\0', ' ', '\n', '\r', '\t']))
+        .map_err(|e| format!("GLB occlusion pack: {e:?}"))?;
+    let images = doc.images_slice();
+    let views = doc.buffer_views.as_deref().unwrap_or(&[]);
+    let png = |image: usize| {
+        let view = views.get(images.get(image)?.buffer_view?)?;
+        let offset = view.byte_offset.unwrap_or(0);
+        chunks.bin.get(offset..offset + view.byte_length).filter(|bytes| view.buffer == 0 && bytes.starts_with(b"\x89PNG"))
+    };
+    let own_view = |image: usize| images.get(image).and_then(|i| i.buffer_view)
+        .is_some_and(|view| images.iter().filter(|i| i.buffer_view == Some(view)).count() == 1);
+    let samplers = doc.samplers.as_deref().unwrap_or(&[]);
+    let sampling = |texture: usize| textures.get(texture).and_then(|t| t.sampler).and_then(|s| samplers.get(s))
+        .map_or((None, None, None, None), |s| (s.mag_filter, s.min_filter, s.wrap_s, s.wrap_t));
+    let raw_materials = root.key("materials").and_then(JsonValue::as_array);
+    let raw_textures = root.key("textures").and_then(JsonValue::as_array);
+    let extended = |value: Option<&JsonValue>| value.is_some_and(|v| v.key("extensions").is_some());
+    let mut packs = Vec::new();
+    'images: for (&image, materials_of) in &users {
+        let Some(orm) = png(image).filter(|_| !other.contains(&image) && !pinned.contains(&image) && own_view(image)) else { continue };
+        let mut occlusion = None;
+        let mut repoint = Vec::new();
+        for &index in materials_of {
+            let m = &materials[index];
+            let (Some(o), Some(mr)) = (m.occlusion_texture.as_ref(), metallic_roughness(m)) else { continue };
+            let raw = raw_materials.and_then(|items| items.get(index));
+            let plain = o.tex_coord.unwrap_or(0) == mr.tex_coord.unwrap_or(0) && sampling(o.index) == sampling(mr.index)
+                && !extended(raw.and_then(|m| m.key("occlusionTexture")))
+                && !extended(raw.and_then(|m| m.key("pbrMetallicRoughness")).and_then(|p| p.key("metallicRoughnessTexture")))
+                && !extended(raw_textures.and_then(|t| t.get(o.index))) && !extended(raw_textures.and_then(|t| t.get(mr.index)));
+            let Some(found) = source(o.index).filter(|i| plain && !pinned.contains(i)).and_then(|i| Some((i, png(i)?))) else { continue 'images };
+            if occlusion.is_some_and(|(known, _)| known != found.0) { continue 'images; }
+            occlusion = Some(found);
+            repoint.push((index, mr.index));
+        }
+        if let Some((occlusion_image, occlusion)) = occlusion { packs.push((image, orm, occlusion_image, occlusion, repoint)); }
+    }
+    if packs.is_empty() { return Ok(None); }
+    let mut packed = HashMap::new();
+    for &(image, orm, occlusion_image, occlusion, _) in &packs {
+        let bytes = repack_occlusion_png(Some(orm), occlusion).map_err(|e| format!("image {image}: packing occlusion image {occlusion_image} into it: {e}"))?;
+        packed.insert(image, bytes);
+    }
+    if let Some(json_materials) = root.get_mut("materials").and_then(JsonValue::as_array_mut) {
+        for &(index, texture) in packs.iter().flat_map(|pack| &pack.4) {
+            if let Some(JsonValue::Object(info)) = json_materials.get_mut(index).and_then(|m| m.get_mut("occlusionTexture")) {
+                info.insert("index".to_string(), JsonValue::U64(texture as u64));
+            }
+        }
+    }
+    let json = root.serialize_json();
+    let glb = makepad_gltf::rewrite_json_chunk(glb, |_| Ok(json)).map_err(|e| format!("GLB rewrite: {e:?}"))?;
+    let glb = makepad_gltf::rewrite_glb_images(&glb, |image, bytes| packed.remove(&image).unwrap_or_else(|| bytes.to_vec()))
+        .map_err(|e| format!("GLB rewrite: {e:?}"))?;
+    Ok(Some((glb, packs.iter().map(|pack| pack.2).collect())))
+}
+
 pub fn embed_load_ready_images(glb: &[u8], quality: makepad_texcomp::uastc::Quality, encode: &(dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync)) -> Result<Option<Vec<u8>>, String> {
     embed_load_ready_images_with_timings(glb, quality, encode, None)
 }
@@ -340,16 +513,28 @@ pub fn embed_load_ready_images(glb: &[u8], quality: makepad_texcomp::uastc::Qual
 /// As `embed_load_ready_images`, with an optional observer on the calling
 /// worker. Authored mip snapshots stay PNG; their base texture alone receives
 /// a full encoded chain. Their original payload and metadata remain in the GLB.
+/// Separate occlusion maps are packed into their metallic-roughness images
+/// first ([`pack_occlusion_images`]), which the images then encode as.
 pub fn embed_load_ready_images_with_timings(glb: &[u8], quality: makepad_texcomp::uastc::Quality, encode: &(dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync), mut observe: Option<&mut dyn FnMut(LoadReadyImageTiming)>) -> Result<Option<Vec<u8>>, String> {
-    let parsed = makepad_gltf::parse_glb_bytes(glb).map_err(|e| format!("GLB: {e:?}"))?;
-    let semantics = image_semantics(&parsed.document);
+    let mut parsed = makepad_gltf::parse_glb_bytes(glb).map_err(|e| format!("GLB: {e:?}"))?;
+    let packed = pack_occlusion_images(glb, &parsed.document)?;
+    let glb = match &packed {
+        Some((repacked, _)) => {
+            parsed = makepad_gltf::parse_glb_bytes(repacked).map_err(|e| format!("GLB: {e:?}"))?;
+            repacked.as_slice()
+        }
+        None => glb,
+    };
+    let mut semantics = image_semantics(&parsed.document);
+    // An occlusion image the packed materials no longer name keeps its data mips.
+    for &image in packed.iter().flat_map(|(_, occlusion)| occlusion) { semantics.entry(image).or_insert(PixelSemantic::Data); }
     let mut keep_png = nearest_images(&parsed.document);
     keep_png.extend(impostor_images(&parsed.document));
     keep_png.extend(splat_images(&parsed.document));
     keep_png.extend(authored_mip_images(glb, &parsed.document)?);
     drop(parsed);
     let mut failure = None;
-    let mut changed = false;
+    let mut changed = packed.is_some();
     let out = makepad_gltf::embed_ktx2_images(glb, |index, png| {
         let started = observe.as_ref().map(|_| makepad_draw::Cx::monotonic_now());
         let replacement = if failure.is_some() || !png.starts_with(b"\x89PNG") || keep_png.contains(&index) { None } else {
@@ -397,6 +582,126 @@ mod tests {
             uvs: &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], indices: &[0, 1, 2],
             base_color_png: &png, metallic_roughness_png: Some(&mr), double_sided: false, colors: None,
         })
+    }
+
+    /// The bytes of a GLB's embedded image `index`.
+    fn image_bytes(glb: &[u8], index: usize) -> Vec<u8> {
+        let parsed = makepad_gltf::parse_glb_bytes(glb).unwrap();
+        let view = &parsed.document.buffer_views.as_ref().unwrap()[parsed.document.images_slice()[index].buffer_view.unwrap()];
+        let offset = view.byte_offset.unwrap_or(0);
+        parsed.bin_chunk.as_ref().unwrap()[offset..offset + view.byte_length].to_vec()
+    }
+
+    /// The occlusion levels of [`occlusion_glb`]'s occlusion maps, repeating along each row.
+    const OCCLUSION: [u8; 4] = [40, 120, 200, 255];
+
+    /// Three materials, each with its own 8x8 images in the order base colour, metallic-roughness
+    /// (roughness 200, metallic 30), occlusion: 0 has all three (images 0, 1, 2), 1 is a far
+    /// stand-in, whose occlusion slot holds its depth atlas (3, 4, 5), and 2 has no occlusion
+    /// map (6, 7). The maps but the base colour have few colours, so they stay PNG when built.
+    fn occlusion_glb() -> Vec<u8> {
+        let map = |rgba: Vec<u8>| Some(makepad_gltf::GlbPbrTexture { png: Cx::encode_rgba_as_png(8, 8, &rgba).unwrap(), mip_pngs: Vec::new() });
+        let occlusion = || map((0..64).flat_map(|i| { let v = OCCLUSION[i % 4]; [v, v, v, 255] }).collect());
+        let material = |shading: Option<makepad_gltf::GlbShading>, occlusion_texture: Option<makepad_gltf::GlbPbrTexture>| makepad_gltf::GlbPbrMaterial {
+            fur: None, shading, base_color: [1.; 4], metallic: 1., roughness: 1., normal_scale: 1.,
+            occlusion_strength: 0.5, emissive: [0.; 3], emissive_strength: 1., alpha_mode: "OPAQUE".into(),
+            alpha_cutoff: 0.5, double_sided: false,
+            base_color_texture: map((0..64).flat_map(|i| [(i * 4) as u8, 90, 255 - (i * 4) as u8, 255]).collect()),
+            metallic_roughness_texture: map([0, 200, 30, 255].repeat(64)), normal_texture: None, occlusion_texture, emissive_texture: None,
+        };
+        let stand_in = makepad_gltf::GlbShading { impostor: 40.0, ..Default::default() };
+        let mesh = makepad_gltf::write_glb_mesh(&[[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]], &[0, 1, 2]);
+        makepad_gltf::augment_glb_pbr(&mesh, &[material(None, occlusion()), material(Some(stand_in), occlusion()), material(None, None)],
+            &[makepad_gltf::GlbPbrPrimitive { mesh: 0, primitive: 0, material: 0, colors: Vec::new(), tangents: Vec::new() }]).unwrap()
+    }
+
+    /// The ORM pack keeps the occlusion's red in R and the metallic-roughness
+    /// map's green, blue and alpha, at the larger size on each axis, the
+    /// smaller map resampled between texel centres; without a
+    /// metallic-roughness map, G and B are 255 (the factors pass unchanged).
+    #[test]
+    fn occlusion_packs_into_orm_red() {
+        let square = |n: usize, texel: &dyn Fn(usize, usize) -> u32| {
+            let mut image = ImageBuffer::default();
+            (image.width, image.height) = (n, n);
+            image.data = (0..n * n).map(|i| texel(i % n, i / n)).collect();
+            image
+        };
+        // An unused red, roughness along x, metallic along y.
+        let orm = square(4, &|x: usize, y: usize| 0xff4d_0000 | (100 + 40 * x as u32) << 8 | (20 + 60 * y as u32));
+        let occlusion = square(8, &|x: usize, y: usize| 0xff00_0505 | ((30 * x + y) as u32) << 16);
+        let packed = pack_occlusion_into_orm(Some(&orm), &occlusion);
+        assert_eq!((packed.width, packed.height), (8, 8));
+        for (i, t) in packed.data.iter().enumerate() {
+            let (x, y) = ((i % 8) as u32, (i / 8) as u32);
+            let (roughness, metallic) = ((90 + 20 * x).clamp(100, 220), (5 + 30 * y).clamp(20, 200));
+            assert_eq!(*t, 0xff00_0000 | (30 * x + y) << 16 | roughness << 8 | metallic, "texel ({x}, {y})");
+        }
+        let white = pack_occlusion_into_orm(None, &occlusion);
+        assert!(white.data.iter().zip(&occlusion.data).all(|(t, o)| *t == 0xff00_ffff | (o & 0x00ff_0000)), "without a metallic-roughness map G and B are 255");
+        // A smaller occlusion map is resampled the same way.
+        let small = pack_occlusion_into_orm(Some(&occlusion), &orm);
+        assert_eq!((small.width, small.height), (8, 8));
+        assert!(small.data.iter().all(|t| *t == 0xff4d_0505));
+    }
+
+    /// The builder packs a separate occlusion map into the red channel of
+    /// the metallic-roughness image, whose texture the occlusion then names;
+    /// the load reads that image as the ORM as is. A far stand-in keeps its
+    /// depth atlas apart. A second pass has nothing left to pack.
+    #[test]
+    fn occlusion_maps_pack_into_metallic_roughness_at_build() {
+        let glb = occlusion_glb();
+        let ready = embed_load_ready_images(&glb, makepad_texcomp::uastc::Quality::Fast, &makepad_texcomp::run_inline).unwrap().expect("occlusion packed");
+        assert!(embed_load_ready_images(&ready, makepad_texcomp::uastc::Quality::Fast, &makepad_texcomp::run_inline).unwrap().is_none());
+        let doc = makepad_gltf::parse_glb_bytes(&ready).unwrap().document;
+        let (materials, textures) = (doc.materials.as_deref().unwrap(), doc.textures.as_deref().unwrap());
+        let source = |texture: usize| textures[texture].source.unwrap();
+        let metallic_roughness = |m: usize| source(materials[m].pbr_metallic_roughness.as_ref().unwrap().metallic_roughness_texture.as_ref().unwrap().index);
+        let occlusion = |m: usize| materials[m].occlusion_texture.as_ref().unwrap();
+        assert_eq!((source(occlusion(0).index), occlusion(0).strength), (metallic_roughness(0), Some(0.5)), "the occlusion names the metallic-roughness image");
+        assert_eq!((source(occlusion(1).index), metallic_roughness(1)), (5, 4), "a far stand-in keeps its depth atlas apart");
+        let packed = image_bytes(&ready, metallic_roughness(0));
+        assert!(packed.starts_with(b"\x89PNG"), "four colours stay PNG");
+        let pixels = image_buffer(&packed).unwrap();
+        assert_eq!((pixels.width, pixels.height), (8, 8));
+        for (i, t) in pixels.data.iter().enumerate() {
+            assert_eq!(*t, 0xff00_c81e | (OCCLUSION[i % 4] as u32) << 16, "texel {i}: occlusion in red, roughness and metallic kept");
+        }
+        let model = crate::model::StaticModel::parse_glb(&ready).unwrap();
+        let surface = model.pbr.surface.as_deref().unwrap();
+        assert_eq!((surface.occlusion_png.as_ref(), surface.occlusion_strength), (None, 0.5));
+        assert_eq!(model.pbr.orm_png.as_deref(), Some(&packed[..]));
+    }
+
+    /// A GLB not built packs at load (model.rs `gltf_material_orm`): the
+    /// ORM carries the occlusion in red and the surface no occlusion image.
+    /// A material without an occlusion map reads none (strength 0), as does
+    /// a skinned part with no material; a far stand-in keeps its depth atlas.
+    #[test]
+    fn load_packs_occlusion_into_orm() {
+        let glb = occlusion_glb();
+        let chunks = makepad_gltf::split_glb(&glb).unwrap();
+        let json = crate::skin::JsonParser::parse(chunks.json.as_bytes()).unwrap();
+        let resolve = |material: usize, orm_image: usize| {
+            let mut surface = crate::model::gltf_material_surface(&json, chunks.bin, material).unwrap();
+            let orm = crate::model::gltf_material_orm(&json, chunks.bin, Some(material), Some(orm_image), Some(&mut surface));
+            (orm.unwrap(), surface)
+        };
+        let (orm, surface) = resolve(0, 1);
+        assert_eq!((surface.occlusion_png.as_ref(), surface.occlusion_strength), (None, 0.5));
+        let pixels = image_buffer(&orm).unwrap();
+        assert_eq!((pixels.width, pixels.height), (8, 8));
+        assert!(pixels.data.iter().enumerate().all(|(i, t)| *t == 0xff00_c81e | (OCCLUSION[i % 4] as u32) << 16), "occlusion in red, roughness and metallic kept");
+        let (orm, surface) = resolve(1, 4);
+        assert_eq!(orm, image_bytes(&glb, 4));
+        assert_eq!((surface.occlusion_png.as_deref(), surface.occlusion_strength), (Some(&image_bytes(&glb, 5)[..]), 0.5), "a far stand-in keeps its depth atlas");
+        let (orm, surface) = resolve(2, 7);
+        assert_eq!(orm, image_bytes(&glb, 7));
+        assert_eq!((surface.occlusion_png.as_ref(), surface.occlusion_strength), (None, 0.0), "without an occlusion map red is not read");
+        let mut part = crate::material_surface::MaterialSurface::default();
+        assert!(crate::model::gltf_material_orm(&json, chunks.bin, None, None, Some(&mut part)).is_none());
+        assert_eq!(part.occlusion_strength, 0.0, "nor without a material");
     }
 
     /// The builder swaps each PNG for pre-mipped UASTC in the GLB (KTX2,
@@ -506,12 +811,6 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 27, "three executor dispatches per base-chain level");
         // A second model from the same recipe (another mesh, the same authored chain) takes its
         // base image from the memo: no executor dispatch, the bytes of the encode above.
-        let image_bytes = |glb: &[u8], index: usize| {
-            let parsed = makepad_gltf::parse_glb_bytes(glb).unwrap();
-            let view = &parsed.document.buffer_views.as_ref().unwrap()[parsed.document.images_slice()[index].buffer_view.unwrap()];
-            let offset = view.byte_offset.unwrap_or(0);
-            parsed.bin_chunk.as_ref().unwrap()[offset..offset + view.byte_length].to_vec()
-        };
         let second = makepad_gltf::augment_glb_pbr(&makepad_gltf::write_glb_mesh(&[[0., 0., 0.], [2., 0., 0.], [0., 0., 2.]], &[0, 1, 2]), &[material], &primitives).unwrap();
         assert_ne!(second, authored);
         let second_ready = embed_load_ready_images(&second, makepad_texcomp::uastc::Quality::Fast, &encode).unwrap().unwrap();

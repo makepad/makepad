@@ -300,13 +300,20 @@ mod shape_tests {
             "sun = self.model_cascade_at(light_p_ndl, geo_n)",
             "return self.csm_vis(light_p_ndl.xyz, geo_n, light_p_ndl.w)",
             "let sun_lit = self.sun_filled(lm.w, local)",
-            // Baked AO and screen-space AO both gate the AMBIENT fill only;
-            // the direct sun term must never carry the screen-space factor.
-            "self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * (ao * sao)",
-            "self.v_direct * (ao_direct * sun_lit)",
+            // Baked AO and screen-space AO both gate the AMBIENT fill only
+            // (coloured by the multi-bounce term); the direct sun term never
+            // carries the ambient factor, only the sun's own contact shadow.
+            // The fill is the settled atlas's sky + bounce on its charts, the
+            // GI ambient everywhere else; either takes the ambient factors.
+            "var ambient = lm_ind.xyz",
+            "ambient = self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient)",
+            "let analytic = ambient * self.screen_ao_diffuse(ao_pack, ao, albedo)",
+            "self.v_direct * (ao_direct * sun_lit * self.screen_ao_contact(ao_pack))",
         ] {
             assert!(decl.contains(expression), "model lighting lost `{expression}`");
         }
+        let direct = decl.split("self.v_direct * (").nth(1).and_then(|t| t.split('\n').next()).expect("direct term");
+        assert!(!direct.contains("sao"), "the direct sun term carries the screen ambient factor: {direct}");
         assert!(
             decl.contains("let world_normal = raw_world_normal * face_sign"),
             "two-sided receiver normals must face the visible side"
@@ -330,7 +337,7 @@ mod shape_tests {
             "double_sided: uniform(1.0)",
             "let persp = clamp((self.draw_pass.camera_projection * vec4(0.0, 0.0, -1.0, 0.0)).w, 0.0, 1.0)",
             "let view_ray = view_pos.xyz * persp + vec3(0.0, 0.0, persp - 1.0)",
-            "if self.double_sided > 0.5 && dot(raw_view_normal, view_ray) > 0.0 {",
+            "if self.double_sided > 0.5 && self.ssao_ctl.x >= 0.0 && dot(raw_view_normal, view_ray) > 0.0 {",
         ] {
             assert!(decl.contains(expression), "DrawSceneSkinned lost `{expression}`");
         }
@@ -341,7 +348,7 @@ mod shape_tests {
 
         use makepad_draw::makepad_platform::makepad_script::script_eval;
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let (skinned, pbr) = cx.with_vm(|vm| {
+        let (mut skinned, mut pbr) = cx.with_vm(|vm| {
             makepad_draw::script_mod(vm);
             vm.heap_mut().new_module(id!(prelude));
             script_eval!(vm, { mod.prelude.widgets_internal = {
@@ -354,6 +361,8 @@ mod shape_tests {
                 crate::shaders::DrawScenePbr::script_new_with_default(vm),
             )
         });
+        skinned.draw_vars.ensure_compiled(&mut cx);
+        pbr.skinned.draw_vars.ensure_compiled(&mut cx);
         assert_eq!(
             skinned.uniform_value(&cx, live_id!(double_sided))[0],
             1.0,

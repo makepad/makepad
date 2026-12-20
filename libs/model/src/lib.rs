@@ -48,7 +48,8 @@ pub use makepad_strict_json as json;
 /// average in linear light; its occlusion rides in the depth atlas's blue,
 /// and a crown tree's stand-in is a crown layer.
 /// 11: generated stand-ins use indexed quads.
-pub const MODEL_GENERATOR_VERSION: u32 = 11;
+/// 12: indexed shape keys preserve custom normals at shared vertices.
+pub const MODEL_GENERATOR_VERSION: u32 = 12;
 pub use makepad_mesh_edit as mesh;
 
 mod schema;
@@ -58,7 +59,7 @@ pub use scene::*;
 
 mod surface;
 pub use surface::*;
-pub use makepad_gltf::{GlbFurMaterial, GlbLamp, GlbShading};
+pub use makepad_gltf::{GlbFurMaterial, GlbLamp, GlbOptics, GlbShading};
 
 mod mesh_editing;
 pub use mesh_editing::*;
@@ -81,11 +82,14 @@ mod review_pose;
 pub mod templates;
 mod character_mesh;
 pub mod character;
+pub mod humanoid;
 pub mod msdf_text;
 pub use msdf_text::{msdf_text, msdf_text_metrics, MsdfTextSpec, MsdfTextImage, MsdfTextMetrics};
 pub mod import;
 mod program;
 pub use program::*;
+mod organic;
+pub use organic::{BranchSpec, DisplaceNoise, DisplaceSpec, ScatterSpec, MAX_SCATTER_COUNT, MAX_SCATTER_TRIANGLES, MAX_LEAF_CARDS};
 mod build_detail;
 pub use build_detail::{CompileTimings, GeometryTimings, OperationTiming, ProgramBuildDetail, TextureGenerationTimer, TextureTiming, WeatheringTiming};
 pub use review_pose::*;

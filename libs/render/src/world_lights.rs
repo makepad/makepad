@@ -3,7 +3,7 @@
 //! (inverse-square within their range, like glTF lights); rectangles are
 //! area lights (lightmap.rs `AreaRect`). The sun and sky entries stay with
 //! the host's sun rig (`World::sun`) until the Stage cutover wires them.
-use crate::lightmap::{AreaRect, LmLight};
+use crate::lightmap::{AreaEmitter, AreaRect, LmLight};
 use makepad_scene::{Light, World};
 
 pub fn world_light(light: &Light) -> Option<LmLight> {
@@ -29,7 +29,7 @@ pub fn world_light(light: &Light) -> Option<LmLight> {
             let t = (tangent - n * tangent.dot(n)).normalize();
             let mut l = LmLight::omni(pos, color * intensity, range);
             l.dir = n;
-            l.area = Some(AreaRect { tangent: t, half_width: size.x * 0.5, half_height: size.y * 0.5 });
+            l.area = Some(AreaEmitter::LegacyRect(AreaRect { tangent: t, half_width: size.x * 0.5, half_height: size.y * 0.5 }));
             Some(l)
         }
         Light::Sun { .. } | Light::Sky { .. } => None,
@@ -57,7 +57,8 @@ mod tests {
         assert_eq!(out.len(), 2, "the sky stays with the rig and a broken lamp is dropped");
         assert_eq!(out[0].color, vec3f(4.0, 2.0, 1.0));
         assert!(out[0].spot < 0.0 && out[0].area.is_none());
-        let a = out[1].area.unwrap();
+        let Some(AreaEmitter::LegacyRect(a)) = out[1].area else { panic!("a world rectangle keeps its original response") };
+        assert_eq!(out[1].shape(), makepad_scene::LightShape::Rect { width: 2.0, height: 0.5 });
         assert!((a.half_width - 1.0).abs() < 1e-6 && (a.half_height - 0.25).abs() < 1e-6);
         assert!(a.tangent.dot(out[1].dir).abs() < 1e-5, "tangent made perpendicular");
         assert!((out[1].dir.y + 1.0).abs() < 1e-6);

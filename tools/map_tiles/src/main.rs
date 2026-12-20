@@ -7,7 +7,7 @@ mod prefetch;
 mod testmap_cli;
 
 // The bake passes themselves live in the shared library, so an app can run
-// exactly what this CLI runs (apps/route bakes its own test map in-process).
+// exactly what this CLI runs (apps/apps/route bakes its own test map in-process).
 use makepad_map_build::{nav_build, native, versatiles};
 
 use makepad_fast_inflate::gzip_compress;
@@ -61,7 +61,7 @@ The legacy form without the 'versatiles' command is also accepted.
 testmap downloads one city extract (Amsterdam by default) and bakes the
 archive + nav artifacts an app needs to run with no other map data at all.
 Same passes as pbf-detail/pbf-base/nav-build, chained; ~1 minute after the
-download. apps/route runs this recipe in-process on first launch.
+download. apps/apps/route runs this recipe in-process on first launch.
 
 Nav artifacts: nav-build writes <basename>.graph (routing graph) and
 <basename>.search (place/POI/street index) from one PBF scan.

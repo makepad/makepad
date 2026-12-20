@@ -206,6 +206,7 @@ fn gpu_guard_the_scatter_fills_the_field() {
                     crate::local_shadows::hardware_sampling::script_mod(vm);
                 }
                 crate::clustered::script_mod(vm);
+                crate::cookies::script_mod(vm);
                 super::script_mod(vm);
                 crate::shaders::script_mod(vm);
                 crate::local_shadows::script_mod(vm);

@@ -17,7 +17,7 @@ impl Default for SsrState {
     fn default() -> Self {
         Self {
             settings: SsrSettings::default(),
-            gloss_floor: 0.35,
+            gloss_floor: crate::quality_tier::PLAIN_REFLECTION_GLOSS_FLOOR,
             pass: SsrPass::default(),
             pending: None,
             origin: Vec3f::default(),
@@ -47,6 +47,7 @@ impl Renderer {
             self.ssr.warned_capability = true;
         }
         self.hdr_output && self.ssr.settings.active() && cx.gpu_info().mixed_output_passes
+            && !self.glass.no_reflections
     }
 
     /// Schedule beside volume fog before the scene draws. Attachments 1/2
@@ -90,9 +91,12 @@ impl Renderer {
             return None;
         };
         let camera = Self::post_camera(cx.cx, pending.scene, self.ssr.origin);
+        // Before this frame's pyramid records: the set it reads is the
+        // previous frame's, as the trace's scene is.
+        let radiance = self.graphics_tier.budget().ssr_rough_cone.then(|| self.radiance.latest()).flatten();
         self.ssr.pass.record(cx, SsrFrame {
             settings: self.ssr.settings, gloss_floor: self.ssr.gloss_floor, camera, depth: &pending.depth, scene,
-            surface: &pending.surface, envspec: &pending.envspec, size: pending.size, parent,
+            surface: &pending.surface, envspec: &pending.envspec, size: pending.size, parent, radiance,
         })
     }
 }

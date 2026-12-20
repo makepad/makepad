@@ -27,10 +27,9 @@ pub mod simplify;
 pub mod spatial;
 pub mod surface;
 
-pub use bake::{
-    uv_atlas_bake, uv_atlas_bake_ctl, uv_box_bake, uv_chart_bake, uv_xatlas_bake,
-    uv_xatlas_bake_ctl, uv_xatlas_unwrap, uv_xatlas_unwrap_ctl, BakedMesh,
-};
+pub use bake::{uv_atlas_bake, uv_atlas_bake_ctl, uv_box_bake, uv_chart_bake, BakedMesh};
+#[cfg(feature = "xatlas")]
+pub use bake::{uv_xatlas_bake, uv_xatlas_bake_ctl, uv_xatlas_unwrap, uv_xatlas_unwrap_ctl};
 pub use decoder::{decode, DecodedMesh, TriangulationMode};
 pub use encoder::{encode, EncodeOptions, FctTokens};
 pub use math::V3;

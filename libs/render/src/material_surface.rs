@@ -1793,7 +1793,12 @@ impl PreparedSurface {
         plan.prepare(definition, remaining, level)
     }
     pub fn bytes(&self)->usize{self.normal.bytes()+self.occlusion.bytes()+self.emissive.bytes()+self.splat.as_ref().map_or(0,PreparedSplat::bytes)}
-    pub fn upload(self,cx:&mut Cx)->UploadedSurface {UploadedSurface{definition:std::sync::Arc::new(self.definition),normal:self.normal.upload(cx),occlusion:self.occlusion.upload(cx),emissive:self.emissive.upload(cx),splat:self.splat.map(|s|s.upload(cx,&mut Default::default(),&|_|0))}}
+    pub fn upload(self,cx:&mut Cx)->UploadedSurface {self.upload_cached(cx,&mut Default::default())}
+    pub(crate) fn upload_cached(self,cx:&mut Cx,cache:&mut std::collections::HashMap<u64,Texture>)->UploadedSurface {
+        UploadedSurface{definition:std::sync::Arc::new(self.definition),normal:self.normal.upload_cached(cx,cache),
+            occlusion:self.occlusion.upload_cached(cx,cache),emissive:self.emissive.upload_cached(cx,cache),
+            splat:self.splat.map(|s|s.upload(cx,cache,&|_|0))}
+    }
 }
 
 #[cfg(test)]

@@ -31,8 +31,9 @@ script_mod! {
     // cascades, fog. A far forest then turns with the camera and follows the
     // time of day.
     //
-    // Depth: the bake's depth atlas rides in the OCCLUSION slot (impostor.rs
-    // `ImpostorBake::depth`), the surface's occlusion in its blue.
+    // Depth: the bake's depth atlas rides in the cookie slot (`cookie_atlas`,
+    // impostor.rs `ImpostorBake::depth`; no cookies here), the surface's
+    // occlusion in its blue.
     // The quad rasterises at the front of the bounding sphere and the pixel
     // pushes its depth back to the baked surface (a conservative `@greater`
     // write: the early depth test still rejects a stand-in behind a hill),
@@ -41,6 +42,9 @@ script_mod! {
     // it never takes (csm_own, draw_models.rs), as the mesh's layers never do.
     mod.draw.DrawSceneImpostor = mod.std.set_type_default() do #(DrawSceneImpostor::script_shader(vm)){
         ..mod.draw.DrawSceneFoliageLit
+        sun_cookie: mod.draw.ClusteredLighting.sun_cookie
+        cluster_cookie: mod.draw.ClusteredLighting.cluster_cookie
+        caustic_lift: mod.draw.ClusteredLighting.caustic_lift
 
         // In-cell uvs of views 0 and 1, of view 2 plus weights 0 and 1, and
         // the three views' cells (i + GRID j).
@@ -156,7 +160,7 @@ script_mod! {
         imp_depth_ao: fn(uv: vec2, cell: float) -> vec2 {
             let cy = floor((cell + 0.5) / #(crate::impostor::GRID_F))
             let cx = floor(cell + 0.5 - cy * #(crate::impostor::GRID_F))
-            let q = self.occlusion_map.sample((vec2(cx, cy) + clamp(uv, vec2(0.004, 0.004), vec2(0.996, 0.996))) / #(crate::impostor::GRID_F))
+            let q = self.cookie_atlas.sample((vec2(cx, cy) + clamp(uv, vec2(0.004, 0.004), vec2(0.996, 0.996))) / #(crate::impostor::GRID_F))
             return vec2((q.x * (65280.0 / 65535.0) + q.y * (255.0 / 65535.0)) * 2.0 - 1.0, q.z)
         }
         imp_normal: fn(uv: vec2, cell: float) -> vec3 {
@@ -215,21 +219,16 @@ script_mod! {
             let ndl = dot(n, l)
             // The copy's own tint and adjust, as its mesh draws them.
             let albedo = self.color_adjust(self.to_scene(alb) * self.to_lin(self.v_tint.xyz), self.tint, self.color_adjust_ctl)
-            var sao = 1.0
-            if self.ssao_ctl.x > 0.001 {
-                let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-                sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)).x) * self.ssao_ctl.x
-            }
-            // The foliage lane's terms (shaders/foliage.rs).
-            let wrap = clamp(ndl * 0.7 + 0.3, 0.0, 1.0)
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            // The foliage lane's terms (shaders/foliage.rs SceneFoliageShade).
             let back = max(dot(v * (0.0 - 1.0), l), 0.0)
             var through = vec3(1.0, 1.0, 1.0) * (back * back * back * 0.5 * leaf)
             if self.crown > 0.5 {
                 through = vec3(1.1, 1.2, 0.45) * (back * back * back * 0.8 * ao * leaf)
             }
-            let ambient = mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) * (ao * sao)
-            let vis = self.csm_vis_fast(wp, n, max(ndl, 0.0))
-            let lit = albedo * (ambient + self.sun_color * ((vec3(wrap, wrap, wrap) + through) * vis * mix(1.0, ao, 0.5)))
+            let vis = self.csm_vis_fast(wp, n, max(ndl, 0.0)) * self.screen_ao_contact(ao_pack)
+            let lit = self.foliage_lit(albedo, n, v, l, wp, ao, ao_pack, vis, through)
             return vec4(self.scene_fogged(self.to_display(lit), self.v_fog, wp, self.fog_density), self.cut_alpha(cut))
         }
 

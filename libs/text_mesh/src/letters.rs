@@ -392,7 +392,7 @@ pub fn build_text3d(params: &Text3dParams) -> Result<Text3d, String> {
             variations: params.axes.clone(),
         },
     );
-    layouter.define_font_family(family, FontFamilyDefinition { font_ids: vec![font_id], expected_member_count: 1, diagnostics: Default::default() });
+    layouter.define_font_family(family, FontFamilyDefinition { font_ids: vec![font_id], expected_member_count: 1, diagnostics: Default::default(), after_system_fallbacks: 0 });
     let align = match params.align {
         TextAlign::Left => 0.0,
         TextAlign::Center => 0.5,

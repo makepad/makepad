@@ -23,6 +23,8 @@ script_mod! {
         // DELIBERATE: the sky is a cube the camera sits INSIDE, so every
         // visible face is a back face. Culling erases the sky completely.
         cull_mode: @None
+        // Drawn after the opaque world, on the far plane: nothing to occlude.
+        depth_write: false
         v_dir: varying(vec3f)
 
         vertex: fn() {
@@ -74,6 +76,8 @@ script_mod! {
         // Same deliberate choice as DrawSceneSky: the camera sits INSIDE
         // the dome, every visible face is a back face.
         cull_mode: @None
+        // Drawn after the opaque world, on the far plane: nothing to occlude.
+        depth_write: false
         // Night-sky panorama (equirectangular; NASA SVS Deep Star Map —
         // see the sandbox's resources/sky/ATTRIBUTION.txt). A 1x1 black
         // stand-in binds when no map is loaded; star_r0.w gates it.
@@ -84,6 +88,34 @@ script_mod! {
         // height x layer above the eye, 0, 0, on); fog colour in rgb.
         sky_fog: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         sky_fog_color: uniform(vec3(0.0, 0.0, 0.0))
+        // The sun-dependent half of the sky (crate::sky::SkyFrame), one per
+        // view. Perez A,B,C,D per channel (E rides in `pz_e`).
+        pz_y: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        pz_x: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        pz_yc: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        pz_e: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // 1 / F(0, theta_s) per channel.
+        pz_f0: uniform(vec4(1.0, 1.0, 1.0, 0.0))
+        // Zenith Yxy + night blend in w.
+        zenith: uniform(vec4(1.0, 0.31, 0.32, 0.0))
+        // MODEL sun direction (clamped ~2 deg for Perez) + exposure in w.
+        sun_e: uniform(vec4(0.0, 1.0, 0.0, 0.12))
+        // TRUE sun direction, unclamped: the disc, Mie and afterglow ride it
+        // below the horizon. w is the HDR lane's sky gain.
+        sun_true: uniform(vec4(0.0, 1.0, 0.0, 0.0))
+        // Celestial rotation rows (world dir -> star map dir); row 0's w is
+        // the star gain (0 = no map bound).
+        star_r0: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        star_r1: uniform(vec4(0.0, 1.0, 0.0, 0.0))
+        star_r2: uniform(vec4(0.0, 0.0, 1.0, 0.0))
+        // The shared sky model's lanes (crate::sky::SkyFrame), for sky hooks.
+        sun_model: uniform(vec4(0.0, 1.0, 0.0, 0.025))
+        sun_dir: uniform(vec4(0.0, 1.0, 0.0, 0.999989))
+        sun_radiance: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        world_up: uniform(vec4(0.0, 1.0, 0.0, 1.0))
+        star_east: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        blend: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        exposure: uniform(1.0)
 
         vertex: fn() {
             let pos = self.get_size() * self.geom.geom_pos + self.get_pos()

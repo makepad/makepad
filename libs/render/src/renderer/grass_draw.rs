@@ -166,6 +166,7 @@ impl Renderer {
         };
         // Metal compiles pipelines asynchronously: no grass until it exists
         // (the terrain's own grass texture is there meanwhile).
+        draw.pbr.skinned.draw_vars.ensure_compiled(cx.cx);
         let ready = draw.pbr.skinned.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready_here(id));
         if ready {
             self.orm_neutral(cx.cx);
@@ -175,12 +176,14 @@ impl Renderer {
             let f = &grass.field;
             let b = &f.blades;
             let (w, d) = (f.nx as f32 * f.cell, f.nz as f32 * f.cell);
-            draw.pbr.skinned.morph_weights0 = vec4(f.origin[0], f.origin[1], 1.0 / w, 1.0 / d);
-            draw.pbr.skinned.morph_weights1 = vec4(f.nx as f32, f.nz as f32, f.cell, 0.0);
-            draw.pbr.skinned.morph_weights2 = vec4(b.height, b.width, lod.reach, b.wind);
-            draw.pbr.skinned.morph_weights3 = vec4(b.lush[0], b.lush[1], b.lush[2], 0.0);
-            draw.pbr.skinned.morph_weights4 = vec4(b.dry[0], b.dry[1], b.dry[2], 0.0);
-            draw.pbr.skinned.morph_weights5 = vec4(eye.x, eye.y, eye.z, 0.0);
+            draw.pbr.skinned.set_morph_lanes(cx.cx, &[
+                [f.origin[0], f.origin[1], 1.0 / w, 1.0 / d],
+                [f.nx as f32, f.nz as f32, f.cell, 0.0],
+                [b.height, b.width, lod.reach, b.wind],
+                [b.lush[0], b.lush[1], b.lush[2], 0.0],
+                [b.dry[0], b.dry[1], b.dry[2], 0.0],
+                [eye.x, eye.y, eye.z, 0.0],
+            ]);
             let vars = &mut draw.pbr.skinned.draw_vars;
             vars.set_uniform(cx.cx, live_id!(wind_state), &self.wind_clock.state());
             vars.set_uniform(cx.cx, live_id!(wind_scroll), &self.wind_clock.scroll());
@@ -197,10 +200,14 @@ impl Renderer {
                 vars.set_texture(5, &detail);
                 vars.set_texture(6, &neutral);
                 if let Some(id) = vars.draw_shader_id {
-                    for name in [live_id!(orm_map), live_id!(normal_map), live_id!(occlusion_map), live_id!(emissive_map)] {
+                    for name in [live_id!(orm_map), live_id!(normal_map), live_id!(emissive_map)] {
                         if let Some(slot) = cx.cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name).filter(|slot| *slot < vars.texture_slots.len()) {
                             vars.set_texture(slot, &neutral);
                         }
+                    }
+                    // The cookie atlas the lane bound (bind_model_lane) stays.
+                    if let Some(slot) = cx.cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(cookie_atlas)).filter(|slot| vars.texture_slots.get(*slot).is_some_and(Option::is_none)) {
+                        vars.set_texture(slot, &neutral);
                     }
                 }
             }
@@ -224,7 +231,7 @@ impl Renderer {
                 draw.pbr.skinned.draw_vars.geometry_id = Some(geometry.geometry_id());
                 let blades = grass.cull.level_blades[level];
                 for &(x, z) in patches {
-                    draw.pbr.skinned.morph_weights6 = vec4(x, z, 0.0, crate::grass::PATCH);
+                    draw.grass_patch = vec4(x, z, 0.0, crate::grass::PATCH);
                     if draw.pbr.skinned.draw_vars.can_instance() {
                         let area = cx.add_instance(&mut draw.pbr.skinned.draw_vars);
                         draw.pbr.skinned.draw_vars.area = cx.update_area_refs(draw.pbr.skinned.draw_vars.area, area);
@@ -241,7 +248,7 @@ impl Renderer {
                     if patches.is_empty() { continue; }
                     draw.pbr.skinned.draw_vars.geometry_id = Some(levels[level].geometry_id());
                     for &(x, z) in patches {
-                        draw.pbr.skinned.morph_weights6 = vec4(x, z, 0.0, crate::grass::PATCH);
+                        draw.grass_patch = vec4(x, z, 0.0, crate::grass::PATCH);
                         if draw.pbr.skinned.draw_vars.can_instance() {
                             let area = cx.add_instance(&mut draw.pbr.skinned.draw_vars);
                             draw.pbr.skinned.draw_vars.area = cx.update_area_refs(draw.pbr.skinned.draw_vars.area, area);

@@ -111,7 +111,7 @@ const FILTERS: &str = r##"
 // overlapping 2x2 boxes round the centre plus the centre box, weighted
 // 0.5 / 0.125 x4) of the host's `bloom_tap`, `t` one source texel.
 $M.BloomDown13 = {
-    bloom_down13: fn(uv: vec2, t: vec2) -> vec3 {
+    bloom_down13: fn(uv: vec2, t: vec2) -> vec4 {
         let a = self.bloom_tap(uv + vec2(0.0 - 2.0 * t.x, 2.0 * t.y))
         let b = self.bloom_tap(uv + vec2(0.0, 2.0 * t.y))
         let c = self.bloom_tap(uv + vec2(2.0 * t.x, 2.0 * t.y))
@@ -133,20 +133,23 @@ $M.BloomDown13 = {
 // bloom spreads (a halo that keeps the light it moves) subtracts the same amount.
 $M.BloomKnee = {
     bloom_knee: fn(c: vec3, t: float) -> vec3 {
-        if t <= 0.0 { return c }
-        let knee = t * 0.5
+        return c * self.bloom_fraction(c, t, 0.5)
+    }
+    bloom_fraction: fn(c: vec3, t: float, width: float) -> float {
+        if t <= 0.0 { return 1.0 }
+        let knee = t * width
         let b = max(c.x, max(c.y, c.z))
         let rq = clamp(b - t + knee, 0.0, 2.0 * knee)
         let soft = rq * rq / (4.0 * knee + 0.00001)
-        return c * (max(soft, b - t) / max(b, 0.00001))
+        return max(soft, b - t) / max(b, 0.00001)
     }
 }
 // The 3x3 tent upsample of the host's `small` level, `t` its offset.
 $M.BloomTent = {
-    bloom_tent: fn(uv: vec2, t: vec2) -> vec3 {
-        var c = self.small.sample(uv).xyz * 4.0
-        c = c + (self.small.sample(uv + vec2(t.x, 0.0)).xyz + self.small.sample(uv - vec2(t.x, 0.0)).xyz + self.small.sample(uv + vec2(0.0, t.y)).xyz + self.small.sample(uv - vec2(0.0, t.y)).xyz) * 2.0
-        c = c + self.small.sample(uv + vec2(t.x, t.y)).xyz + self.small.sample(uv - vec2(t.x, t.y)).xyz + self.small.sample(uv + vec2(t.x, 0.0 - t.y)).xyz + self.small.sample(uv - vec2(t.x, 0.0 - t.y)).xyz
+    bloom_tent: fn(uv: vec2, t: vec2) -> vec4 {
+        var c = self.small.sample(uv) * 4.0
+        c = c + (self.small.sample(uv + vec2(t.x, 0.0)) + self.small.sample(uv - vec2(t.x, 0.0)) + self.small.sample(uv + vec2(0.0, t.y)) + self.small.sample(uv - vec2(0.0, t.y))) * 2.0
+        c = c + self.small.sample(uv + vec2(t.x, t.y)) + self.small.sample(uv - vec2(t.x, t.y)) + self.small.sample(uv + vec2(t.x, 0.0 - t.y)) + self.small.sample(uv - vec2(t.x, 0.0 - t.y))
         return c / 16.0
     }
 }
@@ -268,11 +271,11 @@ $M.Bloom = $M.Bloom{strength: 0.7 threshold: 0.85 knee: 0.5 radius: 0.75 halatio
 $M.kit_bloom = fn(p) {
     // The pyramid's filters are the render graph's BloomDown13 and BloomTent.
     let down = fn() -> vec4 {
-        return vec4(self.bloom_down13(self.uv(), self.texel() * 0.5), 1.0)
+        return vec4(self.bloom_down13(self.uv(), self.texel() * 0.5).xyz, 1.0)
     }
-    let down_taps = $M.BloomDown13{bloom_tap: fn(uv: vec2) -> vec3 { return self.src.sample(uv).xyz }}
+    let down_taps = $M.BloomDown13{bloom_tap: fn(uv: vec2) -> vec4 { return self.src.sample(uv) }}
     let up = fn() -> vec4 {
-        return vec4(self.same.sample(self.uv()).xyz + self.bloom_tent(self.uv(), self.texel() * 0.5 * (0.5 + self.radius)), 1.0)
+        return vec4(self.same.sample(self.uv()).xyz + self.bloom_tent(self.uv(), self.texel() * 0.5 * (0.5 + self.radius)).xyz, 1.0)
     }
     return [
         {at: @hdr name: "d0" reads: [@color] slots: ["source"] scale: 0.5 scale_height: 1080 uniforms: {threshold: p.threshold knee: p.knee compress: p.compress}

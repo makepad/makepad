@@ -31,17 +31,17 @@ script_mod! {
     mod.draw.DrawSceneGrass = mod.std.set_type_default() do #(DrawSceneGrass::script_shader(vm)){
         ..mod.draw.DrawScenePbr
         // A blade is no model's own layer: every caster shadows it.
-        csm_own_limit: fn(ci: float) -> float {
-            return 2.0
+        csm_own_limit: fn(ci: float) -> vec2 {
+            return vec2(2.0, 0.0)
         }
-        // The field rides the morph weight lanes (the blades never morph;
-        // the PBR stream has no room for a new lane): 0 = origin x, z,
-        // 1 / width, 1 / depth; 1 = texels x, z, cell metres;
-        // 2 = blade height, width, reach, wind; 3, 4 = sRGB lush and dry
-        // blades; 5 = eye xyz; 6 = this patch's corner
-        // x, z and side (w). Per draw: the world wind (SceneWind) and the
-        // screen's density (grass.rs GrassLod): metres every blade grows out
-        // to, the reach, the widest a thinned blade grows (authored widths).
+        // The field rides the morph weight uniforms (the blades never
+        // morph): 0 = origin x, z, 1 / width, 1 / depth; 1 = texels x, z,
+        // cell metres; 2 = blade height, width, reach, wind; 3, 4 = sRGB
+        // lush and dry blades; 5 = eye xyz. The patch's corner x, z and
+        // side (w) is the instance's `grass_patch`. Per draw: the world
+        // wind (SceneWind) and the screen's density (grass.rs GrassLod):
+        // metres every blade grows out to, the reach, the widest a thinned
+        // blade grows (authored widths).
         wind_state: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         wind_scroll: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         grass_lod: uniform(vec4(1.0, 1.0, 1.0, 0.0))
@@ -116,14 +116,14 @@ script_mod! {
             let yaw = self.geom.ao_uv * 6.2831853
             // Every patch shares one root pattern; each turns and mirrors it
             // its own way (one of 8, by its corner), so it has no 2 m period.
-            let corner = self.morph_weights6.xy
+            let corner = self.grass_patch.xy
             let o = floor(self.wind_hash(corner * 0.5 + vec2(0.37, 0.71)) * 7.999)
             let m = step(3.5, o)
             let r = o - 4.0 * m
             var u = vec2(mix(self.geom.px, 1.0 - self.geom.px, m), self.geom.pz)
             u = mix(u, vec2(u.y, u.x), r - 2.0 * floor(r * 0.5))
             u = vec2(mix(u.x, 1.0 - u.x, step(0.5, r) * step(r, 2.5)), mix(u.y, 1.0 - u.y, step(1.5, r)))
-            let seed = corner + u * self.morph_weights6.w
+            let seed = corner + u * self.grass_patch.w
             // Clumps (0.7 m cells, the nearest of the four jittered centres
             // around): the roots draw together toward their clump's centre,
             // and a clump's blades share their height, colour and density
@@ -331,10 +331,14 @@ script_mod! {
             let l = normalize(self.light_dir)
             let v = normalize(self.eye.xyz - wp)
             let ndl = max(dot(n, l), 0.0)
-            let vis = self.csm_vis_fast(wp, n, ndl)
+            // The scene's screen occlusion (the lane binding sets it as for
+            // the model lanes): a blade at a rock's foot sits in its crease
+            // and in its contact shadow.
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let vis = self.csm_vis_fast(wp, n, ndl) * self.screen_ao_contact(ao_pack)
             let albedo = self.to_scene(self.v_tint.xyz)
-            let occ = mix(0.35, 1.0, self.v_tint.w)
-            let ambient = self.gi_ambient(wp, n, mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))) * occ
+            let ambient = self.gi_ambient(wp, n, mix(self.sun_ground, self.sun_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0))) * self.screen_ao_diffuse(ao_pack, mix(0.35, 1.0, self.v_tint.w), albedo)
             // Sun through the blade toward the eye: a thin leaf glows.
             let back = max(dot(v * (0.0 - 1.0), l), 0.0)
             let through = back * back * back * 0.45 * self.v_tint.w

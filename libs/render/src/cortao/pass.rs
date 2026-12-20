@@ -27,11 +27,15 @@
 // - Choose sample/ray/filter counts through four runtime tiers; the main tap
 //   loop runs to a runtime count under a literal bound of 24.
 // - Mix both words of a frame counter and upload the seed as exact 16-bit halves.
-// - Own a three-stage fragment chain, fixed-size atlas/MRT and R8 targets,
-//   shared runtime LUTs, replaceable surface draw, readiness and GPU timings.
+// - Own a three-stage fragment chain, fixed-size atlas/MRT and RGBA8 pack
+//   targets, shared runtime LUTs, replaceable surface draw, readiness and GPU
+//   timings.
+// - Pack a bent normal and a sun contact-shadow march beside the visibility,
+//   or (with a radiance pyramid) a near-field coloured bounce in its place.
 // - Reject invalid frame inputs before computing uniforms or recording passes.
-// - A temporal resolve stage (not in CORTAO) with ping-pong RGBA16F history,
-//   reprojected by the previous depth's camera; hosts opt in per frame.
+// - A temporal resolve stage (not in CORTAO) with ping-pong RGBA16F pack and
+//   geometry history, reprojected by the previous depth's camera; hosts opt
+//   in per frame.
 // - An optional half-resolution chain with a full-resolution depth-aware
 //   upsample, preserving the host's prepass surface hook and output size.
 
@@ -165,9 +169,34 @@ impl CortaoInput<'_> {
 }
 
 pub enum CortaoOutput {
-    /// At the input's device size, red is visibility (one means unoccluded):
-    /// R8 at Half or without history; at Full with history, RGBA16F (green: depth).
+    /// At the input's device size, the pack: red is visibility (one means
+    /// unoccluded), green and blue the world bent normal as octahedral fields
+    /// folded at -y (see `cortao_dir_encode`), alpha the contact visibility (one
+    /// without [`CortaoConfig::contact`](super::CortaoConfig::contact)). With a
+    /// near light ([`CortaoPass::set_near_light`]) rgb is instead the colour
+    /// visibility times [`COLOR_PACK_SCALE`] (see [`CortaoNearLight`]). RGBA8 at Half or without
+    /// history; RGBA16F at Full with history.
     Visibility(Texture),
+}
+
+/// Not in CORTAO: one bounce of the light near each surface. Every ray a tap
+/// blocks first brings the light of the surface that blocks it, read from the
+/// previous frame's picture (which matches the previous frame's depth the chain
+/// runs over), weighted by its share of the cosine hemisphere; where that surface
+/// faces away or lies toward the AO radius, the receivers' hemisphere ambient in
+/// its direction stands in for it. The pack's rgb
+/// then says what the receivers' hemisphere ambient toward the surface normal,
+/// `mix(ground, sky, n.y * 0.5 + 0.5)`, must be scaled by to become the sky seen
+/// through the bent normal plus that bounce: `(hemi(bent) * visibility + bounce)
+/// / hemi(n)`, stored times [`COLOR_PACK_SCALE`]. Where the ambient is that
+/// hemisphere, a closed white room comes out exactly one.
+pub struct CortaoNearLight {
+    /// The previous frame's lit picture, halved one to four times
+    /// (`radiance_pyramid::RadiancePyramid`).
+    pub radiance: [Texture; crate::radiance_pyramid::RADIANCE_LEVELS],
+    /// The receivers' hemisphere ambient from above and from below (world y up).
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
 }
 
 /// Murmur3's 32-bit finalizer, with wrapping arithmetic on both frame words.
@@ -206,6 +235,14 @@ pub fn tap_table(samples: u32) -> Vec<[f32; 4]> {
 
 /// How much of the reprojected history a frame keeps.
 const HISTORY_WEIGHT: f32 = 0.85;
+/// The contact march's literal loop bound (shaders.rs `contact`).
+pub const CONTACT_MAX_STEPS: u32 = 16;
+/// What the colour pack stores of the colour visibility: an eight-bit code holds
+/// exactly one (code 64), so an unoccluded or white-furnace receiver reads back
+/// unchanged; the range reaches [`COLOR_PACK_RANGE`].
+pub const COLOR_PACK_SCALE: f64 = 64.0 / 255.0;
+/// The largest colour visibility the pack holds; receivers decode by it.
+pub const COLOR_PACK_RANGE: f64 = 1.0 / COLOR_PACK_SCALE;
 const STAGE_NAMES: [&str; 5] = [
     "ssao prepass",
     "ssao main",
@@ -217,17 +254,18 @@ const STAGE_NAMES: [&str; 5] = [
 #[derive(Clone, Copy)]
 enum StageColor {
     R32F,
-    R8,
+    Rgba8,
     Rgba16F,
 }
 
 struct StageColors<const N: usize>([StageColor; N]);
 
 const PREPASS_COLORS: StageColors<2> = StageColors([StageColor::R32F; 2]);
-const MAIN_COLORS: StageColors<1> = StageColors([StageColor::R8]);
-const FILTER_COLORS: StageColors<1> = StageColors([StageColor::R8]);
-const RESOLVE_COLORS: StageColors<1> = StageColors([StageColor::Rgba16F]);
-const UPSAMPLE_COLORS: StageColors<1> = StageColors([StageColor::R8]);
+const MAIN_COLORS: StageColors<1> = StageColors([StageColor::Rgba8]);
+const FILTER_COLORS: StageColors<1> = StageColors([StageColor::Rgba8]);
+/// The pack's history and the geometry it was resolved for.
+const RESOLVE_COLORS: StageColors<2> = StageColors([StageColor::Rgba16F; 2]);
+const UPSAMPLE_COLORS: StageColors<1> = StageColors([StageColor::Rgba8]);
 
 impl<const N: usize> StageColors<N> {
     fn formats(&self, size: TextureSize) -> [TextureFormat; N] {
@@ -235,7 +273,7 @@ impl<const N: usize> StageColors<N> {
             let size = size.clone();
             match color {
                 StageColor::R32F => TextureFormat::RenderRf32 { size, initial: true },
-                StageColor::R8 => TextureFormat::RenderRu8 { size, initial: true },
+                StageColor::Rgba8 => TextureFormat::RenderBGRAu8 { size, initial: true },
                 StageColor::Rgba16F => TextureFormat::RenderRGBAf16 { size, initial: true },
             }
         })
@@ -263,10 +301,11 @@ struct CortaoTargets {
     normals: Texture,
     raw: Texture,
     output: Texture,
-    /// Only Half allocates a separate, full-resolution R8 output.
+    /// Only Half allocates a separate, full-resolution output.
     upsampled: Option<Texture>,
-    /// The resolve's two RGBA16F targets, made on the first frame with history.
-    history: Option<[Texture; 2]>,
+    /// The resolve's two (pack, geometry) RGBA16F target pairs, made on the
+    /// first frame with history.
+    history: Option<[[Texture; 2]; 2]>,
 }
 
 impl CortaoTargets {
@@ -323,6 +362,7 @@ pub struct CortaoPass {
     draw_resolve: Option<Box<DrawCortaoResolve>>,
     draw_upsample: Option<Box<DrawCortaoUpsample>>,
     upsample_source: Option<(DrawShaderId, u64)>,
+    near: Option<CortaoNearLight>,
     /// The half-size upsample cannot run here: the host prepass binds so many
     /// textures that it (two more) would not fit a draw call's slots, or its
     /// pipeline failed to build. Said once, then the chain stays Full.
@@ -372,11 +412,17 @@ impl CortaoPass {
                 cx.try_with_vm(|vm| Box::new(DrawCortaoResolve::script_new_with_default(vm)));
         }
         let stages = [
-            (self.draw_prepass.as_ref().and_then(|d| d.draw_vars.draw_shader_id), PREPASS_COLORS.layout()),
-            (self.draw_main.as_ref().and_then(|d| d.draw_vars.draw_shader_id), MAIN_COLORS.layout()),
-            (self.draw_filter.as_ref().and_then(|d| d.draw_vars.draw_shader_id), FILTER_COLORS.layout()),
-            (self.draw_resolve.as_ref().and_then(|d| d.draw_vars.draw_shader_id), RESOLVE_COLORS.layout()),
-        ];
+            (self.draw_prepass.as_mut().map(|d| &mut d.draw_vars), PREPASS_COLORS.layout()),
+            (self.draw_main.as_mut().map(|d| &mut d.draw_vars), MAIN_COLORS.layout()),
+            (self.draw_filter.as_mut().map(|d| &mut d.draw_vars), FILTER_COLORS.layout()),
+            (self.draw_resolve.as_mut().map(|d| &mut d.draw_vars), RESOLVE_COLORS.layout()),
+        ].map(|(vars, layout)| {
+            let id = vars.and_then(|vars| {
+                vars.ensure_compiled(cx);
+                vars.draw_shader_id
+            });
+            (id, layout)
+        });
         // Probe every pipeline even when another is pending, to queue them together.
         self.ready = stages.iter().fold(true, |ready, (id, layout)| {
             id.is_some_and(|id| cx.draw_shader_ready_for(id, layout)) && ready
@@ -471,6 +517,15 @@ impl CortaoPass {
             return false;
         }
         ready
+    }
+
+    /// Gather the near bounce into a colour pack from the next run on, or (None)
+    /// go back to the plain pack. Switching starts the history afresh.
+    pub fn set_near_light(&mut self, near: Option<CortaoNearLight>) {
+        if near.is_some() != self.near.is_some() {
+            self.history_last = None;
+        }
+        self.near = near;
     }
 
     /// Replace the prepass by a host-derived draw with surface callbacks.
@@ -657,11 +712,8 @@ impl CortaoPass {
                 width: width as usize,
                 height: height as usize,
             };
-            let [history] = RESOLVE_COLORS.formats(size);
-            targets.history = Some([
-                Texture::new_with_format(cx.cx, history.clone()),
-                Texture::new_with_format(cx.cx, history),
-            ]);
+            let pair = |cx: &mut Cx| RESOLVE_COLORS.formats(size.clone()).map(|format| Texture::new_with_format(cx, format));
+            targets.history = Some([pair(cx.cx), pair(cx.cx)]);
         }
         if !input.history {
             self.stages[3].pass.withdraw(cx.cx);
@@ -749,6 +801,38 @@ impl CortaoPass {
         dv.set_uniform(cx.cx, live_id!(u_limits), &limits);
         dv.set_uniform(cx.cx, live_id!(u_backface_boost), &[main.backface_boost]);
         dv.set_uniform(cx.cx, live_id!(u_min_occluder), &[input.config.min_occluder]);
+        // World from view is the view rotation's transpose: its rows are the columns
+        // of `view_from_world` (column-major).
+        let r = &input.camera.view_from_world;
+        dv.set_uniform(cx.cx, live_id!(u_world_x), &[r[0], r[1], r[2], 0.0]);
+        dv.set_uniform(cx.cx, live_id!(u_world_y), &[r[4], r[5], r[6], 0.0]);
+        dv.set_uniform(cx.cx, live_id!(u_world_z), &[r[8], r[9], r[10], 0.0]);
+        let contact = &input.config.contact;
+        let toward = contact.toward_light;
+        let view_light = std::array::from_fn::<f32, 3, _>(|row| (0..3).map(|col| r[col * 4 + row] * toward[col]).sum());
+        let length = view_light.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let steps = if length > 1e-6 { contact.steps.min(CONTACT_MAX_STEPS) } else { 0 };
+        let view_light = view_light.map(|v| if steps > 0 { v / length } else { 0.0 });
+        dv.set_uniform(cx.cx, live_id!(u_contact_dir), &[view_light[0], view_light[1], view_light[2], steps as f32]);
+        dv.set_uniform(cx.cx, live_id!(u_contact), &[contact.length, contact.thickness, 0.0, 0.0]);
+        let colored = if self.near.is_some() { 1.0 } else { 0.0 };
+        match &self.near {
+            Some(near) => {
+                for (k, level) in near.radiance.iter().enumerate() {
+                    dv.set_texture(3 + k, level);
+                }
+                let first_level = if half { 0.0 } else { -1.0 };
+                dv.set_uniform(cx.cx, live_id!(u_near), &[1.0, first_level, 0.0, 0.0]);
+                dv.set_uniform(cx.cx, live_id!(u_sky), &[near.sky[0], near.sky[1], near.sky[2], 0.0]);
+                dv.set_uniform(cx.cx, live_id!(u_ground), &[near.ground[0], near.ground[1], near.ground[2], 0.0]);
+            }
+            None => {
+                for k in 0..crate::radiance_pyramid::RADIANCE_LEVELS {
+                    dv.empty_texture(3 + k);
+                }
+                dv.set_uniform(cx.cx, live_id!(u_near), &[0.0; 4]);
+            }
+        }
         run_stage(
             cx,
             &mut self.stages,
@@ -770,6 +854,7 @@ impl CortaoPass {
             live_id!(u_size),
             &[filter.resolution[0], filter.resolution[1], dims[2], dims[3]],
         );
+        dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
         dv.set_uniform(
             cx.cx,
             live_id!(u_filter),
@@ -810,8 +895,9 @@ impl CortaoPass {
             let dv = &mut draw_resolve.draw_super.draw_vars;
             dv.set_texture(0, &targets.packed);
             dv.set_texture(1, &targets.output);
-            dv.set_texture(2, &history[1 - write]);
+            dv.set_texture(2, &history[1 - write][0]);
             dv.set_texture(3, &targets.normals);
+            dv.set_texture(4, &history[1 - write][1]);
             dv.set_uniform(cx.cx, live_id!(u_depth_code), &input.camera.depth_code);
             dv.set_uniform(cx.cx, live_id!(u_size), &dims);
             dv.set_uniform(cx.cx, live_id!(u_unproject), &main.unproject);
@@ -828,6 +914,7 @@ impl CortaoPass {
                 &[previous.skew, if previous.ortho { 1.0 } else { 0.0 }, 0.0, 0.0],
             );
             dv.set_uniform(cx.cx, live_id!(u_previous_from_view), &previous_from_view);
+            dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
             run_stage(
                 cx,
                 &mut self.stages,
@@ -835,11 +922,11 @@ impl CortaoPass {
                 after_resolve,
                 dpi,
                 size,
-                &[&history[write]],
+                &[&history[write][0], &history[write][1]],
                 &mut |cx, rect| draw_resolve.draw_abs(cx, rect),
             );
             self.history_last = Some((write, input.camera));
-            output = history[write].clone();
+            output = history[write][0].clone();
         } else {
             self.history_last = None;
         }
@@ -857,6 +944,7 @@ impl CortaoPass {
                 &[full_width as f32, full_height as f32, dims[2], dims[3]],
             );
             dv.set_uniform(cx.cx, live_id!(u_upsample_size), &dims);
+            dv.set_uniform(cx.cx, live_id!(u_pack), &[colored, 0.0, 0.0, 0.0]);
             dv.set_uniform(cx.cx, live_id!(u_depth_code), &input.camera.depth_code);
             let upsampled = targets.upsampled.as_ref()?;
             run_stage(
@@ -939,6 +1027,12 @@ fn valid_parameters(camera: &CortaoCamera, config: &CortaoConfig) -> bool {
         && (0.0..=1.0).contains(&config.backface_boost)
         && config.filter_depth_sensitivity >= 0.0
         && config.filter_normal_sensitivity >= 0.0
+        && (config.contact.steps == 0
+            || (config.contact.toward_light.iter().all(|v| v.is_finite())
+                && config.contact.length.is_finite()
+                && config.contact.thickness.is_finite()
+                && config.contact.length > 0.0
+                && config.contact.thickness > 0.0))
 }
 
 /// The host updates only its prepass. Mirror those values by name because the
@@ -1144,5 +1238,43 @@ mod tests {
                 "invalid size or atlas overflow"
             );
         }
+    }
+
+    /// The colour pack's handoff to the receivers: a colour visibility of one (an
+    /// open pixel, or any pixel of a white furnace) survives the eight-bit targets
+    /// exactly, and in a white furnace the gather (shaders.rs `DrawCortaoMain`)
+    /// brings back every ray it blocks, however turned away or far its surface:
+    /// each blocked ray's light is the surface's radiance mixed with the
+    /// hemisphere, both one there.
+    #[test]
+    fn the_colour_pack_hands_a_white_furnace_back_whole() {
+        let code = COLOR_PACK_SCALE * 255.0;
+        assert!((code - code.round()).abs() < 1e-9, "one is no eight-bit code: {code}");
+        let decode = |v: f64| ((v * COLOR_PACK_SCALE).clamp(0.0, 1.0) * 255.0).round() / 255.0 * COLOR_PACK_RANGE;
+        let rays = 32.0;
+        for (blocked_per_tap, weight) in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.5), (3.0, 1.0), (4.0, 0.25)] {
+            let (hemisphere, radiance) = (1.0, 1.0);
+            let (mut blocked, mut near) = (0.0, 0.0);
+            for _ in 0..8 {
+                let fresh = f64::min(blocked_per_tap, rays - blocked);
+                near += (hemisphere + (radiance - hemisphere) * weight) * (fresh / rays);
+                blocked += fresh;
+            }
+            let visibility = 1.0 - blocked / rays;
+            let v = (hemisphere * visibility + near) / hemisphere;
+            assert!((decode(v) - 1.0).abs() < 1e-12, "a furnace pixel blocking {blocked} rays reads {v}");
+        }
+        let main = include_str!("shaders.rs");
+        for expr in [
+            "return mix(self.hemisphere(toward), self.radiance_at(coords, level), facing * fade)",
+            "* (f32(cortao_popcount(fresh)) / self.u_counts.y)",
+            "let color = (self.hemisphere(bent_world) * visibility + near) / max(open, vec3(0.0001, 0.0001, 0.0001))",
+            "self.fb0 = vec4(clamp(color * #(super::COLOR_PACK_SCALE), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), contact)",
+            "if colored > 0.5 { return vec4(#(super::COLOR_PACK_SCALE), #(super::COLOR_PACK_SCALE), #(super::COLOR_PACK_SCALE), 1.0) }",
+        ] {
+            assert!(main.contains(expr), "the colour pack's gather lost: {expr}");
+        }
+        let receivers = crate::shaders::SHADER_SOURCE;
+        assert!(receivers.contains("pack.xyz * #(crate::cortao::COLOR_PACK_RANGE)"), "the receivers decode the pack by its range");
     }
 }

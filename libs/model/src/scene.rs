@@ -4,6 +4,7 @@ use crate::{canon::{Reader,Writer},document::State,json::{self,Value},mesh, sche
     transform::*,Error,Limits,OperationResult,Result,MeshEditingOperation};
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
+use crate::humanoid::HumanoidSource;
 pub use makepad_gltf::VisualWheelMotion;
 
 // Runtime admission in render::asset_lights and asset_metadata respectively.
@@ -60,6 +61,7 @@ pub struct SceneState {
     pub wheels:BTreeMap<String,VehicleWheel>,
     /// Objects whose surface geometry represents projected paint.
     pub paint:BTreeSet<String>,
+    pub humanoid_source:Option<HumanoidSource>,
 }
 #[derive(Clone,Debug,PartialEq)]
 pub enum SceneOperation {
@@ -77,6 +79,7 @@ pub enum SceneOperation {
     Modifier{object:String,modifier:NamedModifier},RemoveModifier{object:String,name:String},
     ModifierOrder{object:String,names:Vec<String>},ApplyModifiers{object:String},
     VehicleWheel{object:String,wheel:VehicleWheel},DeleteVehicleWheel{object:String},
+    CreditHumanoid(HumanoidSource),
 }
 impl SceneState {
     pub fn is_empty(&self)->bool {self==&Self::default()}
@@ -268,6 +271,7 @@ impl SceneState {
             SceneOperation::DeleteSocket{name}=>{if state.scene.sockets.remove(name).is_none(){return Err(Error::Invalid("unknown socket"));}}
             SceneOperation::VehicleWheel{object,wheel}=>{state.scene.wheels.insert(object.clone(),wheel.clone());}
             SceneOperation::DeleteVehicleWheel{object}=>{if state.scene.wheels.remove(object).is_none(){return Err(Error::Invalid("unknown vehicle wheel binding"));}}
+            SceneOperation::CreditHumanoid(source)=>{state.scene.humanoid_source=state.scene.humanoid_source.max(Some(*source));}
             SceneOperation::Lods{object,levels}=>{state.scene.lods.insert(object.clone(),levels.clone());}
             SceneOperation::Collider{object,proxy}=>{state.scene.colliders.insert(object.clone(),proxy.clone());}
             SceneOperation::Modifier{object,modifier}=>{let stack=state.scene.modifiers.entry(object.clone()).or_default();if let Some(old)=stack.iter_mut().find(|m|m.name==modifier.name){*old=modifier.clone();}else{stack.push(modifier.clone());}}
@@ -494,6 +498,7 @@ impl SceneOperation {
             Self::DeleteSocket{name}=>vec![("op",json::s("delete_socket")),("name",json::s(name))],
             Self::VehicleWheel{object,wheel}=>vec![("op",json::s("vehicle_wheel")),("object",json::s(object)),("connection",json::s(&wheel.connection)),("pivot",vec_value(&wheel.pivot)),("radius",Value::F64(wheel.radius)),("width",Value::F64(wheel.width))],
             Self::DeleteVehicleWheel{object}=>vec![("op",json::s("delete_vehicle_wheel")),("object",json::s(object))],
+            Self::CreditHumanoid(source)=>vec![("op",json::s("credit_humanoid")),("source",json::s(source.credits()))],
             Self::Lods{object,levels}=>vec![("op",json::s("lods")),("object",json::s(object)),("levels",Value::Arr(levels.iter().map(|l|json::obj(vec![
                 ("target_faces",Value::Int(l.target_faces as i64)),("max_error",Value::F64(l.max_error)),("distance",Value::F64(l.distance))])).collect()))],
             Self::Collider{object,proxy}=>vec![("op",json::s("collider")),("object",json::s(object)),("kind",json::s(match proxy{CollisionProxy::Box=>"box",CollisionProxy::Sphere=>"sphere",CollisionProxy::Mesh{..}=>"mesh",CollisionProxy::Hull=>"hull",CollisionProxy::Capsule=>"capsule"}))],
@@ -529,10 +534,11 @@ impl SceneState {
         write_map(w,&self.colliders,write_proxy)?;
         write_map(w,&self.modifiers,|w,stack|{w.count(stack.len())?;for m in stack{write_modifier(w,m)?;}Ok(())})?;
         write_map(w,&self.wheels,write_wheel)?;
-        // A scene without paint writes no paint section.
-        if !self.paint.is_empty(){
+        // Sections after wheels are optional and ordered.
+        if !self.paint.is_empty() || self.humanoid_source.is_some(){
             w.count(self.paint.len())?;
             for object in &self.paint{w.string(object)?;}
+            if let Some(source)=self.humanoid_source{write_credit(w,source)?;}
         }
         Ok(())
     }
@@ -551,14 +557,21 @@ impl SceneState {
                     for _ in 0..r.count(4)?{
                         if !paint.insert(r.string()?){return Err(Error::Corrupt("duplicate paint object"));}
                     }
-                    if paint.is_empty(){return Err(Error::Corrupt("empty paint section"));}
+                    if paint.is_empty() && r.end().is_ok(){return Err(Error::Corrupt("empty paint section"));}
                 }
                 paint
             },
+            humanoid_source:if r.end().is_ok(){None}else{Some(read_credit(r)?)},
         };value.check(limits)?;Ok(value)
     }
 }
 
+fn write_credit(w:&mut Writer,source:HumanoidSource)->Result<()>{
+    w.u8(match source{HumanoidSource::BuiltIn=>1,HumanoidSource::Momentum=>2})
+}
+fn read_credit(r:&mut Reader)->Result<HumanoidSource>{
+    match r.u8()?{1=>Ok(HumanoidSource::BuiltIn),2=>Ok(HumanoidSource::Momentum),_=>Err(Error::Corrupt("humanoid source"))}
+}
 fn finite(v:&[f64])->Result<()>{if v.iter().any(|v|!v.is_finite()){Err(Error::Invalid("expected finite number"))}else{Ok(())}}
 fn check_light(light:&LightEmitter)->Result<()>{
     light.transform.validate()?;finite(&light.color)?;finite(&[light.intensity,light.range])?;
@@ -652,6 +665,7 @@ impl SceneOperation {
             Self::ApplyModifiers{object}=>{w.u8(18)?;w.string(object)?;}
             Self::VehicleWheel{object,wheel}=>{w.u8(19)?;w.string(object)?;write_wheel(w,wheel)?;}
             Self::DeleteVehicleWheel{object}=>{w.u8(20)?;w.string(object)?;}
+            Self::CreditHumanoid(source)=>{w.u8(21)?;write_credit(w,*source)?;}
         }Ok(())
     }
     pub(crate) fn read(r:&mut Reader,l:&Limits)->Result<Self>{
@@ -677,6 +691,7 @@ impl SceneOperation {
             18=>Self::ApplyModifiers{object:r.string()?},
             19=>Self::VehicleWheel{object:r.string()?,wheel:read_wheel(r,l)?},
             20=>Self::DeleteVehicleWheel{object:r.string()?},
+            21=>Self::CreditHumanoid(read_credit(r)?),
             _=>return Err(Error::Corrupt("scene operation tag")),
         };value.check(l)?;Ok(value)
     }
@@ -765,8 +780,10 @@ mod typed_tests {
             modifiers:BTreeMap::from([("body".into(),vec![modifier(),NamedModifier{name:"second".into(),..modifier()}])]),
             wheels:BTreeMap::from([("body".into(),wheel(None))]),
             paint:BTreeSet::from(["body".into()]),
+            humanoid_source:None,
         };
-        for state in [SceneState::default(),state]{
+        let credited=SceneState{humanoid_source:Some(HumanoidSource::Momentum),..Default::default()};
+        for state in [SceneState::default(),state,credited]{
             state.check(&l).unwrap();let mut w=Writer::new();state.write(&mut w).unwrap();assert_eq!(state.memory_bytes(),w.bytes.len()*3);
             let mut r=Reader::new(&w.bytes);assert_eq!(SceneState::read(&mut r,&l).unwrap(),state);r.end().unwrap();
             assert!(SceneState::read(&mut Reader::new(&w.bytes[..w.bytes.len()-1]),&l).is_err());

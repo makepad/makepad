@@ -17,7 +17,7 @@ use super::*;
 use crate::stream::*;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A resident or pending piece.
 enum Slot {
@@ -41,31 +41,69 @@ pub(super) struct Workers {
     jobs: Sender<BuildJob>,
     done: Receiver<BuildResult>,
     count: usize,
+    /// Single-threaded targets: no threads exist, so the UI thread builds the queued jobs itself
+    /// (`pump_inline`), delivering through the same `done` channel.
+    inline: Option<(Receiver<BuildJob>, Sender<BuildResult>)>,
 }
 
+/// Targets without std threads (wasm32, with or without atomics).
+const INLINE_BUILDS: bool = cfg!(target_arch = "wasm32");
+/// Pieces the UI thread builds per frame when there are no worker threads.
+const INLINE_BUILDS_PER_FRAME: usize = 2;
+
 fn start_workers() -> Workers {
-    let (jobs, rx) = channel::<BuildJob>();
-    let (tx, done) = channel::<BuildResult>();
-    let rx = Arc::new(Mutex::new(rx));
     // Half the cores, at least two: the sim, the renderer and other build
     // lanes (level products, models) share the machine.
     let count = std::thread::available_parallelism().map_or(4, |n| n.get()).div_ceil(2).clamp(2, 6);
+    workers_for(INLINE_BUILDS, count)
+}
+
+fn workers_for(inline: bool, count: usize) -> Workers {
+    let (jobs, rx) = channel::<BuildJob>();
+    let (tx, done) = channel::<BuildResult>();
+    if inline || INLINE_BUILDS {
+        return Workers { jobs, done, count: INLINE_BUILDS_PER_FRAME, inline: Some((rx, tx)) };
+    }
+    spawn_workers(rx, tx, count);
+    Workers { jobs, done, count, inline: None }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_workers(rx: Receiver<BuildJob>, tx: Sender<BuildResult>, count: usize) {
+    let rx = Arc::new(std::sync::Mutex::new(rx));
     for n in 0..count {
         let (rx, tx) = (rx.clone(), tx.clone());
         let _ = std::thread::Builder::new().name(format!("stream-build-{n}")).spawn(move || loop {
             // Only workers lock the queue; the UI thread only sends.
             let next = { let guard = rx.lock().unwrap_or_else(|p| p.into_inner()); guard.recv() };
             let Ok((generation, piece, source)) = next else { return };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mesh = source.build(piece)?;
-                let bytes = mesh.geometry_bytes();
-                // Props never cast (only chunks and cells do).
-                prepared_from_stream(mesh, !matches!(piece, StreamPiece::Prop(_))).map(|(p, casts, scene, merged_bytes)| (p, bytes + merged_bytes, casts, scene))
-            })).unwrap_or_else(|_| Err("stream build panicked".into()));
-            if tx.send((generation, piece, result)).is_err() { return; }
+            if tx.send((generation, piece, build_piece(&*source, piece))).is_err() { return; }
         });
     }
-    Workers { jobs, done, count }
+}
+
+/// No std threads here: `workers_for` always builds inline.
+#[cfg(target_arch = "wasm32")]
+fn spawn_workers(_rx: Receiver<BuildJob>, _tx: Sender<BuildResult>, _count: usize) {}
+
+impl Workers {
+    /// Build up to `max` queued jobs on the calling thread (a no-op with worker threads).
+    fn pump_inline(&self, max: usize) {
+        let Some((rx, tx)) = &self.inline else { return };
+        for _ in 0..max {
+            let Ok((generation, piece, source)) = rx.try_recv() else { return };
+            let _ = tx.send((generation, piece, build_piece(&*source, piece)));
+        }
+    }
+}
+
+fn build_piece(source: &dyn TileSource, piece: StreamPiece) -> Result<(PreparedStaticPreview, usize, std::ops::Range<usize>, usize), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mesh = source.build(piece)?;
+        let bytes = mesh.geometry_bytes();
+        // Props never cast (only chunks and cells do).
+        prepared_from_stream(mesh, !matches!(piece, StreamPiece::Prop(_))).map(|(p, casts, scene, merged_bytes)| (p, bytes + merged_bytes, casts, scene))
+    })).unwrap_or_else(|_| Err("stream build panicked".into()))
 }
 
 /// A streamed mesh as the renderer's prepared static payload: layers only,
@@ -112,7 +150,7 @@ fn prepared_from_stream(mut mesh: StreamMesh, merge: bool) -> Result<(PreparedSt
         detail: l.detail.as_ref().map_or_else(|| detail.clone(), |(t, _)| t.clone()), detail_scale: l.detail.as_ref().map_or([0.0, 0.0], |(_, s)| *s),
         cutout: l.texture.cutout(), vertices: l.vertices, indices: l.indices, texture: l.texture,
         orm: l.material.orm.clone().unwrap_or_else(|| orm.clone()), orm_on: true, surface: None,
-        pbr: crate::model::PbrMaterial { metallic: l.material.kind.code(), roughness: 1.0, orm_png: None, surface: None, mag_nearest: false },
+        pbr: crate::model::PbrMaterial { metallic: l.material.kind.code(), roughness: 1.0, orm_png: None, surface: None, mag_nearest: false, ..Default::default() },
     });
     let main = layers.next().ok_or("streamed mesh has no triangles")?;
     let extra: Vec<_> = layers.collect();
@@ -352,6 +390,7 @@ impl Renderer {
         let s = st.settings;
         let mut stats = StreamStats { chunks: st.chunk_bounds.len(), cells: st.cells.len(), ..Default::default() };
         // 1. finished builds.
+        if let Some(w) = &st.workers { w.pump_inline(INLINE_BUILDS_PER_FRAME); }
         while let Some(Ok((generation, piece, result))) = st.workers.as_ref().map(|w| w.done.try_recv()) {
             if generation != st.generation { continue; }
             st.inflight = st.inflight.saturating_sub(1);
@@ -798,5 +837,77 @@ fn wanted_with_budget(s: &StreamSettings, foci: &[Vec3f], st: &StreamState, out:
     wanted(s, foci, &st.chunk_bounds, &st.cells, out);
     if st.resident_bytes > s.resident_bytes {
         out.retain(|(_, p)| !matches!(p, StreamPiece::Near(_)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material_surface::{PixelSemantic, PreparedTexture};
+    use crate::stream::{StreamLayer, StreamMaterial};
+    use std::time::Duration;
+
+    struct Quad;
+    impl TileSource for Quad {
+        fn chunk_count(&self) -> usize { 1 }
+        fn chunk_bounds(&self, _: usize) -> (Vec3f, Vec3f) { (vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0)) }
+        fn cell_count(&self) -> usize { 0 }
+        fn cell_bounds(&self, _: usize) -> (Vec3f, Vec3f) { (Vec3f::default(), Vec3f::default()) }
+        fn cell_chunks(&self, _: usize) -> Vec<u32> { Vec::new() }
+        fn prop_kinds(&self) -> usize { 0 }
+        fn prop_draw_distance(&self, _: usize) -> f32 { 0.0 }
+        fn chunk_props(&self, _: usize, _: &mut Vec<StreamProp>) {}
+        fn chunk_occluders(&self, _: usize, _: &mut Vec<(Vec3f, Vec3f)>) {}
+        fn build(&self, piece: StreamPiece) -> Result<StreamMesh, String> {
+            if piece == StreamPiece::Near(9) { return Err("no such piece".into()); }
+            let mut image = ImageBuffer::default();
+            image.width = 1;
+            image.height = 1;
+            image.data = vec![0xffff_ffff];
+            let texture = Arc::new(PreparedTexture::prepare(image, PixelSemantic::Color));
+            let layer = |casts: bool| {
+                let mut vertices = Vec::new();
+                for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                    crate::stream::pack_vertex(&mut vertices, p, [0.0, 0.0, 1.0], [0.0, 0.0], [1.0, 1.0, 1.0, 1.0]);
+                }
+                StreamLayer { vertices, indices: vec![0, 1, 2], texture: texture.clone(), detail: None, casts, material: StreamMaterial::default() }
+            };
+            Ok(StreamMesh { layers: vec![layer(false), layer(true), layer(true)], min: Vec3f::default(), max: vec3f(1.0, 1.0, 0.0) })
+        }
+    }
+
+    fn summary(r: &BuildResult) -> (StreamPiece, Result<(usize, usize, usize, std::ops::Range<usize>, usize), String>) {
+        let (_, piece, result) = r;
+        (*piece, result.as_ref().map(|(p, bytes, casts, scene)| (1 + p.extra.len(), p.mesh_indices.len(), *bytes, casts.clone(), *scene)).map_err(|e| e.clone()))
+    }
+
+    #[test]
+    fn inline_builds_match_the_threaded_workers_and_stay_bounded() {
+        let source: Arc<dyn TileSource> = Arc::new(Quad);
+        let pieces = [StreamPiece::Near(0), StreamPiece::Proxy(0), StreamPiece::Prop(0), StreamPiece::Near(9)];
+        let threaded = workers_for(false, 2);
+        let inline = workers_for(true, 2);
+        for (i, &piece) in pieces.iter().enumerate() {
+            threaded.jobs.send((i as u64, piece, source.clone())).unwrap();
+            inline.jobs.send((i as u64, piece, source.clone())).unwrap();
+        }
+        // A frame builds at most INLINE_BUILDS_PER_FRAME pieces; the rest wait for the next.
+        inline.pump_inline(INLINE_BUILDS_PER_FRAME);
+        assert_eq!(inline.done.try_iter().count(), INLINE_BUILDS_PER_FRAME);
+        let inline = workers_for(true, 2);
+        for (i, &piece) in pieces.iter().enumerate() { inline.jobs.send((i as u64, piece, source.clone())).unwrap(); }
+        inline.pump_inline(pieces.len());
+        let mut a: Vec<_> = inline.done.try_iter().map(|r| summary(&r)).collect();
+        let mut b: Vec<_> = (0..pieces.len()).map(|_| summary(&threaded.done.recv_timeout(Duration::from_secs(10)).unwrap())).collect();
+        a.sort_by_key(|(p, _)| format!("{p:?}"));
+        b.sort_by_key(|(p, _)| format!("{p:?}"));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 4);
+        let near = a.iter().find(|(p, _)| *p == StreamPiece::Near(0)).unwrap().1.clone().unwrap();
+        // Three layers, two casters merged into a caster-only layer at the end: 4 layers, scene = 3.
+        assert_eq!(near.0, 4);
+        assert_eq!(near.3, 3..4);
+        assert_eq!(near.4, 3);
+        assert!(a.iter().any(|(p, r)| *p == StreamPiece::Near(9) && r.is_err()));
     }
 }

@@ -17,6 +17,7 @@ script_mod! {
     mod.draw.DrawSceneCube = mod.std.set_type_default() do #(DrawSceneCube::script_shader(vm)){
         ..mod.draw.DrawCube,
         ..mod.draw.SceneColorAdjust,
+        ..mod.draw.SceneWeathering,
         // The platform default is OFF (draw_shader.rs:41) and DrawCube does not
         // override it, so every slab, crate, ground plane and rigid body was
         // rasterising its BACK faces too — invisible, and double the fill. A
@@ -52,6 +53,10 @@ script_mod! {
         lm_rect: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         lm_world: uniform(vec4(0.0, 0.0, 1.0, 1.0))
         lm_top_decode: uniform(vec4(0.0, 8.0, 0.0, 0.0))
+        // x = 1: the atlas holds the settled sky + bounce encoding
+        // (gpu_lightmap.rs), which this lane does not read: no baked sun or
+        // lamps then, its ambient comes from the settled GI field.
+        lm_settled: uniform(vec4(0.0, 4.0, 1.0, 1.0))
         // Sun cascade depth and receiver uniforms (shaders/csm.rs).
         csm_map: texture_depth(float),
 
@@ -93,11 +98,14 @@ script_mod! {
         ..mod.draw.FastGiSampling,
         ..mod.draw.SceneOutputDither,
         // Screen-space AO (CORTAO), as the model lanes take it (skinned.rs): the Renderer binds
-        // `set_ssao`'s visibility here; `ssao_ctl.x` is its strength on the AMBIENT light only
-        // (never the sun or lamps), 0 skips the sample. Declared after every inherited texture so
-        // the fixed slots before it keep their places.
+        // `set_ssao`'s occlusion pack here, read through SceneScreenAo (brdf.rs): `ssao_ctl.x`
+        // is its strength on the ambient light, `.y` the sun's contact shadow (never the lamps),
+        // 0 skips the sample. Declared after every inherited texture so the fixed slots before it
+        // keep their places.
         ssao_map: texture_2d(float)
-        ssao_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        ssao_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0)),
+        ..mod.draw.SceneScreenAo,
+        ..mod.draw.SceneBrdf,
         v_spos: varying(vec4f)
 
         dl_term: fn(wp: vec3, n: vec3, lp: vec4, lc: vec4) -> vec3 {
@@ -239,7 +247,7 @@ script_mod! {
             // darken.
             let lm = self.light_map.sample(self.v_lm_uv)
             let has_lm = step(0.000001, self.lm_rect.z)
-                * clamp(self.v_up * 4.0, 0.0, 1.0) * self.v_lm_in
+                * clamp(self.v_up * 4.0, 0.0, 1.0) * self.v_lm_in * (1.0 - step(0.5, self.lm_settled.x))
             // Shadow-top comparison: the A channel says what reaches the
             // GROUND at this xz, the R8 plane says how high its blocker
             // sits. A fragment above the blocker rejects the ground's
@@ -250,7 +258,9 @@ script_mod! {
             let occ = 1.0 - smoothstep(top_h - 0.15, top_h + 0.15, self.v_dl_pos.y)
             let ndl_c = max(dot(normalize(self.v_dl_nrm), normalize(self.light_dir)), 0.0)
             let field = mix(1.0, smoothstep(0.2, 0.8, lm.w), has_lm * occ)
-            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_dl_pos, self.v_dl_nrm, ndl_c))
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_dl_pos, self.v_dl_nrm, ndl_c)) * self.screen_ao_contact(ao_pack)
             // 0.9 = lightmap::LM_LAMP_CEIL — the atlas RGB decode.
             let lamps = lm.xyz * (0.9 * has_lm) * (1.0 - self.cluster_on)
             let dl = self.dl_sum(self.v_dl_pos, self.v_dl_nrm)
@@ -260,17 +270,13 @@ script_mod! {
             let local = lamps + dl + self.cluster_sum(self.v_dl_pos, self.v_dl_nrm)
             let ambient=mix(self.sun_ground,self.sun_sky,clamp(self.v_dl_nrm.y*0.5+0.5,0.0,1.0))
             let gi=self.gi_ambient(self.v_dl_pos,self.v_dl_nrm,ambient)-ambient
-            var sao = 1.0
-            if self.ssao_ctl.x > 0.001 {
-                let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-                let suv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)
-                sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(suv).x) * self.ssao_ctl.x
-            }
             // lit_color holds albedo x the hemisphere ambient (get_color) and gi the rest of the
-            // ambient light: the screen AO takes its share of both, nothing else.
-            let c = self.lit_color.xyz + self.v_albedo*gi - self.v_albedo*(ambient+gi)*(1.0-sao)
+            // ambient light: the screen AO takes its (multi-bounce) share of both, nothing else.
+            let sao = self.screen_ao_diffuse(ao_pack, 1.0, self.v_albedo)
+            // Every term carries the albedo: the weather's share scales them all.
+            let c = (self.lit_color.xyz + self.v_albedo*gi - self.v_albedo*(ambient+gi)*(vec3(1.0, 1.0, 1.0)-sao)
                 + self.v_direct * self.sun_filled(sun_vis, local)
-                + self.v_albedo * local
+                + self.v_albedo * local) * self.weather_shade_factor(self.v_dl_pos, normalize(self.v_dl_nrm))
             let fogged = self.scene_fogged(c, self.v_fog, self.v_dl_pos, self.fog_density)
             return self.csm_debug_view(self.gi_display(vec4(fogged, self.lit_color.w),self.v_dl_pos,self.v_dl_nrm),self.v_dl_pos,self.v_dl_nrm)
         }
@@ -287,5 +293,7 @@ script_mod! {
         // the composite rather than merely hiding a hidden face. Overriding the
         // `true` now inherited from DrawSceneCube.
         cull_mode: @None
+        // Blob shadows, water and particles wear no weather.
+        weather_shade_factor: fn(wp: vec3, gn: vec3) -> vec3 { return vec3(1.0, 1.0, 1.0) }
     }
 }

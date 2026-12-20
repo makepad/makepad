@@ -9,7 +9,17 @@ license = "MIT OR Apache-2.0"
 name = "makepad-remesh"
 path = "src/main.rs"
 
+[[example]]
+name = "xatlas_probe"
+required-features = ["xatlas"]
+
+[features]
+default = ["xatlas"]
+# The xatlas UV unwrap (`uv_xatlas_*`), for the AI mesh pipeline; a model runtime
+# that only simplifies and remeshes leaves it off.
+xatlas = ["dep:makepad-xatlas"]
+
 [dependencies]
 makepad-gltf = { path = "../gltf" }
 makepad-csg-math = { path = "../csg/csg_math", features = ["threads"] }
-makepad-xatlas = { path = "../xatlas" }
+makepad-xatlas = { path = "../xatlas", optional = true }

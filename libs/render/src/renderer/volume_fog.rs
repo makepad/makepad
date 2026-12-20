@@ -16,6 +16,8 @@ pub(super) struct VolumeFogState {
     sun: Option<SunLight>,
     origin: Vec3f,
     warned_legacy: bool,
+    /// This device renders no float targets: asked-for fog never applies.
+    pub unsupported: bool,
 }
 impl VolumeFogState {
     pub fn reset(&mut self) {
@@ -42,11 +44,12 @@ impl Renderer {
         self.volume_fog.pending = None;
         self.volume_fog.sun = None;
         self.volume_fog.pass.begin_frame();
+        self.volume_fog.unsupported = !cx.gpu_info().float_color_targets;
         if self.volume_fog.params.active() && !self.hdr_output && !self.volume_fog.warned_legacy {
             log!("volume fog requires HDR output; fog passes disabled");
             self.volume_fog.warned_legacy = true;
         }
-        if !self.volume_fog.params.active() || !self.hdr_output || !size.x.is_finite() || !size.y.is_finite() || size.x < 2.0 || size.y < 2.0 {
+        if !self.volume_fog.params.active() || !self.hdr_output || !cx.gpu_info().float_color_targets || !size.x.is_finite() || !size.y.is_finite() || size.x < 2.0 || size.y < 2.0 {
             self.volume_fog.pass.disable(cx.cx);
             return;
         }
@@ -70,7 +73,15 @@ impl Renderer {
         if !self.volume_fog_active_for(scene) { return; }
         self.volume_fog.origin = self.render_origin_for(eye);
         self.volume_fog.sun = Some(sun);
-        self.volume_fog.pass.set_lights(&self.frame_lights, eye);
+        // With clustering the lamps are the retained list the shadow records
+        // and the table index (after `render_shadows`); without it none is
+        // shadowed. Flashes (`add_frame_lights`, `set_vfx`) are in both lists.
+        if self.clustered.active(self.clustered_enabled) {
+            let shadows = &self.clustered.shadows;
+            self.volume_fog.pass.set_lights(self.clustered.final_lights(), eye, true, |i| shadows.lamp_history(i));
+        } else {
+            self.volume_fog.pass.set_lights(&self.frame_lights, eye, false, |_| None);
+        }
     }
 
     pub(super) fn record_volume_fog(&mut self, cx: &mut Cx2d, scene: &Texture, parent: DrawPassId) -> Option<FogApply> {
@@ -87,10 +98,20 @@ impl Renderer {
             // Scene depth is a valid depth-kind fallback when CSM is off;
             // the shader's csm_p early-out ensures it is never sampled.
             Self::write_csm_uniforms(cx.cx, vars, &binding, &pending.depth, 1, false);
+            self.clustered.bind_shadow_table(cx.cx, vars, self.clustered_enabled, scene, &pending.depth);
+            // The sky's open share; GI off binds gi_on = 0 and no field.
+            self.gi.bind(cx.cx, vars);
         }
+        self.volume_fog.pass.shadow_atlas = self.clustered.shadows_active(self.clustered_enabled)
+            .then(|| self.clustered.shadows.pass_id()).flatten();
+        let tier = self.graphics_tier.budget();
+        let table = self.clustered.active(self.clustered_enabled);
         self.volume_fog.pass.record(cx, VolumeFogFrame {
-            fog: self.volume_fog.params, steps: self.fog_steps, camera, sun, depth: &pending.depth,
-            scene, size: pending.size, parent,
+            fog: self.volume_fog.params, steps: self.fog_steps, march_pixels: tier.fog_march_pixels,
+            clustered_lamps: tier.volumetric_clustered && table,
+            table_lamps: table && self.clustered.lists_every_lamp_to(self.volume_fog.params.max_distance),
+            wisps: tier.volumetric_wisps, wind_scroll: self.wind_clock.scroll(),
+            camera, sun, depth: &pending.depth, scene, size: pending.size, parent,
         })
     }
 

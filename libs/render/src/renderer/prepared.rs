@@ -532,7 +532,7 @@ pub struct UploadedStaticPreview {
     pub(super) triangles: usize,
     pub(super) min: Vec3f,
     pub(super) max: Vec3f,
-    pub(super) stand_in: Option<Vec3f>,
+    pub(super) stand_in: Option<StandIn>,
     pub(super) authored_collisions: std::sync::Arc<Vec<crate::asset_metadata::PreparedAssetCollision>>,
     pub(super) collider_parts: Colliders,
     pub(super) occluder_parts: std::sync::Arc<Vec<(Vec3f, Vec3f)>>,
@@ -594,9 +594,13 @@ impl UploadedSkinRig {
     pub fn with_prepared_sdf(mut self,cx:&mut Cx,sdf:Option<crate::shadow_sdf::ShadowSdfAtlas>)->Self{self.sdf=Some(sdf.map(|atlas|Renderer::upload_sdf_atlas(cx,atlas)));self}
     pub fn upload_with_materials(cx:&mut Cx,rest:crate::skin::SkinRestGpu,parts:Vec<crate::skin::PreparedSkinPart>)->Self {
         let mut uploaded=Self::upload(cx,rest);
+        // Parts often use the same material. Share each map within the rig,
+        // leaving its lifetime tied to the parts that actually sample it.
+        let mut textures=Default::default();
         uploaded.materials=parts.into_iter().map(|part| {
             let geometry=Geometry::new(cx);geometry.update(cx,part.indices,part.vertices);
-            UploadedSkinMaterial{geometry:std::rc::Rc::new(geometry),base:part.base.upload(cx),orm:part.orm.upload(cx),metallic:part.metallic,roughness:part.roughness,surface:part.surface.upload(cx)}
+            UploadedSkinMaterial{geometry:std::rc::Rc::new(geometry),base:part.base.upload_cached(cx,&mut textures),orm:part.orm.upload_cached(cx,&mut textures),
+                metallic:part.metallic,roughness:part.roughness,surface:part.surface.upload_cached(cx,&mut textures)}
         }).collect();uploaded
     }
     pub fn upload(cx: &mut Cx, rest: crate::skin::SkinRestGpu) -> Self {
@@ -647,10 +651,10 @@ pub(super) struct LoadedModel {
     pub(super) min: Vec3f,
     pub(super) max: Vec3f,
     /// The model-space centre of the model's far stand-in (impostor.rs), when
-    /// it has one: the stand-in casts at that centre's depth in the outer
+    /// it has one: the stand-in casts at that centre's depth in all
     /// cascades, and the model's own layers compare no deeper (shaders/csm.rs
     /// `csm_own_limit`), so it never shadows the model it stands in for.
-    pub(super) stand_in: Option<Vec3f>,
+    pub(super) stand_in: Option<StandIn>,
     /// Physics collider boxes in model space — triangle-derived voxel boxes
     /// (model.rs voxel_collider_boxes): legs, decks, braces, openings.
     pub(super) authored_collisions: std::sync::Arc<Vec<crate::asset_metadata::PreparedAssetCollision>>,
@@ -694,6 +698,18 @@ pub(super) struct LoadedModel {
     /// winding — the crypt's paver-floor sheets), so the gather must see the
     /// winding, not the shading normal. Present iff `lm_source` is.
     pub(super) bake_geometry: Option<std::rc::Rc<Geometry>>,
+}
+
+impl LoadedModel {
+    /// Some layer of some level of detail is transmissive, and the model's
+    /// own material shades it (a prelit model carries its light already).
+    pub(super) fn has_glass(&self) -> bool {
+        !self.prelit && (self.material.optics.transmits()
+            || self.extra_draws.iter().any(|draw| draw.4.optics.transmits())
+            || self.anim_parts.iter().any(|part| part.draws.iter().any(|draw| draw.4.optics.transmits()))
+            || self.driven_parts.iter().any(|part| part.draws.iter().any(|draw| draw.4.optics.transmits()))
+            || self.lods.iter().any(|(_, lod)| lod.has_glass()))
+    }
 }
 
 /// One resident [`crate::model::AnimPart`]: its definition (states, clip,
@@ -763,10 +779,29 @@ pub(super) struct LoadedSky {
     pub(super) indices: std::sync::Arc<Vec<u32>>,
 }
 
+/// Shared by the visual LOD, shadow caster selection and the receiver.
+#[derive(Clone, Copy)]
+pub(super) struct StandIn {
+    pub(super) centre: Vec3f,
+    pub(super) distance: f32,
+}
+
+pub(super) fn model_stand_in<'a>(layers: impl Iterator<Item = (f32, &'a [f32])>) -> Option<StandIn> {
+    let mut centre = None;
+    let mut distance = 0.0f32;
+    for (threshold, vertices) in layers {
+        if threshold > 0.0 {
+            centre = centre.or_else(|| stand_in_centre(vertices));
+            distance = distance.max(threshold);
+        }
+    }
+    Some(StandIn { centre: centre?, distance })
+}
+
 /// The model-space centre of a far stand-in's quad: its corners are the
 /// centre plus and minus the radius in the model's XY plane (impostor.rs),
 /// so the middle of its vertices' bounds.
-pub(super) fn stand_in_centre(vertices: &[f32]) -> Option<Vec3f> {
+fn stand_in_centre(vertices: &[f32]) -> Option<Vec3f> {
     let mut points = vertices.chunks_exact(crate::model::MODEL_VERTEX_FLOATS).map(|v| vec3f(v[0], v[1], v[2]));
     let first = points.next()?;
     let (lo, hi) = points.fold((first, first), |(lo, hi), p| {

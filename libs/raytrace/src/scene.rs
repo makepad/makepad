@@ -28,6 +28,13 @@ pub fn thin_glass_haze(roughness: f32) -> f32 {
 /// and rough microfacet BTDF with Beer-Lambert volume absorption), volumetric
 /// random-walk subsurface scattering, stochastic alpha transparency, tangent-space
 /// normal/roughness maps, and shadow-catcher compositing.
+///
+/// With `transmission > 0`, the default is thin glass: roughness mixes a Fresnel
+/// window with a rough sheet; `albedo` tints transmission and diffuse scattering.
+/// `solid` describes a closed, outward-wound dielectric boundary, with air
+/// outside and this material inside. Solids must not overlap. The albedo/texture tint is ignored
+/// for their transport; roughness 0 is a smooth boundary, a positive roughness a rough (GGX) one,
+/// unless `transmission_roughness` overrides it. `metal` selects the share of hits that reflect as an opaque conductor instead.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     /// Linear-space base colour (the tint for thin glass; metal F0 reflectance when `metal = 1`).
@@ -51,7 +58,7 @@ pub struct Material {
     /// Closed solid dielectric when transmitting; false preserves thin sheets.
     pub solid: bool,
     /// Perceptual microfacet roughness for solid dielectric transmission (`0` = smooth Snell glass,
-    /// `> 0` = rough microfacet GGX BSDF/BTDF).
+    /// `> 0` = rough microfacet GGX BSDF/BTDF). Negative inherits the mapped surface roughness.
     pub transmission_roughness: f32,
     /// Linear RGB fraction retained after ONE scene unit inside a solid.
     /// Clamped to 0..1; Beer-Lambert transmittance is `absorption^distance`.
@@ -62,6 +69,21 @@ pub struct Material {
     /// Explicit sidedness. Opaque architectural faces are front-facing;
     /// glazing and deliberately thin sheets are two-sided.
     pub two_sided: bool,
+    /// Coverage mask: a hit is a hole when `base_alpha * texel alpha < cutoff`
+    /// (equality is covered). `None` is an opaque surface.
+    pub alpha_cutoff: Option<f32>,
+    /// The base colour factor's alpha.
+    pub base_alpha: f32,
+    /// Tangent-space normal map (index into `SceneInput::images`).
+    pub normal_texture: Option<usize>,
+    /// Scales the normal map's x and y.
+    pub normal_scale: f32,
+    /// Metallic-roughness map: G times `roughness`, B times `metal`.
+    pub metal_rough_texture: Option<usize>,
+    /// Thin sheets only: the share of the diffuse energy sent through the sheet.
+    pub subsurface: f32,
+    /// Linear RGB of the light sent through; independent of `albedo`.
+    pub subsurface_color: [f32; 3],
     /// Dielectric specular reflectance multiplier (`0.5` = exact physical F0 from `ior`).
     pub specular_ior_level: f32,
     /// Specular tint (tints dielectric specular and sets conductor F82 grazing edge-tint).
@@ -96,9 +118,7 @@ pub struct Material {
     pub alpha: f32,
     /// Shadow-catcher surface (captures direct/indirect shadow ratio onto the backdrop).
     pub shadow_catcher: bool,
-    /// Optional tangent-space normal map (index into `SceneInput::images`).
-    pub normal_texture: Option<usize>,
-    /// Normal map strength multiplier (`1.0` = nominal).
+    /// Multiplier on the normal map scale (`1.0` = nominal).
     pub normal_strength: f32,
     /// Optional roughness map (green channel multiplied with `roughness`; index into `SceneInput::images`).
     pub roughness_texture: Option<usize>,
@@ -115,10 +135,17 @@ impl Default for Material {
             ior: 1.5,
             transmission: 0.0,
             solid: false,
-            transmission_roughness: 0.0,
+            transmission_roughness: -1.0,
             absorption: [1.0; 3],
             texture: None,
             two_sided: false,
+            alpha_cutoff: None,
+            base_alpha: 1.0,
+            normal_texture: None,
+            normal_scale: 1.0,
+            metal_rough_texture: None,
+            subsurface: 0.0,
+            subsurface_color: [1.0; 3],
             specular_ior_level: 0.5,
             specular_tint: [1.0; 3],
             anisotropy: 0.0,
@@ -136,7 +163,6 @@ impl Default for Material {
             subsurface_anisotropy: 0.0,
             alpha: 1.0,
             shadow_catcher: false,
-            normal_texture: None,
             normal_strength: 1.0,
             roughness_texture: None,
         }
@@ -340,6 +366,26 @@ impl Sun {
     }
 }
 
+/// One finite homogeneous participating medium, lit by single scattering. It is a
+/// world box laid over the scene, independent of any surface's material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeMedium {
+    /// World-space box (low, high); `None` takes the scene's bounds.
+    pub bounds: Option<(Vec3f, Vec3f)>,
+    /// Extinction per scene unit.
+    pub density: f32,
+    /// Fraction of the extinction that scatters.
+    pub albedo: [f32; 3],
+    /// Henyey-Greenstein `g`: positive scatters forward.
+    pub anisotropy: f32,
+}
+
+impl Default for VolumeMedium {
+    fn default() -> Self {
+        Self { bounds: None, density: 0.0, albedo: [1.0; 3], anisotropy: 0.0 }
+    }
+}
+
 /// The flat snapshot. Triangle `i` is `indices[3i..3i+3]`, uses
 /// `tri_material[i]`. `normals`/`uvs` are per vertex and optional (empty
 /// means flat normals / no uvs).
@@ -367,6 +413,7 @@ pub struct SceneInput {
     pub lights: Vec<crate::lights::Light>,
     /// World up (unit) — sky dome and sun elevation reference.
     pub up: Vec3f,
+    pub volume: Option<VolumeMedium>,
 }
 
 impl SceneInput {
@@ -447,6 +494,10 @@ impl SceneInput {
         self.camera.target = fv(self.camera.target);
         self.camera.up = fv(self.camera.up);
         self.sun.dir = fv(self.sun.dir);
+        if let Some((lo, hi)) = self.volume.as_mut().and_then(|v| v.bounds.as_mut()) {
+            // The negated axis swaps its extrema.
+            (*lo, *hi) = (vec3f(lo.x, -hi.z, lo.y), vec3f(hi.x, -lo.z, hi.y));
+        }
         for l in &mut self.lights {
             match &mut l.kind {
                 crate::lights::LightKind::Rect { position, u_axis, v_axis } => {

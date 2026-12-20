@@ -27,13 +27,20 @@ script_mod! {
                 oct = vec3((vec2(1.0, 1.0) - abs(oct.yx)) * signs, oct.z)
             }
             self.fb1 = vec4(oct.xy * 0.5 + vec2(0.5, 0.5), 1.0 - rough, 1.0)
-            // Coloured metals use an achromatic SSR reflectance: the largest
-            // component of their own environment Fresnel, not a guessed F0.
-            self.fb2 = vec4(self.fur_shade(env, n, to_eye), clamp(max(reflectance.x, max(reflectance.y, reflectance.z)), 0.0, 1.0))
+            // The SSR reflectance is the largest component of the surface's own
+            // environment Fresnel, not a guessed F0; negative when the
+            // components differ (a coloured metal), so the reflection pass
+            // takes the replaced term's hue (ssr.rs `ssr_replace`).
+            let peak = clamp(max(reflectance.x, max(reflectance.y, reflectance.z)), 0.0, 1.0)
+            var weight = peak
+            if min(reflectance.x, min(reflectance.y, reflectance.z)) < peak * 0.9 { weight = 0.0 - peak }
+            self.fb2 = vec4(self.fur_shade(env, n, to_eye), weight)
         }
+        // A coat over the surface keeps the base's tint flag.
         ssr_coat: fn(env: vec3, reflectance: vec3, base_share: float) {
-            self.fb2 = vec4(self.fb2.xyz * base_share + env,
-                clamp(self.fb2.w * base_share + max(reflectance.x, max(reflectance.y, reflectance.z)), 0.0, 1.0))
+            var weight = clamp(abs(self.fb2.w) * base_share + max(reflectance.x, max(reflectance.y, reflectance.z)), 0.0, 1.0)
+            if self.fb2.w < 0.0 { weight = 0.0 - weight }
+            self.fb2 = vec4(self.fb2.xyz * base_share + env, weight)
         }
         // A receiver that must not take part in screen-space reflections:
         // gloss 0 in the surface target, so the passes skip it and its
@@ -123,10 +130,17 @@ script_mod! {
         tex_alpha: uniform(1.0)
         normal_scale: uniform(0.0)
         occlusion_strength: uniform(0.0)
-        emissive: uniform(vec3(0.0, 0.0, 0.0))
         double_sided: uniform(0.0)
         // Triplanar UV scale (1/metres), 0 = mesh UVs (MaterialSurface).
         triplanar: uniform(0.0)
+        // The reflection passes' gloss floor (ssr.rs `u_ssr_gloss`), set per
+        // draw (renderer/draw_models.rs): the capture skips finishing the
+        // pixels those passes skip. 0, unset: every pixel is finished.
+        ssr_pass_floor: uniform(0.0)
+        // After the scalars and before the vec4 `optics`: a scalar straight
+        // after a vec3 takes its fourth lane in std140, a layout Metal has no
+        // form for (DrawSceneSkinned's `fog_density` says what that costs).
+        emissive: uniform(vec3(0.0, 0.0, 0.0))
 
         // The material hooks (makepad-render-material). Each stock body
         // returns its input, so the stock lane draws exactly as before and a
@@ -140,7 +154,9 @@ script_mod! {
         mat_lighting: fn(direct: vec3, ambient: vec3) -> vec3 { return direct + ambient }
         mat_finish: fn(c: vec4) -> vec4 { return c }
         finish_lit: fn(lit: vec3, spec: vec3, surf_w: float, f_env: vec3) -> vec4 {
-            if self.alpha_mode > 1.5 {
+            // A transmissive layer drawn here has no snapshot behind it
+            // (the glass phase never calls this): it blends.
+            if self.alpha_mode > 1.5 || (self.optics.x > 0.0 && self.ssao_ctl.x >= 0.0) {
                 // Coverage attenuates diffuse/emission, not reflection; Fresnel
                 // also attenuates the background transmitted through the surface.
                 let alpha_out = surf_w + (1.0 - surf_w) * max(f_env.x, max(f_env.y, f_env.z))
@@ -205,6 +221,12 @@ script_mod! {
         sky_env_lit: fn(r: vec3, rough: float, vis: float) -> vec3 {
             return self.sky_env(r, rough)
         }
+        // The same at a surface point `wp`: the IBL lane's override adds the
+        // local reflection probes holding it (render-material's
+        // mat_ibl_lane_sky_env_local); everywhere else it is sky_env_lit.
+        sky_env_lit_at: fn(wp: vec3, r: vec3, rough: float, vis: float) -> vec3 {
+            return self.sky_env_lit(r, rough, vis)
+        }
 
         // The treeline car paint's lacquer reflects: `env`, the coat's
         // reflection along `r`, with a silhouette painted along the horizon
@@ -233,7 +255,7 @@ script_mod! {
             let packed = packed_all - rim * 65536.0
             let coat = floor(packed / 256.0) / 255.0
             let flake = (packed - floor(packed / 256.0) * 256.0) / 255.0
-            return self.clear_coat_layer(wp, base, n, v, l, albedo, sun, amb_occ, spec_occ, sun_vis, coat, 0.03, flake, rim)
+            return self.clear_coat_layer(wp, base, n, v, l, albedo, sun, amb_occ, spec_occ, sun_vis, coat, clamp(self.optics.w, 0.03, 1.0), flake, rim)
         }
         surface_clear_coat: fn(coat_uv: vec2) -> vec2 { return vec2(0.0, 0.03) }
         clear_coat_layer: fn(wp: vec3, base: vec3, n: vec3, v: vec3, l: vec3, albedo: vec3,
@@ -297,16 +319,102 @@ script_mod! {
             return depth_clip(stage_p, color, self.depth_clip)
         }
 
-        // The reflection passes' gloss floor (ssr.rs `u_ssr_gloss`), set per
-        // draw (renderer/draw_models.rs): the capture skips finishing the
-        // pixels those passes skip. 0, unset: every pixel is finished.
-        ssr_pass_floor: uniform(0.0)
+        // The layer's glass, sheet and coat terms (renderer/draw_items.rs
+        // `MaterialOptics`): transmission, ior, thickness, coat roughness;
+        optics: uniform(vec4(0.0, 1.5, 0.0, 0.03))
+        // attenuation colour and 1 / attenuation distance;
+        retention: uniform(vec4(1.0, 1.0, 1.0, 0.0))
+        // sheet transmission colour and share.
+        sheet: uniform(vec4(1.0, 1.0, 1.0, 0.0))
         // Only the reflection attachment variant supplies capture operations.
         ssr_surface: fn(n: vec3, rough: float, env: vec3, reflectance: vec3, to_eye: vec3) {}
         ssr_coat: fn(env: vec3, reflectance: vec3, base_share: float) {}
         ssr_finish: fn(lit: vec3, least: vec3, fin: vec4, fog: float, wp: vec3) {}
 
         material_occlusion_at: fn(uv: vec2) -> float { return 1.0 }
+
+        sheet_response: fn() -> vec4 { return self.sheet }
+        // Only the glass phase (ssao_ctl.x negative: the opaque colour is
+        // bound) takes a transmissive layer's diffuse.
+        glass_share: fn() -> float {
+            if self.ssao_ctl.x < 0.0 { return self.optics.x }
+            return 0.0
+        }
+
+        // The dielectric F0 of the layer's index of refraction.
+        dielectric_f0: fn() -> float {
+            if abs(self.optics.y - 1.5) < 0.0001 { return 0.04 }
+            let k = (self.optics.y - 1.0) / (self.optics.y + 1.0)
+            return k * k
+        }
+
+        // What shows through a glass pixel, before the transmission share:
+        // the opaque colour (ssao_map sharp, ao_map half size and blurred)
+        // along the ray refracted at this interface, absorbed over the path
+        // inside (thickness in mesh units times the copy's scale along the
+        // normal, ao_uv.x). One snapshot: it cannot show another pane.
+        glass_behind: fn(stage_p: vec4, geo_n: vec3, to_eye: vec3, n: vec3, screen_uv: vec2, ao_uv: vec2, albedo: vec3, rough: float, metal: float) -> vec3 {
+            let v = normalize(to_eye)
+            var face = n
+            if dot(face, v) < 0.0 { face = vec3(0.0, 0.0, 0.0) - n }
+            let ior = max(self.optics.y, 1.0)
+            var eta = 1.0 / ior
+            if dot(geo_n, to_eye) < 0.0 { eta = ior }
+            let c = clamp(dot(face, v), 0.0, 1.0)
+            let k = 1.0 - eta * eta * (1.0 - c * c)
+            // Total internal reflection: nothing comes through.
+            if k <= 0.0 { return vec3(0.0, 0.0, 0.0) }
+            let ray = v * (0.0 - eta) + face * (eta * c - sqrt(k))
+            var path = 0.0
+            var uv = screen_uv
+            let size = self.ssao_map.size()
+            // A thin sheet neither shifts nor absorbs.
+            if self.optics.z > 0.0 {
+                path = self.optics.z * ao_uv.x / max(abs(dot(ray, face)), 0.05)
+                let shift = ray * path
+                let exit = stage_p + self.draw_list.view_transform * vec4(shift.x, shift.y, shift.z, 0.0)
+                let clip = self.draw_pass.camera_projection * (self.draw_pass.camera_view * exit)
+                if clip.w > 0.0 {
+                    let to = self.model_screen_uv(clip)
+                    let edge = min(min(to.x, 1.0 - to.x) * size.x, min(to.y, 1.0 - to.y) * size.y)
+                    uv = mix(screen_uv, to, clamp(edge * 0.5, 0.0, 1.0))
+                }
+            }
+            let half_texel = vec2(0.5, 0.5) / size
+            let at = clamp(uv, half_texel, vec2(1.0, 1.0) - half_texel)
+            // Bilinear from the four nearest texels: the screen AO reads this
+            // map nearest (screen_ao_pack), and a filtering sampler beside it
+            // would take a texture unit of its own (WebGL2 has sixteen).
+            let p = at * size - vec2(0.5, 0.5)
+            let f = fract(p)
+            let t = (floor(p) + vec2(0.5, 0.5)) / size
+            let d = vec2(1.0, 1.0) / size
+            var behind = mix(
+                mix(self.ssao_map.sample_nearest(t, 0.0).xyz, self.ssao_map.sample_nearest(t + vec2(d.x, 0.0), 0.0).xyz, f.x),
+                mix(self.ssao_map.sample_nearest(t + vec2(0.0, d.y), 0.0).xyz, self.ssao_map.sample_nearest(t + d, 0.0).xyz, f.x),
+                f.y
+            )
+            if rough > 0.0 {
+                let blur_size = self.ao_map.size()
+                let lo = vec2(0.5, 0.5) / blur_size
+                let hi = vec2(1.0, 1.0) - lo
+                let spread = vec2(rough * rough * 4.0, rough * rough * 4.0) / blur_size
+                let blur = self.ao_map.sample(clamp(at, lo, hi)).xyz * 0.5
+                    + (self.ao_map.sample(clamp(at + vec2(spread.x, 0.0), lo, hi)).xyz
+                        + self.ao_map.sample(clamp(at - vec2(spread.x, 0.0), lo, hi)).xyz
+                        + self.ao_map.sample(clamp(at + vec2(0.0, spread.y), lo, hi)).xyz
+                        + self.ao_map.sample(clamp(at - vec2(0.0, spread.y), lo, hi)).xyz) * 0.125
+                behind = mix(behind, blur, rough * rough)
+            }
+            var beer = vec3(1.0, 1.0, 1.0)
+            let exponent = path * self.retention.w
+            if exponent > 0.0 {
+                beer = pow(max(self.retention.xyz, vec3(0.000001, 0.000001, 0.000001)), vec3(exponent, exponent, exponent))
+            }
+            let d0 = self.dielectric_f0()
+            let fresnel = d0 + (1.0 - d0) * self.pow5(1.0 - c)
+            return albedo * beer * behind * ((1.0 - metal) * (1.0 - fresnel))
+        }
 
         // Stock shading receives GI with the surface's shading normal available.
         gi_surface_ambient: fn(gi_pre: vec4, wp: vec3, n_geo: vec3, n: vec3, fallback: vec3) -> vec3 {
@@ -328,8 +436,26 @@ script_mod! {
             albedo: vec3, surf_w: float, mr: vec2, n: vec3, least: vec3,
             f0: vec3, sun_visibility: float, emission_rgb: vec3, gi_pre: vec4
         ) -> vec4 {
-            let rough = mr.y
+            let glass = self.glass_share()
+            // The unfloored roughness blurs what shows through; the
+            // specular lobes keep the GGX floor.
+            var rough = mr.y
+            if glass > 0.0 { rough = max(mr.y, 0.045) }
             let metal = mr.x
+            let l = normalize(self.light_dir)
+            // A sheet lets part of its diffuse light out of the far side.
+            let sheet = self.sheet_response()
+            let front = (1.0 - glass) * (1.0 - sheet.w)
+            let back = sheet.xyz * ((1.0 - metal) * (1.0 - glass) * sheet.w)
+            let sun_behind = sheet.w > 0.0 && dot(n, l) <= 0.0
+            // A sun behind the leaf is received by the face toward it.
+            var receive_n = geo_n
+            var receive_p = light_p_ndl
+            if sun_behind {
+                let toward = dot(normalize(geo_n), l)
+                if toward < 0.0 { receive_n = vec3(0.0, 0.0, 0.0) - geo_n }
+                receive_p = vec4(light_p_ndl.xyz, abs(toward))
+            }
             // Occlusion, sun visibility and lamps: verbatim from
             // DrawSceneSkinned, so a PBR prop sits in the same light as the
             // wall behind it.
@@ -348,77 +474,125 @@ script_mod! {
             let ao_direct = mix(1.0, ao, mix(0.75, 0.35, self.lin_ctl.x))
             // Screen-space AO on the ambient terms only, exactly as
             // DrawSceneSkinned: the diffuse fill below and the ambient
-            // specular — never the sun's diffuse or its lobe.
-            var sao = 1.0
-            if self.ssao_ctl.x > 0.001 {
-                sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(screen_uv).x) * self.ssao_ctl.x
-            }
-            let lm = self.model_lightmap_at(light_p_ndl, geo_n, lm_uv, ground)
-            let sun_all = lm.w * sun_visibility
+            // specular — never the sun's diffuse or its lobe, which lose only
+            // the contact march's share (the pack's alpha).
+            let ao_pack = self.screen_ao_pack(screen_uv)
+            let sao = self.screen_ao_ambient(ao_pack)
+            let lm = self.model_lightmap_at(receive_p, receive_n, lm_uv, ground)
+            let lm_ind = self.model_lightmap_settled(light_p_ndl.xyz, geo_n, n, lm_uv)
+            let sun_all = lm.w * sun_visibility * self.screen_ao_contact(ao_pack)
             // Legacy local diffuse; clustered PBR evaluates the same light
             // list once below, including each lamp's GGX specular response.
             var local = lm.xyz + legacy_dl
             if self.cluster_on > 0.5 { local = vec3(0.0,0.0,0.0) }
             let sun_lit = self.sun_filled(sun_all, local)
 
-            let l = normalize(self.light_dir)
             let v = normalize(to_eye)
             let h = normalize(l + v)
             let ndv = max(dot(n, v), 0.0001)
             let ndl = max(dot(n, l), 0.0001)
             let ndh = max(dot(n, h), 0.0001)
             let vdh = max(dot(v, h), 0.0)
+            // The lobes' roughness, widened where the normal turns faster
+            // than a pixel (a bevel's highlight cannot sparkle).
+            let r_spec = self.brdf_aa_roughness(n, rough)
 
-            // Cook-Torrance: GGX distribution, Schlick-GGX geometry with the
-            // direct-lighting k, Schlick Fresnel off an F0 that a metal takes
-            // from its own albedo (that colour shift IS what reads as metal).
+            // Cook-Torrance: GGX distribution, height-correlated Smith
+            // visibility, Schlick Fresnel off an F0 that a metal takes from
+            // its own albedo (that colour shift IS what reads as metal), and
+            // the energy a single scattering loses on rough surfaces restored.
             let f = f0 + (vec3(1.0, 1.0, 1.0) - f0) * self.pow5(1.0 - vdh)
-            let a2 = rough * rough * rough * rough
+            let a2 = r_spec * r_spec * r_spec * r_spec
             let den = ndh * ndh * (a2 - 1.0) + 1.0
             let dist = a2 / max(3.14159265 * den * den, 0.0001)
-            let k = (rough + 1.0) * (rough + 1.0) * 0.125
-            let geo = (ndv / max(ndv * (1.0 - k) + k, 0.0001))
-                * (ndl / max(ndl * (1.0 - k) + k, 0.0001))
+            let vis = self.brdf_v_smith_ggx(ndv, ndl, r_spec * r_spec)
+            let dfg = self.brdf_env_dfg(r_spec, ndv)
+            let ms = self.brdf_multiscatter(f0, dfg)
             // v_direct is already sun_color * N.L, so the BRDF here carries
             // no cosine of its own — the two compose to the standard
             // radiance * BRDF * N.L. Shadowed exactly like the diffuse sun:
             // a highlight surviving inside a shadow is the classic tell.
-            let surface_direct=mix(legacy_direct,self.sun_color*ndl,self.surface_on)
+            var sun_ndl = ndl
+            var sun_face = 1.0
+            if sheet.w > 0.0 { sun_ndl = max(dot(n, l), 0.0) }
+            if sun_behind { sun_face = 0.0 }
+            // The sun through its cookie (a window's glass, a canopy) and,
+            // under water, the caustics' focus (cookies.rs; white without).
+            let sun_tint = self.sun_cookie(light_p_ndl.xyz, n)
+            let surface_direct=mix(legacy_direct,self.sun_color*sun_ndl,self.surface_on)*sun_tint
+            // The fill along the bent normal (toward the open sky where the
+            // screen pass measured one; the normal otherwise).
+            let n_amb = self.screen_ao_bent(ao_pack, n)
             // GI occludes the material's fill (an environment map's) and adds its bounce.
-            let hemisphere_ambient=self.mat_ambient(n,mix(legacy_ambient,mix(self.sun_ground,self.sun_sky,clamp(n.y*0.5+0.5,0.0,1.0)),self.surface_on))
-            let surface_ambient=self.gi_surface_ambient(gi_pre,light_p_ndl.xyz,normalize(geo_n),n,hemisphere_ambient)
+            let hemisphere_ambient=self.mat_ambient(n_amb,mix(legacy_ambient,mix(self.sun_ground,self.sun_sky,clamp(n_amb.y*0.5+0.5,0.0,1.0)),self.surface_on))
+            var surface_ambient=self.gi_surface_ambient(gi_pre,light_p_ndl.xyz,normalize(geo_n),n,hemisphere_ambient)
+            if lm_ind.w > 0.5 { surface_ambient = lm_ind.xyz }
             let spec_occ=self.gi_specular_occlusion(surface_ambient,hemisphere_ambient)
             // Light arrives as irradiance/pi units (the diffuse lobe carries
             // no 1/pi), so the HDR lane lifts the lobe by pi to match.
-            let sun_spec = surface_direct * (dist * geo / max(4.0 * ndv * ndl, 0.0001)) * mix(1.0, 3.14159265, self.lin_ctl.x) * self.key_lobe_gain(clamp(rough, 0.0, 1.0))
-                * (sun_lit * ao_direct)
+            let lobe = dist * vis * mix(1.0, 3.14159265, self.lin_ctl.x) * self.key_lobe_gain(clamp(r_spec, 0.0, 1.0)) * sun_face
+            let sun_spec = surface_direct * lobe * (sun_lit * ao_direct)
 
             // Ambient specular from the analytic sky environment (sky_env)
-            // along the reflected view ray, gated by the roughness-aware
-            // Fresnel (Karis' EnvBRDF fallback). A polished surface picks up
-            // the bright horizon, the sky above and the ground below, and
-            // the reflection slides as the camera orbits; a rough one
-            // collapses back to the flat ambient.
-            let refl = n * (2.0 * ndv) - v
-            let env = self.sky_env_lit(normalize(refl), rough, sun_lit)
-            let smooth3 = 1.0 - rough
-            let fr = max(vec3(smooth3, smooth3, smooth3), f0)
-            let f_env = f0 + (fr - f0) * self.pow5(1.0 - ndv)
-            let amb_spec = env * f_env * (ao * sao * spec_occ)
+            // along the reflected view ray, weighted by the split-sum
+            // environment BRDF and its multi-scattering share. A polished
+            // surface picks up the bright horizon, the sky above and the
+            // ground below; a rough one collapses back to the flat ambient.
+            // Specular occlusion (Lagarde, and the reflection's horizon
+            // against the bent normal) keeps a crease from mirroring the sky.
+            let refl = normalize(n * (2.0 * ndv) - v)
+            let env = self.sky_env_lit_at(light_p_ndl.xyz, refl, r_spec, sun_lit)
+            let f_env = f0 * dfg.x + vec3(dfg.y, dfg.y, dfg.y)
+            let spec_vis = self.brdf_spec_occlusion(ndv, ao * sao, r_spec, refl, n_amb, 1.0)
+            let amb_spec = env * (f_env * ms) * (spec_vis * spec_occ)
+            // What the two specular lobes reflect never enters the surface:
+            // the diffuse keeps the rest (1 - F), and the ambient's
+            // occlusion keeps its bounce colour.
+            let kd_env = vec3(1.0, 1.0, 1.0) - clamp(f_env * ms, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            let kd_sun = vec3(1.0, 1.0, 1.0) - f
 
             let local_pbr = self.cluster_lights_f0(light_p_ndl.xyz, n, light_p_ndl.xyz + to_eye, albedo, rough, metal, 1.0, f0)
             let occlusion = self.material_occlusion_at(uv)
             let emission = self.mat_emission(emission_rgb)
             // The sun as the light hook sees it: its radiance (colour and
             // shadow, before N.L) and its specular lobe per unit N.L.
-            let sun_rad = self.sun_color * (ao_direct * sun_lit)
-            let lobe = (dist * geo / max(4.0 * ndv * ndl, 0.0001)) * mix(1.0, 3.14159265, self.lin_ctl.x) * self.key_lobe_gain(clamp(rough, 0.0, 1.0))
-            let spec_sun = sun_spec * f
+            let sun_rad = self.sun_color * sun_tint * (ao_direct * sun_lit)
+            let spec_sun = sun_spec * f * ms
             let added_env = amb_spec * occlusion
             let spec_local = local_pbr * ao_direct
+            let ambient_vis = self.screen_ao_diffuse(ao_pack, ao * occlusion, albedo)
             self.ssr_surface(n, rough, added_env, f_env, to_eye)
-            var lit = self.fur_shade(self.mat_compose(albedo, metal, surface_ambient*(ao*sao*occlusion), surface_direct*(ao_direct*sun_lit), local*ao_direct, spec_sun, added_env, spec_local, n, l, v, sun_rad, f, lobe), n, to_eye) + emission
+            var lit = self.fur_shade(self.mat_compose(albedo, metal, surface_ambient*ambient_vis*kd_env*front, surface_direct*kd_sun*(ao_direct*sun_lit*front), local*(ao_direct*front), spec_sun, added_env, spec_local, n, l, v, sun_rad, f, lobe), n, to_eye) + emission
+            // The sun the water's surface throws up onto what faces it
+            // (walls, ceilings, hulls above it): diffuse only.
+            lit = lit + albedo * self.sun_color * self.caustic_lift(light_p_ndl.xyz, n) * (ao_direct * front * (1.0 - metal))
+            if sheet.w > 0.0 {
+                // The far side: the sun folded across the sheet, and the
+                // opposite half of the sky and ground. Never tinted again by
+                // the reflected colour.
+                let behind_nl = max(0.0 - dot(n, l), 0.0)
+                if behind_nl > 0.0 {
+                    let half_sum = l + n * (2.0 * behind_nl) + v
+                    let fold_h = half_sum / max(length(half_sum), 0.0001)
+                    let fold_f = f0 + (vec3(1.0, 1.0, 1.0) - f0) * self.pow5(1.0 - max(dot(v, fold_h), 0.0))
+                    lit = lit + self.sun_color * (ao_direct * sun_lit * behind_nl) * (vec3(1.0, 1.0, 1.0) - fold_f) * back
+                }
+                lit = lit + mix(self.sun_ground, self.sun_sky, clamp(0.5 - n.y * 0.5, 0.0, 1.0)) * back * (ao * sao * occlusion)
+            }
             let extra_coat = self.surface_clear_coat(ao_uv)
+            var seen = vec3(0.0, 0.0, 0.0)
+            if glass > 0.0 {
+                seen = self.glass_behind(stage_p, geo_n, to_eye, n, screen_uv, ao_uv, albedo, mr.y, metal) * glass
+                // The coat takes its share of what shows through as of
+                // everything under it.
+                var coat = extra_coat.x
+                if self.tex_mag.y > 0.5 {
+                    let packed = floor(self.tex_mag.y + 0.5)
+                    let low = packed - floor(packed / 65536.0) * 65536.0
+                    coat = floor(low / 256.0) / 255.0
+                }
+                if coat > 0.01 { seen = seen * (1.0 - (0.04 + 0.96 * self.pow5(1.0 - ndv)) * coat) }
+            }
             if self.tex_mag.y > 0.5 {
                 lit = self.clear_coat(light_p_ndl.xyz, lit, n, v, l, albedo, surface_direct * (sun_lit * ao_direct), ao * sao, spec_occ, sun_lit)
             } else if extra_coat.x > 0.01 {
@@ -426,10 +600,21 @@ script_mod! {
                     ao * sao * occlusion, spec_occ, sun_lit, extra_coat.x, extra_coat.y, 0.0, 0.0)
             }
             lit = max(lit, least)
-            let fin = self.finish_lit(lit, spec_sun + added_env + spec_local, surf_w, f_env)
+            var fin = vec4(0.0, 0.0, 0.0, 1.0)
+            if glass > 0.0 {
+                // Over the refracted result a blended layer keeps its own
+                // coverage; an opaque or masked one replaces the pixel.
+                fin = self.mat_finish(vec4(self.to_display(lit), mix(1.0, surf_w, step(1.5, self.alpha_mode))))
+            } else {
+                var cover = surf_w
+                if self.optics.x > 0.0 { cover = surf_w * (1.0 - (1.0 - metal) * self.optics.x) }
+                fin = self.finish_lit(lit, spec_sun + added_env + spec_local, cover, f_env)
+            }
             self.ssr_finish(lit, least, fin, fog, light_p_ndl.xyz)
             let coverage=fin.w
-            return self.csm_debug_view(self.gi_display_at(vec4(self.scene_fogged(fin.xyz, fog, light_p_ndl.xyz, self.fog_density)*coverage,coverage),light_p_ndl.xyz,normalize(geo_n),n),light_p_ndl.xyz,n)
+            // What shows through is already fogged: fog only the local light.
+            let shaded = self.scene_fogged(fin.xyz, fog, light_p_ndl.xyz, self.fog_density) + self.to_display(seen)
+            return self.csm_debug_view(self.gi_display_at(vec4(shaded*coverage,coverage),light_p_ndl.xyz,normalize(geo_n),n),light_p_ndl.xyz,n)
         }
     }
 
@@ -438,12 +623,21 @@ script_mod! {
         // Keep the stock maps in their existing slots after the common lighting textures.
         orm_map: texture_2d(float)
         normal_map: texture_2d(float)
-        occlusion_map: texture_2d(float)
-        emissive_map: texture_2d(float)
+        // The occlusion rides the ORM's red (texture_pack.rs repacks it), so
+        // this slot holds the light cookie atlas (cookies.rs): the sun's and
+        // the lamps' patterns and the water's caustics.
+        cookie_atlas: texture_2d(float)
+        emissive_map: texture_2d(float),
+        ..mod.draw.SceneCookies,
+        sun_cookie: mod.draw.SceneCookies.cookie_sun
+        cluster_cookie: mod.draw.SceneCookies.cookie_lamp
+        caustic_lift: mod.draw.SceneCookies.cookie_lift
 
+        // glTF occlusion: the ORM's red, by occlusion_strength (0 without
+        // an occlusion map, whose red then holds nothing).
         material_occlusion_at: fn(uv: vec2) -> float {
             if self.occlusion_strength * self.surface_on > 0.0 {
-                return mix(1.0, self.occlusion_map.sample_repeat(uv).x, self.occlusion_strength * self.surface_on)
+                return mix(1.0, self.orm_map.sample_repeat(uv).x, self.occlusion_strength * self.surface_on)
             }
             return 1.0
         }
@@ -577,12 +771,16 @@ script_mod! {
             // Roughness floored at 0.045: a2 goes to zero below that and the
             // GGX denominator collapses to a single blown-out pixel that
             // aliases into a crawling white dot as the camera moves.
+            // Glass keeps its authored roughness for what shows through.
+            var rough_floor = 0.045
+            if self.glass_share() > 0.0 { rough_floor = 0.0 }
             let mr = self.mat_metal_rough(vec2(
                 clamp(self.paint_metal(self.paint_header(), self.metallic * mix(1.0, orm.z, self.orm_on)), 0.0, 1.0),
-                clamp(self.roughness * mix(1.0, orm.y, self.orm_on), 0.045, 1.0)
+                clamp(self.roughness * mix(1.0, orm.y, self.orm_on), rough_floor, 1.0)
             ))
             var n=normalize(self.v_csm_n)
             if self.double_sided>0.5 && dot(n,self.toward_eye(self.v_csm.xyz))<0.0 {n=n*(-1.0)}
+            let geo_n=n
             if self.surface_on>0.5 && abs(self.normal_scale)>0.00001 {
                 let dp1=dFdx(self.v_csm.xyz)
                 let dp2=dFdy(self.v_csm.xyz)
@@ -600,7 +798,12 @@ script_mod! {
                 }
             }
             n = self.mat_normal(n)
-            return self.shade_mr(albedo, surf_w, mr, n, least)
+            // The weather it wears (shaders/weathering.rs): film, puddles,
+            // streaks, damp and worn edges; dry is the identity.
+            let wx = self.weather_at(self.v_csm.xyz, geo_n)
+            let porosity = self.weather_porosity(mr.y, mr.x)
+            let worn = vec2(self.weather_metal(mr.x, wx), max(self.weather_rough(mr.y, wx, porosity), rough_floor))
+            return self.shade_mr(self.weather_albedo(albedo, wx, porosity), surf_w, worn, self.weather_normal(n, geo_n, wx, porosity), least)
         }
 
         // Both mesh and splat keep their vertex-interpolated lighting inputs.
@@ -614,7 +817,8 @@ script_mod! {
         }
 
         shade_mr: fn(albedo: vec3, surf_w: float, mr: vec2, n: vec3, least: vec3) -> vec4 {
-            return self.shade_mr_surface(albedo, surf_w, mr, n, least, mix(vec3(0.04, 0.04, 0.04), albedo, mr.x), 1.0, vec4(0.0, 0.0, 0.0, 1.0))
+            let d0 = self.dielectric_f0()
+            return self.shade_mr_surface(albedo, surf_w, mr, n, least, mix(vec3(d0, d0, d0), albedo, mr.x), 1.0, vec4(0.0, 0.0, 0.0, 1.0))
         }
 
         // shade for a program whose composition reads no light (Unlit,

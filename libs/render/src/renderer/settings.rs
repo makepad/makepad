@@ -61,11 +61,10 @@ impl Renderer {
     /// and composite it with `DrawSceneTexture::post = composite_post()`.
     /// On: texels and vertex colours are decoded sRGB -> linear, the sun,
     /// fill, fog and lights are scene-referred (unclamped), no lane tone
-    /// maps, and the composite applies exposure, AgX, FXAA and dither. Off
-    /// (the default) is the legacy display-space lane, unchanged for every
-    /// host that did not ask.
+    /// maps, and the composite applies exposure, AgX and dither. Off
+    /// (the default) is the display-space lane. Both support FXAA.
     pub fn set_hdr_output(&mut self, on: bool) {
-        if self.hdr_output != on { self.volume_fog.reset(); self.ssr.reset(); }
+        if self.hdr_output != on { self.volume_fog.reset(); self.ssr.reset(); self.taa.reset(); self.shutter_camera = None; }
         self.hdr_output = on;
         // GI traces the same scene: its albedo decodes with the lanes'.
         self.set_gi_linear_albedo(on);
@@ -110,7 +109,9 @@ impl Renderer {
         draw.set_uniform(cx.cx, live_id!(output_dither_ctl), &ctl);
     }
 
-    /// FXAA in the HDR composite (on by default).
+    /// FXAA in the SDR or HDR composite (on by default). With HDR a tier
+    /// above Low also resolves temporally (`TaaMode::Auto`, [`Renderer::set_taa`])
+    /// and FXAA keeps to the pixels whose history is young.
     pub fn set_fxaa(&mut self, on: bool) {
         self.fxaa = on;
     }
@@ -122,16 +123,26 @@ impl Renderer {
 
     /// The composite's post-chain control for `DrawSceneTexture::post`.
     pub fn composite_post(&self) -> Vec4f {
+        self.composite_post_metered(&self.post)
+    }
+
+    fn composite_post_metered(&self, chain: &makepad_render_graph::BloomPass) -> Vec4f {
+        let fxaa = if self.fxaa { 1.0 } else { 0.0 };
         if self.hdr_output {
-            vec4(1.0, self.hdr_exposure, if self.fxaa { 1.0 } else { 0.0 }, if self.auto_exposure && self.grade.auto && self.post.exposure().1 { 1.0 } else { 0.0 })
+            vec4(1.0, self.hdr_exposure, fxaa, if self.auto_exposure && self.grade.auto && chain.exposure().1 { 1.0 } else { 0.0 })
         } else {
-            vec4(0.0, 1.0, 0.0, 0.0)
+            vec4(0.0, 1.0, fxaa, 0.0)
         }
     }
 
     /// Bloom share mixed into the HDR composite (0 = off).
     pub fn set_bloom(&mut self, share: f32) {
         self.bloom = share.max(0.0);
+    }
+
+    /// The bloom share mixed into the HDR composite.
+    pub fn bloom(&self) -> f32 {
+        self.bloom
     }
 
     /// Adapt exposure to the rendered scene (HDR output; on by default),
@@ -149,7 +160,7 @@ impl Renderer {
     /// Set the scene clock for every retained pass, including passes allocated on a later draw.
     pub fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
         if time.is_none() && self.scene_time.is_none() { return; }
-        if time < self.scene_time { self.last_post_time = None; }
+        if time < self.scene_time { self.last_post_time = None; self.taa.reset(); }
         self.scene_time = time;
         self.gpu_baker.set_scene_time(cx, time);
         self.clustered.shadows.set_scene_time(cx, time);
@@ -157,7 +168,9 @@ impl Renderer {
         self.trample.set_scene_time(cx, time);
         if let Some((pass, _)) = &self.vfx.pass { pass.set_own_time(cx, time); }
         self.ssr.pass.set_scene_time(cx, time);
+        self.radiance.set_scene_time(cx, time);
         self.volume_fog.pass.set_scene_time(cx, time);
+        self.taa.set_scene_time(cx, time);
         self.post.set_scene_time(cx, time);
     }
 
@@ -168,9 +181,11 @@ impl Renderer {
     pub fn scene_settled(&self) -> bool {
         let bake_done = !self.gpu_baker.has_state() || self.gpu_baker.is_idle();
         let post_done = !self.hdr_output || (
-            self.ssr.settled()
-            && (!self.volume_fog.params.active() || self.volume_fog.pass.applied().is_some())
+            // Reflections a glass view suppresses never apply.
+            (self.glass.no_reflections || self.ssr.settled())
+            && (!self.volume_fog.params.active() || self.volume_fog.unsupported || self.volume_fog.pass.applied().is_some())
             && ((self.bloom <= 0.0 && !self.auto_exposure) || self.post.draws_ready())
+            && self.taa.settled()
         );
         bake_done && post_done && !self.drew_fallback()
             && !self.gi_wants_frames() && !self.screen_ao_pending() && !self.environment_pending()
@@ -197,11 +212,34 @@ impl Renderer {
             else { "camera" })
     }
 
-    /// Record the HDR post chain (reflections, volume fog, bloom + auto-exposure) for this frame.
+    /// Record the HDR post chain (reflections, volume fog, the temporal resolve, bloom +
+    /// auto-exposure) for this frame.
     /// `scene` is the host's RGBA16F scene target of logical `size`,
     /// `parent` the pass that composites it. Returns the pass the host must
     /// parent its scene pass under, so the scene renders before the chain.
     pub fn run_post(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
+        let first = self.run_post_chain(cx, size, scene, parent);
+        // The radiance pyramid reads the finished scene before the chain runs: the
+        // scene goes under it, it under the chain (or the composite).
+        if self.radiance_wanted() {
+            if let Some(pyramid) = self.radiance.record(cx, scene, size, first.unwrap_or(parent)) {
+                return Some(pyramid);
+            }
+        } else {
+            self.radiance.release(cx.cx);
+        }
+        first
+    }
+
+    /// Whether this frame reads the radiance pyramid: the screen AO's near-field
+    /// bounce (a tier with `ssgi`, on a view whose host binds screen AO), or
+    /// reflections that widen with roughness. A view with neither builds none.
+    fn radiance_wanted(&self) -> bool {
+        let budget = self.graphics_tier.budget();
+        self.hdr_output && ((budget.ssgi && self.ssao.is_some()) || (budget.ssr_rough_cone && self.ssr.settings.active()))
+    }
+
+    fn run_post_chain(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId) -> Option<DrawPassId> {
         let ssr = self.record_ssr(cx, scene, parent);
         let fog = self.record_volume_fog(cx, scene, parent);
         let ssr_first = ssr.as_ref().map(|s| s.first);
@@ -227,35 +265,100 @@ impl Renderer {
                 self.volume_fog.pass.apply(cx, f, self.ssr.pass.applied().unwrap_or(scene), None);
             }
         }
+        // The resolve reads what reflections and fog made of the scene; their
+        // last apply goes under it.
+        let producers = ssr_first.or(fog_first);
+        let applied = self.volume_fog.pass.applied().or_else(|| self.ssr.pass.applied()).unwrap_or(scene).clone();
+        let taa = self.taa.record(cx, &applied, parent);
+        if let Some(taa) = taa { self.parent_post_apply(cx.cx, fog_first.is_some(), ssr_first.is_some(), taa); }
         if !self.hdr_output || (self.bloom <= 0.0 && !self.auto_exposure) {
-            return ssr_first.or(fog_first);
+            return producers.or(taa);
         }
-        let source = self.volume_fog.pass.applied().or_else(|| self.ssr.pass.applied()).unwrap_or(scene);
+        let source = self.taa.output().unwrap_or(&applied).clone();
         let dt = match self.scene_time {
             Some(now) => self.last_post_time.map_or(0.0, |last| (now - last).max(0.0)),
             None => self.post.frame_clock_dt(cx),
         };
-        if self.post.run(cx, size, source, parent, dt) {
+        let spill = self.bloom_spill();
+        self.post.selection = (spill.x > 0.0).then_some((spill.x, spill.y));
+        Self::meter_chain(self.grade.meter, &mut self.post);
+        if self.post.run(cx, size, &source, parent, dt) {
             self.last_post_time = self.scene_time;
         }
         let post_first = self.post.first_pass_id();
         if let Some(first) = post_first {
-            if fog_first.is_some() { self.volume_fog.pass.parent_apply(cx.cx, first); }
-            else if ssr_first.is_some() { self.ssr.pass.parent_apply(cx.cx, first); }
+            match taa {
+                Some(taa) => cx.cx.set_pass_parent(taa, first),
+                None => self.parent_post_apply(cx.cx, fog_first.is_some(), ssr_first.is_some(), first),
+            }
         }
-        ssr_first.or(fog_first).or(post_first)
+        producers.or(taa).or(post_first)
+    }
+
+    /// Put the last of this frame's reflection and fog applies under `parent`.
+    fn parent_post_apply(&self, cx: &mut Cx, fog: bool, ssr: bool, parent: DrawPassId) {
+        if fog { self.volume_fog.pass.parent_apply(cx, parent); }
+        else if ssr { self.ssr.pass.parent_apply(cx, parent); }
+    }
+
+    /// Bloom and exposure metering of a host's own linear HDR picture (a
+    /// traced still), with this renderer's bloom share, threshold curve and
+    /// exposure band, on the host's own chain: nothing of this renderer's
+    /// post state changes. `parent` is the pass that composites it; `size` is
+    /// in points. `dt` drives the exposure adaptation; a very large one meters
+    /// instantly. False when the chain could not be recorded this draw.
+    pub fn run_linear_post(&self, cx: &mut Cx2d, chain: &mut makepad_render_graph::BloomPass, linear: &Texture, size: DVec2, parent: DrawPassId, dt: f32) -> bool {
+        if !self.hdr_output || (self.bloom <= 0.0 && !self.auto_exposure) {
+            return true;
+        }
+        let spill = self.bloom_spill();
+        chain.selection = (spill.x > 0.0).then_some((spill.x, spill.y));
+        Self::meter_chain(self.grade.meter, chain);
+        chain.max_levels = Some(self.graphics_tier.budget().bloom_levels);
+        chain.run(cx, size, linear, parent, dt)
+    }
+
+    /// The composite of [`Self::run_linear_post`]'s picture: the same grade,
+    /// tone map and dither as `bind_composite`, over `linear` itself, with no
+    /// reflections, fog, shutter or screen lens. `texels` is its size.
+    pub fn bind_linear_composite(&self, cx: &Cx, draw: &mut makepad_render_graph::DrawSceneTexture, chain: &makepad_render_graph::BloomPass, linear: &Texture, texels: Vec2f) {
+        for slot in 1..4 {
+            draw.draw_vars.empty_texture(slot);
+        }
+        draw.draw_vars.set_texture(0, linear);
+        draw.shutter = Vec4f::default();
+        draw.dof = Vec4f::default();
+        draw.draw_vars.set_uniform(cx, live_id!(shockwave), &[0.0; 4]);
+        self.bind_composite_chain(draw, chain, texels);
+        self.bind_lens(cx, draw);
+    }
+
+    // Keep extraction on the scene pass and subtraction in the composite
+    // on exactly the same curve, including when a native host supplied it.
+    fn bloom_spill(&self) -> Vec4f {
+        let g = self.grade;
+        if self.bloom <= 0.0 || g.bloom <= 0.0 { return Vec4f::default(); }
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        vec4(finite(g.bloom_threshold, 0.0).clamp(0.0, 65504.0),
+            finite(g.bloom_knee, 0.5).clamp(0.0, 1.0), finite(g.halation, 0.0).clamp(0.0, 1.0), 0.0)
     }
 
     /// GPU ms of the post chain (a frame or two behind).
     pub fn post_gpu_ms(&self) -> f64 {
-        self.post.gpu_ms
+        self.post.gpu_ms + if self.taa.resolving() { self.taa.gpu_ms } else { 0.0 }
     }
 
-    /// Bind after the host sets scene texture slot 0: reflections and fog replace
-    /// it with their applied HDR scene. Also binds post controls, texel, and the bloom
-    /// and exposure textures. `texels` is the scene target in pixels.
-    pub fn bind_composite(&self, draw: &mut makepad_render_graph::DrawSceneTexture, texels: Vec2f) {
-        draw.post = self.composite_post();
+    /// Bind after the host sets scene texture slot 0: reflections and fog, or
+    /// the temporal resolve over them, replace it with their HDR scene. Also
+    /// binds post controls, texel, the bloom and exposure textures, the lens,
+    /// and the strongest blast pressure wave the latest scene draw saw.
+    /// `texels` is the scene target in pixels.
+    pub fn bind_composite(&self, cx: &Cx, draw: &mut makepad_render_graph::DrawSceneTexture, texels: Vec2f) {
+        draw.shutter.x = 0.0;
+        draw.dof = Vec4f::default();
+        let shock = if self.hdr_output { self.vfx.shockwave } else { Vec4f::default() };
+        draw.draw_vars.set_uniform(cx, live_id!(shockwave), &[shock.x, shock.y, shock.z, shock.w]);
+        draw.draw_vars.empty_texture(3);
         if self.hdr_output {
             if let Some(fogged) = self.volume_fog.pass.applied().or_else(|| self.ssr.pass.applied()) {
                 draw.draw_vars.set_texture(0, fogged);
@@ -265,31 +368,70 @@ impl Renderer {
         // dithered): premultiplied-over then IS a plain write. Drawn without
         // blending it is an opaque draw, so a tile GPU's hidden-surface
         // removal skips whatever the window drew under it (its ground).
+        self.bind_composite_chain(draw, &self.post, texels);
+        if let Some(resolved) = self.taa.output().filter(|_| self.hdr_output) {
+            draw.draw_vars.set_texture(0, resolved);
+            // FXAA only where the resolve's history is young.
+            draw.post.z = if self.fxaa { 2.0 } else { 0.0 };
+        }
+        self.bind_lens(cx, draw);
+    }
+
+    fn bind_composite_chain(&self, draw: &mut makepad_render_graph::DrawSceneTexture, chain: &makepad_render_graph::BloomPass, texels: Vec2f) {
+        draw.post = self.composite_post_metered(chain);
         draw.draw_vars.options.alpha_blend = !self.hdr_output;
         draw.texel = vec2(1.0 / texels.x.max(1.0), 1.0 / texels.y.max(1.0));
-        let bloom = self.post.bloom().filter(|_| self.hdr_output && self.bloom > 0.0);
+        let bloom = chain.bloom().filter(|_| self.hdr_output && self.bloom > 0.0);
         draw.post2 = vec4(
             if bloom.is_some() { self.bloom } else { 0.0 },
-            0.0, 0.0, 1.0 / self.post.levels().max(1) as f32,
+            0.0, 0.0, 1.0 / chain.levels().max(1) as f32,
         );
         if let Some(bloom) = bloom { draw.draw_vars.set_texture(1, bloom); }
-        self.bind_live_look(draw);
+        self.bind_exposure_of(draw, chain);
+        self.bind_grade_look(draw);
     }
 
     /// Use another camera's current exposure and grade after binding this
     /// camera's own scene/fog/bloom. The adapted luminance lives on the GPU;
     /// copying only `exposure()` would silently meter the new view instead.
     pub fn bind_live_look(&self, draw: &mut makepad_render_graph::DrawSceneTexture) {
-        draw.post = self.composite_post();
+        self.bind_live_exposure(draw);
+        self.bind_grade_look(draw);
+    }
+
+    fn bind_grade_look(&self, draw: &mut makepad_render_graph::DrawSceneTexture) {
         let g = self.grade;
         let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
         draw.post2.y = AUTO_EXPOSURE_KEY;
         draw.post2.z = 2.0f32.powf(finite(g.auto_min_ev, -0.415).clamp(-8.0, 0.0));
         draw.grade = vec4(finite(g.contrast, 1.0).clamp(0.25, 4.0), finite(g.saturation, 1.0).clamp(0.0, 4.0),
             2.0f32.powf(finite(g.auto_max_ev, 0.678).clamp(0.0, 8.0)), 2.0f32.powf(finite(g.exposure_ev, 0.0).clamp(-8.0, 8.0)));
-        draw.tilt = vec4(finite(g.tilt, 0.0).clamp(0.0, 1.0), finite(g.tilt_center, 0.6).clamp(0.0, 1.0), finite(g.tilt_width, 0.2).clamp(0.0, 1.0), 0.0);
+        // The SDR composite has no blurred image for tilt-shift.
+        let tilt = if self.hdr_output { finite(g.tilt, 0.0).clamp(0.0, 1.0) } else { 0.0 };
+        draw.tilt = vec4(tilt, finite(g.tilt_center, 0.6).clamp(0.0, 1.0), finite(g.tilt_width, 0.2).clamp(0.0, 1.0), 0.0);
+        draw.spill = self.bloom_spill();
+        draw.toning = vec4(
+            finite(g.shadow_warmth, 0.0).clamp(-1.0, 1.0),
+            finite(g.highlight_warmth, 0.0).clamp(-1.0, 1.0),
+            finite(g.vignette, 0.0).clamp(0.0, 1.0),
+            finite(g.bloom, 1.0).max(0.0),
+        );
+    }
+
+    /// Share the metered frame and display settings with a second camera
+    /// after its own composite bind. Keep its grade, bloom curve and EV bias.
+    pub fn bind_live_exposure(&self, draw: &mut makepad_render_graph::DrawSceneTexture) {
+        self.bind_exposure_of(draw, &self.post);
+    }
+
+    fn bind_exposure_of(&self, draw: &mut makepad_render_graph::DrawSceneTexture, chain: &makepad_render_graph::BloomPass) {
+        let mut post = self.composite_post_metered(chain);
+        // A temporal resolve the draw's own renderer bound keeps FXAA to its
+        // young pixels.
+        if draw.post.z > 1.5 && post.z > 0.5 { post.z = 2.0; }
+        draw.post = post;
         draw.dither = if self.output_dither { 1.0 } else { 0.0 };
-        if let (Some(exposure), true) = self.post.exposure() { draw.draw_vars.set_texture(2, exposure); }
+        if let (Some(exposure), true) = chain.exposure() { draw.draw_vars.set_texture(2, exposure); }
     }
 
     /// What each stateful subsystem of this renderer is doing
@@ -318,11 +460,12 @@ impl Renderer {
             (Subsystem::LightmapBake, bake),
             // Even without CORTAO's temporal resolve, screen AO reads previous-frame depth.
             (Subsystem::Ssao, if self.ssao.is_some() { Usage::History } else { Usage::Off }),
-            (Subsystem::PassHistory, if self.hdr_output && (self.volume_fog.params.active() || self.ssr.active() || self.ssr.pass.applied().is_some()) { Usage::History } else { Usage::Off }),
+            (Subsystem::PassHistory, if self.hdr_output && (self.volume_fog.params.active() || self.ssr.active() || self.ssr.pass.applied().is_some() || self.grade.motion_blur > 0.0) { Usage::History } else { Usage::Off }),
             (Subsystem::FastGi, if self.gi.mode() == crate::fast_gi::GiMode::Off { Usage::Off } else { Usage::History }),
             (Subsystem::VfxParticles, if self.vfx.records.is_empty() { Usage::Off } else { Usage::History }),
             (Subsystem::OccluderDither, Usage::Stateless),
-            (Subsystem::Fxaa, if self.hdr_output && self.fxaa { Usage::Stateless } else { Usage::Off }),
+            (Subsystem::Fxaa, if self.fxaa { Usage::Stateless } else { Usage::Off }),
+            (Subsystem::Taa, if self.taa.resolving() { Usage::History } else { Usage::Off }),
         ]
     }
 
@@ -367,11 +510,11 @@ impl Renderer {
     /// Takes effect immediately: Realtime -> OnChange re-dirties every
     /// region so mover shadows stamped into the tiles are baked away.
     pub fn set_gpu_lightmap_mode(&mut self, mode: crate::gpu_lightmap::GpuLightmapMode) {
-        if self.gpu_baker.mode() != mode {
-            self.shadow_gate = ShadowRebuildGate::default();
-            self.lm_kick_sun = None;
-            if self.clustered_enabled { self.clear_world_atlas(); }
-        }
+        let mode = self.gpu_baker.runnable_mode(mode);
+        if self.gpu_baker.mode() == mode { return; }
+        self.shadow_gate = ShadowRebuildGate::default();
+        self.lm_kick_sun = None;
+        if self.clustered_enabled { self.clear_world_atlas(); }
         self.gpu_baker.set_mode(mode);
         self.rebuild_csm_static_casters();
     }
@@ -436,7 +579,10 @@ impl Renderer {
     }
 
     pub(super) fn world_atlas_required(&self) -> bool {
-        !self.clustered_enabled || self.gpu_baker.mode() == crate::gpu_lightmap::GpuLightmapMode::OnChange
+        // Clustered lamps and the settled cascades already light charted meshes.
+        // Only a settled world's sky and bounce still need the atlas.
+        !self.clustered_enabled || (self.lighting.settled()
+            && self.gpu_baker.mode() == crate::gpu_lightmap::GpuLightmapMode::OnChange)
     }
 
     /// Whether this renderer uses the baked world atlas for static lighting.
@@ -445,6 +591,7 @@ impl Renderer {
     }
 
     pub(super) fn clear_world_atlas(&mut self) {
+        self.csm_world_primitives.clear();
         self.gpu_baker.enter_realm();
         // The old CPU sun/probe colours must not survive a mode switch:
         // clustered realtime uses CSM for visibility, not a second sun bake.
@@ -495,9 +642,14 @@ impl Renderer {
         if self.camera_relative && self.stage.mode == StageMode::Flat { crate::scene::render_origin(camera) } else { Vec3f::default() }
     }
     /// The pass camera for this renderer's scene draw: absolute, or rebuilt
-    /// around the render origin when camera-relative.
-    pub fn set_pass_camera(&self, cx: &mut Cx, pass: &DrawPass, scene: &SceneState3D) {
-        crate::scene::set_pass_camera_origin(cx, pass, scene, self.render_origin_for(scene.camera_pos));
+    /// around the render origin when camera-relative; with temporal
+    /// anti-aliasing, its projection moved by this frame's sub-pixel sample
+    /// ([`Renderer::set_taa`]). Culling and the sun cascades keep `scene`'s
+    /// own projection.
+    pub fn set_pass_camera(&mut self, cx: &mut Cx, pass: &DrawPass, scene: &SceneState3D) {
+        let origin = self.render_origin_for(scene.camera_pos);
+        let view = crate::scene::relative_view(&scene.view, scene.camera_pos, origin);
+        self.set_scene_camera(cx, pass, view, scene.projection, origin);
     }
 
     /// The noise seed of the recordings that follow: 0 (the default) keeps
@@ -531,12 +683,15 @@ impl Renderer {
         let b = tier.budget();
         self.graphics_tier = tier;
         self.pending_max_anisotropy = Some(b.max_anisotropy as u8);
-        self.impostor_scale = b.impostor_scale;
+        self.gpu_baker.set_impostor_scale(b.impostor_scale);
         self.grass_pixels = b.grass_pixels;
         self.gi.set_receivers(b.gi_receivers);
         self.ssr.gloss_floor = b.reflection_gloss_floor;
         self.terrain_blend_reach = b.terrain_blend_reach;
         self.relief_steps = b.relief_steps;
+        self.gpu_baker.set_pcss_allowed(b.pcss_shadows);
+        self.clustered.set_tier_lights_per_cluster(b.lights_per_cluster);
+        self.post.max_levels = Some(b.bloom_levels);
         self.fog_steps = b.fog_steps;
         self.gi_budget_ms = b.gi_budget_ms;
         let gi = self.gi_config();
@@ -665,7 +820,7 @@ impl Renderer {
     /// declares `csm_map` (a surface the renderer does not draw, receiving its shadows). Valid
     /// after this frame's `draw_scene_full`.
     pub fn bind_sun_cascades(&self, cx: &mut Cx, vars: &mut DrawVars) {
-        let slot = vars.draw_shader_id.and_then(|s| cx.draw_shaders[s.index].mapping.textures.iter().position(|t| t.id == live_id!(csm_map)));
+        let slot = vars.texture_slot(cx, live_id!(csm_map));
         let binding = self.gpu_baker.csm_binding();
         if let (Some(slot), Some(fallback)) = (slot, binding.as_ref().map(|b| b.1.clone())) {
             Self::write_csm_uniforms(cx, vars, &binding, &fallback, slot, false);
@@ -684,5 +839,36 @@ impl Renderer {
     /// switches it off; a host must call this every frame it wants it.
     pub fn set_ssao(&mut self, ssao: Option<(Texture, f32)>) {
         self.ssao = ssao;
+        self.ssao_terms = [0.0; 3];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pyramid is built only for a reader: an HDR view with GI off, bloom on and no
+    /// reflections (no screen AO bound, as the game viewport draws) builds none; the screen AO's
+    /// near bounce or rough reflections each want it, and only in HDR on a tier that allows them.
+    #[test]
+    fn the_radiance_pyramid_is_wanted_only_by_its_readers() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut renderer = Renderer::default();
+        renderer.set_graphics_tier(crate::quality_tier::GraphicsTier::Ultra);
+        renderer.set_hdr_output(true);
+        renderer.set_gi_mode(crate::GiMode::Off);
+        renderer.set_bloom(1.0);
+        assert!(!renderer.ssr.settings.active() && renderer.ssao.is_none());
+        assert!(!renderer.radiance_wanted(), "GI off, bloom on, no reflections and no screen AO: nothing reads it");
+        renderer.set_ssao(Some((Texture::new(&mut cx), 1.0)));
+        assert!(renderer.radiance_wanted(), "the screen AO's near bounce reads it");
+        renderer.set_ssao(None);
+        renderer.set_ssr(crate::ssr::SsrSettings { strength: 0.5, max_distance: 30.0 });
+        assert!(renderer.radiance_wanted(), "rough reflections read it");
+        renderer.set_graphics_tier(crate::quality_tier::GraphicsTier::Medium);
+        assert!(!renderer.radiance_wanted(), "a tier without either reads none");
+        renderer.set_graphics_tier(crate::quality_tier::GraphicsTier::Ultra);
+        renderer.set_hdr_output(false);
+        assert!(!renderer.radiance_wanted(), "the display-space lane has no pyramid");
     }
 }

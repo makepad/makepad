@@ -166,7 +166,10 @@ fn material_write(w: &mut Writer, m: &SurfaceMaterial) -> Result<()> {
     }
     write_array(w, &m.emissive)?;
     w.f64(m.emissive_strength)?;
-    w.u8(m.alpha as u8)?;
+    // Bit 7 of the alpha byte: an optics block follows the shading block (only
+    // when set, so other materials keep their bytes).
+    let optics = (m.optics != Default::default()).then_some(m.optics);
+    w.u8(m.alpha as u8 | ((optics.is_some() as u8) << 7))?;
     w.f64(m.alpha_cutoff)?;
     // The legacy 0/1 layout stays byte-identical for materials without fur
     // or shading terms.
@@ -203,6 +206,13 @@ fn material_write(w: &mut Writer, m: &SurfaceMaterial) -> Result<()> {
             if let Some(cells) = cells { write_array(w, &cells)?; }
         }
     }
+    if let Some(o) = optics {
+        for value in [o.transmission, o.ior, o.thickness] { w.f64(value)?; }
+        write_array(w, &o.attenuation_color)?;
+        for value in [o.attenuation_distance, o.subsurface] { w.f64(value)?; }
+        write_array(w, &o.subsurface_color)?;
+        w.f64(o.clearcoat_roughness)?;
+    }
     w.count(m.channels.len())?;
     for (ch, layers) in &m.channels {
         w.u8(*ch as u8)?;
@@ -236,7 +246,8 @@ fn material_read(r: &mut Reader<'_>, l: &Limits) -> Result<SurfaceMaterial> {
     let occlusion_strength = r.f64()?;
     let emissive = read_array(r)?;
     let emissive_strength = r.f64()?;
-    let alpha = match r.u8()? {
+    let alpha_byte = r.u8()?;
+    let alpha = match alpha_byte & 127 {
         0 => SurfaceAlpha::Opaque,
         1 => SurfaceAlpha::Mask,
         2 => SurfaceAlpha::Blend,
@@ -272,6 +283,17 @@ fn material_read(r: &mut Reader<'_>, l: &Limits) -> Result<SurfaceMaterial> {
         }
         Some(shading)
     } else { None };
+    let optics = if alpha_byte & 128 != 0 {
+        let optics = makepad_gltf::GlbOptics {
+            transmission: r.f64()?, ior: r.f64()?, thickness: r.f64()?,
+            attenuation_color: read_array(r)?,
+            attenuation_distance: r.f64()?, subsurface: r.f64()?,
+            subsurface_color: read_array(r)?,
+            clearcoat_roughness: r.f64()?,
+        };
+        if optics == Default::default() { return Err(Error::Corrupt("surface optics")); }
+        optics
+    } else { Default::default() };
     let mut channels = BTreeMap::new();
     for _ in 0..r.count(5)? {
         let ch = channel_read(r)?;
@@ -286,6 +308,7 @@ fn material_read(r: &mut Reader<'_>, l: &Limits) -> Result<SurfaceMaterial> {
     Ok(SurfaceMaterial {
         fur,
         shading,
+        optics,
         base_color,
         metallic,
         roughness,
@@ -795,6 +818,22 @@ mod compatibility_tests {
         let mut writer = Writer::new();
         assert_eq!(material_write(&mut writer, &material), Err(Error::Invalid("surface shading: msdf and crown never combine")));
         assert!(writer.bytes.is_empty(), "incompatible shading is rejected before writing");
+    }
+
+    #[test]
+    fn optics_roundtrip_behind_a_bit_and_leave_other_materials_alone() {
+        let encode = |m: &SurfaceMaterial| { let mut w = Writer::new(); material_write(&mut w, m).unwrap(); w.bytes };
+        let glass = SurfaceMaterial { optics: makepad_gltf::GlbOptics {
+            transmission: 0.9, ior: 1.45, thickness: 0.02, attenuation_color: [0.5, 0.75, 0.25],
+            attenuation_distance: 2.0, subsurface: 0.5, subsurface_color: [0.25, 1.0, 0.5], clearcoat_roughness: 0.3,
+        }, ..Default::default() };
+        let (plain, bytes) = (encode(&SurfaceMaterial::default()), encode(&glass));
+        assert_eq!(bytes.len(), plain.len() + 12 * 8);
+        let mut reader = Reader::new(&bytes);
+        let back = material_read(&mut reader, &Limits::default()).unwrap();
+        reader.end().unwrap();
+        assert_eq!(back, glass);
+        assert_eq!(encode(&back), bytes);
     }
 
     #[test]

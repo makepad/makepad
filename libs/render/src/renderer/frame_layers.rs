@@ -153,43 +153,14 @@ impl Renderer {
             }
         }
 
-        // 5.5 Volumetric smoke clouds: raymarched spheres, depth-tested
-        // against the world, never depth-written.
-        if !self.smoke_volumes.is_empty() {
-            if self.smoke_draw.is_none() {
-                self.smoke_draw = cx.cx.try_with_vm(|vm| Box::new(crate::smoke::DrawSceneSmoke::script_new_with_default(vm)));
-            }
-            if let Some(mut smoke) = self.smoke_draw.take() {
-                let geometry_id = self.ensure_flare_geometry(cx.cx);
-                smoke.draw_vars.geometry_id = Some(geometry_id);
-                smoke.depth_clip = 1.0;
-                let sun = &smoke_light.0;
-                let dv = &mut smoke.draw_vars;
-                dv.set_uniform(cx.cx, live_id!(eye), &[camera_pos.x, camera_pos.y, camera_pos.z, 0.0]);
-                dv.set_uniform(cx.cx, live_id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
-                dv.set_uniform(cx.cx, live_id!(sun_color), &[sun.color.x, sun.color.y, sun.color.z]);
-                dv.set_uniform(cx.cx, live_id!(sun_sky), &[sun.sky.x, sun.sky.y, sun.sky.z]);
-                let (fog_color, fog_density) = smoke_light.1;
-                dv.set_uniform(cx.cx, live_id!(fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
-                dv.set_uniform(cx.cx, live_id!(fog_density), &[fog_density]);
-                let (right, up) = smoke_light.2;
-                dv.set_uniform(cx.cx, live_id!(cam_right), &[right.x, right.y, right.z, 0.0]);
-                dv.set_uniform(cx.cx, live_id!(cam_up), &[up.x, up.y, up.z, 0.0]);
-                for v in std::mem::take(&mut self.smoke_volumes) {
-                    if let Some(frustum) = frustum {
-                        if !frustum.intersects_sphere(v.center, v.radius) {
-                            continue;
-                        }
-                    }
-                    smoke.smoke_a = vec4(v.center.x, v.center.y, v.center.z, v.radius.max(0.05));
-                    smoke.smoke_b = vec4(v.density.clamp(0.0, 4.0), v.age, v.seed, 0.0);
-                    if smoke.draw_vars.can_instance() {
-                        let new_area = cx.add_instance(&mut smoke.draw_vars);
-                        smoke.draw_vars.area = cx.update_area_refs(smoke.draw_vars.area, new_area);
-                    }
-                }
-                self.smoke_draw = Some(smoke);
-            }
+        // 5.5 Volumetric smoke clouds (the host's and the effects' plumes):
+        // raymarched spheres, depth-tested against the world, never
+        // depth-written. With the separate VFX pass they draw there instead
+        // (run_vfx), cut softly by the scene's depth.
+        if !self.vfx_in_pass() {
+            let (sun, (fog, fog_density), axes) = smoke_light;
+            let light = crate::vfx::VfxLight { dir: sun.dir, sun: sun.color, sky: sun.sky, fog, fog_density, lin: self.lin_ctl() };
+            self.draw_smoke(cx, camera_pos, &light, axes, frustum, None);
         }
 
         // 6. Fireworks, last of all: additive and depth-write-off, so they

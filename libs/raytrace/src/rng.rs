@@ -104,6 +104,21 @@ pub fn bounce_pairs(bounce: u32) -> [u32; 5] {
     [base, base + 1, base + 2, base + 3, base + 4]
 }
 
+/// A bounce's mixture coins: x chooses the conductor share of a transmitting
+/// metal, y the glass share of a sheet that also transmits diffusely.
+#[inline]
+pub fn split_pair(bounce: u32) -> u32 {
+    162 + bounce
+}
+
+/// A bounce's medium pairs: (flight distance, emitter CDF), triangle point,
+/// sky direction, sun disc.
+#[inline]
+pub fn medium_pairs(bounce: u32) -> [u32; 4] {
+    let base = 264 + bounce * 4;
+    [base, base + 1, base + 2, base + 3]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,11 +190,17 @@ mod tests {
     #[test]
     fn dimension_allocation_never_reuses_a_pair() {
         let mut seen = std::collections::HashSet::from([0u32, 1u32]);
-        for b in 0..16 {
+        for b in 0..32 {
             for pair in bounce_pairs(b) {
                 assert!(seen.insert(pair), "dimension pair {pair} reused at bounce {b}");
             }
         }
-        assert_eq!(seen.len(), 82);
-    }
+        assert_eq!(seen.len(), 162);
+        for b in 0..32 {
+            let studio = [200 + b * 2, 201 + b * 2];
+            for pair in std::iter::once(split_pair(b)).chain(studio).chain(medium_pairs(b)) {
+                assert!(seen.insert(pair), "dimension pair {pair} reused at bounce {b}");
+            }
+        }
+        }
 }

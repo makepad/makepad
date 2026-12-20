@@ -5,6 +5,10 @@
 use makepad_draw::*;
 
 mod mixins;
+pub(crate) mod weathering;
+mod brdf;
+#[cfg(test)]
+mod brdf_tests;
 mod csm;
 mod cube;
 mod effects;
@@ -20,7 +24,7 @@ mod splat;
 mod impostor;
 mod skinned_gpu;
 mod world;
-mod water;
+pub(crate) mod water;
 mod lm_depth;
 mod lm_gather;
 mod lm_encode;
@@ -30,6 +34,8 @@ mod lm_encode;
 /// them all, `crate::script_mod_steps` one at a time.
 pub(crate) const SCRIPT_MOD_STEPS: &[crate::ScriptModStep] = &[
     ("shaders: mixins", mixins::script_mod),
+    ("shaders: weathering", weathering::script_mod),
+    ("shaders: brdf", brdf::script_mod),
     ("shaders: csm", csm::script_mod),
     ("shaders: cube", cube::script_mod),
     ("shaders: effects", effects::script_mod),
@@ -47,6 +53,8 @@ pub(crate) const SCRIPT_MOD_STEPS: &[crate::ScriptModStep] = &[
     ("shaders: impostor", impostor::script_mod),
     ("shaders: skinned_gpu", skinned_gpu::script_mod),
     ("shaders: world", world::script_mod),
+    // The planar mirror's sampling, which the water and the reflections' apply spread.
+    ("shaders: planar mirror", crate::planar_mirror::script_mod),
     ("shaders: water", water::script_mod),
     ("shaders: lm_depth", lm_depth::script_mod),
     ("shaders: lm_gather", lm_gather::script_mod),
@@ -70,6 +78,8 @@ pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
 #[cfg(test)]
 pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("shaders/mixins.rs"),
+    include_str!("shaders/weathering.rs"),
+    include_str!("shaders/brdf.rs"),
     include_str!("shaders/csm.rs"),
     include_str!("shaders/cube.rs"),
     include_str!("shaders/effects.rs"),
@@ -186,57 +196,18 @@ pub struct DrawSceneSky {
 /// sun-dependent halves arrive from [`crate::sky`], plus the setting sun
 /// disc and the rotating night star dome. Drawn for worlds that keep the
 /// DEFAULT sky colours; authored gradients use [`DrawSceneSky`].
+///
+/// The Perez terms, the zenith, the two suns, the star rotation and the
+/// shared-model lanes are uniforms declared in the script block
+/// (`shaders/sky_dome.rs`): one dome draws per view, and on its instance
+/// stream they made a 99-float (396-byte) record, past WebGL2's 255-byte
+/// attribute stride, so the browser read the record from the instance data
+/// texture and gave its slab a mirror upload. The record is the cube's.
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawSceneSkyAnalytic {
     #[deref]
     pub cube: DrawCube,
-    /// Perez A,B,C,D per channel (E rides in `pz_e`).
-    #[live(vec4(0.0, 0.0, 0.0, 0.0))]
-    pub pz_y: Vec4f,
-    #[live(vec4(0.0, 0.0, 0.0, 0.0))]
-    pub pz_x: Vec4f,
-    #[live(vec4(0.0, 0.0, 0.0, 0.0))]
-    pub pz_yc: Vec4f,
-    #[live(vec4(0.0, 0.0, 0.0, 0.0))]
-    pub pz_e: Vec4f,
-    /// 1 / F(0, theta_s) per channel.
-    #[live(vec4(1.0, 1.0, 1.0, 0.0))]
-    pub pz_f0: Vec4f,
-    /// Zenith Yxy + night blend in w.
-    #[live(vec4(1.0, 0.31, 0.32, 0.0))]
-    pub zenith: Vec4f,
-    /// MODEL sun direction (clamped ~2 deg for Perez) + exposure in w.
-    #[live(vec4(0.0, 1.0, 0.0, 0.12))]
-    pub sun_e: Vec4f,
-    /// TRUE sun direction, unclamped — the disc/Mie/afterglow ride it
-    /// below the horizon.
-    #[live(vec4(0.0, 1.0, 0.0, 0.0))]
-    pub sun_true: Vec4f,
-    /// Celestial rotation rows (world dir -> star map dir); row 0's w is
-    /// the star gain (0 = no map bound).
-    #[live(vec4(1.0, 0.0, 0.0, 0.0))]
-    pub star_r0: Vec4f,
-    #[live(vec4(0.0, 1.0, 0.0, 0.0))]
-    pub star_r1: Vec4f,
-    #[live(vec4(0.0, 0.0, 1.0, 0.0))]
-    pub star_r2: Vec4f,
-    /// Additive shared-model lanes. The legacy fields above remain part of
-    /// this public draw type for existing hosts.
-    #[live(vec4(0.0, 1.0, 0.0, 0.025))]
-    pub sun_model: Vec4f,
-    #[live(vec4(0.0, 1.0, 0.0, 0.999989))]
-    pub sun_dir: Vec4f,
-    #[live(vec4(0.0, 0.0, 0.0, 0.0))]
-    pub sun_radiance: Vec4f,
-    #[live(vec4(0.0, 1.0, 0.0, 1.0))]
-    pub world_up: Vec4f,
-    #[live(vec4(1.0, 0.0, 0.0, 0.0))]
-    pub star_east: Vec4f,
-    #[live(vec4(1.0, 0.0, 0.0, 0.0))]
-    pub blend: Vec4f,
-    #[live(1.0)]
-    pub exposure: f32,
 }
 
 /// A map's own sky surfaces, shaded by view direction
@@ -282,6 +253,13 @@ pub struct DrawSceneSkyMap {
 /// between two instances that share geometry and textures; a uniform
 /// difference opens a new draw item, so moving any of it off the stream
 /// would silently split batches or hand one instance another's value.
+///
+/// The morph weight lanes (`morph_weights0..7`, shared with foliage wind and
+/// the grass field) are uniforms too. On the stream they took the record to
+/// 17 vec4s, past WebGL2's 16 attributes and 255-byte stride, and every
+/// vertex of every model then read its whole record from the instance data
+/// texture. A morphing copy with its own weights draws as its own item;
+/// wind and the grass field are the same for every copy of a layer.
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawSceneSkinned {
@@ -290,14 +268,6 @@ pub struct DrawSceneSkinned {
     // Keep this base's instance payload a multiple of eight bytes so
     // derived material fields follow it without Rust tail padding.
     #[live(vec2(0.0,0.0))] pub fur_layer: Vec2f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights0:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights1:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights2:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights3:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights4:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights5:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights6:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights7:Vec4f,
     #[live]
     pub transform: Mat4f,
     /// Per-character wash over the vertex tint. One rig serves a whole village,
@@ -362,6 +332,24 @@ impl DrawSceneSkinned {
         }
         out
     }
+
+    /// Writes the morph weight lanes `0..lanes.len()`: four targets' weights
+    /// each, or the wind and grass-field values that share them.
+    pub fn set_morph_lanes(&mut self, cx: &Cx, lanes: &[[f32; 4]]) {
+        let ids = [
+            live_id!(morph_weights0), live_id!(morph_weights1), live_id!(morph_weights2), live_id!(morph_weights3),
+            live_id!(morph_weights4), live_id!(morph_weights5), live_id!(morph_weights6), live_id!(morph_weights7),
+        ];
+        for (id, lane) in ids.into_iter().zip(lanes) {
+            self.draw_vars.set_uniform(cx, id, lane);
+        }
+    }
+
+    /// [`Self::set_morph_lanes`] with all 32 target weights.
+    pub fn set_morph_weights(&mut self, cx: &Cx, weights: &[f32; 32]) {
+        let lanes: [[f32; 4]; 8] = std::array::from_fn(|i| [weights[i * 4], weights[i * 4 + 1], weights[i * 4 + 2], weights[i * 4 + 3]]);
+        self.set_morph_lanes(cx, &lanes);
+    }
 }
 
 /// [`DrawSceneSkinned`] plus a Cook-Torrance specular lobe, for static props
@@ -408,15 +396,17 @@ pub struct DrawSceneCity {
 
 /// GPU grass blades (`crate::grass`): DrawScenePbr's lane with its own
 /// vertex stage (blades placed on the grass field) and pixel. One instance
-/// per patch. It adds NO instance lanes (the PBR stream is at the vertex-
-/// attribute limit) and no uniforms (the PBR block is full): the blades
-/// never morph, so the field rides the morph weight lanes, see
-/// `renderer/grass_draw.rs` for the layout.
+/// per patch. The blades never morph, so the field (the same for every
+/// patch) rides the morph weight uniforms, see `renderer/grass_draw.rs` for
+/// the layout; the patch itself is the one lane this adds to the stream.
 #[derive(Script, ScriptHook)]
 #[repr(C)]
 pub struct DrawSceneGrass {
     #[deref]
     pub pbr: DrawScenePbr,
+    /// This patch's corner (x, z) and its side in metres (w).
+    #[live(vec4(0.0, 0.0, 0.0, 0.0))]
+    pub grass_patch: Vec4f,
 }
 
 /// The swaying-foliage lane (`shaders/foliage.rs`): DrawScenePbr's vertex
@@ -606,14 +596,6 @@ pub struct DrawSceneSkinnedGpu {
     // derived material fields follow it without Rust tail padding.
     #[live(vec2(0.0,0.0))] pub fur_layer: Vec2f,
     #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_ctl:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights0:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights1:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights2:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights3:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights4:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights5:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights6:Vec4f,
-    #[live(vec4(0.0,0.0,0.0,0.0))] pub morph_weights7:Vec4f,
     #[live]
     pub transform: Mat4f,
     /// Per-character wash over the atlas colours (see DrawSceneSkinned::tint).
@@ -625,6 +607,12 @@ pub struct DrawSceneSkinnedGpu {
     /// First texel of this character's palette in the joint texture.
     #[live(0.0)]
     pub joint_base: f32,
+    /// First of this character's eight morph weight texels in the same
+    /// texture (`Renderer::pack_skin_palettes`), -1 without a morph source.
+    /// A weight per target on the stream took the record past WebGL2's 16
+    /// attributes and 255-byte stride.
+    #[live(-1.0)]
+    pub morph_base: f32,
     /// Ground height under this character: the baked-shadow sample is
     /// projected along the sun ray down to this plane (OnChange only — the
     /// Realtime cascades need no ground plane).
@@ -844,29 +832,13 @@ pub struct DrawLmSunDepth {
     /// = the whole target (every atlas pass).
     #[live(vec4(1.0, 1.0, 0.0, 0.0))]
     pub tile_a: Vec4f,
+    /// Signed stand-in fraction and clip-to-world-texel scale and offset.
+    #[live]
+    pub shadow_fade: Vec4f,
     /// The host's per-element lookup in the cascades: (map width, map height, texels per
     /// element, enable). See [`crate::Renderer::set_element_lookup`].
     #[live]
     pub elem_ctl: Vec4f,
-    #[live]
-    pub morph_ctl: Vec4f,
-    #[live]
-    pub morph_weights0: Vec4f,
-    #[live]
-    pub morph_weights1: Vec4f,
-    #[live]
-    pub morph_weights2: Vec4f,
-    #[live]
-    pub morph_weights3: Vec4f,
-    #[live]
-    pub morph_weights4: Vec4f,
-    #[live]
-    pub morph_weights5: Vec4f,
-    #[live]
-    pub morph_weights6: Vec4f,
-    #[live]
-    pub morph_weights7: Vec4f,
-
 }
 
 /// A traced layer in a cascade, with the same projection, tile and depth window as
@@ -933,25 +905,6 @@ pub struct DrawLmLampDepth {
     pub tile_a: Vec4f,
     #[live(vec4(0.25, 8.0, 0.0, 0.0))]
     pub lamp_range: Vec4f,
-    #[live]
-    pub morph_ctl: Vec4f,
-    #[live]
-    pub morph_weights0: Vec4f,
-    #[live]
-    pub morph_weights1: Vec4f,
-    #[live]
-    pub morph_weights2: Vec4f,
-    #[live]
-    pub morph_weights3: Vec4f,
-    #[live]
-    pub morph_weights4: Vec4f,
-    #[live]
-    pub morph_weights5: Vec4f,
-    #[live]
-    pub morph_weights6: Vec4f,
-    #[live]
-    pub morph_weights7: Vec4f,
-
 }
 
 /// [`DrawLmLampDepth`] with no face clip, for draws scissored to their
@@ -961,6 +914,22 @@ pub struct DrawLmLampDepth {
 pub struct DrawLmLampDepthInside {
     #[deref]
     pub depth: DrawLmLampDepth,
+}
+
+/// [`DrawLmLampDepth`] for a masked caster: its alpha coverage and the face clip.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawLmLampDepthCutout {
+    #[deref]
+    pub depth: DrawLmLampDepth,
+}
+
+/// [`DrawLmSunDepthSkinned`] for a rig's masked part.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawLmSunDepthSkinnedCutout {
+    #[deref]
+    pub depth: DrawLmSunDepthSkinned,
 }
 
 /// Skinned sun-view depth pass (Realtime characters in the bake): the
@@ -989,25 +958,6 @@ pub struct DrawLmSunDepthSkinned {
     /// (sx, sy, ox, oy) clip-space tile mapping — see [`DrawLmSunDepth`].
     #[live(vec4(1.0, 1.0, 0.0, 0.0))]
     pub tile_a: Vec4f,
-    #[live]
-    pub morph_ctl: Vec4f,
-    #[live]
-    pub morph_weights0: Vec4f,
-    #[live]
-    pub morph_weights1: Vec4f,
-    #[live]
-    pub morph_weights2: Vec4f,
-    #[live]
-    pub morph_weights3: Vec4f,
-    #[live]
-    pub morph_weights4: Vec4f,
-    #[live]
-    pub morph_weights5: Vec4f,
-    #[live]
-    pub morph_weights6: Vec4f,
-    #[live]
-    pub morph_weights7: Vec4f,
-
 }
 
 /// Sun gather over a mesh region's chart, at 4x. `target_a` maps chart uv
@@ -1259,7 +1209,71 @@ pub(crate) fn compile_scene_webgl2(vm: &mut ScriptVm, program: ScriptObject, nam
     let view = compiled.view();
     assert!(!view.has_errors, "{name} WebGL2: {}", view.error_report);
     assert!(!view.glsl_vertex.is_empty() && !view.glsl_fragment.is_empty(), "{name}: missing WebGL2 stages");
+    for stage in [view.glsl_vertex, view.glsl_fragment] {
+        let repacked = metal_repacked_uniforms(stage);
+        assert!(repacked.is_empty(), "{name}: uniforms Metal lays out apart from std140: {repacked:?}");
+    }
     compiled
+}
+
+/// The members of a program's own uniform blocks (`userUniforms`,
+/// `liveUniforms`) that Metal cannot place where std140 does: a member inside
+/// the sixteen bytes a three-component vector takes in Metal (std140 packs a
+/// scalar into a vec3's last lane), or an array or matrix whose std140 stride
+/// is not Metal's. ANGLE on Metal converts such a block at every draw
+/// (web_gl.js `makepad_std140_metal_repacked` reads the same rule from the
+/// linked program), so a scene shader declares a scalar before a vec3 or
+/// beside other scalars, never straight after a vec3.
+#[cfg(test)]
+pub(crate) fn metal_repacked_uniforms(glsl: &str) -> Vec<String> {
+    let mut misplaced = Vec::new();
+    for block in ["userUniforms", "liveUniforms"] {
+        let head = format!("layout(std140) uniform {block} {{");
+        let Some(start) = glsl.find(&head) else { continue };
+        let body = &glsl[start + head.len()..];
+        let body = &body[..body.find("};").unwrap_or(body.len())];
+        // The std140 offset of the next member, and where the previous one ends in Metal.
+        let (mut offset, mut end, mut previous) = (0usize, 0usize, "");
+        for decl in body.split(';').map(str::trim).filter(|decl| !decl.is_empty()) {
+            let Some((ty, name)) = decl.rsplit_once(' ') else { continue };
+            // An array is `T[n] name` or `T name[n]`.
+            fn array(s: &str) -> Option<(&str, usize)> {
+                s.split_once('[').map(|(s, n)| (s, n.trim_end_matches(']').parse::<usize>().unwrap_or(0)))
+            }
+            let (ty, name, count) = match (array(ty), array(name)) {
+                (Some((ty, count)), _) => (ty, name, count),
+                (_, Some((name, count))) => (ty, name, count),
+                _ => (ty, name, 1),
+            };
+            let shape = match ty {
+                "float" | "int" | "uint" => Some((1, 1)),
+                "vec2" | "ivec2" | "uvec2" => Some((2, 1)),
+                "vec3" | "ivec3" | "uvec3" => Some((3, 1)),
+                "vec4" | "ivec4" | "uvec4" => Some((4, 1)),
+                "mat2" => Some((2, 2)),
+                "mat3" => Some((3, 3)),
+                "mat4" => Some((4, 4)),
+                _ => None,
+            };
+            let Some((rows, columns)) = shape else {
+                misplaced.push(format!("{block}.{name}: {ty}"));
+                continue;
+            };
+            let column = match rows { 1 => 4, 2 => 8, _ => 16 };
+            let strided = count > 1 || columns > 1;
+            let align = if strided { 16 } else { column };
+            offset = offset.next_multiple_of(align);
+            if offset < end.next_multiple_of(column) {
+                misplaced.push(format!("{block}.{name} at {offset}, inside {previous}"));
+            } else if strided && column != 16 {
+                misplaced.push(format!("{block}.{name}: {ty} at a sixteen-byte stride"));
+            }
+            end = offset + column * columns * count;
+            offset += if strided { 16 * columns * count } else { 4 * rows };
+            previous = name;
+        }
+    }
+    misplaced
 }
 
 #[cfg(test)]
@@ -1634,6 +1648,7 @@ pub(crate) mod shader_registration_tests {
             makepad_render_graph::pass_stdlib(vm);
             crate::local_shadows::sampling::script_mod(vm);
             crate::clustered::script_mod(vm);
+            crate::cookies::script_mod(vm);
             crate::fast_gi::script_mod(vm);
             super::script_mod(vm);
             crate::local_shadows::script_mod(vm);
@@ -1650,7 +1665,8 @@ pub(crate) mod shader_registration_tests {
                 ("DrawSceneCustom", custom.pbr.skinned.draw_vars),
                 ("DrawSceneSkinnedGpu", DrawSceneSkinnedGpu::script_new_with_default(vm).draw_vars),
             ];
-            for (name, vars) in shaders {
+            for (name, mut vars) in shaders {
+                let _ = vars.shader_id_in(vm);
                 super::check_vertex_input_budget(vm.cx(), &vars, name);
             }
         });
@@ -1675,21 +1691,37 @@ pub(crate) mod shader_registration_tests {
             makepad_render_graph::pass_stdlib(vm);
             crate::local_shadows::sampling::script_mod(vm);
             crate::clustered::script_mod(vm);
+            crate::cookies::script_mod(vm);
             crate::fast_gi::script_mod(vm);
             super::script_mod(vm);
             crate::local_shadows::script_mod(vm);
             crate::custom_material::register(vm);
             let stock = DrawLmSunDepthCutout::script_new_with_default(vm).depth.draw_vars;
             let material = crate::custom_material::DrawMaterialShadow::script_new_with_default(vm).depth.depth.draw_vars;
-            for (name, vars) in [("stock cut-out", stock), ("material caster", material)] {
+            for (name, mut vars) in [("stock cut-out", stock), ("material caster", material)] {
+                let id = vars.shader_id_in(vm).expect("registered");
                 let cx = vm.cx();
-                let textures = &cx.draw_shaders[vars.draw_shader_id.expect("registered").index].mapping.textures;
+                let textures = &cx.draw_shaders[id.index].mapping.textures;
                 let tex = textures.iter().position(|t| t.id == live_id!(tex)).expect("alpha texture");
                 let morph = textures.iter().position(|t| t.id == live_id!(morph_map)).expect("morph lane");
                 assert_ne!(tex, morph, "{name}");
                 assert_eq!(crate::gpu_lightmap::cutout_slot(cx, &vars), Some(tex), "{name}: the alpha binds where the shader reads it");
             }
         });
+    }
+
+    /// A far stand-in's sun caster cuts by its filtered coverage alone: one
+    /// impostor atlas texel spans decimetres of crown, so a per-texel dither
+    /// would print whole texels as hard-edged blocks of shadow at a low sun.
+    #[test]
+    fn the_stand_in_caster_cuts_by_filtered_coverage_alone() {
+        let source = include_str!("shaders/lm_depth.rs");
+        let block = &source[source.find("mod.draw.DrawLmSunDepthImpostor =").expect("stand-in caster")..];
+        let block = &block[..block.find("\n    mod.draw.").expect("the next caster")];
+        let pixel = &block[block.find("pixel: fn()").expect("stand-in pixel")..];
+        assert!(pixel.contains("if self.tex.sample(self.v_uv).w < 0.5 {"), "the coverage cutoff");
+        assert_eq!(pixel.matches("discard()").count(), 2, "only the tile clip and the coverage cutoff discard");
+        assert!(!pixel.contains("tex.size()") && !pixel.contains("floor("), "no per-atlas-texel hash");
     }
 
     /// The environment background reads both float textures on every
@@ -1818,6 +1850,7 @@ pub(crate) mod shader_registration_tests {
             makepad_render_graph::pass_stdlib(vm);
             crate::local_shadows::sampling::script_mod(vm);
             crate::clustered::script_mod(vm);
+            crate::cookies::script_mod(vm);
             crate::fast_gi::script_mod(vm);
             super::script_mod(vm);
             crate::local_shadows::script_mod(vm);
@@ -1828,6 +1861,7 @@ pub(crate) mod shader_registration_tests {
             // (`scene_fogged`).
             for (name, result) in [
                 ("water", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSceneWater)})),
+                ("sea foam", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSeaFoam)})),
                 ("cube", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSceneCube)})),
                 ("alpha", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSceneAlpha)})),
                 ("terrain", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawSceneTerrain)})),
@@ -1852,10 +1886,13 @@ pub(crate) mod shader_registration_tests {
                 assert!(!source.starts_with("ERRORS:"),"{name}: {source}");
                 assert!(source.contains("detail_tex"),"{name}: missing ripple map");
             }
-            let water = DrawSceneWater::script_new_with_default(vm);
-            let id = water.draw_vars.draw_shader_id.expect("registered water shader");
+            let program = script_eval!(vm, {mod.draw.DrawSceneWater}).as_object().unwrap();
+            super::check_scene_backends(vm, program, "water");
+            let mut water = DrawSceneWater::script_new_with_default(vm);
+            let id = water.draw_vars.shader_id_in(vm).expect("registered water shader");
             let textures = &vm.cx().draw_shaders[id.index].mapping.textures;
-            assert_eq!(textures.len(), 3, "sky, ripples, seabed");
+            assert_eq!(textures.len(), 14, "sky, environment, cascades, ripples, seabed, foam; Sierra field, packets, ripple bands, foam atlas, opaque colour and depth; the planar mirror's colour and depth");
+            assert_eq!((textures[12].id, textures[13].id), (live_id!(mirror_color), live_id!(mirror_depth)), "the mirror after every older slot");
         });
     }
 
@@ -1880,6 +1917,7 @@ pub(crate) mod shader_registration_tests {
             makepad_render_graph::pass_stdlib(vm);
             crate::local_shadows::sampling::script_mod(vm);
             crate::clustered::script_mod(vm);
+            crate::cookies::script_mod(vm);
             crate::fast_gi::script_mod(vm);
             super::script_mod(vm);
             crate::local_shadows::script_mod(vm);
@@ -1895,12 +1933,14 @@ pub(crate) mod shader_registration_tests {
             // alone does not detect an 8-bit pipeline / float-target mismatch.
             // Trace/relight carry exact payloads (Rgba32F); the gathered
             // field is the filtered receiver atlas (Rgba16F).
-            for (vars, format) in [
+            for (mut vars, format) in [
                 (crate::fast_gi::DrawGiTrace::script_new_with_default(vm).quad.draw_vars, "Rgba32F"),
                 (crate::fast_gi::DrawGiRelight::script_new_with_default(vm).quad.draw_vars, "Rgba32F"),
                 (crate::fast_gi::DrawGiGather::script_new_with_default(vm).quad.draw_vars, "Rgba16F"),
+                // The settled field's ambient cubes: linear RGB, open share in A.
+                (crate::fast_gi::DrawGiGatherAmbientCube::script_new_with_default(vm).quad.draw_vars, "Rgba16F"),
             ] {
-                let id=vars.draw_shader_id.expect("GI shader registered");
+                let id=vars.shader_id_in(vm).expect("GI shader registered");
                 assert_eq!(format!("{:?}",vm.cx().draw_shaders[id.index].mapping.color_format),format);
                 assert!(!vars.options.alpha_blend,"GI payloads must overwrite, not blend");
             }
@@ -1911,6 +1951,12 @@ pub(crate) mod shader_registration_tests {
             let alpha_errors = script_eval!(vm, {
                 mod.shader.test_compile_draw_errors(mod.draw.DrawSceneAlpha)
             });
+            let ambient_cube_errors = script_eval!(vm, {
+                mod.shader.test_compile_draw_errors(mod.draw.DrawGiGatherAmbientCube)
+            });
+            let ambient_cube_errors = vm.heap()
+                .string_with(ambient_cube_errors, |_heap, value| value.to_string())
+                .expect("ambient cube compile result should be a string");
             let cube_errors = vm.heap()
                 .string_with(cube_errors, |_heap, value| value.to_string())
                 .expect("cube compile result should be a string");
@@ -1922,6 +1968,7 @@ pub(crate) mod shader_registration_tests {
             assert!(setup_errors.is_empty(), "script setup errors: {setup_errors:#?}");
             assert!(cube_errors.is_empty(), "DrawSceneCube: {cube_errors}");
             assert!(alpha_errors.is_empty(), "DrawSceneAlpha: {alpha_errors}");
+            assert!(ambient_cube_errors.is_empty(), "DrawGiGatherAmbientCube: {ambient_cube_errors}");
             for (name, result) in [
                 ("GI trace", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawGiTrace)})),
                 ("GI relight", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawGiRelight)})),
@@ -2000,8 +2047,8 @@ pub(crate) mod shader_registration_tests {
                 assert!(source.contains("morph_map"),"{name}: missing morph deformation");
             }
             assert_env_background_sources(vm);
-            let pbr = DrawScenePbr::script_new_with_default(vm);
-            let id = pbr.skinned.draw_vars.draw_shader_id.expect("registered PBR shader");
+            let mut pbr = DrawScenePbr::script_new_with_default(vm);
+            let id = pbr.skinned.draw_vars.shader_id_in(vm).expect("registered PBR shader");
             let cx = vm.cx();
             let textures = &cx.draw_shaders[id.index].mapping.textures;
             assert!(textures.len()<=pbr.skinned.draw_vars.texture_slots.len(),"PBR exceeds available combined texture bindings");
@@ -2018,8 +2065,8 @@ pub(crate) mod shader_registration_tests {
             // The grass lane instantiates (its field rides the instance
             // stream: the PBR uniform block has no room) and keeps the
             // rasters on the PBR lane's slots 0 and 1.
-            let grass = DrawSceneGrass::script_new_with_default(vm);
-            let id = grass.pbr.skinned.draw_vars.draw_shader_id.expect("registered grass shader");
+            let mut grass = DrawSceneGrass::script_new_with_default(vm);
+            let id = grass.pbr.skinned.draw_vars.shader_id_in(vm).expect("registered grass shader");
             let cx = vm.cx();
             let mapping = &cx.draw_shaders[id.index].mapping;
             assert_eq!(mapping.textures[0].id, live_id!(tex));
@@ -2027,8 +2074,8 @@ pub(crate) mod shader_registration_tests {
             // The splat lane retypes PBR slots in place (tex and normal_map
             // become arrays): the same slots, so the lane's generic slot-0
             // binding and the name lookups keep working, and no slot more.
-            let splat = DrawSceneSplat::script_new_with_default(vm);
-            let id = splat.pbr.skinned.draw_vars.draw_shader_id.expect("registered splat shader");
+            let mut splat = DrawSceneSplat::script_new_with_default(vm);
+            let id = splat.pbr.skinned.draw_vars.shader_id_in(vm).expect("registered splat shader");
             let cx = vm.cx();
             let splat_textures = &cx.draw_shaders[id.index].mapping.textures;
             let pbr_textures = &cx.draw_shaders[pbr.skinned.draw_vars.draw_shader_id.unwrap().index].mapping.textures;
@@ -2040,16 +2087,16 @@ pub(crate) mod shader_registration_tests {
             // read what does not fit their attributes from a texture), so a
             // record has no attribute limit.
             let lanes = [
-                ("model", DrawSceneSkinned::script_new_with_default(vm).draw_vars.draw_shader_id),
-                ("pbr", DrawScenePbr::script_new_with_default(vm).skinned.draw_vars.draw_shader_id),
-                ("custom", crate::custom_material::DrawSceneCustom::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
-                ("city", DrawSceneCity::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
-                ("grass", DrawSceneGrass::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
-                ("foliage", DrawSceneFoliageLit::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
-                ("splat", DrawSceneSplat::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
-                ("impostor", DrawSceneImpostor::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
-                ("skin", DrawSceneSkinnedGpu::script_new_with_default(vm).draw_vars.draw_shader_id),
-                ("terrain", DrawSceneTerrain::script_new_with_default(vm).draw_vars.draw_shader_id),
+                ("model", DrawSceneSkinned::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
+                ("pbr", DrawScenePbr::script_new_with_default(vm).skinned.draw_vars.shader_id_in(vm)),
+                ("custom", crate::custom_material::DrawSceneCustom::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("city", DrawSceneCity::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("grass", DrawSceneGrass::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("foliage", DrawSceneFoliageLit::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("splat", DrawSceneSplat::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("impostor", DrawSceneImpostor::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("skin", DrawSceneSkinnedGpu::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
+                ("terrain", DrawSceneTerrain::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
             ];
             for (name, id) in lanes {
                 let m = &vm.cx().draw_shaders[id.expect("registered").index].mapping;
@@ -2096,14 +2143,145 @@ mod skin_ibl_tests {
         });
     }
 
+    /// The budgets one draw call has on the smallest backend: its uniform
+    /// floats, its texture bindings, and WebGL2's 16 fragment units (the
+    /// morph map is read by the vertex stage only).
+    fn assert_budgets(vm: &mut ScriptVm, vars: &mut DrawVars, name: &str) {
+        use makepad_draw::makepad_platform::{DRAW_CALL_MAX_UNIFORM_FLOATS, DRAW_CALL_TEXTURE_SLOTS};
+        let id = vars.shader_id_in(vm).unwrap_or_else(|| panic!("{name} registered"));
+        let mapping = &vm.cx().draw_shaders[id.index].mapping;
+        let floats = mapping.dyn_uniforms.total_slots;
+        assert!(floats <= DRAW_CALL_MAX_UNIFORM_FLOATS, "{name}: {floats} uniform floats");
+        assert!(mapping.textures.len() <= DRAW_CALL_TEXTURE_SLOTS, "{name}: {} textures", mapping.textures.len());
+        assert!(mapping.textures.iter().filter(|t| t.id != live_id!(morph_map)).count() <= 16, "{name}: fragment textures");
+    }
+
+    macro_rules! check_program {
+        ($vm:ident, $name:ident, $($vars:tt)+) => {{
+            let value = script_eval!($vm, { mod.draw.$name });
+            let program = value.as_object().unwrap_or_else(|| panic!("{} declared", stringify!($name)));
+            crate::shaders::compile_scene_webgl2($vm, program, stringify!($name));
+            crate::shaders::check_scene_backends($vm, program, stringify!($name));
+            let mut draw = $name::script_new_with_default($vm);
+            assert_budgets($vm, &mut draw.$($vars)+, stringify!($name));
+        }};
+    }
+
+    /// Every program the glass, caster, fog and lens passes add or widen.
+    #[test]
+    fn glass_caster_fog_and_lens_programs_compile_inside_their_budgets() {
+        use crate::local_shadows::DrawLocalShadowSkinnedCutout;
+        use crate::renderer::glass::{DrawGlassPrefilter, DrawGlassSeed};
+        use crate::volume_fog::{DrawVolumeFogApply, DrawVolumeFogMarch, DrawVolumeFogResolve};
+        use crate::ssr::{DrawSsrApply, DrawSsrFogApply, SSR_APPLY_TEXTURES};
+        use crate::caustics::{DrawCausticGrid, DrawCookieCopy};
+        use makepad_render_graph::DrawSceneTexture;
+        with_vm(|vm| {
+            check_program!(vm, DrawCausticGrid, draw_super.draw_vars);
+            check_program!(vm, DrawCookieCopy, draw_super.draw_vars);
+            check_program!(vm, DrawSceneCity, pbr.skinned.draw_vars);
+            check_program!(vm, DrawGlassPrefilter, draw_super.draw_vars);
+            check_program!(vm, DrawGlassSeed, draw_super.draw_vars);
+            check_program!(vm, DrawLmSunDepthCutout, depth.draw_vars);
+            check_program!(vm, DrawLmSunDepthSkinnedCutout, depth.draw_vars);
+            check_program!(vm, DrawLmLampDepthCutout, depth.draw_vars);
+            check_program!(vm, DrawLocalShadowSkinnedCutout, base.base.draw_vars);
+            check_program!(vm, DrawVolumeFogMarch, draw_super.draw_vars);
+            check_program!(vm, DrawVolumeFogResolve, draw_super.draw_vars);
+            check_program!(vm, DrawVolumeFogApply, draw_super.draw_vars);
+            check_program!(vm, DrawSsrApply, draw_super.draw_vars);
+            check_program!(vm, DrawSsrFogApply, draw_super.draw_vars);
+            check_program!(vm, DrawSceneWater, draw_vars);
+            // The planar mirror takes the reflection apply's last two slots; the merged fog's follow.
+            let apply = DrawSsrApply::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm).unwrap();
+            let merged = DrawSsrFogApply::script_new_with_default(vm).draw_super.draw_vars.shader_id_in(vm).unwrap();
+            let cx = vm.cx();
+            let ids = |index: usize| cx.draw_shaders[index].mapping.textures.iter().map(|t| t.id).collect::<Vec<_>>();
+            let (apply, merged) = (ids(apply.index), ids(merged.index));
+            assert_eq!(apply.len(), SSR_APPLY_TEXTURES);
+            assert_eq!(apply[SSR_APPLY_TEXTURES - 2..], [live_id!(mirror_color), live_id!(mirror_depth)]);
+            assert_eq!(merged[SSR_APPLY_TEXTURES..], [live_id!(fog_tex), live_id!(fog_depth)]);
+            check_program!(vm, DrawSceneTexture, draw_super.draw_vars);
+            check_program!(vm, DrawScenePbr, skinned.draw_vars);
+            check_program!(vm, DrawSceneSkinned, draw_vars);
+            check_program!(vm, DrawSceneSkinnedGpu, draw_vars);
+            check_program!(vm, DrawSceneTerrain, draw_vars);
+        });
+    }
+
+    /// The occlusion rides the ORM's red (texture_pack.rs), so the PBR and
+    /// skin lanes' freed slot holds the light cookie atlas in its place: no
+    /// slot more. Every lit lane wears the weather and reads the cookies.
+    #[test]
+    fn the_cookie_atlas_takes_the_occlusion_slot_and_the_lanes_wear_the_weather() {
+        with_vm(|vm| {
+            let lanes = [
+                ("DrawScenePbr", DrawScenePbr::script_new_with_default(vm).skinned.draw_vars.shader_id_in(vm)),
+                ("DrawSceneSkinnedGpu", DrawSceneSkinnedGpu::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
+                ("DrawSceneCity", DrawSceneCity::script_new_with_default(vm).pbr.skinned.draw_vars.shader_id_in(vm)),
+                ("DrawSceneTerrain", DrawSceneTerrain::script_new_with_default(vm).draw_vars.shader_id_in(vm)),
+            ];
+            for (name, id) in lanes {
+                let textures = &vm.cx().draw_shaders[id.expect("registered").index].mapping.textures;
+                let at = |id: LiveId| textures.iter().position(|t| t.id == id);
+                assert!(at(live_id!(occlusion_map)).is_none(), "{name}: no occlusion slot");
+                let cookie = at(live_id!(cookie_atlas)).unwrap_or_else(|| panic!("{name}: the cookie atlas"));
+                if name != "DrawSceneTerrain" {
+                    assert_eq!(Some(cookie + 1), at(live_id!(emissive_map)), "{name}: the atlas sits where the occlusion map did");
+                }
+            }
+            let programs = [
+                ("DrawScenePbr", true, script_eval!(vm, { mod.draw.DrawScenePbr })),
+                ("DrawSceneSkinnedGpu", true, script_eval!(vm, { mod.draw.DrawSceneSkinnedGpu })),
+                ("DrawSceneCity", true, script_eval!(vm, { mod.draw.DrawSceneCity })),
+                ("DrawSceneTerrain", true, script_eval!(vm, { mod.draw.DrawSceneTerrain })),
+                ("DrawSceneCube", false, script_eval!(vm, { mod.draw.DrawSceneCube })),
+                ("DrawSceneSkinned", false, script_eval!(vm, { mod.draw.DrawSceneSkinned })),
+            ];
+            for (name, cookies, value) in programs {
+                let program = value.as_object().unwrap_or_else(|| panic!("{name} declared"));
+                let compiled = crate::shaders::compile_scene_webgl2(vm, program, name);
+                let view = compiled.view();
+                assert!(view.glsl_fragment.contains("weather_at("), "{name}: wears the weather");
+                assert_eq!(view.glsl_fragment.contains("caustic_gain("), cookies, "{name}: reads the sun's cookie and the caustics");
+            }
+        });
+    }
+
+    /// The fog's lamp shadow with the atlas read as a float texture
+    /// (`MAKEPAD_LOCAL_SHADOWS=legacy` and headless), which the hardware
+    /// registration above replaces.
+    #[test]
+    fn fog_lamp_shadows_compile_against_a_float_atlas() {
+        use crate::volume_fog::DrawVolumeFogMarch;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw } });
+            vm.heap_mut().new_module(id!(widgets));
+            makepad_render_graph::pass_stdlib(vm);
+            crate::local_shadows::sampling::script_mod(vm);
+            crate::clustered::script_mod(vm);
+            crate::cookies::script_mod(vm);
+            crate::fast_gi::script_mod(vm);
+            crate::shaders::csm::script_mod(vm);
+            crate::volume_fog::script_mod(vm);
+            check_program!(vm, DrawVolumeFogMarch, draw_super.draw_vars);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "script errors: {errors:#?}");
+        });
+    }
+
     /// The skin lane declares the IBL atlas on a named slot past every
     /// numbered binding, inside the budgets the PBR lane is held to, with
     /// the flag off until the renderer binds an environment.
     #[test]
     fn the_skin_lane_carries_the_ibl_slot_inside_its_budgets_and_off_by_default() {
         with_vm(|vm| {
-            let skin = DrawSceneSkinnedGpu::script_new_with_default(vm);
-            let id = skin.draw_vars.draw_shader_id.expect("registered skin shader");
+            let mut skin = DrawSceneSkinnedGpu::script_new_with_default(vm);
+            let id = skin.draw_vars.shader_id_in(vm).expect("registered skin shader");
             let cx = vm.cx();
             let mapping = &cx.draw_shaders[id.index].mapping;
             let textures = &mapping.textures;
@@ -2165,8 +2343,9 @@ mod skin_ibl_tests {
                 // batch. The lookups are on while ibl_ctl.x is set, in the
                 // surface path and in the coat and nowhere else (the lane
                 // functions test z). Under it the surface path reflects the
-                // map along its reflection at its roughness, then fills
-                // along its normal over the fill it had, and the block
+                // map along its reflection at its lobes' (anti-aliased)
+                // roughness, then fills along its bent normal over the fill it
+                // had, and the block
                 // ends; the coat reflects the map along its own reflection
                 // as a lacquer (0.03), and nothing else.
                 let pixel = lowered_fn_body(&source, "pixel").unwrap_or_else(|| panic!("{name}: no pixel function"));
@@ -2175,13 +2354,53 @@ mod skin_ibl_tests {
                 // (`uni_<name>`, `io_<name>`).
                 let (switch, f) = ("if ((uni_ibl_ctl.x > 0.5)) {", "io_");
                 assert_eq!(source.matches("ibl_ctl.x > 0.5").count(), 2, "{name}: the switch set turns the lookups on, once in the surface path and once in the coat");
-                assert!(pixel.contains(&format!("{switch}\nl_environment = {f}mat_ibl_lane_sky_env_lit(normalize(l_reflection), l_rough, l_sun_vis);\n")), "{name}: under the switch the surface reflects the map along its reflection, at its roughness, with its lobe's visibility: {pixel}");
-                assert!(pixel.contains(&format!("\nl_fill = {f}mat_ibl_lane_ambient(l_n, l_fill);\n}}\n")), "{name}: under the switch the surface fills from the map along its normal, over the fill it had, and the block ends: {pixel}");
+                assert!(pixel.contains(&format!("{switch}\nl_environment = {f}mat_ibl_lane_sky_env_local(")) && pixel.contains("normalize(l_reflection), l_r_spec, l_sun_vis);\n"), "{name}: under the switch the surface reflects the map (and the local probes holding it) along its reflection, at its lobes' roughness, with its lobe's visibility: {pixel}");
+                let local = lowered_fn_body(&source, "mat_ibl_lane_sky_env_local").unwrap_or_else(|| panic!("{name}: no local reflection lookup"));
+                assert!(local.contains("mat_local_probe_lookup(") && local.contains("mat_ibl_lane_sky_env_lit("), "{name}: the local reflection takes the probes, then the map for the weight they leave: {local}");
+                assert!(source.contains("ibl_active_probes"), "{name}: the lane reads the probes the renderer names");
+                assert!(pixel.contains(&format!("\nl_fill = {f}mat_ibl_lane_ambient(l_n_amb, l_fill);\n}}\n")), "{name}: under the switch the surface fills from the map along its bent normal, over the fill it had, and the block ends: {pixel}");
                 assert!(coat.contains(&format!("{switch}\nl_env = {f}mat_ibl_lane_sky_env_lit(normalize(l_r), 0.03, p_sun_vis);\n}}\n")), "{name}: under the switch the coat reflects the map along its own reflection, as a lacquer, with its glint's visibility: {coat}");
                 // Nothing in the lane's pixel stage takes a raw lookup.
                 for (stage, body) in [("pixel", &pixel), ("toy_coat", &coat)] {
                     assert!(!body.contains("io_mat_ibl_sky_env(") && !body.contains("io_mat_ibl_ambient("), "{name}: {stage} takes a lookup at the map's raw scale");
                 }
+            }
+        });
+    }
+
+    /// Every model and caster lane, the analytic sky dome, the held view
+    /// model and the particles read their instance record as WebGL2 vertex
+    /// attributes. Past 16
+    /// attributes or a 255-byte record the browser fetches the whole record
+    /// from the instance data texture on every vertex (and mirrors the slab
+    /// into it), which is what the morph weight lanes once caused. (Custom
+    /// materials add uniforms only: DrawScenePbr's record.)
+    #[test]
+    fn model_and_caster_lanes_keep_instances_in_webgl2_attributes() {
+        with_vm(|vm| {
+            let programs = [
+                ("DrawSceneSkinned", script_eval!(vm, { mod.draw.DrawSceneSkinned })),
+                ("DrawScenePbr", script_eval!(vm, { mod.draw.DrawScenePbr })),
+                ("DrawSceneSplat", script_eval!(vm, { mod.draw.DrawSceneSplat })),
+                ("DrawSceneCity", script_eval!(vm, { mod.draw.DrawSceneCity })),
+                ("DrawSceneGrass", script_eval!(vm, { mod.draw.DrawSceneGrass })),
+                ("DrawSceneFoliageLit", script_eval!(vm, { mod.draw.DrawSceneFoliageLit })),
+                ("DrawSceneImpostor", script_eval!(vm, { mod.draw.DrawSceneImpostor })),
+                ("DrawSceneSkinnedGpu", script_eval!(vm, { mod.draw.DrawSceneSkinnedGpu })),
+                ("DrawLmSunDepth", script_eval!(vm, { mod.draw.DrawLmSunDepth })),
+                ("DrawLmSunDepthSkinned", script_eval!(vm, { mod.draw.DrawLmSunDepthSkinned })),
+                ("DrawLmLampDepth", script_eval!(vm, { mod.draw.DrawLmLampDepth })),
+                ("DrawSceneSkyAnalytic", script_eval!(vm, { mod.draw.DrawSceneSkyAnalytic })),
+                ("DrawSceneViewModel", script_eval!(vm, { mod.draw.DrawSceneViewModel })),
+                ("DrawSceneVfx", script_eval!(vm, { mod.draw.DrawSceneVfx })),
+            ];
+            for (name, value) in programs {
+                let program = value.as_object().unwrap_or_else(|| panic!("{name} declared"));
+                let compiled = crate::shaders::compile_scene_webgl2(vm, program, name);
+                let view = compiled.view();
+                let info = view.glsl.unwrap_or_else(|| panic!("{name}: WebGL2 sources")).info();
+                assert_eq!(info.instance_fetch_from, None, "{name}: {} instance floats leave the attributes", info.instance_slots);
+                assert!(!view.glsl_vertex.contains("mp_inst_data"), "{name}: the vertex stage reads the instance data texture");
             }
         });
     }
@@ -2253,19 +2472,19 @@ mod lm_soft_tests {
 
 macro_rules! depth_morph_binding {
     ($kind:ty) => { impl $kind {
-        pub(crate) fn set_morph(&mut self,cx:&Cx,morph:Option<&crate::asset_morph::DepthMorph>) {
-            self.morph_ctl=morph.map_or(Vec4f::default(),|m|m.control);
+        /// The caster's morph source and weights: uniforms (`shaders/lm_depth.rs`),
+        /// so a caster posed unlike the one before it opens its own draw item.
+        pub(crate) fn set_morph(&mut self,cx:&mut Cx,morph:Option<&crate::asset_morph::DepthMorph>) {
+            let control=morph.map_or(Vec4f::default(),|m|m.control);
+            self.draw_vars.set_uniform(cx,live_id!(morph_ctl),&[control.x,control.y,control.z,control.w]);
             if let Some(morph)=morph {
-                self.morph_weights0=morph.weights[0];
-                self.morph_weights1=morph.weights[1];
-                self.morph_weights2=morph.weights[2];
-                self.morph_weights3=morph.weights[3];
-                self.morph_weights4=morph.weights[4];
-                self.morph_weights5=morph.weights[5];
-                self.morph_weights6=morph.weights[6];
-                self.morph_weights7=morph.weights[7];
-                if let Some(shader)=self.draw_vars.draw_shader_id {
-                    if let Some(slot)=cx.draw_shaders[shader.index].mapping.textures.iter().position(|texture|texture.id==live_id!(morph_map)) {self.draw_vars.set_texture(slot,&morph.texture);}
+                let ids=[live_id!(morph_weights0),live_id!(morph_weights1),live_id!(morph_weights2),live_id!(morph_weights3),
+                    live_id!(morph_weights4),live_id!(morph_weights5),live_id!(morph_weights6),live_id!(morph_weights7)];
+                for (id,w) in ids.into_iter().zip(&morph.weights) {
+                    self.draw_vars.set_uniform(cx,id,&[w.x,w.y,w.z,w.w]);
+                }
+                if let Some(slot)=self.draw_vars.texture_slot(cx,live_id!(morph_map)) {
+                    self.draw_vars.set_texture(slot,&morph.texture);
                 }
             }
         }

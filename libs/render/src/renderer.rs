@@ -328,6 +328,9 @@ pub struct Renderer {
     /// runs ([`Self::pack_skin_palettes`]) so the bake's skinned depth
     /// passes and the visible skinned draw read the same texture.
     skin_joint_bases: Vec<f32>,
+    /// Parallel to [`Self::skin_joint_bases`]: the first of the item's eight
+    /// morph weight texels in the same texture (-1 = no morph source).
+    skin_morph_bases: Vec<f32>,
     /// Static stock props, uploaded ONCE and keyed by asset id. A prop's
     /// vertices never change, so its per-frame cost is one instance. See
     /// model.rs.
@@ -391,6 +394,7 @@ pub struct Renderer {
     csm_material_sources: Vec<realm::StaticMaterialSource>,
     /// Runs of `csm_static_casters` with their bounds (rebuilt with it).
     csm_static_blocks: Vec<crate::gpu_lightmap::CasterBlock>,
+    csm_world_primitives: Vec<crate::gpu_lightmap::GpuBakeMesh>,
     /// The streamed world (stream.rs / renderer/stream_draw.rs), its build
     /// workers (kept across sources) and this frame's streamed shadow
     /// casters, appended to `csm_static_casters` for the cascades.
@@ -514,6 +518,9 @@ pub struct Renderer {
     csm_custom_casters_rev: u64,
     /// Image-based lighting for Splash materials (renderer/ibl.rs).
     ibl: ibl::IblState,
+    /// Local box-projected reflection probes in the IBL lane texture (reflection_probes.rs, renderer/ibl.rs).
+    reflection_probes: crate::reflection_probes::ReflectionProbes,
+    reflection_fill: ibl::ProbeFill,
     /// Shiny stock models under that environment (renderer/stock_ibl.rs).
     stock_ibl: stock_ibl::StockIblState,
     /// The world's generic items on the model lanes (renderer/items.rs).
@@ -539,9 +546,6 @@ pub struct Renderer {
     /// features once its pipeline exists, else None: every model then draws
     /// its own layers at every distance (`prepare_impostor_lane`).
     impostor_shader: Option<DrawShaderId>,
-    /// Multiplier on every model's stand-in distance (`makepadShading.impostor`):
-    /// the quality tier's say in where trees turn into impostors.
-    impostor_scale: f32,
     /// The tier's narrowest far grass blade, screen pixels.
     grass_pixels: f32,
     /// The tier's reach of terrain paint blending (quality_tier.rs).
@@ -573,6 +577,14 @@ pub struct Renderer {
     /// default) writes the strength
     /// OFF, so the shaders never sample the slot.
     ssao: Option<(Texture, f32)>,
+    /// What the bound occlusion pack carries beyond its visibility, as
+    /// `ssao_ctl.yzw` (renderer/gi.rs `run_screen_ao`): the sun contact
+    /// strength, the bent-normal weight and 1 for the colour pack (the near
+    /// bounce). Zero for a host's own texture (`set_ssao`).
+    ssao_terms: [f32; 3],
+    /// The sun the last frame lit with: the screen AO runs over that frame's
+    /// depth, so its contact march goes toward this light.
+    screen_ao_sun: Option<SunLight>,
     /// Follow-camera occluder fade (occluder_fade.rs); off unless a host
     /// sets a focus each frame.
     occluder: occluder_fade::OccluderFade,
@@ -636,8 +648,21 @@ pub struct Renderer {
     auto_exposure: bool,
     /// See [`Renderer::set_grade`].
     grade: makepad_scene::ColorGrade,
+    shutter_camera: Option<motion::Camera>,
     volume_fog: volume_fog::VolumeFogState,
     ssr: ssr::SsrState,
+    /// The planar mirror of the view's dominant calm water or wet floor
+    /// (planar_mirror.rs, [`Self::prepare_planar_mirror`]).
+    planar_mirror: crate::planar_mirror::PlanarMirror,
+    /// The lit picture's halvings (radiance_pyramid.rs): the screen AO's near-field
+    /// bounce and the rough reflections read it; built only for a tier that uses it.
+    radiance: crate::radiance_pyramid::RadiancePyramid,
+    /// The temporal resolve (taa.rs), see [`Renderer::set_taa`].
+    taa: crate::taa::TaaState,
+    glass: glass::GlassState,
+    emitters: emitters::EmitterState,
+    /// Transmissive layers held back from a split view's opaque walk.
+    glass_models: draw_models::BlendedModels,
     post_apply_counts: PostApplyCounts,
     /// The baked lightmap's KILL SWITCH (F9 in the sandbox,
     /// `MAKEPAD_LIGHTMAP=off` at launch). Off binds the 1x1 "fully sunlit,
@@ -712,6 +737,12 @@ pub struct Renderer {
     /// Additional host GI field instances (`set_gi_fields`) composed alongside the world scene.
     gi_extra_key: u64,
     gi_extra_instances: Vec<crate::fast_gi::GiInstance>,
+    /// The world's lighting as last applied (`apply_lighting`).
+    lighting: makepad_scene::LightingConfig,
+    /// What the settled field was last asked to bake from, and the token
+    /// that names it (bumped on every change).
+    settled_inputs: Option<gi::SettledInputs>,
+    settled_token: u64,
     clustered_enabled: bool,
     clustered_frames: u64,
     /// Scratch for the transient merge / world selection; reused per frame.
@@ -803,6 +834,8 @@ pub struct Renderer {
 }
 
 mod draw_items;
+pub(crate) mod glass;
+pub(crate) mod emitters;
 mod prepared;
 mod model_instance;
 mod frame_util;
@@ -821,6 +854,8 @@ mod frame;
 mod frame_layers;
 mod gi;
 mod volume_fog;
+mod motion;
+mod post;
 mod ssr;
 mod stream_draw;
 mod grass_draw;
@@ -842,6 +877,7 @@ pub use gi::ScreenAoParams;
 pub use draw_items::*;
 pub use prepared::*;
 pub use model_instance::*;
+pub use motion::ShutterPolicy;
 pub use realm::ModelTail;
 pub use frame_util::*;
 pub use stream_draw::StreamStats;
@@ -895,6 +931,7 @@ impl Default for Renderer {
             skin_palette_tex: None,
             skin_palette_texels: 0,
             skin_joint_bases: Vec::new(),
+            skin_morph_bases: Vec::new(),
             static_models: Vec::new(),
             model_asset_revision: 0,
             draw_names: Default::default(),
@@ -917,6 +954,7 @@ impl Default for Renderer {
             csm_static_casters: Vec::new(),
             csm_material_sources: Vec::new(),
             csm_static_blocks: Vec::new(),
+            csm_world_primitives: Vec::new(),
             stream: None,
             stream_workers: None,
             stream_casters: Vec::new(),
@@ -963,6 +1001,8 @@ impl Default for Renderer {
             custom_casters_rev: 0,
             csm_custom_casters_rev: 0,
             ibl: Default::default(),
+            reflection_probes: crate::reflection_probes::ReflectionProbes::new(),
+            reflection_fill: Default::default(),
             stock_ibl: Default::default(),
             items: Default::default(),
             city_draw: None,
@@ -974,7 +1014,6 @@ impl Default for Renderer {
             splat_draw: None,
             splat_ready: false,
             impostor_shader: None,
-            impostor_scale: crate::quality_tier::GraphicsTier::High.budget().impostor_scale,
             grass_pixels: crate::quality_tier::GraphicsTier::High.budget().grass_pixels,
             terrain_blend_reach: f32::MAX,
             relief_steps: 24.0,
@@ -991,6 +1030,8 @@ impl Default for Renderer {
             lane_variants: Default::default(),
             pbr_materials_enabled: true,
             ssao: None,
+            ssao_terms: [0.0; 3],
+            screen_ao_sun: None,
             occluder: Default::default(),
             lm_remaps: Vec::new(),
             lm_remap_owners: Vec::new(),
@@ -1024,8 +1065,15 @@ impl Default for Renderer {
             bloom: DEFAULT_BLOOM,
             auto_exposure: true,
             grade: Default::default(),
+            shutter_camera: None,
             volume_fog: Default::default(),
             ssr: Default::default(),
+            planar_mirror: Default::default(),
+            radiance: Default::default(),
+            taa: Default::default(),
+            glass: Default::default(),
+            emitters: Default::default(),
+            glass_models: Default::default(),
             post_apply_counts: Default::default(),
             star_map_loaded: false,
             star_texture: None,
@@ -1063,6 +1111,9 @@ impl Default for Renderer {
             gi_host_scene: None,
             gi_extra_key: 0,
             gi_extra_instances: Vec::new(),
+            lighting: makepad_scene::LightingConfig::default(),
+            settled_inputs: None,
+            settled_token: 0,
             clustered_enabled: !matches!(std::env::var("MAKEPAD_CLUSTERED").as_deref(), Ok("0" | "off")),
             clustered_frames: 0,
             light_rank: Vec::new(),
@@ -1096,6 +1147,150 @@ impl Default for Renderer {
     }
 }
 
+impl Renderer {
+    /// Drop the view's mirror when reflections are disabled or another camera draws.
+    pub fn skip_planar_mirror(&mut self, cx: &mut Cx) {
+        self.planar_mirror.release(cx);
+        self.ssr.pass.set_mirror(None);
+    }
+
+    /// Before a flat view's scene draw, after [`Self::prepare_glass_view`]:
+    /// picks the plane the view mirrors (planar_mirror.rs), plans its
+    /// picture and hands the water and the wet-floor reflections the picture
+    /// they read. `pixels` is the view's size; `movers` is a key of what the
+    /// host moves outside the world (when it changes, the mirror is drawn
+    /// again). False when the view mirrors nothing: the tier has no mirror
+    /// (`TierBudget::planar_mirror`, never on WebGL2), the output is not
+    /// HDR, the stage is not flat, or no calm water or wet floor covers
+    /// enough of the view. Record the plan with [`Self::record_planar_mirror`]
+    /// after the scene draw, in the same drawing.
+    pub fn prepare_planar_mirror(&mut self, cx: &mut Cx, world: &World, scene: &SceneState3D, pixels: DVec2, movers: u64) -> bool {
+        use crate::planar_mirror::{content_key, mirror_candidates, mirror_size, pick_plane, MirrorCamera, MirrorKey, MirrorPlan, MirrorSample, MirrorTargets};
+        let budget = self.graphics_tier.budget();
+        let float_targets = cx.gpu_info().float16_blend_targets;
+        #[cfg(test)]
+        let float_targets = float_targets || self.planar_mirror.assume_float_targets;
+        if !budget.planar_mirror || !self.hdr_output || self.stage.mode != StageMode::Flat || !float_targets {
+            self.skip_planar_mirror(cx);
+            return false;
+        }
+        if let (Some(first), Some(targets)) = (self.planar_mirror.first_repaint, &self.planar_mirror.targets) {
+            self.planar_mirror.ready |= targets.pass.painted_whole_once_since(cx, first);
+        }
+        // A wet floor is mirrored through the screen-space reflections, so
+        // only in a view that keeps them.
+        let [[wetness, rain, puddle_level, damp_height], [ground_y, on, wear, _]] = self.clustered.weather;
+        let weather = (on > 0.5 && self.ssr_available(cx))
+            .then_some(makepad_scene::WeatherState { wetness, rain, puddle_level, damp_height, ground_y, wear });
+        let eye = scene.camera_pos;
+        let mut candidates = std::mem::take(&mut self.planar_mirror.candidates);
+        candidates.clear();
+        mirror_candidates(world.water.as_deref(), weather.as_ref(), eye, &mut candidates);
+        let sized = pixels.x.is_finite() && pixels.y.is_finite() && pixels.x >= 2.0 && pixels.y >= 2.0;
+        let picked = pick_plane(&candidates, eye, &scene.view, &scene.projection).filter(|_| sized)
+            .and_then(|plane| Some((plane, MirrorCamera::new(&scene.view, &scene.projection, eye, &plane)?)));
+        self.planar_mirror.candidates = candidates;
+        let Some((plane, camera)) = picked else {
+            self.planar_mirror.idle(cx);
+            self.ssr.pass.set_mirror(None);
+            return false;
+        };
+        let size = mirror_size(pixels, budget.planar_mirror_scale, plane.crop);
+        let key = MirrorKey::new(&scene.view, &scene.projection, eye, &plane, size, content_key(world, movers ^ self.model_motion_key()));
+        let origin = self.render_origin_for(eye);
+        let time = self.scene_time;
+        let mirror = &mut self.planar_mirror;
+        let targets = mirror.targets.get_or_insert_with(|| MirrorTargets::new(cx, time));
+        let record = !mirror.recorded.is_some_and(|held| held.holds(&key));
+        if record {
+            mirror.sample = Some(MirrorSample {
+                colour: targets.colour.clone(), depth: targets.depth.clone(), clip: camera.clip, unclip: camera.clip.invert(), plane,
+            });
+        }
+        mirror.plan = Some(MirrorPlan { camera, key, size, record });
+        let floor = mirror.floor().map(|sample| sample.relative_to(origin));
+        self.ssr.pass.set_mirror(floor);
+        true
+    }
+
+    /// After the view's scene draw, inside the view's pass: draws the mirror
+    /// [`Self::prepare_planar_mirror`] planned through
+    /// [`Self::draw_scene_view`] (the scene's sun cascades and lights; no
+    /// water, no held model, no sky show) into a pass painted before the
+    /// view's. A plan whose picture still holds draws nothing: the last
+    /// picture is read again, at no cost.
+    pub fn record_planar_mirror(
+        &mut self,
+        cx: &mut Cx3d,
+        draws: &mut SceneDraws,
+        world: &World,
+        scene: &SceneState3D,
+        models_draw: Option<&mut DrawSceneSkinned>,
+    ) -> crate::planar_mirror::MirrorRecord {
+        use crate::planar_mirror::{MirrorRecord, MirrorTargets};
+        let Some(plan) = self.planar_mirror.plan else { return MirrorRecord::Off };
+        if !plan.record {
+            return MirrorRecord::Reused;
+        }
+        let Some(MirrorTargets { pass, mut list, colour, depth }) = self.planar_mirror.targets.take() else { return MirrorRecord::Off };
+        let host = cx.current_pass_id();
+        let camera = plan.camera;
+        let origin = self.render_origin_for(camera.eye);
+        let (linear, time) = {
+            let host = &cx.cx.passes[host];
+            (host.holds_linear_light(), host.own_time.unwrap_or(scene.time as f32))
+        };
+        pass.set_pass_parent(cx.cx, host);
+        pass.set_color_texture(cx.cx, &colour, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        pass.set_depth_texture(cx.cx, &depth, DrawPassClearDepth::ClearWith(1.0));
+        pass.set_linear_light(cx.cx, linear);
+        pass.set_camera(cx.cx, crate::scene::relative_view(&camera.view, camera.eye, origin), camera.oblique);
+        pass.set_keep_camera_matrix(cx.cx, true);
+        // Its own clock, set only here: a picture that holds never paints again.
+        pass.set_own_time(cx.cx, Some(time));
+        pass.set_size(cx.cx, plan.size);
+        cx.cx.begin_pass(&pass, Some(1.0));
+        let mut view_draws = SceneDraws {
+            cube: draws.cube.as_deref_mut(), alpha: draws.alpha.as_deref_mut(), sky: &mut *draws.sky,
+            sky_analytic: draws.sky_analytic.as_deref_mut(), terrain: draws.terrain.as_deref_mut(),
+            shadow: draws.shadow.as_deref_mut(), firework: None, flare: None, shadow_sdf: draws.shadow_sdf.as_deref_mut(),
+            water: None, screen: draws.screen.as_deref_mut(), screen_instances: draws.screen_instances, view_model: None,
+        };
+        let state = SceneState3D {
+            time: scene.time, camera_pos: camera.eye, view: camera.view, projection: camera.projection,
+            viewport_rect: Rect { pos: dvec2(0.0, 0.0), size: plan.size },
+        };
+        let stats = self.draw_scene_view(&mut Cx3d::new(cx.cx), &mut list, &mut view_draws, world, state, models_draw);
+        cx.cx.end_pass(&pass);
+        let mirror = &mut self.planar_mirror;
+        mirror.first_repaint.get_or_insert(cx.cx.repaint_id());
+        mirror.recorded = Some(plan.key);
+        mirror.targets = Some(MirrorTargets { pass, list, colour, depth });
+        MirrorRecord::Drawn(stats)
+    }
+
+    /// A key of where every model clock stands: a door swinging or a clip
+    /// playing changes it, and so does the idle clock while a loaded model
+    /// has animated parts or morphs (an idle loop may run on it).
+    fn model_motion_key(&self) -> u64 {
+        let states = &self.model_anim_state;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |v: u32| h = (h ^ v as u64).wrapping_mul(0x100_0000_01b3);
+        for playback in states.clips.values() {
+            fold(playback.time.to_bits());
+            fold(playback.weight.to_bits());
+        }
+        for run in states.map.values() {
+            fold(run.state as u32);
+            fold(run.time.to_bits());
+        }
+        if self.static_models.iter().any(|(_, m)| m.morph.is_some() || !m.anim_parts.is_empty()) {
+            fold(states.idle_time.to_bits());
+        }
+        h
+    }
+}
+
 #[cfg(test)]
 mod shell_bucket_tests;
 #[cfg(test)]
@@ -1116,6 +1311,8 @@ mod chunk_tests;
 mod light_tests;
 #[cfg(test)]
 mod water_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod planar_mirror_tests;
 #[cfg(test)]
 mod shadow_sdf_sidecar_tests;
 /// The rigid-part state machine: a door's whole behaviour, tested without a

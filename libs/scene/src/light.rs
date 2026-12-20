@@ -4,6 +4,18 @@ use makepad_math::*;
 
 pub const MAX_LIGHT_NAME_BYTES: usize = 64;
 
+/// The emitting surface of a lamp. Dimensions are world metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LightShape {
+    #[default]
+    Point,
+    Spot,
+    /// A one-sided rectangle facing `dir`, its width along `tangent`.
+    Rect { width: f32, height: f32 },
+    /// A capsule along `tangent`.
+    Tube { length: f32, radius: f32 },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityLight {
     pub name: String,
@@ -19,8 +31,13 @@ pub struct EntityLight {
     pub outer_angle: f32,
     pub enabled: bool,
     pub shadows: bool,
-    /// Scatter in the participating medium (without local shadowing).
+    /// Scatter in the participating medium.
     pub volumetric: bool,
+    /// New producers set this and leave `spot` false; read it through
+    /// [`EntityLight::effective_shape`].
+    pub shape: LightShape,
+    /// Entity-local roll of a rectangle, or axis of a tube.
+    pub tangent: Vec3f,
 }
 
 impl Default for EntityLight {
@@ -38,11 +55,20 @@ impl Default for EntityLight {
             enabled: true,
             shadows: false,
             volumetric: false,
+            shape: LightShape::Point,
+            tangent: vec3f(1.0, 0.0, 0.0),
         }
     }
 }
 
 impl EntityLight {
+    /// `shape`, with a `Point` that carries the older `spot` flag read as a spot.
+    pub fn effective_shape(&self) -> LightShape {
+        match self.shape {
+            LightShape::Point if self.spot => LightShape::Spot,
+            shape => shape,
+        }
+    }
     pub fn validate(&self) -> Result<(), &'static str> {
         let finite = |v: Vec3f| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
         if self.name.is_empty() || self.name.len() > MAX_LIGHT_NAME_BYTES {
@@ -77,6 +103,19 @@ impl EntityLight {
             || !(0.5..=85.0).contains(&self.outer_angle)
         {
             return Err("cone half-angles require 0 <= inner <= outer, outer in 0.5..85 degrees");
+        }
+        let size = |v: f32| v.is_finite() && v > 0.0 && v <= 10000.0;
+        let sized = match self.shape {
+            LightShape::Point | LightShape::Spot => true,
+            LightShape::Rect { width, height } => size(width) && size(height),
+            LightShape::Tube { length, radius } => size(length) && size(radius),
+        };
+        if !sized {
+            return Err("rectangle and tube dimensions must be positive metres up to 10000");
+        }
+        let t = self.tangent.dot(self.tangent);
+        if !finite(self.tangent) || !t.is_finite() || t < 1.0e-12 {
+            return Err("tangent must be finite and nonzero");
         }
         Ok(())
     }
@@ -141,6 +180,8 @@ pub fn set_vehicle_lamps(lights: &mut Vec<EntityLight>, half: Vec3f, enabled: bo
                 enabled,
                 shadows,
                 volumetric: false,
+                shape: LightShape::Point,
+                tangent: vec3f(1.0, 0.0, 0.0),
             }
         } else {
             EntityLight {
@@ -157,6 +198,8 @@ pub fn set_vehicle_lamps(lights: &mut Vec<EntityLight>, half: Vec3f, enabled: bo
                 enabled,
                 shadows: false,
                 volumetric: false,
+                shape: LightShape::Point,
+                tangent: vec3f(1.0, 0.0, 0.0),
             }
         };
         set_light(lights, light)?;

@@ -11,6 +11,20 @@ script_mod! {
     // boxes packed into one world-space geometry) rasterized from a
     // region's fitted ortho sun camera. Double-sided on purpose — the kits
     // are double-sided and the CPU rays hit both faces.
+    // Alpha coverage of a masked caster, the test its visible surface makes:
+    // mask_ctl = (cutoff, factor, texture alpha, vertex alpha).
+    mod.draw.ShadowCoverage = {
+        mask_ctl: uniform(vec4(0.5, 1.0, 1.0, 0.0))
+        tex: texture_2d(float)
+        v_mask: varying(vec3f)
+        mask_cut: fn() {
+            let texel = mix(1.0, self.tex.sample_repeat(self.v_mask.xy).w, self.mask_ctl.z)
+            if texel * self.mask_ctl.y * mix(1.0, self.v_mask.z, self.mask_ctl.w) < self.mask_ctl.x {
+                discard()
+            }
+        }
+    }
+
     mod.draw.DrawLmSunDepth = mod.std.set_type_default() do #(DrawLmSunDepth::script_shader(vm)){
         alpha_blend: false
         cull_mode: @None
@@ -24,7 +38,25 @@ script_mod! {
         v_d: varying(float)
         v_clip: varying(vec2f)
 
+        // One choice per sun ray, stable through tile snaps. Wrapping
+        // matches CSM_CELL_PERIOD in the CPU's world grid.
+        shadow_lod: fn() {
+            let fade = self.shadow_fade
+            if fade.x != 0.0 {
+                let p = floor(self.v_clip * fade.y + fade.zw)
+                let cell = p - floor(p / 1024.0) * 1024.0
+                let h = fract(52.9829189 * fract(dot(cell, vec2(0.06711056, 0.00583715))))
+                if (fade.x > 0.0 && h < fade.x) || (fade.x < 0.0 && h >= -fade.x) {
+                    discard()
+                }
+            }
+        }
+
         vertex: fn() {
+            self.vertex_pos = self.sun_clip()
+        }
+
+        sun_clip: fn() -> vec4f {
             var pos=vec3(self.geom.px,self.geom.py,self.geom.pz)
             if self.morph_ctl.w > 0.5 { pos=pos+self.morph_delta(self.geom.ao_uv,0.0) }
             // The host's per-element lookup, the table the picture's lanes read
@@ -63,7 +95,7 @@ script_mod! {
             // passes use the identity tile. flip_a.yz = the cascade tiles'
             // depth window (shadow_csm::CSM_DEPTH_WINDOW):
             // z * (1 - y) + z_offset; zero = identity for the atlas passes.
-            self.vertex_pos = vec4(
+            return vec4(
                 nx * self.tile_a.x + self.tile_a.z,
                 ny * self.tile_a.y + self.tile_a.w,
                 zq * (1.0 - self.flip_a.y) + self.flip_a.z,
@@ -72,6 +104,7 @@ script_mod! {
         }
 
         pixel: fn() {
+            self.shadow_lod()
             // Fragments past their own tile's edge belong to a NEIGHBOUR
             // cascade's tile — the hardware only clips at the strip's
             // border. No-op for full-target passes (nothing rasterizes
@@ -89,6 +122,19 @@ script_mod! {
             self.fb0 = self.pixel()
         }
         morph_map: texture_2d(float)
+        // Per caster draw, as on the scene lanes (DrawSceneSkinned): the
+        // morph source's (width, height, vertices, targets) and its target
+        // weights, four per lane. On the instance stream the weights took
+        // the record past WebGL2's 16 attributes and 255-byte stride.
+        morph_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights0: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights1: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights2: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights3: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights4: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights5: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights6: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights7: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         elem_map: texture_2d(float)
         elem_texel: fn(i: float) -> vec4f {
             let ew = max(self.elem_ctl.x, 1.0)
@@ -174,7 +220,7 @@ script_mod! {
         // baked shadow detaches from the body that casts it.
         skinned_pos: fn() -> vec3f {
             var rest = vec4(self.geom.px, self.geom.py, self.geom.pz, 1.0)
-            if self.morph_ctl.w > 0.5 { rest=vec4(rest.xyz+self.morph_delta(self.geom.source_vertex,0.0),1.0) }
+            if self.morph_ctl.w > 0.5 && self.geom.source_vertex >= 0.0 { rest=vec4(rest.xyz+self.morph_delta(self.geom.source_vertex,0.0),1.0) }
             let jj = unpack4u8(self.geom.joints)
             let jw = unpack4u8(self.geom.weights)
             var pos = vec3(0.0, 0.0, 0.0)
@@ -214,6 +260,10 @@ script_mod! {
         }
 
         vertex: fn() {
+            self.vertex_pos = self.sun_clip()
+        }
+
+        sun_clip: fn() -> vec4f {
             let pos = self.skinned_pos()
             let wp = self.transform * vec4(pos.x, pos.y, pos.z, 1.0)
             let nx = dot(self.sun_rx.xyz, wp.xyz) + self.sun_rx.w
@@ -223,7 +273,7 @@ script_mod! {
             self.v_clip = vec2(nx, ny)
             // Same flip, tile and depth-generation contracts as DrawLmSunDepth.
             let zq = nz + self.flip_a.x * (1.0 - 2.0 * nz)
-            self.vertex_pos = vec4(
+            return vec4(
                 nx * self.tile_a.x + self.tile_a.z,
                 ny * self.tile_a.y + self.tile_a.w,
                 zq * (1.0 - self.flip_a.y) + self.flip_a.z,
@@ -245,6 +295,19 @@ script_mod! {
             self.fb0 = self.pixel()
         }
         morph_map: texture_2d(float)
+        // Per caster draw, as on the scene lanes (DrawSceneSkinned): the
+        // morph source's (width, height, vertices, targets) and its target
+        // weights, four per lane. On the instance stream the weights took
+        // the record past WebGL2's 16 attributes and 255-byte stride.
+        morph_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights0: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights1: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights2: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights3: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights4: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights5: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights6: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights7: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // The weight of morph target k (0..31): morph_weights0..7, four each.
         morph_weight: fn(k: float) -> float {
             let i = floor(k / 4.0)
@@ -289,36 +352,28 @@ script_mod! {
         ..mod.draw.DrawLmSunDepth,
         ..mod.draw.SceneMsdfText,
         msdf_number: uniform(0.0)
+        mask_ctl: uniform(vec4(0.5, 1.0, 1.0, 0.0))
         tex: texture_2d(float)
         v_uv: varying(vec2f)
+        v_alpha: varying(float)
 
         vertex: fn() {
-            let pos = vec3(self.geom.px, self.geom.py, self.geom.pz)
-            let wp = self.transform * vec4(pos, 1.0)
-            let nx = dot(self.sun_rx.xyz, wp.xyz) + self.sun_rx.w
-            let ny = dot(self.sun_ry.xyz, wp.xyz) + self.sun_ry.w
-            let nz = dot(self.sun_rz.xyz, wp.xyz) + self.sun_rz.w
-            self.v_d = nz
-            self.v_clip = vec2(nx, ny)
             self.v_uv = unpack2f16(self.geom.uv)
-            let zq = nz + self.flip_a.x * (1.0 - 2.0 * nz)
-            self.vertex_pos = vec4(
-                nx * self.tile_a.x + self.tile_a.z,
-                ny * self.tile_a.y + self.tile_a.w,
-                zq * (1.0 - self.flip_a.y) + self.flip_a.z,
-                1.0
-            )
+            self.v_alpha = unpack4u8(self.geom.color).w
+            self.vertex_pos = self.sun_clip()
         }
 
         pixel: fn() {
+            self.shadow_lod()
             if abs(self.v_clip.x) > 1.001 || abs(self.v_clip.y) > 1.001 {
                 discard()
             }
-            var alpha = 1.0
             if self.msdf_ctl.y > 0.0 {
-                alpha = self.msdf_texel(self.v_uv, vec3(0.0, 0.0, 0.0), self.msdf_number, step(0.000001, self.msdf_plate_cells.y)).w
-            } else { alpha = self.tex.sample_repeat(self.v_uv).w }
-            if alpha < 0.5 { discard() }
+                if self.msdf_texel(self.v_uv, vec3(0.0, 0.0, 0.0), self.msdf_number, step(0.000001, self.msdf_plate_cells.y)).w < 0.5 { discard() }
+            } else {
+                let texel = mix(1.0, self.tex.sample_repeat(self.v_uv).w, self.mask_ctl.z)
+                if texel * self.mask_ctl.y * mix(1.0, self.v_alpha, self.mask_ctl.w) < self.mask_ctl.x { discard() }
+            }
             return vec4(self.v_d, 0.0, 0.0, 1.0)
         }
     }
@@ -381,22 +436,16 @@ script_mod! {
         }
 
         pixel: fn() {
+            self.shadow_lod()
             if abs(self.v_clip.x) > 1.001 || abs(self.v_clip.y) > 1.001 {
                 discard()
             }
-            let a = self.tex.sample(self.v_uv).w
-            if a < 0.5 {
+            // Leaf texels (impostor.rs LEAF_ALPHA) cast like the core: the
+            // filtered coverage keeps the crown's own gaps, while one atlas
+            // texel spans decimetres of crown, so a per-texel dither would
+            // print as hard blocks in the fine cascades at a low sun.
+            if self.tex.sample(self.v_uv).w < 0.5 {
                 discard()
-            }
-            // Leaf texels (impostor.rs LEAF_ALPHA, below the core's 1.0) let
-            // the sun through a third of the time, at a fixed per-texel hash:
-            // a far crown's shadow is dappled like the near cascade's cards,
-            // not a solid blob.
-            if a < 0.9 {
-                let tp = floor(self.v_uv * self.tex.size())
-                if fract(sin(dot(tp, vec2(12.9898, 78.233))) * 43758.5453) < 0.34 {
-                    discard()
-                }
             }
             return vec4(self.v_d, 0.0, 0.0, 1.0)
         }
@@ -415,6 +464,10 @@ script_mod! {
         v_view: varying(vec3f)
 
         vertex: fn() {
+            self.vertex_pos = self.lamp_clip()
+        }
+
+        lamp_clip: fn() -> vec4f {
             var pos=vec3(self.geom.px,self.geom.py,self.geom.pz)
             if self.morph_ctl.w > 0.5 { pos=pos+self.morph_delta(self.geom.ao_uv,0.0) }
             let wp = self.transform * vec4(pos, 1.0)
@@ -426,7 +479,7 @@ script_mod! {
             let far = self.lamp_range.y
             // lamp_range.zw = the local atlas face's depth generation
             // (local_shadows.rs): clip z * (1 - z) + w * vz, identity at 0.
-            self.vertex_pos = vec4(
+            return vec4(
                 vx * self.tile_a.x + vz * self.tile_a.z,
                 vy * self.tile_a.y + vz * self.tile_a.w,
                 (vz - near) * far / max(far - near, 0.0001) * (1.0 - self.lamp_range.z) + self.lamp_range.w * vz,
@@ -453,6 +506,19 @@ script_mod! {
             self.fb0 = self.pixel()
         }
         morph_map: texture_2d(float)
+        // Per caster draw, as on the scene lanes (DrawSceneSkinned): the
+        // morph source's (width, height, vertices, targets) and its target
+        // weights, four per lane. On the instance stream the weights took
+        // the record past WebGL2's 16 attributes and 255-byte stride.
+        morph_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights0: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights1: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights2: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights3: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights4: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights5: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights6: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        morph_weights7: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // The weight of morph target k (0..31): morph_weights0..7, four each.
         morph_weight: fn(k: float) -> float {
             let i = floor(k / 4.0)
@@ -485,6 +551,26 @@ script_mod! {
         }
     }
 
+    // A rig's masked part casting its cut-out.
+    mod.draw.DrawLmSunDepthSkinnedCutout = mod.std.set_type_default() do #(DrawLmSunDepthSkinnedCutout::script_shader(vm)){
+        ..mod.draw.DrawLmSunDepthSkinned,
+        ..mod.draw.ShadowCoverage,
+        vertex: fn() {
+            self.v_mask = vec3(unpack2f16(self.geom.uv), unpack4u8(self.geom.color).w)
+            self.vertex_pos = self.sun_clip()
+        }
+        pixel: fn() {
+            self.mask_cut()
+            if abs(self.v_clip.x) > 1.001 {
+                discard()
+            }
+            if abs(self.v_clip.y) > 1.001 {
+                discard()
+            }
+            return vec4(self.v_d, 0.0, 0.0, 1.0)
+        }
+    }
+
     // DrawLmLampDepth without the face clip, for backends that scissor each
     // draw to its face's tile (local_shadows.rs): nothing rasterizes past
     // the tile, so the pipeline needs no `discard` and keeps the GPU's
@@ -492,6 +578,26 @@ script_mod! {
     mod.draw.DrawLmLampDepthInside = mod.std.set_type_default() do #(DrawLmLampDepthInside::script_shader(vm)){
         ..mod.draw.DrawLmLampDepth
         pixel: fn() {
+            let d01 = (self.v_view.z - self.lamp_range.x)
+                / max(self.lamp_range.y - self.lamp_range.x, 0.0001)
+            return vec4(d01, 0.0, 0.0, 1.0)
+        }
+    }
+
+    // A masked caster: coverage and face clip, scissored or not.
+    mod.draw.DrawLmLampDepthCutout = mod.std.set_type_default() do #(DrawLmLampDepthCutout::script_shader(vm)){
+        ..mod.draw.DrawLmLampDepth,
+        ..mod.draw.ShadowCoverage,
+        vertex: fn() {
+            self.v_mask = vec3(unpack2f16(self.geom.uv), unpack4u8(self.geom.color).w)
+            self.vertex_pos = self.lamp_clip()
+        }
+        pixel: fn() {
+            self.mask_cut()
+            let vz = max(self.v_view.z, 0.0001)
+            if abs(self.v_view.x / vz) > 0.999 || abs(self.v_view.y / vz) > 0.999 {
+                discard()
+            }
             let d01 = (self.v_view.z - self.lamp_range.x)
                 / max(self.lamp_range.y - self.lamp_range.x, 0.0001)
             return vec4(d01, 0.0, 0.0, 1.0)

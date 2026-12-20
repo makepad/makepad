@@ -861,6 +861,29 @@ fn ggx_samples(r: f32, count: u32, texel_solid_angle: f32) -> Vec<([f32; 3], f32
     out
 }
 
+/// The N.L-weighted mean of `pyr` over a GGX lobe from [`ggx_samples`] about
+/// `frame` = (normal, tangent, bitangent), each sample read at its lod but
+/// never finer than `base_lod`.
+fn lobe_mean(pyr: &Pyramid, lobe: &[([f32; 3], f32, f32)], frame: [[f32; 3]; 3], base_lod: f32) -> [f32; 4] {
+    let [n, t, b] = frame;
+    let mut acc = [0.0f32; 4];
+    let mut wsum = 0.0f32;
+    for (l, w, lod) in lobe {
+        let d = [
+            t[0] * l[0] + b[0] * l[1] + n[0] * l[2],
+            t[1] * l[0] + b[1] * l[1] + n[1] * l[2],
+            t[2] * l[0] + b[2] * l[1] + n[2] * l[2],
+        ];
+        let c = pyr.sample(dir_to_equirect_uv(d), lod.max(base_lod));
+        for (a, c) in acc.iter_mut().zip(c) {
+            *a += c * w;
+        }
+        wsum += w;
+    }
+    let inv = 1.0 / wsum.max(1e-8);
+    acc.map(|a| a * inv)
+}
+
 /// Prefilter `env` into an [`EnvAtlas`] of `levels` roughness levels, each
 /// `base_width` x `base_width / 2` (base_width >= 8, levels 1..=10). GGX
 /// lobes (split-sum, N = V = R) importance-sampled with a fixed Hammersley
@@ -963,27 +986,10 @@ fn prefilter_pyramids_spread(
                     *out = pyr.sample(*uv, base_lod);
                     continue;
                 }
-                let mut acc = [0.0f32; 4];
-                let mut wsum = 0.0f32;
-                for (l, w, lod) in &samples {
-                    let d = [
-                        t[0] * l[0] + b[0] * l[1] + n[0] * l[2],
-                        t[1] * l[0] + b[1] * l[1] + n[1] * l[2],
-                        t[2] * l[0] + b[2] * l[1] + n[2] * l[2],
-                    ];
-                    let c = pyr.sample(dir_to_equirect_uv(d), lod.max(base_lod));
-                    acc[0] += c[0] * w;
-                    acc[1] += c[1] * w;
-                    acc[2] += c[2] * w;
-                    if k < split {
-                        acc[3] += c[3] * w;
-                    }
-                    wsum += w;
-                }
-                let inv = 1.0 / wsum.max(1e-8);
-                *out = [acc[0] * inv, acc[1] * inv, acc[2] * inv, 1.0];
+                let m = lobe_mean(pyr, &samples, [*n, *t, *b], base_lod);
+                *out = [m[0], m[1], m[2], 1.0];
                 if split > 0 {
-                    out[3] = if k < split { acc[3] * inv } else { luminance(*out) };
+                    out[3] = if k < split { m[3] } else { luminance(*out) };
                 }
             }
         });
@@ -1061,7 +1067,9 @@ pub fn sh9_irradiance(c: &[[f32; 3]; 9], n: [f32; 3]) -> [f32; 3] {
 /// The render lane's IBL texture (see `builtin.rs`): one meta row holding
 /// the nine SH9 irradiance coefficients (texels 0..8) and `(levels,
 /// level_height, intensity, rotation)` in texel 9, then the prefiltered
-/// atlas rows. RGBA f32, row-major, for `TextureFormat::VecRGBAf32`.
+/// atlas rows. [`pack_local_probes`] adds the local probes: their count and
+/// slot rows in texel 10, their records from texel 16, their slots below
+/// the atlas. RGBA f32, row-major, for `TextureFormat::VecRGBAf32`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IblTexture {
     pub width: usize,
@@ -1131,6 +1139,363 @@ pub fn pack_ibl(atlas: &EnvAtlas, sh: &[[f32; 3]; 9], intensity: f32, rotation_d
         }
     }
     IblTexture { width, height, data }
+}
+
+impl IblTexture {
+    /// Texel (x, y) held to the texture, as a clamped GPU fetch reads it.
+    fn texel(&self, x: usize, y: usize) -> [f32; 4] {
+        let o = (y.min(self.height - 1) * self.width + x.min(self.width - 1)) * 4;
+        [self.data[o], self.data[o + 1], self.data[o + 2], self.data[o + 3]]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local reflection probes.
+// ---------------------------------------------------------------------------
+
+/// A local probe's slot in the lane texture, in texels: its four levels side by side.
+pub const LOCAL_PROBE_SLOT_W: usize = 128;
+pub const LOCAL_PROBE_SLOT_H: usize = 68;
+/// Octahedral levels per probe, level k at GGX roughness `k / (LOCAL_PROBE_LEVELS - 1)`.
+pub const LOCAL_PROBE_LEVELS: usize = 4;
+/// Each level's interior edge (n x n texels).
+pub const LOCAL_PROBE_LEVEL_SIZES: [usize; LOCAL_PROBE_LEVELS] = [64, 32, 16, 8];
+/// Each level's bordered tile, top-left in the slot: a one-texel wrap border
+/// ([`fill_oct_border`]) around the interior, which starts at origin + 1.
+pub const LOCAL_PROBE_LEVEL_ORIGINS: [[usize; 2]; LOCAL_PROBE_LEVELS] = [[0, 0], [66, 0], [66, 34], [84, 34]];
+/// Local probes one texture holds.
+pub const MAX_LOCAL_PROBES: usize = 24;
+/// Meta-row texel of `(count, y0, LOCAL_PROBE_SLOT_W, LOCAL_PROBE_SLOT_H)`: all zero without local probes.
+pub const LOCAL_PROBE_META_TEXEL: usize = 10;
+/// Meta-row texel of probe 0's record; probe i takes three from `16 + 3i`.
+pub const LOCAL_PROBE_RECORD_TEXEL: usize = 16;
+
+const _: () = {
+    let mut k = 0;
+    while k < LOCAL_PROBE_LEVELS {
+        let edge = LOCAL_PROBE_LEVEL_SIZES[k] + 2;
+        assert!(LOCAL_PROBE_LEVEL_ORIGINS[k][0] + edge <= LOCAL_PROBE_SLOT_W && LOCAL_PROBE_LEVEL_ORIGINS[k][1] + edge <= LOCAL_PROBE_SLOT_H);
+        k += 1;
+    }
+    // Every record fits the meta row of a texture wide enough for one slot.
+    assert!(LOCAL_PROBE_RECORD_TEXEL + 3 * MAX_LOCAL_PROBES <= LOCAL_PROBE_SLOT_W);
+};
+
+/// The octahedral square's uv of direction `d` (need not be unit): `+z` at
+/// the centre, `-z` folded out to the corners. The same mapping as the GI
+/// probes' `gi_oct` and the lane's `mat_local_probe_sample`.
+pub fn oct_encode(d: [f32; 3]) -> [f32; 2] {
+    let s = (d[0].abs() + d[1].abs() + d[2].abs()).max(0.00001);
+    let mut o = [d[0] / s, d[1] / s];
+    if d[2] < 0.0 {
+        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+        o = [(1.0 - o[1].abs()) * sign(o[0]), (1.0 - o[0].abs()) * sign(o[1])];
+    }
+    [o[0] * 0.5 + 0.5, o[1] * 0.5 + 0.5]
+}
+
+/// The unit direction at octahedral `uv` (the inverse of [`oct_encode`]).
+pub fn oct_decode(uv: [f32; 2]) -> [f32; 3] {
+    let mut o = [uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0];
+    let z = 1.0 - o[0].abs() - o[1].abs();
+    if z < 0.0 {
+        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+        o = [(1.0 - o[1].abs()) * sign(o[0]), (1.0 - o[0].abs()) * sign(o[1])];
+    }
+    normalize_or_up([o[0], o[1], z])
+}
+
+/// A captured cube of radiance: six square faces of `size` x `size` texels
+/// (each face holds `size * size`), in [`CUBE_FACE_BASIS`] order, row 0 at
+/// the face's top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CubeCapture {
+    pub size: usize,
+    pub faces: [Vec<[f32; 4]>; 6],
+}
+
+/// `(forward, right, up)` of the faces +X, -X, +Y, -Y, +Z, -Z, right-handed
+/// (`right x up = -forward`): texel (x, y) of a face looks along
+/// `normalize(forward + right * (2u - 1) + up * (1 - 2v))` with `u = (x +
+/// 0.5) / size`, `v = (y + 0.5) / size`, as the capture's cameras see it.
+pub const CUBE_FACE_BASIS: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+    ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+    ([-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+    ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+    ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+    ([0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+];
+
+impl CubeCapture {
+    /// Radiance along `dir` (need not be unit): bilinear within the face it
+    /// points into, held to that face's edge texels.
+    pub fn sample(&self, dir: [f32; 3]) -> [f32; 3] {
+        let a = dir.map(f32::abs);
+        let face = if a[0] >= a[1] && a[0] >= a[2] {
+            if dir[0] >= 0.0 { 0 } else { 1 }
+        } else if a[1] >= a[2] {
+            if dir[1] >= 0.0 { 2 } else { 3 }
+        } else if dir[2] >= 0.0 { 4 } else { 5 };
+        let (forward, right, up) = CUBE_FACE_BASIS[face];
+        let m = dot3(dir, forward);
+        if self.size == 0 || !(m > 0.0) {
+            return [0.0; 3];
+        }
+        let size = self.size as f32;
+        let last = size - 1.0;
+        let px = ((dot3(dir, right) / m + 1.0) * 0.5 * size - 0.5).clamp(0.0, last);
+        let py = ((1.0 - dot3(dir, up) / m) * 0.5 * size - 0.5).clamp(0.0, last);
+        let (x0, y0) = (px.floor(), py.floor());
+        let (fx, fy) = (px - x0, py - y0);
+        let (x0, y0) = (x0 as usize, y0 as usize);
+        let (x1, y1) = ((x0 + 1).min(self.size - 1), (y0 + 1).min(self.size - 1));
+        let texels = &self.faces[face];
+        let at = |x: usize, y: usize| texels[y * self.size + x];
+        let (p, q, r, s) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        [0, 1, 2].map(|c| {
+            let top = p[c] + (q[c] - p[c]) * fx;
+            let bottom = r[c] + (s[c] - r[c]) * fx;
+            top + (bottom - top) * fy
+        })
+    }
+}
+
+/// One local probe's slot, ready for [`pack_local_probes`]:
+/// `LOCAL_PROBE_SLOT_W` x `LOCAL_PROBE_SLOT_H` RGBA texels, row-major, its
+/// levels and their wrap borders filled, alpha 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OctProbe {
+    pub data: Vec<[f32; 4]>,
+}
+
+/// Fill the wrap border of the octahedral level whose bordered tile starts
+/// at `origin` in `slot` (`stride` texels a row, interior `n` x `n` from
+/// origin + 1): each border texel copies the interior texel across the
+/// square's fold (an edge mirrors about its midpoint, a corner takes the
+/// opposite corner), so a bilinear read anywhere in the interior stays in
+/// the tile and sees no seam. Nothing outside the tile is written.
+pub fn fill_oct_border(slot: &mut [[f32; 4]], stride: usize, origin: [usize; 2], n: usize) {
+    if n == 0 {
+        return;
+    }
+    // Interior (x, y) and border (x, y) in tile coordinates, the interior from 1.
+    let at = |x: usize, y: usize| (origin[1] + y) * stride + origin[0] + x;
+    let last = n - 1;
+    for i in 0..n {
+        slot[at(0, 1 + i)] = slot[at(1, 1 + last - i)];
+        slot[at(n + 1, 1 + i)] = slot[at(n, 1 + last - i)];
+        slot[at(1 + i, 0)] = slot[at(1 + last - i, 1)];
+        slot[at(1 + i, n + 1)] = slot[at(1 + last - i, n)];
+    }
+    slot[at(0, 0)] = slot[at(n, n)];
+    slot[at(n + 1, 0)] = slot[at(1, n)];
+    slot[at(0, n + 1)] = slot[at(n, 1)];
+    slot[at(n + 1, n + 1)] = slot[at(1, 1)];
+}
+
+/// A local probe's slot prefiltered from `radiance` (world space, along a
+/// unit direction): level 0 the radiance along each texel's direction,
+/// levels 1.. split-sum GGX lobes (N = V = R) at roughness k / 3, `samples`
+/// Hammersley draws each weighted by N.L as [`prefilter`] does. The draws
+/// read a box-filtered pyramid of the source, each at the lod of its share
+/// of the lobe, so a small bright light does not alias into a few of them.
+/// Deterministic: the same source gives the same bits.
+pub fn prefilter_octahedral_probe(radiance: &(dyn Fn([f32; 3]) -> [f32; 3] + Sync), samples: u32) -> OctProbe {
+    let mut data = vec![[0.0, 0.0, 0.0, 1.0]; LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H];
+    // 256 wide covers the finest rough level (32 texels across the
+    // octahedron) with room for its pyramid.
+    let pyr = Pyramid::new(&EnvMap::from_fn(256, radiance), 256);
+    let w0 = pyr.levels[0].width as f32;
+    let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
+    for (k, (&n, &origin)) in LOCAL_PROBE_LEVEL_SIZES.iter().zip(&LOCAL_PROBE_LEVEL_ORIGINS).enumerate() {
+        let rough = k as f32 / (LOCAL_PROBE_LEVELS - 1) as f32;
+        let lobe = if k == 0 { Vec::new() } else { ggx_samples(rough, samples.max(1), texel_sa) };
+        // An octahedral texel covers 4π / n² on average: no draw reads finer.
+        let base_lod = (0.5 * (4.0 * PI / (n * n) as f32 / texel_sa).log2()).max(0.0);
+        for y in 0..n {
+            for x in 0..n {
+                let d = oct_decode([(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32]);
+                let c = if k == 0 {
+                    radiance(d)
+                } else {
+                    let t = any_perpendicular(d);
+                    let m = lobe_mean(&pyr, &lobe, [d, t, cross3(d, t)], base_lod);
+                    [m[0], m[1], m[2]]
+                };
+                data[(origin[1] + 1 + y) * LOCAL_PROBE_SLOT_W + origin[0] + 1 + x] = [c[0], c[1], c[2], 1.0];
+            }
+        }
+        fill_oct_border(&mut data, LOCAL_PROBE_SLOT_W, origin, n);
+    }
+    OctProbe { data }
+}
+
+/// A local probe as the lane reads it: captured at `pos`, its reflections
+/// box-projected onto `box_min..box_max`, weighted in over `blend_margin`
+/// inside the box's faces, its radiance scaled by `gain`. `flags` is the
+/// host's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalProbeRecord {
+    pub pos: [f32; 3],
+    pub blend_margin: f32,
+    pub box_min: [f32; 3],
+    pub flags: f32,
+    pub box_max: [f32; 3],
+    pub gain: f32,
+}
+
+/// Pack local probes into a lane texture from [`pack_ibl`], replacing any
+/// packed before: texel 10 = `(count, y0, LOCAL_PROBE_SLOT_W,
+/// LOCAL_PROBE_SLOT_H)`; per probe i, texels `16 + 3i ..` = `(pos,
+/// blend_margin)`, `(box_min, flags)`, `(box_max, gain)`; the slots appended
+/// from row `y0` (the height without probes), `width / LOCAL_PROBE_SLOT_W` to
+/// a band, probe i at `((i % per_band) * LOCAL_PROBE_SLOT_W, y0 + (i /
+/// per_band) * LOCAL_PROBE_SLOT_H)`. The texture never gets wider, so one
+/// narrower than a slot packs none. Returns how many were packed (at most
+/// [`MAX_LOCAL_PROBES`]).
+pub fn pack_local_probes(ibl: &mut IblTexture, probes: &[(LocalProbeRecord, &OctProbe)]) -> usize {
+    let width = ibl.width;
+    if width < LOCAL_PROBE_SLOT_W {
+        return 0;
+    }
+    let meta = LOCAL_PROBE_META_TEXEL * 4;
+    let [count, y0] = [ibl.data[meta], ibl.data[meta + 1]];
+    if count > 0.0 && y0 >= 1.0 && (y0 as usize) < ibl.height {
+        ibl.height = y0 as usize;
+        ibl.data.truncate(ibl.height * width * 4);
+    }
+    ibl.data[meta..(LOCAL_PROBE_RECORD_TEXEL + 3 * MAX_LOCAL_PROBES) * 4].fill(0.0);
+    let count = probes.len().min(MAX_LOCAL_PROBES);
+    if count == 0 {
+        return 0;
+    }
+    let y0 = ibl.height;
+    let per_band = width / LOCAL_PROBE_SLOT_W;
+    ibl.height = y0 + count.div_ceil(per_band) * LOCAL_PROBE_SLOT_H;
+    ibl.data.resize(ibl.height * width * 4, 0.0);
+    ibl.data[meta..meta + 4].copy_from_slice(&[count as f32, y0 as f32, LOCAL_PROBE_SLOT_W as f32, LOCAL_PROBE_SLOT_H as f32]);
+    let finite_or_zero = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    for (i, (record, probe)) in probes[..count].iter().enumerate() {
+        assert_eq!(probe.data.len(), LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H, "a local probe's slot is LOCAL_PROBE_SLOT_W x LOCAL_PROBE_SLOT_H");
+        let r = (LOCAL_PROBE_RECORD_TEXEL + 3 * i) * 4;
+        let [p, lo, hi] = [record.pos, record.box_min, record.box_max];
+        ibl.data[r..r + 12].copy_from_slice(&[
+            p[0], p[1], p[2], finite_or_zero(record.blend_margin),
+            lo[0], lo[1], lo[2], record.flags,
+            hi[0], hi[1], hi[2], finite_or_zero(record.gain),
+        ]);
+        let (sx, sy) = ((i % per_band) * LOCAL_PROBE_SLOT_W, y0 + (i / per_band) * LOCAL_PROBE_SLOT_H);
+        for (y, row) in probe.data.chunks(LOCAL_PROBE_SLOT_W).enumerate() {
+            let o = ((sy + y) * width + sx) * 4;
+            for (dst, c) in ibl.data[o..o + LOCAL_PROBE_SLOT_W * 4].chunks_mut(4).zip(row) {
+                dst.copy_from_slice(c);
+            }
+        }
+    }
+    count
+}
+
+/// Lagarde's box projection: the direction from the probe at `probe_pos` to
+/// where the ray from `wp` along `r` leaves the box (at least 0.01 along
+/// it), so a probe's reflection lines up with the room it was captured in.
+pub fn box_project(wp: [f32; 3], r: [f32; 3], box_min: [f32; 3], box_max: [f32; 3], probe_pos: [f32; 3]) -> [f32; 3] {
+    let mut t = f32::MAX;
+    for a in 0..3 {
+        let inv = 1.0 / (r[a] + if r[a] >= 0.0 { 1e-5 } else { -1e-5 });
+        t = t.min(((box_min[a] - wp[a]) * inv).max((box_max[a] - wp[a]) * inv));
+    }
+    let t = t.max(0.01);
+    normalize_or_up([0, 1, 2].map(|a| wp[a] + r[a] * t - probe_pos[a]))
+}
+
+/// A local probe's weight at `wp`: 1 deeper than `blend_margin` inside its
+/// box, smoothly 0 at the box's faces and outside.
+pub fn local_probe_weight(wp: [f32; 3], box_min: [f32; 3], box_max: [f32; 3], blend_margin: f32) -> f32 {
+    let mut inner = f32::MAX;
+    for a in 0..3 {
+        inner = inner.min((wp[a] - box_min[a]).min(box_max[a] - wp[a]));
+    }
+    smoothstep(0.0, blend_margin.max(0.001), inner)
+}
+
+/// One level of an octahedral tile, bilinear by hand inside its wrap border:
+/// `tile` the bordered tile's top-left in `fetch`'s texels, `n` its interior edge.
+fn oct_level_bilinear(fetch: &dyn Fn(usize, usize) -> [f32; 4], tile: [usize; 2], n: usize, uv: [f32; 2]) -> [f32; 3] {
+    let px = (tile[0] + 1) as f32 + uv[0] * n as f32 - 0.5;
+    let py = (tile[1] + 1) as f32 + uv[1] * n as f32 - 0.5;
+    let (x0, y0) = (px.floor(), py.floor());
+    let (fx, fy) = (px - x0, py - y0);
+    let (x0, y0) = (x0.max(0.0) as usize, y0.max(0.0) as usize);
+    let (a, b, c, d) = (fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1), fetch(x0 + 1, y0 + 1));
+    [0, 1, 2].map(|i| {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        top + (bottom - top) * fy
+    })
+}
+
+/// Probe `index`'s prefiltered radiance along world `dir` at `rough`, read
+/// from a packed lane texture as the lane's `mat_local_probe_sample` reads
+/// it: the two nearest levels, each bilinear inside its wrap border, mixed
+/// by roughness. No rotation: probes are captured in world space. Black for
+/// a probe the texture does not hold.
+pub fn sample_local_probe(ibl: &IblTexture, index: usize, dir: [f32; 3], rough: f32) -> [f32; 3] {
+    let meta = ibl.texel(LOCAL_PROBE_META_TEXEL, 0);
+    let (slot_w, slot_h) = (meta[2] as usize, meta[3] as usize);
+    if index as f32 >= meta[0] || slot_w == 0 || ibl.width < slot_w {
+        return [0.0; 3];
+    }
+    let per_band = ibl.width / slot_w;
+    let slot = [(index % per_band) * slot_w, meta[1] as usize + (index / per_band) * slot_h];
+    let uv = oct_encode(dir);
+    let lf = rough.clamp(0.0, 1.0) * (LOCAL_PROBE_LEVELS - 1) as f32;
+    let k0 = lf.floor();
+    let k1 = (k0 + 1.0).min((LOCAL_PROBE_LEVELS - 1) as f32);
+    let fetch = |x: usize, y: usize| ibl.texel(x, y);
+    let level = |k: f32| {
+        let k = k as usize;
+        let origin = LOCAL_PROBE_LEVEL_ORIGINS[k];
+        oct_level_bilinear(&fetch, [slot[0] + origin[0], slot[1] + origin[1]], LOCAL_PROBE_LEVEL_SIZES[k], uv)
+    };
+    let (a, b) = (level(k0), level(k1));
+    [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * (lf - k0))
+}
+
+/// The local probes' share of the reflection at `wp` along `r`, exactly as
+/// the lane's `mat_local_probe_lookup` takes it from a packed lane texture:
+/// `active` names up to four probes (-1 none); each holding `wp` adds its
+/// box-projected sample x its weight x gain. Returns `(rgb, w)`: summed
+/// weights above 1 are normalized to 1; below, the caller fills `1 - w`
+/// from the global map. Zero without local probes.
+pub fn local_probe_lookup(ibl: &IblTexture, wp: [f32; 3], r: [f32; 3], rough: f32, active: [f32; 4]) -> [f32; 4] {
+    let meta = ibl.texel(LOCAL_PROBE_META_TEXEL, 0);
+    if meta[0] < 0.5 || ibl.width < LOCAL_PROBE_SLOT_W {
+        return [0.0; 4];
+    }
+    let mut sum = [0.0f32; 3];
+    let mut sum_w = 0.0f32;
+    for pick in active {
+        if !(pick > -0.5 && pick < meta[0] - 0.5) {
+            continue;
+        }
+        let index = (pick + 0.5).floor() as usize;
+        let t = LOCAL_PROBE_RECORD_TEXEL + 3 * index;
+        let (at, lo, hi) = (ibl.texel(t, 0), ibl.texel(t + 1, 0), ibl.texel(t + 2, 0));
+        let (pos, box_min, box_max) = ([at[0], at[1], at[2]], [lo[0], lo[1], lo[2]], [hi[0], hi[1], hi[2]]);
+        let w = local_probe_weight(wp, box_min, box_max, at[3]);
+        if w > 0.001 {
+            let c = sample_local_probe(ibl, index, box_project(wp, r, box_min, box_max, pos), rough);
+            for k in 0..3 {
+                sum[k] += c[k] * (w * hi[3]);
+            }
+            sum_w += w;
+        }
+    }
+    if sum_w > 1.0 {
+        return [sum[0] / sum_w, sum[1] / sum_w, sum[2] / sum_w, 1.0];
+    }
+    [sum[0], sum[1], sum[2], sum_w]
 }
 
 #[cfg(test)]
@@ -1581,5 +1946,346 @@ mod tests {
                 assert!((0..3).all(|c| (got[c] - want[c]).abs() <= 1e-4 * want[c].abs().max(1.0)), "level {k} ({x}, {y}): {got:?} vs {want:?}");
             }
         }
+    }
+
+    fn close3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+        (0..3).all(|k| (a[k] - b[k]).abs() <= tol)
+    }
+
+    #[test]
+    fn oct_round_trips_every_direction() {
+        let s = 1.0 / 3f32.sqrt();
+        let mut dirs = vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        for i in 0..8 {
+            dirs.push([0, 1, 2].map(|k| if (i >> k) & 1 == 0 { s } else { -s }));
+        }
+        for i in 0..37 {
+            for j in 0..19 {
+                dirs.push(equirect_uv_to_dir([(i as f32 + 0.25) / 37.0, (j as f32 + 0.5) / 19.0]));
+            }
+        }
+        for d in dirs {
+            let uv = oct_encode(d);
+            assert!((0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]), "{d:?}: uv {uv:?}");
+            let back = oct_decode(uv);
+            assert!(close3(back, d, 2e-5), "{d:?} -> {uv:?} -> {back:?}");
+        }
+        let n = 64;
+        for y in 0..n {
+            for x in 0..n {
+                let uv = [(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32];
+                let back = oct_encode(oct_decode(uv));
+                assert!((back[0] - uv[0]).abs() < 1e-5 && (back[1] - uv[1]).abs() < 1e-5, "{uv:?} -> {back:?}");
+            }
+        }
+        // The GI probes' convention: +z at the centre, -z folded out to the corners.
+        assert_eq!(oct_encode([0.0, 0.0, 1.0]), [0.5, 0.5]);
+        assert_eq!(oct_encode([0.0, 0.0, -1.0]), [1.0, 1.0]);
+        assert_eq!(oct_encode([1.0, 0.0, 0.0]), [1.0, 0.5]);
+    }
+
+    /// Every border texel is the interior texel across the octahedral fold,
+    /// so a bilinear read at the interior's very edge averages the two sides
+    /// of one seam, which decode to the same directions.
+    #[test]
+    fn the_oct_border_wraps_across_the_fold() {
+        let (n, stride, origin) = (8usize, 20usize, [3usize, 2usize]);
+        let sentinel = [-7.0f32; 4];
+        let mut slot = vec![sentinel; stride * 14];
+        let interior = |x: usize, y: usize| [x as f32, y as f32, (x * 31 + y * 7) as f32, 1.0];
+        for y in 0..n {
+            for x in 0..n {
+                slot[(origin[1] + 1 + y) * stride + origin[0] + 1 + x] = interior(x, y);
+            }
+        }
+        fill_oct_border(&mut slot, stride, origin, n);
+        let last = n as i32 - 1;
+        let fold = |x: i32, y: i32| match (x < 0, x > last, y < 0, y > last) {
+            (true, _, true, _) => (last, last),
+            (_, true, true, _) => (0, last),
+            (true, _, _, true) => (last, 0),
+            (_, true, _, true) => (0, 0),
+            (true, ..) => (0, last - y),
+            (_, true, ..) => (last, last - y),
+            (_, _, true, _) => (last - x, 0),
+            _ => (last - x, last),
+        };
+        for y in -1..=n as i32 {
+            for x in -1..=n as i32 {
+                if (0..=last).contains(&x) && (0..=last).contains(&y) {
+                    continue;
+                }
+                let (fx, fy) = fold(x, y);
+                let got = slot[(origin[1] as i32 + 1 + y) as usize * stride + (origin[0] as i32 + 1 + x) as usize];
+                assert_eq!(got, interior(fx as usize, fy as usize), "border ({x}, {y})");
+            }
+        }
+        for (i, c) in slot.iter().enumerate() {
+            let (x, y) = (i % stride, i / stride);
+            if !(origin[0]..origin[0] + n + 2).contains(&x) || !(origin[1]..origin[1] + n + 2).contains(&y) {
+                assert_eq!(*c, sentinel, "({x}, {y}) lies outside the bordered tile");
+            }
+        }
+        let fetch = |x: usize, y: usize| slot[y * stride + x];
+        let read = |uv: [f32; 2]| oct_level_bilinear(&fetch, origin, n, uv);
+        let mean = |a: [f32; 4], b: [f32; 4]| [0, 1, 2].map(|c| (a[c] + b[c]) * 0.5);
+        for i in 0..n {
+            let (v, j) = ((i as f32 + 0.5) / n as f32, n - 1 - i);
+            for (uv, mirrored, a, b) in [
+                ([0.0, v], [0.0, 1.0 - v], interior(0, i), interior(0, j)),
+                ([1.0, v], [1.0, 1.0 - v], interior(n - 1, i), interior(n - 1, j)),
+                ([v, 0.0], [1.0 - v, 0.0], interior(i, 0), interior(j, 0)),
+                ([v, 1.0], [1.0 - v, 1.0], interior(i, n - 1), interior(j, n - 1)),
+            ] {
+                assert!(close3(read(uv), mean(a, b), 1e-5), "edge {uv:?}: {:?} vs {:?}", read(uv), mean(a, b));
+                assert!(close3(read(uv), read(mirrored), 1e-5), "edge {uv:?} and {mirrored:?} read alike");
+                assert!(close3(oct_decode(uv), oct_decode(mirrored), 1e-6), "edge {uv:?} and {mirrored:?} are one direction");
+            }
+        }
+        let corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(read);
+        let all = [0, 1, 2].map(|c| (interior(0, 0)[c] + interior(n - 1, 0)[c] + interior(0, n - 1)[c] + interior(n - 1, n - 1)[c]) * 0.25);
+        assert!(corners.iter().all(|c| close3(*c, all, 1e-5)), "the four corners are -z and read alike: {corners:?}");
+    }
+
+    fn face_texel_dir(face: usize, size: usize, x: usize, y: usize) -> [f32; 3] {
+        let (f, r, u) = CUBE_FACE_BASIS[face];
+        let (a, b) = (2.0 * (x as f32 + 0.5) / size as f32 - 1.0, 1.0 - 2.0 * (y as f32 + 0.5) / size as f32);
+        normalize_or_up([0, 1, 2].map(|k| f[k] + r[k] * a + u[k] * b))
+    }
+
+    fn capture(size: usize, source: impl Fn([f32; 3]) -> [f32; 3]) -> CubeCapture {
+        let faces = std::array::from_fn(|face| (0..size * size).map(|i| {
+            let c = source(face_texel_dir(face, size, i % size, i / size));
+            [c[0], c[1], c[2], 1.0]
+        }).collect());
+        CubeCapture { size, faces }
+    }
+
+    #[test]
+    fn cube_faces_follow_their_basis() {
+        for (face, (f, r, u)) in CUBE_FACE_BASIS.iter().enumerate() {
+            assert_eq!(cross3(*r, *u), f.map(|v| -v), "face {face}: right x up = -forward");
+            assert_eq!(f[face / 2], if face % 2 == 0 { 1.0 } else { -1.0 }, "face {face} looks along its axis");
+        }
+        let size = 8;
+        let cube = CubeCapture { size, faces: std::array::from_fn(|face| (0..size * size).map(|i| [face as f32, (i % size) as f32, (i / size) as f32, 1.0]).collect()) };
+        for face in 0..6 {
+            for y in 0..size {
+                for x in 0..size {
+                    let got = cube.sample(face_texel_dir(face, size, x, y));
+                    assert!(close3(got, [face as f32, x as f32, y as f32], 1e-3), "face {face} ({x}, {y}): {got:?}");
+                }
+            }
+        }
+        let source = |d: [f32; 3]| [0.5 + 0.5 * d[0], 0.5 + 0.5 * d[1], 0.5 + 0.5 * d[2]];
+        let cube = capture(64, source);
+        for i in 0..400 {
+            let d = equirect_uv_to_dir([((i * 37) % 400) as f32 / 400.0 + 0.001, ((i * 13) % 199) as f32 / 199.0 + 0.002]);
+            assert!(close3(cube.sample(d), source(d), 0.01), "{d:?}: {:?} vs {:?}", cube.sample(d), source(d));
+        }
+    }
+
+    fn level_texels(probe: &OctProbe, k: usize) -> Vec<[f32; 4]> {
+        let (n, o) = (LOCAL_PROBE_LEVEL_SIZES[k], LOCAL_PROBE_LEVEL_ORIGINS[k]);
+        (0..n * n).map(|i| probe.data[(o[1] + 1 + i / n) * LOCAL_PROBE_SLOT_W + o[0] + 1 + i % n]).collect()
+    }
+
+    #[test]
+    fn the_probe_prefilter_keeps_energy_and_smooths_with_roughness() {
+        let flat = prefilter_octahedral_probe(&|_| [0.25, 0.5, 2.0], 16);
+        for (k, (&n, o)) in LOCAL_PROBE_LEVEL_SIZES.iter().zip(LOCAL_PROBE_LEVEL_ORIGINS).enumerate() {
+            for y in 0..n + 2 {
+                for x in 0..n + 2 {
+                    let c = flat.data[(o[1] + y) * LOCAL_PROBE_SLOT_W + o[0] + x];
+                    assert!(close3([c[0], c[1], c[2]], [0.25, 0.5, 2.0], 2e-4) && c[3] == 1.0, "level {k} ({x}, {y}): {c:?}");
+                }
+            }
+        }
+        let sky = |d: [f32; 3]| if d[1] > 0.0 { [1.0; 3] } else { [0.0; 3] };
+        let t = std::time::Instant::now();
+        let probe = prefilter_octahedral_probe(&sky, 64);
+        eprintln!("local probe prefilter, 64 samples: {:?}", t.elapsed());
+        let stats = |k: usize| {
+            let texels = level_texels(&probe, k);
+            let mean = texels.iter().map(|c| c[0]).sum::<f32>() / texels.len() as f32;
+            (mean, texels.iter().map(|c| (c[0] - mean).powi(2)).sum::<f32>() / texels.len() as f32)
+        };
+        let (m0, v0) = stats(0);
+        assert!((m0 - 0.5).abs() < 1e-6 && (v0 - 0.25).abs() < 1e-6, "level 0 is the source: half sky, half ground ({m0}, {v0})");
+        let mut prev = v0;
+        for k in 1..LOCAL_PROBE_LEVELS {
+            let (m, v) = stats(k);
+            assert!((m - m0).abs() < 0.03, "level {k} keeps the mean: {m} vs {m0}");
+            assert!(v < prev, "level {k} is flatter than level {}: {v} vs {prev}", k - 1);
+            prev = v;
+        }
+        assert!(prev < v0 * 0.5, "the roughest level is much flatter: {prev} vs {v0}");
+        let fetch = |x: usize, y: usize| probe.data[y * LOCAL_PROBE_SLOT_W + x];
+        for k in 0..LOCAL_PROBE_LEVELS {
+            let read = |d| oct_level_bilinear(&fetch, LOCAL_PROBE_LEVEL_ORIGINS[k], LOCAL_PROBE_LEVEL_SIZES[k], oct_encode(d))[0];
+            assert!(read([0.0, 1.0, 0.0]) > 0.75 && read([0.0, -1.0, 0.0]) < 0.25, "level {k}: the sky is up");
+        }
+        assert_eq!(probe, prefilter_octahedral_probe(&sky, 64), "the same source gives the same bits");
+    }
+
+    /// A 256-wide lane texture whose atlas texels all differ, and probes whose
+    /// texels name their probe and slot position.
+    fn wide_lane_texture() -> IblTexture {
+        let atlas = EnvAtlas { width: 256, height: 8, levels: 2, key_levels: 0, level_height: 4, data: (0..256 * 8).map(|i| [i as f32, 1.0, 2.0, 1.0]).collect() };
+        pack_ibl(&atlas, &[[0.5; 3]; 9], 1.5, 30.0)
+    }
+
+    fn tagged_probe(id: usize) -> OctProbe {
+        OctProbe { data: (0..LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H).map(|i| [id as f32, (i % LOCAL_PROBE_SLOT_W) as f32, (i / LOCAL_PROBE_SLOT_W) as f32, 1.0]).collect() }
+    }
+
+    fn record(i: usize) -> LocalProbeRecord {
+        let f = i as f32;
+        LocalProbeRecord { pos: [f, f + 0.5, -f], blend_margin: 0.25, box_min: [f - 2.0, -1.0, -3.0], flags: 1.0, box_max: [f + 2.0, 3.0, 3.0], gain: 1.0 + f }
+    }
+
+    #[test]
+    fn local_probes_pack_below_the_atlas() {
+        let before = wide_lane_texture();
+        let probes: Vec<OctProbe> = (0..30).map(tagged_probe).collect();
+        let list = |n: usize| (0..n).map(|i| (record(i), &probes[i])).collect::<Vec<_>>();
+        let mut t = before.clone();
+        assert_eq!(pack_local_probes(&mut t, &list(3)), 3);
+        let y0 = before.height;
+        assert_eq!((t.width, t.height), (256, y0 + 2 * LOCAL_PROBE_SLOT_H), "two to a band");
+        assert_eq!(t.texel(LOCAL_PROBE_META_TEXEL, 0), [3.0, y0 as f32, 128.0, 68.0]);
+        for i in 0..3 {
+            let (r, at) = (record(i), LOCAL_PROBE_RECORD_TEXEL + 3 * i);
+            assert_eq!(t.texel(at, 0), [r.pos[0], r.pos[1], r.pos[2], r.blend_margin]);
+            assert_eq!(t.texel(at + 1, 0), [r.box_min[0], r.box_min[1], r.box_min[2], r.flags]);
+            assert_eq!(t.texel(at + 2, 0), [r.box_max[0], r.box_max[1], r.box_max[2], r.gain]);
+        }
+        for (i, (sx, sy)) in [(0, y0), (128, y0), (0, y0 + 68)].into_iter().enumerate() {
+            for (y, x) in [(0, 0), (5, 77), (67, 127), (33, 66)] {
+                assert_eq!(t.texel(sx + x, sy + y), [i as f32, x as f32, y as f32, 1.0], "probe {i} texel ({x}, {y})");
+            }
+        }
+        assert_eq!(t.texel(128, y0 + 68), [0.0; 4], "the band's free slot stays empty");
+        // Meta texels 0..9, the rest of the meta row past the records, and the atlas rows are untouched.
+        let row = t.width * 4;
+        assert_eq!(&t.data[..LOCAL_PROBE_META_TEXEL * 4], &before.data[..LOCAL_PROBE_META_TEXEL * 4]);
+        assert_eq!(&t.data[(LOCAL_PROBE_RECORD_TEXEL + 3 * 3) * 4..y0 * row], &before.data[(LOCAL_PROBE_RECORD_TEXEL + 3 * 3) * 4..]);
+        // Repacking replaces the probes; packing none restores the texture.
+        assert_eq!(pack_local_probes(&mut t, &list(1)), 1);
+        assert_eq!(t.height, y0 + 68);
+        assert_eq!(t.texel(LOCAL_PROBE_RECORD_TEXEL + 3, 0), [0.0; 4], "the dropped probes' records are cleared");
+        assert_eq!(pack_local_probes(&mut t, &[]), 0);
+        assert_eq!(t, before);
+        // More than the texture holds packs the first MAX_LOCAL_PROBES.
+        assert_eq!(pack_local_probes(&mut t, &list(30)), MAX_LOCAL_PROBES);
+        assert_eq!(t.height, y0 + MAX_LOCAL_PROBES / 2 * 68);
+        assert_eq!(t.texel(LOCAL_PROBE_META_TEXEL, 0)[0], MAX_LOCAL_PROBES as f32);
+        assert_eq!(t.texel(128, y0 + 11 * 68 + 9), [23.0, 0.0, 9.0, 1.0]);
+        // A texture narrower than a slot packs none and stays as it was.
+        let atlas = EnvAtlas { width: 64, height: 32, levels: 1, key_levels: 0, level_height: 32, data: vec![[1.0; 4]; 64 * 32] };
+        let narrow = pack_ibl(&atlas, &[[0.5; 3]; 9], 1.0, 0.0);
+        let mut t = narrow.clone();
+        assert_eq!(pack_local_probes(&mut t, &list(2)), 0);
+        assert_eq!(t, narrow);
+        // A non-finite gain or margin packs as zero.
+        let mut t = before.clone();
+        let bad = LocalProbeRecord { gain: f32::NAN, blend_margin: f32::INFINITY, ..record(0) };
+        pack_local_probes(&mut t, &[(bad, &probes[0])]);
+        assert_eq!((t.texel(LOCAL_PROBE_RECORD_TEXEL, 0)[3], t.texel(LOCAL_PROBE_RECORD_TEXEL + 2, 0)[3]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_sampler_reads_each_probe_from_its_slot() {
+        let probes: Vec<OctProbe> = (0..3).map(tagged_probe).collect();
+        let mut t = wide_lane_texture();
+        pack_local_probes(&mut t, &(0..3).map(|i| (record(i), &probes[i])).collect::<Vec<_>>());
+        for i in 0..3 {
+            for k in 0..LOCAL_PROBE_LEVELS {
+                let (n, o) = (LOCAL_PROBE_LEVEL_SIZES[k], LOCAL_PROBE_LEVEL_ORIGINS[k]);
+                for (x, y) in [(0, 0), (n - 1, 0), (n / 2, n / 3), (n - 1, n - 1)] {
+                    let dir = oct_decode([(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32]);
+                    let got = sample_local_probe(&t, i, dir, k as f32 / 3.0);
+                    let want = [i as f32, (o[0] + 1 + x) as f32, (o[1] + 1 + y) as f32];
+                    assert!(close3(got, want, 2e-3), "probe {i} level {k} ({x}, {y}): {got:?} vs {want:?}");
+                }
+            }
+        }
+        assert_eq!(sample_local_probe(&t, 3, [0.0, 1.0, 0.0], 0.0), [0.0; 3], "no probe 3");
+    }
+
+    #[test]
+    fn box_projection_follows_the_room() {
+        let (lo, hi, centre) = ([-2.0, 0.0, -3.0], [2.0, 3.0, 3.0], [0.0, 1.5, 0.0]);
+        for r in [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], normalize_or_up([1.0, -1.0, 2.0]), normalize_or_up([-0.3, 0.8, -0.5])] {
+            let d = box_project(centre, r, lo, hi, centre);
+            assert!(close3(d, r, 1e-5), "from the probe the reflection is unchanged: {r:?} -> {d:?}");
+        }
+        let wp = [1.0, 1.0, 0.5];
+        let r = normalize_or_up([1.0, 0.5, 0.0]);
+        let t = (hi[0] - wp[0]) / r[0];
+        let hit = [0, 1, 2].map(|k| wp[k] + r[k] * t);
+        assert!((hit[0] - 2.0).abs() < 1e-6 && hit[1] < hi[1], "the ray leaves through the +x wall");
+        let want = normalize_or_up([0, 1, 2].map(|k| hit[k] - centre[k]));
+        let got = box_project(wp, r, lo, hi, centre);
+        assert!(close3(got, want, 1e-4), "the probe looks at the wall hit: {got:?} vs {want:?}");
+        for r in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]] {
+            let got = box_project(wp, r, lo, hi, centre);
+            assert!(got.iter().all(|v| v.is_finite()), "axis-parallel {r:?}: {got:?}");
+            let t = (0..3).filter(|&k| r[k] != 0.0).map(|k| ((if r[k] > 0.0 { hi[k] } else { lo[k] }) - wp[k]) / r[k]).fold(f32::MAX, f32::min);
+            let want = normalize_or_up([0, 1, 2].map(|k| wp[k] + r[k] * t - centre[k]));
+            assert!(close3(got, want, 1e-4), "axis-parallel {r:?}: {got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn probe_weights_blend_in_from_the_walls() {
+        let (lo, hi, margin) = ([-1.0; 3], [1.0; 3], 0.25);
+        let w = |p| local_probe_weight(p, lo, hi, margin);
+        assert_eq!(w([0.0; 3]), 1.0, "deep inside");
+        assert_eq!(w([1.0, 0.0, 0.0]), 0.0, "at a wall");
+        assert_eq!(w([1.5, 0.0, 0.0]), 0.0, "outside");
+        assert_eq!(w([0.0, -1.2, 0.0]), 0.0, "outside");
+        assert_eq!(w([0.0, 0.0, 0.875]), 0.5, "half way through the margin");
+        let mut prev = 0.0;
+        for i in 0..=40 {
+            let now = w([1.0 - i as f32 * 0.01, 0.0, 0.0]);
+            assert!(now >= prev && now - prev < 0.07, "step {i}: {prev} -> {now}");
+            prev = now;
+        }
+        assert_eq!(prev, 1.0);
+        assert_eq!(local_probe_weight([0.5; 3], lo, hi, 0.0), 1.0, "no margin is a hard edge, not a division by zero");
+    }
+
+    /// `local_probe_lookup` (the shader's mirror) over two constant probes:
+    /// overlapping weights normalize, a partial weight leaves the rest to the
+    /// map, and no probes or no active ones give nothing.
+    #[test]
+    fn the_lookup_blends_local_probes_over_the_map() {
+        let solid = |c: [f32; 3]| OctProbe { data: vec![[c[0], c[1], c[2], 1.0]; LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H] };
+        let (red, green) = (solid([1.0, 0.0, 0.0]), solid([0.0, 1.0, 0.0]));
+        let a = LocalProbeRecord { pos: [0.0; 3], blend_margin: 0.5, box_min: [-2.0; 3], flags: 0.0, box_max: [2.0; 3], gain: 2.0 };
+        let b = LocalProbeRecord { pos: [2.0, 0.0, 0.0], blend_margin: 0.5, box_min: [0.0, -2.0, -2.0], flags: 0.0, box_max: [4.0, 2.0, 2.0], gain: 1.0 };
+        let map_only = wide_lane_texture();
+        let mut t = map_only.clone();
+        assert_eq!(pack_local_probes(&mut t, &[(a, &red), (b, &green)]), 2);
+        let r = normalize_or_up([0.3, 0.4, -0.5]);
+        let both = [0.0, 1.0, -1.0, -1.0];
+        let got = local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, both);
+        assert!(close3([got[0], got[1], got[2]], [1.0, 0.5, 0.0], 1e-5) && got[3] == 1.0, "two full weights normalize: {got:?}");
+        let got = local_probe_lookup(&t, [-1.0, 0.0, 0.0], r, 0.9, both);
+        assert!(close3([got[0], got[1], got[2]], [2.0, 0.0, 0.0], 1e-5) && got[3] == 1.0, "one probe at full weight, with its gain: {got:?}");
+        // At 0.4329 of the margin in from a wall, smoothstep gives 0.4.
+        let wp = [-2.0 + 0.4329 * 0.5, 0.0, 0.0];
+        let w = local_probe_weight(wp, a.box_min, a.box_max, a.blend_margin);
+        assert!((w - 0.4).abs() < 1e-3, "{w}");
+        let got = local_probe_lookup(&t, wp, r, 0.2, both);
+        assert!(close3([got[0], got[1], got[2]], [2.0 * w, 0.0, 0.0], 1e-5) && got[3] == w, "partial weight: {got:?}");
+        assert!((1.0 - got[3] - 0.6).abs() < 1e-3, "0.6 is left to the global map");
+        assert_eq!(local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, [-1.0; 4]), [0.0; 4], "no active probes");
+        assert_eq!(local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, [2.0, 7.0, -1.0, -1.0]), [0.0; 4], "indices past the count are skipped");
+        let got = local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, [-1.0, 5.0, 1.0, -1.0]);
+        assert!(close3([got[0], got[1], got[2]], [0.0, 1.0, 0.0], 1e-5) && got[3] == 1.0, "any slot of active names a probe: {got:?}");
+        assert_eq!(local_probe_lookup(&map_only, [1.0, 0.0, 0.0], r, 0.4, both), [0.0; 4], "a texture without local probes");
+        assert_eq!(local_probe_lookup(&t, [9.0, 0.0, 0.0], r, 0.4, both), [0.0; 4], "outside every box");
     }
 }

@@ -1,9 +1,11 @@
+#![forbid(unsafe_code)]
+
 use crate::build_detail::{CompilePhase, CompileTimer};
 use crate::{mesh, AnimationPath, Document, Error, Head, Result, Texture};
 use makepad_gltf::{
-    augment_glb_skin, replace_glb_node_animations, write_glb_mesh_textured_parts,
+    augment_glb_skin_packed, replace_glb_node_animations, write_glb_mesh_textured_parts,
     write_glb_mesh_textured_parts_linear, GlbAnimPath, GlbNodeAnimChannel, GlbNodeAnimClip,
-    GlbPrimitiveSkin, GlbSkinJoint, GlbTexturedPart,
+    GlbPackedSkin, GlbSkinJoint, GlbTexturedPart,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -211,7 +213,7 @@ struct Part {
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
     faces: Vec<mesh::FaceId>,
-    weights: Vec<f64>,
+    skin: Option<GlbPackedSkin>,
     colors: Vec<[f32; 4]>,
     tangents: Vec<[f32; 4]>,
 }
@@ -268,8 +270,7 @@ impl Document {
         if let Some(skeleton) = self.skeleton() {
             skeleton.validate(self.limits(), &mut ctx)?;
         }
-        // Admission includes dense weights required by the existing augmenter,
-        // compact skin buffers, writer copies and source material resources.
+        // A triangle contributes at most three distinct render vertices.
         let predicted_triangles = self.objects().try_fold(0usize, |n, (_, m)| {
             n.checked_add(
                 m.faces()
@@ -340,8 +341,18 @@ impl Document {
         let assembly = binary.saturating_mul(2).saturating_add(packed);
         let rewrite = if rich_surface || !self.scene().is_empty() || !self.rig().is_empty() { binary.saturating_mul(4) } else { 0 };
         let baked_peak = baked_bytes.saturating_add(assembly.max(rewrite));
+        let skin_bytes = self.skeleton().map_or(0, |skeleton| {
+            // Allow growth of both the packed accessors and the rewrite BIN,
+            // plus the assembled GLB and its validation copy. Inverse binds
+            // and joint node metadata scale once with the skeleton.
+            let rows = predicted_triangles.saturating_mul(3 * GlbPackedSkin::MAX_VERTEX_BYTES);
+            let binds = joint_count.saturating_mul(std::mem::size_of::<[f32; 16]>());
+            rows.saturating_add(binds).saturating_mul(6)
+                .saturating_add(skeleton.memory_bytes().saturating_mul(8))
+        });
         let working = predicted_triangles
-            .saturating_mul(512usize.saturating_add(joint_count.saturating_mul(32)))
+            .saturating_mul(512)
+            .saturating_add(skin_bytes)
             .saturating_add(baked_peak)
             .saturating_add(texture_bytes.saturating_mul(4))
             .saturating_add(surface_bytes.saturating_mul(4));
@@ -349,26 +360,23 @@ impl Document {
             return Err(Error::WorkingBytes { what: "skin/export working bytes", needed: working, limit: self.limits().mesh.max_bytes });
         }
         ctx.checkpoint(1)?;
+        let empty_skin = self.skeleton().map(|_| GlbPackedSkin::new(joint_count))
+            .transpose().map_err(|_| Error::Invalid("invalid GLB joint count"))?;
         let mut parts: BTreeMap<(String, u32), Arc<Part>> = BTreeMap::new();
         let mut weld: std::collections::HashMap<(String, u32), std::collections::HashMap<(mesh::VertexId, [u32; 3], [u32; 2]), u32>> = std::collections::HashMap::new();
-        // Shape keys carry per-triangle normal deltas, so a document with
-        // morphs keeps one render vertex per triangle corner.
-        let weld_corners = self.rig().morphs.is_empty();
         let mut triangles = 0usize;
         if let Some(cache) = cache.as_deref_mut() {
-            cache.objects.retain(|name, _| joint_count == 0 && weld_corners && self.state.objects.contains_key(name));
+            cache.objects.retain(|name, _| joint_count == 0 && self.state.objects.contains_key(name));
             if !rich_surface { cache.textures.clear(); }
         }
         for (name, mesh) in self.objects() {
             ctx.checkpoint(1)?;
-            // augment_glb_skin packs JOINTS_0/WEIGHTS_0 as four lanes, keeping
-            // the strongest influences and renormalizing them. Editable weights stay intact.
+            // Only the exported skin is reduced. Editable weights stay intact.
             if joint_count > 0 && mesh.vertices().iter().any(|v| v.weights.len() > 4) {
                 eprintln!("model mesh {name}: exported four strongest joint influences per vertex, renormalized");
             }
-            // Skinned export remaps UVs and weights, and morphs keep distinct
-            // corners. Cache only the static, welded representation.
-            let reusable = cache.is_some() && joint_count == 0 && weld_corners;
+            // Skin export consumes the packed joint weights.
+            let reusable = cache.is_some() && joint_count == 0;
             let colors = if reusable {
                 self.surface().vertex_colors.range((name.to_owned(), mesh::VertexId(0))..)
                     .take_while(|((object, _), _)| object == name)
@@ -405,7 +413,8 @@ impl Document {
             }
             for tri in &triangulated.triangles {
                 ctx.checkpoint(1)?;
-                let part = Arc::make_mut(parts.entry((name.to_owned(), tri.material)).or_default());
+                let part = Arc::make_mut(parts.entry((name.to_owned(), tri.material))
+                    .or_insert_with(|| Arc::new(Part { skin: empty_skin.clone(), ..Part::default() })));
                 let welded = weld.entry((name.to_owned(), tri.material)).or_default();
                 part.faces.push(tri.source_face);
                 for index in tri.indices {
@@ -413,7 +422,7 @@ impl Document {
                     // Corners sharing source vertex, normal and UV share one
                     // render vertex (weights and colour follow the source).
                     let key = (v.source_vertex, v.normal.map(|x| (x as f32).to_bits()), v.uv.map(|x| (x as f32).to_bits()));
-                    if let Some(&existing) = welded.get(&key).filter(|_| weld_corners) {
+                    if let Some(&existing) = welded.get(&key) {
                         part.indices.push(existing);
                         continue;
                     }
@@ -446,22 +455,14 @@ impl Document {
                             f32_value(color[3])?,
                         ]);
                     }
-                    if joint_count > 0 {
+                    if let Some(skin) = &mut part.skin {
                         if v.weights.is_empty() {
                             return Err(Error::Invalid(
                                 "skinned compile requires weights on every rendered vertex",
                             ));
                         }
-                        let start = part.weights.len();
-                        part.weights.resize(start + joint_count, 0.);
-                        for weight in &v.weights {
-                            if weight.joint as usize >= joint_count || weight.weight as f32 <= 0. {
-                                return Err(Error::Invalid(
-                                    "skin weight cannot be represented without loss",
-                                ));
-                            }
-                            part.weights[start + weight.joint as usize] = weight.weight;
-                        }
+                        skin.push_sparse(v.weights.iter().map(|w| (w.joint, w.weight)))
+                            .map_err(|_| Error::Invalid("skin weight cannot be represented without loss"))?;
                     }
                 }
             }
@@ -480,6 +481,7 @@ impl Document {
                 });
             }
         }
+        drop(weld);
         let needed = triangles.saturating_mul(384).saturating_add(baked_peak);
         if needed > self.limits().mesh.max_bytes {
             return Err(Error::WorkingBytes { what: "compile working bytes", needed, limit: self.limits().mesh.max_bytes });
@@ -542,7 +544,13 @@ impl Document {
         let mut vertices = 0;
         let mut primitives = Vec::new();
         let mut views = Vec::new();
+        // Keep the render index map only through shape-key augmentation.
+        // PrimitiveSource remains a corner stream for selection and review.
+        let mut morph_indices = Vec::new();
         for ((object, id), part) in &parts {
+            if !self.rig().morphs.is_empty() {
+                morph_indices.push((part.positions.len(), part.indices.clone()));
+            }
             ctx.checkpoint(1)?;
             let material = self
                 .materials()
@@ -604,6 +612,9 @@ impl Document {
                     bounds[1][d] = bounds[1][d].max(position[d]);
                 }
             }
+            if !self.rig().morphs.is_empty() {
+                morph_indices.push((run.positions.len(), Vec::new()));
+            }
             primitives.push(PrimitiveSource { object: object.into(), material: id, faces: Vec::new(),
                 source_vertices: Vec::new(), positions: Vec::new(), normals: Vec::new() });
             views.push(GlbTexturedPart {
@@ -637,6 +648,7 @@ impl Document {
                 .iter()
                 .position(|n| n.mesh.is_some())
                 .ok_or(Error::Invalid("compiled GLB mesh node"))?;
+            drop(parsed);
             let heads = skeleton.global_translations()?;
             let joints = skeleton
                 .joints
@@ -655,17 +667,14 @@ impl Document {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let skins = parts
-                .into_iter()
-                .enumerate()
-                .map(|(primitive, (_, part))| GlbPrimitiveSkin {
-                    node: target_node,
-                    primitive,
-                    weights: Arc::unwrap_or_clone(part).weights,
-                })
-                .collect::<Vec<_>>();
-            ctx.checkpoint((vertices as u64).saturating_mul(joint_count as u64))?;
-            glb = augment_glb_skin(&glb, &joints, &skins)
+                .into_values()
+                .map(|part| Arc::unwrap_or_clone(part).skin.ok_or(Error::Invalid("missing primitive skin")))
+                .collect::<Result<Vec<_>>>()?;
+            ctx.checkpoint((vertices as u64).saturating_mul(4))?;
+            glb = augment_glb_skin_packed(&glb, &joints, target_node, &skins)
                 .map_err(|_| Error::Invalid("GLB skin augmentation"))?;
+            drop(skins);
+            drop(joints);
             ctx.checkpoint(1)?;
             if !self.clips().is_empty() {
                 let mut clips = Vec::with_capacity(self.clips().len());
@@ -711,6 +720,7 @@ impl Document {
             }
         }
         glb = crate::authoring_export::finish(self, glb, &primitives, delivery, &mut ctx)?;
+        glb = crate::morph_export::finish(self, glb, &primitives, &morph_indices, &mut ctx)?;
         ctx.checkpoint(glb.len() as u64)?;
         Ok(CompiledModel {
             warnings: delivery.map_or_else(Vec::new, |d| d.warnings.clone()),
@@ -750,8 +760,9 @@ fn export_surface(
     mut cache: Option<&mut CompileCache>,
 ) -> Result<Vec<u8>> {
     use crate::{SurfaceAlpha, SurfaceChannel, SurfaceMaterial};
-    use makepad_gltf::{augment_glb_pbr, GlbPbrMaterial, GlbPbrPrimitive, GlbPbrTexture};
+    use makepad_gltf::{augment_glb_pbr_with_optics, GlbPbrMaterial, GlbPbrPrimitive, GlbPbrTexture};
     let mut materials = Vec::new();
+    let mut optics = Vec::new();
     let mut ids = BTreeMap::new();
     let mut assignments = Vec::new();
     let mut derived_bytes = 0usize;
@@ -868,6 +879,7 @@ fn export_surface(
             };
             let index = materials.len();
             materials.push(out);
+            optics.push(source.optics);
             ids.insert(*id, index);
             index
         };
@@ -880,7 +892,7 @@ fn export_surface(
         });
     }
     ctx.checkpoint((derived_bytes + glb.len()) as u64)?;
-    let output = augment_glb_pbr(glb, &materials, &assignments)
+    let output = augment_glb_pbr_with_optics(glb, &materials, &optics, &assignments)
         .map_err(|_| Error::Invalid("GLB PBR augmentation"))?;
     ctx.checkpoint(output.len() as u64)?;
     Ok(output)

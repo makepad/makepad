@@ -114,11 +114,11 @@ pub struct CharacterSpec {
     pub warnings: Vec<String>,
 }
 
-fn srgb_to_linear(c: f64) -> f64 { let c = c.clamp(0., 1.); if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).ppowf(2.4) } }
+pub fn srgb_to_linear(c: f64) -> f64 { let c = c.clamp(0., 1.); if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).ppowf(2.4) } }
 /// "#rrggbb" (sRGB) or a linear [r,g,b(,a)] array.
 pub fn hex_color(s: &str) -> Option<[f64; 3]> {
     let h = s.trim().trim_start_matches('#').trim_start_matches('x');
-    if h.len() < 6 || !h.is_char_boundary(6) { return None; }
+    if !h.get(..6).is_some_and(|p| p.is_ascii()) { return None; }
     let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|x| srgb_to_linear(x as f64 / 255.));
     Some([b(0)?, b(2)?, b(4)?])
 }
@@ -182,27 +182,32 @@ impl SpecTree for NoSpec {
     fn boolean(&self) -> Option<bool> { None }
 }
 
+pub(crate) fn preset_layers<T: SpecTree>(kind: &str, v: &T, presets: &dyn Fn(&str) -> Option<T>) -> std::result::Result<Vec<T>, String> {
+    let mut layers = Vec::new();
+    let mut next = match v.text() {
+        Some(name) => Some(name),
+        None => { layers.push(v.clone()); v.get("preset").and_then(|p| p.text()) }
+    };
+    if v.text().is_none() && v.keys().is_none() {
+        return Err(format!("a {kind} spec is a preset name or a spec object"));
+    }
+    // Presets may build on presets; reject cycles, not long valid chains.
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(name) = next.take() {
+        if !visited.insert(name.clone()) { return Err(format!("{kind} preset '{name}': preset cycle")); }
+        let preset = presets(&name).ok_or_else(|| format!("unknown {kind} preset '{name}'"))?;
+        next = preset.get("preset").and_then(|p| p.text()).filter(|p| *p != name);
+        layers.push(preset);
+    }
+    Ok(layers)
+}
+
 impl CharacterSpec {
     /// A spec from a preset name or a spec object (`preset` loads one through `presets`, the
     /// object's own keys override it field by field). Unknown keys and values are warnings;
     /// ranges clamp.
     pub fn read<T: SpecTree>(v: &T, presets: &dyn Fn(&str) -> Option<T>) -> std::result::Result<CharacterSpec, String> {
-        let mut layers = Vec::new();
-        let mut next = match v.text() {
-            Some(name) => Some(name),
-            None => { layers.push(v.clone()); v.get("preset").and_then(|p| p.text()) }
-        };
-        if v.text().is_none() && v.keys().is_none() {
-            return Err("a character spec is a preset name or a spec object".into());
-        }
-        // Presets may build on presets; reject cycles, not long valid chains.
-        let mut visited = std::collections::BTreeSet::new();
-        while let Some(name) = next.take() {
-            if !visited.insert(name.clone()) { return Err(format!("character preset '{name}': preset cycle")); }
-            let preset = presets(&name).ok_or_else(|| format!("unknown character preset '{name}'"))?;
-            next = preset.get("preset").and_then(|p| p.text()).filter(|p| *p != name);
-            layers.push(preset);
-        }
+        let layers = preset_layers("character", v, presets)?;
         Self::read_merged(&Layers(layers))
     }
     /// Every field its default (a spec object with no keys).

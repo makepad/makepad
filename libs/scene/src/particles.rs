@@ -55,6 +55,22 @@ pub enum EmitterAnchor {
     Point(Vec3f),
 }
 
+impl EmitterAnchor {
+    /// Resolve bursts and moving emitters in the same body frame. An offset
+    /// on local +Z always trails a body facing down local -Z.
+    pub fn position(self, pose: impl FnOnce(u64) -> Option<(Vec3f, f32)>) -> Option<Vec3f> {
+        match self {
+            Self::Point(p) => Some(p),
+            Self::Entity(id) => pose(id).map(|(p, _)| p),
+            Self::EntityLocal(id, off) => pose(id).map(|(p, yaw)| {
+                let right = crate::heading_to_right(yaw);
+                let forward = crate::heading_to_forward(yaw);
+                p + right * off.x + vec3f(0.0, off.y, 0.0) - forward * off.z
+            }),
+        }
+    }
+}
+
 /// Tuning for one emitter or burst, as the script gave it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParticleSpec {

@@ -21,6 +21,16 @@ fn snapshot_in(mut instances: Vec<Instance>, region: Option<(Vec3f, Vec3f)>) -> 
 fn small_layout() -> VoxelLayout { VoxelLayout::new(GiConfig { grid: [4, 2, 4], cascades: 2, ..GiConfig::default() }) }
 
 #[test]
+fn float_targets_without_half_float_blending_skip_gi_allocation() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    assert!(cx.gpu_info().float_color_targets && !cx.gpu_info().float16_blend_targets);
+    let mut gi = FastGi::default();
+    gi.set_mode(GiMode::Fast);
+    assert!(!gi.ensure(&mut cx));
+    assert!(gi.stats.rejected_scene && gi.gpu.is_none() && !gi.wants_frames());
+}
+
+#[test]
 fn gi_albedo_uses_the_same_mip_for_rgba_astc_and_bc7() {
     use crate::material_surface::{PixelSemantic, PreparedTexture};
     use makepad_draw::makepad_platform::CompressedTextureFormat::{Astc4x4, Bc7};
@@ -617,6 +627,7 @@ pub(super) fn register_gi_producers(vm: &mut ScriptVm, hardware: bool) {
     crate::local_shadows::sampling::script_mod(vm);
     if hardware { crate::local_shadows::hardware_sampling::script_mod(vm); }
     crate::clustered::script_mod(vm);
+    crate::cookies::script_mod(vm);
     crate::fast_gi::script_mod(vm);
 }
 
@@ -643,13 +654,13 @@ fn gi_shaders_compile_without_errors() {
                 assert_eq!(vm.value(shader, function), vm.value(screen, function), "{lane}: {function} must be the screen cache reader's");
             }
         }
-        let trace = DrawGiTrace::script_new_with_default(vm).quad.draw_vars;
-        let trace_id = trace.draw_shader_id.expect("GI trace registered");
+        let mut trace = DrawGiTrace::script_new_with_default(vm).quad.draw_vars;
+        let trace_id = trace.shader_id_in(vm).expect("GI trace registered");
         assert!(vm.cx().draw_shaders[trace_id.index].mapping.textures.iter().any(|t| t.id == live_id!(gi_skyline)),
             "the compiled trace exposes the skyline sampler");
         // Hits and radiance carry packed integers and distances (f32); the
         // gathered tiles and the field are filterable f16.
-        for (vars, format) in [
+        for (mut vars, format) in [
             (trace, "Rgba32F"),
             (DrawGiRelight::script_new_with_default(vm).quad.draw_vars, "Rgba32F"),
             (DrawGiGather::script_new_with_default(vm).quad.draw_vars, "Rgba16F"),
@@ -657,7 +668,7 @@ fn gi_shaders_compile_without_errors() {
             (DrawGiScreenFill::script_new_with_default(vm).quad.draw_vars, "Rgba32F"),
             (shaders::DrawGiProbeCounts::script_new_with_default(vm).quad.draw_vars, "Bgra8NoBlend"),
         ] {
-            let id = vars.draw_shader_id.expect("GI shader registered");
+            let id = vars.shader_id_in(vm).expect("GI shader registered");
             assert_eq!(format!("{:?}", vm.cx().draw_shaders[id.index].mapping.color_format), format);
             assert!(!vars.options.alpha_blend, "GI payloads must overwrite, not blend");
         }
@@ -667,16 +678,16 @@ fn gi_shaders_compile_without_errors() {
         let mut cache = ScatterCache::default();
         let batch_height = 32;
         let target_height = batch_target_height(batch_height);
-        let bytes = cache.prepare(&mut scatter, target_height);
+        let bytes = vm.with_cx_mut(|cx| cache.prepare(cx, &mut scatter, target_height));
         assert!(bytes > 0, "first encoding publishes scatter geometry");
         let retained = cache.instances.as_ref().unwrap().clone();
         assert_eq!(retained.byte_len(), bytes);
         assert_eq!(retained.count(), target_height * 3, "reserve three regions per row of target capacity");
         check_scatter_batch_destinations(vm.cx(), &scatter, &cache, batch_height);
-        assert_eq!(cache.prepare(&mut scatter, target_height), 0, "unchanged frame encodes zero static bytes");
+        assert_eq!(vm.with_cx_mut(|cx| cache.prepare(cx, &mut scatter, target_height)), 0, "unchanged frame encodes zero static bytes");
         assert_eq!(cache.instances.as_ref().unwrap().id(), retained.id(), "same resource avoids an upload");
         assert!(cache.instances.as_ref().unwrap().upload_since(retained.id()).is_empty(), "no unchanged instance bytes uploaded");
-        assert!(cache.prepare(&mut scatter, batch_target_height(target_height + 1)) > 0, "a taller target rebuilds the cache");
+        assert!(vm.with_cx_mut(|cx| cache.prepare(cx, &mut scatter, batch_target_height(target_height + 1))) > 0, "a taller target rebuilds the cache");
         for (name, result) in [
             ("trace", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawGiTrace)})),
             ("relight", script_eval!(vm, {mod.shader.test_compile_draw_errors(mod.draw.DrawGiRelight)})),
@@ -1116,7 +1127,7 @@ fn mover_shadow_faces_restart_nothing_and_refresh_once_when_clean() {
     let mut mover = crate::gpu_lightmap::GpuLmMover {
         geometry: mesh.geometry_id(), transform: Mat4f::identity(),
         min: vec3f(-0.25, -0.25, -3.25), max: vec3f(0.25, 0.25, -2.75),
-        skin: None, morph: None, material: None,
+        skin: None, morph: None, material: None, cutout: None,
     };
     let mut gi = FastGi::default();
     gi.set_config(GiConfig { feedback: 0.0, ..Default::default() });

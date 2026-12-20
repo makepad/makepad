@@ -6,12 +6,14 @@
 //! module instead preserves the original JSON fields and BIN bytes, appends
 //! only skinning accessors, and adds translation-only joint nodes. A native
 //! animation retargeter can subsequently add rotations to those nodes.
+#![forbid(unsafe_code)]
 
 use crate::augment::{number, object, string, validation, GlbRewrite};
 use crate::{GltfError, GltfNode};
 use makepad_math::{Mat4f, Quat};
 use makepad_micro_serde::JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem::size_of;
 
 const ARRAY_BUFFER: usize = 34962;
 const FLOAT: usize = 5126;
@@ -34,7 +36,7 @@ pub struct GlbSkinJoint {
 /// Dense SkinTokens weights for one original mesh primitive.
 ///
 /// `weights` is vertex-major `[vertex_count, joint_count]`. The augmenter
-/// reproduces the reference export boundary by sorting each row, keeping the
+/// reproduces the reference export boundary by ranking each row, keeping the
 /// strongest four influences, and renormalizing those four to sum to one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlbPrimitiveSkin {
@@ -185,13 +187,18 @@ fn f32_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     bytes
 }
 
-fn validate_joints(joints: &[GlbSkinJoint]) -> Result<(usize, Vec<Vec<usize>>), GltfError> {
-    if joints.is_empty() {
+fn validate_joint_count(count: usize) -> Result<(), GltfError> {
+    if count == 0 {
         return Err(validation("skin requires at least one joint"));
     }
-    if joints.len() > u16::MAX as usize + 1 {
+    if count > u16::MAX as usize + 1 {
         return Err(validation("glTF JOINTS_0 cannot address more than 65536 joints"));
     }
+    Ok(())
+}
+
+fn validate_joints(joints: &[GlbSkinJoint]) -> Result<(usize, Vec<Vec<usize>>), GltfError> {
+    validate_joint_count(joints.len())?;
     let mut names = HashSet::with_capacity(joints.len());
     let mut roots = Vec::new();
     let mut children = vec![Vec::new(); joints.len()];
@@ -238,46 +245,108 @@ fn validate_joints(joints: &[GlbSkinJoint]) -> Result<(usize, Vec<Vec<usize>>), 
     Ok((roots[0], children))
 }
 
-fn pack_weights(
-    dense: &[f64],
-    vertex_count: usize,
+/// The two glTF skin accessors for one primitive, in render vertex order.
+/// Only normalized four-lane records can enter these buffers.
+#[derive(Clone, Debug)]
+pub struct GlbPackedSkin {
     joint_count: usize,
-) -> Result<(Vec<[u16; 4]>, Vec<[f32; 4]>), GltfError> {
-    if dense.len() != vertex_count * joint_count {
-        return Err(validation(format!(
-            "dense skin has {} values, expected {} vertices x {} joints = {}",
-            dense.len(), vertex_count, joint_count, vertex_count * joint_count
-        )));
+    joints: Vec<u8>,
+    weights: Vec<u8>,
+}
+
+impl GlbPackedSkin {
+    /// Four unsigned joint IDs and four f32 weights per vertex.
+    pub const MAX_VERTEX_BYTES: usize = 4 * (size_of::<u16>() + size_of::<f32>());
+
+    pub fn new(joint_count: usize) -> Result<Self, GltfError> {
+        validate_joint_count(joint_count)?;
+        Ok(Self { joint_count, joints: Vec::new(), weights: Vec::new() })
     }
-    let mut joints = Vec::with_capacity(vertex_count);
-    let mut weights = Vec::with_capacity(vertex_count);
-    let mut order = Vec::with_capacity(joint_count);
-    for (vertex, row) in dense.chunks_exact(joint_count).enumerate() {
-        if row.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
-            return Err(validation(format!("skin weights for vertex {vertex} are non-finite or negative")));
+
+    /// Append positive influences in strictly increasing joint order.
+    /// Missing IDs have zero weight. A rejected row leaves both buffers intact.
+    pub fn push_sparse(&mut self, row: impl IntoIterator<Item = (u32, f64)>) -> Result<(), GltfError> {
+        self.push_row(row.into_iter().map(|(id, weight)| (id as usize, weight)), true)
+    }
+
+    fn from_dense(dense: &[f64], vertex_count: usize, joint_count: usize) -> Result<Self, GltfError> {
+        let expected = vertex_count.checked_mul(joint_count)
+            .ok_or_else(|| validation("dense skin dimensions overflow"))?;
+        if dense.len() != expected {
+            return Err(validation(format!(
+                "dense skin has {} values, expected {} vertices x {} joints = {}",
+                dense.len(), vertex_count, joint_count, expected
+            )));
         }
-        order.clear();
-        order.extend(0..joint_count);
-        order.sort_unstable_by(|left, right| {
-            row[*right]
-                .total_cmp(&row[*left])
-                .then_with(|| left.cmp(right))
-        });
-        let mut joint_row = [0u16; 4];
-        let mut weight_row = [0.0f32; 4];
-        let kept = 4.min(joint_count);
-        let sum = order[..kept].iter().map(|joint| row[*joint]).sum::<f64>();
+        let mut packed = Self::new(joint_count)?;
+        for row in dense.chunks_exact(joint_count) {
+            packed.push_row(row.iter().copied().enumerate(), false)?;
+        }
+        Ok(packed)
+    }
+
+    fn vertex_count(&self) -> usize {
+        self.weights.len() / size_of::<[f32; 4]>()
+    }
+
+    fn push_row(&mut self, row: impl Iterator<Item = (usize, f64)>, sparse: bool) -> Result<(), GltfError> {
+        let vertex = self.vertex_count();
+        let mut top = [(0u16, 0.0f64); 4];
+        let mut kept = 0usize;
+        let mut previous = None;
+        for (joint, weight) in row {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(validation(format!("skin weights for vertex {vertex} are non-finite or negative")));
+            }
+            if sparse {
+                if joint >= self.joint_count || previous.is_some_and(|p| p >= joint) {
+                    return Err(validation(format!("invalid or unordered sparse joint {joint} at vertex {vertex}")));
+                }
+                if weight as f32 <= 0.0 {
+                    return Err(validation(format!("unrepresentable sparse weight at vertex {vertex}")));
+                }
+                previous = Some(joint);
+            }
+            // Both inputs visit joints in ascending order. Strict insertion
+            // keeps the lower ID on ties, including at the fourth lane.
+            let mut lane = kept;
+            while lane > 0 && weight.total_cmp(&top[lane - 1].1).is_gt() {
+                if lane < 4 { top[lane] = top[lane - 1]; }
+                lane -= 1;
+            }
+            if lane < 4 {
+                top[lane] = (joint as u16, weight);
+                kept = (kept + 1).min(4);
+            }
+        }
+        let sum = top[..kept].iter().map(|&(_, weight)| weight).sum::<f64>();
         if !sum.is_finite() || sum <= 0.0 {
             return Err(validation(format!("skin weights for vertex {vertex} have zero top-four sum")));
         }
-        for lane in 0..kept {
-            joint_row[lane] = order[lane] as u16;
-            weight_row[lane] = (row[order[lane]] / sum) as f32;
+        // Match dense zero columns in ascending ID order. Any remaining
+        // lanes beyond the skeleton size keep the original (0, 0) padding.
+        for joint in 0..self.joint_count.min(4) {
+            if kept == 4 { break; }
+            if !top[..kept].iter().any(|&(id, _)| id as usize == joint) {
+                top[kept].0 = joint as u16;
+                kept += 1;
+            }
         }
-        joints.push(joint_row);
-        weights.push(weight_row);
+        for (joint, weight) in top {
+            if self.joint_count <= 256 {
+                self.joints.push(joint as u8);
+            } else {
+                self.joints.extend_from_slice(&joint.to_le_bytes());
+            }
+            self.weights.extend_from_slice(&((weight / sum) as f32).to_le_bytes());
+        }
+        Ok(())
     }
-    Ok((joints, weights))
+}
+
+enum SkinSource<'a> {
+    Dense(&'a [f64]),
+    Packed(&'a GlbPackedSkin),
 }
 
 /// Add SkinTokens joints and weights to an existing, unskinned GLB without
@@ -292,8 +361,28 @@ pub fn augment_glb_skin(
     joints: &[GlbSkinJoint],
     primitive_skins: &[GlbPrimitiveSkin],
 ) -> Result<Vec<u8>, GltfError> {
+    let mut skins = primitive_skins.iter().map(|p| (p.node, p.primitive, SkinSource::Dense(&p.weights)));
+    augment_skin(input, joints, &mut skins)
+}
+
+/// Skin one mesh node with prepacked accessors, in mesh primitive order.
+pub fn augment_glb_skin_packed(
+    input: &[u8],
+    joints: &[GlbSkinJoint],
+    node: usize,
+    primitive_skins: &[GlbPackedSkin],
+) -> Result<Vec<u8>, GltfError> {
+    let mut skins = primitive_skins.iter().enumerate().map(|(i, p)| (node, i, SkinSource::Packed(p)));
+    augment_skin(input, joints, &mut skins)
+}
+
+fn augment_skin<'a>(
+    input: &[u8],
+    joints: &[GlbSkinJoint],
+    primitive_skins: &mut dyn ExactSizeIterator<Item = (usize, usize, SkinSource<'a>)>,
+) -> Result<Vec<u8>, GltfError> {
     let (root_joint, children) = validate_joints(joints)?;
-    if primitive_skins.is_empty() {
+    if primitive_skins.len() == 0 {
         return Err(validation("skin requires weights for at least one mesh primitive"));
     }
     let mut rewrite = GlbRewrite::begin(input)?;
@@ -304,34 +393,27 @@ pub fn augment_glb_skin(
     }
     let original_node_count = rewrite.document.nodes_slice().len();
     let worlds = node_world_matrices(rewrite.document.nodes_slice())?;
-    let mut grouped: BTreeMap<usize, BTreeMap<usize, &GlbPrimitiveSkin>> = BTreeMap::new();
+    let mut grouped: BTreeMap<usize, BTreeMap<usize, SkinSource<'a>>> = BTreeMap::new();
     let mut mesh_owner = HashMap::new();
-    for primitive_skin in primitive_skins {
+    for (node_index, primitive_index, skin) in primitive_skins {
         let node = rewrite
             .document
             .nodes_slice()
-            .get(primitive_skin.node)
-            .ok_or_else(|| validation(format!("skin target node {} is out of range", primitive_skin.node)))?;
+            .get(node_index)
+            .ok_or_else(|| validation(format!("skin target node {node_index} is out of range")))?;
         let mesh_index = node
             .mesh
-            .ok_or_else(|| validation(format!("skin target node {} has no mesh", primitive_skin.node)))?;
-        if let Some(previous) = mesh_owner.insert(mesh_index, primitive_skin.node) {
-            if previous != primitive_skin.node {
+            .ok_or_else(|| validation(format!("skin target node {node_index} has no mesh")))?;
+        if let Some(previous) = mesh_owner.insert(mesh_index, node_index) {
+            if previous != node_index {
                 return Err(validation(format!(
-                    "mesh {mesh_index} is instanced by skin target nodes {previous} and {}; per-instance weights are ambiguous",
-                    primitive_skin.node
+                    "mesh {mesh_index} is instanced by skin target nodes {previous} and {node_index}; per-instance weights are ambiguous"
                 )));
             }
         }
-        if grouped
-            .entry(primitive_skin.node)
-            .or_default()
-            .insert(primitive_skin.primitive, primitive_skin)
-            .is_some()
-        {
+        if grouped.entry(node_index).or_default().insert(primitive_index, skin).is_some() {
             return Err(validation(format!(
-                "duplicate skin weights for node {} primitive {}",
-                primitive_skin.node, primitive_skin.primitive
+                "duplicate skin weights for node {node_index} primitive {primitive_index}"
             )));
         }
     }
@@ -376,22 +458,25 @@ pub fn augment_glb_skin(
                 validation(format!("mesh {mesh_index} primitive {primitive_index} has no POSITION"))
             })?;
             let vertex_count = rewrite.document.accessors_slice()[*position_accessor].count;
-            let (joint_rows, weight_rows) = pack_weights(&primitive_skin.weights, vertex_count, joints.len())?;
-            let joint_bytes = if joints.len() <= 256 {
-                joint_rows
-                    .iter()
-                    .flat_map(|row| row.iter().map(|joint| *joint as u8))
-                    .collect::<Vec<_>>()
-            } else {
-                joint_rows
-                    .iter()
-                    .flat_map(|row| row.iter().flat_map(|joint| joint.to_le_bytes()))
-                    .collect::<Vec<_>>()
+            let packed;
+            let skin = match primitive_skin {
+                SkinSource::Dense(values) => {
+                    packed = GlbPackedSkin::from_dense(values, vertex_count, joints.len())?;
+                    &packed
+                }
+                SkinSource::Packed(skin) => {
+                    if skin.joint_count != joints.len() || skin.vertex_count() != vertex_count {
+                        return Err(validation(format!(
+                            "packed skin dimensions disagree with mesh {mesh_index} primitive {primitive_index} or skeleton"
+                        )));
+                    }
+                    *skin
+                }
             };
             let joint_accessor = rewrite.append_accessor(
                 &mut views,
                 &mut accessors,
-                &joint_bytes,
+                &skin.joints,
                 if joints.len() <= 256 { UNSIGNED_BYTE } else { UNSIGNED_SHORT },
                 vertex_count,
                 "VEC4",
@@ -400,11 +485,10 @@ pub fn augment_glb_skin(
                 None,
                 None,
             );
-            let weight_bytes = f32_bytes(weight_rows.iter().flat_map(|row| row.iter().copied()));
             let weight_accessor = rewrite.append_accessor(
                 &mut views,
                 &mut accessors,
-                &weight_bytes,
+                &skin.weights,
                 FLOAT,
                 vertex_count,
                 "VEC4",
@@ -583,6 +667,81 @@ mod tests {
                 weights: vec![0.0, 1.0, 0.6, 0.4, 0.1, 0.9],
             },
         ]
+    }
+
+    #[test]
+    fn sparse_and_dense_skins_emit_identical_glbs_at_both_joint_widths() {
+        let input = fixture();
+        for count in [7, 256, 257] {
+            let mut bones = joints();
+            for i in bones.len()..count {
+                bones.push(GlbSkinJoint { name: format!("bone_{i}"), parent: Some(0), global_translation: [5., i as f32, 0.] });
+            }
+            let last = (count - 1) as u32;
+            let mut dense = vec![0.; 3 * count];
+            let mut skin = GlbPackedSkin::new(count).unwrap();
+            // The final joint wins in f64 but ties all the others in f32.
+            for (v, row) in [
+                vec![(0, 0.21), (1, 0.21), (2, 0.21), (3, 0.21), (4, 0.21), (last, 0.21000000001)],
+                vec![(1, 0.2), (last, 0.25)],
+                vec![(last, 1.)],
+            ].into_iter().enumerate() {
+                for &(joint, w) in &row { dense[v * count + joint as usize] = w; }
+                skin.push_sparse(row).unwrap();
+            }
+            let ids = [last, 0, 1, 2, last, 1, 0, 2, last, 0, 1, 2];
+            let joint_bytes: Vec<u8> = if count <= 256 {
+                ids.map(|id| id as u8).to_vec()
+            } else {
+                ids.into_iter().flat_map(|id| (id as u16).to_le_bytes()).collect()
+            };
+            assert_eq!(skin.joints, joint_bytes);
+            assert_eq!(skin.weights, f32_bytes([
+                0.25, 0.25, 0.25, 0.25, (0.25f64 / 0.45) as f32, (0.2f64 / 0.45) as f32,
+                0., 0., 1., 0., 0., 0.,
+            ]));
+            let original = [0, 1].map(|primitive| GlbPrimitiveSkin { node: 0, primitive, weights: dense.clone() });
+            let packed = augment_glb_skin_packed(&input, &bones, 0, &[skin.clone(), skin]).unwrap();
+            assert_eq!(packed, augment_glb_skin(&input, &bones, &original).unwrap());
+        }
+    }
+
+    #[test]
+    fn padding_respects_small_skeletons_and_dense_signed_zeros() {
+        for (count, expected) in [(1, [0, 0, 0, 0]), (2, [1, 0, 0, 0]), (3, [2, 0, 1, 0])] {
+            let mut skin = GlbPackedSkin::new(count).unwrap();
+            skin.push_sparse([((count - 1) as u32, 1.)]).unwrap();
+            assert_eq!(skin.joints, expected);
+            assert_eq!(skin.weights, f32_bytes([1., 0., 0., 0.]));
+        }
+        let signed = GlbPackedSkin::from_dense(&[-0., 0., 0.5, -0., 0.], 1, 5).unwrap();
+        assert_eq!(signed.joints, [2, 1, 4, 0]);
+        assert_eq!(signed.weights, f32_bytes([1., 0., 0., -0.]));
+    }
+
+    #[test]
+    fn invalid_rows_and_mismatched_accessors_are_rejected() {
+        assert!(GlbPackedSkin::new(0).is_err());
+        assert!(GlbPackedSkin::new(65_537).is_err());
+        assert!(GlbPackedSkin::from_dense(&[1., 0.], 2, 2).is_err());
+        assert!(GlbPackedSkin::from_dense(&[], usize::MAX, 2).is_err());
+        assert!(GlbPackedSkin::from_dense(&[1., 2., 3., 4., -1.], 1, 5).is_err());
+        let mut skin = GlbPackedSkin::new(2).unwrap();
+        skin.push_sparse([(0, 1.)]).unwrap();
+        for row in [
+            vec![], vec![(0, 0.)], vec![(0, -0.1)], vec![(1, f64::NAN)], vec![(1, f64::INFINITY)],
+            vec![(0, f64::MIN_POSITIVE)], vec![(2, 1.)], vec![(0, 0.4), (0, 0.6)],
+            vec![(1, 0.4), (0, 0.6)], vec![(0, f64::MAX), (1, f64::MAX)],
+        ] {
+            assert!(skin.push_sparse(row).is_err());
+            assert_eq!(skin.joints, [0, 1, 0, 0]);
+            assert_eq!(skin.weights, f32_bytes([1., 0., 0., 0.]));
+        }
+        let input = fixture();
+        assert!(augment_glb_skin_packed(&input, &joints(), 0, &[skin.clone(), skin]).is_err());
+        let mut other = GlbPackedSkin::new(3).unwrap();
+        for _ in 0..3 { other.push_sparse([(2, 1.)]).unwrap(); }
+        assert!(augment_glb_skin_packed(&input, &joints(), 0, &[other.clone(), other]).is_err());
     }
 
     #[test]

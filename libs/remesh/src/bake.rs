@@ -703,6 +703,7 @@ pub fn uv_box_bake(
 
 /// Official Hunyuan-Paint unwrap: `xatlas.parametrize` defaults, then
 /// `uv / (width, height)`. Vertices on chart seams are split (`xref`).
+#[cfg(feature = "xatlas")]
 pub fn uv_xatlas_unwrap(
     positions: &[[f32; 3]],
     indices: &[u32],
@@ -713,6 +714,7 @@ pub fn uv_xatlas_unwrap(
 /// Same as [`uv_xatlas_unwrap`]; `ctl(frac)` reports xatlas's phase
 /// boundaries (add mesh / charts / pack / output). Returning false aborts
 /// with an error.
+#[cfg(feature = "xatlas")]
 pub fn uv_xatlas_unwrap_ctl(
     positions: &[[f32; 3]],
     indices: &[u32],
@@ -852,6 +854,7 @@ pub fn uv_atlas_bake_ctl(
 }
 
 /// Hunyuan-compatible unwrap then TRELLIS volume bake onto that atlas.
+#[cfg(feature = "xatlas")]
 pub fn uv_xatlas_bake(
     positions: &[[f32; 3]],
     indices: &[u32],
@@ -863,6 +866,7 @@ pub fn uv_xatlas_bake(
 
 /// Same as [`uv_xatlas_bake`]; `ctl(stage, frac)` reports `"unwrap"` (xatlas
 /// phases, coarse) then `"bake"` (per triangle). Returning false stops.
+#[cfg(feature = "xatlas")]
 pub fn uv_xatlas_bake_ctl(
     positions: &[[f32; 3]],
     indices: &[u32],
@@ -967,6 +971,7 @@ mod tests {
         assert!(px[2] < 60, "z=0 plane should have low blue, got {px:?}");
     }
 
+    #[cfg(feature = "xatlas")]
     #[test]
     fn xatlas_unwrap_covers_an_l_mesh() {
         let positions = vec![

@@ -35,13 +35,40 @@ pub struct PbrParams {
     pub emissive_map: Option<TextureRef>,
     pub occlusion_map: Option<TextureRef>,
     pub occlusion_strength: f32,
+    /// Fraction of nonmetal light transmitted through the surface
+    /// (`KHR_materials_transmission`).
+    pub transmission: f32,
+    /// Dielectric index of refraction, at least 1.
+    pub ior: f32,
+    /// Depth of the closed volume in mesh units; 0 is a thin sheet.
+    pub thickness: f32,
+    /// What white light keeps after `attenuation_distance` metres inside.
+    pub attenuation_color: Vec3f,
+    /// Metres; infinity absorbs nothing.
+    pub attenuation_distance: f32,
+    /// Share of the diffuse light that leaves through the far side of a
+    /// thin sheet, tinted by `subsurface_color`.
+    pub subsurface: f32,
+    pub subsurface_color: Vec3f,
+    /// Perceptual roughness of the clear coat.
+    pub clearcoat_roughness: f32,
+    /// How much water the surface drinks under the weather (0 sealed: a
+    /// glossy film, 1 porous: dark and matte); None works it out from the
+    /// roughness and metal.
+    pub porosity: Option<f32>,
+    /// Edge wear and grime under the weather (0..1); None takes the scene's
+    /// (`WeatherState::wear`).
+    pub wear: Option<f32>,
 }
 
 impl Default for PbrParams {
     fn default() -> Self {
         Self { base_color: vec4(1.0, 1.0, 1.0, 1.0), metallic: 0.0, roughness: 1.0,
             emissive: Vec3f::default(), clearcoat: 0.0, flake: 0.0, rim: 0.0, base_map: None,
-            normal_map: None, normal_scale: 1.0, metal_rough_map: None, emissive_map: None, occlusion_map: None, occlusion_strength: 1.0 }
+            normal_map: None, normal_scale: 1.0, metal_rough_map: None, emissive_map: None, occlusion_map: None, occlusion_strength: 1.0,
+            transmission: 0.0, ior: 1.5, thickness: 0.0, attenuation_color: vec3f(1.0, 1.0, 1.0), attenuation_distance: f32::INFINITY,
+            subsurface: 0.0, subsurface_color: vec3f(1.0, 1.0, 1.0), clearcoat_roughness: 0.03,
+            porosity: None, wear: None }
     }
 }
 
@@ -154,6 +181,19 @@ impl MaterialFrame {
                 }
                 if !p.normal_scale.is_finite() || !(0.0..=1.0).contains(&p.occlusion_strength) {
                     return Err("pbr needs a finite normal scale and an occlusion strength in 0..1");
+                }
+                let unit = |v: f32| (0.0..=1.0).contains(&v);
+                let tint = |v: Vec3f| unit(v.x) && unit(v.y) && unit(v.z);
+                if !unit(p.transmission) || !unit(p.subsurface) || !unit(p.clearcoat_roughness)
+                    || !tint(p.attenuation_color) || !tint(p.subsurface_color)
+                {
+                    return Err("pbr optics factors and tints must be in 0..1");
+                }
+                if !(p.ior.is_finite() && p.ior >= 1.0) || !(p.thickness.is_finite() && p.thickness >= 0.0) || !(p.attenuation_distance > 0.0) {
+                    return Err("pbr needs an ior of at least 1, a non-negative thickness and a positive attenuation distance");
+                }
+                if !p.porosity.map_or(true, unit) || !p.wear.map_or(true, unit) {
+                    return Err("pbr weathering porosity and wear must be in 0..1");
                 }
             }
             MaterialKind::Unlit(u) => {

@@ -179,18 +179,44 @@ pub struct PbrMaterial {
     /// glTF `pbrMetallicRoughness.roughnessFactor`.
     pub roughness: f32,
     /// `pbrMetallicRoughness.metallicRoughnessTexture`, embedded in the BIN
-    /// chunk. glTF packs occlusion/roughness/metallic as R/G/B — the "ORM"
+    /// chunk, carrying the material's occlusion in R (`gltf_material_orm`).
+    /// glTF packs occlusion/roughness/metallic as R/G/B — the "ORM"
     /// convention — and the factors multiply the sampled channels.
     pub orm_png: Option<Vec<u8>>,
     /// The base-colour texture's glTF sampler says `magFilter: NEAREST`
     /// (9728): magnified texels draw as hard squares — the pixel-art look of
     /// the classic games' textures. Minification stays filtered.
     pub mag_nearest: bool,
+    /// `KHR_materials_transmission`: 0..1.
+    pub transmission: f32,
+    /// `KHR_materials_ior`, at least 1.
+    pub ior: f32,
+    /// `KHR_materials_volume`: thickness in mesh units, 0 = a thin sheet.
+    pub thickness: f32,
+    /// What white light keeps after `attenuation_distance` metres inside.
+    pub attenuation_color: Vec3f,
+    /// Metres; infinity absorbs nothing.
+    pub attenuation_distance: f32,
+    /// `KHR_materials_diffuse_transmission`: the share of diffuse light that
+    /// leaves through the far side of a thin sheet.
+    pub subsurface: f32,
+    pub subsurface_color: Vec3f,
+    /// Perceptual roughness of the clear coat (its strength is
+    /// `MaterialSurface::clearcoat`).
+    pub clearcoat_roughness: f32,
+    /// The weather's grip on it (`weather_mat`, shaders/weathering.rs):
+    /// porosity and wear 0..1, negative where it sets none.
+    pub weathering: [f32; 4],
 }
 
 impl Default for PbrMaterial {
     fn default() -> Self {
-        Self { metallic: 1.0, roughness: 1.0, orm_png: None, surface: None, mag_nearest: false }
+        Self {
+            metallic: 1.0, roughness: 1.0, orm_png: None, surface: None, mag_nearest: false,
+            transmission: 0.0, ior: 1.5, thickness: 0.0, attenuation_color: vec3f(1.0, 1.0, 1.0), attenuation_distance: f32::INFINITY,
+            subsurface: 0.0, subsurface_color: vec3f(1.0, 1.0, 1.0), clearcoat_roughness: 0.03,
+            weathering: [-1.0, -1.0, 0.0, 0.0],
+        }
     }
 }
 
@@ -212,9 +238,76 @@ impl PbrMaterial {
     /// So: a map, or a roughness the file actually narrowed. Everything else
     /// keeps the existing diffuse shader, unchanged.
     pub fn is_shiny(&self) -> bool {
-        self.surface.is_some() || self.orm_png.is_some() || self.roughness < 0.99
+        self.surface.is_some() || self.orm_png.is_some() || self.roughness < 0.99 || self.has_optics()
+    }
+
+    /// Whether any glass, sheet or coat-roughness term differs from its default.
+    pub fn has_optics(&self) -> bool {
+        let white = vec3f(1.0, 1.0, 1.0);
+        self.transmission != 0.0 || self.ior != 1.5 || self.thickness != 0.0 || self.attenuation_color != white
+            || self.attenuation_distance != f32::INFINITY || self.subsurface != 0.0 || self.subsurface_color != white
+            || self.clearcoat_roughness != 0.03
     }
 }
+
+/// Material `index`'s glass, sheet and coat-roughness terms over the defaults.
+/// A value outside its range keeps the default and is logged.
+fn gltf_material_optics(json: &Val, index: usize, into: &mut PbrMaterial) {
+    let Some(material) = json.get("materials").and_then(|m| m.idx(index)) else { return };
+    let extension = |name: &str| material.get("extensions").and_then(|e| e.get(name));
+    let number = |owner: Option<&Val>, key: &str, valid: fn(f32) -> bool| -> Option<f32> {
+        let value = owner?.get(key)?;
+        match value.f64().map(|v| v as f32).filter(|v| v.is_finite() && valid(*v)) {
+            Some(v) => Some(v),
+            None => {
+                makepad_draw::log!("model: material {index}: {key} is out of range; using the default");
+                None
+            }
+        }
+    };
+    let triple = |owner: Option<&Val>, key: &str| -> Option<Vec3f> {
+        let value = owner?.get(key)?;
+        let channel = |i: usize| value.idx(i).and_then(Val::f64).map(|v| v as f32).filter(|v| v.is_finite());
+        match (channel(0), channel(1), channel(2), value.idx(3)) {
+            (Some(x), Some(y), Some(z), None) => Some(vec3f(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), z.clamp(0.0, 1.0))),
+            _ => {
+                makepad_draw::log!("model: material {index}: {key} needs three finite numbers; using the default");
+                None
+            }
+        }
+    };
+    let any: fn(f32) -> bool = |_| true;
+    let transmission = extension("KHR_materials_transmission");
+    if let Some(v) = number(transmission, "transmissionFactor", any) { into.transmission = v.clamp(0.0, 1.0); }
+    if let Some(v) = number(extension("KHR_materials_ior"), "ior", |v| v >= 1.0) { into.ior = v; }
+    let volume = extension("KHR_materials_volume");
+    if let Some(v) = number(volume, "thicknessFactor", |v| v >= 0.0) { into.thickness = v; }
+    if let Some(v) = triple(volume, "attenuationColor") { into.attenuation_color = v; }
+    if let Some(v) = number(volume, "attenuationDistance", |v| v > 0.0) { into.attenuation_distance = v; }
+    let sheet = extension("KHR_materials_diffuse_transmission");
+    if let Some(v) = number(sheet, "diffuseTransmissionFactor", any) { into.subsurface = v.clamp(0.0, 1.0); }
+    if let Some(v) = triple(sheet, "diffuseTransmissionColorFactor") { into.subsurface_color = v; }
+    let shading = material.get("extras").and_then(|e| e.get("makepadShading"));
+    let coat = number(extension("KHR_materials_clearcoat"), "clearcoatRoughnessFactor", any)
+        .or_else(|| number(shading, "clearcoat_roughness", any));
+    // The raster coat keeps its 0.03 floor.
+    if let Some(v) = coat { into.clearcoat_roughness = v.clamp(0.03, 1.0); }
+    for (owner, key) in [
+        (transmission, "transmissionTexture"), (volume, "thicknessTexture"),
+        (sheet, "diffuseTransmissionTexture"), (sheet, "diffuseTransmissionColorTexture"),
+        (extension("KHR_materials_clearcoat"), "clearcoatTexture"), (extension("KHR_materials_clearcoat"), "clearcoatRoughnessTexture"),
+    ] {
+        if owner.is_some_and(|o| o.get(key).is_some()) {
+            makepad_draw::log!("model: material {index}: {key} is not supported; only its factor is used");
+        }
+    }
+}
+
+/// The extensions [`gltf_material_optics`] and the coat read.
+const GLTF_OPTICS_EXTENSIONS: [&str; 5] = [
+    "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
+    "KHR_materials_diffuse_transmission", "KHR_materials_clearcoat",
+];
 
 /// Sampled rigid keyframes for one animated node: the node's ABSOLUTE local
 /// TRS at each key time, in the node's own parent space.
@@ -1746,6 +1839,7 @@ pub(crate) fn gltf_material_is_surface(json:&Val,index:usize)->bool {
         ||material.get("emissiveFactor").is_some_and(|v|v.arr().iter().any(|v|v.f64().unwrap_or(0.0)>0.0))
         ||matches!(material.get("alphaMode").and_then(Val::str),Some("MASK"|"BLEND"))
         ||matches!(material.get("doubleSided"),Some(Val::Bool(true)))
+        ||material.get("extensions").is_some_and(|e|GLTF_OPTICS_EXTENSIONS.iter().any(|name|e.get(name).is_some()))
         ||material.get("extras").is_some_and(|e|e.get("makepadMips").is_some()||e.get("makepadShading").and_then(|s|s.get("msdf")).and_then(Val::f64).is_some_and(|v|v>0.5)||matches!(e.get("makepadSurface"),Some(Val::Bool(true))))
 }
 
@@ -1815,8 +1909,14 @@ pub(crate) fn gltf_material_surface(json:&Val,bin:&[u8],index:usize)->Option<cra
     // slot (impostor.rs `ImpostorBake::depth`); one without draws at the front
     // of its bounds (the white fallback reads as the nearest depth).
     if impostor>0.0&&occlusion_png.is_none(){makepad_draw::log!("model: a far stand-in without its depth atlas (a bake bug): it draws at the front of its bounds");}
+    // Occlusion is read from the ORM image's red channel (gltf_material_orm),
+    // which without an occlusion map holds nothing to read: strength 0.
+    let occlusion_strength=if material.get("occlusionTexture").is_some()||gltf_occlusion_slot_kept(material){value(material.get("occlusionTexture"),"strength",1.0)}else{0.0};
     Some(crate::material_surface::MaterialSurface {
-        wind:term("wind"),clearcoat:term("clearcoat"),flake:term("flake"),rim:term("rim"),
+        wind:term("wind"),
+        clearcoat:material.get("extensions").and_then(|e|e.get("KHR_materials_clearcoat"))
+            .map_or_else(||term("clearcoat"),|coat|value(Some(coat),"clearcoatFactor",0.0).clamp(0.0,1.0)),
+        flake:term("flake"),rim:term("rim"),
         crown:value(shading,"crown",0.0)>0.5,
         impostor,
         plate:value(shading,"plate",0.0)>0.5,
@@ -1839,7 +1939,7 @@ pub(crate) fn gltf_material_surface(json:&Val,bin:&[u8],index:usize)->Option<cra
         lamp:shading.and_then(|s|s.get("lamp")).and_then(Val::str).and_then(makepad_gltf::GlbLamp::from_name),
         fur,
         normal_png:image("normalTexture"),normal_scale:value(material.get("normalTexture"),"scale",1.0),
-        occlusion_png,occlusion_strength:value(material.get("occlusionTexture"),"strength",1.0),
+        occlusion_png,occlusion_strength,
         emissive_png:image("emissiveTexture"),emissive,
         alpha_mode:match material.get("alphaMode").and_then(Val::str){Some("MASK")=>1,Some("BLEND")=>2,_=>0},
         alpha_cutoff:value(Some(material),"alphaCutoff",0.5),base_alpha:alpha,
@@ -1850,6 +1950,55 @@ pub(crate) fn gltf_material_surface(json:&Val,bin:&[u8],index:usize)->Option<cra
             *if material.get("extras").and_then(|e|e.get("makepadTriplanarFlat")).is_some_and(|v|matches!(v,Val::Bool(true))){-1.0}else{1.0},
         splat:material.get("extras").and_then(|e|e.get("makepadSplat")).and_then(|s|gltf_splat(json,bin,s)).map(std::sync::Arc::new),
     })
+}
+
+/// Does a material keep its occlusion slot for data of its own: a far
+/// stand-in (its depth atlas, impostor.rs `ImpostorBake::depth`) or splat
+/// paint (`makepadSplat`)? Their slot never moves into the ORM image.
+fn gltf_occlusion_slot_kept(material:&Val)->bool {
+    let extras=material.get("extras");
+    extras.and_then(|e|e.get("makepadShading")).and_then(|s|s.get("impostor")).and_then(Val::f64).is_some_and(|d|d>0.0)
+        ||extras.and_then(|e|e.get("makepadSplat")).is_some()
+}
+
+/// Material `material`'s ORM image with its occlusion in red (glTF's
+/// packing: R occlusion, G roughness, B metallic), the one image the PBR
+/// lanes sample for all three; `orm_image` is its metallic-roughness image
+/// ([`gltf_factors`]). An occlusion map that is that image is already
+/// packed; another is packed into it here
+/// ([`crate::texture_pack::repack_occlusion_png`], green and blue white
+/// without a metallic-roughness map), which the builder does once instead
+/// (texture_pack.rs `embed_load_ready_images`). Either way `surface` keeps
+/// no occlusion image; without an occlusion map its strength is 0. Far
+/// stand-ins and splat paint ([`gltf_occlusion_slot_kept`]) are left as
+/// they are.
+pub(crate) fn gltf_material_orm(json:&Val,bin:&[u8],material:Option<usize>,orm_image:Option<usize>,surface:Option<&mut crate::material_surface::MaterialSurface>)->Option<Vec<u8>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let orm=orm_image.and_then(|i|gltf_embedded_png(json,bin,i));
+    let Some(surface)=surface else{return orm};
+    let definition=material.and_then(|i|json.get("materials")?.idx(i));
+    if surface.impostor>0.0||definition.is_some_and(gltf_occlusion_slot_kept){return orm}
+    let Some(occlusion)=surface.occlusion_png.take() else{
+        surface.occlusion_strength=0.0;
+        return orm;
+    };
+    let occlusion_image=definition.and_then(|m|m.get("occlusionTexture")?.get("index")?.usize())
+        .and_then(|i|json.get("textures")?.idx(i)?.get("source")?.usize());
+    if (orm_image.is_some()&&occlusion_image==orm_image)||orm.as_deref()==Some(occlusion.as_slice()){return orm}
+    match crate::texture_pack::repack_occlusion_png(orm.as_deref(),&occlusion) {
+        Ok(packed)=>{
+            static LOGGED:AtomicBool=AtomicBool::new(false);
+            if !LOGGED.swap(true,Ordering::Relaxed){
+                makepad_draw::log!("model: an occlusion map was packed into its material's ORM image at load; a GLB built through texture_pack's embed_load_ready_images carries it packed (logged once)");
+            }
+            Some(packed)
+        }
+        Err(error)=>{
+            makepad_draw::log!("model: material {material:?} draws without its occlusion map, which did not pack into its ORM image: {error}");
+            surface.occlusion_strength=0.0;
+            orm
+        }
+    }
 }
 
 /// A generated terrain tile's paint (gen level glb.rs `splat_material`):
@@ -1895,16 +2044,7 @@ impl PrimSpan {
     /// Resolve this span's material, pulling the ORM bytes out of the BIN
     /// chunk once (see [`PbrMaterial`]).
     fn pbr(&self, json: &Val, bin: &[u8]) -> PbrMaterial {
-        PbrMaterial {
-            surface: self.material.and_then(|i|gltf_material_surface(json,bin,i)).map(|mut surface| {
-                if !self.band { surface.drop_band(); }
-                std::sync::Arc::new(surface)
-            }),
-            metallic: self.metallic,
-            roughness: self.roughness,
-            orm_png: self.orm_image.and_then(|i| gltf_embedded_png(json, bin, i)),
-            mag_nearest: self.material.is_some_and(|i| gltf_mag_nearest(json, i)),
-        }
+        gltf_pbr_material(json, bin, self.material, (self.metallic, self.roughness, self.orm_image), self.band)
     }
 
     /// Is this span shiny WITHOUT decoding the ORM bytes? Same rule as
@@ -1920,12 +2060,15 @@ impl PrimSpan {
 /// present but the field is not, and the whole block defaults to the same
 /// when the material omits it. Both cases land on 1.0/1.0 here.
 fn gltf_prim_pbr(json: &Val, prim: &Val) -> (f32, f32, Option<usize>) {
-    let pbr = prim
-        .get("material")
+    prim.get("material")
         .and_then(Val::usize)
         .and_then(|mi| json.get("materials").and_then(|m| m.idx(mi)))
-        .and_then(|m| m.get("pbrMetallicRoughness"));
-    let Some(pbr) = pbr else {
+        .map_or((1.0, 1.0, None), |material| gltf_factors(json, material))
+}
+
+/// A material's metallic and roughness factors and ORM image index.
+fn gltf_factors(json: &Val, material: &Val) -> (f32, f32, Option<usize>) {
+    let Some(pbr) = material.get("pbrMetallicRoughness") else {
         return (1.0, 1.0, None);
     };
     let metallic = pbr
@@ -1949,6 +2092,31 @@ fn gltf_prim_pbr(json: &Val, prim: &Val) -> (f32, f32, Option<usize>) {
     (metallic.clamp(0.0, 1.0), roughness.clamp(0.0, 1.0), orm)
 }
 
+/// A material's [`PbrMaterial`] from its index and its metallic-roughness
+/// half ([`gltf_factors`]).
+fn gltf_pbr_material(json: &Val, bin: &[u8], material: Option<usize>, (metallic, roughness, orm_image): (f32, f32, Option<usize>), band: bool) -> PbrMaterial {
+    let mut surface = material.and_then(|i| gltf_material_surface(json, bin, i));
+    if let (Some(surface), false) = (surface.as_mut(), band) { surface.drop_band(); }
+    let orm_png = gltf_material_orm(json, bin, material, orm_image, surface.as_mut());
+    let mut pbr = PbrMaterial {
+        surface: surface.map(std::sync::Arc::new),
+        metallic,
+        roughness,
+        orm_png,
+        mag_nearest: material.is_some_and(|i| gltf_mag_nearest(json, i)),
+        ..Default::default()
+    };
+    if let Some(index) = material { gltf_material_optics(json, index, &mut pbr); }
+    // Weathering (shaders/weathering.rs): extras `makepadShading.porosity`
+    // and `.wear`, each 0..1; unset works it out from the material.
+    if let Some(m) = material.and_then(|i| json.get("materials").and_then(|ms| ms.idx(i))) {
+        let shading = m.get("extras").and_then(|e| e.get("makepadShading"));
+        let term = |key: &str| shading.and_then(|s| s.get(key)).and_then(|v| v.f64()).map(|v| v as f32);
+        pbr.weathering = crate::shaders::weathering::weather_material(term("porosity"), term("wear"));
+    }
+    pbr
+}
+
 /// The material of the merged single-layer stream: the first primitive's,
 /// falling back to `materials[0]` for a model with no spans at all. This is
 /// the same choice `texture_png` makes for the base-colour image, so the two
@@ -1957,34 +2125,10 @@ fn model_level_pbr(spans: &[PrimSpan], json: &Val, bin: &[u8]) -> PbrMaterial {
     if let Some(span) = spans.first() {
         return span.pbr(json, bin);
     }
-    let fake = json.get("materials").and_then(|m| m.idx(0));
-    let Some(mat) = fake else {
+    let Some(material) = json.get("materials").and_then(|m| m.idx(0)) else {
         return PbrMaterial::default();
     };
-    // No primitive to ask, so read materials[0] directly through the same
-    // shape gltf_prim_pbr uses.
-    let Some(pbr) = mat.get("pbrMetallicRoughness") else {
-        return PbrMaterial::default();
-    };
-    PbrMaterial {
-        mag_nearest: gltf_mag_nearest(json, 0),
-        surface: gltf_material_surface(json,bin,0).map(std::sync::Arc::new),
-        metallic: (pbr.get("metallicFactor").and_then(Val::f64).unwrap_or(1.0) as f32)
-            .clamp(0.0, 1.0),
-        roughness: (pbr.get("roughnessFactor").and_then(Val::f64).unwrap_or(1.0) as f32)
-            .clamp(0.0, 1.0),
-        orm_png: pbr
-            .get("metallicRoughnessTexture")
-            .and_then(|t| t.get("index"))
-            .and_then(Val::usize)
-            .and_then(|ti| {
-                json.get("textures")
-                    .and_then(|t| t.idx(ti))
-                    .and_then(|t| t.get("source"))
-                    .and_then(Val::usize)
-            })
-            .and_then(|i| gltf_embedded_png(json, bin, i)),
-    }
+    gltf_pbr_material(json, bin, Some(0), gltf_factors(json, material), true)
 }
 
 // ------------------------------------------------------- animated nodes
@@ -3194,6 +3338,10 @@ fn split_draw_layers(
 fn plain_surface_signature(json: &Val, bin: &[u8], index: usize) -> Option<Vec<u32>> {
     let s = gltf_material_surface(json, bin, index)?;
     let material = json.get("materials")?.idx(index)?;
+    // Glass, sheet and coat terms keep their own layer: a colour cannot stand in.
+    let mut optics = PbrMaterial::default();
+    gltf_material_optics(json, index, &mut optics);
+    if optics.has_optics() { return None; }
     let textured = material.get("pbrMetallicRoughness").is_some_and(|p| p.get("baseColorTexture").is_some() || p.get("metallicRoughnessTexture").is_some())
         || material.get("extras").is_some_and(|e| e.get("makepadMips").is_some());
     // A lamp keeps its own layer too: its emission changes per copy.
@@ -3648,6 +3796,32 @@ mod sidecar_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn material_optics_import_without_a_metallic_roughness_block() {
+        let json = r#"{"materials":[
+            {"extensions":{
+                "KHR_materials_transmission":{"transmissionFactor":0.75},
+                "KHR_materials_ior":{"ior":1.33},
+                "KHR_materials_volume":{"thicknessFactor":0.5,"attenuationColor":[0.5,0.25,1.0],"attenuationDistance":2.0},
+                "KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.4,"diffuseTransmissionColorFactor":[0.2,0.8,0.1]}},
+             "extras":{"makepadShading":{"clearcoat_roughness":0.3}}},
+            {"extensions":{
+                "KHR_materials_transmission":{"transmissionFactor":0.0},
+                "KHR_materials_clearcoat":{"clearcoatRoughnessFactor":0.6}},
+             "extras":{"makepadShading":{"clearcoat_roughness":0.3}}},
+            {}]}"#;
+        let parsed = JsonParser::parse(json.as_bytes()).unwrap();
+        let material = |index| gltf_pbr_material(&parsed, &[], Some(index), (1.0, 1.0, None), true);
+        let glass = material(0);
+        assert_eq!((glass.transmission, glass.ior, glass.thickness, glass.attenuation_distance), (0.75, 1.33, 0.5, 2.0));
+        assert_eq!(glass.attenuation_color, vec3f(0.5, 0.25, 1.0));
+        assert_eq!((glass.subsurface, glass.subsurface_color), (0.4, vec3f(0.2, 0.8, 0.1)));
+        assert_eq!(glass.clearcoat_roughness, 0.3, "the extras coat without the extension");
+        let coated = material(1);
+        assert_eq!((coated.transmission, coated.clearcoat_roughness), (0.0, 0.6), "the extension comes first");
+        assert_eq!(material(2).clearcoat_roughness, 0.03);
+    }
 
     #[test]
     fn crown_extras_keep_normal_modes_separate_when_layers_merge() {

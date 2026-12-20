@@ -1,4 +1,5 @@
 //! Shape-key streams and baked weight tracks for the portable authoring product.
+#![forbid(unsafe_code)]
 use crate::{augment::{GlbRewrite,number,object,string,validation},GltfError,JsonValue};
 use std::collections::HashMap;
 #[derive(Clone,Debug,Default)] pub struct GlbMorphDeltas{pub positions:Vec<[f32;3]>,pub normals:Vec<[f32;3]>}
@@ -22,15 +23,28 @@ pub fn augment_glb_morphs(input:&[u8],targets:&[GlbMorphTarget],clips:&[GlbAutho
     if !targets.is_empty(){
         let original=r.document.meshes_slice().first().ok_or_else(||validation("missing original morph mesh"))?;
         let originals=original.primitives.clone();let mut by_position=HashMap::new();
+        // Most shape keys affect only a small region of a model. Zero
+        // VEC3 streams with equal counts can share one immutable accessor,
+        // including its position bounds, across all targets and materials.
+        let mut zeros = HashMap::new();
         for (p,primitive) in originals.iter().enumerate(){
             let position=*primitive.attributes.get("POSITION").ok_or_else(||validation("morph POSITION"))?;
             let count=r.document.accessors_slice().get(position).ok_or_else(||validation("morph accessor"))?.count;
+            let mut vector = |values: &[[f32; 3]], position: bool| -> Result<usize, GltfError> {
+                let zero = values.iter().all(|v| *v == [0.; 3]);
+                if zero {
+                    if let Some(&id) = zeros.get(&values.len()) { return Ok(id); }
+                }
+                let id = append(&mut r, &mut views, &mut accessors, values.as_flattened(), 3, "VEC3", position || zero)?;
+                if zero { zeros.insert(values.len(), id); }
+                Ok(id)
+            };
             let mut streams=Vec::new();
             for target in targets{
                 if target.primitives.len()!=originals.len()||!target.weight.is_finite(){return Err(validation("morph primitive count/weight"));}
                 let d=&target.primitives[p];if d.positions.len()!=count||d.normals.len()!=count{return Err(validation("morph vertex count"));}
-                let pos=append(&mut r,&mut views,&mut accessors,&d.positions.iter().flatten().copied().collect::<Vec<_>>(),3,"VEC3",true)?;
-                let normal=append(&mut r,&mut views,&mut accessors,&d.normals.iter().flatten().copied().collect::<Vec<_>>(),3,"VEC3",false)?;
+                let pos=vector(&d.positions,true)?;
+                let normal=vector(&d.normals,false)?;
                 streams.push(object([("POSITION",number(pos)),("NORMAL",number(normal))]));
             }by_position.insert(position,JsonValue::Array(streams));
         }

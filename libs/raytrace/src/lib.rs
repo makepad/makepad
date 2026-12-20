@@ -23,9 +23,9 @@ pub mod scene;
 pub mod sky;
 
 pub use env_map::{EnvironmentFrame, EnvironmentLight, EnvironmentMap};
-pub use gpu::{Capture, CaptureKind, DisplayCurve, RayTracer, RenderSettings, RenderStats};
+pub use gpu::{Capture, CaptureKind, DisplayCurve, PaintedFrame, PreparedUpload, RayTracer, RenderSettings, RenderStats};
 pub use lights::{Light, LightKind};
-pub use scene::{Camera, Image, Material, SceneInput, Sun};
+pub use scene::{Camera, Image, Material, SceneInput, Sun, VolumeMedium};
 
 use makepad_draw::*;
 

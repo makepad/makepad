@@ -29,6 +29,8 @@ makepad-gltf = { path = "../gltf" }
 makepad-fast-inflate = { path = "../fast_inflate" }
 # Basis Universal (UASTC in KTX2) textures and their transcoders; in-repo.
 makepad-texcomp = { path = "../texcomp" }
+# LZ4 blocks for the baked lighting files (bake_blob); in-repo, pure Rust.
+makepad-lz4 = { path = "../lz4" }
 
 # Example-only: the ao_render probe software-rasterises props so the baked AO
 # can be judged by eye without a Cx or the app. Dev-only, so the shipped crate

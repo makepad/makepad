@@ -149,20 +149,24 @@ script_mod! {
                 let rz = self.tn_noise(rp * 1.3 + vec2(5.3 - t * 0.27, 0.0)) - self.tn_noise(rp * 1.3 + vec2(2.2, -t * 0.33))
                 n = normalize(mix(n, ng, wet) + vec3(rx, 0.0, rz) * (0.07 * wet))
             }
+            // The scene's weather (shaders/weathering.rs) over the city's
+            // own puddles: film, streaks, damp and worn edges.
+            let wx = self.weather_at(pos, ng)
+            let porosity = self.weather_porosity(rough, orm.z)
+            albedo = self.weather_albedo(albedo, wx, porosity)
+            rough = max(self.weather_rough(rough, wx, porosity), 0.045)
+            n = self.weather_normal(n, ng, wx, porosity)
 
             // Light, as DrawScenePbr: AO, SSAO, cascades, local lights.
             let hash = fract(sin(dot(self.world.xy + self.world.zz, vec2(12.9898, 78.233))) * 43758.5453)
             let ao = clamp(self.v_tint.w + (hash - 0.5) * 0.03, 0.0, 1.0)
             let ao_direct = mix(1.0, ao, mix(0.75, 0.35, self.lin_ctl.x))
-            var sao = 1.0
-            if self.ssao_ctl.x > 0.001 {
-                let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-                let suv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)
-                sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(suv).x) * self.ssao_ctl.x
-            }
-            var sun_all = 1.0
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let sao = self.screen_ao_ambient(ao_pack)
+            var sun_all = self.screen_ao_contact(ao_pack)
             if self.csm_p.x >= 0.5 {
-                sun_all = self.csm_vis(pos, self.v_csm_n, self.v_csm.w)
+                sun_all = sun_all * self.csm_vis(pos, self.v_csm_n, self.v_csm.w)
             }
             var local = self.v_dl
             if self.cluster_on > 0.5 { local = vec3(0.0, 0.0, 0.0) }
@@ -170,15 +174,15 @@ script_mod! {
             let l = normalize(self.light_dir)
             let ndl = max(dot(n, l), 0.0)
             let pi_hdr = mix(1.0, 3.14159265, self.lin_ctl.x)
-            let direct = self.sun_color * (ndl * ao_direct * sun_lit)
+            let direct = self.sun_color * self.sun_cookie(pos, n) * (ndl * ao_direct * sun_lit)
             let gi_ambient = self.gi_ambient(pos, n, self.v_ambient)
             let spec_occ = self.gi_specular_occlusion(gi_ambient, self.v_ambient)
-            let ambient = gi_ambient * (ao * sao)
+            let ambient = gi_ambient * self.screen_ao_diffuse(ao_pack, ao, albedo)
             let ndv = max(dot(n, v), 0.0001)
             let refl = n * (2.0 * ndv) - v
 
             var lit = vec3(0.0, 0.0, 0.0)
-            var metal = orm.z
+            var metal = self.weather_metal(orm.z, wx)
             if kind > 3.5 {
                 // Emissive: lamps, lenses, lit posters.
                 let e = orm.y * 3.0 + orm.z * night * 9.0
@@ -188,18 +192,17 @@ script_mod! {
                 // Opaque part: frames, walls, paint base, plain surfaces.
                 if kind > 2.5 {
                     // Paint: metallic flake under the base lobe.
-                    metal = orm.z
+                    metal = self.weather_metal(orm.z, wx)
                 }
                 var fm = metal
-                if is_facade > 0.5 { fm = orm.z * (1.0 - glass) }
+                if is_facade > 0.5 { fm = metal * (1.0 - glass) }
                 let f0 = mix(vec3(0.04, 0.04, 0.04), albedo, fm)
                 let fv = f0 + (vec3(1.0, 1.0, 1.0) - f0) * self.pow5(1.0 - ndv)
                 let spec = self.c_ggx(n, v, l, rough) * pi_hdr * self.key_lobe_gain(rough)
-                let smooth3 = 1.0 - rough
-                let fr = max(vec3(smooth3, smooth3, smooth3), f0)
-                // Rough dielectrics keep little of the grazing sheen (the
-                // split-sum's scale term falls with roughness).
-                let f_env = (f0 + (fr - f0) * self.pow5(1.0 - ndv)) * (1.0 - 0.9 * rough * (1.0 - fm))
+                // The split-sum environment reflectance with the energy the
+                // single-scattering lobe loses on rough metal put back.
+                let dfg = self.brdf_env_dfg(rough, ndv)
+                let f_env = (f0 * dfg.x + dfg.y) * self.brdf_multiscatter(f0, dfg)
                 var env = self.sky_env_lit(normalize(refl), rough, sun_lit)
                 // Streets and pavements (plain) mirror the real sky only: a
                 // hashed skyline of lit windows pasted on the road read as a

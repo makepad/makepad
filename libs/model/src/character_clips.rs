@@ -44,6 +44,10 @@ pub const FIGHT_CLIP_NAMES: &[&str] = &["guard", "guard_low", "walk_fwd", "hit_h
 
 type Q = [f64; 4];
 const QI: Q = [0., 0., 0., 1.];
+// Unit facial controls, shared with the shape-key adapter.
+pub(crate) const LID_CLOSE: f64 = -38.;
+pub(crate) const JAW_OPEN: f64 = -22.;
+pub(crate) const SMILE_RISE: f64 = 0.035;
 pub(crate) fn qx(deg: f64) -> Q { let h = deg.to_radians() * 0.5; [h.psin(), 0., 0., h.pcos()] }
 pub(crate) fn qy(deg: f64) -> Q { let h = deg.to_radians() * 0.5; [0., h.psin(), 0., h.pcos()] }
 pub(crate) fn qz(deg: f64) -> Q { let h = deg.to_radians() * 0.5; [0., 0., h.psin(), h.pcos()] }
@@ -96,6 +100,9 @@ impl RigInfo {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum Reach { Soft, Plant }
 
 /// A pose under construction: local rotations and the root position.
 #[derive(Clone)]
@@ -157,6 +164,9 @@ impl<'a> Pose<'a> {
     }
     /// Two-bone IK: place `end` at `target` bending toward `pole` (world dir).
     pub fn ik(&mut self, upper: &str, lower: &str, end: &str, target: [f64; 3], pole: [f64; 3]) {
+        self.solve_ik(upper, lower, end, target, pole, Reach::Soft);
+    }
+    fn solve_ik(&mut self, upper: &str, lower: &str, end: &str, target: [f64; 3], pole: [f64; 3], reach: Reach) {
         self.fk();
         let (iu, il, ie) = (j(upper) as usize, j(lower) as usize, j(end) as usize);
         let l1 = length(sub(self.rig.rest[il], self.rig.rest[iu]));
@@ -168,7 +178,9 @@ impl<'a> Pose<'a> {
         // straight and snapping bent again (a short-legged sprint's toe-off).
         let full = l1 + l2;
         let raw = length(to);
-        let soft = if raw > 0.9 * full { 0.9 * full + 0.098 * full * (1. - (-(raw - 0.9 * full) / (0.098 * full)).pexp()) } else { raw };
+        let soft = if matches!(reach, Reach::Soft) && raw > 0.9 * full {
+            0.9 * full + 0.098 * full * (1. - (-(raw - 0.9 * full) / (0.098 * full)).pexp())
+        } else { raw };
         let d = soft.clamp((l1 - l2).abs() + 1e-4, full - 1e-4);
         let dt = norm(to);
         let pn = norm(sub(pole, mul(dt, dot(pole, dt))));
@@ -180,10 +192,18 @@ impl<'a> Pose<'a> {
     }
     /// Foot on the ground: ankle target, pitch (+ = toe up) and toe bend.
     pub fn foot(&mut self, side: usize, ankle: [f64; 3], pitch: f64, toe: f64, yaw: f64) {
+        self.place_foot(side, ankle, pitch, toe, yaw, Reach::Soft);
+    }
+    /// In a fixed stance the foot can use the full leg length. Shortening
+    /// that reach would bend even a standing leg and lift the sole.
+    pub(crate) fn plant_foot(&mut self, side: usize, ankle: [f64; 3], pitch: f64, toe: f64, yaw: f64) {
+        self.place_foot(side, ankle, pitch, toe, yaw, Reach::Plant);
+    }
+    fn place_foot(&mut self, side: usize, ankle: [f64; 3], pitch: f64, toe: f64, yaw: f64, reach: Reach) {
         let x = super::body::sfx(side);
         let sg = side_sign(side);
         let knee_dir = qrot(qy(yaw), [sg * 0.12, 0.1, -1.]);
-        self.ik(&format!("upper_leg_{x}"), &format!("lower_leg_{x}"), &format!("foot_{x}"), ankle, knee_dir);
+        self.solve_ik(&format!("upper_leg_{x}"), &format!("lower_leg_{x}"), &format!("foot_{x}"), ankle, knee_dir, reach);
         self.set_global(&format!("foot_{x}"), qmul(qy(yaw), qx(pitch)));
         self.set(&format!("toe_{x}"), qx(toe));
     }
@@ -236,7 +256,7 @@ impl<'a> Pose<'a> {
         }
     }
     pub fn look(&mut self, yaw: f64, pitch: f64) { self.rot("neck", qmul(qy(yaw * 0.4), qx(pitch * 0.4))); self.rot("head", qmul(qy(yaw * 0.6), qx(pitch * 0.6))); }
-    pub fn blink(&mut self, amount: f64) { for x in ["l", "r"] { self.set(&format!("lid_{x}"), qx(-amount * 38.)); } }
+    pub fn blink(&mut self, amount: f64) { for x in ["l", "r"] { self.set(&format!("lid_{x}"), qx(amount * LID_CLOSE)); } }
     pub fn brows(&mut self, raise: f64, frown: f64) {
         // Rotation tilts the brow; translation carries it (a rotation about
         // its own pivot alone barely moves it).
@@ -248,18 +268,18 @@ impl<'a> Pose<'a> {
         }
     }
     pub fn mouth(&mut self, open: f64, smile: f64) {
-        self.set("jaw", qx(-open * 22.));
+        self.set("jaw", qx(open * JAW_OPEN));
         let h = self.rig.hh;
         for (x, sg) in [("l", -1.), ("r", 1.)] {
             let i = j(&format!("mouth_{x}")) as usize;
-            self.offset[i] = [sg * (smile.abs() * 0.018 + open * 0.01) * h, smile * 0.035 * h, 0.];
+            self.offset[i] = [sg * (smile.abs() * 0.018 + open * 0.01) * h, smile * SMILE_RISE * h, 0.];
         }
     }
 }
 
 // ── sampling ───────────────────────────────────────────────────────────
 
-fn sample(name: &str, rig: &RigInfo, duration: f64, fps: f64, looped: bool, force: &[&str], f: &dyn Fn(f64, &mut Pose)) -> AnimationClip {
+pub(crate) fn sample(name: &str, rig: &RigInfo, duration: f64, fps: f64, looped: bool, force: &[&str], f: &dyn Fn(f64, &mut Pose)) -> AnimationClip {
     let n = ((duration * fps).round() as usize).max(1);
     let mut rows: Vec<(Vec<Q>, [f64; 3], Vec<[f64; 3]>)> = Vec::with_capacity(n + 1);
     for k in 0..=n {
@@ -334,12 +354,14 @@ fn gait(t: f64, p: &mut Pose, g: &Gait) {
     let dir: [f64; 3] = if g.side != 0. { [g.side, 0., 0.] } else if g.back { [0., 0., 1.] } else { [0., 0., -1.] };
     // Hips: bob, sway toward the stance foot, twist with the swing leg.
     let d2 = g.duty * 0.5;
-    let bob = -g.bob * u * (0.5 + 0.5 * (4. * PI * (ph - d2)).pcos());
+    // Load quickly after each contact, then drive off the ball of the foot.
+    let load = 0.5 + 0.5 * (4. * PI * (ph - g.duty * 0.36)).pcos();
+    let bob = -g.bob * u * load * (0.65 + 0.6 * load);
     let sway = -0.012 * u * (TAU * (ph - d2)).pcos() * if g.side != 0. { 0.3 } else { 1. };
     p.shift([sway, bob - g.crouch * r.leg_len, 0.]);
-    let twist = g.twist * (TAU * ph).psin() * if g.back { -1. } else { 1. };
+    let twist = g.twist * (TAU * (ph - d2)).psin() * if g.back { -1. } else { 1. };
     p.rot("hips", qmul(qy(twist), qz(-sway / u * 60.)));
-    p.rot("spine", qx(-g.lean * 0.5));
+    p.rot("spine", qmul(qz(-g.side * 4.), qx(-g.lean * 0.5 - 2. * load)));
     p.rot("chest", qmul(qy(-twist * 1.5), qx(-g.lean * 0.5)));
     p.look(twist * 0.5, g.lean * 0.6 + g.bob * 40. * (4. * PI * (ph - d2)).pcos() * 0.5);
     for side in 0..2 {
@@ -347,7 +369,7 @@ fn gait(t: f64, p: &mut Pose, g: &Gait) {
         let sg = side_sign(side);
         let a = r.rest[j(&format!("foot_{x}")) as usize];
         let fp = (ph + side as f64 * 0.5).rem_euclid(1.);
-        let (off, lift, pitch, toe);
+        let (off, lift, mut pitch, mut toe);
         if fp < g.duty {
             let s = fp / g.duty;
             off = g.stride * (0.5 - s);
@@ -361,13 +383,21 @@ fn gait(t: f64, p: &mut Pose, g: &Gait) {
             pitch = curve(s, &[(0., -34.), (0.35, -20.), (0.8, 6.), (1., 14.)]) * if g.side != 0. { 0.3 } else { 1. };
             toe = curve(s, &[(0., 32.), (0.3, 8.), (1., 0.)]);
         }
-        let heel_rise = if pitch < 0. { r.foot_fwd * 0.8 * (-pitch).to_radians().psin() } else { 0. };
+        // A backpedal receives weight on the toes. Keep both feet in
+        // separate fore/aft lanes as they pass across a sidestep.
+        if g.back {
+            pitch = -0.55 * pitch;
+            toe = (-pitch).max(0.);
+        } else if g.side != 0. && fp >= g.duty {
+            toe *= 0.3;
+        }
+        let heel_rise = if pitch < 0. { r.foot_fwd * 0.96 * (-pitch).to_radians().psin() } else { 0. };
         // `off` is ahead along the travel: the heel strikes a half stride in
         // front and the planted foot slides back to toe off behind. (It was
         // negated, so every gait moonwalked: feet slid forward while planted
         // and swung back through the air, against the heel-to-toe roll.)
         let target = add([a[0] + sg * 0.004 * u, a[1] + lift + heel_rise, a[2]], mul(dir, off));
-        let target = add(target, [0., 0., if g.side != 0. { 0. } else { 0.01 * u }]);
+        let target = add(target, [0., 0., if g.side != 0. { -sg * g.side * 0.085 * r.leg_len } else { 0.01 * u }]);
         p.foot(side, target, pitch, toe, sg * 5.);
     }
     // Arms counter-swing with a little lag.
@@ -376,14 +406,17 @@ fn gait(t: f64, p: &mut Pose, g: &Gait) {
         let swing = g.arm * -(TAU * arm_ph).pcos() * if g.back { -0.6 } else { 1. } * if g.side != 0. { 0.35 } else { 1. };
         let elbow = g.elbow + 0.4 * g.elbow * swing.max(0.) / g.arm.max(1.);
         p.arm(side, swing + g.lean * 0.4, 10., elbow);
-        p.fingers(side, if g.elbow > 60. { 0.75 } else { 0.35 }, 0.3, 0.3);
+        if g.elbow > 60. { p.fingers(side, 0.66, 0.6, 0.46); }
+        else { p.fingers(side, 0.35, 0.3, 0.3); }
     }
 }
 
 // ── the clip set ──────────────────────────────────────────────────────
 
-/// Versus-kit state names served by an existing clip.
-const ALIASES: &[(&str, &str)] = &[("guard", "block"), ("guard_low", "crouch"), ("walk_fwd", "walk"), ("hit_high", "hit_front"), ("hit_mid", "hit_front"),
+/// State names served by an existing clip.
+const ALIASES: &[(&str, &str)] = &[
+    ("strafe", "strafe_r"), ("aim", "holding-right"), ("fire", "holding-right-shoot"), ("hit", "hit_front"),
+    ("guard", "block"), ("guard_low", "crouch"), ("walk_fwd", "walk"), ("hit_high", "hit_front"), ("hit_mid", "hit_front"),
     ("hit_low", "hit_back"), ("down", "knocked_down"), ("ko", "death"), ("win", "cheer"), ("lose", "death_b"), ("intro", "taunt"), ("backdash", "walk_back")];
 
 pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
@@ -402,21 +435,24 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
     }
     let u = rig.u;
     let leg = rig.leg_len / u;
-    let walk = Gait { cycle: 1.05, stride: 0.62 * rig.leg_len, duty: 0.6, lift: 0.07, bob: 0.018, lean: 3., arm: 18., elbow: 16., twist: 6., crouch: 0.02, side: 0., back: false, knee_up: 0. };
-    let run = Gait { cycle: 0.68, stride: 1.25 * rig.leg_len, duty: 0.38, lift: 0.1, bob: 0.03, lean: 10., arm: 34., elbow: 78., twist: 9., crouch: 0.04, side: 0., back: false, knee_up: 0.14 };
+    let walk = Gait { cycle: 1.05, stride: 0.62 * rig.leg_len, duty: 0.6, lift: 0.075, bob: 0.022, lean: 5., arm: 21., elbow: 24., twist: 7., crouch: 0.04, side: 0., back: false, knee_up: 0.035 };
+    let run = Gait { cycle: 0.68, stride: 1.25 * rig.leg_len, duty: 0.38, lift: 0.115, bob: 0.038, lean: 11., arm: 36., elbow: 78., twist: 10., crouch: 0.055, side: 0., back: false, knee_up: 0.17 };
     Some(match name {
         "idle" => sample(name, rig, 4.0, 12., true, &[], &|t, p| {
             let b = (TAU * t / 4.).psin();
-            p.shift([0.008 * u * (TAU * t / 4.).psin(), -0.004 * u * (0.5 + 0.5 * (TAU * t / 2.).pcos()), 0.]);
-            p.rot("hips", qz(1.2 * b));
-            p.rot("spine", qx(-1. + 0.6 * (TAU * t / 2.).psin()));
-            p.rot("chest", qmul(qx(0.8 * (TAU * t / 2.).psin()), qz(-1.4 * b)));
-            p.look(8. * (TAU * t / 4. + 0.8).psin() * smooth01(0.8, 1.6, t) * (1. - smooth01(3.0, 3.8, t)), -2.);
-            relaxed(p, 1.5 * (TAU * t / 2.).psin());
-            // Weight on the right leg: hip drops left, left knee soft.
-            p.rot("hips", qmul(qz(-5.), qy(4.)));
-            feet_planted(p, 0.018 * u, 0., 0.);
-            p.rot("lower_leg_l", qx(-6.));
+            let breath = (TAU * t / 2.).psin();
+            p.shift([0.022 * u * b, -0.052 * rig.leg_len + 0.007 * u * breath, 0.]);
+            p.rot("hips", qmul(qz(-2. * b), qy(3. * b)));
+            p.rot("spine", qx(-5. + 1.2 * breath));
+            p.rot("chest", qmul(qy(-4. * b), qmul(qx(1.6 * breath), qz(2.4 * b))));
+            p.look(7. * (TAU * t / 4. + 0.8).psin() - 3. * b, 4. - breath);
+            for side in 0..2 {
+                let sg = side_sign(side);
+                let a = rig.rest[j(&format!("foot_{}", super::body::sfx(side))) as usize];
+                p.plant_foot(side, add(a, [sg * 0.035 * u, 0., sg * 0.055 * u]), 0., 0., -sg * 7.);
+                p.arm(side, 10. + sg * 3. * b, 10., 38. + 3. * breath);
+                p.fingers(side, 0.52, 0.4, 0.32);
+            }
             let blink = curve(t, &[(1.2, 0.), (1.28, 1.), (1.36, 0.)]).max(curve(t, &[(3.3, 0.), (3.38, 1.), (3.46, 0.)]));
             p.blink(blink);
             p.mouth(0., 0.15);
@@ -426,11 +462,11 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
         // Short-legged (stylised) bodies bound: less ground time per stride,
         // so a sprint covers more ground a cycle without overreaching the leg
         // (a chibi hero is asked to run as fast as an adult).
-        "sprint" => { let g = Gait { cycle: 0.58, stride: 1.55 * rig.leg_len, duty: (0.33 * leg / 0.88).clamp(0.22, 0.33), lift: 0.12, bob: 0.034, lean: 18., arm: 46., elbow: 88., twist: 11., crouch: 0.05, side: 0., back: false, knee_up: 0.2 }; sample(name, rig, g.cycle, 32., true, &[], &move |t, p| gait(t, p, &g)) }
-        "walk_back" => { let g = Gait { back: true, stride: 0.5 * rig.leg_len, cycle: 0.95, lean: -2., arm: 10., ..Gait { ..walk_clone(&walk) } }; sample(name, rig, g.cycle, 24., true, &[], &move |t, p| gait(t, p, &g)) }
+        "sprint" => { let g = Gait { cycle: 0.58, stride: 1.55 * rig.leg_len, duty: (0.33 * leg / 0.88).clamp(0.22, 0.33), lift: 0.135, bob: 0.042, lean: 22., arm: 46., elbow: 88., twist: 11., crouch: 0.05, side: 0., back: false, knee_up: 0.23 }; sample(name, rig, g.cycle, 36., true, &[], &move |t, p| gait(t, p, &g)) }
+        "walk_back" => { let g = Gait { back: true, stride: 0.5 * rig.leg_len, cycle: 0.86, lean: -4., arm: 13., crouch: 0.075, elbow: 48., ..walk }; sample(name, rig, g.cycle, 24., true, &[], &move |t, p| gait(t, p, &g)) }
         "strafe_l" | "strafe_r" => {
             let s = if name == "strafe_l" { -1. } else { 1. };
-            let g = Gait { cycle: 0.72, stride: 0.75 * rig.leg_len, duty: 0.45, lift: 0.07, bob: 0.02, lean: 5., arm: 12., elbow: 40., twist: 2., crouch: 0.04, side: s, back: false, knee_up: 0.02 };
+            let g = Gait { cycle: 0.72, stride: 0.75 * rig.leg_len, duty: 0.45, lift: 0.09, bob: 0.024, lean: 7., arm: 15., elbow: 48., twist: 4., crouch: 0.075, side: s, back: false, knee_up: 0.02 };
             sample(name, rig, g.cycle, 24., true, &[], &move |t, p| { gait(t, p, &g); p.rot("spine", qz(-s * 3.)); })
         }
         "crouch" => sample(name, rig, 2.4, 10., true, &[], &|t, p| {
@@ -461,8 +497,8 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
             sample(name, rig, g.cycle, 24., true, &[], &move |t, p| { p.rot("hips", qy(-s * 12.)); gait(t, p, &g); p.rot("chest", qy(s * 12.)); p.look(0., -6.); })
         }
         "jump" => sample(name, rig, 0.5, 30., false, &[], &|t, p| {
-            let dip = curve(t, &[(0., 0.), (0.1, -0.1), (0.16, -0.12), (0.24, 0.03), (0.34, 0.06), (0.5, 0.05)]);
-            let tuck = curve(t, &[(0., 0.), (0.22, 0.), (0.34, 0.2), (0.5, 0.28)]);
+            let dip = curve(t, &[(0., -0.07), (0.07, -0.09), (0.17, 0.04), (0.3, 0.05), (0.5, 0.02)]);
+            let tuck = curve(t, &[(0., 0.), (0.1, 0.02), (0.25, 0.28), (0.36, 0.31), (0.5, 0.21)]);
             p.shift([0., dip * u, 0.]);
             let lean = curve(t, &[(0., 0.), (0.12, 14.), (0.24, -6.), (0.5, 4.)]);
             p.rot("spine", qx(-lean * 0.5)); p.rot("chest", qx(-lean * 0.5));
@@ -478,9 +514,9 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
                 let a = rig.rest[j(&format!("foot_{x}")) as usize];
                 let hips = p.pos("hips");
                 let ground = [a[0], a[1], a[2]];
-                let airborne = smooth01(0.16, 0.34, t);
+                let airborne = smooth01(0.07, 0.25, t);
                 // In the air the feet hang under the hips, knees tucking up.
-                let hang = [a[0] + sg * 0.01 * u, hips[1] - (rig.hips_y - a[1]) + (tuck + 0.02) * u + if side == 0 { 0.06 * u * airborne } else { 0. }, a[2] - if side == 0 { 0.08 * u } else { -0.03 * u }];
+                let hang = [a[0] + sg * 0.01 * u, hips[1] - (rig.hips_y - a[1]) + tuck * rig.leg_len + 0.02 * u + if side == 0 { 0.06 * u * airborne } else { 0. }, a[2] - if side == 0 { 0.08 * u } else { -0.03 * u }];
                 let target = lerp(ground, hang, airborne);
                 let pitch = curve(t, &[(0., 0.), (0.16, 0.), (0.24, -40.), (0.34, -25.), (0.5, -15.)]);
                 p.foot(side, target, pitch, curve(t, &[(0.16, 0.), (0.24, 30.), (0.4, 5.)]), sg * 6.);
@@ -490,24 +526,25 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
         }),
         "fall" => sample(name, rig, 1.2, 15., true, &[], &|t, p| {
             let w = (TAU * t / 1.2).psin(); let w2 = (TAU * 2. * t / 1.2).psin();
-            p.shift([0., 0.05 * u, 0.]);
-            p.rot("spine", qx(3. + 2. * w)); p.rot("chest", qz(3. * w2));
-            p.look(0., -10.);
-            for side in 0..2 { let sg = side_sign(side); p.arm(side, 70. + 12. * w * sg, 55. + 10. * w2, 35. + 10. * w); p.fingers(side, 0.2, 0.1, 0.2); }
+            p.shift([0., 0.018 * u, 0.]);
+            p.rot("hips", qy(7. + 3. * w));
+            p.rot("spine", qx(-9. + 3. * w)); p.rot("chest", qmul(qy(-7.), qz(5. * w2)));
+            p.look(0., -4.);
+            for side in 0..2 { let sg = side_sign(side); p.arm(side, 44. + sg * (18. + 12. * w), 65. + 10. * w2, 35. + 10. * w); p.fingers(side, 0.2, 0.1, 0.2); }
             for side in 0..2 {
                 let x = super::body::sfx(side); let sg = side_sign(side);
                 let a = rig.rest[j(&format!("foot_{x}")) as usize];
                 let hips = p.pos("hips");
                 let fwd = if side == 0 { -0.07 } else { 0.04 } * u + 0.02 * u * w * sg;
-                let target = [a[0] + sg * 0.02 * u, hips[1] - (rig.hips_y - a[1]) + 0.12 * u + if side == 0 { 0.05 * u } else { 0. }, a[2] + fwd];
+                let target = [a[0] + sg * 0.02 * u, hips[1] - (rig.hips_y - a[1]) + 0.135 * rig.leg_len + if side == 0 { 0.075 * u } else { 0. }, a[2] + fwd];
                 p.foot(side, target, -20., 10., sg * 8.);
             }
             p.mouth(0.35, -0.1); p.brows(0.8, 0.);
         }),
         "land" => sample(name, rig, 0.5, 30., false, &[], &|t, p| {
-            let dip = curve(t, &[(0., -0.02), (0.07, -0.16), (0.16, -0.12), (0.3, -0.02), (0.4, 0.008), (0.5, 0.)]);
-            p.shift([0., dip * u, 0.]);
-            let lean = curve(t, &[(0., 4.), (0.08, 18.), (0.25, 8.), (0.5, 0.)]);
+            let dip = curve(t, &[(0., -0.03), (0.09, -0.255), (0.16, -0.19), (0.29, -0.065), (0.4, -0.035), (0.5, -0.052)]);
+            p.shift([0., dip * rig.leg_len, -dip * 0.22 * u]);
+            let lean = curve(t, &[(0., 4.), (0.09, 28.), (0.25, 8.), (0.5, 0.)]);
             p.rot("hips", qx(-lean * 0.3)); p.rot("spine", qx(-lean * 0.4)); p.rot("chest", qx(-lean * 0.3));
             p.look(0., curve(t, &[(0., -6.), (0.08, 12.), (0.3, 2.), (0.5, 0.)]));
             let arm = curve(t, &[(0., 90.), (0.07, 40.), (0.2, 25.), (0.5, 5.)]);
@@ -519,30 +556,32 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
             let pitch = match name { "aim_up" => 1., "aim_down" => -1., _ => 0. };
             sample(name, rig, 0.1, 10., false, &HOLD_FORCE, &move |_, p| hold_pose(p, pitch, 0.))
         }
-        "holding-right-shoot" => sample(name, rig, 0.24, 30., false, &HOLD_FORCE, &|t, p| {
-            let k = curve(t, &[(0., 0.), (0.03, 1.), (0.09, 0.55), (0.24, 0.)]);
+        "holding-right-shoot" => sample(name, rig, 0.24, 50., false, &HOLD_FORCE, &|t, p| {
+            let k = curve(t, &[(0., 0.), (0.04, 1.), (0.1, 0.36), (0.16, -0.085), (0.24, 0.)]);
             hold_pose(p, 0., k);
-            p.blink(curve(t, &[(0., 0.), (0.03, 0.6), (0.1, 0.)]));
+            p.blink(curve(t, &[(0., 0.15), (0.04, 0.6), (0.12, 0.15)]));
         }),
         "reload" => sample(name, rig, 2.2, 20., false, &HOLD_FORCE, &|t, p| reload_pose(p, t)),
         "hit_front" | "hit_back" => {
             let s = if name == "hit_front" { 1. } else { -1. };
-            sample(name, rig, 0.45, 30., false, &[], &move |t, p| {
-                let k = curve(t, &[(0., 0.), (0.05, 1.), (0.16, 0.7), (0.45, 0.)]);
+            sample(name, rig, 0.32, 38., false, &[], &move |t, p| {
+                let k = curve(t, &[(0., 0.), (0.065, 1.), (0.13, 0.65), (0.24, -0.075), (0.32, 0.)]);
                 p.shift([0., -0.03 * u * k, s * 0.03 * u * k]);
-                p.rot("spine", qx(s * 9. * k)); p.rot("chest", qmul(qx(s * 8. * k), qz(4. * k)));
-                p.look(-10. * k, s * 14. * k);
+                p.rot("spine", qx(s * 11. * k));
+                p.rot("chest", qmul(qy(-s * 16. * k), qmul(qx(s * 10. * k), qz(8. * k))));
+                p.rot("shoulder_r", qz(9. * k));
+                p.look(14. * s * k, s * 19. * curve(t, &[(0., 0.), (0.08, 1.), (0.19, -0.18), (0.32, 0.)]));
                 for side in 0..2 { p.arm(side, 20. * k + 4., 9. + 22. * k, 14. + 50. * k); p.fingers(side, 0.3 + 0.5 * k, 0.3, 0.3); }
                 feet_planted(p, 0.012 * u, 0., 0.);
                 // Squint, frown and a wide grimace.
                 p.blink(0.65 * k); p.brows(-0.4 * k, 1.0 * k); p.mouth(1.1 * k, -0.8 * k);
             })
         }
-        "death" | "death_b" => {
-            let back = name == "death";
-            sample(name, rig, 1.5, 24., false, &[], &move |t, p| death_pose(p, t, back))
+        "death" | "death_b" | "death_pack" => {
+            let fall = match name { "death_b" => Fall::Forward, "death_pack" => Fall::Pack, _ => Fall::Back };
+            sample(name, rig, 1.2, 30., false, &[], &move |t, p| death_pose(p, t / 1.2, fall))
         }
-        "knocked_down" => sample(name, rig, 1.0, 20., false, &[], &|t, p| death_pose(p, (t * 1.4).min(1.5), true)),
+        "knocked_down" => sample(name, rig, 1.0, 24., false, &[], &|t, p| death_pose(p, t, Fall::Back)),
         "wave" => sample(name, rig, 2.0, 20., true, &[], &|t, p| {
             relaxed(p, 0.);
             feet_planted(p, 0.012 * u, 0., 0.);
@@ -951,7 +990,6 @@ pub fn clip(name: &str, rig: &RigInfo) -> Option<AnimationClip> {
         _ => return None,
     })
 }
-fn walk_clone(g: &Gait) -> Gait { Gait { ..*g } }
 impl Clone for Gait { fn clone(&self) -> Self { *self } }
 impl Copy for Gait {}
 
@@ -974,8 +1012,8 @@ fn hold_pose(p: &mut Pose, pitch: f64, kick: f64) {
     let rig = p.rig;
     let u = rig.u;
     // Upper body squares up behind the gun; aim pitch bends spine and chest.
-    p.rot("spine", qmul(qy(-12.), qx(pitch * 16.)));
-    p.rot("chest", qmul(qy(-10.), qx(pitch * 22. + kick * 4.)));
+    p.rot("spine", qmul(qy(-12.), qx(pitch * 16. + kick * 3.)));
+    p.rot("chest", qmul(qy(-10.), qx(pitch * 22. + kick * 6.)));
     p.rot("neck", qmul(qy(14.), qx(pitch * 6.)));
     p.rot("head", qmul(qy(8.), qmul(qz(-6.), qx(pitch * 4. - kick * 3.))));
     // Hand targets move with the chest.
@@ -984,9 +1022,10 @@ fn hold_pose(p: &mut Pose, pitch: f64, kick: f64) {
     let rest_chest = rig.rest[j("chest") as usize];
     let (g, d, n) = grip_target(rig);
     let rel = |v: [f64; 3]| add(chest_pos, qrot(chest, sub(v, rest_chest)));
-    let kick_off = [0., 0.012 * u * kick, 0.03 * u * kick];
+    p.rot("shoulder_r", qy(-6. * kick));
+    let kick_off = [0., 0.017 * u * kick, 0.045 * u * kick];
     let grip = rel(add(g, kick_off));
-    let fwd = qrot(chest, norm([0., 0.06 * kick, -1.]));
+    let fwd = qrot(chest, norm([0., 0.11 * kick, -1.]));
     p.hand(1, grip, qrot(chest, [1., -1.2, 0.2]), Some((qrot(chest, d), qrot(chest, n))));
     p.fingers(1, 0.95, 0.55, 0.7);
     let fore = add(grip, add(mul(fwd, 0.27 * u), qrot(chest, [-0.03 * u, 0.025 * u, 0.])));
@@ -1030,35 +1069,164 @@ fn reload_pose(p: &mut Pose, t: f64) {
     p.look(0., 0.); p.brows(0.1, 0.2);
 }
 
-fn death_pose(p: &mut Pose, t: f64, back: bool) {
-    let rig = p.rig;
-    let u = rig.u;
+#[derive(Clone, Copy, PartialEq)]
+enum Fall { Back, Forward, Pack }
+
+// Phase runs from impact to rest. The heel supports a backward fall, while
+// in a forward fall the knees become the pivot well before the chest lands.
+fn death_pose(p: &mut Pose, t: f64, style: Fall) {
+    let back = style != Fall::Forward;
+    let r = p.rig;
+    let u = r.u;
+    let t = t.min(0.85);
     let s = if back { 1. } else { -1. };
-    // Knees buckle, then the body tips over and lands with a small bounce.
-    let buckle = curve(t, &[(0., 0.), (0.25, 0.35), (0.45, 0.55), (0.8, 0.85), (1.5, 0.85)]);
-    let fall = curve(t, &[(0., 0.), (0.2, 0.05), (0.55, 0.55), (0.75, 1.0), (0.85, 0.96), (1.0, 1.0), (1.5, 1.0)]);
-    let ground = (rig.hips_y - 0.09 * u) * fall;
-    p.shift([0., -buckle * 0.35 * rig.leg_len * (1. - fall) - ground, s * 0.25 * u * fall]);
-    p.set("hips", qmul(qx(s * 82. * fall), qz(6. * fall)));
-    p.rot("spine", qx(s * 6. * fall - 10. * (1. - fall) * buckle));
-    p.rot("chest", qmul(qx(s * 4. * fall), qy(8. * fall)));
-    p.look(18. * fall, s * 10. * fall - 20. * buckle * (1. - fall));
-    for side in 0..2 {
-        let sg = side_sign(side);
-        let flop = curve(t, &[(0., 0.), (0.3, 30.), (0.7, 70.), (1.5, 80.)]);
-        p.arm(side, s * 20. * (1. - fall) + 20. * fall * sg, mix(12., 60. + 20. * sg, fall), 20. + flop * 0.3);
-        p.fingers(side, 0.4, 0.3, 0.2);
+    // A small sole allowance covers the chord between sampled ankle rotations.
+    let sole = if back { 0.001 } else { 0.003 } * u;
+    let hit = curve(t, &[(0., 0.), (0.09, 1.), (0.22, 0.6), (0.46, 0.)]);
+    let fall = if back {
+        curve(t, &[(0., 0.), (0.22, 0.12), (0.44, 0.46), (0.59, 1.), (0.66, 0.95), (0.76, 1.)])
+    } else {
+        curve(t, &[(0., 0.), (0.22, 0.18), (0.31, 0.22), (0.45, 0.52), (0.6, 1.), (0.67, 0.97), (0.77, 1.)])
+    }.min(1.);
+    // A bulky pack props up the rib cage while the pelvis and arms still land.
+    let (hips, spine, chest) = match style {
+        Fall::Back => (76., 5., 9.),
+        Fall::Pack => (55., 3., 32.),
+        Fall::Forward => (-81., 4., 5.),
+    };
+    p.set("hips", qx(hips * fall));
+    p.rot("spine", qx(s * (10. * hit + spine * fall)));
+    p.rot("chest", qmul(qy(s * 14. * hit), qx(s * (12. * hit + chest * fall))));
+    let nod = curve(t, &[(0., 0.), (0.13, 22.), (0.38, -9.), (0.58, -13.),
+        (0.64, if back { 14. } else { -2. }), (0.71, -4.), (0.82, 4.)]);
+    p.look(if back { -23. * smooth01(0.59, 0.85, t) } else { 72. * smooth01(0.32, 0.61, t) }, s * nod + if style == Fall::Pack { 8. * fall } else { 0. });
+    if back {
+        let drop = 0.04 + 0.96 * (t / 0.58).min(1.).powi(2);
+        let rebound = curve(t, &[(0.58, 0.), (0.64, 0.035), (0.72, 0.)]);
+        let seat = r.ankle_y + 0.056 * u;
+        p.shift([0., (seat - r.hips_y) * drop + (rebound - 0.045 * hit) * u, 0.52 * r.leg_len * t.min(0.58)]);
+        for side in 0..2 {
+            let x = super::body::sfx(side);
+            let sg = side_sign(side);
+            let hip = p.pos(&format!("upper_leg_{x}"));
+            let trail = if side == 0 { 0. } else { smooth01(0.39, 0.59, t) * (1. - smooth01(0.61, 0.81, t)) };
+            let reach = curve(t, &[(0., 0.), (0.24, 0.14), (0.44, 0.47), (0.58, 0.79), (0.84, 0.956 + sg * 0.024)]);
+            let pitch = curve(t, &[(0., 0.), (0.32, 2.), (0.58, 48.), (0.7, 79.), (0.83, 66. + sg * 8.)]).max(0.);
+            let spread = smooth01(0., 0.78, t);
+            let (sin, cos) = pitch.to_radians().psin_cos();
+            let heel = sole + (r.ankle_y * cos + 0.51 * r.foot_fwd * sin).max(r.ankle_y) + 0.18 * u * trail;
+            let ankle = [hip[0] + sg * 0.13 * r.leg_len * spread, heel, hip[2] - reach * r.leg_len];
+            // The knee pole stays off the hip-to-ankle axis as the legs go horizontal.
+            p.solve_ik(&format!("upper_leg_{x}"), &format!("lower_leg_{x}"), &format!("foot_{x}"),
+                ankle, [sg * 0.23, 1., -1.], Reach::Plant);
+            p.set_global(&format!("foot_{x}"), qmul(qy(-sg * 12. * spread), qx(pitch)));
+        }
+    } else {
+        let knee = r.rest[j("lower_leg_l") as usize];
+        let shin = length(sub(r.rest[j("foot_l") as usize], knee));
+        let impact = (t / 0.3).min(1.).powi(2);
+        // The pad rolls from its leading edge onto its face as the shin flattens.
+        let pad = curve(t, &[(0.3, 0.046), (0.345, 0.058), (0.4, 0.048), (0.58, 0.056), (0.8, 0.039)]);
+        let knee_y = mix(knee[1], r.ankle_y + pad * u, impact);
+        let thigh = curve(t, &[(0., 0.), (0.18, 19.), (0.3, 9.), (0.44, -32.), (0.59, -83.2), (0.66, -82.), (0.76, -84.)]);
+        p.set_global("upper_leg_l", qx(thigh));
+        p.set_global("upper_leg_r", qx(thigh));
+        // Recover the root from the rotated hip and thigh, for any leg length.
+        let dy = knee_y - p.pos("lower_leg_l")[1];
+        p.shift([0., dy, -r.leg_len * (0.21 * impact + 0.46 * fall)]);
+        for side in 0..2 {
+            let x = super::body::sfx(side);
+            let sg = side_sign(side);
+            let pitch = curve(t, &[(0., 0.), (0.16, -24.), (0.3, -96.), (0.56, -116.), (0.83, -143. + sg * 5.)]);
+            let (sin, cos) = pitch.to_radians().psin_cos();
+            // Roll over the tip of the shoe, from sole to toe cap.
+            let toe = sole - 1.43 * r.foot_fwd * sin + r.ankle_y * cos.max(-0.18 * cos);
+            let lift = if side == 0 { 0. } else { 0.1 * u * smooth01(0.46, 0.62, t) * (1. - smooth01(0.62, 0.8, t)) };
+            let rise = ((toe + lift - knee_y) / shin).clamp(-1., 1.);
+            let spread = sg * 12. * smooth01(0.12, 0.65, t);
+            p.aim(&format!("lower_leg_{x}"), &format!("foot_{x}"),
+                qrot(qy(spread), [0., rise, (1. - rise * rise).sqrt()]));
+            p.set_global(&format!("foot_{x}"), qmul(qy(spread), qx(pitch)));
+        }
     }
+
+    // Stagger the two slaps. Each segment reaches its own floor contact,
+    // allowing the bent forearm to fold across the body on the forward fall.
+    let chest = p.grot("chest");
     for side in 0..2 {
         let x = super::body::sfx(side);
-        let knee = buckle * 70. * (1. - fall) + 20. * fall * if side == 0 { 1. } else { 0.3 };
-        p.set(&format!("upper_leg_{x}"), qx(knee * 0.9 * s.max(0.)));
-        p.set(&format!("lower_leg_{x}"), qx(-knee));
-        p.set(&format!("foot_{x}"), qx(-20. * fall));
+        let sg = side_sign(side);
+        let open = smooth01(0., 0.23, t);
+        let down = smooth01(0.32, 0.64 + sg * 0.035, t);
+        let (upper, lower) = match (back, side) {
+            (true, 0) => (-53., -26.),
+            (true, _) => (-11., 19.),
+            (false, 0) => (-9., -141.),
+            (false, _) => (-31., -72.),
+        };
+        let arm = format!("upper_arm_{x}");
+        let elbow = format!("lower_arm_{x}");
+        let wrist = format!("hand_{x}");
+        // Keep the glove clear until the forearm has rolled flat.
+        let clearance = if back { 0. } else { 0.05 * (1. - smooth01(0.56, 0.68, t)) };
+        for (a, b, angle, reach, floor) in [
+            (&arm, &elbow, upper, [sg * 0.76, 0.26, -0.65], 0.091),
+            (&elbow, &wrist, lower, [sg * 0.18, 0.62, -0.82], 0.099 + clearance),
+        ] {
+            let len = length(sub(r.rest[j(b) as usize], r.rest[j(a) as usize]));
+            let start = p.pos(a);
+            let dir = qrot(chest, norm(lerp([sg * 0.27, -0.86, -0.46], reach, open)));
+            let contact = (floor * u - start[1]) / len;
+            let azimuth = mix(dir[2].patan2(sg * dir[0]), angle * PI / 180., down);
+            let (dz, dx) = azimuth.psin_cos();
+            let y = mix(dir[1], contact.max(-0.93), down).max(contact).clamp(-1., 1.);
+            let flat = (1. - y * y).sqrt();
+            p.aim(a, b, [sg * dx * flat, y, dz * flat]);
+        }
+        p.rot(&wrist, qx(-s * 9. * smooth01(0.57, 0.8, t)));
+        p.fingers(side, 0.22 + 0.4 * hit, 0.18, 0.22);
     }
-    p.blink(curve(t, &[(0., 0.), (0.1, 0.8), (0.4, 0.5), (0.9, 0.9), (1.5, 0.92)]));
-    p.mouth(curve(t, &[(0., 0.), (0.1, 0.6), (0.6, 0.3), (1.5, 0.25)]), -0.3);
+    p.blink(curve(t, &[(0., 0.), (0.1, 0.8), (0.4, 0.5), (0.77, 1.)]));
+    p.mouth(0.5 * hit + 0.24 * fall, -0.3);
     p.brows(0.2, 0.7 * (1. - fall));
+}
+
+#[cfg(test)]
+mod combat_tests {
+    use super::*;
+
+    #[test]
+    fn strides_close_and_recoil_returns_to_the_grip() {
+        let rig = RigInfo::new(&Body::new(&super::super::test_spec::armoured()));
+        for name in ["idle", "walk", "run", "sprint", "walk_back", "strafe_l", "strafe_r"] {
+            let c = clip(name, &rig).unwrap();
+            for channel in &c.channels {
+                assert!(channel.keys.iter().all(|k| k.value.iter().all(|v| v.is_finite())));
+                assert_eq!(channel.keys.first().unwrap().value, channel.keys.last().unwrap().value, "{name}");
+            }
+            let root = c.channels.iter().find(|c| c.joint == 0 && c.path == AnimationPath::Translation).unwrap();
+            let heights = root.keys.iter().map(|k| k.value[1]);
+            assert!(heights.clone().fold(f64::MAX, f64::min) + 0.01 * rig.u < heights.fold(f64::MIN, f64::max));
+        }
+
+        let fire = clip("holding-right-shoot", &rig).unwrap();
+        let mut wrist = Vec::new();
+        for key in 0..fire.channels[0].keys.len() {
+            let mut p = Pose::new(&rig);
+            for channel in &fire.channels {
+                if channel.path == AnimationPath::Rotation {
+                    p.set(CHARACTER_JOINTS[channel.joint as usize].0, channel.keys[key].value);
+                }
+            }
+            wrist.push(p.pos("hand_r"));
+        }
+        let mut ready = Pose::new(&rig);
+        hold_pose(&mut ready, 0., 0.);
+        let rest = ready.pos("hand_r");
+        assert!(length(sub(wrist[0], rest)) < 1e-6);
+        assert!(wrist[2][1] > rest[1] + 0.02 * rig.u && wrist[2][2] > rest[2] + 0.04 * rig.u);
+        assert!(length(sub(*wrist.last().unwrap(), rest)) < 1e-6);
+    }
 }
 
 fn fight_stance(p: &mut Pose, t: f64, block: f64) {
@@ -1153,4 +1321,61 @@ pub fn grip_socket(rig: &RigInfo, side: usize) -> ([f64; 3], [f64; 4]) {
     // Socket global in the aim pose: +X forward (-Z), +Y up.
     let target = qy(90.);
     (pos, qmul(qinv(h), target))
+}
+
+#[cfg(test)]
+mod death_tests {
+    use super::*;
+
+    #[test]
+    fn deaths_fall_in_opposite_directions_and_hold_their_contacts() {
+        let mut spec = super::super::CharacterSpec::defaults();
+        spec.heads = 6.4;
+        spec.stylize = 0.16;
+        spec.legs = 1.045;
+        for height in [1.2, 1.8] {
+            spec.height = height;
+            let rig = RigInfo::new(&Body::new(&spec));
+            let u = rig.u;
+            for (name, back) in [("death", true), ("death_b", false)] {
+                let clip = clip(name, &rig).unwrap();
+                for ch in &clip.channels {
+                    let last = ch.keys.last().unwrap();
+                    assert!((last.time - 1.2).abs() < 1e-6);
+                    for k in &ch.keys {
+                        assert!(k.value.iter().all(|v| v.is_finite()));
+                        if k.time >= 1.02 { assert_eq!(k.value, last.value); }
+                    }
+                    if ch.path == AnimationPath::Rotation {
+                        for w in ch.keys.windows(2) {
+                            let d: f64 = w[0].value.iter().zip(w[1].value).map(|(x, y)| x * y).sum();
+                            assert!(d > 0.71, "{name} joint {} flipped at {}", ch.joint, w[1].time);
+                        }
+                    }
+                }
+                let pose = |t| {
+                    let mut p = Pose::new(&rig);
+                    death_pose(&mut p, t, if back { Fall::Back } else { Fall::Forward });
+                    p
+                };
+                let mut mid = pose(0.3);
+                let mut rest = pose(1.);
+                assert!(mid.root[1] < rig.hips_y && mid.root[1] > rest.root[1] + 0.3 * u);
+                if !back { assert!((mid.pos("lower_leg_l")[1] / u - 0.126).abs() < 0.001); }
+                assert!((0.12..0.18).contains(&(rest.root[1] / u)));
+                assert!((0.16..0.23).contains(&(rest.pos("chest")[1] / u)));
+                let head = rest.pos("head");
+                assert!((head[2] - rest.root[2]) * if back { 1. } else { -1. } > 0.5 * u);
+                for joint in ["lower_arm_l", "lower_arm_r", "hand_l", "hand_r"] {
+                    assert!((0.08..0.1).contains(&(rest.pos(joint)[1] / u)), "{name} {joint}");
+                }
+                for k in 0..=36 {
+                    let mut p = pose(k as f64 / 36.);
+                    for joint in ["hips", "chest", "head", "lower_leg_l", "lower_leg_r", "foot_l", "foot_r", "toe_l", "toe_r", "hand_l", "hand_r"] {
+                        assert!(p.pos(joint)[1] > 0., "{name} {joint} crossed floor at key {k}");
+                    }
+                }
+            }
+        }
+    }
 }

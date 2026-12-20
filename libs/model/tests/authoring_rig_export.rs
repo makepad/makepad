@@ -33,3 +33,41 @@ fn shape_weight_keys_step_and_events_export_as_real_animation(){
     apply(&mut d,"shape",vec![Operation::Rig(RigOperation::Morph{name:"raise".into(),object:"body".into(),deltas,weight:0.}),Operation::Rig(RigOperation::ClipOptions{name:"act".into(),options:ClipOptions{interpolation:Interpolation::Step,root_motion:true,events:vec![ClipEvent{time:0.5,name:"footstep".into(),payload:"left".into()}],morph_keys:BTreeMap::from([("raise".into(),vec![MorphKey{time:0.,weight:0.},MorphKey{time:1.,weight:1.}])])}})]);
     let glb=makepad_gltf::parse_glb_bytes(&d.compile(None).unwrap().glb).unwrap();let a=&glb.document.animations.as_ref().unwrap()[0];let channel=arr(field(a,"channels")).iter().find(|c|matches!(field(field(c,"target"),"path"),JsonValue::String(p)if p=="weights")).unwrap();let sampler=&arr(field(a,"samplers"))[idx(field(channel,"sampler"))];assert!(matches!(field(sampler,"interpolation"),JsonValue::String(s)if s=="STEP"));assert_eq!(values(&glb,idx(field(sampler,"output")),1),vec![0.,1.]);assert!(matches!(field(field(field(a,"extras"),"MAKEPAD_animation"),"root_motion"),JsonValue::Bool(true)));
 }
+
+#[test]
+#[forbid(unsafe_code)]
+fn indexed_morphs_follow_the_corner_map_across_creases_and_cached_compiles() {
+    let mut doc = Document::new(Limits::default()).unwrap();
+    apply(&mut doc, "box", vec![Operation::Cube { object: "block".into(), size: [1.; 3] }]);
+    let mut cache = CompileCache::default();
+    let plain = doc.compile_with_cache(&mut cache, None).unwrap();
+    let vertex = doc.object("block").unwrap().vertices()[0].id;
+    let delta = [0.07, 0.11, 0.05];
+    apply(&mut doc, "shape", vec![Operation::Rig(RigOperation::Morph {
+        name: "corner".into(), object: "block".into(), weight: 0.4,
+        deltas: BTreeMap::from([(vertex, delta)]),
+    })]);
+    let indexed = doc.compile_with_cache(&mut cache, None).unwrap();
+    assert_eq!(doc.compile(None).unwrap().glb, indexed.glb);
+    assert_eq!(plain.vertices, indexed.vertices);
+    assert!(indexed.vertices < indexed.triangles * 3);
+    let morph = makepad_render::asset_morph::AssetMorph::parse(&indexed.glb, false).unwrap().unwrap();
+    let loaded = makepad_gltf::load_gltf_from_bytes(&indexed.glb, None).unwrap();
+    let mesh = makepad_gltf::decode_mesh_primitive(&loaded, 0, 0).unwrap();
+    let normals = mesh.normals.unwrap();
+    let source = &indexed.primitives[0].source_vertices;
+    assert_eq!(source.len(), mesh.indices.len());
+    assert_eq!(morph.vertices, normals.len());
+    assert_eq!(morph.defaults[0], 0.4);
+    let mut creases = std::collections::BTreeSet::new();
+    for (&id, &index) in source.iter().zip(&mesh.indices) {
+        let start = index as usize * 8;
+        let change = &morph.pixels[start..start + 7];
+        let expected = if id == vertex { creases.insert(index); delta.map(|v| v as f32) } else { [0.; 3] };
+        assert_eq!(change[..3], expected);
+        let normal = normals[index as usize];
+        let length = (0..3).map(|k| (normal[k] + change[4 + k]).powi(2)).sum::<f32>();
+        assert!((length - 1.).abs() < 1e-5);
+    }
+    assert_eq!(creases.len(), 3);
+}

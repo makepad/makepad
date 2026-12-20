@@ -99,6 +99,31 @@ pub struct CortaoConfig {
     pub filter_depth_sensitivity: f32,
     /// filterNormalSensitivity: rejection of normal differences, nonnegative (16.0).
     pub filter_normal_sensitivity: f32,
+    /// Not in CORTAO: screen-space contact shadows toward one directional light,
+    /// in the output's alpha. Off by default.
+    pub contact: CortaoContact,
+}
+
+/// A short march from each surface toward a directional light through the AO
+/// chain's own depth: the shadows of contacts (a foot, a stone, a rail) that are
+/// finer than a shadow map's texels. World units, as the rest of the config.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CortaoContact {
+    /// Steps per pixel, at most [`CONTACT_MAX_STEPS`](super::CONTACT_MAX_STEPS); 0 (the default) marches nothing.
+    pub steps: u32,
+    /// The direction toward the light, in the world (need not be unit length).
+    pub toward_light: [f32; 3],
+    /// The longest march (0.45); close up it shrinks with depth.
+    pub length: f32,
+    /// How deep a surface is taken to be behind its depth sample (0.06): a sample
+    /// further behind passes it (a thin pole does not shadow the wall behind it).
+    pub thickness: f32,
+}
+
+impl Default for CortaoContact {
+    fn default() -> Self {
+        Self { steps: 0, toward_light: [0.0, 1.0, 0.0], length: 0.45, thickness: 0.06 }
+    }
 }
 
 impl Default for CortaoConfig {
@@ -114,6 +139,7 @@ impl Default for CortaoConfig {
             backface_boost: 0.5,
             filter_depth_sensitivity: 512.0,
             filter_normal_sensitivity: 16.0,
+            contact: CortaoContact::default(),
         }
     }
 }

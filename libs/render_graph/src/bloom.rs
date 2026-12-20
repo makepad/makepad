@@ -7,15 +7,18 @@
 //! composites (the window), so the pass sort runs scene -> bloom -> composite.
 //!
 //! * **Bloom** — the energy-conserving "physically based" kind (Jimenez,
-//!   Call of Duty AW): no threshold, a 13-tap downsample chain to ~16 px and
+//!   Call of Duty AW): by default no threshold, a 13-tap downsample chain to ~16 px and
 //!   a 3x3 tent upsample chain back, each level added to the one above. The
 //!   composite mixes a few percent of it into the scene, so only what is
 //!   genuinely bright (sun disc, lamps, emissive windows at night) visibly
 //!   glows. The first downsample weights by 1/(1+luma) (Karis) so a single
 //!   hot texel cannot flicker as a blob.
 //! * **Auto-exposure** — the geometric mean luminance of the smallest bloom
-//!   level, adapted over time into a 1x1 target (ping-pong: the adapt pass
-//!   reads last frame's value). The composite divides a mid-grey key by it
+//!   level, pulled toward its luminance-weighted mean by
+//!   [`BloomPass::highlight_protection`] (bright parts hold detail), adapted
+//!   over time into a 1x1 target (ping-pong: the adapt pass reads last
+//!   frame's value), darkening and brightening at their own speeds
+//!   ([`BloomPass::adapt_rates`]). The composite divides a mid-grey key by it
 //!   and clamps the result to a band around the host's metered exposure, so
 //!   a dark interior opens up and a bright one closes down, but night stays
 //!   night.
@@ -44,6 +47,9 @@ script_mod! {
         // (0 = none): a soft knee on the largest channel, so only what is
         // brighter than it spills.
         u_src: uniform(vec4(0.001, 0.001, 0.0, 0.0))
+        // For selective spill, carry the selected luminance in alpha with the
+        // same filter weights. RGB still meters and blurs the complete scene.
+        u_selection: uniform(vec2(0.0, 0.5))
         depth_clip: 0.0
 
         vertex: fn() {
@@ -52,12 +58,23 @@ script_mod! {
             self.vertex_pos = vec4(self.geom.pos.x * 2.0 - 1.0, 1.0 - self.geom.pos.y * 2.0, 0.0, 1.0)
         }
 
-        bloom_tap: fn(uv: vec2) -> vec3 {
-            let c = self.bloom_knee(max(self.src.sample(uv).xyz, vec3(0.0, 0.0, 0.0)), self.u_src.w)
-            if self.u_src.z > 0.5 {
-                return c / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722)))
+        bloom_tap: fn(uv: vec2) -> vec4 {
+            let src = self.src.sample(uv)
+            var rgb = max(src.xyz, vec3(0.0))
+            // A non-finite texel (NaN from one bad shade, or an f16 overflow
+            // to Inf) adds nothing: blurred, it would spread over the frame.
+            // Both comparisons are false for NaN.
+            let y0 = dot(rgb, vec3(0.2126, 0.7152, 0.0722))
+            let finite = y0 >= 0.0 && y0 < 65000.0
+            if !finite { rgb = vec3(0.0) }
+            let c = self.bloom_knee(rgb, self.u_src.w)
+            let y = dot(c, vec3(0.2126, 0.7152, 0.0722))
+            var selected = src.w
+            if self.u_selection.x > 0.0 {
+                selected = y * self.bloom_fraction(c, self.u_selection.x, self.u_selection.y)
             }
-            return c
+            if self.u_src.z > 0.5 { return vec4(c, selected) / (1.0 + y) }
+            return vec4(c, selected)
         }
 
         pixel: fn() -> vec4f {
@@ -65,9 +82,10 @@ script_mod! {
             var o = self.bloom_down13(uv, self.u_src.xy)
             if self.u_src.z > 0.5 {
                 // Undo the Karis weight on the (now averaged) result.
-                o = o / max(1.0 - dot(o, vec3(0.2126, 0.7152, 0.0722)), 0.05)
+                o = o / max(1.0 - dot(o.xyz, vec3(0.2126, 0.7152, 0.0722)), 0.05)
             }
-            return vec4(o, 1.0)
+            if self.u_selection.x == 0.0 { return vec4(o.xyz, 1.0) }
+            return o
         }
     }
 
@@ -81,7 +99,7 @@ script_mod! {
         same: texture_2d(float)
         // xy = one SMALL-level texel in uv, z = the weight of the smaller
         // levels (1 = the energy-conserving pyramid; less keeps the glow
-        // tight, see `BloomPass::radius`)
+        // tight, see `BloomPass::radius`), w > 0 preserves selected luminance.
         u_small: uniform(vec4(0.001, 0.001, 0.0, 0.0))
         depth_clip: 0.0
 
@@ -93,20 +111,24 @@ script_mod! {
 
         pixel: fn() -> vec4f {
             let uv = self.pos
-            return vec4(self.same.sample(uv).xyz + self.bloom_tent(uv, self.u_small.xy) * self.u_small.z, 1.0)
+            let sum = self.same.sample(uv) + self.bloom_tent(uv, self.u_small.xy) * self.u_small.z
+            if self.u_small.w > 0.0 { return sum }
+            return vec4(sum.xyz, 1.0)
         }
     }
 
-    // 1x1: geometric-mean scene luminance from the smallest level, adapted
-    // toward over time. r = adapted mean luminance.
+    // 1x1: the metered scene luminance from the smallest level, adapted
+    // toward over time. r = adapted, g = this frame's meter.
     mod.draw.DrawExposureAdapt = mod.std.set_type_default() do #(DrawExposureAdapt::script_shader(vm)){
         ..mod.draw.DrawQuad
         color_format: @Rgba16F
         level: texture_2d(float)
         previous: texture_2d(float)
-        // x = adaptation blend this frame (1 - exp(-dt * rate)), y = 1 when
-        // `previous` holds a valid value, z/w unused.
-        u_adapt: uniform(vec4(1.0, 0.0, 0.0, 0.0))
+        // x = this frame's adaptation blend toward a darker scene (the
+        // picture brightens), y = 1 when `previous` holds a valid value, z =
+        // the blend toward a brighter scene (the picture darkens), w =
+        // highlight protection (0 meters the geometric mean alone).
+        u_adapt: uniform(vec4(1.0, 0.0, 1.0, 0.0))
         depth_clip: 0.0
 
         vertex: fn() {
@@ -120,6 +142,8 @@ script_mod! {
             // rarely in the corners).
             var sum = 0.0
             var weight = 0.0
+            var lit = 0.0
+            var lit2 = 0.0
             var y = 0.0
             while y < 8.0 {
                 var x = 0.0
@@ -137,6 +161,8 @@ script_mod! {
                         let w = 1.0 - d * 0.9
                         sum = sum + log2(l) * w
                         weight = weight + w
+                        lit = lit + l * w
+                        lit2 = lit2 + l * l * w
                     }
                     x = x + 1.0
                 }
@@ -145,11 +171,18 @@ script_mod! {
             var current = 0.18
             if weight > 0.0 {
                 current = exp2(sum / weight)
+                // The luminance-weighted mean leans on the frame's bright
+                // parts: where they outshine the rest it raises the meter, so
+                // a window or a lamp keeps its detail.
+                let bright = max(lit2 / max(lit, 0.0001), current)
+                current = exp2(mix(log2(current), log2(bright), self.u_adapt.w))
             }
             let prev = self.previous.sample_nearest(vec2(0.5, 0.5)).x
             var adapted = current
             if self.u_adapt.y > 0.5 && prev > 0.0 && prev < 60000.0 {
-                adapted = exp2(mix(log2(prev), log2(current), self.u_adapt.x))
+                var blend = self.u_adapt.x
+                if current > prev { blend = self.u_adapt.z }
+                adapted = exp2(mix(log2(prev), log2(current), blend))
             }
             return vec4(adapted, current, 0.0, 1.0)
         }
@@ -184,8 +217,33 @@ struct Stage {
 
 /// Smallest bloom level edge, in pixels: the chain stops above it.
 const MIN_LEVEL_PX: f64 = 16.0;
-/// How fast the eye adapts: e-folding rate per second.
+/// The deepest bloom pyramid.
+pub const MAX_BLOOM_LEVELS: usize = 8;
+
+/// How many levels a picture whose shorter side is `short_px` pixels gets: each level halves
+/// the one before and stops at [`MIN_LEVEL_PX`], and none passes `cap`.
+fn level_count(short_px: f64, cap: usize) -> usize {
+    let mut levels = 1usize;
+    while levels < cap.clamp(1, MAX_BLOOM_LEVELS) && short_px / (1u32 << (levels + 1)) as f64 >= MIN_LEVEL_PX {
+        levels += 1;
+    }
+    levels
+}
+/// How fast the eye adapts without [`BloomPass::adapt_rates`]: e-folding
+/// rate per second, both ways.
 const ADAPT_RATE: f32 = 0.8;
+
+/// This frame's adaptation blends `(toward a brighter scene, toward a darker
+/// one)` for `dt` seconds at `rates` (the picture's darkening and brightening
+/// speeds in e-folds per second, [`BloomPass::adapt_rates`]): 0 holds, 1
+/// takes the new meter whole. A negative or NaN step holds.
+pub fn adapt_blends(dt: f32, rates: (f32, f32)) -> (f32, f32) {
+    let blend = |rate: f32| {
+        let k = dt * rate;
+        if k.is_finite() && k > 0.0 { 1.0 - (-k).exp() } else if k == f32::INFINITY { 1.0 } else { 0.0 }
+    };
+    (blend(rates.0), blend(rates.1))
+}
 
 /// The bloom + auto-exposure chain (see the module doc).
 #[derive(Default)]
@@ -210,6 +268,9 @@ pub struct BloomPass {
     /// The first level's brightness threshold (0 = none: the whole image
     /// feeds the pyramid): a soft knee on the largest channel.
     pub threshold: f32,
+    /// Optional peak threshold and relative knee for a separate luminance
+    /// mask in bloom alpha. Leaves RGB intact for exposure and tilt-shift.
+    pub selection: Option<(f32, f32)>,
     /// Average the first level's light as it is, without the Karis weight, so
     /// the chain conserves energy and a host's glow share stays the share it
     /// asks for. A lone hot texel can flicker on a moving view. Default: false.
@@ -218,6 +279,16 @@ pub struct BloomPass {
     /// the energy-conserving pyramid; less keeps the glow tight). The
     /// composite normalises by [`BloomPass::levels`].
     pub radius: Option<f32>,
+    /// How fast the adapted exposure follows the meter, in e-folds per
+    /// second: `(darkening toward a brighter scene, brightening toward a
+    /// darker one)`. `None` adapts both ways at the stock 0.8.
+    pub adapt_rates: Option<(f32, f32)>,
+    /// How far the frame's brightest parts pull the exposure meter, 0..1
+    /// (0, the default, meters the geometric mean alone).
+    pub highlight_protection: f32,
+    /// The most levels the pyramid takes (`None`: [`MAX_BLOOM_LEVELS`]); each level is a down
+    /// and an up pass, so a host short of fill rate trades the widest glow for them.
+    pub max_levels: Option<usize>,
     /// Total GPU ms of the chain (a frame or two behind).
     pub gpu_ms: f64,
 }
@@ -321,10 +392,7 @@ impl BloomPass {
     pub fn run(&mut self, cx: &mut Cx2d, size: DVec2, scene: &Texture, parent: DrawPassId, dt: f32) -> bool {
         let dpi = cx.current_dpi_factor();
         let px = size * dpi;
-        let mut levels = 1usize;
-        while levels < 8 && px.x.min(px.y) / (1u32 << (levels + 1)) as f64 >= MIN_LEVEL_PX {
-            levels += 1;
-        }
+        let levels = level_count(px.x.min(px.y), self.max_levels.unwrap_or(MAX_BLOOM_LEVELS));
         if !self.ensure(cx.cx, levels) {
             return false;
         }
@@ -371,6 +439,7 @@ impl BloomPass {
             dvec2((px.x / s).floor().max(1.0), (px.y / s).floor().max(1.0))
         };
 
+        let (threshold, knee) = self.selection.unwrap_or((0.0, 0.5));
         // ---- down ----------------------------------------------------------
         for i in 0..levels {
             let (src, src_px) = if i == 0 { (scene.clone(), px) } else { (self.down_tex[i - 1].clone(), level_size(i - 1)) };
@@ -378,6 +447,10 @@ impl BloomPass {
             let draw = self.draw_down.as_mut().unwrap();
             let dv = &mut draw.draw_super.draw_vars;
             dv.set_texture(0, &src);
+            dv.options.alpha_blend = false;
+            // A negative threshold propagates alpha from a preceding level.
+            let select = if i > 0 && threshold > 0.0 { -1.0 } else { threshold };
+            dv.set_uniform(cx.cx, live_id!(u_selection), &[select, knee]);
             dv.set_uniform(cx.cx, live_id!(u_src), &[1.0 / src_px.x as f32, 1.0 / src_px.y as f32, if i == 0 && !self.flat_weights { 1.0 } else { 0.0 }, if i == 0 { self.threshold.max(0.0) } else { 0.0 }]);
             record(cx, &mut self.down[i], level_size(i), &dst, &mut |cx, r| draw.draw_abs(cx, r));
         }
@@ -390,8 +463,9 @@ impl BloomPass {
             let draw = self.draw_up.as_mut().unwrap();
             let dv = &mut draw.draw_super.draw_vars;
             dv.set_texture(0, &small);
+            dv.options.alpha_blend = false;
             dv.set_texture(1, &same);
-            dv.set_uniform(cx.cx, live_id!(u_small), &[1.0 / small_px.x as f32, 1.0 / small_px.y as f32, self.radius.unwrap_or(1.0), 0.0]);
+            dv.set_uniform(cx.cx, live_id!(u_small), &[1.0 / small_px.x as f32, 1.0 / small_px.y as f32, self.radius.unwrap_or(1.0), threshold]);
             record(cx, &mut self.up[i], level_size(i), &dst, &mut |cx, r| draw.draw_abs(cx, r));
         }
         // ---- adapt -------------------------------------------------------------
@@ -405,8 +479,9 @@ impl BloomPass {
             let dv = &mut draw.draw_super.draw_vars;
             dv.set_texture(0, &smallest);
             dv.set_texture(1, &previous);
-            let blend = 1.0 - (-dt * ADAPT_RATE).exp();
-            dv.set_uniform(cx.cx, live_id!(u_adapt), &[blend, if self.valid_frames > 0 { 1.0 } else { 0.0 }, 0.0, 0.0]);
+            let (darken, brighten) = adapt_blends(dt, self.adapt_rates.unwrap_or((ADAPT_RATE, ADAPT_RATE)));
+            let protection = if self.highlight_protection.is_finite() { self.highlight_protection.clamp(0.0, 1.0) } else { 0.0 };
+            dv.set_uniform(cx.cx, live_id!(u_adapt), &[brighten, if self.valid_frames > 0 { 1.0 } else { 0.0 }, darken, protection]);
             record(cx, self.adapt.as_mut().unwrap(), dvec2(1.0, 1.0), &target, &mut |cx, r| draw.draw_abs(cx, r));
             self.valid_frames = self.valid_frames.saturating_add(1);
         }
@@ -425,5 +500,51 @@ impl BloomPass {
         // A deferred recording leaves the whole interval for the next exposure update.
         self.last_time = Some(cx.time());
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The adapt pass's step (`DrawExposureAdapt`), in log luminance.
+    fn adapt_step(previous: f32, current: f32, (darken, brighten): (f32, f32)) -> f32 {
+        let blend = if current > previous { darken } else { brighten };
+        (previous.log2() + (current.log2() - previous.log2()) * blend).exp2()
+    }
+
+    #[test]
+    fn exposure_darkens_faster_than_it_opens_and_holds_on_bad_time() {
+        let rates = (2.0, 0.8);
+        let (darken, brighten) = adapt_blends(1.0 / 60.0, rates);
+        assert!(darken > brighten && brighten > 0.0 && darken < 1.0);
+        let stock = adapt_blends(1.0 / 60.0, (ADAPT_RATE, ADAPT_RATE));
+        assert!(stock.0 == stock.1 && (stock.0 - (1.0 - (-ADAPT_RATE / 60.0f32).exp())).abs() < 1.0e-7, "the stock rate both ways");
+        for dt in [0.0, -1.0, f32::NAN] {
+            assert_eq!(adapt_blends(dt, rates), (0.0, 0.0), "dt {dt} holds");
+        }
+        assert_eq!(adapt_blends(f32::INFINITY, rates), (1.0, 1.0), "an unbounded step meters instantly");
+        // Two stops each way for half a second at 60 Hz: walking into the
+        // light the picture has closed most of the way; back into the dark
+        // it has opened far less.
+        let (mut up, mut down) = (1.0f32, 4.0f32);
+        for _ in 0..30 {
+            up = adapt_step(up, 4.0, (darken, brighten));
+            down = adapt_step(down, 1.0, (darken, brighten));
+        }
+        let closed = up.log2() / 2.0;
+        let opened = (4.0f32.log2() - down.log2()) / 2.0;
+        assert!(closed > 0.6 && opened < 0.4 && closed > opened * 1.8, "closed {closed}, opened {opened}");
+    }
+
+    #[test]
+    fn the_pyramid_stops_at_the_cap_the_host_sets() {
+        // 1080 p: 1080 / 2^(n+1) stays at or above 16 px through n = 6.
+        assert_eq!(level_count(1080.0, MAX_BLOOM_LEVELS), 6);
+        assert_eq!(level_count(1080.0, 4), 4);
+        assert_eq!(level_count(1080.0, 0), 1, "never below one level");
+        assert_eq!(level_count(4320.0, 99), MAX_BLOOM_LEVELS, "never above the deepest");
+        assert_eq!(level_count(40.0, 4), 1, "a small picture takes what fits");
+        assert_eq!(BloomPass::default().max_levels, None, "the full pyramid by default");
     }
 }

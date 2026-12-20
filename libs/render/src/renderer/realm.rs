@@ -270,6 +270,7 @@ impl Renderer {
     pub fn enter_realm(&mut self) {
         self.volume_fog.reset();
         self.ssr.reset();
+        self.shutter_camera = None;
         self.custom_draws.clear();
         self.traced_programs.clear();
         // The stock IBL program went with them: a build of it that failed
@@ -288,6 +289,7 @@ impl Renderer {
         // Keep resident rig geometry and the palette texture allocation;
         // only their frame-to-instance mapping belongs to the old realm.
         self.skin_joint_bases.clear();
+        self.skin_morph_bases.clear();
         // Preserve the monotonic bake key across realms, including any retirement edits.
         self.placed_models.replace(Vec::new(), self.placed_models.retired_count != 0);
         self.placed_models.static_by_model.clear();
@@ -296,6 +298,7 @@ impl Renderer {
         self.placed_caster_indices.clear();
         self.placed_prefix = None;
         self.csm_static_casters.clear();
+        self.csm_world_primitives.clear();
         self.csm_material_sources.clear();
         self.csm_static_blocks.clear();
         // The grass stays: the host replaces or removes it (set_grass), so a
@@ -304,8 +307,7 @@ impl Renderer {
         self.world_attachments.clear();
         self.view_models.clear();
         self.placed_scene_signature = None;
-        self.vfx.records.clear();
-        self.vfx.decals.clear();
+        self.vfx.clear_frame();
         self.firework_instances.clear();
         self.smoke_volumes.clear();
 
@@ -542,6 +544,7 @@ impl Renderer {
     /// Looked up beside the pack's models, which is where `tools/ao_bake`
     /// writes it. Greyscale is expanded to RGBA because the texture path is
     /// 32-bit; the shader reads .x.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn models_root() -> std::path::PathBuf {
         std::path::PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -549,8 +552,17 @@ impl Renderer {
         ))
     }
 
+    /// A file beside the pack's models; wasm32 has no checkout to read, so there is never one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_model_file(relative: &str) -> Option<Vec<u8>> {
+        std::fs::read(Self::models_root().join(relative)).ok()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn read_model_file(_relative: &str) -> Option<Vec<u8>> { None }
+
     pub(super) fn load_pack_ao(cx: &mut Cx, pack: &str) -> Option<Texture> {
-        let png = std::fs::read(Self::models_root().join(pack).join("ao_atlas.png")).ok()?;
+        let png = Self::read_model_file(&format!("{pack}/ao_atlas.png"))?;
         Self::gray_png_texture(cx, &png).map(|(t, _, _)| t)
     }
 
@@ -558,7 +570,7 @@ impl Renderer {
     /// The dimensions ride along: they are the shape of the model's chart
     /// layout, which is what sizes its lightmap region.
     pub(super) fn load_model_ao(cx: &mut Cx, id: &str) -> Option<(Texture, usize, usize)> {
-        let png = std::fs::read(Self::models_root().join(format!("{id}.ao.png"))).ok()?;
+        let png = Self::read_model_file(&format!("{id}.ao.png"))?;
         Self::gray_png_texture(cx, &png)
     }
 
@@ -628,8 +640,7 @@ impl Renderer {
 
     /// The prebaked mesh for `id`, if `tools/ao_bake` has produced one.
     pub(super) fn load_aomesh(id: &str) -> Option<StaticModel> {
-        let path = Self::models_root().join(format!("{id}.aomesh"));
-        StaticModel::from_aomesh(&std::fs::read(path).ok()?)
+        StaticModel::from_aomesh(&Self::read_model_file(&format!("{id}.aomesh"))?)
     }
 
     pub(super) fn caster_for<'a>(
@@ -644,7 +655,7 @@ impl Renderer {
 
     /// Append a static copy's caster layers. Cascades track their material sources and
     /// displacement bounds. The atlas keeps the first layer and any additional derived
-    /// casters on the full-detail model. Far stand-ins serve the outer cascades only.
+    /// casters on the full-detail model. The mesh and stand-in share one changeover distance.
     pub(super) fn push_static_caster_layers(
         programs: &std::collections::BTreeMap<String, Box<CustomMaterial>>,
         model: &LoadedModel,
@@ -659,7 +670,7 @@ impl Renderer {
         let layers = || std::iter::once((model.geometry.as_ref(), &model.texture, &model.material))
             .chain(model.extra_draws.iter().map(|(g, t, _, _, m)| (g.as_ref(), t, m)));
         let stand_in = |m: &LayerMaterial| m.surface.as_ref().is_some_and(|s| s.definition.impostor > 0.0);
-        let has_stand_in = cascades && layers().any(|(_, _, m)| m.traced_required.is_none() && stand_in(m));
+        let switch = model.stand_in.filter(|_| cascades).map(|s| s.distance);
         let resolve = |binding: &CustomMaterialInstance| {
             let caster = Self::caster_for(programs, binding)?;
             let bounds = if cascades && caster.bounds_pad > 0.0 {
@@ -675,6 +686,10 @@ impl Renderer {
         for (index, (geometry, texture, layer)) in layers().filter(|(_, _, m)| m.traced_required.is_none()).enumerate() {
             let caster = shared.unwrap_or_else(|| inst.material_of(&layer.name).and_then(resolve));
             if !cascades && index != 0 && (caster.is_none() || stand_in(layer)) { continue; }
+            // A blended layer or a pane of glass casts no solid shadow (a
+            // material with its own caster decides that itself).
+            let coverage = super::bake_passes::caster_coverage(texture, layer);
+            if caster.is_none() && coverage.is_none() { continue; }
             let (material, (min, max)) = match caster {
                 Some((caster, bounds)) => {
                     if let Some((instance, records)) = &mut sources {
@@ -690,8 +705,12 @@ impl Renderer {
             let surface = layer.surface.as_ref().filter(|_| cascades);
             out.push(GpuBakeMesh {
                 geometry: geometry.geometry_id(), transform: inst.transform, min, max, material,
-                band: if !has_stand_in { CasterBand::All } else if stand_in(layer) { CasterBand::Far } else { CasterBand::Near },
-                cutout: surface.is_some_and(|s| s.definition.alpha_mode == 1).then(|| texture.clone()),
+                band: match switch {
+                    None => CasterBand::All,
+                    Some(d) if stand_in(layer) => CasterBand::StandIn(d),
+                    Some(d) => CasterBand::Mesh(d),
+                },
+                cutout: coverage.flatten().filter(|_| cascades),
                 msdf: surface.and_then(|s| s.definition.msdf.map(|text| (text, s.definition.base_alpha, inst.color_adjust.w))),
             });
             if !cascades && matches!(shared, Some(None)) { break; }
@@ -736,7 +755,7 @@ impl Renderer {
 
     /// Remove a static placed copy from rendering, shadow casting, lighting and
     /// bake inputs until the host hands a changed list (a different placed scene
-    /// signature or length). Identical refills and tint changes keep it retired.
+    /// signature). Dynamic tails and tint changes keep it retired.
     pub fn retire_placed_copy(&mut self, slot: usize) {
         let placed = &mut self.placed_models;
         // Only the host's list can retire; the frame's transient item tail cannot.
@@ -941,7 +960,7 @@ impl Renderer {
             }
             _ => {
                 let len = prefix(&mut instances);
-                (len, extend_placed_signatures((0, 0), &instances[..len]), 0)
+                (len, extend_placed_signatures((0, 0), 0, &instances[..len]), 0)
             }
         };
         self.placed_prefix = Some((prefix_key, len, prefix_signatures));
@@ -949,7 +968,7 @@ impl Renderer {
         tail(&mut t);
         let end = t.at;
         instances.truncate(end);
-        let signatures = extend_placed_signatures(prefix_signatures, &instances[len..]);
+        let signatures = extend_placed_signatures(prefix_signatures, len, &instances[len..]);
         if let Err(error) = self.try_set_models_signed(instances, signatures, kept) {
             self.report_asset_light_error(error);
         }
@@ -958,6 +977,21 @@ impl Renderer {
     /// The host's list as handed, in slot order, including retired copies.
     pub fn placed_models(&self) -> &[ModelInstance] {
         self.placed_models.all_including_retired()
+    }
+
+    /// Every copy the next draw presents: the live placed slots, then the
+    /// world attachments, each with the target that names it. Retired slots
+    /// are left out.
+    pub fn live_model_instances(&self) -> impl Iterator<Item = (ModelTarget, &ModelInstance)> + '_ {
+        self.placed_models.live().map(|(slot, m)| (ModelTarget::Instance(slot), m))
+            .chain(self.world_attachments.iter().enumerate().map(|(at, m)| (ModelTarget::Attachment(at), m)))
+    }
+
+    /// The lights the last scene draw resolved, before clustering: world
+    /// space, in the lane's units (after its HDR gains), entity, asset, host
+    /// and world lights together.
+    pub fn resolved_frame_lights(&self) -> &[crate::lightmap::LmLight] {
+        &self.frame_lights
     }
 
     pub(super) fn lm_remap_owner(&self, copy: &ModelInstance) -> Option<LmRemapOwner> {
@@ -1015,7 +1049,7 @@ impl Renderer {
         if count>0&&!self.clustered_enabled{return Err("authored punctual lights need the clustered renderer; they are skipped".into())}Ok(())
     }
     pub fn try_set_models(&mut self, instances: Vec<ModelInstance>)->Result<(),String> {
-        let signatures = extend_placed_signatures((0, 0), &instances);
+        let signatures = extend_placed_signatures((0, 0), 0, &instances);
         self.placed_prefix = None;
         self.try_set_models_signed(instances, signatures, 0)
     }
@@ -1026,13 +1060,13 @@ impl Renderer {
     }
 
     fn install_placed_list(&mut self, instances: Vec<ModelInstance>, signature: u64, paint_signature: u64, kept: usize, restore_review_slots: bool) {
-        let scene_changed = self.placed_scene_signature != Some(signature)
-            || instances.len() != self.placed_models.retired.len();
+        let scene_changed = self.placed_scene_signature.unwrap_or_default() != signature;
+        self.placed_scene_signature = Some(signature);
         let restoring = self.placed_models.retired_count != 0 && (scene_changed || restore_review_slots);
-        if restoring || self.placed_paint_signature != Some(paint_signature) {
+        if restoring || self.placed_paint_signature.unwrap_or_default() != paint_signature {
             self.models_gi_rev = self.models_gi_rev.wrapping_add(1);
-            self.placed_paint_signature = Some(paint_signature);
         }
+        self.placed_paint_signature = Some(paint_signature);
         // Statics are cached against a key; any meaningful placed-scene
         // change must break it or an equal-length replacement would retain
         // the previous realm's lamps and shadows.
@@ -1041,12 +1075,8 @@ impl Renderer {
             // next frame (`rekey_lm_remaps`); the models_rev bump re-kicks the
             // bake once the world settles.
             self.models_rev = self.models_rev.wrapping_add(1);
-            self.placed_scene_signature = Some(signature);
-            // Per-slot door commands are indexed by placed position and go
-            // stale with a changed list. Per-model ones do not — an imported
-            // level keeps its doors open across a harmless list rebuild.
-            self.model_anim_state.forget_slots();
         }
+        self.model_anim_state.retain_slots(&instances, kept, scene_changed);
         if restoring {
             self.placed_blocks.invalidate();
             if self.placed_models.retired_lamp && self.lm_lights.is_empty() { self.lamp_cache_rev = None; }
@@ -1247,6 +1277,7 @@ impl Renderer {
         if self.clustered_lighting() != clustered {
             self.set_clustered_lighting(clustered);
         }
+        if borrow { self.apply_lighting(&live.lighting); }
         if self.atlas_borrowed != borrow {
             // The two CPU bakes can have the same generation but different slab colours.
             self.slab_key = None;
@@ -1277,7 +1308,7 @@ impl Renderer {
         let mut copies = self.placed_models.take_all_including_retired();
         refill_from_slice(&mut copies, source);
         let (scene, paint) = live.placed_scene_signature.zip(live.placed_paint_signature)
-            .unwrap_or_else(|| extend_placed_signatures((0, 0), &copies));
+            .unwrap_or_else(|| extend_placed_signatures((0, 0), 0, &copies));
         // A review can miss a host edit and its reversal between frames. Restore
         // stale review tombstones if the host now shows any of those slots.
         let restore = self.placed_models.retired_count != 0 && self.placed_models.retired.iter()
@@ -1308,6 +1339,7 @@ impl Renderer {
         self.sky_hour = live.sky_hour;
         self.review_lights = Some(live.frame_lights.clone());
         self.trample.mirror_from(&live.trample);
+        self.water.mirror_foam(&live.water);
         self.grade = live.grade;
         self.bloom = live.bloom;
         self.fxaa = live.fxaa;
@@ -1321,30 +1353,41 @@ impl Renderer {
     pub fn mirror_review_assets_from(&mut self, live: &Self, live_light: bool) {
         // A neutral map capture refreshes assets but skips the live pose/light mirror.
         self.mirror_review_shadows_from(live, live_light);
+        let matches = |a: &LoadedModel, b: &LoadedModel| {
+            a.geometry.geometry_id() == b.geometry.geometry_id()
+                && a.texture.texture_id() == b.texture.texture_id() && a.same_shadow_layers(b)
+        };
         let same = self.static_models.len() == live.static_models.len()
-            && self.static_models.iter().zip(&live.static_models).all(|((id, a), (other, b))| {
-                id == other && a.geometry.geometry_id() == b.geometry.geometry_id()
-                    && a.texture.texture_id() == b.texture.texture_id() && a.same_shadow_layers(b)
-            });
-        // A change of which models cast does not change the models themselves.
-        // Same invalidation as `set_model_casts_shadow`.
-        if self.model_casts_shadow != live.model_casts_shadow {
-            self.model_casts_shadow.clone_from(&live.model_casts_shadow);
-            self.placed_scene_signature = None;
-            self.models_rev = self.models_rev.wrapping_add(1);
-            self.rebuild_csm_static_casters();
+            && self.static_models.iter().zip(&live.static_models).all(|((id, a), (other, b))| id == other && matches(a, b));
+        if same && self.model_casts_shadow == live.model_casts_shadow { return; }
+        // A different catalogue index only affects lookup tables. A change to
+        // a placed static's actual asset also invalidates its lighting.
+        fn index(list: &[(String, LoadedModel)]) -> std::collections::HashMap<&str, usize> {
+            list.iter().enumerate().map(|(i, (name, _))| (name.as_str(), i)).collect()
         }
-        if same { return; }
-        self.static_models.clone_from(&live.static_models);
-        self.lm_model_charts.clone_from(&live.lm_model_charts);
+        let old = index(&self.static_models);
+        let new = index(&live.static_models);
+        let used: std::collections::HashSet<_> = self.placed_models.live().filter(|(_, m)| !m.dynamic)
+            .map(|(_, m)| m.model.as_str()).collect();
+        let moved = used.iter().any(|&id| old.get(id) != new.get(id));
+        let shadow = used.iter().any(|&id| self.model_casts_shadow.get(id) != live.model_casts_shadow.get(id));
+        let changed = used.iter().any(|&id| match (old.get(id), new.get(id)) {
+            (Some(&i), Some(&j)) => !matches(&self.static_models[i].1, &live.static_models[j].1),
+            (None, None) => false,
+            _ => true,
+        });
         self.model_casts_shadow.clone_from(&live.model_casts_shadow);
-        self.ao_textures.clone_from(&live.ao_textures);
-        self.model_pack.clone_from(&live.model_pack);
-        self.model_lod_chains.clone_from(&live.model_lod_chains);
-        self.model_lod_chains_dirty = live.model_lod_chains_dirty;
-        self.models_rev = self.models_rev.wrapping_add(1);
-        self.models_gi_rev = self.models_gi_rev.wrapping_add(1);
-        self.rebuild_csm_static_casters();
+        if !same {
+            self.static_models.clone_from(&live.static_models);
+            self.lm_model_charts.clone_from(&live.lm_model_charts);
+            self.ao_textures.clone_from(&live.ao_textures);
+            self.model_pack.clone_from(&live.model_pack);
+            self.model_lod_chains.clone_from(&live.model_lod_chains);
+            self.model_lod_chains_dirty = live.model_lod_chains_dirty;
+        }
+        if changed || shadow { self.models_rev = self.models_rev.wrapping_add(1); }
+        if changed { self.models_gi_rev = self.models_gi_rev.wrapping_add(1); }
+        if moved || changed || shadow { self.rebuild_csm_static_casters(); }
     }
 
     pub fn review_models_ready(&self) -> bool {
@@ -1540,9 +1583,8 @@ impl Renderer {
         if let Some(d) = self.splat_draw.as_deref_mut() {
             d.pbr.skinned.draw_vars.refresh_after_reload(cx);
         }
-        let stock = self.splat_draw.as_ref().and_then(|d| d.pbr.skinned.draw_vars.draw_shader_id);
-        let shader = if stock.is_some() { self.lane_shaders(cx, super::variants::ModelLane::Splat, stock).0 } else { None };
-        self.splat_ready = shader.is_some_and(|id| self.recorded_shader_ready(cx, id));
+        let held = self.splat_draw.as_ref().and_then(|d| d.pbr.skinned.draw_vars.draw_shader_id);
+        self.splat_ready = self.material_lane_ready(cx, super::variants::ModelLane::Splat, held);
     }
 
     /// Prewarm installed traced surfaces on the current scene target before
@@ -1717,9 +1759,8 @@ impl Renderer {
         if let Some(d) = self.foliage_draw.as_deref_mut() {
             d.pbr.skinned.draw_vars.refresh_after_reload(cx);
         }
-        let stock = self.foliage_draw.as_ref().and_then(|d| d.pbr.skinned.draw_vars.draw_shader_id);
-        let shader = if stock.is_some() { self.lane_shaders(cx, super::variants::ModelLane::Foliage, stock).0 } else { None };
-        self.foliage_ready = shader.is_some_and(|id| self.recorded_shader_ready(cx, id));
+        let held = self.foliage_draw.as_ref().and_then(|d| d.pbr.skinned.draw_vars.draw_shader_id);
+        self.foliage_ready = self.material_lane_ready(cx, super::variants::ModelLane::Foliage, held);
     }
 
     /// Decide once per frame, before any model pass, whether far stand-ins
@@ -1857,21 +1898,6 @@ impl Renderer {
     pub fn dynamic_shade(&self, p: Vec3f) -> f32 {
         self.bake.dynamic_shade(p)
     }
-}
-
-/// Fold copies in host slot order. The cached pair is the state just before
-/// the tail, so continuing it gives the same result at every prefix boundary.
-/// The list length is checked separately when these signatures are installed.
-fn extend_placed_signatures((mut scene, mut paint): (u64, u64), copies: &[ModelInstance]) -> (u64, u64) {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    for copy in copies {
-        let (copy_scene, copy_paint) = placed_scene_signatures(std::slice::from_ref(copy));
-        scene = scene.wrapping_mul(PRIME) ^ copy_scene;
-        if !copy.dynamic {
-            paint = paint.wrapping_mul(PRIME) ^ copy_paint;
-        }
-    }
-    (scene, paint)
 }
 
 /// A portion of the placed list being refilled. Each push overwrites the

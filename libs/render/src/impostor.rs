@@ -83,16 +83,7 @@ pub struct ImpostorBake {
     pub crown: bool,
 }
 
-fn f16_to_f32(h: u16) -> f32 {
-    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let e = ((h >> 10) & 0x1f) as i32;
-    let m = (h & 0x3ff) as f32;
-    s * match e {
-        0 => m * 2f32.powi(-24),
-        31 => f32::INFINITY,
-        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
-    }
-}
+use crate::bake_blob::f16_to_f32;
 
 /// The direction toward the viewer of grid point (i, j) (shaders/impostor.rs
 /// `imp_frame_dir` is the same formula).
@@ -338,8 +329,8 @@ pub fn bake(glb: &[u8], cell: usize) -> Option<ImpostorBake> {
                         albedo[o + 2] = (bl * tint[2] * 255.0).clamp(0.0, 255.0) as u8;
                         ao[o / 4] = (occ * 255.0).round().clamp(0.0, 255.0) as u8;
                         // Alpha tells leaves (LEAF_ALPHA) from the solid core and
-                        // trunk (255): the stand-in's shadow lets light through
-                        // some leaf texels (shaders/lm_depth.rs).
+                        // trunk (255): the stand-in's lit surface lets the sun
+                        // through leaf texels (shaders/impostor.rs).
                         albedo[o + 3] = if t.layer.cutoff.is_some() { LEAF_ALPHA } else { 255 };
                         // A leaf texel's normal leans out from the crown's
                         // middle at its own position: bent once per card

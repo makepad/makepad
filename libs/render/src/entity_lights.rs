@@ -1,8 +1,8 @@
 //! Entity-space fixture placement. Uses the same pose as the visible chassis;
 //! no cached transforms or geometry revisions, and no per-frame script writes.
-use crate::{lightmap::LmLight, Renderer};
+use crate::{lightmap::{area_basis, AreaEmitter, AreaRect, LmLight}, Renderer};
 use makepad_draw::*;
-use makepad_scene::{Entity, EntityLight, World};
+use makepad_scene::{Entity, EntityLight, LightShape, World};
 
 pub fn place_entity_light(owner: &Entity, light: &EntityLight) -> Option<LmLight> {
     if !light.enabled || light.intensity <= 0.0 || light.validate().is_err() {
@@ -26,7 +26,26 @@ pub fn place_entity_light(owner: &Entity, light: &EntityLight) -> Option<LmLight
     }
     let mut placed = LmLight::omni(pos, light.color * light.intensity, light.range);
     placed.dir = dir * (1.0 / len);
-    placed.cone = light.spot.then_some((light.inner_angle, light.outer_angle));
+    let shape = light.effective_shape();
+    placed.cone = (shape == LightShape::Spot).then_some((light.inner_angle, light.outer_angle));
+    let tangent = matrix
+        .transform_vec4(vec4(light.tangent.x, light.tangent.y, light.tangent.z, 0.0))
+        .to_vec3f();
+    let size = tangent.length();
+    placed.area = match shape {
+        LightShape::Point | LightShape::Spot => None,
+        _ if !size.is_finite() || size < 1.0e-6 => return None,
+        LightShape::Rect { width, height } => {
+            // At right angles to the normal; a tangent along it takes the
+            // normal's own basis.
+            let across = tangent - placed.dir * tangent.dot(placed.dir);
+            let tangent = if across.length() > size * 1.0e-4 { across.normalize() } else { area_basis(placed.dir).0 };
+            Some(AreaEmitter::Rect(AreaRect { tangent, half_width: width * 0.5, half_height: height * 0.5 }))
+        }
+        LightShape::Tube { length, radius } => {
+            Some(AreaEmitter::Tube { axis: tangent * (1.0 / size), half_length: length * 0.5, radius })
+        }
+    };
     placed.shadows = light.shadows;
     placed.volumetric = light.volumetric;
     Some(placed)

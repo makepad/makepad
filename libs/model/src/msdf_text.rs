@@ -1,15 +1,16 @@
-//! Shaped, embedded vector text for material textures and vector canvases.
+//! Shaped vector text for material textures and vector canvases.
 //! RGB is a distance field, never colour; A is an independent badge SDF.
 use crate::Limits;
 use makepad_font_core::{
     font::{Font, FontId},
-    font_face::{FontData, FontFace},
+    font_face::FontFace,
+    font_files,
     geom::Size,
     glyph_outline::GlyphOutline,
     image::{Bgra, Image},
     msdfer::Msdfer,
     raster::{render_msdf, Settings},
-    rustybuzz::UnicodeBuffer,
+    harfrust::UnicodeBuffer,
 };
 use std::{cell::RefCell, collections::{BTreeMap, HashMap, VecDeque}, rc::Rc};
 
@@ -52,16 +53,21 @@ fn glyph_field(key: GlyphFieldKey, render: impl FnOnce() -> Image<Bgra>) -> Rc<I
     field
 }
 
-/// The same embedded faces serve both material text and vector canvases.
+/// The faces material text and vector canvases draw with, by name, and the widgets' font
+/// file each is read from at run time ([`font_files`]).
+pub const TEXT_FACES: &[(&str, &str)] = &[
+    ("plex", "makepad_widgets/resources/IBMPlexSans-Text.ttf"),
+    ("plex-semibold", "makepad_widgets/resources/IBMPlexSans-SemiBold.ttf"),
+    ("plex-italic", "makepad_widgets/resources/IBMPlexSans-Italic.ttf"),
+    ("plex-bold-italic", "makepad_widgets/resources/IBMPlexSans-BoldItalic.ttf"),
+    ("inter", "makepad_widgets/resources/Inter.ttf"),
+    ("roboto-flex", "makepad_widgets/resources/RobotoFlex.ttf"),
+];
+
+/// One of [`TEXT_FACES`] at the given variations; material text and vector canvases share it.
 pub fn text_face(name: &str, weight: Option<f32>, width: Option<f32>) -> Result<FontFace, String> {
-    let bytes: &'static [u8] = match name {
-        "plex" => include_bytes!("../../../widgets/resources/IBMPlexSans-Text.ttf"),
-        "plex-semibold" => include_bytes!("../../../widgets/resources/IBMPlexSans-SemiBold.ttf"),
-        "plex-italic" => include_bytes!("../../../widgets/resources/IBMPlexSans-Italic.ttf"),
-        "plex-bold-italic" => include_bytes!("../../../widgets/resources/IBMPlexSans-BoldItalic.ttf"),
-        "inter" => include_bytes!("../../../widgets/resources/Inter.ttf"),
-        "roboto-flex" => include_bytes!("../../../widgets/resources/RobotoFlex.ttf"),
-        _ => return Err(format!("unknown text face '{name}'")),
+    let Some(&(_, path)) = TEXT_FACES.iter().find(|(face, _)| *face == name) else {
+        return Err(format!("unknown text face '{name}'"));
     };
     thread_local! {
         static FACES: RefCell<BTreeMap<String, FontFace>> = RefCell::new(BTreeMap::new());
@@ -69,8 +75,8 @@ pub fn text_face(name: &str, weight: Option<f32>, width: Option<f32>) -> Result<
     let mut face = FACES.with(|faces| {
         let mut faces = faces.borrow_mut();
         if let Some(face) = faces.get(name) { return Ok(face.clone()); }
-        let face = FontFace::from_data_and_index(FontData::from_vec(bytes.to_vec()), 0)
-            .ok_or_else(|| format!("cannot parse embedded face '{name}'"))?;
+        let face = FontFace::from_data_and_index(font_files::read(path)?, 0)
+            .ok_or_else(|| format!("cannot parse text face '{name}' ({path})"))?;
         faces.insert(name.into(), face.clone());
         Ok::<_, String>(face)
     })?;
@@ -370,10 +376,11 @@ mod tests {
         let condensed = msdf_text(&MsdfTextSpec { width: Some(25.0), ..variable }).unwrap();
         assert!(condensed.width < normal.width, "wdth narrows the baked texture");
         assert!(normal.pixels.chunks_exact(4).all(|p| p[3] == 255), "no badge covers the entire texture");
-        for name in ["plex", "plex-semibold", "plex-italic", "plex-bold-italic", "inter", "roboto-flex"] {
+        for (name, _) in TEXT_FACES {
             let face = text_face(name, None, None).unwrap();
-            assert_eq!(shape_text(&face, "27", 0.0).glyphs.len(), 2, "embedded face {name} supplies digit outlines");
+            assert_eq!(shape_text(&face, "27", 0.0).glyphs.len(), 2, "text face {name} supplies digit outlines");
         }
+        assert!(text_face("comic", None, None).unwrap_err().contains("unknown text face"));
         let err = text_face("plex", None, Some(75.0)).unwrap_err();
         assert!(err.contains("plex") && err.contains("width"));
     }

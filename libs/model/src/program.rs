@@ -50,6 +50,8 @@ pub enum ProgramOp {
     /// A whole generated character (see `character.rs`): skinned body, face rig, hair,
     /// clothing, gear, sockets and clip set.
     Character(Box<CharacterSpec>),
+    /// A parametric anatomical body with a bind rig, expression targets and wardrobe.
+    Humanoid(Box<crate::humanoid::HumanoidSpec>),
     /// First-person arms for a character spec and a hold.
     FpsArms(Box<CharacterSpec>, FpsArms),
     /// Rigidly binds an object to a joint by name.
@@ -85,6 +87,13 @@ pub enum ProgramOp {
     /// translation key is an offset from that joint's rest. Joints a clip leaves out
     /// keep their rest (a soft body's solver-owned frames stay unkeyed).
     Clip { joints: Vec<String>, clip: crate::AnimationClip },
+    /// Noise displacement of an editable object, with smooth normals.
+    Displace { object: String, spec: crate::DisplaceSpec },
+    /// A branching tree as `object`; its leaf cards, if the spec has a leaf
+    /// material, as `leaves`.
+    Branch { object: String, leaves: String, spec: Box<crate::BranchSpec> },
+    /// Copies of one object over another's surface or in a box, as `object`.
+    Scatter { object: String, spec: Box<crate::ScatterSpec> },
 }
 
 /// Mesh primitives a program describes and the build makes ([`Operation::sphere`] ...).
@@ -202,6 +211,7 @@ impl ProgramOp {
             Self::Op(op) => op.family_name(),
             Self::HumanoidRig { .. } => "humanoid_rig",
             Self::Character(_) => "character",
+            Self::Humanoid(_) => "humanoid",
             Self::FpsArms(..) => "fps_arms",
             Self::Bind { .. } => "bind",
             Self::BindAll => "bind_all",
@@ -214,6 +224,9 @@ impl ProgramOp {
             Self::Joint { .. } => "joint",
             Self::Rig { .. } => "rig",
             Self::Clip { .. } => "clip",
+            Self::Displace { .. } => "displace",
+            Self::Branch { .. } => "branch",
+            Self::Scatter { .. } => "scatter",
         }
     }
     fn write(&self, w: &mut Writer) -> crate::Result<()> {
@@ -224,6 +237,7 @@ impl ProgramOp {
             Self::Op(op) => { w.u8(0)?; op.write(w) }
             Self::HumanoidRig { height, clips, sockets } => { w.u8(1)?; w.f64(*height)?; strings(w, clips)?; w.u8(*sockets as u8) }
             Self::Character(spec) => { w.u8(2)?; spec.write(w) }
+            Self::Humanoid(spec) => { w.u8(18)?; spec.write(w) }
             Self::FpsArms(spec, arms) => { w.u8(3)?; spec.write(w)?; arms.write(w) }
             Self::Bind { object, joint } => { w.u8(4)?; w.string(object)?; w.string(joint) }
             Self::BindAll => w.u8(5),
@@ -247,8 +261,37 @@ impl ProgramOp {
                 match badge { None => w.u8(0)?, Some(b) => { w.u8(1)?; w.string(b)? } }
                 w.f64(*padding as f64)?; w.f64(*border_width as f64)?; w.u8(*plate as u8)
             }
+            Self::Displace { object, spec } => {
+                w.u8(15)?; w.string(object)?;
+                let crate::DisplaceSpec { noise, scale, octaves, strength, seed, axis, height_min, height_max } = spec;
+                w.u8(*noise as u8)?; w.f64(*scale)?; w.u32(*octaves)?; w.f64(*strength)?; w.u64(*seed)?;
+                match axis { None => w.u8(0)?, Some(a) => { w.u8(1)?; for v in a { w.f64(*v)?; } } }
+                optional(w, *height_min)?; optional(w, *height_max)
+            }
+            Self::Branch { object, leaves, spec } => {
+                w.u8(16)?; w.string(object)?; w.string(leaves)?;
+                let crate::BranchSpec { origin, dir, length, radius, tip_radius, generations, split_angle, spread, gnarl, droop, twist, seed, segments, radial_segments, material, leaf_material, leaf_size, leaf_density } = &**spec;
+                for v in origin.iter().chain(dir).chain([length, radius, tip_radius, split_angle, spread, gnarl, droop, twist, leaf_size]) { w.f64(*v)?; }
+                w.u32(*generations)?; w.u64(*seed)?; w.u32(*segments)?; w.u32(*radial_segments)?; w.u32(*material)?; w.u32(*leaf_density)?;
+                match leaf_material { None => w.u8(0), Some(m) => { w.u8(1)?; w.u32(*m) } }
+            }
+            Self::Scatter { object, spec } => {
+                w.u8(17)?; w.string(object)?;
+                let crate::ScatterSpec { target, instance, parent, count, seed, scale_min, scale_max, rot_jitter, align_normal, slope_max, height_min, height_max, offset, volume_box, material } = &**spec;
+                w.string(instance)?;
+                for name in [target, parent] { match name { None => w.u8(0)?, Some(v) => { w.u8(1)?; w.string(v)? } } }
+                w.u32(*count)?; w.u64(*seed)?;
+                for v in [scale_min, scale_max, rot_jitter, align_normal, slope_max, offset] { w.f64(*v)?; }
+                optional(w, *height_min)?; optional(w, *height_max)?;
+                match volume_box { None => w.u8(0)?, Some(b) => { w.u8(1)?; for v in b { w.f64(*v)?; } } }
+                match material { None => w.u8(0), Some(m) => { w.u8(1)?; w.u32(*m) } }
+            }
         }
     }
+}
+
+fn optional(w: &mut Writer, v: Option<f64>) -> crate::Result<()> {
+    match v { None => w.u8(0), Some(v) => { w.u8(1)?; w.f64(v) } }
 }
 
 /// The canonical encoding of a program: equal programs, equal bytes (the build cache key).
@@ -316,11 +359,14 @@ struct Runner<'a> {
     generation: u64,
     // Own the already-materialized inputs for error-only replay. Successful
     // builds neither clone document states nor re-execute these batches.
-    replay_batches: Vec<Vec<ReplayInput>>,
+    replay_batches: Vec<Replay>,
     replay_bytes: usize,
     cancelled: Option<&'a dyn Fn() -> bool>,
 }
 enum ReplayInput { Program(usize), Expanded(Box<Operation>) }
+/// Changes to replay in order: document operations, or a displacement (which
+/// edits the mesh in place and is a pure function of it).
+enum Replay { Operations(Vec<ReplayInput>), Displace(usize) }
 impl Runner<'_> {
     fn remember(&mut self, indices: &[usize], operations: Vec<Operation>) {
         let batch = indices.iter().zip(operations).map(|(&index, operation)| {
@@ -335,7 +381,11 @@ impl Runner<'_> {
                 ReplayInput::Expanded(Box::new(operation))
             }
         }).collect();
-        self.replay_batches.push(batch);
+        self.replay_batches.push(Replay::Operations(batch));
+    }
+    fn displace(&mut self, index: usize) -> crate::Result<()> {
+        let ProgramOp::Displace { object, spec } = &self.program[index] else { unreachable!() };
+        crate::organic::displace(&mut self.doc, object, spec, self.cancelled)
     }
     fn materialize(&self, batch: &[ReplayInput]) -> crate::Result<Vec<Operation>> {
         batch.iter().try_fold(Vec::new(), |mut operations, input| {
@@ -368,9 +418,14 @@ impl Runner<'_> {
                 // Drop the damaged workspace before reconstructing, so error
                 // attribution does not pin an additional full model state.
                 self.doc = Workspace::new(self.limits.clone()).map_err(|e| failure(failed, e))?;
-                for batch in &self.replay_batches {
-                    let batch = self.materialize(batch).map_err(|e| failure(failed, e))?;
-                    self.doc.execute_program(&batch, self.replay_bytes, self.borrowed_baked_bytes, self.cancelled).map_err(|(_, e)| failure(failed, e))?;
+                for at in 0..self.replay_batches.len() {
+                    match &self.replay_batches[at] {
+                        Replay::Operations(batch) => {
+                            let batch = self.materialize(batch).map_err(|e| failure(failed, e))?;
+                            self.doc.execute_program(&batch, self.replay_bytes, self.borrowed_baked_bytes, self.cancelled).map_err(|(_, e)| failure(failed, e))?;
+                        }
+                        &Replay::Displace(index) => self.displace(index).map_err(|e| failure(failed, e))?,
+                    }
                 }
                 let count = operations.len();
                 for (at, op) in operations.into_iter().enumerate() {
@@ -430,6 +485,7 @@ fn build_program_inner(ops: &[ProgramOp], limits: Limits, fetch: &mut dyn FnMut(
             ProgramOp::Op(op) => op.object_name(),
             ProgramOp::Mesh(mesh) => Some(crate::build_detail::primitive_kind(mesh).0),
             ProgramOp::Bind { object, .. } => Some(object.as_str()),
+            ProgramOp::Displace { object, .. } | ProgramOp::Branch { object, .. } | ProgramOp::Scatter { object, .. } => Some(object.as_str()),
             _ => None,
         };
         match object {
@@ -477,6 +533,25 @@ fn build_program_inner(ops: &[ProgramOp], limits: Limits, fetch: &mut dyn FnMut(
         match op {
             ProgramOp::Op(op) => run.pending.push((index, op.clone())),
             ProgramOp::Impostor { .. } => {}
+            ProgramOp::Displace { object, .. } => {
+                run.flush(&names)?;
+                run.doc.check_editable(index, "displace", object).map_err(|e| fail(index, e.to_string()))?;
+                run.displace(index).map_err(|e| model_error(index, e))?;
+                run.replay_batches.push(Replay::Displace(index));
+                run.generation += 1;
+            }
+            ProgramOp::Branch { object, leaves, spec } => {
+                let operations = crate::organic::branch_operations(spec, object, leaves, &run.limits).map_err(|e| model_error(index, e))?;
+                run.pending.extend(operations.into_iter().map(|o| (index, o)));
+            }
+            ProgramOp::Scatter { object, spec } => {
+                run.flush(&names)?;
+                for source in spec.target.iter().filter(|_| spec.volume_box.is_none()).chain([&spec.instance]) {
+                    run.doc.check_editable(index, "scatter", source).map_err(|e| fail(index, e.to_string()))?;
+                }
+                let operations = crate::organic::scatter_operations(&run.doc, object, spec, cancelled).map_err(|e| model_error(index, e))?;
+                run.pending.extend(operations.into_iter().map(|o| (index, o)));
+            }
             ProgramOp::Mesh(m) => {
                 let started = ProgramInstant::now();
                 let operations = m.cached_operations(&run.limits, &mut primitives).map_err(|e| model_error(index, e))?;
@@ -545,6 +620,11 @@ fn build_program_inner(ops: &[ProgramOp], limits: Limits, fetch: &mut dyn FnMut(
             }
             ProgramOp::Character(spec) => {
                 let built = crate::character::build_from_spec(spec, &run.limits).map_err(|e| model_error(index, e))?;
+                warnings.extend(built.warnings);
+                run.pending.extend(built.early.into_iter().chain(built.operations).chain(built.late).map(|o| (index, o)));
+            }
+            ProgramOp::Humanoid(spec) => {
+                let built = crate::humanoid::build_from_spec(spec, &run.limits).map_err(|e| model_error(index, e))?;
                 warnings.extend(built.warnings);
                 run.pending.extend(built.early.into_iter().chain(built.operations).chain(built.late).map(|o| (index, o)));
             }

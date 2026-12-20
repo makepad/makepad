@@ -2,7 +2,7 @@ use makepad_math::*;
 
 /// Sky + atmosphere, set from script with game.sky({...}). Off by default so
 /// existing indoor/abstract games keep their dark backdrop.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct SkyConfig {
     pub top: Vec4f,
     pub horizon: Vec4f,
@@ -41,7 +41,7 @@ impl Default for SkyConfig {
 
 /// A height-varying participating medium, in linear light and world metres.
 /// Extinction is `density * exp(-max(y - height, 0) * falloff)`.
-/// Local lights explicitly marked volumetric scatter without local shadows.
+/// Local lights explicitly marked volumetric scatter; a shadowed spot casts a shaft.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolumeFog {
     pub density: f32,
@@ -109,6 +109,265 @@ impl SsrSettings {
     pub fn active(self) -> bool { self.strength.is_finite() && self.strength > 0.0 }
 }
 
+/// Temporal anti-aliasing of a live HDR view (`Renderer::set_taa`): every
+/// frame is drawn a sub-pixel apart and averaged with the previous ones,
+/// reprojected from depth, so a still view converges to `samples` times
+/// supersampling and thin edges stop crawling. Locked stills keep their own
+/// supersampling (`StillAa`); XR keeps MSAA.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaaSettings {
+    pub mode: TaaMode,
+    /// Frames a still pixel averages, and the jitter's cycle (2..=32).
+    pub samples: u32,
+    /// Frames a moving pixel keeps (1..=`samples`): fewer follow motion
+    /// sooner, more stay smoother.
+    pub motion_samples: u32,
+}
+
+/// Whether a view resolves temporally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaaMode {
+    /// Where the view asks for anti-aliasing (FXAA on, the default), its
+    /// graphics tier resolves temporally (above Low) and the device renders
+    /// float targets; FXAA otherwise.
+    #[default]
+    Auto,
+    /// Wherever the device renders float targets, FXAA or not.
+    On,
+    /// FXAA alone.
+    Off,
+}
+
+impl Default for TaaSettings {
+    fn default() -> Self {
+        Self { mode: TaaMode::Auto, samples: 32, motion_samples: 10 }
+    }
+}
+
+impl TaaSettings {
+    /// Sanitize host input as well as script input before it drives a frame.
+    pub fn sanitized(self) -> Self {
+        let samples = self.samples.clamp(2, 32);
+        Self { mode: self.mode, samples, motion_samples: self.motion_samples.clamp(1, samples) }
+    }
+}
+
+/// How a world is lit. `Dynamic` (the default) lights every frame as it
+/// stands. `OnChange` bakes the static direct light (the lamps' lightmap)
+/// and bakes it again when the world changes. `Settled` holds what does not
+/// move: the sun's cascades keep the static play area in one tile drawn
+/// once and the movers in a tile of their own drawn each frame, and the
+/// indirect light is baked once and frozen (the lightmap's sky and bounce,
+/// the settled ambient-cube field, the rooms' reflection probes). The
+/// renderer applies `World::lighting` each frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LightingMode {
+    #[default]
+    Dynamic,
+    Settled,
+    OnChange,
+}
+
+/// The settled ambient-cube spacing range, in metres.
+pub const LIGHTING_PROBE_SPACING_RANGE: (f32, f32) = (0.25, 1.0);
+/// The settled bake's bounce passes range.
+pub const LIGHTING_BOUNCE_PASSES_RANGE: (u8, u8) = (1, 4);
+
+/// A world's lighting policy (`World::lighting`; the renderer applies it each frame).
+/// The contact-hardening sun is the one [`PcssConfig`] here: nothing else
+/// carries its sun size or penumbrae.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightingConfig {
+    pub mode: LightingMode,
+    /// The settled play area (static sun tile and the ambient-cube grid);
+    /// `None` fits the static geometry.
+    pub bounds: Option<(Vec3f, Vec3f)>,
+    /// Settled ambient-cube spacing in metres
+    /// ([`LIGHTING_PROBE_SPACING_RANGE`], default 0.35). A grid too dense
+    /// for the device's tier is coarsened, never refused.
+    pub probe_spacing: f32,
+    /// Bounce passes of the settled bake ([`LIGHTING_BOUNCE_PASSES_RANGE`],
+    /// default 2): the first gathers sun, sky and lamps, each next one the
+    /// light the last one bounced.
+    pub bounce_passes: u8,
+    /// Contact-hardening sun shadows; `None` keeps the fixed filter.
+    pub pcss: Option<PcssConfig>,
+    /// Bake again when the bake's signature no longer matches the world. A
+    /// guest that streams a host's verified bake sets it false and never
+    /// bakes.
+    pub auto_bake: bool,
+}
+
+impl Default for LightingConfig {
+    fn default() -> Self {
+        Self { mode: LightingMode::Dynamic, bounds: None, probe_spacing: 0.35, bounce_passes: 2, pcss: None, auto_bake: true }
+    }
+}
+
+impl LightingConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some((min, max)) = self.bounds {
+            if !(min.is_finite() && max.is_finite()) {
+                return Err("bounds must be finite".into());
+            }
+            if !(min.x < max.x && min.y < max.y && min.z < max.z) {
+                return Err("bounds: min must be below max on every axis".into());
+            }
+        }
+        let (lo, hi) = LIGHTING_PROBE_SPACING_RANGE;
+        if !(self.probe_spacing.is_finite() && (lo..=hi).contains(&self.probe_spacing)) {
+            return Err(format!("probe_spacing must be in {lo}..={hi} m"));
+        }
+        let (lo, hi) = LIGHTING_BOUNCE_PASSES_RANGE;
+        if !(lo..=hi).contains(&self.bounce_passes) {
+            return Err(format!("bounce_passes must be in {lo}..={hi}"));
+        }
+        if let Some(p) = self.pcss {
+            if !(p.sun_angular_tan.is_finite() && p.min_penumbra.is_finite() && p.max_penumbra.is_finite()) {
+                return Err("pcss must be finite".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Sanitize host and script input into the ranges [`Self::validate`]
+    /// accepts; the PCSS part through [`PcssConfig::sanitized`].
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let bounds = self.bounds.filter(|(a, b)| a.is_finite() && b.is_finite() && a.x < b.x && a.y < b.y && a.z < b.z);
+        let (lo, hi) = LIGHTING_PROBE_SPACING_RANGE;
+        let probe_spacing = if self.probe_spacing.is_finite() { self.probe_spacing.clamp(lo, hi) } else { d.probe_spacing };
+        let (blo, bhi) = LIGHTING_BOUNCE_PASSES_RANGE;
+        Self {
+            mode: self.mode,
+            bounds,
+            probe_spacing,
+            bounce_passes: self.bounce_passes.clamp(blo, bhi),
+            pcss: self.pcss.map(PcssConfig::sanitized),
+            auto_bake: self.auto_bake,
+        }
+    }
+
+    /// The indirect light is baked and frozen (`LightingMode::Settled`).
+    pub fn settled(&self) -> bool {
+        self.mode == LightingMode::Settled
+    }
+}
+
+/// Contact-hardening sun shadows (`Renderer::set_pcss`): the soft edge of a
+/// shadow widens with its distance from the caster, as under a sun disc
+/// whose angular radius has the tangent `sun_angular_tan`, from
+/// `min_penumbra` where the caster touches the receiver to `max_penumbra`.
+/// Penumbrae are radii in metres (half the soft edge's width).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PcssConfig {
+    pub sun_angular_tan: f32,
+    pub min_penumbra: f32,
+    pub max_penumbra: f32,
+}
+
+impl Default for PcssConfig {
+    /// A 0.8 degree sun, softer than the real one (0.27 degrees, a tangent
+    /// of 0.00465): a 10 m caster's edge is about 14 cm soft.
+    fn default() -> Self {
+        Self { sun_angular_tan: 0.014, min_penumbra: 0.008, max_penumbra: 0.22 }
+    }
+}
+
+impl PcssConfig {
+    /// Sanitize host and script input: finite values, a sun between about
+    /// 0.03 and 26 degrees, penumbrae non-negative and ordered.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let min_penumbra = or(self.min_penumbra, d.min_penumbra).max(0.0);
+        Self {
+            sun_angular_tan: or(self.sun_angular_tan, d.sun_angular_tan).clamp(0.0005, 0.5),
+            min_penumbra,
+            max_penumbra: or(self.max_penumbra, d.max_penumbra).max(min_penumbra),
+        }
+    }
+}
+
+/// How auto-exposure meters and adapts (`ColorGrade::meter`). The default
+/// keeps a dim room dim: it opens up for only part of a dark scene's
+/// shortfall, closes down faster than it opens (the eye adapts to light in
+/// seconds and to the dark slowly), and lets the frame's highlights pull the
+/// meter so a window or a lamp holds detail instead of the room around it
+/// setting the exposure. All of it stays inside the grade's auto band.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExposureSettings {
+    /// Share of a dark scene's shortfall, in EV against the metered
+    /// exposure, that auto-exposure makes up (0..1; 1 opens fully).
+    pub dark_compensation: f32,
+    /// Share of a bright scene's excess it takes away (0..1).
+    pub bright_compensation: f32,
+    /// How fast the picture darkens toward a brighter scene and brightens
+    /// toward a darker one, in e-folds per second.
+    pub darken_rate: f32,
+    pub brighten_rate: f32,
+    /// How far the frame's brightest parts pull the meter (0..1; 0 meters
+    /// the geometric mean alone).
+    pub highlight_protection: f32,
+}
+
+impl Default for ExposureSettings {
+    fn default() -> Self {
+        Self { dark_compensation: 0.6, bright_compensation: 0.9, darken_rate: 2.0, brighten_rate: 0.8, highlight_protection: 0.2 }
+    }
+}
+
+impl ExposureSettings {
+    /// The meter that adapts fully and symmetrically to the geometric mean:
+    /// auto-exposure as it was before the dark-preserving meter.
+    pub const FULL: Self = Self { dark_compensation: 1.0, bright_compensation: 1.0, darken_rate: 0.8, brighten_rate: 0.8, highlight_protection: 0.0 };
+
+    /// Sanitize host input as well as script input before writing uniforms.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            dark_compensation: finite(self.dark_compensation, d.dark_compensation).clamp(0.0, 1.0),
+            bright_compensation: finite(self.bright_compensation, d.bright_compensation).clamp(0.0, 1.0),
+            darken_rate: finite(self.darken_rate, d.darken_rate).clamp(0.01, 50.0),
+            brighten_rate: finite(self.brighten_rate, d.brighten_rate).clamp(0.01, 50.0),
+            highlight_protection: finite(self.highlight_protection, d.highlight_protection).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// What the camera's lens and sensor add (`ColorGrade::lens`). Both follow
+/// the exposure gain: a daylight frame shows neither, and they rise as a
+/// dark scene's metering and auto-exposure open the picture up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LensSettings {
+    /// Film grain at full gain (0..1; 0 leaves the plain display dither).
+    /// Strongest in the mid-tones and none in black, so it never lifts the
+    /// blacks. Off with the display dither (exact comparisons).
+    pub grain: f32,
+    /// How much longer the motion-blur shutter stays open at full gain
+    /// (0..1; 0 keeps the grade's fixed shutter). Needs `motion_blur`.
+    pub shutter_gain: f32,
+}
+
+impl Default for LensSettings {
+    fn default() -> Self {
+        Self { grain: 0.35, shutter_gain: 0.5 }
+    }
+}
+
+impl LensSettings {
+    /// Sanitize host input as well as script input before writing uniforms.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            grain: finite(self.grain, d.grain).clamp(0.0, 1.0),
+            shutter_gain: finite(self.shutter_gain, d.shutter_gain).clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Camera-following probe lighting. None on a world leaves GI off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GiSettings {
@@ -151,6 +410,33 @@ pub struct ColorGrade {
     /// half-height, in frame heights.
     pub tilt_center: f32,
     pub tilt_width: f32,
+    /// Cool (-1) to warm (+1) shifts for dark and bright tones. Zero is neutral.
+    pub shadow_warmth: f32,
+    pub highlight_warmth: f32,
+    /// Display-space corner attenuation (0..1).
+    pub vignette: f32,
+    /// Multiplier on the renderer's bloom mix. Does not scale tilt blur.
+    pub bloom: f32,
+    /// Only the excess over this peak linear RGB value spills. Zero selects all light;
+    /// the stock 0.9 keeps the blurred frame out of the shadows (no milky lift of the blacks).
+    pub bloom_threshold: f32,
+    /// Soft transition half-width as a fraction of the threshold (0..1).
+    pub bloom_knee: f32,
+    /// Warm light returned along the dark side of bright edges (0..1).
+    pub halation: f32,
+    /// Camera motion blur in a live HDR view. Zero closes the shutter.
+    pub motion_blur: f32,
+    /// Depth of field in a live HDR view: strength (dimensionless), focus
+    /// distance in metres along the optical axis, and the entrance pupil
+    /// DIAMETER in metres. All three must be positive for a lens; a path
+    /// tracer taking a lens radius uses half the diameter at strength 1.
+    pub dof_strength: f32,
+    pub dof_focus_dist: f32,
+    pub dof_aperture: f32,
+    /// How auto-exposure meters and adapts inside its band.
+    pub meter: ExposureSettings,
+    /// Grain and shutter that follow the exposure gain.
+    pub lens: LensSettings,
 }
 
 impl Default for ColorGrade {
@@ -167,6 +453,19 @@ impl Default for ColorGrade {
             tilt: 0.0,
             tilt_center: 0.6,
             tilt_width: 0.2,
+            shadow_warmth: 0.0,
+            highlight_warmth: 0.0,
+            vignette: 0.0,
+            bloom: 1.0,
+            bloom_threshold: 0.9,
+            bloom_knee: 0.55,
+            halation: 0.0,
+            motion_blur: 0.0,
+            dof_strength: 0.0,
+            dof_focus_dist: 0.0,
+            dof_aperture: 0.0,
+            meter: ExposureSettings::default(),
+            lens: LensSettings::default(),
         }
     }
 }
@@ -621,6 +920,50 @@ mod tests {
         // A cone with no solid angle has no average.
         assert_eq!(EnvSun::cone_radiance(emission, 1.0), Vec3f::default());
         assert_eq!(EnvSun::cone_radiance(emission, f32::NAN), Vec3f::default());
+    }
+
+    #[test]
+    fn camera_settings_sanitize_into_their_ranges_and_default_dark_preserving() {
+        let taa = TaaSettings { mode: TaaMode::On, samples: 99, motion_samples: 0 }.sanitized();
+        assert_eq!((taa.samples, taa.motion_samples), (32, 1));
+        assert_eq!(TaaSettings { samples: 4, motion_samples: 10, ..Default::default() }.sanitized().motion_samples, 4);
+        let meter = ExposureSettings { dark_compensation: f32::NAN, bright_compensation: 3.0, darken_rate: f32::INFINITY, brighten_rate: -1.0, highlight_protection: -2.0 }.sanitized();
+        assert_eq!(meter.dark_compensation, ExposureSettings::default().dark_compensation);
+        assert_eq!((meter.bright_compensation, meter.brighten_rate, meter.highlight_protection), (1.0, 0.01, 0.0));
+        assert_eq!(meter.darken_rate, ExposureSettings::default().darken_rate);
+        let lens = LensSettings { grain: f32::NAN, shutter_gain: 7.0 }.sanitized();
+        assert_eq!((lens.grain, lens.shutter_gain), (LensSettings::default().grain, 1.0));
+        let d = ExposureSettings::default();
+        assert!(d.dark_compensation < d.bright_compensation && d.bright_compensation <= 1.0, "a dark room stays darker than a bright one is closed down");
+        assert!(d.darken_rate > d.brighten_rate, "the picture darkens faster than it opens up");
+        assert_eq!(ColorGrade::default().meter, d);
+        let pcss = PcssConfig { sun_angular_tan: f32::NAN, min_penumbra: 0.3, max_penumbra: 0.1 }.sanitized();
+        assert_eq!(pcss.sun_angular_tan, PcssConfig::default().sun_angular_tan);
+        assert_eq!((pcss.min_penumbra, pcss.max_penumbra), (0.3, 0.3), "the widest penumbra is never narrower than contact");
+        assert_eq!(PcssConfig { sun_angular_tan: 0.0, ..Default::default() }.sanitized().sun_angular_tan, 0.0005);
+        assert_eq!(LightingMode::default(), LightingMode::Dynamic);
+    }
+
+    /// The lighting policy holds THE one PCSS config (no copy of its sun
+    /// size or penumbrae beside it), sanitizes through it, and validates its
+    /// ranges.
+    #[test]
+    fn lighting_config_validates_and_carries_the_one_pcss_config() {
+        let d = LightingConfig::default();
+        assert!(d.validate().is_ok());
+        assert_eq!((d.mode, d.pcss, d.probe_spacing, d.bounce_passes, d.auto_bake), (LightingMode::Dynamic, None, 0.35, 2, true));
+        let pcss = PcssConfig { sun_angular_tan: f32::NAN, min_penumbra: 0.3, max_penumbra: 0.1 };
+        let c = LightingConfig { mode: LightingMode::Settled, pcss: Some(pcss), probe_spacing: 9.0, bounce_passes: 0, ..d }.sanitized();
+        assert_eq!(c.pcss, Some(pcss.sanitized()), "the PCSS part sanitizes through PcssConfig itself");
+        assert_eq!((c.probe_spacing, c.bounce_passes), (1.0, 1));
+        assert!(c.settled() && c.validate().is_ok());
+        let bad_bounds = LightingConfig { bounds: Some((vec3f(0.0, 0.0, 0.0), vec3f(1.0, -1.0, 1.0))), ..d };
+        assert!(bad_bounds.validate().unwrap_err().contains("bounds"));
+        assert_eq!(bad_bounds.sanitized().bounds, None, "an inverted play area falls back to the fitted one");
+        assert!(LightingConfig { probe_spacing: 0.1, ..d }.validate().is_err());
+        assert!(LightingConfig { bounce_passes: 5, ..d }.validate().is_err());
+        assert!(LightingConfig { pcss: Some(pcss), ..d }.validate().unwrap_err().contains("pcss"));
+        assert!(!LightingConfig { mode: LightingMode::OnChange, ..d }.settled());
     }
 
     /// N1: the environment's own sun is an additive field like `sun`: none

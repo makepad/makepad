@@ -2,6 +2,141 @@ use super::*;
 use makepad_draw::makepad_platform::makepad_script::script_eval;
 
 #[test]
+fn fxaa_filters_the_sdr_composite_without_an_hdr_post_chain() {
+    use makepad_render_graph::locked::{Subsystem, Usage};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut draw = cx.with_vm(|vm| {
+        makepad_draw::script_mod(vm);
+        vm.heap_mut().new_module(id!(prelude));
+        script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw: mod.draw } });
+        vm.heap_mut().new_module(id!(widgets));
+        makepad_render_graph::script_mod(vm);
+        makepad_render_graph::DrawSceneTexture::script_new_with_default(vm)
+    });
+    draw.draw_vars.ensure_compiled(&mut cx);
+    assert!(draw.draw_vars.draw_shader_id.is_some());
+    let mut renderer = Renderer::default();
+    renderer.set_bloom(0.0);
+    renderer.set_auto_exposure(false);
+    renderer.set_grade(makepad_scene::ColorGrade { tilt: 0.5, ..Default::default() });
+    for hdr in [false, true, false] {
+        renderer.set_hdr_output(hdr);
+        for enabled in [true, false] {
+            renderer.set_fxaa(enabled);
+            renderer.bind_composite(&cx, &mut draw, vec2(1280.0, 720.0));
+            assert_eq!(draw.post.x, if hdr { 1.0 } else { 0.0 });
+            assert_eq!(draw.post.z, if enabled { 1.0 } else { 0.0 });
+            assert_eq!((draw.post.w, draw.post2.x), (0.0, 0.0));
+            if !hdr { assert_eq!(draw.tilt.x, 0.0, "SDR needs no bloom texture"); }
+            assert_eq!(draw.texel, vec2(1.0 / 1280.0, 1.0 / 720.0));
+            assert_eq!(draw.draw_vars.options.alpha_blend, !hdr);
+            let usage = if enabled { Usage::Stateless } else { Usage::Off };
+            assert!(renderer.locked_time_usage().contains(&(Subsystem::Fxaa, usage)));
+        }
+    }
+}
+
+#[test]
+fn a_second_camera_can_share_exposure_without_replacing_its_grade() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let mut draw = cx.with_vm(|vm| makepad_render_graph::DrawSceneTexture::script_new(vm));
+    let mut live = Renderer::default();
+    live.set_hdr_output(true);
+    live.hdr_exposure = 1.75;
+    let mut camera = live.fork_scene_for_review();
+    camera.hdr_exposure = 0.5;
+    camera.set_grade(makepad_scene::ColorGrade {
+        exposure_ev: -1., contrast: 1.25, saturation: 0.5, ..Default::default()
+    });
+    camera.bind_composite(&cx, &mut draw, vec2(640., 360.));
+    assert_eq!(draw.post.y, 0.5);
+    live.bind_live_exposure(&mut draw);
+    assert_eq!(draw.post.y, 1.75);
+    assert_eq!((draw.grade.x, draw.grade.y, draw.grade.w), (1.25, 0.5, 0.5));
+    live.bind_live_look(&mut draw);
+    assert_eq!((draw.grade.x, draw.grade.y, draw.grade.w), (1., 1., 1.));
+    // A camera whose own renderer bound a temporal resolve keeps FXAA to the
+    // resolve's young pixels under the shared exposure, or none with FXAA off.
+    draw.post.z = 2.0;
+    live.bind_live_exposure(&mut draw);
+    assert_eq!(draw.post.z, 2.0);
+    live.set_fxaa(false);
+    live.bind_live_exposure(&mut draw);
+    assert_eq!(draw.post.z, 0.0);
+}
+
+#[test]
+fn temporal_aa_follows_the_mode_the_tier_and_the_output() {
+    use crate::quality_tier::GraphicsTier;
+    use makepad_render_graph::locked::{Subsystem, Usage};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let pass = DrawPass::new(&mut cx);
+    let id = pass.draw_pass_id();
+    let mut r = Renderer::default();
+    assert!(!r.taa_live(&cx, id), "the display-space lane keeps no history");
+    r.set_hdr_output(true);
+    assert!(r.taa_live(&cx, id), "on by default above Low");
+    r.set_graphics_tier(GraphicsTier::Low);
+    assert!(!r.taa_live(&cx, id), "Low keeps FXAA alone");
+    r.set_taa(crate::TaaSettings { mode: crate::TaaMode::On, ..Default::default() });
+    assert!(r.taa_live(&cx, id), "asked for on any tier");
+    r.set_graphics_tier(GraphicsTier::High);
+    r.set_taa(Default::default());
+    r.set_fxaa(false);
+    assert!(!r.taa_live(&cx, id), "no anti-aliasing asked for");
+    r.set_fxaa(true);
+    r.set_csm_fit_projection(Some(Mat4f::identity()));
+    assert!(!r.taa_live(&cx, id), "a host that jitters its own camera");
+    assert!(r.locked_time_usage().contains(&(Subsystem::Taa, Usage::Off)), "no history kept");
+}
+
+/// A frame whose resolve cannot record (its pipeline still builds) leaves
+/// the next frame unjittered: the picture never shows an unresolved
+/// sub-pixel offset, and still counts as settled.
+#[test]
+fn an_unresolved_frame_never_leaves_the_camera_jittered() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.with_vm(|vm| {
+        makepad_draw::script_mod(vm);
+        vm.heap_mut().new_module(id!(prelude));
+        script_eval!(vm, { mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw: mod.draw } });
+        vm.heap_mut().new_module(id!(widgets));
+        crate::script_mod(vm);
+    });
+    let mut renderer = Renderer::default();
+    renderer.set_hdr_output(true);
+    let size = dvec2(64.0, 48.0);
+    let world = World::new();
+    let rig = crate::CameraRig { yaw: 0.3, pitch: -0.2, in_test: true, effects: Default::default() };
+    let camera = crate::scene_state(&world, Rect { size, ..Default::default() }, 0.0, &rig).unwrap();
+    let host = DrawPass::new(&mut cx);
+    let scene = DrawPass::new(&mut cx);
+    host.set_size(&mut cx, size);
+    scene.set_size(&mut cx, size);
+    let color = Texture::new_with_format(&mut cx, TextureFormat::RenderRGBAf16 { size: TextureSize::Auto, initial: true });
+    let depth = Texture::new_with_format(&mut cx, TextureFormat::DepthD32Sampled { size: TextureSize::Auto, initial: true });
+    scene.add_color_texture(&mut cx, &color, Default::default());
+    scene.set_depth_texture(&mut cx, &depth, DrawPassClearDepth::ClearWith(1.0));
+    for frame in 0..3u64 {
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(&host, Some(1.0));
+        cx.make_child_pass(&scene);
+        cx.begin_pass(&scene, Some(1.0));
+        assert!(renderer.taa_live(cx.cx, scene.draw_pass_id()));
+        renderer.set_pass_camera(cx.cx, &scene, &camera);
+        assert_eq!(renderer.taa_frame_index(), frame);
+        assert_eq!(cx.cx.passes[scene.draw_pass_id()].pass_uniforms.camera_projection, camera.projection, "frame {frame}");
+        cx.end_pass(&scene);
+        renderer.run_post(&mut cx, size, &color, host.draw_pass_id());
+        cx.end_pass(&host);
+        assert!(!renderer.taa_active() && renderer.taa.output().is_none());
+    }
+    assert!(renderer.taa.settled());
+}
+
+#[test]
 fn stock_reflections_and_fog_share_one_apply() {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.with_vm(|vm| {

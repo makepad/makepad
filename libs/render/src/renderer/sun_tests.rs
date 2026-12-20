@@ -104,6 +104,8 @@ fn a_painted_sky_on_a_clock_runs_the_day_cycle() {
         let hook = crate::shaders::test_sky_hook(vm, &[Gradient, Analytic]);
         (hook, DrawSceneSky::script_new_with_default(vm), DrawSceneSkyAnalytic::script_new_with_default(vm))
     });
+    gradient.cube.draw_vars.ensure_compiled(&mut cx);
+    analytic.cube.draw_vars.ensure_compiled(&mut cx);
     let stock_gradient = gradient.cube.draw_vars.draw_shader_id.unwrap();
     let stock_analytic = analytic.cube.draw_vars.draw_shader_id.unwrap();
     let control = vec4(noon.x, noon.y, noon.z, 1.0);

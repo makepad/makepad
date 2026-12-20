@@ -1,0 +1,12 @@
+Humanoit body library
+
+Momentum Human Rig (MHR), v1.2.2
+Copyright (c) Meta Platforms, Inc. and affiliates.
+https://github.com/facebookresearch/MHR
+Apache License, Version 2.0 (see LICENSE.txt in this directory).
+
+The momentum.fmr file is a modified representation of MHR's rig.npz and
+lod0.npz. The converter packs sparse transforms, quantizes deformation
+directions, remaps UV seams and stores the data in a gzip-compressed binary
+archive. Humanoit evaluates these data with a JavaScript implementation and
+adds authoring controls, poses, local anatomical corrections and landmarks.

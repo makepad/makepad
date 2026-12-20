@@ -1582,9 +1582,13 @@ impl SkinnedModel {
         let mut inventory = ImageBudget::default();
         let mut uses = std::collections::BTreeMap::new();
         let mut geometry = (rest.vertices.len() + rest.indices.len()) * 4;
-        for primitive in &self.primitives {
-            *uses.entry(primitive.material).or_insert(0usize) += 1;
-            geometry += (primitive.vertices.len() * SKIN_GPU_VERTEX_FLOATS + primitive.indices.len()) * 4;
+        let parts = self.material_part_primitives(&json);
+        for (slot, primitives) in &parts {
+            *uses.entry(*slot).or_insert(0usize) += 1;
+            for primitive in primitives {
+                let primitive = &self.primitives[*primitive];
+                geometry += (primitive.vertices.len() * SKIN_GPU_VERTEX_FLOATS + primitive.indices.len()) * 4;
+            }
         }
         inventory.fixed = geometry;
         // Resolve each distinct material once. Embedded images and resolver results are owned
@@ -1593,13 +1597,13 @@ impl SkinnedModel {
         for (slot, uses) in uses {
             let material=slot.and_then(|i|json.get("materials")?.idx(i));
             let pbr=material.and_then(|m|m.get("pbrMetallicRoughness"));
-            let texture=|field:&str|pbr.and_then(|m|m.get(field))?.get("index")?.usize()
-                .and_then(|index|json.get("textures")?.idx(index)?.get("source")?.usize())
-                .and_then(|index|crate::model::gltf_embedded_png(&json,bin,index));
-            let definition=slot.and_then(|i|crate::model::gltf_material_surface(&json,bin,i)).unwrap_or_else(MaterialSurface::default);
-            let base = texture("baseColorTexture");
-            let orm = texture("metallicRoughnessTexture");
-            let semantic = if definition.msdf.is_some() { PixelSemantic::Data } else { PixelSemantic::Color };
+            let source=|field:&str|pbr.and_then(|m|m.get(field))?.get("index")?.usize()
+                .and_then(|index|json.get("textures")?.idx(index)?.get("source")?.usize());
+            let mut definition=slot.and_then(|i|crate::model::gltf_material_surface(&json,bin,i)).unwrap_or_else(MaterialSurface::default);
+            let base = source("baseColorTexture").and_then(|index|crate::model::gltf_embedded_png(&json,bin,index));
+            // The occlusion rides the ORM image's red channel, as on the static lanes.
+            let orm = crate::model::gltf_material_orm(&json,bin,slot,source("metallicRoughnessTexture"),Some(&mut definition));
+            let semantic = definition.base_semantic();
             let mut charges = ImageBudget::default();
             let base_plan = MapPlan::new(base.as_deref(), 0xffff_ffff, semantic, false, &mut charges)?;
             let orm_plan = MapPlan::new(orm.as_deref(), 0xffff_ffff, PixelSemantic::Data, false, &mut charges)?;
@@ -1620,15 +1624,46 @@ impl SkinnedModel {
             remaining = remaining.saturating_sub((before - remaining).saturating_mul(uses - 1));
             prepared.insert(slot, (base, orm, surface, metallic, roughness));
         }
-        let mut out = Vec::with_capacity(self.primitives.len());
-        for primitive in &self.primitives {
-            let (base, orm, surface, metallic, roughness) = &prepared[&primitive.material];
-            let vertices=rest.vertices.get(primitive.vertices.start*SKIN_GPU_VERTEX_FLOATS..primitive.vertices.end*SKIN_GPU_VERTEX_FLOATS).ok_or("skin material/rest vertex mismatch")?.to_vec();
-            let indices=self.indices[primitive.indices.clone()].iter().map(|index|index-primitive.vertices.start as u32).collect::<Vec<_>>();
+        let mut out = Vec::with_capacity(parts.len());
+        for (slot, primitives) in parts {
+            let (base, orm, surface, metallic, roughness) = &prepared[&slot];
+            let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+            for primitive in primitives.into_iter().map(|primitive| &self.primitives[primitive]) {
+                let first = (vertices.len() / SKIN_GPU_VERTEX_FLOATS) as u32;
+                vertices.extend_from_slice(rest.vertices.get(primitive.vertices.start*SKIN_GPU_VERTEX_FLOATS..primitive.vertices.end*SKIN_GPU_VERTEX_FLOATS).ok_or("skin material/rest vertex mismatch")?);
+                indices.extend(self.indices[primitive.indices.clone()].iter().map(|index| index - primitive.vertices.start as u32 + first));
+            }
             out.push(PreparedSkinPart { vertices, indices, base: (**base).clone(), orm: (**orm).clone(),
                 metallic: *metallic, roughness: *roughness, surface: surface.clone() });
         }
         Ok(out)
+    }
+
+    /// The primitives each material part draws, in draw order. A part is a
+    /// draw for every copy of the rig, so the primitives of one material draw
+    /// as one: a character built of fifty plates over seven materials is
+    /// seven draws, not fifty. An opaque or masked primitive joins its
+    /// material's part wherever that part stands (the depth test orders
+    /// them, and an opaque surface drawn before a blended one is what
+    /// blending wants). A blended primitive joins only a part it directly
+    /// follows: blended surfaces keep the order they were authored in, and
+    /// none draws before an opaque one it followed.
+    fn material_part_primitives(&self, json: &Val) -> Vec<(Option<usize>, Vec<usize>)> {
+        let blended = |slot: Option<usize>| slot.and_then(|i| json.get("materials")?.idx(i)?.get("alphaMode")?.str()) == Some("BLEND");
+        let mut parts: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+        for (index, primitive) in self.primitives.iter().enumerate() {
+            let slot = primitive.material;
+            let joins = if blended(slot) {
+                parts.len().checked_sub(1).filter(|&last| parts[last].0 == slot)
+            } else {
+                parts.iter().position(|(other, _)| *other == slot)
+            };
+            match joins {
+                Some(part) => parts[part].1.push(index),
+                None => parts.push((slot, vec![index])),
+            }
+        }
+        parts
     }
 
     pub fn ragdoll_rig(&self) -> Option<&RagdollRig> {
@@ -4703,6 +4738,31 @@ mod tests {
         let mut packed=Vec::new();model.skin_to_packed(&palette,&mut packed);
         assert_eq!(packed[..packed.len()/2].iter().map(|v|v.to_bits()).collect::<Vec<_>>(),packed[packed.len()/2..].iter().map(|v|v.to_bits()).collect::<Vec<_>>(),"both equivalent palettes must skin their own mesh identically, including packed color bits");
         let (atlased,texture)=SkinnedModel::parse_glb_atlased(&bytes).unwrap();assert_eq!(atlased.vertex_count(),8);assert!(texture.width>0);
+    }
+    #[test]
+    fn primitives_of_one_material_draw_as_one_part_and_blended_ones_keep_their_order(){
+        // Six primitives over an opaque material 0 and blended materials 1 and 2.
+        let materials=[0,1,0,1,2,1];
+        let bytes=rewrite_palette_fixture(|json|{
+            let prim=|m:usize|format!(r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"WEIGHTS_0":3,"JOINTS_0":4}},"indices":5,"material":{m}}}"#);
+            let prims=materials.map(prim).join(",");
+            json.replace(r#""meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"WEIGHTS_0":3,"JOINTS_0":4},"indices":5}]}],"#,
+                &format!(r#""materials":[{{}},{{"alphaMode":"BLEND"}},{{"alphaMode":"BLEND"}}],"meshes":[{{"primitives":[{prims}]}}],"#))
+        });
+        let model=SkinnedModel::parse_glb_validated(&bytes).unwrap();
+        assert_eq!(model.primitives.len(),6);
+        let rest=model.rest_gpu_flat();
+        let parts=model.prepare_material_parts(&bytes,&rest,usize::MAX).unwrap();
+        // The second opaque primitive joins the first; the blended ones merge only where one follows the other.
+        assert_eq!(parts.iter().map(|p|p.surface.definition.alpha_mode).collect::<Vec<_>>(),[0,2,2,2]);
+        // Packed lanes hold integer bit patterns (some read as NaN): compare bits.
+        let floats=4*SKIN_GPU_VERTEX_FLOATS;
+        let slices=|of:&[usize]|of.iter().flat_map(|&p|rest.vertices[p*floats..(p+1)*floats].iter().map(|v|v.to_bits())).collect::<Vec<_>>();
+        for (part,primitives) in parts.iter().zip([&[0,2][..],&[1,3],&[4],&[5]]) {
+            assert_eq!(part.vertices.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),slices(primitives));
+            let expected=(0..primitives.len() as u32).flat_map(|k|[0,1,2,2,1,3].map(|i|i+4*k)).collect::<Vec<u32>>();
+            assert_eq!(part.indices,expected);
+        }
     }
     #[test]
     fn nonzero_active_skin_is_selected_and_unreferenced_skins_are_ignored(){

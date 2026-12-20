@@ -1,20 +1,7 @@
-//! CPU light baker (game.md §Rendering: single pass, Quest-affordable).
-//!
-//! The platform cannot sample a pass depth texture, so there are no shadow
-//! maps and no post-process to hide behind. What is left is arithmetic the
-//! CPU can do once and the GPU never repeats: bake occlusion into the data
-//! we already upload.
-//!
-//! Three products, all folded into colours the renderer was sending anyway,
-//! so **none of this costs a byte of bandwidth or a cycle of GPU time**:
-//!
-//! * `ao` — per static entity, how enclosed it is. Sun-independent, so it is
-//!   baked once per `render_rev` and survives a moving sun.
-//! * `sun_vis` — per static entity, whether the sun reaches it. One ray each,
-//!   so it can be rebaked whenever the sun swings without a hitch.
-//! * [`ProbeGrid`] — a coarse lattice of the same two numbers, trilinearly
-//!   sampled by *dynamic* objects each frame on the CPU. A crate rolling under
-//!   a bridge darkens; the shader never learns why.
+//! CPU ambient occlusion for static primitives and a coarse probe lattice
+//! for moving primitives. The renderer folds both into instance colours.
+//! Static AO lasts until geometry changes. Only the probes sample direct
+//! sun, so a moving sun leaves packed static instances untouched.
 //!
 //! **RNG isolation** is structural, exactly as it is for particles: the bake
 //! lives in the renderer, `World` has no field for it, and the ray
@@ -99,7 +86,7 @@ pub struct BakeSettings {
     pub ao_radius: f32,
     /// How dark full occlusion goes (0 = bake disabled, 1 = black).
     pub ao_strength: f32,
-    /// How dark a static in the sun's shadow goes.
+    /// Strength of the direct shadow term on moving primitives.
     pub shadow_strength: f32,
     /// Target spacing of the probe lattice, world units.
     pub probe_spacing: f32,
@@ -138,7 +125,7 @@ pub struct BakeStats {
     pub statics: u64,
     /// Full (AO + probes) rebakes since start — should track world edits.
     pub full_bakes: u64,
-    /// Sun-only rebakes — cheap, tracks the sun moving.
+    /// Direct visibility updates for the dynamic probe grid.
     pub sun_bakes: u64,
 }
 
@@ -153,6 +140,12 @@ pub struct ProbeGrid {
 }
 
 impl ProbeGrid {
+    fn position(&self, i: usize) -> Vec3f {
+        let (nx, ny, _) = self.dims;
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        self.origin + vec3f(x as f32 * self.spacing, y as f32 * self.spacing, z as f32 * self.spacing)
+    }
+
     fn index(&self, x: usize, y: usize, z: usize) -> usize {
         (z * self.dims.1 + y) * self.dims.0 + x
     }
@@ -207,7 +200,6 @@ pub struct LightBake {
     /// Per static entity, keyed by id and kept in the entity list's own
     /// ascending-id order so lookups are a binary search.
     ao: Vec<(u64, f32)>,
-    sun_vis: Vec<(u64, f32)>,
     probes: ProbeGrid,
     occluders: Vec<Occluder>,
     /// Highest point of the heightfield, so a ray above it going up can skip
@@ -217,8 +209,7 @@ pub struct LightBake {
     baked_rev: Option<u64>,
     /// Sun direction the sun-dependent half was baked against.
     baked_sun: Option<Vec3f>,
-    /// Bumped on every rebake; the renderer folds it into its slab key so a
-    /// rebake reaches the packed static instances.
+    /// Tracks static shading only. Dynamic probes are sampled directly.
     generation: u64,
     stats: BakeStats,
 }
@@ -228,7 +219,6 @@ impl Default for LightBake {
         Self {
             settings: BakeSettings::default(),
             ao: Vec::new(),
-            sun_vis: Vec::new(),
             probes: ProbeGrid::default(),
             occluders: Vec::new(),
             terrain_max: f32::MIN,
@@ -275,7 +265,6 @@ impl LightBake {
     /// only by revision is not sufficient at that lifecycle boundary.
     pub(crate) fn enter_realm(&mut self) {
         self.ao.clear();
-        self.sun_vis.clear();
         self.probes = ProbeGrid::default();
         self.occluders.clear();
         self.terrain_max = f32::MIN;
@@ -349,35 +338,38 @@ impl LightBake {
         (ao * sh).clamp(0.0, 1.0)
     }
 
-    /// Refresh whatever is stale. Returns true when anything changed, which
-    /// is the renderer's cue that its static slabs need repacking.
+    /// Return whether packed static colours need refreshing. A sun change
+    /// only affects the probes sampled by moving objects.
     pub fn update(&mut self, world: &World, sun: &SunLight) -> bool {
         let geometry_stale = self.baked_rev != Some(world.render_rev);
-        let sun_stale = match self.baked_sun {
-            None => true,
-            Some(d) => d.dot(sun.dir) < self.settings.sun_rebake_angle.cos(),
-        };
-        if !geometry_stale && !sun_stale {
-            return false;
-        }
         if geometry_stale {
+            let Some(bounds) = world_bounds(world) else {
+                // Cache empty revisions too. Model-only worlds need neither
+                // a terrain scan nor a probe lattice, even as the sun moves.
+                let changed = !self.ao.is_empty();
+                if changed {
+                    self.enter_realm();
+                }
+                self.baked_rev = Some(world.render_rev);
+                return changed;
+            };
             self.collect_occluders(world);
             self.bake_ao(world);
-            self.bake_probes_sky(world);
+            self.bake_probes_sky(world, bounds);
             self.baked_rev = Some(world.render_rev);
             self.stats.full_bakes += 1;
+            self.generation = self.generation.wrapping_add(1);
         }
-        // The sun half is one ray per target, so it rides along with a
-        // geometry rebake and also stands alone when only the sun moved.
-        self.bake_sun(world, sun);
-        self.baked_sun = Some(sun.dir);
-        self.stats.sun_bakes += 1;
-        self.generation += 1;
-        true
+        if !self.probes.is_empty() && (geometry_stale || self.baked_sun.is_none_or(|d|
+            d.dot(sun.dir) < self.settings.sun_rebake_angle.cos()
+        )) {
+            self.update_probe_sun(world, sun);
+            self.baked_sun = Some(sun.dir);
+            self.stats.sun_bakes += 1;
+        }
+        geometry_stale
     }
 
-    /// Everything that can block light: statics and kinematics (a moving
-    /// platform still casts), skipping sensors and decoration.
     fn collect_occluders(&mut self, world: &World) {
         self.occluders.clear();
         self.terrain_max = world
@@ -386,7 +378,7 @@ impl LightBake {
             .map(|t| t.heights.iter().copied().fold(f32::MIN, f32::max))
             .unwrap_or(f32::MIN);
         for e in world.entities.iter() {
-            if e.alpha_primitive || e.bake_skip || !matches!(e.kind, BodyKind::Static | BodyKind::Kinematic) {
+            if !baked_primitive(e) {
                 continue;
             }
             if self.occluders.len() >= self.settings.max_occluders {
@@ -486,7 +478,7 @@ impl LightBake {
         self.ao.clear();
         let mut statics = 0u64;
         for e in world.entities.iter() {
-            if e.kind != BodyKind::Static || e.alpha_primitive || e.bake_skip {
+            if !baked_primitive(e) {
                 continue;
             }
             statics += 1;
@@ -522,38 +514,13 @@ impl LightBake {
         self.stats.ao_us = ((Cx::monotonic_now() - t0) * 1_000_000.0) as u64;
     }
 
-    /// Per-static sun visibility: one ray each, toward the sun. Cheap enough
-    /// to redo whenever the sun swings, which is what lets a day cycle move
-    /// the baked shadows instead of freezing them at dawn.
-    fn bake_sun(&mut self, world: &World, sun: &SunLight) {
+    fn update_probe_sun(&mut self, world: &World, sun: &SunLight) {
         let t0 = Cx::monotonic_now();
         let terrain = world.terrain.as_deref();
-        // A long ray: a tower should shadow the ground well away from it.
         let reach = 64.0;
         let mut near = Vec::new();
-        self.sun_vis.clear();
-        for e in world.entities.iter() {
-            if e.kind != BodyKind::Static || e.alpha_primitive || e.bake_skip {
-                continue;
-            }
-            let h = vec3f(
-                e.half.x * e.scale.x,
-                e.half.y * e.scale.y,
-                e.half.z * e.scale.z,
-            );
-            let origin = e.pos + vec3f(0.0, h.y + 0.02, 0.0);
-            self.gather_near(origin, reach, &mut near);
-            let self_box = Occluder::from_entity(e);
-            near.retain(|o| {
-                (o.center() - self_box.center()).length_squared() > 1.0e-6
-                    || (o.max - self_box.max).length_squared() > 1.0e-6
-            });
-            let lit = !Self::occluded(&near, terrain, self.terrain_max, origin, sun.dir, reach);
-            self.sun_vis.push((e.id, if lit { 1.0 } else { 0.0 }));
-        }
-        // Probes carry the same term for anything that moves.
-        let positions: Vec<Vec3f> = self.probe_positions().collect();
-        for (i, probe) in positions.into_iter().enumerate() {
+        for i in 0..self.probes.probes.len() {
+            let probe = self.probes.position(i);
             self.gather_near(probe, reach, &mut near);
             let lit = !Self::occluded(&near, terrain, self.terrain_max, probe, sun.dir, reach);
             self.probes.probes[i].1 = if lit { 1.0 } else { 0.0 };
@@ -561,28 +528,15 @@ impl LightBake {
         self.stats.sun_us = ((Cx::monotonic_now() - t0) * 1_000_000.0) as u64;
     }
 
-    fn probe_positions(&self) -> impl Iterator<Item = Vec3f> + '_ {
-        let (nx, ny, nz) = self.probes.dims;
-        let origin = self.probes.origin;
-        let spacing = self.probes.spacing;
-        (0..nx * ny * nz).map(move |i| {
-            let x = i % nx;
-            let y = (i / nx) % ny;
-            let z = i / (nx * ny);
-            origin + vec3f(x as f32 * spacing, y as f32 * spacing, z as f32 * spacing)
-        })
-    }
-
-    /// Lay out the lattice over the world's contents and bake its sky term.
-    /// Sun visibility is filled in by [`Self::bake_sun`].
-    fn bake_probes_sky(&mut self, world: &World) {
+    fn bake_probes_sky(&mut self, world: &World, (min, max): (Vec3f, Vec3f)) {
         let t0 = Cx::monotonic_now();
-        let Some((min, max)) = world_bounds(world) else {
+        // The smallest trilinear lattice has two samples on each axis.
+        if self.settings.max_probes < 8 {
             self.probes = ProbeGrid::default();
             self.stats.probe_us = 0;
             self.stats.probes = 0;
             return;
-        };
+        }
         let mut spacing = self.settings.probe_spacing.max(0.5);
         let span = max - min;
         // Coarsen until the lattice fits the cap: a huge world gets a
@@ -605,8 +559,8 @@ impl LightBake {
         let dirs = hemisphere_dirs(self.settings.ao_rays);
         let terrain = world.terrain.as_deref();
         let mut near = Vec::new();
-        let positions: Vec<Vec3f> = self.probe_positions().collect();
-        for (i, p) in positions.into_iter().enumerate() {
+        for i in 0..self.probes.probes.len() {
+            let p = self.probes.position(i);
             self.gather_near(p, self.settings.ao_radius, &mut near);
             // A probe floats in space: sample the full upper hemisphere.
             let vis = self.sky_visibility(&near, terrain, p, vec3f(0.0, 1.0, 0.0), &dirs);
@@ -626,14 +580,18 @@ fn lookup(table: &[(u64, f32)], id: u64) -> Option<f32> {
         .map(|i| table[i].1)
 }
 
-/// World-space box the probe lattice should cover: everything solid, plus
+fn baked_primitive(e: &Entity) -> bool {
+    e.kind == BodyKind::Static && !e.hidden && !e.alpha_primitive && !e.suppress_primitive && !e.bake_skip
+}
+
+/// World-space box the probe lattice should cover: baked primitives, plus
 /// enough headroom above it for things to move through.
 fn world_bounds(world: &World) -> Option<(Vec3f, Vec3f)> {
     let mut min = vec3f(f32::MAX, f32::MAX, f32::MAX);
     let mut max = vec3f(f32::MIN, f32::MIN, f32::MIN);
     let mut any = false;
     for e in world.entities.iter() {
-        if e.alpha_primitive || e.bake_skip {
+        if !baked_primitive(e) {
             continue;
         }
         let h = vec3f(
@@ -731,8 +689,11 @@ mod tests {
         let world = world_with(entities);
         let mut bake = LightBake::default();
         bake.update(&world, &sun);
-        assert_eq!(lookup(&bake.sun_vis, 2), Some(0.0), "slab behind the wall must be shadowed");
-        assert_eq!(lookup(&bake.sun_vis, 3), Some(1.0), "slab beside the wall must be lit");
+        let visible = |z| !LightBake::occluded(
+            &bake.occluders, None, f32::MIN, vec3f(-2.0, 0.22, z), sun.dir, 64.0,
+        );
+        assert!(!visible(0.0), "slab behind the wall must be shadowed");
+        assert!(visible(20.0), "slab beside the wall must be lit");
         assert!(bake.static_shade(2) < bake.static_shade(3));
     }
 
@@ -765,6 +726,39 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_static_primitives_define_the_bake_and_its_bounds() {
+        let far = vec3f(1000.0, 1000.0, 1000.0);
+        let half = vec3f(1.0, 1.0, 1.0);
+        let mut world = world_with(vec![
+            Entity { hidden: true, ..static_box(1, far, half) },
+            Entity { suppress_primitive: true, ..static_box(2, far, half) },
+            Entity { kind: BodyKind::Mover, ..static_box(3, far, half) },
+            Entity { kind: BodyKind::Kinematic, ..static_box(4, far, half) },
+            Entity { bake_skip: true, ..static_box(5, far, half) },
+        ]);
+        let mut bake = LightBake::default();
+        let sun = SunLight::default();
+        assert!(!bake.update(&world, &sun));
+        assert_eq!(bake.generation(), 0);
+        assert_eq!(bake.stats().full_bakes, 0);
+        assert_eq!(bake.stats().sun_bakes, 0);
+        assert!(bake.probes.is_empty());
+
+        world.push_entity(static_box(6, Vec3f::default(), half)).unwrap();
+        assert!(bake.update(&world, &sun));
+        assert_eq!(world_bounds(&world), Some((vec3f(-1.0, -1.0, -1.0), vec3f(1.0, 5.0, 1.0))));
+        assert_eq!(bake.stats().occluders, 1);
+        assert_eq!(bake.stats().statics, 1);
+
+        world.entities.pop();
+        world.mark_render_dirty();
+        assert!(bake.update(&world, &sun));
+        assert!(bake.ao.is_empty() && bake.probes.is_empty() && bake.occluders.is_empty());
+        assert_eq!(bake.stats().full_bakes, 1);
+        assert!(!bake.update(&world, &sun));
+    }
+
+    #[test]
     fn geometry_bakes_once_but_the_sun_can_rebake_alone() {
         let entities = vec![static_box(1, vec3f(0.0, 0.5, 0.0), vec3f(0.5, 0.5, 0.5))];
         let world = world_with(entities);
@@ -772,13 +766,15 @@ mod tests {
         let sun = SunLight::default();
         assert!(bake.update(&world, &sun));
         let after_first = bake.stats();
+        let generation = bake.generation();
         // Same world, same sun: nothing to do.
         assert!(!bake.update(&world, &sun));
         assert_eq!(bake.stats().full_bakes, after_first.full_bakes);
         // Sun swings: the cheap half reruns, the expensive half does not.
         let mut moved = sun;
         moved.dir = vec3f(-0.5, 0.6, 0.2).normalize();
-        assert!(bake.update(&world, &moved));
+        assert!(!bake.update(&world, &moved));
+        assert_eq!(bake.generation(), generation);
         assert_eq!(bake.stats().full_bakes, after_first.full_bakes);
         assert!(bake.stats().sun_bakes > after_first.sun_bakes);
     }
@@ -798,7 +794,6 @@ mod tests {
         a.update(&world, &sun);
         b.update(&world, &sun);
         assert_eq!(a.ao, b.ao);
-        assert_eq!(a.sun_vis, b.sun_vis);
         assert_eq!(a.probes.probes, b.probes.probes);
     }
 
@@ -842,7 +837,6 @@ mod tests {
         bake.enter_realm();
 
         assert!(bake.ao.is_empty());
-        assert!(bake.sun_vis.is_empty());
         assert!(bake.probes.is_empty());
         assert!(bake.occluders.is_empty());
         assert_eq!(bake.baked_rev, None);

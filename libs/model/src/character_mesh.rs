@@ -82,6 +82,12 @@ impl Part {
     /// Several parts as one editable object; each part keeps its own
     /// crease rule for normals.
     pub fn export_merged(name: &str, parts: &[Part], limits: &crate::Limits) -> Result<(Operation, Vec<Operation>)> {
+        Self::export_merged_indexed(name, parts, limits, None)
+    }
+    /// Optional source-to-document mapping for authored shape keys. Unused
+    /// vertices (for example beneath a garment) have no document ID.
+    pub fn export_merged_indexed(name: &str, parts: &[Part], limits: &crate::Limits,
+        ids: Option<&mut Vec<Option<mesh::VertexId>>>) -> Result<(Operation, Vec<Operation>)> {
         let mut all = Part::new(name);
         let mut normals: Vec<[f64; 3]> = Vec::new();
         for p in parts.iter().filter(|p| !p.is_empty()) {
@@ -96,7 +102,7 @@ impl Part {
                 all.polys.extend(polys.iter().map(|q| mesh::Polygon { vertices: q.vertices.iter().map(|v| v + base).collect(), uvs: q.uvs.clone(), material: q.material }));
             }
         }
-        all.export_with(Some(normals), limits)
+        all.export_indexed(Some(normals), limits, ids)
     }
     /// Area-weighted corner normals, split at the crease angle, in polygon order.
     pub fn corner_normals(&self) -> Vec<[f64; 3]> {
@@ -150,6 +156,10 @@ impl Part {
     }
     /// The editable mesh plus the vertex-paint ops that carry `colors`.
     fn export_with(&self, normals: Option<Vec<[f64; 3]>>, limits: &crate::Limits) -> Result<(Operation, Vec<Operation>)> {
+        self.export_indexed(normals, limits, None)
+    }
+    fn export_indexed(&self, normals: Option<Vec<[f64; 3]>>, limits: &crate::Limits,
+        remap: Option<&mut Vec<Option<mesh::VertexId>>>) -> Result<(Operation, Vec<Operation>)> {
         mesh::pace();
         if self.polys.is_empty() { return Err(Error::Invalid("character part has no faces")); }
         // Only referenced vertices are exported; unreferenced ones would
@@ -172,6 +182,9 @@ impl Part {
         m.set_corner_normals_bulk(&values, &mut ctx)?;
         // Vertex IDs are assigned in input order starting at 1.
         let ids: Vec<u64> = m.vertices().iter().map(|v| v.id.0).collect();
+        if let Some(map) = remap {
+            map.extend(used.iter().map(|&index| ids.get(index as usize).copied().map(mesh::VertexId)));
+        }
         // One bulk colour op for every vertex, white ones included: a paint
         // op per distinct colour cost ~25 ms each on the document, and a
         // vertex without an entry is later filled in by a closest-point

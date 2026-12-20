@@ -68,7 +68,15 @@ fn covered_elsewhere(shader: LiveId, stage: &str, input: &str) -> bool {
         "uniform gi_on" |              // Relight binds one for bounce sampling.
         "uniform gi_fallback_floor" |  // Producer fallback is fixed at zero.
         "uniform gi_back_cut" |        // Producer back-face cutoff is fixed at zero.
-        "uniform gi_debug"             // Producer debug mode is fixed off.
+        "uniform gi_debug" |           // Producer debug mode is fixed off.
+        // A settled bake binds the last pass's field with every chunk it
+        // records; the cascades never read it (gi_on below 1.5).
+        "uniform gi_settled_grid" |
+        "uniform gi_settled_origin" |
+        "uniform gi_settled_atlas" |
+        // Rooms are off for producers: the bake reads the field it traced.
+        "uniform gi_room_min0" | "uniform gi_room_min1" | "uniform gi_room_min2" | "uniform gi_room_min3" |
+        "uniform gi_room_max0" | "uniform gi_room_max1" | "uniform gi_room_max2" | "uniform gi_room_max3"
     ) { return fragment && shader == id!(DrawGiRelight); }
     match input {
         // Relight and gather consume the trace result and the previous iterate.
