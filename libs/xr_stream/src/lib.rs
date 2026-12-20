@@ -7,6 +7,20 @@
 //! [`DrawXrMirror::draw_headset`]) mirrors it on the desktop. The headset end is the companion
 //! app, which speaks the same protocol: its poses, controllers, hands, cameras and microphone come
 //! up the link, the pictures go down.
+//!
+//! For a split view, check `XrServer::split_active` each draw. Publish the
+//! headset-local content with `set_split_overlay`, `set_local_instances` and
+//! `set_light_probe` using the wire types in `xr`. Publish complete snapshots
+//! on a new session or after the viewer switches split back on. Check
+//! `multi_quad_active` before omitting panels. Without support, keep drawing
+//! the complete view on the host. Drain actions with `drain_local_ui_events`.
+//!
+//! `ensure_local_mesh` accepts a stable hash of the source content and an
+//! owned builder. Instances can arrive before their geometry. The viewer keeps
+//! the latest instance set and resolves it as the mesh chunks arrive. Meshes
+//! are replayed on reconnect until released with `drop_local_meshes`.
+
+#![forbid(unsafe_code)]
 
 use makepad_widgets::*;
 
@@ -22,7 +36,7 @@ pub use mirror::{DrawXrMirror, XrMirrorClock, XrMirrorView};
 pub use desktop::{XrDesktopCache, XrDesktopFreeze};
 pub use panel::{XrCaptionButton, XrStreamSettings};
 #[cfg(not(target_arch = "wasm32"))]
-pub use makepad_desk_link::xr::mic_state;
+pub use makepad_desk_link::xr::{self, mic_state};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{launch_enabled, HostLoad, LiveHeadset, MicEvent, MicSink, ServerStats, XrServer};
 pub use settings_types::{HeadsetSettings, StreamAa, StreamView, STREAM_AA_DEFAULT, STREAM_AA_MODES};

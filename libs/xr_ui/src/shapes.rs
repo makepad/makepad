@@ -7,6 +7,8 @@
 //! is confined to each shape's projected bound; sphere tracing stops at a pixel-sized footprint
 //! or the bound's exit (no iteration cap that can silently lose a thin/grazing surface).
 
+use crate::remote_render::{color, quat, rgba};
+use makepad_desk_link::xr::LocalShape;
 use makepad_widgets::*;
 
 script_mod! {
@@ -129,7 +131,9 @@ script_mod! {
                         if ratio < closest { closest = ratio; at = t }
                         if ratio <= 0.01 { break }
                         if closest < 1.0 && ratio > closest + 1.0 { break }
-                        t = t + max(d * 0.9, px * 0.02)
+                        let next_t = t + max(d * 0.9, px * 0.02)
+                        if next_t <= t { break }
+                        t = next_t
                     }
                     coverage = clamp(1.0 - closest, 0.0, 1.0)
                 }
@@ -230,6 +234,59 @@ struct Instance {
     bound: f32,
     edge_radius: f32,
     style: XrShapeStyle,
+    flags: u32,
+}
+
+impl Instance {
+    fn new(kind: XrShapeKind, center: Vec3f, axes: [Vec3f; 3], params: Vec4f, style: XrShapeStyle) -> Self {
+        let (x, y, z) = (params.x, params.y, params.z);
+        let (bound, edge_radius) = match kind {
+            XrShapeKind::Sphere => (x, x),
+            XrShapeKind::Capsule => (x + y, x),
+            XrShapeKind::Ring | XrShapeKind::Arc => (x + y, y),
+            XrShapeKind::Cone | XrShapeKind::Disc => (x.hypot(y), x),
+            XrShapeKind::Badge => (vec3f(x, y, z).length(), x.min(y)),
+        };
+        Self { kind, center, axes, params, bound, edge_radius, style, flags: LocalShape::GHOST_OCCLUDED }
+    }
+
+    fn local(&self) -> LocalShape {
+        let q = Quat::look_rotation(self.axes[2], self.axes[1]);
+        LocalShape {
+            kind: self.kind as u8, center: [self.center.x, self.center.y, self.center.z],
+            orientation: [q.x, q.y, q.z, q.w], params: rgba(self.params),
+            color: rgba(self.style.color), outline: rgba(self.style.outline),
+            outline_px: self.style.outline_px, flags: self.flags,
+        }
+    }
+
+    fn from_local(s: &LocalShape) -> Option<Self> {
+        let kind = match s.kind {
+            0 => XrShapeKind::Sphere,
+            1 => XrShapeKind::Capsule,
+            2 => XrShapeKind::Ring,
+            3 => XrShapeKind::Arc,
+            4 => XrShapeKind::Cone,
+            5 => XrShapeKind::Badge,
+            6 => XrShapeKind::Disc,
+            _ => return None,
+        };
+        let [x, y, z] = s.center;
+        let q = quat(s.orientation)?;
+        let style = XrShapeStyle { color: color(s.color), outline: color(s.outline), outline_px: s.outline_px };
+        let mut i = Self::new(kind, vec3f(x, y, z), AXES.map(|axis| q.rotate_vec3(&axis)), color(s.params), style);
+        i.flags = s.flags;
+        let [a, b, c, d] = s.params;
+        let valid = a > 0.0 && match kind {
+            XrShapeKind::Sphere => true,
+            XrShapeKind::Arc => b > 0.0 && c >= 0.0,
+            XrShapeKind::Disc => b > 0.0 && c >= 0.0 && c <= a.min(b),
+            XrShapeKind::Badge => b > 0.0 && c > 0.0 && d >= 0.0 && d <= a.min(b).min(c),
+            _ => b > 0.0,
+        };
+        (valid && i.bound.is_finite() && i.center.is_finite() && s.outline_px.is_finite()
+            && s.params.into_iter().chain(s.color).chain(s.outline).all(f32::is_finite)).then_some(i)
+    }
 }
 
 #[derive(Script, ScriptHook)]
@@ -244,6 +301,8 @@ pub struct XrShapes {
     pub hidden_alpha: f32,
     #[rust]
     instances: Vec<Instance>,
+    #[rust]
+    render_local_mode: bool,
 }
 
 const AXES: [Vec3f; 3] = [vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0)];
@@ -255,6 +314,34 @@ fn frame(axis: Vec3f) -> [Vec3f; 3] {
 }
 
 impl XrShapes {
+    /// Keep building the list, but leave its rasterization to the headset.
+    pub fn set_render_local_mode(&mut self, enabled: bool) {
+        self.render_local_mode = enabled;
+    }
+
+    /// The current list, in room coordinates. Use `write_local_shapes` to reuse a buffer.
+    pub fn to_local_shapes(&self) -> Vec<LocalShape> {
+        let mut out = Vec::new();
+        self.write_local_shapes(&mut out);
+        out
+    }
+
+    pub fn write_local_shapes(&self, out: &mut Vec<LocalShape>) {
+        out.clear();
+        out.extend(self.instances.iter().map(|i| {
+            let mut s = i.local();
+            if self.hidden_alpha <= 0.0 {
+                s.flags &= !LocalShape::GHOST_OCCLUDED;
+            }
+            s
+        }));
+    }
+
+    pub(crate) fn apply_local(&mut self, shapes: &[LocalShape]) {
+        self.clear();
+        self.instances.extend(shapes.iter().filter_map(Instance::from_local));
+    }
+
     /// Start a new list without discarding its allocation.
     pub fn clear(&mut self) { self.instances.clear(); }
 
@@ -273,24 +360,24 @@ impl XrShapes {
 
     pub fn sphere(&mut self, at: Vec3f, radius: f32, style: XrShapeStyle) {
         if radius <= 0.0 { return; }
-        self.instances.push(Instance { kind: XrShapeKind::Sphere, center: at, axes: AXES, params: vec4(radius, 0.0, 0.0, 0.0), bound: radius, edge_radius: radius, style });
+        self.instances.push(Instance::new(XrShapeKind::Sphere, at, AXES, vec4(radius, 0.0, 0.0, 0.0), style));
     }
 
     pub fn segment(&mut self, a: Vec3f, b: Vec3f, radius: f32, style: XrShapeStyle) {
         let half = (b - a).length() * 0.5;
         if half < 1e-8 { self.sphere(a, radius, style); return; }
-        self.instances.push(Instance { kind: XrShapeKind::Capsule, center: (a + b) * 0.5, axes: frame(b - a), params: vec4(radius, half, 0.0, 0.0), bound: half + radius, edge_radius: radius, style });
+        self.instances.push(Instance::new(XrShapeKind::Capsule, (a + b) * 0.5, frame(b - a), vec4(radius, half, 0.0, 0.0), style));
     }
 
     /// Cone with its apex at `tip` and a circular base centred at `base`.
     pub fn cone(&mut self, base: Vec3f, tip: Vec3f, radius: f32, style: XrShapeStyle) {
         let half = (tip - base).length() * 0.5;
         if half < 1e-8 || radius <= 0.0 { return; }
-        self.instances.push(Instance { kind: XrShapeKind::Cone, center: (base + tip) * 0.5, axes: frame(tip - base), params: vec4(radius, half, 0.0, 0.0), bound: half.hypot(radius), edge_radius: radius, style });
+        self.instances.push(Instance::new(XrShapeKind::Cone, (base + tip) * 0.5, frame(tip - base), vec4(radius, half, 0.0, 0.0), style));
     }
 
     pub fn ring(&mut self, at: Vec3f, axis: Vec3f, radius: f32, tube: f32, style: XrShapeStyle) {
-        self.instances.push(Instance { kind: XrShapeKind::Ring, center: at, axes: frame(axis), params: vec4(radius, tube, 0.0, 0.0), bound: radius + tube, edge_radius: tube, style });
+        self.instances.push(Instance::new(XrShapeKind::Ring, at, frame(axis), vec4(radius, tube, 0.0, 0.0), style));
     }
 
     /// Round-capped arc, measured from `start` around `axis`, in radians.
@@ -299,32 +386,39 @@ impl XrShapes {
         let z = frame(axis)[2] * if sweep < 0.0 { -1.0 } else { 1.0 };
         let radial = start - z * start.dot(z);
         let x = if radial.length() > 1e-8 { radial.normalize() } else { frame(z)[0] };
-        self.instances.push(Instance { kind: XrShapeKind::Arc, center: at, axes: [x, Vec3f::cross(z, x), z], params: vec4(radius, tube, sweep.abs(), 0.0), bound: radius + tube, edge_radius: tube, style });
+        self.instances.push(Instance::new(XrShapeKind::Arc, at, [x, Vec3f::cross(z, x), z], vec4(radius, tube, sweep.abs(), 0.0), style));
     }
 
     /// A flat circular badge with rounded edges, facing `normal`.
     pub fn disc(&mut self, at: Vec3f, normal: Vec3f, radius: f32, half_depth: f32, style: XrShapeStyle) {
         if radius <= 0.0 || half_depth <= 0.0 { return; }
         let round = half_depth.min(radius) * 0.5;
-        self.instances.push(Instance { kind: XrShapeKind::Disc, center: at, axes: frame(normal), params: vec4(radius, half_depth, round, 0.0), bound: radius.hypot(half_depth), edge_radius: radius, style });
+        self.instances.push(Instance::new(XrShapeKind::Disc, at, frame(normal), vec4(radius, half_depth, round, 0.0), style));
     }
 
     /// A thin rounded square badge, with a caller-defined facing frame.
     pub fn badge(&mut self, at: Vec3f, right: Vec3f, up: Vec3f, half: Vec3f, rounding: f32, style: XrShapeStyle) {
         let x = right.normalize();
         let z = Vec3f::cross(x, up).normalize();
-        self.instances.push(Instance { kind: XrShapeKind::Badge, center: at, axes: [x, Vec3f::cross(z, x), z], params: vec4(half.x, half.y, half.z, rounding.min(half.x.min(half.y).min(half.z))), bound: half.length(), edge_radius: half.x.min(half.y), style });
+        self.instances.push(Instance::new(XrShapeKind::Badge, at, [x, Vec3f::cross(z, x), z], vec4(half.x, half.y, half.z, rounding.min(half.x.min(half.y).min(half.z))), style));
     }
 
     /// Two batched draws of one list. The hidden pass never changes the scene's depth.
     pub fn draw(&mut self, cx: &mut Cx3d) {
-        if self.instances.is_empty() { return; }
-        for (draw, opacity) in [(&mut self.draw_shape, 1.0), (&mut self.draw_hidden, self.hidden_alpha)] {
+        self.draw_at(cx, 0.0);
+    }
+
+    pub(crate) fn draw_at(&mut self, cx: &mut Cx3d, time_s: f64) {
+        if self.render_local_mode || self.instances.is_empty() { return; }
+        let pulse = (time_s * std::f64::consts::TAU * 2.0).sin() as f32 * 0.5 + 0.5;
+        for (draw, hidden, opacity) in [(&mut self.draw_shape, false, 1.0), (&mut self.draw_hidden, true, self.hidden_alpha)] {
+            if hidden && (opacity <= 0.0 || !self.instances.iter().any(|i| i.flags & LocalShape::GHOST_OCCLUDED != 0)) { continue; }
             draw.light_dir = self.light_dir;
             draw.opacity = opacity;
             cx.new_draw_call(&mut draw.draw_vars);
             let Some(mut many) = cx.begin_many_instances(&mut draw.draw_vars) else { continue };
             for i in &self.instances {
+                if hidden && i.flags & LocalShape::GHOST_OCCLUDED == 0 { continue; }
                 draw.shape = i.kind;
                 draw.center = i.center;
                 [draw.axis_x, draw.axis_y, draw.axis_z] = i.axes;
@@ -334,6 +428,8 @@ impl XrShapes {
                 draw.color = i.style.color;
                 draw.outline = i.style.outline;
                 draw.outline_px = i.style.outline_px;
+                if i.flags & LocalShape::ACTIVE != 0 { draw.outline_px += 1.0; }
+                if i.flags & LocalShape::PULSE != 0 { draw.outline_px += 2.0 * pulse; }
                 many.instances.extend_from_slice(draw.draw_vars.as_slice());
             }
             let area = cx.end_many_instances(many);

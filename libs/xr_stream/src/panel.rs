@@ -354,6 +354,7 @@ script_mod! {
                             width: Fill height: Fit flow: Down spacing: 8
                             verdict := Label{ width: Fill padding: 0 text: "" draw_text +: { color: theme.color_text text_style: theme.font_bold{font_size: 9} } }
                             hint := Label{ width: Fill padding: 0 text: "" draw_text +: { color: theme.color_text_meta text_style: theme.font_regular{font_size: 8} } }
+                            split_stats := Label{ visible: false width: Fill padding: 0 text: "" draw_text +: { color: theme.color_text text_style: theme.font_regular{font_size: 8} } }
                             tiles := View{
                                 width: Fill height: Fit flow: Right spacing: 6
                                 tile_fps := XrTile{ legend +: { text: "fps shown" } }
@@ -993,6 +994,11 @@ fn evidence(server: &XrServer) -> Option<Evidence> {
         lead_ms: v(r::LEAD_MS),
         ..Default::default()
     };
+    if server.half_rate() {
+        e.display_hz *= 0.5;
+        e.shown = e.shown.min(e.display_hz);
+        e.repeat_server = (e.repeat_server - e.display_hz).max(0.0);
+    }
     let s = server.stats();
     if s.window > 0 {
         e.poses_per_s = s.poses_per_s;
@@ -1756,6 +1762,18 @@ impl XrCaptionButton {
             };
             self.content(ids!(verdict)).as_label().set_text(cx, &line);
             self.content(ids!(hint)).as_label().set_text(cx, &hint);
+            let split = self.content(ids!(split_stats));
+            let report = server.latest_split_stats();
+            split.set_visible(cx, report.is_some());
+            if let Some(s) = report {
+                use makepad_desk_link::xr::SplitStats;
+                let state = |bit| if s.flags & bit != 0 { "on" } else { "off" };
+                let cadence = if server.half_rate() { "2:1" } else { "1:1" };
+                let text = format!("Split XR {} · local GPU {:.1} ms · {} quads · {} meshes · {} shapes\nPer-pixel depth {} · SpaceWarp {} · display to host {cadence}",
+                    state(SplitStats::SPLIT_ENABLED), s.local_gpu_us as f64 / 1000.0, s.quad_count, s.mesh_count, s.shape_count,
+                    state(SplitStats::REAL_DEPTH_ACTIVE), state(SplitStats::SPACE_WARP_ACTIVE));
+                split.as_label().set_text(cx, &text);
+            }
             let mean = self.verdict.mean();
             let (bars, m2p) = if live && self.verdict.shown().is_some() { (mean.stage_times(), mean.m2p_rows()) } else { (Vec::new(), Vec::new()) };
             if let Some(mut stages) = self.content(ids!(stages)).borrow_mut::<XrStageBars>() {

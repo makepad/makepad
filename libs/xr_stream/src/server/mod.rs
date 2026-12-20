@@ -28,6 +28,7 @@ mod pipeline;
 mod reframe;
 mod session;
 mod sink;
+mod split;
 
 pub use links::{XrDevice, XrDeviceKind, XrDeviceLink};
 pub use pipeline::picture_size;
@@ -229,6 +230,7 @@ pub(crate) struct ServerShared {
     pub(crate) haptics: Mutex<Vec<makepad_widgets::makepad_platform::event::xr::XrHapticPulse>>,
     /// The linked headset plays haptics (`codecs::HAPTICS` in its hello).
     pub(crate) haptics_ok: AtomicBool,
+    split: split::XrSplitHost,
     /// The app's ask of the headset's cameras with the session it is for (None: off), whether
     /// the linked headset captures (`codecs::CAPTURE` in its hello), and where its records go.
     pub(crate) capture_ask: Mutex<Option<(u64, CaptureAsk)>>,
@@ -297,6 +299,7 @@ impl ServerShared {
             headset_settings: Mutex::new(HeadsetSettings::DEFAULT),
             haptics: Mutex::new(Vec::new()),
             haptics_ok: AtomicBool::new(false),
+            split: split::XrSplitHost::default(),
             capture_ask: Mutex::new(None),
             capture_ok: AtomicBool::new(false),
             capture_sink: Mutex::new(None),

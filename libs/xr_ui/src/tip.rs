@@ -3,6 +3,8 @@
 //! lights the stylus and extends its base toward the controller; it never moves the apex.
 //! Two small retained meshes use the shared DrawCube mesh shader on every backend.
 
+use crate::remote_render::{color, rgba};
+use makepad_desk_link::xr::LocalTipsState;
 use makepad_widgets::makepad_draw::geometry::geometry_gen::GeometryGen;
 use makepad_widgets::*;
 
@@ -37,9 +39,31 @@ pub struct XrTips {
     dot: Option<Geometry>,
     #[rust([true; 2])]
     controllers: [bool; 2],
+    #[rust]
+    render_local_mode: bool,
 }
 
 impl XrTips {
+    /// Suppress the host eye draw while these markers are drawn on the headset.
+    pub fn set_render_local_mode(&mut self, enabled: bool) {
+        self.render_local_mode = enabled;
+    }
+
+    /// Call after `set_input`. Leave `overrides` empty to use live headset poses.
+    pub fn to_local_tips_state(&self, touching: [bool; 2]) -> LocalTipsState {
+        LocalTipsState {
+            enabled: true, controllers: self.controllers, touching,
+            color_idle: rgba(self.color_idle), color_touch: rgba(self.color_touch),
+            overrides: [None; 2],
+        }
+    }
+
+    pub(crate) fn apply_local(&mut self, tips: &LocalTipsState) {
+        self.controllers = tips.controllers;
+        self.color_idle = color(tips.color_idle);
+        self.color_touch = color(tips.color_touch);
+    }
+
     /// Set marker kinds once per input update. `draw`/`draw_in` keep accepting room poses;
     /// controllers show a stylus, tracked hands show only the fingertip dot.
     pub fn set_input(&mut self, state: &XrState) {
@@ -53,7 +77,7 @@ impl XrTips {
 
     /// As [`XrTips::draw`] in a pass whose scene is not the room (`room_to_scene`).
     pub fn draw_in(&mut self, cx: &mut Cx3d, tips: [Option<Pose>; 2], touching: [bool; 2], room_to_scene: &Mat4f) {
-        if tips.iter().all(Option::is_none) { return; }
+        if self.render_local_mode || tips.iter().all(Option::is_none) { return; }
         let cone = self.cone.get_or_insert_with(|| cone_mesh().into_cube_vertex_pod().into_geometry(cx.cx));
         let dot = self.dot.get_or_insert_with(|| dot_mesh().into_cube_vertex_pod().into_geometry(cx.cx));
         self.draw_tip.draw_vars.geometry_id = Some(cone.geometry_id());

@@ -115,3 +115,40 @@ wrist menu, cards, pointing, haptic ticks and grab-to-edit.
 
 Panel colours come from the system theme: `color_bg_app`, `color_outset`, `color_focus` for
 toggles that are on, `color_text`, and the error, warning, info and success colours for tones.
+
+## Split rendering
+
+Keep the host authoritative for actions. Use `server.split_active()` for markers and require
+`server.multi_quad_active()` as well for panels. Turn off `set_render_local_mode` on each
+component when its corresponding capability goes away. The toggle skips host painting while
+layout, hit testing, slider state and wrist placement continue. Route actions through a single
+input path per control so a remote press and the streamed controller trigger cannot both fire it.
+
+Build `makepad_desk_link::xr::LocalOverlayFrame` snapshots as follows.
+
+- Call `tips.set_input(state)` and export `tips.to_local_tips_state(touching)`. Leave both
+  `overrides` empty to follow live tracking. Custom overrides are absolute room poses.
+- `shapes.write_local_shapes(&mut frame.shapes)` reuses a list. `shapes.to_local_shapes()`
+  returns a new one. Set optional `LocalShape::ACTIVE` or `PULSE` bits on individual items.
+- Use `panel.to_local_quad_panel(panel_id, card.pose(), card.size)` for a room card.
+  `menu.to_local_quad_panel(panel_id, state)` returns a wrist card when open. To attach a
+  card to a tracked anchor, set `anchor` and give a relative pose. Poses are metres xyz
+  followed by a unit quaternion xyzw. Every interactive cell needs a stable action id
+  unique within its panel. Keep panel ids stable across frames.
+- Populate `omit_flags` for the items skipped in the eyes. Send the complete frame with
+  `server.set_split_overlay(frame)`. Removing a panel from the list hides it. Keep within
+  `Cx::MAX_XR_QUADS` and leave any extra cards in the host eye pass.
+
+On the headset, register this crate's `script_mod` and create one `RemoteRenderer::new(cx)`
+per connection. Advertise multi-quad only when `cx.xr_quad_limit()` reports usable dimensions.
+
+1. Pass every overlay in order to `renderer.set_overlay(cx, frame)`. The first is complete.
+   Later messages may use `KEEP_SHAPES` or `KEEP_PANELS` to retain an unchanged list.
+2. Each tracking update, call `renderer.step(state, &mut events).play(cx)`. Send the appended
+   events back to the server and clear the buffer. HOVER values are 1 on entry and 0 on exit.
+   PRESS and RELEASE delimit a capture. TOGGLE reports the desired boolean value, SLIDER
+   reports the stepped value in the declared range. Hand 0 is left and hand 1 is right.
+3. Within the XR pass, call `renderer.render(cx2d)` for quads. It returns the submitted count.
+   After writing scene depth, call `renderer.draw(cx3d, state)` for the 3D overlays in room
+   coordinates. Movement updates only quad poses. Content and input changes repaint the card.
+4. Call `renderer.reset(cx)` on disconnect or when split mode is switched off.

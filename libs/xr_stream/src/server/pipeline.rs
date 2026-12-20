@@ -369,6 +369,11 @@ fn take_pose(shared: &ServerShared, poses: &Mutex<VecDeque<(u64, Arrived)>>, seq
         return true;
     }
     shared.pose_ns.store(makepad_hal::clock_ns(), Ordering::Release);
+    // Keep menu input and stream liveness on the display clock. Under
+    // SpaceWarp pace the host's render requests on a stable phase of it.
+    if !shared.split.render_pose(seq) {
+        return true;
+    }
     shared.note_pose();
     let frame = masked.as_deref().unwrap_or(frame);
     // a handheld that takes a narrowed view: the view narrowed to the app's content

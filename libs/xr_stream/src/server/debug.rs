@@ -392,42 +392,7 @@ fn read_packed(id: u64, w: u32, h: u32) -> Option<Vec<u8>> {
 /// (its id), read on the CPU under its lock.
 #[cfg(target_os = "macos")]
 fn read_packed(id: u64, w: u32, h: u32) -> Option<Vec<u8>> {
-    use std::ffi::c_void;
-    #[link(name = "IOSurface", kind = "framework")]
-    unsafe extern "C" {
-        fn IOSurfaceLookup(id: u32) -> *mut c_void;
-        fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
-        fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
-        fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *mut c_void;
-        fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
-        fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(cf: *const c_void);
-    }
-    const READ_ONLY: u32 = 1;
-    let (row, rows) = ((w / 4 * 4) as usize, h as usize);
-    unsafe {
-        let surface = IOSurfaceLookup(u32::try_from(id).ok()?);
-        if surface.is_null() {
-            return None;
-        }
-        let mut out = None;
-        if IOSurfaceLock(surface, READ_ONLY, std::ptr::null_mut()) == 0 {
-            let (base, stride) = (IOSurfaceGetBaseAddress(surface) as *const u8, IOSurfaceGetBytesPerRow(surface));
-            if !base.is_null() && stride >= row && IOSurfaceGetHeight(surface) >= rows {
-                let mut px = Vec::with_capacity(row * rows);
-                for y in 0..rows {
-                    px.extend_from_slice(std::slice::from_raw_parts(base.add(y * stride), row));
-                }
-                out = Some(px);
-            }
-            IOSurfaceUnlock(surface, READ_ONLY, std::ptr::null_mut());
-        }
-        CFRelease(surface as *const c_void);
-        out
-    }
+    makepad_widgets::makepad_platform::video_file::stream_debug::read_iosurface_rows(id, w as usize, h as usize)
 }
 
 /// The stream's live tuning (`$TMPDIR/xr-remote-tune`, line `maxqp=N`; read once a second by a
@@ -472,7 +437,7 @@ impl Decoded {
         }
         let codec = if head.codec == CODEC_HEVC { StreamVideoCodec::Hevc } else { StreamVideoCodec::H264 };
         if self.decoder.is_none() {
-            match makepad_widgets::makepad_platform::video_file::VideoStreamDecoder::new(codec) {
+            match makepad_widgets::makepad_platform::video_file::VideoStreamDecoder::new_low_latency(codec) {
                 Ok(d) => self.decoder = Some(d),
                 Err(e) => return log(&format!("xr selftest: no decoder: {e:?}")),
             }

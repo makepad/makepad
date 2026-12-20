@@ -32,13 +32,17 @@ impl Card {
     /// however the hand is turned, so it never shows its back or reads upside down.
     pub fn wrist(c: &XrController, h: &XrHand, head: Pose, size: Vec2f) -> Option<Card> {
         let pose = if c.active() { c.grip_pose } else { h.joint_pose_checked(XrHand::WRIST)? };
-        let (_, up) = Self::to_eyes(pose.position, head);
-        let center = pose.position + up * (WRIST_CLEAR_M + size.y * 0.5);
+        Some(Self::at_wrist(pose.position, head, size))
+    }
+
+    pub(crate) fn at_wrist(anchor: Vec3f, head: Pose, size: Vec2f) -> Card {
+        let (_, up) = Self::to_eyes(anchor, head);
+        let center = anchor + up * (WRIST_CLEAR_M + size.y * 0.5);
         let (normal, up) = Self::to_eyes(center, head);
         // toward the eyes till the controller stands behind it: along the normal, which stays
-        let center = center + normal * (WRIST_TO_EYES_M - (center - pose.position).dot(normal));
+        let center = center + normal * (WRIST_TO_EYES_M - (center - anchor).dot(normal));
         let right = Vec3f::cross(up, normal).normalize();
-        Some(Card { center, right, up, normal, size })
+        Card { center, right, up, normal, size }
     }
 
     /// From a point: the way to the eyes, and the eyes' up square to it (their forward where up
@@ -75,6 +79,11 @@ impl Card {
         let up = vec3f(0.0, 1.0, 0.0);
         let right = Vec3f::cross(up, normal).normalize();
         Card { center, right, up, normal, size }
+    }
+
+    /// Orientation and centre for a composition quad (+Z faces the viewer).
+    pub fn pose(&self) -> Pose {
+        Pose::new(Quat::look_rotation(self.normal, self.up), self.center)
     }
 
     /// The card's frame as a model matrix (x right, y up, z out of its front).

@@ -3,6 +3,9 @@
 //! texture only when what it shows changed. Colours and text come from the system theme.
 
 use crate::card::Card;
+use crate::remote_render::wire_pose;
+use makepad_desk_link::xr::{LocalCellKind, LocalQuadPanel, LocalUiCell, LocalUiRow};
+pub use makepad_desk_link::xr::LocalTone as Tone;
 use makepad_widgets::*;
 use std::fmt::{Display, Write as _};
 use std::ops::Range;
@@ -65,18 +68,6 @@ pub struct DrawXrCard {
     pub draw_super: DrawCube,
 }
 
-/// What a text says about itself: its colour.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Tone {
-    #[default]
-    Normal,
-    Meta,
-    Error,
-    Warning,
-    Info,
-    Good,
-}
-
 /// A cell's width in its row: a share of what fixed cells leave, or texels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Width {
@@ -107,6 +98,8 @@ pub enum CellKind {
     Text,
     /// Text centred in its cell, not pressable.
     Heading,
+    /// Centred status text on a tinted background.
+    Badge,
     /// An empty slot that keeps its place and its id (an unused list row): not drawn, hit.
     Blank,
 }
@@ -191,6 +184,10 @@ impl Rows {
         self.cell(u32::MAX, CellKind::Heading, width, tone, label)
     }
 
+    pub fn badge(&mut self, label: impl Display, tone: Tone, width: Width) -> &mut Self {
+        self.cell(u32::MAX, CellKind::Badge, width, tone, label)
+    }
+
     pub fn blank(&mut self, id: u32, width: Width) -> &mut Self {
         self.cell(id, CellKind::Blank, width, Tone::Normal, "")
     }
@@ -258,6 +255,17 @@ pub struct XrPanel {
     /// How much of the texture's width the card shows (texels; 0 before the rows are set).
     #[rust]
     shown: f64,
+    #[rust]
+    render_local_mode: bool,
+    #[rust]
+    quad: Option<QuadFeedback>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct QuadFeedback {
+    pub hover: [Option<u32>; 2],
+    pub pressed: [Option<u32>; 2],
+    pub opacity: f32,
 }
 
 struct PanelTexture {
@@ -267,6 +275,102 @@ struct PanelTexture {
 }
 
 impl XrPanel {
+    /// Keep layout, updates and pointing active while routing painting to the headset.
+    pub fn set_render_local_mode(&mut self, enabled: bool) {
+        self.render_local_mode = enabled;
+    }
+
+    /// Export the current row layout. A pose is relative to the chosen anchor
+    /// (room by default). Preserve cell ids across snapshots for active drags.
+    pub fn to_local_quad_panel(&self, id: u32, pose: Pose, size_m: Vec2f) -> LocalQuadPanel {
+        let mut flags = LocalQuadPanel::VISIBLE;
+        if self.rows.cells.iter().any(|c| c.kind.pressable()) {
+            flags |= LocalQuadPanel::INTERACTIVE;
+        }
+        let rows = self.rows.rows.iter().map(|r| LocalUiRow {
+            height: match r.height { Height::Fill => 0.0, Height::Fixed(h) => h as f32 },
+            cells: self.rows.cells[r.cells.clone()].iter().map(|c| LocalUiCell {
+                action_id: c.id, label: self.rows.text[c.text.clone()].to_owned(), tone: c.tone,
+                width: match c.width {
+                    _ if self.fit_width => c.rect.size.x as f32,
+                    Width::Fixed(px) => px as f32,
+                    Width::Flex(weight) => -weight,
+                },
+                kind: match c.kind {
+                    CellKind::Text => LocalCellKind::Readout,
+                    CellKind::Heading => LocalCellKind::Heading,
+                    CellKind::Button => LocalCellKind::Button,
+                    CellKind::Toggle(on) => LocalCellKind::Toggle(on),
+                    CellKind::Slider(value) => LocalCellKind::Slider { value, min: 0.0, max: 1.0, step: 0.0 },
+                    CellKind::Badge => LocalCellKind::Badge,
+                    CellKind::Blank => LocalCellKind::Blank,
+                },
+            }).collect(),
+        }).collect();
+        LocalQuadPanel {
+            panel_id: id, pose: wire_pose(pose), size_m: [size_m.x, size_m.y],
+            pixel_size: [self.shown_width().ceil() as u32, self.height.ceil() as u32],
+            opacity: 1.0, flags, pad: self.pad as f32, list_gap: self.list_gap as f32,
+            font_size: self.draw_text.text_style.font_size, rows, ..Default::default()
+        }
+    }
+
+    pub(crate) fn apply_local(&mut self, panel: &LocalQuadPanel) {
+        let [w, h] = panel.pixel_size.map(f64::from);
+        if self.width != w || self.height != h {
+            self.tex = None;
+            self.width = w;
+            self.height = h;
+        }
+        self.pad = panel.pad.max(0.0) as f64;
+        self.list_gap = panel.list_gap.max(0.0) as f64;
+        let font = if panel.font_size > 0.0 { panel.font_size } else { 22.0 }.min(h as f32);
+        self.draw_text.text_style.font_size = font;
+        self.rows.clear();
+        if !panel.title.is_empty() {
+            self.rows.row(Height::Fixed(2.0 * font as f64)).heading(&panel.title, Tone::Normal, Width::FILL);
+        }
+        for row in &panel.rows {
+            self.rows.row(if row.height > 0.0 { Height::Fixed(row.height as f64) } else { Height::Fill });
+            for c in &row.cells {
+                let width = if c.width > 0.0 { Width::Fixed(c.width as f64) }
+                    else if c.width < 0.0 { Width::Flex(-c.width) } else { Width::FILL };
+                let kind = match c.kind {
+                    LocalCellKind::Readout => CellKind::Text,
+                    LocalCellKind::Heading => CellKind::Heading,
+                    LocalCellKind::Button => CellKind::Button,
+                    LocalCellKind::Toggle(on) => CellKind::Toggle(on),
+                    LocalCellKind::Slider { value, min, max, .. } if max > min => CellKind::Slider(((value - min) / (max - min)).clamp(0.0, 1.0)),
+                    LocalCellKind::Slider { .. } => CellKind::Text,
+                    LocalCellKind::Badge => CellKind::Badge,
+                    LocalCellKind::Blank => CellKind::Blank,
+                };
+                self.rows.cell(c.action_id, kind, width, c.tone, &c.label);
+            }
+        }
+        self.layout();
+        self.dirty = true;
+    }
+
+    pub(crate) fn preview(&mut self, id: u32, kind: CellKind) {
+        if let Some(c) = self.rows.cells.iter_mut().find(|c| c.id == id && c.kind.pressable()) {
+            if c.kind != kind {
+                c.kind = kind;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn render_quad(&mut self, cx: &mut Cx2d, feedback: QuadFeedback) -> bool {
+        if self.quad != Some(feedback) {
+            self.quad = Some(feedback);
+            self.dirty = true;
+        }
+        let repaint = self.dirty || self.tex.is_none();
+        self.render(cx);
+        repaint
+    }
+
     /// The card's size in the room (m).
     pub fn size(&self) -> Vec2f {
         let width = self.width.max(1.0);
@@ -328,7 +432,7 @@ impl XrPanel {
     /// Project an unbounded card coordinate onto a slider's track (clamped at its ends).
     pub fn slider_at(&self, id: u32, uv: Vec2f) -> Option<f32> {
         let c = self.rows.cells.iter().find(|c| c.id == id && matches!(c.kind, CellKind::Slider(_)))?;
-        let (left, width) = slider_track(c.rect);
+        let (left, width) = slider_track(c);
         Some(((uv.x as f64 * self.shown_width() - left) / width.max(1.0)).clamp(0.0, 1.0) as f32)
     }
 
@@ -419,6 +523,12 @@ impl XrPanel {
     /// The texture, redrawn when what it shows changed: a child pass of the pass being drawn
     /// (call inside the XR pass, before the card is drawn).
     pub fn render(&mut self, cx: &mut Cx2d) {
+        if self.render_local_mode { return; }
+        let opacity = self.quad.map_or(1.0, |q| q.opacity);
+        let fade = |mut color: Vec4f| {
+            color.w = color.w.clamp(0.0, 1.0) * opacity;
+            color
+        };
         if self.tex.is_none() {
             let size = (self.width as usize, self.height as usize);
             let texture = Texture::new_with_format(cx.cx, TextureFormat::RenderBGRAu8 { size: TextureSize::Fixed { width: size.0, height: size.1 }, initial: true });
@@ -428,44 +538,67 @@ impl XrPanel {
             self.tex = Some(PanelTexture { pass, list: DrawList::new(cx.cx), texture });
             self.dirty = true;
         }
+        let tex = self.tex.as_mut().unwrap();
+        cx.make_child_pass(&tex.pass);
         if !self.dirty {
             return;
         }
         self.dirty = false;
-        let tex = self.tex.as_mut().unwrap();
-        cx.make_child_pass(&tex.pass);
         cx.begin_pass(&tex.pass, Some(1.0));
         tex.list.begin_always(cx);
         // the pass's own root turtle: it is no part of the layout around the pass that holds it
         cx.begin_root_turtle(dvec2(self.width, self.height), Layout::default());
-        self.draw_bg.color = self.color_bg;
+        self.draw_bg.color = fade(self.color_bg);
         self.draw_bg.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(self.width, self.height) });
         let font = self.draw_text.text_style.font_size as f64;
         for k in 0..self.rows.cells.len() {
             let c = &self.rows.cells[k];
             let (kind, rect, id, tone, range) = (c.kind, c.rect, c.id, c.tone, c.text.clone());
-            if kind == CellKind::Blank {
+            if kind == CellKind::Blank || rect.size.x <= 0.0 || rect.size.y <= 0.0 {
                 continue;
             }
+            let mut label_width = rect.size.x;
             if kind.pressable() {
+                let hovered = self.hover == Some(id) || self.quad.is_some_and(|q| q.hover.contains(&Some(id)));
+                let pressed = self.quad.is_some_and(|q| q.pressed.contains(&Some(id)));
                 let base = if kind == CellKind::Toggle(true) { self.color_on } else { self.color_cell };
-                self.draw_bg.color = if self.hover == Some(id) {
+                self.draw_bg.color = fade(if pressed {
+                    self.color_on * 1.3
+                } else if hovered {
                     if kind == CellKind::Toggle(true) { base * 1.25 } else { self.color_cell_hover }
                 } else {
                     base
-                };
+                });
+                self.draw_bg.draw_abs(cx, rect);
+            } else if kind == CellKind::Badge {
+                let mut tint = self.tone(tone);
+                tint.w *= 0.2;
+                self.draw_bg.color = fade(tint);
                 self.draw_bg.draw_abs(cx, rect);
             }
-            if matches!(kind, CellKind::Slider(_)) {
-                continue;
+            if let CellKind::Slider(value) = kind {
+                if self.quad.is_none() { continue; }
+                let (left, width) = slider_track(c);
+                let mid = rect.pos.y + rect.size.y * 0.5;
+                let knob = left + width * value as f64;
+                for (x, w, h, color) in [
+                    (left, width, 4.0, self.color_meta),
+                    (left, knob - left, 4.0, self.color_on),
+                    (knob - 7.0, 14.0, rect.size.y.min(28.0), self.color_text),
+                ] {
+                    self.draw_bg.color = fade(color);
+                    self.draw_bg.draw_abs(cx, Rect { pos: dvec2(x, mid - h * 0.5), size: dvec2(w, h) });
+                }
+                if range.is_empty() { continue; }
+                label_width = left - rect.pos.x;
             }
             // what fits the cell (an estimate of the glyphs' advance)
             let text = &self.rows.text[range];
-            let fits = (((rect.size.x - 24.0).max(0.0) / (font * 0.62)) as usize).max(1);
+            let fits = (((label_width - 24.0).max(0.0) / (font * 0.62)) as usize).max(1);
             let text = &text[..text.char_indices().nth(fits).map_or(text.len(), |(b, _)| b)];
             let shown = text.chars().count() as f64;
-            let x = if kind == CellKind::Heading { rect.pos.x + (rect.size.x - shown * font * 0.55) * 0.5 } else { rect.pos.x + 12.0 };
-            self.draw_text.color = self.tone(tone);
+            let x = if matches!(kind, CellKind::Heading | CellKind::Badge) { rect.pos.x + (rect.size.x - shown * font * 0.55) * 0.5 } else { rect.pos.x + 12.0 };
+            self.draw_text.color = fade(self.tone(tone));
             self.draw_text.draw_abs(cx, dvec2(x, rect.pos.y + rect.size.y * 0.5 - font * 0.64), text);
         }
         cx.end_pass_sized_turtle();
@@ -482,6 +615,7 @@ impl XrPanel {
     /// As [`XrPanel::draw`], the card's room pose taken through `room_to_scene` first (a pass
     /// whose scene is not the room).
     pub fn draw_in(&mut self, cx: &mut Cx3d, card: &Card, room_to_scene: &Mat4f) {
+        if self.render_local_mode { return; }
         let Some(tex) = &self.tex else { return };
         self.draw_card.draw_vars.set_texture(0, &tex.texture);
         self.draw_card.transform = Mat4f::mul(room_to_scene, &card.matrix());
@@ -495,7 +629,7 @@ impl XrPanel {
         let scale = vec2f(card.size.x / shown as f32, card.size.y / self.height as f32);
         for c in &self.rows.cells {
             let CellKind::Slider(value) = c.kind else { continue };
-            let (left, width) = slider_track(c.rect);
+            let (left, width) = slider_track(c);
             let mid = c.rect.pos.y + c.rect.size.y * 0.5;
             for (x, w, h, z, color) in [
                 (left + width * 0.5, width, 4.0, 0.002, self.color_meta),
@@ -510,7 +644,13 @@ impl XrPanel {
     }
 }
 
-fn slider_track(rect: Rect) -> (f64, f64) {
+fn slider_track(cell: &Cell) -> (f64, f64) {
+    let mut rect = cell.rect;
+    if !cell.text.is_empty() {
+        let label_width = rect.size.x * 0.4;
+        rect.pos.x += label_width;
+        rect.size.x -= label_width;
+    }
     let inset = 12.0f64.min(rect.size.x * 0.5);
     (rect.pos.x + inset, (rect.size.x - 2.0 * inset).max(0.0))
 }

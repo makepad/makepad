@@ -3,6 +3,7 @@
 
 use super::links::{Link, Point, XrDeviceKind};
 use super::pipeline::{Core, Out, Uplink};
+use super::split::SplitSender;
 use super::{LiveHeadset, MicEvent, ServerShared};
 use crate::settings_types::HeadsetSettings;
 use makepad_desk_link::server::lan_address;
@@ -34,6 +35,7 @@ pub(crate) struct Host {
     world: WorldSink,
     shared: Arc<ServerShared>,
     control: Strand<Control>,
+    pub(super) mesh_builds: Strand,
     _claim: Option<std::fs::File>,
     listener: Mutex<Option<Listener>>,
 }
@@ -166,6 +168,7 @@ impl Host {
             world,
             shared: shared.clone(),
             control: Strand::with_state(pool, "XR viewer settings", control),
+            mesh_builds: Strand::new(pool, "XR local meshes"),
             _claim: claim,
             listener: Mutex::new(None),
         }))
@@ -666,7 +669,9 @@ impl Session {
         let mut audio = None;
         let result = (|| {
             let pin_ok = std::mem::take(&mut conn.pin_ok);
-            conn.send(XrServerMsg::Welcome { version: XR_VERSION, server: self.server.clone(), instance: self.server_instance, session, size: core.size, codec: core.codec, tiles: core.tiles as u8, encoder: core.description.clone(), eye: core.eye, fovea: core.fovea, caps: server_caps::MONO | server_caps::HANDHELD | server_caps::STANDBY, pin_ok, app: self.app.clone(), test: self.shared.test_run.clone() })?;
+            let caps = server_caps::MONO | server_caps::HANDHELD | server_caps::STANDBY | server_caps::SPLIT_XR | server_caps::SPACE_WARP;
+            conn.send(XrServerMsg::Welcome { version: XR_VERSION, server: self.server.clone(), instance: self.server_instance, session, size: core.size, codec: core.codec, tiles: core.tiles as u8, encoder: core.description.clone(), eye: core.eye, fovea: core.fovea, caps, pin_ok, app: self.app.clone(), test: self.shared.test_run.clone() })?;
+            self.shared.split.reset(decodes);
             let up = uplink.insert(Uplink::open(self.peer.ip(), &core)?);
             audio = Some(makepad_desk_link::xr_audio::AudioOut::start(up.socket.try_clone().map_err(|e| format!("audio socket: {e}"))?, up.key, up.from.clone(), self.shared.log.clone())?);
             conn.send(XrServerMsg::Uplink { port: up.port, key: up.key.to_vec() })?;
@@ -689,6 +694,7 @@ impl Session {
         })();
         self.decoded.fetch_add(core.flow.decoded_tiles.load(Ordering::Acquire) / core.tiles.max(1) as u64, Ordering::Release);
         self.shared.haptics_ok.store(false, Ordering::Release);
+        self.shared.split.reset(0);
         self.shared.capture_ok.store(false, Ordering::Release);
         self.shared.mic_ok.store(false, Ordering::Release);
         self.shared.reframe_ok.store(false, Ordering::Release);
@@ -706,6 +712,7 @@ impl Session {
     /// Returns to standby when the selected point changes. Other exits end the link.
     fn pump(&self, conn: &mut Connection, core: &Core, link: u64, session: u64, mut generation: u64) -> Result<(), String> {
         let mut stats = PumpStats::new();
+        let mut split = SplitSender::default();
         // the room field, the stream's on/off and the see-through the headset was told (None:
         // not yet: told at once)
         let mut room_field_told: Option<bool> = None;
@@ -818,10 +825,16 @@ impl Session {
             if conn.last_heard.elapsed() > Duration::from_secs(6) {
                 return Err("the headset was silent for 6 s".into());
             }
+            if on && conn.visible {
+                split.updates(&sh.split, |msg| write_all(&mut conn.stream, &msg.encode()).map_err(|e| format!("write: {e}")))?;
+            }
             loop {
                 match core.out.try_recv() {
                     Ok(Out::Video(head, data, encoded_at)) => {
                         let mut head = head;
+                        if head.tile == 0 {
+                            split.pace(&sh.split, core.fps, head.stages[stage::RENDER], head.stages[stage::GPU]);
+                        }
                         head.stages[stage::SEND] = encoded_at.elapsed().as_micros() as u32;
                         let msg = encode_xr_video(&head, &data);
                         let write_at = Instant::now();
@@ -834,6 +847,11 @@ impl Session {
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Err("the encoder stopped".into()),
                 }
+            }
+            // No video waiting. As on the viewer's link, service input and
+            // check for pictures again before writing another bulk message.
+            if on && conn.visible {
+                sh.split.send_bulk(|bytes| write_all(&mut conn.stream, bytes).map_err(|e| format!("write: {e}")))?;
             }
             conn.read()?;
             while let Some((msg, bytes)) = conn.next(&self.shared.log, false)? {
@@ -863,6 +881,16 @@ impl Session {
                         (self.world)(voxel_size, chunk_edge, bricks);
                     }
                     XrClientMsg::Report { values } => self.shared.push_report(values),
+                    XrClientMsg::LocalUiEvent(event) => {
+                        if conn.visible && sh.streaming() && sh.split.event(event) {
+                            sh.wake();
+                        }
+                    }
+                    XrClientMsg::SplitStats(report) => {
+                        if split.report(&sh.split, report) {
+                            sh.wake();
+                        }
+                    }
                     XrClientMsg::Capture { seq, part, parts, data } => {
                         stats.capture_bytes += bytes as u64;
                         match capture.push(seq, part, parts, &data) {

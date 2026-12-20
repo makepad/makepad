@@ -8,6 +8,7 @@ use crate::card::{Card, PUSH_M};
 use crate::haptic::{Haptics, HOVER, PRESS};
 use crate::input::{self, Buttons, Trigger};
 use crate::panel::XrPanel;
+use makepad_desk_link::xr::{LocalAnchor, LocalQuadPanel};
 use makepad_widgets::makepad_platform::event::xr::{XrController, XrState};
 use makepad_widgets::*;
 
@@ -97,6 +98,20 @@ pub struct XrWristMenu {
 const WRIST_DWELL: f64 = 0.3;
 
 impl XrWristMenu {
+    /// Continue placing the menu and processing input while the headset draws it.
+    pub fn set_render_local_mode(&mut self, enabled: bool) {
+        self.panel.set_render_local_mode(enabled);
+    }
+
+    /// A zero offset from the tracked wrist or grip. The headset resolves placement
+    /// against its live head and wrist poses every display frame.
+    pub fn to_local_quad_panel(&self, id: u32, state: &XrState) -> Option<LocalQuadPanel> {
+        let mut panel = self.panel.to_local_quad_panel(id, Pose::default(), self.card?.size);
+        panel.anchor = if state.left_controller.active() { LocalAnchor::ControllerLeft } else { LocalAnchor::HandLeft };
+        panel.flags |= LocalQuadPanel::WRIST_FACING;
+        Some(panel)
+    }
+
     /// Where it stands this frame (None: closed, or no left hand to stand on).
     pub fn card(&self) -> Option<Card> {
         self.card

@@ -186,11 +186,14 @@ impl XrAuto {
         }
         let tail = &reports[reports.len() - WINDOW..];
         let mean = |i: usize| tail.iter().map(|rep| rep.get(i).copied().unwrap_or(0.0) as f64).sum::<f64>() / WINDOW as f64;
+        // SpaceWarp deliberately asks for alternate display ticks. Auto must
+        // not lower image quality to compensate for the synthesized frames.
+        let synthesized = if srv.half_rate() { mean(r::DISPLAY) * 0.5 } else { 0.0 };
         Some(Signals {
-            display_hz: mean(r::DISPLAY),
+            display_hz: mean(r::DISPLAY) - synthesized,
             shown: mean(r::SHOWN),
             repeat_late: mean(r::REPEAT_LATE),
-            repeat_server: mean(r::REPEAT_SERVER),
+            repeat_server: (mean(r::REPEAT_SERVER) - synthesized).max(0.0),
             repeat_dropped: mean(r::REPEAT_DROPPED),
             poses_per_s: server.poses_per_s,
             built_per_s: server.built_per_s,
